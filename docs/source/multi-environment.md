@@ -106,6 +106,44 @@ conflict with a running deployment fails. A conflict with a stopped one warns,
 because starting it again would collide. Do not delete the legacy application or
 its volumes, and do not assume they hold nothing.
 
+### Swarm overlay edge network
+
+Dokploy runs Docker in Swarm mode, so `dokploy-network` is usually an overlay
+network (`Driver=overlay`, `Scope=swarm`). Its `.Containers` list then also holds
+a virtual load-balancer endpoint, `lb-dokploy-network`, named
+`dokploy-network-endpoint`. This endpoint is not a container, so
+`docker container inspect` rejects it.
+
+The doctor handles each record of the edge network as follows:
+
+- **The load-balancer endpoint** is skipped. It must be exactly `lb-<network>`
+  named `<network>-endpoint`, on an overlay, swarm-scoped network.
+- **`ep-*` endpoints**, which have no local container, are skipped, as before.
+- **Real containers** are always inspected, for the `database_host` and
+  `edge_alias` checks of `preflight` and for `gateway-runtime`. This applies
+  even with `public-grpc` off.
+- **Any other record fails the check.** This includes an `lb-*` record that does
+  not match the exact pattern above, or a malformed entry.
+
+If a listed container cannot be inspected, the doctor reads the network once
+more and inspects each container on its own:
+
+- A container that has left the network is dropped.
+- A container that is still listed but cannot be inspected is a FAIL. It never
+  produces a PASS, and the doctor does not abort.
+
+To see what the doctor sees, read-only:
+
+```bash
+docker network inspect dokploy-network --format 'Driver={{.Driver}} Scope={{.Scope}}'
+docker network inspect dokploy-network \
+  --format '{{range $id, $c := .Containers}}{{$id}} {{$c.Name}}{{println}}{{end}}'
+docker ps -a --no-trunc --format '{{.ID}} {{.Names}}'
+```
+
+Every 64-character ID in the second listing should appear in the third.
+Neither command prints container environments.
+
 Take a database backup of the existing application before any change
 ([Store Controller records in PostgreSQL](database)), and keep it off the host.
 
@@ -448,6 +486,7 @@ unchanged.
 | One image tag per application: Main's new build leaves Release's Controller and migrate revision unchanged; a shared tag is refused | `tests/smoke_two_environments.sh` part 3b and 4; `tests/test_multi_environment.py` | synthetic, real containers |
 | Copy scripts: a live attempt blocks the copy; nothing Main issued stays usable; changes audited | `tests/test_multi_environment.py` (PostgreSQL) | synthetic, real PostgreSQL |
 | Monitoring: per-environment files, state, labels and rules; default output unchanged | `tests/test_multi_environment.py` | synthetic |
+| Swarm overlay edge network: the load-balancer endpoint is never inspected; real containers still are; a misleading `lb-*` record, a malformed record or a container that cannot be inspected fails; `ep-*` and bridge handling unchanged (#120) | `tests/test_multi_environment.py` `SwarmEndpointTests` | synthetic |
 | Single-deployment output unchanged | `tests/test_multi_environment.py` | synthetic |
 | Dokploy trigger semantics, DNS, Tunnel routes, OAuth sign-in on both origins, certificates, data migration, Tailnet enrollment, HPC smoke | **PENDING**: operator only | live |
 

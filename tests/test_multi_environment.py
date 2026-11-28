@@ -450,8 +450,14 @@ class FakeDocker:
             ]
             return R(0, "\n".join(found))
         if argv[:3] == ["docker", "container", "inspect"]:
+            # Like the real CLI: every name must resolve, or the command fails (#120).
             found = [c for c in self.containers if c["Id"] in argv[3:] or c["Name"][1:] in argv[3:]]
-            return R(0, json.dumps(found)) if found else R(1, "", "Error: No such container")
+            names = {c["Id"] for c in found} | {c["Name"][1:] for c in found}
+            missing = [a for a in argv[3:] if a not in names]
+            if missing:
+                error = f"Error response from daemon: No such container: {missing[0]}"
+                return R(1, json.dumps(found), error)
+            return R(0, json.dumps(found))
         if argv[:2] == ["ip", "-json"]:
             return R(0, "[]")
         raise AssertionError(f"unexpected command {argv}")
@@ -990,6 +996,286 @@ class EdgeAliasRuntimeTests(unittest.TestCase):
     def test_service_name_alias_fails(self):
         result = self.check(self.gateway(alias="grpc-gateway"))
         self.assertEqual(result.status, "FAIL")
+
+
+# --- Swarm overlay edge networks (#120) ------------------------------------------------
+
+
+def swarm_edge_network(*containers, extra=None):
+    """dokploy-network as Docker reports it on a Swarm manager: an overlay, swarm-scoped
+    network whose .Containers also holds the virtual load-balancer endpoint, which
+    `docker container inspect` rejects."""
+    network = edge_network(*containers)
+    network["Driver"] = "overlay"
+    network["Scope"] = "swarm"
+    network["Containers"]["lb-dokploy-network"] = {
+        "Name": "dokploy-network-endpoint",
+        "EndpointID": uuid.uuid4().hex + uuid.uuid4().hex,
+        "IPv4Address": "10.0.1.4/24",
+    }
+    network["Containers"].update(extra or {})
+    return network
+
+
+class SwarmEndpointTests(unittest.TestCase):
+    """The doctor on a Swarm overlay edge network: the virtual load-balancer endpoint
+    is never sent to `docker container inspect`, every real container still is, and
+    anything it cannot classify or inspect fails instead of passing (#120)."""
+
+    PUBLIC_OFF: ClassVar[dict] = {**RELEASE_ENV, "COMPOSE_PROFILES": "local-db,migrate"}
+
+    def run_preflight(self, containers, network, env, fake=None):
+        fake = fake or FakeDocker(containers, [network])
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as empty, redirect_stdout(out):
+            code = doctor.main(
+                ["preflight", "--project", "release", "--traefik-dynamic-dir", empty],
+                docker=doctor.Docker(run=fake),
+                environ=dict(env),
+            )
+        text = out.getvalue()
+        for secret in ("hunter2-not-printed", "acct-not-printed", "never-printed", "/home/svc"):
+            self.assertNotIn(secret, text)
+        checks = {}
+        for line in text.splitlines():
+            status, name, *_ = line.split()
+            checks[name.rstrip(":")] = (status, line)
+        return code, checks, fake
+
+    def inspected(self, fake):
+        return [a for c in fake.calls if c[:3] == ["docker", "container", "inspect"] for a in c[3:]]
+
+    def assert_lb_never_inspected(self, fake):
+        self.assertNotIn("lb-dokploy-network", self.inspected(fake))
+
+    def test_fixture_reproduces_the_original_abort(self):
+        """The fake rejects the virtual endpoint exactly as the host did."""
+        fake = FakeDocker(main_deployment(), [swarm_edge_network(*main_deployment())])
+        with self.assertRaisesRegex(doctor.DockerError, "No such container: lb-dokploy-network"):
+            doctor.Docker(run=fake).inspect(["lb-dokploy-network"])
+
+    def test_lb_endpoint_contract_is_exact(self):
+        network = {"Name": EDGE, "Driver": "overlay", "Scope": "swarm"}
+        entry = {"Name": "dokploy-network-endpoint"}
+        self.assertTrue(doctor.swarm_lb_endpoint(network, "lb-dokploy-network", entry))
+        for net, key, value in (
+            ({**network, "Driver": "bridge"}, "lb-dokploy-network", entry),
+            ({**network, "Scope": "local"}, "lb-dokploy-network", entry),
+            (network, "lb-other-network", entry),
+            (network, "lb-dokploy-network", {"Name": "other-endpoint"}),
+            (network, "lb-dokploy-network", {}),
+            (network, "lb-dokploy-network", "dokploy-network-endpoint"),
+            ({**network, "Name": ""}, "lb-", {"Name": "-endpoint"}),
+        ):
+            with self.subTest(net=net, key=key, value=value):
+                self.assertFalse(doctor.swarm_lb_endpoint(net, key, value))
+
+    def test_public_grpc_off_database_host_passes(self):
+        deployment = main_deployment()
+        network = swarm_edge_network(*deployment)
+        code, checks, fake = self.run_preflight(deployment, network, self.PUBLIC_OFF)
+        self.assertEqual(checks["database_host"][0], "PASS", checks["database_host"][1])
+        self.assert_lb_never_inspected(fake)
+        real = [c["Id"] for c in deployment if EDGE in c["NetworkSettings"]["Networks"]]
+        self.assertTrue(set(real) <= set(self.inspected(fake)))
+        self.assertEqual(code, 1 if any(s == "FAIL" for s, _ in checks.values()) else 0)
+
+    def test_public_grpc_off_real_database_holder_still_fails(self):
+        exposed = container("other-postgres-1", "other", "db", edge_aliases=["postgres"])
+        deployment = [*main_deployment(), exposed]
+        network = swarm_edge_network(*deployment)
+        code, checks, fake = self.run_preflight(deployment, network, self.PUBLIC_OFF)
+        self.assertEqual(code, 1)
+        self.assertEqual(checks["database_host"][0], "FAIL")
+        self.assertIn("other-postgres-1", checks["database_host"][1])
+        self.assert_lb_never_inspected(fake)
+
+    def test_public_grpc_on_edge_alias_and_database_host_pass(self):
+        deployment = main_deployment()
+        network = swarm_edge_network(*deployment)
+        _, checks, fake = self.run_preflight(deployment, network, RELEASE_ENV)
+        for name in ("edge_alias", "database_host"):
+            self.assertEqual(checks[name][0], "PASS", checks[name][1])
+        self.assert_lb_never_inspected(fake)
+
+    def test_public_grpc_on_real_alias_holder_still_fails(self):
+        squatter = container(
+            "other-proxy-1", "other", "proxy", edge_aliases=["nest-grpc-gateway-release"]
+        )
+        deployment = [*main_deployment(), squatter]
+        network = swarm_edge_network(*deployment)
+        code, checks, fake = self.run_preflight(deployment, network, RELEASE_ENV)
+        self.assertEqual(code, 1)
+        self.assertEqual(checks["edge_alias"][0], "FAIL")
+        self.assertIn("other-proxy-1", checks["edge_alias"][1])
+        self.assert_lb_never_inspected(fake)
+
+    def test_misleading_lb_record_fails_closed(self):
+        """An `lb-*` record that is not this network's load-balancer endpoint is neither
+        skipped nor inspected: it is reported."""
+        for key, value in (
+            ("lb-dokploy-network", {"Name": "postgres"}),
+            ("lb-other-network", {"Name": "other-network-endpoint"}),
+            ("lb-postgres", {"Name": "dokploy-network-endpoint"}),
+        ):
+            with self.subTest(key=key, value=value):
+                deployment = main_deployment()
+                network = swarm_edge_network(*deployment)
+                del network["Containers"]["lb-dokploy-network"]
+                network["Containers"][key] = value
+                code, checks, fake = self.run_preflight(deployment, network, RELEASE_ENV)
+                self.assertEqual(code, 1)
+                for name in ("edge_alias", "database_host"):
+                    self.assertEqual(checks[name][0], "FAIL", checks[name][1])
+                    self.assertIn("unrecognized endpoint", checks[name][1])
+                self.assertNotIn(key, self.inspected(fake))
+
+    def test_lb_record_on_a_bridge_network_fails_closed(self):
+        deployment = main_deployment()
+        network = swarm_edge_network(*deployment)
+        network["Driver"], network["Scope"] = "bridge", "local"
+        code, checks, _ = self.run_preflight(deployment, network, self.PUBLIC_OFF)
+        self.assertEqual(code, 1)
+        self.assertEqual(checks["database_host"][0], "FAIL")
+
+    def test_malformed_records_fail_closed(self):
+        for containers in ({"not-an-id": {"Name": "x"}}, {"c1": {}}, ["a", "b"]):
+            with self.subTest(containers=containers):
+                deployment = main_deployment()
+                network = swarm_edge_network(*deployment)
+                if isinstance(containers, dict):
+                    network["Containers"].update(containers)
+                else:
+                    network["Containers"] = containers
+                code, checks, _ = self.run_preflight(deployment, network, self.PUBLIC_OFF)
+                self.assertEqual(code, 1)
+                self.assertEqual(checks["database_host"][0], "FAIL", checks["database_host"][1])
+                self.assertIn("could not check every attachment", checks["database_host"][1])
+
+    def test_missing_real_container_fails_closed(self):
+        """A container the network lists but Docker cannot inspect, even on the
+        recheck, is never assumed harmless."""
+        deployment = main_deployment()
+        ghost = container("ghost-1", "other", "db", edge_aliases=["postgres"])
+        network = swarm_edge_network(*deployment, ghost)  # listed, but not inspectable
+        code, checks, fake = self.run_preflight(deployment, network, RELEASE_ENV)
+        self.assertEqual(code, 1)
+        for name in ("edge_alias", "database_host"):
+            self.assertEqual(checks[name][0], "FAIL", checks[name][1])
+            self.assertIn(f"container {ghost['Id'][:12]} is attached", checks[name][1])
+        self.assert_lb_never_inspected(fake)
+
+    def test_container_that_left_the_network_is_dropped_after_one_recheck(self):
+        deployment = main_deployment()
+        ghost = container("ghost-1", "other", "db", edge_aliases=["postgres"])
+        listed = swarm_edge_network(*deployment, ghost)
+        fresh = json.loads(json.dumps(listed))
+        del fresh["Containers"][ghost["Id"]]
+
+        class Leaving(FakeDocker):
+            """The ghost container is gone from the second network read on."""
+
+            def __call__(self, argv):
+                argv = list(argv)
+                reads = [c for c in self.calls if c[:3] == ["docker", "network", "inspect"]]
+                if argv[:3] == ["docker", "network", "inspect"] and reads:
+                    self.calls.append(argv)
+                    return doctor.Result(0, json.dumps([fresh]))
+                return super().__call__(argv)
+
+        fake = Leaving(deployment, [listed])
+        _, checks, _ = self.run_preflight(deployment, listed, self.PUBLIC_OFF, fake=fake)
+        self.assertEqual(checks["database_host"][0], "PASS", checks["database_host"][1])
+        # One listing plus one bounded recheck for this check.
+        reads = [c for c in fake.calls if c[:3] == ["docker", "network", "inspect"]]
+        self.assertEqual(len(reads), 2)
+
+    def test_unreadable_network_on_recheck_fails(self):
+        deployment = main_deployment()
+        ghost = container("ghost-1", "other", "db")
+        network = swarm_edge_network(*deployment, ghost)
+
+        class Gone(FakeDocker):
+            """The network vanishes after the first listing."""
+
+            listed = 0
+
+            def __call__(self, argv):
+                argv = list(argv)
+                if argv[:3] == ["docker", "network", "inspect"]:
+                    self.listed += 1
+                    if self.listed > 1:
+                        return doctor.Result(1, "", "Error: No such network")
+                return super().__call__(argv)
+
+        _, checks, _ = self.run_preflight(
+            deployment, network, self.PUBLIC_OFF, fake=Gone(deployment, [network])
+        )
+        self.assertEqual(checks["database_host"][0], "FAIL")
+        self.assertIn("could not read network", checks["database_host"][1])
+
+    def test_ep_records_are_still_skipped(self):
+        """An endpoint without a local container (`ep-*`) keeps its old handling, on a
+        Swarm overlay and on a bridge."""
+        deployment = main_deployment()
+        ep = {"ep-" + uuid.uuid4().hex: {"Name": "remote-task"}}
+        for network in (swarm_edge_network(*deployment, extra=ep), edge_network(*deployment)):
+            network["Containers"].update(ep)
+            with self.subTest(driver=network.get("Driver", "bridge")):
+                _, checks, fake = self.run_preflight(deployment, network, RELEASE_ENV)
+                for name in ("edge_alias", "database_host"):
+                    self.assertEqual(checks[name][0], "PASS", checks[name][1])
+                self.assertFalse([a for a in self.inspected(fake) if a.startswith("ep-")])
+
+    def test_bridge_network_is_unchanged(self):
+        deployment = main_deployment()
+        _, checks, fake = self.run_preflight(deployment, edge_network(*deployment), RELEASE_ENV)
+        for name in ("edge_alias", "database_host"):
+            self.assertEqual(checks[name][0], "PASS", checks[name][1])
+        self.assertEqual(
+            len([c for c in fake.calls if c[:3] == ["docker", "network", "inspect"]]), 1
+        )
+
+    # gateway-runtime's edge alias check (edge_alias_runtime).
+
+    def runtime(self, gateway, *others, network=None, fake_class=FakeDocker):
+        network = network or swarm_edge_network(gateway, *others)
+        fake = fake_class([gateway, *others], [network])
+        result = doctor.edge_alias_runtime(
+            doctor.Docker(run=fake), gateway, EdgeAliasRuntimeTests.ORIGIN
+        )
+        return result, fake
+
+    def runtime_gateway(self):
+        return EdgeAliasRuntimeTests.gateway(EdgeAliasRuntimeTests())
+
+    def test_runtime_passes_and_skips_the_lb_endpoint(self):
+        gateway = self.runtime_gateway()
+        main = main_deployment()[0]
+        result, fake = self.runtime(gateway, main)
+        self.assertEqual(result.status, "PASS", result.detail)
+        self.assert_lb_never_inspected(fake)
+        self.assertIn(main["Id"], self.inspected(fake))
+
+    def test_runtime_real_alias_holder_still_fails(self):
+        gateway = self.runtime_gateway()
+        main = main_deployment(alias="nest-grpc-gateway-release")[0]
+        result, fake = self.runtime(gateway, main)
+        self.assertEqual(result.status, "FAIL")
+        self.assertIn("main-grpc-gateway-1", result.detail)
+        self.assert_lb_never_inspected(fake)
+
+    def test_runtime_misleading_lb_and_missing_container_fail(self):
+        gateway = self.runtime_gateway()
+        network = swarm_edge_network(gateway, extra={"lb-x": {"Name": "x-endpoint"}})
+        result, _ = self.runtime(gateway, network=network)
+        self.assertEqual(result.status, "FAIL")
+        self.assertIn("unrecognized endpoint 'lb-x'", result.detail)
+        ghost = container("ghost-1", "other", "proxy")
+        network = swarm_edge_network(gateway, ghost)
+        result, _ = self.runtime(gateway, network=network)
+        self.assertEqual(result.status, "FAIL")
+        self.assertIn("cannot be inspected", result.detail)
 
 
 def _load(name: str, path: Path):

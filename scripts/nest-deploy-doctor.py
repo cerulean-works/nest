@@ -234,6 +234,20 @@ class Docker:
             return []
         return json.loads(self._ok(["docker", "network", "inspect", *ids]))
 
+    def network(self, reference: str) -> dict | None:
+        """One network by ID or name, or None when Docker cannot inspect it."""
+        result = self.run(["docker", "network", "inspect", reference])
+        if result.returncode != 0:
+            return None
+        try:
+            found = json.loads(result.stdout)
+        except ValueError:
+            return None
+        return next(
+            (n for n in found if isinstance(n, dict) and reference in (n.get("Id"), n.get("Name"))),
+            None,
+        )
+
     def containers(self, project: str, service: str) -> list[dict]:
         ids = self._ok(
             [
@@ -844,6 +858,91 @@ def _overlapping_paths(a: str, b: str) -> bool:
     return a.startswith(b.rstrip("/") + "/") or b.startswith(a.rstrip("/") + "/")
 
 
+CONTAINER_ID_PATTERN = re.compile(r"[0-9a-f]{64}")
+
+
+def swarm_lb_endpoint(network: dict, key: object, entry: object) -> bool:
+    """Whether a `.Containers` record of `network` is the virtual load-balancer endpoint
+    Docker gives every Swarm-scoped overlay network: its sandbox is `lb-<network name>`
+    and its endpoint `<network name>-endpoint` (moby libnetwork). It is no container, so
+    `docker container inspect` rejects it. Only that exact pair on an overlay, swarm
+    network matches; any other `lb-*` record does not (#120)."""
+    name = network.get("Name")
+    return (
+        network.get("Driver") == "overlay"
+        and network.get("Scope") == "swarm"
+        and isinstance(name, str)
+        and bool(name)
+        and key == f"lb-{name}"
+        and isinstance(entry, dict)
+        and entry.get("Name") == f"{name}-endpoint"
+    )
+
+
+def _endpoint_ids(network: dict) -> tuple[list[str], list[str]]:
+    """Splits a network's `.Containers` into container IDs to inspect and problems.
+    `ep-*` records (an endpoint without a local container) and the Swarm load-balancer
+    endpoint have no container; any other record that is not a full container ID is
+    reported, never skipped."""
+    records = network.get("Containers")
+    if records is None:
+        return [], []
+    if not isinstance(records, dict):
+        return [], [f"the Containers list of {network.get('Name', '?')} is malformed"]
+    ids, problems = [], []
+    for key, entry in records.items():
+        if isinstance(key, str) and key.startswith("ep-"):
+            continue
+        if swarm_lb_endpoint(network, key, entry):
+            continue
+        if isinstance(key, str) and CONTAINER_ID_PATTERN.fullmatch(key):
+            ids.append(key)
+            continue
+        label = entry.get("Name") if isinstance(entry, dict) else None
+        problems.append(
+            f"unrecognized endpoint {str(key)[:80]!r}"
+            + (f" ({str(label)[:80]})" if label else "")
+            + " is neither a container nor the network's Swarm load-balancer endpoint"
+        )
+    return ids, problems
+
+
+def network_attachments(docker: Docker, network: dict | None) -> tuple[list[dict], list[str]]:
+    """The inspected containers attached to `network`, and what could not be checked.
+    Read-only. If inspecting the containers fails (one left or was replaced while this
+    ran), the network is read once more and each container inspected alone: one that
+    has left the network is dropped, and anything still unresolved is returned as a
+    problem, so the caller fails instead of passing on a partial list (#120)."""
+    if network is None:
+        return [], []
+    ids, problems = _endpoint_ids(network)
+    try:
+        return docker.inspect(ids), problems
+    except DockerError:
+        pass
+    reference = network.get("Id") or network.get("Name") or ""
+    fresh = docker.network(reference) if reference else None
+    if fresh is None:
+        return [], [*problems, f"could not read network {network.get('Name', '?')} again"]
+    ids, problems = _endpoint_ids(fresh)
+    containers = []
+    for container_id in ids:
+        found = docker.container(container_id)
+        if found is None:
+            problems.append(f"container {container_id[:12]} is attached but cannot be inspected")
+        else:
+            containers.append(found)
+    return containers, problems
+
+
+def unchecked_detail(network_name: str, problems: list[str]) -> str:
+    return (
+        f"could not check every attachment of {network_name}: {'; '.join(problems)}. Rerun; "
+        f"if it persists, compare `docker network inspect {network_name} --format "
+        "'{{json .Containers}}'` with `docker ps -a --no-trunc` (docs/source/multi-environment.md)"
+    )
+
+
 def database_host_check(
     values: dict[str, str], project: str, docker: Docker, networks: list[dict], edge_network: str
 ) -> Check:
@@ -865,10 +964,10 @@ def database_host_check(
             "database_host", "PASS", "NEST_DATABASE_URL names a host outside this host's Docker DNS"
         )
     edge = next((n for n in networks if n.get("Name") == edge_network), None)
-    ids = [i for i in ((edge or {}).get("Containers") or {}) if not i.startswith("ep-")]
+    attached, problems = network_attachments(docker, edge)
     holders = [
         f"{c.get('Name', '?').lstrip('/')} ({_project(c) or 'no project'})"
-        for c in docker.inspect(ids)
+        for c in attached
         if _project(c) != project and host in _dns_names(_attachments(c).get(edge_network) or {})
     ]
     if holders:
@@ -877,8 +976,11 @@ def database_host_check(
             "FAIL",
             f"the database host {host} also names {', '.join(sorted(holders))} on "
             f"{edge_network}, which the Controller joins; that container could answer for this "
-            "deployment's database. Take it off the edge network or rename it",
+            "deployment's database. Take it off the edge network or rename it"
+            + (f". Also {unchecked_detail(edge_network, problems)}" if problems else ""),
         )
+    if problems:
+        return Check("database_host", "FAIL", unchecked_detail(edge_network, problems))
     return Check(
         "database_host", "PASS", f"{host} names no other project's container on {edge_network}"
     )
@@ -1022,15 +1124,14 @@ def check_isolation(
         # Any other container that answers to the name on the edge network.
         edge = next((n for n in networks if n.get("Name") == edge_network), None)
         strangers = []
-        if edge is not None:
-            ids = [i for i in (edge.get("Containers") or {}) if not i.startswith("ep-")]
-            known = {c.get("Id") for c in same}
-            for container in docker.inspect(ids):
-                if _project(container) == project or container.get("Id") in known:
-                    continue
-                attachment = _attachments(container).get(edge_network) or {}
-                if alias in _dns_names(attachment):
-                    strangers.append(container.get("Name", "?").lstrip("/"))
+        attached, unchecked = network_attachments(docker, edge)
+        known = {c.get("Id") for c in same}
+        for container in attached:
+            if _project(container) == project or container.get("Id") in known:
+                continue
+            attachment = _attachments(container).get(edge_network) or {}
+            if alias in _dns_names(attachment):
+                strangers.append(container.get("Name", "?").lstrip("/"))
         if problem:
             checks.append(Check("edge_alias", "FAIL", problem))
         elif same or strangers:
@@ -1038,12 +1139,15 @@ def check_isolation(
             checks.append(
                 Check(
                     "edge_alias",
-                    "FAIL" if strangers else verdict(same),
+                    "FAIL" if strangers or unchecked else verdict(same),
                     f"{alias} on {edge_network} is also the gateway alias of {holders}: Traefik "
                     "would reach either gateway. Set a unique NEST_GRPC_EDGE_ALIAS for this "
-                    "deployment and render its route with --instance (docs/source/multi-environment.md)",
+                    "deployment and render its route with --instance (docs/source/multi-environment.md)"
+                    + (f". Also {unchecked_detail(edge_network, unchecked)}" if unchecked else ""),
                 )
             )
+        elif unchecked:
+            checks.append(Check("edge_alias", "FAIL", unchecked_detail(edge_network, unchecked)))
         else:
             checks.append(
                 Check(
@@ -2054,9 +2158,9 @@ def edge_alias_runtime(docker: Docker, gateway: dict, origin_name: str) -> Check
             "it from the current compose.dokploy.yaml",
         )
     network = next((n for n in docker.networks() if n.get("Name") == edge), None)
-    ids = [i for i in ((network or {}).get("Containers") or {}) if not i.startswith("ep-")]
+    attached, problems = network_attachments(docker, network)
     others = []
-    for container in docker.inspect(ids):
+    for container in attached:
         if container.get("Id") == gateway.get("Id"):
             continue
         if alias in _dns_names(_attachments(container).get(edge) or {}):
@@ -2067,8 +2171,11 @@ def edge_alias_runtime(docker: Docker, gateway: dict, origin_name: str) -> Check
             "FAIL",
             f"{alias} on {edge} also names {', '.join(sorted(others))}, so Traefik's route "
             "resolves to more than one gateway; give each deployment a unique "
-            "NEST_GRPC_EDGE_ALIAS (docs/source/multi-environment.md)",
+            "NEST_GRPC_EDGE_ALIAS (docs/source/multi-environment.md)"
+            + (f". Also {unchecked_detail(edge, problems)}" if problems else ""),
         )
+    if problems:
+        return Check("edge_alias", "FAIL", unchecked_detail(edge, problems))
     return Check("edge_alias", "PASS", f"{alias} names only this gateway on {edge}")
 
 
