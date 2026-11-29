@@ -5,10 +5,10 @@
 	import MenuIcon from '@lucide/svelte/icons/menu';
 	import PlugIcon from '@lucide/svelte/icons/plug';
 	import { tick } from 'svelte';
-	import { afterNavigate, invalidate } from '$app/navigation';
+	import { afterNavigate, goto, invalidate } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
-	import { SHELL, signOut } from '#lib/api.ts';
+	import { RETURN_KEY, SHELL, signOut } from '#lib/api.ts';
 	import HintLayer from '#lib/components/HintLayer.svelte';
 	import NestMark from '#lib/components/NestMark.svelte';
 	import ResizeHandle from '#lib/components/ResizeHandle.svelte';
@@ -66,6 +66,22 @@
 		drawer = false;
 		if (first) first = false;
 		else void invalidate(SHELL);
+	});
+
+	// Back from sign-in (always plain /console): on to the page it was started from.
+	$effect(() => {
+		if (!data.shell) return;
+		let back: string | null = null;
+		try {
+			back = sessionStorage.getItem(RETURN_KEY);
+			sessionStorage.removeItem(RETURN_KEY);
+		} catch {
+			// Storage refused: stay on Home.
+		}
+		// Only a page of this app: a hash route, never another address.
+		if (back?.startsWith('#/') && location.hash !== back)
+			// eslint-disable-next-line svelte/no-navigation-without-resolve
+			void goto(resolve('/') + back.slice(2), { replaceState: true });
 	});
 
 	async function leave() {

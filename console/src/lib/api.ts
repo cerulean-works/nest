@@ -31,6 +31,12 @@ export interface Shell {
 
 export const LOGIN_URL = '/auth/google/login?next=console';
 
+/**
+ * Where sign-in was started, kept for the page it returns to: the listener's return is always
+ * plain /console, and the page (the hash) never reaches the server.
+ */
+export const RETURN_KEY = 'nest-console-return';
+
 /** What the shell's data is loaded under (`depends`), to read it again with `invalidate`. */
 export const SHELL = 'nest:shell';
 
@@ -61,18 +67,29 @@ const send = (fetch: typeof globalThis.fetch, method: 'GET' | 'POST', path: stri
 let refreshing: Promise<boolean> | null = null;
 
 /**
- * Renews the access token from the refresh cookie. One at a time: the refresh secret rotates, so
- * a second concurrent use of the old one would be treated as a replay and end the session.
+ * Renews the access token from the refresh cookie: true when renewed, false when the session has
+ * ended. Any other failure (Nest unreachable, a 5xx) throws, so a valid session is never taken
+ * for a signed-out one.
+ *
+ * One at a time: the refresh secret rotates, so a second concurrent use of the old one would be
+ * treated as a replay and end the session. One per page, and across this browser's Console tabs
+ * through a Web Lock where the browser has them (a secure context): a tab that waits sends the
+ * cookie the first one rotated.
  */
 function refresh(fetch: typeof globalThis.fetch): Promise<boolean> {
-	refreshing ??= send(fetch, 'POST', '/auth/session/refresh')
-		.then((r) => r.ok)
-		.catch(() => false)
-		.finally(() => (refreshing = null));
+	const renew = async () => {
+		const response = await send(fetch, 'POST', '/auth/session/refresh');
+		if (response.ok) return true;
+		if (response.status === 401) return false;
+		throw new ApiError(response.status, null);
+	};
+	refreshing ??= (
+		navigator.locks ? navigator.locks.request('nest-session-refresh', renew) : renew()
+	).finally(() => (refreshing = null));
 	return refreshing;
 }
 
-/** A GET of `path`, refreshing the session once on a 401. Null when signed out. */
+/** A GET of `path`, refreshing the session once on a 401. Null when signed out; throws otherwise. */
 export async function read<T>(fetch: typeof globalThis.fetch, path: string): Promise<T | null> {
 	let response = await send(fetch, 'GET', path);
 	if (response.status === 401 && (await refresh(fetch))) response = await send(fetch, 'GET', path);

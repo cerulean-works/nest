@@ -348,10 +348,18 @@ class ConsoleHTTPTests(_ConsoleBase):
                 "/api/admin/users",
             },
         )
-        # The browser keeps only the appearance and the sidebar's width and state.
+        # What the browser keeps: no secret, and nothing in localStorage.
         self.assertEqual(
             set(re.findall(r"['\"`](nest-[a-z-]+)['\"`]", bundle)),
-            {"nest-theme", "nest-sidebar", "nest-sidebar-w"},
+            # Cookies: the appearance and the sidebar. Session storage: the page sign-in was
+            # started from. And the name of the lock that keeps tabs' refreshes apart.
+            {
+                "nest-theme",
+                "nest-sidebar",
+                "nest-sidebar-w",
+                "nest-console-return",
+                "nest-session-refresh",
+            },
         )
         self.assertNotIn("localStorage", bundle)
 
@@ -762,6 +770,31 @@ class ShellBrowserTests(_BrowserBase):
         self.page.get_by_role("button", name="Show sidebar").first.click()
         self.page.get_by_role("navigation", name="Main").wait_for()
         self.assert_clean()
+
+    def test_sign_in_returns_to_the_page_asked_for(self):
+        # Any page: one of another User's Projects reads as not available.
+        pid = uuid.uuid4()
+        self.page.goto(f"{self.base}/console#/projects/{pid}/activity")
+        self.page.get_by_role("link", name="Continue with Google").click()
+        self.page.wait_for_url(re.compile(rf"/console/?#/projects/{pid}/activity$"))
+        self.page.get_by_role("heading", name="Project not available", level=1).wait_for()
+        # Only once: a later visit to /console is Home.
+        self.page.goto(f"{self.base}/console")
+        self.page.get_by_role("heading", name="Home", level=1).wait_for()
+        self.assert_clean()
+
+    def test_a_failing_refresh_is_not_a_sign_out(self):
+        self.open_console()
+        # The access token is refused and the refresh can't be answered: Nest is down, and
+        # the session may well still be valid, so the Console offers to try again.
+        self.page.route("**/auth/session", lambda r: r.fulfill(status=401, body="{}"))
+        self.page.route("**/auth/session/refresh", lambda r: r.fulfill(status=503, body="{}"))
+        self.page.reload()
+        self.page.get_by_role("heading", name="Nest is unavailable").wait_for()
+        self.page.unroute("**/auth/session")
+        self.page.unroute("**/auth/session/refresh")
+        self.page.get_by_role("button", name="Try again").click()
+        self.page.get_by_role("heading", name="Home", level=1).wait_for()
 
     def test_signing_out_returns_to_sign_in(self):
         self.open_console()

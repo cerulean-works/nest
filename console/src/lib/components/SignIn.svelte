@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { LOGIN_URL } from '#lib/api.ts';
+	import { LOGIN_URL, RETURN_KEY } from '#lib/api.ts';
 	import NestMark from '#lib/components/NestMark.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 
@@ -13,6 +13,15 @@
 	}
 
 	let { title, message = null, onretry }: Props = $props();
+
+	/** Keeps the page asked for (`#/projects/<id>`) for when sign-in comes back. */
+	function remember() {
+		try {
+			if (location.hash.startsWith('#/')) sessionStorage.setItem(RETURN_KEY, location.hash);
+		} catch {
+			// Storage refused (private browsing): sign-in lands on Home.
+		}
+	}
 </script>
 
 <!-- Signed out: Flock's sign-in card (360px, the mark and a 22px title centred at its head), on
@@ -38,6 +47,7 @@
 					variant="outline"
 					class="h-10 w-full gap-2.5 text-sm"
 					href={LOGIN_URL}
+					onclick={remember}
 					data-sveltekit-reload
 				>
 					<!-- Google's "G" mark, in its own colors, as Google's sign-in guidelines ask. -->

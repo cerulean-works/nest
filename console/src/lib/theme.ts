@@ -22,5 +22,6 @@ export function setTheme(theme: Theme) {
 		'dark',
 		theme === 'dark' || (theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches)
 	);
-	document.cookie = `${THEME_COOKIE}=${theme}; path=/console; max-age=${THEME_MAX_AGE}; samesite=strict`;
+	const cookie = `${THEME_COOKIE}=${theme}; path=/console; max-age=${THEME_MAX_AGE}`;
+	document.cookie = `${cookie}; samesite=strict`;
 }
