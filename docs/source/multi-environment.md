@@ -243,7 +243,9 @@ python3 scripts/nest-deploy-doctor.py gateway-runtime --project <release appName
   session for one origin is never sent to the other, and each Controller accepts
   only the sessions in its own database.
 - The canonical origin move, the legacy `auth.nest.cerulean.works` behavior and the
-  Console's connection profiles belong to #96. This page does not change them. Keep
+  Console's connection profiles are in [Move the sign-in origin](origin-migration)
+  (#96). A legacy origin must route to the same application, and so the same
+  database, as its canonical origin: its sessions are valid only there. Keep
   `NEST_CONSOLE_HOSTED_PROFILE=off` and `HOSTED_PROFILE_DEFAULT=False` until H09.
 
 ## Migrate the existing staging application to Main

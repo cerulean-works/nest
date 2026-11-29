@@ -150,7 +150,8 @@ open and that the HTTPS Auth Domain still answers:
 
 ```bash
 docker ps --format '{{.Names}} {{.Ports}}' | grep -E ':(50051|8443)->' || echo "no published gRPC ports"
-curl -sS -o /dev/null -w '%{http_code}\n' https://auth.nest.cerulean.works/console
+curl -sS -o /dev/null -w '%{http_code}\n' https://nest.cerulean.works/console
+# before the origin move (see origin-migration): https://auth.nest.cerulean.works/console
 ```
 
 ### R3. Certificate (B2)
@@ -200,7 +201,7 @@ explicitly; the hosted profile itself accepts only public roots:
 export NEST_CONTROLLER_ADDRESS=grpc.staging.<domain>:443
 export NEST_CONTROLLER_TLS=true
 export NEST_CONTROLLER_TLS_CA_FILE=letsencrypt-staging-roots.pem
-export NEST_AUTH_URL=https://auth.nest.cerulean.works
+export NEST_AUTH_URL=https://nest.cerulean.works
 export NEST_HOSTED_SESSION_ADDRESS=grpc.staging.<domain>:443
 uv run nest login
 uv run nest projects list

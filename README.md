@@ -39,7 +39,7 @@ connection (the SDK refuses conflicting settings instead of guessing):
 
 ```bash
 unset NEST_PROFILE NEST_CONTROLLER_TLS_CA_FILE NEST_HOSTED_SESSION_ADDRESS NEST_PROJECT_ID
-export NEST_AUTH_URL="https://auth.nest.cerulean.works"
+export NEST_AUTH_URL="https://nest.cerulean.works"
 export NEST_CONTROLLER_ADDRESS="nest-controller.tail8e5ba1.ts.net:50051"
 export NEST_CONTROLLER_TLS=false    # plaintext gRPC, only inside the encrypted Tailnet
 ```

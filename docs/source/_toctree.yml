@@ -55,6 +55,8 @@ guide:
         title: Send email with SMTP
       - local: authentication
         title: Sign in with Google
+      - local: origin-migration
+        title: Move the sign-in origin
   - title: "Operator guide: access and onboarding"
     sections:
       - local: project-onboarding

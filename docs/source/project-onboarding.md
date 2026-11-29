@@ -37,9 +37,9 @@ Give users these values; none of them is a secret:
   node's address is assigned per Tailnet and may differ for each recipient. Use
   `NEST_CONTROLLER_TLS=false` only inside the authorized Tailnet;
 - `NEST_AUTH_URL`: the origin of `NEST_GOOGLE_REDIRECT_URL`, such as
-  `https://nest.example.com` (hosted: `https://auth.nest.cerulean.works`). Users
-  must set it whenever `NEST_CONTROLLER_ADDRESS` is anything other than
-  `nest.cerulean.works:50051`: otherwise the SDK sends no session to your
+  `https://nest.example.com` (hosted: `https://nest.cerulean.works`). Users
+  must set it whenever `NEST_CONTROLLER_ADDRESS` names a Controller (the
+  hosted gateway needs only `NEST_PROFILE=hosted`): otherwise the SDK sends no session to your
   Controller, and for a self-hosted Nest `nest login` signs in to Cerulean-hosted
   Nest instead;
 - how to reach the Controller over Tailscale (Tailnet membership or a node share;

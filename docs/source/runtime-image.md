@@ -414,7 +414,7 @@ IDs or credentials are recorded here.
 
 | Check | Result |
 | --- | --- |
-| Sign-in | Google browser sign-in and CLI approval (`nest login`) against `https://auth.nest.cerulean.works` |
+| Sign-in | Google browser sign-in and CLI approval (`nest login`) against `https://nest.cerulean.works` |
 | Authorization | Project membership, operator Platform grant and Slurm account link, and Provider approval (`NEST_PROVIDER_ALLOWED_PROJECTS`) all in place; the call was accepted |
 | Transport | `NEST_CONTROLLER_ADDRESS=nest-controller.tail8e5ba1.ts.net:50051` with `NEST_CONTROLLER_TLS=false` over the authorized Tailnet |
 | Image | The deployed SIF lacked Git; Git builds failed with exit 3 as described [above](#updated-controller-old-image). It was replaced by a site-specific repaired image (built in node-local `/tmp`), not by the canonical `hpc-runtime` build |

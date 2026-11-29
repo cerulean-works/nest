@@ -39,6 +39,7 @@ The database is **externally managed** and **opt-in**:
 | `project_default_platforms` | Each Project's optional default Platform, one of its grants. See [Project eligibility and default Platform](platforms#project-eligibility-and-default-platform). |
 | `hpc_platform_authority_policies`, `project_platform_authority_policies`, `hpc_account_bindings` | Versioned execution authority policies of each Platform and of each Project on a Platform, and each User's per-Platform HPC account binding versions with their verification and revocation state. No credential. See [Authorize execution authority and HPC account bindings](hpc-access). |
 | `executions`, `execution_attempts`, `execution_attempt_options`, `execution_attempt_nodes` | The Platform-aware execution registry: each logical execution with its owner and Project, and each submission attempt with its Platform, login-node snapshot, HPC identity, Slurm account, resolved options and allocated nodes. See [Execution registry](#execution-registry). |
+| `hosted_pilot_access` | Which Users the Console may show the hosted pilot connection profile (`approved` or `revoked`, never deleted), changed only by an operator with `nest-db pilot`. Visibility only: it authorizes nothing. See [Hosted pilot visibility](origin-migration#hosted-pilot-visibility). |
 | `schema_migrations` | The applied schema versions and their checksums (see [Migrations](#migrations)). |
 
 Every record has an `execution_id`, a UUID written as 32 lowercase hexadecimal
@@ -431,6 +432,7 @@ and a database upgraded release by release end with the same schema.
 | 0019 | `hpc_access_policy` | **D01/D02:** `hpc_platform_authority_policies`, `project_platform_authority_policies`, `hpc_account_bindings`; each new attempt pins `execution_authority` and its policy versions |
 | 0020 | `service_principals` | **B09 CI workload identity:** `service_principals`, `workload_trust_policies`, `service_principal_grants`, `workload_token_uses`, `service_sessions` |
 | 0021 | `attempt_worker_protocol` | **#73:** each `Execute` attempt pins `worker_protocol`, set once before `sbatch`, which decides its artifact directory and whether a completion without an outcome record can be a success |
+| 0022 | `hosted_pilot_access` | **#96 C:** per-User hosted pilot visibility in the Console, operator managed with `nest-db pilot`, audited, never deleted; additive |
 
 D07 (0012) owns Platform identity: the Platform UUID and slug, its login nodes and
 its Project grants. D08 (0013) owns Slurm accounts, which reference D07's Platform,

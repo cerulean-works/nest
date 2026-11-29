@@ -5,7 +5,8 @@ endpoint on port 443. It is a staging study. It changes no production DNS
 records, routes, firewall rules or Controller settings, and it enables no public
 pilot. The hosted Controller stays private on the Tailnet
 ([Share a Controller over Tailscale](tailscale-shared)), and the existing HTTPS
-sign-in at `auth.nest.cerulean.works` is unchanged.
+sign-in is unchanged by it (it has since moved to `nest.cerulean.works`; see
+[Move the sign-in origin](origin-migration)).
 
 Being able to reach the Controller is not permission to run code on it. The
 [security model](security) still applies: approved Projects run trusted,
