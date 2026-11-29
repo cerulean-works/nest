@@ -73,12 +73,12 @@ stays valid.
 These are not settled by this page, and nothing here assumes an answer. Record
 each decision in #118 before you take the step that depends on it.
 
-1. **Which application keeps today's Tailnet node** (`nest-controller`, the name
-   `HOSTED_CONTROLLER_ALIASES` binds hosted sessions to). The recommendation is that
-   Main keeps it for now, because it is the same Dokploy application and the same
+1. **Which application keeps today's Tailnet node** (`nest-controller`). The
+   recommendation, and what the SDK's `HOSTED_DEPLOYMENTS` binding assumes since #96,
+   is that Main keeps it, because it is the same Dokploy application and the same
    `tailscale-state` volume. Release enrolls a new `nest-controller-release` node.
-   Moving the name to Release later means re-enrolling both nodes, and that is #96's
-   call, with the SDK alias list.
+   Moving a name later means re-enrolling the nodes and changing that binding in the
+   SDK.
 2. **Release's starting data:** see [options](#starting-data-for-release).
 3. **The HPC capacity split,** or separate Slurm accounts: see
    [HPC capacity](#hpc-capacity).
@@ -242,10 +242,11 @@ python3 scripts/nest-deploy-doctor.py gateway-runtime --project <release appName
   `NEST_PUBLIC_URL`. Session cookies are `__Host-` cookies, host-only, so a browser
   session for one origin is never sent to the other, and each Controller accepts
   only the sessions in its own database.
-- The canonical origin move, the legacy `auth.nest.cerulean.works` behavior and the
-  Console's connection profiles are in [Move the sign-in origin](origin-migration)
-  (#96). A legacy origin must route to the same application, and so the same
-  database, as its canonical origin: its sessions are valid only there. Keep
+- The canonical origin, Main's `auth.nest.cerulean.works` origin and the Console's
+  connection profiles are in [Move the sign-in origin](origin-migration) (#96).
+  `auth.nest.cerulean.works` belongs to Main and must never route to Release. A
+  legacy origin (`NEST_AUTH_LEGACY_ORIGINS`) must route to the same application,
+  and so the same database, as its canonical origin. Keep
   `NEST_CONSOLE_HOSTED_PROFILE=off` and `HOSTED_PROFILE_DEFAULT=False` until H09.
 
 ## Migrate the existing staging application to Main
@@ -414,9 +415,11 @@ uv run nest login        # a Main session, stored for that origin
 
 - Sessions are stored per sign-in origin, so a Main session and a Release session
   live side by side.
-- If `NEST_AUTH_URL` is the hosted origin, the SDK refuses to send that session to
-  Main unless `NEST_HOSTED_SESSION_ADDRESS` names Main again. It never sends it in
-  plaintext. Without `NEST_AUTH_URL`, calls to Main carry no session at all.
+- If `NEST_AUTH_URL` is Release's origin, the SDK refuses to send that session to
+  any of Main's Controllers (its node or its gateway), even if
+  `NEST_HOSTED_SESSION_ADDRESS` names one. The same holds for a Main session and
+  Release's Controllers (`nest.config.HOSTED_DEPLOYMENTS`). Without `NEST_AUTH_URL`,
+  calls to Main carry no session at all.
 - The hosted profile (`NEST_PROFILE=hosted`, and `HOSTED_PROFILE_DEFAULT` after
   H09) only ever names the Release gateway. `tests/test_multi_environment.py`
   checks these rules.

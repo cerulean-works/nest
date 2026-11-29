@@ -37,10 +37,12 @@ from nest.audit import AuditLog
 from nest.auth.console import connect_payload, connection_profiles
 from nest.config import (
     HOSTED_AUTH_URL,
-    HOSTED_CONTROLLER_ALIASES,
     LEGACY_HOSTED_AUTH_URLS,
+    MAIN_TAILNET_ADDRESS,
+    RELEASE_TAILNET_ADDRESS,
     ConfigError,
     ConsoleConnectConfig,
+    HostedDeployment,
     load_client_config,
     load_controller_config,
 )
@@ -48,7 +50,8 @@ from nest.db import DatabaseError, HostedPilotStore, UserNotFoundError
 from nest.db import cli as db_cli
 
 LEGACY = "https://auth.example.org"
-TAILNET = HOSTED_CONTROLLER_ALIASES[0]
+TAILNET = RELEASE_TAILNET_ADDRESS
+MAIN_TAILNET = MAIN_TAILNET_ADDRESS
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -320,15 +323,23 @@ class ConsoleOriginCopyTests(unittest.TestCase):
             "export NEST_AUTH_URL=https://nest.example.com",
         )
 
-    def test_private_profile_on_both_hosted_origins_is_accepted_by_the_sdk(self):
-        connect = ConsoleConnectConfig(TAILNET, False, hosted_profile="pilot")
-        for origin in (HOSTED_AUTH_URL, *LEGACY_HOSTED_AUTH_URLS):
+    def test_each_deployments_private_profile_is_accepted_by_the_sdk(self):
+        # Release's Console offers Release's node, Main's (still at the earlier
+        # origin) offers Main's; neither copy names NEST_HOSTED_SESSION_ADDRESS.
+        for origin, address in (
+            (HOSTED_AUTH_URL, TAILNET),
+            (LEGACY_HOSTED_AUTH_URLS[0], MAIN_TAILNET),
+        ):
             with self.subTest(origin=origin):
-                profiles = connection_profiles(connect, origin, pilot_approved=True)
-                private = profiles[0]
-                self.assertEqual(settings_of(private)["NEST_AUTH_URL"], origin)
-                self.assertEqual(load_client_config(settings_of(private)).auth_url, origin)
+                connect = ConsoleConnectConfig(address, False, hosted_profile="pilot")
+                private = connection_profiles(connect, origin, pilot_approved=True)[0]
+                settings = settings_of(private)
+                self.assertEqual(settings["NEST_AUTH_URL"], origin)
+                self.assertNotIn("NEST_HOSTED_SESSION_ADDRESS", settings)
+                config = load_client_config(settings)
+                self.assertEqual((config.address, config.auth_url), (address, origin))
         # The pilot is offered only on the canonical origin, whose session it sends.
+        connect = ConsoleConnectConfig(MAIN_TAILNET, False, hosted_profile="pilot")
         legacy = connection_profiles(connect, LEGACY_HOSTED_AUTH_URLS[0], pilot_approved=True)
         self.assertEqual([p["id"] for p in legacy], ["private"])
 
@@ -342,7 +353,7 @@ class ConsoleOriginCopyTests(unittest.TestCase):
                 "NEST_GOOGLE_CLIENT_SECRET": CLIENT_SECRET,
                 "NEST_GOOGLE_REDIRECT_URL": LEGACY_HOSTED_AUTH_URLS[0] + "/auth/google/callback",
                 "NEST_CONSOLE_HOSTED_PROFILE": "pilot",
-                "NEST_CONSOLE_CONTROLLER_ADDRESS": TAILNET,
+                "NEST_CONSOLE_CONTROLLER_ADDRESS": MAIN_TAILNET,
                 "NEST_CONSOLE_CONTROLLER_TLS": "false",
             }
         ).google
@@ -396,8 +407,10 @@ class PilotCohortAPITests(_ConsoleBase):
         # origin, as the deployment at https://nest.cerulean.works would be.
         port = free_port()
         base = f"http://127.0.0.1:{port}"
+        release = HostedDeployment("Release", (base,), (TAILNET,), ())
         for target, value in (
             ("nest.config.HOSTED_AUTH_URL", base),
+            ("nest.config.HOSTED_DEPLOYMENTS", (release,)),
             ("nest.config.HOSTED_SESSION_ORIGINS", (base,)),
             ("nest.auth.console.HOSTED_AUTH_URL", base),
             ("nest.auth.console.HOSTED_SESSION_ORIGINS", (base,)),

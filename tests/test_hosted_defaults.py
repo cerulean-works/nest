@@ -36,6 +36,10 @@ from nest.config import (
     HOSTED_CONTROLLER_ALIASES,
     HOSTED_GRPC_ADDRESS,
     LEGACY_HOSTED_AUTH_URLS,
+    MAIN_AUTH_URL,
+    MAIN_GRPC_ADDRESS,
+    MAIN_TAILNET_ADDRESS,
+    RELEASE_TAILNET_ADDRESS,
     ConfigError,
     is_hosted_controller,
     load_cli_auth_config,
@@ -46,7 +50,8 @@ from nest.login import CredentialsFileError, CredentialStore, NestSession
 from nest.proto import execution_pb2, execution_pb2_grpc
 
 CUSTOM_AUTH_URL = "https://nest.example.com"
-TAILNET = HOSTED_CONTROLLER_ALIASES[0]
+TAILNET = RELEASE_TAILNET_ADDRESS  # Release's node: sessions of HOSTED_AUTH_URL
+MAIN_TAILNET = MAIN_TAILNET_ADDRESS  # Main's node: sessions of Main's origins
 LEGACY_AUTH_URL = LEGACY_HOSTED_AUTH_URLS[0]
 
 
@@ -231,10 +236,11 @@ class AuthURLResolutionTests(unittest.TestCase):
                     "NEST_AUTH_URL": LEGACY_AUTH_URL,
                 }
             )
-        # Its Tailnet path keeps working, with that origin's own session.
+        # Its own deployment's (Main's) Tailnet path keeps working, with that origin's
+        # own session.
         config = load_client_config(
             {
-                "NEST_CONTROLLER_ADDRESS": TAILNET,
+                "NEST_CONTROLLER_ADDRESS": MAIN_TAILNET,
                 "NEST_CONTROLLER_TLS": "false",
                 "NEST_AUTH_URL": LEGACY_AUTH_URL,
             }
@@ -259,6 +265,71 @@ class AuthURLResolutionTests(unittest.TestCase):
                     "NEST_HOSTED_SESSION_ADDRESS": "staging.example.org:50051",
                 }
             )
+
+    def test_sessions_reach_only_their_own_deployments_controllers(self):
+        # Review of #122 (P2): Release and Main have separate databases. Each
+        # origin's session reaches exactly its own deployment's Controllers, and
+        # never the other's, whatever else is set.
+        own = [
+            (HOSTED_AUTH_URL, RELEASE_TAILNET_ADDRESS, "false"),  # the verified Release path
+            (LEGACY_AUTH_URL, MAIN_TAILNET_ADDRESS, "false"),  # Main's current path
+            (MAIN_AUTH_URL, MAIN_TAILNET_ADDRESS, "false"),
+            (MAIN_AUTH_URL, MAIN_GRPC_ADDRESS, "true"),
+            (LEGACY_AUTH_URL, MAIN_GRPC_ADDRESS, "true"),
+        ]
+        for origin, address, tls in own:
+            with self.subTest(origin=origin, address=address):
+                config = load_client_config(
+                    {
+                        "NEST_CONTROLLER_ADDRESS": address,
+                        "NEST_CONTROLLER_TLS": tls,
+                        "NEST_AUTH_URL": origin,
+                    }
+                )
+                self.assertEqual((config.address, config.auth_url), (address, origin))
+        cross = [
+            (HOSTED_AUTH_URL, MAIN_TAILNET_ADDRESS, "false"),
+            (HOSTED_AUTH_URL, MAIN_TAILNET_ADDRESS, "true"),
+            (HOSTED_AUTH_URL, MAIN_GRPC_ADDRESS, "true"),
+            (LEGACY_AUTH_URL, RELEASE_TAILNET_ADDRESS, "false"),
+            (MAIN_AUTH_URL, RELEASE_TAILNET_ADDRESS, "true"),
+        ]
+        for origin, address, tls in cross:
+            for bound in (None, address):
+                with (
+                    self.subTest(origin=origin, address=address, tls=tls, bound=bound),
+                    self.assertRaisesRegex(ConfigError, "deployment's Controller"),
+                ):
+                    env = {
+                        "NEST_CONTROLLER_ADDRESS": address,
+                        "NEST_CONTROLLER_TLS": tls,
+                        "NEST_AUTH_URL": origin,
+                    }
+                    if bound:
+                        env["NEST_HOSTED_SESSION_ADDRESS"] = bound
+                    load_client_config(env)
+        # Main's gateway is TLS only; Release's gateway refuses Main's origins.
+        with self.assertRaisesRegex(ConfigError, "never sent in plaintext"):
+            load_client_config(
+                {
+                    "NEST_CONTROLLER_ADDRESS": MAIN_GRPC_ADDRESS,
+                    "NEST_CONTROLLER_TLS": "false",
+                    "NEST_AUTH_URL": MAIN_AUTH_URL,
+                }
+            )
+        for origin in (MAIN_AUTH_URL, LEGACY_AUTH_URL):
+            with self.subTest(origin=origin), self.assertRaises(ConfigError):
+                load_client_config({"NEST_PROFILE": "hosted", "NEST_AUTH_URL": origin})
+        # Custom origins and Controllers are unaffected: no hosted binding applies.
+        custom = load_client_config(
+            {
+                "NEST_CONTROLLER_ADDRESS": "controller.example.edu:50051",
+                "NEST_CONTROLLER_TLS": "false",
+                "NEST_AUTH_URL": CUSTOM_AUTH_URL,
+            }
+        )
+        self.assertEqual(custom.auth_url, CUSTOM_AUTH_URL)
+        self.assertEqual(set(HOSTED_CONTROLLER_ALIASES), {RELEASE_TAILNET_ADDRESS, MAIN_TAILNET})
 
     def test_hosted_profile_refuses_the_legacy_origin_with_a_relogin_hint(self):
         for env in (
@@ -588,7 +659,7 @@ class CLIDefaultTests(_Credentials):
         self.assertEqual(login.call_args.args[0].url, LEGACY_AUTH_URL)
         self.assertIn(f"now {HOSTED_AUTH_URL}", err)
         _, _, _, err = self.run_cli(["login"], {})
-        self.assertNotIn("earlier sign-in origin", err)
+        self.assertNotIn("signs in to the Main deployment", err)
 
     def test_login_warns_when_a_custom_controller_would_not_receive_it(self):
         _, login, _, err = self.run_cli(

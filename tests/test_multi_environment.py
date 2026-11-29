@@ -1408,7 +1408,17 @@ class MainClientConfigTests(unittest.TestCase):
 
         with self.assertRaises(ConfigError) as caught:
             self.load(**{**self.MAIN, "NEST_AUTH_URL": HOSTED_AUTH_URL})
-        self.assertIn("NEST_HOSTED_SESSION_ADDRESS", str(caught.exception))
+        # Main has its own database: a Release session is never sent there, not even
+        # when NEST_HOSTED_SESSION_ADDRESS names it (review of #122).
+        self.assertIn("Main deployment's Controller", str(caught.exception))
+        with self.assertRaises(ConfigError):
+            self.load(
+                **{
+                    **self.MAIN,
+                    "NEST_AUTH_URL": HOSTED_AUTH_URL,
+                    "NEST_HOSTED_SESSION_ADDRESS": self.MAIN["NEST_CONTROLLER_ADDRESS"],
+                }
+            )
         # Without an origin, Main is called without any session at all.
         self.assertIsNone(self.load(**{**self.MAIN, "NEST_AUTH_URL": None}).auth_url)
 

@@ -17,8 +17,8 @@ Usage:
 
 Every command talks to the Nest named by `--url`, else `NEST_AUTH_URL`, else the
 Cerulean-hosted Nest at `https://nest.cerulean.works`. Its earlier origin,
-`https://auth.nest.cerulean.works`, still works when named, with a notice: sign in
-again without it to move to the new origin (sessions are never moved).
+`https://auth.nest.cerulean.works`, now belongs to the Main deployment: it still
+works when named, with a notice (sessions are never moved between them).
 
 `nest login` is optional: commands that need a Nest session sign in the same way
 when there is none. Sessions are kept in `NEST_CLI_CREDENTIALS_FILE` (default
@@ -247,10 +247,10 @@ def _warn_legacy_origin(config) -> None:
     """Says when the sign-in origin is an earlier one of Cerulean-hosted Nest."""
     if config.url in LEGACY_HOSTED_AUTH_URLS:
         print(
-            f"nest: {config.url} is the earlier sign-in origin of Cerulean-hosted Nest, now "
-            f"{HOSTED_AUTH_URL}. Unset NEST_AUTH_URL (or drop --url) and run `nest login` to "
-            "sign in there; the hosted profile (NEST_PROFILE=hosted) accepts only that "
-            "session.",
+            f"nest: {config.url} signs in to the Main deployment, not Cerulean-hosted Nest, "
+            f"which is now {HOSTED_AUTH_URL} with its own accounts. For it, unset "
+            "NEST_AUTH_URL (or drop --url) and run `nest login`; the hosted profile "
+            "(NEST_PROFILE=hosted) accepts only that session.",
             file=sys.stderr,
         )
 

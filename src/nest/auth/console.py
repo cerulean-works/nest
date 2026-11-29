@@ -44,10 +44,9 @@ from .. import config as _config
 from ..config import (
     CONSOLE_PATH,
     HOSTED_AUTH_URL,
-    HOSTED_CONTROLLER_ALIASES,
     HOSTED_SESSION_ORIGINS,
     ConsoleConnectConfig,
-    is_hosted_controller,
+    hosted_session_refusal,
 )
 
 __all__ = [
@@ -180,10 +179,10 @@ def connection_profiles(
             ("NEST_CONTROLLER_ADDRESS", address),
             ("NEST_CONTROLLER_TLS", "true" if connect.controller_tls else "false"),
         ]
-        hosted_target = is_hosted_controller(address) or address.lower() in (
-            alias.lower() for alias in HOSTED_CONTROLLER_ALIASES
-        )
-        if origin in HOSTED_SESSION_ORIGINS and not hosted_target:
+        if (
+            origin in HOSTED_SESSION_ORIGINS
+            and hosted_session_refusal(origin, address, bool(connect.controller_tls)) is not None
+        ):
             # A custom address receives the hosted session only when named twice.
             settings.append(("NEST_HOSTED_SESSION_ADDRESS", address))
         private = not connect.controller_tls

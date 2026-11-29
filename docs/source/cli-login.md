@@ -45,7 +45,7 @@ Waiting for approval...
 `.remote()` is different: it applies the hosted sign-in on its own only for the
 hosted gateway (`NEST_PROFILE=hosted`). Hosted users who reach
 the Controller by its verified MagicDNS name,
-`nest-controller.tail8e5ba1.ts.net:50051`, set
+`nest-controller-release.tail8e5ba1.ts.net:50051`, set
 `NEST_AUTH_URL=https://nest.cerulean.works` so their calls carry the
 session (see [Run your first remote function](quickstart#connection-settings)).
 With it set, `nest login` prints no *Signing in to Cerulean-hosted Nest* line.

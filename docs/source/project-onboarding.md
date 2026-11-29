@@ -33,7 +33,8 @@ Give users these values; none of them is a secret:
 - `NEST_CONTROLLER_ADDRESS` and whether to set `NEST_CONTROLLER_TLS=true` or `false`.
   For a Controller shared over Tailscale, give the node's MagicDNS name
   (`<node>.<tailnet>.ts.net:50051`; for Cerulean-hosted Nest,
-  `nest-controller.tail8e5ba1.ts.net:50051`), not its `100.x.y.z` address: a shared
+  `nest-controller-release.tail8e5ba1.ts.net:50051` on Release and
+  `nest-controller.tail8e5ba1.ts.net:50051` on Main), not its `100.x.y.z` address: a shared
   node's address is assigned per Tailnet and may differ for each recipient. Use
   `NEST_CONTROLLER_TLS=false` only inside the authorized Tailnet;
 - `NEST_AUTH_URL`: the origin of `NEST_GOOGLE_REDIRECT_URL`, such as
