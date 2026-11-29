@@ -10,7 +10,7 @@ import grpc
 from ._logging import current_request_id, get_logger, operation, request_context
 from .config import (
     DEFAULT_CONTROLLER_ADDRESS,
-    HOSTED_CONTROLLER_ADDRESS,
+    HOSTED_GRPC_ADDRESS,
     ClientConfig,
     load_client_config,
 )
@@ -121,7 +121,8 @@ def _controller_error(
         if auth_url is None:
             return AuthenticationRequiredError(
                 f"Nest Controller at {address} requires a Nest session. The SDK sends one "
-                f"only to the hosted Controller ({HOSTED_CONTROLLER_ADDRESS}) or to the Nest "
+                f"only to the hosted gateway ({HOSTED_GRPC_ADDRESS}, NEST_PROFILE=hosted) or "
+                "to the Nest "
                 "that NEST_AUTH_URL names: set NEST_AUTH_URL to this Controller's sign-in "
                 "address and run `nest login`."
             )

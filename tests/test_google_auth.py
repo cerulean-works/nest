@@ -608,8 +608,10 @@ class GoogleSignInFlowTests(PostgresTestCase):
 
     def test_other_routes(self):
         browser = Browser()
-        status, _, _ = browser.get(self.base + "/")
-        self.assertEqual(status, 404)
+        # The root leads to the Console (#96); an unknown route is still not found.
+        status, headers, _ = browser.get(self.base + "/")
+        self.assertEqual((status, headers["Location"]), (303, "/console"))
+        self.assertEqual(browser.get(self.base + "/nothing-here")[0], 404)
         status, headers, _ = browser.get(self.base + LOGIN_PATH, method="POST")
         self.assertEqual(status, 405)
         self.assertEqual(headers["Allow"], "GET")

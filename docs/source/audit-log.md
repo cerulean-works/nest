@@ -32,6 +32,7 @@ platform role history in `platform_audit_events` (see
 | `platform.login_node.changed` | Trigger | A login node is approved, changed or removed, with its endpoint, modes, priority, status and host-key pin reference. Health observations are not recorded. |
 | `platform.grant.added`, `platform.grant.removed` | Trigger | A Project is granted a Platform or loses the grant. |
 | `provider.approval.granted`, `provider.approval.revoked` | Trigger | A Project is approved for a Provider (`resource_id`), including by `nest-db provider import`, or the approval is revoked. |
+| `hosted_pilot.access.granted`, `hosted_pilot.access.revoked` | Trigger | An operator (`nest-db pilot`) lets a User (`target_user_id`) see the hosted pilot profile in the Console, or revokes it. Visibility only; see [Hosted pilot visibility](origin-migration#hosted-pilot-visibility). |
 | `project.create`, `admin.*` | Controller | A refused Project creation or [privileged management API](privileged-api) call (outcome `denied`), such as `platform_admin_required` or `browser_only`. Successful changes are recorded by the triggers above, with the administrator as actor and the reason as `note`. |
 | `project.default_platform.set`, `project.default_platform.cleared` | Trigger | A Project Owner or Admin chooses or clears the Project's default Platform, or the grant it pointed to is revoked. |
 | `organization.created`, `organization.renamed`, `organization.deleted` | Trigger | An Organization is created, renamed or deleted. |

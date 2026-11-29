@@ -1163,9 +1163,13 @@ class ConnectProfileTests(unittest.TestCase):
 
     def test_hosted_profile_is_a_labelled_pilot_on_the_hosted_origin_only(self):
         connect = ConsoleConnectConfig(
-            "nest-controller.tail8e5ba1.ts.net:50051", False, hosted_profile="pilot"
+            "nest-controller-release.tail8e5ba1.ts.net:50051", False, hosted_profile="pilot"
         )
-        private, hosted = connection_profiles(connect, HOSTED_AUTH_URL)
+        # Offered to a caller the operator approved for the pilot (default deny).
+        self.assertEqual(
+            [p["id"] for p in connection_profiles(connect, HOSTED_AUTH_URL)], ["private"]
+        )
+        private, hosted = connection_profiles(connect, HOSTED_AUTH_URL, pilot_approved=True)
         self.assertEqual(private["id"], "private")  # the existing Tailnet path first
         self.assertEqual(
             (hosted["status"], hosted["exports"]), ("pilot", ["export NEST_PROFILE=hosted"])
@@ -1629,14 +1633,24 @@ class ConsoleConnectConfigTests(unittest.TestCase):
                 NEST_CONSOLE_CONTROLLER_TLS="false",
             ),
         )
-        # ...but the existing Tailnet path stays available.
+        # ...but each deployment's own Tailnet path stays available...
         google = self.load(
             origin=HOSTED_AUTH_URL,
-            NEST_CONSOLE_CONTROLLER_ADDRESS="nest-controller.tail8e5ba1.ts.net:50051",
+            NEST_CONSOLE_CONTROLLER_ADDRESS="nest-controller-release.tail8e5ba1.ts.net:50051",
             NEST_CONSOLE_CONTROLLER_TLS="false",
         )
         assert google is not None
         self.assertFalse(google.console.controller_tls)
+        # ...and the other deployment's is refused, over TLS or not (review of #122).
+        for tls in ("false", "true"):
+            self.assertIn(
+                "Main deployment's Controller",
+                self.problems(
+                    origin=HOSTED_AUTH_URL,
+                    NEST_CONSOLE_CONTROLLER_ADDRESS="nest-controller.tail8e5ba1.ts.net:50051",
+                    NEST_CONSOLE_CONTROLLER_TLS=tls,
+                ),
+            )
 
     def test_settings_need_google_sign_in(self):
         with self.assertRaises(ConfigError) as caught:

@@ -32,9 +32,9 @@ left from another connection:
 
 ```bash
 unset NEST_PROFILE NEST_CONTROLLER_TLS_CA_FILE NEST_HOSTED_SESSION_ADDRESS NEST_PROJECT_ID
-tailscale ping nest-controller.tail8e5ba1.ts.net    # the Controller must answer
-export NEST_AUTH_URL="https://auth.nest.cerulean.works"
-export NEST_CONTROLLER_ADDRESS="nest-controller.tail8e5ba1.ts.net:50051"
+tailscale ping nest-controller-release.tail8e5ba1.ts.net    # the Controller must answer
+export NEST_AUTH_URL="https://nest.cerulean.works"
+export NEST_CONTROLLER_ADDRESS="nest-controller-release.tail8e5ba1.ts.net:50051"
 export NEST_CONTROLLER_TLS=false    # plaintext gRPC, only inside the encrypted Tailnet
 ```
 
@@ -98,7 +98,7 @@ uv run nest login
 ```text
 To sign in to Nest, open this link in a browser:
 
-    https://auth.nest.cerulean.works/auth/cli/approve?code=BCDF-GHJK
+    https://nest.cerulean.works/auth/cli/approve?code=BCDF-GHJK
 
 and check that it shows the code BCDF-GHJK.
 Nest will never ask for your NCHC password or one-time code there.
@@ -208,7 +208,7 @@ issue.
 - [Run functions on GPUs](gpus) with `@nest.remote(gpu=1)`.
 - [Handle remote errors](remote-errors) in your application.
 - [Manage Projects in the browser](console): members, invitations and the
-  *Connect* page at `https://auth.nest.cerulean.works/console`.
+  *Connect* page at `https://nest.cerulean.works/console`.
 - [Remote functions and resources](api/remote) for the full API.
 
 ## Use a self-hosted Nest

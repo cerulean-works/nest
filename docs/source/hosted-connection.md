@@ -2,7 +2,8 @@
 
 The SDK has a first-party **hosted connection profile**. It reaches Cerulean-hosted
 Nest through its public gRPC gateway, `grpc.nest.cerulean.works:443`, over verified
-TLS, with the session you get from `nest login` at `https://auth.nest.cerulean.works`.
+TLS, with the session you get from `nest login` at `https://nest.cerulean.works`, the
+hosted Web Console and sign-in origin.
 It needs no VPN or Tailnet.
 
 > [!IMPORTANT]
@@ -65,7 +66,7 @@ train.remote()
 | --- | --- |
 | Controller | `grpc.nest.cerulean.works:443` |
 | Transport | TLS 1.2+ verified against the system's public roots, for that name. A failed handshake, an untrusted or expired certificate, or another name is an error; the SDK **never** falls back to plaintext and never overrides the expected name. |
-| Session | Only the session of `https://auth.nest.cerulean.works`. Another `NEST_AUTH_URL` is a configuration error. |
+| Session | Only the session of `https://nest.cerulean.works`. Another `NEST_AUTH_URL` is a configuration error; a session from the earlier origin `https://auth.nest.cerulean.works` is never moved over, so run `nest login` again. |
 | Keepalive | HTTP/2 PINGs every 30 seconds during a call (`NEST_CONTROLLER_KEEPALIVE`), never while idle |
 | Retries | None: the channel never sends a call twice |
 | Deadline | `NEST_RPC_TIMEOUT` (900 s), at most 1200 s, the gateway's idle limit |
