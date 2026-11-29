@@ -64,6 +64,11 @@ Usage:
     nest-db provider export  PROVIDER   # approved IDs, for a rollback list
     (every change also takes --operator NAME --reason TEXT)
 
+    # Hosted pilot visibility in the Console (see "Move the sign-in origin"):
+    nest-db pilot list    [--status approved|revoked]
+    nest-db pilot approve | revoke --user-id UUID
+    (every change also takes --operator NAME --reason TEXT)
+
     # Projects (see "Onboard a Project"):
     nest-db project create --name NAME --owner-user-id UUID [--organization-id UUID]
                            --operator NAME --reason TEXT
@@ -119,6 +124,7 @@ from .executions import Attempt, ExecutionRegistry, ExecutionRegistryError
 from .hpc_access import VERIFICATION_METHODS, HPCAccessError, HPCAccessStore, HPCBinding
 from .identity import IdentityStore, UserNotActiveError
 from .migrate import MigrationError, schema_status, upgrade, verify
+from .pilot import PILOT_STATUSES, HostedPilotStore
 from .platforms import (
     LoginNodeNotFoundError,
     Platform,
@@ -199,6 +205,7 @@ def _parser() -> argparse.ArgumentParser:
     _hpc_access_parser(commands)
     _execution_parser(commands)
     _provider_parser(commands)
+    _pilot_parser(commands)
     _project_parser(commands)
     service_cli.add_parser(commands, _change_parent())
 
@@ -340,6 +347,63 @@ def _provider(database: Database, args: argparse.Namespace) -> int:
         )
         return 0
     except ProjectNotFoundError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+
+
+def _pilot_parser(commands) -> None:
+    pilot = commands.add_parser(
+        "pilot",
+        help="manage which Users the Console shows the hosted pilot profile",
+        description=(
+            "Per-User hosted pilot visibility, read by the Console's Connect panel on every "
+            "request while NEST_CONSOLE_HOSTED_PROFILE=pilot. Visibility only: it grants no "
+            "Project, Platform or execution authority. Every change is audited with the "
+            "operator name, the reason and the PostgreSQL role."
+        ),
+    )
+    actions = pilot.add_subparsers(dest="action", required=True)
+    change = _change_parent()
+    listing = actions.add_parser("list", help="list pilot records, most recent first")
+    listing.add_argument("--status", choices=PILOT_STATUSES)
+    listing.add_argument("--limit", type=int, default=100)
+    for name, verb in (("approve", "approve"), ("revoke", "revoke the approval of")):
+        item = actions.add_parser(name, parents=[change], help=f"{verb} a User")
+        item.add_argument("--user-id", required=True, type=UUID, metavar="UUID")
+
+
+def _pilot(database: Database, args: argparse.Namespace) -> int:
+    """Runs one `nest-db pilot` action on an open, verified database."""
+    store = HostedPilotStore(database)
+    try:
+        if args.action == "list":
+            for access in store.list_access(status=args.status, limit=args.limit):
+                print(
+                    f"user={access.user_id} status={access.status} "
+                    f"since={access.updated_at.isoformat()}"
+                )
+            return 0
+        change = store.approve if args.action == "approve" else store.revoke
+        if not change(args.user_id, operator=args.operator, reason=args.reason):
+            print(
+                "No change: the User "
+                + ("is already approved" if args.action == "approve" else "is already revoked"),
+                file=sys.stderr,
+            )
+            return 1
+        print(
+            f"User {args.user_id} "
+            + (
+                "may now see the hosted pilot profile"
+                if args.action == "approve"
+                else "no longer sees the hosted pilot profile"
+            )
+        )
+        return 0
+    except UserNotFoundError as exc:
         print(exc, file=sys.stderr)
         return 1
     except ValueError as exc:
@@ -1175,6 +1239,7 @@ def main(argv: list[str] | None = None) -> int:
         "hpc-access",
         "execution",
         "provider",
+        "pilot",
         "project",
         "service-principal",
     ):
@@ -1195,6 +1260,7 @@ def main(argv: list[str] | None = None) -> int:
                 "hpc-access": _hpc_access,
                 "execution": _execution,
                 "provider": _provider,
+                "pilot": _pilot,
                 "project": _project,
                 "service-principal": service_cli.run,
             }[args.command]

@@ -45,7 +45,18 @@ It serves these routes and nothing else:
 - `GET /console` and its two static files serve the browser Management Console
   (see *Manage Projects in the browser*), which calls the
   routes above with the session cookies. `GET /auth/google/login?next=console`
-  returns to it after sign-in.
+  returns to it after sign-in. `GET /` redirects to it.
+
+The canonical origin is the one of `NEST_GOOGLE_REDIRECT_URL`. During a move of
+the sign-in origin, `NEST_AUTH_LEGACY_ORIGINS` names the earlier ones, recognized
+by the request's `Host`: there, browser pages (`/`, the Console, the CLI approval
+and invitation pages, the sign-in start) redirect to the same page on the
+canonical origin by `GET` only; Google's callback is never forwarded (the user
+signs in again); browser session cookies are never accepted for the API, the
+session description or a refresh (`410`, `legacy_origin`), but logout still
+revokes the session; and the CLI's and CI's JSON routes, which carry no cookie,
+work as before, so an older CLI that still names the earlier origin keeps signing
+in and refreshing. Nothing moves a session or cookie from one origin to another.
 
 The listener speaks plain HTTP. Put it behind a TLS-terminating reverse proxy that
 serves `NEST_GOOGLE_REDIRECT_URL` and forwards paths unchanged.
@@ -120,6 +131,7 @@ from ..db import (
     DuplicateMemberError,
     EmailInvitation,
     EmailMismatchError,
+    HostedPilotStore,
     InvitationNotFoundError,
     InvitationPreview,
     InvitationUnavailableError,
@@ -450,9 +462,147 @@ class _Handler(BaseHTTPRequestHandler):
             logger.exception("Auth request failed")
             self._fail(HTTPStatus.INTERNAL_SERVER_ERROR, "Error", "Sign-in failed.")
 
+    # Origins ------------------------------------------------------------------
+
+    def _legacy_origin(self) -> str | None:
+        """The earlier origin (`NEST_AUTH_LEGACY_ORIGINS`) this request's `Host`
+        names, or `None` for the canonical origin or any other host."""
+        hosts = self.app.legacy_hosts
+        if not hosts:
+            return None
+        return hosts.get((self.headers.get("Host") or "").strip().lower().removesuffix("."))
+
+    def _served_origin(self) -> str:
+        """The origin this request was addressed to: a legacy one, else canonical."""
+        return self._legacy_origin() or self.app.origin
+
+    def _to_canonical(self, path: str, query: str = ""):
+        """Redirects a `GET` to the same page on the canonical origin. `path` is one
+        of this listener's own routes and `query` was rebuilt from validated values,
+        so the target is always this listener's exact canonical origin."""
+        location = self.app.origin + path + (f"?{query}" if query else "")
+        logger.info("Legacy origin request path=%s action=redirect", path)
+        self._send(HTTPStatus.SEE_OTHER, headers={"Location": location})
+
+    def _legacy_refused(self, path: str):
+        """Answers a cookie-bearing request on a legacy origin: sign in again."""
+        logger.info("Legacy origin request path=%s action=refused", path[:200])
+        if path in AUTH_SESSION_PATHS or _is_api(path):
+            self._json(HTTPStatus.GONE, {"error": "legacy_origin", "origin": self.app.origin})
+        else:
+            self._page(
+                HTTPStatus.GONE,
+                "Nest has moved",
+                f"Nest now signs in at {self.app.origin}. Open the Nest Console there and "
+                "sign in again.",
+            )
+
+    def _legacy_get(self, path: str):
+        """
+        The handler of a `GET` on a legacy origin, or `None` for routes served as on
+        the canonical origin: those that carry no browser cookie. The choice is made
+        from the path and headers alone, before anything that could raise, and a
+        chosen handler owns the request: an error in it is answered once and never
+        falls through to the canonical routes.
+        """
+        if path == "/" or _is_console(path) or path == INVITATION_PAGE_PATH:
+            # An invitation token travels in the fragment, which the browser keeps.
+            return lambda: self._to_canonical(path if path != "/" else CONSOLE_PATH)
+        if path == CLI_APPROVE_PATH:
+            return self._legacy_approve_redirect
+        if path == LOGIN_PATH:
+            return self._legacy_login_redirect
+        if path == self.app.callback_path:
+            return self._legacy_callback
+        if path == SESSION_PATH or (_is_api(path) and self.headers.get("Authorization") is None):
+            return lambda: self._legacy_refused(path)
+        return None
+
+    def _legacy_query(self, name: str) -> str | None:
+        """A query value, or `None` when the query cannot be read (such as too many
+        fields): on a legacy origin that only drops the value from the redirect."""
+        try:
+            return self._query_value(name)
+        except ValueError:
+            return None
+
+    def _legacy_approve_redirect(self):
+        code = normalize_user_code(self._legacy_query("code"))
+        self._to_canonical(
+            CLI_APPROVE_PATH, f"code={quote(format_user_code(code))}" if code else ""
+        )
+
+    def _legacy_login_redirect(self):
+        code = normalize_user_code(self._legacy_query("cli_code"))
+        follow = self._legacy_query("next")
+        if code is not None:
+            query = f"cli_code={quote(format_user_code(code))}"
+        elif follow in ("invitation", "console"):
+            query = f"next={follow}"
+        else:
+            query = ""
+        self._to_canonical(LOGIN_PATH, query)
+
+    def _legacy_callback(self):
+        # Never forwarded: its code and state belong to a sign-in started here,
+        # bound to this origin's cookie. The user signs in again.
+        path = self.app.callback_path
+        self._set_cookies.append(
+            _cookie(
+                SIGN_IN_COOKIE,
+                "",
+                path=self.app.callback_path,
+                max_age=0,
+                secure=self.app.secure,
+            )
+        )
+        logger.info("Legacy origin request path=%s action=refused", path[:200])
+        self._page(
+            HTTPStatus.GONE,
+            "Sign in again",
+            f"Nest now signs in at {self.app.origin}. Start the sign-in again there.",
+            retry=True,
+        )
+
+    def _legacy_post(self, path: str):
+        """The handler of a `POST` on a legacy origin, or `None`, like
+        [`_legacy_get`]: chosen before anything runs, and never falls through."""
+        if path == LOGOUT_PATH:
+            expected = self._legacy_origin()
+
+            def logout():
+                # Signing out still revokes the session this origin's cookies hold.
+                if self._same_origin(expected=expected):
+                    self._logout()
+
+            return logout
+        if path == REFRESH_PATH:
+
+            def refresh():
+                # Never extended here: its cookies are cleared, the user signs in again.
+                self._clear_session_cookies()
+                self._legacy_refused(path)
+
+            return refresh
+        if path in (CLI_APPROVE_PATH, INVITATION_PAGE_PATH) or (
+            _is_api(path) and self.headers.get("Authorization") is None
+        ):
+            return lambda: self._legacy_refused(path)
+        return None
+
     def do_GET(self):
         path = urlsplit(self.path).path
-        if path == LOGIN_PATH:
+        if self.app.legacy_hosts and self._legacy_origin() is not None:
+            handler = self._legacy_get(path)
+            if handler is not None:
+                # The legacy handler owns the request, errors included.
+                self._dispatch(handler)
+                return
+        if path == "/":
+            self._dispatch(
+                lambda: self._send(HTTPStatus.SEE_OTHER, headers={"Location": CONSOLE_PATH})
+            )
+        elif path == LOGIN_PATH:
             self._dispatch(self._login)
         elif path == self.app.callback_path:
             self._dispatch(self._callback)
@@ -481,6 +631,12 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlsplit(self.path).path
+        if self.app.legacy_hosts and self._legacy_origin() is not None:
+            handler = self._legacy_post(path)
+            if handler is not None:
+                # The legacy handler owns the request, errors included.
+                self._dispatch(handler)
+                return
         if path == REFRESH_PATH:
             self._dispatch(lambda: self._same_origin() and self._refresh())
         elif path == LOGOUT_PATH:
@@ -698,17 +854,18 @@ class _Handler(BaseHTTPRequestHandler):
             )
         )
 
-    def _same_origin(self, *, require_origin: bool = False) -> bool:
+    def _same_origin(self, *, require_origin: bool = False, expected: str | None = None) -> bool:
         """
         Refuses a cross-site POST. Browsers send `Origin` on every POST and
         `Sec-Fetch-Site` on most; a client that sends neither is not a browser that
         another site could drive. With `require_origin`, a POST without `Origin` is
-        refused too, for routes only a browser form uses.
+        refused too, for routes only a browser form uses. `expected` is the exact
+        origin the request must come from: the canonical one unless given.
         """
         origin = self.headers.get("Origin")
         site = self.headers.get("Sec-Fetch-Site")
         if (
-            (origin is not None and origin != self.app.origin)
+            (origin is not None and origin != (expected or self.app.origin))
             or (origin is None and require_origin)
             or (site is not None and site != "same-origin")
         ):
@@ -1145,7 +1302,9 @@ class _Handler(BaseHTTPRequestHandler):
         except CLISignInError as exc:
             self._json(exc.status, {"error": exc.reason, "error_description": str(exc)})
             return
-        verification = self.app.origin + CLI_APPROVE_PATH
+        # The origin the CLI called: an older CLI on a legacy origin checks that the
+        # link is its own, and that page redirects to the canonical one.
+        verification = self._served_origin() + CLI_APPROVE_PATH
         self._json(
             HTTPStatus.OK,
             {
@@ -1640,8 +1799,30 @@ class _Handler(BaseHTTPRequestHandler):
             self.app.projects.list_projects(who)
         self._json(
             HTTPStatus.OK,
-            connect_payload(self.app.connect, self.app.origin, eligibility),
+            connect_payload(
+                self.app.connect,
+                self.app.origin,
+                eligibility,
+                pilot_approved=self._pilot_approved(who),
+            ),
         )
+
+    def _pilot_approved(self, who: Principal) -> bool:
+        """
+        Whether the caller may be shown the hosted pilot profile: asked only while
+        it is offered, and denied when the database cannot say (fail closed).
+        Visibility only; the Controller authorizes every call as before.
+        """
+        if self.app.connect.hosted_profile != "pilot":
+            return False
+        try:
+            approved = self.app.pilot.is_approved(who.user_id)
+        except DatabaseError:
+            logger.warning("Hosted pilot check failed: not offering it")
+            return False
+        if approved:
+            logger.info("Hosted pilot profile offered user_id=%s", who.user_id)
+        return approved
 
     def _platforms_api(self, method: str, path: str, who: Principal):
         """`/api/platforms`: discovery of the caller's authorized HPC Platforms."""
@@ -2210,6 +2391,8 @@ class AuthHTTPServer(ThreadingHTTPServer):
         workload ([`auth.WorkloadExchange`], *optional*): The CI workload token
             exchange. Without it, `/auth/workload/token` is not found and no service
             token is accepted.
+        pilot ([`db.HostedPilotStore`], *optional*): Who may be shown the hosted
+            pilot profile. Defaults to one on the sign-in's database.
     """
 
     daemon_threads = True
@@ -2230,6 +2413,7 @@ class AuthHTTPServer(ThreadingHTTPServer):
         provider_policy: ProviderPolicy | None = None,
         eligibility: ExecutionAccess | None = None,
         workload: WorkloadExchange | None = None,
+        pilot: HostedPilotStore | None = None,
     ):
         self.sign_in = sign_in
         self.eligibility = eligibility
@@ -2245,7 +2429,10 @@ class AuthHTTPServer(ThreadingHTTPServer):
         self.refresh_cookie = REFRESH_COOKIE if self.secure else INSECURE_REFRESH_COOKIE
         redirect = urlsplit(config.redirect_url)
         self.origin = f"{redirect.scheme}://{redirect.netloc}"
+        self.legacy_origins: tuple[str, ...] = tuple(getattr(config, "legacy_origins", ()) or ())
+        self.legacy_hosts = _legacy_hosts(self.legacy_origins)
         self.connect = getattr(config, "console", None) or ConsoleConnectConfig()
+        self.pilot = pilot or HostedPilotStore(sign_in.database)
         self.sessions = sign_in.session_store
         self.projects = projects or ProjectService(sign_in.database)
         self.platforms = platforms or PlatformCatalog(sign_in.database, projects=self.projects)
@@ -2292,6 +2479,21 @@ class AuthService:
             self.server.server_close()
         if self.thread is not None:
             self.thread.join(timeout=10)
+
+
+def _legacy_hosts(origins: tuple[str, ...]) -> dict[str, str]:
+    """Maps each `Host` header value a legacy origin is reached by to that origin."""
+    hosts: dict[str, str] = {}
+    for origin in origins:
+        parts = urlsplit(origin)
+        netloc = parts.netloc.lower()
+        hosts[netloc] = origin
+        default = {"https": 443, "http": 80}.get(parts.scheme)
+        if parts.port is None and default is not None:
+            hosts[f"{netloc}:{default}"] = origin
+        elif parts.port == default and parts.hostname:
+            hosts[parts.hostname] = origin
+    return hosts
 
 
 def _split_bind(bind: str) -> tuple[str, int]:

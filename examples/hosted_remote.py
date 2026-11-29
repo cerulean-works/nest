@@ -10,8 +10,8 @@ docs/source/quickstart.md), in a terminal without settings from another
 connection:
 
     unset NEST_PROFILE NEST_CONTROLLER_TLS_CA_FILE NEST_HOSTED_SESSION_ADDRESS NEST_PROJECT_ID
-    export NEST_AUTH_URL=https://auth.nest.cerulean.works
-    export NEST_CONTROLLER_ADDRESS=nest-controller.tail8e5ba1.ts.net:50051
+    export NEST_AUTH_URL=https://nest.cerulean.works
+    export NEST_CONTROLLER_ADDRESS=nest-controller-release.tail8e5ba1.ts.net:50051
     export NEST_CONTROLLER_TLS=false
     uv run nest login
     uv run examples/hosted_remote.py
