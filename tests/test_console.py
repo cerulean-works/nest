@@ -813,6 +813,17 @@ class ShellBrowserTests(_BrowserBase):
         self.page.get_by_role("button", name="Try again").click()
         self.page.get_by_role("heading", name="Home", level=1).wait_for()
 
+    def test_a_failed_sign_out_says_so(self):
+        self.open_console()
+        self.page.route("**/auth/session/logout", lambda r: r.fulfill(status=503, body="{}"))
+        self.page.get_by_role("button", name=re.compile("^Account: ")).click()
+        self.page.get_by_role("menuitem", name="Sign out").click()
+        self.page.get_by_role("heading", name="Couldn’t sign out").wait_for()
+        self.page.unroute("**/auth/session/logout")
+        self.page.get_by_role("button", name="Try again").click()
+        self.page.get_by_text("You have signed out.").wait_for()
+        self.assertEqual(self.request("GET", "/auth/session")[0], 401)
+
     def test_signing_out_returns_to_sign_in(self):
         self.open_console()
         self.page.get_by_role("button", name=re.compile("^Account: ")).click()

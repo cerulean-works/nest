@@ -109,18 +109,20 @@ export async function loadShell(
 ): Promise<Shell | null> {
 	const session = await read<Session>(fetch, '/auth/session');
 	if (!session) return null;
+	// Null from any of them: the session ended meanwhile. The counts and the admin check may
+	// fail on their own (undefined) without hiding the shell.
 	const [projects, invitations, admin] = await Promise.all([
 		read<{ projects: Project[] }>(fetch, '/api/projects'),
-		read<{ invitations: unknown[] }>(fetch, '/api/invitations').catch(() => null),
+		read<{ invitations: unknown[] }>(fetch, '/api/invitations').catch(() => undefined),
 		// The server's answer, not a guess: 200 for an active platform admin, 403 otherwise.
 		privileged
 			? read(fetch, '/api/admin/users?limit=1').then(
-					(r) => r !== null,
+					(r) => (r === null ? null : true),
 					() => false
 				)
 			: false
 	]);
-	if (!projects) return null;
+	if (projects === null || invitations === null || admin === null) return null;
 	return {
 		session,
 		projects: projects.projects,
@@ -129,7 +131,8 @@ export async function loadShell(
 	};
 }
 
-/** Ends the session. The server clears the cookies; a failure leaves nothing to undo. */
-export async function signOut(fetch: typeof globalThis.fetch) {
-	await send(fetch, 'POST', '/auth/session/logout').catch(() => undefined);
+/** Ends the session; the server clears the cookies. False when it could not. */
+export async function signOut(fetch: typeof globalThis.fetch): Promise<boolean> {
+	const response = await send(fetch, 'POST', '/auth/session/logout').catch(() => null);
+	return !!response?.ok;
 }

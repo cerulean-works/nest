@@ -84,9 +84,12 @@
 			void goto(resolve('/') + back.slice(2), { replaceState: true });
 	});
 
+	/** Signing out failed: the session may still be live, so say so and offer to try again. */
+	let stuck = $state(false);
+
 	async function leave() {
-		await signOut(fetch);
-		notice = 'You have signed out.';
+		stuck = !(await signOut(fetch));
+		if (!stuck) notice = 'You have signed out.';
 		await invalidate(SHELL);
 	}
 
@@ -109,7 +112,13 @@
 
 <svelte:window {onkeydown} />
 
-{#if data.failed}
+{#if stuck}
+	<SignIn
+		title="Couldn’t sign out"
+		message="Nest could not end your session. Try again."
+		onretry={leave}
+	/>
+{:else if data.failed}
 	<SignIn
 		title="Nest is unavailable"
 		message="Nest could not be reached. Check your connection and try again."
