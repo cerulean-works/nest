@@ -336,9 +336,12 @@
   let refreshing = null;
   function refresh() {
     // One refresh at a time: the refresh secret rotates, so a second concurrent
-    // use of the old one would be treated as a replay and end the session.
+    // use of the old one would be treated as a replay and end the session. Across
+    // tabs too, the new Console's included, through the Web Lock they share where
+    // the browser has one (a secure context).
     if (!refreshing) {
-      refreshing = send('POST', '/auth/session/refresh')
+      const renew = () => send('POST', '/auth/session/refresh');
+      refreshing = (navigator.locks ? navigator.locks.request('nest-session-refresh', renew) : renew())
         .then(async (r) => {
           if (!r.ok) return false;
           state.session = { ...(state.session || {}), ...(await parse(r)) };

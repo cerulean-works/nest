@@ -362,6 +362,13 @@ class ConsoleHTTPTests(_ConsoleBase):
             },
         )
         self.assertNotIn("localStorage", bundle)
+        # Its session refreshes and the previous Console's take turns through one lock: two
+        # tabs refreshing at once would replay the rotated secret and end the session.
+        self.assertRegex(bundle, r"navigator\.locks\.request\(.nest-session-refresh.,")
+        self.assertIn(
+            "navigator.locks.request('nest-session-refresh',",
+            ASSETS.joinpath("console.js").read_text(),
+        )
 
     def test_console_creates_projects_only_through_the_admin_api(self):
         # POST /api/projects is the creator-is-Owner route that G03 restricts; the
@@ -724,6 +731,8 @@ class ShellBrowserTests(_BrowserBase):
         )
         trail = self.page.get_by_role("navigation", name="Breadcrumbs")
         self.assertEqual(trail.get_by_role("link").all_inner_texts(), ["shared"])
+        # The tab names the page, which the route announcer reads after each navigation.
+        self.assertEqual(self.page.title(), "Members · shared · Nest")
         old = self.page.get_by_role("link", name="Open it in the old Console")
         self.assertEqual(old.get_attribute("href"), f"/console/legacy#/projects/{pid}")
         old.click()

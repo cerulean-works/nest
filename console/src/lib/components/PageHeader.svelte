@@ -25,6 +25,11 @@
 		'min-w-0 truncate rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50';
 </script>
 
+<svelte:head>
+	<!-- The tab's name, and what the route announcer reads after each navigation. -->
+	<title>{[title, ...trail.map((s) => s.label).reverse(), 'Nest'].join(' · ')}</title>
+</svelte:head>
+
 <!-- Flock's header: one 40px row level with the sidebar's top, the trail with the title as its
      last step, then the page's actions. Nothing wraps, so moving between pages never shifts it. -->
 <header class="flex-none">
