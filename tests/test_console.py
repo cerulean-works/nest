@@ -14,6 +14,8 @@ drives them against it, in each Provider approval mode, checking what the page
 says against the admission authority the Controller would use.
 """
 
+import base64
+import hashlib
 import json
 import os
 import re
@@ -38,7 +40,7 @@ from test_google_auth import Browser, free_port
 
 from nest import project_selection
 from nest.auth import INSECURE_SESSION_COOKIE, LOGIN_PATH, GoogleSignIn, start_auth_service
-from nest.auth.console import CONSOLE_CSP, PAGE_CSP, connection_profiles
+from nest.auth.console import CONSOLE_CSP, LEGACY_CSP, PAGE_CSP, connection_profiles
 from nest.authz import (
     Action,
     AllowedProjects,
@@ -168,12 +170,51 @@ class ConsoleHTTPTests(_ConsoleBase):
         self.assertEqual(headers["Cache-Control"], "no-store")
         self.assertEqual(headers["Cross-Origin-Opener-Policy"], "same-origin")
         self.assertIsNone(headers["Access-Control-Allow-Origin"])
-        self.assertIn('<script src="/console/console.js" defer></script>', page)
-        # No inline script or style: the CSP would refuse it anyway.
-        self.assertNotRegex(page, r"<script(?![^>]*\bsrc=)")
+        # Two inline scripts (the theme, then SvelteKit's start), each allowed by its hash
+        # and nothing else inline: no style element or attribute, which the CSP refuses.
+        inline = re.findall(r"<script>(.*?)</script>", page, flags=re.DOTALL)
+        self.assertEqual(len(inline), 2)
+        self.assertEqual(len(re.findall(r"<script", page)), 2)
+        for body in inline:
+            digest = base64.b64encode(hashlib.sha256(body.encode()).digest()).decode()
+            self.assertIn(f"'sha256-{digest}'", CONSOLE_CSP)
+        self.assertIn("script-src 'self' 'sha256-", CONSOLE_CSP)
+        self.assertNotIn("unsafe-inline", CONSOLE_CSP)
+        self.assertNotIn("unsafe-eval", CONSOLE_CSP)
+        # The one fixed style attribute in the app's templates, SvelteKit's visually hidden
+        # route announcer, is allowed by its hash; the app's other styles use the CSSOM.
+        script = "".join(
+            f.read_text()
+            for f in ASSETS.joinpath("app", "_app", "immutable").iterdir()
+            if f.name.endswith(".js")
+        )
+        styles = set(re.findall(r'style="([^"]*)"', script))
+        self.assertEqual(len(styles), 1, styles)
+        self.assertTrue(next(iter(styles)).startswith("position: absolute;"), styles)
+        attr = base64.b64encode(hashlib.sha256(styles.pop().encode()).digest()).decode()
+        self.assertIn(f"style-src-attr 'unsafe-hashes' 'sha256-{attr}';", CONSOLE_CSP)
         self.assertNotIn("<style", page)
         self.assertNotIn("style=", page)
         self.assertEqual(self.request("GET", "/console/")[0], 200)
+        # Every file the page names is served, with its type; the hashed ones are cached.
+        named = re.findall(r'(?:href|src)="/console/(_app/[^"]+)"', page)
+        self.assertTrue(any(n.endswith(".js") for n in named), named)
+        self.assertTrue(any(n.endswith(".css") for n in named), named)
+        for name in named:
+            status, headers, _ = self.request("GET", f"/console/{name}")
+            self.assertEqual(status, 200, name)
+            self.assertEqual(headers["Cache-Control"], "public, max-age=31536000, immutable")
+            self.assertEqual(headers["Content-Security-Policy"], CONSOLE_CSP)
+        built = ASSETS.joinpath("app", "_app", "immutable", "assets")
+        fonts = [f.name for f in built.iterdir() if f.name.endswith(".woff2")]
+        self.assertTrue(fonts)
+        raw = urllib.request.urlopen(f"{self.base}/console/_app/immutable/assets/{fonts[0]}")
+        with raw:
+            self.assertEqual(raw.headers["Content-Type"], "font/woff2")
+            self.assertEqual(raw.read(), built.joinpath(fonts[0]).read_bytes())
+        status, headers, _ = self.request("GET", "/console/_app/version.json")
+        self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
+        # The previous Console's files, which the listener's own pages also use.
         for name, kind in (
             ("console.js", "text/javascript; charset=utf-8"),
             ("console.css", "text/css; charset=utf-8"),
@@ -182,11 +223,34 @@ class ConsoleHTTPTests(_ConsoleBase):
             status, headers, _ = self.request("GET", f"/console/{name}")
             self.assertEqual(status, 200, name)
             self.assertEqual(headers["Content-Type"], kind)
-            self.assertEqual(headers["Content-Security-Policy"], CONSOLE_CSP)
-        for path in ("/console/index.html", "/console/../web.py", "/console/x/console.js"):
+            self.assertEqual(headers["Cache-Control"], "no-store")
+        for path in (
+            "/console/index.html",
+            "/console/legacy.html",
+            "/console/app/index.html",
+            "/console/_app",
+            "/console/_app/immutable",
+            "/console/_app/../web.py",
+            "/console/_app/immutable/../../legacy.html",
+            "/console/x/console.js",
+            "/console/legacy/console.js",
+        ):
             self.assertEqual(self.request("GET", path)[0], 404, path)
         status, headers, _ = self.request("POST", "/console", headers={"Origin": self.base})
         self.assertEqual((status, headers["Allow"]), (405, "GET"))
+
+    def test_legacy_console_page(self):
+        for path in ("/console/legacy", "/console/legacy/"):
+            status, headers, page = self.request("GET", path)
+            self.assertEqual(status, 200, path)
+            self.assertEqual(headers["Content-Security-Policy"], LEGACY_CSP)
+            self.assertEqual(headers["Referrer-Policy"], "same-origin")
+            self.assertIn('<script src="/console/console.js" defer></script>', page)
+            # No inline script or style: the CSP would refuse it anyway.
+            self.assertNotRegex(page, r"<script(?![^>]*\bsrc=)")
+            self.assertNotIn("<style", page)
+            self.assertNotIn("style=", page)
+        self.assertNotIn("'sha256-", LEGACY_CSP)
 
     def test_api_routes_keep_their_strict_csp(self):
         for path in ("/api/projects", "/api/connect", "/auth/session"):
@@ -203,10 +267,10 @@ class ConsoleHTTPTests(_ConsoleBase):
         self.assertIn('href="/console/console.css"', page)
         self.assertNotIn("style=", page)
 
-    def test_console_holds_no_secret_and_inserts_no_html(self):
+    def test_legacy_console_holds_no_secret_and_inserts_no_html(self):
         user = self.user("someone")
         cookie = self.token(user)
-        _, _, page = self.request("GET", "/console", cookie=cookie)
+        _, _, page = self.request("GET", "/console/legacy", cookie=cookie)
         bundle = page + "".join(
             ASSETS.joinpath(name).read_text() for name in ("console.js", "console.css")
         )
@@ -241,6 +305,56 @@ class ConsoleHTTPTests(_ConsoleBase):
         )
         self.assertIn("const STORE_PREFIX = 'nest.console.project.';", script)
 
+    def test_console_holds_no_secret_and_talks_only_to_its_listener(self):
+        user = self.user("someone")
+        cookie = self.token(user)
+        _, _, page = self.request("GET", "/console", cookie=cookie)
+        built = ASSETS.joinpath("app", "_app", "immutable")
+        bundle = page + "".join(
+            f.read_text() for f in built.iterdir() if f.name.endswith((".js", ".css"))
+        )
+        bundle += "".join(
+            f.read_text()
+            for f in built.joinpath("assets").iterdir()
+            if f.name.endswith((".js", ".css"))
+        )
+        for secret in (cookie, CLIENT_SECRET, self.url):
+            self.assertNotIn(secret, bundle)
+        # No other origin: the only absolute URLs are XML namespaces, which fetch nothing.
+        # Comments name the libraries' docs, and SvelteKit parses redirects against a
+        # placeholder origin; nothing loads from either.
+        origins = {u for u in re.findall(r"https?://[\w.-]+", bundle)}
+        self.assertLessEqual(
+            origins,
+            {
+                "http://www.w3.org",
+                "https://svelte.dev",
+                "https://tailwindcss.com",
+                "https://sveltekit-redirect.invalid",
+            },
+            origins,
+        )
+        self.assertNotIn("fetch('http", bundle)
+        # It calls only the listener's own routes.
+        self.assertLessEqual(
+            set(re.findall(r"['\"`](/(?:api|auth)/[\w/.-]*)", bundle)),
+            {
+                "/auth/session",
+                "/auth/session/refresh",
+                "/auth/session/logout",
+                "/auth/google/login",
+                "/api/projects",
+                "/api/invitations",
+                "/api/admin/users",
+            },
+        )
+        # The browser keeps only the appearance and the sidebar's width and state.
+        self.assertEqual(
+            set(re.findall(r"['\"`](nest-[a-z-]+)['\"`]", bundle)),
+            {"nest-theme", "nest-sidebar", "nest-sidebar-w"},
+        )
+        self.assertNotIn("localStorage", bundle)
+
     def test_console_creates_projects_only_through_the_admin_api(self):
         # POST /api/projects is the creator-is-Owner route that G03 restricts; the
         # Console never offers it, so ordinary users get no Project creation form.
@@ -256,12 +370,13 @@ class ConsoleHTTPTests(_ConsoleBase):
         assert server is not None
         original = getattr(server, "admin", None)
         self.addCleanup(setattr, server, "admin", original)
-        vars(server)["admin"] = None
-        _, _, page = self.request("GET", "/console")
-        self.assertIn('data-privileged-api="unavailable"', page)
-        vars(server)["admin"] = object()
-        _, _, page = self.request("GET", "/console")
-        self.assertIn('data-privileged-api="available"', page)
+        for path in ("/console", "/console/legacy"):
+            vars(server)["admin"] = None
+            _, _, page = self.request("GET", path)
+            self.assertIn('data-privileged-api="unavailable"', page)
+            vars(server)["admin"] = object()
+            _, _, page = self.request("GET", path)
+            self.assertIn('data-privileged-api="available"', page)
 
     def test_sign_in_returns_to_the_console(self):
         browser = Browser()
@@ -531,10 +646,13 @@ class _BrowserBase(_ConsoleBase):
         """Signs in from the Console's own button. Returns the new User's ID."""
         if account is not None:
             self.fake.account = account
-        self.page.goto(self.base + "/console")
+        self.page.goto(self.base + "/console/legacy")
         self.page.get_by_role("heading", name="Sign in to Nest").wait_for()
         self.page.get_by_role("link", name="Sign in with Google").click()
+        # Sign-in returns to the Console, whose pages link to the previous one until the
+        # redesign has ported them; these tests drive the previous one.
         self.page.wait_for_url(self.base + "/console")
+        self.page.goto(self.base + "/console/legacy")
         self.page.get_by_role("heading", name="Overview").wait_for()
         email = (account or self.fake.account).email
         row = self.conn.execute(
@@ -556,6 +674,103 @@ class _BrowserBase(_ConsoleBase):
             (pid, user_id),
         ).fetchone()
         return row[0] if row else None
+
+
+class ShellBrowserTests(_BrowserBase):
+    """The redesigned Console's shell (stage 1): its pages are placeholders for now."""
+
+    def open_console(self):
+        """Signs in from the new Console's own button and lands on its Home."""
+        self.page.goto(self.base + "/console")
+        self.page.get_by_role("heading", name="Sign in to Nest").wait_for()
+        self.page.get_by_role("link", name="Continue with Google").click()
+        self.page.wait_for_url(self.base + "/console")
+        self.page.get_by_role("heading", name="Home", level=1).wait_for()
+        email = self.fake.account.email
+        row = self.conn.execute(
+            "SELECT user_id FROM user_identities WHERE email = %s", (email,)
+        ).fetchone()
+        assert row is not None
+        return row[0]
+
+    def test_sidebar_opens_the_project_in_view_and_links_the_old_console(self):
+        me = self.open_console()
+        pid, users = self.team()
+        self.service.add_member(browser(users["owner"]), pid, me, "admin")
+        owned_project(self.service, users["owner"], "Shared")
+        self.page.reload()
+        nav = self.page.get_by_role("navigation", name="Main")
+        nav.get_by_role("link", name="Home").wait_for()
+        self.assertEqual(nav.get_by_role("link", name="Home").get_attribute("aria-current"), "page")
+        # The caller sees only their own Project (not the other "Shared"), by its plain name.
+        nav.get_by_role("link", name="shared", exact=True).click()
+        # SvelteKit's hash links carry the base's slash; the old form loads the same page.
+        self.page.wait_for_url(f"{self.base}/console/#/projects/{pid}")
+        self.page.get_by_role("heading", name="Members", level=1).wait_for()
+        pages = nav.get_by_role("group", name="Project pages")
+        self.assertEqual(
+            pages.get_by_role("link").all_inner_texts(), ["Members", "Invitations", "Activity"]
+        )
+        self.assertEqual(
+            pages.get_by_role("link", name="Members").get_attribute("aria-current"), "page"
+        )
+        trail = self.page.get_by_role("navigation", name="Breadcrumbs")
+        self.assertEqual(trail.get_by_role("link").all_inner_texts(), ["shared"])
+        old = self.page.get_by_role("link", name="Open it in the old Console")
+        self.assertEqual(old.get_attribute("href"), f"/console/legacy#/projects/{pid}")
+        old.click()
+        self.page.wait_for_url(f"{self.base}/console/legacy#/projects/{pid}")
+        self.page.get_by_role("heading", name="shared").first.wait_for()
+        self.page.goto(f"{self.base}/console#/projects/{pid}/activity")
+        self.page.get_by_role("heading", name="Activity", level=1).wait_for()
+        # A Project the caller can't see, and an address that is no Project at all.
+        self.page.goto(f"{self.base}/console#/projects/{uuid.uuid4()}")
+        self.page.get_by_role("heading", name="Project not available", level=1).wait_for()
+        self.page.goto(f"{self.base}/console#/projects/not-a-uuid")
+        self.page.get_by_role("heading", name="Page not found", level=1).wait_for()
+        self.assert_clean()
+
+    def test_members_see_only_the_pages_their_role_allows(self):
+        me = self.open_console()
+        pid, users = self.team()
+        self.service.add_member(browser(users["owner"]), pid, me, "viewer")
+        self.page.goto(f"{self.base}/console#/projects/{pid}")
+        self.page.get_by_role("heading", name="Members", level=1).wait_for()
+        pages = self.page.get_by_role("group", name="Project pages")
+        self.assertEqual(pages.get_by_role("link").all_inner_texts(), ["Members"])
+        # Without the privileged API there is no Platform section.
+        self.assertEqual(self.page.get_by_text("Platform", exact=True).count(), 0)
+        self.assert_clean()
+
+    def test_theme_and_sidebar_are_remembered(self):
+        self.open_console()
+        root = self.page.locator("html")
+        self.page.get_by_role("button", name=re.compile("^Account: ")).click()
+        self.page.get_by_role("menuitemradio", name="Dark").click()
+        self.assertIn("dark", root.get_attribute("class") or "")
+        self.page.reload()
+        self.page.get_by_role("heading", name="Home", level=1).wait_for()
+        self.assertEqual(root.get_attribute("data-theme"), "dark")
+        self.assertIn("dark", root.get_attribute("class") or "")
+        # `[` hides the sidebar, and focus lands on the button that shows it again.
+        self.page.keyboard.press("[")
+        self.page.get_by_role("button", name="Show sidebar").first.wait_for()
+        self.assertEqual(self.page.get_by_role("navigation", name="Main").count(), 0)
+        self.page.reload()
+        self.page.get_by_role("heading", name="Home", level=1).wait_for()
+        self.assertEqual(self.page.get_by_role("navigation", name="Main").count(), 0)
+        self.page.get_by_role("button", name="Show sidebar").first.click()
+        self.page.get_by_role("navigation", name="Main").wait_for()
+        self.assert_clean()
+
+    def test_signing_out_returns_to_sign_in(self):
+        self.open_console()
+        self.page.get_by_role("button", name=re.compile("^Account: ")).click()
+        self.page.get_by_role("menuitem", name="Sign out").click()
+        self.page.get_by_role("heading", name="Sign in to Nest").wait_for()
+        self.page.get_by_text("You have signed out.").wait_for()
+        self.assertEqual(self.request("GET", "/auth/session")[0], 401)
+        self.assert_clean()
 
 
 class _EligibilityBrowserBase(_BrowserBase):
@@ -693,14 +908,14 @@ class ConsoleBrowserTests(_BrowserBase):
         me = self.sign_in()
         pid, users = self.team()
         self.service.add_member(browser(users["owner"]), pid, me, "viewer")
-        self.page.goto(f"{self.base}/console#/projects/{pid}")
+        self.page.goto(f"{self.base}/console/legacy#/projects/{pid}")
         self.page.get_by_role("heading", name="shared", exact=True).wait_for()
         self.page.get_by_text("Only the Project’s Owner and Admins can manage").wait_for()
         for name in ("Add member", "Invite", "Create Invite Link", "Change role", "Remove"):
             self.assertEqual(self.page.get_by_role("button", name=name, exact=True).count(), 0)
         self.assertEqual(self.page.get_by_role("navigation", name="Project sections").count(), 0)
         # A direct link to a manager's tab shows the members instead.
-        self.page.goto(f"{self.base}/console#/projects/{pid}/invitations")
+        self.page.goto(f"{self.base}/console/legacy#/projects/{pid}/invitations")
         self.page.get_by_role("heading", name="Members (5)").wait_for()
         self.assertEqual(self.page.get_by_role("heading", name="Email invitations").count(), 0)
         self.page.get_by_role("button", name="Leave Project").wait_for()
@@ -732,7 +947,7 @@ class ConsoleBrowserTests(_BrowserBase):
     def test_nonmember_link_and_stale_access(self):
         me = self.sign_in()
         pid, users = self.team()
-        self.page.goto(f"{self.base}/console#/projects/{pid}")
+        self.page.goto(f"{self.base}/console/legacy#/projects/{pid}")
         self.page.get_by_role("heading", name="Project not available").wait_for()
         # Removed while the page is open: the next action shows the loss of access.
         self.service.add_member(browser(users["owner"]), pid, me, "admin")
@@ -1298,7 +1513,7 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         self.service.add_member(browser(owner), project.id, me, "admin")
         self.page.set_viewport_size({"width": 360, "height": 740})
         for route in ("#/overview", "#/connect", "#/projects", f"#/projects/{project.id}"):
-            self.page.goto(f"{self.base}/console{route}")
+            self.page.goto(f"{self.base}/console/legacy{route}")
             self.page.reload()
             self.page.locator("#main h1").wait_for()
             self.page.wait_for_load_state("networkidle")
@@ -1340,7 +1555,7 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         project = owned_project(self.service, owner, "lab")
         self.service.add_member(browser(owner), project.id, me, "member")
         self.make_ready(project.id)
-        self.page.goto(f"{self.base}/console#/connect")
+        self.page.goto(f"{self.base}/console/legacy#/connect")
         self.page.reload()
         self.page.get_by_text("has not published connection settings").first.wait_for()
         commands = [
@@ -1378,7 +1593,7 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         return self.page.locator(f'[data-command="{name}"] pre').inner_text()
 
     def open_connect(self):
-        self.page.goto(f"{self.base}/console#/connect")
+        self.page.goto(f"{self.base}/console/legacy#/connect")
         self.page.reload()
         self.page.get_by_role("heading", name="Connect to a Project").wait_for()
 
@@ -1522,7 +1737,7 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         for n in range(20):
             p = owned_project(self.service, owner, f"course {n:02}")
             self.service.add_member(browser(owner), p.id, me, "viewer" if n % 2 else "member")
-        self.page.goto(f"{self.base}/console#/projects")
+        self.page.goto(f"{self.base}/console/legacy#/projects")
         self.page.get_by_role("heading", name="Your Projects").wait_for()
         rows = self.page.locator("#project-results tbody tr")
         self.assertEqual(rows.count(), 15)
