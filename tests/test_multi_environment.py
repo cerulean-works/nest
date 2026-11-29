@@ -313,6 +313,18 @@ class TemplateTests(unittest.TestCase):
     MAIN_PHASE2 = read_phase2(ENVIRONMENTS / "main.env.example")
     RELEASE = read_env(ENVIRONMENTS / "release.env.example")
 
+    def test_release_never_lists_mains_origin_as_its_legacy_origin(self):
+        # Review of #122 (P2): auth.nest.cerulean.works is Main's origin, with
+        # Main's database; Release must never answer it, even commented out.
+        release = (ENVIRONMENTS / "release.env.example").read_text()
+        self.assertNotIn("NEST_AUTH_LEGACY_ORIGINS", self.RELEASE)
+        for line in release.splitlines():
+            if "NEST_AUTH_LEGACY_ORIGINS" in line and "=" in line:
+                self.fail(f"release.env.example suggests a legacy origin: {line!r}")
+        # Main may keep answering it after moving to its own name.
+        main = (ENVIRONMENTS / "main.env.example").read_text()
+        self.assertIn("# NEST_AUTH_LEGACY_ORIGINS='https://auth.nest.cerulean.works'", main)
+
     def test_identities_differ(self):
         for key in (
             "NEST_GRPC_ORIGIN_SUBNET",
@@ -350,6 +362,8 @@ class TemplateTests(unittest.TestCase):
                 "NEST_GRPC_EDGE_ALIAS": "nest-grpc-gateway-main",
                 "NEST_GOOGLE_REDIRECT_URL": "https://main.nest.cerulean.works/auth/google/callback",
                 "NEST_PUBLIC_URL": "https://main.nest.cerulean.works",
+                # Main keeps answering its earlier origin after the move (#96).
+                "NEST_AUTH_LEGACY_ORIGINS": "https://auth.nest.cerulean.works",
             },
         )
 

@@ -143,7 +143,8 @@ HOSTED_DEPLOYMENTS = (
     ),
     HostedDeployment(
         "Main",
-        (MAIN_AUTH_URL, *LEGACY_HOSTED_AUTH_URLS),
+        # The live origin first: Main signs in at auth.nest until it moves (#118).
+        (*LEGACY_HOSTED_AUTH_URLS, MAIN_AUTH_URL),
         (MAIN_TAILNET_ADDRESS,),
         (MAIN_GRPC_ADDRESS,),
     ),
@@ -3480,7 +3481,8 @@ def _require_hosted_session_binding(
         reader.fail(
             f"{address} is the {owner.name} deployment's Controller, which has its own "
             f"database and never accepts {own.name} sessions from NEST_AUTH_URL={auth_url}. "
-            f"Set NEST_AUTH_URL={owner.origins[0]} and run `nest login` for it"
+            f"Set NEST_AUTH_URL to {' or '.join(owner.origins)} (the {owner.name} "
+            "deployment's sign-in origins) and run `nest login` for it"
         )
         return
     bound = reader.get("NEST_HOSTED_SESSION_ADDRESS")

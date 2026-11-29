@@ -308,6 +308,18 @@ class AuthURLResolutionTests(unittest.TestCase):
                     if bound:
                         env["NEST_HOSTED_SESSION_ADDRESS"] = bound
                     load_client_config(env)
+        # The hint names Main's live origin first (review of #122, P3).
+        with self.assertRaises(ConfigError) as caught:
+            load_client_config(
+                {
+                    "NEST_CONTROLLER_ADDRESS": MAIN_TAILNET_ADDRESS,
+                    "NEST_CONTROLLER_TLS": "false",
+                    "NEST_AUTH_URL": HOSTED_AUTH_URL,
+                }
+            )
+        self.assertIn(
+            f"NEST_AUTH_URL to {LEGACY_AUTH_URL} or {MAIN_AUTH_URL}", str(caught.exception)
+        )
         # Main's gateway is TLS only; Release's gateway refuses Main's origins.
         with self.assertRaisesRegex(ConfigError, "never sent in plaintext"):
             load_client_config(
