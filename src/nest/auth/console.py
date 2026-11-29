@@ -25,6 +25,13 @@ The *Connect to Project* commands are built here, on the server, from the
 operator's [`config.ConsoleConnectConfig`] and this listener's own origin, every
 value quoted for a POSIX shell. The browser only adds a Project ID it has checked
 is a UUID; no name, label or other free text ever enters a command.
+
+On Cerulean-hosted Nest ([`config.HOSTED_AUTH_URL`]) the sign-in step needs no
+`NEST_AUTH_URL`, which is already the CLI's default. The hosted pilot profile is
+offered only to a User the operator approved for it (`nest-db pilot`, see
+[`db.HostedPilotStore`]), asked on every request: default deny, and a revocation
+applies from the next page load. That is visibility only; the Controller
+authorizes every call either way.
 """
 
 from __future__ import annotations
@@ -37,9 +44,9 @@ from .. import config as _config
 from ..config import (
     CONSOLE_PATH,
     HOSTED_AUTH_URL,
-    HOSTED_CONTROLLER_ALIASES,
+    HOSTED_SESSION_ORIGINS,
     ConsoleConnectConfig,
-    is_hosted_controller,
+    hosted_session_refusal,
 )
 
 __all__ = [
@@ -53,6 +60,7 @@ __all__ = [
     "connection_profiles",
     "console_asset",
     "console_page",
+    "install_command",
 ]
 
 CONSOLE_INDEX_PATHS = (CONSOLE_PATH, CONSOLE_PATH + "/")
@@ -79,15 +87,18 @@ PAGE_CSP = (
 approval, invitations): the Console's stylesheet and mark, and no script at all
 (the invitation page adds the hash of its one script)."""
 
-INSTALL_COMMAND = shlex.join(
-    ["uv", "add", "nest @ git+https://github.com/cerulean-works/nest@main"]
-)
-"""The one-time install step the Console shows: the development build (`@main`).
 
-This matches the Main deployment only. *Install Nest* gives the release pin as the
-ordinary install, and a Release deployment must serve that pin instead; that is a
-blocking pre-tag gate (G6 in `docs/release-notes/`), to be implemented with #96 or
-#118. Until then this value is unchanged."""
+def install_command(ref: str = "main") -> str:
+    """The one-time install step the Console shows, pinned to `ref`: `main` on a Main
+    deployment, the release tag (`NEST_CONSOLE_INSTALL_REF`) on a Release one. `ref`
+    is validated by [`config.load_controller_config`] and quoted here anyway."""
+    return shlex.join(["uv", "add", f"nest @ git+https://github.com/cerulean-works/nest@{ref}"])
+
+
+INSTALL_COMMAND = install_command()
+"""The install step with the default ref: the development build (`@main`), right for
+the Main deployment only. A Release deployment sets `NEST_CONSOLE_INSTALL_REF` to
+its tag (gate G6(d) in `docs/release-notes/`)."""
 
 _SETUP_COMMANDS = (
     ("Sign in", "uv run nest login"),
@@ -139,32 +150,39 @@ def _exports(settings: Iterable[tuple[str, str]]) -> list[str]:
     return [f"export {name}={shlex.quote(value)}" for name, value in settings]
 
 
-def connection_profiles(connect: ConsoleConnectConfig, origin: str) -> list[dict[str, object]]:
+def connection_profiles(
+    connect: ConsoleConnectConfig, origin: str, *, pilot_approved: bool = False
+) -> list[dict[str, object]]:
     """
     The connection profiles the Console offers, private network first.
 
     Each profile has the `settings` a user exports (already validated by
     [`config.load_controller_config`]) and the same as shell lines in `exports`.
     The hosted profile appears only with `NEST_CONSOLE_HOSTED_PROFILE=pilot` on the
-    hosted sign-in origin, labelled `pilot` until [`config.HOSTED_PROFILE_DEFAULT`]
-    (H09) makes it the SDK's `default`, when it needs no setting at all.
+    canonical hosted sign-in origin ([`config.HOSTED_AUTH_URL`]). While it is a
+    pilot it is offered only to a caller the operator approved (`pilot_approved`);
+    once [`config.HOSTED_PROFILE_DEFAULT`] (H09) makes it the SDK's `default`, it
+    needs no setting at all and is shown to every signed-in caller.
 
     Args:
         connect ([`config.ConsoleConnectConfig`]): The operator's settings.
         origin (`str`): This listener's sign-in origin.
+        pilot_approved (`bool`): Whether the caller is in the approved hosted pilot
+            cohort. Defaults to not (deny).
     """
     profiles: list[dict[str, object]] = []
     address = connect.controller_address
     if address is not None:
+        # The SDK sends a session to a private Controller only for a named origin.
         settings = [
             ("NEST_AUTH_URL", origin),
             ("NEST_CONTROLLER_ADDRESS", address),
             ("NEST_CONTROLLER_TLS", "true" if connect.controller_tls else "false"),
         ]
-        hosted_target = is_hosted_controller(address) or address.lower() in (
-            alias.lower() for alias in HOSTED_CONTROLLER_ALIASES
-        )
-        if origin == HOSTED_AUTH_URL and not hosted_target:
+        if (
+            origin in HOSTED_SESSION_ORIGINS
+            and hosted_session_refusal(origin, address, bool(connect.controller_tls)) is not None
+        ):
             # A custom address receives the hosted session only when named twice.
             settings.append(("NEST_HOSTED_SESSION_ADDRESS", address))
         private = not connect.controller_tls
@@ -188,6 +206,8 @@ def connection_profiles(connect: ConsoleConnectConfig, origin: str) -> list[dict
     if connect.hosted_profile == "pilot" and origin == HOSTED_AUTH_URL:
         # Read at call time: H09 activation is the one reviewed change of this flag.
         default = _config.HOSTED_PROFILE_DEFAULT
+        if not (default or pilot_approved):
+            return profiles
         settings = [] if default else [("NEST_PROFILE", "hosted")]
         profiles.append(
             {
@@ -201,7 +221,7 @@ def connection_profiles(connect: ConsoleConnectConfig, origin: str) -> list[dict
                     + (
                         "It is the SDK's default."
                         if default
-                        else "It is a pilot: use it only if your operator invited you to it."
+                        else "It is a pilot your operator approved you for."
                     )
                 ),
                 "settings": [list(pair) for pair in settings],
@@ -212,19 +232,30 @@ def connection_profiles(connect: ConsoleConnectConfig, origin: str) -> list[dict
 
 
 def connect_payload(
-    connect: ConsoleConnectConfig, origin: str, eligibility: list[dict[str, object]] | None
+    connect: ConsoleConnectConfig,
+    origin: str,
+    eligibility: list[dict[str, object]] | None,
+    *,
+    pilot_approved: bool = False,
 ) -> dict[str, object]:
     """
     The `GET /api/connect` answer: install and sign-in steps, connection profiles,
     and, when this server can evaluate it, the caller's Projects with their
     default-execution eligibility (`None` when it cannot).
+
+    `auth_export` is the `NEST_AUTH_URL` line that names this Nest for sign-in, or
+    `None` on Cerulean-hosted Nest, whose origin the CLI already defaults to.
+    `pilot_approved` is the caller's hosted pilot approval (see
+    [`auth.connection_profiles`]).
     """
     return {
         "auth_url": origin,
-        "auth_export": _exports([("NEST_AUTH_URL", origin)])[0],
-        "install": INSTALL_COMMAND,
+        "auth_export": (
+            None if origin == HOSTED_AUTH_URL else _exports([("NEST_AUTH_URL", origin)])[0]
+        ),
+        "install": install_command(connect.install_ref),
         "setup": [{"label": label, "command": command} for label, command in _SETUP_COMMANDS],
-        "profiles": connection_profiles(connect, origin),
+        "profiles": connection_profiles(connect, origin, pilot_approved=pilot_approved),
         "eligibility": {
             "evaluated": eligibility is not None,
             "projects": eligibility or [],

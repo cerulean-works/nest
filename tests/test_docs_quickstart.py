@@ -216,7 +216,7 @@ class ConnectionSwitchTests(unittest.TestCase):
 
     def test_private_path_after_r5(self):
         config = self.load("## Connection settings", self.leftovers)
-        self.assertEqual(config["address"], "nest-controller.tail8e5ba1.ts.net:50051")
+        self.assertEqual(config["address"], "nest-controller-release.tail8e5ba1.ts.net:50051")
         self.assertFalse(config["tls"])
         self.assertEqual(config["auth_url"], HOSTED_AUTH_URL)
         self.assertIsNone(config["project_id"])
@@ -224,7 +224,7 @@ class ConnectionSwitchTests(unittest.TestCase):
     def test_private_path_after_the_hosted_profile(self):
         config = self.load("## Connection settings", {"NEST_PROFILE": "hosted"})
         self.assertEqual(config["profile"], "custom")
-        self.assertEqual(config["address"], "nest-controller.tail8e5ba1.ts.net:50051")
+        self.assertEqual(config["address"], "nest-controller-release.tail8e5ba1.ts.net:50051")
         self.assertEqual(config["auth_url"], HOSTED_AUTH_URL)
 
     def test_self_hosted_after_r5(self):

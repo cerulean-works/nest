@@ -77,21 +77,126 @@ DEFAULT_CONTROLLER_BIND = "127.0.0.1:50051"
 DEFAULT_CONTROLLER_ADDRESS = "127.0.0.1:50051"
 """Client address used when `NEST_CONTROLLER_ADDRESS` is unset."""
 
-HOSTED_AUTH_URL = "https://auth.nest.cerulean.works"
-"""Sign-in origin of Cerulean-hosted Nest. `nest login` uses it when neither `--url`
-nor `NEST_AUTH_URL` names another Nest, and the SDK uses it only for calls to
-[`config.HOSTED_CONTROLLER_ADDRESS`]."""
+HOSTED_AUTH_URL = "https://nest.cerulean.works"
+"""Canonical Web Console and sign-in origin of Cerulean-hosted Nest, served by the
+Release deployment. `nest login` uses it when neither `--url` nor `NEST_AUTH_URL`
+names another Nest. Its session goes only to Release's own Controllers (see
+[`config.HOSTED_DEPLOYMENTS`]): the public gateway (the hosted profile), Release's
+Tailnet name when `NEST_AUTH_URL` names this origin, or an unlisted address also
+named in `NEST_HOSTED_SESSION_ADDRESS` over TLS."""
+
+MAIN_AUTH_URL = "https://main.nest.cerulean.works"
+"""Sign-in origin of the Main (development and staging) deployment once it moves to
+its own name (#118). Main has its own database, so its sessions are not Release's."""
+
+LEGACY_HOSTED_AUTH_URLS = ("https://auth.nest.cerulean.works",)
+"""Earlier sign-in origins of Cerulean-hosted Nest. Today `auth.nest.cerulean.works`
+is the Main deployment's origin, with Main's database: its sessions are Main's and
+are bound to Main's Controllers. They are never moved to [`config.HOSTED_AUTH_URL`]
+(a fresh Release database), and the hosted profile refuses them: sign in again at
+[`config.HOSTED_AUTH_URL`]."""
+
+RELEASE_TAILNET_ADDRESS = "nest-controller-release.tail8e5ba1.ts.net:50051"
+"""Release's private Tailnet name (MagicDNS), for internal and operator access."""
+
+MAIN_TAILNET_ADDRESS = "nest-controller.tail8e5ba1.ts.net:50051"
+"""Main's private Tailnet name (MagicDNS): the `nest-controller` node Main kept (#118)."""
+
+MAIN_GRPC_ADDRESS = "grpc.main.nest.cerulean.works:443"
+"""Main's public gRPC gateway (#118), verified TLS only."""
+
+
+@dataclass(frozen=True)
+class HostedDeployment:
+    """
+    One Cerulean-hosted deployment, with its own database, and the exact
+    Controllers its sessions may reach.
+
+    Attributes:
+        name (`str`): `Release` or `Main`.
+        origins (`tuple[str, ...]`): Sign-in origins issuing its sessions.
+        private_addresses (`tuple[str, ...]`): Its Tailnet names. They receive its
+            session also in plaintext, which only the access-controlled Tailnet
+            encrypts.
+        tls_addresses (`tuple[str, ...]`): Its public gateways, verified TLS only.
+    """
+
+    name: str
+    origins: tuple[str, ...]
+    private_addresses: tuple[str, ...] = ()
+    tls_addresses: tuple[str, ...] = ()
+
+    def owns(self, address: str) -> bool:
+        """Whether `address` is one of this deployment's Controllers."""
+        return any(
+            _same_address(address, known)
+            for known in (*self.private_addresses, *self.tls_addresses)
+        )
+
+
+HOSTED_DEPLOYMENTS = (
+    HostedDeployment(
+        "Release",
+        (HOSTED_AUTH_URL,),
+        (RELEASE_TAILNET_ADDRESS,),
+        ("grpc.nest.cerulean.works:443",),
+    ),
+    HostedDeployment(
+        "Main",
+        # The live origin first: Main signs in at auth.nest until it moves (#118).
+        (*LEGACY_HOSTED_AUTH_URLS, MAIN_AUTH_URL),
+        (MAIN_TAILNET_ADDRESS,),
+        (MAIN_GRPC_ADDRESS,),
+    ),
+)
+"""The Cerulean-hosted deployments (#118), each with its own database, so a session
+from one is never sent to the other's Controllers (review of #122)."""
+
+HOSTED_SESSION_ORIGINS = tuple(o for d in HOSTED_DEPLOYMENTS for o in d.origins)
+"""Sign-in origins whose sessions are hosted Nest credentials, bound to their own
+deployment's Controllers only (see [`config.load_client_config`])."""
 
 HOSTED_CONTROLLER_ADDRESS = "nest.cerulean.works:50051"
-"""gRPC address of the Cerulean-hosted Controller. It is never a default address: it
-serves plaintext gRPC that only the access-controlled Tailnet encrypts, so the SDK
-connects to it only when `NEST_CONTROLLER_ADDRESS` names it and
-`NEST_CONTROLLER_TLS=false` says so explicitly."""
+"""Retired gRPC address of the Cerulean-hosted Controller. `nest.cerulean.works` is
+now the hosted Web Console origin, a public name, so plaintext gRPC to it could
+leave the private network: the SDK refuses this address instead of sending it a
+session. Use the hosted profile, or a deployment's Tailnet name."""
 
-HOSTED_CONTROLLER_ALIASES = ("nest-controller.tail8e5ba1.ts.net:50051",)
-"""Other names of [`config.HOSTED_CONTROLLER_ADDRESS`] that hosted users are told to
-use: its Tailnet MagicDNS name. With `NEST_AUTH_URL` set to [`config.HOSTED_AUTH_URL`],
-these receive the hosted session like the hosted addresses themselves."""
+HOSTED_CONTROLLER_ALIASES = tuple(a for d in HOSTED_DEPLOYMENTS for a in d.private_addresses)
+"""Every hosted deployment's private Tailnet names. Each receives only its own
+deployment's sessions (see [`config.HOSTED_DEPLOYMENTS`])."""
+
+
+def hosted_deployment(*, origin: str | None = None, address: str | None = None):
+    """The [`config.HostedDeployment`] issuing sessions at `origin`, or owning the
+    Controller at `address`, or `None`."""
+    for deployment in HOSTED_DEPLOYMENTS:
+        if origin is not None and origin in deployment.origins:
+            return deployment
+        if address is not None and deployment.owns(address):
+            return deployment
+    return None
+
+
+def hosted_session_refusal(origin: str, address: str, tls: bool) -> str | None:
+    """
+    Why the session of the hosted `origin` may not go to `address`, or `None` when it
+    may without naming the address again: one of its deployment's Tailnet names, or
+    over TLS one of its gateways. Otherwise `plaintext` (its gateway without TLS),
+    `cross` (another deployment's Controller, never) or `unbound` (any other address,
+    which `NEST_HOSTED_SESSION_ADDRESS` may name over TLS).
+    """
+    own = hosted_deployment(origin=origin)
+    if own is not None:
+        if any(_same_address(address, known) for known in own.private_addresses):
+            return None
+        if any(_same_address(address, known) for known in own.tls_addresses):
+            return None if tls else "plaintext"
+    owner = hosted_deployment(address=address)
+    if owner is not None and owner is not own:
+        return "cross"
+    return "unbound"
+
 
 HOSTED_GRPC_ADDRESS = "grpc.nest.cerulean.works:443"
 """Public gRPC address of Cerulean-hosted Nest (H08): the Envoy gateway, reached over
@@ -295,6 +400,7 @@ CONSOLE_SETTINGS = (
     "NEST_CONSOLE_CONTROLLER_ADDRESS",
     "NEST_CONSOLE_CONTROLLER_TLS",
     "NEST_CONSOLE_HOSTED_PROFILE",
+    "NEST_CONSOLE_INSTALL_REF",
 )
 """Settings of the Console's connection profiles; see [`config.ConsoleConnectConfig`]."""
 
@@ -364,6 +470,7 @@ GOOGLE_SETTINGS = (
     "NEST_AUTH_ACCESS_TOKEN_TTL",
     "NEST_AUTH_REFRESH_TTL",
     "NEST_AUTH_SESSION_MAX_LIFETIME",
+    "NEST_AUTH_LEGACY_ORIGINS",
 )
 """Google sign-in settings, read by [`config.load_controller_config`] when any of the
 `NEST_GOOGLE_*` settings is set."""
@@ -835,11 +942,15 @@ class ConsoleConnectConfig:
             for the hosted sign-in origin, and only once the operator has approved the
             gateway pilot; the hosted profile becomes a default only with
             [`config.HOSTED_PROFILE_DEFAULT`] (H09), which this setting never changes.
+        install_ref (`str`): `NEST_CONSOLE_INSTALL_REF`, the Git ref of the install
+            command the panel shows: `main` (the default, for a Main deployment) or a
+            release tag such as `v0.1.0a5` (for a Release deployment).
     """
 
     controller_address: str | None = None
     controller_tls: bool | None = None
     hosted_profile: str = "off"
+    install_ref: str = "main"
 
     def summary(self) -> dict[str, object]:
         """Returns a log-safe description of the Console's connection profiles."""
@@ -847,6 +958,7 @@ class ConsoleConnectConfig:
             "controller_address": self.controller_address,
             "controller_tls": self.controller_tls,
             "hosted_profile": self.hosted_profile,
+            "install_ref": self.install_ref,
         }
 
 
@@ -867,6 +979,12 @@ class GoogleAuthConfig:
         sessions ([`config.SessionPolicy`]): Browser session lifetimes.
         console ([`config.ConsoleConnectConfig`]): The connection profiles the
             Management Console offers.
+        legacy_origins (`tuple[str, ...]`): `NEST_AUTH_LEGACY_ORIGINS`, earlier
+            sign-in origins this listener still answers during an origin migration
+            (see *Move the sign-in origin*). Their browser pages redirect to the
+            canonical origin (the redirect URL's) by `GET` only, their session
+            cookies are never accepted for the API or refreshed, and the CLI's JSON
+            routes keep working for older clients.
     """
 
     client_id: str
@@ -876,6 +994,7 @@ class GoogleAuthConfig:
     http_bind: str = DEFAULT_AUTH_HTTP_BIND
     sessions: SessionPolicy = field(default_factory=SessionPolicy)
     console: ConsoleConnectConfig = field(default_factory=ConsoleConnectConfig)
+    legacy_origins: tuple[str, ...] = ()
 
     @property
     def origin(self) -> str:
@@ -911,6 +1030,7 @@ class GoogleAuthConfig:
             "http_bind": self.http_bind,
             "sessions": self.sessions.summary(),
             "console": self.console.summary(),
+            "legacy_origins": list(self.legacy_origins),
         }
 
 
@@ -2169,6 +2289,7 @@ def _google(reader: _Reader, database: DatabaseConfig | None) -> GoogleAuthConfi
             "sessions and pending sign-ins are stored in the database"
         )
     console = _console_connect(reader, redirect_url)
+    legacy = _legacy_origins(reader, redirect_url)
     if len(reader.problems) > before or redirect_url is None:
         return None
     return GoogleAuthConfig(
@@ -2179,7 +2300,54 @@ def _google(reader: _Reader, database: DatabaseConfig | None) -> GoogleAuthConfi
         http_bind=http_bind,
         sessions=sessions,
         console=console,
+        legacy_origins=legacy,
     )
+
+
+MAX_LEGACY_ORIGINS = 4
+"""Most entries `NEST_AUTH_LEGACY_ORIGINS` may list."""
+
+
+def _legacy_origins(reader: _Reader, redirect_url: str | None) -> tuple[str, ...]:
+    """
+    Reads `NEST_AUTH_LEGACY_ORIGINS`: comma-separated exact `https://` origins (no
+    path, no wildcard) that this listener answered before the sign-in origin moved
+    to the redirect URL's. Never the canonical origin itself.
+    """
+    raw = reader.get("NEST_AUTH_LEGACY_ORIGINS")
+    if raw is None:
+        return ()
+    canonical = None
+    if redirect_url is not None:
+        parts = urlsplit(redirect_url)
+        canonical = f"{parts.scheme}://{parts.netloc}".lower()
+    found: list[str] = []
+    for item in (part.strip() for part in raw.split(",")):
+        if not item:
+            continue
+        if "*" in item:
+            reader.fail("NEST_AUTH_LEGACY_ORIGINS lists exact origins; wildcards are refused")
+            return ()
+        try:
+            origin = normalize_auth_url(item)
+        except ValueError as exc:
+            reader.fail(f"NEST_AUTH_LEGACY_ORIGINS entry {exc}; got {item!r}")
+            return ()
+        if not origin.startswith("https://"):
+            reader.fail(f"NEST_AUTH_LEGACY_ORIGINS entries must be https:// origins; got {item!r}")
+            return ()
+        if origin == canonical:
+            reader.fail(
+                f"NEST_AUTH_LEGACY_ORIGINS must not list {origin}, the sign-in origin of "
+                "NEST_GOOGLE_REDIRECT_URL"
+            )
+            return ()
+        if origin not in found:
+            found.append(origin)
+    if len(found) > MAX_LEGACY_ORIGINS:
+        reader.fail(f"NEST_AUTH_LEGACY_ORIGINS lists at most {MAX_LEGACY_ORIGINS} origins")
+        return ()
+    return tuple(found)
 
 
 def _console_connect(reader: _Reader, redirect_url: str | None) -> ConsoleConnectConfig:
@@ -2223,32 +2391,60 @@ def _console_connect(reader: _Reader, redirect_url: str | None) -> ConsoleConnec
                 "NEST_CONSOLE_CONTROLLER_ADDRESS names the hosted public gateway; offer it with "
                 "NEST_CONSOLE_HOSTED_PROFILE=pilot instead"
             )
+        elif _same_address(address, HOSTED_CONTROLLER_ADDRESS):
+            reader.fail(
+                f"NEST_CONSOLE_CONTROLLER_ADDRESS {address} is retired (the SDK refuses it); "
+                "offer this deployment's Tailnet name, such as "
+                f"{RELEASE_TAILNET_ADDRESS} (Release) or {MAIN_TAILNET_ADDRESS} (Main)"
+            )
         elif tls is None and not _loopback_host(host):
             reader.fail(
                 "NEST_CONSOLE_CONTROLLER_ADDRESS needs an explicit NEST_CONSOLE_CONTROLLER_TLS "
                 "(true, or false only on an encrypted, access-controlled private network)"
             )
-        elif (
-            origin == HOSTED_AUTH_URL
-            and not tls
-            and not is_hosted_controller(address)
-            and not any(_same_address(address, alias) for alias in HOSTED_CONTROLLER_ALIASES)
-        ):
-            reader.fail(
-                f"NEST_CONSOLE_CONTROLLER_ADDRESS {address} is not a hosted Controller, so the "
-                "SDK sends it the hosted session only over TLS; set "
-                "NEST_CONSOLE_CONTROLLER_TLS=true"
-            )
+        elif origin in HOSTED_SESSION_ORIGINS and (
+            refusal := hosted_session_refusal(origin, address, bool(tls))
+        ) in ("cross", "plaintext") + (() if tls else ("unbound",)):
+            if refusal == "cross":
+                owner = hosted_deployment(address=address)
+                assert owner is not None
+                reader.fail(
+                    f"NEST_CONSOLE_CONTROLLER_ADDRESS {address} is the {owner.name} "
+                    f"deployment's Controller, which never accepts sessions from this "
+                    f"Nest's sign-in origin {origin}; offer this deployment's own Tailnet name"
+                )
+            else:
+                reader.fail(
+                    f"NEST_CONSOLE_CONTROLLER_ADDRESS {address} is not this deployment's "
+                    "Tailnet Controller, so the SDK sends it the hosted session only over "
+                    "TLS; set NEST_CONSOLE_CONTROLLER_TLS=true"
+                )
     elif tls_set:
         reader.fail("NEST_CONSOLE_CONTROLLER_TLS needs NEST_CONSOLE_CONTROLLER_ADDRESS")
-    if hosted == "pilot" and origin is not None and origin != HOSTED_AUTH_URL:
+    # On an earlier hosted origin the pilot is accepted (so an upgrade before the
+    # origin move still starts) but not offered: the hosted profile sends only the
+    # session of HOSTED_AUTH_URL.
+    if hosted == "pilot" and origin is not None and origin not in HOSTED_SESSION_ORIGINS:
         reader.fail(
             "NEST_CONSOLE_HOSTED_PROFILE=pilot offers the Cerulean-hosted profile, which "
             f"sends only the session of {HOSTED_AUTH_URL}; this Nest signs in at {origin}"
         )
+    install_ref = reader.get("NEST_CONSOLE_INSTALL_REF") or "main"
+    if not _INSTALL_REF.fullmatch(install_ref):
+        reader.fail(
+            "NEST_CONSOLE_INSTALL_REF must be main or a release tag such as v0.1.0a5; "
+            f"got {install_ref!r}"
+        )
     if len(reader.problems) > before:
         return ConsoleConnectConfig()
-    return ConsoleConnectConfig(address, tls if address is not None else None, hosted)
+    return ConsoleConnectConfig(
+        address, tls if address is not None else None, hosted, install_ref=install_ref
+    )
+
+
+_INSTALL_REF = re.compile(r"main|v\d{1,4}\.\d{1,4}\.\d{1,4}(?:(?:a|b|rc)\d{1,4})?")
+"""`NEST_CONSOLE_INSTALL_REF`: `main` or a release tag. Nothing else can reach the
+copied install command."""
 
 
 def load_database_config(environ: Mapping[str, str] | None = None) -> DatabaseConfig:
@@ -3141,6 +3337,15 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
         if ca_file and not tls:
             reader.fail("NEST_CONTROLLER_TLS_CA_FILE is set but NEST_CONTROLLER_TLS is false")
         profile = "custom" if reader.get("NEST_CONTROLLER_ADDRESS") is not None else "local"
+        if address_is_valid and _same_address(address, HOSTED_CONTROLLER_ADDRESS):
+            address_is_valid = False
+            reader.fail(
+                f"NEST_CONTROLLER_ADDRESS {address} is retired: nest.cerulean.works is now "
+                "the hosted Web Console origin, not a gRPC endpoint, and Nest never sends a "
+                "session there in plaintext. Use NEST_PROFILE=hosted (verified TLS), or on "
+                f"the Tailnet {RELEASE_TAILNET_ADDRESS} (Release) or {MAIN_TAILNET_ADDRESS} "
+                "(Main) with NEST_CONTROLLER_TLS=false and that deployment's NEST_AUTH_URL"
+            )
         if address_is_valid and is_hosted_gateway(address):
             # The hosted gateway by name: the hosted profile's transport rules hold.
             if not tls:
@@ -3159,7 +3364,16 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
         explicit = reader.get("NEST_AUTH_URL")
         if explicit:
             try:
-                if normalize_auth_url(explicit) != hosted.auth_url:
+                normalized = normalize_auth_url(explicit)
+                other = hosted_deployment(origin=normalized)
+                if other is not None and normalized != hosted.auth_url:
+                    reader.fail(
+                        f"NEST_AUTH_URL {normalized} signs in to the {other.name} deployment, "
+                        "which has its own database; Cerulean-hosted Nest's profile sends only "
+                        f"the session of {hosted.auth_url}. Unset NEST_AUTH_URL and run "
+                        "`nest login` again"
+                    )
+                elif normalized != hosted.auth_url:
                     reader.fail(
                         f"The hosted Controller accepts only sessions from {hosted.auth_url}; "
                         "unset NEST_AUTH_URL, or name your own Controller with "
@@ -3177,10 +3391,10 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
         auth_url, source = resolve_auth_url(
             reader, hosted=address_is_valid and is_hosted_controller(address)
         )
-        if address_is_valid and auth_url == HOSTED_AUTH_URL:
-            _require_hosted_session_binding(reader, address, tls)
+        if address_is_valid and auth_url in HOSTED_SESSION_ORIGINS:
+            _require_hosted_session_binding(reader, address, tls, auth_url)
     if reader.get("NEST_HOSTED_SESSION_ADDRESS") is not None and (
-        profile == "hosted" or auth_url != HOSTED_AUTH_URL
+        profile == "hosted" or auth_url not in HOSTED_SESSION_ORIGINS
     ):
         reader.fail(
             "NEST_HOSTED_SESSION_ADDRESS applies only to a custom NEST_CONTROLLER_ADDRESS "
@@ -3237,24 +3451,44 @@ def _same_address(address: str, expected: str) -> bool:
     return host.lower().removesuffix(".") == expected_host and port == expected_port
 
 
-def _require_hosted_session_binding(reader: _Reader, address: str, tls: bool) -> None:
+def _require_hosted_session_binding(
+    reader: _Reader, address: str, tls: bool, auth_url: str = HOSTED_AUTH_URL
+) -> None:
     """
-    Fails unless the hosted session may go to `address`. The hosted session is a
-    credential for Cerulean-hosted Nest, so an explicit `NEST_AUTH_URL` naming the
-    hosted issuer is not enough: a leftover setting would otherwise hand it to any
-    custom Controller. It goes to a hosted Controller (see
-    [`config.is_hosted_controller`]), one of [`config.HOSTED_CONTROLLER_ALIASES`], or
-    an address the user names again in `NEST_HOSTED_SESSION_ADDRESS`, such as a
-    staging gateway, and then only over TLS. Checked before any credential is read.
+    Fails unless the hosted session may go to `address`. A hosted session is a
+    credential for one Cerulean-hosted deployment, so an explicit `NEST_AUTH_URL`
+    naming a hosted sign-in origin ([`config.HOSTED_SESSION_ORIGINS`]) is not enough:
+    a leftover setting would otherwise hand it to any custom Controller, or to the
+    other deployment's. It goes to its own deployment's Tailnet names or, over TLS,
+    gateways ([`config.HOSTED_DEPLOYMENTS`]), never to the other deployment's, or to
+    an unlisted address the user names again in `NEST_HOSTED_SESSION_ADDRESS`, such
+    as a staging gateway, and then only over TLS. Checked before any credential is
+    read.
     """
-    if is_hosted_controller(address) or any(
-        _same_address(address, alias) for alias in HOSTED_CONTROLLER_ALIASES
-    ):
+    refusal = hosted_session_refusal(auth_url, address, tls)
+    if refusal is None:
+        return
+    if refusal == "plaintext":
+        reader.fail(
+            f"The hosted session is never sent in plaintext; set NEST_CONTROLLER_TLS=true "
+            f"for {address}"
+        )
+        return
+    if refusal == "cross":
+        owner = hosted_deployment(address=address)
+        own = hosted_deployment(origin=auth_url)
+        assert owner is not None and own is not None
+        reader.fail(
+            f"{address} is the {owner.name} deployment's Controller, which has its own "
+            f"database and never accepts {own.name} sessions from NEST_AUTH_URL={auth_url}. "
+            f"Set NEST_AUTH_URL to {' or '.join(owner.origins)} (the {owner.name} "
+            "deployment's sign-in origins) and run `nest login` for it"
+        )
         return
     bound = reader.get("NEST_HOSTED_SESSION_ADDRESS")
     if bound is None:
         reader.fail(
-            f"NEST_AUTH_URL={HOSTED_AUTH_URL} sends the hosted Nest session, which only "
+            f"NEST_AUTH_URL={auth_url} sends the hosted Nest session, which only "
             f"Cerulean-hosted Controllers may receive, and {address} is not one. Unset "
             "NEST_AUTH_URL (or set your own Nest's sign-in origin) to call this Controller "
             "without it, or, if this is a hosted staging gateway you trust with it, set "
@@ -3274,10 +3508,13 @@ def _require_hosted_session_binding(reader: _Reader, address: str, tls: bool) ->
 
 
 def is_hosted_controller(address: str) -> bool:
-    """Whether `address` (`host:port`) names a Cerulean-hosted Controller: the
-    Tailnet [`config.HOSTED_CONTROLLER_ADDRESS`] or the public gateway of
-    [`config.HostedProfile`]. Only those receive the hosted session."""
-    return _same_address(address, HOSTED_CONTROLLER_ADDRESS) or is_hosted_gateway(address)
+    """Whether `address` (`host:port`) names the Cerulean-hosted Controller that
+    receives the hosted session without `NEST_AUTH_URL`: the public gateway of
+    [`config.HostedProfile`], over verified TLS. The retired
+    [`config.HOSTED_CONTROLLER_ADDRESS`] is not one (the SDK refuses it), and the
+    Tailnet [`config.HOSTED_CONTROLLER_ALIASES`] receive it only when `NEST_AUTH_URL`
+    names a hosted sign-in origin."""
+    return is_hosted_gateway(address)
 
 
 def resolve_auth_url(

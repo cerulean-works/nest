@@ -254,6 +254,15 @@ that failed, such as `check=ExpiredSignatureError`.
   POST from a `no-referrer` page, and those routes refuse a missing or `null`
   `Origin`. `same-origin` still sends no referrer to any other site.
 
+## Change the sign-in origin
+
+The sign-in origin is the origin of `NEST_GOOGLE_REDIRECT_URL`: Console, CLI
+approval and invitation pages are served there, and cookies are host-only for it.
+To move to a new origin while still answering the old one for a while, set
+`NEST_AUTH_LEGACY_ORIGINS`. Follow [Move the sign-in origin](origin-migration),
+which also covers the Google redirect URIs, Dokploy domains and rollback. `GET /`
+redirects to the Console.
+
 ## Rotate the client secret
 
 `NEST_GOOGLE_CLIENT_SECRET_FILE` is re-read for every code exchange. Add a new
