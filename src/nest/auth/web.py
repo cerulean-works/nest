@@ -497,80 +497,106 @@ class _Handler(BaseHTTPRequestHandler):
                 "sign in again.",
             )
 
-    def _legacy_get(self, path: str) -> bool:
+    def _legacy_get(self, path: str):
         """
-        Handles a `GET` on a legacy origin. Returns `False` for routes served as on
-        the canonical origin: those that carry no browser cookie.
+        The handler of a `GET` on a legacy origin, or `None` for routes served as on
+        the canonical origin: those that carry no browser cookie. The choice is made
+        from the path and headers alone, before anything that could raise, and a
+        chosen handler owns the request: an error in it is answered once and never
+        falls through to the canonical routes.
         """
         if path == "/" or _is_console(path) or path == INVITATION_PAGE_PATH:
             # An invitation token travels in the fragment, which the browser keeps.
-            self._to_canonical(path if path != "/" else CONSOLE_PATH)
-        elif path == CLI_APPROVE_PATH:
-            code = normalize_user_code(self._query_value("code"))
-            self._to_canonical(path, f"code={quote(format_user_code(code))}" if code else "")
-        elif path == LOGIN_PATH:
-            code = normalize_user_code(self._query_value("cli_code"))
-            follow = self._query_value("next")
-            if code is not None:
-                query = f"cli_code={quote(format_user_code(code))}"
-            elif follow in ("invitation", "console"):
-                query = f"next={follow}"
-            else:
-                query = ""
-            self._to_canonical(path, query)
-        elif path == self.app.callback_path:
-            # Never forwarded: its code and state belong to a sign-in started here,
-            # bound to this origin's cookie. The user signs in again.
-            self._set_cookies.append(
-                _cookie(
-                    SIGN_IN_COOKIE,
-                    "",
-                    path=self.app.callback_path,
-                    max_age=0,
-                    secure=self.app.secure,
-                )
-            )
-            logger.info("Legacy origin request path=%s action=refused", path[:200])
-            self._page(
-                HTTPStatus.GONE,
-                "Sign in again",
-                f"Nest now signs in at {self.app.origin}. Start the sign-in again there.",
-                retry=True,
-            )
-        elif path == SESSION_PATH or (_is_api(path) and self.headers.get("Authorization") is None):
-            self._legacy_refused(path)
-        else:
-            return False
-        return True
+            return lambda: self._to_canonical(path if path != "/" else CONSOLE_PATH)
+        if path == CLI_APPROVE_PATH:
+            return self._legacy_approve_redirect
+        if path == LOGIN_PATH:
+            return self._legacy_login_redirect
+        if path == self.app.callback_path:
+            return self._legacy_callback
+        if path == SESSION_PATH or (_is_api(path) and self.headers.get("Authorization") is None):
+            return lambda: self._legacy_refused(path)
+        return None
 
-    def _legacy_post(self, path: str) -> bool:
-        """Handles a `POST` on a legacy origin, like [`_legacy_get`]."""
+    def _legacy_query(self, name: str) -> str | None:
+        """A query value, or `None` when the query cannot be read (such as too many
+        fields): on a legacy origin that only drops the value from the redirect."""
+        try:
+            return self._query_value(name)
+        except ValueError:
+            return None
+
+    def _legacy_approve_redirect(self):
+        code = normalize_user_code(self._legacy_query("code"))
+        self._to_canonical(
+            CLI_APPROVE_PATH, f"code={quote(format_user_code(code))}" if code else ""
+        )
+
+    def _legacy_login_redirect(self):
+        code = normalize_user_code(self._legacy_query("cli_code"))
+        follow = self._legacy_query("next")
+        if code is not None:
+            query = f"cli_code={quote(format_user_code(code))}"
+        elif follow in ("invitation", "console"):
+            query = f"next={follow}"
+        else:
+            query = ""
+        self._to_canonical(LOGIN_PATH, query)
+
+    def _legacy_callback(self):
+        # Never forwarded: its code and state belong to a sign-in started here,
+        # bound to this origin's cookie. The user signs in again.
+        path = self.app.callback_path
+        self._set_cookies.append(
+            _cookie(
+                SIGN_IN_COOKIE,
+                "",
+                path=self.app.callback_path,
+                max_age=0,
+                secure=self.app.secure,
+            )
+        )
+        logger.info("Legacy origin request path=%s action=refused", path[:200])
+        self._page(
+            HTTPStatus.GONE,
+            "Sign in again",
+            f"Nest now signs in at {self.app.origin}. Start the sign-in again there.",
+            retry=True,
+        )
+
+    def _legacy_post(self, path: str):
+        """The handler of a `POST` on a legacy origin, or `None`, like
+        [`_legacy_get`]: chosen before anything runs, and never falls through."""
         if path == LOGOUT_PATH:
-            # Signing out still revokes the session this origin's cookies hold.
-            if self._same_origin(expected=self._legacy_origin()):
-                self._logout()
-        elif path == REFRESH_PATH:
-            # Never extended here: its cookies are cleared and the user signs in again.
-            self._clear_session_cookies()
-            self._legacy_refused(path)
-        elif path in (CLI_APPROVE_PATH, INVITATION_PAGE_PATH) or (
+            expected = self._legacy_origin()
+
+            def logout():
+                # Signing out still revokes the session this origin's cookies hold.
+                if self._same_origin(expected=expected):
+                    self._logout()
+
+            return logout
+        if path == REFRESH_PATH:
+
+            def refresh():
+                # Never extended here: its cookies are cleared, the user signs in again.
+                self._clear_session_cookies()
+                self._legacy_refused(path)
+
+            return refresh
+        if path in (CLI_APPROVE_PATH, INVITATION_PAGE_PATH) or (
             _is_api(path) and self.headers.get("Authorization") is None
         ):
-            self._legacy_refused(path)
-        else:
-            return False
-        return True
+            return lambda: self._legacy_refused(path)
+        return None
 
     def do_GET(self):
         path = urlsplit(self.path).path
         if self.app.legacy_hosts and self._legacy_origin() is not None:
-            handled = [False]
-
-            def legacy():
-                handled[0] = self._legacy_get(path)
-
-            self._dispatch(legacy)
-            if handled[0]:
+            handler = self._legacy_get(path)
+            if handler is not None:
+                # The legacy handler owns the request, errors included.
+                self._dispatch(handler)
                 return
         if path == "/":
             self._dispatch(
@@ -606,13 +632,10 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlsplit(self.path).path
         if self.app.legacy_hosts and self._legacy_origin() is not None:
-            handled = [False]
-
-            def legacy():
-                handled[0] = self._legacy_post(path)
-
-            self._dispatch(legacy)
-            if handled[0]:
+            handler = self._legacy_post(path)
+            if handler is not None:
+                # The legacy handler owns the request, errors included.
+                self._dispatch(handler)
                 return
         if path == REFRESH_PATH:
             self._dispatch(lambda: self._same_origin() and self._refresh())

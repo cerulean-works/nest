@@ -17,6 +17,7 @@ and the retired plaintext address) is in `test_hosted_defaults.py` and
 import io
 import json
 import os
+import socket
 import unittest
 import urllib.error
 import urllib.request
@@ -208,6 +209,52 @@ class LegacyOriginTests(_ConsoleBase):
         self.assertTrue(
             json.loads(text)["verification_uri_complete"].startswith(self.base + "/auth/cli/")
         )
+
+    def raw(self, request: str) -> bytes:
+        """Sends one raw request to the legacy host and reads until the server closes."""
+        host, port = self.base.removeprefix("http://").split(":")
+        with socket.create_connection((host, int(port)), timeout=10) as sock:
+            sock.sendall(request.encode())
+            chunks = []
+            while chunk := sock.recv(65536):
+                chunks.append(chunk)
+        return b"".join(chunks)
+
+    def pending_sign_ins(self) -> int:
+        row = self.conn.execute("SELECT count(*) FROM oidc_login_flows").fetchone()
+        assert row is not None
+        return row[0]
+
+    def test_an_error_in_a_legacy_handler_is_answered_once_and_never_falls_through(self):
+        # Review of #122 (P2): an exception in the legacy branch used to be
+        # answered and then routed again with canonical semantics, starting a
+        # sign-in on the legacy host. Too many query fields made it raise.
+        many = "&".join(f"f{i}=1" for i in range(25))
+        for path in (f"/auth/google/login?{many}", f"/auth/cli/approve?{many}"):
+            with self.subTest(path=path):
+                response = self.raw(
+                    f"GET {path} HTTP/1.1\r\nHost: auth.example.org\r\nConnection: close\r\n\r\n"
+                )
+                self.assertEqual(response.count(b"HTTP/1."), 1, response[:400])
+                self.assertTrue(response.startswith(b"HTTP/1.0 303"), response[:200])
+                self.assertIn(f"Location: {self.base}{path.split('?')[0]}\r\n".encode(), response)
+                self.assertNotIn(b"nest_google_signin=", response)
+        self.assertEqual(self.pending_sign_ins(), 0)
+        # A failing logout on the legacy host is one 503, not a 503 and a 403.
+        user = self.user("someone")
+        cookie = self.cookie(user)
+        server = self.http.server
+        assert server is not None
+        identities = type(server.sign_in.identities)
+        with mock.patch.object(identities, "revoke_session", side_effect=DatabaseError("down")):
+            response = self.raw(
+                "POST /auth/session/logout HTTP/1.1\r\nHost: auth.example.org\r\n"
+                f"Origin: {LEGACY}\r\nSec-Fetch-Site: same-origin\r\nCookie: {cookie}\r\n"
+                "Content-Type: application/json\r\nContent-Length: 2\r\n"
+                "Connection: close\r\n\r\n{}"
+            )
+        self.assertEqual(response.count(b"HTTP/1."), 1, response[:400])
+        self.assertTrue(response.startswith(b"HTTP/1.0 503"), response[:200])
 
     def test_other_hosts_are_served_as_before_and_redirects_stay_on_our_origin(self):
         # A Host that is not listed (a health check, a local proxy) is unchanged.
