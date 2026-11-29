@@ -153,10 +153,14 @@ from .cli import (
 from .console import (
     CONSOLE_HEADERS,
     CONSOLE_INDEX_PATHS,
+    IMMUTABLE,
+    LEGACY_HEADERS,
+    LEGACY_PATHS,
     PAGE_CSP,
     connect_payload,
     console_asset,
     console_page,
+    legacy_page,
 )
 from .google import SIGN_IN_TTL, GoogleSignIn, SignInError
 from .workload import WorkloadExchange, WorkloadExchangeError
@@ -384,11 +388,11 @@ class _Handler(BaseHTTPRequestHandler):
     def _send(
         self,
         status: int,
-        body: str = "",
+        body: str | bytes = "",
         headers: dict[str, str] | None = None,
         content_type: str = "text/html; charset=utf-8",
     ):
-        data = body.encode()
+        data = body if isinstance(body, bytes) else body.encode()
         self.send_response(status)
         for name, value in {**_SECURITY_HEADERS, **(headers or {})}.items():
             self.send_header(name, value)
@@ -795,17 +799,25 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _console(self, path: str):
         """The Console page and its static files: no session needed to load them."""
+        # The privileged UI is shown only where the G03 management API is served.
+        available = getattr(self.app, "admin", None) is not None
         if path in CONSOLE_INDEX_PATHS:
-            # The privileged UI is shown only where the G03 management API is served.
-            available = getattr(self.app, "admin", None) is not None
             self._send(HTTPStatus.OK, console_page(privileged_api=available), CONSOLE_HEADERS)
+            return
+        if path in LEGACY_PATHS:
+            self._send(HTTPStatus.OK, legacy_page(privileged_api=available), LEGACY_HEADERS)
             return
         asset = console_asset(path[len(CONSOLE_PATH) + 1 :])
         if asset is None:
             self._fail(HTTPStatus.NOT_FOUND, "Not found", "There is nothing here.")
             return
-        content, content_type = asset
-        self._send(HTTPStatus.OK, content, CONSOLE_HEADERS, content_type=content_type)
+        headers = {**CONSOLE_HEADERS, "Cache-Control": IMMUTABLE} if asset.immutable else None
+        self._send(
+            HTTPStatus.OK,
+            asset.content,
+            headers or CONSOLE_HEADERS,
+            content_type=asset.content_type,
+        )
 
     # CLI sign-in: the browser's approval page --------------------------------
 

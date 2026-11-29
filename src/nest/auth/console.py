@@ -1,25 +1,33 @@
 """
 The browser Management Console (G02a), served same-origin by the auth listener.
 
-The Console is a static page and one script, with no build step and no third-party
-code. It holds no secret of its own: it calls the same JSON routes as the CLI
-(`/auth/session*`, `/api/projects`, `/api/invitations` and, when the server has
-it, `/api/admin`) with the browser's `HttpOnly` session cookies, and every
-authorization decision stays on the server. Its pages render only the actions a
-caller's role allows, but a refused request is always answered by the server.
+The Console is a SvelteKit app built ahead of time (`console/` at the repository root) into
+`console_assets/app/`: one page and its hashed files, with no Node at run time. It holds no
+secret of its own: it calls the same JSON routes as the CLI (`/auth/session*`,
+`/api/projects`, `/api/invitations` and, when the server has it, `/api/admin`) with the
+browser's `HttpOnly` session cookies, and every authorization decision stays on the server.
+Its pages render only the actions a caller's role allows, but a refused request is always
+answered by the server.
+
+While the redesign ports its pages, the previous Console (one page and one script, no build
+step) stays at `/console/legacy`, and the new pages link to it.
 
 | Route | Serves |
 | --- | --- |
 | `GET /console` | The Console page |
-| `GET /console/console.js`, `/console/console.css` | Its script and stylesheet |
+| `GET /console/_app/...` | Its script, stylesheet and fonts (hashed, cached for good) |
+| `GET /console/legacy` | The previous Console page |
+| `GET /console/console.js`, `/console/console.css` | The previous Console's script and stylesheet |
 | `GET /console/nest-mark.svg` | The Nest mark |
 | `GET /api/connect` | Connection profiles and the caller's Project eligibility (G02c) |
 
-Its Content Security Policy admits only the listener's own script, stylesheet
-and JSON routes (`'self'`), so no inline script, no framing and no cross-origin
-request; the other routes keep their own stricter policy. The sign-in, CLI
-approval and invitation pages share the stylesheet (and nothing else) so every
-browser page looks and behaves alike.
+Its Content Security Policy admits only the listener's own scripts, stylesheets, fonts and
+JSON routes (`'self'`) plus, by their hashes, the page's two inline scripts (the theme, set
+before the first paint, and SvelteKit's start) and the one fixed `style` attribute in its
+templates (SvelteKit's route announcer), so no other inline script or style, no framing and
+no cross-origin request; the other routes keep their own stricter policy. The sign-in, CLI
+approval and invitation pages share the previous Console's stylesheet (and nothing else) so
+every browser page looks and behaves alike.
 
 The *Connect to Project* commands are built here, on the server, from the
 operator's [`config.ConsoleConnectConfig`] and this listener's own origin, every
@@ -29,9 +37,14 @@ is a UUID; no name, label or other free text ever enters a command.
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import re
 import shlex
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from importlib.resources import files
+from importlib.resources.abc import Traversable
+from typing import NamedTuple
 
 from .. import config as _config
 from ..config import (
@@ -48,28 +61,98 @@ __all__ = [
     "CONSOLE_HEADERS",
     "CONSOLE_INDEX_PATHS",
     "INSTALL_COMMAND",
+    "LEGACY_CSP",
+    "LEGACY_HEADERS",
+    "LEGACY_PATHS",
     "PAGE_CSP",
+    "ConsoleAsset",
     "connect_payload",
     "connection_profiles",
     "console_asset",
     "console_page",
+    "legacy_page",
 ]
 
 CONSOLE_INDEX_PATHS = (CONSOLE_PATH, CONSOLE_PATH + "/")
 """Paths that serve the Console page."""
+
+LEGACY_PATHS = (CONSOLE_PATH + "/legacy", CONSOLE_PATH + "/legacy/")
+"""Paths that serve the previous Console page, until the redesign has ported its pages."""
 
 CONSOLE_ASSETS = {
     "console.js": "text/javascript; charset=utf-8",
     "console.css": "text/css; charset=utf-8",
     "nest-mark.svg": "image/svg+xml",
 }
-"""The Console's static files under `CONSOLE_PATH/`, with their content types."""
+"""The previous Console's static files under `CONSOLE_PATH/`, with their content types. The
+listener's own pages use the stylesheet and the mark."""
+
+_PACKAGE = files(__package__).joinpath("console_assets")
+_APP = _PACKAGE.joinpath("app")
+
+_TYPES = {
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json",
+    ".woff2": "font/woff2",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+}
+
+
+def _walk(folder: Traversable, prefix: str) -> Iterator[tuple[str, Traversable]]:
+    for entry in folder.iterdir():
+        if entry.is_dir():
+            yield from _walk(entry, f"{prefix}{entry.name}/")
+        else:
+            yield f"{prefix}{entry.name}", entry
+
+
+_APP_FILES = {
+    name: entry
+    for name, entry in _walk(_APP.joinpath("_app"), "_app/")
+    if entry.name[entry.name.rfind(".") :] in _TYPES
+}
+"""The built app's files, by their path under `CONSOLE_PATH/`; nothing else is served."""
+
+_INDEX = _APP.joinpath("index.html").read_text(encoding="utf-8")
+
+
+def _source(text: str) -> str:
+    """The CSP source that admits exactly `text` inline: `'sha256-...'`."""
+    return f"'sha256-{base64.b64encode(hashlib.sha256(text.encode()).digest()).decode()}'"
+
+
+_SCRIPTS = re.findall(r"<script>(.*?)</script>", _INDEX, flags=re.DOTALL)
+"""The page's inline scripts: the theme, applied before the first paint, and SvelteKit's start."""
+
+_STYLE_ATTRIBUTES = sorted(
+    {
+        value
+        for name, entry in _APP_FILES.items()
+        if name.endswith(".js")
+        for value in re.findall(r'style="([^"]*)"', entry.read_text(encoding="utf-8"))
+    }
+)
+"""The fixed `style` attributes in the app's templates: SvelteKit's visually hidden route
+announcer. Styles the app sets while it runs go through the CSSOM, which the CSP allows."""
 
 CONSOLE_CSP = (
+    "default-src 'none'; script-src 'self' "
+    + " ".join(_source(script) for script in _SCRIPTS)
+    + "; style-src 'self'; style-src-attr 'unsafe-hashes' "
+    + " ".join(_source(value) for value in _STYLE_ATTRIBUTES)
+    + "; font-src 'self'; connect-src 'self'; img-src 'self'; "
+    "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+)
+"""The Console page's Content Security Policy: same-origin script, style, font and fetch, and
+the page's own inline scripts and fixed style attributes by their hashes."""
+
+LEGACY_CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
     "img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 )
-"""The Console page's Content Security Policy: same-origin script, style and fetch only."""
+"""The previous Console's Content Security Policy: same-origin script, style and fetch only."""
 
 PAGE_CSP = (
     "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; "
@@ -94,8 +177,7 @@ _SETUP_COMMANDS = (
     ("Check the sign-in", "uv run nest auth status --check"),
 )
 
-CONSOLE_HEADERS = {
-    "Content-Security-Policy": CONSOLE_CSP,
+_HEADERS = {
     # A same-origin fetch POST from a `no-referrer` page carries `Origin: null`,
     # which the API's same-origin check refuses. `same-origin` still sends no
     # referrer to any other site.
@@ -104,13 +186,24 @@ CONSOLE_HEADERS = {
     "Cross-Origin-Resource-Policy": "same-origin",
     "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=()",
 }
+
+CONSOLE_HEADERS = {"Content-Security-Policy": CONSOLE_CSP, **_HEADERS}
 """Headers added to the Console's responses, over the listener's security headers."""
 
-_PACKAGE = files(__package__).joinpath("console_assets")
+LEGACY_HEADERS = {"Content-Security-Policy": LEGACY_CSP, **_HEADERS}
+"""Headers added to the previous Console's page, over the listener's security headers."""
+
+IMMUTABLE = "public, max-age=31536000, immutable"
+"""The cache policy of the built app's hashed files: a change gives a file a new name."""
 
 
-def _read(name: str) -> str:
-    return _PACKAGE.joinpath(name).read_text(encoding="utf-8")
+class ConsoleAsset(NamedTuple):
+    """A static Console file."""
+
+    content: bytes
+    content_type: str
+    immutable: bool
+    """Named by its content's hash, so a browser may keep it for good."""
 
 
 def console_page(*, privileged_api: bool) -> str:
@@ -123,16 +216,29 @@ def console_page(*, privileged_api: bool) -> str:
             feature at all; with it, the Console still asks the server whether the
             caller is a platform admin before showing one.
     """
-    state = "available" if privileged_api else "unavailable"
-    return _read("index.html").replace("{privileged_api}", state)
+    return _INDEX.replace("{privileged_api}", _privileged(privileged_api), 1)
 
 
-def console_asset(name: str) -> tuple[str, str] | None:
-    """A static Console file as `(content, content type)`, or `None` if there is none."""
+def legacy_page(*, privileged_api: bool) -> str:
+    """The previous Console page; `privileged_api` as for [`console_page`]."""
+    page = _PACKAGE.joinpath("legacy.html").read_text(encoding="utf-8")
+    return page.replace("{privileged_api}", _privileged(privileged_api))
+
+
+def _privileged(available: bool) -> str:
+    return "available" if available else "unavailable"
+
+
+def console_asset(name: str) -> ConsoleAsset | None:
+    """A static Console file by its path under `CONSOLE_PATH/`, or `None` if there is none."""
+    entry = _APP_FILES.get(name)
+    if entry is not None:
+        kind = _TYPES[entry.name[entry.name.rfind(".") :]]
+        return ConsoleAsset(entry.read_bytes(), kind, name.startswith("_app/immutable/"))
     content_type = CONSOLE_ASSETS.get(name)
     if content_type is None:
         return None
-    return _read(name), content_type
+    return ConsoleAsset(_PACKAGE.joinpath(name).read_bytes(), content_type, False)
 
 
 def _exports(settings: Iterable[tuple[str, str]]) -> list[str]:
