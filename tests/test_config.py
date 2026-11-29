@@ -293,7 +293,7 @@ class ValidationTests(unittest.TestCase):
                 load_client_config(bad)
 
     def test_non_loopback_client_requires_an_explicit_tls_choice(self):
-        settings = {"NEST_CONTROLLER_ADDRESS": "nest.cerulean.works:50051"}
+        settings = {"NEST_CONTROLLER_ADDRESS": "controller.example.edu:50051"}
         for override in ({}, {"NEST_CONTROLLER_TLS": " "}):
             with (
                 self.subTest(override=override),

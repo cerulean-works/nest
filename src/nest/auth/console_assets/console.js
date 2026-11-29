@@ -878,7 +878,8 @@
             ? callout('ok', h('p', { text: `${labelOf(project)} can run on this Controller.` }))
             : null,
       );
-      const exports = profile ? profile.exports : [info.auth_export];
+      // No export at all where the sign-in origin is already the CLI's default.
+      const exports = (profile ? profile.exports : [info.auth_export]).filter(Boolean);
       const pid = project && UUID_RE.test(project.id) ? project.id.toLowerCase() : null;
       // Runnable commands only for a Project the server says can run here: otherwise
       // the SDK could pick another Project (saved, exported or the only eligible one).

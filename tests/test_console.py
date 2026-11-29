@@ -1165,7 +1165,11 @@ class ConnectProfileTests(unittest.TestCase):
         connect = ConsoleConnectConfig(
             "nest-controller.tail8e5ba1.ts.net:50051", False, hosted_profile="pilot"
         )
-        private, hosted = connection_profiles(connect, HOSTED_AUTH_URL)
+        # Offered to a caller the operator approved for the pilot (default deny).
+        self.assertEqual(
+            [p["id"] for p in connection_profiles(connect, HOSTED_AUTH_URL)], ["private"]
+        )
+        private, hosted = connection_profiles(connect, HOSTED_AUTH_URL, pilot_approved=True)
         self.assertEqual(private["id"], "private")  # the existing Tailnet path first
         self.assertEqual(
             (hosted["status"], hosted["exports"]), ("pilot", ["export NEST_PROFILE=hosted"])

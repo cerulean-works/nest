@@ -222,7 +222,7 @@ class CredentialStoreTests(unittest.TestCase):
                 nest_cli.main(["logout", "--local", "--url", "https://nest.example.com"]), 0
             )
         self.assertIn("--url must be an https:// URL", err.getvalue())
-        self.assertIn("Not signed in to https://auth.nest.cerulean.works", out.getvalue())
+        self.assertIn("Not signed in to https://nest.cerulean.works.", out.getvalue())
         self.assertIn("Not signed in to https://nest.example.com", out.getvalue())
 
     def test_no_command_takes_a_secret_argument(self):
