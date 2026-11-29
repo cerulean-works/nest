@@ -755,8 +755,16 @@ class ShellBrowserTests(_BrowserBase):
         self.page.get_by_role("heading", name="Members", level=1).wait_for()
         pages = self.page.get_by_role("group", name="Project pages")
         self.assertEqual(pages.get_by_role("link").all_inner_texts(), ["Members"])
-        # Without the privileged API there is no Platform section.
+        # Not a platform administrator: no Platform section.
         self.assertEqual(self.page.get_by_text("Platform", exact=True).count(), 0)
+        # Opened by address, the pages the sidebar hides say so and lead nowhere.
+        old = self.page.get_by_role("link", name="Open it in the old Console")
+        self.page.goto(f"{self.base}/console#/projects/{pid}/invitations")
+        self.page.get_by_text("Only the Project’s Owner and Admins can see this.").wait_for()
+        self.assertEqual(old.count(), 0)
+        self.page.goto(f"{self.base}/console#/admin/users")
+        self.page.get_by_role("heading", name="Administration not available", level=1).wait_for()
+        self.assertEqual(old.count(), 0)
         self.assert_clean()
 
     def test_theme_and_sidebar_are_remembered(self):

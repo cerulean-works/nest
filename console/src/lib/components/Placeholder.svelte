@@ -5,11 +5,14 @@
 	interface Props {
 		title: string;
 		trail?: Crumb[];
-		/** The same view in the old Console: its hash route, such as `#/projects/<id>`. */
-		legacy: string;
+		/** The same view in the old Console: its hash route, such as `#/projects/<id>`. None
+		 * where the caller may not open it. */
+		legacy: string | null;
+		/** The line under the title. */
+		lead?: string;
 	}
 
-	let { title, trail = [], legacy }: Props = $props();
+	let { title, trail = [], legacy, lead = 'Moves here in stage 2.' }: Props = $props();
 </script>
 
 <!-- A page the redesign has not ported yet (stage 2): the real header, and a way to the same
@@ -22,20 +25,22 @@
 				{title}
 			</h2>
 			<p class="mx-auto mt-2 max-w-[30rem] text-[14px] leading-[1.45] text-muted-foreground">
-				Moves here in stage 2.
+				{lead}
 			</p>
-			<div class="mt-6 text-[13px]">
-				<!-- Outside this app: a full page load of the old Console. -->
-				<!-- eslint-disable svelte/no-navigation-without-resolve -->
-				<a
-					href="/console/legacy{legacy}"
-					data-sveltekit-reload
-					class="inline-flex items-center gap-1 rounded-sm text-link underline-offset-3 outline-none hover:underline focus-visible:ring-3 focus-visible:ring-ring/50"
-				>
-					Open it in the old Console <ArrowUpRightIcon class="size-3.5" aria-hidden="true" />
-				</a>
-				<!-- eslint-enable svelte/no-navigation-without-resolve -->
-			</div>
+			{#if legacy}
+				<div class="mt-6 text-[13px]">
+					<!-- Outside this app: a full page load of the old Console. -->
+					<!-- eslint-disable svelte/no-navigation-without-resolve -->
+					<a
+						href="/console/legacy{legacy}"
+						data-sveltekit-reload
+						class="inline-flex items-center gap-1 rounded-sm text-link underline-offset-3 outline-none hover:underline focus-visible:ring-3 focus-visible:ring-ring/50"
+					>
+						Open it in the old Console <ArrowUpRightIcon class="size-3.5" aria-hidden="true" />
+					</a>
+					<!-- eslint-enable svelte/no-navigation-without-resolve -->
+				</div>
+			{/if}
 		</div>
 	</div>
 </main>

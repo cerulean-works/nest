@@ -18,6 +18,7 @@
 	function remember() {
 		try {
 			if (location.hash.startsWith('#/')) sessionStorage.setItem(RETURN_KEY, location.hash);
+			else sessionStorage.removeItem(RETURN_KEY);
 		} catch {
 			// Storage refused (private browsing): sign-in lands on Home.
 		}
