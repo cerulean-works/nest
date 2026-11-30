@@ -148,7 +148,7 @@ dc() { "${compose[@]}" "$@"; }
 tar -C "$fixture/pair" -cf - fullchain.pem privkey.pem \
   | dc exec -T grpc-certificate-publisher sh -euc '
       umask 077; d=$(mktemp -d); trap "rm -rf \"$d\"" EXIT
-      tar -C "$d" -xf -
+      tar --no-same-owner --no-same-permissions -C "$d" -xf -
       /bin/sh /opt/nest-grpc/publish-certificate.sh --publish "$d"' 2> "$fixture/publish.txt" \
     || { cat "$fixture/publish.txt"; fail "the documented --publish command failed"; }
 cat "$fixture/publish.txt"

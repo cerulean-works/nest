@@ -464,13 +464,14 @@ An operator-supplied pair (`./pair/fullchain.pem` and `./pair/privkey.pem`). The
 publisher's root filesystem is read-only and its `/tmp` is a tmpfs, which
 `docker cp` cannot write to. Stream the pair in through `exec` instead. It lands in
 a private directory on the tmpfs, is published (or refused, with the reason), and
-the copy is removed in either case:
+the copy is removed in either case. The publisher holds no `CAP_FOWNER`, so `tar`
+must not restore the archive's owner and modes:
 
 ```bash
 tar -C ./pair -cf - fullchain.pem privkey.pem \
   | dc exec -T grpc-certificate-publisher sh -euc '
       umask 077; d=$(mktemp -d); trap "rm -rf \"$d\"" EXIT
-      tar -C "$d" -xf -
+      tar --no-same-owner --no-same-permissions -C "$d" -xf -
       /bin/sh /opt/nest-grpc/publish-certificate.sh --publish "$d"'
 ```
 
