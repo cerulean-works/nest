@@ -14,13 +14,16 @@ recorded job and keeps the reservation until Slurm reports the job finished; and
 nothing is ever reported as a success, or released, from absence of evidence.
 """
 
+import dataclasses
+import os
 import sys
 import threading
 import time
+import unittest
 import uuid
 from concurrent import futures
 from datetime import timedelta
-from typing import cast
+from typing import ClassVar, cast
 from unittest import mock
 
 import cloudpickle
@@ -29,12 +32,14 @@ import psycopg
 from test_admission_limits import _LimitsBase
 from test_registry_admission import browser
 
+import nest
 from nest.admission import ChannelUnavailableError, RecoverySweeper, RegistryAdmission
 from nest.backends.slurm import SlurmBackend
-from nest.config import AdmissionLimits
+from nest.config import AdmissionLimits, ConfigError, load_controller_config
 from nest.controller import ExecutionService
 from nest.db import ExecutionRegistry
 from nest.detached import DetachedRunner, describe
+from nest.errors import ExecutionCancelledError, ExecutionUnknownError, RemoteExecutionError
 from nest.proto import execution_pb2, execution_pb2_grpc
 
 DETACHED_LIMITS = AdmissionLimits(
@@ -84,7 +89,8 @@ class _DetachedBase(_LimitsBase):
         port = server.add_insecure_port("127.0.0.1:0")
         server.start()
         self.addCleanup(server.stop, None)
-        channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+        self.address = f"127.0.0.1:{port}"
+        channel = grpc.insecure_channel(self.address)
         self.addCleanup(channel.close)
         return execution_pb2_grpc.ExecutionServiceStub(channel)
 
@@ -655,13 +661,8 @@ class AuthorizationTests(_DetachedBase):
         [row] = self.attempts()
         attempt = self.registry.get_attempt(row["id"])
         assert attempt is not None
-        mode_b = attempt.__class__(
-            **{
-                **attempt.__dict__,
-                "endpoint": attempt.endpoint.__class__(
-                    **{**attempt.endpoint.__dict__, "mode": "B"}
-                ),
-            }
+        mode_b = dataclasses.replace(
+            attempt, endpoint=dataclasses.replace(attempt.endpoint, mode="B")
         )
         with self.assertRaises(ChannelUnavailableError) as caught:
             self.admission.attempt_backend(mode_b)
@@ -718,3 +719,158 @@ class RunnerUnitTests(_DetachedBase):
         ).recover(timedelta(hours=1))
         self.assertEqual(self.status(accepted.execution_id).state, "FAILED")
         self.assertEqual(self.held(), [])
+
+
+class SdkTests(_DetachedBase):
+    """The public SDK: `.submit()`, `ExecutionHandle` and `get_execution`."""
+
+    def setUp(self):
+        super().setUp()
+        session = mock.Mock(access_token=self.token_member, user_id=str(self.member))
+        for patcher in (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "NEST_CONTROLLER_ADDRESS": self.address,
+                    "NEST_PROJECT_ID": str(self.project),
+                    "NEST_RPC_TIMEOUT": "60",
+                },
+            ),
+            mock.patch("nest.client._session", return_value=session),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_submit_status_result_and_reattach(self):
+        handle = nest.remote(cpu=1)(double).submit(5)
+        self.assertEqual(handle.last_status.acknowledgement, "confirmed")
+        self.assertEqual(handle.result(timeout=30, poll_interval=0.05), 10)
+        # Another process recreates the handle from the stable ID alone.
+        again = nest.get_execution(handle.execution_id)
+        self.assertEqual(again.status().state, "SUCCEEDED")
+        self.assertEqual(again.result(timeout=5, poll_interval=0.05), 10)
+        self.assertEqual(len(self.sbatch_calls()), 1)
+
+    def test_remote_error_is_raised_like_remote(self):
+        handle = nest.remote()(explode).submit()
+        with self.assertRaises(RemoteExecutionError) as caught:
+            handle.result(timeout=30, poll_interval=0.05)
+        self.assertEqual(caught.exception.remote_type, "builtins.ValueError")
+
+    def test_cancel_and_typed_outcomes(self):
+        self.hpc.hold_jobs("PENDING")
+        handle = nest.remote()(double).submit(1)
+        self.assertEqual(handle.last_status.state, "QUEUED")
+        status = handle.cancel()
+        self.assertTrue(status.cancel_requested)
+        with self.assertRaises(ExecutionCancelledError):
+            handle.result(timeout=30, poll_interval=0.05)
+
+    def test_unknown_outcome_raises_rather_than_waiting_forever(self):
+        self.hpc.hang_ssh("sbatch --parsable", after=True)
+        handle = nest.remote()(double).submit(1)
+        # Accepted, or already unknown once sbatch's SSH timeout passed.
+        self.assertIn(handle.last_status.acknowledgement, ("accepted", "unknown"))
+        with self.assertRaises(ExecutionUnknownError):
+            handle.result(timeout=30, poll_interval=0.05)
+        self.assertEqual(len(self.sbatch_calls()), 1)
+
+    def test_lost_reply_is_retried_under_the_same_key(self):
+        original = execution_pb2_grpc.ExecutionServiceStub.__init__
+        calls = []
+
+        def flaky_init(stub, channel):
+            original(stub, channel)
+            submit = stub.SubmitExecution
+
+            def first_reply_lost(request, **kwargs):
+                response = submit(request, **kwargs)
+                calls.append(dict(kwargs["metadata"]).get("x-nest-idempotency-key"))
+                if len(calls) == 1:
+                    raise _LostReply()
+                return response
+
+            stub.SubmitExecution = first_reply_lost
+
+        with (
+            mock.patch.object(execution_pb2_grpc.ExecutionServiceStub, "__init__", flaky_init),
+            mock.patch("nest.client.time.sleep"),
+        ):
+            handle = nest.remote()(double).submit(3)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1])
+        self.assertEqual(len(self.sbatch_calls()), 1)
+        self.assertEqual(handle.result(timeout=30, poll_interval=0.05), 6)
+
+    def test_get_execution_validates_the_id(self):
+        with self.assertRaises(ValueError):
+            nest.get_execution("not-an-id")
+
+
+class _LostReply(grpc.RpcError, grpc.Call):
+    """An `UNAVAILABLE` reply lost after the Controller acted."""
+
+    def code(self):
+        return grpc.StatusCode.UNAVAILABLE
+
+    def details(self):
+        return "connection reset"
+
+    def trailing_metadata(self):
+        return ()
+
+    def initial_metadata(self):
+        return ()
+
+    def is_active(self):
+        return False
+
+    def time_remaining(self):
+        return None
+
+    def cancel(self):
+        return False
+
+    def add_callback(self, callback):
+        return False
+
+
+class DetachedConfigurationTests(unittest.TestCase):
+    BASE: ClassVar[dict[str, str]] = {
+        "NEST_EXECUTOR": "slurm",
+        "NEST_SLURM_HOST": "login",
+        "NEST_SLURM_ACCOUNT": "acct",
+        "NEST_SLURM_WORKDIR": "/w",
+        "NEST_SLURM_SSH_USER": "op",
+        "NEST_DATABASE_URL": "postgresql://nest@db.example.internal:5432/nest",
+        "NEST_CONTROLLER_BIND": "127.0.0.1:50051",
+    }
+
+    def load(self, **settings):
+        return load_controller_config({**self.BASE, **settings})
+
+    def test_disabled_by_default(self):
+        config = self.load()
+        self.assertEqual(
+            (config.detached_submissions, config.detached_workers, config.detached_queue),
+            ("disabled", 4, 16),
+        )
+        self.assertEqual(config.summary()["detached_submissions"], "disabled")
+
+    def test_enabled_needs_the_registry_and_valid_bounds(self):
+        config = self.load(
+            NEST_DETACHED_SUBMISSIONS="enabled", NEST_DETACHED_WORKERS="2", NEST_DETACHED_QUEUE="0"
+        )
+        self.assertEqual((config.detached_workers, config.detached_queue), (2, 0))
+        for settings, message in (
+            ({"NEST_DETACHED_SUBMISSIONS": "yes"}, "must be one of"),
+            ({"NEST_DETACHED_WORKERS": "0"}, "at least 1"),
+            ({"NEST_DETACHED_QUEUE": "-1"}, "at least 0"),
+            (
+                {"NEST_DETACHED_SUBMISSIONS": "enabled", "NEST_EXECUTION_REGISTRY": "legacy"},
+                "needs NEST_EXECUTION_REGISTRY=required",
+            ),
+        ):
+            with self.subTest(settings=settings), self.assertRaises(ConfigError) as caught:
+                self.load(**settings)
+            self.assertIn(message, str(caught.exception))

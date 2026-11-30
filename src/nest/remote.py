@@ -4,7 +4,8 @@ from functools import update_wrapper
 from pathlib import Path
 from typing import Any
 
-from .client import execute_remote
+from .client import execute_remote, submit_remote
+from .execution import ExecutionHandle, ExecutionStatus
 
 
 @dataclass(frozen=True)
@@ -107,6 +108,36 @@ class RemoteFunction:
             [`errors.RemoteExecutionError`]: If the worker returns a remote error record.
         """
         return execute_remote(self.func, self.resources, self.project, *args, **kwargs)
+
+    def submit(self, *args: Any, **kwargs: Any) -> ExecutionHandle:
+        """
+        Durably submits the wrapped function to the controller and returns its
+        execution handle without waiting for the computation (C03).
+
+        Returns once the Controller has registered and reserved the call, after
+        waiting a few seconds at most for Slurm to confirm its job. The job goes
+        on after this process exits; [`execution.get_execution`] recreates the
+        handle from its `execution_id`. Repeated calls submit independent jobs,
+        with no implicit order between them. `.remote()` is unchanged.
+
+        Args:
+            *args (`Any`): Positional arguments passed to the wrapped function.
+            **kwargs (`Any`): Keyword arguments passed to the wrapped function.
+
+        Returns:
+            [`execution.ExecutionHandle`]: Its `status()`, `result()` and `cancel()`.
+
+        Raises:
+            `OSError`: If project environment files cannot be read.
+            `ConnectionError`: If the controller is unavailable.
+            [`errors.InfrastructureError`]: If the Controller reports a classified
+                failure before accepting the call.
+            `grpc.RpcError`: If another RPC error occurs, such as
+                `FAILED_PRECONDITION` from a Controller that does not accept
+                detached submissions.
+        """
+        message = submit_remote(self.func, self.resources, self.project, *args, **kwargs)
+        return ExecutionHandle(message.execution_id, ExecutionStatus.from_message(message))
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """

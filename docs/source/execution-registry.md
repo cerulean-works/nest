@@ -85,6 +85,8 @@ submission idempotent for its owner and Project:
 | Submitted (`Execute`) | `ALREADY_EXISTS` |
 | Still being submitted, or outcome `unknown` | `ABORTED`; nothing is submitted |
 | Failed (including a function that raised), or reconciled as not submitted | A new attempt, in its own artifact directory |
+| Any attempt of a detached execution (`SubmitExecution`) | The execution as it stands; never another attempt |
+| An execution with a cancellation request | `FAILED_PRECONDITION` (`execution_cancelled`); never another attempt |
 | A different request | `FAILED_PRECONDITION` (`idempotency_conflict`) |
 
 Concurrent requests with one key submit at most once: the registry allows a single
@@ -106,10 +108,15 @@ attempt in flight per execution.
 | A timeout or lost status query while waiting | stays `submitted` | The classified error; the job is not cancelled |
 
 An `unknown` attempt is never resubmitted. At start, and every five minutes, the
-Controller marks `submitting` attempts older than
-`NEST_ENVIRONMENT_TIMEOUT + 4 × NEST_SSH_TIMEOUT + 5 minutes` as `unknown`
-(`error_kind` `controller_interrupted`): their Controller stopped between recording
-them and receiving a job ID.
+Controller recovers `submitting` attempts older than
+`NEST_ENVIRONMENT_TIMEOUT + 4 × NEST_SSH_TIMEOUT + 5 minutes`: their Controller
+stopped between recording them and receiving a job ID. Since migration 0023 every
+attempt passes an sbatch fence immediately before its first `sbatch`; one that
+never passed it has no Slurm job, so it is settled `failed`
+(`interrupted_before_submission`) and its reservation released. One that passed it,
+and every attempt recorded before 0023, becomes `unknown` (`error_kind`
+`controller_interrupted`). See
+[Detached execution, lifecycle and cancellation](detached-lifecycle).
 
 ## Application failures
 
@@ -232,6 +239,11 @@ reconciled, and the operator and evidence are recorded as an
 `execution.reconciled` event in the security audit log.
 
 ## Job status and cancellation
+
+`GetExecution`, `GetExecutionResult` and `CancelExecution` address an execution by
+its Nest execution ID instead, with the same rules, and serve blocking and
+detached executions alike; see
+[Detached execution, lifecycle and cancellation](detached-lifecycle).
 
 `GetJobStatus` and `CancelJob` find a job by its Slurm job ID on the served
 Platform only, and authorize against the newest record with that ID, a registry

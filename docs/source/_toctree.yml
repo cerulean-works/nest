@@ -19,6 +19,8 @@ guide:
         title: Run functions on GPUs
       - local: remote-errors
         title: Handle remote errors
+      - local: detached-execution
+        title: Submit detached jobs and cancel them
       - local: project-selection
         title: Choose the Project your calls run in
       - local: cli-login
@@ -71,6 +73,8 @@ guide:
         title: Map Slurm accounts to Projects
       - local: execution-registry
         title: Admit submissions through the Execution Registry
+      - local: detached-lifecycle
+        title: Detached execution, lifecycle and cancellation (C03/C04)
       - local: hpc-access
         title: Authorize execution authority and HPC account bindings
       - local: admission-limits

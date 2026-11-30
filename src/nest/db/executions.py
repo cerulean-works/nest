@@ -1406,12 +1406,12 @@ class ExecutionRegistry:
                     (execution_id,),
                 )
                 settled = True
-            execution = _execution(
-                cursor.execute(
-                    f"SELECT {_EXECUTION_COLUMNS} FROM executions WHERE execution_id = %s",
-                    (execution_id,),
-                ).fetchone()
-            )
+            current = cursor.execute(
+                f"SELECT {_EXECUTION_COLUMNS} FROM executions WHERE execution_id = %s",
+                (execution_id,),
+            ).fetchone()
+            assert current is not None
+            execution = _execution(current)
             attempt = self._load(cursor, latest["id"]) if latest is not None else None
         if requested_now or settled:
             logger.info(

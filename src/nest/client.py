@@ -1,4 +1,6 @@
 import sys
+import time
+import uuid
 from collections.abc import Callable
 from functools import wraps
 from pathlib import Path
@@ -17,6 +19,7 @@ from .config import (
 from .errors import (
     AUTHORIZATION_METADATA,
     ERROR_KIND_METADATA,
+    IDEMPOTENCY_METADATA,
     INFRASTRUCTURE_ERRORS,
     JOB_ID_METADATA,
     PENDING_REASON_METADATA,
@@ -450,3 +453,158 @@ def _decode_remote_result(data: bytes) -> Any:
         )
 
     return result
+
+
+SUBMIT_RETRIES = 2
+"""Extra tries of `SubmitExecution` after a lost connection or reply, under the
+same idempotency key, so a retry never submits the call twice."""
+
+SUBMIT_WAIT_SECONDS = 10.0
+"""How long `SubmitExecution` may wait for Slurm to confirm the job (C03)."""
+
+_RETRYABLE = (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED)
+
+
+def call_controller(
+    rpc: str,
+    request: Any,
+    *,
+    choose_project: bool = False,
+    extra_metadata: tuple[tuple[str, str], ...] = (),
+    retries: int = 0,
+) -> Any:
+    """
+    Calls one Controller RPC with the same connection, session and Project rules
+    as [`client.execute_remote`], and converts its errors the same way.
+
+    Args:
+        rpc (`str`): The `ExecutionService` method, such as `GetExecution`.
+        request: Its request message.
+        choose_project (`bool`): Send the Project chosen for this account
+            (`NEST_PROJECT_ID`, else [`project_selection.select_project`]). Calls on
+            an existing execution need none: the Controller authorizes them against
+            the execution's own Project.
+        extra_metadata: More request metadata, such as an idempotency key.
+        retries (`int`): Extra tries after `UNAVAILABLE` or `DEADLINE_EXCEEDED`.
+            Only for idempotent calls.
+
+    Raises:
+        As [`client.execute_remote`], except [`errors.RemoteExecutionError`].
+    """
+    config = load_client_config()
+    address, timeout = config.address, config.rpc_timeout
+    session = _session(config, interactive=False)
+    choice: ProjectChoice | None = None
+
+    def attempt(stub, channel, session) -> Any:
+        nonlocal choice
+        token = session.access_token if session is not None else None
+        user_id = session.user_id if session is not None else None
+        project = None
+        if choose_project:
+            choice = select_project(config, channel, token, user_id)
+            project = choice.project_id if choice is not None else None
+        metadata = call_metadata(config, token, project) + tuple(extra_metadata)
+        return getattr(stub, rpc)(request, timeout=timeout, metadata=metadata)
+
+    try:
+        with _channel(config) as channel:
+            stub = execution_pb2_grpc.ExecutionServiceStub(channel)
+            tries = 0
+            signed_in = False
+            while True:
+                try:
+                    return attempt(stub, channel, session)
+                except grpc.RpcError as exc:
+                    code = cast(grpc.Call, exc).code()
+                    if (
+                        code == grpc.StatusCode.UNAUTHENTICATED
+                        and session is None
+                        and not signed_in
+                        and config.auth_url is not None
+                        and sys.stdin.isatty()
+                    ):
+                        # Refused before anything ran: one retry after signing in.
+                        signed_in = True
+                        session = _session(config, interactive=True)
+                        continue
+                    if code in _RETRYABLE and tries < retries:
+                        tries += 1
+                        logger.warning(
+                            "Controller call retried rpc=%s status=%s try=%s",
+                            rpc,
+                            code.name,
+                            tries + 1,
+                        )
+                        time.sleep(min(2.0**tries, 5.0))
+                        continue
+                    raise
+    except grpc.RpcError as exc:
+        status = cast(grpc.Call, exc).code()
+        logger.error("Controller RPC failed rpc=%s address=%s status=%s", rpc, address, status.name)
+        error = _controller_error(
+            exc, address, timeout, auth_url=config.auth_url, hosted=config.profile == "hosted"
+        )
+        if error is None:
+            raise
+        if (
+            isinstance(error, RemoteAccessDeniedError)
+            and choice is not None
+            and choice.source != "NEST_PROJECT_ID"
+        ):
+            forget_refused(config, session.user_id if session is not None else None, choice)
+        raise error from exc
+
+
+@_logged_execution
+def submit_remote(
+    func: Callable, resources: Any, project: Path | None, *args: Any, **kwargs: Any
+) -> execution_pb2.ExecutionStatus:
+    """
+    Durably submits a function call without waiting for its computation (C03).
+
+    Sends `SubmitExecution` with a fresh idempotency key and retries a lost
+    connection or reply under that same key, so the call is accepted at most once.
+    Returns once the Controller has registered and reserved it, after waiting
+    briefly for Slurm to confirm the job.
+
+    Returns:
+        `execution_pb2.ExecutionStatus`: The execution's state when answered.
+
+    Raises:
+        As [`client.execute_remote`]; a Controller that does not accept detached
+        submissions refuses with `FAILED_PRECONDITION` (`detached_disabled`).
+    """
+    payload = cloudpickle.dumps((func, args, kwargs))
+    request = execution_pb2.SubmitExecutionRequest(
+        payload=payload,
+        gpu=resources.gpu,
+        cpu=resources.cpu,
+        wait_seconds=SUBMIT_WAIT_SECONDS,
+    )
+    if project is not None:
+        request.environment.CopyFrom(
+            execution_pb2.EnvironmentFiles(
+                pyproject_toml=(project / "pyproject.toml").read_bytes(),
+                uv_lock=(project / "uv.lock").read_bytes(),
+            )
+        )
+    key = f"nest-submit-{uuid.uuid4().hex}"
+    logger.info(
+        "Submitting detached execution gpu=%s cpu=%s payload_bytes=%s",
+        resources.gpu,
+        resources.cpu,
+        len(payload),
+    )
+    return call_controller(
+        "SubmitExecution",
+        request,
+        choose_project=True,
+        extra_metadata=((IDEMPOTENCY_METADATA, key),),
+        retries=SUBMIT_RETRIES,
+    )
+
+
+def decode_result(data: bytes) -> Any:
+    """Decodes a result exactly as `.remote()` does; see [`client._decode_remote_result`]."""
+    return _decode_remote_result(data)

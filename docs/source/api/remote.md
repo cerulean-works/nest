@@ -21,6 +21,7 @@ The decorator returns a `nest.remote.RemoteFunction`. The implementation is in
 | `local(*args, **kwargs)` | Calls the original function in the current process. | The function's return value; local exceptions propagate directly. |
 | `__call__(*args, **kwargs)` | Delegates to `local`. | The same result as calling `.local()`. |
 | `remote(*args, **kwargs)` | Sends the function, arguments, and optional project files to the Controller. | The decoded remote result; blocks until completion or failure. |
+| `submit(*args, **kwargs)` | Durably submits the same call without waiting for its computation (C03). | An `ExecutionHandle`; see [Submit detached jobs and cancel them](../detached-execution). |
 
 The wrapper exposes `func` (the original function), `resources` (a `Resources`
 instance), and `project` (a resolved `Path`, or `None`). It preserves the original
@@ -54,3 +55,11 @@ Import the types from their defining module when needed:
 ```python
 from nest.remote import RemoteFunction, Resources
 ```
+
+## Detached execution handles
+
+[[autodoc]] execution.ExecutionHandle
+
+[[autodoc]] execution.ExecutionStatus
+
+[[autodoc]] execution.get_execution

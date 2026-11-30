@@ -28,6 +28,16 @@ what each error means and when it is safe to call again.
 
 [[autodoc]] errors.SessionUnavailableError
 
+[[autodoc]] errors.ExecutionCancelledError
+
+[[autodoc]] errors.SubmissionFencedError
+
+## Detached execution outcomes
+
+[[autodoc]] errors.ExecutionFailedError
+
+[[autodoc]] errors.ExecutionUnknownError
+
 ## Access
 
 [[autodoc]] errors.AuthenticationRequiredError

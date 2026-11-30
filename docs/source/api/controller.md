@@ -18,6 +18,19 @@ are set, bounded and guarded as described in
 | `SubmitJob` | `workdir`, `script`, `account`, `partition`, `time` (strings), `gpu` and `cpu` (int32), `script_args` (repeated string) | `job_id` (int64) |
 | `CancelJob` | `job_id` (int64) | Empty response |
 | `ListEligibleProjects` | Empty | `projects` (repeated `id`, `name`, `role`), `projects_required` (bool) |
+| `SubmitExecution` | As `Execute`, plus `wait_seconds` (double, capped at 30) | `ExecutionStatus` |
+| `GetExecution` | `execution_id` (string) | `ExecutionStatus` |
+| `GetExecutionResult` | `execution_id` (string) | `result` (bytes), decoded like `Execute`'s |
+| `CancelExecution` | `execution_id` (string) | `ExecutionStatus` |
+
+`ExecutionStatus` carries `execution_id`, `state` (`PREPARING`, `QUEUED`, `RUNNING`,
+`SUCCEEDED`, `FAILED`, `CANCELLED` or `UNKNOWN`), `acknowledgement` (`accepted`,
+`confirmed` or `unknown`), `cancel_requested`, the latest `attempt`, `slurm_job_id`,
+`slurm_state`, `error_kind`, `error_message`, `evidence` (`scheduler`, `registry` or
+`stale`), `detail`, `result_available` and `transport_mode`. The execution RPCs need
+the Execution Registry; reads need `run.read` and cancellation `run.cancel` in the
+execution's Project, and any execution the caller may not see is `NOT_FOUND`. See
+[Detached execution, lifecycle and cancellation](../detached-lifecycle).
 
 `environment` contains `pyproject_toml` and `uv_lock` bytes. When supplied, both
 must be nonempty. `gpu` and `cpu` must not be negative; `0` omits the Slurm flag.

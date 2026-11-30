@@ -1635,6 +1635,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             signal = "deferred_until_job_id"
         elif attempt is not None and attempt.status == "unknown":
             signal = "outcome_unknown"
+        assert self.access is not None
         self.access.audit.record(
             "execution.cancel",
             "succeeded",
