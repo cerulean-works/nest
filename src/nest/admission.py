@@ -107,12 +107,14 @@ from .db.executions import (
     AttemptInFlightError,
     AuthorityNotPermittedError,
     BindingNotVerifiedError,
+    CancellationRequestedError,
     Execution,
     ExecutionClosedError,
     ExecutionRegistry,
     ExecutionRegistryError,
     HPCPrincipal,
     IdempotencyConflictError,
+    InvalidTransitionError,
     PlatformUnavailableError,
     ProviderNotApprovedError,
     Reservation,
@@ -130,10 +132,12 @@ from .db.platforms import (
 )
 from .errors import (
     DatabaseUnavailableError,
+    ExecutionCancelledError,
     InfrastructureError,
     ResultTooLargeError,
     SharedArtifactsRetryError,
     SlurmJobError,
+    SubmissionFencedError,
     SubmissionUnknownError,
     WorkerProtocolError,
 )
@@ -365,6 +369,10 @@ class SubmissionRequest:
         idempotency_key (`str | None`): `x-nest-idempotency-key`.
         authority (`str | None`): Execution authority asked for
             (`x-nest-execution-authority`); only a request, never a grant.
+        detached (`bool`): Submitted with `SubmitExecution` (C03): the call returns
+            once the execution is accepted, and nobody waits on its result. Part
+            of the request digest, so an idempotency key used for a blocking call
+            is never reused for a detached one, or the other way round.
     """
 
     kind: str
@@ -381,6 +389,7 @@ class SubmissionRequest:
     environment_digest: str | None = None
     idempotency_key: str | None = None
     authority: str | None = None
+    detached: bool = False
 
     def requested_options(self) -> dict[str, Any]:
         """The options as requested, before any default; part of the request digest."""
@@ -397,6 +406,8 @@ class SubmissionRequest:
             options["environment_digest"] = self.environment_digest
         if self.authority is not None:
             options["execution_authority"] = self.authority
+        if self.detached:
+            options["detached"] = True
         return options
 
 
@@ -755,7 +766,7 @@ class RegistryAdmission:
         except IdempotencyConflictError as exc:
             raise AdmissionRefusedError("idempotency_conflict", str(exc)) from None
         if not created:
-            self._check_repeat(execution, project_id)
+            self._check_repeat(execution, project_id, detached=request.detached)
         try:
             attempt = self.registry.begin_attempt(
                 execution.execution_id,
@@ -771,6 +782,7 @@ class RegistryAdmission:
                 reservation=reservation if self.limits is not None else None,
                 limits=self.limits,
                 authority=decision.pin(),
+                fenced=True,
             )
         except AuthorityNotPermittedError as exc:
             raise AdmissionRefusedError(
@@ -794,7 +806,14 @@ class RegistryAdmission:
             raise AdmissionRefusedError(
                 "execution_closed", str(exc), grpc.StatusCode.ALREADY_EXISTS
             ) from None
+        except CancellationRequestedError as exc:
+            raise AdmissionRefusedError(
+                "execution_cancelled", str(exc), grpc.StatusCode.FAILED_PRECONDITION
+            ) from None
         except AttemptInFlightError as exc:
+            if request.detached:
+                # A repeated detached request racing its first: that one stands.
+                self._check_repeat(execution, project_id, detached=True)
             raise AdmissionRefusedError(
                 "attempt_in_flight",
                 f"{exc}; it is not submitted again. An attempt whose outcome is unknown "
@@ -873,10 +892,27 @@ class RegistryAdmission:
             walltime = max(walltime, build) if walltime and build else walltime
         return Reservation(cpu=cpu, gpu=gpu, walltime_seconds=walltime)
 
-    def _check_repeat(self, execution: Execution, project_id: UUID) -> None:
-        """Decides what a repeated idempotency key may do. Never resubmits blindly."""
+    def _check_repeat(
+        self, execution: Execution, project_id: UUID, *, detached: bool = False
+    ) -> None:
+        """
+        Decides what a repeated idempotency key may do. Never resubmits blindly.
+
+        A repeated detached request (C03), such as the SDK's retry after a lost
+        response, never starts another attempt: it is answered with the execution
+        as it stands, whatever its latest attempt's state.
+        """
+        if execution.cancel_requested_at is not None:
+            raise AdmissionRefusedError(
+                "execution_cancelled",
+                f"Execution {execution.execution_id} has a cancellation request; it is not "
+                "submitted again",
+                grpc.StatusCode.FAILED_PRECONDITION,
+            )
         attempts = self.registry.attempts(execution.execution_id, project_id=project_id)
         latest = attempts[-1] if attempts else None
+        if detached and latest is not None:
+            raise DuplicateSubmissionError(execution, latest)
         if (
             latest is not None
             and latest.slurm_job_id is not None
@@ -1229,6 +1265,36 @@ class RegistryAdmission:
         except InvalidOutcomeError as exc:
             return exc
 
+    def fence(self, admission: Admission) -> None:
+        """
+        Passes the attempt's sbatch fence immediately before an `sbatch` (see
+        [`db.ExecutionRegistry.pass_sbatch_fence`]): afterwards, a cancellation or
+        restart recovery no longer settles the attempt as having no Slurm job.
+
+        Raises:
+            [`errors.ExecutionCancelledError`]: If a cancellation was requested.
+            [`errors.SubmissionFencedError`]: If the attempt was settled meanwhile.
+            [`errors.DatabaseUnavailableError`]: If the fence cannot be recorded.
+            Nothing may be submitted after any of them.
+        """
+        try:
+            self.registry.pass_sbatch_fence(admission.attempt.id)
+        except CancellationRequestedError:
+            raise ExecutionCancelledError(
+                f"Execution {admission.execution_id} was cancelled before its sbatch; "
+                "nothing was submitted"
+            ) from None
+        except ExecutionRegistryError as exc:
+            raise SubmissionFencedError(
+                f"Execution {admission.execution_id} attempt {admission.attempt.attempt_number} "
+                f"was settled meanwhile ({exc}); nothing was submitted"
+            ) from None
+        except DatabaseError as exc:
+            raise DatabaseUnavailableError(
+                f"The attempt's sbatch fence could not be recorded ({exc}); nothing was "
+                "submitted"
+            ) from exc
+
     def failed(self, admission: Admission, exc: Exception, *, submitted: bool) -> None:
         """
         Records the outcome of an error.
@@ -1242,8 +1308,26 @@ class RegistryAdmission:
         kind = exc.kind if isinstance(exc, InfrastructureError) else "internal"
         job_id = exc.job_id if isinstance(exc, InfrastructureError) else None
         message = str(exc)
+        slurm_state = None
+        if isinstance(exc, SubmissionFencedError):
+            return  # Settled by whoever fenced it; that record stands.
+        if isinstance(exc, ExecutionCancelledError) and not submitted:
+            # The fence refused the sbatch: the worker never reached Slurm, and any
+            # environment build it ran is over. Settled now, unless already.
+            self._write(
+                "cancelled",
+                admission,
+                lambda: self.registry.cancel_unsubmitted(admission.attempt.id, message),
+            )
+            return
         if isinstance(exc, SubmissionUnknownError) and not submitted:
             status = "unknown"
+        elif (
+            submitted
+            and isinstance(exc, SlurmJobError)
+            and (exc.state or "").startswith("CANCELLED")
+        ):
+            status, slurm_state = "cancelled", (exc.state or "CANCELLED").split()[0]
         elif not submitted or isinstance(exc, (SlurmJobError, ResultTooLargeError)):
             status = "failed"
         else:
@@ -1260,6 +1344,7 @@ class RegistryAdmission:
                 admission.attempt.id,
                 status,
                 slurm_job_id=job_id,
+                slurm_state=slurm_state,
                 error_kind=kind,
                 error_message=message,
             ),

@@ -631,6 +631,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                         f"The call was cancelled or its deadline passed before {step}; "
                         "nothing was submitted"
                     )
+                # Last, immediately before the sbatch (C04).
+                admission_service.fence(admission)
 
             return check
 
@@ -766,6 +768,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             return execution_pb2.SubmitJobResponse(job_id=exc.attempt.slurm_job_id)
         self._abandon_if_gone(context, admission_service, admission, "sbatch")
         try:
+            admission_service.fence(admission)
             job_id = admission.backend.submit(
                 workdir=request.workdir,
                 script=request.script,

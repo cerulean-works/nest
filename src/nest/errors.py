@@ -135,9 +135,19 @@ class RemoteCommandError(InfrastructureError):
 
 
 class SlurmJobError(InfrastructureError):
-    """A submitted Slurm job ended in a failure state such as `FAILED` or `NODE_FAIL`."""
+    """
+    A submitted Slurm job ended in a failure state such as `FAILED` or `NODE_FAIL`.
+
+    Attributes:
+        state (`str | None`): The Slurm state it ended in, when known, such as
+            `CANCELLED by 0`.
+    """
 
     kind = "slurm_job_failed"
+
+    def __init__(self, message: str, *, job_id: int | None = None, state: str | None = None):
+        super().__init__(message, job_id=job_id)
+        self.state = state
 
 
 class SubmissionUnknownError(InfrastructureError):
@@ -306,6 +316,74 @@ class SessionUnavailableError(InfrastructureError):
         self.operation = operation
 
 
+class ExecutionCancelledError(InfrastructureError):
+    """
+    The execution was cancelled (C04): either before any Slurm job was submitted
+    for it, or Slurm reported its job `CANCELLED`. A blocking `.remote()` whose
+    execution is cancelled raises it, and so does
+    [`execution.ExecutionHandle.result`].
+    """
+
+    kind = "execution_cancelled"
+    status = grpc.StatusCode.CANCELLED
+
+
+class SubmissionFencedError(InfrastructureError):
+    """
+    The attempt was settled while it was being prepared (for example by restart
+    recovery on another Controller replica), so the Controller refused to run its
+    `sbatch`. Nothing was submitted.
+    """
+
+    kind = "submission_fenced"
+    status = grpc.StatusCode.ABORTED
+
+
+class ExecutionFailedError(RuntimeError):
+    """
+    A detached execution failed for a reason other than the function raising:
+    for example the Slurm job failed, timed out, or never ran (C03/C04). A function
+    that raised is reported as [`errors.RemoteExecutionError`] instead.
+
+    Attributes:
+        execution_id (`str`): The Nest execution ID.
+        error_kind (`str | None`): The recorded error kind, such as
+            `slurm_job_failed` or `interrupted_before_submission`.
+        slurm_job_id (`int | None`): Its Slurm job, when one was submitted.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        execution_id: str,
+        error_kind: str | None = None,
+        slurm_job_id: int | None = None,
+    ):
+        super().__init__(message)
+        self.execution_id = execution_id
+        self.error_kind = error_kind
+        self.slurm_job_id = slurm_job_id
+
+
+class ExecutionUnknownError(RuntimeError):
+    """
+    Nest cannot tell whether a detached execution's Slurm job was submitted, or
+    what became of it (state `UNKNOWN`, C04). Its reservation is kept and it is
+    never resubmitted automatically: do not submit it again with a new call before
+    an operator reconciles it (`nest-db execution reconcile`).
+
+    Attributes:
+        execution_id (`str`): The Nest execution ID.
+        error_kind (`str | None`): The recorded error kind.
+    """
+
+    def __init__(self, message: str, *, execution_id: str, error_kind: str | None = None):
+        super().__init__(message)
+        self.execution_id = execution_id
+        self.error_kind = error_kind
+
+
 class AuthenticationRequiredError(PermissionError):
     """
     The Controller requires a Nest session and the call presented none it accepts.
@@ -362,6 +440,8 @@ INFRASTRUCTURE_ERRORS: dict[str, type[InfrastructureError]] = {
         DatabaseUnavailableError,
         ResultTooLargeError,
         SessionUnavailableError,
+        ExecutionCancelledError,
+        SubmissionFencedError,
     )
 }
 """Maps each `kind` to its exception class."""

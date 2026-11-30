@@ -95,7 +95,10 @@ _MAX_ERROR_MESSAGE = 4000
 
 _EXECUTION_COLUMNS = (
     "execution_id, project_id, owner_user_id, kind, idempotency_key, request_digest, "
-    "requested_options, status, created_at, updated_at, finished_at"
+    "requested_options, status, created_at, updated_at, finished_at, "
+    # Added by 0023. Read through to_jsonb so a database not yet upgraded reads NULL.
+    "(to_jsonb(executions) ->> 'cancel_requested_at')::timestamptz AS cancel_requested_at, "
+    "(to_jsonb(executions) ->> 'cancel_requested_by')::uuid AS cancel_requested_by"
 )
 _ATTEMPT_COLUMNS = (
     "a.id, a.execution_id, a.attempt_number, a.platform_id, p.slug AS platform_slug, "
@@ -113,7 +116,11 @@ _ATTEMPT_COLUMNS = (
     "(to_jsonb(a) ->> 'project_authority_policy_version')::integer "
     "AS project_authority_policy_version, "
     # Added by 0021, read the same way.
-    "(to_jsonb(a) ->> 'worker_protocol')::integer AS worker_protocol"
+    "(to_jsonb(a) ->> 'worker_protocol')::integer AS worker_protocol, "
+    # Added by 0023, read the same way.
+    "COALESCE((to_jsonb(a) ->> 'sbatch_fenced')::boolean, false) AS sbatch_fenced, "
+    "(to_jsonb(a) ->> 'sbatch_started_at')::timestamptz AS sbatch_started_at, "
+    "(to_jsonb(a) ->> 'cancel_sent_at')::timestamptz AS cancel_sent_at"
 )
 _ATTEMPT_FROM = "execution_attempts a JOIN hpc_platforms p ON p.id = a.platform_id"
 # Restricts an attempt query to one Project; its parameter comes first.
@@ -138,6 +145,13 @@ class AttemptInFlightError(ExecutionRegistryError):
 
 class ExecutionClosedError(ExecutionRegistryError):
     """The execution already succeeded or was cancelled, so no new attempt may start."""
+
+
+class CancellationRequestedError(ExecutionRegistryError):
+    """
+    The execution has a recorded cancellation request, so nothing more may be
+    submitted for it (C04).
+    """
 
 
 class InvalidTransitionError(ExecutionRegistryError):
@@ -505,6 +519,9 @@ class Execution:
         status (`str`): One of [`db.executions.EXECUTION_STATUSES`].
         created_at, updated_at (`datetime`): Row timestamps.
         finished_at (`datetime | None`): When it succeeded or was cancelled.
+        cancel_requested_at (`datetime | None`): When a cancellation was
+            requested (C04); recorded once and never changed.
+        cancel_requested_by (`UUID | None`): The User who requested it.
     """
 
     execution_id: str
@@ -518,6 +535,13 @@ class Execution:
     created_at: datetime
     updated_at: datetime
     finished_at: datetime | None
+    cancel_requested_at: datetime | None = None
+    cancel_requested_by: UUID | None = None
+
+    @property
+    def detached(self) -> bool:
+        """Whether it was submitted with `SubmitExecution` (C03): nobody waits on it."""
+        return self.requested_options.get("detached") is True
 
 
 @dataclass(frozen=True)
@@ -576,6 +600,35 @@ class Attempt:
     worker_protocol: int | None = None
     """The execution authority and policy versions it was admitted under; `None`
     for an attempt recorded before migration 0019, which is not reinterpreted."""
+    sbatch_fenced: bool = False
+    """Whether the attempt records `sbatch_started_at` before its first `sbatch`
+    (every attempt recorded since migration 0023), so its absence proves that no
+    Slurm job exists for it."""
+    sbatch_started_at: datetime | None = None
+    """When the Controller passed the sbatch fence, immediately before its first
+    `sbatch`."""
+    cancel_sent_at: datetime | None = None
+    """When the Controller last claimed sending `scancel` for its exact job."""
+
+
+@dataclass(frozen=True)
+class CancelOutcome:
+    """
+    What [`db.ExecutionRegistry.request_cancel`] recorded.
+
+    Attributes:
+        execution ([`db.executions.Execution`]): The execution afterwards.
+        attempt ([`db.executions.Attempt`] | None): Its latest attempt afterwards.
+        requested_now (`bool`): Whether this call recorded the request (a repeat
+            does not).
+        settled (`bool`): Whether this call settled the attempt as `cancelled`
+            because no Slurm job existed for it.
+    """
+
+    execution: Execution
+    attempt: Attempt | None
+    requested_now: bool
+    settled: bool
 
 
 def request_digest(kind: str, requested_options: Mapping[str, Any]) -> bytes:
@@ -603,6 +656,8 @@ def _execution(row: dict[str, Any]) -> Execution:
         created_at=row["created_at"],
         updated_at=row["updated_at"],
         finished_at=row["finished_at"],
+        cancel_requested_at=row.get("cancel_requested_at"),
+        cancel_requested_by=row.get("cancel_requested_by"),
     )
 
 
@@ -658,6 +713,9 @@ def _attempt(
             else None
         ),
         worker_protocol=row.get("worker_protocol"),
+        sbatch_fenced=bool(row.get("sbatch_fenced")),
+        sbatch_started_at=row.get("sbatch_started_at"),
+        cancel_sent_at=row.get("cancel_sent_at"),
     )
 
 
@@ -916,6 +974,7 @@ class ExecutionRegistry:
         reservation: Reservation | None = None,
         limits: AdmissionLimits | None = None,
         authority: AuthorityPin | None = None,
+        fenced: bool = False,
     ) -> Attempt:
         """
         Durably records a new `submitting` attempt before anything is submitted.
@@ -992,6 +1051,12 @@ class ExecutionRegistry:
             [`db.DatabaseError`]: If the database refuses a row.
 
         Args:
+            fenced (`bool`): The caller passes the attempt's sbatch fence
+                ([`db.ExecutionRegistry.pass_sbatch_fence`]) before every `sbatch`
+                (migration 0023), so restart recovery and cancellation may settle
+                it as having no Slurm job while it has not. The Controller's
+                admission always does; without it the attempt is recovered as
+                `unknown`, as before.
             authority ([`db.AuthorityPin`]): The execution authority and the policy
                 versions it was resolved under (D01). Required by every database at
                 migration 0019 or later, which refuses an attempt without one; it
@@ -1009,8 +1074,9 @@ class ExecutionRegistry:
             check_request_limits(limits, reservation)
         with transaction(self.database, None, "record an execution attempt") as cursor:
             execution = cursor.execute(
-                "SELECT status, project_id, owner_user_id FROM executions "
-                "WHERE execution_id = %s FOR UPDATE",
+                "SELECT status, project_id, owner_user_id, "
+                "to_jsonb(executions) ->> 'cancel_requested_at' AS cancel_requested_at "
+                "FROM executions WHERE execution_id = %s FOR UPDATE",
                 (execution_id,),
             ).fetchone()
             if execution is None:
@@ -1022,6 +1088,10 @@ class ExecutionRegistry:
                 _check_submitter(cursor, submitter, execution["project_id"])
             if execution["status"] in ("succeeded", "cancelled"):
                 raise ExecutionClosedError(f"The execution already {execution['status']}")
+            if execution["cancel_requested_at"] is not None:
+                raise CancellationRequestedError(
+                    "A cancellation was requested for the execution; it is not submitted again"
+                )
             live = cursor.execute(
                 "SELECT attempt_number, status FROM execution_attempts "
                 "WHERE execution_id = %s AND status = ANY(%s)",
@@ -1098,10 +1168,12 @@ class ExecutionRegistry:
                     slurm_account_id, slurm_account, slurm_account_origin, source_digest,
                     environment_digest, runtime_digest"""
                 + authority_columns
+                + (", sbatch_fenced" if fenced else "")
                 + """)
                 SELECT %s, COALESCE(max(attempt_number), 0) + 1, %s, %s, %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s, %s, %s, %s, %s"""
                 + authority_values
+                + (", true" if fenced else "")
                 + """
                 FROM execution_attempts WHERE execution_id = %s
                 RETURNING id
@@ -1195,6 +1267,207 @@ class ExecutionRegistry:
             raise InvalidTransitionError(
                 "The worker protocol is recorded once, while the attempt is submitting"
             )
+
+    def pass_sbatch_fence(self, attempt_id: int) -> None:
+        """
+        Records that the attempt is about to run its first `sbatch` (migration
+        0023), immediately before it, under the attempt's row lock. Called before
+        every `sbatch` of a fenced attempt; only the first call records the time.
+
+        Refuses, and nothing may be submitted then, when the attempt is no longer
+        `submitting` (a cancellation or restart recovery settled it meanwhile) or
+        its execution has a recorded cancellation request. Since a cancellation and
+        recovery settle an attempt only under the same row lock and only while it
+        has no `sbatch_started_at`, a fenced attempt without one never has a Slurm
+        job, and one that passed the fence is never settled as if it had none.
+
+        Raises:
+            [`db.executions.CancellationRequestedError`]: If a cancellation was
+                requested.
+            [`db.executions.InvalidTransitionError`]: If the attempt is no longer
+                `submitting`.
+            [`db.executions.ExecutionNotFoundError`]: If it does not exist.
+        """
+        with transaction(self.database, None, "pass an attempt's sbatch fence") as cursor:
+            row = cursor.execute(
+                "SELECT status, execution_id, sbatch_fenced FROM execution_attempts "
+                "WHERE id = %s FOR UPDATE",
+                (attempt_id,),
+            ).fetchone()
+            if row is None:
+                raise ExecutionNotFoundError("The execution attempt does not exist")
+            if row["status"] != "submitting":
+                raise InvalidTransitionError(
+                    f"The attempt is {row['status']}, so nothing more is submitted for it"
+                )
+            # Read after the attempt's lock: a cancellation commits its request
+            # before it releases that lock.
+            requested = cursor.execute(
+                "SELECT cancel_requested_at FROM executions WHERE execution_id = %s",
+                (row["execution_id"],),
+            ).fetchone()
+            if requested is not None and requested["cancel_requested_at"] is not None:
+                raise CancellationRequestedError(
+                    "A cancellation was requested for the execution, so nothing is submitted"
+                )
+            if row["sbatch_fenced"]:
+                cursor.execute(
+                    "UPDATE execution_attempts SET updated_at = now(), "
+                    "sbatch_started_at = COALESCE(sbatch_started_at, now()) WHERE id = %s",
+                    (attempt_id,),
+                )
+
+    def touch_submitting(self, attempt_id: int) -> bool:
+        """
+        Restarts a `submitting` attempt's idle time when a detached worker starts
+        preparing it, so restart recovery's threshold counts from there.
+
+        Returns:
+            `bool`: Whether it is still `submitting` without a cancellation request;
+                when not, nothing more may be done for it.
+        """
+        with transaction(self.database, None, "touch a submitting attempt") as cursor:
+            row = cursor.execute(
+                "UPDATE execution_attempts a SET updated_at = now() FROM executions e "
+                "WHERE a.id = %s AND a.status = 'submitting' "
+                "AND e.execution_id = a.execution_id AND e.cancel_requested_at IS NULL "
+                "RETURNING a.id",
+                (attempt_id,),
+            ).fetchone()
+        return row is not None
+
+    def request_cancel(
+        self, execution_id: str, *, project_id: UUID | str, user_id: UUID | str
+    ) -> CancelOutcome:
+        """
+        Records a cancellation request for an execution and settles what it can
+        settle without Slurm, in one transaction (C04).
+
+        The request is recorded once (a repeat keeps the first time and User) and
+        only while the execution is `pending`, `active` or `failed`; a `succeeded`
+        or `cancelled` execution is left as it is. A fenced `submitting` attempt
+        that has not passed its sbatch fence has no Slurm job and never will, so it
+        becomes `cancelled` now (`cancelled_before_submission`), releasing its
+        reservation. Any other live attempt is left as it is: once a job may
+        exist, only Slurm's own report settles it, so the caller must signal the
+        attempt's exact recorded job.
+
+        Raises:
+            [`db.executions.ExecutionNotFoundError`]: If there is no such execution
+                in `project_id`.
+        """
+        project = as_uuid(project_id, "project_id")
+        user = as_uuid(user_id, "user_id")
+        with transaction(self.database, None, "request an execution's cancellation") as cursor:
+            row = cursor.execute(
+                f"SELECT {_EXECUTION_COLUMNS} FROM executions "
+                "WHERE execution_id = %s AND project_id = %s FOR UPDATE",
+                (execution_id, project),
+            ).fetchone()
+            if row is None:
+                raise ExecutionNotFoundError("The execution does not exist")
+            requested_now = False
+            if row["cancel_requested_at"] is None and row["status"] in (
+                "pending",
+                "active",
+                "failed",
+            ):
+                cursor.execute(
+                    "UPDATE executions SET cancel_requested_at = now(), "
+                    "cancel_requested_by = %s, updated_at = now() WHERE execution_id = %s",
+                    (user, execution_id),
+                )
+                requested_now = True
+            latest = cursor.execute(
+                "SELECT id, status, sbatch_fenced, sbatch_started_at FROM execution_attempts "
+                "WHERE execution_id = %s ORDER BY attempt_number DESC LIMIT 1 FOR UPDATE",
+                (execution_id,),
+            ).fetchone()
+            settled = False
+            if (
+                latest is not None
+                and latest["status"] == "submitting"
+                and latest["sbatch_fenced"]
+                and latest["sbatch_started_at"] is None
+                and (requested_now or row["cancel_requested_at"] is not None)
+            ):
+                cursor.execute(
+                    "UPDATE execution_attempts SET status = 'cancelled', updated_at = now(), "
+                    "finished_at = now(), error_kind = 'cancelled_before_submission', "
+                    "error_message = %s WHERE id = %s",
+                    (
+                        "Cancelled before any Slurm job was submitted; nothing ran",
+                        latest["id"],
+                    ),
+                )
+                cursor.execute(
+                    "UPDATE executions SET status = 'cancelled', updated_at = now(), "
+                    "finished_at = now() WHERE execution_id = %s",
+                    (execution_id,),
+                )
+                settled = True
+            execution = _execution(
+                cursor.execute(
+                    f"SELECT {_EXECUTION_COLUMNS} FROM executions WHERE execution_id = %s",
+                    (execution_id,),
+                ).fetchone()
+            )
+            attempt = self._load(cursor, latest["id"]) if latest is not None else None
+        if requested_now or settled:
+            logger.info(
+                "Execution cancellation requested execution_id=%s settled_before_submission=%s",
+                execution_id,
+                settled,
+            )
+        return CancelOutcome(execution, attempt, requested_now, settled)
+
+    def cancel_unsubmitted(self, attempt_id: int, message: str) -> bool:
+        """
+        Settles a `submitting` attempt of an execution with a cancellation request
+        as `cancelled` after its worker was never submitted (the fence refused its
+        `sbatch`) and every job it did submit is over, such as an environment build
+        that finished. Returns whether it was settled now.
+        """
+        try:
+            self._transition(
+                attempt_id,
+                "cancelled",
+                "error_kind = 'cancelled_before_submission', error_message = %s, "
+                "finished_at = now()",
+                (message[:_MAX_ERROR_MESSAGE],),
+                expected="submitting",
+            )
+        except InvalidTransitionError:
+            return False
+        return True
+
+    def claim_cancel_signal(self, attempt_id: int, resend_after: timedelta) -> bool:
+        """
+        Claims sending `scancel` for a live attempt's exact recorded Slurm job:
+        true at most once per `resend_after` across every Controller replica and
+        restart, and only while its execution has a cancellation request and the
+        attempt is live with a job ID.
+        """
+        with transaction(self.database, None, "claim a cancellation signal") as cursor:
+            row = cursor.execute(
+                "UPDATE execution_attempts a SET cancel_sent_at = now() FROM executions e "
+                "WHERE a.id = %s AND e.execution_id = a.execution_id "
+                "AND e.cancel_requested_at IS NOT NULL AND a.slurm_job_id IS NOT NULL "
+                "AND a.status IN ('submitted', 'running', 'unknown') "
+                "AND (a.cancel_sent_at IS NULL OR a.cancel_sent_at <= now() - %s::interval) "
+                "RETURNING a.id",
+                (attempt_id, resend_after),
+            ).fetchone()
+        return row is not None
+
+    def cancel_requested(self, execution_id: str) -> bool:
+        """Whether the execution has a recorded cancellation request. Controller-internal."""
+        with transaction(self.database, None, "read a cancellation request") as cursor:
+            row = cursor.execute(
+                "SELECT cancel_requested_at FROM executions WHERE execution_id = %s",
+                (execution_id,),
+            ).fetchone()
+        return row is not None and row["cancel_requested_at"] is not None
 
     def note_outcome_pending(self, attempt_id: int, message: str) -> bool:
         """
@@ -1379,7 +1652,10 @@ class ExecutionRegistry:
         """
         Marks `submitting` attempts last updated more than `older_than` ago as
         `unknown`: their Controller stopped between recording them and receiving a
-        Slurm job ID, so `sbatch` may or may not have run.
+        Slurm job ID, so `sbatch` may or may not have run. A fenced attempt that
+        never passed its sbatch fence (migration 0023) has no Slurm job, so it is
+        settled instead: `failed` (`interrupted_before_submission`), or
+        `cancelled` when a cancellation was requested, releasing its reservation.
 
         `older_than` must exceed the longest submission any running Controller may
         still be making, so an attempt in progress elsewhere is never touched.
@@ -1393,14 +1669,56 @@ class ExecutionRegistry:
         if older_than <= timedelta(0):
             raise ValueError("older_than must be positive")
         with transaction(self.database, None, "mark interrupted execution attempts") as cursor:
+            # Fenced and never past the fence: no Slurm job exists or ever will (the
+            # fence refuses once the attempt is settled), so a known outcome that
+            # releases the reservation: cancelled when a cancellation was requested,
+            # otherwise failed and open for a retry.
+            unsubmitted = cursor.execute(
+                "SELECT a.id, a.execution_id, e.cancel_requested_at IS NOT NULL AS cancel "
+                "FROM execution_attempts a JOIN executions e USING (execution_id) "
+                "WHERE a.status = 'submitting' AND a.updated_at < now() - %s "
+                "AND COALESCE((to_jsonb(a) ->> 'sbatch_fenced')::boolean, false) "
+                "AND to_jsonb(a) ->> 'sbatch_started_at' IS NULL "
+                "ORDER BY a.id FOR UPDATE OF a",
+                (older_than,),
+            ).fetchall()
+            settled = []
+            for row in unsubmitted:
+                status = "cancelled" if row["cancel"] else "failed"
+                cursor.execute(
+                    "UPDATE execution_attempts SET status = %s, updated_at = now(), "
+                    "finished_at = now(), error_kind = 'interrupted_before_submission', "
+                    "error_message = %s WHERE id = %s AND status = 'submitting'",
+                    (
+                        status,
+                        "The Controller stopped before this attempt's first sbatch; no Slurm "
+                        "job was submitted",
+                        row["id"],
+                    ),
+                )
+                cursor.execute(
+                    "UPDATE executions SET status = %s, updated_at = now(), "
+                    "finished_at = CASE WHEN %s THEN now() END WHERE execution_id = %s",
+                    (status, status == "cancelled", row["execution_id"]),
+                )
+                settled.append(row["id"])
             rows = cursor.execute(
                 "UPDATE execution_attempts a SET status = 'unknown', updated_at = now(), "
                 "error_kind = 'controller_interrupted' "
                 "WHERE a.status = 'submitting' AND a.updated_at < now() - %s "
-                "RETURNING a.id",
-                (older_than,),
+                "AND NOT (a.id = ANY(%s::bigint[])) RETURNING a.id",
+                (older_than, settled),
             ).fetchall()
             attempts = [self._load(cursor, row["id"]) for row in rows]
+            closed = [self._load(cursor, attempt_id) for attempt_id in settled]
+        for attempt in closed:
+            logger.warning(
+                "Execution attempt interrupted before its first sbatch; settled %s with no "
+                "Slurm job execution_id=%s attempt=%s",
+                attempt.status,
+                attempt.execution_id,
+                attempt.attempt_number,
+            )
         for attempt in attempts:
             logger.warning(
                 "Execution attempt interrupted before a Slurm job ID arrived "
@@ -1469,6 +1787,48 @@ class ExecutionRegistry:
             (evidence[:_MAX_ERROR_MESSAGE],),
             expected="unknown",
         )
+
+    def execution_owner(self, execution_id: str) -> dict[str, Any] | None:
+        """
+        Who owns an execution, for authorizing an operation on it, or `None`:
+        `project_id`, `submitted_by_user_id` (its owner), `execution_id`, `kind`,
+        and its latest attempt's `attempt_id`, `platform_id` and `status` (`None`
+        without an attempt). Controller-internal, like
+        [`db.ExecutionRegistry.job_owner`]: never returned to a User.
+        """
+        with transaction(self.database, None, "find an execution") as cursor:
+            return cursor.execute(
+                "SELECT e.project_id, e.owner_user_id AS submitted_by_user_id, e.execution_id, "
+                "e.kind, e.created_at, a.id AS attempt_id, a.platform_id, a.status "
+                "FROM executions e LEFT JOIN LATERAL (SELECT id, platform_id, status "
+                "FROM execution_attempts WHERE execution_id = e.execution_id "
+                "ORDER BY attempt_number DESC LIMIT 1) a ON true WHERE e.execution_id = %s",
+                (execution_id,),
+            ).fetchone()
+
+    def latest_attempt(self, execution_id: str, *, project_id: UUID | str) -> Attempt | None:
+        """The execution's latest attempt, or `None`. Scoped to `project_id`."""
+        attempts = self.attempts(execution_id, project_id=project_id)
+        return attempts[-1] if attempts else None
+
+    def reconcilable_attempts(self, platform_id: UUID | str) -> list[Attempt]:
+        """
+        Live attempts on `platform_id` that nobody waits on or that must be
+        signalled: those of detached executions (C03) and those of executions with
+        a cancellation request (C04), oldest first. Controller-internal, like
+        [`db.ExecutionRegistry.live_attempts`].
+        """
+        pid = as_uuid(platform_id, "platform_id")
+        with transaction(self.database, None, "list reconcilable attempts") as cursor:
+            rows = cursor.execute(
+                f"SELECT {_ATTEMPT_COLUMNS} FROM {_ATTEMPT_FROM} "
+                "JOIN executions e ON e.execution_id = a.execution_id "
+                "WHERE a.status = ANY(%s) AND a.platform_id = %s "
+                "AND (e.requested_options @> '{\"detached\": true}'::jsonb "
+                "OR to_jsonb(e) ->> 'cancel_requested_at' IS NOT NULL) ORDER BY a.id",
+                (list(LIVE_ATTEMPT_STATUSES), pid),
+            ).fetchall()
+            return [self._load_attempt(cursor, row) for row in rows]
 
     def held_reservations(self) -> dict[str, Any]:
         """

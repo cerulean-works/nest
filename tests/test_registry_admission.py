@@ -1224,13 +1224,15 @@ class ConcurrencyAndRecoveryTests(_Base):
         self.assertEqual(len(self.attempts()), 1)
 
     def test_restart_marks_interrupted_attempts_unknown(self):
-        # A Controller that stops after committing the attempt, before sbatch.
+        # A Controller that stops after committing the attempt and passing its sbatch
+        # fence, before sbatch returned: the job may exist.
         principal = Principal(self.member, "cli", frozenset({"jobs:run"}))
         request = SubmissionRequest("batch", workdir="/w", script="s", idempotency_key="crash")
         admitted = self.admission.admit(
             principal, self.project, request, execution_id=uuid.uuid4().hex
         )
         self.assertEqual(admitted.attempt.status, "submitting")
+        self.admission.fence(admitted)
         # "Restart": a new pool and admission see only what was committed.
         restarted = self.open_database()
         admission = RegistryAdmission(restarted, self.backend, self.profile, self.platform_id)
@@ -1509,6 +1511,8 @@ class ControllerProcessTests(PostgresTestCase):
             SubmissionRequest("batch", workdir="/w", script="s"),
             execution_id=uuid.uuid4().hex,
         )
+        # It passed its sbatch fence before the Controller stopped (C04).
+        ExecutionRegistry(db).pass_sbatch_fence(stale.attempt.id)
         with connect(url) as conn:
             conn.execute("UPDATE execution_attempts SET updated_at = now() - interval '1 day'")
 

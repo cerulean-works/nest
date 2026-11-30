@@ -428,13 +428,34 @@ class LifecycleTests(_LimitsBase):
         self.hpc.hold_jobs("RUNNING")
         request = SubmissionRequest("batch", workdir=self.batch_dir(), script="hello.sbatch")
         principal = Principal.from_session(self.sessions_for(self.member))
-        self.admission.admit(principal, self.project, request, execution_id=uuid.uuid4().hex)
-        # The Controller stops before sbatch. Recovery marks the attempt unknown.
+        admission = self.admission.admit(
+            principal, self.project, request, execution_id=uuid.uuid4().hex
+        )
+        # The Controller passes the sbatch fence, then stops: sbatch may have run, so
+        # recovery marks the attempt unknown and keeps its reservation.
+        self.admission.fence(admission)
         restarted = self.limited_admission(db=self.open_database())
         self.sql("UPDATE execution_attempts SET updated_at = now() - interval '1 hour'")
         restarted.recover(timedelta(minutes=5))
         [held] = self.held()
         self.assertEqual(held["status"], "unknown")
+
+    def test_restart_before_the_sbatch_fence_releases_the_reservation(self):
+        request = SubmissionRequest("batch", workdir=self.batch_dir(), script="hello.sbatch")
+        principal = Principal.from_session(self.sessions_for(self.member))
+        self.admission.admit(principal, self.project, request, execution_id=uuid.uuid4().hex)
+        # The Controller stops before the fence: no Slurm job can exist, so recovery
+        # settles a known failure and the reservation is released (C04).
+        restarted = self.limited_admission(db=self.open_database())
+        self.sql("UPDATE execution_attempts SET updated_at = now() - interval '1 hour'")
+        restarted.recover(timedelta(minutes=5))
+        self.assertEqual(self.held(), [])
+        [attempt] = self.attempts()
+        self.assertEqual(
+            (attempt["status"], attempt["error_kind"]),
+            ("failed", "interrupted_before_submission"),
+        )
+        self.assert_nothing_sent()
 
     def sessions_for(self, user_id):
         _, session_id = self.session(user_id)

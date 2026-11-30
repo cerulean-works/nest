@@ -1276,7 +1276,9 @@ class SlurmBackend:
                 )
 
             if state.startswith(_FAILED_STATES):
-                raise SlurmJobError(f"{label} {job_id} failed: {state}{history}", job_id=job_id)
+                raise SlurmJobError(
+                    f"{label} {job_id} failed: {state}{history}", job_id=job_id, state=state
+                )
 
             started = started or state.startswith(_STARTED_STATES)
             now = time.monotonic()
