@@ -20,7 +20,8 @@
 #      The Controller attributes the call to the outside client's address. Direct
 #      and spoofed x-forwarded-for calls from the edge network are refused, and the
 #      private Tailnet-bridge path still works. All of this holds again after a
-#      restart and after the Controller and the gateway are recreated.
+#      restart and after the Controller and the gateway are recreated. The pair is
+#      served through the layout grpc-certificate-publisher adopts (#126).
 #
 # Needs Docker, openssl and the image in NEST_CONTROLLER_IMAGE. Contacts no real
 # host, DNS name, certificate authority or Tailnet.
@@ -116,6 +117,20 @@ docker run --rm --user 0 --entrypoint sh -v "${project}_grpc-certificates:/certs
         chown 0:101 /certs/fullchain.pem /certs/privkey.pem
         chmod 0644 /certs/fullchain.pem
         chmod 0640 /certs/privkey.pem'
+
+# #126: the real publisher service adopts that pair as a generation, unchanged, and
+# the gateway's user (101) reads it through the stable names; every TLS check below
+# then runs on the published layout.
+"${compose[@]}" run --rm --no-deps --pull never grpc-certificate-publisher --once
+docker run --rm --user 101:101 --entrypoint sh -v "${project}_grpc-certificates:/certs:ro" \
+    -v "$fixture:/src:ro" envoyproxy/envoy:v1.36.2 -euc '
+        [ "$(readlink /certs/fullchain.pem)" = current/fullchain.pem ]
+        [ "$(readlink /certs/privkey.pem)" = current/privkey.pem ]
+        cmp /certs/fullchain.pem /src/fullchain.pem
+        cmp /certs/privkey.pem /src/privkey.pem
+        [ ! -r /certs/inbox ] || ! ls /certs/inbox >/dev/null 2>&1' \
+    || fail "the publisher did not adopt the pair readably for the gateway"
+echo "PASS: the publisher adopted the existing pair; the gateway user reads it through current/"
 
 "${compose[@]}" up -d --no-build --pull never --wait --wait-timeout 120 postgres
 "${compose[@]}" run --rm --no-deps --pull never migrate >/dev/null
