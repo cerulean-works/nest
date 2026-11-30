@@ -358,6 +358,14 @@ that does not guarantee encryption. For client-certificate authentication, set
 by other users (`chmod 600`). If `sslmode` is already in the URL, do not also set
 `NEST_DATABASE_SSLMODE`; Nest rejects the duplicate so only one value can apply.
 
+`NEST_DATABASE_TLS_REQUIRED=true` turns these recommendations into a requirement:
+loading fails unless the mode is `verify-full` with an explicit CA, and every
+connection (the startup probe, each pooled connection, `nest-db`) is refused unless
+it is encrypted. `nest-db tls-status` prints the effective settings and the
+`pg_stat_ssl` evidence for this and the role's other sessions, without secrets.
+Hosted deployments use it together with TLS on the bundled server; see
+[Verify PostgreSQL TLS for hosted deployments](database-tls).
+
 ### Connection pool
 
 The Controller keeps a pool of connections (psycopg's `ConnectionPool`): it opens
@@ -775,6 +783,7 @@ then `createdb -U nest nest` and the same `pg_restore` into `nest`. The notes in
 | `password authentication failed` | Check the user and `NEST_DATABASE_PASSWORD_FILE`. |
 | `server does not support SSL, but SSL was required` | Enable TLS on the server, or lower `NEST_DATABASE_SSLMODE` for local development. |
 | `certificate verify failed` | `NEST_DATABASE_SSLROOTCERT` must contain the CA that signed the server certificate. With `verify-full`, the URL's host must match the certificate. |
+| `NEST_DATABASE_TLS_REQUIRED=true needs …` | See [Verify PostgreSQL TLS](database-tls#failure-reference). |
 | `The database has no Nest schema; run nest-db upgrade` | Run `nest-db upgrade` against this database. |
 | `The schema is at version N but this Nest needs M` | Run `nest-db upgrade` with this Nest version. |
 | `Migration ... was changed after it was applied` | Restore the original migration file; never edit applied migrations. |

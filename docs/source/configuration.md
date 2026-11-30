@@ -409,6 +409,7 @@ for TLS, pooling, migrations, and backups.
 | `NEST_DATABASE_POOL_MAX_SIZE` | `10` | Most connections the pool opens. At least 1 and at least the minimum. |
 | `NEST_DATABASE_CONNECT_TIMEOUT` | `10` | Seconds to establish each connection. |
 | `NEST_DATABASE_POOL_TIMEOUT` | `30` | Seconds an RPC waits for a free connection before failing with `database_unavailable`. |
+| `NEST_DATABASE_TLS_REQUIRED` | `false` | `true` (hosted Main and Release) requires `sslmode=verify-full` with an explicit CA from `NEST_DATABASE_SSLROOTCERT` or `_DATA`, refuses Unix sockets and TLS settings in the URL query, and refuses any connection either end reports unencrypted. No fallback. See [Verify PostgreSQL TLS](database-tls). |
 
 Settings may not appear both in the URL query and as a variable, and
 `NEST_DATABASE_*` settings without `NEST_DATABASE_URL` are rejected rather than

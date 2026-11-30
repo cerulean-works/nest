@@ -76,6 +76,7 @@ CONTROLLER_SETTINGS = {
     "NEST_DATABASE_POOL_MAX_SIZE",
     "NEST_DATABASE_CONNECT_TIMEOUT",
     "NEST_DATABASE_POOL_TIMEOUT",
+    "NEST_DATABASE_TLS_REQUIRED",
     "NEST_EMAIL_ENABLED",
     "NEST_EMAIL_PROVIDER",
     "NEST_EMAIL_FROM",
@@ -388,9 +389,39 @@ def check_dokploy(dokploy):
         postgres["environment"]["POSTGRES_PASSWORD_FILE"] == "/run/secrets/nest_database_password"
     )
     assert full["secrets"]["nest_database_password"]["environment"] == "NEST_DATABASE_PASSWORD"
-    assert not postgres.get("ports"), "No host port: the server has no TLS"
+    assert not postgres.get("ports"), "No host port, with or without TLS"
     assert postgres["volumes"][0]["source"] == "postgres-data"
     assert all(k.startswith("NEST_DATABASE_") for k in migrate["environment"])
+    # Verified database TLS (#127): off unless asked for, and migrate connects with
+    # exactly the Controller's connection and TLS settings (only pool sizing and
+    # NEST_DATABASE_REQUIRED are the Controller's own).
+    assert postgres["environment"]["NEST_POSTGRES_TLS"] == "off"
+    assert postgres["tmpfs"] == ["/run/nest-postgres-tls:mode=0700"]
+    controller_db = {
+        k: v
+        for k, v in full["services"]["controller"]["environment"].items()
+        if k.startswith("NEST_DATABASE_")
+        and k
+        not in (
+            "NEST_DATABASE_REQUIRED",
+            "NEST_DATABASE_POOL_MIN_SIZE",
+            "NEST_DATABASE_POOL_MAX_SIZE",
+            "NEST_DATABASE_POOL_TIMEOUT",
+        )
+    }
+    assert migrate["environment"] == controller_db, (migrate["environment"], controller_db)
+    tls = render(
+        "compose.dokploy.yaml",
+        profiles=("local-db", "migrate"),
+        NEST_TAILSCALE_AUTHKEY="",
+        NEST_DATABASE_PASSWORD="x",
+        NEST_DATABASE_URL="postgresql://nest@postgres:5432/nest",
+        NEST_POSTGRES_TLS="required",
+        NEST_DATABASE_TLS_REQUIRED="true",
+    )["services"]
+    assert tls["postgres"]["environment"]["NEST_POSTGRES_TLS"] == "required"
+    assert tls["migrate"]["environment"]["NEST_DATABASE_TLS_REQUIRED"] == "true"
+    assert tls["controller"]["environment"]["NEST_DATABASE_TLS_REQUIRED"] == "true"
     assert migrate["command"] == ["nest-db", "upgrade"]
     assert not migrate.get("secrets")
     assert full["services"]["controller"]["environment"]["NEST_DATABASE_PASSWORD"] == (

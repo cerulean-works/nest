@@ -46,7 +46,7 @@ from .cli_logins import (
     TooManyPendingCLILoginsError,
     UserCodeCollisionError,
 )
-from .connection import Database, DatabaseError
+from .connection import Database, DatabaseError, SessionTLS, session_tls
 from .executions import (
     AccountNotPermittedError,
     AdmissionLimitError,
@@ -287,6 +287,7 @@ __all__ = [
     "Session",
     "SessionRefreshError",
     "SessionStore",
+    "SessionTLS",
     "SlurmAccount",
     "SlurmAccountError",
     "SlurmAccountNotFoundError",
@@ -313,6 +314,7 @@ __all__ = [
     "order_login_nodes",
     "parse_project_ids",
     "schema_status",
+    "session_tls",
     "sync_platforms",
     "sync_providers",
     "upgrade",

@@ -8,6 +8,7 @@ import math
 import re
 from collections.abc import Generator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Self
 from urllib.parse import parse_qsl, urlsplit
 
@@ -23,6 +24,52 @@ logger = get_logger("nest.db")
 
 UNENCRYPTED_SSLMODES = (None, "disable", "allow", "prefer")
 """`sslmode` values that do not guarantee an encrypted, verified connection."""
+
+_OWN_TLS_QUERY = "SELECT ssl, version, cipher, bits FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
+
+
+@dataclass(frozen=True)
+class SessionTLS:
+    """
+    Whether one database session is encrypted, as both ends report it.
+
+    Attributes:
+        client_encrypted (`bool`): libpq's view (`PQsslInUse`).
+        server_encrypted (`bool | None`): `pg_stat_ssl.ssl` for this session, or
+            `None` when the server was not asked.
+        version (`str | None`): TLS protocol version, such as `TLSv1.3`.
+        cipher (`str | None`): Cipher suite name.
+        bits (`int | None`): Key length of the cipher.
+    """
+
+    client_encrypted: bool
+    server_encrypted: bool | None = None
+    version: str | None = None
+    cipher: str | None = None
+    bits: int | None = None
+
+    @property
+    def encrypted(self) -> bool:
+        """`True` only when no end reports an unencrypted session."""
+        return self.client_encrypted and self.server_encrypted is not False
+
+
+def session_tls(conn: psycopg.Connection, *, ask_server: bool = True) -> SessionTLS:
+    """
+    Reports the TLS state of `conn`. Contains no secret.
+
+    Args:
+        conn (`psycopg.Connection`): An open connection.
+        ask_server (`bool`, *optional*, defaults to `True`): Also read `pg_stat_ssl`.
+            This runs a query, so leave it off where no statement may be sent.
+    """
+    client = bool(conn.pgconn.ssl_in_use)
+    if not ask_server:
+        return SessionTLS(client_encrypted=client)
+    row = conn.execute(_OWN_TLS_QUERY).fetchone()
+    if row is None:
+        return SessionTLS(client_encrypted=client, server_encrypted=False)
+    return SessionTLS(client, bool(row[0]), row[1], row[2], row[3])
 
 
 class DatabaseError(RuntimeError):
@@ -149,6 +196,9 @@ class Database:
         }
         if self.config.sslmode is not None:
             settings["sslmode"] = self.config.sslmode
+        if self.config.tls_required:
+            # GSSAPI encryption would replace TLS, and with it certificate checks.
+            settings["gssencmode"] = "disable"
         settings.update(self._ssl_files)
         if self._password is not None:
             settings["password"] = self._password
@@ -197,9 +247,45 @@ class Database:
             [`db.DatabaseError`]: If the connection fails.
         """
         try:
-            return psycopg.connect(self.conninfo(), autocommit=autocommit)
+            conn = psycopg.connect(self.conninfo(), autocommit=autocommit)
         except psycopg.Error as exc:
             raise self._error("connect to", exc) from None
+        if self.config.tls_required:
+            try:
+                self.require_tls(conn)
+                if not autocommit:
+                    conn.rollback()  # end the transaction the pg_stat_ssl query began
+            except BaseException:
+                conn.close()
+                raise
+        return conn
+
+    def require_tls(self, conn: psycopg.Connection, *, ask_server: bool = True) -> SessionTLS:
+        """
+        Fails unless `conn` is encrypted, for `NEST_DATABASE_TLS_REQUIRED=true`.
+
+        `sslmode=verify-full` already makes libpq refuse an unverified server; this
+        checks the result too, from libpq and, with `ask_server`, from `pg_stat_ssl`.
+
+        Raises:
+            [`db.DatabaseError`]: If either end reports an unencrypted session.
+        """
+        try:
+            state = session_tls(conn, ask_server=ask_server)
+        except psycopg.Error as exc:
+            raise self._error("check TLS with", exc) from None
+        if not state.encrypted:
+            raise DatabaseError(
+                f"The connection to PostgreSQL at {self.describe()} is not encrypted, but "
+                "NEST_DATABASE_TLS_REQUIRED=true; enable TLS on the server (ssl=on) and keep "
+                "NEST_DATABASE_SSLMODE=verify-full"
+            )
+        return state
+
+    def _configure_pooled(self, conn: psycopg.Connection) -> None:
+        # Runs for every new pooled connection. Uses libpq's view only: a query
+        # here would leave an open transaction on a non-autocommit connection.
+        self.require_tls(conn, ask_server=False)
 
     def warn_if_unencrypted(self) -> None:
         """Logs a warning when a remote database connection may be unencrypted."""
@@ -229,6 +315,7 @@ class Database:
             return
         with self.connect() as probe:
             probe.execute("SELECT 1")
+            tls = session_tls(probe)
         self.warn_if_unencrypted()
         pool_logger = logging.getLogger("psycopg.pool")
         added_filter = self._pool_filter not in pool_logger.filters
@@ -242,6 +329,7 @@ class Database:
                 max_size=self.config.pool_max_size,
                 timeout=self.config.pool_timeout,
                 check=ConnectionPool.check_connection,
+                configure=self._configure_pooled if self.config.tls_required else None,
                 name="nest",
                 open=False,
             )
@@ -258,9 +346,13 @@ class Database:
             raise
         self._pool = pool
         logger.info(
-            "Database connected url=%s sslmode=%s pool_min=%s pool_max=%s",
+            "Database connected url=%s sslmode=%s tls_required=%s encrypted=%s tls_version=%s "
+            "pool_min=%s pool_max=%s",
             self.describe(),
             self.config.effective_sslmode or "prefer",
+            self.config.tls_required,
+            tls.encrypted,
+            tls.version or "-",
             self.config.pool_min_size,
             self.config.pool_max_size,
         )

@@ -6,7 +6,8 @@
 # Self-contained because Dokploy rewrites YAML before Compose resolves it.
 #
 # Optional services are selected with COMPOSE_PROFILES:
-#   local-db          a PostgreSQL server for this deployment (password: NEST_DATABASE_PASSWORD)
+#   local-db          a PostgreSQL server for this deployment (password: NEST_DATABASE_PASSWORD;
+#                     verified TLS with NEST_POSTGRES_TLS=required: docs/source/database-tls.md)
 #   migrate           run `nest-db upgrade` once before every Controller start
 #   public-grpc       the public gRPC gateway (Envoy) for the bounded trusted pilot (H08)
 #   public-grpc-acme  its certificate, from an ACME CA through Cloudflare DNS-01
@@ -96,6 +97,7 @@ services:
       NEST_DATABASE_POOL_MAX_SIZE: ${NEST_DATABASE_POOL_MAX_SIZE:-}
       NEST_DATABASE_CONNECT_TIMEOUT: ${NEST_DATABASE_CONNECT_TIMEOUT:-}
       NEST_DATABASE_POOL_TIMEOUT: ${NEST_DATABASE_POOL_TIMEOUT:-}
+      NEST_DATABASE_TLS_REQUIRED: ${NEST_DATABASE_TLS_REQUIRED:-}
       NEST_EMAIL_ENABLED: ${NEST_EMAIL_ENABLED:-}
       NEST_EMAIL_PROVIDER: ${NEST_EMAIL_PROVIDER:-}
       NEST_EMAIL_FROM: ${NEST_EMAIL_FROM:-}
@@ -197,6 +199,7 @@ services:
       NEST_DATABASE_SSLKEY: ${NEST_DATABASE_SSLKEY:-}
       NEST_DATABASE_SSLKEY_DATA: ${NEST_DATABASE_SSLKEY_DATA:-}
       NEST_DATABASE_CONNECT_TIMEOUT: ${NEST_DATABASE_CONNECT_TIMEOUT:-}
+      NEST_DATABASE_TLS_REQUIRED: ${NEST_DATABASE_TLS_REQUIRED:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -215,21 +218,79 @@ services:
   # Optional PostgreSQL for this deployment, enabled with the `local-db` profile.
   # Point the Controller at it with NEST_DATABASE_URL=postgresql://nest@postgres:5432/nest.
   # It publishes no host port; the Controller reaches it on the Compose network.
+  #
+  # NEST_POSTGRES_TLS=required (hosted Main and Release) serves verified TLS only:
+  # NEST_POSTGRES_TLS_CERT / NEST_POSTGRES_TLS_KEY are this deployment's own server
+  # certificate (SAN DNS:postgres, signed by its own CA) and key. They are written to
+  # a private tmpfs and removed from the environment before PostgreSQL starts; like
+  # the Controller's NEST_TLS_KEY, anyone who can inspect containers can read them.
+  # (Not secrets mounts: Compose refuses to start a service whose environment-sourced
+  # secret is unset, which would break every deployment that never sets them.)
+  # Every TCP connection must use TLS (hostnossl is rejected). A missing or malformed pair stops the container rather
+  # than serving plaintext. `off` (the default) keeps the image's plaintext setup for
+  # local development. Clients set NEST_DATABASE_TLS_REQUIRED=true with the CA in
+  # NEST_DATABASE_SSLROOTCERT_DATA. See docs/source/database-tls.md.
   postgres:
     profiles: [local-db]
     image: ${NEST_POSTGRES_IMAGE:-postgres:17.12-bookworm}
     restart: unless-stopped
     stop_grace_period: 60s
+    # Values are only tested and copied, never evaluated or printed.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        case "$${NEST_POSTGRES_TLS:-off}" in
+          off) exec docker-entrypoint.sh postgres ;;
+          required) ;;
+          *) echo "nest-postgres: NEST_POSTGRES_TLS must be off or required" >&2; exit 64 ;;
+        esac
+        dir=/run/nest-postgres-tls
+        umask 077
+        if [ -z "$${NEST_POSTGRES_TLS_CERT:-}" ] || [ -z "$${NEST_POSTGRES_TLS_KEY:-}" ]; then
+          echo "nest-postgres: NEST_POSTGRES_TLS=required needs NEST_POSTGRES_TLS_CERT and NEST_POSTGRES_TLS_KEY" >&2
+          exit 64
+        fi
+        # As for the Controller: carriage returns dropped, a literal \n is a line break.
+        printf '%s\n' "$$NEST_POSTGRES_TLS_CERT" | tr -d '\r' | sed 's/\\n/\n/g' > "$$dir/server.cert"
+        printf '%s\n' "$$NEST_POSTGRES_TLS_KEY" | tr -d '\r' | sed 's/\\n/\n/g' > "$$dir/server.key"
+        unset NEST_POSTGRES_TLS_CERT NEST_POSTGRES_TLS_KEY
+        if ! grep -q -e '-----BEGIN CERTIFICATE-----' "$$dir/server.cert" ||
+           ! grep -q -e 'PRIVATE KEY-----' "$$dir/server.key" ||
+           grep -q -e 'ENCRYPTED' "$$dir/server.key"; then
+          echo "nest-postgres: NEST_POSTGRES_TLS_CERT must be a PEM certificate and NEST_POSTGRES_TLS_KEY an unencrypted PEM private key" >&2
+          exit 64
+        fi
+        printf '%s\n' \
+          '# Written by compose.dokploy.yaml for NEST_POSTGRES_TLS=required.' \
+          'local     all  all       trust' \
+          'hostssl   all  all  all  scram-sha-256' \
+          'hostnossl all  all  all  reject' > "$$dir/pg_hba.conf"
+        chown -R postgres:postgres "$$dir"
+        chmod 0600 "$$dir/server.key"
+        exec docker-entrypoint.sh postgres \
+          -c ssl=on \
+          -c ssl_cert_file="$$dir/server.cert" \
+          -c ssl_key_file="$$dir/server.key" \
+          -c ssl_min_protocol_version=TLSv1.2 \
+          -c hba_file="$$dir/pg_hba.conf"
     environment:
       POSTGRES_DB: nest
       POSTGRES_USER: nest
       POSTGRES_PASSWORD_FILE: /run/secrets/nest_database_password
       POSTGRES_INITDB_ARGS: --encoding=UTF8 --locale=C.UTF-8 --auth-host=scram-sha-256
+      NEST_POSTGRES_TLS: ${NEST_POSTGRES_TLS:-off}
+      NEST_POSTGRES_TLS_CERT: ${NEST_POSTGRES_TLS_CERT:-}
+      NEST_POSTGRES_TLS_KEY: ${NEST_POSTGRES_TLS_KEY:-}
     # The same NEST_DATABASE_PASSWORD the Controller uses, delivered as a file so it
     # is not in this container's environment or `docker inspect`. PostgreSQL reads
     # it only when the data volume is first initialized.
     secrets:
       - nest_database_password
+    # The server's copy of the TLS pair and pg_hba.conf: memory only, never the volume.
+    tmpfs:
+      - /run/nest-postgres-tls:mode=0700
     volumes:
       - type: volume
         source: postgres-data

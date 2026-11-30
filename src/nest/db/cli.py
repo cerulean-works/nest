@@ -6,6 +6,7 @@ Usage:
     nest-db upgrade   # apply pending migrations (advisory-locked, transactional)
     nest-db verify    # exit 0 only if the schema matches this Nest version
     nest-db status    # list applied and pending migrations
+    nest-db tls-status  # TLS settings and pg_stat_ssl evidence; exit 1 if unencrypted
 
     # Platform administrator recovery (see "Recover platform administration"):
     nest-db admin status
@@ -104,6 +105,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from typing import Any
 from uuid import UUID
@@ -119,7 +121,7 @@ from ._transaction import audit_context, transaction
 from .accounts import ProjectAccountLink, SlurmAccount, SlurmAccountStore
 from .approvals import ProviderApprovalStore, parse_project_ids
 from .bootstrap import audit_events, bootstrap_state
-from .connection import Database, DatabaseError
+from .connection import Database, DatabaseError, session_tls
 from .executions import Attempt, ExecutionRegistry, ExecutionRegistryError
 from .hpc_access import VERIFICATION_METHODS, HPCAccessError, HPCAccessStore, HPCBinding
 from .identity import IdentityStore, UserNotActiveError
@@ -153,6 +155,15 @@ def _parser() -> argparse.ArgumentParser:
     )
     commands.add_parser("verify", help="check that the schema is current and unmodified")
     commands.add_parser("status", help="list applied and pending migrations")
+    commands.add_parser(
+        "tls-status",
+        help="show whether this and the role's other database sessions are encrypted",
+        description=(
+            "Prints the effective TLS settings (never a secret or certificate content), "
+            "this session's pg_stat_ssl row, and how many of this role's sessions on this "
+            "database are encrypted, by application. Exits 1 when any is not."
+        ),
+    )
 
     admin = commands.add_parser(
         "admin",
@@ -1221,6 +1232,45 @@ def _admin(database: Database, args: argparse.Namespace) -> int:
     return 0
 
 
+_ROLE_TLS_QUERY = """
+SELECT a.application_name, s.ssl, count(*)
+FROM pg_stat_activity a JOIN pg_stat_ssl s ON s.pid = a.pid
+WHERE a.usename = current_user AND a.datname = current_database()
+  AND a.backend_type = 'client backend'
+GROUP BY 1, 2 ORDER BY 1, 2
+"""
+
+
+def _tls_status(database: Database, conn: psycopg.Connection) -> int:
+    """Credential-safe TLS evidence for one deployment: settings and pg_stat_ssl."""
+    config = database.config
+    own = session_tls(conn)
+    print(f"url:              {database.describe()}")
+    print(f"sslmode:          {config.effective_sslmode or 'prefer (libpq default)'}")
+    ca = "inline" if config.sslrootcert_data else (config.sslrootcert or "none")
+    print(f"sslrootcert:      {ca}")
+    print(f"tls_required:     {str(config.tls_required).lower()}")
+    print(f"client_encrypted: {str(own.client_encrypted).lower()}")
+    print(f"server_encrypted: {str(bool(own.server_encrypted)).lower()}")
+    print(f"tls_version:      {own.version or '-'}")
+    print(f"cipher:           {own.cipher or '-'}")
+    unencrypted = 0
+    print("role sessions on this database (application, encrypted, count):")
+    for application, encrypted, count in conn.execute(_ROLE_TLS_QUERY).fetchall():
+        # application_name is chosen by each client: print only safe characters.
+        name = re.sub(r"[^\w.@:-]", "?", application or "-")[:64]
+        print(f"  {name}\t{str(bool(encrypted)).lower()}\t{count}")
+        if not encrypted:
+            unencrypted += count
+    if not own.encrypted:
+        print("This session is not encrypted", file=sys.stderr)
+        return 1
+    if unencrypted:
+        print(f"{unencrypted} session(s) of this role are not encrypted", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     configure_logging()
@@ -1293,6 +1343,8 @@ def main(argv: list[str] | None = None) -> int:
                     + ("" if applied else " (already current)")
                 )
                 return 0
+            if args.command == "tls-status":
+                return _tls_status(database, conn)
             status = schema_status(conn)
             if args.command == "status":
                 for migration in status.migrations:

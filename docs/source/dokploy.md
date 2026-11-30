@@ -78,7 +78,9 @@ COMPOSE_PROFILES='local-db,migrate'
 # --- Database -----------------------------------------------------------------
 # With local-db the server is `postgres`. For an external server, use its URL with
 # NEST_DATABASE_SSLMODE='verify-full' and NEST_DATABASE_SSLROOTCERT_DATA, and drop
-# local-db from COMPOSE_PROFILES.
+# local-db from COMPOSE_PROFILES. Hosted deployments also verify the local-db
+# connection: NEST_POSTGRES_TLS, NEST_POSTGRES_TLS_CERT/_KEY and
+# NEST_DATABASE_TLS_REQUIRED, in docs/source/database-tls.md.
 NEST_DATABASE_URL='postgresql://nest@postgres:5432/nest'
 NEST_DATABASE_PASSWORD='generate-with: openssl rand -hex 32'
 NEST_DATABASE_REQUIRED='true'
@@ -178,6 +180,7 @@ redeploy at all. See
 | --- | --- | --- | --- | --- |
 | Database password | `NEST_DATABASE_PASSWORD` | `NEST_DATABASE_PASSWORD_FILE` | Controller, `migrate`; PostgreSQL as a Compose secret file | None. libpq receives it as a keyword, never inside the URL. |
 | Database CA, client certificate, client key | `NEST_DATABASE_SSLROOTCERT_DATA`, `_SSLCERT_DATA`, `_SSLKEY_DATA` | `NEST_DATABASE_SSLROOTCERT`, `_SSLCERT`, `_SSLKEY` | Controller, `migrate` | `/tmp/nest-db-tls-*/` (`0700`, files `0600`), rewritten each start. |
+| local-db server certificate and key (`NEST_POSTGRES_TLS=required`) | `NEST_POSTGRES_TLS_CERT`, `NEST_POSTGRES_TLS_KEY` | None | PostgreSQL, as environment, unset before the server starts | `/run/nest-postgres-tls/` tmpfs (`0700`, key `0600` owned by `postgres`), rewritten each start. See [Verify PostgreSQL TLS](database-tls). |
 | Google client secret | `NEST_GOOGLE_CLIENT_SECRET` | `NEST_GOOGLE_CLIENT_SECRET_FILE` | Controller | None. |
 | SMTP password, SMTP CA | `NEST_SMTP_PASSWORD`, `NEST_SMTP_CA` | `NEST_SMTP_PASSWORD_FILE`, `NEST_SMTP_CA_FILE` | Controller | None. |
 | gRPC TLS certificate and key | `NEST_TLS_CERT`, `NEST_TLS_KEY` | `NEST_TLS_CERT_FILE`, `NEST_TLS_KEY_FILE` | Controller | None. gRPC reads the PEM bytes directly. |

@@ -163,6 +163,16 @@ HPC_SETTINGS = (
     "NEST_DATABASE_URL",
 )
 
+DATABASE_TLS_SETTINGS = (
+    "NEST_DATABASE_TLS_REQUIRED",
+    "NEST_DATABASE_SSLMODE",
+    "NEST_DATABASE_SSLROOTCERT",
+    "NEST_DATABASE_SSLROOTCERT_DATA",
+    "NEST_POSTGRES_TLS",
+    "NEST_POSTGRES_TLS_CERT",
+    "NEST_POSTGRES_TLS_KEY",
+)
+
 # Settings read from the environment file. Only the network ones are printed.
 SETTINGS = (
     "COMPOSE_PROFILES",
@@ -179,6 +189,9 @@ SETTINGS = (
     "NEST_PUBLIC_PILOT",
     # HPC targets, compared with other deployments on this host and never printed.
     *HPC_SETTINGS,
+    # Database TLS (#127). Only whether each is set, or its mode, is ever printed:
+    # the CA, certificate and key values are never echoed.
+    *DATABASE_TLS_SETTINGS,
 )
 
 Runner = Callable[[Sequence[str]], "Result"]
@@ -986,6 +999,59 @@ def database_host_check(
     )
 
 
+def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
+    """The verified database TLS policy of hosted deployments (#127), from the .env
+    alone: the clients require verify-full against this deployment's own CA, and the
+    bundled local-db server, when used, serves TLS only. Static: whether the server
+    really encrypts is shown by `nest-db tls-status` (docs/source/database-tls.md).
+    Never prints a value except the modes."""
+    if not values.get("NEST_DATABASE_URL"):
+        return Check("database_tls", "SKIP", "NEST_DATABASE_URL is unset")
+    local = "local-db" in profiles
+    server = values.get("NEST_POSTGRES_TLS", "off")
+    required = values.get("NEST_DATABASE_TLS_REQUIRED", "").lower() in ("1", "true", "yes", "on")
+    if not required:
+        return Check(
+            "database_tls",
+            "WARN",
+            "NEST_DATABASE_TLS_REQUIRED is not true: the Controller and migrate may connect "
+            "unencrypted or unverified. Hosted Main and Release set it, with "
+            "NEST_DATABASE_SSLROOTCERT_DATA"
+            + (" and NEST_POSTGRES_TLS=required" if local else "")
+            + " (docs/source/database-tls.md)",
+        )
+    problems = []
+    sslmode = values.get("NEST_DATABASE_SSLMODE")
+    if sslmode and sslmode != "verify-full":
+        problems.append(f"NEST_DATABASE_SSLMODE={sslmode} (verify-full is required)")
+    if not (
+        values.get("NEST_DATABASE_SSLROOTCERT") or values.get("NEST_DATABASE_SSLROOTCERT_DATA")
+    ):
+        problems.append("no CA in NEST_DATABASE_SSLROOTCERT_DATA or NEST_DATABASE_SSLROOTCERT")
+    if local:
+        if server != "required":
+            problems.append(
+                f"profile local-db with NEST_POSTGRES_TLS={server}: the bundled server would "
+                "not serve TLS, so the Controller would refuse it; set NEST_POSTGRES_TLS=required"
+            )
+        missing = [
+            name
+            for name in ("NEST_POSTGRES_TLS_CERT", "NEST_POSTGRES_TLS_KEY")
+            if not values.get(name)
+        ]
+        if missing:
+            problems.append(", ".join(missing) + " unset: the bundled server would not start")
+    if problems:
+        return Check("database_tls", "FAIL", "; ".join(problems))
+    return Check(
+        "database_tls",
+        "PASS",
+        "clients require verify-full with an explicit CA"
+        + ("; local-db serves TLS only" if local else "; external server")
+        + ". Confirm on the host with `nest-db tls-status`",
+    )
+
+
 def controller_image_checks(values, project, docker, others, verdict, projects) -> list[Check]:
     """The Controller and migrate image of this deployment is its revision. Both
     services build `NEST_CONTROLLER_IMAGE` from the deployment's own checkout, but an
@@ -1560,6 +1626,7 @@ def preflight(args, docker: Docker, environ: dict[str, str]) -> int:
             Check("public_grpc", "SKIP", "profile public-grpc is off; gateway settings not checked")
         )
     checks += check_isolation(values, args.project, docker, networks, public_grpc, args.env_file)
+    checks.append(database_tls_check(values, profiles))
     checks += check_routes(values, args.traefik_dynamic_dir, public_grpc)
     if public_grpc:
         change = check_route_change(

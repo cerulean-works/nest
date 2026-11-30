@@ -748,6 +748,80 @@ class SettingsPrecedenceTests(unittest.TestCase):
         self.assertIn("PASS trusted_proxies", out)
 
 
+class DatabaseTLSPreflightTests(unittest.TestCase):
+    """`database_tls` (#127): the verified database TLS policy, from the .env only."""
+
+    CA = "-----BEGIN CERTIFICATE-----\\nMIIBsynthetic-ca\\n-----END CERTIFICATE-----"
+    KEY_MARKER = "MIIEsynthetic-server-key"
+    KEY_BEGIN = "-----BEGIN " + "PRIVATE KEY-----"  # split: not a tracked credential
+
+    preflight = SettingsPrecedenceTests.preflight
+    env_file = SettingsPrecedenceTests.env_file
+
+    def check(self, text):
+        code, out = self.preflight({}, SettingsPrecedenceTests.SAFE + text)
+        line = next(line for line in out.splitlines() if " database_tls: " in line)
+        return code, line, out
+
+    def hosted(self, **extra):
+        lines = {
+            "COMPOSE_PROFILES": "local-db,migrate",
+            "NEST_DATABASE_URL": "postgresql://nest@postgres:5432/nest",
+            "NEST_DATABASE_TLS_REQUIRED": "true",
+            "NEST_DATABASE_SSLROOTCERT_DATA": self.CA,
+            "NEST_POSTGRES_TLS": "required",
+            "NEST_POSTGRES_TLS_CERT": "-----BEGIN CERTIFICATE-----\\nMIIBsynthetic\\n-----END CERTIFICATE-----",
+            "NEST_POSTGRES_TLS_KEY": f"{self.KEY_BEGIN}\\n{self.KEY_MARKER}\\n-----END",
+            **extra,
+        }
+        return "".join(f"{k}='{v}'\n" for k, v in lines.items() if v is not None)
+
+    def test_no_database_is_skipped(self):
+        _, line, _ = self.check("")
+        self.assertTrue(line.startswith("SKIP"), line)
+
+    def test_complete_hosted_settings_pass_without_printing_values(self):
+        code, line, out = self.check(self.hosted())
+        self.assertEqual(code, 0, out)
+        self.assertTrue(line.startswith("PASS"), line)
+        self.assertIn("local-db serves TLS only", line)
+        for value in ("MIIBsynthetic", self.KEY_MARKER):
+            self.assertNotIn(value, out)
+
+    def test_external_server_needs_no_server_pair(self):
+        text = self.hosted(
+            COMPOSE_PROFILES="migrate",
+            NEST_POSTGRES_TLS=None,
+            NEST_POSTGRES_TLS_CERT=None,
+            NEST_POSTGRES_TLS_KEY=None,
+            NEST_DATABASE_URL="postgresql://nest@db.example.internal:5432/nest",
+        )
+        code, line, out = self.check(text)
+        self.assertEqual(code, 0, out)
+        self.assertIn("external server", line)
+
+    def test_not_required_is_a_warning_not_a_failure(self):
+        code, line, out = self.check(self.hosted(NEST_DATABASE_TLS_REQUIRED=None))
+        self.assertEqual(code, 0, out)
+        self.assertTrue(line.startswith("WARN"), line)
+        self.assertIn("NEST_POSTGRES_TLS=required", line)
+
+    def test_incomplete_hosted_settings_fail(self):
+        for extra, message in (
+            ({"NEST_DATABASE_SSLMODE": "require"}, "verify-full is required"),
+            ({"NEST_DATABASE_SSLROOTCERT_DATA": None}, "no CA"),
+            ({"NEST_POSTGRES_TLS": "off"}, "NEST_POSTGRES_TLS=off"),
+            ({"NEST_POSTGRES_TLS": None}, "NEST_POSTGRES_TLS=off"),
+            ({"NEST_POSTGRES_TLS_KEY": None}, "NEST_POSTGRES_TLS_KEY unset"),
+        ):
+            with self.subTest(extra=extra):
+                code, line, out = self.check(self.hosted(**extra))
+                self.assertEqual(code, 1, out)
+                self.assertTrue(line.startswith("FAIL"), line)
+                self.assertIn(message, line)
+                self.assertNotIn(self.KEY_MARKER, out)
+
+
 SYNTHETIC_TOKEN = "nest-synthetic-" + "0123456789abcdef" * 2
 
 
