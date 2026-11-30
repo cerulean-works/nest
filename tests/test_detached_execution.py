@@ -25,6 +25,7 @@ from unittest import mock
 
 import cloudpickle
 import grpc
+import psycopg
 from test_admission_limits import _LimitsBase
 from test_registry_admission import browser
 
@@ -217,7 +218,7 @@ class SubmissionTests(_DetachedBase):
         self.assertEqual(len(self.sbatch_calls()), 1)
 
     def test_zero_wait_answers_accepted_then_confirms(self):
-        entered, release = self.gate("stage_payload")
+        _entered, release = self.gate("stage_payload")
         accepted = self.submit_detached(wait=0)
         self.assertEqual((accepted.state, accepted.acknowledgement), ("PREPARING", "accepted"))
         self.assertEqual(accepted.slurm_job_id, 0)
@@ -325,7 +326,7 @@ class RunnerCapacityTests(_DetachedBase):
     queue_size = 2
 
     def test_runner_capacity_refuses_before_registration(self):
-        entered, release = self.gate("stage_payload")
+        _entered, release = self.gate("stage_payload")
         for _ in range(self.workers + self.queue_size):
             self.submit_detached(wait=0)
         refused = self.refused(lambda: self.submit_detached(wait=0))
@@ -700,8 +701,8 @@ class RegistryFenceTests(_DetachedBase):
     def refused_sql(self, statement):
         try:
             self.sql(statement)
-        except Exception as exc:  # psycopg error with the constraint name
-            return str(exc) + str(getattr(getattr(exc, "diag", None), "constraint_name", ""))
+        except psycopg.Error as exc:
+            return str(exc) + str(exc.diag.constraint_name or "")
         self.fail("the statement was not refused")
 
 
