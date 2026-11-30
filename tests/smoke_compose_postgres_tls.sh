@@ -126,7 +126,7 @@ psql() {
 }
 
 recreate_postgres() {
-    "${compose[@]}" up -d --no-build --pull never --force-recreate --wait --wait-timeout 120 postgres
+    "${compose[@]}" up -d --no-build --pull missing --force-recreate --wait --wait-timeout 120 postgres
 }
 
 migrate() { # expected-status [command...]
@@ -228,7 +228,7 @@ migrate 3 nest-db verify
 grep -q 'does not support SSL' <<<"$output" || fail "a server without TLS was accepted"
 # The server asked for TLS without its pair: it must not start (no plaintext).
 write_env required none true main
-"${compose[@]}" up -d --no-build --pull never --force-recreate postgres >/dev/null 2>&1 || true
+"${compose[@]}" up -d --no-build --pull missing --force-recreate postgres >/dev/null 2>&1 || true
 for _ in $(seq 30); do
     state=$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$("${compose[@]}" ps --all --quiet postgres)")
     case "$state" in exited*|restarting*) break ;; esac
@@ -243,7 +243,7 @@ done
 printf 'not a key\n' > "$pki/bad.key"
 cp "$pki/good.crt" "$pki/bad.crt"
 write_env required bad true main
-"${compose[@]}" up -d --no-build --pull never --force-recreate postgres >/dev/null 2>&1 || true
+"${compose[@]}" up -d --no-build --pull missing --force-recreate postgres >/dev/null 2>&1 || true
 sleep 3
 "${compose[@]}" logs --no-color postgres | grep -q 'an unencrypted PEM private key' \
     || fail "a malformed key was not refused"
