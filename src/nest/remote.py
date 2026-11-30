@@ -2,9 +2,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import update_wrapper
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .client import execute_remote
+
+if TYPE_CHECKING:
+    from .execution import Execution
 
 
 @dataclass(frozen=True)
@@ -107,6 +110,36 @@ class RemoteFunction:
             [`errors.RemoteExecutionError`]: If the worker returns a remote error record.
         """
         return execute_remote(self.func, self.resources, self.project, *args, **kwargs)
+
+    def submit(self, *args: Any, **kwargs: Any) -> Execution:
+        """
+        Submits the wrapped function as a detached execution and returns its handle
+        without waiting for it to run (C03).
+
+        The Controller has durably accepted the call (authorized, admitted and its
+        resources reserved) when this returns; environment preparation, staging and
+        Slurm submission continue on the Controller even if this process exits.
+        Each call is a separate, independent execution: nothing orders them, and
+        whether they run at the same time is up to Slurm. `.remote()` is unchanged
+        and still blocks.
+
+        Args:
+            *args (`Any`): Positional arguments passed to the wrapped function.
+            **kwargs (`Any`): Keyword arguments passed to the wrapped function.
+
+        Returns:
+            [`execution.Execution`]: Its handle, with `.id`, `.status()`,
+                `.result()`, `.wait()` and `.cancel()`.
+
+        Raises:
+            `OSError`: If project environment files cannot be read.
+            `ConnectionError`: If the Controller stays unreachable.
+            `grpc.RpcError`: If the Controller refused the submission, such as an
+                admission limit or a Controller without the Execution Registry.
+        """
+        from .execution import submit_remote
+
+        return submit_remote(self.func, self.resources, self.project, *args, **kwargs)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """

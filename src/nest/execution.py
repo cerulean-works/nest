@@ -1,0 +1,424 @@
+"""
+Detached executions in the SDK (C03): [`remote.RemoteFunction.submit`] and the
+[`execution.Execution`] handle it returns.
+
+```python
+>>> import nest
+>>> @nest.remote(gpu=1)
+... def compute(x):
+...     return x * 2
+>>> jobs = [compute.submit(i) for i in range(3)]   # doctest: +SKIP
+>>> [job.result() for job in jobs]                 # doctest: +SKIP
+[0, 2, 4]
+```
+
+`submit()` returns once the Controller has durably accepted the call (registered,
+authorized and admitted, with its reservation); it does not wait for the
+environment build, staging or Slurm. Independent submissions are independent
+executions: nothing orders them, and whether they run at the same time is up to
+Slurm. `.remote()` stays blocking.
+
+Every submission carries a fresh idempotency key, and the SDK retries the
+submission only when the Controller could not be reached or did not reply, with
+the same key: the Controller answers a repeat with the same execution, so a lost
+reply never runs the call twice. An execution handle is just its ID: it survives
+the client process, and [`execution.Execution.attach`] rebuilds one from an ID.
+
+States are the Controller's, from its per-attempt records: `PREPARING`, `QUEUED`,
+`RUNNING`, `SUCCEEDED`, `FAILED`, `CANCELLED` and `UNKNOWN`. `UNKNOWN` means
+`sbatch` may have run but no Slurm job ID arrived; Nest never resubmits such an
+execution, and an operator reconciles it.
+"""
+
+from __future__ import annotations
+
+import sys
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, cast
+
+import cloudpickle
+import grpc
+
+from ._logging import get_logger, operation, request_context
+from .client import (
+    _channel,
+    _controller_error,
+    _decode_remote_result,
+    _session,
+    call_metadata,
+)
+from .config import ClientConfig, load_client_config
+from .errors import (
+    IDEMPOTENCY_METADATA,
+    ExecutionCancelledError,
+    ExecutionFailedError,
+    ExecutionOutcomeUnknownError,
+    RemoteAccessDeniedError,
+)
+from .project_selection import ProjectChoice, forget_refused, select_project
+from .proto import execution_pb2, execution_pb2_grpc
+
+logger = get_logger(__name__)
+
+__all__ = ["CancelOutcome", "Execution", "ExecutionStatus", "submit_remote"]
+
+TERMINAL_STATES = frozenset({"SUCCEEDED", "FAILED", "CANCELLED"})
+"""States after which nothing changes."""
+
+SUBMIT_TIMEOUT = 120.0
+"""Most seconds one `SubmitExecution` call may take; it only admits the call."""
+
+STATUS_TIMEOUT = 60.0
+"""Seconds one status, result or cancellation call may take."""
+
+SUBMIT_RETRIES = 3
+"""How many more times a submission is sent, with its key, when no reply arrived."""
+
+_RETRYABLE = frozenset({grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED})
+
+
+@dataclass(frozen=True)
+class ExecutionStatus:
+    """
+    An execution as the Controller reported it.
+
+    Attributes:
+        execution_id (`str`): The stable Nest execution ID.
+        state (`str`): `PREPARING`, `QUEUED`, `RUNNING`, `SUCCEEDED`, `FAILED`,
+            `CANCELLED` or `UNKNOWN`.
+        acknowledgement (`str`): `ACCEPTED` (Nest durably accepted it; no Slurm job
+            yet), `CONFIRMED` (Slurm accepted it) or `UNKNOWN`.
+        attempt (`int`): The attempt number, `0` before the first.
+        slurm_job_id (`int | None`): The Slurm job ID on `platform`.
+        slurm_state (`str | None`): The last Slurm state recorded.
+        platform (`str | None`): The HPC Platform it runs on.
+        error_kind, error_message (`str | None`): Why it failed, if it did.
+        cancel_requested (`bool`): Whether a cancellation was requested.
+        evidence (`str`): `current` (just observed from Slurm), `recorded`,
+            `unavailable` (Slurm could not be asked now), or
+            `user_session_required` / `other_platform` (this Controller may not ask).
+        terminal (`bool`): Whether the state can no longer change.
+    """
+
+    execution_id: str
+    state: str
+    acknowledgement: str
+    attempt: int = 0
+    slurm_job_id: int | None = None
+    slurm_state: str | None = None
+    platform: str | None = None
+    error_kind: str | None = None
+    error_message: str | None = None
+    cancel_requested: bool = False
+    evidence: str = "recorded"
+    terminal: bool = False
+
+    @classmethod
+    def from_proto(cls, status: execution_pb2.ExecutionStatus) -> ExecutionStatus:
+        return cls(
+            execution_id=status.execution_id,
+            state=status.state,
+            acknowledgement=status.acknowledgement,
+            attempt=status.attempt,
+            slurm_job_id=status.slurm_job_id or None,
+            slurm_state=status.slurm_state or None,
+            platform=status.platform or None,
+            error_kind=status.error_kind or None,
+            error_message=status.error_message or None,
+            cancel_requested=status.cancel_requested,
+            evidence=status.evidence or "recorded",
+            terminal=status.terminal,
+        )
+
+
+@dataclass(frozen=True)
+class CancelOutcome:
+    """
+    What [`execution.Execution.cancel`] achieved.
+
+    Attributes:
+        outcome (`str`): `CANCELLED` (before any `sbatch`; no Slurm job exists),
+            `CANCEL_REQUESTED` (`scancel` sent or pending; the execution is
+            cancelled only once Slurm reports it, and a job that finished first
+            keeps its own final state) or `ALREADY_FINAL`.
+        signalled (`bool`): Whether `scancel` was sent during this call.
+        status ([`execution.ExecutionStatus`]): The execution right after.
+    """
+
+    outcome: str
+    signalled: bool
+    status: ExecutionStatus
+
+
+def _connected[T](
+    config: ClientConfig,
+    call: Callable[[Any, Any], T],
+    *,
+    project: Callable[[], ProjectChoice | None] = lambda: None,
+) -> T:
+    """
+    Runs `call(stub, session)` on a fresh channel, signing in once on a terminal
+    when the Controller requires a session and none is stored (nothing ran then),
+    and turns RPC errors into the SDK's typed exceptions.
+    """
+    session = _session(config, interactive=False)
+    try:
+        with _channel(config) as channel:
+            stub = execution_pb2_grpc.ExecutionServiceStub(channel)
+            try:
+                return call(stub, session)
+            except grpc.RpcError as exc:
+                if not (
+                    cast(grpc.Call, exc).code() == grpc.StatusCode.UNAUTHENTICATED
+                    and session is None
+                    and config.auth_url is not None
+                    and sys.stdin.isatty()
+                ):
+                    raise
+                session = _session(config, interactive=True)
+                return call(stub, session)
+    except grpc.RpcError as exc:
+        error = _controller_error(
+            exc,
+            config.address,
+            STATUS_TIMEOUT,
+            auth_url=config.auth_url,
+            hosted=config.profile == "hosted",
+        )
+        if error is None:
+            raise
+        chosen = project()
+        if (
+            isinstance(error, RemoteAccessDeniedError)
+            and chosen is not None
+            and chosen.source != "NEST_PROJECT_ID"
+        ):
+            # A refused saved choice is forgotten, as `.remote()` does.
+            forget_refused(config, session.user_id if session is not None else None, chosen)
+        raise error from exc
+
+
+def submit_remote(
+    func: Callable, resources: Any, project: Path | None, *args: Any, **kwargs: Any
+) -> Execution:
+    """
+    Serializes a function call and submits it as a detached execution.
+
+    Connection, session and Project selection follow
+    [`client.execute_remote`]. The submission is sent with a new idempotency key
+    and resent with the same key (at most `SUBMIT_RETRIES` more times) only when
+    the Controller was unreachable or did not reply in time, so it is accepted at
+    most once.
+
+    Returns:
+        [`execution.Execution`]: The handle of the accepted execution.
+
+    Raises:
+        `OSError`: If project environment files cannot be read.
+        `ConnectionError`: If the Controller stays unreachable.
+        [`errors.AuthenticationRequiredError`], [`errors.RemoteAccessDeniedError`],
+            [`errors.ProjectSelectionError`]: As for `.remote()`.
+        `grpc.RpcError`: If the Controller refused the submission otherwise, such
+            as an admission limit (`RESOURCE_EXHAUSTED`).
+    """
+    with request_context(), operation(logger, "Detached submission"):
+        payload = cloudpickle.dumps((func, args, kwargs))
+        request = execution_pb2.ExecuteRequest(
+            payload=payload, gpu=resources.gpu, cpu=resources.cpu
+        )
+        if project is not None:
+            request.environment.CopyFrom(
+                execution_pb2.EnvironmentFiles(
+                    pyproject_toml=(project / "pyproject.toml").read_bytes(),
+                    uv_lock=(project / "uv.lock").read_bytes(),
+                )
+            )
+        config = load_client_config()
+        key = f"nest-submit-{uuid.uuid4().hex}"
+        timeout = min(config.rpc_timeout, SUBMIT_TIMEOUT)
+        choice: ProjectChoice | None = None
+
+        def submit(stub, session) -> execution_pb2.ExecutionStatus:
+            nonlocal choice
+            token = session.access_token if session is not None else None
+            user_id = session.user_id if session is not None else None
+            if choice is None:
+                with _channel(config) as channel:
+                    choice = select_project(config, channel, token, user_id)
+            metadata = (
+                *call_metadata(config, token, choice.project_id if choice else None),
+                (IDEMPOTENCY_METADATA, key),
+            )
+            for retry in range(SUBMIT_RETRIES + 1):
+                try:
+                    return stub.SubmitExecution(request, timeout=timeout, metadata=metadata)
+                except grpc.RpcError as exc:
+                    code = cast(grpc.Call, exc).code()
+                    if code not in _RETRYABLE or retry == SUBMIT_RETRIES:
+                        raise
+                    delay = min(2.0**retry, 10.0)
+                    logger.warning(
+                        "Submission not acknowledged status=%s; resending the same "
+                        "idempotent request in %gs",
+                        code.name,
+                        delay,
+                    )
+                    time.sleep(delay)
+            raise AssertionError("unreachable")
+
+        logger.info(
+            "Submitting detached execution address=%s gpu=%s cpu=%s payload_bytes=%s",
+            config.address,
+            resources.gpu,
+            resources.cpu,
+            len(payload),
+        )
+        status = ExecutionStatus.from_proto(_connected(config, submit, project=lambda: choice))
+        logger.info(
+            "Detached execution accepted execution_id=%s state=%s acknowledgement=%s",
+            status.execution_id,
+            status.state,
+            status.acknowledgement,
+        )
+        return Execution(status.execution_id, _last=status)
+
+
+class Execution:
+    """
+    The handle of a detached execution: its stable Nest execution ID.
+
+    Every method asks the Controller; the handle holds no other state that
+    matters, so it can be rebuilt anywhere with [`execution.Execution.attach`].
+    Reading and cancelling need `run.read` and `run.cancel` (your own executions)
+    in the execution's Project, as with any Run.
+    """
+
+    def __init__(self, execution_id: str, *, _last: ExecutionStatus | None = None):
+        self.id = execution_id
+        self._last = _last
+
+    @classmethod
+    def attach(cls, execution_id: str) -> Execution:
+        """The handle of an existing execution, such as one submitted by another process."""
+        if not (len(execution_id) == 32 and all(c in "0123456789abcdef" for c in execution_id)):
+            raise ValueError("A Nest execution ID is 32 lowercase hexadecimal characters")
+        return cls(execution_id)
+
+    def __repr__(self) -> str:
+        state = self._last.state if self._last is not None else "?"
+        return f"Execution({self.id!r}, last_state={state!r})"
+
+    def _ref(self) -> execution_pb2.ExecutionRef:
+        return execution_pb2.ExecutionRef(execution_id=self.id)
+
+    def status(self) -> ExecutionStatus:
+        """Asks the Controller for the execution's current state."""
+        config = load_client_config()
+
+        def get(stub, session):
+            token = session.access_token if session is not None else None
+            return stub.GetExecution(
+                self._ref(), timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
+            )
+
+        with request_context():
+            self._last = ExecutionStatus.from_proto(_connected(config, get))
+        return self._last
+
+    def wait(self, timeout: float | None = None, poll_interval: float = 5.0) -> ExecutionStatus:
+        """
+        Polls until the execution reaches a final state, or `UNKNOWN`.
+
+        Raises:
+            `TimeoutError`: If `timeout` seconds pass first. Nothing is cancelled.
+        """
+        deadline = None if timeout is None else time.monotonic() + timeout
+        interval = max(poll_interval, 0.1)
+        while True:
+            status = self.status()
+            if status.terminal or status.state == "UNKNOWN":
+                return status
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Execution {self.id} is still {status.state} after {timeout:g} seconds; "
+                    "it was not cancelled"
+                )
+            pause = interval if deadline is None else min(interval, deadline - time.monotonic())
+            time.sleep(max(pause, 0))
+            interval = min(interval * 1.5, 30.0)
+
+    def result(self, timeout: float | None = None, poll_interval: float = 5.0) -> Any:
+        """
+        Waits for the execution to finish and returns the function's value.
+
+        Returns:
+            `Any`: The deserialized return value. Only accept results from a trusted
+                Controller: deserializing Python objects can execute code.
+
+        Raises:
+            [`errors.RemoteExecutionError`]: If the function raised.
+            [`errors.ExecutionFailedError`]: If it failed for another reason.
+            [`errors.ExecutionCancelledError`]: If it was cancelled.
+            [`errors.ExecutionOutcomeUnknownError`]: If whether it was submitted is
+                unknown (it is never resubmitted; an operator reconciles it).
+            `TimeoutError`: If `timeout` seconds pass first. Nothing is cancelled.
+        """
+        status = self.wait(timeout, poll_interval)
+        details = {
+            "execution_id": self.id,
+            "state": status.state,
+            "error_kind": status.error_kind,
+            "slurm_job_id": status.slurm_job_id,
+        }
+        if status.state == "UNKNOWN":
+            raise ExecutionOutcomeUnknownError(
+                f"Execution {self.id}: whether Slurm accepted it is unknown "
+                f"({status.error_kind or 'no Slurm job ID arrived'}). Nest never resubmits it; "
+                "an operator reconciles it from Slurm's records.",
+                **details,
+            )
+        if status.state == "CANCELLED":
+            raise ExecutionCancelledError(f"Execution {self.id} was cancelled", **details)
+        if status.state == "FAILED" and status.error_kind != "remote_application_error":
+            raise ExecutionFailedError(
+                f"Execution {self.id} failed ({status.error_kind}): {status.error_message or ''}",
+                **details,
+            )
+        config = load_client_config()
+
+        def fetch(stub, session):
+            token = session.access_token if session is not None else None
+            return stub.GetExecutionResult(
+                self._ref(), timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
+            )
+
+        with request_context():
+            response = _connected(config, fetch)
+        return _decode_remote_result(response.result)
+
+    def cancel(self) -> CancelOutcome:
+        """
+        Asks the Controller to cancel the execution. Safe to repeat.
+
+        Before any `sbatch` the execution is cancelled at once. Afterwards `scancel`
+        is sent for its exact Slurm job, and the execution is `CANCELLED` only when
+        Slurm reports it; a job that finished first keeps its own state. Check with
+        [`execution.Execution.status`] or [`execution.Execution.wait`].
+        """
+        config = load_client_config()
+
+        def cancel(stub, session):
+            token = session.access_token if session is not None else None
+            return stub.CancelExecution(
+                self._ref(), timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
+            )
+
+        with request_context():
+            response = _connected(config, cancel)
+        status = ExecutionStatus.from_proto(response.execution)
+        self._last = status
+        return CancelOutcome(response.outcome, response.signalled, status)

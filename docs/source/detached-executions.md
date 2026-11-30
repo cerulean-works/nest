@@ -1,0 +1,228 @@
+# Submit detached executions and cancel them
+
+`.remote()` sends a call and blocks until its result arrives. `.submit()` sends the
+same call as a **detached execution**: it returns as soon as the Controller has
+durably accepted it, and the call keeps going on the Controller and in Slurm even
+if your process exits. You get back an execution handle whose ID stays valid.
+
+```python
+import nest
+
+
+@nest.remote(gpu=1)
+def compute(x):
+    return x * 2
+
+
+jobs = [compute.submit(i) for i in range(3)]
+print([job.id for job in jobs])  # stable Nest execution IDs
+print([job.result() for job in jobs])  # waits for each: [0, 2, 4]
+```
+
+Detached executions need a Controller that runs the Execution Registry
+(`NEST_EXECUTION_REGISTRY=required`, the default with session sign-in). Any
+other Controller refuses `.submit()` with `FAILED_PRECONDITION`
+(`detached_unavailable`); `.remote()` still works there.
+
+## What `.submit()` guarantees
+
+- **Durable acceptance.** When `.submit()` returns, the Controller has already
+  authenticated you, checked `run.submit` in the Project, chosen the Platform,
+  Slurm account and execution authority, applied the admission limits, and
+  committed the execution with its reserved resources. The environment build,
+  upload and `sbatch` happen afterwards, on the Controller.
+- **At most once.** Every `.submit()` call sends a new idempotency key. If the
+  Controller could not be reached or did not answer in time, the SDK resends the
+  same request with the same key (up to three more times). The Controller
+  answers a repeated key with the execution it already accepted, in whatever
+  state it is in, and never starts a second attempt.
+- **Independent.** Calls submitted one after another have no order between them.
+  Several can be queued or running at once, within your admission limits
+  (`NEST_LIMIT_ACTIVE_PER_USER` and the others) and the Controller's eight
+  concurrent preparations; whether they actually run at the same time is decided
+  by Slurm. A further call over a limit is refused with `RESOURCE_EXHAUSTED`
+  before anything is recorded. There is no dependency graph between executions.
+- **`.remote()` is unchanged.** It still blocks, with the same deadline and
+  errors as before.
+
+## The execution handle
+
+| Method | Does |
+| --- | --- |
+| `job.id` | The stable Nest execution ID (32 hexadecimal characters). |
+| `job.status()` | Asks the Controller for the current state. |
+| `job.wait(timeout=None)` | Polls until the execution is final, or `UNKNOWN`. A timeout raises `TimeoutError` and cancels nothing. |
+| `job.result(timeout=None)` | Waits, then returns the function's value, or raises (below). |
+| `job.cancel()` | Asks the Controller to cancel it. Safe to repeat. |
+| `nest.Execution.attach(id)` | A handle for an existing ID, such as one printed by another process. |
+
+Reading needs `run.read` in the execution's Project; cancelling needs
+`run.cancel`, which only the submitter has. Someone outside the Project gets
+`NOT_FOUND`, as if the execution did not exist.
+
+### States
+
+| State | Meaning |
+| --- | --- |
+| `PREPARING` | Accepted; the environment build, upload or `sbatch` is in progress. |
+| `QUEUED` | Slurm accepted the job; it is waiting for resources. |
+| `RUNNING` | Slurm is running the job. |
+| `SUCCEEDED` | The function returned. `result()` returns its value. |
+| `FAILED` | The function raised (`error_kind` `remote_application_error`: `result()` raises [`errors.RemoteExecutionError`] with its traceback), or something outside it failed (`result()` raises [`errors.ExecutionFailedError`]). |
+| `CANCELLED` | Cancelled. `result()` raises [`errors.ExecutionCancelledError`]. |
+| `UNKNOWN` | `sbatch` may have run, but no Slurm job ID arrived (for example SSH timed out during `sbatch`). Nest never resubmits it; an operator reconciles it from Slurm's records. `result()` raises [`errors.ExecutionOutcomeUnknownError`]. |
+
+`status().acknowledgement` tells how far the submission got: `ACCEPTED` (Nest
+recorded it, no Slurm job yet), `CONFIRMED` (Slurm accepted it, and
+`slurm_job_id` is set) or `UNKNOWN`.
+
+`status().evidence` tells where the state comes from: `current` (the Controller
+just asked Slurm through its own channel), `recorded` (from its records),
+`unavailable` (Slurm could not be asked right now, or no longer reports the job;
+the recorded state is shown, never a guess), or `user_session_required` /
+`other_platform` (this Controller may not ask on your behalf).
+
+## Cancelling
+
+```python
+outcome = job.cancel()
+print(outcome.outcome)  # CANCELLED, CANCEL_REQUESTED or ALREADY_FINAL
+job.wait()
+```
+
+- **Before `sbatch`** (`PREPARING`, nothing submitted yet): the execution is
+  `CANCELLED` at once. No Slurm job exists, and its reserved resources are
+  released.
+- **After `sbatch`**: the outcome is `CANCEL_REQUESTED`. The Controller sends
+  `scancel` for the exact Slurm job it recorded (`outcome.signalled`), and the
+  execution stays `QUEUED` or `RUNNING`, with its resources still reserved, until
+  Slurm reports a final state. If the job finished before the cancellation took
+  effect, it keeps the state Slurm reported (for example `SUCCEEDED`).
+- **While `sbatch` is in flight**: the request is recorded, and the job is
+  signalled as soon as its ID arrives.
+- **`UNKNOWN`**: the request is recorded, nothing is released, and no job can be
+  signalled until an operator reconciles the execution.
+
+A cancellation request is durable. If a `scancel` reply is lost, or the
+Controller restarts, its recovery sweep signals the job again.
+
+## How the Controller stays consistent
+
+Each attempt carries a durable **`sbatch` fence** (see
+[Admit submissions through the Execution Registry](execution-registry#failures)).
+Immediately before every `sbatch`, the Controller passes the fence with a
+row-locked update. The update succeeds only while the attempt is still being
+submitted and nobody has asked to cancel it. A cancellation, or restart recovery,
+locks the same row. As a result:
+
+- A cancelled execution is never submitted afterwards.
+- When the Controller stops before any `sbatch`, recovery settles the execution
+  as `FAILED` (`interrupted_before_sbatch`) and releases its resources. It does
+  not report `UNKNOWN`, because no job can exist.
+- When the Controller stops at or after `sbatch` without a job ID, the
+  execution becomes `UNKNOWN` and keeps its reservation. A job ID that `sbatch`
+  returned but the database could not store is recorded at the next sweep.
+- A reservation is released only when the attempt reaches a final state, and
+  only on proof: the fence shows that no `sbatch` happened, or Slurm reports a
+  final state. A timeout, a lost reply, a cancellation request or missing
+  accounting never releases it.
+
+The Controller asks Slurm only for attempts it is allowed to operate: attempts
+on the Platform it serves, run under its own Mode A identity. Nothing ever runs,
+queries or cancels a Mode B or `user_owned` execution with the Controller's
+credentials. Such executions are refused at admission today (D03/D05).
+
+## Operator notes
+
+- `nest-db execution list` shows live attempts. An `unknown` attempt is
+  resolved with `nest-db execution reconcile` (see
+  [Reconcile an unknown attempt](execution-registry#reconcile-an-unknown-attempt)).
+  If its cancellation had been requested and the operator confirms that Slurm
+  has no job (`--not-submitted`), it becomes `cancelled`.
+- Audit events: `execution.admit` (submission), `run.cancel` (authorization),
+  and `execution.cancel` (the outcome: `cancelled`, `requested`,
+  `already_requested`, `final` or `none`, plus whether `scancel` was sent).
+- The sweep runs every five minutes, at start, and on each Controller replica. It
+  re-signals pending cancellations at most every two minutes per job, and only
+  for the exact recorded job ID on the served Platform.
+
+## R8 live acceptance (operator only)
+
+This is a bounded check of B7 and B8 in the
+[hosted rollout](hosted-rollout#r8-deadlines-and-cancellation-b7-b8) on the exact
+candidate. **It submits at most three short jobs to a real cluster, so do not run
+it without explicit operator authorization** for that scope. It does not replace
+the CI evidence (`tests/test_detached.py`, synthetic), and the CI evidence does
+not replace it.
+
+Record the following before you start:
+
+- the candidate commit;
+- the Platform;
+- the Project, a test Project only;
+- the approved account;
+- the job limit: CPU 1, GPU 1 if required, worker walltime at most 300 s.
+
+Keep tokens, real user IDs and account names out of the record. Use the
+execution IDs and Slurm job IDs only.
+
+1. **Baseline.** Record the held reservation count for the Release database, and
+   the test account's jobs in `squeue`, with the service account as usual.
+   Expected: no live test attempts.
+2. **Cancel before `sbatch` (no job).** Submit a call with a project
+   environment whose build is not cached, and cancel it within a few seconds,
+   while `status()` is `PREPARING` and before `slurm_job_id` is set:
+
+   ```python
+   job = compute.submit(1)
+   print(job.id)
+   print(job.cancel())
+   ```
+
+   Expected: `CANCELLED` with `error_kind` `cancelled_before_sbatch`, or, if
+   the build had already been submitted, `CANCEL_REQUESTED` followed by
+   `CANCELLED` once the build finishes. Then check:
+
+   - No worker job for this execution ID appears in `sacct`. Its directory has
+     no `attempts/1/output.pkl`.
+   - The reservation is no longer held.
+
+   If the call reached `sbatch` first, record that and go to step 3. Do not
+   submit again to "get" a pre-`sbatch` case.
+3. **Cancel after `sbatch`.** Submit a call that sleeps 120 s, wait until
+   `status().state` is `QUEUED` or `RUNNING` with a `slurm_job_id`, then cancel.
+
+   Expected:
+   - The outcome is `CANCEL_REQUESTED` with `signalled=True`.
+   - `scancel` targeted only that job ID, as the Controller log line
+     `Cancellation signalled ... job_id=` shows.
+   - While Slurm still reports the job, `status()` stays `QUEUED` or `RUNNING`
+     and the reservation stays held.
+   - After Slurm reports it, `status()` is `CANCELLED` and `sacct` shows the
+     job `CANCELLED`. Only then is the reservation released.
+
+   Calling `cancel()` again returns `ALREADY_FINAL` and sends no new `scancel`.
+4. **Terminal accounting and release.** Check `sacct` for both executions'
+   Slurm job IDs: the state, the elapsed time, and that AllocTRES stays within
+   the approved bound. Check that `execution_reservations` joined with
+   `execution_attempts` shows nothing held for them, and that the held totals
+   are back to the baseline.
+5. **No duplicates or orphans.** For each execution ID, check:
+   - exactly one attempt exists;
+   - at most one worker job ran under the account in the test window;
+   - no live attempt is `unknown`.
+
+   For every test job in `squeue`, check that it maps to one of the recorded
+   executions.
+
+Stop on any deviation, such as:
+
+- an extra job;
+- a reservation released while Slurm still reports the job;
+- `CANCELLED` reported without Slurm saying so;
+- an `UNKNOWN` attempt.
+
+Record the evidence, and leave the attempts for reconciliation. Never cancel
+jobs you did not submit for this check. Restart recovery (Controller restart
+mid-submission) is covered by CI. Run it live only under a separately approved
+maintenance window.

@@ -135,9 +135,16 @@ class RemoteCommandError(InfrastructureError):
 
 
 class SlurmJobError(InfrastructureError):
-    """A submitted Slurm job ended in a failure state such as `FAILED` or `NODE_FAIL`."""
+    """
+    A submitted Slurm job ended in a failure state such as `FAILED`, `NODE_FAIL` or
+    `CANCELLED`.
+
+    Attributes:
+        slurm_state (`str | None`): The final state Slurm reported, when known.
+    """
 
     kind = "slurm_job_failed"
+    slurm_state: str | None = None
 
 
 class SubmissionUnknownError(InfrastructureError):
@@ -341,6 +348,51 @@ class ProjectSelectionError(RuntimeError):
         super().__init__(message)
         self.reason = reason
         self.project_ids = project_ids
+
+
+class ExecutionStateError(RuntimeError):
+    """
+    A detached execution has no result to return in its current state (C03/C04).
+
+    Raised by [`execution.Execution.result`] and its subclasses below. Never a
+    claim about the job beyond what the Controller recorded.
+
+    Attributes:
+        execution_id (`str`): The Nest execution ID.
+        state (`str`): Its state when asked, such as `FAILED`.
+        error_kind (`str | None`): The recorded error kind, if any.
+        slurm_job_id (`int | None`): Its Slurm job ID on its Platform, if any.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        execution_id: str,
+        state: str,
+        error_kind: str | None = None,
+        slurm_job_id: int | None = None,
+    ):
+        super().__init__(message)
+        self.execution_id = execution_id
+        self.state = state
+        self.error_kind = error_kind
+        self.slurm_job_id = slurm_job_id
+
+
+class ExecutionFailedError(ExecutionStateError):
+    """The execution failed outside the function (Slurm, SSH, staging, an interruption)."""
+
+
+class ExecutionCancelledError(ExecutionStateError):
+    """The execution was cancelled; it returned no result."""
+
+
+class ExecutionOutcomeUnknownError(ExecutionStateError):
+    """
+    Whether the execution was submitted is unknown (`UNKNOWN`). It is never
+    resubmitted automatically; an operator reconciles it from Slurm evidence.
+    """
 
 
 INFRASTRUCTURE_ERRORS: dict[str, type[InfrastructureError]] = {

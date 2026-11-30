@@ -1,0 +1,197 @@
+"""
+Detached executions (C03) and their lifecycle view (C04).
+
+`SubmitExecution` admits a call through the Execution Registry exactly as
+`Execute` does (authentication, `run.submit`, Platform and account resolution,
+admission limits and the atomic reservation, all committed before anything
+irreversible), answers with the execution's stable ID as soon as that is durable,
+and hands the staging and `sbatch` to a [`detached.DetachedRunner`] thread that no
+longer depends on the client. The runner stops before any `sbatch` whose durable
+fence the registry refuses (a cancellation, or restart recovery), so an accepted
+execution is submitted at most once, and never after it was cancelled.
+
+[`detached.execution_status`] turns an execution and its latest attempt into the
+state a client sees, from the per-attempt evidence only:
+
+| Attempt | State | Acknowledgement |
+| --- | --- | --- |
+| none yet, or `submitting` | `PREPARING` | `ACCEPTED` |
+| `submitted` | `QUEUED` | `CONFIRMED` |
+| `running` | `RUNNING` | `CONFIRMED` |
+| `succeeded` | `SUCCEEDED` | `CONFIRMED` |
+| `failed` | `FAILED` | `CONFIRMED` with a job, else `ACCEPTED` |
+| `cancelled` | `CANCELLED` | `CONFIRMED` with a job, else `ACCEPTED` |
+| `unknown` | `UNKNOWN` | `UNKNOWN` without a job, else `CONFIRMED` |
+
+A state is never inferred from missing evidence: a scheduler that cannot be asked
+leaves the recorded state, reported with `evidence` `unavailable`.
+"""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable
+from concurrent import futures
+from datetime import datetime
+
+from ._logging import get_logger
+from .db.executions import FINAL_ATTEMPT_STATUSES, Attempt, Execution
+from .proto import execution_pb2
+
+logger = get_logger("nest.detached")
+
+__all__ = [
+    "ACKNOWLEDGEMENTS",
+    "EVIDENCE",
+    "STATES",
+    "DetachedRunner",
+    "execution_status",
+]
+
+STATES = ("PREPARING", "QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED", "UNKNOWN")
+"""Execution states a client sees."""
+
+TERMINAL_STATES = frozenset({"SUCCEEDED", "FAILED", "CANCELLED"})
+
+ACKNOWLEDGEMENTS = ("ACCEPTED", "CONFIRMED", "UNKNOWN")
+"""How far a submission is acknowledged: by Nest, by Slurm, or unknown."""
+
+EVIDENCE = ("current", "recorded", "unavailable", "user_session_required", "other_platform")
+"""Where a state comes from (see `ExecutionStatus.evidence` in the proto)."""
+
+_STATE_OF_ATTEMPT = {
+    "submitting": "PREPARING",
+    "submitted": "QUEUED",
+    "running": "RUNNING",
+    "succeeded": "SUCCEEDED",
+    "failed": "FAILED",
+    "cancelled": "CANCELLED",
+    "unknown": "UNKNOWN",
+}
+
+
+def _timestamp(value: datetime | None) -> str:
+    return value.isoformat() if value is not None else ""
+
+
+def execution_status(
+    execution: Execution, attempt: Attempt | None, evidence: str
+) -> execution_pb2.ExecutionStatus:
+    """
+    The client's view of an execution and its latest attempt. See the module table.
+
+    Args:
+        execution ([`db.executions.Execution`]): The execution.
+        attempt ([`db.executions.Attempt`] or `None`): Its latest attempt.
+        evidence (`str`): One of [`detached.EVIDENCE`].
+    """
+    if evidence not in EVIDENCE:
+        raise ValueError(f"Unknown evidence {evidence!r}")
+    if attempt is None:
+        state = "CANCELLED" if execution.status == "cancelled" else "PREPARING"
+        return execution_pb2.ExecutionStatus(
+            execution_id=execution.execution_id,
+            state=state,
+            acknowledgement="ACCEPTED",
+            evidence=evidence,
+            terminal=state in TERMINAL_STATES,
+            created_at=_timestamp(execution.created_at),
+            updated_at=_timestamp(execution.updated_at),
+        )
+    state = _STATE_OF_ATTEMPT[attempt.status]
+    if attempt.slurm_job_id is not None:
+        acknowledgement = "CONFIRMED"
+    elif attempt.status == "unknown":
+        acknowledgement = "UNKNOWN"
+    else:
+        acknowledgement = "ACCEPTED"
+    return execution_pb2.ExecutionStatus(
+        execution_id=execution.execution_id,
+        state=state,
+        acknowledgement=acknowledgement,
+        attempt=attempt.attempt_number,
+        slurm_job_id=attempt.slurm_job_id or 0,
+        slurm_state=attempt.slurm_state or "",
+        platform=attempt.endpoint.platform_slug,
+        error_kind=attempt.error_kind or "",
+        error_message=attempt.error_message or "",
+        cancel_requested=attempt.cancel_requested_at is not None,
+        evidence=evidence,
+        terminal=attempt.status in FINAL_ATTEMPT_STATUSES,
+        created_at=_timestamp(execution.created_at),
+        updated_at=_timestamp(attempt.updated_at),
+    )
+
+
+class DetachedRunner:
+    """
+    Runs the staging and `sbatch` of accepted detached executions on its own
+    threads, at most `capacity` at once (`NEST_DETACHED_PREPARATIONS`).
+
+    A slot is taken with [`detached.DetachedRunner.reserve`] before admission, so
+    an execution is accepted only when a thread is free to prepare it right away:
+    nothing waits in a queue, where restart recovery could mistake it for an
+    interrupted one. A full runner refuses the submission before anything is
+    registered.
+
+    Threads are daemons: a Controller that stops leaves an accepted execution
+    `submitting`, and restart recovery settles it from its durable fence (a known
+    failure when no `sbatch` was issued, `unknown` otherwise). It is never
+    resubmitted.
+    """
+
+    def __init__(self, capacity: int):
+        if capacity < 1:
+            raise ValueError("capacity must be positive")
+        self.capacity = capacity
+        self._slots = threading.BoundedSemaphore(capacity)
+        self._pool = futures.ThreadPoolExecutor(
+            max_workers=capacity, thread_name_prefix="nest-detached"
+        )
+        self._lock = threading.Lock()
+        self._running: set[futures.Future] = set()
+
+    def reserve(self) -> bool:
+        """Takes a slot without waiting; `False` when every slot is busy."""
+        return self._slots.acquire(blocking=False)
+
+    def release(self) -> None:
+        """Returns a slot taken by [`detached.DetachedRunner.reserve`] that was not run."""
+        self._slots.release()
+
+    def run(self, task: Callable[[], None]) -> None:
+        """
+        Runs `task` on a runner thread with the slot already reserved, releasing the
+        slot when it ends. A `task` must record its own outcome; an exception it
+        raises is logged and never escapes.
+
+        Raises:
+            `RuntimeError`: If the runner is shut down; the slot is then still the
+                caller's to release.
+        """
+        future = self._pool.submit(self._call, task)
+        with self._lock:
+            self._running.add(future)
+        future.add_done_callback(self._done)
+
+    def _call(self, task: Callable[[], None]) -> None:
+        try:
+            task()
+        except BaseException:
+            logger.exception("Detached preparation failed unexpectedly")
+        finally:
+            self._slots.release()
+
+    def _done(self, future: futures.Future) -> None:
+        with self._lock:
+            self._running.discard(future)
+
+    def wait_idle(self, timeout: float | None = None) -> bool:
+        """Waits until no task runs; for orderly shutdown and tests."""
+        with self._lock:
+            pending = set(self._running)
+        _, not_done = futures.wait(pending, timeout=timeout)
+        return not not_done
+
+    def shutdown(self, wait: bool = False) -> None:
+        self._pool.shutdown(wait=wait, cancel_futures=False)

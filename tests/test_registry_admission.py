@@ -1239,6 +1239,8 @@ class ConcurrencyAndRecoveryTests(_Base):
         # Too recent to rule out another Controller's submission in progress: untouched.
         RecoverySweeper(admission, timedelta(hours=1), interval=3600).start().stop()
         self.assertEqual(self.attempts()[0]["status"], "submitting")
+        # It had reached its sbatch fence, so sbatch may have run.
+        self.assertTrue(self.registry.pass_sbatch_fence(admitted.attempt.id))
         self.sql("UPDATE execution_attempts SET updated_at = now() - interval '2 hours'")
         RecoverySweeper(admission, timedelta(hours=1), interval=3600).start().stop()
         [attempt] = self.attempts()
@@ -1509,6 +1511,8 @@ class ControllerProcessTests(PostgresTestCase):
             SubmissionRequest("batch", workdir="/w", script="s"),
             execution_id=uuid.uuid4().hex,
         )
+        # It had passed its sbatch fence, so a job may exist.
+        self.assertTrue(ExecutionRegistry(db).pass_sbatch_fence(stale.attempt.id))
         with connect(url) as conn:
             conn.execute("UPDATE execution_attempts SET updated_at = now() - interval '1 day'")
 

@@ -21,6 +21,7 @@ The decorator returns a `nest.remote.RemoteFunction`. The implementation is in
 | `local(*args, **kwargs)` | Calls the original function in the current process. | The function's return value; local exceptions propagate directly. |
 | `__call__(*args, **kwargs)` | Delegates to `local`. | The same result as calling `.local()`. |
 | `remote(*args, **kwargs)` | Sends the function, arguments, and optional project files to the Controller. | The decoded remote result; blocks until completion or failure. |
+| `submit(*args, **kwargs)` | Submits the same call as a durable detached execution (C03); returns once the Controller accepted it. Needs a Controller with the Execution Registry. | An `nest.Execution` handle; see [Detached executions](../detached-executions). |
 
 The wrapper exposes `func` (the original function), `resources` (a `Resources`
 instance), and `project` (a resolved `Path`, or `None`). It preserves the original
@@ -35,6 +36,17 @@ failures, `grpc.RpcError` for other RPC failures, or
 <!-- nest.remote exports the decorator and shadows the module in attribute
      traversal. Keep the wrapper and resources explicit until doc-builder can
      resolve classes through that shadowed module. -->
+
+## Detached executions
+
+`submit()` returns an `nest.Execution` (C03). See
+[Submit detached executions and cancel them](../detached-executions).
+
+[[autodoc]] execution.Execution
+
+[[autodoc]] execution.ExecutionStatus
+
+[[autodoc]] execution.CancelOutcome
 
 ## Resource requests
 

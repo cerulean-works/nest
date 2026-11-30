@@ -18,6 +18,20 @@ service ExecutionService {
 
     // Lists the caller's Projects this Controller would accept an execution from now.
     rpc ListEligibleProjects(ListEligibleProjectsRequest) returns (ListEligibleProjectsResponse);
+
+    // Durably accepts a serialized Python call and returns its stable execution ID
+    // without waiting for it to run (C03). Needs x-nest-idempotency-key.
+    rpc SubmitExecution(ExecuteRequest) returns (ExecutionStatus);
+
+    // Returns an execution's lifecycle state from its per-attempt evidence (C04).
+    rpc GetExecution(ExecutionRef) returns (ExecutionStatus);
+
+    // Returns a finished execution's serialized result (or remote error record).
+    rpc GetExecutionResult(ExecutionRef) returns (ExecuteResponse);
+
+    // Cancels an execution: before sbatch at once, afterwards by scancel of the
+    // exact recorded Slurm job, settled only by the state Slurm reports.
+    rpc CancelExecution(ExecutionRef) returns (CancelExecutionResponse);
 }
 
 message ExecuteRequest {
@@ -79,4 +93,44 @@ message ListEligibleProjectsResponse {
     repeated EligibleProject projects = 1;
     // False when the Controller does not authenticate callers, so no Project applies.
     bool projects_required = 2;
+}
+
+message ExecutionRef {
+    string execution_id = 1;
+}
+
+// One execution, as the Controller's records and authorized evidence show it.
+message ExecutionStatus {
+    string execution_id = 1;
+    // PREPARING, QUEUED, RUNNING, SUCCEEDED, FAILED, CANCELLED or UNKNOWN.
+    string state = 2;
+    // ACCEPTED (durably registered, no Slurm job ID yet), CONFIRMED (Slurm
+    // accepted it; slurm_job_id is set) or UNKNOWN (sbatch may have run, but no
+    // job ID arrived; never resubmitted).
+    string acknowledgement = 3;
+    int32 attempt = 4;
+    // Slurm job ID on platform; 0 when there is none.
+    int64 slurm_job_id = 5;
+    string slurm_state = 6;
+    string platform = 7;
+    string error_kind = 8;
+    string error_message = 9;
+    bool cancel_requested = 10;
+    // current (just observed through the Controller's authorized channel),
+    // recorded (from the registry only), unavailable (the scheduler could not be
+    // asked now) or user_session_required / other_platform (this Controller may
+    // not ask on the caller's behalf).
+    string evidence = 11;
+    bool terminal = 12;
+    string created_at = 13;
+    string updated_at = 14;
+}
+
+message CancelExecutionResponse {
+    // CANCELLED (before any sbatch; no Slurm job exists), CANCEL_REQUESTED
+    // (scancel of the recorded job sent or pending; the state settles only when
+    // Slurm reports it), or ALREADY_FINAL (nothing to cancel).
+    string outcome = 1;
+    bool signalled = 2;
+    ExecutionStatus execution = 3;
 }
