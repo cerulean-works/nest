@@ -135,6 +135,37 @@ docker run --rm --user 101:101 --entrypoint sh -v "${project}_grpc-certificates:
     || fail "the publisher did not adopt the pair readably for the gateway"
 echo "PASS: the publisher adopted the existing pair; the gateway user reads it through current/"
 
+# The operator --publish path of docs/source/public-grpc-gateway.md, run exactly as
+# documented against the running service (read-only root, tmpfs /tmp): a renewed
+# pair for the same name, which every TLS check below then serves.
+mkdir "$fixture/pair"
+openssl req -newkey rsa:2048 -nodes -subj /CN=grpc.smoke.test \
+    -keyout "$fixture/pair/privkey.pem" -out "$fixture/pair.csr" 2>/dev/null
+openssl x509 -req -in "$fixture/pair.csr" -CA "$fixture/ca.pem" -CAkey "$fixture/ca.key" \
+    -CAcreateserial -days 3 -extfile "$fixture/leaf.ext" -out "$fixture/pair/fullchain.pem" 2>/dev/null
+"${compose[@]}" up -d --no-build --pull never --no-deps grpc-certificate-publisher
+dc() { "${compose[@]}" "$@"; }
+tar -C "$fixture/pair" -cf - fullchain.pem privkey.pem \
+  | dc exec -T grpc-certificate-publisher sh -euc '
+      umask 077; d=$(mktemp -d); trap "rm -rf \"$d\"" EXIT
+      tar -C "$d" -xf -
+      /bin/sh /opt/nest-grpc/publish-certificate.sh --publish "$d"' 2> "$fixture/publish.txt" \
+    || { cat "$fixture/publish.txt"; fail "the documented --publish command failed"; }
+cat "$fixture/publish.txt"
+grep -q '^nest-grpc-publisher: published generation 000002-' "$fixture/publish.txt" \
+    || fail "the documented --publish command did not publish a new generation"
+docker run --rm --user 101:101 --entrypoint sh -v "${project}_grpc-certificates:/certs:ro" \
+    -e "CHAIN_SHA=$(sha256sum < "$fixture/pair/fullchain.pem" | cut -d' ' -f1)" \
+    -e "KEY_SHA=$(sha256sum < "$fixture/pair/privkey.pem" | cut -d' ' -f1)" \
+    envoyproxy/envoy:v1.36.2 -euc '
+        [ "$(sha256sum < /certs/fullchain.pem | cut -d" " -f1)" = "$CHAIN_SHA" ]
+        [ "$(sha256sum < /certs/privkey.pem | cut -d" " -f1)" = "$KEY_SHA" ]' \
+    || fail "the published pair is not the one the gateway user reads"
+if dc exec -T grpc-certificate-publisher sh -c 'ls -A /tmp | grep -q .'; then
+    fail "the streamed pair was left in the publisher's /tmp"
+fi
+echo "PASS: the documented operator --publish command published a renewed pair"
+
 "${compose[@]}" up -d --no-build --pull never --wait --wait-timeout 120 postgres
 "${compose[@]}" run --rm --no-deps --pull never migrate >/dev/null
 

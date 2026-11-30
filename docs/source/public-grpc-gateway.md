@@ -427,8 +427,14 @@ at that moment, it could not have started TLS at all.
 Guarantees, each covered by `tests/test_certificate_publication.py` with the real
 Envoy:
 
-- **Previous pair kept.** A refused candidate (mismatched, malformed, wrong name,
-  expired, foreign chain, encrypted key) is never written to a generation. A
+- **Previous pair kept, renewal not lost.** A refused candidate (mismatched,
+  malformed, wrong name, expired, foreign chain, encrypted key) is never written to
+  a generation. It stays in the inbox and is retried on every pass, so a refusal
+  caused by configuration or by the volume is published once that is fixed: the
+  ACME client hands each pair off only once. A candidate leaves the inbox only when
+  it is published, already active, older than the active certificate, or was handed
+  off before one that was published. An error that is not a verdict on the pair,
+  such as a full or unreadable volume, stops the run and keeps the candidate. A
   publisher killed at any step before the switch leaves the active pair serving,
   and its partial files are removed by the next run. One killed after the switch
   serves the new pair.
@@ -452,10 +458,24 @@ P='dc exec grpc-certificate-publisher /bin/sh /opt/nest-grpc/publish-certificate
 $P --status                   # active generation, serial, SHA-256, expiry; kept generations
 $P --rollback                 # back to the previous generation (validated again)
 $P --rollback <generation>    # or a named one from --status
-# An operator-supplied pair: copy it in (root-only), publish it, remove the copy.
-dc cp ./pair/. grpc-certificate-publisher:/tmp/pair/   # fullchain.pem, privkey.pem
-$P --publish /tmp/pair && dc exec grpc-certificate-publisher rm -rf /tmp/pair
 ```
+
+An operator-supplied pair (`./pair/fullchain.pem` and `./pair/privkey.pem`). The
+publisher's root filesystem is read-only and its `/tmp` is a tmpfs, which
+`docker cp` cannot write to. Stream the pair in through `exec` instead. It lands in
+a private directory on the tmpfs, is published (or refused, with the reason), and
+the copy is removed in either case:
+
+```bash
+tar -C ./pair -cf - fullchain.pem privkey.pem \
+  | dc exec -T grpc-certificate-publisher sh -euc '
+      umask 077; d=$(mktemp -d); trap "rm -rf \"$d\"" EXIT
+      tar -C "$d" -xf -
+      /bin/sh /opt/nest-grpc/publish-certificate.sh --publish "$d"'
+```
+
+`tests/smoke_public_grpc_networks.sh` runs this exact command against the real
+service.
 
 `--status` and the publisher log print serials and fingerprints, never key
 material. `--publish DIR --force` accepts a pair that expires before the active one.

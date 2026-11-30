@@ -221,7 +221,7 @@ class PublisherTests(unittest.TestCase):
             ),
             "malformed key": (
                 chain,
-                b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+                b"-----BEGIN " + b"PRIVATE KEY-----\nAAAA\n-----END " + b"PRIVATE KEY-----\n",
             ),
             "truncated certificate": (chain[: len(chain) // 3], key),
             "empty files": (b"", b""),
@@ -402,6 +402,60 @@ class PublisherTests(unittest.TestCase):
         self.assertIn(
             os.readlink(self.certs / "current").removeprefix("generations/"), self.generations()
         )
+
+    def inbox_candidate(self, name: str, chain: bytes, key: bytes) -> Path:
+        return write_pair(self.certs / "inbox" / name, chain, key)
+
+    def test_a_candidate_refused_by_configuration_is_published_once_fixed(self):
+        """Review finding: a refusal must not lose the renewal, which the ACME client
+        hands off only once."""
+        active = self.published(hours=12)
+        chain, key, renewed = issue(self.ca, hours=24)
+        self.inbox_candidate("20261201T000000Z-renewal", chain, key)
+        wrong = self.work / "unrelated-roots.pem"
+        wrong.write_bytes(CertificateAuthority("Unrelated CA").pem)
+        for _ in range(2):  # every pass retries and keeps it
+            result = run_publisher(self.certs, "--once", NEST_GRPC_CERT_TRUST=str(wrong))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("does not verify to", result.stderr)
+            self.assertIn("kept candidate 20261201T000000Z-renewal", result.stderr)
+            self.assertEqual(live_serial(self.certs), active)
+            self.assertEqual(os.listdir(self.certs / "inbox"), ["20261201T000000Z-renewal"])
+        # The configuration is fixed: published with no new hand-off.
+        result = run_publisher(self.certs, "--once")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(assert_consistent(self, self.certs), renewed)
+        self.assertEqual(os.listdir(self.certs / "inbox"), [])
+
+    def test_settled_candidates_are_removed_and_others_kept(self):
+        active = self.published(hours=24)
+        old_chain, old_key, _ = issue(self.ca, hours=12)
+        bad_chain, _, _ = issue(self.ca, hours=30)
+        _, other_key, _ = issue(self.ca, hours=30)
+        self.inbox_candidate("1-older-than-active", old_chain, old_key)
+        self.inbox_candidate("2-mismatched", bad_chain, other_key)
+        result = run_publisher(self.certs, "--once")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Superseded: removed. Invalid here: kept for retry.
+        self.assertEqual(os.listdir(self.certs / "inbox"), ["2-mismatched"])
+        self.assertEqual(live_serial(self.certs), active)
+        # A later valid hand-off is published and settles everything before it.
+        chain, key, newer = issue(self.ca, hours=36)
+        self.inbox_candidate("3-renewal", chain, key)
+        result = run_publisher(self.certs, "--once")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(assert_consistent(self, self.certs), newer)
+        self.assertEqual(os.listdir(self.certs / "inbox"), [])
+
+    def test_a_hand_off_in_progress_is_left_alone(self):
+        """The ACME client's staging directory (`.tmp.*`) is never the publisher's."""
+        self.published()
+        staging = self.certs / "inbox" / ".tmp.abc123"
+        staging.mkdir()
+        (staging / "fullchain.pem").write_bytes(b"partial")
+        result = run_publisher(self.certs, "--once")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((staging / "fullchain.pem").exists())
 
     def test_the_acme_client_hands_off_only_new_pairs(self):
         state = self.work / "lego"

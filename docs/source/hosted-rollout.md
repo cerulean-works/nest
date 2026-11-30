@@ -188,7 +188,9 @@ same evidence; never force a production issuance for it.
 
    ```bash
    for i in $(seq 600); do
-     if out=$(openssl s_client -connect grpc.staging.<domain>:443 -servername grpc.staging.<domain>           -alpn h2 -verify_return_error -CAfile letsencrypt-staging-roots.pem </dev/null 2>/dev/null)         && echo "$out" | grep -q '^ALPN protocol: h2'; then
+     if out=$(openssl s_client -connect grpc.staging.<domain>:443 -servername grpc.staging.<domain> \
+          -alpn h2 -verify_return_error -CAfile letsencrypt-staging-roots.pem </dev/null 2>/dev/null) \
+        && echo "$out" | grep -q '^ALPN protocol: h2'; then
        echo "$(date -u +%T) ok $(echo "$out" | openssl x509 -noout -serial)"
      else
        echo "$(date -u +%T) FAIL"
@@ -222,9 +224,16 @@ refused; the log line gives the reason.
 - To go back to the previous pair: `publish-certificate.sh --rollback`.
 - If the publisher is stopped, the gateway keeps serving the active generation.
   Candidates wait in the inbox until it is back.
+- A renewal the publisher refuses is not lost. It stays in the inbox and is
+  retried every pass, logged as `kept candidate ...`. Fix the cause the log names,
+  for example `NEST_GRPC_CERT_TRUST`, `NEST_GRPC_PUBLIC_HOST` or a full volume, and
+  the next pass publishes it, with no new issuance. A candidate is removed only once
+  it is published, already active, or older than the active certificate.
 - A gateway that fails to start TLS points to a volume that was never adopted,
   with a mismatched legacy pair. Check `--status`, then publish a valid pair with
-  `--publish`, or let the next renewal do it.
+  the streamed `--publish` command in
+  [Certificate publication](public-grpc-gateway#certificate-publication), or let
+  the next renewal do it.
 
 R3 stays **PENDING** until this live evidence exists for the deployment being
 accepted. The repository tests use local certificates only.

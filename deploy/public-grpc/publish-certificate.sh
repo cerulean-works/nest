@@ -116,7 +116,8 @@ other_certificates() {
     awk '/-----BEGIN CERTIFICATE-----/ { n++ } n > 1 { print }' "$1"
 }
 
-# validate DIR [pair-only] (always in a command substitution): checks DIR/fullchain.pem and DIR/privkey.pem. Prints
+# validate DIR [pair-only] (always in a command substitution): status 0 valid, 1
+# invalid, 2 could not check. Checks DIR/fullchain.pem and DIR/privkey.pem. Prints
 # nothing on success; the reason on failure. `pair-only` checks just that both parse
 # and belong together (for an existing live pair being adopted as it is).
 validate() {
@@ -135,7 +136,8 @@ validate() {
     count=$(grep -c -- '-----BEGIN CERTIFICATE-----' "$chain" || true)
     [ "$count" -ge 1 ] || { echo "the certificate file holds no certificate"; return 1; }
     # Scratch files go to their own directory, never into a generation.
-    scratch=$(mktemp -d "$generations/.tmp.XXXXXX") || { echo "cannot create a scratch directory"; return 1; }
+    # Status 2: the publisher could not check (not a verdict on the pair).
+    scratch=$(mktemp -d "$generations/.tmp.XXXXXX") || { echo "cannot create a scratch directory"; return 2; }
     trap 'rm -rf "$scratch"' EXIT
     leaf="$scratch/leaf.pem"
     first_certificate "$chain" > "$leaf"
@@ -304,17 +306,27 @@ adopt_legacy() {
 }
 
 # publish SRC [force]: the publication transaction. Returns 0 when SRC is active
-# afterwards (newly or already), 1 when it was refused; the active pair is unchanged
-# on refusal.
+# afterwards (newly or already), 1 when it was refused as invalid here (which a
+# configuration fix may change), 3 when a newer certificate is already active. The
+# active pair is unchanged on refusal. An error that is not a verdict on the pair (a
+# full or unreadable volume) stops the run with status 2, so the candidate stays.
 publish() {
     src=$1
     force=${2:-}
     work=$(mktemp -d "$generations/.tmp.XXXXXX") || fail "cannot create a work directory"
-    # Validate a private copy, so the files checked are the files published.
-    cp "$src/fullchain.pem" "$work/fullchain.pem" 2>/dev/null || true
-    (umask 077 && cp "$src/privkey.pem" "$work/privkey.pem") 2>/dev/null || true
-    if ! reason=$(validate "$work"); then
+    # Validate a private copy, so the files checked are the files published. A
+    # missing file is the candidate's fault; a failed copy of a present one is not.
+    for name in fullchain.pem privkey.pem; do
+        [ -f "$src/$name" ] || continue
+        (umask 077 && cp "$src/$name" "$work/$name") \
+            || { rm -rf "$work"; fail "cannot copy the candidate's $name; it is kept"; }
+    done
+    if reason=$(validate "$work"); then
+        :
+    else
+        rc=$?
         rm -rf "$work"
+        [ "$rc" -eq 1 ] || fail "cannot validate the candidate ($reason); it is kept"
         log "refused the candidate, the active pair is unchanged: $reason"
         return 1
     fi
@@ -329,7 +341,7 @@ publish() {
         if [ -z "$force" ] && [ "$(not_after "$work")" -lt "$(not_after "$generations/$current")" ]; then
             rm -rf "$work"
             log "refused the candidate: it expires before the active certificate (generation $current); use --rollback to go back"
-            return 1
+            return 3
         fi
     fi
     id=$(install_generation "$work" "") || fail "cannot write the new generation"
@@ -353,14 +365,37 @@ prune() {
     done
 }
 
+# Candidates in hand-off order. One is removed only when it is settled: published,
+# already active, or older than the active certificate (and, once one is published,
+# every candidate handed off before it). A candidate refused as invalid stays and is
+# retried on every pass, so a refusal caused by configuration (the trust bundle, the
+# public name) or by the volume is published once that is fixed, without a new
+# hand-off: the ACME client hands each pair off once. `.tmp.*` entries belong to the
+# ACME client's hand-off in progress and are never touched here.
 process_inbox() {
-    rm -rf "$inbox"/.tmp.*
     # shellcheck disable=SC2012
     for candidate in $(ls -1 "$inbox" | grep -v '^\.' | sort); do
+        [ -d "$inbox/$candidate" ] || continue
         log "checking candidate $candidate"
-        publish "$inbox/$candidate" || true
+        if publish "$inbox/$candidate"; then
+            rc=0
+        else
+            rc=$?
+        fi
         checkpoint candidate-processed
-        rm -rf "${inbox:?}/$candidate"
+        case $rc in
+            0)
+                # shellcheck disable=SC2012
+                for older in $(ls -1 "$inbox" | grep -v '^\.' | sort); do
+                    [ "$older" = "$candidate" ] && break
+                    rm -rf "${inbox:?}/$older"
+                    log "removed candidate $older, handed off before $candidate"
+                done
+                rm -rf "${inbox:?}/$candidate"
+                ;;
+            3) rm -rf "${inbox:?}/$candidate" ;;
+            *) log "kept candidate $candidate; it is retried every pass until it is published or superseded" ;;
+        esac
     done
 }
 
@@ -424,7 +459,7 @@ case "$command" in
             "" | --force) ;;
             *) fail "--publish DIR takes only --force after it" ;;
         esac
-        publish "$2" "${3:-}" || exit 1
+        publish "$2" "${3:-}" || exit 1  # 1 or 3: refused
         ;;
     --rollback)
         lock
