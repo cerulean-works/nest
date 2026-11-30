@@ -727,6 +727,13 @@ class DatabaseTLSCheckTests(unittest.TestCase):
         self.assertEqual(result.status, "WARN")
         self.assertIn("do not verify the server", result.detail)
 
+    def test_an_invalid_server_name_fails(self):
+        for name in ("Nest_Postgres", "a.b", "-x", "x" * 64):
+            with self.subTest(name=name):
+                result = self.check(self.verified(NEST_POSTGRES_TLS_HOSTNAME=name))
+                self.assertEqual(result.status, "FAIL", result.detail)
+                self.assertIn("one lowercase DNS label", result.detail)
+
     def test_the_generic_host_name_is_a_warning(self):
         result = doctor.database_tls_check(
             {

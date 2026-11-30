@@ -1017,6 +1017,14 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
         query = urllib.parse.parse_qs(parts.query)
     except ValueError:
         return Check("database_tls", "FAIL", "NEST_DATABASE_URL does not parse (not printed)")
+    alias = values.get("NEST_POSTGRES_TLS_HOSTNAME", "")
+    if alias and not EDGE_ALIAS_PATTERN.fullmatch(alias):
+        return Check(
+            "database_tls",
+            "FAIL",
+            "NEST_POSTGRES_TLS_HOSTNAME must be one lowercase DNS label (letters, digits, "
+            "hyphens), such as nest-postgres-main",
+        )
     if not required:
         if server:
             return Check(

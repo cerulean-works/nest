@@ -239,7 +239,8 @@ services:
       - |
         cert=/run/nest-postgres-tls-source/server.crt
         key=/run/nest-postgres-tls-source/server.key
-        given() { [ -f "$$1" ] && [ -s "$$1" ]; }
+        # Unset values arrive as the placeholder `none` (see configs: below).
+        given() { [ -f "$$1" ] && [ -s "$$1" ] && [ "$$(cat "$$1")" != none ]; }
         if ! given "$$cert" && ! given "$$key"; then
           exec docker-entrypoint.sh postgres
         fi
@@ -284,6 +285,12 @@ services:
     # an environment-sourced secret would make the variables mandatory for every
     # existing deployment). Root-only files, never in the environment or `docker
     # inspect`; copied for the postgres user by the entrypoint above.
+    # Compose leaves config content out of the service's change detection, so the
+    # certificate (public) is also a label: a renewed certificate recreates this
+    # container on the next deploy. Always replace the certificate with its key.
+    labels:
+      traefik.enable: "false"
+      works.cerulean.nest.postgres-tls-cert: "${NEST_POSTGRES_TLS_CERT:-none}"
     configs:
       - source: nest_postgres_tls_cert
         target: /run/nest-postgres-tls-source/server.crt
@@ -306,8 +313,6 @@ services:
         # NEST_POSTGRES_TLS_HOSTNAME: a name for this deployment only, such as
         # nest-postgres-main or nest-postgres-release, matching the certificate.
         aliases: [postgres, "${NEST_POSTGRES_TLS_HOSTNAME:-postgres}"]
-    labels:
-      traefik.enable: "false"
     healthcheck:
       test: ["CMD", "pg_isready", "--host=127.0.0.1", "--username=nest", "--dbname=nest"]
       interval: 5s
@@ -539,8 +544,10 @@ secrets:
 
 configs:
   # The local-db server's TLS certificate chain and private key (#127). Unset
-  # leaves the server as it was, without TLS.
+  # leaves the server as it was, without TLS. Never let these be empty: Compose
+  # treats an empty `content` as no source and bind-mounts the project directory
+  # (with its .env) at the target instead; `none` keeps them small regular files.
   nest_postgres_tls_cert:
-    content: ${NEST_POSTGRES_TLS_CERT:-}
+    content: "${NEST_POSTGRES_TLS_CERT:-none}"
   nest_postgres_tls_key:
-    content: ${NEST_POSTGRES_TLS_KEY:-}
+    content: "${NEST_POSTGRES_TLS_KEY:-none}"

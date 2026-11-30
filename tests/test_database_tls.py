@@ -141,6 +141,8 @@ class RequiredTLSConfigTests(unittest.TestCase):
         for url in (
             "postgresql://nest@/nest?host=/var/run/postgresql",
             "postgresql://nest@/nest?host=@abstract",
+            # The query's host overrides the URL's in libpq.
+            "postgresql://nest@db.internal/nest?host=/var/run/postgresql",
         ):
             with self.subTest(url=url):
                 text = self.problems(

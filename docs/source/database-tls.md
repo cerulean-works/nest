@@ -51,7 +51,13 @@ Server side (`compose.dokploy.yaml`, `postgres` service, profile `local-db`):
   removing the two settings restores the previous server exactly.
 - The certificate and key arrive as Compose configs: root-only (`0400`) files in
   the container, never in its environment or `docker inspect`. They are still in
-  the Dokploy `.env`, as every other credential of the application is.
+  the Dokploy `.env`, as every other credential of the application is. Unset, each
+  is the placeholder `none`: an empty Compose config would instead bind-mount the
+  project directory, with its `.env`, into the container.
+- Compose does not notice a change to a config's content, so the certificate
+  (public) is also a label of the service. A new certificate therefore recreates
+  the `postgres` container on the next ordinary deploy. **Always replace the
+  certificate and the key together**: a key change alone would not recreate it.
 - Setting only one of them stops the container (`exit 64`) instead of serving
   without TLS. A malformed certificate or key stops PostgreSQL itself.
 - `NEST_POSTGRES_TLS_HOSTNAME` adds a deployment-specific name for the server on
@@ -184,6 +190,11 @@ revision. Keep passwords, keys and real user identifiers out of the record.
    `encrypted: true`, `protocol: TLSv1.2` or `TLSv1.3`, `verified: true`.
 4. Controller log: `Database connected ... sslmode=verify-full tls=TLSv1.x/... tls_required=true`,
    and no `may be unencrypted` warning.
+
+   **4a.** The certificate the server actually presents is the one entered in Dokploy:
+   `dc exec -T postgres sh -c 'openssl s_client -starttls postgres -connect 127.0.0.1:5432 </dev/null 2>/dev/null | openssl x509 -noout -subject -enddate -fingerprint -sha256'`
+   matches `openssl x509 -in <server cert> -noout -subject -enddate -fingerprint -sha256`
+   run on the operator's copy.
 5. Server-side, every Controller connection encrypted:
    `dc exec -T postgres psql -U nest -d nest -tAc "SELECT count(*) FILTER (WHERE s.ssl), count(*) FROM pg_stat_activity a JOIN pg_stat_ssl s USING (pid) WHERE a.application_name = 'nest-controller'"`
    returns two equal, non-zero numbers.
@@ -220,14 +231,20 @@ TLS. Restore the step 0 backup only if data was damaged by something else.
   set a reminder at least 30 days before. When the server certificate expires,
   every new connection fails verification: a running Controller fails as its pool
   reconnects, and a restart or deploy stops at `migrate`. No fallback.
-- **Renew the server certificate** (same CA): issue a new one with the same name,
-  replace `NEST_POSTGRES_TLS_CERT` and `NEST_POSTGRES_TLS_KEY`, redeploy (the
-  `postgres` container restarts), then repeat checklist items 3–5.
+- **Renew the server certificate** (same CA): issue a new certificate and key
+  with the same name, replace both `NEST_POSTGRES_TLS_CERT` and
+  `NEST_POSTGRES_TLS_KEY`, and redeploy. Confirm the `postgres` container was
+  recreated (`dc ps postgres` shows a new start time) and that item 4a now shows
+  the **new** fingerprint and expiry; then repeat items 3–5. If the container was
+  not recreated, run `dc up -d --no-deps --force-recreate postgres` and check
+  again. Do not record the renewal until 4a shows the new certificate.
 - **Rotate the CA:** set `NEST_DATABASE_SSLROOTCERT_DATA` to the old and new CA
   certificates concatenated and redeploy; then switch the server to a certificate
-  from the new CA and redeploy; then remove the old CA and redeploy.
+  from the new CA and redeploy, and confirm with item 4a that it is served; only
+  then remove the old CA and redeploy.
 - **Key compromise:** issue a new CA and server certificate (CA rotation as above,
-  but replace the CA in one step), and change the database password
+  but replace the CA in one step), confirm with item 4a that the compromised
+  certificate is no longer served, and change the database password
   ([Persistent storage](dokploy#persistent-storage)).
 - The material entered in Dokploy is in the application's `.env` and the
   `postgres` container's root-only config files. Restrict who can read the Dokploy

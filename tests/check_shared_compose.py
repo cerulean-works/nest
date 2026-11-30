@@ -324,10 +324,28 @@ def main():
             files / "tailscale/serve"
         )
     check_dokploy(dokploy)
+    check_local_db_tls_configs()
     print(
         "PASS: rendered Compose isolation, Controller and Platform settings, default and local-db "
         "databases, state reuse, and Dokploy paths"
     )
+
+
+def check_local_db_tls_configs():
+    """#127: with the TLS settings unset, every config still has content. Compose
+    turns an empty `content` into a bind mount of the project directory (and its
+    .env) at the target, so a config must never render without it."""
+    local_db = render("compose.dokploy.yaml", profiles=("local-db",), NEST_TAILSCALE_AUTHKEY="")
+    configs = local_db.get("configs") or {}
+    assert {"nest_postgres_tls_cert", "nest_postgres_tls_key"} <= set(configs), configs
+    for name, config in configs.items():
+        assert config.get("content") or config.get("file") or config.get("environment"), (
+            f"config {name} renders with no source"
+        )
+    postgres = local_db["services"]["postgres"]
+    assert not postgres.get("volumes", [])[1:], "only the data volume"
+    labels = postgres["labels"]
+    assert labels["works.cerulean.nest.postgres-tls-cert"] == "none", "renewal recreates"
 
 
 def check_dokploy(dokploy):

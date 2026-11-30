@@ -2013,8 +2013,10 @@ def _require_verified_tls(
             f"{prefix} the CA that signed the database server certificate: set "
             "NEST_DATABASE_SSLROOTCERT or NEST_DATABASE_SSLROOTCERT_DATA"
         )
-    hosts = [parts.hostname or ""] if parts.hostname else query.get("host", [""])[-1].split(",")
-    if any(not host or host.startswith(("/", "@")) for host in hosts):
+    # libpq lets the query's `host` override the URL's, so both are checked.
+    hosts = [parts.hostname] if parts.hostname else []
+    hosts += [h for value in query.get("host", []) for h in value.split(",")]
+    if not hosts or any(not host or host.startswith(("/", "@")) for host in hosts):
         # libpq never uses TLS on a Unix-domain socket, whatever sslmode says.
         reader.fail(f"{prefix} a TCP host name in NEST_DATABASE_URL, not a Unix socket")
     stray = [name for name in LIBPQ_TLS_ENVIRONMENT if reader.get(name) is not None]

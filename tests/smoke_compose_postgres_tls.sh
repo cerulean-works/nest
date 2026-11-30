@@ -2,7 +2,9 @@
 # Verified TLS for the local-db PostgreSQL of compose.dokploy.yaml (#127,
 # docs/source/database-tls.md), with the real postgres image, migrate and Controller:
 #
-#   1. an existing plaintext deployment with records (today's Main and Release);
+#   1. an existing plaintext deployment with records (today's Main and Release),
+#      whose postgres container gets no host directory (the unset TLS configs are
+#      placeholder files, never a bind mount of the project and its .env);
 #   2. TLS enabled on that same volume: the server requires TLS for TCP, migrate and
 #      the Controller connect with verify-full and NEST_DATABASE_TLS_REQUIRED=true,
 #      pg_stat_ssl shows every Controller connection encrypted, `nest-db tls-status`
@@ -10,6 +12,8 @@
 #      postgresql.conf are untouched; plaintext TCP, a wrong CA (another
 #      deployment's), a host name the certificate does not give and a half-set
 #      server key pair are each refused;
+#   2b. renewal: a new certificate and key, deployed with a plain `up -d` as Dokploy
+#      does, recreate the server, which then serves the new certificate;
 #   3. rollback: the Controller still requiring TLS refuses the plaintext server
 #      (fail closed), and the full rollback brings back the original deployment
 #      with its records;
@@ -55,6 +59,13 @@ pki() { # dir san
         -CAcreateserial -days 2 -extfile "$dir/server.ext" -out "$dir/server.crt" 2>/dev/null
 }
 pki "$fixture/main" "$host"
+renew() { # dir san: a new key and certificate from the same CA
+    local dir=$1 san=$2
+    openssl req -newkey rsa:2048 -nodes -subj "/CN=$san" \
+        -keyout "$dir/server.key" -out "$dir/server.csr" 2>/dev/null
+    openssl x509 -req -in "$dir/server.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" \
+        -CAcreateserial -days 2 -extfile "$dir/server.ext" -out "$dir/server.crt" 2>/dev/null
+}
 pki "$fixture/release" nest-postgres-release
 password="smoke-$(openssl rand -hex 12)"
 oneline() { awk '{printf "%s\\n", $0}' "$1"; }
@@ -98,8 +109,17 @@ data_files() {
 controller_up() {
     "${compose[@]}" up -d --no-build --pull never --no-deps --force-recreate --wait --wait-timeout 90 controller
 }
+# As a Dokploy deploy does: no --force-recreate, so only a changed service
+# definition recreates the container.
 postgres_up() {
-    "${compose[@]}" up -d --no-build --pull missing --no-deps --force-recreate --wait --wait-timeout 120 postgres
+    "${compose[@]}" up -d --no-build --pull missing --no-deps --wait --wait-timeout 120 postgres
+}
+postgres_id() { "${compose[@]}" ps --quiet postgres; }
+fingerprint() { openssl x509 -noout -fingerprint -sha256 -in "$1"; }
+# The certificate the server actually presents, over its own TCP listener.
+served_fingerprint() {
+    "${compose[@]}" exec -T postgres sh -c \
+        'openssl s_client -starttls postgres -connect 127.0.0.1:5432 </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256'
 }
 
 # --- 1. Today's plaintext deployment, with a record --------------------------------
@@ -113,9 +133,26 @@ controller_up
 "${compose[@]}" logs --no-color controller | grep -q 'Database connected .* tls=off tls_required=false' \
     || fail "the plaintext baseline did not log tls=off"
 before=$(data_files)
+# No host directory in the database container: the unset TLS configs must be
+# placeholder files. An empty config content would bind-mount the project
+# directory, with its .env, at the target.
+mounts=$(docker inspect --format '{{json .Mounts}}' "$(postgres_id)")
+python3 - "$mounts" "$PWD" <<'PY' || fail "the postgres container has a host bind mount"
+import json, sys
+mounts, project = json.loads(sys.argv[1]), sys.argv[2]
+binds = [m for m in mounts if m.get("Type") == "bind"]
+assert not any(m.get("Source", "").startswith(project) for m in binds), binds
+PY
+"${compose[@]}" exec -T postgres sh -euc '
+    for f in server.crt server.key; do
+        test -f "/run/nest-postgres-tls-source/$f"
+        test "$(cat "/run/nest-postgres-tls-source/$f")" = none
+    done
+    test ! -e /run/nest-postgres-tls-source/.env
+' || fail "unset TLS configs are not placeholder files"
 record() { psql_local "SELECT id, account FROM provider_profiles WHERE id = 'tlssmoke'"; }
 test "$(record)" = "tlssmoke|acct" || fail "baseline record missing"
-echo "PASS: plaintext baseline with a record (tls=off)"
+echo "PASS: plaintext baseline with a record (tls=off); no host directory in postgres"
 
 # --- 2. TLS on the existing volume ------------------------------------------------
 write_env tls
@@ -142,6 +179,9 @@ postgres_up
 ' || fail "server TLS files, settings or volume contents are wrong"
 test "$(data_files)" = "$before" || fail "enabling TLS changed the data volume's configuration files"
 echo "PASS: server TLS from Compose configs; key 0600 in tmpfs only; data volume untouched"
+
+test "$(served_fingerprint)" = "$(fingerprint "$fixture/main/server.crt")" \
+    || fail "the server does not present the configured certificate"
 
 # Plaintext TCP is refused by the server itself, even with the right password.
 if "${compose[@]}" exec -T -e PGPASSWORD="$password" postgres \
@@ -198,6 +238,22 @@ fi
 grep -q 'set both NEST_POSTGRES_TLS_CERT and NEST_POSTGRES_TLS_KEY' "$fixture/half.log" \
     || { cat "$fixture/half.log"; fail "unexpected half-configured failure"; }
 echo "PASS: a half-configured server key pair stops the container"
+
+# --- 2b. Renewal: new certificate and key, a plain redeploy -----------------------
+write_env tls
+old_id=$(postgres_id)
+old_fp=$(fingerprint "$fixture/main/server.crt")
+renew "$fixture/main" "$host"
+new_fp=$(fingerprint "$fixture/main/server.crt")
+test "$old_fp" != "$new_fp" || fail "the renewal fixture did not change the certificate"
+write_env tls
+postgres_up
+test "$(postgres_id)" != "$old_id" || fail "a renewed certificate did not recreate postgres"
+test "$(served_fingerprint)" = "$new_fp" || fail "the server still presents the old certificate"
+migrate nest-db tls-status | grep -qx 'verified: true' || fail "tls-status after renewal"
+controller_up
+test "$(record)" = "tlssmoke|acct" || fail "the record did not survive the renewal"
+echo "PASS: renewal by plain redeploy recreates postgres and serves the new certificate"
 
 # --- 3. Rollback ------------------------------------------------------------------
 # The server without TLS, the Controller still requiring it: refused, never plaintext.
