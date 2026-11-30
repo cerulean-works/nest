@@ -50,7 +50,9 @@ PUBLISH = GATEWAY / "publish-certificate.sh"
 RENEW = GATEWAY / "renew-certificate.sh"
 ENVOY = os.environ.get("NEST_TEST_ENVOY", "").strip() or shutil.which("envoy")
 ENVOY_REQUIRED = os.environ.get("NEST_TEST_ENVOY_REQUIRED", "").strip() == "1"
-TOOLS = all(shutil.which(tool) for tool in ("openssl", "flock", "sha256sum"))
+# The Controller image's unittest run mounts tests/ without deploy/ (as for
+# test_public_gateway); the repository checkout always has both.
+TOOLS = PUBLISH.is_file() and all(shutil.which(t) for t in ("openssl", "flock", "sha256sum"))
 
 
 def _pem_key(key) -> bytes:
@@ -145,7 +147,7 @@ def run_publisher(certs: Path, *args: str, **extra) -> subprocess.CompletedProce
     )
 
 
-@unittest.skipUnless(TOOLS, "requires openssl, flock and sha256sum")
+@unittest.skipUnless(TOOLS, "requires deploy/public-grpc, openssl, flock and sha256sum")
 class PublisherTests(unittest.TestCase):
     def setUp(self):
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -631,7 +633,7 @@ class Clients:
             thread.join(30)
 
 
-@unittest.skipUnless(TOOLS, "requires openssl, flock and sha256sum")
+@unittest.skipUnless(TOOLS, "requires deploy/public-grpc, openssl, flock and sha256sum")
 @unittest.skipUnless(
     ENVOY or ENVOY_REQUIRED, "set NEST_TEST_ENVOY to an Envoy binary to run the gateway tests"
 )
