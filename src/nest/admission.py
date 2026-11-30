@@ -114,7 +114,6 @@ from .db.executions import (
     ExecutionRegistryError,
     HPCPrincipal,
     IdempotencyConflictError,
-    InvalidTransitionError,
     PlatformUnavailableError,
     ProviderNotApprovedError,
     Reservation,
@@ -134,6 +133,7 @@ from .errors import (
     DatabaseUnavailableError,
     ExecutionCancelledError,
     InfrastructureError,
+    RemoteCommandError,
     ResultTooLargeError,
     SharedArtifactsRetryError,
     SlurmJobError,
@@ -154,6 +154,7 @@ __all__ = [
     "Admission",
     "AdmissionRefusedError",
     "BuildSlot",
+    "ChannelUnavailableError",
     "ControllerIdentitySource",
     "DuplicateSubmissionError",
     "HPCIdentitySource",
@@ -330,6 +331,22 @@ def _limit_refusal(exc: AdmissionLimitError) -> AdmissionRefusedError:
         ),
         {"limit": exc.limit, "current": exc.current, "requested": exc.requested},
     )
+
+
+class ChannelUnavailableError(Exception):
+    """
+    No authorized channel can reach an attempt's job from this Controller now
+    (C04): its Platform is not the served one, or it runs under a user-owned or
+    Mode B identity whose session the Controller does not hold. The Controller's
+    own Mode A credentials are never used instead.
+
+    Attributes:
+        reason (`str`): `platform_not_served` or `mode_b_session_required`.
+    """
+
+    def __init__(self, reason: str, message: str):
+        super().__init__(message)
+        self.reason = reason
 
 
 class DuplicateSubmissionError(Exception):
@@ -588,6 +605,8 @@ class RegistryAdmission:
         # Job IDs sbatch returned that could not be recorded yet, by attempt ID.
         self._unrecorded: dict[int, int] = {}
         self._unrecorded_lock = threading.Lock()
+        # Where the next reconcile_detached() resumes, as for settle().
+        self._detached_cursor = 0
 
     # Admission ----------------------------------------------------------------
 
@@ -902,6 +921,10 @@ class RegistryAdmission:
         response, never starts another attempt: it is answered with the execution
         as it stands, whatever its latest attempt's state.
         """
+        attempts = self.registry.attempts(execution.execution_id, project_id=project_id)
+        latest = attempts[-1] if attempts else None
+        if detached and latest is not None:
+            raise DuplicateSubmissionError(execution, latest)
         if execution.cancel_requested_at is not None:
             raise AdmissionRefusedError(
                 "execution_cancelled",
@@ -909,10 +932,6 @@ class RegistryAdmission:
                 "submitted again",
                 grpc.StatusCode.FAILED_PRECONDITION,
             )
-        attempts = self.registry.attempts(execution.execution_id, project_id=project_id)
-        latest = attempts[-1] if attempts else None
-        if detached and latest is not None:
-            raise DuplicateSubmissionError(execution, latest)
         if (
             latest is not None
             and latest.slurm_job_id is not None
@@ -1291,8 +1310,7 @@ class RegistryAdmission:
             ) from None
         except DatabaseError as exc:
             raise DatabaseUnavailableError(
-                f"The attempt's sbatch fence could not be recorded ({exc}); nothing was "
-                "submitted"
+                f"The attempt's sbatch fence could not be recorded ({exc}); nothing was submitted"
             ) from exc
 
     def failed(self, admission: Admission, exc: Exception, *, submitted: bool) -> None:
@@ -1477,6 +1495,195 @@ class RegistryAdmission:
             pending_for=pending_for,
         )
 
+    # Cancellation and reconciliation (C04) ------------------------------------
+
+    CANCEL_RESEND = timedelta(minutes=2)
+    """How often `scancel` is sent again for one attempt while Slurm has not reported
+    it finished, across every replica and restart."""
+
+    def attempt_backend(self, attempt: Attempt) -> SlurmBackend:
+        """
+        The authorized channel to an attempt's job: its own recorded Mode A login
+        node on the served Platform, under the Controller identity that submitted
+        it. Never another Platform's, and never the Controller's credentials for a
+        user-owned or Mode B attempt.
+
+        Raises:
+            [`admission.ChannelUnavailableError`]: If there is none.
+        """
+        if attempt.platform_id != self.platform_id:
+            raise ChannelUnavailableError(
+                "platform_not_served",
+                "This attempt ran on another Platform; this Controller does not reach its "
+                "scheduler",
+            )
+        authority = attempt.authority.authority if attempt.authority is not None else None
+        if (
+            attempt.endpoint.mode != "A"
+            or authority not in (None, "controller_owned")
+            or attempt.principal.binding_id is not None
+        ):
+            raise ChannelUnavailableError(
+                "mode_b_session_required",
+                "This attempt runs under a user-owned HPC session; only that session may "
+                "query or cancel it. Reconnect it to refresh this state; the Controller's "
+                "own credentials are never used instead",
+            )
+        try:
+            return self._transport(attempt.endpoint)
+        except AdmissionRefusedError as exc:
+            raise ChannelUnavailableError(
+                "mode_b_session_required" if "Mode B" in str(exc) else "platform_not_served",
+                str(exc),
+            ) from None
+
+    def signal_cancel(self, attempt: Attempt, *, force: bool = False) -> str:
+        """
+        Sends `scancel` for a live attempt's exact recorded Slurm job, through its
+        authorized channel, at most once per `CANCEL_RESEND` (unless `force`)
+        across replicas. Never marks the attempt `cancelled`: only Slurm's own
+        report does (see [`admission.RegistryAdmission.observe`]), so its
+        reservation is kept until then. Never raises.
+
+        Returns:
+            `str`: `sent`, `refused` (`scancel` failed, as for a job that already
+                ended), `skipped` (sent recently, or nothing to signal),
+                `unavailable` (no authorized channel) or `failed` (it could not be
+                sent; retried by the reconciler).
+        """
+        if attempt.slurm_job_id is None:
+            return "skipped"
+        try:
+            backend = self.attempt_backend(attempt)
+        except ChannelUnavailableError as exc:
+            logger.warning("Cancellation not sent attempt_id=%s reason=%s", attempt.id, exc.reason)
+            return "unavailable"
+        try:
+            claimed = self.registry.claim_cancel_signal(
+                attempt.id, timedelta(0) if force else self.CANCEL_RESEND
+            )
+        except (DatabaseError, ExecutionRegistryError) as exc:
+            logger.error("Cancellation claim failed attempt_id=%s: %s", attempt.id, exc)
+            return "failed"
+        if not claimed:
+            return "skipped"
+        outcome = "sent"
+        try:
+            backend.cancel(attempt.slurm_job_id)
+        except RemoteCommandError as exc:
+            # Slurm refused it, as for a job that already ended; its state decides.
+            logger.warning(
+                "scancel refused attempt_id=%s job_id=%s: %s",
+                attempt.id,
+                attempt.slurm_job_id,
+                exc,
+            )
+            outcome = "refused"
+        except InfrastructureError as exc:
+            logger.warning(
+                "scancel not delivered attempt_id=%s job_id=%s kind=%s; retried later",
+                attempt.id,
+                attempt.slurm_job_id,
+                exc.kind,
+            )
+            outcome = "failed"
+        self.audit.record(
+            "execution.cancel_signal",
+            "succeeded" if outcome == "sent" else "failed",
+            resource_type="execution",
+            resource_id=attempt.execution_id,
+            reason=None if outcome == "sent" else outcome,
+            details={
+                "attempt_id": attempt.id,
+                "attempt": attempt.attempt_number,
+                "slurm_job_id": attempt.slurm_job_id,
+                "platform_id": str(attempt.platform_id),
+            },
+        )
+        return outcome
+
+    def refresh(self, attempt: Attempt) -> None:
+        """
+        Queries Slurm for a live attempt's exact job through its authorized channel
+        and records what it reports (see [`admission.RegistryAdmission.observe`]).
+        A job Slurm no longer reports leaves the attempt as it was.
+
+        Raises:
+            [`admission.ChannelUnavailableError`]: If no authorized channel exists.
+            [`errors.InfrastructureError`]: If Slurm cannot be queried now.
+        """
+        if attempt.slurm_job_id is None or attempt.status not in ("submitted", "running"):
+            return
+        backend = self.attempt_backend(attempt)
+        state = backend.status(attempt.slurm_job_id)
+        self.observe(
+            {
+                "attempt_id": attempt.id,
+                "execution_id": attempt.execution_id,
+                "status": attempt.status,
+            },
+            state,
+        )
+
+    def reconcile_detached(self, *, pending_grace: timedelta) -> int:
+        """
+        Follows live attempts nobody waits on, as often as the reconciler runs:
+        those of detached executions, and those of executions with a cancellation
+        request. Sends `scancel` again for a requested cancellation Slurm has not
+        reported finished yet (bounded by `CANCEL_RESEND`, see
+        [`admission.RegistryAdmission.signal_cancel`]), then applies the job's
+        state as [`admission.RegistryAdmission.settle`] does. Attempts an RPC of
+        this Controller waits on are signalled but not observed here.
+
+        Restart-safe: every decision is read from the registry, every transition
+        is made under the attempt's row lock and refused when it no longer
+        applies, and the cancellation claim is atomic, so several replicas and
+        restarts may run it at once. A failed query, `UNKNOWN`, and attempts
+        without a job ID are left as they are; nothing is resubmitted.
+
+        Returns:
+            `int`: How many attempts were queried.
+        """
+        with self._waiting_lock:
+            waiting = set(self._waiting)
+        eligible = [
+            attempt
+            for attempt in self.registry.reconcilable_attempts(self.platform_id)
+            if attempt.slurm_job_id is not None and attempt.status in ("submitted", "running")
+        ]
+        cursor = self._detached_cursor
+        ordered = [a for a in eligible if a.id > cursor] + [a for a in eligible if a.id <= cursor]
+        candidates = ordered[: self.SETTLE_BATCH]
+        if candidates:
+            self._detached_cursor = candidates[-1].id
+        queried = 0
+        for attempt in candidates:
+            if self.registry.cancel_requested(attempt.execution_id):
+                self.signal_cancel(attempt)
+            if attempt.id in waiting:
+                continue
+            try:
+                backend = self.attempt_backend(attempt)
+                assert attempt.slurm_job_id is not None
+                state = backend.status(attempt.slurm_job_id)
+            except ChannelUnavailableError:
+                continue
+            except InfrastructureError as exc:
+                logger.warning(
+                    "Detached attempt not refreshed attempt_id=%s job_id=%s kind=%s",
+                    attempt.id,
+                    attempt.slurm_job_id,
+                    exc.kind,
+                )
+                continue
+            queried += 1
+            self.observe(
+                {"attempt_id": attempt.id, "execution_id": attempt.execution_id},
+                state,
+                pending_grace=pending_grace,
+            )
+        return queried
+
     # Recovery -----------------------------------------------------------------
 
     SETTLE_BATCH = 50
@@ -1575,11 +1782,14 @@ class RecoverySweeper:
         interval: float,
         *,
         settle_after: timedelta | None = None,
+        detached_interval: float | None = None,
     ):
         self.admission = admission
         self.older_than = older_than
         self.settle_after = settle_after
         self.interval = interval
+        # Detached and cancel-requested attempts are followed more often (C04).
+        self.detached_interval = detached_interval
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="nest-recovery", daemon=True)
 
@@ -1589,16 +1799,36 @@ class RecoverySweeper:
         except DatabaseError as exc:
             logger.error("Execution recovery sweep failed: %s", exc)
             return
-        if self.settle_after is None:
+        if self.settle_after is not None:
+            try:
+                self.admission.settle(self.settle_after)
+            except DatabaseError as exc:
+                logger.error("Execution settle sweep failed: %s", exc)
+        self.reconcile()
+
+    def reconcile(self) -> None:
+        """Runs [`admission.RegistryAdmission.reconcile_detached`] once; never raises."""
+        if self.detached_interval is None:
             return
         try:
-            self.admission.settle(self.settle_after)
+            self.admission.reconcile_detached(pending_grace=self.settle_after or self.older_than)
         except DatabaseError as exc:
-            logger.error("Execution settle sweep failed: %s", exc)
+            logger.error("Detached reconciliation failed: %s", exc)
 
     def _run(self) -> None:
-        while not self._stop.wait(self.interval):
-            self.sweep()
+        if self.detached_interval is None:
+            while not self._stop.wait(self.interval):
+                self.sweep()
+            return
+        step = min(self.interval, self.detached_interval)
+        elapsed = 0.0
+        while not self._stop.wait(step):
+            elapsed += step
+            if elapsed >= self.interval:
+                elapsed = 0.0
+                self.sweep()
+            else:
+                self.reconcile()
 
     def start(self) -> RecoverySweeper:
         self.sweep()

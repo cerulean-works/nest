@@ -32,6 +32,9 @@ Failure injection, for timeout and ambiguity regressions:
 - `FakeHpc.hold_jobs(state, reason)` makes `sbatch` record `state` (for example
   `PENDING`, `RUNNING`, or `TIMEOUT`) instead of running the batch script, and
   `squeue` report `reason` (for example `Priority` or `MaxGRESPerAccount`).
+- `FakeHpc.lag_scancel()` makes `scancel` succeed without ending the job, as a
+  scheduler that has not acted on the request yet. Like Slurm, `scancel` never
+  changes a job that already finished.
 """
 
 import json
@@ -205,6 +208,12 @@ path = state_file(job_id)
 if not path.exists():
     print(f"scancel: error: Invalid job id {job_id}", file=sys.stderr)
     sys.exit(1)
+if (STATE / "scancel-lag").exists():
+    # The scheduler accepted the request but has not ended the job yet.
+    sys.exit(0)
+if path.read_text() not in ("PENDING", "RUNNING", "CONFIGURING", "COMPLETING", "SUSPENDED"):
+    # Like Slurm, a job that already finished keeps its final state.
+    sys.exit(0)
 path.write_text("CANCELLED by 0")
 """,
     "scontrol": """
@@ -450,6 +459,18 @@ class FakeHpc:
         (self.state / "hold-state").write_text(state)
         if reason is not None:
             (self.state / "hold-reason").write_text(reason)
+
+    def lag_scancel(self, lag: bool = True) -> None:
+        """Makes `scancel` accept requests without ending the job, as a lagging scheduler."""
+        path = self.state / "scancel-lag"
+        if lag:
+            path.write_text("1")
+        else:
+            path.unlink(missing_ok=True)
+
+    def set_job_state(self, job_id: int, state: str) -> None:
+        """Records a new Slurm state for a job, as the scheduler would."""
+        (self.state / f"job-{job_id}.state").write_text(state)
 
     def job_state(self, job_id: int) -> str | None:
         """Returns the recorded state of a job, or `None` if it was never submitted."""

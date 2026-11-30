@@ -18,6 +18,19 @@ service ExecutionService {
 
     // Lists the caller's Projects this Controller would accept an execution from now.
     rpc ListEligibleProjects(ListEligibleProjectsRequest) returns (ListEligibleProjectsResponse);
+
+    // Durably accepts a serialized Python call and returns its execution handle
+    // without waiting for the computation (C03). Registry-backed Controllers only.
+    rpc SubmitExecution(SubmitExecutionRequest) returns (ExecutionStatus);
+
+    // Returns an execution's lifecycle state and per-attempt evidence (C04).
+    rpc GetExecution(GetExecutionRequest) returns (ExecutionStatus);
+
+    // Returns the serialized result of a finished execution (C03).
+    rpc GetExecutionResult(GetExecutionRequest) returns (ExecutionResult);
+
+    // Requests an execution's cancellation and returns its state afterwards (C04).
+    rpc CancelExecution(CancelExecutionRequest) returns (ExecutionStatus);
 }
 
 message ExecuteRequest {
@@ -79,4 +92,50 @@ message ListEligibleProjectsResponse {
     repeated EligibleProject projects = 1;
     // False when the Controller does not authenticate callers, so no Project applies.
     bool projects_required = 2;
+}
+
+message SubmitExecutionRequest {
+    bytes payload = 1;
+    int32 gpu = 2;
+    int32 cpu = 3;
+    EnvironmentFiles environment = 4;
+    // Seconds to wait for Slurm to confirm the submission before answering with
+    // the accepted state; capped by the Controller. 0 answers once accepted.
+    double wait_seconds = 5;
+}
+
+message GetExecutionRequest {
+    string execution_id = 1;
+}
+
+message CancelExecutionRequest {
+    string execution_id = 1;
+}
+
+message ExecutionStatus {
+    string execution_id = 1;
+    // PREPARING, QUEUED, RUNNING, SUCCEEDED, FAILED, CANCELLED or UNKNOWN.
+    string state = 2;
+    // accepted (durably registered and reserved, no Slurm job confirmed),
+    // confirmed (Slurm returned the job ID, recorded) or unknown (whether Slurm
+    // accepted a job is not known; never resubmitted automatically).
+    string acknowledgement = 3;
+    bool cancel_requested = 4;
+    int32 attempt = 5;
+    int64 slurm_job_id = 6;
+    string slurm_state = 7;
+    string error_kind = 8;
+    string error_message = 9;
+    // Where the state comes from: scheduler (Slurm was queried by this call),
+    // registry (the last recorded state) or stale (no authorized channel can
+    // reach the scheduler now, as for a Mode B attempt without the user's session).
+    string evidence = 10;
+    string detail = 11;
+    // Whether GetExecutionResult can return a result now.
+    bool result_available = 12;
+    string transport_mode = 13;
+}
+
+message ExecutionResult {
+    bytes result = 1;
 }

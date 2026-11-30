@@ -1389,8 +1389,10 @@ class SlurmBackend:
         )
 
         # Download binary result through SSH stdout
-        output_path = f"{job_dir}/output.pkl"
         logger.info("Downloading result job_id=%s job_dir=%s", job_id, job_dir)
+        return self._download_result(f"{job_dir}/output.pkl", job_id)
+
+    def _download_result(self, output_path: str, job_id: int | None) -> bytes:
         limit = self.config.max_result_bytes
         try:
             if limit is None:
@@ -1408,6 +1410,35 @@ class SlurmBackend:
 
         logger.debug("Result downloaded job_id=%s result_bytes=%s", job_id, len(result))
         return result
+
+    @operation(logger, "Slurm read_result")
+    def read_result(self, output_path: str, *, job_id: int | None = None) -> bytes:
+        """
+        Downloads a finished attempt's recorded result file (its `output_ref`),
+        bounded by `max_result_bytes` like
+        [`backends.slurm.SlurmBackend.wait_result`], without waiting. Read-only.
+
+        Args:
+            output_path (`str`): An `output.pkl` path under `work_root`, as the
+                Controller recorded it.
+            job_id (`int`, *optional*): The attempt's Slurm job, for errors.
+
+        Raises:
+            `ValueError`: If the path is not a result file under `work_root`.
+            [`errors.ResultTooLargeError`]: If the result exceeds `max_result_bytes`.
+            [`errors.InfrastructureError`]: If it cannot be read, or is empty.
+        """
+        root = (self.config.work_root or "").rstrip("/")
+        if (
+            not root.startswith("/")
+            or not output_path.startswith(root + "/")
+            or not output_path.endswith("/output.pkl")
+            or "/../" in output_path
+            or "/./" in output_path
+        ):
+            raise ValueError("Not a recorded result path under work_root")
+        self._require_session(Operation.RESULT, job_id)
+        return self._download_result(output_path, job_id)
 
     _OUTCOME_PRESENT = b"nest-outcome-present\n"
     _OUTCOME_ABSENT = b"nest-outcome-absent\n"

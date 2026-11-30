@@ -629,6 +629,71 @@ class ExecutionAccess:
             details={"provider": self.provider_id, **(details or {})},
         )
 
+    def authorize_execution(
+        self,
+        principal: Principal,
+        action: Action,
+        record: Mapping[str, Any] | None,
+        execution_id: str,
+    ) -> JobAccess:
+        """
+        Checks `run.read` or `run.cancel` on a registered execution (C03/C04),
+        exactly as [`authz.ExecutionAccess.authorize_job`] does for a job: the
+        same Project role and submitter rules, the served Platform still eligible
+        for the execution's Project, an unknown execution refused as `not_a_member`,
+        and a cancellation recorded, allowed or not, before anything is done.
+
+        Args:
+            record (`Mapping`): From [`db.ExecutionRegistry.execution_owner`].
+
+        Raises:
+            [`authz.AccessDeniedError`]: If refused.
+            [`errors.DatabaseUnavailableError`]: If a cancellation's record cannot
+                be written.
+        """
+        project_id = record.get("project_id") if record else None
+        resource = ("execution", execution_id)
+        if record is None or project_id is None:
+            decision = Decision(False, "not_a_member")
+            self.authorizer.denied(
+                principal,
+                str(action),
+                None,
+                decision.reason,
+                {"provider": self.provider_id, "execution_id": execution_id},
+            )
+            raise AccessDeniedError(action, decision)
+        target = Target(
+            run_submitted_by=record.get("submitted_by_user_id"), provider=self.provider_id
+        )
+        decision = self.authorizer.check(
+            principal,
+            action,
+            project_id,
+            target,
+            details={"provider": self.provider_id, "execution_id": execution_id},
+        )
+        if not decision:
+            raise AccessDeniedError(action, decision)
+        recorded = record.get("platform_id")
+        check: dict[str, object] = {"execution_id": execution_id}
+        platform = self.platform_id
+        if recorded is not None and recorded != self.platform_id:
+            platform = None
+            check["execution_platform_id"] = str(recorded)
+        self._require_platform(principal, action, project_id, check, platform)
+        if action == Action.RUN_CANCEL:
+            self._record(
+                action,
+                "succeeded",
+                principal,
+                project_id,
+                resource=resource,
+                details={"execution_id": execution_id},
+                required=True,
+            )
+        return JobAccess(principal, project_id, record)
+
     def authorize_job(
         self,
         principal: Principal,

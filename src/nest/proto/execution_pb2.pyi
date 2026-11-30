@@ -101,3 +101,65 @@ class ListEligibleProjectsResponse(_message.Message):
     projects: _containers.RepeatedCompositeFieldContainer[EligibleProject]
     projects_required: bool
     def __init__(self, projects: _Optional[_Iterable[_Union[EligibleProject, _Mapping]]] = ..., projects_required: _Optional[bool] = ...) -> None: ...
+
+class SubmitExecutionRequest(_message.Message):
+    __slots__ = ("payload", "gpu", "cpu", "environment", "wait_seconds")
+    PAYLOAD_FIELD_NUMBER: _ClassVar[int]
+    GPU_FIELD_NUMBER: _ClassVar[int]
+    CPU_FIELD_NUMBER: _ClassVar[int]
+    ENVIRONMENT_FIELD_NUMBER: _ClassVar[int]
+    WAIT_SECONDS_FIELD_NUMBER: _ClassVar[int]
+    payload: bytes
+    gpu: int
+    cpu: int
+    environment: EnvironmentFiles
+    wait_seconds: float
+    def __init__(self, payload: _Optional[bytes] = ..., gpu: _Optional[int] = ..., cpu: _Optional[int] = ..., environment: _Optional[_Union[EnvironmentFiles, _Mapping]] = ..., wait_seconds: _Optional[float] = ...) -> None: ...
+
+class GetExecutionRequest(_message.Message):
+    __slots__ = ("execution_id",)
+    EXECUTION_ID_FIELD_NUMBER: _ClassVar[int]
+    execution_id: str
+    def __init__(self, execution_id: _Optional[str] = ...) -> None: ...
+
+class CancelExecutionRequest(_message.Message):
+    __slots__ = ("execution_id",)
+    EXECUTION_ID_FIELD_NUMBER: _ClassVar[int]
+    execution_id: str
+    def __init__(self, execution_id: _Optional[str] = ...) -> None: ...
+
+class ExecutionStatus(_message.Message):
+    __slots__ = ("execution_id", "state", "acknowledgement", "cancel_requested", "attempt", "slurm_job_id", "slurm_state", "error_kind", "error_message", "evidence", "detail", "result_available", "transport_mode")
+    EXECUTION_ID_FIELD_NUMBER: _ClassVar[int]
+    STATE_FIELD_NUMBER: _ClassVar[int]
+    ACKNOWLEDGEMENT_FIELD_NUMBER: _ClassVar[int]
+    CANCEL_REQUESTED_FIELD_NUMBER: _ClassVar[int]
+    ATTEMPT_FIELD_NUMBER: _ClassVar[int]
+    SLURM_JOB_ID_FIELD_NUMBER: _ClassVar[int]
+    SLURM_STATE_FIELD_NUMBER: _ClassVar[int]
+    ERROR_KIND_FIELD_NUMBER: _ClassVar[int]
+    ERROR_MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    EVIDENCE_FIELD_NUMBER: _ClassVar[int]
+    DETAIL_FIELD_NUMBER: _ClassVar[int]
+    RESULT_AVAILABLE_FIELD_NUMBER: _ClassVar[int]
+    TRANSPORT_MODE_FIELD_NUMBER: _ClassVar[int]
+    execution_id: str
+    state: str
+    acknowledgement: str
+    cancel_requested: bool
+    attempt: int
+    slurm_job_id: int
+    slurm_state: str
+    error_kind: str
+    error_message: str
+    evidence: str
+    detail: str
+    result_available: bool
+    transport_mode: str
+    def __init__(self, execution_id: _Optional[str] = ..., state: _Optional[str] = ..., acknowledgement: _Optional[str] = ..., cancel_requested: _Optional[bool] = ..., attempt: _Optional[int] = ..., slurm_job_id: _Optional[int] = ..., slurm_state: _Optional[str] = ..., error_kind: _Optional[str] = ..., error_message: _Optional[str] = ..., evidence: _Optional[str] = ..., detail: _Optional[str] = ..., result_available: _Optional[bool] = ..., transport_mode: _Optional[str] = ...) -> None: ...
+
+class ExecutionResult(_message.Message):
+    __slots__ = ("result",)
+    RESULT_FIELD_NUMBER: _ClassVar[int]
+    result: bytes
+    def __init__(self, result: _Optional[bytes] = ...) -> None: ...

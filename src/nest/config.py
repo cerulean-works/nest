@@ -445,6 +445,20 @@ the durable Execution Registry (the default with `NEST_CONTROLLER_AUTH=session`)
 `legacy` keeps the trusted Mode A path that records only the `jobs` table (the only
 choice without session authentication)."""
 
+DETACHED_SUBMISSION_MODES = ("disabled", "enabled")
+"""`NEST_DETACHED_SUBMISSIONS` values: `disabled` (the default) refuses
+`SubmitExecution` (the SDK's `.submit()`); `enabled` accepts detached executions on
+a registry-backed Controller (C03). `GetExecution`, `GetExecutionResult` and
+`CancelExecution` serve every registry execution either way."""
+
+DEFAULT_DETACHED_WORKERS = 4
+"""`NEST_DETACHED_WORKERS`: detached executions prepared (built, staged and
+submitted) at once."""
+
+DEFAULT_DETACHED_QUEUE = 16
+"""`NEST_DETACHED_QUEUE`: admitted detached executions that may wait for a worker;
+more are refused before anything is registered (`limit_detached_queue`)."""
+
 LEGACY_WORKER_POLICIES = ("refuse", "allow")
 """`NEST_LEGACY_WORKERS` values: `refuse` (the default) refuses an `Execute` whose
 Platform's worker script predates the outcome record (worker protocol 1), before
@@ -1305,6 +1319,11 @@ class ControllerConfig:
         legacy_workers (`str`): `NEST_LEGACY_WORKERS`: `refuse` (the default) or
             `allow` a registry-backed `Execute` on a worker script that predates the
             outcome record. See [`config.LEGACY_WORKER_POLICIES`].
+        detached_submissions (`str`): `NEST_DETACHED_SUBMISSIONS`: `disabled` (the
+            default) or `enabled`; needs `execution_registry` `required`. See
+            [`config.DETACHED_SUBMISSION_MODES`].
+        detached_workers (`int`): `NEST_DETACHED_WORKERS`.
+        detached_queue (`int`): `NEST_DETACHED_QUEUE`.
         rpc ([`config.RpcPolicy`]): gRPC listener bounds and abuse controls (H07).
         limits ([`config.AdmissionLimits`]): Admission limits the Execution
             Registry enforces (F02a); unused on the legacy path.
@@ -1346,6 +1365,9 @@ class ControllerConfig:
     provider_approvals: str = "environment"
     execution_registry: str = "legacy"
     legacy_workers: str = "refuse"
+    detached_submissions: str = "disabled"
+    detached_workers: int = DEFAULT_DETACHED_WORKERS
+    detached_queue: int = DEFAULT_DETACHED_QUEUE
     rpc: RpcPolicy = field(default_factory=RpcPolicy)
     limits: AdmissionLimits = field(default_factory=AdmissionLimits)
     execution_authorities: tuple[str, ...] = ("controller_owned",)
@@ -1420,6 +1442,9 @@ class ControllerConfig:
             "provider_approvals": self.provider_approvals,
             "execution_registry": self.execution_registry,
             "legacy_workers": self.legacy_workers,
+            "detached_submissions": self.detached_submissions,
+            "detached_workers": self.detached_workers,
+            "detached_queue": self.detached_queue,
             "execution_authorities": list(self.execution_authorities),
             "rpc": self.rpc.summary(),
             "limits": self.limits.summary(),
@@ -2586,6 +2611,16 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
     )
     execution_authorities = _execution_authorities(reader, execution_registry)
     legacy_workers = reader.choice("NEST_LEGACY_WORKERS", LEGACY_WORKER_POLICIES, "refuse")
+    detached_submissions = reader.choice(
+        "NEST_DETACHED_SUBMISSIONS", DETACHED_SUBMISSION_MODES, "disabled"
+    )
+    detached_workers = reader.integer("NEST_DETACHED_WORKERS", DEFAULT_DETACHED_WORKERS, 1)
+    detached_queue = reader.integer("NEST_DETACHED_QUEUE", DEFAULT_DETACHED_QUEUE, 0)
+    if detached_submissions == "enabled" and execution_registry != "required":
+        reader.fail(
+            "NEST_DETACHED_SUBMISSIONS=enabled needs NEST_EXECUTION_REGISTRY=required: a "
+            "detached execution is durable only in the Execution Registry"
+        )
     rpc = _rpc_policy(reader, bind, auth, executor)
     limits = _admission_limits(reader)
     public_pilot = reader.boolean("NEST_PUBLIC_PILOT")
@@ -2629,6 +2664,9 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         provider_approvals=provider_approvals,
         execution_registry=execution_registry,
         legacy_workers=legacy_workers,
+        detached_submissions=detached_submissions,
+        detached_workers=detached_workers,
+        detached_queue=detached_queue,
         rpc=rpc,
         limits=limits,
         execution_authorities=execution_authorities,

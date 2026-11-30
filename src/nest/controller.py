@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import re
 import signal
@@ -22,6 +23,7 @@ from ._logging import (
 from .admission import (
     AdmissionRefusedError,
     BuildSlot,
+    ChannelUnavailableError,
     DuplicateSubmissionError,
     RecoverySweeper,
     RegistryAdmission,
@@ -63,6 +65,7 @@ from .config import (
 from .db import (
     Database,
     DatabaseError,
+    ExecutionNotFoundError,
     JobStore,
     PlatformStore,
     ProviderApprovalStore,
@@ -70,6 +73,7 @@ from .db import (
     sync_platforms,
     verify,
 )
+from .detached import MAX_WAIT_SECONDS, DetachedJob, DetachedRunner, ExecutionView, describe
 from .errors import (
     ERROR_KIND_METADATA,
     EXECUTION_AUTHORITY_METADATA,
@@ -193,6 +197,28 @@ def _status_details(message: str) -> str:
     return head + marker.format(omitted) + tail
 
 
+_EXECUTION_ID = re.compile(r"[0-9a-f]{32}")
+"""A Nest execution ID, as the registry stores it."""
+
+
+def _status_message(view: ExecutionView) -> execution_pb2.ExecutionStatus:
+    return execution_pb2.ExecutionStatus(
+        execution_id=view.execution_id,
+        state=view.state,
+        acknowledgement=view.acknowledgement,
+        cancel_requested=view.cancel_requested,
+        attempt=view.attempt,
+        slurm_job_id=view.slurm_job_id,
+        slurm_state=view.slurm_state,
+        error_kind=view.error_kind,
+        error_message=_status_details(view.error_message),
+        evidence=view.evidence,
+        detail=view.detail,
+        result_available=view.result_available,
+        transport_mode=view.transport_mode,
+    )
+
+
 _METADATA_VALUE = re.compile(r"[\x21-\x7e]{1,200}")
 """Pending reasons sent as metadata: short and printable ASCII, as gRPC requires."""
 
@@ -271,6 +297,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         admission: RegistryAdmission | None = None,
         guard: RpcGuard | None = None,
         local_execution: bool = True,
+        detached: DetachedRunner | None = None,
     ):
         """
         Stores the optional Slurm backend and job store used by the RPC handlers.
@@ -295,6 +322,11 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 local executor may deserialize and run the call in this process
                 (`NEST_CONTROLLER_LOCAL_EXECUTION`). Without authentication it
                 always may, as before.
+            detached ([`detached.DetachedRunner`], *optional*): Serves
+                `SubmitExecution` (`NEST_DETACHED_SUBMISSIONS=enabled`); needs
+                `admission`. Without it `SubmitExecution` is refused, while
+                `GetExecution`, `GetExecutionResult` and `CancelExecution` still
+                serve every registry execution.
         """
         if admission is not None and access is None:
             raise ValueError("Registry-backed admission needs session authentication")
@@ -305,6 +337,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         self.admission = admission
         self.guard = guard
         self.local_execution = local_execution
+        if detached is not None and admission is None:
+            raise ValueError("Detached submissions need registry-backed admission")
+        self.detached = detached
 
     def _guarded(self, context, call):
         """Runs an access check, turning a database failure into `UNAVAILABLE`."""
@@ -1234,6 +1269,398 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         logger.info("Job cancellation requested job_id=%s", request.job_id)
         return execution_pb2.CancelJobResponse()
 
+    # Detached executions (C03) and their lifecycle (C04) ------------------------
+
+    def _require_registry(self, context, rpc: str) -> RegistryAdmission:
+        if self.admission is None:
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "registry_required"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"{rpc} needs the Execution Registry (NEST_EXECUTION_REGISTRY=required); "
+                "nothing was run [registry_required]",
+            )
+            raise AssertionError("context.abort raises")
+        return self.admission
+
+    def _authorize_execution(
+        self, context, principal: Principal | None, action: Action, execution_id: str
+    ) -> dict:
+        """
+        Checks `run.read` or `run.cancel` on a registered execution and returns its
+        owner record. An unknown, malformed or unauthorized execution is
+        `NOT_FOUND`, so its existence is never revealed.
+        """
+        admission = self.admission
+        access = self.access
+        assert admission is not None and access is not None and principal is not None
+        record: dict | None = None
+
+        def check():
+            nonlocal record
+            if _EXECUTION_ID.fullmatch(execution_id):
+                record = admission.registry.execution_owner(execution_id)
+            access.authorize_execution(principal, action, record, execution_id[:40])
+
+        try:
+            self._guarded(context, check)
+        except AccessDeniedError as exc:
+            _abort_denied(context, exc, "Execution")
+        assert record is not None
+        return record
+
+    def _view(self, context, execution_id: str, project_id, *, refresh: bool) -> ExecutionView:
+        """
+        The execution's lifecycle view. With `refresh`, a live attempt with a job
+        ID is first queried in Slurm through its authorized channel only.
+        """
+        admission = self.admission
+        assert admission is not None
+        registry = admission.registry
+
+        def load():
+            execution = registry.get(execution_id, project_id=project_id)
+            if execution is None:
+                raise ExecutionNotFoundError("The execution does not exist")
+            return execution, registry.latest_attempt(execution_id, project_id=project_id)
+
+        execution, attempt = self._guarded(context, load)
+        evidence, detail = "registry", None
+        if (
+            refresh
+            and attempt is not None
+            and attempt.slurm_job_id is not None
+            and attempt.status in ("submitted", "running")
+        ):
+            try:
+                admission.refresh(attempt)
+                evidence = "scheduler"
+            except ChannelUnavailableError as exc:
+                evidence, detail = "stale", f"{exc} [{exc.reason}]"
+            except InfrastructureError as exc:
+                detail = (
+                    f"Slurm could not be queried now ({exc.kind}); this is the last recorded state"
+                )
+            except DatabaseError:
+                detail = (
+                    "The refreshed state could not be recorded; this is the last recorded state"
+                )
+            execution, attempt = self._guarded(context, load)
+        elif attempt is not None and attempt.endpoint.mode != "A":
+            evidence = "stale"
+        return describe(execution, attempt, evidence=evidence, detail=detail)
+
+    @_logged_rpc
+    def SubmitExecution(self, request, context):
+        """
+        Durably accepts a serialized call and answers without waiting for its
+        computation (C03).
+
+        Authorized and admitted exactly like `Execute` (`run.submit`, the Project's
+        Platform policy, execution authority, Slurm account, admission limits and
+        reservations), and refused the same ways before anything is registered.
+        Once admitted, the execution and its reservation are committed and its
+        environment build, staging and worker `sbatch` go on on this Controller
+        whether or not the client stays connected. The answer waits at most
+        `wait_seconds` (capped at 30) for Slurm to confirm the job; then its
+        acknowledgement is `confirmed`, `unknown` (never resubmitted
+        automatically) or still `accepted`.
+
+        A repeated `x-nest-idempotency-key` with the same request is answered with
+        the execution as it stands and never starts another attempt; a different
+        request under that key is refused (`idempotency_conflict`).
+        """
+        principal = self._authenticate(context, "SubmitExecution")
+        admission_service = self._require_registry(context, "SubmitExecution")
+        self._require_slurm_backend(context)
+        if self.detached is None:
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "detached_disabled"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "This Controller does not accept detached submissions "
+                "(NEST_DETACHED_SUBMISSIONS=disabled); use .remote(), nothing was submitted "
+                "[detached_disabled]",
+            )
+        runner = self.detached
+        assert runner is not None
+        if request.HasField("environment") and (
+            not request.environment.pyproject_toml or not request.environment.uv_lock
+        ):
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT, "Environment requires pyproject.toml and uv.lock"
+            )
+        if request.gpu < 0 or request.cpu < 0:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "Resource counts cannot be negative")
+        if not request.payload:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "The payload is empty")
+        wait = min(max(request.wait_seconds, 0.0), MAX_WAIT_SECONDS)
+        execution_id = new_execution_id()
+        attribution = self._authorize_submit(
+            context,
+            principal,
+            execution_id,
+            {
+                "rpc": "SubmitExecution",
+                "executor": "slurm",
+                "gpu": request.gpu,
+                "cpu": request.cpu,
+                "environment": request.HasField("environment"),
+                "detached": True,
+            },
+        )
+        environment_digest = None
+        if request.HasField("environment"):
+            env = request.environment
+            environment_digest = "sha256:" + environment_id(env.pyproject_toml, env.uv_lock)
+        submission = SubmissionRequest(
+            "execution",
+            gpu=request.gpu,
+            cpu=request.cpu,
+            source_digest=digest(request.payload),
+            environment_digest=environment_digest,
+            detached=True,
+            **self._submission_metadata(context),
+        )
+        slots: list[BuildSlot] = []
+        try:
+            try:
+                slots.append(runner.slot())
+                slots.append(
+                    admission_service.environment_slot()
+                    if request.HasField("environment")
+                    else BuildSlot(None)
+                )
+            except AdmissionRefusedError as exc:
+                # Refused before admission: nothing is registered or reserved.
+                context.set_trailing_metadata(((ERROR_KIND_METADATA, exc.reason),))
+                context.abort(exc.code, _status_details(f"{exc} [{exc.reason}]"))
+            try:
+                admission = self._admit(context, principal, attribution, submission, execution_id)
+            except DuplicateSubmissionError as exc:
+                logger.info(
+                    "Detached execution already accepted execution_id=%s attempt=%s",
+                    exc.execution.execution_id,
+                    exc.attempt.attempt_number,
+                )
+                view = self._view(
+                    context,
+                    exc.execution.execution_id,
+                    exc.execution.project_id,
+                    refresh=False,
+                )
+                context.set_trailing_metadata(
+                    ((EXECUTION_ID_METADATA, exc.execution.execution_id),)
+                )
+                return _status_message(view)
+            job = DetachedJob(
+                admission,
+                request.payload,
+                request.gpu,
+                request.cpu,
+                request.environment.pyproject_toml if request.HasField("environment") else None,
+                request.environment.uv_lock if request.HasField("environment") else None,
+                build_slot=slots[1],
+                runner_slot=slots[0],
+                request_id=current_request_id(),
+            )
+            slots = []  # The runner releases them.
+            runner.submit(job)
+        finally:
+            for slot in slots:
+                slot.release()
+        if wait > 0:
+            job.settled.wait(wait)
+        view = self._view(
+            context, admission.execution_id, admission.execution.project_id, refresh=False
+        )
+        self._audit_submission(principal, admission, view)
+        context.set_trailing_metadata(((EXECUTION_ID_METADATA, admission.execution_id),))
+        return _status_message(view)
+
+    def _audit_submission(self, principal, admission, view: ExecutionView) -> None:
+        if self.access is None or principal is None:
+            return
+        self.access.audit.record(
+            "execution.submit_detached",
+            "succeeded",
+            actor_user_id=principal.user_id,
+            session_id=principal.session_id,
+            project_id=admission.execution.project_id,
+            resource_type="execution",
+            resource_id=admission.execution_id,
+            details={
+                "attempt": admission.attempt.attempt_number,
+                "acknowledgement": view.acknowledgement,
+                "state": view.state,
+                "slurm_job_id": view.slurm_job_id or None,
+            },
+        )
+
+    @_logged_rpc
+    def GetExecution(self, request, context):
+        """
+        Returns an execution's lifecycle state with its latest attempt's evidence
+        (C04), after querying Slurm for a live job through the attempt's own
+        authorized channel. Needs `run.read` on the execution's Project, like
+        `GetJobStatus`; any execution the caller may not read is `NOT_FOUND`. A
+        failed query answers the last recorded state (`evidence` `registry`); a
+        Mode B attempt is never queried with the Controller's credentials
+        (`evidence` `stale`).
+        """
+        principal = self._authenticate(context, "GetExecution")
+        self._require_registry(context, "GetExecution")
+        if self.access is None:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, "Session authentication is required")
+        record = self._authorize_execution(
+            context, principal, Action.RUN_READ, request.execution_id
+        )
+        view = self._view(context, record["execution_id"], record["project_id"], refresh=True)
+        return _status_message(view)
+
+    @_logged_rpc
+    def GetExecutionResult(self, request, context):
+        """
+        Returns the serialized result of an execution whose latest attempt
+        succeeded, or whose function raised (the result is then the remote error
+        record, decoded by the SDK exactly as `Execute`'s). Read from the attempt's
+        recorded output through its authorized channel, bounded like `Execute`.
+        Any other state is `FAILED_PRECONDITION` with that state; needs `run.read`.
+        """
+        principal = self._authenticate(context, "GetExecutionResult")
+        admission = self._require_registry(context, "GetExecutionResult")
+        if self.access is None:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, "Session authentication is required")
+        record = self._authorize_execution(
+            context, principal, Action.RUN_READ, request.execution_id
+        )
+        if record.get("kind") != "execution":
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION, "A batch job has no serialized result"
+            )
+        view = self._view(context, record["execution_id"], record["project_id"], refresh=True)
+        if not view.result_available:
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "result_unavailable"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                _status_details(
+                    f"Execution {view.execution_id} has no result: it is {view.state}"
+                    + (f" ({view.error_kind})" if view.error_kind else "")
+                    + " [result_unavailable]"
+                ),
+            )
+        attempt = self._guarded(
+            context,
+            lambda: admission.registry.latest_attempt(
+                record["execution_id"], project_id=record["project_id"]
+            ),
+        )
+        assert attempt is not None and attempt.output_ref is not None
+        try:
+            backend = admission.attempt_backend(attempt)
+            result = backend.read_result(attempt.output_ref, job_id=attempt.slurm_job_id)
+        except ChannelUnavailableError as exc:
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, exc.reason),))
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, f"{exc} [{exc.reason}]")
+        except InfrastructureError as exc:
+            logger.warning(
+                "Execution result not read execution_id=%s kind=%s", view.execution_id, exc.kind
+            )
+            _abort_infrastructure(context, exc, execution_id=view.execution_id)
+        except ValueError as exc:
+            logger.error("Recorded result path refused execution_id=%s: %s", view.execution_id, exc)
+            context.abort(grpc.StatusCode.INTERNAL, "The recorded result cannot be read")
+        context.set_trailing_metadata(((EXECUTION_ID_METADATA, view.execution_id),))
+        return execution_pb2.ExecutionResult(result=result)
+
+    @_logged_rpc
+    def CancelExecution(self, request, context):
+        """
+        Requests an execution's cancellation (C04) and returns its state afterwards.
+
+        Needs `run.cancel` on the execution's Project (only its submitter, as for
+        `CancelJob`); recorded in the audit log, allowed or not, before anything is
+        done. The request is durable and idempotent: a repeat, a lost response or
+        a Controller restart never loses or duplicates it.
+
+        - Before the attempt's first `sbatch`: it is settled `CANCELLED` at once with
+          no Slurm job, and its reservation released; a submission in progress is
+          refused at its sbatch fence.
+        - While `sbatch` runs: the exact job is cancelled as soon as its ID is
+          recorded.
+        - After `sbatch`: `scancel` is sent for the attempt's exact recorded job
+          through its authorized channel only. The attempt becomes `CANCELLED` only
+          when Slurm reports it, keeping its reservation until then; the reconciler
+          resends at a bounded rate while it does not.
+        - `UNKNOWN`: the request is recorded, but no job is guessed or signalled.
+        - Already `SUCCEEDED`, `FAILED` or `CANCELLED`: nothing changes.
+        """
+        principal = self._authenticate(context, "CancelExecution")
+        admission = self._require_registry(context, "CancelExecution")
+        if self.access is None:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, "Session authentication is required")
+        assert principal is not None
+        record = self._authorize_execution(
+            context, principal, Action.RUN_CANCEL, request.execution_id
+        )
+        execution_id = record["execution_id"]
+        project_id = record["project_id"]
+        outcome = self._guarded(
+            context,
+            lambda: admission.registry.request_cancel(
+                execution_id, project_id=project_id, user_id=principal.user_id
+            ),
+        )
+        attempt = outcome.attempt
+        signal = "none"
+        detail = None
+        if outcome.settled:
+            signal = "settled_no_job"
+        elif (
+            attempt is not None
+            and attempt.slurm_job_id is not None
+            and attempt.status in ("submitted", "running")
+            and outcome.execution.cancel_requested_at is not None
+        ):
+            signal = admission.signal_cancel(attempt, force=outcome.requested_now)
+            if signal == "unavailable":
+                try:
+                    admission.attempt_backend(attempt)
+                except ChannelUnavailableError as exc:
+                    detail = f"{exc} [{exc.reason}]"
+            elif signal == "failed":
+                detail = (
+                    f"scancel could not be delivered for job {attempt.slurm_job_id} now; the "
+                    "request is recorded and resent automatically"
+                )
+        elif attempt is not None and attempt.status == "submitting":
+            signal = "deferred_until_job_id"
+        elif attempt is not None and attempt.status == "unknown":
+            signal = "outcome_unknown"
+        self.access.audit.record(
+            "execution.cancel",
+            "succeeded",
+            actor_user_id=principal.user_id,
+            session_id=principal.session_id,
+            project_id=project_id,
+            resource_type="execution",
+            resource_id=execution_id,
+            details={
+                "requested_now": outcome.requested_now,
+                "action": signal,
+                "attempt": attempt.attempt_number if attempt is not None else None,
+                "slurm_job_id": attempt.slurm_job_id if attempt is not None else None,
+            },
+        )
+        logger.info(
+            "Execution cancellation execution_id=%s requested_now=%s signal=%s",
+            execution_id,
+            outcome.requested_now,
+            signal,
+        )
+        view = self._view(context, execution_id, project_id, refresh=signal in ("sent", "refused"))
+        if detail is not None:
+            view = dataclasses.replace(view, detail=detail)
+        return _status_message(view)
+
     @_logged_rpc
     def ListEligibleProjects(self, request, context):
         """
@@ -1531,6 +1958,10 @@ def build_admission(
     )
 
 
+DETACHED_RECONCILE_INTERVAL = 30.0
+"""Seconds between reconciliations of detached and cancel-requested attempts (C04)."""
+
+
 def settle_threshold(config: ControllerConfig) -> timedelta:
     """
     How long a `submitted` or `running` attempt must be unchanged before the sweeper
@@ -1669,8 +2100,14 @@ def main():
             recovery_threshold(config),
             interval=300,
             settle_after=settle_threshold(config),
+            detached_interval=DETACHED_RECONCILE_INTERVAL,
         )
         if admission is not None
+        else None
+    )
+    detached = (
+        DetachedRunner(admission, workers=config.detached_workers, queue_size=config.detached_queue)
+        if admission is not None and config.detached_submissions == "enabled"
         else None
     )
 
@@ -1683,6 +2120,7 @@ def main():
             admission=admission,
             guard=guard,
             local_execution=config.rpc.local_execution,
+            detached=detached,
         ),
         server,
     )
@@ -1753,6 +2191,8 @@ def main():
         raise
     finally:
         server.stop(grace=0)
+        if detached is not None:
+            detached.stop()
         if sweeper is not None:
             sweeper.stop()
         if auth is not None:

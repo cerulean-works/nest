@@ -1296,10 +1296,6 @@ class ExecutionRegistry:
             ).fetchone()
             if row is None:
                 raise ExecutionNotFoundError("The execution attempt does not exist")
-            if row["status"] != "submitting":
-                raise InvalidTransitionError(
-                    f"The attempt is {row['status']}, so nothing more is submitted for it"
-                )
             # Read after the attempt's lock: a cancellation commits its request
             # before it releases that lock.
             requested = cursor.execute(
@@ -1309,6 +1305,10 @@ class ExecutionRegistry:
             if requested is not None and requested["cancel_requested_at"] is not None:
                 raise CancellationRequestedError(
                     "A cancellation was requested for the execution, so nothing is submitted"
+                )
+            if row["status"] != "submitting":
+                raise InvalidTransitionError(
+                    f"The attempt is {row['status']}, so nothing more is submitted for it"
                 )
             if row["sbatch_fenced"]:
                 cursor.execute(
@@ -1691,8 +1691,10 @@ class ExecutionRegistry:
                     "error_message = %s WHERE id = %s AND status = 'submitting'",
                     (
                         status,
-                        "The Controller stopped before this attempt's first sbatch; no Slurm "
-                        "job was submitted",
+                        (
+                            "The Controller stopped before this attempt's first sbatch; no "
+                            "Slurm job was submitted"
+                        ),
                         row["id"],
                     ),
                 )
