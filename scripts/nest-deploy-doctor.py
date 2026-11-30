@@ -163,6 +163,16 @@ HPC_SETTINGS = (
     "NEST_DATABASE_URL",
 )
 
+DATABASE_TLS_SETTINGS = (
+    "NEST_DATABASE_TLS_REQUIRED",
+    "NEST_DATABASE_SSLMODE",
+    "NEST_DATABASE_SSLROOTCERT",
+    "NEST_DATABASE_SSLROOTCERT_DATA",
+    "NEST_POSTGRES_TLS_CERT",
+    "NEST_POSTGRES_TLS_KEY",
+    "NEST_POSTGRES_TLS_HOSTNAME",
+)
+
 # Settings read from the environment file. Only the network ones are printed.
 SETTINGS = (
     "COMPOSE_PROFILES",
@@ -179,6 +189,8 @@ SETTINGS = (
     "NEST_PUBLIC_PILOT",
     # HPC targets, compared with other deployments on this host and never printed.
     *HPC_SETTINGS,
+    # Database TLS (#127): only whether each is set is used, never a value.
+    *DATABASE_TLS_SETTINGS,
 )
 
 Runner = Callable[[Sequence[str]], "Result"]
@@ -986,6 +998,81 @@ def database_host_check(
     )
 
 
+def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
+    """Whether this deployment's database connection is configured for verified TLS
+    (#127, docs/source/database-tls.md). Reads only whether each setting is set and
+    the URL's host name; never prints a value, a certificate or a key. A hosted
+    deployment without it is reported, not failed: the policy is the operator's."""
+    import urllib.parse
+
+    required = values.get("NEST_DATABASE_TLS_REQUIRED", "").lower() in ("1", "true", "yes", "on")
+    local_db = "local-db" in profiles
+    server = [n for n in ("NEST_POSTGRES_TLS_CERT", "NEST_POSTGRES_TLS_KEY") if n in values]
+    url = values.get("NEST_DATABASE_URL", "")
+    if not url:
+        return Check("database_tls", "SKIP", "NEST_DATABASE_URL is unset")
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = (parts.hostname or "").lower()
+        query = urllib.parse.parse_qs(parts.query)
+    except ValueError:
+        return Check("database_tls", "FAIL", "NEST_DATABASE_URL does not parse (not printed)")
+    if not required:
+        if server:
+            return Check(
+                "database_tls",
+                "WARN",
+                "the local-db server has TLS settings but NEST_DATABASE_TLS_REQUIRED is not "
+                "true, so the Controller and migrate do not verify the server",
+            )
+        if "public-grpc" in profiles:
+            return Check(
+                "database_tls",
+                "WARN",
+                "hosted (public-grpc) deployment without NEST_DATABASE_TLS_REQUIRED=true: the "
+                "database connection may be unencrypted and unverified (libpq sslmode=prefer). "
+                "See docs/source/database-tls.md",
+            )
+        return Check("database_tls", "SKIP", "NEST_DATABASE_TLS_REQUIRED is not set")
+    problems = []
+    mode = values.get("NEST_DATABASE_SSLMODE") or (query.get("sslmode") or [""])[-1]
+    if mode and mode != "verify-full":
+        problems.append(f"sslmode is {mode}, not verify-full")
+    if not (
+        "NEST_DATABASE_SSLROOTCERT" in values
+        or "NEST_DATABASE_SSLROOTCERT_DATA" in values
+        or query.get("sslrootcert")
+    ):
+        problems.append("no CA: set NEST_DATABASE_SSLROOTCERT_DATA")
+    if local_db:
+        if len(server) != 2:
+            missing = {"NEST_POSTGRES_TLS_CERT", "NEST_POSTGRES_TLS_KEY"} - set(server)
+            problems.append(
+                f"{' and '.join(sorted(missing))} unset: the local-db server would "
+                + ("not start" if server else "have no TLS and every connection would be refused")
+            )
+        name = values.get("NEST_POSTGRES_TLS_HOSTNAME", "").lower()
+        if not name:
+            problems.append("NEST_POSTGRES_TLS_HOSTNAME is unset")
+        elif name != host:
+            problems.append(
+                f"NEST_DATABASE_URL names {host or 'no host'}, not NEST_POSTGRES_TLS_HOSTNAME {name}"
+            )
+    if problems:
+        return Check(
+            "database_tls", "FAIL", "NEST_DATABASE_TLS_REQUIRED=true but " + "; ".join(problems)
+        )
+    if local_db and host == "postgres":
+        return Check(
+            "database_tls",
+            "WARN",
+            "verified TLS to the generic name postgres; give each deployment its own "
+            "NEST_POSTGRES_TLS_HOSTNAME (such as nest-postgres-main) and its own CA",
+        )
+    where = f"local-db server {host}" if local_db else f"external database {host}"
+    return Check("database_tls", "PASS", f"verify-full with a configured CA to the {where}")
+
+
 def controller_image_checks(values, project, docker, others, verdict, projects) -> list[Check]:
     """The Controller and migrate image of this deployment is its revision. Both
     services build `NEST_CONTROLLER_IMAGE` from the deployment's own checkout, but an
@@ -1560,6 +1647,7 @@ def preflight(args, docker: Docker, environ: dict[str, str]) -> int:
             Check("public_grpc", "SKIP", "profile public-grpc is off; gateway settings not checked")
         )
     checks += check_isolation(values, args.project, docker, networks, public_grpc, args.env_file)
+    checks.append(database_tls_check(values, profiles))
     checks += check_routes(values, args.traefik_dynamic_dir, public_grpc)
     if public_grpc:
         change = check_route_change(

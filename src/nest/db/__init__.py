@@ -46,7 +46,7 @@ from .cli_logins import (
     TooManyPendingCLILoginsError,
     UserCodeCollisionError,
 )
-from .connection import Database, DatabaseError
+from .connection import Database, DatabaseError, Transport
 from .executions import (
     AccountNotPermittedError,
     AdmissionLimitError,
@@ -295,6 +295,7 @@ __all__ = [
     "SubmitterNotAuthorizedError",
     "TooManyPendingCLILoginsError",
     "TooManyPendingSignInsError",
+    "Transport",
     "TrustPolicy",
     "User",
     "UserCodeCollisionError",

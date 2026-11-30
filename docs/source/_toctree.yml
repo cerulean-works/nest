@@ -51,6 +51,8 @@ guide:
         title: Build and roll out the HPC runtime image
       - local: database
         title: Store Controller records in PostgreSQL
+      - local: database-tls
+        title: Verify the database connection with TLS
       - local: email
         title: Send email with SMTP
       - local: authentication

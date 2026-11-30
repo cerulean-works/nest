@@ -83,6 +83,7 @@ services:
       NEST_PUBLIC_PILOT: ${NEST_PUBLIC_PILOT:-}
       NEST_DATABASE_URL: ${NEST_DATABASE_URL:-}
       NEST_DATABASE_REQUIRED: ${NEST_DATABASE_REQUIRED:-}
+      NEST_DATABASE_TLS_REQUIRED: ${NEST_DATABASE_TLS_REQUIRED:-}
       NEST_DATABASE_PASSWORD: ${NEST_DATABASE_PASSWORD:-}
       NEST_DATABASE_PASSWORD_FILE: ${NEST_DATABASE_PASSWORD_FILE:-}
       NEST_DATABASE_SSLMODE: ${NEST_DATABASE_SSLMODE:-}
@@ -187,6 +188,7 @@ services:
     restart: "no"
     environment:
       NEST_DATABASE_URL: ${NEST_DATABASE_URL:-}
+      NEST_DATABASE_TLS_REQUIRED: ${NEST_DATABASE_TLS_REQUIRED:-}
       NEST_DATABASE_PASSWORD: ${NEST_DATABASE_PASSWORD:-}
       NEST_DATABASE_PASSWORD_FILE: ${NEST_DATABASE_PASSWORD_FILE:-}
       NEST_DATABASE_SSLMODE: ${NEST_DATABASE_SSLMODE:-}
@@ -215,11 +217,59 @@ services:
   # Optional PostgreSQL for this deployment, enabled with the `local-db` profile.
   # Point the Controller at it with NEST_DATABASE_URL=postgresql://nest@postgres:5432/nest.
   # It publishes no host port; the Controller reaches it on the Compose network.
+  #
+  # Verified TLS (#127, docs/source/database-tls.md): with NEST_POSTGRES_TLS_CERT and
+  # NEST_POSTGRES_TLS_KEY set, the server requires TLS (1.2 or newer) for every TCP
+  # connection, from a pg_hba generated outside the data volume, and also answers to
+  # NEST_POSTGRES_TLS_HOSTNAME, the name its certificate gives. The Controller and
+  # migrate then use NEST_DATABASE_URL=postgresql://nest@<that name>:5432/nest with
+  # NEST_DATABASE_TLS_REQUIRED=true and NEST_DATABASE_SSLROOTCERT_DATA. Setting only
+  # one of the two stops the container. Without them, nothing changes.
   postgres:
     profiles: [local-db]
     image: ${NEST_POSTGRES_IMAGE:-postgres:17.12-bookworm}
     restart: unless-stopped
     stop_grace_period: 60s
+    # Runs as root, as the image's own entrypoint does, only to install the key with
+    # the ownership PostgreSQL insists on; the image's entrypoint then drops to the
+    # postgres user. PEM values may use real line breaks or `\n`.
+    entrypoint:
+      - /bin/sh
+      - -euc
+      - |
+        cert=/run/nest-postgres-tls-source/server.crt
+        key=/run/nest-postgres-tls-source/server.key
+        given() { [ -f "$$1" ] && [ -s "$$1" ]; }
+        if ! given "$$cert" && ! given "$$key"; then
+          exec docker-entrypoint.sh postgres
+        fi
+        if ! given "$$cert" || ! given "$$key"; then
+          echo "nest-postgres: set both NEST_POSTGRES_TLS_CERT and NEST_POSTGRES_TLS_KEY, or neither" >&2
+          exit 64
+        fi
+        tls=/run/nest-postgres-tls
+        umask 077
+        sed 's/\\n/\n/g' "$$cert" > "$$tls/server.crt"
+        sed 's/\\n/\n/g' "$$key" > "$$tls/server.key"
+        grep -q -- '-----BEGIN CERTIFICATE-----' "$$tls/server.crt" || {
+          echo "nest-postgres: NEST_POSTGRES_TLS_CERT is not a PEM certificate" >&2; exit 64; }
+        grep -q -- 'PRIVATE KEY-----' "$$tls/server.key" || {
+          echo "nest-postgres: NEST_POSTGRES_TLS_KEY is not a PEM private key" >&2; exit 64; }
+        # The Unix socket stays as the image sets it (local trust, inside this
+        # container only); every TCP connection must use TLS and a password.
+        printf '%s\n' \
+          'local all all trust' \
+          'hostssl all all all scram-sha-256' \
+          'hostnossl all all all reject' > "$$tls/pg_hba.conf"
+        chown -R postgres:postgres "$$tls"
+        chmod 0600 "$$tls/server.key"
+        echo "nest-postgres: TLS required for TCP connections"
+        exec docker-entrypoint.sh postgres \
+          -c ssl=on \
+          -c ssl_cert_file="$$tls/server.crt" \
+          -c ssl_key_file="$$tls/server.key" \
+          -c ssl_min_protocol_version=TLSv1.2 \
+          -c hba_file="$$tls/pg_hba.conf"
     environment:
       POSTGRES_DB: nest
       POSTGRES_USER: nest
@@ -230,16 +280,32 @@ services:
     # it only when the data volume is first initialized.
     secrets:
       - nest_database_password
+    # The server certificate chain and key, when set (Compose configs, not secrets:
+    # an environment-sourced secret would make the variables mandatory for every
+    # existing deployment). Root-only files, never in the environment or `docker
+    # inspect`; copied for the postgres user by the entrypoint above.
+    configs:
+      - source: nest_postgres_tls_cert
+        target: /run/nest-postgres-tls-source/server.crt
+        mode: 0400
+      - source: nest_postgres_tls_key
+        target: /run/nest-postgres-tls-source/server.key
+        mode: 0400
     volumes:
       - type: volume
         source: postgres-data
         target: ${NEST_POSTGRES_DATA_DIR:-/var/lib/postgresql/data}
+    # The installed certificate, key and pg_hba: memory only, never in the volume.
+    tmpfs:
+      - /run/nest-postgres-tls:mode=0700
     shm_size: 256mb
     security_opt:
       - no-new-privileges:true
     networks:
       tailnet:
-        aliases: [postgres]
+        # NEST_POSTGRES_TLS_HOSTNAME: a name for this deployment only, such as
+        # nest-postgres-main or nest-postgres-release, matching the certificate.
+        aliases: [postgres, "${NEST_POSTGRES_TLS_HOSTNAME:-postgres}"]
     labels:
       traefik.enable: "false"
     healthcheck:
@@ -470,3 +536,11 @@ secrets:
     environment: NEST_DATABASE_PASSWORD
   cloudflare_dns_api_token:
     environment: NEST_GRPC_CLOUDFLARE_DNS_API_TOKEN
+
+configs:
+  # The local-db server's TLS certificate chain and private key (#127). Unset
+  # leaves the server as it was, without TLS.
+  nest_postgres_tls_cert:
+    content: ${NEST_POSTGRES_TLS_CERT:-}
+  nest_postgres_tls_key:
+    content: ${NEST_POSTGRES_TLS_KEY:-}
