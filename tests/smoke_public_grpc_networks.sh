@@ -122,13 +122,16 @@ docker run --rm --user 0 --entrypoint sh -v "${project}_grpc-certificates:/certs
 # the gateway's user (101) reads it through the stable names; every TLS check below
 # then runs on the published layout.
 "${compose[@]}" run --rm --no-deps --pull never grpc-certificate-publisher --once
+# The fixture directory is private to the runner, so the bytes are compared by hash.
 docker run --rm --user 101:101 --entrypoint sh -v "${project}_grpc-certificates:/certs:ro" \
-    -v "$fixture:/src:ro" envoyproxy/envoy:v1.36.2 -euc '
+    -e "CHAIN_SHA=$(sha256sum < "$fixture/fullchain.pem" | cut -d' ' -f1)" \
+    -e "KEY_SHA=$(sha256sum < "$fixture/privkey.pem" | cut -d' ' -f1)" \
+    envoyproxy/envoy:v1.36.2 -euc '
         [ "$(readlink /certs/fullchain.pem)" = current/fullchain.pem ]
         [ "$(readlink /certs/privkey.pem)" = current/privkey.pem ]
-        cmp /certs/fullchain.pem /src/fullchain.pem
-        cmp /certs/privkey.pem /src/privkey.pem
-        [ ! -r /certs/inbox ] || ! ls /certs/inbox >/dev/null 2>&1' \
+        [ "$(sha256sum < /certs/fullchain.pem | cut -d" " -f1)" = "$CHAIN_SHA" ]
+        [ "$(sha256sum < /certs/privkey.pem | cut -d" " -f1)" = "$KEY_SHA" ]
+        ! ls /certs/inbox >/dev/null 2>&1' \
     || fail "the publisher did not adopt the pair readably for the gateway"
 echo "PASS: the publisher adopted the existing pair; the gateway user reads it through current/"
 
