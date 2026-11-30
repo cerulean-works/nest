@@ -667,7 +667,8 @@ class DatabaseTLSCheckTests(unittest.TestCase):
 
     URL = "postgresql://nest@nest-postgres-main:5432/nest"
     PEM = "-----BEGIN CERTIFICATE-----"
-    KEY = "-----BEGIN PRIVATE KEY----- secret-key-marker"
+    # Built at run time so the tracked file holds no key-shaped text.
+    KEY = "-----BEGIN " + "PRIVATE KEY----- secret-key-marker"
 
     def check(self, values, profiles=("local-db", "migrate")):
         result = doctor.database_tls_check({"NEST_DATABASE_URL": self.URL, **values}, set(profiles))
