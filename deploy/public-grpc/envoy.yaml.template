@@ -63,7 +63,7 @@ static_resources:
                 alpn_protocols: ["h2"]
                 tls_params:
                   tls_minimum_protocol_version: TLSv1_2
-                # Reloaded when renew-certificate.sh moves a new certificate in.
+                # Reloaded when publish-certificate.sh switches the active pair.
                 tls_certificate_sds_secret_configs:
                   - name: nest_grpc_certificate
                     sds_config:

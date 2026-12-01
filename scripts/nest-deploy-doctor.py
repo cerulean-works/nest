@@ -148,6 +148,7 @@ SERVICE_NAMES = (
     "tailscale",
     "grpc-gateway",
     "grpc-certificates",
+    "grpc-certificate-publisher",
     "controller-grpc-origin",
 )
 EDGE_ALIAS_PATTERN = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")

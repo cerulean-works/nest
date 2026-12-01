@@ -40,7 +40,7 @@ implementation ([#88](https://github.com/cerulean-works/nest/pull/88),
 | A4. Failed migration fails closed; repeated migrations; volumes, sign-in and Tailnet kept | Yes (existing) | **CI**: `smoke_compose_env.sh`, `smoke_compose_postgres_upgrade.sh`, repro step 4 | Private SDK login, Project selection and a remote call passed after the 2026-11-26 recovery (operator report) | n/a |
 | A5. Cause of the 2026-11-26 interruption | n/a | Mechanism verified; trigger **not confirmed** (see [Preflight and recover](deployment-recovery#verified-cause-and-open-hypotheses)) | **BLOCKED**: needs Compose v5.8.0 and Dokploy's deploy log of the failed attempt | n/a |
 | B1. Traefik SNI passthrough with PROXY v2 on the installed Traefik | Yes (`render.sh`, two route files) | **CI**: Traefik v2.11 to v3.6.2 (`check_traefik_passthrough.sh`) | **PENDING** (R2) | |
-| B2. ACME DNS-01 staging issuance, renewal and reload | Yes (existing) | Partly (renewal script fails closed) | **PENDING** (R3) | |
+| B2. ACME DNS-01 staging issuance, renewal and reload | Yes (existing) | Partly (renewal script fails closed; atomic publication and reload with the real Envoy, #126) | **PENDING** (R3) | |
 | B3. TLS/SNI/ALPN h2, certificate verification, unauthenticated refusal, health path refused, origin bypass refused, from outside the Tailnet | Yes (existing verifier) | **CI** (real Envoy) | Staging, one external client with the explicit staging CA: 7/7 passed (operator report, #112). Second network (cloud): **PENDING** (R4) | |
 | B4. Signed-in listing and one execution through the gateway; client address in the audit log; no token in logs | Yes | **CI** | Staging: fresh CLI login, signed-in listing and one execution (`--signed-in --execute`, 8/8, result `nest-public-grpc-ok`) passed (operator report, #112). Audit client address and token-in-log checks: **PENDING** (R5) | |
 | B5. Non-member, revoked member, wrong Project, unauthenticated, spoofed `x-forwarded-for`, batch script: refused, nothing submitted | Yes | **CI** | **PENDING** (R6) | |
@@ -157,23 +157,92 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://auth.nest.cerulean.works/conso
 
 ```bash
 dc logs grpc-certificates | tail -n 20
+dc logs grpc-certificate-publisher | tail -n 20
+dc exec grpc-certificate-publisher /bin/sh /opt/nest-grpc/publish-certificate.sh --status
 dc logs grpc-gateway | grep -i -E 'secret|certificate' | tail -n 5
 ```
 
-Expected: lego reports a certificate for the staging name from the staging CA
-(`nest-grpc-certificate: installed the certificate for <name>`), and Envoy reports
-loading it. To exercise renewal in staging without waiting 60 days, run one renewal
-by hand in the `grpc-certificates` container. It uses the same state and token:
+Expected:
 
-```bash
-dc exec grpc-certificates sh -c \
-  'CLOUDFLARE_DNS_API_TOKEN_FILE=/run/secrets/cloudflare_dns_api_token /lego --accept-tos --email "$NEST_GRPC_ACME_EMAIL" --server "${NEST_GRPC_ACME_SERVER:-https://acme-staging-v02.api.letsencrypt.org/directory}" \
-   --path /var/lib/lego --dns cloudflare --domains "$NEST_GRPC_PUBLIC_HOST" renew --days 90'
-dc restart grpc-certificates   # its loop installs the renewed pair
-```
+- lego reports a certificate for the staging name from the staging CA, then
+  `nest-grpc-certificate: handed the certificate for <name> to the publisher`.
+- The publisher reports `published generation <id> (serial ..., sha256 ..., expires ...)`.
+  On the first start after upgrading, it reports `adopted the existing pair`.
+- `--status` shows that generation as active, with `live names: symlinks through current/`.
+- Envoy reports loading it.
 
-Envoy must load the new pair without a restart of `grpc-gateway`, and
-`verify-public-grpc.py` must report the new `days_left`.
+See [Certificate publication](public-grpc-gateway#certificate-publication) for
+the mechanism.
+
+**Renewal and reload continuity (bounded live evidence).** Run this in staging only.
+In production, wait for the natural renewal 30 days before expiry and collect the
+same evidence; never force a production issuance for it.
+
+1. Record the starting point:
+   - the publisher's `--status`
+   - the gateway's start time and restart count: `docker inspect -f '{{.State.StartedAt}} {{.RestartCount}}' $(dc ps -q grpc-gateway)`
+   - the current UTC time
+2. From an outside client, keep verified TLS/h2 handshakes going for a bounded
+   window: 600 one-second attempts. Each line records the serial served or a
+   failure. Nothing here carries a credential:
+
+   ```bash
+   for i in $(seq 600); do
+     if out=$(openssl s_client -connect grpc.staging.<domain>:443 -servername grpc.staging.<domain> \
+          -alpn h2 -verify_return_error -CAfile letsencrypt-staging-roots.pem </dev/null 2>/dev/null) \
+        && echo "$out" | grep -q '^ALPN protocol: h2'; then
+       echo "$(date -u +%T) ok $(echo "$out" | openssl x509 -noout -serial)"
+     else
+       echo "$(date -u +%T) FAIL"
+     fi
+     sleep 1
+   done > handshakes.log
+   ```
+
+3. While it runs, renew once in staging with the same state and token, then hand
+   the pair off. No container restart is needed:
+
+   ```bash
+   dc exec grpc-certificates sh -c \
+     'CLOUDFLARE_DNS_API_TOKEN_FILE=/run/secrets/cloudflare_dns_api_token /lego --accept-tos --email "$NEST_GRPC_ACME_EMAIL" --server "${NEST_GRPC_ACME_SERVER:-https://acme-staging-v02.api.letsencrypt.org/directory}" \
+      --path /var/lib/lego --dns cloudflare --domains "$NEST_GRPC_PUBLIC_HOST" renew --days 90'
+   dc exec grpc-certificates /bin/sh /opt/nest-grpc/renew-certificate.sh --once
+   ```
+
+   The publisher's `--watch` loop publishes the pair within a minute.
+4. Evidence to keep (serials and counts only, never key material):
+   - `--status` shows a new active serial.
+   - `handshakes.log` holds only the old serial, then only the new one, and
+     `grep -c FAIL handshakes.log` is `0`.
+   - `dc logs grpc-gateway --since <start> | grep -c KEY_VALUES_MISMATCH` is `0`.
+   - The gateway's start time and restart count are unchanged.
+   - `verify-public-grpc.py` reports the new `days_left`.
+
+**Recovery.** The publisher keeps the active pair whenever a candidate is
+refused; the log line gives the reason.
+
+- To go back to the previous pair: `publish-certificate.sh --rollback`. The pair
+  left is held, so later renewal checks do not bring it back. Only a newly issued
+  pair, or an explicit `--publish` of the held one, replaces the rollback.
+- A certificate volume that was lost, replaced or restored from an older snapshot
+  gets lego's current pair back on the next check, without a new issuance. The
+  hand-off follows a successful `lego renew`, so that check still needs the ACME
+  directory and Cloudflare to be reachable.
+- If the publisher is stopped, the gateway keeps serving the active generation.
+  Candidates wait in the inbox until it is back.
+- A renewal the publisher refuses is not lost. It stays in the inbox and is
+  retried every pass, logged as `kept candidate ...`. Fix the cause the log names,
+  for example `NEST_GRPC_CERT_TRUST`, `NEST_GRPC_PUBLIC_HOST` or a full volume, and
+  the next pass publishes it, with no new issuance. A candidate is removed only once
+  it is published, already active, or older than the active certificate.
+- A gateway that fails to start TLS points to a volume that was never adopted,
+  with a mismatched legacy pair. Check `--status`, then publish a valid pair with
+  the streamed `--publish` command in
+  [Certificate publication](public-grpc-gateway#certificate-publication), or let
+  the next renewal do it.
+
+R3 stays **PENDING** until this live evidence exists for the deployment being
+accepted. The repository tests use local certificates only.
 
 ### R4. Outside the Tailnet, no credential (B3)
 

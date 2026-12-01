@@ -95,7 +95,7 @@ echo "$alias" | grep -Eqx '[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?' \
 # Compose service names are also DNS names on every network a service joins, so on
 # a shared edge network they resolve to every deployment's container (#109, #118).
 case $alias in
-    grpc-gateway | controller | controller-grpc-origin | tailscale | postgres | migrate | grpc-certificates)
+    grpc-gateway | controller | controller-grpc-origin | tailscale | postgres | migrate | grpc-certificates | grpc-certificate-publisher)
         fail "--edge-alias $alias is a Compose service name, which every deployment on the edge network shares; use the gateway's own NEST_GRPC_EDGE_ALIAS"
         ;;
 esac

@@ -27,7 +27,8 @@
 #                          lies inside it (checked with getent; not with --render)
 #   NEST_GRPC_LISTEN_PORT  TLS listener port (8443); never published on the host
 #   NEST_GRPC_ADMIN_PORT   admin port on 127.0.0.1 only (9901)
-#   NEST_GRPC_CERT_DIR     directory holding fullchain.pem and privkey.pem (/certs)
+#   NEST_GRPC_CERT_DIR     directory holding fullchain.pem and privkey.pem (/certs),
+#                          published by publish-certificate.sh
 #   NEST_GRPC_TEMPLATE     template path (envoy.yaml.template next to this script)
 #   NEST_GRPC_RUN_DIR      where the rendered files go (/tmp/nest-grpc)
 #   NEST_ENVOY_BINARY      envoy executable (envoy)
@@ -85,7 +86,7 @@ edge_alias=${NEST_GRPC_EDGE_ALIAS:-nest-grpc-gateway}
 echo "$edge_alias" | grep -Eqx '[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?' \
     || fail "NEST_GRPC_EDGE_ALIAS must be a lower-case DNS label, got '$edge_alias'"
 case $edge_alias in
-    grpc-gateway | controller | controller-grpc-origin | tailscale | postgres | migrate | grpc-certificates)
+    grpc-gateway | controller | controller-grpc-origin | tailscale | postgres | migrate | grpc-certificates | grpc-certificate-publisher)
         fail "NEST_GRPC_EDGE_ALIAS $edge_alias is a Compose service name, which resolves to every deployment on the edge network; choose a unique alias such as nest-grpc-gateway-release"
         ;;
 esac
@@ -158,7 +159,9 @@ resources:
     tls_certificate:
       certificate_chain: { filename: $certs/fullchain.pem }
       private_key: { filename: $certs/privkey.pem }
-      # Moving a renewed pair into this directory reloads it without a restart.
+      # Both names are symlinks through \`current\`, which publish-certificate.sh
+      # switches with one rename into this directory: Envoy reloads the pair on
+      # that move and reads both files from the same generation (#126).
       watched_directory: { path: $certs }
 EOF
 mv "$sds.tmp" "$sds"

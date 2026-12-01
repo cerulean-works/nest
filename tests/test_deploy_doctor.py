@@ -1388,7 +1388,9 @@ class RunbookCommandTests(unittest.TestCase):
         seen = 0
         for name, line in self.commands():
             match = re.search(
-                r"(?:^|\s|\()dc\s+(?:logs|exec|restart|up -d --force-recreate)\s+((?:-[\w-]+\s+\S+\s+)*)([a-z][a-z0-9-]*)",
+                # `-T` (no TTY, for piped input) takes no value; other options do.
+                r"(?:^|\s|\()dc\s+(?:logs|exec|restart|up -d --force-recreate)\s+"
+                r"((?:-T\s+|-[\w-]+\s+\S+\s+)*)([a-z][a-z0-9-]*)",
                 line,
             )
             if match:

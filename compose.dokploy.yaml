@@ -392,10 +392,61 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # Validates the gateway's certificate/key pair and makes it live atomically (#126),
+  # with the `public-grpc` profile. It takes each candidate the ACME client (or an
+  # operator) hands to the volume's inbox, checks that the key matches the
+  # certificate, that it is valid for NEST_GRPC_PUBLIC_HOST and verifies against its
+  # chain, writes it as a new generation and switches one `current` symlink; Envoy
+  # reloads through the stable fullchain.pem/privkey.pem names, without a restart.
+  # A refused or interrupted publication leaves the active pair serving. It adopts a
+  # volume written by the earlier renew-certificate.sh unchanged. The gateway's own
+  # image, for openssl; no network, and root only to give the key to group 101.
+  grpc-certificate-publisher:
+    profiles: [public-grpc]
+    image: ${NEST_ENVOY_IMAGE:-envoyproxy/envoy:v1.36.2}
+    restart: unless-stopped
+    user: "0:0"
+    entrypoint: ["/bin/sh", "/opt/nest-grpc/publish-certificate.sh"]
+    command: ["--watch"]
+    environment:
+      NEST_GRPC_PUBLIC_HOST: ${NEST_GRPC_PUBLIC_HOST:-grpc.nest.cerulean.works}
+      NEST_GRPC_CERT_DIR: /certs
+      NEST_GRPC_GATEWAY_GID: "101"
+      # `chain` checks the leaf against the intermediates sent with it (any CA,
+      # Let's Encrypt staging included); a CA bundle path, such as the image's
+      # /etc/ssl/certs/ca-certificates.crt, requires a publicly trusted chain.
+      NEST_GRPC_CERT_TRUST: ${NEST_GRPC_CERT_TRUST:-chain}
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp
+    volumes:
+      - type: bind
+        source: ./deploy/public-grpc
+        target: /opt/nest-grpc
+        read_only: true
+        bind:
+          create_host_path: false
+      - grpc-certificates:/certs
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+    security_opt:
+      - no-new-privileges:true
+    labels:
+      traefik.enable: "false"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   # The gateway's certificate, enabled with the `public-grpc-acme` profile: lego
   # obtains it by DNS-01 with a Cloudflare token limited to the zone's DNS records
   # and renews it 30 days before expiry. Let's Encrypt staging unless
-  # NEST_GRPC_ACME_SERVER names the production directory.
+  # NEST_GRPC_ACME_SERVER names the production directory. It never writes the live
+  # pair: a newly issued pair goes to the inbox for grpc-certificate-publisher.
   grpc-certificates:
     profiles: [public-grpc-acme]
     image: ${NEST_LEGO_IMAGE:-goacme/lego:v4.25.2}
@@ -459,7 +510,8 @@ volumes:
   tailscale-state:
   # Survives redeploys and `docker compose down`; only `down --volumes` deletes it.
   postgres-data:
-  # The gateway's installed certificate and the ACME account and issued certificates.
+  # The gateway's published certificate generations (and the inbox of candidates),
+  # and, separately, the ACME account and issued certificates.
   grpc-certificates:
   grpc-acme-state:
 

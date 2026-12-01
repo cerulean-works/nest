@@ -415,7 +415,30 @@ def check_public_gateway():
         NEST_GRPC_EDGE_PROXY="10.0.1.7/32",
     )
     services = public["services"]
-    assert set(services) == {"controller", "tailscale", "grpc-gateway", "grpc-certificates"}
+    assert set(services) == {
+        "controller",
+        "tailscale",
+        "grpc-gateway",
+        "grpc-certificates",
+        "grpc-certificate-publisher",
+    }
+    # #126: only the publisher makes a pair live. It has no network, no secret and
+    # only CHOWN (to give the key to the gateway's group); the gateway reads the
+    # volume read-only, and the ACME account state stays with the ACME client.
+    publisher = services["grpc-certificate-publisher"]
+    assert publisher["network_mode"] == "none" and not publisher.get("networks")
+    assert not publisher.get("secrets")
+    assert publisher["cap_drop"] == ["ALL"] and publisher["cap_add"] == ["CHOWN"]
+    assert publisher["read_only"] and publisher["image"] == services["grpc-gateway"]["image"]
+    assert publisher["entrypoint"] == ["/bin/sh", "/opt/nest-grpc/publish-certificate.sh"]
+    assert publisher["command"] == ["--watch"]
+    assert publisher["environment"]["NEST_GRPC_GATEWAY_GID"] == "101"
+    assert publisher["environment"]["NEST_GRPC_CERT_TRUST"] == "chain"
+    assert [v["source"] for v in publisher["volumes"]] == [
+        str(ROOT / "deploy/public-grpc"),
+        "grpc-certificates",
+    ]
+    assert "grpc-acme-state" not in [v["source"] for v in publisher["volumes"]]
     gateway, acme, controller = (
         services["grpc-gateway"],
         services["grpc-certificates"],
