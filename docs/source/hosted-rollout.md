@@ -221,7 +221,13 @@ same evidence; never force a production issuance for it.
 **Recovery.** The publisher keeps the active pair whenever a candidate is
 refused; the log line gives the reason.
 
-- To go back to the previous pair: `publish-certificate.sh --rollback`.
+- To go back to the previous pair: `publish-certificate.sh --rollback`. The pair
+  left is held, so later renewal checks do not bring it back. Only a newly issued
+  pair, or an explicit `--publish` of the held one, replaces the rollback.
+- A certificate volume that was lost, replaced or restored from an older snapshot
+  gets lego's current pair back on the next check, without a new issuance. The
+  hand-off follows a successful `lego renew`, so that check still needs the ACME
+  directory and Cloudflare to be reachable.
 - If the publisher is stopped, the gateway keeps serving the active generation.
   Candidates wait in the inbox until it is back.
 - A renewal the publisher refuses is not lost. It stays in the inbox and is

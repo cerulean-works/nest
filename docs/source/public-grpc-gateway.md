@@ -459,7 +459,7 @@ Commands, run inside the publisher (`dc` as in [the rollout runbook](hosted-roll
 ```bash
 P='dc exec grpc-certificate-publisher /bin/sh /opt/nest-grpc/publish-certificate.sh'
 $P --status                   # active generation, serial, SHA-256, expiry; kept generations
-$P --rollback                 # back to the previous generation (validated again)
+$P --rollback                 # back to the previous generation (validated again; the pair left is held)
 $P --rollback <generation>    # or a named one from --status
 ```
 
@@ -485,6 +485,16 @@ service.
 material. `--publish DIR --force` accepts a pair that expires before the active one.
 That is deliberate: switching from a production certificate back to a staging one
 is refused without it.
+
+**Operator choices hold.** `--rollback` and `--publish` record the pair they replace
+in `held/` on the certificate volume (named by the SHA-256 of chain and key; no key
+material). lego usually still holds that pair, but the ACME client does not hand it
+off again, and the publisher drops any candidate with those bytes. The next 12-hour
+check, or a restart of `grpc-certificates`, therefore cannot undo a rollback.
+`--status` lists the holds. A hold is released in two ways:
+- **explicitly:** publishing those exact bytes with `--publish`;
+- **automatically:** a newly issued pair is published, and the age check then
+  refuses the older held pair anyway.
 
 **Staging and production CA.** `NEST_GRPC_ACME_SERVER` selects the CA, and it is
 Let's Encrypt staging unless set. lego keeps one certificate per name in

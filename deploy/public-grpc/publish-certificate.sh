@@ -11,7 +11,8 @@
 #                                           DIR/privkey.pem (an operator-supplied pair);
 #                                           --force accepts one expiring before the active
 #   publish-certificate.sh --rollback [ID]  re-activate the previous generation (or ID)
-#                                           after validating it again
+#                                           after validating it again; the pair left
+#                                           is held (see held/ below)
 #   publish-certificate.sh --status         the active generation, its serial, SHA-256
 #                                           fingerprint, expiry and the kept generations
 #
@@ -25,6 +26,10 @@
 #   fullchain.pem -> current/fullchain.pem        the paths Envoy's SDS secret names;
 #   privkey.pem   -> current/privkey.pem          stable symlinks, never replaced
 #   inbox/<id>/                                   candidates (root only, never live)
+#   held/<sha256 of chain + key>                  pairs an operator moved away from
+#                                                 (--rollback, --publish): never
+#                                                 handed off or published again
+#                                                 automatically
 #
 # Envoy watches $certs (`watched_directory`) and reloads the pair on a move into it.
 # The only move a publication makes there is the rename of `current`, so Envoy reads
@@ -86,6 +91,7 @@ done
 
 generations="$certs/generations"
 inbox="$certs/inbox"
+held="$certs/held"
 
 checkpoint() {
     if [ -n "$fault" ] && [ "$fault" = "$1" ]; then
@@ -261,9 +267,9 @@ install_generation() {
 
 prepare_layout() {
     umask 027
-    mkdir -p "$generations" "$inbox"
+    mkdir -p "$generations" "$inbox" "$held"
     chmod 0755 "$certs" "$generations"
-    chmod 0700 "$inbox"
+    chmod 0700 "$inbox" "$held"
 }
 
 # Adopts a volume written by the earlier renew-certificate.sh, whose fullchain.pem and
@@ -305,6 +311,33 @@ adopt_legacy() {
     fi
 }
 
+# The digest that names a pair in held/: SHA-256 of the chain bytes followed by the
+# key bytes, as renew-certificate.sh computes it for lego's pair.
+pair_digest() {
+    cat "$1/fullchain.pem" "$1/privkey.pem" | sha256sum | cut -d' ' -f1
+}
+
+# hold GENERATION REASON: an operator moved away from this pair on purpose. Until it
+# is released, renew-certificate.sh does not hand it off and process_inbox drops it,
+# so the next renewal check cannot undo a --rollback (lego still holds that pair).
+# The record lives on the certificate volume, like everything the hand-off decides
+# by; it holds no key material.
+hold() {
+    digest=$(pair_digest "$generations/$1")
+    printf 'held %s: %s; generation %s, %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$2" "$1" \
+        "$(describe "$generations/$1")" > "$held/.$digest.tmp" \
+        && mv "$held/.$digest.tmp" "$held/$digest" || fail "cannot record the hold on generation $1"
+    log "held generation $1: it is not published again automatically until an operator publishes it or a newly issued pair is published"
+}
+
+# release DIGEST: the pair is published deliberately, or superseded for good.
+release() {
+    if [ -e "$held/$1" ]; then
+        rm -f "$held/$1"
+        log "released the hold on $1"
+    fi
+}
+
 # publish SRC [force]: the publication transaction. Returns 0 when SRC is active
 # afterwards (newly or already), 1 when it was refused as invalid here (which a
 # configuration fix may change), 3 when a newer certificate is already active. The
@@ -313,6 +346,7 @@ adopt_legacy() {
 publish() {
     src=$1
     force=${2:-}
+    published_new=
     work=$(mktemp -d "$generations/.tmp.XXXXXX") || fail "cannot create a work directory"
     # Validate a private copy, so the files checked are the files published. A
     # missing file is the candidate's fault; a failed copy of a present one is not.
@@ -352,6 +386,7 @@ publish() {
     previous=$(active_id || true)
     switch_to "$id"
     links_in_place || place_links
+    published_new=$id
     log "published generation $id ($(describe "$generations/$id"))${previous:+, previous $previous}"
     prune
     return 0
@@ -380,6 +415,12 @@ process_inbox() {
     for candidate in $(ls -1 "$inbox" | grep -v '^\.' | sort); do
         [ -d "$inbox/$candidate" ] || continue
         log "checking candidate $candidate"
+        if [ -f "$inbox/$candidate/fullchain.pem" ] && [ -f "$inbox/$candidate/privkey.pem" ] \
+            && [ -e "$held/$(pair_digest "$inbox/$candidate")" ]; then
+            log "dropped candidate $candidate: an operator moved away from this pair ($(cat "$held/$(pair_digest "$inbox/$candidate")"))"
+            rm -rf "${inbox:?}/$candidate"
+            continue
+        fi
         if publish "$inbox/$candidate"; then
             rc=0
         else
@@ -388,6 +429,13 @@ process_inbox() {
         checkpoint candidate-processed
         case $rc in
             0)
+                # A newly issued pair is live: every hold names an older pair,
+                # which the age check refuses from now on anyway.
+                if [ -n "$published_new" ]; then
+                    for record in "$held"/*; do
+                        [ -f "$record" ] && release "${record##*/}"
+                    done
+                fi
                 # shellcheck disable=SC2012
                 for older in $(ls -1 "$inbox" | grep -v '^\.' | sort); do
                     [ "$older" = "$candidate" ] && break
@@ -415,6 +463,8 @@ rollback() {
     [ "$target" != "$current" ] || fail "generation $target is already active"
     # Validated again, except for the age check: going back is the point.
     reason=$(validate "$generations/$target") || fail "refused to roll back to $target: $reason"
+    hold "$current" "rolled back to $target"
+    release "$(pair_digest "$generations/$target")"
     switch_to "$target"
     links_in_place || place_links
     log "rolled back from generation $current to $target ($(describe "$generations/$target"))"
@@ -436,6 +486,10 @@ status() {
     echo "kept generations: $(ls -1 "$generations" 2>/dev/null | grep -v '^\.' | sort -r | tr '\n' ' ')"
     # shellcheck disable=SC2012
     echo "pending candidates: $(ls -1 "$inbox" 2>/dev/null | grep -v '^\.' | wc -l)"
+    for record in "$held"/*; do
+        [ -f "$record" ] && echo "hold ${record##*/}: $(cat "$record")"
+    done
+    return 0
 }
 
 command=${1:-}
@@ -462,7 +516,16 @@ case "$command" in
             "" | --force) ;;
             *) fail "--publish DIR takes only --force after it" ;;
         esac
+        before=$(active_id || true)
         publish "$2" "${3:-}" || exit 1  # 1 or 3: refused
+        # An operator's choice: the replaced pair is held (so the next renewal check
+        # cannot bring it back), and the published one is released if it was held.
+        if [ -n "$published_new" ]; then
+            [ -z "$before" ] || hold "$before" "replaced by an operator --publish of $published_new"
+        fi
+        if current=$(active_id); then
+            release "$(pair_digest "$generations/$current")"
+        fi
         ;;
     --rollback)
         lock

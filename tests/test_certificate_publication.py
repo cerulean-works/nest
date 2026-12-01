@@ -532,6 +532,119 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((staging / "fullchain.pem").exists())
 
+    def acme(self):
+        """A fake lego and `renew-certificate.sh --once` around it: `issues(chain,
+        key)` makes lego hold that pair; `issues(None)` makes it a renewal that is not
+        due (exit 0, nothing new)."""
+        state = self.work / "acme-state"
+        (state / "certificates").mkdir(parents=True, exist_ok=True)
+        token = self.work / "acme-token"
+        token.write_text("synthetic-token")
+        fake = self.work / "acme-lego"
+        fake.write_text("#!/bin/sh\nexit 0\n")
+        fake.chmod(0o755)
+
+        def issues(chain: bytes | None, key: bytes | None = None):
+            if chain is None or key is None:
+                fake.write_text("#!/bin/sh\nexit 0\n")
+                return
+            (self.work / "acme-issued.crt").write_bytes(chain)
+            (self.work / "acme-issued.key").write_bytes(key)
+            # renew-certificate.sh names lego's files after its (dotted) host.
+            target = state / "certificates" / "localhost.test"
+            fake.write_text(
+                "#!/bin/sh\n"
+                f'cp "{self.work}/acme-issued.crt" "{target}.crt"\n'
+                f'cp "{self.work}/acme-issued.key" "{target}.key"\n'
+            )
+
+        def renew() -> subprocess.CompletedProcess:
+            return subprocess.run(
+                ["/bin/sh", str(RENEW), "--once"],
+                env={
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "NEST_GRPC_PUBLIC_HOST": "localhost.test",
+                    "NEST_GRPC_ACME_EMAIL": "ops@example.invalid",
+                    "NEST_GRPC_ACME_ACCEPT_TOS": "true",
+                    "NEST_GRPC_CERT_DIR": str(self.certs),
+                    "NEST_GRPC_ACME_STATE": str(state),
+                    "NEST_GRPC_CLOUDFLARE_TOKEN_FILE": str(token),
+                    "NEST_LEGO_BINARY": str(fake),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+
+        return issues, renew
+
+    def renew_and_publish(self, renew) -> str:
+        handed = renew()
+        self.assertEqual(handed.returncode, 0, handed.stderr)
+        published = run_publisher(self.certs, "--once")
+        self.assertEqual(published.returncode, 0, published.stderr)
+        return handed.stderr + published.stderr
+
+    def test_a_rollback_survives_the_next_renewal_check(self):
+        """Review finding: lego still holds the pair rolled away from; the next check
+        must not hand it off and publish it again."""
+        issues, renew = self.acme()
+        first_chain, first_key, first = issue(self.ca, hours=24)
+        issues(first_chain, first_key)
+        self.renew_and_publish(renew)
+        second_chain, second_key, second = issue(self.ca, hours=48)
+        issues(second_chain, second_key)
+        self.renew_and_publish(renew)
+        self.assertEqual(live_serial(self.certs), second)
+
+        result = run_publisher(self.certs, "--rollback")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("held generation", result.stderr)
+        self.assertEqual(live_serial(self.certs), first)
+        status = run_publisher(self.certs, "--status").stdout
+        self.assertIn("rolled back to", status)
+        self.assertNotIn("PRIVATE KEY", status)
+
+        # Checks with lego not due, and a restart's immediate check: still rolled back.
+        issues(None)
+        for _ in range(2):
+            log = self.renew_and_publish(renew)
+            self.assertIn("held by an operator", log)
+            self.assertEqual(assert_consistent(self, self.certs), first)
+        # Even a candidate of those bytes already in the inbox is dropped.
+        self.inbox_candidate("20261201T000000Z-stale", second_chain, second_key)
+        result = run_publisher(self.certs, "--once")
+        self.assertIn("an operator moved away from this pair", result.stderr)
+        self.assertEqual(live_serial(self.certs), first)
+        self.assertEqual(os.listdir(self.certs / "inbox"), [])
+
+        # A genuinely new issuance is still published, and releases the hold.
+        third_chain, third_key, third = issue(self.ca, hours=72)
+        issues(third_chain, third_key)
+        log = self.renew_and_publish(renew)
+        self.assertIn("released the hold", log)
+        self.assertEqual(assert_consistent(self, self.certs), third)
+        self.assertEqual(os.listdir(self.certs / "held"), [])
+
+    def test_an_operator_publish_holds_the_pair_it_replaced(self):
+        issues, renew = self.acme()
+        lego_chain, lego_key, _ = issue(self.ca, hours=48)
+        issues(lego_chain, lego_key)
+        self.renew_and_publish(renew)
+        # The operator replaces it with an earlier-expiring pair of their own.
+        own_chain, own_key, own = issue(self.ca, hours=24)
+        result = self.publish(own_chain, own_key, "--force")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        issues(None)
+        self.assertIn("held by an operator", self.renew_and_publish(renew))
+        self.assertEqual(assert_consistent(self, self.certs), own)
+        # Publishing the held pair deliberately releases its hold.
+        result = self.publish(lego_chain, lego_key)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("released the hold", result.stderr)
+        self.assertEqual(live_serial(self.certs), issue_serial(lego_chain))
+
     def test_the_acme_client_hands_off_only_new_pairs(self):
         state = self.work / "lego"
         issued = state / "certificates"

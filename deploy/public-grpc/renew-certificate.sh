@@ -63,8 +63,10 @@ export CLOUDFLARE_DNS_API_TOKEN_FILE="$token_file"
 # certificate volume that is missing, replaced or restored from an older snapshot
 # gets the pair again on the next check, with no new issuance. (A pair superseded by
 # a newer one an operator published is handed off again each check and dropped by
-# the publisher as older than the active certificate.) The candidate directory
-# appears in the inbox by one rename.
+# the publisher as older than the active certificate.) A pair an operator moved away
+# from (held/, written by publish-certificate.sh --rollback and --publish) is not
+# handed off, so the next check cannot undo that. The candidate directory appears in
+# the inbox by one rename.
 hand_off() {
     issued="$state/certificates/$host"
     if [ ! -s "$issued.crt" ] || [ ! -s "$issued.key" ]; then
@@ -82,6 +84,12 @@ hand_off() {
         fi
     done
     sum=$(cat "$issued.crt" "$issued.key" | sha256sum | cut -d' ' -f1)
+    # An operator moved away from this pair (publish-certificate.sh --rollback or
+    # --publish): handing it off again would undo that.
+    if [ -f "$certs/held/$sum" ]; then
+        echo "nest-grpc-certificate: the certificate for $host is held by an operator ($(cat "$certs/held/$sum")); not handed off" >&2
+        return 0
+    fi
     # Runs where `set -e` does not apply (after &&), so each step is checked.
     umask 077
     mkdir -p "$certs/inbox" && chmod 0700 "$certs/inbox" || return 1
