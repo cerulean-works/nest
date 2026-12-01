@@ -1,9 +1,11 @@
 """The SDK's detached execution handle (C03) against a scripted in-process Controller."""
 
+import logging
 import os
 import tempfile
 import uuid
 from concurrent import futures
+from types import SimpleNamespace
 from unittest import mock
 
 import cloudpickle
@@ -42,6 +44,9 @@ class ScriptedController(execution_pb2_grpc.ExecutionServiceServicer):
         self.drop_before_accept = 0
         self.refuse_next = []
         self.refuse_repeat = []
+        self.senders = []
+        self.accepted_by = {}
+        self.token_users = {}
         self.lose_reply_first = 0
         self.accepted = {}
         self.lookups = []
@@ -50,6 +55,7 @@ class ScriptedController(execution_pb2_grpc.ExecutionServiceServicer):
         metadata = dict(context.invocation_metadata())
         key = metadata.get("x-nest-idempotency-key")
         self.submissions.append((key, request.payload))
+        self.senders.append(metadata.get("authorization"))
         if self.drop_before_accept:
             self.drop_before_accept -= 1
             context.abort(grpc.StatusCode.UNAVAILABLE, "never reached the Controller")
@@ -60,6 +66,10 @@ class ScriptedController(execution_pb2_grpc.ExecutionServiceServicer):
             code = self.refuse_repeat.pop(0)
             context.abort(code, "a resend refused before the Controller looked at the key")
         self.accepted.setdefault(key, EXECUTION_ID)
+        # The real registry scopes a key to its Project and submitting User.
+        sender = metadata.get("authorization")
+        owner = self.token_users.get(sender, sender)
+        self.accepted_by.setdefault((owner, key), EXECUTION_ID)
         if self.lose_reply_first:
             self.lose_reply_first -= 1
             context.abort(grpc.StatusCode.DEADLINE_EXCEEDED, "reply lost after acceptance")
@@ -285,3 +295,50 @@ def test_an_argument_named_idempotency_key_reaches_the_function(controller):
     ]
     assert controller.submissions[1][0] == "nest-key"
     assert controller.submissions[0][0].startswith("nest-submit-")
+
+
+def test_recovery_is_never_sent_as_another_signed_in_user(controller):
+    alice = SimpleNamespace(access_token="token-a", user_id="user-a")
+    bob = SimpleNamespace(access_token="token-b", user_id="user-b")
+    signed_in = {"session": alice}
+    controller.token_users = {
+        "Bearer token-a": "user-a",
+        "Bearer token-a2": "user-a",
+        "Bearer token-b": "user-b",
+    }
+    with mock.patch("nest.execution._session", lambda config, interactive: signed_in["session"]):
+        controller.lose_reply_first = 1
+        controller.refuse_repeat = [grpc.StatusCode.UNAVAILABLE] * 10
+        with pytest.raises(SubmissionNotAcknowledgedError) as caught:
+            double.submit(1)
+        key = caught.value.idempotency_key
+        assert set(controller.accepted_by) == {("user-a", key)}
+        controller.refuse_repeat = []
+        # The local sign-in switches to another User of the same Project.
+        signed_in["session"] = bob
+        sent = len(controller.submissions)
+        with pytest.raises(SubmissionNotAcknowledgedError) as refused:
+            caught.value.recover()
+        assert "Sign in as the original Nest User" in str(refused.value)
+        assert refused.value.idempotency_key == key
+        assert len(controller.submissions) == sent  # nothing sent as Bob
+        assert "Bearer token-b" not in controller.senders
+        # Back as Alice (a refreshed token of her session is fine): exactly one.
+        signed_in["session"] = SimpleNamespace(access_token="token-a2", user_id="user-a")
+        assert refused.value.recover().id == EXECUTION_ID
+        assert [k for _, k in controller.accepted_by] == [key]
+
+
+def test_the_key_is_logged_and_kept_on_an_interrupt(controller, caplog):
+    controller.unavailable_first = 1
+    import nest.execution as execution_module
+
+    with (
+        caplog.at_level(logging.WARNING, logger="nest.execution"),
+        mock.patch.object(execution_module.time, "sleep", side_effect=KeyboardInterrupt),
+        pytest.raises(KeyboardInterrupt) as interrupted,
+    ):
+        double.submit(1)
+    [(key, _)] = controller.submissions
+    assert any(key in record.getMessage() for record in caplog.records)
+    assert any(key in note for note in getattr(interrupted.value, "__notes__", []))

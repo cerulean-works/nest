@@ -75,7 +75,8 @@ it a stable key derived from your work, such as `"train-2026-12-01-seed-3"`:
 job = train.submit_with_key("train-2026-12-01-seed-3", seed=3)
 ```
 
-After a crash, in a new process:
+After a crash, in a new process, on the same Controller, signed in as the same
+Nest User and in the same Project (a key is scoped to all three):
 
 1. Look it up first. `nest.Execution.find(key)` returns the execution the
    Controller admitted under the key, whatever your code looks like now.
@@ -83,8 +84,13 @@ After a crash, in a new process:
    if the call serializes to the same bytes as before (the same code and
    arguments; some objects, such as sets of strings, can pickle differently in a
    new interpreter). If it does not, the Controller refuses with
-   `idempotency_conflict`. That refusal does **not** mean the original was lost:
-   look it up again, or ask an operator. Never resubmit under a new key.
+   `idempotency_conflict`. That refusal does **not** by itself mean the original
+   was lost: look it up again.
+3. If the same-key resend was refused with `idempotency_conflict` and `find(key)`
+   still returns `None` once the process that first submitted it has exited and
+   no resend of it can still be in flight, nothing was admitted under the key,
+   and submitting under a new key is safe. Before that point, never resubmit
+   under a new key.
 
 ```python
 job = nest.Execution.find("train-2026-12-01-seed-3") or train.submit_with_key(
@@ -96,7 +102,12 @@ Within one process, `SubmissionNotAcknowledgedError.recover()` resends the
 original bytes, so it is not affected. Once any send may have been accepted,
 `.submit()` keeps the key and raises `SubmissionNotAcknowledgedError` even if a
 later resend is refused, for example by a rate limit or an expired sign-in: a
-refusal of a resend does not disprove the first acceptance.
+refusal of a resend does not disprove the first acceptance. `recover()` only
+sends as the Nest User the submission was first sent as: if you are signed in as
+someone else, it refuses, sends nothing and keeps the key, so sign in as the
+original User and call it again. The key is also logged (`key=...`) with every
+submission and resend, and a Ctrl-C after a send that may have been accepted
+carries it in the interrupt's note.
 
 A key belongs to you and the Project. Reusing it for a different call is refused
 with `idempotency_conflict` and submits nothing.

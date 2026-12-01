@@ -272,13 +272,22 @@ def submit_call(
             else f"nest-submit-{uuid.uuid4().hex}"
         )
         logger.info(
-            "Submitting detached execution address=%s gpu=%s cpu=%s payload_bytes=%s",
+            "Submitting detached execution address=%s key=%s gpu=%s cpu=%s payload_bytes=%s",
             config.address,
+            key,
             resources.gpu,
             resources.cpu,
             len(payload),
         )
         return _send_submission(config, request, key)
+
+
+_UNPINNED = object()
+"""No send has gone out yet, so no Nest User is pinned to the submission."""
+
+
+class _RecoveryIdentityError(Exception):
+    """A recovery would be sent as another Nest User than the original submission."""
 
 
 def _send_submission(
@@ -288,10 +297,17 @@ def _send_submission(
     project_id: str | None = None,
     *,
     ambiguous: bool = False,
+    owner: Any = _UNPINNED,
 ) -> Execution:
     """
     Sends one detached submission under `key`, resending the identical request
     (same bytes, so the same request digest) while no reply arrives.
+
+    The Controller scopes an idempotency key to its Project and its submitting
+    Nest User. The first send whose outcome is ambiguous pins both: every later send of this submission,
+    including a `recover()`, goes to the same Project and only as the same User
+    (a refreshed token of the same session is fine), so a recovery can never
+    start a second execution under another User.
 
     Raises:
         [`errors.SubmissionNotAcknowledgedError`]: If no reply arrived after every
@@ -303,13 +319,19 @@ def _send_submission(
     # reply arrives: a later refusal (a rate limit, an auth or policy error) does
     # not disprove the earlier acceptance, so the key is never dropped.
     unacknowledged = ambiguous
+    pinned = owner
     timeout = min(config.rpc_timeout, SUBMIT_TIMEOUT)
     choice: ProjectChoice | None = None
 
     def submit(stub, session) -> execution_pb2.ExecutionStatus:
-        nonlocal choice, unacknowledged
+        nonlocal choice, unacknowledged, pinned
         token = session.access_token if session is not None else None
         user_id = session.user_id if session is not None else None
+        if pinned is not _UNPINNED and user_id != pinned:
+            raise _RecoveryIdentityError(
+                f"the signed-in Nest User ({user_id or 'none'}) is not the one that sent "
+                f"the submission ({pinned or 'none'}); nothing was sent"
+            )
         project = project_id
         if project is None:
             if choice is None:
@@ -322,17 +344,31 @@ def _send_submission(
                 return stub.SubmitExecution(request, timeout=timeout, metadata=metadata)
             except grpc.RpcError as exc:
                 code = cast(grpc.Call, exc).code()
+                if code in _RETRYABLE and pinned is _UNPINNED:
+                    # This send may have been accepted for this User: pin them.
+                    pinned = user_id
                 unacknowledged = unacknowledged or code in _RETRYABLE
                 if code not in _RETRYABLE or retry == SUBMIT_RETRIES:
                     raise
                 delay = min(2.0**retry, 10.0)
                 logger.warning(
-                    "Submission not acknowledged status=%s; resending the same "
+                    "Submission not acknowledged status=%s key=%s; resending the same "
                     "idempotent request in %gs",
                     code.name,
+                    key,
                     delay,
                 )
-                time.sleep(delay)
+                try:
+                    time.sleep(delay)
+                except KeyboardInterrupt as interrupt:
+                    # Interrupted after a send that may have been accepted: keep the
+                    # key, so the call can still be found instead of resubmitted.
+                    interrupt.add_note(
+                        f"Nest: a detached submission may have been accepted; recover it "
+                        f"with nest.Execution.find({key!r}) in Project {project}, as the "
+                        "same Nest User, never by submitting under a new key."
+                    )
+                    raise
         raise AssertionError("unreachable")
 
     with request_context():
@@ -342,14 +378,24 @@ def _send_submission(
             if not unacknowledged:
                 raise
             sent_to = project_id or (choice.project_id if choice is not None else None)
+            sent_as = pinned
+            if isinstance(exc, _RecoveryIdentityError):
+                reason = f"Recovery refused: {exc}. Sign in as the original Nest User and"
+            else:
+                reason = (
+                    "The Controller did not acknowledge the submission, and an earlier "
+                    f"send may have been accepted (last error: {exc}). Call this error's "
+                    "recover() (it resends the same request under the same key), or"
+                )
             raise SubmissionNotAcknowledgedError(
-                "The Controller did not acknowledge the submission, and an earlier "
-                f"send may have been accepted (last error: {exc}). Call this error's "
-                "recover(), which resends the same request under the same key, or "
-                f"nest.Execution.find({key!r}); never submit again under a new key.",
+                f"{reason} call recover() again, or use "
+                f"nest.Execution.find({key!r}, project_id={sent_to!r}) on the same "
+                "Controller as the same Nest User; never submit again under a new key.",
                 idempotency_key=key,
                 project_id=sent_to,
-                recover=lambda: _send_submission(config, request, key, sent_to, ambiguous=True),
+                recover=lambda: _send_submission(
+                    config, request, key, sent_to, ambiguous=True, owner=sent_as
+                ),
             ) from exc
     logger.info(
         "Detached execution accepted execution_id=%s state=%s acknowledgement=%s",
