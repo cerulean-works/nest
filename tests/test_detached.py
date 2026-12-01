@@ -300,6 +300,55 @@ class RunnerCapacityTests(_DetachedBase):
         self.idle()
 
 
+class BusyRetryTests(_Limited):
+    """A lost-reply resend is recognized before any capacity check (review of #130)."""
+
+    capacity = 2
+    limits = AdmissionLimits(active_per_user=8, environment_builds=1)
+
+    def environment_request(self):
+        request = execution_pb2.ExecuteRequest(payload=payload())
+        request.environment.CopyFrom(
+            execution_pb2.EnvironmentFiles(
+                pyproject_toml=b'[project]\nname = "demo"\nversion = "0"\n',
+                uv_lock=b"version = 1\n",
+            )
+        )
+        return request
+
+    def test_a_resend_while_the_runner_is_full_answers_the_accepted_execution(self):
+        gate = self.gate(SlurmBackend, "submit")
+        first = self.submit_detached(key="lost-reply")
+        self.submit_detached()  # fills the runner (capacity 2)
+        self.assertTrue(gate.reached.wait(30))
+        self.assertEqual(
+            self.refused(self.submit_detached).code(), grpc.StatusCode.RESOURCE_EXHAUSTED
+        )
+        again = self.submit_detached(key="lost-reply")
+        self.assertEqual((again.execution_id, again.state), (first.execution_id, "PREPARING"))
+        # A different request under the key is still a conflict, not a capacity error.
+        conflict = self.refused(lambda: self.submit_detached(key="lost-reply", func=lambda: 7))
+        self.assertEqual(conflict.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertIn("idempotency_conflict", conflict.details())
+        gate.release.set()
+        self.idle()
+        self.assertEqual(len(self.attempts()), 2)
+        self.assertEqual(len(self.sbatch_calls()), 2)
+
+    def test_a_resend_while_the_build_slots_are_full_answers_the_accepted_execution(self):
+        gate = self.gate(SlurmBackend, "build_environment")
+        metadata = self.metadata(x_nest_idempotency_key="lost-build-reply")
+        first = self.stub.SubmitExecution(self.environment_request(), timeout=30, metadata=metadata)
+        self.assertTrue(gate.reached.wait(30))  # holds the only build slot
+        again = self.stub.SubmitExecution(self.environment_request(), timeout=30, metadata=metadata)
+        self.assertEqual((again.execution_id, again.state), (first.execution_id, "PREPARING"))
+        self.assertEqual(len(self.attempts()), 1)
+        gate.release.set()
+        self.idle()
+        self.assertEqual(self.get(first.execution_id).state, "SUCCEEDED")
+        self.assertEqual(len(self.attempts()), 1)
+
+
 class CancellationTests(_Limited):
     def test_cancel_before_sbatch_creates_no_job_and_releases_at_once(self):
         gate = self.gate(SlurmBackend, "stage_payload")

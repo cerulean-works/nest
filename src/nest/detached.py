@@ -126,7 +126,8 @@ def execution_status(
 class DetachedRunner:
     """
     Runs the staging and `sbatch` of accepted detached executions on its own
-    threads, at most `capacity` at once (`NEST_DETACHED_PREPARATIONS`).
+    threads, at most `capacity` at once (the Controller uses
+    `controller.DETACHED_PREPARATIONS`; there is no environment variable).
 
     A slot is taken with [`detached.DetachedRunner.reserve`] before admission, so
     an execution is accepted only when a thread is free to prepare it right away:

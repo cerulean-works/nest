@@ -1793,6 +1793,26 @@ class ExecutionRegistry:
                 (as_uuid(platform_id, "platform_id"), slurm_job_id),
             ).fetchone()
 
+    def find_by_key(
+        self, project_id: UUID | str, owner_user_id: UUID | str, idempotency_key: str
+    ) -> Execution | None:
+        """
+        The execution `owner_user_id` registered in `project_id` under
+        `idempotency_key`, or `None`. Read-only: lets a repeated detached submission
+        be recognized before any capacity check (see `SubmitExecution`).
+        """
+        with transaction(self.database, None, "find an execution by key") as cursor:
+            row = cursor.execute(
+                f"SELECT {_EXECUTION_COLUMNS} FROM executions WHERE project_id = %s "
+                "AND owner_user_id = %s AND idempotency_key = %s",
+                (
+                    as_uuid(project_id, "project_id"),
+                    as_uuid(owner_user_id, "owner_user_id"),
+                    idempotency_key,
+                ),
+            ).fetchone()
+        return _execution(row) if row else None
+
     def execution_owner(self, execution_id: str) -> dict[str, Any] | None:
         """
         Who owns an execution and where its latest attempt ran, for authorizing an

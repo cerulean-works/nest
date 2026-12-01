@@ -72,6 +72,7 @@ from .db import (
     sync_platforms,
     verify,
 )
+from .db.executions import request_digest
 from .detached import DetachedRunner, execution_status
 from .errors import (
     ERROR_KIND_METADATA,
@@ -1514,6 +1515,42 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         assert execution is not None
         return execution_status(execution, attempt, evidence)
 
+    def _repeated_submission(self, context, principal, attribution, submission):
+        """
+        The current state of the execution this caller already registered under the
+        submission's idempotency key, or `None` when the key is new (or registered
+        no attempt yet). A different request under the key is `idempotency_conflict`.
+        """
+        admission = self.admission
+        assert admission is not None and principal is not None
+        key = submission.idempotency_key
+        assert key is not None
+        existing = self._guarded(
+            context,
+            lambda: admission.registry.find_by_key(
+                attribution["project_id"], principal.user_id, key
+            ),
+        )
+        if existing is None:
+            return None
+        if existing.request_digest != request_digest(
+            submission.kind, submission.requested_options()
+        ):
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "idempotency_conflict"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"{IDEMPOTENCY_METADATA} was already used for a different request in this "
+                "Project; nothing was submitted [idempotency_conflict]",
+            )
+        record = self._guarded(
+            context, lambda: admission.registry.execution_owner(existing.execution_id)
+        )
+        if record is None or record.get("attempt_id") is None:
+            return None  # Registered without an attempt: admission continues it.
+        logger.info("Detached submission repeated execution_id=%s", existing.execution_id)
+        context.set_trailing_metadata(((EXECUTION_ID_METADATA, existing.execution_id),))
+        return self._observed_status(context, record)
+
     @_logged_rpc
     def SubmitExecution(self, request, context):
         """
@@ -1570,6 +1607,11 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 "environment": request.HasField("environment"),
             },
         )
+        # A repeat of an accepted submission is answered before any capacity check:
+        # a busy Controller must never refuse a lost-reply retry as "not submitted".
+        repeated = self._repeated_submission(context, principal, attribution, submission)
+        if repeated is not None:
+            return repeated
         if not runner.reserve():
             context.set_trailing_metadata(((ERROR_KIND_METADATA, "limit_detached_preparations"),))
             context.abort(
