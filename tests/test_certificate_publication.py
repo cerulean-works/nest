@@ -64,7 +64,7 @@ def _pem_key(key) -> bytes:
 
 
 def issue(
-    ca: CertificateAuthority,
+    ca: CertificateAuthority | Intermediate,
     name: str = "localhost",
     *,
     hours: float = 24,
@@ -95,6 +95,64 @@ def issue(
     )
     chain = certificate.public_bytes(serialization.Encoding.PEM) + ca.pem
     return chain, _pem_key(key), certificate.serial_number
+
+
+class Intermediate:
+    """
+    A CA usable with issue(). Without `root`, a self-signed root that may sign one
+    intermediate (the shared test CA allows none); with `root`, an intermediate under
+    it, so issued chains are leaf + intermediate and clients trust only the root.
+    """
+
+    def __init__(self, root: Intermediate | None = None):
+        self.key = ec.generate_private_key(ec.SECP256R1())
+        now = datetime.datetime.now(UTC)
+        name = "Nest test intermediate" if root else "Nest test root"
+        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+        signer = root or self
+        self.certificate = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(root.certificate.subject if root else subject)
+            .public_key(self.key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=5))
+            .not_valid_after(now + timedelta(days=2))
+            .add_extension(
+                x509.BasicConstraints(ca=True, path_length=0 if root else 1), critical=True
+            )
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=True,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=True,
+                    crl_sign=True,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+            .add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(self.key.public_key()), critical=False
+            )
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(signer.key.public_key()),
+                critical=False,
+            )
+            .sign(signer.key, hashes.SHA256())
+        )
+
+    @property
+    def pem(self) -> bytes:
+        return self.certificate.public_bytes(serialization.Encoding.PEM)
+
+
+def first_pem(chain: bytes) -> bytes:
+    end = b"-----END CERTIFICATE-----\n"
+    return chain.split(end)[0] + end
 
 
 def write_pair(directory: Path, chain: bytes, key: bytes) -> Path:
@@ -363,6 +421,23 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(assert_consistent(self, self.certs), old_serial)
         self.assertTrue((self.certs / "privkey.pem").is_symlink())
 
+    def test_a_corrected_chain_for_the_active_leaf_is_published(self):
+        """Review finding: same leaf and key, different chain, is a new publication."""
+        root = Intermediate()
+        full_chain, key, serial = issue(Intermediate(root))
+        leaf_only = first_pem(full_chain)
+        write_pair(self.certs, leaf_only, key)  # an adopted legacy pair, chain missing
+        result = run_publisher(self.certs, "--once")
+        self.assertIn("adopted the existing pair", result.stderr)
+        result = self.publish(full_chain, key)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("published generation", result.stderr)
+        self.assertEqual((self.certs / "fullchain.pem").read_bytes(), full_chain)
+        self.assertEqual(assert_consistent(self, self.certs), serial)
+        self.assertEqual(len(self.generations()), 2)
+        # The same bytes again are a no-op.
+        self.assertIn("already active", self.publish(full_chain, key).stderr)
+
     def test_a_mismatched_legacy_pair_is_left_until_a_valid_one_replaces_it(self):
         chain, _, _ = issue(self.ca)
         _, other_key, _ = issue(self.ca)
@@ -507,16 +582,54 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(len(inbox), 1)
         self.assertEqual((self.certs / "inbox").stat().st_mode & 0o777, 0o700)
         self.assertNotIn("synthetic-token", result.stderr)
-        # Unchanged on the next check: no second candidate.
+        # Still pending on the next check: no second candidate.
         result = renew()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("unchanged", result.stderr)
+        self.assertIn("already waiting for the publisher", result.stderr)
         self.assertEqual(len(list((self.certs / "inbox").iterdir())), 1)
-        # The publisher takes it and empties the inbox.
+        # The publisher takes it and empties the inbox; then it is live, and the
+        # next check hands nothing off.
         result = run_publisher(self.certs, "--once")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(assert_consistent(self, self.certs), serial)
         self.assertEqual(list((self.certs / "inbox").iterdir()), [])
+        snapshot = self.work / "snapshot"
+        shutil.copytree(self.certs, snapshot, symlinks=True)
+        result = renew()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("already live", result.stderr)
+        self.assertEqual(list((self.certs / "inbox").iterdir()), [])
+
+        # Review finding: the decision rests on the certificate volume, not on
+        # state kept with lego. A lost volume gets the pair back on the next check,
+        # with no new issuance (lego still holds the same pair).
+        shutil.rmtree(self.certs)
+        result = renew()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("handed the certificate", result.stderr)
+        result = run_publisher(self.certs, "--once")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(assert_consistent(self, self.certs), serial)
+
+        # A renewal, then the volume restored from the older snapshot: the renewed
+        # pair is handed off again and published, again without issuance.
+        chain, key, renewed = issue(self.ca, hours=48)
+        lego_issues(chain, key)
+        self.assertIn("handed the certificate", renew().stderr)
+        self.assertEqual(run_publisher(self.certs, "--once").returncode, 0)
+        self.assertEqual(live_serial(self.certs), renewed)
+        shutil.rmtree(self.certs)
+        shutil.copytree(snapshot, self.certs, symlinks=True)
+        self.assertEqual(live_serial(self.certs), serial)  # the stale pair is back
+        fake.write_text("#!/bin/sh\nexit 0\n")  # `renew --days 30`: not due, no issuance
+        result = renew()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("handed the certificate", result.stderr)
+        result = run_publisher(self.certs, "--once")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(assert_consistent(self, self.certs), renewed)
+        self.assertEqual(list((self.certs / "inbox").iterdir()), [])
+        serial = renewed
         # A failed issuance hands nothing off and leaves the active pair.
         fake.write_text("#!/bin/sh\nexit 1\n")
         result = renew()
@@ -890,6 +1003,31 @@ class EnvoyPublicationTests(unittest.TestCase):
         result = self.publish(new_chain, new_key)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(fixed.wait_for(issue_serial(new_chain)))
+
+    def test_a_corrected_chain_reaches_clients(self):
+        """Review finding: an adopted leaf-only pair is repaired by publishing its
+        full chain; clients that trust only the root then verify."""
+        root = Intermediate()
+        full_chain, key, serial = issue(Intermediate(root))
+        write_pair(self.certs, first_pem(full_chain), key)  # chain missing
+        self.start_envoy()
+        result = run_publisher(self.certs, "--once")
+        self.assertIn("adopted the existing pair", result.stderr)
+        probe = Clients(self.edge.port, root.pem, threads=1)
+        probe.stop()
+        with self.assertRaises(ssl.SSLCertVerificationError):
+            probe.handshake()  # the intermediate is missing
+        self.assertEqual(self.publish(full_chain, key).returncode, 0)
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                self.assertEqual(probe.handshake(), serial)
+                break
+            except ssl.SSLCertVerificationError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.2)
+        self.assert_no_mismatch_logged()
 
     def test_a_legacy_volume_is_adopted_under_load_without_failures(self):
         chain, key, first = issue(self.ca)

@@ -419,7 +419,7 @@ at that moment, it could not have started TLS at all.
 | Step | Who | What |
 | --- | --- | --- |
 | Issue | `grpc-certificates` (lego) | `lego run` once, then `lego renew --days 30` twice a day. The ACME account and issued certificates stay in `grpc-acme-state`, which only this service mounts |
-| Hand off | `grpc-certificates` | Only when the issued pair's bytes differ from the last hand-off: copies it to `inbox/<id>/` in the certificate volume (root-only, `0700`) and makes it appear with one directory rename. An unchanged certificate is never republished |
+| Hand off | `grpc-certificates` | Only when the certificate volume holds the issued pair's exact bytes neither live nor waiting in the inbox: copies it to `inbox/<id>/` (root-only, `0700`) and makes it appear with one directory rename. An unchanged certificate is never republished. The decision rests on the certificate volume alone, so a volume that is missing, replaced or restored from an older snapshot gets the pair back on the next check without a new issuance |
 | Validate | `grpc-certificate-publisher` | Holding a lock, on a private copy: certificate and key parse; the key is not encrypted, and the certificate file holds no key; the public keys match; the leaf is valid for `NEST_GRPC_PUBLIC_HOST`, for TLS servers, is within its validity period and has more than an hour left; it verifies against the intermediates sent with it (`NEST_GRPC_CERT_TRUST=chain`) or a CA bundle; and it does not expire before the active certificate |
 | Publish | `grpc-certificate-publisher` | Writes `generations/<id>/` (directory `0750`, key `0640`, group 101), syncs it, then renames one symlink, `current -> generations/<id>`. That rename is the only change Envoy can observe |
 | Serve | `grpc-gateway` | Unchanged SDS paths: `fullchain.pem -> current/fullchain.pem` and `privkey.pem -> current/privkey.pem`, read-only. `watched_directory` reloads on the rename, and both files resolve through the same generation |
@@ -439,6 +439,9 @@ Envoy:
   and its partial files are removed by the next run. One killed after the switch
   serves the new pair.
 - **Idempotent and serialized.** Publishing the active pair again changes nothing.
+  "The active pair" means the byte-identical chain and key. The same leaf and key
+  with a different chain, for example the complete chain for an adopted pair whose
+  chain was missing, is published as a new generation.
   Concurrent runs (the `--watch` loop, an operator's `--publish`, a restart) wait
   for one lock. A candidate older than the active certificate is refused, so a stale
   hand-off can never replace a newer pair.

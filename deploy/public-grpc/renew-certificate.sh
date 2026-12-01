@@ -15,8 +15,9 @@
 #
 # Issuance and publication are separate. This script never writes the live pair:
 # it copies a pair lego newly issued into $NEST_GRPC_CERT_DIR/inbox/<id>/ (root only,
-# one directory rename, never read by Envoy), and only when its bytes differ from the
-# last pair it handed off, so an unchanged certificate is never republished.
+# one directory rename, never read by Envoy), and only when the certificate volume
+# holds those bytes neither live nor pending, so an unchanged certificate is never
+# republished and a lost or restored volume gets it back.
 # publish-certificate.sh (the grpc-certificate-publisher service) validates the
 # candidate and makes it live atomically, or refuses it and keeps the active pair.
 # lego's own state (the ACME account and issued certificates) stays in
@@ -55,21 +56,33 @@ case "$server" in
 esac
 export CLOUDFLARE_DNS_API_TOKEN_FILE="$token_file"
 
-# Hands the pair lego holds for $host to the publisher, unless it is the pair handed
-# off last time. The candidate directory appears in the inbox by one rename.
+# Hands the pair lego holds for $host to the publisher, unless the certificate
+# volume shows it is already there: live (fullchain.pem and privkey.pem, through the
+# publisher's symlinks or as regular files) or waiting in the inbox, byte for byte.
+# The decision rests on that volume alone, never on state kept elsewhere, so a
+# certificate volume that is missing, replaced or restored from an older snapshot
+# gets the pair again on the next check, with no new issuance. (A pair superseded by
+# a newer one an operator published is handed off again each check and dropped by
+# the publisher as older than the active certificate.) The candidate directory
+# appears in the inbox by one rename.
 hand_off() {
     issued="$state/certificates/$host"
     if [ ! -s "$issued.crt" ] || [ ! -s "$issued.key" ]; then
         fail "lego left no certificate for $host"
     fi
-    sum=$(cat "$issued.crt" "$issued.key" | sha256sum | cut -d' ' -f1)
-    marker="$state/.nest-handed-off.sha256"
-    if [ -f "$marker" ] && [ "$(cat "$marker")" = "$sum" ]; then
-        echo "nest-grpc-certificate: the certificate for $host is unchanged; nothing to hand off" >&2
+    if cmp -s "$issued.crt" "$certs/fullchain.pem" && cmp -s "$issued.key" "$certs/privkey.pem"; then
+        echo "nest-grpc-certificate: the certificate for $host is already live; nothing to hand off" >&2
         return 0
     fi
-    # Runs where `set -e` does not apply (after &&), so each step is checked: the
-    # marker is written only once the candidate is in the inbox.
+    for pending in "$certs"/inbox/*; do
+        [ -d "$pending" ] || continue
+        if cmp -s "$issued.crt" "$pending/fullchain.pem" && cmp -s "$issued.key" "$pending/privkey.pem"; then
+            echo "nest-grpc-certificate: the certificate for $host is already waiting for the publisher (${pending##*/})" >&2
+            return 0
+        fi
+    done
+    sum=$(cat "$issued.crt" "$issued.key" | sha256sum | cut -d' ' -f1)
+    # Runs where `set -e` does not apply (after &&), so each step is checked.
     umask 077
     mkdir -p "$certs/inbox" && chmod 0700 "$certs/inbox" || return 1
     rm -rf "$certs"/inbox/.tmp.*
@@ -81,7 +94,8 @@ hand_off() {
     else
         mv "$tmp" "$certs/inbox/$id" || return 1
     fi
-    echo "$sum" > "$marker.tmp" && mv "$marker.tmp" "$marker" || return 1
+    # An earlier version kept a hand-off marker in the ACME state; it is not used.
+    rm -f "$state/.nest-handed-off.sha256"
     echo "nest-grpc-certificate: handed the certificate for $host to the publisher as $id" >&2
 }
 

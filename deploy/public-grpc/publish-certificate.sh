@@ -332,7 +332,10 @@ publish() {
     fi
     checkpoint validated
     if current=$(active_id) && links_in_place; then
-        if [ "$(fingerprint "$work")" = "$(fingerprint "$generations/$current")" ] \
+        # Byte-identical chain and key, not just the same leaf: a corrected chain
+        # for the same leaf and key (an adopted pair with an incomplete chain, say)
+        # is a new publication.
+        if cmp -s "$work/fullchain.pem" "$generations/$current/fullchain.pem" \
             && cmp -s "$work/privkey.pem" "$generations/$current/privkey.pem"; then
             rm -rf "$work"
             log "the candidate is already active (generation $current); nothing to do"
