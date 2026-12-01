@@ -349,6 +349,52 @@ class BusyRetryTests(_Limited):
         self.assertEqual(len(self.attempts()), 1)
 
 
+class SameKeyTests(_DetachedBase):
+    def test_simultaneous_first_requests_with_one_key_submit_once(self):
+        barrier = threading.Barrier(2, timeout=10)
+        original = ExecutionRegistry.begin_attempt
+
+        def together(registry, *args, **kwargs):
+            # Both requests registered the execution; now both try to begin it.
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                pass
+            return original(registry, *args, **kwargs)
+
+        patcher = mock.patch.object(
+            ExecutionRegistry, "begin_attempt", autospec=True, side_effect=together
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with futures.ThreadPoolExecutor(2) as pool:
+            replies = list(pool.map(lambda _: self.submit_detached(key="race"), range(2)))
+        self.idle()
+        self.assertEqual(len({r.execution_id for r in replies}), 1)
+        self.assertEqual(len(self.attempts()), 1)
+        self.assertEqual(len(self.sbatch_calls()), 1)
+
+    def test_an_execution_is_found_by_its_key_only_by_its_submitter(self):
+        accepted = self.submit_detached(key="find-me")
+        self.idle()
+
+        def by_key(key, token=None):
+            return self.stub.GetExecution(
+                execution_pb2.ExecutionRef(idempotency_key=key),
+                timeout=30,
+                metadata=self.metadata(token),
+            )
+
+        found = by_key("find-me")
+        self.assertEqual((found.execution_id, found.state), (accepted.execution_id, "SUCCEEDED"))
+        for token, key in ((self.token(self.owner), "find-me"), (None, "never-used")):
+            with self.subTest(key=key):
+                refused = self.refused(lambda token=token, key=key: by_key(key, token))
+                self.assertEqual(refused.code(), grpc.StatusCode.NOT_FOUND)
+        bad = self.refused(lambda: by_key("has space"))
+        self.assertEqual(bad.code(), grpc.StatusCode.INVALID_ARGUMENT)
+
+
 class CancellationTests(_Limited):
     def test_cancel_before_sbatch_creates_no_job_and_releases_at_once(self):
         gate = self.gate(SlurmBackend, "stage_payload")

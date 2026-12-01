@@ -103,10 +103,12 @@ class ListEligibleProjectsResponse(_message.Message):
     def __init__(self, projects: _Optional[_Iterable[_Union[EligibleProject, _Mapping]]] = ..., projects_required: _Optional[bool] = ...) -> None: ...
 
 class ExecutionRef(_message.Message):
-    __slots__ = ("execution_id",)
+    __slots__ = ("execution_id", "idempotency_key")
     EXECUTION_ID_FIELD_NUMBER: _ClassVar[int]
+    IDEMPOTENCY_KEY_FIELD_NUMBER: _ClassVar[int]
     execution_id: str
-    def __init__(self, execution_id: _Optional[str] = ...) -> None: ...
+    idempotency_key: str
+    def __init__(self, execution_id: _Optional[str] = ..., idempotency_key: _Optional[str] = ...) -> None: ...
 
 class ExecutionStatus(_message.Message):
     __slots__ = ("execution_id", "state", "acknowledgement", "attempt", "slurm_job_id", "slurm_state", "platform", "error_kind", "error_message", "cancel_requested", "evidence", "terminal", "created_at", "updated_at")

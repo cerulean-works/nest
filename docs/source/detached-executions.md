@@ -31,11 +31,18 @@ other Controller refuses `.submit()` with `FAILED_PRECONDITION`
   Slurm account and execution authority, applied the admission limits, and
   committed the execution with its reserved resources. The environment build,
   upload and `sbatch` happen afterwards, on the Controller.
-- **At most once.** Every `.submit()` call sends a new idempotency key. If the
-  Controller could not be reached or did not answer in time, the SDK resends the
-  same request with the same key (up to three more times). The Controller
-  answers a repeated key with the execution it already accepted, in whatever
-  state it is in, and never starts a second attempt.
+- **At most once.** Every `.submit()` call sends an idempotency key: a new random
+  one, or yours with `.submit_with_key(key, ...)`. If the Controller could not be
+  reached or did not answer in time, the SDK resends the same request with the
+  same key (up to three more times). The Controller answers a repeated key with
+  the execution it already accepted, in whatever state it is in, even while it
+  is too busy to accept new work, and never starts a second attempt.
+- **Recoverable when every reply is lost.** If no reply arrives at all, `.submit()`
+  raises [`errors.SubmissionNotAcknowledgedError`]: the Controller may have
+  accepted the call. Call its `recover()`. It finds the execution by key, or, if
+  the Controller has none, resends the same request under the same key. Never
+  recover by calling `.submit()` again: that sends a new key and can run the
+  call twice.
 - **Independent.** Calls submitted one after another have no order between them.
   Several can be queued or running at once, within your admission limits
   (`NEST_LIMIT_ACTIVE_PER_USER` and the others) and the Controller's eight
@@ -55,6 +62,23 @@ other Controller refuses `.submit()` with `FAILED_PRECONDITION`
 | `job.result(timeout=None)` | Waits, then returns the function's value, or raises (below). |
 | `job.cancel()` | Asks the Controller to cancel it. Safe to repeat. |
 | `nest.Execution.attach(id)` | A handle for an existing ID, such as one printed by another process. |
+| `nest.Execution.find(key)` | The execution you submitted under an idempotency key in the Project, or `None`. |
+| `fn.submit_with_key(key, ...)` | `.submit()` under a key you choose and keep, 1 to 200 printable ASCII characters. Submitting again under it, even from a new process, returns the same execution. |
+
+### Surviving a crash
+
+To make sure a call runs once even if your own process dies mid-submission, give
+it a stable key derived from your work, such as `"train-2026-12-01-seed-3"`:
+
+```python
+job = train.submit_with_key("train-2026-12-01-seed-3", seed=3)
+# After a crash, in a new process, either of these returns the same execution:
+job = nest.Execution.find("train-2026-12-01-seed-3")
+job = train.submit_with_key("train-2026-12-01-seed-3", seed=3)
+```
+
+A key belongs to you and the Project. Reusing it for a different call is refused
+with `idempotency_conflict` and submits nothing.
 
 Reading needs `run.read` in the execution's Project; cancelling needs
 `run.cancel`, which only the submitter has. Someone outside the Project gets

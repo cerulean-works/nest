@@ -1,4 +1,5 @@
-from typing import ClassVar
+from collections.abc import Callable
+from typing import Any, ClassVar
 
 import grpc
 
@@ -393,6 +394,47 @@ class ExecutionOutcomeUnknownError(ExecutionStateError):
     Whether the execution was submitted is unknown (`UNKNOWN`). It is never
     resubmitted automatically; an operator reconciles it from Slurm evidence.
     """
+
+
+class SubmissionNotAcknowledgedError(ConnectionError):
+    """
+    A detached submission got no reply after every automatic resend: the
+    Controller may or may not have accepted it.
+
+    Recover it with [`errors.SubmissionNotAcknowledgedError.recover`] (or
+    `nest.Execution.find(idempotency_key)`, also from another process), which
+    answers the accepted execution, or resends the same request under the same
+    key when the Controller has none. Never submit again under a new key: that
+    could run the call twice.
+
+    Attributes:
+        idempotency_key (`str`): The key the submission was sent with.
+        project_id (`str | None`): The Project it was sent to.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        idempotency_key: str,
+        project_id: str | None,
+        recover: Callable[[], Any],
+    ):
+        super().__init__(message)
+        self.idempotency_key = idempotency_key
+        self.project_id = project_id
+        self._recover = recover
+
+    def recover(self) -> Any:
+        """
+        The accepted `nest.Execution`, found by key, or, when the Controller has no
+        execution under the key, the same request submitted again under that key.
+
+        Raises:
+            [`errors.SubmissionNotAcknowledgedError`]: If the Controller still does
+                not reply; call `recover()` on that error later.
+        """
+        return self._recover()
 
 
 INFRASTRUCTURE_ERRORS: dict[str, type[InfrastructureError]] = {

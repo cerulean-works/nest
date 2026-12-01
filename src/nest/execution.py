@@ -32,6 +32,7 @@ execution, and an operator reconciles it.
 
 from __future__ import annotations
 
+import re
 import sys
 import time
 import uuid
@@ -58,6 +59,8 @@ from .errors import (
     ExecutionFailedError,
     ExecutionOutcomeUnknownError,
     RemoteAccessDeniedError,
+    RpcTimeoutError,
+    SubmissionNotAcknowledgedError,
 )
 from .project_selection import ProjectChoice, forget_refused, select_project
 from .proto import execution_pb2, execution_pb2_grpc
@@ -202,8 +205,20 @@ def _connected[T](
         raise error from exc
 
 
+def check_idempotency_key(key: str) -> str:
+    """Validates a caller-chosen idempotency key: 1 to 200 printable ASCII characters."""
+    if not isinstance(key, str) or not re.fullmatch(r"[\x21-\x7e]{1,200}", key):
+        raise ValueError("An idempotency key is 1 to 200 printable ASCII characters")
+    return key
+
+
 def submit_remote(
-    func: Callable, resources: Any, project: Path | None, *args: Any, **kwargs: Any
+    func: Callable,
+    resources: Any,
+    project: Path | None,
+    *args: Any,
+    idempotency_key: str | None = None,
+    **kwargs: Any,
 ) -> Execution:
     """
     Serializes a function call and submits it as a detached execution.
@@ -238,12 +253,17 @@ def submit_remote(
                 )
             )
         config = load_client_config()
-        key = f"nest-submit-{uuid.uuid4().hex}"
+        key = (
+            check_idempotency_key(idempotency_key)
+            if idempotency_key is not None
+            else f"nest-submit-{uuid.uuid4().hex}"
+        )
+        unacknowledged = False
         timeout = min(config.rpc_timeout, SUBMIT_TIMEOUT)
         choice: ProjectChoice | None = None
 
         def submit(stub, session) -> execution_pb2.ExecutionStatus:
-            nonlocal choice
+            nonlocal choice, unacknowledged
             token = session.access_token if session is not None else None
             user_id = session.user_id if session is not None else None
             if choice is None:
@@ -258,6 +278,7 @@ def submit_remote(
                     return stub.SubmitExecution(request, timeout=timeout, metadata=metadata)
                 except grpc.RpcError as exc:
                     code = cast(grpc.Call, exc).code()
+                    unacknowledged = code in _RETRYABLE
                     if code not in _RETRYABLE or retry == SUBMIT_RETRIES:
                         raise
                     delay = min(2.0**retry, 10.0)
@@ -277,7 +298,25 @@ def submit_remote(
             resources.cpu,
             len(payload),
         )
-        status = ExecutionStatus.from_proto(_connected(config, submit, project=lambda: choice))
+        try:
+            status = ExecutionStatus.from_proto(_connected(config, submit, project=lambda: choice))
+        except (ConnectionError, RpcTimeoutError, grpc.RpcError) as exc:
+            if not unacknowledged:
+                raise
+            project_id = choice.project_id if choice is not None else config.project_id
+
+            def resend() -> Execution:
+                return submit_remote(func, resources, project, *args, idempotency_key=key, **kwargs)
+
+            raise SubmissionNotAcknowledgedError(
+                f"The Controller did not acknowledge the submission after "
+                f"{SUBMIT_RETRIES + 1} tries. It may have accepted it: recover it with "
+                f"the error's recover() or nest.Execution.find({key!r}), never by "
+                "submitting again under a new key.",
+                idempotency_key=key,
+                project_id=project_id,
+                recover=lambda: Execution.find(key, project_id=project_id) or resend(),
+            ) from exc
         logger.info(
             "Detached execution accepted execution_id=%s state=%s acknowledgement=%s",
             status.execution_id,
@@ -307,6 +346,49 @@ class Execution:
         if not (len(execution_id) == 32 and all(c in "0123456789abcdef" for c in execution_id)):
             raise ValueError("A Nest execution ID is 32 lowercase hexadecimal characters")
         return cls(execution_id)
+
+    @classmethod
+    def find(cls, idempotency_key: str, *, project_id: str | None = None) -> Execution | None:
+        """
+        The execution you submitted under `idempotency_key`, or `None` if the
+        Controller has none. Use it to recover a submission whose every reply was
+        lost, also from another process, instead of submitting again.
+
+        Args:
+            idempotency_key (`str`): The key it was submitted with, such as one
+                passed to [`remote.RemoteFunction.submit_with_key`].
+            project_id (`str`, *optional*): The Project it was submitted in;
+                defaults to `NEST_PROJECT_ID`, else the Project selection.
+        """
+        check_idempotency_key(idempotency_key)
+        config = load_client_config()
+
+        def get(stub, session):
+            token = session.access_token if session is not None else None
+            chosen = project_id
+            if chosen is None:
+                with _channel(config) as channel:
+                    choice = select_project(
+                        config, channel, token, session.user_id if session else None
+                    )
+                chosen = choice.project_id if choice is not None else None
+            try:
+                return stub.GetExecution(
+                    execution_pb2.ExecutionRef(idempotency_key=idempotency_key),
+                    timeout=STATUS_TIMEOUT,
+                    metadata=call_metadata(config, token, chosen),
+                )
+            except grpc.RpcError as exc:
+                if cast(grpc.Call, exc).code() == grpc.StatusCode.NOT_FOUND:
+                    return None
+                raise
+
+        with request_context():
+            found = _connected(config, get)
+        if found is None:
+            return None
+        status = ExecutionStatus.from_proto(found)
+        return cls(status.execution_id, _last=status)
 
     def __repr__(self) -> str:
         state = self._last.state if self._last is not None else "?"

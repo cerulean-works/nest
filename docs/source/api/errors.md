@@ -41,6 +41,8 @@ what each error means and when it is safe to call again.
 
 [[autodoc]] errors.ExecutionOutcomeUnknownError
 
+[[autodoc]] errors.SubmissionNotAcknowledgedError
+
 ## Access
 
 [[autodoc]] errors.AuthenticationRequiredError

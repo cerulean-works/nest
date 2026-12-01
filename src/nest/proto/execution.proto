@@ -97,6 +97,9 @@ message ListEligibleProjectsResponse {
 
 message ExecutionRef {
     string execution_id = 1;
+    // Instead of execution_id (GetExecution only): the idempotency key the caller
+    // submitted with, looked up for the caller in the x-nest-project-id Project.
+    string idempotency_key = 2;
 }
 
 // One execution, as the Controller's records and authorized evidence show it.

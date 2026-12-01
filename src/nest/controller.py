@@ -247,6 +247,10 @@ DETACHED_PREPARATIONS = 8
 `SubmitExecution` is refused with `RESOURCE_EXHAUSTED` before anything is registered."""
 
 
+class _ConcurrentRepeatError(Exception):
+    """A detached submission lost a same-key race; the winner's execution answers it."""
+
+
 class _BuildOutcomeUnknown(Exception):
     """An environment build may still be running; its attempt is recorded `unknown`."""
 
@@ -551,6 +555,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 lambda: admission.admit(principal, project_id, request, execution_id=execution_id),
             )
         except AdmissionRefusedError as exc:
+            if request.detached and exc.reason == "attempt_in_flight":
+                # A concurrent first request with the same key won the attempt.
+                raise _ConcurrentRepeatError from None
             context.abort(exc.code, _status_details(f"{exc} [{exc.reason}]"))
         except AccessDeniedError as exc:
             _abort_denied(context, exc, "Platform")
@@ -1634,6 +1641,17 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     context, lambda: admission_service.registry.execution_owner(repeated)
                 )
                 return self._observed_status(context, record)
+            except _ConcurrentRepeatError:
+                repeated_status = self._repeated_submission(
+                    context, principal, attribution, submission
+                )
+                if repeated_status is None:  # pragma: no cover - the winner has an attempt
+                    context.abort(
+                        grpc.StatusCode.ABORTED,
+                        "The same submission is being admitted concurrently; retry with the "
+                        "same key [attempt_in_flight]",
+                    )
+                return repeated_status
             build_slot = slot
             try:
                 runner.run(
@@ -1668,12 +1686,47 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         its latest attempt has a live job. Needs `run.read` in the execution's
         Project and the served Platform to be eligible for it; an execution the
         caller may not see is `NOT_FOUND`.
+
+        Instead of `execution_id`, `idempotency_key` finds the execution the caller
+        submitted under that key in the `x-nest-project-id` Project, so a client
+        whose every `SubmitExecution` reply was lost recovers it (and never needs
+        to submit again under a new key).
         """
         principal = self._authenticate(context, "GetExecution")
-        self._require_registry(context, "GetExecution")
-        execution_id = self._execution_ref(request, context)
+        admission = self._require_registry(context, "GetExecution")
+        if not request.execution_id and request.idempotency_key:
+            execution_id = self._execution_by_key(context, principal, admission, request)
+        else:
+            execution_id = self._execution_ref(request, context)
         record = self._authorize_execution(context, principal, Action.RUN_READ, execution_id)
         return self._observed_status(context, record)
+
+    def _execution_by_key(self, context, principal, admission, request) -> str:
+        """
+        The execution the caller submitted under `request.idempotency_key` in the
+        `x-nest-project-id` Project, for recovering a submission whose every reply
+        was lost. Another User's key, or an unknown one, is `NOT_FOUND`.
+        """
+        key = request.idempotency_key
+        if not re.fullmatch(r"[\x21-\x7e]{1,200}", key):
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "idempotency_key must be 1 to 200 printable ASCII characters",
+            )
+        access = self.access
+        assert access is not None and principal is not None
+        try:
+            project_id = access.project_of(context.invocation_metadata())
+        except ProjectRequiredError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+            raise AssertionError("context.abort raises") from None
+        found = self._guarded(
+            context, lambda: admission.registry.find_by_key(project_id, principal.user_id, key)
+        )
+        if found is None:
+            context.abort(grpc.StatusCode.NOT_FOUND, "Execution not found")
+            raise AssertionError("context.abort raises")
+        return found.execution_id
 
     @_logged_rpc
     def GetExecutionResult(self, request, context):

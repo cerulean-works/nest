@@ -16,6 +16,7 @@ from nest.errors import (
     ExecutionFailedError,
     ExecutionOutcomeUnknownError,
     RemoteExecutionError,
+    SubmissionNotAcknowledgedError,
 )
 from nest.execution import Execution
 from nest.proto import execution_pb2, execution_pb2_grpc
@@ -38,16 +39,29 @@ class ScriptedController(execution_pb2_grpc.ExecutionServiceServicer):
         self.states = [status("SUCCEEDED", slurm_job_id=7)]
         self.result = cloudpickle.dumps(42)
         self.cancels = 0
+        self.drop_before_accept = 0
+        self.accepted = {}
+        self.lookups = []
 
     def SubmitExecution(self, request, context):
         metadata = dict(context.invocation_metadata())
-        self.submissions.append((metadata.get("x-nest-idempotency-key"), request.payload))
+        key = metadata.get("x-nest-idempotency-key")
+        self.submissions.append((key, request.payload))
+        if self.drop_before_accept:
+            self.drop_before_accept -= 1
+            context.abort(grpc.StatusCode.UNAVAILABLE, "never reached the Controller")
+        self.accepted.setdefault(key, EXECUTION_ID)
         if self.unavailable_first:
             self.unavailable_first -= 1
             context.abort(grpc.StatusCode.UNAVAILABLE, "reply lost")
         return status("PREPARING")
 
     def GetExecution(self, request, context):
+        if request.idempotency_key:
+            self.lookups.append(dict(context.invocation_metadata()).get("x-nest-project-id"))
+            if request.idempotency_key not in self.accepted:
+                context.abort(grpc.StatusCode.NOT_FOUND, "Execution not found")
+            return status("RUNNING")
         assert request.execution_id == EXECUTION_ID
         return self.states.pop(0) if len(self.states) > 1 else self.states[0]
 
@@ -163,3 +177,42 @@ def test_cancel_reports_what_the_controller_did(controller):
 def test_attach_validates_the_id():
     with pytest.raises(ValueError):
         Execution.attach("../etc")
+
+
+def test_all_replies_lost_after_acceptance_is_recovered_without_a_second_run(controller):
+    controller.unavailable_first = 10  # every reply to every resend is lost
+    with pytest.raises(SubmissionNotAcknowledgedError) as caught:
+        double.submit(1)
+    key = caught.value.idempotency_key
+    assert set(controller.accepted) == {key}
+    sent = len(controller.submissions)
+    recovered = caught.value.recover()
+    assert recovered.id == EXECUTION_ID
+    assert len(controller.submissions) == sent  # found by key; nothing resent
+    # A restarted process recovers it with the same key, also by submitting again.
+    found = Execution.find(key)
+    assert found is not None and found.id == EXECUTION_ID
+    controller.unavailable_first = 0
+    assert double.submit_with_key(key, 1).id == EXECUTION_ID
+    assert set(controller.accepted) == {key}
+
+
+def test_recover_resends_the_same_key_when_nothing_was_accepted(controller):
+    controller.drop_before_accept = 10
+    with pytest.raises(SubmissionNotAcknowledgedError) as caught:
+        double.submit(1)
+    assert controller.accepted == {}
+    controller.drop_before_accept = 0
+    recovered = caught.value.recover()
+    assert recovered.id == EXECUTION_ID
+    assert set(controller.accepted) == {caught.value.idempotency_key}
+    assert {key for key, _ in controller.submissions} == {caught.value.idempotency_key}
+
+
+def test_find_is_scoped_to_the_project_and_misses_cleanly(controller):
+    assert Execution.find("never-submitted") is None
+    assert controller.lookups == [os.environ["NEST_PROJECT_ID"]]
+    with pytest.raises(ValueError):
+        Execution.find("has space")
+    with pytest.raises(ValueError):
+        double.submit_with_key("", 1)
