@@ -401,10 +401,10 @@ class SubmissionNotAcknowledgedError(ConnectionError):
     A detached submission got no reply after every automatic resend: the
     Controller may or may not have accepted it.
 
-    Recover it with [`errors.SubmissionNotAcknowledgedError.recover`] (or
-    `nest.Execution.find(idempotency_key)`, also from another process), which
-    answers the accepted execution, or resends the same request under the same
-    key when the Controller has none. Never submit again under a new key: that
+    Recover it with [`errors.SubmissionNotAcknowledgedError.recover`], which
+    resends the identical request under the same key: the Controller answers the
+    execution it accepted, continues one it registered but never admitted, or
+    accepts it now if it never arrived. Never submit again under a new key: that
     could run the call twice.
 
     Attributes:
@@ -427,12 +427,13 @@ class SubmissionNotAcknowledgedError(ConnectionError):
 
     def recover(self) -> Any:
         """
-        The accepted `nest.Execution`, found by key, or, when the Controller has no
-        execution under the key, the same request submitted again under that key.
+        Resends the identical request under the same key and returns the
+        `nest.Execution` the Controller answers with: the one it already accepted,
+        or this request, admitted now. Never starts a second execution.
 
         Raises:
             [`errors.SubmissionNotAcknowledgedError`]: If the Controller still does
-                not reply; call `recover()` on that error later.
+                not reply; call `recover()` on that new error later.
         """
         return self._recover()
 

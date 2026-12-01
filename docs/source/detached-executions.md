@@ -39,10 +39,11 @@ other Controller refuses `.submit()` with `FAILED_PRECONDITION`
   is too busy to accept new work, and never starts a second attempt.
 - **Recoverable when every reply is lost.** If no reply arrives at all, `.submit()`
   raises [`errors.SubmissionNotAcknowledgedError`]: the Controller may have
-  accepted the call. Call its `recover()`. It finds the execution by key, or, if
-  the Controller has none, resends the same request under the same key. Never
-  recover by calling `.submit()` again: that sends a new key and can run the
-  call twice.
+  accepted the call. Call its `recover()`, which resends the identical request
+  under the same key. The Controller answers the execution it accepted,
+  continues one it recorded but never admitted, or accepts the call now if it
+  never arrived. Never recover by calling `.submit()` again: that sends a new key
+  and can run the call twice.
 - **Independent.** Calls submitted one after another have no order between them.
   Several can be queued or running at once, within your admission limits
   (`NEST_LIMIT_ACTIVE_PER_USER` and the others) and the Controller's eight
@@ -62,20 +63,25 @@ other Controller refuses `.submit()` with `FAILED_PRECONDITION`
 | `job.result(timeout=None)` | Waits, then returns the function's value, or raises (below). |
 | `job.cancel()` | Asks the Controller to cancel it. Safe to repeat. |
 | `nest.Execution.attach(id)` | A handle for an existing ID, such as one printed by another process. |
-| `nest.Execution.find(key)` | The execution you submitted under an idempotency key in the Project, or `None`. |
+| `nest.Execution.find(key)` | The execution you submitted and the Controller admitted under an idempotency key in the Project, or `None`. Look-up only. |
 | `fn.submit_with_key(key, ...)` | `.submit()` under a key you choose and keep, 1 to 200 printable ASCII characters. Submitting again under it, even from a new process, returns the same execution. |
 
 ### Surviving a crash
 
 To make sure a call runs once even if your own process dies mid-submission, give
-it a stable key derived from your work, such as `"train-2026-12-01-seed-3"`:
+it a stable key derived from your work, such as `"train-2026-12-01-seed-3"`, and
+in a new process submit it again under the same key:
 
 ```python
 job = train.submit_with_key("train-2026-12-01-seed-3", seed=3)
-# After a crash, in a new process, either of these returns the same execution:
-job = nest.Execution.find("train-2026-12-01-seed-3")
+# After a crash, in a new process, this returns the same execution if it was
+# accepted, and submits it once if it was not:
 job = train.submit_with_key("train-2026-12-01-seed-3", seed=3)
 ```
+
+`nest.Execution.find(key)` only looks: it returns the execution the Controller
+admitted under the key, or `None`. `None` does not prove the call never arrived,
+so recover with `submit_with_key`, not by submitting under a new key.
 
 A key belongs to you and the Project. Reusing it for a different call is refused
 with `idempotency_conflict` and submits nothing.

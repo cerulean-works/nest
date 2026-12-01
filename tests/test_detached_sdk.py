@@ -180,21 +180,31 @@ def test_attach_validates_the_id():
 
 
 def test_all_replies_lost_after_acceptance_is_recovered_without_a_second_run(controller):
-    controller.unavailable_first = 10  # every reply to every resend is lost
+    controller.unavailable_first = 4  # every reply to the first send and its resends
     with pytest.raises(SubmissionNotAcknowledgedError) as caught:
         double.submit(1)
     key = caught.value.idempotency_key
     assert set(controller.accepted) == {key}
-    sent = len(controller.submissions)
     recovered = caught.value.recover()
     assert recovered.id == EXECUTION_ID
-    assert len(controller.submissions) == sent  # found by key; nothing resent
-    # A restarted process recovers it with the same key, also by submitting again.
+    # Recovery resent the identical request (same bytes, same digest), same key.
+    assert {k for k, _ in controller.submissions} == {key}
+    assert len({p for _, p in controller.submissions}) == 1
+    assert set(controller.accepted) == {key}
+    # A restarted process looks it up, or submits it again under the key.
     found = Execution.find(key)
     assert found is not None and found.id == EXECUTION_ID
-    controller.unavailable_first = 0
     assert double.submit_with_key(key, 1).id == EXECUTION_ID
     assert set(controller.accepted) == {key}
+
+
+def test_recover_keeps_the_key_while_the_controller_stays_silent(controller):
+    controller.unavailable_first = 100
+    with pytest.raises(SubmissionNotAcknowledgedError) as caught:
+        double.submit(1)
+    with pytest.raises(SubmissionNotAcknowledgedError) as again:
+        caught.value.recover()
+    assert again.value.idempotency_key == caught.value.idempotency_key
 
 
 def test_recover_resends_the_same_key_when_nothing_was_accepted(controller):

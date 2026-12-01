@@ -258,39 +258,6 @@ def submit_remote(
             if idempotency_key is not None
             else f"nest-submit-{uuid.uuid4().hex}"
         )
-        unacknowledged = False
-        timeout = min(config.rpc_timeout, SUBMIT_TIMEOUT)
-        choice: ProjectChoice | None = None
-
-        def submit(stub, session) -> execution_pb2.ExecutionStatus:
-            nonlocal choice, unacknowledged
-            token = session.access_token if session is not None else None
-            user_id = session.user_id if session is not None else None
-            if choice is None:
-                with _channel(config) as channel:
-                    choice = select_project(config, channel, token, user_id)
-            metadata = (
-                *call_metadata(config, token, choice.project_id if choice else None),
-                (IDEMPOTENCY_METADATA, key),
-            )
-            for retry in range(SUBMIT_RETRIES + 1):
-                try:
-                    return stub.SubmitExecution(request, timeout=timeout, metadata=metadata)
-                except grpc.RpcError as exc:
-                    code = cast(grpc.Call, exc).code()
-                    unacknowledged = code in _RETRYABLE
-                    if code not in _RETRYABLE or retry == SUBMIT_RETRIES:
-                        raise
-                    delay = min(2.0**retry, 10.0)
-                    logger.warning(
-                        "Submission not acknowledged status=%s; resending the same "
-                        "idempotent request in %gs",
-                        code.name,
-                        delay,
-                    )
-                    time.sleep(delay)
-            raise AssertionError("unreachable")
-
         logger.info(
             "Submitting detached execution address=%s gpu=%s cpu=%s payload_bytes=%s",
             config.address,
@@ -298,32 +265,81 @@ def submit_remote(
             resources.cpu,
             len(payload),
         )
+        return _send_submission(config, request, key)
+
+
+def _send_submission(
+    config: ClientConfig,
+    request: execution_pb2.ExecuteRequest,
+    key: str,
+    project_id: str | None = None,
+) -> Execution:
+    """
+    Sends one detached submission under `key`, resending the identical request
+    (same bytes, so the same request digest) while no reply arrives.
+
+    Raises:
+        [`errors.SubmissionNotAcknowledgedError`]: If no reply arrived after every
+            resend; its `recover()` sends this same request under the same key
+            again, which the Controller answers with the accepted execution,
+            continues if it was never admitted, or accepts if it never arrived.
+    """
+    unacknowledged = False
+    timeout = min(config.rpc_timeout, SUBMIT_TIMEOUT)
+    choice: ProjectChoice | None = None
+
+    def submit(stub, session) -> execution_pb2.ExecutionStatus:
+        nonlocal choice, unacknowledged
+        token = session.access_token if session is not None else None
+        user_id = session.user_id if session is not None else None
+        project = project_id
+        if project is None:
+            if choice is None:
+                with _channel(config) as channel:
+                    choice = select_project(config, channel, token, user_id)
+            project = choice.project_id if choice is not None else None
+        metadata = (*call_metadata(config, token, project), (IDEMPOTENCY_METADATA, key))
+        for retry in range(SUBMIT_RETRIES + 1):
+            try:
+                return stub.SubmitExecution(request, timeout=timeout, metadata=metadata)
+            except grpc.RpcError as exc:
+                code = cast(grpc.Call, exc).code()
+                unacknowledged = code in _RETRYABLE
+                if code not in _RETRYABLE or retry == SUBMIT_RETRIES:
+                    raise
+                delay = min(2.0**retry, 10.0)
+                logger.warning(
+                    "Submission not acknowledged status=%s; resending the same "
+                    "idempotent request in %gs",
+                    code.name,
+                    delay,
+                )
+                time.sleep(delay)
+        raise AssertionError("unreachable")
+
+    with request_context():
         try:
             status = ExecutionStatus.from_proto(_connected(config, submit, project=lambda: choice))
         except (ConnectionError, RpcTimeoutError, grpc.RpcError) as exc:
             if not unacknowledged:
                 raise
-            project_id = choice.project_id if choice is not None else config.project_id
-
-            def resend() -> Execution:
-                return submit_remote(func, resources, project, *args, idempotency_key=key, **kwargs)
-
+            sent_to = project_id or (choice.project_id if choice is not None else None)
             raise SubmissionNotAcknowledgedError(
                 f"The Controller did not acknowledge the submission after "
-                f"{SUBMIT_RETRIES + 1} tries. It may have accepted it: recover it with "
-                f"the error's recover() or nest.Execution.find({key!r}), never by "
-                "submitting again under a new key.",
+                f"{SUBMIT_RETRIES + 1} tries. It may have accepted it: call this error's "
+                "recover(), which resends the same request under the same key, never "
+                "submit again under a new key.",
                 idempotency_key=key,
-                project_id=project_id,
-                recover=lambda: Execution.find(key, project_id=project_id) or resend(),
+                project_id=sent_to,
+                recover=lambda: _send_submission(config, request, key, sent_to),
             ) from exc
-        logger.info(
-            "Detached execution accepted execution_id=%s state=%s acknowledgement=%s",
-            status.execution_id,
-            status.state,
-            status.acknowledgement,
-        )
-        return Execution(status.execution_id, _last=status)
+    logger.info(
+        "Detached execution accepted execution_id=%s state=%s acknowledgement=%s",
+        status.execution_id,
+        status.state,
+        status.acknowledgement,
+    )
+    return Execution(status.execution_id, _last=status)
 
 
 class Execution:
@@ -351,8 +367,11 @@ class Execution:
     def find(cls, idempotency_key: str, *, project_id: str | None = None) -> Execution | None:
         """
         The execution you submitted under `idempotency_key`, or `None` if the
-        Controller has none. Use it to recover a submission whose every reply was
-        lost, also from another process, instead of submitting again.
+        Controller has none it admitted. A `None` does not prove the call never
+        reached the Controller: to make sure it runs exactly once, submit it again
+        under the same key ([`remote.RemoteFunction.submit_with_key`]), which
+        answers an accepted execution, continues one that was never admitted, or
+        admits it now.
 
         Args:
             idempotency_key (`str`): The key it was submitted with, such as one

@@ -374,6 +374,41 @@ class SameKeyTests(_DetachedBase):
         self.assertEqual(len(self.attempts()), 1)
         self.assertEqual(len(self.sbatch_calls()), 1)
 
+    def test_a_key_registered_but_never_admitted_is_not_reported_as_accepted(self):
+        original = ExecutionRegistry.begin_attempt
+        calls = {"n": 0}
+
+        def crash_once(registry, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("Controller lost after register()")
+            return original(registry, *args, **kwargs)
+
+        patcher = mock.patch.object(
+            ExecutionRegistry, "begin_attempt", autospec=True, side_effect=crash_once
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.refused(lambda: self.submit_detached(key="half-done"))
+        [registered] = self.sql("SELECT execution_id FROM executions")
+        self.assertEqual(self.attempts(), [])
+        # Nothing was admitted, reserved or prepared: a key lookup does not say ACCEPTED.
+        missing = self.refused(
+            lambda: self.stub.GetExecution(
+                execution_pb2.ExecutionRef(idempotency_key="half-done"),
+                timeout=30,
+                metadata=self.metadata(),
+            )
+        )
+        self.assertEqual(missing.code(), grpc.StatusCode.NOT_FOUND)
+        # Submitting again under the key continues that execution, exactly once.
+        again = self.submit_detached(key="half-done")
+        self.assertEqual(again.execution_id, registered["execution_id"])
+        self.idle()
+        self.assertEqual(len(self.attempts()), 1)
+        self.assertEqual(len(self.sbatch_calls()), 1)
+        self.assertEqual(self.get(again.execution_id).state, "SUCCEEDED")
+
     def test_an_execution_is_found_by_its_key_only_by_its_submitter(self):
         accepted = self.submit_detached(key="find-me")
         self.idle()

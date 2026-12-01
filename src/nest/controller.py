@@ -1705,7 +1705,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         """
         The execution the caller submitted under `request.idempotency_key` in the
         `x-nest-project-id` Project, for recovering a submission whose every reply
-        was lost. Another User's key, or an unknown one, is `NOT_FOUND`.
+        was lost. Another User's key, an unknown one, or one registered but never
+        admitted (no attempt) is `NOT_FOUND`.
         """
         key = request.idempotency_key
         if not re.fullmatch(r"[\x21-\x7e]{1,200}", key):
@@ -1723,7 +1724,15 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         found = self._guarded(
             context, lambda: admission.registry.find_by_key(project_id, principal.user_id, key)
         )
-        if found is None:
+        record = (
+            self._guarded(context, lambda: admission.registry.execution_owner(found.execution_id))
+            if found is not None
+            else None
+        )
+        if found is None or record is None or record.get("attempt_id") is None:
+            # A key registered without an attempt was never admitted: nothing is
+            # reserved or prepared, so it is not reported as accepted. Submitting
+            # again under the key continues its admission.
             context.abort(grpc.StatusCode.NOT_FOUND, "Execution not found")
             raise AssertionError("context.abort raises")
         return found.execution_id
