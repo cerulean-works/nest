@@ -59,7 +59,7 @@ from email.headerregistry import Address
 from email.utils import parseaddr
 from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 from types import MappingProxyType
-from urllib.parse import parse_qs, urlsplit, urlunsplit
+from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 from uuid import UUID
 
 from ._logging import LOG_LEVELS, parse_log_level
@@ -314,7 +314,13 @@ DATABASE_SETTINGS = (
 )
 """Controller database settings, all read by [`config.load_database_config`]."""
 
-LIBPQ_TLS_ENVIRONMENT = ("PGSSLMODE", "PGREQUIRESSL", "PGSSLROOTCERT", "PGSSLNEGOTIATION")
+LIBPQ_TLS_ENVIRONMENT = (
+    "PGSSLMODE",
+    "PGREQUIRESSL",
+    "PGSSLROOTCERT",
+    "PGSSLNEGOTIATION",
+    "PGGSSENCMODE",
+)
 """libpq's own TLS variables. With `NEST_DATABASE_TLS_REQUIRED=true` they must be
 unset, so the `NEST_DATABASE_*` settings are the only source of the TLS policy."""
 
@@ -2014,11 +2020,15 @@ def _require_verified_tls(
             "NEST_DATABASE_SSLROOTCERT or NEST_DATABASE_SSLROOTCERT_DATA"
         )
     # libpq lets the query's `host` override the URL's, so both are checked.
-    hosts = [parts.hostname] if parts.hostname else []
+    # libpq percent-decodes the URL's host (`%2Fvar%2Frun%2Fpostgresql` is a socket).
+    hosts = [unquote(parts.hostname)] if parts.hostname else []
     hosts += [h for value in query.get("host", []) for h in value.split(",")]
     if not hosts or any(not host or host.startswith(("/", "@")) for host in hosts):
         # libpq never uses TLS on a Unix-domain socket, whatever sslmode says.
         reader.fail(f"{prefix} a TCP host name in NEST_DATABASE_URL, not a Unix socket")
+    if any(value != "disable" for value in query.get("gssencmode", [])):
+        # GSSAPI encryption is not TLS: pg_stat_ssl would refuse the session anyway.
+        reader.fail(f"{prefix} gssencmode=disable (or unset) in NEST_DATABASE_URL")
     stray = [name for name in LIBPQ_TLS_ENVIRONMENT if reader.get(name) is not None]
     if stray:
         reader.fail(

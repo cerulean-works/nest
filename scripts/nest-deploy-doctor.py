@@ -998,6 +998,51 @@ def database_host_check(
     )
 
 
+DATABASE_SSLMODES = ("disable", "allow", "prefer", "require", "verify-ca", "verify-full")
+
+
+def database_tls_client_problems(values: dict[str, str], parts, query: dict) -> list[str]:
+    """What `NEST_DATABASE_TLS_REQUIRED=true` would refuse, computed as the Controller's
+    own loader does (src/nest/config.py): the effective sslmode, where the CA comes
+    from, settings given twice, the host, and gssencmode. Query values are never
+    printed, except an sslmode that is one of libpq's known names."""
+    import urllib.parse
+
+    problems = []
+    env_mode = values.get("NEST_DATABASE_SSLMODE", "")
+    url_mode = (query.get("sslmode") or [""])[-1]
+    ca_env = [
+        n for n in ("NEST_DATABASE_SSLROOTCERT", "NEST_DATABASE_SSLROOTCERT_DATA") if n in values
+    ]
+    ca_url = bool(query.get("sslrootcert"))
+    if env_mode and url_mode:
+        problems.append("sslmode is set in both NEST_DATABASE_URL and NEST_DATABASE_SSLMODE")
+    if len(ca_env) == 2:
+        problems.append("both NEST_DATABASE_SSLROOTCERT and NEST_DATABASE_SSLROOTCERT_DATA are set")
+    if ca_env and ca_url:
+        problems.append("the CA is set in both NEST_DATABASE_URL and " + ca_env[0])
+    # Only a CA from Nest's own settings selects verify-full; a URL CA does not.
+    effective = env_mode or url_mode or ("verify-full" if ca_env else "")
+    if effective != "verify-full":
+        shown = (
+            effective
+            if effective in DATABASE_SSLMODES
+            else "the libpq default (prefer)"
+            if not effective
+            else "an invalid value (not shown)"
+        )
+        problems.append(f"the effective sslmode is {shown}, not verify-full")
+    if not (ca_env or ca_url):
+        problems.append("no CA: set NEST_DATABASE_SSLROOTCERT_DATA")
+    hosts = [urllib.parse.unquote(parts.hostname)] if parts.hostname else []
+    hosts += [h for value in query.get("host", []) for h in value.split(",")]
+    if not hosts or any(not h or h.startswith(("/", "@")) for h in hosts):
+        problems.append("NEST_DATABASE_URL must name a TCP host, not a Unix socket")
+    if any(value != "disable" for value in query.get("gssencmode", [])):
+        problems.append("gssencmode in NEST_DATABASE_URL must be disable (or unset)")
+    return problems
+
+
 def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
     """Whether this deployment's database connection is configured for verified TLS
     (#127, docs/source/database-tls.md). Reads only whether each setting is set and
@@ -1007,7 +1052,12 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
 
     required = values.get("NEST_DATABASE_TLS_REQUIRED", "").lower() in ("1", "true", "yes", "on")
     local_db = "local-db" in profiles
-    server = [n for n in ("NEST_POSTGRES_TLS_CERT", "NEST_POSTGRES_TLS_KEY") if n in values]
+    # `none` is the Compose placeholder the server treats as unset.
+    server = [
+        n
+        for n in ("NEST_POSTGRES_TLS_CERT", "NEST_POSTGRES_TLS_KEY")
+        if values.get(n, "").strip() not in ("", "none")
+    ]
     url = values.get("NEST_DATABASE_URL", "")
     if not url:
         return Check("database_tls", "SKIP", "NEST_DATABASE_URL is unset")
@@ -1042,16 +1092,7 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
                 "See docs/source/database-tls.md",
             )
         return Check("database_tls", "SKIP", "NEST_DATABASE_TLS_REQUIRED is not set")
-    problems = []
-    mode = values.get("NEST_DATABASE_SSLMODE") or (query.get("sslmode") or [""])[-1]
-    if mode and mode != "verify-full":
-        problems.append(f"sslmode is {mode}, not verify-full")
-    if not (
-        "NEST_DATABASE_SSLROOTCERT" in values
-        or "NEST_DATABASE_SSLROOTCERT_DATA" in values
-        or query.get("sslrootcert")
-    ):
-        problems.append("no CA: set NEST_DATABASE_SSLROOTCERT_DATA")
+    problems = database_tls_client_problems(values, parts, query)
     if local_db:
         if len(server) != 2:
             missing = {"NEST_POSTGRES_TLS_CERT", "NEST_POSTGRES_TLS_KEY"} - set(server)

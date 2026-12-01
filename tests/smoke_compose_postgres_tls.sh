@@ -99,6 +99,13 @@ write_env() { # plain|tls|tls-client-only
     chmod 600 "$fixture/.env"
 }
 
+# The whole output first: `cmd | grep -q` fails under pipefail when grep exits
+# early and cmd gets SIGPIPE.
+log_has() { # service pattern
+    local out
+    out=$("${compose[@]}" logs --no-color "$1")
+    grep -q -- "$2" <<<"$out"
+}
 psql_local() { # sql: over the container's Unix socket, as the image allows
     "${compose[@]}" exec -T postgres psql -U nest -d nest -tAc "$1"
 }
@@ -130,7 +137,7 @@ migrate
 psql_local "INSERT INTO provider_profiles (id, ssh_mode, login_nodes, account, partition, time_limit)
             VALUES ('tlssmoke', 'A', ARRAY['login1'], 'acct', 'dev', '00:05:00')"
 controller_up
-"${compose[@]}" logs --no-color controller | grep -q 'Database connected .* tls=off tls_required=false' \
+log_has controller 'Database connected .* tls=off tls_required=false' \
     || fail "the plaintext baseline did not log tls=off"
 before=$(data_files)
 # No host directory in the database container: the unset TLS configs must be
@@ -167,11 +174,14 @@ assert "POSTGRES_TLS" not in json.dumps(postgres.get("environment", {})), "key n
 print("PASS: rendered TLS deployment publishes no port; the key is a config file, not env")
 PY
 postgres_up
-"${compose[@]}" logs --no-color postgres | grep -q 'nest-postgres: TLS required for TCP connections' \
+log_has postgres 'nest-postgres: TLS required for TCP connections' \
     || fail "the server did not enable TLS"
 "${compose[@]}" exec -T postgres sh -euc '
     test "$(stat -c %a:%U /run/nest-postgres-tls/server.key)" = 600:postgres
     test "$(stat -c %a /run/nest-postgres-tls)" = 700
+    for f in server.crt server.key; do
+        test "$(stat -c %a:%U:%F "/run/nest-postgres-tls-source/$f")" = "400:root:regular file"
+    done
     test "$(psql -U nest -d nest -tAc "SHOW ssl")" = on
     test "$(psql -U nest -d nest -tAc "SHOW ssl_min_protocol_version")" = TLSv1.2
     case "$(psql -U nest -d nest -tAc "SHOW hba_file")" in /run/nest-postgres-tls/*) ;; *) exit 1 ;; esac
@@ -195,13 +205,12 @@ out=$(migrate)
 grep -q 'already current' <<<"$out" || fail "migrate over TLS: $out"
 status=$(migrate nest-db tls-status) || fail "tls-status did not pass: $status"
 for line in 'sslmode: verify-full' 'sslrootcert: inline' 'tls_required: true' 'server_ssl: on' \
-    'encrypted: true' 'verified: true'; do
+    'client_ssl_in_use: true' 'encrypted: true' 'verified: true'; do
     grep -qx "$line" <<<"$status" || fail "tls-status lacks '$line': $status"
 done
 grep -q '^protocol: TLSv1\.[23]$' <<<"$status" || fail "unexpected protocol: $status"
 controller_up
-"${compose[@]}" logs --no-color controller \
-    | grep -q 'Database connected .* sslmode=verify-full tls=TLSv1\.[23]/.* tls_required=true' \
+log_has controller 'Database connected .* sslmode=verify-full tls=TLSv1\.[23]/.* tls_required=true' \
     || fail "the Controller did not log a verified TLS connection"
 # Server-side evidence: every Controller connection is encrypted.
 counts=$(psql_local "SELECT count(*) FILTER (WHERE s.ssl), count(*) FROM pg_stat_activity a
@@ -250,7 +259,7 @@ write_env tls
 postgres_up
 test "$(postgres_id)" != "$old_id" || fail "a renewed certificate did not recreate postgres"
 test "$(served_fingerprint)" = "$new_fp" || fail "the server still presents the old certificate"
-migrate nest-db tls-status | grep -qx 'verified: true' || fail "tls-status after renewal"
+out=$(migrate nest-db tls-status) && grep -qx 'verified: true' <<<"$out" || fail "tls-status after renewal"
 controller_up
 test "$(record)" = "tlssmoke|acct" || fail "the record did not survive the renewal"
 echo "PASS: renewal by plain redeploy recreates postgres and serves the new certificate"
@@ -267,7 +276,7 @@ write_env plain
 postgres_up
 migrate nest-db verify
 controller_up
-"${compose[@]}" logs --no-color controller | grep -q 'tls=off tls_required=false' \
+log_has controller 'tls=off tls_required=false' \
     || fail "the rolled-back Controller did not connect"
 test "$(record)" = "tlssmoke|acct" || fail "the record did not survive the rollback"
 test "$(data_files)" = "$before" || fail "the rollback left the data volume changed"
@@ -278,9 +287,9 @@ echo "PASS: rollback to the original plaintext deployment; records and volume in
 write_env tls
 postgres_up
 migrate
-migrate nest-db tls-status | grep -qx 'verified: true' || fail "fresh tls-status"
+out=$(migrate nest-db tls-status) && grep -qx 'verified: true' <<<"$out" || fail "fresh tls-status"
 controller_up
-"${compose[@]}" logs --no-color controller | grep -q 'tls=TLSv1\.[23]/.* tls_required=true' \
+log_has controller 'tls=TLSv1\.[23]/.* tls_required=true' \
     || fail "the fresh Controller did not connect over TLS"
 echo "PASS: fresh deployment with verified TLS from the first boot"
 

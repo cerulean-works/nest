@@ -1241,13 +1241,18 @@ def _tls_status(database: Database, conn: psycopg.Connection) -> int:
     root = "inline" if config.sslrootcert_data else config.sslrootcert
     if root is None and "sslrootcert" in conninfo_to_dict(config.url.reveal()):
         root = "url"
-    verified = transport.encrypted is True and config.effective_sslmode == "verify-full"
+    verified = (
+        transport.encrypted is True
+        and bool(conn.pgconn.ssl_in_use)
+        and config.effective_sslmode == "verify-full"
+    )
     for key, value in (
         ("database", database.describe()),
         ("sslmode", config.effective_sslmode or "prefer (libpq default)"),
         ("sslrootcert", root or "none"),
         ("tls_required", str(config.tls_required).lower()),
         ("server_ssl", ssl[0] if ssl else "unknown"),
+        ("client_ssl_in_use", str(bool(conn.pgconn.ssl_in_use)).lower()),
         (
             "encrypted",
             "unknown" if transport.encrypted is None else str(transport.encrypted).lower(),

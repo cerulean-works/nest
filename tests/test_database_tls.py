@@ -143,6 +143,8 @@ class RequiredTLSConfigTests(unittest.TestCase):
             "postgresql://nest@/nest?host=@abstract",
             # The query's host overrides the URL's in libpq.
             "postgresql://nest@db.internal/nest?host=/var/run/postgresql",
+            # libpq percent-decodes the URL host into a socket path.
+            "postgresql://nest@%2Fvar%2Frun%2Fpostgresql/nest",
         ):
             with self.subTest(url=url):
                 text = self.problems(
@@ -153,6 +155,28 @@ class RequiredTLSConfigTests(unittest.TestCase):
                     }
                 )
                 self.assertIn("a TCP host name in NEST_DATABASE_URL, not a Unix socket", text)
+
+    def test_gssapi_encryption_is_refused(self):
+        for value in ("prefer", "require", "allow"):
+            with self.subTest(value=value):
+                text = self.problems(
+                    {
+                        "NEST_DATABASE_URL": f"{self.url}?gssencmode={value}",
+                        "NEST_DATABASE_TLS_REQUIRED": "true",
+                        "NEST_DATABASE_SSLROOTCERT": str(self.ca),
+                    }
+                )
+                self.assertIn("gssencmode=disable (or unset)", text)
+        with _without_libpq_tls_environment():
+            config = load_controller_config(
+                {
+                    "NEST_DATABASE_URL": f"{self.url}?gssencmode=disable",
+                    "NEST_DATABASE_TLS_REQUIRED": "true",
+                    "NEST_DATABASE_SSLROOTCERT": str(self.ca),
+                }
+            )
+        assert config.database is not None
+        self.assertIn("gssencmode=disable", Database(config.database).conninfo())
 
     def test_libpq_tls_variables_must_be_unset(self):
         for name in LIBPQ_TLS_ENVIRONMENT:
@@ -201,10 +225,22 @@ class TransportTests(unittest.TestCase):
             )
         )
 
-    def fake_connection(self, row):
+    def fake_connection(self, row, *, client_tls: bool = True):
         conn = mock.Mock()
         conn.execute.return_value.fetchone.return_value = row
+        conn.pgconn.ssl_in_use = client_tls
         return conn
+
+    def test_libpq_must_also_report_tls(self):
+        # Defense in depth: the client's own view (PQsslInUse) must agree.
+        row = (True, "TLSv1.3", "TLS_AES_256_GCM_SHA384", 256)
+        with self.assertRaisesRegex(DatabaseError, r"does not use TLS \(libpq\)"):
+            self.database(tls_required=True).transport(self.fake_connection(row, client_tls=False))
+        self.assertTrue(
+            self.database(tls_required=False)
+            .transport(self.fake_connection(row, client_tls=False))
+            .encrypted
+        )
 
     def test_an_unencrypted_connection_is_refused_when_required(self):
         database = self.database(tls_required=True)
@@ -550,9 +586,11 @@ class RequiredTLSPlainServerTests(PostgresTestCase):
         # tls_required without verify-full) cannot use an unencrypted connection.
         url = self.database()
         database = Database(DatabaseConfig(url=Secret(url), tls_required=True))
-        with self.assertRaisesRegex(DatabaseError, r"is not encrypted \(pg_stat_ssl\)"):
+        # libpq's own view refuses it first; the pg_stat_ssl check is covered with a
+        # fake connection in TransportTests.
+        with self.assertRaisesRegex(DatabaseError, r"does not use TLS \(libpq\)"):
             database.open()
-        with self.assertRaisesRegex(DatabaseError, "is not encrypted"):
+        with self.assertRaisesRegex(DatabaseError, r"does not use TLS \(libpq\)"):
             database.connect(autocommit=False)
         # Without the requirement the same connection works and reports tls=off.
         plain = Database(DatabaseConfig(url=Secret(url)))

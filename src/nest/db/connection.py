@@ -177,6 +177,10 @@ class Database:
         }
         if self.config.sslmode is not None:
             settings["sslmode"] = self.config.sslmode
+        if self.config.tls_required:
+            # Never GSSAPI encryption instead of TLS (the configuration allows only
+            # `disable` in the URL, so this never contradicts it).
+            settings["gssencmode"] = "disable"
         settings.update(self._ssl_files)
         if self._password is not None:
             settings["password"] = self._password
@@ -262,6 +266,12 @@ class Database:
             if row is not None
             else Transport(encrypted=None)
         )
+        if self.config.tls_required and not conn.pgconn.ssl_in_use:
+            # libpq's own view (PQsslInUse), checked alongside the server's.
+            raise DatabaseError(
+                f"The connection to PostgreSQL at {self.describe()} does not use TLS "
+                "(libpq), but NEST_DATABASE_TLS_REQUIRED=true; refusing to use it"
+            )
         if self.config.tls_required and not transport.encrypted:
             raise DatabaseError(
                 f"The connection to PostgreSQL at {self.describe()} is not encrypted "

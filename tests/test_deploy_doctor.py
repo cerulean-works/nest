@@ -727,6 +727,76 @@ class DatabaseTLSCheckTests(unittest.TestCase):
         self.assertEqual(result.status, "WARN")
         self.assertIn("do not verify the server", result.detail)
 
+    def test_preflight_agrees_with_the_controllers_loader(self):
+        """Review of #129: database_tls PASS must mean the Controller accepts the
+        client settings, for external databases where only they matter."""
+        from nest.config import ConfigError, load_database_config
+
+        with tempfile.TemporaryDirectory() as directory:
+            ca = Path(directory) / "ca.crt"
+            ca.write_text(self.PEM + "\nAAAA\n-----END CERTIFICATE-----\n")
+            quoted = str(ca).replace("/", "%2F")
+            base = "postgresql://nest@db.example.internal:5432/nest"
+            cases = {
+                "nest CA only": ({"NEST_DATABASE_SSLROOTCERT": str(ca)}, base),
+                "nest inline CA only": ({"NEST_DATABASE_SSLROOTCERT_DATA": self.PEM + "\\n"}, base),
+                "nest CA and verify-full": (
+                    {"NEST_DATABASE_SSLROOTCERT": str(ca), "NEST_DATABASE_SSLMODE": "verify-full"},
+                    base,
+                ),
+                "URL verify-full and CA": ({}, f"{base}?sslmode=verify-full&sslrootcert={quoted}"),
+                "URL CA without sslmode": ({}, f"{base}?sslrootcert={quoted}"),
+                "URL and env sslmode": (
+                    {"NEST_DATABASE_SSLROOTCERT": str(ca), "NEST_DATABASE_SSLMODE": "verify-full"},
+                    f"{base}?sslmode=verify-full",
+                ),
+                "URL and env CA": (
+                    {"NEST_DATABASE_SSLROOTCERT": str(ca)},
+                    f"{base}?sslmode=verify-full&sslrootcert={quoted}",
+                ),
+                "both CA forms": (
+                    {
+                        "NEST_DATABASE_SSLROOTCERT": str(ca),
+                        "NEST_DATABASE_SSLROOTCERT_DATA": self.PEM,
+                    },
+                    base,
+                ),
+                "require": (
+                    {"NEST_DATABASE_SSLROOTCERT": str(ca), "NEST_DATABASE_SSLMODE": "require"},
+                    base,
+                ),
+                "invalid URL sslmode": ({}, f"{base}?sslmode=secret-marker&sslrootcert={quoted}"),
+                "percent-encoded socket": (
+                    {"NEST_DATABASE_SSLROOTCERT": str(ca)},
+                    "postgresql://nest@%2Fvar%2Frun%2Fpostgresql/nest",
+                ),
+                "query socket": ({"NEST_DATABASE_SSLROOTCERT": str(ca)}, f"{base}?host=/tmp"),
+                "gssencmode": ({"NEST_DATABASE_SSLROOTCERT": str(ca)}, f"{base}?gssencmode=prefer"),
+                "no CA": ({"NEST_DATABASE_SSLMODE": "verify-full"}, base),
+            }
+            for name, (settings, url) in cases.items():
+                with self.subTest(case=name):
+                    env = {
+                        "NEST_DATABASE_URL": url,
+                        "NEST_DATABASE_TLS_REQUIRED": "true",
+                        **settings,
+                    }
+                    try:
+                        load_database_config(env)
+                        accepted = True
+                    except ConfigError:
+                        accepted = False
+                    result = doctor.database_tls_check(env, {"migrate"})
+                    self.assertNotIn("secret-marker", result.detail)
+                    self.assertEqual(result.status == "PASS", accepted, (name, result.detail))
+
+    def test_placeholder_server_values_count_as_unset(self):
+        result = self.check(
+            self.verified(NEST_POSTGRES_TLS_CERT="none", NEST_POSTGRES_TLS_KEY="none")
+        )
+        self.assertEqual(result.status, "FAIL")
+        self.assertIn("would have no TLS", result.detail)
+
     def test_an_invalid_server_name_fails(self):
         for name in ("Nest_Postgres", "a.b", "-x", "x" * 64):
             with self.subTest(name=name):

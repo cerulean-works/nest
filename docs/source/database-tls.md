@@ -68,12 +68,17 @@ Client side (Controller, `migrate`, `nest-db`; one loader, so one policy):
 
 - `NEST_DATABASE_TLS_REQUIRED=true` refuses to start unless the effective
   `sslmode` is `verify-full`, a CA is configured (`NEST_DATABASE_SSLROOTCERT[_DATA]`
-  or `sslrootcert` in the URL), the URL names a TCP host (libpq never uses TLS on a
-  Unix socket), and libpq's own `PGSSLMODE`, `PGREQUIRESSL`, `PGSSLROOTCERT` and
-  `PGSSLNEGOTIATION` are unset. Nothing is defaulted to a weaker mode.
+  or `sslrootcert` in the URL; a URL CA needs `sslmode=verify-full` in the URL too),
+  the URL names a TCP host (libpq never uses TLS on a Unix socket, including a
+  percent-encoded path such as `%2Fvar%2Frun%2Fpostgresql`), `gssencmode` is unset
+  or `disable`, and libpq's own `PGSSLMODE`, `PGREQUIRESSL`, `PGSSLROOTCERT`,
+  `PGSSLNEGOTIATION` and `PGGSSENCMODE` are unset. Nothing is defaulted to a weaker
+  mode. `scripts/nest-deploy-doctor.py preflight` applies the same rules
+  (`database_tls`).
 - After connecting, every direct connection (the startup probe, `nest-db
-  upgrade`/`verify`/`status`/`tls-status`) asks the server's `pg_stat_ssl` whether it
-  is encrypted, and refuses it otherwise.
+  upgrade`/`verify`/`status`/`tls-status`) and every new pooled connection must be
+  reported as TLS both by libpq (`PQsslInUse`) and by the server's `pg_stat_ssl`,
+  and is refused otherwise.
 - The startup line records the evidence, with no secret:
   `Database connected url=postgresql://nest@nest-postgres-main:5432/nest sslmode=verify-full tls=TLSv1.3/TLS_AES_256_GCM_SHA384 tls_required=true ...`
 
@@ -183,11 +188,16 @@ Record each item, for Main and for Release, with timestamps and the deployed
 revision. Keep passwords, keys and real user identifiers out of the record.
 
 1. `preflight`: `database_tls` PASS, no other new FAIL.
+   Also record the host's `docker compose version`, and that the source files are
+   root-only regular files on that version:
+   `dc exec -T postgres stat -c '%a %U %F %n' /run/nest-postgres-tls-source/server.crt /run/nest-postgres-tls-source/server.key`
+   prints `400 root regular file` for both (they were checked here on Compose
+   v5.7.1 only).
 2. `migrate` log: `Schema is at version ... (already current)` on
    `postgresql://nest@nest-postgres-<deployment>:5432/nest`, exit 0.
 3. `dc run --rm --no-deps migrate nest-db tls-status`: exit 0 with `sslmode:
    verify-full`, `sslrootcert: inline`, `tls_required: true`, `server_ssl: on`,
-   `encrypted: true`, `protocol: TLSv1.2` or `TLSv1.3`, `verified: true`.
+   `client_ssl_in_use: true`, `encrypted: true`, `protocol: TLSv1.2` or `TLSv1.3`, `verified: true`.
 4. Controller log: `Database connected ... sslmode=verify-full tls=TLSv1.x/... tls_required=true`,
    and no `may be unencrypted` warning.
 
