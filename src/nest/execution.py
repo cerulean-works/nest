@@ -59,7 +59,6 @@ from .errors import (
     ExecutionFailedError,
     ExecutionOutcomeUnknownError,
     RemoteAccessDeniedError,
-    RpcTimeoutError,
     SubmissionNotAcknowledgedError,
 )
 from .project_selection import ProjectChoice, forget_refused, select_project
@@ -67,7 +66,7 @@ from .proto import execution_pb2, execution_pb2_grpc
 
 logger = get_logger(__name__)
 
-__all__ = ["CancelOutcome", "Execution", "ExecutionStatus", "submit_remote"]
+__all__ = ["CancelOutcome", "Execution", "ExecutionStatus", "submit_call", "submit_remote"]
 
 TERMINAL_STATES = frozenset({"SUCCEEDED", "FAILED", "CANCELLED"})
 """States after which nothing changes."""
@@ -213,15 +212,29 @@ def check_idempotency_key(key: str) -> str:
 
 
 def submit_remote(
+    func: Callable, resources: Any, project: Path | None, *args: Any, **kwargs: Any
+) -> Execution:
+    """
+    Serializes a function call and submits it as a detached execution, under a new
+    idempotency key. Every keyword argument reaches `func`; see
+    [`execution.submit_call`] for a caller-chosen key.
+    """
+    return submit_call(func, resources, project, args, kwargs)
+
+
+def submit_call(
     func: Callable,
     resources: Any,
     project: Path | None,
-    *args: Any,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    *,
     idempotency_key: str | None = None,
-    **kwargs: Any,
 ) -> Execution:
     """
-    Serializes a function call and submits it as a detached execution.
+    Serializes `func(*args, **kwargs)` and submits it as a detached execution.
+    `args` and `kwargs` are passed as containers, so no argument of `func` can
+    collide with this function's own parameters (such as `idempotency_key`).
 
     Connection, session and Project selection follow
     [`client.execute_remote`]. The submission is sent with a new idempotency key
@@ -273,6 +286,8 @@ def _send_submission(
     request: execution_pb2.ExecuteRequest,
     key: str,
     project_id: str | None = None,
+    *,
+    ambiguous: bool = False,
 ) -> Execution:
     """
     Sends one detached submission under `key`, resending the identical request
@@ -284,7 +299,10 @@ def _send_submission(
             again, which the Controller answers with the accepted execution,
             continues if it was never admitted, or accepts if it never arrived.
     """
-    unacknowledged = False
+    # Once any send may have been accepted, the outcome stays uncertain until a
+    # reply arrives: a later refusal (a rate limit, an auth or policy error) does
+    # not disprove the earlier acceptance, so the key is never dropped.
+    unacknowledged = ambiguous
     timeout = min(config.rpc_timeout, SUBMIT_TIMEOUT)
     choice: ProjectChoice | None = None
 
@@ -304,7 +322,7 @@ def _send_submission(
                 return stub.SubmitExecution(request, timeout=timeout, metadata=metadata)
             except grpc.RpcError as exc:
                 code = cast(grpc.Call, exc).code()
-                unacknowledged = code in _RETRYABLE
+                unacknowledged = unacknowledged or code in _RETRYABLE
                 if code not in _RETRYABLE or retry == SUBMIT_RETRIES:
                     raise
                 delay = min(2.0**retry, 10.0)
@@ -320,18 +338,18 @@ def _send_submission(
     with request_context():
         try:
             status = ExecutionStatus.from_proto(_connected(config, submit, project=lambda: choice))
-        except (ConnectionError, RpcTimeoutError, grpc.RpcError) as exc:
+        except Exception as exc:
             if not unacknowledged:
                 raise
             sent_to = project_id or (choice.project_id if choice is not None else None)
             raise SubmissionNotAcknowledgedError(
-                f"The Controller did not acknowledge the submission after "
-                f"{SUBMIT_RETRIES + 1} tries. It may have accepted it: call this error's "
-                "recover(), which resends the same request under the same key, never "
-                "submit again under a new key.",
+                "The Controller did not acknowledge the submission, and an earlier "
+                f"send may have been accepted (last error: {exc}). Call this error's "
+                "recover(), which resends the same request under the same key, or "
+                f"nest.Execution.find({key!r}); never submit again under a new key.",
                 idempotency_key=key,
                 project_id=sent_to,
-                recover=lambda: _send_submission(config, request, key, sent_to),
+                recover=lambda: _send_submission(config, request, key, sent_to, ambiguous=True),
             ) from exc
     logger.info(
         "Detached execution accepted execution_id=%s state=%s acknowledgement=%s",
@@ -367,11 +385,11 @@ class Execution:
     def find(cls, idempotency_key: str, *, project_id: str | None = None) -> Execution | None:
         """
         The execution you submitted under `idempotency_key`, or `None` if the
-        Controller has none it admitted. A `None` does not prove the call never
-        reached the Controller: to make sure it runs exactly once, submit it again
-        under the same key ([`remote.RemoteFunction.submit_with_key`]), which
-        answers an accepted execution, continues one that was never admitted, or
-        admits it now.
+        Controller has none it admitted. This is the primary recovery after a crash:
+        it does not depend on the call's bytes. Only when it returns `None`, submit
+        again under the same key ([`remote.RemoteFunction.submit_with_key`]); that
+        works only if the call serializes to identical bytes, and an
+        `idempotency_conflict` there does not mean nothing was accepted.
 
         Args:
             idempotency_key (`str`): The key it was submitted with, such as one

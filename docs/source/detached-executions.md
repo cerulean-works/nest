@@ -63,25 +63,40 @@ other Controller refuses `.submit()` with `FAILED_PRECONDITION`
 | `job.result(timeout=None)` | Waits, then returns the function's value, or raises (below). |
 | `job.cancel()` | Asks the Controller to cancel it. Safe to repeat. |
 | `nest.Execution.attach(id)` | A handle for an existing ID, such as one printed by another process. |
-| `nest.Execution.find(key)` | The execution you submitted and the Controller admitted under an idempotency key in the Project, or `None`. Look-up only. |
+| `nest.Execution.find(key)` | The execution you submitted and the Controller admitted under an idempotency key in the Project, or `None`. The primary recovery after a crash. |
 | `fn.submit_with_key(key, ...)` | `.submit()` under a key you choose and keep, 1 to 200 printable ASCII characters. Submitting again under it, even from a new process, returns the same execution. |
 
 ### Surviving a crash
 
 To make sure a call runs once even if your own process dies mid-submission, give
-it a stable key derived from your work, such as `"train-2026-12-01-seed-3"`, and
-in a new process submit it again under the same key:
+it a stable key derived from your work, such as `"train-2026-12-01-seed-3"`:
 
 ```python
 job = train.submit_with_key("train-2026-12-01-seed-3", seed=3)
-# After a crash, in a new process, this returns the same execution if it was
-# accepted, and submits it once if it was not:
-job = train.submit_with_key("train-2026-12-01-seed-3", seed=3)
 ```
 
-`nest.Execution.find(key)` only looks: it returns the execution the Controller
-admitted under the key, or `None`. `None` does not prove the call never arrived,
-so recover with `submit_with_key`, not by submitting under a new key.
+After a crash, in a new process:
+
+1. Look it up first. `nest.Execution.find(key)` returns the execution the
+   Controller admitted under the key, whatever your code looks like now.
+2. Only if that returns `None`, submit again under the same key. This works only
+   if the call serializes to the same bytes as before (the same code and
+   arguments; some objects, such as sets of strings, can pickle differently in a
+   new interpreter). If it does not, the Controller refuses with
+   `idempotency_conflict`. That refusal does **not** mean the original was lost:
+   look it up again, or ask an operator. Never resubmit under a new key.
+
+```python
+job = nest.Execution.find("train-2026-12-01-seed-3") or train.submit_with_key(
+    "train-2026-12-01-seed-3", seed=3
+)
+```
+
+Within one process, `SubmissionNotAcknowledgedError.recover()` resends the
+original bytes, so it is not affected. Once any send may have been accepted,
+`.submit()` keeps the key and raises `SubmissionNotAcknowledgedError` even if a
+later resend is refused, for example by a rate limit or an expired sign-in: a
+refusal of a resend does not disprove the first acceptance.
 
 A key belongs to you and the Project. Reusing it for a different call is refused
 with `idempotency_conflict` and submits nothing.

@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from .client import execute_remote
-from .execution import Execution, submit_remote
+from .execution import Execution, submit_call
 
 
 @dataclass(frozen=True)
@@ -138,9 +138,9 @@ class RemoteFunction:
                 every automatic resend; the Controller may have accepted it. Recover
                 it with the error's `recover()`, never by submitting again.
         """
-        return submit_remote(self.func, self.resources, self.project, *args, **kwargs)
+        return submit_call(self.func, self.resources, self.project, args, kwargs)
 
-    def submit_with_key(self, idempotency_key: str, *args: Any, **kwargs: Any) -> Execution:
+    def submit_with_key(self, idempotency_key: str, /, *args: Any, **kwargs: Any) -> Execution:
         """
         [`remote.RemoteFunction.submit`] under an idempotency key you choose and
         keep, such as one derived from your own job name. Submitting the same call
@@ -150,7 +150,8 @@ class RemoteFunction:
 
         Args:
             idempotency_key (`str`): 1 to 200 printable ASCII characters, unique
-                per call you mean to run once in the Project.
+                per call you mean to run once in the Project. Positional only, so a
+                keyword argument of the wrapped function with that name reaches it.
             *args, **kwargs: Passed to the wrapped function.
 
         Raises:
@@ -158,13 +159,8 @@ class RemoteFunction:
             [`errors.SubmissionNotAcknowledgedError`]: If no reply arrived; recover
                 it with its `recover()`.
         """
-        return submit_remote(
-            self.func,
-            self.resources,
-            self.project,
-            *args,
-            idempotency_key=idempotency_key,
-            **kwargs,
+        return submit_call(
+            self.func, self.resources, self.project, args, kwargs, idempotency_key=idempotency_key
         )
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:

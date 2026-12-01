@@ -40,6 +40,9 @@ class ScriptedController(execution_pb2_grpc.ExecutionServiceServicer):
         self.result = cloudpickle.dumps(42)
         self.cancels = 0
         self.drop_before_accept = 0
+        self.refuse_next = []
+        self.refuse_repeat = []
+        self.lose_reply_first = 0
         self.accepted = {}
         self.lookups = []
 
@@ -50,7 +53,16 @@ class ScriptedController(execution_pb2_grpc.ExecutionServiceServicer):
         if self.drop_before_accept:
             self.drop_before_accept -= 1
             context.abort(grpc.StatusCode.UNAVAILABLE, "never reached the Controller")
+        if self.refuse_next:
+            code = self.refuse_next.pop(0)
+            context.abort(code, "refused before the Controller looked at the key")
+        if key in self.accepted and self.refuse_repeat:
+            code = self.refuse_repeat.pop(0)
+            context.abort(code, "a resend refused before the Controller looked at the key")
         self.accepted.setdefault(key, EXECUTION_ID)
+        if self.lose_reply_first:
+            self.lose_reply_first -= 1
+            context.abort(grpc.StatusCode.DEADLINE_EXCEEDED, "reply lost after acceptance")
         if self.unavailable_first:
             self.unavailable_first -= 1
             context.abort(grpc.StatusCode.UNAVAILABLE, "reply lost")
@@ -226,3 +238,50 @@ def test_find_is_scoped_to_the_project_and_misses_cleanly(controller):
         Execution.find("has space")
     with pytest.raises(ValueError):
         double.submit_with_key("", 1)
+
+
+@pytest.mark.parametrize(
+    "refusal", [grpc.StatusCode.RESOURCE_EXHAUSTED, grpc.StatusCode.PERMISSION_DENIED]
+)
+def test_a_later_refusal_never_erases_an_earlier_ambiguous_acceptance(controller, refusal):
+    # The first send is accepted but its reply is lost; the resend is refused
+    # before the key is looked at (a gateway rate limit, an expired sign-in).
+    controller.lose_reply_first = 1
+    controller.refuse_repeat = [refusal]
+    with pytest.raises(SubmissionNotAcknowledgedError) as caught:
+        double.submit(1)
+    key = caught.value.idempotency_key
+    assert set(controller.accepted) == {key}
+    # A refused recover() still keeps the uncertainty and the key.
+    controller.refuse_repeat = [grpc.StatusCode.RESOURCE_EXHAUSTED]
+    with pytest.raises(SubmissionNotAcknowledgedError) as again:
+        caught.value.recover()
+    assert again.value.idempotency_key == key
+    recovered = again.value.recover()
+    assert recovered.id == EXECUTION_ID
+    assert {k for k, _ in controller.submissions} == {key}
+    assert set(controller.accepted) == {key}
+
+
+def test_a_refusal_with_no_earlier_ambiguity_is_raised_as_is(controller):
+    controller.refuse_next = [grpc.StatusCode.RESOURCE_EXHAUSTED]
+    with pytest.raises(grpc.RpcError) as caught:
+        double.submit(1)
+    assert not isinstance(caught.value, SubmissionNotAcknowledgedError)
+    assert controller.accepted == {}
+
+
+def test_an_argument_named_idempotency_key_reaches_the_function(controller):
+    @nest.remote()
+    def charge(order, idempotency_key=None):
+        return order, idempotency_key
+
+    charge.submit("o1", idempotency_key="pay-123")
+    charge.submit_with_key("nest-key", "o2", idempotency_key="pay-456")
+    calls = [cloudpickle.loads(p) for _, p in controller.submissions]
+    assert [kwargs for _, _, kwargs in calls] == [
+        {"idempotency_key": "pay-123"},
+        {"idempotency_key": "pay-456"},
+    ]
+    assert controller.submissions[1][0] == "nest-key"
+    assert controller.submissions[0][0].startswith("nest-submit-")
