@@ -8,6 +8,7 @@ import math
 import re
 from collections.abc import Generator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Self
 from urllib.parse import parse_qsl, urlsplit
 
@@ -23,6 +24,33 @@ logger = get_logger("nest.db")
 
 UNENCRYPTED_SSLMODES = (None, "disable", "allow", "prefer")
 """`sslmode` values that do not guarantee an encrypted, verified connection."""
+
+
+@dataclass(frozen=True)
+class Transport:
+    """
+    How one connection reaches PostgreSQL, as the server's `pg_stat_ssl` reports it.
+
+    Attributes:
+        encrypted (`bool | None`): Whether the connection uses TLS; `None` when the
+            server's view could not be read.
+        version (`str | None`): TLS protocol version, such as `TLSv1.3`.
+        cipher (`str | None`): Cipher suite name.
+        bits (`int | None`): Cipher key length.
+    """
+
+    encrypted: bool | None
+    version: str | None = None
+    cipher: str | None = None
+    bits: int | None = None
+
+    def describe(self) -> str:
+        """`off`, `unknown`, or the protocol and cipher, for logs."""
+        if self.encrypted is None:
+            return "unknown"
+        if not self.encrypted:
+            return "off"
+        return f"{self.version}/{self.cipher}"
 
 
 class DatabaseError(RuntimeError):
@@ -149,6 +177,10 @@ class Database:
         }
         if self.config.sslmode is not None:
             settings["sslmode"] = self.config.sslmode
+        if self.config.tls_required:
+            # Never GSSAPI encryption instead of TLS (the configuration allows only
+            # `disable` in the URL, so this never contradicts it).
+            settings["gssencmode"] = "disable"
         settings.update(self._ssl_files)
         if self._password is not None:
             settings["password"] = self._password
@@ -197,9 +229,62 @@ class Database:
             [`db.DatabaseError`]: If the connection fails.
         """
         try:
-            return psycopg.connect(self.conninfo(), autocommit=autocommit)
+            conn = psycopg.connect(self.conninfo(), autocommit=autocommit)
         except psycopg.Error as exc:
             raise self._error("connect to", exc) from None
+        if self.config.tls_required:
+            try:
+                self.transport(conn)
+                if not autocommit:
+                    conn.rollback()
+            except BaseException:
+                conn.close()
+                raise
+        return conn
+
+    def transport(self, conn: psycopg.Connection) -> Transport:
+        """
+        Reports how `conn` reaches the server, from the server's own `pg_stat_ssl`.
+
+        It is the evidence that a connection is encrypted, rather than the client's
+        settings. Nothing in the result is secret.
+
+        Raises:
+            [`db.DatabaseError`]: With `NEST_DATABASE_TLS_REQUIRED=true`, if the
+                connection is not encrypted or its state cannot be read.
+        """
+        try:
+            row = conn.execute(
+                "SELECT ssl, version, cipher, bits FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
+            ).fetchone()
+        except psycopg.Error as exc:
+            if self.config.tls_required:
+                raise self._error("check the TLS state of the connection to", exc) from None
+            return Transport(encrypted=None)
+        transport = (
+            Transport(encrypted=bool(row[0]), version=row[1], cipher=row[2], bits=row[3])
+            if row is not None
+            else Transport(encrypted=None)
+        )
+        if self.config.tls_required and not conn.pgconn.ssl_in_use:
+            # libpq's own view (PQsslInUse), checked alongside the server's.
+            raise DatabaseError(
+                f"The connection to PostgreSQL at {self.describe()} does not use TLS "
+                "(libpq), but NEST_DATABASE_TLS_REQUIRED=true; refusing to use it"
+            )
+        if self.config.tls_required and not transport.encrypted:
+            raise DatabaseError(
+                f"The connection to PostgreSQL at {self.describe()} is not encrypted "
+                "(pg_stat_ssl), but NEST_DATABASE_TLS_REQUIRED=true; refusing to use it. "
+                "Check that the server has TLS enabled and that NEST_DATABASE_URL names "
+                "it by a TCP host name"
+            )
+        return transport
+
+    def _require_tls(self, conn: psycopg.Connection) -> None:
+        """Checks each new pooled connection, as `connect` does, and leaves it idle."""
+        self.transport(conn)
+        conn.rollback()
 
     def warn_if_unencrypted(self) -> None:
         """Logs a warning when a remote database connection may be unencrypted."""
@@ -228,7 +313,7 @@ class Database:
         if self._pool is not None:
             return
         with self.connect() as probe:
-            probe.execute("SELECT 1")
+            transport = self.transport(probe)
         self.warn_if_unencrypted()
         pool_logger = logging.getLogger("psycopg.pool")
         added_filter = self._pool_filter not in pool_logger.filters
@@ -242,6 +327,7 @@ class Database:
                 max_size=self.config.pool_max_size,
                 timeout=self.config.pool_timeout,
                 check=ConnectionPool.check_connection,
+                configure=self._require_tls if self.config.tls_required else None,
                 name="nest",
                 open=False,
             )
@@ -258,9 +344,11 @@ class Database:
             raise
         self._pool = pool
         logger.info(
-            "Database connected url=%s sslmode=%s pool_min=%s pool_max=%s",
+            "Database connected url=%s sslmode=%s tls=%s tls_required=%s pool_min=%s pool_max=%s",
             self.describe(),
             self.config.effective_sslmode or "prefer",
+            transport.describe(),
+            str(self.config.tls_required).lower(),
             self.config.pool_min_size,
             self.config.pool_max_size,
         )
