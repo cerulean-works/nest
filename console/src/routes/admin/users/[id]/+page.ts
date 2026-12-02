@@ -8,7 +8,7 @@ export const load: PageLoad = async ({ fetch, parent, params }) => {
 	if (!(await isAdmin(parent))) return { user: null };
 	const id = params.id;
 	const read = (by: string) =>
-		get<{ events: AuditEvent[] }>(`/api/admin/audit?${by}=${id}&limit=50`, fetch).then(
+		get<{ events: AuditEvent[] }>(`/api/admin/audit?${by}=${id}&changes=true&limit=50`, fetch).then(
 			(r) => r.events,
 			() => null
 		);

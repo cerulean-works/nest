@@ -13,9 +13,10 @@ export const load: PageLoad = async ({ fetch, parent, params }) => {
 		get<{ platforms: Platform[] }>('/api/admin/platforms', fetch).catch(() => ({
 			platforms: [] as Platform[]
 		})),
-		get<{ events: AuditEvent[] }>(`/api/admin/audit?project_id=${id}&limit=50`, fetch).catch(
-			() => null
-		)
+		get<{ events: AuditEvent[] }>(
+			`/api/admin/audit?project_id=${id}&changes=true&limit=50`,
+			fetch
+		).catch(() => null)
 	]);
 	const known: Record<string, string> = {};
 	for (const m of access.members ?? []) known[m.user_id] = nameOf(m);
