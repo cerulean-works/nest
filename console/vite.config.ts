@@ -9,6 +9,8 @@ import { sveltekit } from '@sveltejs/kit/vite';
 const OUT = '../src/nest/auth/console_assets/app';
 
 export default defineConfig({
+	// Every asset as a file: the CSP admits images from 'self' only, never a data: URL.
+	build: { assetsInlineLimit: 0 },
 	plugins: [
 		tailwindcss(),
 		sveltekit({

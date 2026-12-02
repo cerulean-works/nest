@@ -10,7 +10,7 @@
 	import { page } from '$app/state';
 	import { RETURN_KEY, SHELL, signOut } from '#lib/api.ts';
 	import HintLayer from '#lib/components/HintLayer.svelte';
-	import NestMark from '#lib/components/NestMark.svelte';
+	import Mark from '#lib/components/Mark.svelte';
 	import Notes from '#lib/components/Notes.svelte';
 	import CommandMenu from '#lib/components/shell/CommandMenu.svelte';
 	import ResizeHandle from '#lib/components/ResizeHandle.svelte';
@@ -228,7 +228,7 @@
 					href={resolve('/')}
 					class="flex items-center gap-2 rounded-md outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
 				>
-					<NestMark class="size-4 rounded-[4px]" />
+					<Mark class="size-4" />
 					<span class="text-[16px] font-semibold tracking-[-0.015em]">Nest</span>
 				</a>
 			</header>

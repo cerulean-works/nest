@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { LOGIN_URL, RETURN_KEY } from '#lib/api.ts';
-	import NestMark from '#lib/components/NestMark.svelte';
+	import Mark from '#lib/components/Mark.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 
 	interface Props {
@@ -31,7 +31,7 @@
 	<div
 		class="w-full max-w-90 rounded-2xl bg-background px-8 pt-10 pb-8 shadow-[0_1px_2px_rgb(0_0_0/0.06),0_16px_48px_-12px_rgb(0_0_0/0.18)] ring-1 ring-foreground/8"
 	>
-		<div class="flex justify-center"><NestMark class="size-8" /></div>
+		<div class="flex justify-center"><Mark class="size-8" /></div>
 		<h1 class="mt-5 text-center text-[22px] leading-7 font-medium tracking-[-0.015em] text-balance">
 			{title}
 		</h1>

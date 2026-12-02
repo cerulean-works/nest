@@ -219,15 +219,16 @@ class ConsoleHTTPTests(_ConsoleBase):
             self.assertEqual(raw.read(), built.joinpath(fonts[0]).read_bytes())
         status, headers, _ = self.request("GET", "/console/_app/version.json")
         self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
-        # The listener pages' stylesheet and the mark.
+        # The listener pages' stylesheet and the mark, byte for byte (the mark is a PNG).
         for name, kind in (
             ("console.css", "text/css; charset=utf-8"),
-            ("nest-mark.svg", "image/svg+xml"),
+            ("cerulean-mark.png", "image/png"),
         ):
-            status, headers, _ = self.request("GET", f"/console/{name}")
-            self.assertEqual(status, 200, name)
-            self.assertEqual(headers["Content-Type"], kind)
-            self.assertEqual(headers["Cache-Control"], "no-store")
+            with urllib.request.urlopen(f"{self.base}/console/{name}") as raw:
+                self.assertEqual(raw.status, 200, name)
+                self.assertEqual(raw.headers["Content-Type"], kind)
+                self.assertEqual(raw.headers["Cache-Control"], "no-store")
+                self.assertEqual(raw.read(), ASSETS.joinpath(name).read_bytes())
         for path in (
             "/console/index.html",
             "/console/legacy.html",
@@ -272,12 +273,10 @@ class ConsoleHTTPTests(_ConsoleBase):
         self.assertIn('href="/console/console.css"', page)
         self.assertNotIn("style=", page)
 
-    def test_the_mark_is_a_plain_drawing(self):
-        # The mark is a plain drawing: no script, link or reference to anything else.
-        mark = ASSETS.joinpath("nest-mark.svg").read_text()
-        self.assertEqual(re.findall(r"https?://[^\"]+", mark), ["http://www.w3.org/2000/svg"])
-        for forbidden in ("<script", "href", "on", "<foreignObject"):
-            self.assertNotRegex(mark, rf"{forbidden}\w*=" if forbidden == "on" else forbidden)
+    def test_the_mark_is_a_plain_image(self):
+        # The mark is a bitmap (Cerulean's disc, cropped round): nothing in it can run or load.
+        mark = ASSETS.joinpath("cerulean-mark.png").read_bytes()
+        self.assertTrue(mark.startswith(b"\x89PNG\r\n\x1a\n"))
 
     def test_console_holds_no_secret_and_talks_only_to_its_listener(self):
         user = self.user("someone")

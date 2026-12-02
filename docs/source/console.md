@@ -193,7 +193,7 @@ policy in the server's answer, never from the click alone.
 ```text
 browser ──HTTPS──▶ TLS reverse proxy ──HTTP──▶ Controller auth listener (NEST_AUTH_HTTP_BIND)
                                                 ├─ GET /console, /console/_app/* (the built app)
-                                                ├─ GET /console/console.css, nest-mark.svg (listener pages)
+                                                ├─ GET /console/console.css, cerulean-mark.png (listener pages)
                                                 ├─ /auth/google/login, callback, /auth/session*
                                                 └─ /api/projects, /api/invitations, /api/connect, /api/admin (G03)
 ```

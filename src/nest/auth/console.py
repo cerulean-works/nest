@@ -14,7 +14,7 @@ answered by the server.
 | `GET /console` | The Console page |
 | `GET /console/_app/...` | Its script, stylesheet and fonts (hashed, cached for good) |
 | `GET /console/console.css` | The listener pages' stylesheet |
-| `GET /console/nest-mark.svg` | The Nest mark |
+| `GET /console/cerulean-mark.png` | The mark (Cerulean's, until Nest has its own) |
 | `GET /api/connect` | Connection profiles and the caller's Project eligibility (G02c) |
 
 Its Content Security Policy admits only the listener's own scripts, stylesheets, fonts and
@@ -69,7 +69,7 @@ CONSOLE_INDEX_PATHS = (CONSOLE_PATH, CONSOLE_PATH + "/")
 
 CONSOLE_ASSETS = {
     "console.css": "text/css; charset=utf-8",
-    "nest-mark.svg": "image/svg+xml",
+    "cerulean-mark.png": "image/png",
 }
 """The listener pages' static files under `CONSOLE_PATH/` (their stylesheet and the mark), with
 their content types."""

@@ -16,7 +16,7 @@
 	import { page } from '$app/state';
 	import type { Shell } from '#lib/api.ts';
 	import Keys from '#lib/components/Keys.svelte';
-	import NestMark from '#lib/components/NestMark.svelte';
+	import Mark from '#lib/components/Mark.svelte';
 	import AccountMenu from '#lib/components/shell/AccountMenu.svelte';
 	import SidebarToggleIcon from '#lib/components/shell/SidebarToggleIcon.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
@@ -101,7 +101,7 @@
 			href={resolve('/')}
 			class="flex h-7 min-w-0 flex-1 items-center gap-2 rounded-md px-1 outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
 		>
-			<NestMark class="mx-1 size-4 rounded-[4px]" />
+			<Mark class="mx-1 size-4" />
 			<span class="text-[16px] font-semibold tracking-[-0.015em]">Nest</span>
 		</a>
 		{#if oncollapse}

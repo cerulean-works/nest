@@ -271,7 +271,7 @@ def _frame(title: str, body: str, *, root: str = "") -> str:
         f'<link rel="stylesheet" href="{CONSOLE_PATH}/console.css"></head>'
         '<body class="page"><header class="page-bar">'
         f'<a class="brand" href="{CONSOLE_PATH}">'
-        f'<img class="brand-mark" src="{CONSOLE_PATH}/nest-mark.svg" alt="" width="28" height="28">'
+        f'<img class="brand-mark" src="{CONSOLE_PATH}/cerulean-mark.png" alt="" width="28" height="28">'
         '<span class="brand-name">Nest</span></a></header>'
         '<main class="page-main"><div class="card page-card">'
         f"<h1>{title}</h1>{body}</div>"
