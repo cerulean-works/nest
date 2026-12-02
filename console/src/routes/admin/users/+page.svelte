@@ -22,6 +22,8 @@
 	let applied = $state('');
 	/** Bumped by each search: a page of an earlier listing is dropped when it lands. */
 	let generation = 0;
+	/** The newest request: only its answer, error or end may change the page. */
+	let latest = 0;
 	let pending = $state(false);
 	let error = $state<string | null>(null);
 	const listing = $derived(shown ?? data.first);
@@ -30,15 +32,17 @@
 		const params = ['limit=50'];
 		if (text) params.push(`q=${q(text)}`);
 		if (after) params.push(`after=${q(after)}`);
+		const id = ++latest;
 		pending = true;
 		error = null;
 		try {
-			return await get<Listing>(`/api/admin/users?${params.join('&')}`);
+			const page = await get<Listing>(`/api/admin/users?${params.join('&')}`);
+			return id === latest ? page : null;
 		} catch (failure) {
-			if (!revoked(failure)) error = describe(failure);
+			if (!revoked(failure) && id === latest) error = describe(failure);
 			return null;
 		} finally {
-			pending = false;
+			if (id === latest) pending = false;
 		}
 	}
 

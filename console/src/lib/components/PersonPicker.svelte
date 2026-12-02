@@ -45,12 +45,20 @@
 		if (term.length < 2) return;
 		timer = setTimeout(async () => {
 			try {
-				const page = await get<{ users: DirectoryUser[]; next_after: string | null }>(
-					`/api/admin/users?limit=25&q=${q(term)}`
-				);
-				if (mine !== asked) return;
-				found = page.users.filter((u) => u.status === 'active');
-				more = !!page.next_after;
+				// Disabled people can't own a Project: read on past them, a few pages at most.
+				const eligible: DirectoryUser[] = [];
+				let after: string | null = null;
+				for (let pages = 0; pages < 4 && eligible.length < 10; pages++) {
+					const page: { users: DirectoryUser[]; next_after: string | null } = await get(
+						`/api/admin/users?limit=25&q=${q(term)}${after ? `&after=${q(after)}` : ''}`
+					);
+					if (mine !== asked) return;
+					eligible.push(...page.users.filter((u) => u.status === 'active'));
+					after = page.next_after;
+					if (!after) break;
+				}
+				found = eligible;
+				more = !!after;
 				searched = term;
 				active = 0;
 				open = true;

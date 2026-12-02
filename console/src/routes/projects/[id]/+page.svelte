@@ -86,7 +86,8 @@
 				cause instanceof ApiError &&
 				(cause.code === 'no_account_for_email' || cause.code === 'invalid_request')
 			)
-				unknown = address;
+				// Only while the field still holds that address: an edit since makes it stale.
+				unknown = email.trim() === address ? address : null;
 			else addError = (failure as Error).message;
 		} finally {
 			adding = false;
@@ -94,7 +95,8 @@
 	}
 
 	async function inviteInstead() {
-		if (!unknown) return;
+		// The offer is for the address it was made for, never a different one typed since.
+		if (!unknown || unknown !== email.trim()) return;
 		const address = unknown;
 		adding = true;
 		addError = null;
@@ -220,6 +222,7 @@
 								spellcheck="false"
 								placeholder="ada@example.org"
 								bind:value={email}
+								oninput={() => (unknown = null)}
 							/>
 						</div>
 						<div class="grid gap-1.5">

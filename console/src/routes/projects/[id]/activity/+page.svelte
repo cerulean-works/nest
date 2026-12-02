@@ -39,7 +39,9 @@
 		ownership_transferred: 'Ownership transferred',
 		project_renamed: 'Project renamed'
 	};
-	const who = (id: string | null) => (id ? names.get(id) || 'Former member' : '—');
+	// Someone no longer a member: the start of their ID tells former members apart.
+	const who = (id: string | null) =>
+		id ? names.get(id) || `Former member (${id.slice(0, 8)})` : '—';
 
 	const COLUMNS: Column[] = [
 		{ id: 'when', label: 'When' },
