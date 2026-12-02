@@ -99,7 +99,7 @@
 			columns={COLUMNS}
 			rows={listing.users}
 			key={(u) => u.id}
-			label={term ? `Users matching ${term}` : 'Users'}
+			label={applied ? `Users matching ${applied}` : 'Users'}
 		>
 			{#snippet cell(u, id)}
 				{#if id === 'name'}
@@ -117,7 +117,7 @@
 				{/if}
 			{/snippet}
 			{#snippet empty()}
-				{term ? `Nobody matches “${term}”.` : 'Nobody has signed in yet.'}
+				{applied ? `Nobody matches “${applied}”.` : 'Nobody has signed in yet.'}
 			{/snippet}
 			{#snippet footer()}
 				{#if listing.next_after}

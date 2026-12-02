@@ -110,7 +110,7 @@
 			columns={COLUMNS}
 			rows={listing.projects}
 			key={(p) => p.id}
-			label={term ? `Projects matching ${term}` : 'All projects'}
+			label={applied ? `Projects matching ${applied}` : 'All projects'}
 		>
 			{#snippet cell(p, id)}
 				{#if id === 'name'}
@@ -133,8 +133,8 @@
 				{/if}
 			{/snippet}
 			{#snippet empty()}
-				{#if term}
-					No project matches “{term}”.
+				{#if applied}
+					No project matches “{applied}”.
 				{:else}
 					No projects yet. <a class="text-link hover:underline" href={resolve('/admin/new')}
 						>Create the first one</a
