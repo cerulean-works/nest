@@ -18,6 +18,8 @@
 
 	let shown = $state<Listing | null>(null);
 	let term = $state('');
+	/** Bumped by each search: a page of an earlier listing is dropped when it lands. */
+	let generation = 0;
 	let pending = $state(false);
 	let error = $state<string | null>(null);
 	const listing = $derived(shown ?? data.first);
@@ -39,6 +41,7 @@
 	}
 
 	async function search(text: string) {
+		generation += 1;
 		// One letter matches nearly everyone, and the server asks for two.
 		const wanted = text.length === 1 ? '' : text;
 		term = wanted;
@@ -47,10 +50,17 @@
 	}
 
 	async function more() {
-		if (!listing?.next_after) return;
-		const page = await fetchPage(term, listing.next_after);
-		if (page && listing)
-			shown = { users: [...listing.users, ...page.users], next_after: page.next_after };
+		const from = listing;
+		if (!from?.next_after) return;
+		const mine = generation;
+		const page = await fetchPage(term, from.next_after);
+		// Another search, or another Load more, since: this page belongs to a listing that's gone.
+		if (!page || mine !== generation || listing !== from) return;
+		const seen = new Set(from.users.map((x) => x.id));
+		shown = {
+			users: [...from.users, ...page.users.filter((x) => !seen.has(x.id))],
+			next_after: page.next_after
+		};
 	}
 
 	const COLUMNS: Column[] = [

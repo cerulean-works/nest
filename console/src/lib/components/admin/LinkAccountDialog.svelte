@@ -12,28 +12,34 @@
 		projectName: string;
 		/** The Platforms granted to the Project: an account can be linked only on one of them. */
 		platforms: Platform[];
-		/** No default account yet: the new link becomes it unless unticked. */
-		needsDefault: boolean;
+		/** IDs of the Platforms that already have a default account: on the others, the new link
+		 * becomes the default unless unticked. A default is per Platform. */
+		defaults: string[];
 	}
 
-	let { open = $bindable(), projectId, projectName, platforms, needsDefault }: Props = $props();
+	let { open = $bindable(), projectId, projectName, platforms, defaults }: Props = $props();
 
 	const SELECT =
 		'h-8 rounded-md border border-input bg-transparent px-2 text-[13px] outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50';
 
 	let platform = $state('');
 	let account = $state('');
-	let makeDefault = $state(true);
 	/** The chosen Platform's accounts; null while loading or when they can't be listed. */
 	let accounts = $state<SlurmAccount[] | null>(null);
 	let loading = $state(false);
 
+	// Opening starts on a Platform still without a default, if any: the one setup most needs.
+	let wasOpen = false;
 	$effect(() => {
-		if (open) {
-			platform = platforms[0]?.slug ?? '';
-			makeDefault = needsDefault;
-		}
+		if (open && !wasOpen)
+			platform = (platforms.find((p) => !defaults.includes(p.id)) ?? platforms[0])?.slug ?? '';
+		wasOpen = open;
 	});
+
+	const chosen = $derived(platforms.find((p) => p.slug === platform));
+	const needsDefault = $derived(!!chosen && !defaults.includes(chosen.id));
+	// Follows the chosen Platform (ticked where it has no default yet) until the admin changes it.
+	let makeDefault = $derived(needsDefault);
 
 	// The chosen Platform's registered accounts, for the picker.
 	$effect(() => {
@@ -56,7 +62,7 @@
 		return () => (live = false);
 	});
 
-	const where = $derived(platforms.find((p) => p.slug === platform)?.display_name ?? platform);
+	const where = $derived(chosen?.display_name ?? platform);
 </script>
 
 <ActionDialog

@@ -43,7 +43,12 @@ export function listKeys(): Attachment<HTMLElement> {
 				e.preventDefault();
 				cursor = Math.max(0, Math.min(list.length - 1, cursor < 0 ? 0 : cursor + (down ? 1 : -1)));
 				mark(list);
-			} else if (cursor >= 0 && e.key === 'Enter') {
+			} else if (
+				cursor >= 0 &&
+				e.key === 'Enter' &&
+				// A focused control (a row's Decline, a link) answers Enter itself.
+				!(e.target instanceof Element && e.target.closest('a[href], button, [role="button"]'))
+			) {
 				e.preventDefault();
 				list[cursor]?.querySelector<HTMLElement>('a[href], button')?.click();
 			} else if (cursor >= 0 && e.key === 'Escape') {

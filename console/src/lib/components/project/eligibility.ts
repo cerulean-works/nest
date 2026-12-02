@@ -1,3 +1,4 @@
+import { list } from '#lib/components/admin/admin.ts';
 import type { Connect } from '#lib/types.ts';
 
 export interface Eligibility {
@@ -30,5 +31,5 @@ export function status(e: Eligibility): { tone: 'ok' | 'warn' | 'plain'; text: s
 	if (!e.known) return { tone: 'plain', text: 'Not reported' };
 	if (e.eligible) return { tone: 'ok', text: 'Can run here' };
 	const needs = e.reasons.map((r) => NEED[r] ?? 'a requirement');
-	return { tone: 'warn', text: needs.length ? `Needs ${needs.join(', ')}` : 'Can’t run yet' };
+	return { tone: 'warn', text: needs.length ? `Needs ${list(needs)}` : 'Can’t run yet' };
 }

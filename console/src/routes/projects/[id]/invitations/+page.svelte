@@ -34,7 +34,10 @@
 	const path = $derived(`/api/projects/${q(data.id)}`);
 
 	// The one secret the server shows once, whichever form made it.
-	let shown = $state<{ label: string; link: string; lead?: string } | null>(null);
+	// Kept with the Project it was made for: the page is reused when another Project's opens, and a
+	// request still in flight must not show its link there.
+	let made = $state<{ id: string; label: string; link: string; lead?: string } | null>(null);
+	const shown = $derived(made?.id === data.id ? made : null);
 
 	// Email invitations.
 	let email = $state('');
@@ -44,6 +47,7 @@
 	let inviteError = $state<string | null>(null);
 
 	async function invite(ev: SubmitEvent) {
+		const forId = data.id;
 		ev.preventDefault();
 		const address = email.trim();
 		inviting = true;
@@ -58,7 +62,8 @@
 					}),
 				(r) => (r.emailed ? 'Invitation sent.' : 'Invitation created.')
 			);
-			shown = {
+			made = {
+				id: forId,
 				label: 'Invitation link',
 				link: r.link,
 				lead: r.emailed ? `Invitation emailed to ${address}.` : `Invitation created for ${address}.`
@@ -72,12 +77,18 @@
 	}
 
 	async function resend(i: ProjectInvitation) {
+		const forId = data.id;
 		try {
 			const r = await change(
 				() => post<{ link: string; emailed: boolean }>(`${path}/invitations/${i.id}/resend`),
 				'Invitation renewed.'
 			);
-			shown = { label: 'New invitation link', link: r.link, lead: `Renewed for ${i.email}.` };
+			made = {
+				id: forId,
+				label: 'New invitation link',
+				link: r.link,
+				lead: `Renewed for ${i.email}.`
+			};
 		} catch (failure) {
 			inviteError = (failure as Error).message;
 		}
@@ -93,6 +104,7 @@
 	let linkError = $state<string | null>(null);
 
 	async function createLink(ev: SubmitEvent) {
+		const forId = data.id;
 		ev.preventDefault();
 		creating = true;
 		linkError = null;
@@ -105,7 +117,7 @@
 					}),
 				'Invite Link created.'
 			);
-			shown = { label: 'Invite Link', link: r.link };
+			made = { id: forId, label: 'Invite Link', link: r.link };
 		} catch (failure) {
 			linkError = (failure as Error).message;
 		} finally {

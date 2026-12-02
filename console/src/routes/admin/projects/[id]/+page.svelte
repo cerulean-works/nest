@@ -304,7 +304,7 @@
 		projectId={project.id}
 		projectName={project.name}
 		platforms={access.platforms}
-		needsDefault={!access.accounts.some((l) => l.is_default)}
+		defaults={access.accounts.filter((l) => l.is_default).map((l) => l.platform_id)}
 	/>
 	<ApproveProviderDialog
 		bind:open={approving}

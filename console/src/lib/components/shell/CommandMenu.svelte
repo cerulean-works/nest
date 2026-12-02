@@ -174,12 +174,13 @@
 	let asked = 0;
 	$effect(() => {
 		const term = query.trim();
+		// Every change of the query makes earlier answers stale, a skipped search included.
+		const mine = ++asked;
 		if (!shell.admin || term.length < 2) {
 			people = [];
 			others = [];
 			return;
 		}
-		const mine = ++asked;
 		const timer = setTimeout(async () => {
 			const [u, p] = await Promise.all([
 				get<{ users: DirectoryUser[] }>(`/api/admin/users?limit=5&q=${q(term)}`).catch(() => null),
@@ -213,6 +214,16 @@
 		}))
 	]);
 
+	/**
+	 * Every word typed appears in the row's name or its keywords: plain matching, so "prot" finds
+	 * Protein folding and not Platform (a fuzzy match would take p, r, o, t in order).
+	 */
+	function filter(_value: string, search: string, keywords?: string[]): number {
+		const words = search.toLowerCase().split(/\s+/).filter(Boolean);
+		const text = (keywords ?? []).join(' ').toLowerCase();
+		return words.every((w) => text.includes(w)) ? 1 : 0;
+	}
+
 	const ITEM =
 		'flex h-8 cursor-pointer items-center gap-2 rounded-md px-2 text-[13px] outline-none data-selected:bg-muted [&_svg]:size-3.5 [&_svg]:flex-none [&_svg]:text-muted-foreground';
 </script>
@@ -224,7 +235,7 @@
 		showCloseButton={false}
 	>
 		<Dialog.Title class="sr-only">Command menu</Dialog.Title>
-		<Command.Root loop class="min-w-0">
+		<Command.Root loop class="min-w-0" {filter}>
 			<div class="flex h-11 items-center gap-2 border-b border-divider px-3.5">
 				<SearchIcon class="size-4 flex-none text-muted-foreground" aria-hidden="true" />
 				<Command.Input

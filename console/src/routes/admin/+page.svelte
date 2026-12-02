@@ -20,6 +20,8 @@
 	// The first page comes with the page; a search or "Load more" replaces or extends it here.
 	let shown = $state<Listing | null>(null);
 	let term = $state('');
+	/** Bumped by each search: a page of an earlier listing is dropped when it lands. */
+	let generation = 0;
 	let pending = $state(false);
 	let error = $state<string | null>(null);
 	const listing = $derived(shown ?? data.first);
@@ -41,16 +43,24 @@
 	}
 
 	async function search(text: string) {
+		generation += 1;
 		term = text;
 		const page = await fetchPage(text, null);
 		if (page && term === text) shown = page;
 	}
 
 	async function more() {
-		if (!listing?.next_after) return;
-		const page = await fetchPage(term, listing.next_after);
-		if (page && listing)
-			shown = { projects: [...listing.projects, ...page.projects], next_after: page.next_after };
+		const from = listing;
+		if (!from?.next_after) return;
+		const mine = generation;
+		const page = await fetchPage(term, from.next_after);
+		// Another search, or another Load more, since: this page belongs to a listing that's gone.
+		if (!page || mine !== generation || listing !== from) return;
+		const seen = new Set(from.projects.map((x) => x.id));
+		shown = {
+			projects: [...from.projects, ...page.projects.filter((x) => !seen.has(x.id))],
+			next_after: page.next_after
+		};
 	}
 
 	const COLUMNS: Column[] = [

@@ -56,7 +56,7 @@ export const REQUIREMENTS: Record<Requirement, { label: string; need: string; gl
 	},
 	platform: {
 		label: 'Platform granted',
-		need: 'a Platform',
+		need: 'a Platform grant',
 		gloss: 'The HPC system (cluster) the Project may run work on.'
 	},
 	account: {
