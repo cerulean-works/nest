@@ -15,29 +15,56 @@ use, but hiding a control changes nothing on the server.
 
 | Page | Route | Who | What |
 | --- | --- | --- | --- |
-| Sign in, account menu, sign out | `/console` | Everyone | Google sign-in; the account menu shows your name, email and Nest User ID |
-| Overview | `/console#/overview` | Any signed-in User | Your current Project, whether it can run on this Controller and why not, pending invitations, next steps |
-| Connect to a Project | `/console#/connect` | Any signed-in User | Copyable install, connection, sign-in and `nest projects use` commands for the chosen Project (G02c) |
-| Your Projects | `/console#/projects` | Any signed-in User | Searchable, filterable, paged list with role and eligibility; *Make current* |
-| Project: members | `/console#/projects/<id>` | Every role | Members by name; Owner and Admin add, change roles and remove; non-Owners leave |
+| Sign in, account menu, sign out | `/console` | Everyone | Google sign-in; the account menu shows your name and email, the theme (Light, Dark, System) and sign out |
+| Home | `/console#/` | Any signed-in User | The next steps that apply to you (invitations to answer, connecting your computer, what a Project you manage still needs), then your Projects with whether each can run here |
+| Connect | `/console#/connect` | Any signed-in User | Copyable install, connection, sign-in and `nest projects use` commands for the Project chosen on the page (G02c) |
+| Your projects | `/console#/projects` | Any signed-in User | Searchable list with a role filter, your role and whether each Project can run here |
+| Project: members | `/console#/projects/<id>` | Every role | Members by name; Owner and Admin add members by email, change roles and remove; non-Owners leave |
 | Project: invitations | `/console#/projects/<id>/invitations` | Owner, Admin | Email invitations (invite, resend, revoke) and Invite Links (create, revoke) |
 | Project: activity | `/console#/projects/<id>/activity` | Owner, Admin | Recent membership changes (Project audit) |
-| Your invitations | `/console#/invitations` | Any signed-in User | Accept or decline; join with an invitation link or Invite Link |
-| Administration: Projects, Create a Project, Users | `/console#/admin`, `#/admin/new`, `#/admin/users` | `platform_admin` | All Projects (searchable), creation with an explicit Owner found by email or in the directory, the paged user directory (G03 API) |
-| Project access | `/console#/admin/projects/<id>` | `platform_admin` | What running work still needs, Platform grants from the catalog, Slurm account links, Provider approvals and the Provider policy (G03 API) |
+| Invitations | `/console#/invitations` | Any signed-in User | Accept or decline; join with an invitation link or Invite Link |
+| Platform: All projects | `/console#/admin` | `platform_admin` | Every Project, searched on the server by name, with its Owner, member count and whether it is ready to run |
+| Platform: Create a project | `/console#/admin/new` | `platform_admin` | A name and an Owner found by searching names and email addresses |
+| Platform: a Project's setup | `/console#/admin/projects/<id>` | `platform_admin` | The *Ready to run* checklist, members, Platform grants, Slurm account links, Provider approvals and recent changes |
+| Platform: Users | `/console#/admin/users`, `#/admin/users/<id>` | `platform_admin` | The user directory, searched by name or email; a user's details, Projects and recent activity (read only) |
 
-The **Current Project** switcher in the top bar lists your Projects by name and
-role. Names several of your Projects share are told apart by the start of their ID
-(`Shared lab (3f0c1a2b)`), never by guessing. The browser remembers only the ID of
-the Project you last chose, per User, in its local storage; it is checked against
-the server's list on every page, and a Project you lost access to is replaced, with
-a notice. Changing it never changes the SDK's saved choice: that is done only by
-the commands you copy and run yourself.
+The sidebar lists Home, Invitations (with the number pending) and Connect, then
+your Projects. The Project you are viewing opens in place with its pages. Platform
+administrators also see a *Platform* section. **Cmd+K** (Ctrl+K elsewhere), or
+*Search* at the top of the sidebar, opens a command menu that finds any page, any
+of your Projects and the theme by name; for a platform administrator it also
+searches every Project and every person on the server as you type. In lists, **j**
+and **k** (then the arrow keys) move through the rows, **Enter** opens one and
+**Escape** lets go. **[** hides and shows the sidebar.
+
+Names several of your Projects share are told apart by the start of their ID
+(`Shared lab (3f0c1a2b)`), never by guessing. There is no global "current Project":
+the *Connect* page has its own Project picker, which starts on the Project you last
+opened (remembered by ID, per User, in the browser's local storage and checked
+against the server's list). Choosing a Project there never changes the SDK's saved
+choice: only the commands you copy and run yourself do that.
+
+**No page asks for a user ID.** People are chosen by name or email: a Project's
+Owner or Admin adds a member by their email address, and a platform administrator
+picks a new Project's Owner by searching. IDs appear only where they help support,
+small, with a copy button.
 
 These are left out on purpose: renaming, transferring or deleting a Project (use
-the CLI or the API), and Organizations. **Executions, usage, results, budgets and
-HPC account binding** (G01, G02b, Mode B) are later milestones: the Console has no
+the CLI or the API), changing a User's status or platform roles (operator CLI,
+`nest-db admin`), and Organizations. **Executions, usage, results, budgets and HPC
+account binding** (G01, G02b, Mode B) are later milestones: the Console has no
 navigation entry, count or placeholder data for them.
+
+## Add a member by email
+
+A Project's Owner or Admin types the person's email address and chooses a role.
+If one active Nest User has that verified address, they are added at once
+(`POST /api/projects/<id>/members` with `email`). If nobody has signed in with it,
+the server answers `404 no_account_for_email` and the page offers to send an email
+invitation instead, with the same role; the invitation link is then shown once.
+This tells a Project's managers whether an address has a Nest account, a trade-off
+accepted for this one action; everyone else learns nothing, because the role check
+comes first.
 
 ## Connect to a Project
 
@@ -100,7 +127,7 @@ checked is a UUID. No Project name, token, key or password is ever part of a
 command. The tests load each profile's settings through the SDK's own
 `load_client_config` to prove they are accepted as copied.
 
-## Privileged pages use the G03 API
+## Platform pages use the G03 API
 
 Creating a Project, the user directory, Platform grants, Slurm account links and
 Provider approvals all go through the privileged management API under `/api/admin`
@@ -108,13 +135,32 @@ Provider approvals all go through the privileged management API under `/api/admi
 another route, a direct database write or a client-side shortcut for these actions:
 
 - A server without `/api/admin` (no `AuthHTTPServer.admin`) renders the page with
-  `data-privileged-api="unavailable"`. The Console then shows no administration
-  page and no Project creation form to anyone.
+  `data-privileged-api="unavailable"`. The Console then shows no Platform section
+  and no Project creation form to anyone.
 - A server with `/api/admin` renders `available`. The Console then calls
-  `GET /api/admin/users?limit=1` and shows the Administration page only if the
-  server answers 200. The server re-checks the `platform_admin` role on every
-  request, so revoking the role takes effect on the next request. Every change asks
-  for a reason, which goes to the security audit log.
+  `GET /api/admin/users?limit=1` and shows the Platform section only if the server
+  answers 200. The server re-checks the `platform_admin` role on every request, so
+  revoking the role takes effect on the next request, and the sidebar drops the
+  section as soon as a Platform page is refused.
+
+**Create a project.** Name the Project and search for its Owner by part of their
+name or email address (`GET /api/admin/users?q=`). People appear after their first
+sign-in; when nobody matches, the page says so and gives this Console's address to
+send them, to sign in once and be found. The creator does not become a member.
+
+**A Project's setup page** starts with a *Ready to run* checklist: a Provider
+approval that is effective on this Controller, a Platform grant, and a default
+Slurm account. Each row comes from the server's `readiness`, decided by the
+Controller's own checks. Each missing item has its own button, which opens a small
+dialog: grant a Platform picked from the catalog, link a Slurm account picked from
+the granted Platform's registered accounts (made the default when there is none
+yet), or approve the Provider this Controller checks. Below are the members, the
+Platform grants, account links and Provider approvals, each with its revoke or
+unlink, and the Project's recent changes from the security audit log.
+
+**Every change asks for its own reason** in its dialog, prefilled with a short
+description you can edit, and the reason goes to the security audit log with your
+name.
 
 Being a platform admin grants no Project membership and no compute access. A
 Project's Provider approval, its Platform grant and its Slurm account link are
@@ -127,8 +173,8 @@ A Provider approval in the database is a record. Whether it lets submissions
 through depends on where the serving Controller takes approvals from
 (`NEST_PROVIDER_APPROVALS`, see [Onboard a Project](project-onboarding)). The
 admin API reports this as `policy: {source, provider, approvals_effective}`, and
-the Console shows it on every Project access page as *Approval source* and
-*Provider checked*. It labels each record with its effect on this Controller:
+the Console shows it on every Project's setup page. It labels each record with its
+effect on this Controller:
 
 | Source | Recorded approval for the Provider checked | Recorded revocation for the Provider checked |
 | --- | --- | --- |
@@ -137,16 +183,17 @@ the Console shows it on every Project access page as *Approval source* and
 | `unknown` (not reported) | Recorded only, not effective | Recorded only |
 
 A record for a Provider other than the one the Controller checks is always
-*recorded only*. When recorded approvals are not effective, the button reads
-**Record approval (not effective here)**, a notice says so, and the Console asks
-for confirmation before it records one. The message after a change comes from the
+*recorded only*. When recorded approvals are not effective, the approval dialog
+says plainly that recording one will not enable submissions on this Controller,
+and why, before you confirm. The message after a change comes from the
 policy in the server's answer, never from the click alone.
 
 ## Architecture
 
 ```text
 browser ──HTTPS──▶ TLS reverse proxy ──HTTP──▶ Controller auth listener (NEST_AUTH_HTTP_BIND)
-                                                ├─ GET /console, /console/console.{js,css}, nest-mark.svg
+                                                ├─ GET /console, /console/_app/* (the built app)
+                                                ├─ GET /console/console.css, nest-mark.svg (listener pages)
                                                 ├─ /auth/google/login, callback, /auth/session*
                                                 └─ /api/projects, /api/invitations, /api/connect, /api/admin (G03)
 ```
@@ -155,13 +202,15 @@ browser ──HTTPS──▶ TLS reverse proxy ──HTTP──▶ Controller au
   all served by the auth listener, on the origin of `NEST_GOOGLE_REDIRECT_URL`.
   The Console needs no extra origin, no extra service and no new setting. It is
   served wherever sign-in already is.
-- **No build step.** The Console is one HTML page, one script, one stylesheet and
-  one SVG mark, shipped in the `nest` package (`nest/auth/console_assets`) and so in
-  the Controller image. It loads no third-party code, font or CDN. The script
-  inserts content as text only, never as HTML. G04 kept this on purpose: the pages
-  are forms and tables over a small JSON API, a framework would add a build
-  service, pinned toolchain and supply chain for no capability the browser lacks,
-  and the restrictive CSP stays as it is.
+- **A static app, built ahead.** The Console is a SvelteKit app in `console/`
+  (Svelte 5, Tailwind 4, shadcn-svelte, on Flock's design system), built with
+  `adapter-static` into `nest/auth/console_assets/app/` and committed, so the
+  `nest` package and the Controller image need no Node at run time. Pages live in
+  the address's hash (`/console#/projects/<id>`), so the server needs no route per
+  page. The listener serves `index.html` at `/console` and only the files found in
+  the build at import under `/console/_app/`, hashed ones with `immutable`
+  caching. It loads no third-party code, font or CDN; Host Grotesk and Geist are
+  self-hosted.
 - **Sign-in.** **Sign in with Google** opens `GET /auth/google/login?next=console`.
   That route sets a short-lived `nest_console_return` cookie (HttpOnly, scoped to
   the callback path). After Google's callback, the listener answers
@@ -186,9 +235,14 @@ browser ──HTTPS──▶ TLS reverse proxy ──HTTP──▶ Controller au
 - **CORS.** None. The listener sends no `Access-Control-*` header, so another site
   can't read an answer, and a preflight gets no permission.
 - **CSP.** The Console's responses carry
-  `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self';
-  img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
-  along with `Referrer-Policy: same-origin`, `Cross-Origin-Opener-Policy:
+  `default-src 'none'; script-src 'self' <hashes>; style-src 'self';
+  style-src-attr 'unsafe-hashes' <hash>; font-src 'self'; connect-src 'self';
+  img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`.
+  The hashes admit exactly the page's two inline scripts (the theme, applied
+  before the first paint, and SvelteKit's start) and the one fixed style attribute
+  of SvelteKit's route announcer; they are computed from the committed build at
+  import, so a rebuild can't drift from the policy. Styles the app sets while it
+  runs go through the CSSOM, which the policy allows. The responses also carry `Referrer-Policy: same-origin`, `Cross-Origin-Opener-Policy:
   same-origin`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and
   `Cache-Control: no-store`. Every other route keeps its own policy:
   `default-src 'none'; frame-ancestors 'none'` for the JSON API. The sign-in
@@ -206,30 +260,46 @@ browser ──HTTPS──▶ TLS reverse proxy ──HTTP──▶ Controller au
 
 ## Design system
 
-`console.css` holds the tokens and components that every browser page uses, so
-the sign-in, CLI approval and invitation pages look and behave like the Console.
+The Console uses Flock's design system unchanged (`console/src/routes/layout.css`
+is Flock's token file), with Nest's accent: Nest blue `#8db8e4` as the wash on the
+current row. Links and focus keep Flock's blues. The shell is Flock's: a resizable
+sidebar, a 40px breadcrumb header, Light, Dark and System themes.
 
-- **Tokens.** Cream `#fcfbf6` background, ink `#172a50` text, Nest blue `#8db8e4`
-  accents and NCHC blue `#145a9a` for actions and links, plus status colors, an
-  8-point spacing scale and one radius. Every text pair meets WCAG 2.2 AA contrast;
-  a dark scheme follows `prefers-color-scheme`.
-- **Components.** `.btn` (primary, `secondary`, `danger`, `ghost`, `sm`), `.card`,
-  `.badge` (`ok`, `warn`, `bad`, `info`), `.callout`, `.field` and `.form-grid`,
-  `.table-wrap` with `table.responsive` (rows become labelled cards below 640 px),
-  `.toolbar` (search and filters), `.pager`, `.tabs`, `.steps`, `.code` (a command
-  block with its Copy button), `.facts`, `.empty`, `.skeleton` and `dialog.confirm`.
-  Identifiers use `.mono` and stay visible in details, but no common task needs one
-  copied by hand.
-- **Patterns.** One `h1` per page, focused after each navigation; a polite live
-  region for outcomes; loading skeletons, empty, denied, not-available, failure and
-  success states on every page; destructive changes go through a confirmation
-  dialog that says what changes (Escape and Cancel decline, focus returns); a
-  refused change keeps the form's input and moves focus to the message. Every
-  control has a label, focus is always visible, and the layout works from 360 px.
+- **Components.** shadcn-svelte primitives in `console/src/lib/components/ui`
+  (button, dialog, alert dialog, input, select, dropdown menu, sheet and others),
+  and the Console's own in `console/src/lib/components`: `Page`, `Section`,
+  `DataTable` (a table with j/k keys), `ActionDialog` (a change with its fields and
+  reason), `ConfirmDialog`, `PersonPicker` (search people by name or email),
+  `CopyBlock`, `CopyButton`, `Status` and `Notes` (the messages after a change).
+- **Patterns.** One title per page in the header; a polite live region for
+  outcomes; empty, denied, not-available and failure states on every page;
+  destructive changes go through a confirmation that says what changes; a refused
+  change keeps the dialog open with the server's reason in plain words. Every input
+  has a visible label and a placeholder that is an example, never an instruction to
+  paste an ID. Content is inserted as text only.
 
-When adding a page, build it from these components in `console.js` (`card`,
-`table`/`row`, `field`, `badge`, `callout`, `codeBlock`, `confirmChange`) rather than
-new styles, and never insert markup from data.
+When adding a page, build it from these components, and never insert markup from
+data.
+
+## Develop the Console
+
+```bash
+cd console
+pnpm install
+pnpm dev          # http://localhost:5173/console/
+```
+
+The dev server has no API proxy, so pages that read data show the load failure
+there. To try the Console with data, build it and use a running auth listener,
+which serves the committed build at `/console`:
+
+```bash
+pnpm check && pnpm lint && pnpm test   # types, Prettier and ESLint, unit tests
+pnpm build                             # writes src/nest/auth/console_assets/app/
+```
+
+Commit the build with the source change. CI (`.github/workflows/console.yml`)
+rebuilds it and fails when the committed files differ.
 
 ## Deploy
 
@@ -262,23 +332,22 @@ uv run pytest tests/test_console.py
 ```
 
 The browser tests sign in through the Console's own button. They then manage
-members, invitations and Invite Links as an Admin, join a Project from a second
-account, and check that a Viewer sees no management controls and that the same
-request sent from the page is refused (`403`). They also check that a revoked
+members, invitations and Invite Links as an Admin (adding a member by email, and
+falling back to an invitation for an address with no account), join a Project from
+a second account, and check that a Viewer sees no management controls and that the
+same request sent from the page is refused (`403`). They also check that a revoked
 session returns to sign-in and that an expired access token is refreshed. As a
-platform admin, they create a Project for a named Owner from the directory, grant
-a Platform, and record and revoke Provider approvals in `database`, `environment`
-and unreported policy modes. They check each label the page shows against the
-admission authority the Controller would use (`DatabaseProviderApprovals` or
+platform admin, they create a Project for an Owner found by search, work through
+the *Ready to run* checklist, and record and revoke Provider approvals in
+`database`, `environment` and unreported policy modes, checking each label against
+the admission authority the Controller would use (`DatabaseProviderApprovals` or
 `AllowedProjects`). They also revoke the admin role and then the sessions while
-the page is open. The Connect tests (`ConnectAPITests`, `ConnectBrowserTests`) check the eligibility
-reasons as each grant is added and revoked, that no account name is returned,
-profile gating (none, private, hosted pilot only on the hosted origin, the H09
-default), duplicate names, a Project named with markup and shell metacharacters,
-the exact clipboard contents, the remembered Project and its revocation, paging and
-search, and the layout at 360 px with keyboard use. They fail on any script error
-or CSP violation, and on any `POST` without the page's own `Origin`.
-`NEST_TEST_EVIDENCE_DIR` names a directory for the screenshots they take.
+the page is open. The Connect tests check the eligibility reasons as each grant is
+added and revoked, that no account name is returned, profile gating, duplicate
+names, a Project named with markup and shell metacharacters, and the exact
+clipboard contents. They fail on any script error or CSP violation, and on any
+`POST` without the page's own `Origin`. `NEST_TEST_EVIDENCE_DIR` names a directory
+for the screenshots they take.
 
 To try the Console by hand, start a Controller with a database and Google sign-in
 on `http://localhost` (see [Sign in with Google](authentication)) and open

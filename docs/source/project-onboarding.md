@@ -51,7 +51,7 @@ Give users these values; none of them is a secret:
 | --- | --- | --- |
 | Any signed-in User | Become a User at first Google sign-in (no per-user provisioning); accept invitations | Create a Project (`platform_admin_required`); use the privileged management API; grant themselves a Platform, account or Provider approval |
 | Project Owner | Everything an Admin can, plus transfer ownership and delete the Project | Grant a Platform, link a Slurm account, or approve the Project for a Provider |
-| Project Admin | Invite, add existing Users (`POST /api/projects/<id>/members`), change non-Owner roles, choose the default among granted Platforms | Assign `owner`; anything HPC-side |
+| Project Admin | Invite, add existing Users by email or ID (`POST /api/projects/<id>/members`), change non-Owner roles, choose the default among granted Platforms | Assign `owner`; anything HPC-side |
 | `platform_admin` | With a browser session, through the [privileged management API](privileged-api): create Projects with an explicit Owner, read the User directory and audit log, grant Platforms, link registered Slurm accounts, approve Projects for a Provider | Act in a Project or on the cluster by that role alone: it grants no Project role, Platform, Slurm account or UNIX identity. Register Platforms, login nodes or Slurm accounts (operator CLI only) |
 | Operator (database credentials and deployment settings) | Everything in `nest-db`, including `nest-db project create`, Provider approvals and their import, and the deployment settings | Bypass the one-Owner rule, audit triggers or soft-delete: the database enforces them for every writer |
 
@@ -65,13 +65,14 @@ protections to work around it.
 
 ## Create a Project for a User
 
-1. Ask the User to sign in once (`nest login`) and send you the User ID that
-   `nest auth status` prints as `user:`. It is not secret. Do not collect email
-   addresses or session files for this. (`nest-db admin find-user --email ...`
-   or `GET /api/admin/users?email=...` also finds a User ID, if you already have
-   the address.)
+1. Ask the User to sign in to Nest once (the Console or `nest login`). In the
+   Console, a `platform_admin` then finds them by name or email address under
+   *Platform → Create a project* and needs no ID. Do not collect session files.
+   For the operator CLI, `nest-db admin find-user --email ...`,
+   `GET /api/admin/users?q=...` or the User's own `nest auth status` (`user:`,
+   not secret) gives the User ID.
 2. Create the Project with that User as its Owner, either as a `platform_admin`
-   through `POST /api/admin/projects` (see
+   in the Console or through `POST /api/admin/projects` (see
    [Use the privileged management API](privileged-api)), or as an operator in the
    Controller's environment (Dokploy terminal of the `controller` service, or
    `docker compose exec -T controller ...`):
