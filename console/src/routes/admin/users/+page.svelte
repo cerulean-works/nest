@@ -18,6 +18,8 @@
 
 	let shown = $state<Listing | null>(null);
 	let term = $state('');
+	/** The query the listing shown was made for: Load more continues that one. */
+	let applied = $state('');
 	/** Bumped by each search: a page of an earlier listing is dropped when it lands. */
 	let generation = 0;
 	let pending = $state(false);
@@ -46,14 +48,17 @@
 		const wanted = text.length === 1 ? '' : text;
 		term = wanted;
 		const page = await fetchPage(wanted, null);
-		if (page && term === wanted) shown = page;
+		if (page && term === wanted) {
+			shown = page;
+			applied = wanted;
+		}
 	}
 
 	async function more() {
 		const from = listing;
 		if (!from?.next_after) return;
 		const mine = generation;
-		const page = await fetchPage(term, from.next_after);
+		const page = await fetchPage(applied, from.next_after);
 		// Another search, or another Load more, since: this page belongs to a listing that's gone.
 		if (!page || mine !== generation || listing !== from) return;
 		const seen = new Set(from.users.map((x) => x.id));

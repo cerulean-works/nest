@@ -3,7 +3,7 @@
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { Label } from '#lib/components/ui/label/index.js';
-	import type { Platform, SlurmAccount } from '#lib/types.ts';
+	import type { AccountLink, Platform, SlurmAccount } from '#lib/types.ts';
 	import { adminChange } from './admin.ts';
 
 	interface Props {
@@ -15,9 +15,12 @@
 		/** IDs of the Platforms that already have a default account: on the others, the new link
 		 * becomes the default unless unticked. A default is per Platform. */
 		defaults: string[];
+		/** The accounts already linked: linking one again would rewrite its settings, so they
+		 * aren't offered here (unlink first to change one). */
+		linked: AccountLink[];
 	}
 
-	let { open = $bindable(), projectId, projectName, platforms, defaults }: Props = $props();
+	let { open = $bindable(), projectId, projectName, platforms, defaults, linked }: Props = $props();
 
 	const SELECT =
 		'h-8 rounded-md border border-input bg-transparent px-2 text-[13px] outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50';
@@ -53,7 +56,9 @@
 			.then(
 				(r) => {
 					if (!live) return;
-					accounts = r.accounts.filter((a) => a.status !== 'disabled');
+					accounts = r.accounts.filter(
+						(a) => a.status !== 'disabled' && !isLinked(a.platform_id, a.account_name)
+					);
 					account = accounts[0]?.account_name ?? '';
 				},
 				() => live && (accounts = [])
@@ -63,6 +68,12 @@
 	});
 
 	const where = $derived(chosen?.display_name ?? platform);
+
+	function isLinked(platformId: string | undefined, name: string) {
+		return linked.some((l) => l.platform_id === platformId && l.account.account_name === name);
+	}
+	/** A typed account that's already linked here. */
+	const again = $derived(!!account.trim() && isLinked(chosen?.id, account.trim()));
 </script>
 
 <ActionDialog
@@ -70,7 +81,7 @@
 	title="Link a Slurm account"
 	description="The account on the Platform that {projectName}’s work is charged to. Work that names no account uses the default."
 	submit="Link account"
-	ready={!!platform && !!account.trim()}
+	ready={!!platform && !!account.trim() && !again}
 	reason="Link {account.trim() || 'a Slurm account'} on {where} to {projectName}"
 	run={(reason) =>
 		adminChange(
@@ -113,8 +124,13 @@
 				<p class="text-xs text-muted-foreground">
 					{loading
 						? 'Looking up the accounts registered on this Platform…'
-						: 'No accounts are registered on this Platform in Nest yet. Type the account name as Slurm knows it (sacctmgr).'}
+						: 'No unlinked accounts are registered on this Platform in Nest. Type the account name as Slurm knows it (sacctmgr).'}
 				</p>
+				{#if again}
+					<p class="text-[13px] text-destructive" role="alert">
+						{account.trim()} is already linked on {where}. To change it, unlink it first.
+					</p>
+				{/if}
 			{/if}
 		</div>
 		<label class="flex items-start gap-2 text-[13px]">

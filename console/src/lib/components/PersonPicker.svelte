@@ -29,22 +29,29 @@
 	/** The address to send someone who hasn't signed in yet: this Console's own. */
 	const signIn = `${location.origin}/console`;
 
+	/** More active matches than shown: ask for a narrower search. */
+	let more = $state(false);
+
 	function search() {
 		clearTimeout(timer);
+		// Each keystroke makes the shown matches and any answer on its way stale: none of them may
+		// be chosen for what's typed now.
+		const mine = ++asked;
+		found = [];
+		more = false;
+		searched = '';
+		error = null;
 		const term = text.trim();
-		if (term.length < 2) {
-			found = [];
-			searched = '';
-			return;
-		}
+		if (term.length < 2) return;
 		timer = setTimeout(async () => {
-			const mine = ++asked;
 			try {
-				const page = await get<{ users: DirectoryUser[] }>(`/api/admin/users?limit=8&q=${q(term)}`);
+				const page = await get<{ users: DirectoryUser[]; next_after: string | null }>(
+					`/api/admin/users?limit=25&q=${q(term)}`
+				);
 				if (mine !== asked) return;
 				found = page.users.filter((u) => u.status === 'active');
+				more = !!page.next_after;
 				searched = term;
-				error = null;
 				active = 0;
 				open = true;
 			} catch (failure) {
@@ -161,6 +168,11 @@
 		<p id="{id}-hint" class="text-xs text-muted-foreground">
 			Search the people who have signed in to Nest. No user ID needed.
 		</p>
+		{#if more}
+			<p class="text-xs text-muted-foreground" role="status">
+				More people match “{searched}” than are listed. Type more of their name or email.
+			</p>
+		{/if}
 		{#if error}
 			<p class="text-[13px] text-destructive" role="alert">{error}</p>
 		{:else if searched && !found.length}
