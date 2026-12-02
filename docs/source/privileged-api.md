@@ -66,8 +66,9 @@ address, informational: an address never identifies a User by itself), `status`,
 
 `q` finds without an ID, ignoring case: Users whose name or address contains it,
 Projects whose name contains it or whose ID starts with it. `%` and `_` match
-themselves. A User search needs at least two characters other than spaces (`400
-invalid_request`); an empty `q` filters nothing. Paging and order are unchanged.
+themselves. A User search needs at least two characters other than spaces and a
+Project search at least one (`400 invalid_request`); an empty `q` filters nothing.
+Paging and order are unchanged.
 
 Each listed Project and a Project's `access` also carry:
 

@@ -224,6 +224,15 @@ def _limit(limit: int) -> int:
     return limit
 
 
+def _search(search: str | None, fewest: int) -> str | None:
+    # The listings' one rule for `q`: absent filters nothing, anything else needs `fewest`
+    # characters other than spaces, so a search of only spaces is refused, not empty.
+    term = search.strip().lower() if search is not None else None
+    if term is not None and len(term.replace(" ", "")) < fewest:
+        raise ValueError(f"search needs at least {fewest} non-space characters")
+    return term
+
+
 def _reason(reason: str | None) -> str:
     return require_reason(reason)
 
@@ -329,9 +338,7 @@ class AdminService:
         limit = _limit(limit)
         cursor_id = as_uuid(after, "after") if after else None
         wanted = email.strip().lower() if email else None
-        term = search.strip().lower() if search is not None else None
-        if term is not None and len(term.replace(" ", "")) < MIN_SEARCH:
-            raise ValueError(f"search needs at least {MIN_SEARCH} characters")
+        term = _search(search, MIN_SEARCH)
         with (
             self._admin(principal, "admin.user.list", "list Users") as conn,
             transaction(self.database, conn, "list Users") as cursor,
@@ -424,11 +431,15 @@ class AdminService:
         Every Project, oldest first, whether or not the caller is a member.
         `search` keeps those whose name contains it (ignoring case) or whose ID
         starts with it.
+
+        Raises:
+            `ValueError`: If `search` has no character other than spaces.
         """
         limit = _limit(limit)
         self._read(principal, "admin.project.list", "list Projects")
+        term = _search(search, 1)
         rows = self.project_store.list_projects(
-            limit=limit + 1, after=after, include_deleted=include_deleted, search=search
+            limit=limit + 1, after=after, include_deleted=include_deleted, search=term
         )
         items = rows[:limit]
         return Page(items, str(items[-1].id) if len(rows) > limit else None)

@@ -114,7 +114,7 @@ class UserSearchTests(_HTTP):
         self.assertIsNone(more["next_after"])
 
     def test_too_short_a_search_is_refused(self):
-        for q in ("a", "%20a%20", "%20%20"):
+        for q in ("a", "%20a%20", "%20", "%20%20"):
             with self.subTest(q=q):
                 status, answer = self.get(f"/api/admin/users?q={q}")
                 self.assertEqual((status, answer), (400, {"error": "invalid_request"}))
@@ -276,6 +276,13 @@ class ProjectListTests(_HTTP):
         status, page = self.get("/api/admin/projects?q=%25")
         self.assertEqual([p["id"] for p in page["projects"]], [str(chem.id)])
 
+    def test_a_search_of_only_spaces_is_refused(self):
+        owned_project(self.projects, self.user("owner"), "lab")
+        for q in ("%20", "%20%20"):
+            with self.subTest(q=q):
+                status, answer = self.get(f"/api/admin/projects?q={q}")
+                self.assertEqual((status, answer), (400, {"error": "invalid_request"}))
+
     def test_access_lists_members_owner_first(self):
         owner, admin, viewer = self.user("owner"), self.user("admin"), self.user("viewer")
         lab = owned_project(self.projects, owner, "lab")
@@ -295,7 +302,11 @@ class ProjectListTests(_HTTP):
 
     def test_non_admins_are_refused(self):
         someone = self.user("someone")
-        for path in ("/api/admin/projects?q=lab", f"/api/admin/projects/{uuid.uuid4()}/access"):
+        for path in (
+            "/api/admin/projects?q=lab",
+            "/api/admin/projects?q=%20",
+            f"/api/admin/projects/{uuid.uuid4()}/access",
+        ):
             with self.subTest(path=path):
                 status, answer = self.get(path, user=someone)
                 self.assertEqual((status, answer.get("reason")), (403, "platform_admin_required"))
