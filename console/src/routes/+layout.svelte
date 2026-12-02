@@ -11,6 +11,7 @@
 	import { RETURN_KEY, SHELL, signOut } from '#lib/api.ts';
 	import HintLayer from '#lib/components/HintLayer.svelte';
 	import NestMark from '#lib/components/NestMark.svelte';
+	import Notes from '#lib/components/Notes.svelte';
 	import ResizeHandle from '#lib/components/ResizeHandle.svelte';
 	import SignIn from '#lib/components/SignIn.svelte';
 	import Sidebar from '#lib/components/shell/Sidebar.svelte';
@@ -230,3 +231,4 @@
 {/if}
 
 <HintLayer />
+<Notes />

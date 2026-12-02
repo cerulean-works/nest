@@ -1,0 +1,210 @@
+/**
+ * The listener's JSON answers, as the pages read them. Fields marked "stage 2" are additive
+ * server fields this redesign adds (prompt 002); everything else predates it.
+ */
+
+/** A Project member, from `GET /api/projects/<id>/members`. */
+export interface Member {
+	user_id: string;
+	role: string;
+	display_name: string | null;
+	created_at: string | null;
+}
+
+/** A Project as `GET /api/projects/<id>` answers it, with the caller's role. */
+export interface ProjectDetail {
+	id: string;
+	name: string;
+	role: string | null;
+	created_at: string | null;
+	owner_user_id?: string;
+}
+
+/** A pending email invitation a manager sees. */
+export interface ProjectInvitation {
+	id: string;
+	email: string;
+	role: string;
+	status: string;
+	expires_at: string | null;
+	delivery?: { status: string } | null;
+}
+
+export interface InviteLink {
+	id: string;
+	role: string;
+	use_count: number;
+	max_uses: number;
+	status: string;
+	expires_at: string | null;
+}
+
+/** An invitation to the caller, from `GET /api/invitations`. */
+export interface MyInvitation {
+	id: string;
+	project_name: string;
+	role: string;
+	invited_by_name: string | null;
+	expires_at: string | null;
+}
+
+/** A membership change in a Project's activity. */
+export interface ProjectEvent {
+	occurred_at: string;
+	event: string;
+	target_user_id: string | null;
+	actor_user_id: string | null;
+	actor_operator: string | null;
+	old_role: string | null;
+	new_role: string | null;
+}
+
+/** One way to connect, from `GET /api/connect`. */
+export interface ConnectProfile {
+	id: string;
+	label: string;
+	status: string;
+	summary: string;
+	transport: string;
+	exports: string[];
+}
+
+export interface Connect {
+	auth_url: string;
+	/** The `NEST_AUTH_URL` line; null where the CLI's default already names this Nest. */
+	auth_export: string | null;
+	install: string;
+	setup: { label: string; command: string }[];
+	profiles: ConnectProfile[];
+	eligibility: {
+		evaluated: boolean;
+		projects: { id: string; eligible: boolean; reasons: string[] }[];
+	};
+}
+
+// Administration (`/api/admin`) ---------------------------------------------------------------
+
+export interface DirectoryUser {
+	id: string;
+	display_name: string | null;
+	email: string | null;
+	status: string;
+	created_at: string | null;
+	disabled_at: string | null;
+	platform_roles: string[];
+}
+
+/** What a Project still needs before it can run work on this Controller (stage 2). */
+export type Requirement = 'provider' | 'platform' | 'account';
+
+export interface Readiness {
+	/** False where this server can't tell (no Provider policy reported). */
+	evaluated: boolean;
+	/** Empty when it can run here. */
+	missing: Requirement[];
+}
+
+export interface Person {
+	id: string;
+	display_name: string | null;
+	email: string | null;
+}
+
+export interface AdminProject {
+	id: string;
+	name: string;
+	organization_id: string | null;
+	owner_user_id: string;
+	created_by_user_id: string;
+	created_at: string | null;
+	deleted_at: string | null;
+	/** Stage 2. */
+	owner?: Person | null;
+	member_count?: number;
+	readiness?: Readiness;
+}
+
+export interface Platform {
+	id: string;
+	slug: string;
+	display_name: string;
+	operator_name: string | null;
+	scheduler: string;
+	source: string;
+	status: string;
+	is_default: boolean;
+}
+
+export interface SlurmAccount {
+	id: number;
+	platform_id: string;
+	account_name: string;
+	kind: string;
+	status: string;
+	is_mode_a_default: boolean;
+}
+
+export interface AccountLink {
+	project_id: string;
+	platform_id: string;
+	account: SlurmAccount;
+	modes: string[];
+	is_default: boolean;
+}
+
+export interface ProviderApproval {
+	provider: string;
+	project_id: string;
+	status: string;
+	created_at: string | null;
+	updated_at: string | null;
+}
+
+export interface ProviderPolicy {
+	source: 'database' | 'environment' | 'unknown';
+	provider: string | null;
+	approvals_effective: boolean;
+}
+
+/** A member as the admin access page lists them (stage 2). */
+export interface AdminMember {
+	user_id: string;
+	display_name: string | null;
+	email: string | null;
+	role: string;
+	created_at: string | null;
+}
+
+export interface ProjectAccess {
+	project: AdminProject;
+	platforms: Platform[];
+	accounts: AccountLink[];
+	provider_approvals: ProviderApproval[];
+	policy: ProviderPolicy;
+	/** Stage 2. */
+	members?: AdminMember[];
+	readiness?: Readiness;
+}
+
+/** A user's membership, from `GET /api/admin/users/<id>/projects` (stage 2). */
+export interface Membership {
+	project: AdminProject;
+	role: string;
+	created_at: string | null;
+}
+
+export interface AuditEvent {
+	id: number;
+	occurred_at: string;
+	event: string;
+	outcome: string;
+	interface: string;
+	actor_user_id: string | null;
+	actor_operator: string | null;
+	project_id: string | null;
+	target_user_id: string | null;
+	resource_type: string | null;
+	resource_id: string | null;
+	reason: string | null;
+	note: string | null;
+}

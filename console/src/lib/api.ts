@@ -40,17 +40,30 @@ export const RETURN_KEY = 'nest-console-return';
 /** What the shell's data is loaded under (`depends`), to read it again with `invalidate`. */
 export const SHELL = 'nest:shell';
 
-/** A refused request, with the server's error code. */
+/** A refused request, with the server's error code and, for a 403, its reason. */
 export class ApiError extends Error {
 	constructor(
 		readonly status: number,
-		readonly code: string | null
+		readonly code: string | null,
+		readonly reason: string | null = null
 	) {
 		super(code ?? `HTTP ${status}`);
 	}
 }
 
-const send = (fetch: typeof globalThis.fetch, method: 'GET' | 'POST', path: string) =>
+/** The session ended during a change: the shell is read again and shows the sign-in page. */
+export class SignedOut extends Error {
+	constructor() {
+		super('unauthenticated');
+	}
+}
+
+const send = (
+	fetch: typeof globalThis.fetch,
+	method: 'GET' | 'POST',
+	path: string,
+	body: Record<string, unknown> = {}
+) =>
 	fetch(path, {
 		method,
 		credentials: 'same-origin',
@@ -61,7 +74,7 @@ const send = (fetch: typeof globalThis.fetch, method: 'GET' | 'POST', path: stri
 				? { Accept: 'application/json', 'Content-Type': 'application/json' }
 				: { Accept: 'application/json' },
 		// Every change is a JSON POST: the server refuses any other content type.
-		body: method === 'POST' ? '{}' : undefined
+		body: method === 'POST' ? JSON.stringify(body) : undefined
 	});
 
 let refreshing: Promise<boolean> | null = null;
@@ -95,9 +108,37 @@ export async function read<T>(fetch: typeof globalThis.fetch, path: string): Pro
 	if (response.status === 401 && (await refresh(fetch))) response = await send(fetch, 'GET', path);
 	if (response.status === 401) return null;
 	const body = await response.json().catch(() => ({}));
-	if (!response.ok) throw new ApiError(response.status, body?.error ?? null);
+	if (!response.ok) throw new ApiError(response.status, body?.error ?? null, body?.reason ?? null);
 	return body as T;
 }
+
+/**
+ * A page's read or a change: `read`, but a 401 that refreshing can't fix throws `SignedOut`, so
+ * callers never mistake an ended session for an answer. Pages catch it in `change` or let their
+ * load fail; the layout then reads the shell again and shows the sign-in page.
+ */
+export async function call<T>(
+	method: 'GET' | 'POST',
+	path: string,
+	body: Record<string, unknown> = {},
+	f: typeof globalThis.fetch = fetch
+): Promise<T> {
+	let response = await send(f, method, path, body);
+	if (response.status === 401 && (await refresh(f))) response = await send(f, method, path, body);
+	if (response.status === 401) throw new SignedOut();
+	const answer = await response.json().catch(() => ({}));
+	if (!response.ok)
+		throw new ApiError(response.status, answer?.error ?? null, answer?.reason ?? null);
+	return answer as T;
+}
+
+export const get = <T>(path: string, f: typeof globalThis.fetch = fetch) =>
+	call<T>('GET', path, {}, f);
+export const post = <T>(path: string, body: Record<string, unknown> = {}) =>
+	call<T>('POST', path, body);
+
+/** A path segment or query value, encoded. */
+export const q = encodeURIComponent;
 
 /**
  * The shell's data, or null when nobody is signed in. Read again on every navigation, so the
