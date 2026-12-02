@@ -347,11 +347,12 @@ class ConsoleHTTPTests(_ConsoleBase):
                 "nest-session-refresh",
             },
         )
-        # In localStorage, one thing: the ID of the Project last opened, per User, which
-        # Connect offers first.
+        # In localStorage, two things per User: the ID of the Project last opened, which Connect
+        # offers first, and the command menu's Recent (addresses and names, never a token).
         self.assertEqual(set(re.findall(r"localStorage\.(\w+)\(", bundle)), {"getItem", "setItem"})
         self.assertEqual(
-            set(re.findall(r"['\"`](nest\.[a-z.]+)['\"`]", bundle)), {"nest.console.project."}
+            set(re.findall(r"['\"`](nest\.[a-z.]+)['\"`]", bundle)),
+            {"nest.console.project.", "nest.console.recent."},
         )
         # Its tabs' session refreshes take turns through one lock: two tabs refreshing at once
         # would replay the rotated secret and end the session.
@@ -1823,8 +1824,9 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         self.go(f"/projects/{second.id}", "Members")
         self.open_connect()
         self.assertEqual(self.picker.input_value(), str(second.id))
-        stored = self.page.evaluate("Object.entries(localStorage)")
-        self.assertEqual(stored, [[f"nest.console.project.{me}", str(second.id)]])
+        stored = dict(self.page.evaluate("Object.entries(localStorage)"))
+        self.assertEqual(stored[f"nest.console.project.{me}"], str(second.id))
+        self.assertEqual(set(stored), {f"nest.console.project.{me}", f"nest.console.recent.{me}"})
         # Revoked grant: shown as soon as the page is read again.
         self.platforms.revoke_project(self.nano.id, second.id, **OPS)
         self.open_connect()

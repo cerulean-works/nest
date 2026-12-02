@@ -1,8 +1,28 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { page } from '$app/state';
+	import { resolve } from '$app/paths';
+	import { recent } from '#lib/recent.svelte.ts';
 	import type { LayoutProps } from './$types';
 
 	let { children }: LayoutProps = $props();
+
+	// Remembered for the command menu's Recent, once the page has read the user.
+	$effect(() => {
+		const u = page.data.user as {
+			id: string;
+			display_name: string | null;
+			email: string | null;
+		} | null;
+		if (u)
+			untrack(() =>
+				recent.record({
+					href: resolve('/admin/users/[id]', { id: u.id }),
+					label: u.display_name || u.email || 'Unnamed user',
+					kind: 'user'
+				})
+			);
+	});
 </script>
 
 <!-- A fresh page for each ID: SvelteKit would otherwise reuse the page when another one opens,
