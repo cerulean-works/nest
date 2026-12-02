@@ -92,8 +92,8 @@ as your program: Project eligibility is decided by the Controller you name.
 ## Find and choose your Projects
 
 - In the browser: the [Management Console](console) at
-  `https://auth.nest.cerulean.works/console` (Cerulean-hosted Nest) lists every
-  Project you belong to under *Your projects*.
+  `https://nest.cerulean.works/console` (Cerulean-hosted Nest) lists every
+  Project you belong to under *Your projects*, with its ID on its page.
 - In the terminal: `uv run nest projects list`, `current`, `select`, `use <ID>`
   and `forget`. See [Choose the Project your calls run in](project-selection).
 

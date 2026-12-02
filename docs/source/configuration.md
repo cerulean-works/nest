@@ -74,7 +74,7 @@ environment. Prefer the file form where a secret-file mount is available; see
 
 | Variable | Default | Behavior |
 | --- | --- | --- |
-| `NEST_CONTROLLER_ADDRESS` | `127.0.0.1:50051` | Controller `host:port` for each remote call. No remote Controller is ever a default. The hosted Controller's verified address is its Tailscale MagicDNS name, `nest-controller.tail8e5ba1.ts.net:50051`; see [below](#why-the-hosted-controller-is-not-a-default). |
+| `NEST_CONTROLLER_ADDRESS` | `127.0.0.1:50051` | Controller `host:port` for each remote call. No remote Controller is ever a default. Release's verified private address is its Tailscale MagicDNS name, `nest-controller-release.tail8e5ba1.ts.net:50051` (Main's is `nest-controller.tail8e5ba1.ts.net:50051`, with Main's origin only); see [below](#why-the-hosted-controller-is-not-a-default). |
 | `NEST_RPC_TIMEOUT` | `900` | Seconds allowed for each `Execute` RPC. Must be a positive number. When it expires, the call raises `RpcTimeoutError`. |
 | `NEST_CONTROLLER_TLS` | `false` for loopback, `true` when a CA file is set | Use a TLS channel with server certificate verification. Accepts `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`. |
 | `NEST_CONTROLLER_TLS_CA_FILE` | Unset | Absolute path to PEM roots for the Controller's certificate. With TLS enabled, an unset file uses gRPC's default trust roots. |
@@ -91,7 +91,7 @@ where the Controller listens. Invalid client settings raise `nest.config.ConfigE
 
 | Variable | Default | Behavior |
 | --- | --- | --- |
-| `NEST_AUTH_URL` | Unset: the CLI uses `https://auth.nest.cerulean.works`, and `.remote()` uses it only for the hosted Controller | Origin of your Nest's sign-in, such as `https://nest.example.com` (the origin of `NEST_GOOGLE_REDIRECT_URL`). Must be `https://` (`http://` only for localhost), with no path, credentials, query or fragment. Read by `nest login`, `nest auth`, `nest logout`, `nest platforms` and [`login.ensure_session`]; `--url` overrides it. When set, `.remote()` sends that Nest's stored session to the Controller, whatever its address, as a bearer token. |
+| `NEST_AUTH_URL` | Unset: the CLI uses `https://nest.cerulean.works`, and `.remote()` uses it only for the hosted gateway (the hosted profile) | Origin of your Nest's sign-in, such as `https://nest.example.com` (the origin of `NEST_GOOGLE_REDIRECT_URL`). Must be `https://` (`http://` only for localhost), with no path, credentials, query or fragment. Read by `nest login`, `nest auth`, `nest logout`, `nest platforms` and [`login.ensure_session`]; `--url` overrides it. When set, `.remote()` sends that Nest's stored session to the Controller, whatever its address, as a bearer token. |
 | `NEST_CLI_CREDENTIALS_FILE` | `$XDG_CONFIG_HOME/nest/credentials.json`, or `~/.config/nest/credentials.json` | Absolute path where CLI sessions are kept, one per sign-in origin, mode `0600`. A file other users can read is refused. Holds Nest sessions only, never HPC credentials. |
 
 See [Sign in from the command line](cli-login).
@@ -104,19 +104,21 @@ The CLI and the SDK resolve the sign-in origin the same way
 | Order | Source | CLI (`nest ...`) | SDK (`.remote()`, [`client.session_metadata`]) |
 | --- | --- | --- | --- |
 | 1 | `--url` | yes | not applicable |
-| 2 | `NEST_AUTH_URL` | yes | yes; but `https://auth.nest.cerulean.works` only for a hosted Controller, its MagicDNS name, or an address also set in `NEST_HOSTED_SESSION_ADDRESS` over TLS (otherwise `ConfigError`, before any session is read) |
-| 3 | Hosted default, `https://auth.nest.cerulean.works` | yes | only when `NEST_CONTROLLER_ADDRESS` is exactly `nest.cerulean.works:50051` (`nest.config.HOSTED_CONTROLLER_ADDRESS`) or the hosted gateway `grpc.nest.cerulean.works:443`; not for the MagicDNS name |
-| - | Hosted profile (`NEST_PROFILE=hosted`) | not applicable | always `https://auth.nest.cerulean.works`; another `NEST_AUTH_URL` is an error |
+| 2 | `NEST_AUTH_URL` | yes | yes; but a hosted origin (`https://nest.cerulean.works`, or the earlier `https://auth.nest.cerulean.works`) only for a hosted Controller, its MagicDNS name, or an address also set in `NEST_HOSTED_SESSION_ADDRESS` over TLS (otherwise `ConfigError`, before any session is read) |
+| 3 | Hosted default, `https://nest.cerulean.works` | yes | only for the hosted gateway `grpc.nest.cerulean.works:443`; not for the MagicDNS name |
+| - | Hosted profile (`NEST_PROFILE=hosted`) | not applicable | always `https://nest.cerulean.works`; another `NEST_AUTH_URL`, including the earlier `https://auth.nest.cerulean.works`, is an error asking you to run `nest login` again |
 | - | None | never | no session is sent and no sign-in starts |
 
 Hosted users who connect by the MagicDNS name therefore set
-`NEST_AUTH_URL=https://auth.nest.cerulean.works` explicitly; without it the SDK
+`NEST_AUTH_URL=https://nest.cerulean.works` explicitly; without it the SDK
 sends no session and the call fails with `AuthenticationRequiredError`.
 
 The hosted session is a credential for Cerulean-hosted Nest, so naming its issuer
-is not enough to send it elsewhere: with `NEST_AUTH_URL=https://auth.nest.cerulean.works`,
-any other `NEST_CONTROLLER_ADDRESS` (`nest.config.HOSTED_CONTROLLER_ALIASES` lists the
-MagicDNS name) is a configuration error unless `NEST_HOSTED_SESSION_ADDRESS` names
+is not enough to send it elsewhere: with `NEST_AUTH_URL=https://nest.cerulean.works`
+(or the earlier `https://auth.nest.cerulean.works`, whose stored session is bound the
+same way and never moved to the new origin),
+any other `NEST_CONTROLLER_ADDRESS` (`nest.config.HOSTED_DEPLOYMENTS` lists each deployment's
+MagicDNS name, and another deployment's Controller is always refused) is a configuration error unless `NEST_HOSTED_SESSION_ADDRESS` names
 the same address and `NEST_CONTROLLER_TLS` is on. Use that only for a hosted
 staging gateway you trust with the session; never in plaintext. A leftover
 `NEST_AUTH_URL` therefore cannot hand the hosted session to a custom Controller.
@@ -157,17 +159,22 @@ the hosted Controller serves gRPC with TLS, hosted users set all of these
 explicitly; the SDK never defaults TLS to `false`:
 
 ```bash
-export NEST_AUTH_URL="https://auth.nest.cerulean.works"
-export NEST_CONTROLLER_ADDRESS="nest-controller.tail8e5ba1.ts.net:50051"
+export NEST_AUTH_URL="https://nest.cerulean.works"
+export NEST_CONTROLLER_ADDRESS="nest-controller-release.tail8e5ba1.ts.net:50051"
 export NEST_CONTROLLER_TLS=false
 export NEST_PROJECT_ID="<project-id>"
 ```
 
-`nest-controller.tail8e5ba1.ts.net` is the Controller node's MagicDNS name, which
-was verified end to end (sign-in, Project and Platform grants, Provider approval,
-Slurm submission and result retrieval). `nest.cerulean.works:50051`, the address
-built into the SDK as `nest.config.HOSTED_CONTROLLER_ADDRESS`, has not been verified
-end to end in this deployment; do not rely on it for gRPC. Use the MagicDNS name
+`nest-controller-release.tail8e5ba1.ts.net` is the Release Controller node's
+MagicDNS name, verified end to end with `https://nest.cerulean.works` (sign-in,
+automatic Project selection, a GPU `.remote()` call). Main, the development and
+staging deployment, has its own node, `nest-controller.tail8e5ba1.ts.net`, and its
+own database: its sessions come from its own origin (today
+`https://auth.nest.cerulean.works`), and the SDK refuses to send one deployment's
+session to the other's Controller (`nest.config.HOSTED_DEPLOYMENTS`). `nest.cerulean.works:50051`
+(`nest.config.HOSTED_CONTROLLER_ADDRESS`) is retired: `nest.cerulean.works` is now
+the hosted Web Console origin, so the SDK refuses that address rather than send a
+session to it in plaintext (see [Move the sign-in origin](origin-migration)). Use the MagicDNS name
 rather than a Tailscale IP: a shared node's IP is assigned per Tailnet and is not
 guaranteed to be the same for every recipient. `NEST_PROJECT_ID` may be left unset
 against a current Controller (see [Choose the Project your calls run in](project-selection));
@@ -455,6 +462,7 @@ the checks applied to each sign-in.
 | `NEST_AUTH_ACCESS_TOKEN_TTL` | `900` | Seconds a browser or CLI access token is accepted. The session lifetimes apply to [CLI sessions](cli-login#sessions) too. 60 to 3600. See [Browser sessions](authentication#browser-sessions). |
 | `NEST_AUTH_REFRESH_TTL` | `86400` | Seconds a refresh session stays usable without being refreshed. Each refresh rotates it and starts this period again. At least `NEST_AUTH_ACCESS_TOKEN_TTL`. |
 | `NEST_AUTH_SESSION_MAX_LIFETIME` | `604800` | Seconds after sign-in when the session ends however often it is refreshed; the User then signs in again. At least `NEST_AUTH_REFRESH_TTL`, at most 7776000 (90 days). |
+| `NEST_AUTH_LEGACY_ORIGINS` | Unset | Earlier sign-in origins this listener still answers during an origin move: up to 4 exact `https://` origins, comma-separated, never the origin of `NEST_GOOGLE_REDIRECT_URL`. Recognized by the request's `Host`. Browser pages redirect to the canonical origin by `GET` only, the Google callback is never forwarded, browser session cookies are refused there (`410 legacy_origin`) except for logout, and the CLI's JSON routes keep working for older clients. See [Move the sign-in origin](origin-migration). |
 
 ### CI workload identity
 
@@ -482,9 +490,10 @@ Google sign-in (`NEST_GOOGLE_CLIENT_ID`).
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `NEST_CONSOLE_CONTROLLER_ADDRESS` | Unset | The Controller's `host:port` as its users reach it privately, such as `nest-controller.tail8e5ba1.ts.net:50051`. Shown first. Only a plain `host:port` is accepted, so nothing in it can change the copied shell commands. The hosted public gateway is refused here: offer it with `NEST_CONSOLE_HOSTED_PROFILE`. |
+| `NEST_CONSOLE_CONTROLLER_ADDRESS` | Unset | The Controller's `host:port` as its users reach it privately, such as `nest-controller-release.tail8e5ba1.ts.net:50051` for Release. Shown first. Only a plain `host:port` is accepted, so nothing in it can change the copied shell commands. The hosted public gateway is refused here: offer it with `NEST_CONSOLE_HOSTED_PROFILE`. |
 | `NEST_CONSOLE_CONTROLLER_TLS` | Unset | Required with a non-loopback address: `true` when that address serves TLS, `false` only for an encrypted, access-controlled private network such as an authorized Tailnet. With the hosted sign-in origin, a non-hosted address must be `true`, because the SDK sends the hosted session to it only over TLS (the copied settings then also name it in `NEST_HOSTED_SESSION_ADDRESS`). |
-| `NEST_CONSOLE_HOSTED_PROFILE` | `off` | `pilot` also offers the hosted connection profile (`NEST_PROFILE=hosted`), labelled as a pilot. Accepted only on the hosted sign-in origin (`https://auth.nest.cerulean.works`); set it only once the operator has approved the [gateway pilot](public-grpc-gateway) and announced it to its cohort. It never changes the SDK's default: the hosted profile becomes the default only with `nest.config.HOSTED_PROFILE_DEFAULT` after H09, and the Console then shows it as needing no setting. |
+| `NEST_CONSOLE_HOSTED_PROFILE` | `off` | `pilot` also offers the hosted connection profile (`NEST_PROFILE=hosted`), labelled as a pilot. Offered only on the canonical hosted sign-in origin (`https://nest.cerulean.works`), and only to Users an operator approved with `nest-db pilot approve` (default deny; see [Hosted pilot visibility](origin-migration#hosted-pilot-visibility)). On the earlier origin it is accepted, so an upgrade before the origin move still starts, but not offered; set it only once the operator has approved the [gateway pilot](public-grpc-gateway) and announced it to its cohort. It never changes the SDK's default: the hosted profile becomes the default only with `nest.config.HOSTED_PROFILE_DEFAULT` after H09, and the Console then shows it as needing no setting. |
+| `NEST_CONSOLE_INSTALL_REF` | `main` | The Git ref of the one-time install command the *Connect* panel shows: `main` for a Main deployment, or the release tag, such as `v0.1.0a5`, for a Release deployment. Only `main` or a `vX.Y.Z[aN|bN|rcN]` tag is accepted. |
 
 ### Platform administrator bootstrap
 

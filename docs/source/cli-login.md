@@ -32,21 +32,21 @@ nest login
 ```
 
 ```text
-Signing in to Cerulean-hosted Nest at https://auth.nest.cerulean.works (set NEST_AUTH_URL or pass --url for another Nest).
+Signing in to Cerulean-hosted Nest at https://nest.cerulean.works (set NEST_AUTH_URL or pass --url for another Nest).
 To sign in to Nest, open this link in a browser:
 
-    https://auth.nest.cerulean.works/auth/cli/approve?code=BCDF-GHJK
+    https://nest.cerulean.works/auth/cli/approve?code=BCDF-GHJK
 
 and check that it shows the code BCDF-GHJK.
 Nest will never ask for your NCHC password or one-time code there.
 Waiting for approval...
 ```
 
-`.remote()` is different: it applies the hosted sign-in on its own only when
-`NEST_CONTROLLER_ADDRESS` is `nest.cerulean.works:50051`. Hosted users who reach
+`.remote()` is different: it applies the hosted sign-in on its own only for the
+hosted gateway (`NEST_PROFILE=hosted`). Hosted users who reach
 the Controller by its verified MagicDNS name,
-`nest-controller.tail8e5ba1.ts.net:50051`, set
-`NEST_AUTH_URL=https://auth.nest.cerulean.works` so their calls carry the
+`nest-controller-release.tail8e5ba1.ts.net:50051`, set
+`NEST_AUTH_URL=https://nest.cerulean.works` so their calls carry the
 session (see [Run your first remote function](quickstart#connection-settings)).
 With it set, `nest login` prints no *Signing in to Cerulean-hosted Nest* line.
 
@@ -190,5 +190,5 @@ On the CLI side:
 
 | Variable | Default | Behavior |
 | --- | --- | --- |
-| `NEST_AUTH_URL` | Unset: `https://auth.nest.cerulean.works` | Origin of your Nest, such as `https://nest.example.com`: the origin of `NEST_GOOGLE_REDIRECT_URL`. `https://` only (`http://` for localhost). `--url` overrides it. |
+| `NEST_AUTH_URL` | Unset: `https://nest.cerulean.works` (sessions stored for the earlier `https://auth.nest.cerulean.works` are kept but not used for it: sign in again) | Origin of your Nest, such as `https://nest.example.com`: the origin of `NEST_GOOGLE_REDIRECT_URL`. `https://` only (`http://` for localhost). `--url` overrides it. |
 | `NEST_CLI_CREDENTIALS_FILE` | `$XDG_CONFIG_HOME/nest/credentials.json` (`~/.config/nest/credentials.json`) | Absolute path of the stored sessions. |

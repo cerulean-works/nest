@@ -120,6 +120,7 @@ from .migrate import (
     verify,
 )
 from .outbox import DeliveryStatus, EmailOutbox, QueuedEmail
+from .pilot import PILOT_STATUSES, HostedPilotAccess, HostedPilotStore
 from .platforms import (
     TRANSPORT_MODES,
     DuplicateLoginNodeError,
@@ -178,6 +179,7 @@ __all__ = [
     "EXECUTION_AUTHORITIES",
     "GITHUB_ACTIONS_ISSUER",
     "GOOGLE_ISSUERS",
+    "PILOT_STATUSES",
     "PROJECT_ROLES",
     "SERVICE_CAPABILITIES",
     "TRANSPORT_MODES",
@@ -227,6 +229,8 @@ __all__ = [
     "HPCAccessStore",
     "HPCBinding",
     "HPCPrincipal",
+    "HostedPilotAccess",
+    "HostedPilotStore",
     "IdempotencyConflictError",
     "Identity",
     "IdentityConflictError",

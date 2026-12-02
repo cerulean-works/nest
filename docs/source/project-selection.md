@@ -75,12 +75,12 @@ shows the `nest projects use` command with your Project's ID filled in.
 and role, in the Controller's order, and marks the saved one:
 
 ```text
-Nest Projects you may run in on nest-controller.tail8e5ba1.ts.net:50051:
+Nest Projects you may run in on nest-controller-release.tail8e5ba1.ts.net:50051:
   1. Protein folding (member)
   2. Shared lab (admin)  id 3f0c1a2b
   3. Shared lab (member)  id 9b470c11  (saved)
 Select a Project [1-3, Enter to cancel] 1
-The SDK now runs in Protein folding (member) [5a92...] on nest-controller.tail8e5ba1.ts.net:50051.
+The SDK now runs in Protein folding (member) [5a92...] on nest-controller-release.tail8e5ba1.ts.net:50051.
 ```
 
 - Answer with a number, a full Project ID, or a name exactly one listed Project has
