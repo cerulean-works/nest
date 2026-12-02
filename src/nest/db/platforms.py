@@ -431,17 +431,26 @@ class PlatformStore:
         asks: the Project-level half of what [`db.PlatformStore.project_platforms`]
         checks for a member.
         """
-        platform = as_uuid(platform_id, "platform_id")
         pid = as_uuid(project_id, "project_id")
-        with transaction(self.database, None, "check a Platform grant") as cursor:
-            row = cursor.execute(
-                "SELECT 1 FROM hpc_platform_project_grants g "
+        return pid in self.served_projects(platform_id, [pid])
+
+    def served_projects(
+        self, platform_id: UUID | str, project_ids: Iterable[UUID | str]
+    ) -> set[UUID]:
+        """[`db.PlatformStore.serves_project`] for several Projects, in one query."""
+        platform = as_uuid(platform_id, "platform_id")
+        pids = [as_uuid(p, "project_id") for p in project_ids]
+        if not pids:
+            return set()
+        with transaction(self.database, None, "check Platform grants") as cursor:
+            rows = cursor.execute(
+                "SELECT g.project_id FROM hpc_platform_project_grants g "
                 "JOIN hpc_platforms p ON p.id = g.platform_id AND p.status = 'active' "
                 "JOIN projects pr ON pr.id = g.project_id AND pr.deleted_at IS NULL "
-                "WHERE g.platform_id = %s AND g.project_id = %s",
-                (platform, pid),
-            ).fetchone()
-        return row is not None
+                "WHERE g.platform_id = %s AND g.project_id = ANY(%s)",
+                (platform, pids),
+            ).fetchall()
+        return {r["project_id"] for r in rows}
 
     def authorized_platforms(
         self, user_id: UUID | str, *, project_id: UUID | str | None = None

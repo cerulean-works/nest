@@ -16,7 +16,9 @@ so it is checked with database approvals and with the environment allow-list.
 """
 
 import uuid
+from unittest import mock
 
+import psycopg
 from admin_fixture import owned_project
 from fake_oidc import CLIENT_ID, CLIENT_SECRET, FakeGoogle
 from test_google_auth import free_port
@@ -147,6 +149,11 @@ class UserProjectsTests(_HTTP):
         self.assertIsNotNone(answer["memberships"][0]["created_at"])
         status, answer = self.get(f"/api/admin/users/{owner}/projects")
         self.assertEqual([m["role"] for m in answer["memberships"]], ["owner"])
+        # Each Project as the listing shows it (no execution access here: unevaluated).
+        project = answer["memberships"][0]["project"]
+        self.assertEqual(project["owner"]["id"], str(owner))
+        self.assertEqual(project["member_count"], 2)
+        self.assertEqual(project["readiness"], {"evaluated": False, "missing": []})
 
     def test_unknown_user_and_non_admins(self):
         status, answer = self.get(f"/api/admin/users/{uuid.uuid4()}/projects")
@@ -261,6 +268,10 @@ class ReadinessTests(_HTTP):
         status, access = self.get(f"/api/admin/projects/{self.lab}/access")
         self.assertEqual(status, 200, access)
         self.assertEqual(page["projects"][0]["readiness"], access["readiness"])
+        # A user's page shows the same for each of their Projects.
+        status, mine = self.get(f"/api/admin/users/{self.owner}/projects")
+        self.assertEqual(status, 200, mine)
+        self.assertEqual(mine["memberships"][0]["project"]["readiness"], access["readiness"])
         return access["readiness"]
 
     def approve(self):
@@ -387,3 +398,121 @@ class MemberByEmailTests(_HTTP):
         # The Owner role is never given this way either.
         status, answer = self.add({"email": "ada@example.org", "role": "owner"})
         self.assertEqual(status, 403)
+
+
+class BatchedReadinessTests(_Base):
+    """
+    A page of Projects is judged in a fixed number of queries, with exactly the
+    answer each Project gets alone and the one the Controller gives its members.
+    """
+
+    def access(self, providers: str) -> ExecutionAccess:
+        authority = (
+            DatabaseProviderApprovals(self.db)
+            if providers == "database"
+            else AllowedProjects([str(self.listed), str(self.revoked)], revocations=self.approvals)
+        )
+        return ExecutionAccess(
+            self.db, authority, provider_id="nano", platform_id=self.nano.id, audit=self.audit
+        )
+
+    def setUp(self):
+        super().setUp()
+        self.nano = self.platform("nano")
+        self.other = self.platform("f1")
+        self.accounts.register_account(self.nano.id, "chem", **OPS)
+        self.accounts.register_account(self.other.id, "chem", **OPS)
+        self.owner = self.user("owner")
+        made = {
+            name: owned_project(self.projects, self.owner, name).id
+            for name in ("ready", "no_provider", "no_platform", "no_account", "elsewhere")
+        }
+        self.ids = list(made.values())
+
+        def approve(pid):
+            self.approvals.approve("nano", pid, **OPS)
+
+        def grant(pid):
+            self.platforms.grant_project(self.nano.id, pid, **OPS)
+
+        def link(pid, platform=self.nano.id):
+            self.accounts.link_project(pid, platform, "chem", modes=["A"], default=True, **OPS)
+
+        for name, pid in made.items():
+            if name != "no_provider":
+                approve(pid)
+            if name not in ("no_platform", "elsewhere"):
+                grant(pid)
+            if name not in ("no_account", "no_platform", "elsewhere"):
+                link(pid)
+        # Its default account is on another Platform: nothing resolves on this one.
+        self.platforms.grant_project(self.other.id, made["elsewhere"], **OPS)
+        link(made["elsewhere"], self.other.id)
+        # Environment mode: one listed, one listed but revoked, the rest unlisted.
+        self.listed, self.revoked = made["ready"], made["no_account"]
+        self.approvals.revoke("nano", self.revoked, **OPS)
+        self.made = made
+
+    def check(self, providers: str, expected: dict[str, tuple[str, ...]]):
+        access = self.access(providers)
+        batch = access.projects_readiness(browser(self.root), self.ids)
+        assert batch is not None
+        self.assertEqual({n: batch[pid] for n, pid in self.made.items()}, expected)
+        # Each alone: a batch of one.
+        for pid in self.ids:
+            self.assertEqual(access.project_readiness(browser(self.root), pid), batch[pid])
+        # And the Controller's own eligibility for the Owner (who may submit), by
+        # its separate per-Project path, less the role it adds.
+        mine = {e.id: e.reasons for e in access.project_eligibility(browser(self.owner))}
+        for pid in self.ids:
+            self.assertEqual(tuple(r for r in mine[pid] if r != "role"), batch[pid])
+
+    def test_database_approvals(self):
+        self.check(
+            "database",
+            {
+                "ready": (),
+                "no_provider": ("provider",),
+                "no_platform": ("platform", "account"),
+                # Approved, then the revocation above (environment mode's case).
+                "no_account": ("provider", "account"),
+                "elsewhere": ("platform", "account"),
+            },
+        )
+
+    def test_environment_allow_list_and_recorded_revocation(self):
+        self.check(
+            "environment",
+            {
+                "ready": (),
+                "no_provider": ("provider",),
+                "no_platform": ("provider", "platform", "account"),
+                "no_account": ("provider", "account"),
+                "elsewhere": ("provider", "platform", "account"),
+            },
+        )
+
+    def test_queries_do_not_grow_with_the_page(self):
+        statements = 0
+        original = psycopg.Cursor.execute
+
+        def counting(cursor, *args, **kwargs):
+            nonlocal statements
+            statements += 1
+            return original(cursor, *args, **kwargs)
+
+        def count(run) -> int:
+            nonlocal statements
+            statements = 0
+            with mock.patch.object(psycopg.Cursor, "execute", counting):
+                run()
+            return statements
+
+        who = browser(self.root)
+        for providers in ("database", "environment"):
+            access = self.access(providers)
+            few = count(lambda a=access: a.projects_readiness(who, self.ids[:2]))
+            all_ = count(lambda a=access: a.projects_readiness(who, self.ids))
+            alone = count(lambda a=access: [a.project_readiness(who, p) for p in self.ids])
+            self.assertEqual(few, all_, providers)
+            self.assertGreater(alone, all_, providers)

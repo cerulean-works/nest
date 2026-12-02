@@ -276,6 +276,14 @@ def _readiness(handler: _Handler, who: Principal, project_id: UUID) -> tuple[str
     return access.project_readiness(who, project_id) if access is not None else None
 
 
+def _readiness_page(
+    handler: _Handler, who: Principal, project_ids: list[UUID]
+) -> dict[UUID, tuple[str, ...]] | None:
+    """[`_readiness`] for a page of Projects, in a fixed number of queries."""
+    access = handler.app.eligibility
+    return access.projects_readiness(who, project_ids) if access is not None else None
+
+
 def _page[T](page: Page[T], key: str, render: Callable[[T], dict[str, Any]]) -> dict[str, object]:
     return {key: [render(item) for item in page.items], "next_after": page.next_after}
 
@@ -310,7 +318,28 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
         handler._json(HTTPStatus.OK, user_json(service.get_user(who, parts[1])))
     elif route == ("users", "{id}", "projects"):
         memberships = service.user_memberships(who, parts[1])
-        handler._json(HTTPStatus.OK, {"memberships": [membership_json(m) for m in memberships]})
+        # Each Project as the listing shows it: Owner, members and readiness, batched.
+        listed = [m.project for m in memberships]
+        summaries = service.project_summaries(who, listed) if listed else {}
+        ready = _readiness_page(handler, who, [p.id for p in listed])
+        handler._json(
+            HTTPStatus.OK,
+            {
+                "memberships": [
+                    {
+                        **membership_json(m),
+                        "project": {
+                            **project_json(m.project),
+                            **summary_json(summaries.get(m.project.id)),
+                            "readiness": readiness_json(
+                                None if ready is None else ready[m.project.id]
+                            ),
+                        },
+                    }
+                    for m in memberships
+                ]
+            },
+        )
     elif route == ("projects",) and method == "GET":
         page = service.list_projects(
             who,
@@ -320,6 +349,7 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
             search=query("q"),
         )
         summaries = service.project_summaries(who, page.items) if page.items else {}
+        ready = _readiness_page(handler, who, [p.id for p in page.items])
         handler._json(
             HTTPStatus.OK,
             {
@@ -327,7 +357,7 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
                     {
                         **project_json(p),
                         **summary_json(summaries.get(p.id)),
-                        "readiness": readiness_json(_readiness(handler, who, p.id)),
+                        "readiness": readiness_json(None if ready is None else ready[p.id]),
                     }
                     for p in page.items
                 ],

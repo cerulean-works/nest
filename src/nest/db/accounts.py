@@ -280,45 +280,79 @@ class SlurmAccountStore:
             found = PlatformStore._find(cursor, platform)
             return self._mapping(cursor, pid, found)
 
+    def mappings(
+        self, project_ids: Iterable[UUID | str], platform: UUID | str
+    ) -> dict[UUID, ProjectAccountMapping]:
+        """
+        [`db.SlurmAccountStore.mapping`] for several Projects on one Platform, in a
+        fixed number of queries whatever their number (platform administration's
+        Project listing). Each answer is exactly what `mapping` returns for it.
+
+        Raises:
+            [`db.PlatformNotFoundError`]: If there is no such Platform.
+        """
+        pids = [as_uuid(p, "project_id") for p in project_ids]
+        with transaction(self.database, None, "read Projects' Slurm accounts") as cursor:
+            found = PlatformStore._find(cursor, platform)
+            return self._mappings(cursor, pids, found)
+
     @staticmethod
     def _mapping(
         cursor: psycopg.Cursor[dict[str, Any]], project_id: UUID, platform: Platform
     ) -> ProjectAccountMapping:
-        granted = (
-            cursor.execute(
-                "SELECT 1 FROM hpc_platform_project_grants WHERE platform_id = %s "
-                "AND project_id = %s",
-                (platform.id, project_id),
-            ).fetchone()
-            is not None
-        )
+        # One Project is a batch of one, so the two can never answer differently.
+        return SlurmAccountStore._mappings(cursor, [project_id], platform)[project_id]
+
+    @staticmethod
+    def _mappings(
+        cursor: psycopg.Cursor[dict[str, Any]], project_ids: list[UUID], platform: Platform
+    ) -> dict[UUID, ProjectAccountMapping]:
+        if not project_ids:
+            return {}
+        granted = {
+            r["project_id"]
+            for r in cursor.execute(
+                "SELECT project_id FROM hpc_platform_project_grants WHERE platform_id = %s "
+                "AND project_id = ANY(%s)",
+                (platform.id, project_ids),
+            ).fetchall()
+        }
         rows = cursor.execute(
-            f"SELECT {_A_ACCOUNT_COLUMNS}, l.modes AS link_modes, l.is_default AS link_default "
+            f"SELECT l.project_id AS link_project, {_A_ACCOUNT_COLUMNS}, "
+            "l.modes AS link_modes, l.is_default AS link_default "
             "FROM project_platform_accounts l "
             "JOIN slurm_accounts a ON a.platform_id = l.platform_id AND a.id = l.slurm_account_id "
-            "WHERE l.project_id = %s AND l.platform_id = %s ORDER BY a.account_name",
-            (project_id, platform.id),
+            "WHERE l.project_id = ANY(%s) AND l.platform_id = %s "
+            "ORDER BY l.project_id, a.account_name",
+            (project_ids, platform.id),
         ).fetchall()
-        links = []
+        links: dict[UUID, list[ProjectAccountLink]] = {pid: [] for pid in project_ids}
         for row in rows:
             data = dict(row)
+            pid = data.pop("link_project")
             modes = tuple(data.pop("link_modes"))
             is_default = data.pop("link_default")
-            links.append(
-                ProjectAccountLink(project_id, platform.id, _account(data), modes, is_default)
+            links[pid].append(
+                ProjectAccountLink(pid, platform.id, _account(data), modes, is_default)
             )
-        policy = cursor.execute(
-            "SELECT allow_native_default FROM project_platform_account_policies "
-            "WHERE project_id = %s AND platform_id = %s",
-            (project_id, platform.id),
-        ).fetchone()
-        return ProjectAccountMapping(
-            project_id,
-            platform,
-            granted,
-            tuple(links),
-            bool(policy and policy["allow_native_default"]),
-        )
+        native = {
+            r["project_id"]: bool(r["allow_native_default"])
+            for r in cursor.execute(
+                "SELECT project_id, allow_native_default FROM project_platform_account_policies "
+                "WHERE project_id = ANY(%s) AND platform_id = %s",
+                (project_ids, platform.id),
+            ).fetchall()
+        }
+        return {
+            pid: ProjectAccountMapping(
+                pid,
+                platform,
+                pid in granted,
+                tuple(links[pid]),
+                native.get(pid, False),
+            )
+            for pid in project_ids
+        }
 
     # Accounts ----------------------------------------------------------------
 
