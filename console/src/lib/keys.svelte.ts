@@ -27,38 +27,42 @@ export function layerOpen(): boolean {
  */
 export function listKeys(): Attachment<HTMLElement> {
 	return (node) => {
-		let cursor = -1;
+		// The row itself, not its position: rows that come and go (a refresh) can't move the
+		// cursor onto another one, and a row that's gone lets go of the cursor.
+		let row: HTMLElement | null = null;
 		const rows = () => [...node.querySelectorAll<HTMLElement>('[data-keyrow]')];
 		const mark = (list: HTMLElement[]) => {
-			list.forEach((row, i) => row.toggleAttribute('data-cursor', i === cursor));
-			list[cursor]?.scrollIntoView({ block: 'nearest' });
+			list.forEach((r) => r.toggleAttribute('data-cursor', r === row));
+			row?.scrollIntoView({ block: 'nearest' });
 		};
 		const onkeydown = (e: KeyboardEvent) => {
 			if (e.defaultPrevented || typing(e) || layerOpen()) return;
 			const list = rows();
+			if (row && !list.includes(row)) row = null;
 			if (!list.length) return;
-			const down = e.key === 'j' || (cursor >= 0 && e.key === 'ArrowDown');
-			const up = e.key === 'k' || (cursor >= 0 && e.key === 'ArrowUp');
+			const at = row ? list.indexOf(row) : -1;
+			const down = e.key === 'j' || (row && e.key === 'ArrowDown');
+			const up = e.key === 'k' || (row && e.key === 'ArrowUp');
 			if (down || up) {
 				e.preventDefault();
-				cursor = Math.max(0, Math.min(list.length - 1, cursor < 0 ? 0 : cursor + (down ? 1 : -1)));
+				row = list[Math.max(0, Math.min(list.length - 1, at < 0 ? 0 : at + (down ? 1 : -1)))];
 				mark(list);
 			} else if (
-				cursor >= 0 &&
+				row &&
 				e.key === 'Enter' &&
 				// A focused control (a row's Decline, a link) answers Enter itself.
 				!(e.target instanceof Element && e.target.closest('a[href], button, [role="button"]'))
 			) {
 				e.preventDefault();
-				list[cursor]?.querySelector<HTMLElement>('a[href], button')?.click();
-			} else if (cursor >= 0 && e.key === 'Escape') {
-				cursor = -1;
+				row.querySelector<HTMLElement>('a[href], button')?.click();
+			} else if (row && e.key === 'Escape') {
+				row = null;
 				mark(list);
 			}
 		};
 		const onpointermove = () => {
-			if (cursor < 0) return;
-			cursor = -1;
+			if (!row) return;
+			row = null;
 			mark(rows());
 		};
 		window.addEventListener('keydown', onkeydown);

@@ -176,11 +176,10 @@
 		const term = query.trim();
 		// Every change of the query makes earlier answers stale, a skipped search included.
 		const mine = ++asked;
-		if (!shell.admin || term.length < 2) {
-			people = [];
-			others = [];
-			return;
-		}
+		// Earlier answers go at once: none may be opened for what's typed now.
+		people = [];
+		others = [];
+		if (!shell.admin || term.length < 2) return;
 		const timer = setTimeout(async () => {
 			const [u, p] = await Promise.all([
 				get<{ users: DirectoryUser[] }>(`/api/admin/users?limit=5&q=${q(term)}`).catch(() => null),

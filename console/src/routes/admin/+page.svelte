@@ -68,6 +68,14 @@
 		};
 	}
 
+	/** Names (ignoring case) that more than one listed Project has. */
+	const twins = $derived(
+		(() => {
+			const names = (listing?.projects ?? []).map((p) => p.name.toLowerCase());
+			return names.filter((n, i) => names.indexOf(n) !== i);
+		})()
+	);
+
 	const COLUMNS: Column[] = [
 		{ id: 'name', label: 'Project', fill: true },
 		{ id: 'owner', label: 'Owner', from: 'sm' },
@@ -105,6 +113,10 @@
 					<a href={resolve('/admin/projects/[id]', { id: p.id })} class={[ROW_LINK, 'font-medium']}
 						>{p.name}</a
 					>
+					{#if twins.includes(p.name.toLowerCase())}
+						<!-- Names aren't unique: the start of the ID tells these apart. -->
+						<span class="ml-1.5 font-mono text-xs text-muted-foreground">{p.id.slice(0, 8)}</span>
+					{/if}
 				{:else if id === 'owner'}
 					{p.owner ? nameOf(p.owner) : '—'}
 				{:else if id === 'members'}
