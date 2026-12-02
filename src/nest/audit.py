@@ -187,6 +187,9 @@ class ChainStatus:
     first_broken: int | None = None
 
 
+READ_EVENT_PATTERN = r"\.(list|read|policy|preview)$"
+"""Event names that record a read, not a change (a POSIX regular expression): what
+the `changes` filter of [`audit.AuditLog.events`] leaves out."""
 _COLUMNS = (
     "id, occurred_at, event, outcome, interface, actor_user_id, session_id, actor_operator, "
     "database_role, project_id, target_user_id, resource_type, resource_id, request_id, "
@@ -401,9 +404,14 @@ class AuditLog:
         actor_user_id: UUID | None = None,
         project_id: UUID | None = None,
         target_user_id: UUID | None = None,
+        changes: bool = False,
         conn: psycopg.Connection | None = None,
     ) -> list[SecurityAuditEvent]:
-        """Returns events newest first, optionally filtered."""
+        """
+        Returns events newest first, optionally filtered. With `changes`, only events
+        that record a change: those whose name ends in `.list`, `.read`, `.policy` or
+        `.preview` (reads) are left out before `limit` applies.
+        """
         if not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
         with self._connection(conn) as active, active.cursor(row_factory=dict_row) as cursor:
@@ -414,6 +422,7 @@ class AuditLog:
                 "AND (%(actor)s::uuid IS NULL OR actor_user_id = %(actor)s) "
                 "AND (%(project)s::uuid IS NULL OR project_id = %(project)s) "
                 "AND (%(target)s::uuid IS NULL OR target_user_id = %(target)s) "
+                "AND (NOT %(changes)s::boolean OR event !~ %(reads)s) "
                 "ORDER BY id DESC LIMIT %(limit)s",
                 {
                     "before": before_id,
@@ -421,6 +430,8 @@ class AuditLog:
                     "actor": actor_user_id,
                     "project": project_id,
                     "target": target_user_id,
+                    "changes": changes,
+                    "reads": READ_EVENT_PATTERN,
                     "limit": limit,
                 },
             ).fetchall()

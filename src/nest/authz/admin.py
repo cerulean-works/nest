@@ -393,18 +393,9 @@ class AdminService:
         ):
             if cursor.execute("SELECT 1 FROM users WHERE id = %s", (uid,)).fetchone() is None:
                 raise LookupError("No such User")
-            rows = cursor.execute(
-                "SELECT m.project_id, m.role, m.created_at FROM project_memberships m "
-                "JOIN projects p ON p.id = m.project_id AND p.deleted_at IS NULL "
-                "WHERE m.user_id = %s ORDER BY m.created_at, m.project_id",
-                (uid,),
-            ).fetchall()
-        answer: list[UserMembership] = []
-        for row in rows:
-            project = self.project_store.get_project(row["project_id"])
-            if project is not None:  # deleted meanwhile
-                answer.append(UserMembership(project, row["role"], row["created_at"]))
-        return answer
+            # One query in the same transaction: each Project read with its membership.
+            rows = self.project_store.user_memberships(uid, conn=conn)
+        return [UserMembership(project, role, joined) for project, role, joined in rows]
 
     @staticmethod
     def _user(row: dict[str, Any]) -> DirectoryUser:
@@ -725,8 +716,9 @@ class AdminService:
         project_id: UUID | str | None = None,
         actor_user_id: UUID | str | None = None,
         target_user_id: UUID | str | None = None,
+        changes: bool = False,
     ) -> Page[SecurityAuditEvent]:
-        """The security audit log, newest first."""
+        """The security audit log, newest first; with `changes`, changes only (no reads)."""
         limit = _limit(limit)
         pid = as_uuid(project_id, "project_id") if project_id else None
         actor = as_uuid(actor_user_id, "actor_user_id") if actor_user_id else None
@@ -739,6 +731,7 @@ class AdminService:
             project_id=pid,
             actor_user_id=actor,
             target_user_id=target,
+            changes=changes,
         )
         items = rows[:limit]
         return Page(items, str(items[-1].id) if len(rows) > limit else None)

@@ -28,7 +28,11 @@ Every Provider approval answer carries `policy`: the serving Controller's
 `source` (`database`, `environment` or `unknown`), its `provider`, and
 `approvals_effective`, which is `false` unless recorded approvals decide here.
 Recorded revocations refuse new submissions in either mode.
-| `GET` | `/api/admin/audit?limit&before&event&project_id&actor_user_id&target_user_id` | Security audit log |
+| `GET` | `/api/admin/audit?limit&before&event&project_id&actor_user_id&target_user_id&changes` | Security audit log |
+
+`changes=true` on the audit log returns changes only: events whose name ends in
+`.list`, `.read`, `.policy` or `.preview` (reads) are left out before `limit`
+applies ([`audit.READ_EVENT_PATTERN`]).
 
 `q` finds without an ID: Users whose name or address contains it (at least two
 characters), Projects whose name contains it or whose ID starts with it, ignoring
@@ -457,8 +461,18 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
             project_id=_uuid(query("project_id"), "project_id"),
             actor_user_id=_uuid(query("actor_user_id"), "actor_user_id"),
             target_user_id=_uuid(query("target_user_id"), "target_user_id"),
+            changes=_flag(query("changes"), "changes"),
         )
         handler._json(HTTPStatus.OK, _page(page, "events", audit_json))
+
+
+def _flag(value: str | None, name: str) -> bool:
+    """A `true`/`false` query value; absent is false."""
+    if value is None or value == "false":
+        return False
+    if value == "true":
+        return True
+    raise ValueError(f"{name} must be true or false")
 
 
 def _uuid_or_none(value: str) -> UUID | None:

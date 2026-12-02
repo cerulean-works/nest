@@ -620,6 +620,32 @@ class ProjectStore:
             for r in rows
         ]
 
+    def user_memberships(
+        self, user_id: UUID | str, *, conn: psycopg.Connection | None = None
+    ) -> list[tuple[Project, str, datetime]]:
+        """
+        The User's live Projects with their role and when they joined, oldest membership
+        first: one query, the Project read with its membership.
+        """
+        uid = as_uuid(user_id, "user_id")
+        with transaction(self.database, conn, "list a User's memberships") as cursor:
+            rows = cursor.execute(
+                f"SELECT {_PROJECT_COLUMNS}, m.role AS member_role, m.created_at AS joined_at "
+                f"FROM {_PROJECT_FROM} JOIN project_memberships m ON m.project_id = p.id "
+                "WHERE m.user_id = %s AND p.deleted_at IS NULL "
+                "ORDER BY m.created_at, m.project_id",
+                (uid,),
+            ).fetchall()
+        extra = ("member_role", "joined_at")
+        return [
+            (
+                Project(**{k: v for k, v in r.items() if k not in extra}),
+                r["member_role"],
+                r["joined_at"],
+            )
+            for r in rows
+        ]
+
     def audit_history(
         self, project_id: UUID | str, *, limit: int = 100, before_id: int | None = None
     ) -> list[ProjectAuditEvent]:

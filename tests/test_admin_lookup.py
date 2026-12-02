@@ -15,6 +15,7 @@ Readiness is the Controller's own decision ([`authz.ExecutionAccess.project_read
 so it is checked with database approvals and with the environment allow-list.
 """
 
+import re
 import uuid
 from unittest import mock
 
@@ -24,6 +25,7 @@ from fake_oidc import CLIENT_ID, CLIENT_SECRET, FakeGoogle
 from test_google_auth import free_port
 from test_privileged_api import OPS, AdminHTTPTests, _Base, browser
 
+from nest.audit import READ_EVENT_PATTERN
 from nest.auth import GoogleSignIn, start_auth_service
 from nest.authz import (
     AllowedProjects,
@@ -32,7 +34,7 @@ from nest.authz import (
     ProviderPolicy,
 )
 from nest.config import load_controller_config
-from nest.db import SessionStore
+from nest.db import ProjectStore, SessionStore
 
 
 class _HTTP(_Base):
@@ -155,6 +157,22 @@ class UserProjectsTests(_HTTP):
         self.assertEqual(project["member_count"], 2)
         self.assertEqual(project["readiness"], {"evaluated": False, "missing": []})
 
+    def test_reads_each_project_with_its_membership_oldest_first(self):
+        owner, guest = self.user("owner"), self.user("guest")
+        first = owned_project(self.projects, owner, "first")
+        second = owned_project(self.projects, owner, "second")
+        self.projects.add_member(browser(owner), second.id, guest, "member")
+        self.projects.add_member(browser(owner), first.id, guest, "viewer")
+        # One joined query: no Project is read again on its own.
+        with mock.patch.object(ProjectStore, "get_project", side_effect=AssertionError):
+            status, answer = self.get(f"/api/admin/users/{guest}/projects")
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(
+            [(m["project"]["name"], m["role"]) for m in answer["memberships"]],
+            [("second", "member"), ("first", "viewer")],
+        )
+        self.assertEqual(answer["memberships"][0]["project"]["owner_user_id"], str(owner))
+
     def test_unknown_user_and_non_admins(self):
         status, answer = self.get(f"/api/admin/users/{uuid.uuid4()}/projects")
         self.assertEqual((status, answer), (404, {"error": "user_not_found"}))
@@ -181,6 +199,48 @@ class AuditTargetTests(_HTTP):
         self.assertEqual({e["target_user_id"] for e in page["events"]}, {str(joined)})
         status, _ = self.get("/api/admin/audit?target_user_id=nope")
         self.assertEqual(status, 400)
+
+
+class AuditChangesTests(_HTTP):
+    def setUp(self):
+        super().setUp()
+        self.serve(None)
+
+    def test_changes_leave_reads_out_before_the_limit(self):
+        owner, outsider = self.user("owner"), self.user("outsider")
+        # Sessions first, so no session.created is newer than what follows. A refused
+        # read is audited (as `admin.user.list`): those are the reads to leave out.
+        cookie, refused = self.token(self.root), self.token(outsider)
+
+        def get(path):
+            return self.call("GET", path, cookie=cookie)
+
+        status, made = self.call(
+            "POST",
+            "/api/admin/projects",
+            cookie=cookie,
+            body={"name": "lab", "owner_user_id": str(owner), "reason": "setup"},
+        )
+        self.assertEqual(status, 201, made)
+        for _ in range(3):  # reads newer than the change
+            status, _ = self.call("GET", "/api/admin/users?limit=1", cookie=refused)
+            self.assertEqual(status, 403)
+        reads = re.compile(READ_EVENT_PATTERN)
+        status, everything = get("/api/admin/audit?limit=200")
+        self.assertEqual(status, 200, everything)
+        self.assertRegex(everything["events"][0]["event"], reads)
+        newest_change = next(e for e in everything["events"] if not reads.search(e["event"]))
+        status, page = get("/api/admin/audit?changes=true&limit=1")
+        self.assertEqual(status, 200, page)
+        self.assertEqual([e["id"] for e in page["events"]], [newest_change["id"]])
+        status, page = get("/api/admin/audit?changes=true&limit=200")
+        self.assertTrue(page["events"])
+        self.assertFalse([e for e in page["events"] if reads.search(e["event"])])
+        # `false` is the default; anything else is refused.
+        status, page = get("/api/admin/audit?changes=false&limit=1")
+        self.assertEqual(status, 200, page)
+        self.assertRegex(page["events"][0]["event"], reads)
+        self.assertEqual(get("/api/admin/audit?changes=yes")[0], 400)
 
 
 class ProjectListTests(_HTTP):
