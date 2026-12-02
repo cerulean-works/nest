@@ -89,6 +89,7 @@ from .policy import (
     session_allows,
 )
 from .service import (
+    EMAIL_LOOKUP_EVENT,
     AccessDeniedError,
     Authorizer,
     DenyAllProviders,
@@ -109,6 +110,7 @@ __all__ = [
     "DEFAULT_INVITATION_TTL",
     "DEFAULT_LINK_MAX_USES",
     "ELIGIBILITY_REASONS",
+    "EMAIL_LOOKUP_EVENT",
     "HPC_AUTHORITY_REASON",
     "HUMAN_SESSION_KINDS",
     "MAX_ELIGIBLE_PROJECTS",

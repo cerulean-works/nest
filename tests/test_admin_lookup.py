@@ -28,6 +28,7 @@ from test_privileged_api import OPS, AdminHTTPTests, _Base, browser
 from nest.audit import READ_EVENT_PATTERN
 from nest.auth import GoogleSignIn, start_auth_service
 from nest.authz import (
+    EMAIL_LOOKUP_EVENT,
     AllowedProjects,
     DatabaseProviderApprovals,
     ExecutionAccess,
@@ -431,6 +432,32 @@ class MemberByEmailTests(_HTTP):
         for _ in range(2):
             self.identities.create_user(display_name="Twin", email="twin@example.org")
         self.assertEqual(self.add({"email": "twin@example.org", "role": "member"}), (404, nobody))
+
+    def test_a_failed_lookup_is_audited_without_the_address(self):
+        self.assertEqual(self.add({"email": "probe@example.net", "role": "viewer"})[0], 404)
+        rows = self.sql(
+            "SELECT event, outcome, reason, actor_user_id, project_id, details::text AS details "
+            "FROM security_audit_events WHERE event = %s",
+            EMAIL_LOOKUP_EVENT,
+        )
+        self.assertEqual(len(rows), 1)
+        ((_, outcome, reason, actor, project, details),) = rows
+        self.assertEqual(
+            (outcome, reason, actor, project),
+            ("failed", "no_account_for_email", self.owner, self.lab),
+        )
+        self.assertIn('"new_role": "viewer"', details)
+        # No trace of the address anywhere in the audit log.
+        everything = self.sql("SELECT row_to_json(e)::text AS r FROM security_audit_events e")
+        self.assertFalse(any("probe" in r or "example.net" in r for (r,) in everything))
+        # A found address and a refused caller record no such event.
+        self.add({"email": "ada@example.org", "role": "member"})
+        viewer = self.user("viewer")
+        self.add({"email": "probe@example.net", "role": "member"}, user=viewer)
+        count = self.sql(
+            "SELECT count(*) AS n FROM security_audit_events WHERE event = %s", EMAIL_LOOKUP_EVENT
+        )
+        self.assertEqual(count[0][0], 1)
 
     def test_exactly_one_of_user_id_and_email(self):
         bad = {"error": "invalid_request"}

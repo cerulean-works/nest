@@ -25,7 +25,13 @@ from .._logging import get_logger
 from ..audit import AuditLog
 from ..db._transaction import as_uuid, audit_context, transaction
 from ..db.connection import Database
-from ..db.projects import Membership, Project, ProjectAuditEvent, ProjectStore
+from ..db.projects import (
+    Membership,
+    NoAccountForEmailError,
+    Project,
+    ProjectAuditEvent,
+    ProjectStore,
+)
 from .policy import (
     NO_TARGET,
     PROVIDER_ACTIONS,
@@ -39,6 +45,10 @@ from .policy import (
 )
 
 logger = get_logger("nest.authz")
+
+EMAIL_LOOKUP_EVENT = "member.email_lookup"
+"""The audit event of an *Add member by email* whose address matched no single active
+User (outcome `failed`, reason `no_account_for_email`). It never holds the address."""
 
 _ROLE_QUERY = (
     "SELECT m.role FROM project_memberships m "
@@ -532,18 +542,35 @@ class ProjectService:
         This tells a Project's Owner or Admins whether an address belongs to a Nest
         account (they are told to invite it instead when it does not). Harry accepted
         that disclosure for the Console's *Add member* (prompt 002); it is limited to
-        this one call, to managers of a live Project, and every refusal is audited.
+        this one call, to managers of a live Project, and every refusal is audited:
+        a policy refusal as `member.invite`, an address that matches no single
+        active User as [`authz.EMAIL_LOOKUP_EVENT`], without the address.
 
         Raises:
             [`db.NoAccountForEmailError`]: If no single active User has the address.
         """
-        with self._authorized(
-            principal, project_id, Action.MEMBER_INVITE, "add a Project member", new_role=role
-        ) as conn:
-            user_id = self.store.active_user_by_email(email, conn=conn)
-            return self.store.add_member(
-                project_id, user_id, role, added_by_user_id=principal.user_id, conn=conn
+        try:
+            with self._authorized(
+                principal, project_id, Action.MEMBER_INVITE, "add a Project member", new_role=role
+            ) as conn:
+                user_id = self.store.active_user_by_email(email, conn=conn)
+                return self.store.add_member(
+                    project_id, user_id, role, added_by_user_id=principal.user_id, conn=conn
+                )
+        except NoAccountForEmailError:
+            # Recorded once the transaction has rolled back, so a manager's probing of
+            # addresses leaves a trail. The address itself is never recorded: the audit
+            # log holds no email address (see [`audit.redact_details`]).
+            self.authorizer.audit.record(
+                EMAIL_LOOKUP_EVENT,
+                "failed",
+                actor_user_id=principal.user_id,
+                session_id=principal.session_id,
+                project_id=as_uuid(project_id, "project_id"),
+                reason="no_account_for_email",
+                details={"session_kind": principal.session_kind, "new_role": role},
             )
+            raise
 
     def change_role(
         self, principal: Principal, project_id: UUID | str, user_id: UUID | str, role: str

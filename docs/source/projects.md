@@ -198,7 +198,10 @@ is, ignoring case; several Users with the address, or a disabled one, count as n
 account. Sending both `user_id` and `email`, or neither, is `400
 invalid_request`. The role check comes first, so only the Project's Owner and
 Admins learn whether an address has a Nest account, a disclosure accepted so the
-Console can add members without an ID.
+Console can add members without an ID. Each lookup that matches no account is
+recorded in the security audit log as `member.email_lookup` (outcome `failed`,
+reason `no_account_for_email`, with the caller, the Project and the role asked
+for), never with the address itself.
 
 Email invitations and Invite Links have their own routes under
 `/api/projects/<id>/invitations` and `/api/projects/<id>/invite-links`; see
