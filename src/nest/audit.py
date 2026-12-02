@@ -400,6 +400,7 @@ class AuditLog:
         event: str | None = None,
         actor_user_id: UUID | None = None,
         project_id: UUID | None = None,
+        target_user_id: UUID | None = None,
         conn: psycopg.Connection | None = None,
     ) -> list[SecurityAuditEvent]:
         """Returns events newest first, optionally filtered."""
@@ -412,12 +413,14 @@ class AuditLog:
                 "AND (%(event)s::text IS NULL OR event = %(event)s) "
                 "AND (%(actor)s::uuid IS NULL OR actor_user_id = %(actor)s) "
                 "AND (%(project)s::uuid IS NULL OR project_id = %(project)s) "
+                "AND (%(target)s::uuid IS NULL OR target_user_id = %(target)s) "
                 "ORDER BY id DESC LIMIT %(limit)s",
                 {
                     "before": before_id,
                     "event": event,
                     "actor": actor_user_id,
                     "project": project_id,
+                    "target": target_user_id,
                     "limit": limit,
                 },
             ).fetchall()

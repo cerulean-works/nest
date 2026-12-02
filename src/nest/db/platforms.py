@@ -425,6 +425,24 @@ class PlatformStore:
             ).fetchall()
         return [r["project_id"] for r in rows]
 
+    def serves_project(self, platform_id: UUID | str, project_id: UUID | str) -> bool:
+        """
+        Whether the Platform is active and granted to the live Project, whoever
+        asks: the Project-level half of what [`db.PlatformStore.project_platforms`]
+        checks for a member.
+        """
+        platform = as_uuid(platform_id, "platform_id")
+        pid = as_uuid(project_id, "project_id")
+        with transaction(self.database, None, "check a Platform grant") as cursor:
+            row = cursor.execute(
+                "SELECT 1 FROM hpc_platform_project_grants g "
+                "JOIN hpc_platforms p ON p.id = g.platform_id AND p.status = 'active' "
+                "JOIN projects pr ON pr.id = g.project_id AND pr.deleted_at IS NULL "
+                "WHERE g.platform_id = %s AND g.project_id = %s",
+                (platform, pid),
+            ).fetchone()
+        return row is not None
+
     def authorized_platforms(
         self, user_id: UUID | str, *, project_id: UUID | str | None = None
     ) -> list[Platform]:

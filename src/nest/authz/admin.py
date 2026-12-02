@@ -29,7 +29,7 @@ from __future__ import annotations
 
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -43,7 +43,7 @@ from ..db.accounts import ProjectAccountLink, SlurmAccount, SlurmAccountStore
 from ..db.approvals import ProviderApproval, ProviderApprovalStore, normalize_provider
 from ..db.connection import Database
 from ..db.platforms import Platform, PlatformStore
-from ..db.projects import Project, ProjectNotFoundError, ProjectStore
+from ..db.projects import Project, ProjectNotFoundError, ProjectStore, like_pattern
 from .policy import Decision, Principal
 from .service import (
     AccessDeniedError,
@@ -55,10 +55,22 @@ from .service import (
 
 logger = get_logger("nest.authz.admin")
 
-__all__ = ["AdminService", "DirectoryUser", "Page", "ProjectAccess", "ProviderPolicy"]
+__all__ = [
+    "AdminService",
+    "DirectoryUser",
+    "Page",
+    "ProjectAccess",
+    "ProjectMember",
+    "ProjectSummary",
+    "ProviderPolicy",
+    "UserMembership",
+]
 
 MAX_PAGE = 200
 """Largest page the directory and listings return."""
+
+MIN_SEARCH = 2
+"""Fewest non-space characters a directory search (`q`) takes."""
 
 _USER_COLUMNS = (
     "u.id, u.display_name, u.email, u.status, u.created_at, u.disabled_at, "
@@ -133,6 +145,57 @@ class ProviderPolicy:
 
 
 @dataclass(frozen=True)
+class ProjectMember:
+    """
+    A Project member as administration lists them: who, and their role.
+
+    Attributes:
+        user_id (`UUID`): The User.
+        display_name (`str | None`): Name for display.
+        email (`str | None`): Last verified address seen.
+        role (`str`): Their Project role.
+        created_at (`datetime`): When they joined.
+    """
+
+    user_id: UUID
+    display_name: str | None
+    email: str | None
+    role: str
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class UserMembership:
+    """
+    One of a User's live Projects, with the User's role in it.
+
+    Attributes:
+        project ([`db.Project`]): The Project.
+        role (`str`): The User's role.
+        created_at (`datetime`): When the User joined it.
+    """
+
+    project: Project
+    role: str
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class ProjectSummary:
+    """
+    What the administrator's Project list shows beside each Project.
+
+    Attributes:
+        owner (`DirectoryUser | None`): Its Owner; `None` only if the Owner's User
+            row is gone.
+        member_count (`int`): How many members it has, the Owner included.
+    """
+
+    owner: DirectoryUser | None
+    member_count: int
+
+
+@dataclass(frozen=True)
 class ProjectAccess:
     """
     Readback of everything that lets a Project's members compute, each granted
@@ -145,12 +208,14 @@ class ProjectAccess:
             those Platforms.
         approvals (`list[db.ProviderApproval]`): Its Provider approval records,
             approved or revoked.
+        members (`list[ProjectMember]`): Its members, Owner first.
     """
 
     project: Project
     platforms: list[Platform]
     accounts: list[ProjectAccountLink]
     approvals: list[ProviderApproval]
+    members: list[ProjectMember] = field(default_factory=list)
 
 
 def _limit(limit: int) -> int:
@@ -250,14 +315,23 @@ class AdminService:
         limit: int = 50,
         after: UUID | str | None = None,
         email: str | None = None,
+        search: str | None = None,
     ) -> Page[DirectoryUser]:
         """
         The User directory, oldest first. `email` keeps only Users whose last
-        verified address matches, ignoring case.
+        verified address matches, ignoring case; `search` only those whose name or
+        address contains it, ignoring case, for finding a person without their ID.
+
+        Raises:
+            `ValueError`: If `search` has fewer than [`authz.MIN_SEARCH`]
+                non-space characters.
         """
         limit = _limit(limit)
         cursor_id = as_uuid(after, "after") if after else None
         wanted = email.strip().lower() if email else None
+        term = search.strip().lower() if search is not None else None
+        if term is not None and len(term.replace(" ", "")) < MIN_SEARCH:
+            raise ValueError(f"search needs at least {MIN_SEARCH} characters")
         with (
             self._admin(principal, "admin.user.list", "list Users") as conn,
             transaction(self.database, conn, "list Users") as cursor,
@@ -268,8 +342,17 @@ class AdminService:
                 "WHERE (%(after)s::uuid IS NULL OR (u.created_at, u.id) > "
                 "       (SELECT created_at, id FROM users WHERE id = %(after)s)) "
                 "AND (%(email)s::text IS NULL OR lower(u.email) = %(email)s) "
+                "AND (%(term)s::text IS NULL "
+                "     OR lower(coalesce(u.display_name, '')) LIKE %(like)s ESCAPE '\\' "
+                "     OR lower(coalesce(u.email, '')) LIKE %(like)s ESCAPE '\\') "
                 "GROUP BY u.id ORDER BY u.created_at, u.id LIMIT %(limit)s",
-                {"after": cursor_id, "email": wanted, "limit": limit + 1},
+                {
+                    "after": cursor_id,
+                    "email": wanted,
+                    "term": term,
+                    "like": like_pattern(term) if term else None,
+                    "limit": limit + 1,
+                },
             ).fetchall()
         users = [self._user(row) for row in rows[:limit]]
         return Page(users, str(users[-1].id) if len(rows) > limit else None)
@@ -296,6 +379,33 @@ class AdminService:
             raise LookupError("No such User")
         return self._user(row)
 
+    def user_memberships(self, principal: Principal, user_id: UUID | str) -> list[UserMembership]:
+        """
+        A User's live Projects and their role in each, oldest membership first.
+
+        Raises:
+            `LookupError`: If there is no such User.
+        """
+        uid = as_uuid(user_id, "user_id")
+        with (
+            self._admin(principal, "admin.user.read", "read a User's Projects") as conn,
+            transaction(self.database, conn, "read a User's Projects") as cursor,
+        ):
+            if cursor.execute("SELECT 1 FROM users WHERE id = %s", (uid,)).fetchone() is None:
+                raise LookupError("No such User")
+            rows = cursor.execute(
+                "SELECT m.project_id, m.role, m.created_at FROM project_memberships m "
+                "JOIN projects p ON p.id = m.project_id AND p.deleted_at IS NULL "
+                "WHERE m.user_id = %s ORDER BY m.created_at, m.project_id",
+                (uid,),
+            ).fetchall()
+        answer: list[UserMembership] = []
+        for row in rows:
+            project = self.project_store.get_project(row["project_id"])
+            if project is not None:  # deleted meanwhile
+                answer.append(UserMembership(project, row["role"], row["created_at"]))
+        return answer
+
     @staticmethod
     def _user(row: dict[str, Any]) -> DirectoryUser:
         return DirectoryUser(
@@ -317,15 +427,54 @@ class AdminService:
         limit: int = 50,
         after: UUID | str | None = None,
         include_deleted: bool = False,
+        search: str | None = None,
     ) -> Page[Project]:
-        """Every Project, oldest first, whether or not the caller is a member."""
+        """
+        Every Project, oldest first, whether or not the caller is a member.
+        `search` keeps those whose name contains it (ignoring case) or whose ID
+        starts with it.
+        """
         limit = _limit(limit)
         self._read(principal, "admin.project.list", "list Projects")
         rows = self.project_store.list_projects(
-            limit=limit + 1, after=after, include_deleted=include_deleted
+            limit=limit + 1, after=after, include_deleted=include_deleted, search=search
         )
         items = rows[:limit]
         return Page(items, str(items[-1].id) if len(rows) > limit else None)
+
+    def project_summaries(
+        self, principal: Principal, projects: Iterable[Project]
+    ) -> dict[UUID, ProjectSummary]:
+        """
+        The Owner and member count of each Project, read together in one query, for
+        a page of [`authz.AdminService.list_projects`].
+        """
+        by_id = {p.id: p for p in projects}
+        with (
+            self._admin(principal, "admin.project.list", "summarize Projects") as conn,
+            transaction(self.database, conn, "summarize Projects") as cursor,
+        ):
+            counts = {
+                row["project_id"]: row["n"]
+                for row in cursor.execute(
+                    "SELECT project_id, count(*) AS n FROM project_memberships "
+                    "WHERE project_id = ANY(%s) GROUP BY project_id",
+                    (list(by_id),),
+                ).fetchall()
+            }
+            owners = {
+                row["id"]: self._user(row)
+                for row in cursor.execute(
+                    f"SELECT {_USER_COLUMNS} FROM users u "
+                    "LEFT JOIN platform_role_assignments r ON r.user_id = u.id "
+                    "WHERE u.id = ANY(%s) GROUP BY u.id",
+                    (list({p.owner_user_id for p in by_id.values()}),),
+                ).fetchall()
+            }
+        return {
+            pid: ProjectSummary(owners.get(p.owner_user_id), counts.get(pid, 0))
+            for pid, p in by_id.items()
+        }
 
     def create_project(
         self,
@@ -370,7 +519,16 @@ class AdminService:
         for platform in platforms:
             links.extend(self.accounts.mapping(pid, platform.id).links)
         approvals = self.approvals.list_approvals(project_id=pid, limit=1000)
-        return ProjectAccess(project, platforms, links, approvals)
+        with transaction(self.database, None, "list a Project's members") as cursor:
+            rows = cursor.execute(
+                "SELECT m.user_id, u.display_name, u.email, m.role, m.created_at "
+                "FROM project_memberships m JOIN users u ON u.id = m.user_id "
+                "WHERE m.project_id = %s "
+                "ORDER BY m.role <> 'owner', m.created_at, m.user_id",
+                (pid,),
+            ).fetchall()
+        members = [ProjectMember(**row) for row in rows]
+        return ProjectAccess(project, platforms, links, approvals, members)
 
     # Platforms and Slurm accounts --------------------------------------------
 
@@ -566,14 +724,21 @@ class AdminService:
         event: str | None = None,
         project_id: UUID | str | None = None,
         actor_user_id: UUID | str | None = None,
+        target_user_id: UUID | str | None = None,
     ) -> Page[SecurityAuditEvent]:
         """The security audit log, newest first."""
         limit = _limit(limit)
         pid = as_uuid(project_id, "project_id") if project_id else None
         actor = as_uuid(actor_user_id, "actor_user_id") if actor_user_id else None
+        target = as_uuid(target_user_id, "target_user_id") if target_user_id else None
         self._read(principal, "admin.audit.read", "read the audit log")
         rows = self.audit.events(
-            limit=limit + 1, before_id=before_id, event=event, project_id=pid, actor_user_id=actor
+            limit=limit + 1,
+            before_id=before_id,
+            event=event,
+            project_id=pid,
+            actor_user_id=actor,
+            target_user_id=target,
         )
         items = rows[:limit]
         return Page(items, str(items[-1].id) if len(rows) > limit else None)

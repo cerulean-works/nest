@@ -521,6 +521,30 @@ class ProjectService:
                 project_id, user_id, role, added_by_user_id=principal.user_id, conn=conn
             )
 
+    def add_member_by_email(
+        self, principal: Principal, project_id: UUID | str, email: str, role: str
+    ) -> Membership:
+        """
+        Adds the one active User whose verified address is `email` (ignoring case)
+        with `role`: the same authorization as [`authz.ProjectService.add_member`],
+        checked before the address is looked up.
+
+        This tells a Project's Owner or Admins whether an address belongs to a Nest
+        account (they are told to invite it instead when it does not). Harry accepted
+        that disclosure for the Console's *Add member* (prompt 002); it is limited to
+        this one call, to managers of a live Project, and every refusal is audited.
+
+        Raises:
+            [`db.NoAccountForEmailError`]: If no single active User has the address.
+        """
+        with self._authorized(
+            principal, project_id, Action.MEMBER_INVITE, "add a Project member", new_role=role
+        ) as conn:
+            user_id = self.store.active_user_by_email(email, conn=conn)
+            return self.store.add_member(
+                project_id, user_id, role, added_by_user_id=principal.user_id, conn=conn
+            )
+
     def change_role(
         self, principal: Principal, project_id: UUID | str, user_id: UUID | str, role: str
     ) -> Membership:

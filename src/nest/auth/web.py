@@ -126,6 +126,7 @@ from ..db import (
     InviteLink,
     MemberNotFoundError,
     Membership,
+    NoAccountForEmailError,
     OwnerRuleError,
     PendingInvitation,
     PlatformNotFoundError,
@@ -1504,6 +1505,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.NOT_FOUND, {"error": "member_not_found"})
         except UserNotFoundError:
             self._json(HTTPStatus.NOT_FOUND, {"error": "user_not_found"})
+        except NoAccountForEmailError:
+            self._json(HTTPStatus.NOT_FOUND, {"error": "no_account_for_email"})
         except DuplicateMemberError:
             self._json(HTTPStatus.CONFLICT, {"error": "already_member"})
         except AlreadyInvitedError as exc:
@@ -1607,7 +1610,17 @@ class _Handler(BaseHTTPRequestHandler):
             members = [_member_json(m, names.get(m.user_id)) for m in listed]
             self._json(HTTPStatus.OK, {"members": members})
         elif action == "members":
-            member = service.add_member(who, pid, _string(body, "user_id"), _string(body, "role"))
+            # Exactly one of `user_id` and `email` (stage 2: the Console adds by email).
+            if ("user_id" in body) == ("email" in body):
+                raise ValueError("give exactly one of user_id and email")
+            if "email" in body:
+                member = service.add_member_by_email(
+                    who, pid, _string(body, "email"), _string(body, "role")
+                )
+            else:
+                member = service.add_member(
+                    who, pid, _string(body, "user_id"), _string(body, "role")
+                )
             self._json(HTTPStatus.CREATED, _member_json(member))
         elif action == "audit":
             limit = int(self._query_value("limit") or 100)

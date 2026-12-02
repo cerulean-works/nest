@@ -53,6 +53,12 @@ _AUDIT_COLUMNS = (
 _MEMBERSHIP_COLUMNS = "project_id, user_id, role, added_by_user_id, created_at, updated_at"
 
 
+def like_pattern(text: str) -> str:
+    """`text` as a `LIKE ... ESCAPE '\\'` substring pattern: its wildcards match themselves."""
+    escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
 class ProjectError(Exception):
     """A Project or membership change was refused. Nothing was changed."""
 
@@ -63,6 +69,10 @@ class ProjectNotFoundError(ProjectError):
 
 class UserNotFoundError(ProjectError):
     """The User does not exist."""
+
+
+class NoAccountForEmailError(ProjectError):
+    """No single active User has this verified email address."""
 
 
 class MemberNotFoundError(ProjectError):
@@ -291,22 +301,34 @@ class ProjectStore:
         limit: int = 50,
         after: UUID | str | None = None,
         include_deleted: bool = False,
+        search: str | None = None,
     ) -> list[Project]:
         """
         Every Project, oldest first, for platform administration. Pages by the
-        last Project ID of the previous page (`after`).
+        last Project ID of the previous page (`after`). `search` keeps only those
+        whose name contains it, ignoring case, or whose ID starts with it.
         """
         if not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
         cursor_id = as_uuid(after, "after") if after else None
+        term = search.strip().lower() if search else None
         with transaction(self.database, None, "list Projects") as cursor:
             rows = cursor.execute(
                 f"SELECT {_PROJECT_COLUMNS} FROM {_PROJECT_FROM} "
                 "WHERE (%(deleted)s OR p.deleted_at IS NULL) "
                 "AND (%(after)s::uuid IS NULL OR (p.created_at, p.id) > "
                 "     (SELECT created_at, id FROM projects WHERE id = %(after)s)) "
+                "AND (%(term)s::text IS NULL OR lower(p.name) LIKE %(like)s ESCAPE '\\' "
+                "     OR p.id::text LIKE %(prefix)s ESCAPE '\\') "
                 "ORDER BY p.created_at, p.id LIMIT %(limit)s",
-                {"deleted": include_deleted, "after": cursor_id, "limit": limit},
+                {
+                    "deleted": include_deleted,
+                    "after": cursor_id,
+                    "term": term,
+                    "like": like_pattern(term) if term else None,
+                    "prefix": like_pattern(term)[1:] if term else None,
+                    "limit": limit,
+                },
             ).fetchall()
         return [Project(**row) for row in rows]
 
@@ -416,6 +438,27 @@ class ProjectStore:
                 raise DuplicateMemberError("The User is already a member of the Project")
         logger.info("Project member added project_id=%s user_id=%s role=%s", pid, uid, role)
         return Membership(**row)
+
+    def active_user_by_email(self, email: str, *, conn: psycopg.Connection | None = None) -> UUID:
+        """
+        The one active User whose last verified address is `email`, ignoring case.
+
+        Raises:
+            [`db.NoAccountForEmailError`]: If no active User has it, or several do
+                (an address never identifies a User by itself; inviting the address
+                is then the way to reach the right person).
+        """
+        wanted = email.strip().lower()
+        if not wanted or "@" not in wanted:
+            raise ValueError("email must be an email address")
+        with transaction(self.database, conn, "find a User by email") as cursor:
+            rows = cursor.execute(
+                "SELECT id FROM users WHERE status = 'active' AND lower(email) = %s LIMIT 2",
+                (wanted,),
+            ).fetchall()
+        if len(rows) != 1:
+            raise NoAccountForEmailError("No single active User has this email address")
+        return rows[0]["id"]
 
     def set_role(
         self,

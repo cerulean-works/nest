@@ -21,7 +21,17 @@ from .accounts import (
     HPCIdentity,
     resolve_account,
 )
-from .admin import AdminService, DirectoryUser, Page, ProjectAccess, ProviderPolicy
+from .admin import (
+    MIN_SEARCH,
+    AdminService,
+    DirectoryUser,
+    Page,
+    ProjectAccess,
+    ProjectMember,
+    ProjectSummary,
+    ProviderPolicy,
+    UserMembership,
+)
 from .execution import (
     ELIGIBILITY_REASONS,
     MAX_ELIGIBLE_PROJECTS,
@@ -102,6 +112,7 @@ __all__ = [
     "HPC_AUTHORITY_REASON",
     "HUMAN_SESSION_KINDS",
     "MAX_ELIGIBLE_PROJECTS",
+    "MIN_SEARCH",
     "ORGANIZATION_READ_ACTIONS",
     "PLATFORM_SCOPES",
     "PROVIDER_ACTIONS",
@@ -142,9 +153,11 @@ __all__ = [
     "Principal",
     "ProjectAccess",
     "ProjectEligibility",
+    "ProjectMember",
     "ProjectPlatforms",
     "ProjectRequiredError",
     "ProjectService",
+    "ProjectSummary",
     "ProviderAuthority",
     "ProviderPolicy",
     "ServiceAccess",
@@ -153,6 +166,7 @@ __all__ = [
     "ServicePrincipalCall",
     "Target",
     "UnauthenticatedError",
+    "UserMembership",
     "decide",
     "decide_organization",
     "is_service_token",

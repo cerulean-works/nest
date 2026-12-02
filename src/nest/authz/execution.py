@@ -576,12 +576,7 @@ class ExecutionAccess:
         unmet: list[str] = []
         checks = (
             ("role", lambda: bool(decide(principal, role, Action.RUN_SUBMIT))),
-            (
-                "provider",
-                lambda: self.authorizer.providers.permits(
-                    principal, project_id, Action.RUN_SUBMIT, self.provider_id
-                ),
-            ),
+            ("provider", lambda: self._provider_permits(principal, project_id)),
             (
                 "platform",
                 lambda: any(
@@ -599,6 +594,42 @@ class ExecutionAccess:
                 if first_only:
                     break
         return tuple(unmet)
+
+    def project_readiness(self, principal: Principal, project_id: UUID) -> tuple[str, ...] | None:
+        """
+        What a Project still needs before its members may run work here, whoever
+        its members are: the Project-level checks of
+        [`authz.ExecutionAccess.project_eligibility`] (`provider`, `platform`,
+        `account`), for platform administration. The Provider decides with the
+        Controller's own policy (database approvals or the environment allow-list,
+        with recorded revocations) exactly as at submission; the Platform check is
+        the served Platform active and granted to the live Project, without the
+        member check a caller's eligibility adds. Reads only and records nothing.
+
+        Args:
+            principal ([`authz.Principal`]): The administrator asking. No Provider
+                policy of Nest's own reads it; it is passed for the protocol's sake.
+            project_id (`UUID`): The Project.
+
+        Returns:
+            `tuple[str, ...] | None`: The unmet requirements, empty when it is
+                ready; `None` when this Controller serves no Platform, so nothing
+                can be evaluated.
+        """
+        platform_id = self.platform_id
+        if platform_id is None:
+            return None
+        checks = (
+            ("provider", lambda: self._provider_permits(principal, project_id)),
+            ("platform", lambda: self.platforms.store.serves_project(platform_id, project_id)),
+            ("account", lambda: self._default_account_resolves(project_id)),
+        )
+        return tuple(reason for reason, check in checks if not check())
+
+    def _provider_permits(self, principal: Principal, project_id: UUID) -> bool:
+        return self.authorizer.providers.permits(
+            principal, project_id, Action.RUN_SUBMIT, self.provider_id
+        )
 
     def _default_account_resolves(self, project_id: UUID) -> bool:
         """Whether a Mode A submission naming no account would get one (E07)."""
