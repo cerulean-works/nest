@@ -17,8 +17,8 @@ export async function change<T>(run: () => Promise<T>, done?: string | ((r: T) =
 	} catch (error) {
 		if (error instanceof SignedOut) {
 			await invalidate(SHELL);
-			throw new Error(describe(error));
+			throw new Error(describe(error), { cause: error });
 		}
-		throw new Error(describe(error));
+		throw new Error(describe(error), { cause: error });
 	}
 }
