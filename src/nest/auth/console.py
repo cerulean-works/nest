@@ -9,15 +9,11 @@ browser's `HttpOnly` session cookies, and every authorization decision stays on 
 Its pages render only the actions a caller's role allows, but a refused request is always
 answered by the server.
 
-While the redesign ports its pages, the previous Console (one page and one script, no build
-step) stays at `/console/legacy`, and the new pages link to it.
-
 | Route | Serves |
 | --- | --- |
 | `GET /console` | The Console page |
 | `GET /console/_app/...` | Its script, stylesheet and fonts (hashed, cached for good) |
-| `GET /console/legacy` | The previous Console page |
-| `GET /console/console.js`, `/console/console.css` | The previous Console's script and stylesheet |
+| `GET /console/console.css` | The listener pages' stylesheet |
 | `GET /console/nest-mark.svg` | The Nest mark |
 | `GET /api/connect` | Connection profiles and the caller's Project eligibility (G02c) |
 
@@ -26,8 +22,7 @@ JSON routes (`'self'`) plus, by their hashes, the page's two inline scripts (the
 before the first paint, and SvelteKit's start) and the one fixed `style` attribute in its
 templates (SvelteKit's route announcer), so no other inline script or style, no framing and
 no cross-origin request; the other routes keep their own stricter policy. The sign-in, CLI
-approval and invitation pages share the previous Console's stylesheet (and nothing else) so
-every browser page looks and behaves alike.
+approval and invitation pages keep their own stylesheet, `console.css`, and the Nest mark.
 
 The *Connect to Project* commands are built here, on the server, from the
 operator's [`config.ConsoleConnectConfig`] and this listener's own origin, every
@@ -61,31 +56,23 @@ __all__ = [
     "CONSOLE_HEADERS",
     "CONSOLE_INDEX_PATHS",
     "INSTALL_COMMAND",
-    "LEGACY_CSP",
-    "LEGACY_HEADERS",
-    "LEGACY_PATHS",
     "PAGE_CSP",
     "ConsoleAsset",
     "connect_payload",
     "connection_profiles",
     "console_asset",
     "console_page",
-    "legacy_page",
 ]
 
 CONSOLE_INDEX_PATHS = (CONSOLE_PATH, CONSOLE_PATH + "/")
 """Paths that serve the Console page."""
 
-LEGACY_PATHS = (CONSOLE_PATH + "/legacy", CONSOLE_PATH + "/legacy/")
-"""Paths that serve the previous Console page, until the redesign has ported its pages."""
-
 CONSOLE_ASSETS = {
-    "console.js": "text/javascript; charset=utf-8",
     "console.css": "text/css; charset=utf-8",
     "nest-mark.svg": "image/svg+xml",
 }
-"""The previous Console's static files under `CONSOLE_PATH/`, with their content types. The
-listener's own pages use the stylesheet and the mark."""
+"""The listener pages' static files under `CONSOLE_PATH/` (their stylesheet and the mark), with
+their content types."""
 
 _PACKAGE = files(__package__).joinpath("console_assets")
 _APP = _PACKAGE.joinpath("app")
@@ -148,18 +135,12 @@ CONSOLE_CSP = (
 """The Console page's Content Security Policy: same-origin script, style, font and fetch, and
 the page's own inline scripts and fixed style attributes by their hashes."""
 
-LEGACY_CSP = (
-    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
-    "img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
-)
-"""The previous Console's Content Security Policy: same-origin script, style and fetch only."""
-
 PAGE_CSP = (
     "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; "
     "form-action 'self'; frame-ancestors 'none'"
 )
 """The Content Security Policy of the listener's own HTML pages (sign-in results, CLI
-approval, invitations): the Console's stylesheet and mark, and no script at all
+approval, invitations): their stylesheet and the mark, and no script at all
 (the invitation page adds the hash of its one script)."""
 
 INSTALL_COMMAND = shlex.join(
@@ -190,9 +171,6 @@ _HEADERS = {
 CONSOLE_HEADERS = {"Content-Security-Policy": CONSOLE_CSP, **_HEADERS}
 """Headers added to the Console's responses, over the listener's security headers."""
 
-LEGACY_HEADERS = {"Content-Security-Policy": LEGACY_CSP, **_HEADERS}
-"""Headers added to the previous Console's page, over the listener's security headers."""
-
 IMMUTABLE = "public, max-age=31536000, immutable"
 """The cache policy of the built app's hashed files: a change gives a file a new name."""
 
@@ -217,12 +195,6 @@ def console_page(*, privileged_api: bool) -> str:
             caller is a platform admin before showing one.
     """
     return _INDEX.replace("{privileged_api}", _privileged(privileged_api), 1)
-
-
-def legacy_page(*, privileged_api: bool) -> str:
-    """The previous Console page; `privileged_api` as for [`console_page`]."""
-    page = _PACKAGE.joinpath("legacy.html").read_text(encoding="utf-8")
-    return page.replace("{privileged_api}", _privileged(privileged_api))
 
 
 def _privileged(available: bool) -> str:

@@ -155,13 +155,10 @@ from .console import (
     CONSOLE_HEADERS,
     CONSOLE_INDEX_PATHS,
     IMMUTABLE,
-    LEGACY_HEADERS,
-    LEGACY_PATHS,
     PAGE_CSP,
     connect_payload,
     console_asset,
     console_page,
-    legacy_page,
 )
 from .google import SIGN_IN_TTL, GoogleSignIn, SignInError
 from .workload import WorkloadExchange, WorkloadExchangeError
@@ -805,8 +802,9 @@ class _Handler(BaseHTTPRequestHandler):
         if path in CONSOLE_INDEX_PATHS:
             self._send(HTTPStatus.OK, console_page(privileged_api=available), CONSOLE_HEADERS)
             return
-        if path in LEGACY_PATHS:
-            self._send(HTTPStatus.OK, legacy_page(privileged_api=available), LEGACY_HEADERS)
+        if path in ("/console/legacy", "/console/legacy/"):
+            # The previous Console's address while stage 2 ported its pages: now the Console.
+            self._send(HTTPStatus.SEE_OTHER, headers={"Location": CONSOLE_PATH})
             return
         asset = console_asset(path[len(CONSOLE_PATH) + 1 :])
         if asset is None:

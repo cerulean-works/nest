@@ -9,13 +9,14 @@ whatever a client sends. The browser tests drive the Console in a real Chromium
 Platform-admin features (Project creation with an explicit Owner, the user
 directory, Platform grants, Slurm account links and Provider approvals) use the
 privileged management API of G03 (#79): `test_privileged_ui_is_gated_on_the_admin_api`
-checks that the Console shows none of them without it, and `ConsoleAdminBrowserTests`
-drives them against it, in each Provider approval mode, checking what the page
+checks that the Console shows none of them without it, and the `ConsoleAdmin*Tests`
+drive them against it, in each Provider approval mode, checking what the page
 says against the admission authority the Controller would use.
 """
 
 import base64
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -40,7 +41,7 @@ from test_google_auth import Browser, free_port
 
 from nest import project_selection
 from nest.auth import INSECURE_SESSION_COOKIE, LOGIN_PATH, GoogleSignIn, start_auth_service
-from nest.auth.console import CONSOLE_CSP, LEGACY_CSP, PAGE_CSP, connection_profiles
+from nest.auth.console import CONSOLE_CSP, PAGE_CSP, connection_profiles
 from nest.authz import (
     Action,
     AllowedProjects,
@@ -181,18 +182,22 @@ class ConsoleHTTPTests(_ConsoleBase):
         self.assertIn("script-src 'self' 'sha256-", CONSOLE_CSP)
         self.assertNotIn("unsafe-inline", CONSOLE_CSP)
         self.assertNotIn("unsafe-eval", CONSOLE_CSP)
-        # The one fixed style attribute in the app's templates, SvelteKit's visually hidden
-        # route announcer, is allowed by its hash; the app's other styles use the CSSOM.
+        # The fixed style attributes in the app's templates, each allowed by its hash:
+        # SvelteKit's visually hidden route announcer, and the `display: contents` wrapper of
+        # the command menu's items (bits-ui). The app's other styles use the CSSOM.
         script = "".join(
             f.read_text()
             for f in ASSETS.joinpath("app", "_app", "immutable").iterdir()
             if f.name.endswith(".js")
         )
-        styles = set(re.findall(r'style="([^"]*)"', script))
-        self.assertEqual(len(styles), 1, styles)
-        self.assertTrue(next(iter(styles)).startswith("position: absolute;"), styles)
-        attr = base64.b64encode(hashlib.sha256(styles.pop().encode()).digest()).decode()
-        self.assertIn(f"style-src-attr 'unsafe-hashes' 'sha256-{attr}';", CONSOLE_CSP)
+        styles = sorted(set(re.findall(r'style="([^"]*)"', script)))
+        self.assertEqual(len(styles), 2, styles)
+        self.assertEqual(styles[0], "display: contents;")
+        self.assertTrue(styles[1].startswith("position: absolute;"), styles)
+        for style in styles:
+            attr = base64.b64encode(hashlib.sha256(style.encode()).digest()).decode()
+            self.assertIn(f"'sha256-{attr}'", CONSOLE_CSP)
+        self.assertIn("style-src-attr 'unsafe-hashes' 'sha256-", CONSOLE_CSP)
         self.assertNotIn("<style", page)
         self.assertNotIn("style=", page)
         self.assertEqual(self.request("GET", "/console/")[0], 200)
@@ -214,9 +219,8 @@ class ConsoleHTTPTests(_ConsoleBase):
             self.assertEqual(raw.read(), built.joinpath(fonts[0]).read_bytes())
         status, headers, _ = self.request("GET", "/console/_app/version.json")
         self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
-        # The previous Console's files, which the listener's own pages also use.
+        # The listener pages' stylesheet and the mark.
         for name, kind in (
-            ("console.js", "text/javascript; charset=utf-8"),
             ("console.css", "text/css; charset=utf-8"),
             ("nest-mark.svg", "image/svg+xml"),
         ):
@@ -232,25 +236,26 @@ class ConsoleHTTPTests(_ConsoleBase):
             "/console/_app/immutable",
             "/console/_app/../web.py",
             "/console/_app/immutable/../../legacy.html",
-            "/console/x/console.js",
+            "/console/console.js",
+            "/console/x/console.css",
             "/console/legacy/console.js",
         ):
             self.assertEqual(self.request("GET", path)[0], 404, path)
         status, headers, _ = self.request("POST", "/console", headers={"Origin": self.base})
         self.assertEqual((status, headers["Allow"]), (405, "GET"))
 
-    def test_legacy_console_page(self):
+    def test_the_old_console_address_opens_the_console(self):
+        # The previous Console lived here while stage 2 ported its pages; links to it land on
+        # the Console, and nothing of the old page is served.
+        host = self.base.removeprefix("http://")
         for path in ("/console/legacy", "/console/legacy/"):
-            status, headers, page = self.request("GET", path)
-            self.assertEqual(status, 200, path)
-            self.assertEqual(headers["Content-Security-Policy"], LEGACY_CSP)
-            self.assertEqual(headers["Referrer-Policy"], "same-origin")
-            self.assertIn('<script src="/console/console.js" defer></script>', page)
-            # No inline script or style: the CSP would refuse it anyway.
-            self.assertNotRegex(page, r"<script(?![^>]*\bsrc=)")
-            self.assertNotIn("<style", page)
-            self.assertNotIn("style=", page)
-        self.assertNotIn("'sha256-", LEGACY_CSP)
+            connection = http.client.HTTPConnection(host, timeout=10)
+            self.addCleanup(connection.close)
+            connection.request("GET", path)
+            answer = connection.getresponse()
+            self.assertEqual((answer.status, answer.getheader("Location")), (303, "/console"), path)
+        for name in ("legacy.html", "console.js"):
+            self.assertFalse(ASSETS.joinpath(name).is_file(), name)
 
     def test_api_routes_keep_their_strict_csp(self):
         for path in ("/api/projects", "/api/connect", "/auth/session"):
@@ -267,43 +272,12 @@ class ConsoleHTTPTests(_ConsoleBase):
         self.assertIn('href="/console/console.css"', page)
         self.assertNotIn("style=", page)
 
-    def test_legacy_console_holds_no_secret_and_inserts_no_html(self):
-        user = self.user("someone")
-        cookie = self.token(user)
-        _, _, page = self.request("GET", "/console/legacy", cookie=cookie)
-        bundle = page + "".join(
-            ASSETS.joinpath(name).read_text() for name in ("console.js", "console.css")
-        )
+    def test_the_mark_is_a_plain_drawing(self):
         # The mark is a plain drawing: no script, link or reference to anything else.
         mark = ASSETS.joinpath("nest-mark.svg").read_text()
         self.assertEqual(re.findall(r"https?://[^\"]+", mark), ["http://www.w3.org/2000/svg"])
         for forbidden in ("<script", "href", "on", "<foreignObject"):
             self.assertNotRegex(mark, rf"{forbidden}\w*=" if forbidden == "on" else forbidden)
-        for secret in (cookie, CLIENT_SECRET, self.url):
-            self.assertNotIn(secret, bundle)
-        for forbidden in (
-            "innerHTML",
-            "outerHTML",
-            "insertAdjacentHTML",
-            "document.write",
-            "eval(",
-            "new Function",
-            "sessionStorage",
-            "document.cookie",
-            "http://",
-            "https://",
-            "style=",
-        ):
-            self.assertNotIn(forbidden, bundle, forbidden)
-        # The only environment name the page mentions is the documented override;
-        # every setting it shows comes from the server's answer.
-        self.assertEqual(set(re.findall(r"NEST_[A-Z_]+", bundle)), {"NEST_PROJECT_ID"})
-        # The browser stores one thing: the ID of the Project last chosen, per User.
-        script = ASSETS.joinpath("console.js").read_text()
-        self.assertEqual(
-            re.findall(r"localStorage\.(\w+)\(", script), ["getItem", "setItem", "removeItem"]
-        )
-        self.assertIn("const STORE_PREFIX = 'nest.console.project.';", script)
 
     def test_console_holds_no_secret_and_talks_only_to_its_listener(self):
         user = self.user("someone")
@@ -343,12 +317,25 @@ class ConsoleHTTPTests(_ConsoleBase):
                 "/auth/session/refresh",
                 "/auth/session/logout",
                 "/auth/google/login",
+                "/api/connect",
                 "/api/projects",
+                "/api/projects/",
                 "/api/invitations",
+                "/api/invitations/",
+                "/api/invitations/preview",
+                "/api/invitations/redeem",
+                "/api/admin/audit",
+                "/api/admin/platforms",
+                "/api/admin/platforms/",
+                "/api/admin/projects",
+                "/api/admin/projects/",
+                "/api/admin/provider-approvals/approve",
+                "/api/admin/provider-approvals/revoke",
                 "/api/admin/users",
+                "/api/admin/users/",
             },
         )
-        # What the browser keeps: no secret, and nothing in localStorage.
+        # What the browser keeps: no secret.
         self.assertEqual(
             set(re.findall(r"['\"`](nest-[a-z-]+)['\"`]", bundle)),
             # Cookies: the appearance and the sidebar. Session storage: the page sign-in was
@@ -361,21 +348,15 @@ class ConsoleHTTPTests(_ConsoleBase):
                 "nest-session-refresh",
             },
         )
-        self.assertNotIn("localStorage", bundle)
-        # Its session refreshes and the previous Console's take turns through one lock: two
-        # tabs refreshing at once would replay the rotated secret and end the session.
-        self.assertRegex(bundle, r"navigator\.locks\.request\(.nest-session-refresh.,")
-        self.assertIn(
-            "navigator.locks.request('nest-session-refresh',",
-            ASSETS.joinpath("console.js").read_text(),
+        # In localStorage, one thing: the ID of the Project last opened, per User, which
+        # Connect offers first.
+        self.assertEqual(set(re.findall(r"localStorage\.(\w+)\(", bundle)), {"getItem", "setItem"})
+        self.assertEqual(
+            set(re.findall(r"['\"`](nest\.[a-z.]+)['\"`]", bundle)), {"nest.console.project."}
         )
-
-    def test_console_creates_projects_only_through_the_admin_api(self):
-        # POST /api/projects is the creator-is-Owner route that G03 restricts; the
-        # Console never offers it, so ordinary users get no Project creation form.
-        script = ASSETS.joinpath("console.js").read_text()
-        self.assertNotIn("api('POST', '/api/projects'", script)
-        self.assertIn("api('POST', '/api/admin/projects'", script)
+        # Its tabs' session refreshes take turns through one lock: two tabs refreshing at once
+        # would replay the rotated secret and end the session.
+        self.assertRegex(bundle, r"navigator\.locks\.request\(.nest-session-refresh.,")
 
     def test_privileged_ui_is_gated_on_the_admin_api(self):
         # The Console shows platform-admin features only where the server has the
@@ -385,7 +366,7 @@ class ConsoleHTTPTests(_ConsoleBase):
         assert server is not None
         original = getattr(server, "admin", None)
         self.addCleanup(setattr, server, "admin", original)
-        for path in ("/console", "/console/legacy"):
+        for path in ("/console",):
             vars(server)["admin"] = None
             _, _, page = self.request("GET", path)
             self.assertIn('data-privileged-api="unavailable"', page)
@@ -418,7 +399,7 @@ class ConsoleHTTPTests(_ConsoleBase):
         self.assertIn("Signed in", body)
 
     def test_redirect_url_cannot_be_a_console_route(self):
-        for path in ("/console", "/console/console.js"):
+        for path in ("/console", "/console/console.css"):
             with self.assertRaises(ConfigError) as caught:
                 load_controller_config(
                     {
@@ -585,6 +566,11 @@ class ConsoleHTTPTests(_ConsoleBase):
         self.assertEqual(self.call("GET", "/api/projects", cli)[0], 401)
 
 
+OPS: dict[str, Any] = {"operator": "console-tests", "reason": "Console admin tests"}
+WHO = Principal(uuid.uuid4(), "browser")
+"""Any caller: the Provider authority decides per Project, not per User."""
+
+
 class _BrowserBase(_ConsoleBase):
     """The Console in Chromium. Skipped without Playwright unless required (CI)."""
 
@@ -624,51 +610,64 @@ class _BrowserBase(_ConsoleBase):
         )
         self.page.on("pageerror", lambda e: self.problems.append(str(e)))
         self.posts: list[dict[str, str]] = []
-        self.page.on(
-            "request",
-            lambda r: self.posts.append(r.all_headers()) if r.method == "POST" else None,
-        )
-        self.dialogs: list[str] = []
-        self.page.on("dialog", self.accept_dialog)
+        self.posted: list[str] = []
+        self.page.on("request", self.record)
+        # The Console asks with its own dialogs; a browser `confirm()` would be a regression.
+        self.page.on("dialog", self.browser_dialog)
 
-    def confirm(self, action: str):
-        """Confirms the Console's own dialog with its `action` button."""
-        dialog = self.page.get_by_role("dialog")
+    def browser_dialog(self, dialog) -> None:
+        self.problems.append(f"dialog: {dialog.message}")
+        dialog.dismiss()
+
+    def record(self, request):
+        if request.method == "POST":
+            self.posts.append(request.all_headers())
+            self.posted.append(request.url.removeprefix(self.base))
+
+    @property
+    def nav(self):
+        """The sidebar's navigation."""
+        return self.page.get_by_role("navigation", name="Main")
+
+    def go(self, route: str, heading: str):
+        """Opens a page of the Console by its hash route and waits for its title."""
+        self.page.goto(f"{self.base}/console#{route}")
+        self.page.get_by_role("heading", name=heading, level=1).wait_for()
+
+    def note(self, text: str):
+        """Waits for the message the Console shows after a change."""
+        self.page.get_by_role("status").get_by_text(text).first.wait_for()
+
+    def dialog(self):
+        dialog = self.page.get_by_role("alertdialog").or_(self.page.get_by_role("dialog"))
         dialog.wait_for()
-        self.dialogs.append(dialog.inner_text())
+        return dialog
+
+    def confirm(self, action: str) -> str:
+        """Confirms the Console's own dialog with its `action` button; returns its text."""
+        dialog = self.dialog()
+        text = dialog.inner_text()
         dialog.get_by_role("button", name=action, exact=True).click()
         dialog.wait_for(state="detached")
+        return text
 
-    def dismiss(self):
-        """Cancels the Console's own dialog."""
-        dialog = self.page.get_by_role("dialog")
-        dialog.wait_for()
-        self.dialogs.append(dialog.inner_text())
+    def dismiss(self) -> str:
+        """Cancels the Console's own dialog; returns its text."""
+        dialog = self.dialog()
+        text = dialog.inner_text()
         dialog.get_by_role("button", name="Cancel").click()
         dialog.wait_for(state="detached")
-
-    answer = True
-    """How the next browser `confirm()` dialogs are answered (the Console uses none)."""
-
-    def accept_dialog(self, dialog):
-        self.dialogs.append(dialog.message)
-        if self.answer:
-            dialog.accept()
-        else:
-            dialog.dismiss()
+        return text
 
     def sign_in(self, account: Account | None = None):
-        """Signs in from the Console's own button. Returns the new User's ID."""
+        """Signs in from the Console's own button and lands on Home. Returns the User's ID."""
         if account is not None:
             self.fake.account = account
-        self.page.goto(self.base + "/console/legacy")
+        self.page.goto(self.base + "/console")
         self.page.get_by_role("heading", name="Sign in to Nest").wait_for()
-        self.page.get_by_role("link", name="Sign in with Google").click()
-        # Sign-in returns to the Console, whose pages link to the previous one until the
-        # redesign has ported them; these tests drive the previous one.
+        self.page.get_by_role("link", name="Continue with Google").click()
         self.page.wait_for_url(self.base + "/console")
-        self.page.goto(self.base + "/console/legacy")
-        self.page.get_by_role("heading", name="Overview").wait_for()
+        self.page.get_by_role("heading", name="Home", level=1).wait_for()
         email = (account or self.fake.account).email
         row = self.conn.execute(
             "SELECT user_id FROM user_identities WHERE email = %s", (email,)
@@ -676,12 +675,20 @@ class _BrowserBase(_ConsoleBase):
         assert row is not None
         return row[0]
 
+    def sign_out(self):
+        self.page.get_by_role("button", name=re.compile("^Account: ")).click()
+        self.page.get_by_role("menuitem", name="Sign out").click()
+        self.page.get_by_role("heading", name="Sign in to Nest").wait_for()
+
     def assert_clean(self):
         self.assertEqual(self.problems, [])
         for headers in self.posts:
             if headers.get("origin") is not None:
                 self.assertEqual(headers["origin"], self.base)
                 self.assertEqual(headers.get("sec-fetch-site", "same-origin"), "same-origin")
+        # The creator-is-Owner route that G03 restricts is never used: platform admins
+        # create Projects through the admin API, with an explicit Owner.
+        self.assertNotIn("/api/projects", self.posted)
 
     def role(self, pid, user_id) -> str | None:
         row = self.conn.execute(
@@ -690,39 +697,36 @@ class _BrowserBase(_ConsoleBase):
         ).fetchone()
         return row[0] if row else None
 
+    def invite(self, pid, owner, email: str) -> None:
+        """An email invitation to `email`, as the Project's Owner sends it."""
+        status, answer = self.call(
+            "POST",
+            f"/api/projects/{pid}/invitations",
+            self.token(owner),
+            {"email": email, "role": "member", "send_email": False},
+        )
+        self.assertEqual(status, 201, answer)
+
 
 class ShellBrowserTests(_BrowserBase):
-    """The redesigned Console's shell (stage 1): its pages are placeholders for now."""
+    """The Console's shell: navigation, roles, appearance, sign-in and sign-out."""
 
-    def open_console(self):
-        """Signs in from the new Console's own button and lands on its Home."""
-        self.page.goto(self.base + "/console")
-        self.page.get_by_role("heading", name="Sign in to Nest").wait_for()
-        self.page.get_by_role("link", name="Continue with Google").click()
-        self.page.wait_for_url(self.base + "/console")
-        self.page.get_by_role("heading", name="Home", level=1).wait_for()
-        email = self.fake.account.email
-        row = self.conn.execute(
-            "SELECT user_id FROM user_identities WHERE email = %s", (email,)
-        ).fetchone()
-        assert row is not None
-        return row[0]
-
-    def test_sidebar_opens_the_project_in_view_and_links_the_old_console(self):
-        me = self.open_console()
+    def test_sidebar_opens_the_project_in_view(self):
+        me = self.sign_in()
         pid, users = self.team()
         self.service.add_member(browser(users["owner"]), pid, me, "admin")
         owned_project(self.service, users["owner"], "Shared")
         self.page.reload()
-        nav = self.page.get_by_role("navigation", name="Main")
-        nav.get_by_role("link", name="Home").wait_for()
-        self.assertEqual(nav.get_by_role("link", name="Home").get_attribute("aria-current"), "page")
+        self.nav.get_by_role("link", name="Home").wait_for()
+        self.assertEqual(
+            self.nav.get_by_role("link", name="Home").get_attribute("aria-current"), "page"
+        )
         # The caller sees only their own Project (not the other "Shared"), by its plain name.
-        nav.get_by_role("link", name="shared", exact=True).click()
+        self.nav.get_by_role("link", name="shared", exact=True).click()
         # SvelteKit's hash links carry the base's slash; the old form loads the same page.
         self.page.wait_for_url(f"{self.base}/console/#/projects/{pid}")
         self.page.get_by_role("heading", name="Members", level=1).wait_for()
-        pages = nav.get_by_role("group", name="Project pages")
+        pages = self.nav.get_by_role("group", name="Project pages")
         self.assertEqual(
             pages.get_by_role("link").all_inner_texts(), ["Members", "Invitations", "Activity"]
         )
@@ -733,42 +737,30 @@ class ShellBrowserTests(_BrowserBase):
         self.assertEqual(trail.get_by_role("link").all_inner_texts(), ["shared"])
         # The tab names the page, which the route announcer reads after each navigation.
         self.assertEqual(self.page.title(), "Members · shared · Nest")
-        old = self.page.get_by_role("link", name="Open it in the old Console")
-        self.assertEqual(old.get_attribute("href"), f"/console/legacy#/projects/{pid}")
-        old.click()
-        self.page.wait_for_url(f"{self.base}/console/legacy#/projects/{pid}")
-        self.page.get_by_role("heading", name="shared").first.wait_for()
-        self.page.goto(f"{self.base}/console#/projects/{pid}/activity")
-        self.page.get_by_role("heading", name="Activity", level=1).wait_for()
+        self.go(f"/projects/{pid}/activity", "Activity")
         # A Project the caller can't see, and an address that is no Project at all.
-        self.page.goto(f"{self.base}/console#/projects/{uuid.uuid4()}")
-        self.page.get_by_role("heading", name="Project not available", level=1).wait_for()
-        self.page.goto(f"{self.base}/console#/projects/not-a-uuid")
-        self.page.get_by_role("heading", name="Page not found", level=1).wait_for()
+        self.go(f"/projects/{uuid.uuid4()}", "Project not available")
+        self.go("/projects/not-a-uuid", "Page not found")
         self.assert_clean()
 
     def test_members_see_only_the_pages_their_role_allows(self):
-        me = self.open_console()
+        me = self.sign_in()
         pid, users = self.team()
         self.service.add_member(browser(users["owner"]), pid, me, "viewer")
-        self.page.goto(f"{self.base}/console#/projects/{pid}")
-        self.page.get_by_role("heading", name="Members", level=1).wait_for()
-        pages = self.page.get_by_role("group", name="Project pages")
+        self.go(f"/projects/{pid}", "Members")
+        pages = self.nav.get_by_role("group", name="Project pages")
         self.assertEqual(pages.get_by_role("link").all_inner_texts(), ["Members"])
         # Not a platform administrator: no Platform section.
-        self.assertEqual(self.page.get_by_text("Platform", exact=True).count(), 0)
-        # Opened by address, the pages the sidebar hides say so and lead nowhere.
-        old = self.page.get_by_role("link", name="Open it in the old Console")
-        self.page.goto(f"{self.base}/console#/projects/{pid}/invitations")
+        self.assertEqual(self.nav.get_by_text("Platform", exact=True).count(), 0)
+        # Opened by address, the pages the sidebar hides say so.
+        self.go(f"/projects/{pid}/invitations", "Invitations")
         self.page.get_by_text("Only the Project’s Owner and Admins can see this.").wait_for()
-        self.assertEqual(old.count(), 0)
-        self.page.goto(f"{self.base}/console#/admin/users")
-        self.page.get_by_role("heading", name="Administration not available", level=1).wait_for()
-        self.assertEqual(old.count(), 0)
+        self.assertEqual(self.page.get_by_role("button", name="Invite", exact=True).count(), 0)
+        self.go("/admin/users", "Administration not available")
         self.assert_clean()
 
     def test_theme_and_sidebar_are_remembered(self):
-        self.open_console()
+        self.sign_in()
         root = self.page.locator("html")
         self.page.get_by_role("button", name=re.compile("^Account: ")).click()
         self.page.get_by_role("menuitemradio", name="Dark").click()
@@ -780,12 +772,12 @@ class ShellBrowserTests(_BrowserBase):
         # `[` hides the sidebar, and focus lands on the button that shows it again.
         self.page.keyboard.press("[")
         self.page.get_by_role("button", name="Show sidebar").first.wait_for()
-        self.assertEqual(self.page.get_by_role("navigation", name="Main").count(), 0)
+        self.assertEqual(self.nav.count(), 0)
         self.page.reload()
         self.page.get_by_role("heading", name="Home", level=1).wait_for()
-        self.assertEqual(self.page.get_by_role("navigation", name="Main").count(), 0)
+        self.assertEqual(self.nav.count(), 0)
         self.page.get_by_role("button", name="Show sidebar").first.click()
-        self.page.get_by_role("navigation", name="Main").wait_for()
+        self.nav.wait_for()
         self.assert_clean()
 
     def test_sign_in_returns_to_the_page_asked_for(self):
@@ -798,10 +790,13 @@ class ShellBrowserTests(_BrowserBase):
         # Only once: a later visit to /console is Home.
         self.page.goto(f"{self.base}/console")
         self.page.get_by_role("heading", name="Home", level=1).wait_for()
+        # The old Console's address lands on the Console.
+        self.page.goto(f"{self.base}/console/legacy#/overview")
+        self.page.get_by_role("heading", name="Home", level=1).wait_for()
         self.assert_clean()
 
     def test_a_failing_refresh_is_not_a_sign_out(self):
-        self.open_console()
+        self.sign_in()
         # The access token is refused and the refresh can't be answered: Nest is down, and
         # the session may well still be valid, so the Console offers to try again.
         self.page.route("**/auth/session", lambda r: r.fulfill(status=401, body="{}"))
@@ -814,7 +809,7 @@ class ShellBrowserTests(_BrowserBase):
         self.page.get_by_role("heading", name="Home", level=1).wait_for()
 
     def test_a_failed_sign_out_says_so(self):
-        self.open_console()
+        self.sign_in()
         self.page.route("**/auth/session/logout", lambda r: r.fulfill(status=503, body="{}"))
         self.page.get_by_role("button", name=re.compile("^Account: ")).click()
         self.page.get_by_role("menuitem", name="Sign out").click()
@@ -825,12 +820,46 @@ class ShellBrowserTests(_BrowserBase):
         self.assertEqual(self.request("GET", "/auth/session")[0], 401)
 
     def test_signing_out_returns_to_sign_in(self):
-        self.open_console()
-        self.page.get_by_role("button", name=re.compile("^Account: ")).click()
-        self.page.get_by_role("menuitem", name="Sign out").click()
-        self.page.get_by_role("heading", name="Sign in to Nest").wait_for()
+        self.sign_in()
+        self.sign_out()
         self.page.get_by_text("You have signed out.").wait_for()
         self.assertEqual(self.request("GET", "/auth/session")[0], 401)
+        self.assert_clean()
+
+    def test_command_menu_and_list_keys(self):
+        me = self.sign_in()
+        owner = self.user("pi")
+        for name in ("alpha", "beta"):
+            p = owned_project(self.service, owner, name)
+            self.service.add_member(browser(owner), p.id, me, "member")
+        self.page.reload()
+        self.page.get_by_role("heading", name="Home", level=1).wait_for()
+        # Cmd+K (Ctrl+K here) opens the command menu from anywhere; Enter opens the match.
+        self.page.keyboard.press("Control+k")
+        menu = self.page.get_by_role("dialog")
+        menu.get_by_role("heading", name="Command menu").wait_for()
+        menu.get_by_role("combobox").fill("invitations")
+        self.page.keyboard.press("Enter")
+        self.page.get_by_role("heading", name="Invitations", level=1).wait_for()
+        # The sidebar's Search row opens it too; a Project opens by name.
+        self.nav.get_by_role("button", name=re.compile("^Search")).click()
+        menu.get_by_role("combobox").fill("beta")
+        self.page.keyboard.press("Enter")
+        self.page.get_by_role("heading", name="Members", level=1).wait_for()
+        self.assertIn("/projects/", self.page.url)
+        # j and k move through a list's rows; Enter opens the row.
+        self.go("/projects", "Projects")
+        table = self.page.get_by_role("table", name="Projects you’re a member of")
+        self.page.keyboard.press("j")
+        self.page.keyboard.press("j")
+        self.assertEqual(table.locator("[data-cursor]").inner_text().split("\t")[0], "beta")
+        self.page.keyboard.press("k")
+        self.page.keyboard.press("Enter")
+        self.page.get_by_role("heading", name="Members", level=1).wait_for()
+        self.assertEqual(
+            self.page.get_by_role("navigation", name="Breadcrumbs").inner_text().splitlines()[0],
+            "alpha",
+        )
         self.assert_clean()
 
 
@@ -865,74 +894,120 @@ class _EligibilityBrowserBase(_BrowserBase):
 
 
 class ConsoleBrowserTests(_BrowserBase):
+    def test_home_shows_only_the_steps_that_apply(self):
+        me = self.sign_in()
+        steps = self.page.locator(
+            "section", has=self.page.get_by_role("heading", name="Next steps")
+        )
+        steps.get_by_text("You aren’t in any Project yet").wait_for()
+        # No advice to send a user ID, and no Platform for an ordinary user.
+        self.assertEqual(steps.get_by_text("User ID").count(), 0)
+        self.assertEqual(steps.get_by_text("Platform administration").count(), 0)
+        self.assertEqual(self.nav.get_by_role("link", name="All projects").count(), 0)
+        self.assertEqual(steps.get_by_text("Connect your computer").count(), 0)
+        pid, users = self.team()
+        self.service.add_member(browser(users["owner"]), pid, me, "member")
+        other = owned_project(self.service, users["owner"], "next")
+        self.invite(other.id, users["owner"], "researcher@example.org")
+        self.page.reload()
+        steps.get_by_text("1 pending invitation").wait_for()
+        steps.get_by_text("Connect your computer").wait_for()
+        self.assertEqual(steps.get_by_text("You aren’t in any Project yet").count(), 0)
+        yours = self.page.get_by_role("table", name="Your projects")
+        yours.get_by_role("link", name="shared").wait_for()
+        # The sidebar counts it.
+        self.assertTrue(
+            self.nav.get_by_role("link", name="Invitations")
+            .inner_text()
+            .startswith("Invitations\n1")
+        )
+        steps.get_by_role("link", name="Review invitations").click()
+        self.page.get_by_role("heading", name="Invitations", level=1).wait_for()
+        self.assert_clean()
+
     def test_owner_manages_members_and_invitations(self):
         me = self.sign_in()
-        self.page.get_by_text("You are not in any Project yet").wait_for()
-        # The Console offers no Project creation to an ordinary user.
-        self.assertEqual(self.page.get_by_role("button", name="Create Project").count(), 0)
-        self.assertEqual(self.page.get_by_role("link", name="Administration").count(), 0)
         pid, users = self.team()
         self.service.add_member(browser(users["owner"]), pid, me, "admin")
         self.page.reload()
-        self.page.get_by_role("navigation", name="Console").get_by_role(
-            "link", name="Projects"
-        ).click()
-        self.page.get_by_role("heading", name="Your Projects").wait_for()
-        self.page.get_by_role("link", name="shared", exact=True).click()
-        self.page.get_by_role("heading", name="shared", exact=True).wait_for()
-        self.assertTrue(self.page.locator("h1").evaluate("e => e === document.activeElement"))
+        self.nav.get_by_role("link", name="shared", exact=True).click()
+        self.page.get_by_role("heading", name="Members", level=1).wait_for()
         self.page.get_by_role("heading", name="Members (5)").wait_for()
-        # Members are shown by name, not only by ID.
-        self.page.locator("#main").get_by_text("Test Researcher").wait_for()
+        # Members are shown by name, never by ID.
+        main = self.page.locator("#main")
+        main.get_by_text("Test Researcher").wait_for()
+        self.assertNotIn(str(users["member"]), main.inner_text())
 
-        # Add an existing user; a malformed ID is refused by the browser first.
-        newcomer = str(self.user("newcomer"))
-        self.page.get_by_label("User ID").fill("not-a-uuid")
+        # Add someone who has signed in, by their email: no user ID is asked for.
+        newcomer = self.identities.create_user(
+            display_name="newcomer", email="newcomer@example.org"
+        ).id
+        self.assertEqual(self.page.get_by_label("User ID").count(), 0)
+        email = self.page.get_by_label("Email", exact=True)
+        self.assertEqual(email.get_attribute("placeholder"), "ada@example.org")
+        email.fill("Newcomer@Example.org")
+        self.page.get_by_label("Role", exact=True).select_option("member")
         self.page.get_by_role("button", name="Add member").click()
-        self.assertTrue(self.page.get_by_label("User ID").evaluate("e => e.matches(':invalid')"))
-        self.page.get_by_label("User ID").fill(newcomer)
-        self.page.get_by_role("button", name="Add member").click()
-        self.page.get_by_text("Member added.").wait_for()
+        self.note("Newcomer@Example.org added.")
         self.page.get_by_role("heading", name="Members (6)").wait_for()
-        # Adding them again reports the server's refusal, keeps the input and
-        # moves focus to the message.
-        self.page.get_by_label("User ID").fill(newcomer)
+        self.assertEqual(self.role(pid, newcomer), "member")
+        # Adding them again reports the server's refusal and keeps the address.
+        email.fill("newcomer@example.org")
         self.page.get_by_role("button", name="Add member").click()
-        error = self.page.locator(".form-error", has_text="already a member")
-        error.wait_for()
-        self.assertTrue(error.evaluate("e => e === document.activeElement"))
-        self.assertEqual(self.page.get_by_label("User ID").input_value(), newcomer)
+        self.page.get_by_role("alert").get_by_text("already a member").wait_for()
+        self.assertEqual(email.input_value(), "newcomer@example.org")
+        # Someone who has never signed in: the Console offers an invitation instead.
+        email.fill("stranger@example.org")
+        self.page.get_by_role("button", name="Add member").click()
+        self.page.get_by_text("Nobody with that email has signed in to Nest yet.").wait_for()
+        self.page.get_by_role("button", name="Send an invitation instead").click()
+        link = self.page.get_by_label("Invitation link", exact=True).input_value()
+        self.assertTrue(link.startswith(self.base + "/invitations/accept#token="), link)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT status FROM project_email_invitations "
+                "WHERE invited_email_normalized = 'stranger@example.org'"
+            ).fetchone(),
+            ("pending",),
+        )
 
-        # Change their role, then remove them after confirming.
-        self.page.get_by_label(f"New role for newcomer ({newcomer})").select_option("viewer")
+        # Change their role in a dialog, then remove them after confirming.
         self.page.get_by_role("button", name="Change role of newcomer").click()
-        self.page.get_by_text("newcomer is now Viewer.").wait_for()
+        dialog = self.dialog()
+        dialog.get_by_label("Role", exact=True).select_option("viewer")
+        dialog.get_by_role("button", name="Change role").click()
+        self.note("newcomer is now Viewer.")
         self.assertEqual(self.role(pid, newcomer), "viewer")
         # The Owner's row has no controls, for an Admin.
-        owner_row = self.page.locator(f'tr[data-user="{users["owner"]}"]')
+        owner_row = main.locator("tr", has=self.page.get_by_text("owner", exact=True))
         self.assertEqual(owner_row.get_by_role("button").count(), 0)
         # Cancelling the confirmation changes nothing.
-        self.page.get_by_role("button", name=f"Remove newcomer ({newcomer})").click()
-        self.page.get_by_role("dialog").get_by_role("button", name="Cancel").click()
+        self.page.get_by_role("button", name="Remove newcomer").click()
+        self.dismiss()
         self.assertEqual(self.role(pid, newcomer), "viewer")
-        self.page.get_by_role("button", name=f"Remove newcomer ({newcomer})").click()
-        self.confirm("Remove member")
-        self.assertIn("loses access to shared", self.dialogs[-1])
-        self.page.get_by_text("Member removed.").wait_for()
+        self.page.get_by_role("button", name="Remove newcomer").click()
+        self.assertIn("lose access to shared", self.confirm("Remove member"))
+        self.note("Member removed.")
         self.assertIsNone(self.role(pid, newcomer))
 
-        # Invite by email: the link is shown once, then revoke it.
-        self.page.get_by_role("link", name="Invitations", exact=True).last.click()
+        # Invite by email: the link is shown once; renew it, then revoke it.
+        self.nav.get_by_role("group", name="Project pages").get_by_role(
+            "link", name="Invitations"
+        ).click()
         self.page.get_by_role("heading", name="Email invitations").wait_for()
-        self.page.get_by_label("Email address").fill("guest@example.org")
+        self.page.get_by_label("Email", exact=True).fill("guest@example.org")
         self.page.get_by_label("Email the invitation").uncheck()
         self.page.get_by_role("button", name="Invite", exact=True).click()
-        self.page.get_by_text("Invitation created.").wait_for()
-        link = self.page.get_by_label("Invitation link.").input_value()
-        self.assertTrue(link.startswith(self.base + "/invitations/accept#token="), link)
+        self.note("Invitation created.")
+        first = self.page.get_by_label("Invitation link", exact=True).input_value()
+        self.assertTrue(first.startswith(self.base + "/invitations/accept#token="), first)
+        self.page.get_by_role("button", name="Resend invitation to guest@example.org").click()
+        self.note("Invitation renewed.")
+        renewed = self.page.get_by_label("New invitation link", exact=True).input_value()
+        self.assertNotEqual(renewed, first)
         self.page.get_by_role("button", name="Revoke invitation to guest@example.org").click()
         self.confirm("Revoke invitation")
-        self.page.get_by_text("Invitation revoked.").wait_for()
+        self.note("Invitation revoked.")
         self.assertEqual(
             self.conn.execute(
                 "SELECT status FROM project_email_invitations "
@@ -941,45 +1016,79 @@ class ConsoleBrowserTests(_BrowserBase):
             ("revoked",),
         )
 
-        # An Invite Link, joined by another user from their Console.
+        # Two Invite Links: the older revoked, the newer joined by another user.
         self.page.get_by_role("button", name="Create Invite Link").click()
-        self.page.get_by_text("Invite Link created.").wait_for()
-        invite_link = self.page.get_by_label("Invite Link.").input_value()
-        self.page.get_by_role("link", name="Activity").click()
-        self.page.get_by_role("heading", name="Recent membership changes").wait_for()
-        self.page.get_by_text("Member removed").first.wait_for()
+        self.note("Invite Link created.")
+        links = self.page.get_by_role("table", name="Invite Links")
+        links.get_by_role("button", name=re.compile("^Revoke Invite Link")).wait_for()
+        self.page.get_by_role("button", name="Create Invite Link").click()
+        links.get_by_role("button", name=re.compile("^Revoke Invite Link")).nth(1).wait_for()
+        invite_link = self.page.get_by_label("Invite Link", exact=True).input_value()
+        # Newest first: the older link is the last row.
+        links.get_by_role("button", name=re.compile("^Revoke Invite Link")).last.click()
+        self.confirm("Revoke link")
+        self.note("Invite Link revoked.")
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT array_agg(revoked_at IS NOT NULL ORDER BY created_at) "
+                "FROM project_invite_links"
+            ).fetchone(),
+            ([True, False],),
+        )
+        self.nav.get_by_role("group", name="Project pages").get_by_role(
+            "link", name="Activity"
+        ).click()
+        self.page.get_by_role("heading", name="Activity", level=1).wait_for()
+        self.page.get_by_role("table", name="Recent membership changes").get_by_text(
+            "Member removed"
+        ).first.wait_for()
         self.assert_clean()
 
-        self.page.get_by_label("Account: Test Researcher").click()
-        self.page.get_by_role("button", name="Sign out").click()
-        self.page.get_by_text("You have signed out.").wait_for()
+        self.sign_out()
         joiner = self.sign_in(Account(sub="108000000000000000777", email="joiner@example.org"))
-        self.page.get_by_role("navigation", name="Console").get_by_role(
-            "link", name="Invitations"
-        ).click()
+        self.nav.get_by_role("link", name="Invitations").click()
         self.page.get_by_label("Invitation link").fill(invite_link)
         self.page.get_by_role("button", name="Review invitation").click()
         self.page.get_by_text("as Viewer?").wait_for()
         self.page.get_by_role("button", name="Accept").click()
-        self.page.get_by_text("You joined shared.").wait_for()
+        self.note("You joined shared.")
         self.assertEqual(self.role(pid, str(joiner)), "viewer")
+        self.nav.get_by_role("link", name="shared", exact=True).wait_for()
+        self.assert_clean()
+
+    def test_own_invitations_are_accepted_and_declined(self):
+        self.sign_in()
+        owner = self.user("pi")
+        alpha = owned_project(self.service, owner, "alpha")
+        beta = owned_project(self.service, owner, "beta")
+        for p in (alpha, beta):
+            self.invite(p.id, owner, "researcher@example.org")
+        self.nav.get_by_role("link", name="Invitations").click()
+        pending = self.page.get_by_role("table", name="Your pending invitations")
+        pending.get_by_text("alpha").wait_for()
+        self.page.get_by_role("button", name="Accept invitation to alpha").click()
+        self.note("You joined alpha.")
+        self.nav.get_by_role("link", name="alpha", exact=True).wait_for()
+        self.page.get_by_role("button", name="Decline invitation to beta").click()
+        self.assertIn("won’t join beta", self.confirm("Decline"))
+        self.note("Invitation declined.")
+        self.page.get_by_text("No pending invitations for your verified email address.").wait_for()
+        self.assertEqual(self.nav.get_by_role("link", name="beta", exact=True).count(), 0)
         self.assert_clean()
 
     def test_viewer_sees_no_management_and_cannot_bypass_it(self):
         me = self.sign_in()
         pid, users = self.team()
         self.service.add_member(browser(users["owner"]), pid, me, "viewer")
-        self.page.goto(f"{self.base}/console/legacy#/projects/{pid}")
-        self.page.get_by_role("heading", name="shared", exact=True).wait_for()
+        self.go(f"/projects/{pid}", "Members")
         self.page.get_by_text("Only the Project’s Owner and Admins can manage").wait_for()
         for name in ("Add member", "Invite", "Create Invite Link", "Change role", "Remove"):
             self.assertEqual(self.page.get_by_role("button", name=name, exact=True).count(), 0)
-        self.assertEqual(self.page.get_by_role("navigation", name="Project sections").count(), 0)
-        # A direct link to a manager's tab shows the members instead.
-        self.page.goto(f"{self.base}/console/legacy#/projects/{pid}/invitations")
-        self.page.get_by_role("heading", name="Members (5)").wait_for()
+        self.assertEqual(self.page.get_by_label("Email", exact=True).count(), 0)
+        # A direct link to a manager's page says it isn't theirs.
+        self.go(f"/projects/{pid}/invitations", "Invitations")
+        self.page.get_by_text("Only the Project’s Owner and Admins can see this.").wait_for()
         self.assertEqual(self.page.get_by_role("heading", name="Email invitations").count(), 0)
-        self.page.get_by_role("button", name="Leave Project").wait_for()
         # The same request the hidden form would send, made from the page itself.
         answer = self.page.evaluate(
             """async ([pid, user]) => {
@@ -998,38 +1107,37 @@ class ConsoleBrowserTests(_BrowserBase):
             )
             self.assertEqual(status, 403, path)
         # Leaving removes the membership and returns to the (now empty) list.
+        self.go(f"/projects/{pid}", "Members")
         self.page.get_by_role("button", name="Leave Project").click()
         self.confirm("Leave Project")
-        self.page.get_by_text("You left the Project.").wait_for()
-        self.page.get_by_text("You are not a member of any Project yet.").wait_for()
+        self.note("You left the Project.")
+        self.page.get_by_role("heading", name="Projects", level=1).wait_for()
+        self.page.get_by_text("You aren’t in any Project yet").wait_for()
         self.assertIsNone(self.role(pid, str(me)))
         self.assert_clean()
 
     def test_nonmember_link_and_stale_access(self):
         me = self.sign_in()
         pid, users = self.team()
-        self.page.goto(f"{self.base}/console/legacy#/projects/{pid}")
-        self.page.get_by_role("heading", name="Project not available").wait_for()
-        # Removed while the page is open: the next action shows the loss of access.
+        self.go(f"/projects/{pid}", "Project not available")
+        # Removed while the page is open: the next change shows the loss of access.
         self.service.add_member(browser(users["owner"]), pid, me, "admin")
         self.page.reload()
-        self.page.get_by_role("heading", name="shared", exact=True).wait_for()
+        self.page.get_by_role("heading", name="Members", level=1).wait_for()
         self.service.remove_member(browser(users["owner"]), pid, me)
-        self.page.get_by_label("User ID").fill(str(self.user("late")))
+        self.page.get_by_label("Email", exact=True).fill("late@example.org")
         self.page.get_by_role("button", name="Add member").click()
-        self.page.get_by_role("heading", name="Project not available").wait_for()
+        self.page.get_by_role("heading", name="Project not available", level=1).wait_for()
+        self.note("This doesn’t exist, or you no longer have access to it.")
         self.assertEqual(self.problems, [])
 
     def test_revoked_session_returns_to_sign_in(self):
         me = self.sign_in()
         self.identities.revoke_user_sessions(me)
-        self.page.get_by_role("navigation", name="Console").get_by_role(
-            "link", name="Invitations"
-        ).click()
+        self.nav.get_by_role("link", name="Invitations").click()
         self.page.get_by_role("heading", name="Sign in to Nest").wait_for()
-        self.page.get_by_text("Your session has ended. Sign in again.").wait_for()
-        self.assertEqual(self.page.get_by_role("button", name="Sign out").count(), 0)
-        self.assertEqual(self.page.locator("#project-switcher").count(), 0)
+        self.assertEqual(self.page.get_by_role("button", name=re.compile("^Account: ")).count(), 0)
+        self.assertEqual(self.nav.count(), 0)
 
     def test_expired_access_token_is_refreshed(self):
         self.sign_in()
@@ -1037,10 +1145,8 @@ class ConsoleBrowserTests(_BrowserBase):
         self.conn.execute(
             "UPDATE session_access_tokens SET created_at = now() - interval '10 min', expires_at = now() - interval '1 s'"
         )
-        self.page.get_by_role("navigation", name="Console").get_by_role(
-            "link", name="Invitations"
-        ).click()
-        self.page.get_by_role("heading", name="Your invitations").wait_for()
+        self.nav.get_by_role("link", name="Invitations").click()
+        self.page.get_by_role("heading", name="Invitations", level=1).wait_for()
         self.page.get_by_text("No pending invitations").wait_for()
         self.assertEqual(
             self.conn.execute(
@@ -1050,64 +1156,141 @@ class ConsoleBrowserTests(_BrowserBase):
         )
         self.assert_clean()
 
+    def test_projects_list_searches_and_filters(self):
+        me = self.sign_in()
+        owner = self.user("pi")
+        for n in range(20):
+            p = owned_project(self.service, owner, f"course {n:02}")
+            self.service.add_member(browser(owner), p.id, me, "viewer" if n % 2 else "member")
+        self.go("/projects", "Projects")
+        table = self.page.get_by_role("table", name="Projects you’re a member of")
+        rows = table.locator("tbody tr")
+        self.assertEqual(rows.count(), 20)
+        self.page.get_by_text("20 of 20 shown").wait_for()
+        search = self.page.get_by_label("Search projects")
+        search.fill("course 1")
+        self.assertEqual(rows.count(), 10)
+        self.assertTrue(search.evaluate("e => e === document.activeElement"))
+        self.page.get_by_label("Role", exact=True).select_option("member")
+        self.assertEqual(rows.count(), 5)
+        self.page.get_by_text("5 of 20 shown").wait_for()
+        search.fill("nothing like it")
+        self.page.get_by_text("No Project matches.").wait_for()
+        self.assert_clean()
 
-OPS: dict[str, Any] = {"operator": "console-tests", "reason": "Console admin tests"}
-WHO = Principal(uuid.uuid4(), "browser")
-"""Any caller: the Provider authority decides per Project, not per User."""
+    def test_layout_fits_a_phone_and_works_from_the_keyboard(self):
+        me = self.sign_in()
+        owner = self.user("pi")
+        project = owned_project(self.service, owner, "Long Project name " * 4)
+        self.service.add_member(browser(owner), project.id, me, "admin")
+        self.page.set_viewport_size({"width": 360, "height": 740})
+        for route in ("/", "/connect", "/projects", "/invitations", f"/projects/{project.id}"):
+            self.page.goto(f"{self.base}/console#{route}")
+            self.page.reload()
+            self.page.locator("h1").first.wait_for()
+            self.page.wait_for_load_state("networkidle")
+            overflow = self.page.evaluate(
+                "document.documentElement.scrollWidth - document.documentElement.clientWidth"
+            )
+            self.assertLessEqual(overflow, 0, route)
+        # The skip link is the first focusable element and moves focus to the content.
+        self.page.keyboard.press("Tab")
+        self.assertEqual(
+            self.page.evaluate("document.activeElement.textContent"), "Skip to content"
+        )
+        self.page.keyboard.press("Enter")
+        self.assertEqual(self.page.evaluate("document.activeElement.id"), "main")
+        self.assertTrue(self.page.url.endswith(f"#/projects/{project.id}"), self.page.url)
+        # A confirmation opens on Cancel, closes on Escape and gives focus back.
+        newcomer = self.user("newcomer")
+        self.service.add_member(browser(owner), project.id, newcomer, "viewer")
+        self.page.reload()
+        remove = self.page.get_by_role("button", name="Remove newcomer")
+        remove.focus()
+        self.page.keyboard.press("Enter")
+        self.dialog()
+        self.assertEqual(self.page.evaluate("document.activeElement.textContent.trim()"), "Cancel")
+        self.page.keyboard.press("Escape")
+        self.page.get_by_role("alertdialog").wait_for(state="detached")
+        self.assertTrue(remove.evaluate("e => e === document.activeElement"))
+        self.assertEqual(self.role(project.id, newcomer), "viewer")
+        self.page.screenshot(path=os.path.join(_evidence(), "console-mobile.png"), full_page=True)
+        self.assert_clean()
 
 
-class _AdminBrowserBase(_BrowserBase):
-    """A platform admin in the Console, against the merged G03 management API."""
+class _AdminBrowserBase(_EligibilityBrowserBase):
+    """A platform admin in the Console, against the G03 management API, on a Controller that
+    serves `nano` (so the server judges each Project's readiness as the Controller would)."""
 
     def setUp(self):
         super().setUp()
-        platforms = PlatformStore(self.db)
-        nano = platforms.create_platform("nano", "Nano", **OPS)
-        platforms.add_login_node(nano.id, "login.nano", transport_modes=["A"], **OPS)
-        self.approvals = ProviderApprovalStore(self.db)
+        self.owner = self.identities.create_user(
+            display_name="future owner", email="owner@example.org"
+        ).id
 
     def admin_signs_in(self):
         me = self.sign_in()
-        self.assertEqual(self.page.get_by_role("link", name="Administration").count(), 0)
+        self.assertEqual(self.nav.get_by_role("link", name="All projects").count(), 0)
         self.identities.grant_platform_role(me, **OPS)
         self.page.reload()
-        self.page.get_by_role("navigation", name="Console").get_by_role(
-            "link", name="Administration"
-        ).click()
-        self.page.get_by_role("heading", name="Administration").wait_for()
-        self.page.get_by_role("heading", name="Projects", exact=True).wait_for()
+        self.nav.get_by_role("link", name="All projects").click()
+        self.page.get_by_role("heading", name="All projects", level=1).wait_for()
         return me
 
-    def create_project(self, owner, name: str = "lab") -> uuid.UUID:
-        """Creates a Project from the Administration page, picking `owner` in the directory."""
-        self.page.get_by_role("link", name="Create a Project").first.click()
-        self.page.get_by_role("heading", name="Choose the Owner").wait_for()
-        self.page.get_by_text("Browse the user directory").click()
-        row = self.page.locator("tr", has=self.page.get_by_text(str(owner)))
-        row.get_by_role("button", name="as Owner").click()
-        self.assertEqual(
-            self.page.get_by_label("Initial Owner (user ID)").input_value(), str(owner)
-        )
+    def create_project(self, name: str = "lab") -> uuid.UUID:
+        """Creates a Project, picking its Owner by searching for them: no ID is typed."""
+        self.page.get_by_role("link", name="New project").click()
+        self.page.get_by_role("heading", name="New project", level=1).wait_for()
         self.page.get_by_label("Project name").fill(name)
-        self.page.get_by_role("button", name="Create Project").click()
-        # The reason is required before anything is sent.
-        self.assertTrue(
-            self.page.get_by_label("Reason", exact=True).evaluate("e => e.matches(':invalid')")
-        )
-        self.page.get_by_label("Reason", exact=True).fill(f"onboard {name}")
-        self.page.get_by_role("button", name="Create Project").click()
-        self.page.get_by_role("heading", name=f"Access: {name}").wait_for()
-        self.page.get_by_text(f"Created {name}.").wait_for()
+        owner = self.page.get_by_role("combobox", name="Owner")
+        self.assertIn("name or email", owner.get_attribute("placeholder") or "")
+        # Nobody yet: the page says how they get there, with the address to send them.
+        owner.fill("nobody-here")
+        self.page.get_by_text("Nobody matching “nobody-here” has signed in to Nest yet.").wait_for()
+        self.page.get_by_role("button", name="Copy sign-in link").wait_for()
+        owner.fill("future")
+        self.page.get_by_role("option", name=re.compile("future owner")).click()
+        self.page.get_by_role("button", name="Choose someone else").wait_for()
+        reason = self.page.get_by_label("Reason", exact=True)
+        self.assertEqual(reason.input_value(), "New Project for future owner")
+        reason.fill(f"onboard {name}")
+        self.page.get_by_role("button", name="Create project").click()
+        self.page.get_by_role("heading", name=name, level=1).wait_for()
+        self.note(f"Created {name}.")
         row = self.conn.execute("SELECT id FROM projects WHERE name = %s", (name,)).fetchone()
         assert row is not None
         return row[0]
 
-    def reason(self, text: str):
-        self.page.get_by_label("Reason for changes").fill(text)
+    def checklist(self) -> dict[str, bool]:
+        """Each Ready to run row: whether it's in place."""
+        rows = self.page.locator(
+            "section", has=self.page.get_by_role("heading", name="Ready to run")
+        ).locator("li")
+        return {
+            r.locator("p.font-medium")
+            .inner_text()
+            .split("\n")[0]
+            .replace(" (in place)", "")
+            .replace(" (missing)", ""): "(in place)" in r.inner_text()
+            for r in rows.all()
+        }
+
+    def section(self, title: str):
+        return self.page.locator("section", has=self.page.get_by_role("heading", name=title))
 
     def effect(self, provider: str) -> str:
-        row = self.page.locator("tr", has=self.page.locator("code", has_text=provider))
+        row = self.page.get_by_role("table", name="Provider approvals").locator(
+            "tr", has=self.page.get_by_text(provider, exact=True)
+        )
         return row.locator("td").nth(2).inner_text()
+
+    def act(self, button, *, reason: str, submit: str):
+        """Opens a change's dialog, gives its reason and submits it."""
+        button.click()
+        dialog = self.dialog()
+        dialog.get_by_label("Reason", exact=True).fill(reason)
+        dialog.get_by_role("button", name=submit, exact=True).click()
+        dialog.wait_for(state="detached")
 
     def audited(self, me, pid) -> list[tuple[str, str | None]]:
         return self.conn.execute(
@@ -1119,77 +1302,93 @@ class _AdminBrowserBase(_BrowserBase):
 
 
 class ConsoleAdminDatabaseModeTests(_AdminBrowserBase):
-    def test_revocation_seen_while_paging_the_directory_drops_administration(self):
-        # More users than one directory page (25), so "Load more users" is offered.
-        for n in range(30):
-            self.user(f"user {n:02}")
-        me = self.admin_signs_in()
-        self.page.get_by_role("link", name="Users", exact=True).click()
-        self.page.get_by_role("heading", name="User directory").wait_for()
-        more = self.page.get_by_role("button", name="Load more users")
-        more.wait_for()
-        self.identities.revoke_platform_role(me, **OPS)
-        more.click()
-        self.page.get_by_role("heading", name="Administration not available").wait_for()
-        self.page.get_by_text("Only platform administrators can do this.").first.wait_for()
-        self.assertEqual(self.page.get_by_role("link", name="Administration").count(), 0)
-        self.assertEqual(self.page.get_by_role("button", name="Create Project").count(), 0)
-        self.assert_clean()
-
     provider_policy = ProviderPolicy("database", "nano")
 
-    def test_admin_creates_a_project_and_manages_effective_approvals(self):
-        owner = self.user("future owner")
+    def test_admin_sets_up_a_project_until_it_can_run(self):
         me = self.admin_signs_in()
-        pid = self.create_project(owner)
-        self.assertEqual(self.role(pid, owner), "owner")
+        pid = self.create_project()
+        self.assertEqual(self.role(pid, self.owner), "owner")
         self.assertIsNone(self.role(pid, me))  # An admin who names an Owner joins nothing.
+        self.assertEqual(
+            self.checklist(),
+            {"Provider approval": False, "Platform granted": False, "Default Slurm account": False},
+        )
         authority = DatabaseProviderApprovals(self.db)
         self.assertFalse(authority.permits(WHO, pid, Action.RUN_SUBMIT, "nano"))
 
-        self.page.get_by_text("Database: approvals and revocations recorded here decide").wait_for()
-        policy = self.page.get_by_label("Provider policy of this Controller")
-        self.assertIn("nano", policy.inner_text())
-        self.assertEqual(self.page.get_by_text("only records an approval").count(), 0)
-        self.assertEqual(self.page.get_by_role("textbox", name="Provider").input_value(), "nano")
+        # Every change asks for its reason, prefilled and editable; an empty one is refused.
+        self.page.get_by_role("button", name="Grant a Platform").click()
+        dialog = self.dialog()
+        self.assertEqual(dialog.get_by_label("Platform").input_value(), "nano")
+        self.assertEqual(
+            dialog.get_by_label("Reason", exact=True).input_value(), "Grant Nano to lab"
+        )
+        dialog.get_by_label("Reason", exact=True).fill("")
+        dialog.get_by_role("button", name="Grant Platform").click()
+        dialog.get_by_text("Say why").wait_for()
+        dialog.get_by_label("Reason", exact=True).fill("platform for lab")
+        dialog.get_by_role("button", name="Grant Platform").click()
+        self.note("Granted Nano.")
+        self.section("Platforms").get_by_role("button", name="Revoke Nano").wait_for()
 
-        # Every change needs a reason. The Platform is chosen from the catalog.
-        self.page.get_by_label("Platform (slug or ID)").select_option("nano")
-        self.page.get_by_role("button", name="Grant Platform").click()
-        self.page.get_by_text("Enter a reason first").wait_for()
-        self.reason("platform for lab")
-        self.page.get_by_role("button", name="Grant Platform").click()
-        self.page.get_by_text("Platform granted.").wait_for()
-        self.page.get_by_role("button", name="Revoke nano", exact=True).wait_for()
+        # The account is chosen from those registered on the granted Platform.
+        self.page.get_by_role("button", name="Link an account").click()
+        dialog = self.dialog()
+        account = dialog.get_by_label("Slurm account")
+        self.page.wait_for_function("() => document.querySelector('#link-account option') !== null")
+        self.assertEqual(account.input_value(), "lab-acct")
+        self.assertTrue(dialog.get_by_role("checkbox").is_checked())
+        dialog.get_by_label("Reason", exact=True).fill("account for lab")
+        dialog.get_by_role("button", name="Link account").click()
+        self.note("Linked lab-acct as the default.")
 
-        self.reason("approve lab")
-        self.page.get_by_role("button", name="Approve Provider").click()
-        self.page.get_by_text("Approval recorded. It is effective for new submissions").wait_for()
-        self.assertEqual(self.dialogs, [])
-        # Every requirement the access page lists is now in place but the account.
-        needs = self.page.locator(".checklist li")
-        self.assertEqual(needs.nth(0).get_attribute("class"), None)
-        self.assertEqual(needs.nth(1).get_attribute("class"), None)
-        self.assertEqual(needs.nth(2).get_attribute("class"), "missing")
-        self.assertIn("recorded and effective", self.effect("nano"))
+        self.page.get_by_role("button", name="Approve", exact=True).first.click()
+        dialog = self.dialog()
+        self.assertEqual(dialog.get_by_label("Provider").input_value(), "nano")
+        self.assertEqual(
+            dialog.get_by_text("This won’t let the Project run work here yet.").count(), 0
+        )
+        dialog.get_by_label("Reason", exact=True).fill("approve lab")
+        dialog.get_by_role("button", name="Approve", exact=True).click()
+        self.note("Provider approved.")
+        self.page.get_by_text("Everything is in place.").wait_for()
+        self.assertEqual(set(self.checklist().values()), {True})
+        self.assertEqual(self.effect("nano"), "In effect")
         self.assertTrue(authority.permits(WHO, pid, Action.RUN_SUBMIT, "nano"))
+        # Members and recent changes, by name.
+        self.section("Members (1)").get_by_role("link", name="future owner").wait_for()
+        self.section("Recent changes").get_by_text("platform for lab").wait_for()
 
-        self.reason("offboard lab")
-        self.page.get_by_role("button", name="Revoke nano approval").click()
-        self.confirm("Revoke approval")
-        self.page.get_by_text("Revocation recorded. New submissions are refused").wait_for()
-        self.assertIn("Revoked: recorded and effective", self.effect("nano"))
+        # The list says the same: ready to run, found by part of its name.
+        self.nav.get_by_role("link", name="All projects").click()
+        self.page.get_by_label("Find a project").fill("la")
+        listed = self.page.get_by_role("table", name="Projects matching la")
+        listed.locator("tr", has=self.page.get_by_role("link", name="lab")).get_by_text(
+            "Ready to run"
+        ).wait_for()
+        listed.get_by_role("link", name="lab").click()
+        self.page.get_by_role("heading", name="lab", level=1).wait_for()
+
+        self.act(
+            self.page.get_by_role("button", name="Revoke the nano approval"),
+            reason="offboard lab",
+            submit="Revoke approval",
+        )
+        self.note("Approval revoked.")
+        self.assertEqual(self.effect("nano"), "In effect: new work is refused")
         self.assertFalse(authority.permits(WHO, pid, Action.RUN_SUBMIT, "nano"))
+        self.assertFalse(self.checklist()["Provider approval"])
 
-        # A record for a Provider this Controller does not check decides nothing here.
-        self.reason("other provider")
-        self.page.get_by_role("textbox", name="Provider").fill("other")
-        self.page.get_by_role("button", name="Approve Provider").click()
-        self.confirm("Record approval")
-        self.page.get_by_text("It does not enable submissions on this Controller").wait_for()
-        self.assertIn("will NOT enable submissions", self.dialogs[-1])
-        self.assertIn("checks Provider nano, not other", self.dialogs[-1])
-        self.assertIn("recorded only, not effective", self.effect("other"))
+        # A record for a Provider this Controller doesn't check decides nothing here.
+        self.section("Provider approvals").get_by_role("button", name="Approve").click()
+        dialog = self.dialog()
+        dialog.get_by_label("Provider").fill("other")
+        dialog.get_by_text("This won’t let the Project run work here yet.").wait_for()
+        self.assertIn("checks “nano”, not “other”", dialog.inner_text())
+        dialog.get_by_label("Reason", exact=True).fill("other provider")
+        dialog.get_by_role("button", name="Record approval anyway").click()
+        self.note("Approval recorded. It doesn’t change what can run here yet.")
+        self.assertEqual(self.effect("other"), "Recorded only, not in effect here")
         self.assertEqual(
             self.audited(me, pid),
             [
@@ -1203,34 +1402,72 @@ class ConsoleAdminDatabaseModeTests(_AdminBrowserBase):
         )
         self.assert_clean()
 
+    def test_users_are_found_by_name_and_show_their_projects(self):
+        ada = self.identities.create_user(display_name="Ada Lovelace", email="ada@example.org").id
+        self.identities.create_user(display_name="Alan Turing", email="alan@example.org")
+        project = owned_project(self.service, self.owner, "engines")
+        self.service.add_member(browser(self.owner), project.id, ada, "admin")
+        self.admin_signs_in()
+        self.nav.get_by_role("link", name="Users").click()
+        self.page.get_by_role("heading", name="Users", level=1).wait_for()
+        self.page.get_by_label("Find a person").fill("lovel")
+        found = self.page.get_by_role("table", name="Users matching lovel")
+        found.get_by_role("link", name="Ada Lovelace").wait_for()
+        self.assertEqual(found.get_by_text("Alan Turing").count(), 0)
+        found.get_by_role("link", name="Ada Lovelace").click()
+        self.page.get_by_role("heading", name="Ada Lovelace", level=1).wait_for()
+        self.assertEqual(
+            self.nav.get_by_role("link", name="Users").get_attribute("aria-current"), "page"
+        )
+        self.page.get_by_text("ada@example.org").wait_for()
+        theirs = self.page.get_by_role("table", name="Their Projects")
+        theirs.locator("tr", has=self.page.get_by_role("link", name="engines")).get_by_text(
+            "Admin"
+        ).wait_for()
+        self.assert_clean()
+
+    def test_revocation_seen_while_paging_the_directory_drops_administration(self):
+        # More users than one page (50), so "Load more" is offered.
+        for n in range(55):
+            self.user(f"user {n:02}")
+        me = self.admin_signs_in()
+        self.nav.get_by_role("link", name="Users").click()
+        more = self.page.get_by_role("button", name="Load more")
+        more.wait_for()
+        # The shell is read again after each navigation: let that settle before the role goes.
+        self.page.wait_for_load_state("networkidle")
+        self.identities.revoke_platform_role(me, **OPS)
+        more.click()
+        self.page.get_by_role("heading", name="Administration not available", level=1).wait_for()
+        self.assertEqual(self.nav.get_by_role("link", name="All projects").count(), 0)
+        self.assert_clean()
+
 
 class ConsoleAdminEnvironmentModeTests(_AdminBrowserBase):
     provider_policy = ProviderPolicy("environment", "nano")
 
     def test_recorded_approvals_are_labelled_not_effective(self):
-        owner = self.user("future owner")
         self.admin_signs_in()
-        pid = self.create_project(owner)
-        self.page.get_by_text("Environment allow-list: the Controller").wait_for()
-        self.page.get_by_text("only records an approval. It does not enable submissions").wait_for()
-        self.assertEqual(self.page.get_by_role("button", name="Approve Provider").count(), 0)
-        record = self.page.get_by_role("button", name="Record approval (not effective here)")
+        pid = self.create_project()
+        self.section("Provider approvals").get_by_text(
+            "This Controller’s own configuration decides which Projects are approved."
+        ).wait_for()
 
-        # Cancelling the warning records nothing.
-        self.reason("try")
-        record.click()
-        self.dismiss()
-        self.assertIn("will NOT enable submissions", self.dialogs[-1])
-        self.assertIn("environment allow-list", self.dialogs[-1])
+        # The dialog says plainly that recording it won't let the Project run; cancelling
+        # records nothing.
+        self.page.get_by_role("button", name="Approve", exact=True).first.click()
+        text = self.dismiss()
+        self.assertIn("This won’t let the Project run work here yet.", text)
+        self.assertIn("allow-list", text)
         self.assertIsNone(self.approvals.get("nano", pid))
 
-        record.click()
-        self.confirm("Record approval")
-        self.page.get_by_text(
-            "Approval recorded. It does not enable submissions on this Controller"
-        ).wait_for()
-        self.assertEqual(self.page.get_by_text("effective for new submissions").count(), 0)
-        self.assertIn("recorded only, not effective", self.effect("nano"))
+        self.act(
+            self.page.get_by_role("button", name="Approve", exact=True).first,
+            reason="record it",
+            submit="Record approval anyway",
+        )
+        self.note("Approval recorded. It doesn’t change what can run here yet.")
+        self.assertEqual(self.effect("nano"), "Recorded only, not in effect here")
         # What the Controller would decide: the database approval admits nothing,
         # only its environment list does.
         unlisted = AllowedProjects([], revocations=self.approvals)
@@ -1239,11 +1476,13 @@ class ConsoleAdminEnvironmentModeTests(_AdminBrowserBase):
         self.assertTrue(listed.permits(WHO, pid, Action.RUN_SUBMIT, "nano"))
 
         # A recorded revocation does take effect, even for a listed Project.
-        self.reason("offboard")
-        self.page.get_by_role("button", name="Revoke nano approval").click()
-        self.confirm("Revoke approval")
-        self.page.get_by_text("Revocation recorded. New submissions are refused").wait_for()
-        self.assertIn("Revoked: recorded and effective", self.effect("nano"))
+        self.act(
+            self.page.get_by_role("button", name="Revoke the nano approval"),
+            reason="offboard",
+            submit="Revoke approval",
+        )
+        self.note("Approval revoked.")
+        self.assertEqual(self.effect("nano"), "In effect: new work is refused")
         self.assertFalse(listed.permits(WHO, pid, Action.RUN_SUBMIT, "nano"))
         self.page.screenshot(
             path=os.path.join(_evidence(), "console-admin-environment.png"), full_page=True
@@ -1255,20 +1494,21 @@ class ConsoleAdminRevocationTests(_AdminBrowserBase):
     """No Provider policy reported (`unknown`), and admin rights that end mid-session."""
 
     def test_admin_role_and_session_revocation_take_effect(self):
-        owner = self.user("future owner")
         me = self.admin_signs_in()
-        pid = self.create_project(owner)
-        self.page.get_by_text("Unknown: this server did not report its Provider policy").wait_for()
-        self.page.get_by_role("button", name="Record approval (not effective here)").wait_for()
+        pid = self.create_project()
+        self.section("Provider approvals").get_by_text(
+            "This Controller didn’t report how it decides approvals."
+        ).wait_for()
 
         # The role is revoked while the page is open: the next change is refused by
-        # the server and the Console drops its Administration pages.
+        # the server and the Console drops its Platform pages.
+        self.page.get_by_role("button", name="Grant a Platform").click()
+        dialog = self.dialog()
+        self.page.wait_for_load_state("networkidle")
         self.identities.revoke_platform_role(me, **OPS)
-        self.reason("too late")
-        self.page.get_by_label("Platform (slug or ID)").select_option("nano")
-        self.page.get_by_role("button", name="Grant Platform").click()
-        self.page.get_by_role("heading", name="Administration not available").wait_for()
-        self.assertEqual(self.page.get_by_role("link", name="Administration").count(), 0)
+        dialog.get_by_role("button", name="Grant Platform").click()
+        self.page.get_by_role("heading", name="Administration not available", level=1).wait_for()
+        self.assertEqual(self.nav.get_by_role("link", name="All projects").count(), 0)
         self.assertEqual(
             self.conn.execute(
                 "SELECT count(*) FROM hpc_platform_project_grants WHERE project_id = %s", (pid,)
@@ -1286,19 +1526,18 @@ class ConsoleAdminRevocationTests(_AdminBrowserBase):
             }"""
         )
         self.assertEqual(answer, [403, {"error": "forbidden", "reason": "platform_admin_required"}])
-        # Reloaded, the server's answer still decides: no Administration pages.
+        # Reloaded, the server's answer still decides: no Platform pages.
         self.page.reload()
-        self.page.get_by_role("heading", name="Administration not available").wait_for()
-        self.assertEqual(self.page.get_by_role("link", name="Administration").count(), 0)
+        self.page.get_by_role("heading", name="Administration not available", level=1).wait_for()
+        self.assertEqual(self.nav.get_by_role("link", name="All projects").count(), 0)
 
         # An admin whose sessions are revoked is back at sign-in.
         self.identities.grant_platform_role(me, **OPS)
         self.page.reload()
-        console_nav = self.page.get_by_role("navigation", name="Console")
-        console_nav.get_by_role("link", name="Administration").wait_for()
+        self.nav.get_by_role("link", name="All projects").wait_for()
         self.identities.revoke_user_sessions(me)
-        console_nav.get_by_role("link", name="Administration").click()
-        self.page.get_by_text("Your session has ended. Sign in again.").wait_for()
+        self.nav.get_by_role("link", name="All projects").click()
+        self.page.get_by_role("heading", name="Sign in to Nest").wait_for()
         self.assertEqual(
             self.conn.execute("SELECT count(*) FROM projects WHERE name = 'sneaky'").fetchone(),
             (0,),
@@ -1468,13 +1707,69 @@ class ConnectProfileTests(unittest.TestCase):
 
 
 class ConnectBrowserTests(_EligibilityBrowserBase):
-    """The Connect panel, the Project switcher and eligibility in a real browser."""
+    """The Connect page, its own Project picker and eligibility in a real browser."""
 
     def setUp(self):
         super().setUp()
         self.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=self.base)
 
-    def test_connect_panel_copies_safe_commands_for_the_chosen_project(self):
+    # Runnable commands (G02c, #95): offered only for a Project the server says can run
+    # here, and bound to it, so a copied command never runs in another Project.
+
+    SETUP_ONLY: ClassVar[list[str]] = ["Install Nest", "Connection settings and sign-in"]
+    RUNNABLE: ClassVar[list[str]] = [
+        *SETUP_ONLY,
+        "Choose the Project",
+        "Example main.py",
+        "Run the example",
+    ]
+
+    def offered(self) -> list[str | None]:
+        """The names of the copyable command blocks the Connect page shows now."""
+        return [c.get_attribute("aria-label") for c in self.page.locator("#main pre").all()]
+
+    def command(self, name: str) -> str:
+        return self.page.locator(f'#main pre[aria-label="{name}"]').inner_text()
+
+    def copy(self, name: str) -> str:
+        """Copies a command block with its button; returns what reached the clipboard."""
+        self.page.get_by_role("button", name=f"Copy: {name}").click()
+        self.page.get_by_role("button", name="Copied").wait_for()
+        return self.page.evaluate("navigator.clipboard.readText()")
+
+    def open_connect(self):
+        self.page.goto(f"{self.base}/console#/connect")
+        self.page.reload()
+        self.page.get_by_role("heading", name="Connect", level=1).wait_for()
+
+    @property
+    def picker(self):
+        return self.page.get_by_label("Project", exact=True)
+
+    def choose(self, pid):
+        self.picker.select_option(str(pid))
+
+    def assert_runnable_for(self, pid):
+        self.page.get_by_text("can run on this Controller.").wait_for()
+        self.assertEqual(self.offered(), self.RUNNABLE)
+        self.assertEqual(self.page.locator("#connect-not-runnable").count(), 0)
+        self.assertEqual(
+            self.command("Choose the Project").splitlines(),
+            [f"uv run nest projects use {pid}", "uv run nest projects current"],
+        )
+        self.assertEqual(
+            self.command("Run the example"), f"NEST_PROJECT_ID={pid} uv run python main.py"
+        )
+
+    def assert_not_runnable(self, why: str):
+        self.page.locator("#connect-not-runnable").get_by_text(why).wait_for()
+        self.assertEqual(self.offered(), self.SETUP_ONLY)
+        text = "\n".join(self.page.locator("#main pre").all_inner_texts())
+        self.assertNotIn("NEST_PROJECT_ID", text)
+        self.assertNotIn("python main.py", text)
+        self.assertNotIn("projects use", text)
+
+    def test_connect_copies_safe_commands_for_the_chosen_project(self):
         me = self.sign_in()
         owner = self.user("pi")
         ready = owned_project(self.service, owner, "Shared lab")
@@ -1483,35 +1778,21 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         for pid, role in ((ready.id, "member"), (twin.id, "member"), (hostile.id, "viewer")):
             self.service.add_member(browser(owner), pid, me, role)
         self.make_ready(ready.id)
-        self.page.reload()
-        self.page.get_by_role("heading", name="Overview").wait_for()
+        self.open_connect()
         # The only Project that can run is chosen first; duplicates are told apart.
-        switcher = self.page.get_by_label("Current Project", exact=True)
-        self.assertEqual(switcher.input_value(), str(ready.id))
-        labels = switcher.locator("option").all_inner_texts()
-        self.assertIn(f"Shared lab ({str(ready.id)[:8]}) · Member", labels)
-        self.assertIn(f"Shared lab ({str(twin.id)[:8]}) · Member", labels)
+        self.assertEqual(self.picker.input_value(), str(ready.id))
+        labels = self.picker.locator("option").all_inner_texts()
+        self.assertIn(f"Shared lab ({str(ready.id)[:8]}) · can run here", labels)
+        self.assertIn(f"Shared lab ({str(twin.id)[:8]}) · can’t run yet", labels)
         # Names are text, never markup.
-        self.assertIn("<img src=x onerror=alert(1)>'; rm -rf ~ · Viewer", labels)
+        self.assertIn("<img src=x onerror=alert(1)>'; rm -rf ~ · can’t run yet", labels)
         self.assertEqual(self.page.locator("#main img").count(), 0)
-
-        self.page.get_by_role("navigation", name="Console").get_by_role(
-            "link", name="Connect"
-        ).click()
-        self.page.get_by_role("heading", name="Connect to a Project").wait_for()
-        self.page.get_by_text("can run on this Controller.").wait_for()
-        block = self.page.locator('[data-command="Select the Project"]')
-        block.get_by_role("button").click()
-        block.get_by_role("button", name="Copy: Select the Project").filter(
-            has_text="Copied"
-        ).wait_for()
-        copied = self.page.evaluate("navigator.clipboard.readText()")
         self.assertEqual(
-            copied, f"uv run nest projects use {ready.id}\nuv run nest projects current"
+            self.copy("Choose the Project"),
+            f"uv run nest projects use {ready.id}\nuv run nest projects current",
         )
-        settings = self.page.locator('[data-command="Connection settings and sign-in"] pre')
         self.assertEqual(
-            settings.inner_text().splitlines(),
+            self.command("Connection settings and sign-in").splitlines(),
             [
                 f"export NEST_AUTH_URL={self.base}",
                 "export NEST_CONTROLLER_ADDRESS=nest-controller.example.ts.net:50051",
@@ -1522,19 +1803,16 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         )
 
         # A Project that cannot run says why, and offers no select command.
-        self.page.get_by_label("Project", exact=True).select_option(str(hostile.id))
-        self.page.get_by_text("Your role cannot run work").wait_for()
-        self.page.get_by_text("not approved for this Controller").wait_for()
-        self.assertEqual(self.page.locator('[data-command="Select the Project"]').count(), 0)
-        commands = self.page.locator("#connect-steps pre").all_inner_texts()
+        self.choose(hostile.id)
+        self.page.get_by_text("Your role can’t run work").wait_for()
+        self.page.get_by_text("isn’t approved for this Controller’s Provider").wait_for()
+        self.assertEqual(self.page.locator('#main pre[aria-label="Choose the Project"]').count(), 0)
+        commands = self.page.locator("#main pre").all_inner_texts()
         self.assertFalse(any("rm -rf" in c or "onerror" in c for c in commands))
-        self.assertEqual(
-            self.page.get_by_label("Current Project", exact=True).input_value(), str(hostile.id)
-        )
         self.page.screenshot(path=os.path.join(_evidence(), "console-connect.png"), full_page=True)
         self.assert_clean()
 
-    def test_switching_remembers_the_project_and_handles_revocation(self):
+    def test_connect_offers_the_last_project_opened_and_follows_revocation(self):
         me = self.sign_in()
         owner = self.user("pi")
         first = owned_project(self.service, owner, "alpha")
@@ -1542,69 +1820,22 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         for pid in (first.id, second.id):
             self.service.add_member(browser(owner), pid, me, "member")
             self.make_ready(pid)
-        self.page.reload()
-        self.page.get_by_label("Current Project", exact=True).select_option(str(second.id))
-        self.page.locator("#main").get_by_text("beta", exact=True).wait_for()
-        # Kept across reloads, in this browser only, as a bare Project ID.
-        self.page.reload()
-        self.page.get_by_role("heading", name="Overview").wait_for()
-        self.assertEqual(
-            self.page.get_by_label("Current Project", exact=True).input_value(), str(second.id)
-        )
+        # Opening a Project makes it Connect's first choice, in this browser only, by ID.
+        self.go(f"/projects/{second.id}", "Members")
+        self.open_connect()
+        self.assertEqual(self.picker.input_value(), str(second.id))
         stored = self.page.evaluate("Object.entries(localStorage)")
         self.assertEqual(stored, [[f"nest.console.project.{me}", str(second.id)]])
         # Revoked grant: shown as soon as the page is read again.
         self.platforms.revoke_project(self.nano.id, second.id, **OPS)
-        self.page.reload()
-        self.page.get_by_text("This Project cannot run work on this Controller yet.").wait_for()
-        self.page.get_by_text("HPC Platform is not granted to the Project").wait_for()
-        # Removed from the remembered Project: another is chosen, and the page says so.
+        self.open_connect()
+        self.page.get_by_text("beta can’t run on this Controller yet.").wait_for()
+        self.page.get_by_text("HPC Platform isn’t granted to the Project").wait_for()
+        # Removed from the remembered Project: the first that can run is chosen instead.
         self.service.remove_member(browser(owner), second.id, me)
-        self.page.reload()
-        self.page.get_by_text("no longer available to you").wait_for()
-        self.assertEqual(
-            self.page.get_by_label("Current Project", exact=True).input_value(), str(first.id)
-        )
-        self.assert_clean()
-
-    def test_layout_fits_a_phone_and_works_from_the_keyboard(self):
-        me = self.sign_in()
-        owner = self.user("pi")
-        project = owned_project(self.service, owner, "Long Project name " * 4)
-        self.service.add_member(browser(owner), project.id, me, "admin")
-        self.page.set_viewport_size({"width": 360, "height": 740})
-        for route in ("#/overview", "#/connect", "#/projects", f"#/projects/{project.id}"):
-            self.page.goto(f"{self.base}/console/legacy{route}")
-            self.page.reload()
-            self.page.locator("#main h1").wait_for()
-            self.page.wait_for_load_state("networkidle")
-            overflow = self.page.evaluate(
-                "document.documentElement.scrollWidth - document.documentElement.clientWidth"
-            )
-            self.assertLessEqual(overflow, 0, route)
-        # The skip link is the first focusable element and moves focus to the content.
-        first = self.page.evaluate(
-            "document.querySelector('a[href], button, input, select, [tabindex]').className"
-        )
-        self.assertEqual(first, "skip")
-        self.page.locator(".skip").focus()
-        self.page.keyboard.press("Enter")
-        self.assertEqual(self.page.evaluate("document.activeElement.id"), "main")
-        self.assertTrue(self.page.url.endswith(f"#/projects/{project.id}"), self.page.url)
-        # A confirmation opens on Cancel, closes on Escape and gives focus back.
-        newcomer = self.user("newcomer")
-        self.service.add_member(browser(owner), project.id, newcomer, "viewer")
-        self.page.reload()
-        remove = self.page.get_by_role("button", name=f"Remove newcomer ({newcomer})")
-        remove.focus()
-        self.page.keyboard.press("Enter")
-        self.page.get_by_role("dialog").wait_for()
-        self.assertEqual(self.page.evaluate("document.activeElement.textContent"), "Cancel")
-        self.page.keyboard.press("Escape")
-        self.page.get_by_role("dialog").wait_for(state="detached")
-        self.assertTrue(remove.evaluate("e => e === document.activeElement"))
-        self.assertEqual(self.role(project.id, newcomer), "viewer")
-        self.page.screenshot(path=os.path.join(_evidence(), "console-mobile.png"), full_page=True)
+        self.open_connect()
+        self.assertEqual(self.picker.input_value(), str(first.id))
+        self.assert_runnable_for(first.id)
         self.assert_clean()
 
     def test_without_a_profile_only_install_and_sign_in_are_offered(self):
@@ -1616,16 +1847,11 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         project = owned_project(self.service, owner, "lab")
         self.service.add_member(browser(owner), project.id, me, "member")
         self.make_ready(project.id)
-        self.page.goto(f"{self.base}/console/legacy#/connect")
-        self.page.reload()
-        self.page.get_by_text("has not published connection settings").first.wait_for()
-        commands = [
-            c.get_attribute("data-command") for c in self.page.locator("[data-command]").all()
-        ]
-        self.assertEqual(commands, ["Install Nest", "Connection settings and sign-in"])
-        settings = self.page.locator('[data-command="Connection settings and sign-in"] pre')
+        self.open_connect()
+        self.page.get_by_text("hasn’t published connection settings").first.wait_for()
+        self.assertEqual(self.offered(), self.SETUP_ONLY)
         self.assertEqual(
-            settings.inner_text().splitlines(),
+            self.command("Connection settings and sign-in").splitlines(),
             [
                 f"export NEST_AUTH_URL={self.base}",
                 "uv run nest login",
@@ -1635,51 +1861,21 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         self.page.locator("#connect-needs-controller").wait_for()
         self.assert_clean()
 
-    # Runnable commands (G02c, #95): offered only for a Project the server says can run
-    # here, and bound to it, so a copied command never runs in another Project.
+    def test_no_sign_in_export_where_the_cli_default_names_this_nest(self):
+        # On Cerulean-hosted Nest the server sends no `NEST_AUTH_URL` line (null).
+        def hosted(route):
+            answer = route.fetch().json()
+            answer.update(auth_export=None, profiles=[])
+            route.fulfill(json=answer)
 
-    SETUP_ONLY: ClassVar[list[str]] = ["Install Nest", "Connection settings and sign-in"]
-    RUNNABLE: ClassVar[list[str]] = [
-        *SETUP_ONLY,
-        "Select the Project",
-        "Example main.py",
-        "Run the example",
-    ]
-
-    def offered(self) -> list[str | None]:
-        """The names of the copyable command blocks the Connect page shows now."""
-        return [c.get_attribute("data-command") for c in self.page.locator("[data-command]").all()]
-
-    def command(self, name: str) -> str:
-        return self.page.locator(f'[data-command="{name}"] pre').inner_text()
-
-    def open_connect(self):
-        self.page.goto(f"{self.base}/console/legacy#/connect")
-        self.page.reload()
-        self.page.get_by_role("heading", name="Connect to a Project").wait_for()
-
-    def choose(self, pid):
-        self.page.get_by_label("Project", exact=True).select_option(str(pid))
-
-    def assert_runnable_for(self, pid):
-        self.page.get_by_text("can run on this Controller.").wait_for()
-        self.assertEqual(self.offered(), self.RUNNABLE)
-        self.assertEqual(self.page.locator("#connect-not-runnable").count(), 0)
+        self.page.route("**/api/connect", hosted)
+        self.sign_in()
+        self.open_connect()
         self.assertEqual(
-            self.command("Select the Project").splitlines(),
-            [f"uv run nest projects use {pid}", "uv run nest projects current"],
+            self.command("Connection settings and sign-in").splitlines(),
+            ["uv run nest login", "uv run nest auth status --check"],
         )
-        self.assertEqual(
-            self.command("Run the example"), f"NEST_PROJECT_ID={pid} uv run python main.py"
-        )
-
-    def assert_not_runnable(self, why: str):
-        self.page.locator("#connect-not-runnable").get_by_text(why).wait_for()
-        self.assertEqual(self.offered(), self.SETUP_ONLY)
-        text = "\n".join(self.page.locator("#connect-steps pre").all_inner_texts())
-        self.assertNotIn("NEST_PROJECT_ID", text)
-        self.assertNotIn("python main.py", text)
-        self.assertNotIn("projects use", text)
+        self.assert_clean()
 
     def test_an_ineligible_project_offers_no_selection_or_run_commands(self):
         me = self.sign_in()
@@ -1692,12 +1888,10 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         self.open_connect()
         self.assert_runnable_for(a.id)
         self.choose(b.id)
-        self.page.get_by_text("beta cannot run on this Controller yet.").wait_for()
-        self.assert_not_runnable("Selecting and running commands appear here once")
-        # The Console keeps the Project the user chose; it never switches to A by itself.
-        self.assertEqual(
-            self.page.get_by_label("Current Project", exact=True).input_value(), str(b.id)
-        )
+        self.page.get_by_text("beta can’t run on this Controller yet.").wait_for()
+        self.assert_not_runnable("The commands to choose and run appear here once")
+        # The page keeps the Project the user chose; it never switches to A by itself.
+        self.assertEqual(self.picker.input_value(), str(b.id))
         self.choose(a.id)
         self.assert_runnable_for(a.id)
         self.assert_clean()
@@ -1712,7 +1906,7 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         self.assert_runnable_for(project.id)
         self.platforms.revoke_project(self.nano.id, project.id, **OPS)
         self.open_connect()
-        self.assert_not_runnable("Selecting and running commands appear here once")
+        self.assert_not_runnable("The commands to choose and run appear here once")
         self.assert_clean()
 
     def test_unknown_eligibility_offers_no_runnable_commands(self):
@@ -1724,13 +1918,13 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         project = owned_project(self.service, owner, "lab")
         self.service.add_member(browser(owner), project.id, me, "member")
         self.open_connect()
-        self.assert_not_runnable("could not confirm that lab can run")
+        self.assert_not_runnable("couldn’t confirm that lab can run")
         self.assert_clean()
 
     def test_without_a_project_no_runnable_commands_are_offered(self):
         self.sign_in()
         self.open_connect()
-        self.page.get_by_text("You are not in any Project yet").first.wait_for()
+        self.page.get_by_text("You aren’t in any Project yet").first.wait_for()
         self.assert_not_runnable("Join a Project")
         self.assert_clean()
 
@@ -1747,12 +1941,7 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         self.page.get_by_text("beta can run on this Controller.").wait_for()
         self.assert_runnable_for(second.id)
         self.page.get_by_text("Saves this Project for this Controller").wait_for()
-        block = self.page.locator('[data-command="Run the example"]')
-        block.get_by_role("button").click()
-        block.get_by_role("button", name="Copy: Run the example").filter(
-            has_text="Copied"
-        ).wait_for()
-        run = self.page.evaluate("navigator.clipboard.readText()")
+        run = self.copy("Run the example")
         self.assertEqual(run, f"NEST_PROJECT_ID={second.id} uv run python main.py")
         settings = self.command("Connection settings and sign-in").splitlines()
         exports = [line for line in settings if line.startswith("export ")]
@@ -1790,29 +1979,6 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
             # Nothing global was changed: the saved choice is still the other Project.
             self.assertEqual(project_selection.PreferenceStore(prefs).get(key), str(first.id))
         self.assertEqual(done.stdout.split(), [str(second.id), "NEST_PROJECT_ID"])
-        self.assert_clean()
-
-    def test_projects_list_searches_filters_and_pages(self):
-        me = self.sign_in()
-        owner = self.user("pi")
-        for n in range(20):
-            p = owned_project(self.service, owner, f"course {n:02}")
-            self.service.add_member(browser(owner), p.id, me, "viewer" if n % 2 else "member")
-        self.page.goto(f"{self.base}/console/legacy#/projects")
-        self.page.get_by_role("heading", name="Your Projects").wait_for()
-        rows = self.page.locator("#project-results tbody tr")
-        self.assertEqual(rows.count(), 15)
-        self.page.get_by_text("1–15 of 20").wait_for()
-        self.page.get_by_role("button", name="Next").click()
-        self.assertEqual(rows.count(), 5)
-        search = self.page.get_by_label("Search Projects")
-        search.fill("course 1")
-        self.assertEqual(rows.count(), 10)
-        self.assertTrue(search.evaluate("e => e === document.activeElement"))
-        self.page.get_by_label("Role", exact=True).select_option("member")
-        self.assertEqual(rows.count(), 5)
-        search.fill("nothing like it")
-        self.page.get_by_text("No Project matches.").wait_for()
         self.assert_clean()
 
 

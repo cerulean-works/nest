@@ -46,7 +46,7 @@
 		{:else if id === 'by'}
 			{who(e)}
 		{:else}
-			<span class="text-muted-foreground">{e.reason || '—'}</span>
+			<span class="text-muted-foreground">{e.note || '—'}</span>
 		{/if}
 	{/snippet}
 	{#snippet empty()}No changes recorded yet.{/snippet}

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { untrack, type Snippet } from 'svelte';
+	import type { Snippet } from 'svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
@@ -43,14 +43,19 @@
 	let error = $state<string | null>(null);
 
 	// Each opening starts from the suggested reason.
-	// Only when it opens: a reason the admin edited stays as they left it while fields change.
+	// Each opening starts again from the suggestion, which follows the dialog's fields until the
+	// admin edits the reason themselves: then it stays as they left it.
+	let edited = $state(false);
 	let wasOpen = false;
 	$effect(() => {
 		if (open && !wasOpen) {
-			why = untrack(() => reason) ?? '';
+			edited = false;
 			error = null;
 		}
 		wasOpen = open;
+	});
+	$effect(() => {
+		if (open && !edited) why = reason ?? '';
 	});
 
 	async function onsubmit(e: SubmitEvent) {
@@ -84,7 +89,13 @@
 			{#if reason !== undefined}
 				<div class="grid gap-1.5">
 					<Label for="action-reason">Reason</Label>
-					<Input id="action-reason" bind:value={why} maxlength={1000} autocomplete="off" />
+					<Input
+						id="action-reason"
+						bind:value={why}
+						oninput={() => (edited = true)}
+						maxlength={1000}
+						autocomplete="off"
+					/>
 					<p class="text-xs text-muted-foreground">
 						Saved in the security audit log with your name. Edit it if there's more to say.
 					</p>
