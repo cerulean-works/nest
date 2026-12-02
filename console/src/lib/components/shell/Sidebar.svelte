@@ -7,6 +7,7 @@
 	import LayersIcon from '@lucide/svelte/icons/layers';
 	import PlugIcon from '@lucide/svelte/icons/plug';
 	import PlusIcon from '@lucide/svelte/icons/plus';
+	import SearchIcon from '@lucide/svelte/icons/search';
 	import UserPlusIcon from '@lucide/svelte/icons/user-plus';
 	import UsersIcon from '@lucide/svelte/icons/users';
 	import UsersRoundIcon from '@lucide/svelte/icons/users-round';
@@ -14,6 +15,7 @@
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import type { Shell } from '#lib/api.ts';
+	import Keys from '#lib/components/Keys.svelte';
 	import NestMark from '#lib/components/NestMark.svelte';
 	import AccountMenu from '#lib/components/shell/AccountMenu.svelte';
 	import SidebarToggleIcon from '#lib/components/shell/SidebarToggleIcon.svelte';
@@ -28,9 +30,12 @@
 		/** In the phone drawer: the collapse button closes it, as an X. */
 		drawer?: boolean;
 		onsignout: () => void;
+		/** Opens the command menu. */
+		onsearch?: () => void;
 	}
 
-	let { shell, oncollapse, drawer = false, onsignout }: Props = $props();
+	let { shell, oncollapse, drawer = false, onsignout, onsearch }: Props = $props();
+	const mac = /Mac|iPhone|iPad/.test(navigator.platform);
 
 	const route = $derived(page.route.id);
 	/** The Project in view: it opens in place in the list, its pages one step in (Flock's D169). */
@@ -115,6 +120,13 @@
 
 	<nav class="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-2 pt-1 pb-3" aria-label="Main">
 		<div class="grid gap-px">
+			{#if onsearch}
+				<button type="button" class={[ITEM, 'w-full text-left']} onclick={onsearch}>
+					<SearchIcon />
+					<span class="min-w-0 flex-1 truncate">Search</span>
+					<Keys keys={mac ? '⌘ K' : 'Ctrl K'} class="mr-1 max-md:hidden" />
+				</button>
+			{/if}
 			<a class={ITEM} href={resolve('/')} aria-current={current(route === '/')}>
 				<HouseIcon /> Home
 			</a>
@@ -201,7 +213,7 @@
 				<a
 					class={ITEM}
 					href={resolve('/admin/users')}
-					aria-current={current(route === '/admin/users')}
+					aria-current={current(!!route?.startsWith('/admin/users'))}
 				>
 					<UsersRoundIcon /> Users
 				</a>

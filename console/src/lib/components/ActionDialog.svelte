@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { Snippet } from 'svelte';
+	import { untrack, type Snippet } from 'svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
@@ -43,11 +43,14 @@
 	let error = $state<string | null>(null);
 
 	// Each opening starts from the suggested reason.
+	// Only when it opens: a reason the admin edited stays as they left it while fields change.
+	let wasOpen = false;
 	$effect(() => {
-		if (open) {
-			why = reason ?? '';
+		if (open && !wasOpen) {
+			why = untrack(() => reason) ?? '';
 			error = null;
 		}
+		wasOpen = open;
 	});
 
 	async function onsubmit(e: SubmitEvent) {

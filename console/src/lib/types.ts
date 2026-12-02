@@ -22,7 +22,7 @@ export interface ProjectDetail {
 
 /** A pending email invitation a manager sees. */
 export interface ProjectInvitation {
-	id: string;
+	id: number;
 	email: string;
 	role: string;
 	status: string;
@@ -31,7 +31,7 @@ export interface ProjectInvitation {
 }
 
 export interface InviteLink {
-	id: string;
+	id: number;
 	role: string;
 	use_count: number;
 	max_uses: number;
@@ -41,7 +41,7 @@ export interface InviteLink {
 
 /** An invitation to the caller, from `GET /api/invitations`. */
 export interface MyInvitation {
-	id: string;
+	id: number;
 	project_name: string;
 	role: string;
 	invited_by_name: string | null;
@@ -50,6 +50,7 @@ export interface MyInvitation {
 
 /** A membership change in a Project's activity. */
 export interface ProjectEvent {
+	id: number;
 	occurred_at: string;
 	event: string;
 	target_user_id: string | null;

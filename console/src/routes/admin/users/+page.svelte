@@ -1,10 +1,111 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import Placeholder from '#lib/components/Placeholder.svelte';
+	import { get, q } from '#lib/api.ts';
+	import { nameOf, revoked } from '#lib/components/admin/admin.ts';
+	import SearchBox from '#lib/components/admin/SearchBox.svelte';
+	import DataTable, { ROW_LINK, type Column } from '#lib/components/DataTable.svelte';
+	import FormError from '#lib/components/FormError.svelte';
+	import Page from '#lib/components/Page.svelte';
+	import Status from '#lib/components/Status.svelte';
+	import { Button } from '#lib/components/ui/button/index.js';
+	import { day, describe, title } from '#lib/messages.ts';
+	import type { DirectoryUser } from '#lib/types.ts';
+	import type { PageProps } from './$types';
+
+	let { data }: PageProps = $props();
+
+	type Listing = { users: DirectoryUser[]; next_after: string | null };
+
+	let shown = $state<Listing | null>(null);
+	let term = $state('');
+	let pending = $state(false);
+	let error = $state<string | null>(null);
+	const listing = $derived(shown ?? data.first);
+
+	async function fetchPage(text: string, after: string | null): Promise<Listing | null> {
+		const params = ['limit=50'];
+		if (text) params.push(`q=${q(text)}`);
+		if (after) params.push(`after=${q(after)}`);
+		pending = true;
+		error = null;
+		try {
+			return await get<Listing>(`/api/admin/users?${params.join('&')}`);
+		} catch (failure) {
+			if (!revoked(failure)) error = describe(failure);
+			return null;
+		} finally {
+			pending = false;
+		}
+	}
+
+	async function search(text: string) {
+		// One letter matches nearly everyone, and the server asks for two.
+		const wanted = text.length === 1 ? '' : text;
+		term = wanted;
+		const page = await fetchPage(wanted, null);
+		if (page && term === wanted) shown = page;
+	}
+
+	async function more() {
+		if (!listing?.next_after) return;
+		const page = await fetchPage(term, listing.next_after);
+		if (page && listing)
+			shown = { users: [...listing.users, ...page.users], next_after: page.next_after };
+	}
+
+	const COLUMNS: Column[] = [
+		{ id: 'name', label: 'Name', fill: true },
+		{ id: 'email', label: 'Email', from: 'sm' },
+		{ id: 'status', label: 'Status' },
+		{ id: 'roles', label: 'Platform role', from: 'md' },
+		{ id: 'joined', label: 'Joined', align: 'end', from: 'lg' }
+	];
 </script>
 
-<Placeholder
-	title="Users"
-	trail={[{ label: 'Platform', href: resolve('/admin') }]}
-	legacy="#/admin/users"
-/>
+<Page title="Users" trail={[{ label: 'Platform', href: resolve('/admin') }]}>
+	{#if listing}
+		<p class="mb-4 max-w-[40rem] text-[13px] text-muted-foreground">
+			Everyone who has signed in to this Nest. Open someone to see their Projects and recent
+			activity. People appear here after their first sign-in.
+		</p>
+		<div class="mb-5">
+			<SearchBox
+				id="user-search"
+				label="Find a person"
+				placeholder="Name or email, e.g. ada@example.org"
+				onsearch={search}
+			/>
+		</div>
+		<DataTable
+			columns={COLUMNS}
+			rows={listing.users}
+			key={(u) => u.id}
+			label={term ? `Users matching ${term}` : 'Users'}
+		>
+			{#snippet cell(u, id)}
+				{#if id === 'name'}
+					<a href={resolve('/admin/users/[id]', { id: u.id })} class={[ROW_LINK, 'font-medium']}
+						>{nameOf(u)}</a
+					>
+				{:else if id === 'email'}
+					<span class="text-muted-foreground">{u.email ?? '—'}</span>
+				{:else if id === 'status'}
+					<Status tone={u.status === 'active' ? 'ok' : 'bad'}>{title(u.status)}</Status>
+				{:else if id === 'roles'}
+					{u.platform_roles.includes('platform_admin') ? 'Administrator' : '—'}
+				{:else}
+					<span class="text-muted-foreground">{day(u.created_at)}</span>
+				{/if}
+			{/snippet}
+			{#snippet empty()}
+				{term ? `Nobody matches “${term}”.` : 'Nobody has signed in yet.'}
+			{/snippet}
+			{#snippet footer()}
+				{#if listing.next_after}
+					<Button variant="outline" size="sm" {pending} onclick={more}>Load more</Button>
+				{/if}
+				<FormError {error} />
+			{/snippet}
+		</DataTable>
+	{/if}
+</Page>

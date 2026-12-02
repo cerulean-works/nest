@@ -12,6 +12,7 @@
 	import HintLayer from '#lib/components/HintLayer.svelte';
 	import NestMark from '#lib/components/NestMark.svelte';
 	import Notes from '#lib/components/Notes.svelte';
+	import CommandMenu from '#lib/components/shell/CommandMenu.svelte';
 	import ResizeHandle from '#lib/components/ResizeHandle.svelte';
 	import SignIn from '#lib/components/SignIn.svelte';
 	import Sidebar from '#lib/components/shell/Sidebar.svelte';
@@ -29,6 +30,8 @@
 	let collapsed = $state(readCookie(document.cookie, SIDEBAR_COOKIE) === 'collapsed');
 	let sidebarW = $state(readWidth(SIDEBAR_W, readCookie(document.cookie, SIDEBAR_W.cookie)));
 	let drawer = $state(false);
+	/** The command menu (Cmd+K or Ctrl+K). */
+	let palette = $state(false);
 	/** Why the sign-in page shows, when it isn't a first visit. */
 	let notice = $state<string | null>(null);
 
@@ -96,6 +99,12 @@
 
 	/** `[` hides or shows the sidebar, as in Flock, unless someone is typing. */
 	function onkeydown(e: KeyboardEvent) {
+		// Cmd+K (Ctrl+K elsewhere) opens the command menu from anywhere, a field included.
+		if (e.key.toLowerCase() === 'k' && (e.metaKey || e.ctrlKey) && !e.altKey && data.shell) {
+			e.preventDefault();
+			palette = !palette;
+			return;
+		}
 		if (e.key !== '[' || e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented) return;
 		const t = e.target as HTMLElement | null;
 		if (t?.closest('input, textarea, select, [contenteditable]:not([contenteditable=false])'))
@@ -140,7 +149,12 @@
 				class="relative hidden flex-none border-r border-divider bg-sidebar md:block"
 				style:width="{sidebarW}px"
 			>
-				<Sidebar shell={data.shell} oncollapse={() => setCollapsed(true)} onsignout={leave} />
+				<Sidebar
+					shell={data.shell}
+					oncollapse={() => setCollapsed(true)}
+					onsignout={leave}
+					onsearch={() => (palette = true)}
+				/>
 				<ResizeHandle
 					value={sidebarW}
 					bounds={SIDEBAR_W}
@@ -225,9 +239,19 @@
 	<Sheet.Root bind:open={drawer}>
 		<Sheet.Content side="left" class="w-72 gap-0 p-0" showCloseButton={false}>
 			<Sheet.Title class="sr-only">Navigation</Sheet.Title>
-			<Sidebar shell={data.shell} drawer oncollapse={() => (drawer = false)} onsignout={leave} />
+			<Sidebar
+				shell={data.shell}
+				drawer
+				oncollapse={() => (drawer = false)}
+				onsignout={leave}
+				onsearch={() => {
+					drawer = false;
+					palette = true;
+				}}
+			/>
 		</Sheet.Content>
 	</Sheet.Root>
+	<CommandMenu bind:open={palette} shell={data.shell} onsignout={leave} />
 {/if}
 
 <HintLayer />
