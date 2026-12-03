@@ -1,0 +1,58 @@
+name: Console
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+# Cancels a pull request's superseded run; main pushes are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  console:
+    name: Check, test and build the Console
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: console
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      # pnpm at the version `packageManager` names, through Node's own corepack.
+      - name: Install dependencies
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+
+      - name: Type check
+        run: pnpm run check
+
+      - name: Lint and format check
+        run: pnpm run lint
+
+      - name: Unit tests
+        run: pnpm test
+
+      # The listener serves the build committed in src/nest/auth/console_assets/app; a change
+      # to the source must come with its rebuilt output.
+      - name: Build and compare with the committed build
+        run: |
+          pnpm run build
+          changed="$(git status --porcelain -- ../src/nest/auth/console_assets/app)"
+          if [ -n "$changed" ]; then
+            echo "::error::The committed Console build is stale. Run 'pnpm run build' in console/ and commit it."
+            echo "$changed"
+            git diff --stat -- ../src/nest/auth/console_assets/app
+            exit 1
+          fi

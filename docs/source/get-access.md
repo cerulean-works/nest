@@ -19,6 +19,16 @@ Controller you name:
 The list is advice. The Controller authorizes every call again when it runs, so a
 Project revoked after it was listed is refused and nothing runs.
 
+## Cerulean-hosted Early Access
+
+Cerulean-hosted Nest is open only to an approved cohort of trusted partners. On
+top of the conditions above, Cerulean admits your group to the
+[hosted Early Access pilot](early-access) before the operator approves its
+Project. Signing in with Google, or setting `NEST_PROFILE=hosted`, grants nothing
+by itself, and there is no self-service sign-up for compute. Ask the person who
+invited you, or your operator, to be admitted. See
+[Who can join](early-access#who-can-join).
+
 ## Roles
 
 Your role in a Project decides what you may do:
@@ -42,15 +52,14 @@ listed in the [Management Console](console) under *Your invitations*.
 ## Ask for a new Project
 
 You cannot create a Project yourself. Only a **platform administrator** creates
-Projects, in the Console's *Administration → Create a Project* page or through the
+Projects, in the Console's *Platform → Create a project* page or through the
 [privileged management API](privileged-api), or an **operator** with
 `nest-db project create`. Each time, they name an explicit Owner.
 
-Send the administrator or operator:
-
-- the Project name; and
-- your Nest User ID, which `uv run nest auth status` prints as `user:` (it is not
-  secret and contains no email address).
+Sign in to Nest once (the Console or `uv run nest login`), so the administrator can
+find you by name or email address, then send them the Project name. An operator
+using the CLI may also ask for your Nest User ID, which `uv run nest auth status`
+prints as `user:` (it is not secret and contains no email address).
 
 They create the Project with you as its Owner (see
 [Create a Project for a User](project-onboarding#create-a-project-for-a-user)). As
@@ -76,7 +85,7 @@ tokens. The operator's side is in [Onboard a Project](project-onboarding).
 
 Check what is still missing:
 
-- The Console's *Overview* and *Connect* pages say whether each of your Projects
+- The Console's *Home* and *Connect* pages say whether each of your Projects
   can run on this Controller and, if not, why.
 - `uv run nest platforms default --project-id <project-id>` prints the granted
   Platform, such as `nano4 (only_eligible)`, or
@@ -87,14 +96,15 @@ Check what is still missing:
   marked `only eligible` or `saved` was just checked against that list; one marked
   `NEST_PROJECT_ID` is your own override and is printed without checking it.
 
-Run the CLI with the same [connection settings](quickstart#connection-settings)
-as your program: Project eligibility is decided by the Controller you name.
+Run the CLI with the same connection settings as your program (for the hosted
+Early Access pilot, `export NEST_PROFILE=hosted`; see the [Quickstart](quickstart)):
+Project eligibility is decided by the Controller you name.
 
 ## Find and choose your Projects
 
 - In the browser: the [Management Console](console) at
   `https://nest.cerulean.works/console` (Cerulean-hosted Nest) lists every
-  Project you belong to under *Your Projects*, with its ID on its page.
+  Project you belong to under *Your projects*, with its ID on its page.
 - In the terminal: `uv run nest projects list`, `current`, `select`, `use <ID>`
   and `forget`. See [Choose the Project your calls run in](project-selection).
 

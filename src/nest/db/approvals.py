@@ -200,16 +200,42 @@ class ProviderApprovalStore:
         Raises:
             [`db.DatabaseError`]: If the database cannot answer (fail closed).
         """
-        if provider is None:
-            return False
         pid = as_uuid(project_id, "project_id")
-        with transaction(self.database, None, "check a Provider revocation") as cursor:
-            row = cursor.execute(
-                "SELECT 1 FROM provider_project_approvals "
-                "WHERE provider = %s AND project_id = %s AND status = 'revoked'",
-                (provider, pid),
-            ).fetchone()
-        return row is not None
+        return pid in self.revoked_projects(provider, [pid])
+
+    def revoked_projects(
+        self, provider: str | None, project_ids: Iterable[UUID | str]
+    ) -> set[UUID]:
+        """[`db.ProviderApprovalStore.is_revoked`] for several Projects, in one query."""
+        pids = [as_uuid(p, "project_id") for p in project_ids]
+        if provider is None or not pids:
+            return set()
+        with transaction(self.database, None, "check Provider revocations") as cursor:
+            rows = cursor.execute(
+                "SELECT project_id FROM provider_project_approvals "
+                "WHERE provider = %s AND project_id = ANY(%s) AND status = 'revoked'",
+                (provider, pids),
+            ).fetchall()
+        return {r["project_id"] for r in rows}
+
+    def approved_projects(
+        self, provider: str | None, project_ids: Iterable[UUID | str]
+    ) -> set[UUID]:
+        """
+        [`db.ProviderApprovalStore.is_approved`] (without `lock`) for several
+        Projects, in one query: the live ones `provider` currently accepts.
+        """
+        pids = [as_uuid(p, "project_id") for p in project_ids]
+        if provider is None or not pids:
+            return set()
+        with transaction(self.database, None, "check Provider approvals") as cursor:
+            rows = cursor.execute(
+                "SELECT a.project_id FROM provider_project_approvals a "
+                "JOIN projects p ON p.id = a.project_id AND p.deleted_at IS NULL "
+                "WHERE a.provider = %s AND a.project_id = ANY(%s) AND a.status = 'approved'",
+                (provider, pids),
+            ).fetchall()
+        return {r["project_id"] for r in rows}
 
     def has_record(self, provider: str | None, project_id: UUID | str) -> bool:
         """

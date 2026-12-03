@@ -7,49 +7,43 @@ hosted Web Console and sign-in origin.
 It needs no VPN or Tailnet.
 
 > [!IMPORTANT]
-> The hosted profile is **not a default yet**. It stays inactive until H09
-> (production rollout and security sign-off) approves the public endpoint; until
-> then `.remote()` without settings uses the local Controller (`127.0.0.1:50051`), as
-> before. Pilot users opt in with `NEST_PROFILE=hosted` once the operator has
-> announced the [gateway pilot](public-grpc-gateway). Activation is a single,
-> reviewed change of `nest.config.HOSTED_PROFILE_DEFAULT`, and turning it back off
-> is the rollback. The gates, and their current status, are in the
-> [rollout runbook](hosted-rollout).
+> The hosted profile is **not a default yet**. Without `NEST_PROFILE=hosted`,
+> `.remote()` uses the local Controller (`127.0.0.1:50051`), as before. Members of
+> the approved [hosted Early Access pilot](early-access) opt in explicitly with
+> `NEST_PROFILE=hosted`; that is the path the [Quickstart](quickstart) follows. Early
+> Access is a trusted pilot by invitation, not general availability, and grants no
+> compute by itself.
 >
-> Without the Tailnet, you need only the public endpoint to be open to you. Until
-> the operator opens it, the [private path](quickstart#connection-settings) over
-> the Tailnet is the way to reach the hosted Controller.
->
-> The current staging pilot does not use this profile: enrolled participants name
-> the operator's staging endpoint and its CA explicitly, as in run R5 of the
-> [rollout runbook](hosted-rollout). That is staging evidence only, not general
-> availability.
+> Making the profile the default is a separate, reviewed change of
+> `nest.config.HOSTED_PROFILE_DEFAULT` that needs the H09 production rollout and
+> security sign-off; turning it back off is the rollback. The gates, and their
+> current status, are in the [rollout runbook](hosted-rollout).
 
 ## The flow
 
-Install the release `v0.1.0a5` after checking that it is listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases)
-(see [Install Nest](installation#install-with-uv)):
+Install the SDK at the commit the hosted Release deployment runs (see
+[Install for the hosted Early Access pilot](installation#install-for-the-hosted-early-access-pilot)),
+and opt in:
 
 ```bash
-uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
-export NEST_PROFILE=hosted   # not needed once H09 makes the profile the default
+uv add "nest @ git+https://github.com/cerulean-works/nest@5aeb74acf464f80ad6da9433dfad79c9b64af486"
+export NEST_PROFILE=hosted   # needed until the hosted profile becomes the default
 ```
 
-**Development build (`@main`), only for the Main deployment, or if `v0.1.0a5` is
-not listed yet:** `uv add "nest @ git+https://github.com/cerulean-works/nest@main"`.
-It can be newer than, and incompatible with, the Release deployment this profile
-connects to; see [Releases and `@main`](installation#releases-and-main).
+Do not install the development build (`@main`) for this profile: it can be newer
+than, and incompatible with, the Release deployment this profile connects to; see
+[Releases and `@main`](installation#releases-and-main).
 
 ```python
 import nest
 
 
-@nest.remote(gpu=1)
-def train(): ...
+@nest.remote(cpu=1)
+def compute(x):
+    return x * 2
 
 
-train.remote()
+print(compute.remote(21))
 ```
 
 1. The first call finds no session. On a terminal it opens the browser approval of
@@ -58,7 +52,9 @@ train.remote()
    `nest login`; nothing runs.
 2. It [chooses your Project](project-selection): your saved choice, your only
    eligible Project, or a prompt.
-3. It runs the call. Later calls reuse and refresh the stored session.
+3. It runs the call and **blocks** until the Slurm job finishes. Later calls reuse
+   and refresh the stored session. A client timeout does not cancel the job; see
+   [How a call behaves today](early-access#how-a-call-behaves-today).
 
 ## What the profile fixes
 
@@ -83,7 +79,7 @@ instead of guessing. Naming the gateway explicitly
 | --- | --- | --- |
 | A self-hosted Nest | `NEST_CONTROLLER_ADDRESS`, `NEST_CONTROLLER_TLS` (or a CA file) and `NEST_AUTH_URL` for its sign-in | Never sent: only that Nest's session is |
 | A local or stateless Controller | Nothing (loopback default), or `NEST_PROFILE=local` once the hosted default is on | Never sent; no sign-in starts |
-| The hosted Controller over the Tailnet (rollback, existing users) | The Tailnet address as in [Environment variables](configuration#why-the-hosted-controller-is-not-a-default) | Sent, over the Tailnet only |
+| The hosted Controller over the Tailnet (rollback, existing users) | The settings in [Private Tailnet path](#private-tailnet-path) | Sent, over the Tailnet only |
 
 An explicit `NEST_CONTROLLER_ADDRESS` always overrides the hosted default, also
 after H09. A session is only ever sent to the Controllers its sign-in origin
@@ -101,6 +97,36 @@ port is a custom Controller and gets nothing.
   beforehand with `nest login`, and set `NEST_PROJECT_ID` when you have several
   Projects.
 
+## Private Tailnet path
+
+This path is **not** part of the Early Access first run. It is for existing users
+the operator connected privately before the public gateway opened, and for
+rollback if the operator withdraws the public route. It needs Tailscale: Tailnet
+membership, or a share of the Controller node the operator sent you (see
+[Share a Controller over Tailscale](tailscale-shared)).
+
+In a new terminal, or after clearing settings left from another connection:
+
+```bash
+unset NEST_PROFILE NEST_CONTROLLER_TLS_CA_FILE NEST_HOSTED_SESSION_ADDRESS NEST_PROJECT_ID
+tailscale ping nest-controller-release.tail8e5ba1.ts.net    # the Controller must answer
+export NEST_AUTH_URL="https://nest.cerulean.works"
+export NEST_CONTROLLER_ADDRESS="nest-controller-release.tail8e5ba1.ts.net:50051"
+export NEST_CONTROLLER_TLS=false    # plaintext gRPC, only inside the encrypted Tailnet
+```
+
+Use exactly this MagicDNS name, never a Tailscale IP address copied from someone
+else: the SDK sends the hosted session only to the hosted Controller's own names,
+and refuses `NEST_AUTH_URL=https://nest.cerulean.works` together with any other
+address.
+
+`NEST_PROFILE` must be unset: the SDK refuses it together with an explicit
+address. `NEST_CONTROLLER_TLS=false` is safe only because the Tailnet encrypts and
+access-controls the connection; never set it for a Controller on the public
+Internet. Install the SDK commit your operator names, then follow steps 2 to 4 of
+the [Quickstart](quickstart) without `export NEST_PROFILE=hosted`. See
+[Why these settings are explicit](configuration#why-the-hosted-controller-is-not-a-default).
+
 ## Acceptance checklist (E08)
 
 - [x] First-party hosted profile with verified TLS and no plaintext fallback
@@ -116,4 +142,9 @@ port is a custom Controller and gets nothing.
 - [x] The hosted default stays inactive (`HOSTED_PROFILE_DEFAULT = False`) until H09.
 - [ ] Staged validation against the live pilot gateway from an outside client
   without Tailscale (gates C1 and C2 of the
-  [rollout runbook](hosted-rollout#evidence-matrix), run R5), then H09.
+  [rollout runbook](hosted-rollout#evidence-matrix), run R5), then H09. The
+  operator-confirmed signed-in remote call through `grpc.nest.cerulean.works:443`
+  at commit `5aeb74acf464f80ad6da9433dfad79c9b64af486` on 2026-11-29 is historical
+  evidence for the Early Access pilot. It does not replace an independent outside
+  client, the [clean-client check](early-access#clean-client-check-for-an-approved-partner)
+  or H09.

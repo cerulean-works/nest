@@ -358,6 +358,15 @@ that does not guarantee encryption. For client-certificate authentication, set
 by other users (`chmod 600`). If `sslmode` is already in the URL, do not also set
 `NEST_DATABASE_SSLMODE`; Nest rejects the duplicate so only one value can apply.
 
+`NEST_DATABASE_TLS_REQUIRED=true` turns this into a startup requirement for the
+Controller, `migrate` and `nest-db`: anything but `verify-full` with a configured
+CA is a configuration error, and a connection the server does not report as
+encrypted (`pg_stat_ssl`) is refused. `nest-db tls-status` prints the client's TLS
+settings and the server's view of the connection, without secrets, and exits 0
+only for an encrypted `verify-full` connection. Hosted deployments use it with the
+Dokploy `local-db` server's own TLS: see
+[Verify the database connection with TLS](database-tls).
+
 ### Connection pool
 
 The Controller keeps a pool of connections (psycopg's `ConnectionPool`): it opens
@@ -572,7 +581,9 @@ major PostgreSQL upgrades, and disk monitoring. The service:
 - publishes port 5432 on `127.0.0.1` only, for a native Controller, `nest-db`, or
   your own client on the same host. Containers in the project reach it as
   `postgres:5432`;
-- has no TLS, so the interface is fixed: there is no setting that publishes it on
+- has no TLS in this file (the Dokploy file's `local-db` can require it, see
+  [Verify the database connection with TLS](database-tls)), so the interface is
+  fixed: there is no setting that publishes it on
   another address. To reach it from another machine for maintenance, use an SSH
   tunnel (`ssh -L 5432:127.0.0.1:5432 host`). A Controller on another host needs a
   managed or separately operated PostgreSQL with `verify-full` TLS instead.
@@ -775,6 +786,7 @@ then `createdb -U nest nest` and the same `pg_restore` into `nest`. The notes in
 | `password authentication failed` | Check the user and `NEST_DATABASE_PASSWORD_FILE`. |
 | `server does not support SSL, but SSL was required` | Enable TLS on the server, or lower `NEST_DATABASE_SSLMODE` for local development. |
 | `certificate verify failed` | `NEST_DATABASE_SSLROOTCERT` must contain the CA that signed the server certificate. With `verify-full`, the URL's host must match the certificate. |
+| `... is not encrypted (pg_stat_ssl), but NEST_DATABASE_TLS_REQUIRED=true` | The server accepted the connection without TLS. Enable TLS on the server and name it by a TCP host; see [Verify the database connection with TLS](database-tls#diagnose). |
 | `The database has no Nest schema; run nest-db upgrade` | Run `nest-db upgrade` against this database. |
 | `The schema is at version N but this Nest needs M` | Run `nest-db upgrade` with this Nest version. |
 | `Migration ... was changed after it was applied` | Restore the original migration file; never edit applied migrations. |

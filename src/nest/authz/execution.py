@@ -155,6 +155,16 @@ class AllowedProjects:
             return not self.revocations.is_revoked(provider, project_id)
         return True
 
+    def permitted(
+        self, project_ids: Iterable[UUID], action: Action, provider: str | None
+    ) -> set[UUID]:
+        """[`authz.AllowedProjects.permits`] for several Projects, in one query."""
+        listed = [p for p in project_ids if self.everyone or p in self.projects]
+        if action == Action.RUN_SUBMIT and self.revocations is not None:
+            revoked = self.revocations.revoked_projects(provider, listed)
+            return {p for p in listed if p not in revoked}
+        return set(listed)
+
 
 class DatabaseProviderApprovals:
     """
@@ -189,6 +199,15 @@ class DatabaseProviderApprovals:
         if action == Action.RUN_CANCEL:
             return self.store.has_record(provider, project_id)
         return self.store.is_approved(provider, project_id)
+
+    def permitted(
+        self, project_ids: Iterable[UUID], action: Action, provider: str | None
+    ) -> set[UUID]:
+        """[`authz.DatabaseProviderApprovals.permits`] for `run.submit`, in one query."""
+        pids = list(project_ids)
+        if action == Action.RUN_CANCEL:
+            return {p for p in pids if self.store.has_record(provider, p)}
+        return self.store.approved_projects(provider, pids)
 
 
 MAX_ELIGIBLE_PROJECTS = 200
@@ -576,12 +595,7 @@ class ExecutionAccess:
         unmet: list[str] = []
         checks = (
             ("role", lambda: bool(decide(principal, role, Action.RUN_SUBMIT))),
-            (
-                "provider",
-                lambda: self.authorizer.providers.permits(
-                    principal, project_id, Action.RUN_SUBMIT, self.provider_id
-                ),
-            ),
+            ("provider", lambda: self._provider_permits(principal, project_id)),
             (
                 "platform",
                 lambda: any(
@@ -599,6 +613,84 @@ class ExecutionAccess:
                 if first_only:
                     break
         return tuple(unmet)
+
+    def project_readiness(self, principal: Principal, project_id: UUID) -> tuple[str, ...] | None:
+        """
+        What a Project still needs before its members may run work here, whoever
+        its members are: the Project-level checks of
+        [`authz.ExecutionAccess.project_eligibility`] (`provider`, `platform`,
+        `account`), for platform administration. The Provider decides with the
+        Controller's own policy (database approvals or the environment allow-list,
+        with recorded revocations) exactly as at submission; the Platform check is
+        the served Platform active and granted to the live Project, without the
+        member check a caller's eligibility adds. Reads only and records nothing.
+
+        One Project is a batch of one ([`authz.ExecutionAccess.projects_readiness`]),
+        so a listing and a Project's own page always agree.
+
+        Args:
+            principal ([`authz.Principal`]): The administrator asking. No Provider
+                policy of Nest's own reads it; it is passed for the protocol's sake.
+            project_id (`UUID`): The Project.
+
+        Returns:
+            `tuple[str, ...] | None`: The unmet requirements, empty when it is
+                ready; `None` when this Controller serves no Platform, so nothing
+                can be evaluated.
+        """
+        found = self.projects_readiness(principal, [project_id])
+        return None if found is None else found[project_id]
+
+    def projects_readiness(
+        self, principal: Principal, project_ids: Iterable[UUID]
+    ) -> dict[UUID, tuple[str, ...]] | None:
+        """
+        [`authz.ExecutionAccess.project_readiness`] for a page of Projects, in a
+        fixed number of queries whatever their number: the Provider policy's
+        batched answer where it has one (Nest's own both do; another
+        [`authz.ProviderAuthority`] is asked per Project), the served Platform's
+        grants in one query, and every account mapping in one read, each then
+        resolved exactly as a submission would be.
+
+        Returns:
+            `dict[UUID, tuple[str, ...]] | None`: Each Project's unmet requirements,
+                in the order `provider`, `platform`, `account`; `None` when this
+                Controller serves no Platform.
+        """
+        platform_id = self.platform_id
+        if platform_id is None:
+            return None
+        pids = list(dict.fromkeys(project_ids))
+        if not pids:
+            return {}
+        providers = self.authorizer.providers
+        batch = getattr(providers, "permitted", None)
+        permitted = (
+            batch(pids, Action.RUN_SUBMIT, self.provider_id)
+            if callable(batch)
+            else {p for p in pids if self._provider_permits(principal, p)}
+        )
+        served = self.platforms.store.served_projects(platform_id, pids)
+        mappings = self.accounts.mappings(pids, platform_id)
+        identity = HPCIdentity.controller(platform_id)
+        answers: dict[UUID, tuple[str, ...]] = {}
+        for pid in pids:
+            unmet: list[str] = []
+            if pid not in permitted:
+                unmet.append("provider")
+            if pid not in served:
+                unmet.append("platform")
+            try:
+                resolve_account(mappings[pid], mode="A", identity=identity)
+            except AccountResolutionError:
+                unmet.append("account")
+            answers[pid] = tuple(unmet)
+        return answers
+
+    def _provider_permits(self, principal: Principal, project_id: UUID) -> bool:
+        return self.authorizer.providers.permits(
+            principal, project_id, Action.RUN_SUBMIT, self.provider_id
+        )
 
     def _default_account_resolves(self, project_id: UUID) -> bool:
         """Whether a Mode A submission naming no account would get one (E07)."""

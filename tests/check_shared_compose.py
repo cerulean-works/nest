@@ -67,6 +67,7 @@ CONTROLLER_SETTINGS = {
     "NEST_PUBLIC_PILOT",
     "NEST_DATABASE_URL",
     "NEST_DATABASE_REQUIRED",
+    "NEST_DATABASE_TLS_REQUIRED",
     "NEST_DATABASE_PASSWORD_FILE",
     "NEST_DATABASE_SSLMODE",
     "NEST_DATABASE_SSLROOTCERT",
@@ -323,10 +324,28 @@ def main():
             files / "tailscale/serve"
         )
     check_dokploy(dokploy)
+    check_local_db_tls_configs()
     print(
         "PASS: rendered Compose isolation, Controller and Platform settings, default and local-db "
         "databases, state reuse, and Dokploy paths"
     )
+
+
+def check_local_db_tls_configs():
+    """#127: with the TLS settings unset, every config still has content. Compose
+    turns an empty `content` into a bind mount of the project directory (and its
+    .env) at the target, so a config must never render without it."""
+    local_db = render("compose.dokploy.yaml", profiles=("local-db",), NEST_TAILSCALE_AUTHKEY="")
+    configs = local_db.get("configs") or {}
+    assert {"nest_postgres_tls_cert", "nest_postgres_tls_key"} <= set(configs), configs
+    for name, config in configs.items():
+        assert config.get("content") or config.get("file") or config.get("environment"), (
+            f"config {name} renders with no source"
+        )
+    postgres = local_db["services"]["postgres"]
+    assert not postgres.get("volumes", [])[1:], "only the data volume"
+    labels = postgres["labels"]
+    assert labels["works.cerulean.nest.postgres-tls-cert"] == "none", "renewal recreates"
 
 
 def check_dokploy(dokploy):
@@ -415,7 +434,30 @@ def check_public_gateway():
         NEST_GRPC_EDGE_PROXY="10.0.1.7/32",
     )
     services = public["services"]
-    assert set(services) == {"controller", "tailscale", "grpc-gateway", "grpc-certificates"}
+    assert set(services) == {
+        "controller",
+        "tailscale",
+        "grpc-gateway",
+        "grpc-certificates",
+        "grpc-certificate-publisher",
+    }
+    # #126: only the publisher makes a pair live. It has no network, no secret and
+    # only CHOWN (to give the key to the gateway's group); the gateway reads the
+    # volume read-only, and the ACME account state stays with the ACME client.
+    publisher = services["grpc-certificate-publisher"]
+    assert publisher["network_mode"] == "none" and not publisher.get("networks")
+    assert not publisher.get("secrets")
+    assert publisher["cap_drop"] == ["ALL"] and publisher["cap_add"] == ["CHOWN"]
+    assert publisher["read_only"] and publisher["image"] == services["grpc-gateway"]["image"]
+    assert publisher["entrypoint"] == ["/bin/sh", "/opt/nest-grpc/publish-certificate.sh"]
+    assert publisher["command"] == ["--watch"]
+    assert publisher["environment"]["NEST_GRPC_GATEWAY_GID"] == "101"
+    assert publisher["environment"]["NEST_GRPC_CERT_TRUST"] == "chain"
+    assert [v["source"] for v in publisher["volumes"]] == [
+        str(ROOT / "deploy/public-grpc"),
+        "grpc-certificates",
+    ]
+    assert "grpc-acme-state" not in [v["source"] for v in publisher["volumes"]]
     gateway, acme, controller = (
         services["grpc-gateway"],
         services["grpc-certificates"],

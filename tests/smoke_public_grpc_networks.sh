@@ -20,7 +20,8 @@
 #      The Controller attributes the call to the outside client's address. Direct
 #      and spoofed x-forwarded-for calls from the edge network are refused, and the
 #      private Tailnet-bridge path still works. All of this holds again after a
-#      restart and after the Controller and the gateway are recreated.
+#      restart and after the Controller and the gateway are recreated. The pair is
+#      served through the layout grpc-certificate-publisher adopts (#126).
 #
 # Needs Docker, openssl and the image in NEST_CONTROLLER_IMAGE. Contacts no real
 # host, DNS name, certificate authority or Tailnet.
@@ -116,6 +117,54 @@ docker run --rm --user 0 --entrypoint sh -v "${project}_grpc-certificates:/certs
         chown 0:101 /certs/fullchain.pem /certs/privkey.pem
         chmod 0644 /certs/fullchain.pem
         chmod 0640 /certs/privkey.pem'
+
+# #126: the real publisher service adopts that pair as a generation, unchanged, and
+# the gateway's user (101) reads it through the stable names; every TLS check below
+# then runs on the published layout.
+"${compose[@]}" run --rm --no-deps --pull never grpc-certificate-publisher --once
+# The fixture directory is private to the runner, so the bytes are compared by hash.
+docker run --rm --user 101:101 --entrypoint sh -v "${project}_grpc-certificates:/certs:ro" \
+    -e "CHAIN_SHA=$(sha256sum < "$fixture/fullchain.pem" | cut -d' ' -f1)" \
+    -e "KEY_SHA=$(sha256sum < "$fixture/privkey.pem" | cut -d' ' -f1)" \
+    envoyproxy/envoy:v1.36.2 -euc '
+        [ "$(readlink /certs/fullchain.pem)" = current/fullchain.pem ]
+        [ "$(readlink /certs/privkey.pem)" = current/privkey.pem ]
+        [ "$(sha256sum < /certs/fullchain.pem | cut -d" " -f1)" = "$CHAIN_SHA" ]
+        [ "$(sha256sum < /certs/privkey.pem | cut -d" " -f1)" = "$KEY_SHA" ]
+        ! ls /certs/inbox >/dev/null 2>&1' \
+    || fail "the publisher did not adopt the pair readably for the gateway"
+echo "PASS: the publisher adopted the existing pair; the gateway user reads it through current/"
+
+# The operator --publish path of docs/source/public-grpc-gateway.md, run exactly as
+# documented against the running service (read-only root, tmpfs /tmp): a renewed
+# pair for the same name, which every TLS check below then serves.
+mkdir "$fixture/pair"
+openssl req -newkey rsa:2048 -nodes -subj /CN=grpc.smoke.test \
+    -keyout "$fixture/pair/privkey.pem" -out "$fixture/pair.csr" 2>/dev/null
+openssl x509 -req -in "$fixture/pair.csr" -CA "$fixture/ca.pem" -CAkey "$fixture/ca.key" \
+    -CAcreateserial -days 3 -extfile "$fixture/leaf.ext" -out "$fixture/pair/fullchain.pem" 2>/dev/null
+"${compose[@]}" up -d --no-build --pull never --no-deps grpc-certificate-publisher
+dc() { "${compose[@]}" "$@"; }
+tar -C "$fixture/pair" -cf - fullchain.pem privkey.pem \
+  | dc exec -T grpc-certificate-publisher sh -euc '
+      umask 077; d=$(mktemp -d); trap "rm -rf \"$d\"" EXIT
+      tar --no-same-owner --no-same-permissions -C "$d" -xf -
+      /bin/sh /opt/nest-grpc/publish-certificate.sh --publish "$d"' 2> "$fixture/publish.txt" \
+    || { cat "$fixture/publish.txt"; fail "the documented --publish command failed"; }
+cat "$fixture/publish.txt"
+grep -q '^nest-grpc-publisher: published generation 000002-' "$fixture/publish.txt" \
+    || fail "the documented --publish command did not publish a new generation"
+docker run --rm --user 101:101 --entrypoint sh -v "${project}_grpc-certificates:/certs:ro" \
+    -e "CHAIN_SHA=$(sha256sum < "$fixture/pair/fullchain.pem" | cut -d' ' -f1)" \
+    -e "KEY_SHA=$(sha256sum < "$fixture/pair/privkey.pem" | cut -d' ' -f1)" \
+    envoyproxy/envoy:v1.36.2 -euc '
+        [ "$(sha256sum < /certs/fullchain.pem | cut -d" " -f1)" = "$CHAIN_SHA" ]
+        [ "$(sha256sum < /certs/privkey.pem | cut -d" " -f1)" = "$KEY_SHA" ]' \
+    || fail "the published pair is not the one the gateway user reads"
+if dc exec -T grpc-certificate-publisher sh -c 'ls -A /tmp | grep -q .'; then
+    fail "the streamed pair was left in the publisher's /tmp"
+fi
+echo "PASS: the documented operator --publish command published a renewed pair"
 
 "${compose[@]}" up -d --no-build --pull never --wait --wait-timeout 120 postgres
 "${compose[@]}" run --rm --no-deps --pull never migrate >/dev/null

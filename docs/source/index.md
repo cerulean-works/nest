@@ -16,19 +16,32 @@ def compute(x):
 print(compute.remote(21))  # 42, computed by a Slurm job
 ```
 
-Nest is in **Early Access**: install the release `v0.1.0a5` once it is listed on
-the [Releases page](https://github.com/cerulean-works/nest/releases), and expect
-API changes before 1.0. See [Install Nest](installation) for the release, the
-development build and versions.
+Nest is in **Early Access**: Cerulean-hosted Nest is open to an approved cohort of
+trusted partners by invitation, not as a public or self-service service, and the
+API may change before 1.0. See [Hosted Early Access pilot](early-access).
 
 ## Quickstart
 
 **[Run your first remote function in four steps](quickstart):** install, log in,
-create `main.py`, run. You need uv, a Google account, access to a Project and a
-connection to the Controller; the Quickstart lists each one.
+write `main.py`, run.
 
-No access yet? [Get access to a Project](get-access). Working alone without a
-cluster? [Run a local Controller](local-controller): stateless, with no sign-in.
+```bash
+uv init --python 3.14 hello-nest
+cd hello-nest
+uv add "nest @ git+https://github.com/cerulean-works/nest@5aeb74acf464f80ad6da9433dfad79c9b64af486"
+export NEST_PROFILE=hosted
+uv run nest login
+uv run python main.py
+```
+
+You need uv, a Google account and an eligible Project; no Tailscale, Controller
+address or Project ID. The commit is the one the hosted Release deployment runs;
+the planned release `v0.1.0a5` is not published yet (see
+[Install Nest](installation)).
+
+No access yet? See [Who can join](early-access#who-can-join). Something wrong? See
+[Troubleshooting](early-access#troubleshooting). Working alone without a cluster?
+[Run a local Controller](local-controller): stateless, with no sign-in.
 
 ## User guide
 
@@ -39,7 +52,9 @@ cluster? [Run a local Controller](local-controller): stateless, with no sign-in.
   [roles](projects), [invitations](invitations) and the
   [Management Console](console).
 - Connections: [the Cerulean-hosted profile](hosted-connection) (public gateway,
-  staging pilot only until H09) and [client settings](configuration#client).
+  explicit opt-in for the Early Access pilot; the default only after H09), its
+  [private Tailnet path](hosted-connection#private-tailnet-path) and
+  [client settings](configuration#client).
 
 ## Operator guide
 
@@ -52,9 +67,10 @@ scripts and HPC runtime, and approve each Project:
    a deployment.
 2. Prepare the cluster: [Deploy a Slurm Controller](deploy) and
    [Build and roll out the HPC runtime image](runtime-image).
-3. Share it: [over Tailscale](tailscale-shared); the
-   [public gRPC gateway pilot](public-grpc-gateway) and its
-   [rollout runbook](hosted-rollout) are not yet in production.
+3. Share it: [over Tailscale](tailscale-shared), or through the
+   [public gRPC gateway pilot](public-grpc-gateway), which serves the trusted
+   Early Access cohort; its [rollout runbook](hosted-rollout) tracks the H09
+   production sign-off.
 4. [Onboard a Project](project-onboarding): Provider approval, Platform grant and
    Slurm account, through `nest-db`, the [privileged API](privileged-api) or the
    Console.
