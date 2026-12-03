@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en" data-privileged-api="{privileged_api}">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<meta name="color-scheme" content="light dark" />
+		<title>Nest Console</title>
+		<link rel="icon" href="/console/cerulean-mark.png" type="image/png" />
+		<script>
+			// The appearance chosen in the account menu (#lib/theme.ts), applied before the body
+			// paints; `system` follows the operating system while the page is open. The listener
+			// allows this one inline script by its hash.
+			(() => {
+				const root = document.documentElement;
+				const media = matchMedia('(prefers-color-scheme: dark)');
+				const saved = /(?:^|; )nest-theme=(light|dark)(?:;|$)/.exec(document.cookie);
+				root.dataset.theme = saved ? saved[1] : 'system';
+				const apply = () =>
+					root.classList.toggle(
+						'dark',
+						root.dataset.theme === 'dark' || (root.dataset.theme === 'system' && media.matches)
+					);
+				apply();
+				media.addEventListener('change', apply);
+			})();
+		</script>
+		%sveltekit.head%
+	</head>
+	<body>
+		<div id="app">%sveltekit.body%</div>
+	</body>
+</html>
