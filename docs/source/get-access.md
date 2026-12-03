@@ -19,6 +19,16 @@ Controller you name:
 The list is advice. The Controller authorizes every call again when it runs, so a
 Project revoked after it was listed is refused and nothing runs.
 
+## Cerulean-hosted Early Access
+
+Cerulean-hosted Nest is open only to an approved cohort of trusted partners. On
+top of the conditions above, Cerulean admits your group to the
+[hosted Early Access pilot](early-access) before the operator approves its
+Project. Signing in with Google, or setting `NEST_PROFILE=hosted`, grants nothing
+by itself, and there is no self-service sign-up for compute. Ask the person who
+invited you, or your operator, to be admitted. See
+[Who can join](early-access#who-can-join).
+
 ## Roles
 
 Your role in a Project decides what you may do:
@@ -87,8 +97,9 @@ Check what is still missing:
   marked `only eligible` or `saved` was just checked against that list; one marked
   `NEST_PROJECT_ID` is your own override and is printed without checking it.
 
-Run the CLI with the same [connection settings](quickstart#connection-settings)
-as your program: Project eligibility is decided by the Controller you name.
+Run the CLI with the same connection settings as your program (for the hosted
+Early Access pilot, `export NEST_PROFILE=hosted`; see the [Quickstart](quickstart)):
+Project eligibility is decided by the Controller you name.
 
 ## Find and choose your Projects
 

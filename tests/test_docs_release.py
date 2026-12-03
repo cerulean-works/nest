@@ -6,7 +6,8 @@ a tag from the same text (see `docs/source/releasing.md`, *How `main` and tagged
 differ*). These checks keep the package version, `uv.lock`, the pinned install
 commands and the draft release notes consistent, and require every release-pinned
 command to carry the "published on the Releases page" condition, so the same text is
-true before and after the tag.
+true before and after the tag. Until the tag exists, the hosted Early Access path
+installs one full commit, the same everywhere (#133).
 """
 
 import re
@@ -23,6 +24,10 @@ RELEASING = DOCS / "releasing.md"
 WORKER_SCRIPT = ROOT / "scripts" / "worker.sbatch"
 RELEASES_PAGE = "https://github.com/cerulean-works/nest/releases"
 TAG_INSTALL = re.compile(r"cerulean-works/nest(?:\.git)?@(v\d[\w.]*)")
+COMMIT_INSTALL = re.compile(r"cerulean-works/nest(?:\.git)?@([0-9a-f]{40})\b")
+# The commit the hosted Release deployment runs (operator-confirmed 2026-11-29, #133).
+EARLY_ACCESS_PIN = "5aeb74acf464f80ad6da9433dfad79c9b64af486"
+PIN_INSTALL = f'uv add "nest @ git+https://github.com/cerulean-works/nest@{EARLY_ACCESS_PIN}"'
 
 requires_docs = unittest.skipUnless(DOCS.is_dir(), "requires the repository's docs/source")
 
@@ -136,19 +141,6 @@ class TagInstallTests(unittest.TestCase):
                         f"{page.name}: {tag} is offered before saying how to check it exists",
                     )
 
-    def assert_release_first_then_labeled_main(self, install: str):
-        # The immutable tagged docs must give readers the released SDK (#118: a later
-        # `main` can be incompatible with the Release deployment). `@main` is only a
-        # separately labeled development fallback, after the release command.
-        release = f'uv add "nest @ git+https://github.com/cerulean-works/nest@v{package_version()}"'
-        main = 'uv add "nest @ git+https://github.com/cerulean-works/nest@main"'
-        self.assertIn(release, blocks(install, "bash")[0])
-        self.assertLess(install.index(release), install.index(main))
-        fallback = install[install.index(release) + len(release) : install.index(main)]
-        self.assertIn("Main deployment", fallback)
-        self.assertRegex(fallback, r"(?i)not listed yet|not published")
-        self.assertIn("incompatible", install[install.index(main) :] + fallback)
-
     def test_no_page_offers_an_unlabeled_main_install(self):
         # Every `@main` install in the docs must sit right after a "development build"
         # label, whatever the page, so a new page cannot quietly hand Release users a
@@ -167,16 +159,6 @@ class TagInstallTests(unittest.TestCase):
                         before = part[max(0, found.start() - 600) : found.start()]
                         self.assertIn("development build", before.lower())
 
-    def test_the_quickstart_installs_the_release_first(self):
-        self.assert_release_first_then_labeled_main(
-            section(QUICKSTART.read_text(), "## 1. Install")
-        )
-
-    def test_the_readme_installs_the_release_first(self):
-        readme = section(README.read_text(), "## Quickstart")
-        install = readme[readme.index("**1. Install**") : readme.index("**2. Log in**")]
-        self.assert_release_first_then_labeled_main(install)
-
     def test_the_install_page_offers_main_only_as_the_development_build(self):
         text = INSTALLATION.read_text()
         main = 'uv add "nest @ git+https://github.com/cerulean-works/nest@main"'
@@ -185,6 +167,72 @@ class TagInstallTests(unittest.TestCase):
         self.assertIn(main, releases)
         self.assertIn("Development build", releases[: releases.index(main)])
         self.assertIn("Main deployment", releases)
+
+
+@requires_docs
+class EarlyAccessPinTests(unittest.TestCase):
+    """
+    Until a tag is published, the hosted Early Access path (#133) installs the full
+    commit the Release deployment runs: never a missing tag, never a moving `main`.
+    """
+
+    FIRST_RUN = (README, QUICKSTART, DOCS / "index.md", DOCS / "early-access.md")
+    PIN_PAGES = (
+        *FIRST_RUN,
+        INSTALLATION,
+        DOCS / "hosted-connection.md",
+        RELEASING,
+        ROOT / "examples" / "hosted_remote.py",
+    )
+
+    def test_every_commit_pin_is_the_early_access_pin(self):
+        for page in user_facing_pages():
+            for found in COMMIT_INSTALL.findall(page.read_text()):
+                with self.subTest(page=page.name):
+                    self.assertEqual(found, EARLY_ACCESS_PIN)
+
+    def test_the_pin_is_named_wherever_the_hosted_path_is_installed(self):
+        for page in self.PIN_PAGES:
+            with self.subTest(page=page.name):
+                self.assertIn(EARLY_ACCESS_PIN, page.read_text())
+
+    def test_first_run_installs_the_pin_and_no_tag_or_main(self):
+        quickstart = section(QUICKSTART.read_text(), "## 1. Install")
+        readme = section(README.read_text(), "## Quickstart")
+        readme = readme[readme.index("**1. Install**") : readme.index("**2. Log in**")]
+        for name, install in (("quickstart", quickstart), ("readme", readme)):
+            with self.subTest(page=name):
+                command = blocks(install, "bash")[0]
+                self.assertIn(PIN_INSTALL, command)
+                self.assertNotRegex(command, TAG_INSTALL)
+                self.assertNotIn("cerulean-works/nest@main", install)
+
+    def test_installation_offers_the_pin_before_the_tag(self):
+        text = INSTALLATION.read_text()
+        pilot = section(text, "## Install for the hosted Early Access pilot")
+        self.assertIn(PIN_INSTALL, pilot)
+        self.assertIn(f'rev = "{EARLY_ACCESS_PIN}"', pilot)
+        self.assertIn(f'version = "{package_version()}"', pilot)
+        self.assertLess(
+            text.index("## Install for the hosted Early Access pilot"),
+            text.index("## Install with uv"),
+        )
+
+    def test_the_evidence_is_dated_and_marked_historical(self):
+        status = section((DOCS / "early-access.md").read_text(), "## What is available today")
+        self.assertIn("2026-11-29", status)
+        self.assertIn("historical", status)
+        self.assertIn("not the SDK's default", status)
+        self.assertIn("H09", status)
+
+    def test_first_run_pages_keep_private_endpoints_out(self):
+        for page in self.FIRST_RUN:
+            with self.subTest(page=page.name):
+                first_run = page.read_text()
+                if page == QUICKSTART:
+                    first_run = first_run[: first_run.index("## Other ways to connect")]
+                self.assertNotIn("ts.net", first_run)
+                self.assertNotIn("NEST_CONTROLLER_TLS_CA_FILE=", first_run)
 
 
 @requires_docs

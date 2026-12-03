@@ -7,6 +7,8 @@ guide:
         title: Nest
       - local: quickstart
         title: Quickstart
+      - local: early-access
+        title: Hosted Early Access pilot
       - local: installation
         title: Install and update Nest
       - local: get-access
