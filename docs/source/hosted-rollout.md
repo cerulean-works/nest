@@ -21,6 +21,9 @@ implementation ([#88](https://github.com/cerulean-works/nest/pull/88),
 >   `NEST_PROFILE=hosted` ([#133](https://github.com/cerulean-works/nest/issues/133),
 >   [Hosted Early Access pilot](early-access)). The evidence for that name is a
 >   historical operator report (rows B4 and C1), not an independent observation.
+>   The cohort is operator policy, enforced through Project membership, Provider
+>   approval and Platform grants, not by a per-user allowlist; the negative cases
+>   (B5, R6) are still pending live.
 > - **H09 default activation and broader access.** Making the hosted profile the
 >   SDK's default, admitting anyone beyond the approved cohort, and any further
 >   change to public DNS, routes or firewall wait for every gate below and the

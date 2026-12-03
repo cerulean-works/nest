@@ -5,10 +5,13 @@ This page deploys, validates and rolls back the public gRPC gateway for the
 `grpc.nest.cerulean.works:443` over verified TLS, without a VPN or Tailnet.
 
 > [!WARNING]
-> This is a pilot gateway, not a production release. On the production name it
-> serves only the approved, trusted [Early Access](early-access) cohort, which
+> This is a pilot gateway, not a production release. On the production name it is
+> offered only to the approved, trusted [Early Access](early-access) cohort, which
 > opts in explicitly with `NEST_PROFILE=hosted`, within the operator-directed scope
-> of [#133](https://github.com/cerulean-works/nest/issues/133). **H09** (production
+> of [#133](https://github.com/cerulean-works/nest/issues/133). The cohort is
+> operator policy, enforced only through Project membership, Provider approval and
+> Platform grants: the gateway has no per-user allowlist, and the Console pilot
+> mark (`nest-db pilot`) controls visibility only. **H09** (production
 > rollout and security sign-off) must still approve switching the SDK's hosted
 > default on, any access beyond the approved cohort, and any further public DNS,
 > route or firewall change (see [Connect to Cerulean-hosted Nest](hosted-connection)

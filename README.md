@@ -244,8 +244,10 @@ See [Security and limitations](docs/source/security.md).
 - No authentication without a database (local development mode).
 - Users cannot create Projects themselves: a platform administrator or operator
   creates them for a named Owner.
-- The public gateway (`grpc.nest.cerulean.works:443`) serves only the approved,
-  trusted Early Access cohort, by explicit `NEST_PROFILE=hosted` opt-in. Making
+- The public gateway (`grpc.nest.cerulean.works:443`) is offered only to the
+  approved, trusted Early Access cohort, by explicit `NEST_PROFILE=hosted` opt-in.
+  The cohort is operator policy, enforced through Project membership, Provider
+  approval and Platform grants; there is no separate per-user allowlist. Making
   the hosted profile the default, and any broader access, still need the H09
   production sign-off.
 - Controller and backend deployment are managed by the host.

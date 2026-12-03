@@ -251,6 +251,22 @@ class EarlyAccessPinTests(unittest.TestCase):
         self.assertIn("NEST_PROFILE=hosted", warning)
         self.assertIn("H09", warning)
 
+    def test_the_cohort_is_not_described_as_a_server_side_check(self):
+        # The pilot mark controls Console visibility only (#96, G02c); the cohort is
+        # operator policy enforced through memberships and grants (#133 review).
+        join = section((DOCS / "early-access.md").read_text(), "## Who can join")
+        self.assertNotIn("Each is decided by a person, on\nthe server", join)
+        self.assertNotIn("checks all of them again", join)
+        self.assertIn("operator policy", join)
+        self.assertIn("not checked at run time", join)
+        self.assertIn("nest-db pilot revoke", join)
+        self.assertIn("pending", join)
+        for page in (README, DOCS / "public-grpc-gateway.md"):
+            with self.subTest(page=page.name):
+                text = page.read_text()
+                self.assertNotIn("serves only the approved", text)
+                self.assertIn("per-user allowlist", text)
+
     def test_first_run_pages_keep_private_endpoints_out(self):
         for page in self.FIRST_RUN:
             with self.subTest(page=page.name):

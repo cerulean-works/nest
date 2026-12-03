@@ -50,25 +50,38 @@ Quickstart installs. See [Install Nest](installation#install-for-the-hosted-earl
 
 ## Who can join
 
-You can run remote calls once **all** of these hold. Each is decided by a person, on
-the server; nothing in the SDK can grant it.
+You can run remote calls once **all** of these hold. Each is decided by a person;
+nothing in the SDK can grant it.
 
 1. **Invitation to a Project.** A Project's Owner or Admin invites you by email or
    Invite Link, and you accept it signed in with Google. Your role must allow running
    (Owner, Admin or Member; a Viewer cannot run). See
    [Get access to a Project](get-access).
 2. **Trusted cohort.** Cerulean admits the partner group to the Early Access
-   pilot. The operator may also mark you as a pilot user so the Console shows you
-   the hosted profile; that mark only changes what the Console shows and grants no
-   access by itself.
+   pilot. This is **operator policy**, not a separate server-side check: no per-user
+   allowlist on the gateway or the Controller decides who may run. The operator
+   applies the policy through the Project memberships, approvals and grants below,
+   which are what the server enforces. The operator may also mark you as a pilot
+   user so the Console shows you the hosted profile; that mark only changes what
+   the Console shows, and grants no access and revokes none.
 3. **Provider approval.** The operator approves your Project for the hosted
    Controller's Provider.
 4. **Platform grant and Slurm account.** The operator grants your Project the HPC
    Platform and links a Slurm account that a call naming no account can charge.
 
 When these hold, the Project is **eligible**: `uv run nest projects list` shows it.
-The Controller checks all of them again on every call, so access that is revoked
-later is refused at the next call and nothing runs.
+On every call the Controller checks your session, your Project membership and
+role, the Provider approval, the Platform grant and Slurm account, and the
+admission limits (items 1, 3 and 4), so access revoked there is refused at the next
+call and nothing runs. Item 2 is not checked at run time.
+
+**Leaving the pilot (operators).** Removing a user's Console pilot mark
+(`nest-db pilot revoke`) does not stop them running. To end someone's access, remove
+their Project membership, withdraw the Project's Provider approval or Platform
+grant, or revoke their session or disable their account, as applicable. Then
+confirm that a call is refused. Live tests of those refusals on the hosted
+deployment are still pending in the [rollout runbook](hosted-rollout) (B5, R6);
+access isolation is not yet established there.
 
 ## How a call behaves today
 
