@@ -116,6 +116,9 @@ run in. Like the SDK's listing, the answer is advice; every call is authorized a
 | Hosted gateway, *Pilot* | `NEST_CONSOLE_HOSTED_PROFILE=pilot` on the hosted sign-in origin | `NEST_PROFILE=hosted` |
 | Hosted gateway, default | Only after H09 switches `HOSTED_PROFILE_DEFAULT` on | None |
 
+The private profile is listed first, but when the server offers the hosted gateway the
+page starts on it; the user can still choose the private network.
+
 With no setting, the page shows only how to install and sign in, says that the
 operator has not published connection settings, and offers no Project selection or
 run commands, which could not reach the Controller. A deployment whose users should

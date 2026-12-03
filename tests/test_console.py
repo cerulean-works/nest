@@ -1882,6 +1882,52 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         )
         self.assert_clean()
 
+    # Where the server offers the hosted gateway (the hosted sign-in origin, an approved
+    # pilot or the default), the page starts on it; the private network stays a choice.
+
+    def serve_hosted_origin(self, *, pilot_approved: bool):
+        """Answers `/api/connect` with the profiles the hosted sign-in origin offers."""
+        connect = ConsoleConnectConfig(
+            "nest-controller-release.tail8e5ba1.ts.net:50051", False, hosted_profile="pilot"
+        )
+        profiles = connection_profiles(connect, HOSTED_AUTH_URL, pilot_approved=pilot_approved)
+
+        def answer(route):
+            body = route.fetch().json()
+            body["profiles"] = profiles
+            route.fulfill(json=body)
+
+        self.page.route("**/api/connect", answer)
+
+    def test_an_approved_pilot_starts_on_the_hosted_gateway(self):
+        self.serve_hosted_origin(pilot_approved=True)
+        self.sign_in()
+        self.open_connect()
+        choice = self.page.locator('input[name="profile"]')
+        self.assertEqual([c.get_attribute("value") for c in choice.all()], ["private", "hosted"])
+        self.assertTrue(choice.and_(self.page.locator('[value="hosted"]')).is_checked())
+        self.assertEqual(
+            self.command("Connection settings and sign-in").splitlines(),
+            ["export NEST_PROFILE=hosted", "uv run nest login", "uv run nest auth status --check"],
+        )
+        # The private network is still offered, and choosing it gives its settings.
+        choice.and_(self.page.locator('[value="private"]')).check()
+        settings = self.command("Connection settings and sign-in")
+        self.assertIn("export NEST_CONTROLLER_TLS=false", settings)
+        self.assertNotIn("NEST_PROFILE", settings)
+        self.assert_clean()
+
+    def test_an_unapproved_user_is_offered_only_the_private_network(self):
+        self.serve_hosted_origin(pilot_approved=False)
+        self.sign_in()
+        self.open_connect()
+        self.page.get_by_text("Private network:").wait_for()
+        self.assertEqual(self.page.locator('input[name="profile"]').count(), 0)
+        settings = self.command("Connection settings and sign-in")
+        self.assertIn("export NEST_CONTROLLER_TLS=false", settings)
+        self.assertNotIn("NEST_PROFILE", settings)
+        self.assert_clean()
+
     def test_an_ineligible_project_offers_no_selection_or_run_commands(self):
         me = self.sign_in()
         owner = self.user("pi")

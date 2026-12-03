@@ -33,8 +33,9 @@
 		if (chosen) rememberProject(shell.session.user_id, chosen);
 	});
 
-	// The first profile (the private network) unless another is chosen.
-	const firstProfile = () => profiles[0]?.id ?? '';
+	// The hosted gateway when the server offers it (an approved pilot, or the default), else
+	// the first profile; the user can still choose another.
+	const firstProfile = () => (profiles.find((p) => p.id === 'hosted') ?? profiles[0])?.id ?? '';
 	let profileId = $state(firstProfile());
 	const profile = $derived(profiles.find((p) => p.id === profileId) ?? profiles[0] ?? null);
 
