@@ -11,9 +11,20 @@ implementation ([#88](https://github.com/cerulean-works/nest/pull/88),
 
 > [!IMPORTANT]
 > **Nothing on this page activates anything.** `nest.config.HOSTED_PROFILE_DEFAULT`
-> stays `False`, and production DNS, routes and firewall stay unchanged, until
-> every staging gate below is **live passed** and the operator explicitly approves
-> H09 and the security and workload policy. The production switch is a separate,
+> stays `False` until every gate below is **live passed** and the operator
+> explicitly approves H09 and the security and workload policy. Two things are
+> separate:
+>
+> - **Trusted Early Access pilot on the production name.** The Release deployment's
+>   gateway already answers on `grpc.nest.cerulean.works:443`, and the maintainer
+>   directed onboarding docs for an approved, trusted cohort that opts in with
+>   `NEST_PROFILE=hosted` ([#133](https://github.com/cerulean-works/nest/issues/133),
+>   [Hosted Early Access pilot](early-access)). The evidence for that name is a
+>   historical operator report (rows B4 and C1), not an independent observation.
+> - **H09 default activation and broader access.** Making the hosted profile the
+>   SDK's default, admitting anyone beyond the approved cohort, and any further
+>   change to public DNS, routes or firewall wait for every gate below and the
+>   operator's explicit H09 approval. The production switch is a separate,
 > small pull request after that approval. It is never merged automatically, and it
 > never weakens TLS or session binding. CI results are synthetic evidence. They
 > never count as live acceptance.
@@ -42,18 +53,18 @@ implementation ([#88](https://github.com/cerulean-works/nest/pull/88),
 | B1. Traefik SNI passthrough with PROXY v2 on the installed Traefik | Yes (`render.sh`, two route files) | **CI**: Traefik v2.11 to v3.6.2 (`check_traefik_passthrough.sh`) | **PENDING** (R2) | |
 | B2. ACME DNS-01 staging issuance, renewal and reload | Yes (existing) | Partly (renewal script fails closed; atomic publication and reload with the real Envoy, #126) | **PENDING** (R3) | |
 | B3. TLS/SNI/ALPN h2, certificate verification, unauthenticated refusal, health path refused, origin bypass refused, from outside the Tailnet | Yes (existing verifier) | **CI** (real Envoy) | Staging, one external client with the explicit staging CA: 7/7 passed (operator report, #112). Second network (cloud): **PENDING** (R4) | |
-| B4. Signed-in listing and one execution through the gateway; client address in the audit log; no token in logs | Yes | **CI** | Staging: fresh CLI login, signed-in listing and one execution (`--signed-in --execute`, 8/8, result `nest-public-grpc-ok`) passed (operator report, #112). Audit client address and token-in-log checks: **PENDING** (R5) | |
+| B4. Signed-in listing and one execution through the gateway; client address in the audit log; no token in logs | Yes | **CI** | Staging: fresh CLI login, signed-in listing and one execution (`--signed-in --execute`, 8/8, result `nest-public-grpc-ok`) passed (operator report, #112). Release on the production name, 2026-11-29, revision `5aeb74acf464f80ad6da9433dfad79c9b64af486`: signed-in remote result through the gateway (historical operator report, [#112](https://github.com/cerulean-works/nest/issues/112#issuecomment-7365673208); not independently observed). Audit client address and token-in-log checks: **PENDING** (R5) | |
 | B5. Non-member, revoked member, wrong Project, unauthenticated, spoofed `x-forwarded-for`, batch script: refused, nothing submitted | Yes | **CI** | **PENDING** (R6) | |
 | B6. Size, rate, concurrency and admission limits; saturation measured | Yes | **CI** (rate limits) | **PENDING** (R7) | |
 | B7. Deadlines; cancellation before `sbatch` | Yes (H07) | **CI** | **PENDING** (R8) | |
 | B8. Cancellation after `sbatch` reconciled | **No**: C04 | n/a | **BLOCKED** on C03/C04. The pilot accepts it only if the agreed scope allows bounded short jobs, and the operator records that decision. | |
 | B9. Tailnet path unchanged throughout; rollback | Yes | **CI** | **PENDING** (R9) | |
-| C1. Hosted opt-in without Tailscale from an external client; verified TLS; no plaintext or insecure fallback | Yes (E08) | **CI** (`test_hosted_profile.py`) | Staging with the explicit staging CA from an external client: passed as part of R5 above (operator report; Tailscale-off instructed, not independently observed). Production with `NEST_PROFILE=hosted`: **PENDING** | |
+| C1. Hosted opt-in without Tailscale from an external client; verified TLS; no plaintext or insecure fallback | Yes (E08) | **CI** (`test_hosted_profile.py`) | Staging with the explicit staging CA from an external client: passed as part of R5 above (operator report; Tailscale-off instructed, not independently observed). Production name with `NEST_PROFILE=hosted`, 2026-11-29 at `5aeb74a`: verified TLS against public roots and a signed-in remote result (historical operator report, [#112](https://github.com/cerulean-works/nest/issues/112#issuecomment-7365673208); not independently observed, and not from an independent client proven to be off the Tailnet). Independent outside client and the approved-partner [clean-client check](early-access#clean-client-check-for-an-approved-partner): **PENDING** | |
 | C2. Project discovery and selection: one eligible, saved, override, several, revoked, none | Yes (E07) | **CI** (`test_project_selection.py`) | One eligible: private path passed 2026-11-26, staging gateway passed in R5 (operator reports). Saved, override, several, revoked, none: **PENDING** live | |
 | C3. Quickstart, Project selection and hosted docs; minimal uv example | Yes (refreshed in [#112](https://github.com/cerulean-works/nest/issues/112)) | Docs build, `tests/test_docs_quickstart.py` | n/a | |
 | D1. This runbook, rollback and monitoring | Yes | n/a | n/a | **PENDING** |
-| D2. Approved cohort, NCHC/HPC workload policy, public ingress | n/a | n/a | n/a | **PENDING** (operator) |
-| D3. `HOSTED_PROFILE_DEFAULT=True` and production DNS | **Not done, on purpose** | n/a | n/a | **BLOCKED** on every row above |
+| D2. Approved cohort, NCHC/HPC workload policy, public ingress | n/a | n/a | n/a | **PENDING** (operator). The maintainer's request in [#133](https://github.com/cerulean-works/nest/issues/133) directs Early Access onboarding docs for a trusted, approved cohort; the formal sign-off record (name, date, cohort and workload policy) is not yet recorded here |
+| D3. `HOSTED_PROFILE_DEFAULT=True` (default activation) and access beyond the approved Early Access cohort | **Not done, on purpose** | n/a | n/a | **BLOCKED** on every row above |
 
 Prerequisites outside this pilot: C03/C04 for broad or long-running public use and
 for a Cloudflare-proxied edge; D02, D05, D06 and H05 for untrusted users or code.

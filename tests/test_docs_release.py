@@ -225,6 +225,26 @@ class EarlyAccessPinTests(unittest.TestCase):
         self.assertIn("not the SDK's default", status)
         self.assertIn("H09", status)
 
+    def test_gate_records_agree_that_the_gateway_serves_the_cohort(self):
+        # Once first-run docs onboard partners through NEST_PROFILE=hosted, no page
+        # may still call the public gateway a staging-only pilot, while the gate
+        # record keeps default activation and its approval explicitly pending.
+        self.assertIn("NEST_PROFILE=hosted", section(QUICKSTART.read_text(), "## 2. Log in"))
+        limitations = section(README.read_text(), "## Known Limitations")
+        self.assertNotIn("staging pilot", limitations)
+        self.assertIn("Early Access", limitations)
+        self.assertIn("H09", limitations)
+        runbook = (DOCS / "hosted-rollout.md").read_text()
+        self.assertNotIn("production DNS, routes and firewall stay unchanged", runbook)
+        (c1,) = [line for line in runbook.splitlines() if line.startswith("| C1.")]
+        self.assertIn("historical operator report", c1)
+        self.assertIn("**PENDING**", c1)
+        (d3,) = [line for line in runbook.splitlines() if line.startswith("| D3.")]
+        self.assertIn("HOSTED_PROFILE_DEFAULT=True", d3)
+        self.assertIn("**BLOCKED**", d3)
+        (d2,) = [line for line in runbook.splitlines() if line.startswith("| D2.")]
+        self.assertIn("**PENDING**", d2)
+
     def test_first_run_pages_keep_private_endpoints_out(self):
         for page in self.FIRST_RUN:
             with self.subTest(page=page.name):
