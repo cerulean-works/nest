@@ -44,6 +44,10 @@ and the `main` docs at the same commit have the same text. The release-prep pull
 request therefore writes the release install so that it is true both before and
 after the tag:
 
+- Until the release-prep pull request, the [Quickstart](quickstart) installs the
+  hosted pilot's full commit pin, the commit the Release deployment runs, because
+  the planned tag does not exist yet. A full commit hash names one tree in any
+  version of the docs.
 - The [Quickstart](quickstart) and [Install Nest](installation) first say to
   check that the tag is listed on the
   [Releases page](https://github.com/cerulean-works/nest/releases), then give the
@@ -113,6 +117,12 @@ order below follows from that.
      string;
    - `@main` only as a separately labeled *development build*, for the Main
      deployment or while the target is unpublished;
+   - the hosted pilot's commit pin
+     (`5aeb74acf464f80ad6da9433dfad79c9b64af486` today, which the Quickstart,
+     README, landing page, [Hosted Early Access pilot](early-access) and
+     `examples/hosted_remote.py` install until a tag is published), replaced by
+     the release pin once the Release deployment runs the tag, keeping the
+     `NEST_PROFILE=hosted` opt-in until H09 makes the profile the default;
    - the Console's install command (`nest.auth.console.INSTALL_COMMAND`), which a
      Release deployment must serve as the release pin (see the gates below);
    - this page's *Current state* table.

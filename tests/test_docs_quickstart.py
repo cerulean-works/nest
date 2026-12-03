@@ -2,10 +2,12 @@
 The Quickstart must stay runnable and agree with the SDK.
 
 `docs/source/quickstart.md` and `README.md` show the same four steps (install, log
-in, create `main.py`, run). These tests run that `main.py` through a real local
-Controller and check its documented output, check that the documented connection
-settings are accepted by the SDK's own loader and send the hosted session, and
-check that the docs navigation lists every page exactly once.
+in, create `main.py`, run) of the hosted Early Access path. These tests run that
+`main.py` through a real local Controller and check its documented output, check
+that the documented settings (the explicit `NEST_PROFILE=hosted` opt-in, the
+troubleshooting cleanup and the private Tailnet path) are accepted by the SDK's own
+loader and send the hosted session only where they should, and check that the docs
+navigation lists every page exactly once.
 """
 
 import json
@@ -15,18 +17,28 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-import tomllib
 import unittest
 from pathlib import Path
 
 from test_controller import controller_at_free_port
 
-from nest.config import HOSTED_AUTH_URL, load_client_config
+from nest.config import (
+    HOSTED_AUTH_URL,
+    HOSTED_GRPC_ADDRESS,
+    RELEASE_TAILNET_ADDRESS,
+    load_client_config,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = ROOT / "docs" / "source"
 QUICKSTART = DOCS / "quickstart.md"
+EARLY_ACCESS = DOCS / "early-access.md"
+HOSTED_CONNECTION = DOCS / "hosted-connection.md"
 README = ROOT / "README.md"
+# The commit the hosted Release deployment runs (operator-confirmed 2026-11-29, #133).
+EARLY_ACCESS_PIN = "5aeb74acf464f80ad6da9433dfad79c9b64af486"
+PIN_INSTALL = f'uv add "nest @ git+https://github.com/cerulean-works/nest@{EARLY_ACCESS_PIN}"'
+
 FENCE = re.compile(r"```(\w*)\n(.*?)```", re.DOTALL)
 
 # The Controller image smoke test mounts only `tests/`; the Tests workflow, which has
@@ -67,31 +79,62 @@ class QuickstartTests(unittest.TestCase):
         headings = re.findall(r"^## (.+)$", QUICKSTART.read_text(), re.MULTILINE)
         steps = [h for h in headings if re.match(r"\d\. ", h)]
         self.assertEqual(steps, ["1. Install", "2. Log in", "3. Create main.py", "4. Run"])
-        self.assertLess(headings.index("Connection settings"), headings.index("1. Install"))
+        self.assertLess(headings.index("Before you start"), headings.index("1. Install"))
+        # Private, staging, self-hosted and local paths come after the first run.
+        for later in ("Other ways to connect", "Use a self-hosted Nest"):
+            self.assertGreater(headings.index(later), headings.index("4. Run"))
 
     def test_readme_shows_the_same_main_py(self):
         readme = blocks(section(README.read_text(), "## Quickstart"), "python")
         self.assertEqual(readme, [quickstart_main()])
 
-    def test_happy_path_needs_no_project_id_and_no_gpu(self):
+    def test_happy_path_needs_no_project_id_no_gpu_and_no_private_settings(self):
         text = QUICKSTART.read_text()
-        happy_path = text[text.index("## Connection settings") : text.index("## 4. Run")]
+        happy_path = text[text.index("## Before you start") : text.index("## 4. Run")]
+        commands = "\n".join(blocks(happy_path, "bash"))
         # Clearing a leftover override is fine; setting one is not needed.
         self.assertNotRegex(happy_path, r"(export |\b)NEST_PROJECT_ID=")
+        for private in (
+            "NEST_CONTROLLER_ADDRESS",
+            "NEST_CONTROLLER_TLS",
+            "NEST_AUTH_URL",
+            "tailscale",
+            "ts.net",
+        ):
+            with self.subTest(setting=private):
+                self.assertNotIn(private, commands)
         self.assertIn("@nest.remote(cpu=1)", quickstart_main())
         self.assertNotIn("gpu", quickstart_main())
 
-    def test_install_starts_a_fresh_uv_project(self):
-        version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+    def test_install_starts_a_fresh_uv_project_at_the_pinned_commit(self):
         install = blocks(section(QUICKSTART.read_text(), "## 1. Install"), "bash")[0]
         self.assertEqual(
-            install.split("\n")[:3],
-            [
-                "uv init --python 3.14 hello-nest",
-                "cd hello-nest",
-                f'uv add "nest @ git+https://github.com/cerulean-works/nest@v{version}"',
-            ],
+            install.splitlines(),
+            ["uv init --python 3.14 hello-nest", "cd hello-nest", PIN_INSTALL],
         )
+
+    def test_readme_installs_the_same_commit(self):
+        readme = blocks(section(README.read_text(), "## Quickstart"), "bash")[0]
+        quickstart = blocks(section(QUICKSTART.read_text(), "## 1. Install"), "bash")[0]
+        self.assertEqual(readme, quickstart)
+
+    def test_log_in_opts_in_to_the_hosted_profile_and_nothing_else(self):
+        login = blocks(section(QUICKSTART.read_text(), "## 2. Log in"), "bash")[0]
+        self.assertEqual(login.splitlines(), ["export NEST_PROFILE=hosted", "uv run nest login"])
+        config = load_client_config(exports(login))
+        self.assertEqual(config.profile, "hosted")
+        self.assertEqual(config.address, HOSTED_GRPC_ADDRESS)
+        self.assertTrue(config.tls)
+        self.assertIsNone(config.tls_ca_file)
+        self.assertEqual(config.auth_url, HOSTED_AUTH_URL)
+        self.assertIsNone(config.project_id)
+
+    def test_documented_endpoints_are_the_sdks(self):
+        for page in (README, QUICKSTART, EARLY_ACCESS, HOSTED_CONNECTION):
+            with self.subTest(page=page.name):
+                text = page.read_text()
+                self.assertIn(HOSTED_GRPC_ADDRESS, text)
+                self.assertIn(HOSTED_AUTH_URL, text)
 
     def test_main_py_prints_42_twice_through_a_controller(self):
         with controller_at_free_port() as (_, _stub, address):
@@ -114,30 +157,17 @@ class QuickstartTests(unittest.TestCase):
         self.assertEqual(result.stdout, expected)
         self.assertEqual(expected, "42\n42\n")
 
-    def test_private_connection_settings_carry_the_hosted_session(self):
-        settings = exports(
-            blocks(section(QUICKSTART.read_text(), "## Connection settings"), "bash")[0]
-        )
-        self.assertEqual(
-            set(settings), {"NEST_AUTH_URL", "NEST_CONTROLLER_ADDRESS", "NEST_CONTROLLER_TLS"}
-        )
-        config = load_client_config(settings)
-        self.assertEqual(config.address, settings["NEST_CONTROLLER_ADDRESS"])
-        self.assertFalse(config.tls)
-        self.assertEqual(config.auth_url, HOSTED_AUTH_URL)
-        self.assertIsNone(config.project_id)
-
-    def test_readme_connection_settings_match_the_quickstart(self):
+    def test_readme_settings_match_the_quickstart(self):
         readme = exports("\n".join(blocks(section(README.read_text(), "## Quickstart"), "bash")))
-        quickstart = exports(
-            blocks(section(QUICKSTART.read_text(), "## Connection settings"), "bash")[0]
-        )
+        quickstart = exports("\n".join(blocks(QUICKSTART.read_text(), "bash")[:2]))
         self.assertEqual(readme, quickstart)
+        self.assertEqual(readme, {"NEST_PROFILE": "hosted"})
 
-    def test_the_checked_in_example_uses_the_same_resources(self):
+    def test_the_checked_in_example_uses_the_same_resources_and_commit(self):
         example = (ROOT / "examples" / "hosted_remote.py").read_text()
         self.assertIn("@nest.remote(cpu=1)\ndef compute(x):", example)
         self.assertIn("return x * 2", example)
+        self.assertIn(f"cerulean-works/nest@{EARLY_ACCESS_PIN}", example)
 
 
 def r5_environment(ca_file: str) -> dict[str, str]:
@@ -196,39 +226,90 @@ class ConnectionSwitchTests(unittest.TestCase):
             "NEST_PROJECT_ID": "00000000-0000-4000-8000-000000000001",
         }
 
-    def load(self, heading: str, inherited: dict[str, str]) -> dict:
-        script = "\n".join(blocks(section(QUICKSTART.read_text(), heading), "bash"))
+    def load(self, page: Path, heading: str, inherited: dict[str, str]) -> dict:
+        script = "\n".join(blocks(section(page.read_text(), heading), "bash"))
         result = config_after(script, inherited)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
+
+    def private_path(self) -> str:
+        return blocks(section(HOSTED_CONNECTION.read_text(), "## Private Tailnet path"), "bash")[0]
 
     def test_r5_settings_are_what_the_runbook_says(self):
         result = config_after("", self.leftovers)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["address"], "grpc.staging.example.org:443")
 
+    def test_quickstart_log_in_in_a_fresh_terminal(self):
+        config = self.load(QUICKSTART, "## 2. Log in", {})
+        self.assertEqual(config["profile"], "hosted")
+        self.assertEqual(config["address"], HOSTED_GRPC_ADDRESS)
+        self.assertTrue(config["tls"])
+        self.assertEqual(config["auth_url"], HOSTED_AUTH_URL)
+        self.assertIsNone(config["project_id"])
+
+    def test_quickstart_log_in_after_r5_is_refused_not_redirected(self):
+        # A stale terminal must fail loudly (and the troubleshooting section says so),
+        # never quietly send the hosted session to the leftover staging endpoint.
+        login = blocks(section(QUICKSTART.read_text(), "## 2. Log in"), "bash")[0]
+        result = config_after(login, self.leftovers)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("NEST_PROFILE=hosted fixes the Controller", result.stderr)
+        documented = section(
+            EARLY_ACCESS.read_text(), "### Settings left over from another connection"
+        )
+        self.assertIn("NEST_PROFILE=hosted fixes the Controller", documented)
+
+    def test_troubleshooting_cleanup_after_r5(self):
+        config = self.load(
+            EARLY_ACCESS, "### Settings left over from another connection", self.leftovers
+        )
+        self.assertEqual(config["profile"], "hosted")
+        self.assertEqual(config["address"], HOSTED_GRPC_ADDRESS)
+        self.assertEqual(config["auth_url"], HOSTED_AUTH_URL)
+        self.assertIsNone(config["project_id"])
+
+    def test_troubleshooting_cleanup_after_the_private_path(self):
+        private = {"NEST_AUTH_URL": HOSTED_AUTH_URL, "NEST_CONTROLLER_TLS": "false"}
+        private["NEST_CONTROLLER_ADDRESS"] = RELEASE_TAILNET_ADDRESS
+        config = self.load(EARLY_ACCESS, "### Settings left over from another connection", private)
+        self.assertEqual(config["profile"], "hosted")
+        self.assertTrue(config["tls"])
+
+    def test_noninteractive_settings_name_the_project(self):
+        script = section(
+            EARLY_ACCESS.read_text(), "### Scripts, CI, notebooks and other runs without a terminal"
+        )
+        settings = exports("\n".join(blocks(script, "bash")))
+        self.assertEqual(settings["NEST_PROFILE"], "hosted")
+        self.assertIn("NEST_PROJECT_ID", settings)
+
     def test_the_private_path_without_cleanup_is_refused(self):
-        quickstart = blocks(section(QUICKSTART.read_text(), "## Connection settings"), "bash")[0]
-        exports_only = "\n".join(l for l in quickstart.splitlines() if l.startswith("export "))
+        exports_only = "\n".join(
+            line for line in self.private_path().splitlines() if line.startswith("export ")
+        )
         result = config_after(exports_only, self.leftovers)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("NEST_CONTROLLER_TLS_CA_FILE", result.stderr)
 
     def test_private_path_after_r5(self):
-        config = self.load("## Connection settings", self.leftovers)
-        self.assertEqual(config["address"], "nest-controller-release.tail8e5ba1.ts.net:50051")
+        result = config_after(self.private_path(), self.leftovers)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = json.loads(result.stdout)
+        self.assertEqual(config["address"], RELEASE_TAILNET_ADDRESS)
         self.assertFalse(config["tls"])
         self.assertEqual(config["auth_url"], HOSTED_AUTH_URL)
         self.assertIsNone(config["project_id"])
 
     def test_private_path_after_the_hosted_profile(self):
-        config = self.load("## Connection settings", {"NEST_PROFILE": "hosted"})
+        result = config_after(self.private_path(), {"NEST_PROFILE": "hosted"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = json.loads(result.stdout)
         self.assertEqual(config["profile"], "custom")
-        self.assertEqual(config["address"], "nest-controller-release.tail8e5ba1.ts.net:50051")
         self.assertEqual(config["auth_url"], HOSTED_AUTH_URL)
 
     def test_self_hosted_after_r5(self):
-        config = self.load("## Use a self-hosted Nest", self.leftovers)
+        config = self.load(QUICKSTART, "## Use a self-hosted Nest", self.leftovers)
         self.assertEqual(config["address"], "controller.example.com:50051")
         self.assertTrue(config["tls"])
         self.assertEqual(config["auth_url"], "https://nest.example.com")
@@ -236,7 +317,9 @@ class ConnectionSwitchTests(unittest.TestCase):
 
     def test_local_flow_after_r5(self):
         config = self.load(
-            "## Local development flow (no session)", {**self.leftovers, "NEST_PROFILE": "hosted"}
+            QUICKSTART,
+            "## Local development flow (no session)",
+            {**self.leftovers, "NEST_PROFILE": "hosted"},
         )
         self.assertEqual(config["address"], "127.0.0.1:50051")
         self.assertIsNone(config["auth_url"])
@@ -268,21 +351,23 @@ class ConnectionSwitchTests(unittest.TestCase):
 
     def test_example_hosted_block_after_the_private_path(self):
         example = (ROOT / "examples" / "hosted_remote.py").read_text()
-        private, hosted = re.findall(
-            r"^Private path.*?\n\n(.*?)\n\n|^Hosted profile.*?\n\n(.*?)\n\n",
-            example,
-            re.MULTILINE | re.DOTALL,
+        (hosted,) = re.findall(
+            r"^Hosted Early Access profile.*?\n\n(.*?)\n\n", example, re.MULTILINE | re.DOTALL
         )
-        script = textwrap.dedent(private[0]) + "\n" + textwrap.dedent(hosted[1])
+        script = self.private_path() + "\n" + textwrap.dedent(hosted)
         result = config_after(script, self.leftovers)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)["profile"], "hosted")
+        config = json.loads(result.stdout)
+        self.assertEqual(config["profile"], "hosted")
+        self.assertIsNone(config["project_id"])
 
-    def test_readme_private_path_after_r5(self):
+    def test_readme_hosted_path_in_a_fresh_terminal(self):
         script = "\n".join(blocks(section(README.read_text(), "## Quickstart"), "bash"))
-        result = config_after(script, self.leftovers)
+        result = config_after(script, {})
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)["auth_url"], HOSTED_AUTH_URL)
+        config = json.loads(result.stdout)
+        self.assertEqual(config["profile"], "hosted")
+        self.assertEqual(config["auth_url"], HOSTED_AUTH_URL)
 
 
 @requires_docs
@@ -298,7 +383,7 @@ class NavigationTests(unittest.TestCase):
     def test_user_pages_come_before_operator_pages(self):
         toctree = (DOCS / "_toctree.yml").read_text()
         guide = toctree[: toctree.index("reference:")]
-        for page in ("quickstart", "get-access", "project-selection", "console"):
+        for page in ("quickstart", "early-access", "get-access", "project-selection", "console"):
             self.assertLess(guide.index(f"local: {page}\n"), guide.index("Operator guide"))
         for page in ("dokploy", "project-onboarding", "hosted-rollout"):
             self.assertGreater(guide.index(f"local: {page}\n"), guide.index("Operator guide"))
