@@ -442,9 +442,11 @@ the repository implementation and its CI tests are synthetic evidence only.
    **BLOCKED** with an accepted, recorded scope decision for B8), the pilot
    cohort, and the NCHC/HPC workload policy.
 2. Repeat R2 and R3 with the production name and
-   `NEST_GRPC_ACME_SERVER=https://acme-v02.api.letsencrypt.org/directory`. Create
-   the production DNS record as DNS only. Repeat R4, R5 and R9 against
-   `grpc.nest.cerulean.works:443` with system roots and `NEST_PROFILE=hosted`.
+   `NEST_GRPC_ACME_SERVER=https://acme-v02.api.letsencrypt.org/directory`. The
+   production DNS record (DNS only) already serves the trusted Early Access pilot
+   (see the note at the top of this page); confirm it is still DNS only instead of
+   creating it. Repeat R4, R5 and R9 against `grpc.nest.cerulean.works:443` with
+   system roots and `NEST_PROFILE=hosted`.
 3. Open the follow-up pull request that sets `HOSTED_PROFILE_DEFAULT = True`, with
    the evidence linked. It is reviewed and merged by a person.
 4. Rollback at any time: revert that pull request (clients go back to the local

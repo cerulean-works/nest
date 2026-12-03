@@ -244,6 +244,12 @@ class EarlyAccessPinTests(unittest.TestCase):
         self.assertIn("**BLOCKED**", d3)
         (d2,) = [line for line in runbook.splitlines() if line.startswith("| D2.")]
         self.assertIn("**PENDING**", d2)
+        self.assertNotIn("Create\n   the production DNS record", runbook)
+        warning = (DOCS / "public-grpc-gateway.md").read_text().split("\n\n", 3)[2]
+        self.assertTrue(warning.startswith("> [!WARNING]"), warning[:40])
+        self.assertNotIn("before any production DNS", warning)
+        self.assertIn("NEST_PROFILE=hosted", warning)
+        self.assertIn("H09", warning)
 
     def test_first_run_pages_keep_private_endpoints_out(self):
         for page in self.FIRST_RUN:
