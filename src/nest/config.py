@@ -59,7 +59,7 @@ from email.headerregistry import Address
 from email.utils import parseaddr
 from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 from types import MappingProxyType
-from urllib.parse import parse_qs, urlsplit, urlunsplit
+from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 from uuid import UUID
 
 from ._logging import LOG_LEVELS, parse_log_level
@@ -297,6 +297,7 @@ DEFAULT_DATABASE_POOL_TIMEOUT = 30.0
 DATABASE_SETTINGS = (
     "NEST_DATABASE_URL",
     "NEST_DATABASE_REQUIRED",
+    "NEST_DATABASE_TLS_REQUIRED",
     "NEST_DATABASE_PASSWORD",
     "NEST_DATABASE_PASSWORD_FILE",
     "NEST_DATABASE_SSLMODE",
@@ -312,6 +313,16 @@ DATABASE_SETTINGS = (
     "NEST_DATABASE_POOL_TIMEOUT",
 )
 """Controller database settings, all read by [`config.load_database_config`]."""
+
+LIBPQ_TLS_ENVIRONMENT = (
+    "PGSSLMODE",
+    "PGREQUIRESSL",
+    "PGSSLROOTCERT",
+    "PGSSLNEGOTIATION",
+    "PGGSSENCMODE",
+)
+"""libpq's own TLS variables. With `NEST_DATABASE_TLS_REQUIRED=true` they must be
+unset, so the `NEST_DATABASE_*` settings are the only source of the TLS policy."""
 
 EMAIL_PROVIDERS = ("smtp",)
 SMTP_TLS_MODES = ("starttls", "implicit")
@@ -741,6 +752,10 @@ class DatabaseConfig:
             to a private runtime directory.
         sslkey_data (`Secret | None`): The client private key given inline, written
             the same way with mode `0600`.
+        tls_required (`bool`): `NEST_DATABASE_TLS_REQUIRED`: only a verified, encrypted
+            connection is acceptable. Configuration then requires `sslmode=verify-full`
+            and an explicit CA, and [`db.Database`] refuses any connection that
+            `pg_stat_ssl` does not report as encrypted. Defaults to `False`.
         pool_min_size (`int`): Connections the pool keeps open.
         pool_max_size (`int`): Most connections the pool opens.
         connect_timeout (`float`): Seconds to wait for a new connection.
@@ -757,6 +772,7 @@ class DatabaseConfig:
     sslrootcert_data: str | None = None
     sslcert_data: str | None = None
     sslkey_data: Secret | None = None
+    tls_required: bool = False
     pool_min_size: int = DEFAULT_DATABASE_POOL_MIN_SIZE
     pool_max_size: int = DEFAULT_DATABASE_POOL_MAX_SIZE
     connect_timeout: float = DEFAULT_DATABASE_CONNECT_TIMEOUT
@@ -789,6 +805,7 @@ class DatabaseConfig:
             "sslmode": self.effective_sslmode,
             "sslrootcert": "inline" if self.sslrootcert_data else self.sslrootcert,
             "sslcert": "inline" if self.sslcert_data else self.sslcert,
+            "tls_required": self.tls_required,
             "pool_min_size": self.pool_min_size,
             "pool_max_size": self.pool_max_size,
         }
@@ -1948,6 +1965,9 @@ def _database(reader: _Reader) -> DatabaseConfig | None:
             f"NEST_DATABASE_SSLROOTCERT is not used with sslmode={effective}; "
             "use verify-full (recommended) or verify-ca"
         )
+    tls_required = reader.boolean("NEST_DATABASE_TLS_REQUIRED")
+    if tls_required:
+        _require_verified_tls(reader, parts, query, effective, given["sslrootcert"])
 
     pool_min = reader.integer("NEST_DATABASE_POOL_MIN_SIZE", DEFAULT_DATABASE_POOL_MIN_SIZE, 0)
     pool_max = reader.integer("NEST_DATABASE_POOL_MAX_SIZE", DEFAULT_DATABASE_POOL_MAX_SIZE, 1)
@@ -1974,8 +1994,47 @@ def _database(reader: _Reader) -> DatabaseConfig | None:
         sslrootcert_data=inline["sslrootcert"],
         sslcert_data=inline["sslcert"],
         sslkey_data=Secret(inline["sslkey"]) if inline["sslkey"] is not None else None,
+        tls_required=tls_required,
         **files,
     )
+
+
+def _require_verified_tls(
+    reader: _Reader, parts, query: dict[str, list[str]], sslmode: str | None, ca_given: bool
+) -> None:
+    """
+    Checks the settings `NEST_DATABASE_TLS_REQUIRED=true` needs: `verify-full`, a CA
+    named by Nest's own settings, a TCP host, and no libpq TLS variable that could
+    disagree. Nothing is defaulted: a missing piece is an error, never a weaker mode.
+    """
+    prefix = "NEST_DATABASE_TLS_REQUIRED=true requires"
+    if sslmode != "verify-full":
+        reader.fail(
+            f"{prefix} sslmode=verify-full (server certificate and host name verified), "
+            f"not {sslmode or 'the libpq default (prefer)'}; set NEST_DATABASE_SSLMODE=verify-full "
+            "or set only NEST_DATABASE_SSLROOTCERT"
+        )
+    if not ca_given and not query.get("sslrootcert"):
+        reader.fail(
+            f"{prefix} the CA that signed the database server certificate: set "
+            "NEST_DATABASE_SSLROOTCERT or NEST_DATABASE_SSLROOTCERT_DATA"
+        )
+    # libpq lets the query's `host` override the URL's, so both are checked.
+    # libpq percent-decodes the URL's host (`%2Fvar%2Frun%2Fpostgresql` is a socket).
+    hosts = [unquote(parts.hostname)] if parts.hostname else []
+    hosts += [h for value in query.get("host", []) for h in value.split(",")]
+    if not hosts or any(not host or host.startswith(("/", "@")) for host in hosts):
+        # libpq never uses TLS on a Unix-domain socket, whatever sslmode says.
+        reader.fail(f"{prefix} a TCP host name in NEST_DATABASE_URL, not a Unix socket")
+    if any(value != "disable" for value in query.get("gssencmode", [])):
+        # GSSAPI encryption is not TLS: pg_stat_ssl would refuse the session anyway.
+        reader.fail(f"{prefix} gssencmode=disable (or unset) in NEST_DATABASE_URL")
+    stray = [name for name in LIBPQ_TLS_ENVIRONMENT if reader.get(name) is not None]
+    if stray:
+        reader.fail(
+            f"{prefix} the NEST_DATABASE_SSL* settings to be the only TLS settings; unset "
+            + ", ".join(stray)
+        )
 
 
 _SENDER_EXAMPLE = "Nest <nest@example.com>"

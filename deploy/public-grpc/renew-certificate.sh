@@ -1,6 +1,6 @@
 #!/bin/sh
 # Obtains and renews the public gRPC gateway's certificate with lego (DNS-01 through
-# Cloudflare), and installs it where Envoy reloads it without a restart (H08).
+# Cloudflare), and hands each newly issued pair to the publisher (H08, #126).
 #
 # Runs in the goacme/lego image (compose.dokploy.yaml, profile public-grpc). It
 # needs, from the operator:
@@ -13,10 +13,19 @@
 #                                 the one zone (lego only adds and removes the
 #                                 _acme-challenge TXT record; no other record changes)
 #
-# The pair is written to $NEST_GRPC_CERT_DIR (fullchain.pem, privkey.pem) by rename,
-# so Envoy never reads half a file, with the key readable only by the gateway's
-# group (NEST_GRPC_GATEWAY_GID, 101 for the Envoy image). It checks twice a day and
+# Issuance and publication are separate. This script never writes the live pair:
+# it copies a pair lego newly issued into $NEST_GRPC_CERT_DIR/inbox/<id>/ (root only,
+# one directory rename, never read by Envoy), and only when the certificate volume
+# holds those bytes neither live nor pending, so an unchanged certificate is never
+# republished and a lost or restored volume gets it back.
+# publish-certificate.sh (the grpc-certificate-publisher service) validates the
+# candidate and makes it live atomically, or refuses it and keeps the active pair.
+# lego's own state (the ACME account and issued certificates) stays in
+# $NEST_GRPC_ACME_STATE, which only this service mounts. It checks twice a day and
 # renews 30 days before expiry.
+#
+#   renew-certificate.sh          the loop above
+#   renew-certificate.sh --once   one issuance or renewal attempt and hand-off
 set -eu
 export LC_ALL=C
 
@@ -33,6 +42,7 @@ state=${NEST_GRPC_ACME_STATE:-/var/lib/lego}
 gid=${NEST_GRPC_GATEWAY_GID:-101}
 interval=${NEST_GRPC_RENEW_INTERVAL:-43200}
 token_file=${NEST_GRPC_CLOUDFLARE_TOKEN_FILE:-/run/secrets/cloudflare_dns_api_token}
+lego=${NEST_LEGO_BINARY:-/lego}
 
 [ "${NEST_GRPC_ACME_ACCEPT_TOS:-}" = "true" ] \
     || fail "set NEST_GRPC_ACME_ACCEPT_TOS=true after reading the ACME CA's terms of service"
@@ -46,33 +56,74 @@ case "$server" in
 esac
 export CLOUDFLARE_DNS_API_TOKEN_FILE="$token_file"
 
-install_pair() {
+# Hands the pair lego holds for $host to the publisher, unless the certificate
+# volume shows it is already there: live (fullchain.pem and privkey.pem, through the
+# publisher's symlinks or as regular files) or waiting in the inbox, byte for byte.
+# The decision rests on that volume alone, never on state kept elsewhere, so a
+# certificate volume that is missing, replaced or restored from an older snapshot
+# gets the pair again on the next check, with no new issuance. (A pair superseded by
+# a newer one an operator published is handed off again each check and dropped by
+# the publisher as older than the active certificate.) A pair an operator moved away
+# from (held/, written by publish-certificate.sh --rollback and --publish) is not
+# handed off, so the next check cannot undo that. The candidate directory appears in
+# the inbox by one rename.
+hand_off() {
     issued="$state/certificates/$host"
     if [ ! -s "$issued.crt" ] || [ ! -s "$issued.key" ]; then
         fail "lego left no certificate for $host"
     fi
-    umask 027
-    mkdir -p "$certs"
-    cp "$issued.crt" "$certs/.fullchain.pem.new"
-    cp "$issued.key" "$certs/.privkey.pem.new"
-    chgrp "$gid" "$certs/.privkey.pem.new" "$certs/.fullchain.pem.new"
-    chmod 0640 "$certs/.privkey.pem.new"
-    chmod 0644 "$certs/.fullchain.pem.new"
-    # Key first: Envoy reloads on each move and validates the pair together.
-    mv "$certs/.privkey.pem.new" "$certs/privkey.pem"
-    mv "$certs/.fullchain.pem.new" "$certs/fullchain.pem"
-    echo "nest-grpc-certificate: installed the certificate for $host" >&2
+    if cmp -s "$issued.crt" "$certs/fullchain.pem" && cmp -s "$issued.key" "$certs/privkey.pem"; then
+        echo "nest-grpc-certificate: the certificate for $host is already live; nothing to hand off" >&2
+        return 0
+    fi
+    for pending in "$certs"/inbox/*; do
+        [ -d "$pending" ] || continue
+        if cmp -s "$issued.crt" "$pending/fullchain.pem" && cmp -s "$issued.key" "$pending/privkey.pem"; then
+            echo "nest-grpc-certificate: the certificate for $host is already waiting for the publisher (${pending##*/})" >&2
+            return 0
+        fi
+    done
+    sum=$(cat "$issued.crt" "$issued.key" | sha256sum | cut -d' ' -f1)
+    # An operator moved away from this pair (publish-certificate.sh --rollback or
+    # --publish): handing it off again would undo that.
+    if [ -f "$certs/held/$sum" ]; then
+        echo "nest-grpc-certificate: the certificate for $host is held by an operator ($(cat "$certs/held/$sum")); not handed off" >&2
+        return 0
+    fi
+    # Runs where `set -e` does not apply (after &&), so each step is checked.
+    umask 077
+    mkdir -p "$certs/inbox" && chmod 0700 "$certs/inbox" || return 1
+    rm -rf "$certs"/inbox/.tmp.*
+    tmp=$(mktemp -d "$certs/inbox/.tmp.XXXXXX") || return 1
+    cp "$issued.crt" "$tmp/fullchain.pem" && cp "$issued.key" "$tmp/privkey.pem" && sync || return 1
+    id="$(date -u +%Y%m%dT%H%M%SZ)-$(echo "$sum" | cut -c1-12)"
+    if [ -e "$certs/inbox/$id" ]; then
+        rm -rf "$tmp"
+    else
+        mv "$tmp" "$certs/inbox/$id" || return 1
+    fi
+    # An earlier version kept a hand-off marker in the ACME state; it is not used.
+    rm -f "$state/.nest-handed-off.sha256"
+    echo "nest-grpc-certificate: handed the certificate for $host to the publisher as $id" >&2
 }
 
-while :; do
+attempt() {
     set -- --accept-tos --email "$email" --server "$server" --path "$state" \
         --dns cloudflare --domains "$host"
     if [ -s "$state/certificates/$host.crt" ]; then
-        /lego "$@" renew --days 30 && install_pair \
-            || echo "nest-grpc-certificate: renewal failed; retrying in $interval s" >&2
+        "$lego" "$@" renew --days 30 && hand_off \
+            || { echo "nest-grpc-certificate: renewal failed; the active pair keeps serving" >&2; return 1; }
     else
-        /lego "$@" run && install_pair \
-            || echo "nest-grpc-certificate: issuance failed; retrying in $interval s" >&2
+        "$lego" "$@" run && hand_off \
+            || { echo "nest-grpc-certificate: issuance failed; the active pair keeps serving" >&2; return 1; }
     fi
+}
+
+if [ "${1:-}" = --once ]; then
+    attempt
+    exit
+fi
+while :; do
+    attempt || echo "nest-grpc-certificate: retrying in $interval s" >&2
     sleep "$interval"
 done

@@ -6,6 +6,7 @@ Usage:
     nest-db upgrade   # apply pending migrations (advisory-locked, transactional)
     nest-db verify    # exit 0 only if the schema matches this Nest version
     nest-db status    # list applied and pending migrations
+    nest-db tls-status  # exit 0 only for an encrypted, verify-full connection
 
     # Platform administrator recovery (see "Recover platform administration"):
     nest-db admin status
@@ -109,6 +110,7 @@ from typing import Any
 from uuid import UUID
 
 import psycopg
+from psycopg.conninfo import conninfo_to_dict
 
 from .._logging import configure_logging
 from ..audit import AuditLog
@@ -153,6 +155,16 @@ def _parser() -> argparse.ArgumentParser:
     )
     commands.add_parser("verify", help="check that the schema is current and unmodified")
     commands.add_parser("status", help="list applied and pending migrations")
+    commands.add_parser(
+        "tls-status",
+        help="report whether this connection is encrypted and verified",
+        description=(
+            "Connects with the NEST_DATABASE_* settings and prints the client's TLS "
+            "settings and the server's own pg_stat_ssl view of the connection. Prints "
+            "no password, URL query value or key material. Exits 0 only for an "
+            "encrypted connection with sslmode=verify-full."
+        ),
+    )
 
     admin = commands.add_parser(
         "admin",
@@ -1221,6 +1233,45 @@ def _admin(database: Database, args: argparse.Namespace) -> int:
     return 0
 
 
+def _tls_status(database: Database, conn: psycopg.Connection) -> int:
+    """Prints credential-safe TLS evidence for one connection (#127)."""
+    config = database.config
+    transport = database.transport(conn)
+    ssl = conn.execute("SHOW ssl").fetchone()
+    root = "inline" if config.sslrootcert_data else config.sslrootcert
+    if root is None and "sslrootcert" in conninfo_to_dict(config.url.reveal()):
+        root = "url"
+    verified = (
+        transport.encrypted is True
+        and bool(conn.pgconn.ssl_in_use)
+        and config.effective_sslmode == "verify-full"
+    )
+    for key, value in (
+        ("database", database.describe()),
+        ("sslmode", config.effective_sslmode or "prefer (libpq default)"),
+        ("sslrootcert", root or "none"),
+        ("tls_required", str(config.tls_required).lower()),
+        ("server_ssl", ssl[0] if ssl else "unknown"),
+        ("client_ssl_in_use", str(bool(conn.pgconn.ssl_in_use)).lower()),
+        (
+            "encrypted",
+            "unknown" if transport.encrypted is None else str(transport.encrypted).lower(),
+        ),
+        ("protocol", transport.version or "-"),
+        ("cipher", transport.cipher or "-"),
+        ("bits", transport.bits if transport.bits is not None else "-"),
+        ("verified", str(verified).lower()),
+    ):
+        print(f"{key}: {value}")
+    if not verified:
+        print(
+            "The connection is not both encrypted and verified (sslmode=verify-full); see "
+            "docs/source/database-tls.md",
+            file=sys.stderr,
+        )
+    return 0 if verified else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     configure_logging()
@@ -1283,6 +1334,8 @@ def main(argv: list[str] | None = None) -> int:
         return 3
     with conn:
         try:
+            if args.command == "tls-status":
+                return _tls_status(database, conn)
             if args.command == "upgrade":
                 applied = upgrade(conn, lock_timeout=args.lock_timeout)
                 status = schema_status(conn)

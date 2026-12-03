@@ -300,6 +300,8 @@ def read_phase2(path: Path) -> dict[str, str]:
     """The commented-out Phase 2 values of main.env.example."""
     text = path.read_text()
     block = text[text.index("PHASE 2 ONLY") :]
+    # The block ends at the next section header.
+    block = block.split("\n# --- ", 1)[0]
     values = {}
     for line in block.splitlines():
         match = re.match(r"^# (NEST_[A-Z0-9_]+)='([^']*)'$", line)
