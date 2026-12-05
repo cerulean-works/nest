@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PlusIcon from '@lucide/svelte/icons/plus';
 	import SearchIcon from '@lucide/svelte/icons/search';
 	import { resolve } from '$app/paths';
 	import type { Project, Shell } from '#lib/api.ts';
@@ -9,6 +10,7 @@
 	import { eligibility, status } from '#lib/components/project/eligibility.ts';
 	import NativeSelect from '#lib/components/project/NativeSelect.svelte';
 	import SignedOutGate from '#lib/components/project/SignedOutGate.svelte';
+	import { Button } from '#lib/components/ui/button/index.js';
 	import { day, title } from '#lib/messages.ts';
 	import { labelOf } from '#lib/projects.ts';
 	import type { PageProps } from './$types';
@@ -46,16 +48,31 @@
 	<SignedOutGate />
 {:else}
 	<Page title="Projects">
+		{#snippet actions()}
+			<!-- Platform administrators only, as the server allows. -->
+			{#if shell.admin}
+				<Button size="sm" href={resolve('/projects/new')}><PlusIcon /> New project</Button>
+			{/if}
+		{/snippet}
 		{#if !list.length}
 			<EmptyState variant="onboarding" title="You aren’t in any Project yet">
 				{#snippet lead()}
-					Ask a platform administrator to create one for you, or a Project’s Owner to invite you.
-					Then accept the invitation under Invitations.
+					{#if shell.admin}
+						As a platform administrator, you can create one and choose its Owner. Projects you
+						create for someone else are listed under Platform, not here.
+					{:else}
+						Ask a platform administrator to create one for you, or a Project’s Owner to invite you.
+						Then accept the invitation under Invitations.
+					{/if}
 				{/snippet}
 				{#snippet actions()}
-					<a href={resolve('/invitations')} class="text-link underline-offset-3 hover:underline"
-						>Go to Invitations</a
-					>
+					{#if shell.admin}
+						<Button size="sm" href={resolve('/projects/new')}><PlusIcon /> New project</Button>
+					{:else}
+						<a href={resolve('/invitations')} class="text-link underline-offset-3 hover:underline"
+							>Go to Invitations</a
+						>
+					{/if}
 				{/snippet}
 			</EmptyState>
 		{:else}
