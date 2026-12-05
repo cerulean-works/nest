@@ -27,6 +27,10 @@ session, identity subject, host, port, host key or HPC credential is returned.
 | `GET` | `/api/admin/provider-approvals?provider&project_id&status&limit&after` | Provider approvals |
 | `POST` | `/api/admin/provider-approvals/approve`, `/revoke` | Provider approval |
 | `GET` | `/api/admin/provider-policy` | Where this Controller takes Provider approvals from |
+| `GET` | `/api/admin/email` | Whether email delivery is on, its non-secret settings and the test limits |
+| `GET` | `/api/admin/email/tests` | Recent test messages, newest first |
+| `POST` | `/api/admin/email/tests` | Queue the fixed test message: `{"recipient", "request_id"}` |
+| `GET` | `/api/admin/email/tests/<id>` | One test message's delivery state |
 
 Every Provider approval answer carries `policy`: the serving Controller's
 `source` (`database`, `environment` or `unknown`), its `provider`, and
@@ -85,6 +89,13 @@ from ..authz import (
     ProviderPolicy,
     UserMembership,
 )
+from ..authz.email_test import (
+    EmailDisabledError,
+    EmailTestConflictError,
+    EmailTestLimitError,
+    TestEmail,
+    settings_json,
+)
 from ..config import ADMIN_API_PATH
 from ..db.accounts import ProjectAccountLink, SlurmAccount
 from ..db.approvals import ProviderApproval
@@ -119,6 +130,9 @@ ADMIN_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("provider-approvals", "revoke"): ("POST",),
     ("provider-policy",): ("GET",),
     ("audit",): ("GET",),
+    ("email",): ("GET",),
+    ("email", "tests"): ("GET", "POST"),
+    ("email", "tests", "{n}"): ("GET",),
 }
 """Routes under `ADMIN_API_PATH` and their methods."""
 
@@ -363,6 +377,11 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
             shape.append("{id}")
         elif i == 1 and parts[0] == "platforms":
             shape.append("{ref}")
+        elif i == 2 and parts[0] == "email":
+            if not (part.isascii() and part.isdigit() and len(part) <= 18):
+                handler._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+                return
+            shape.append("{n}")
         else:
             shape.append(part)
     if not handler._route(method, ADMIN_ROUTES.get(tuple(shape))):
@@ -370,6 +389,9 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
     service = handler.app.admin
     query = handler._query_value
     route = tuple(shape)
+    if route[0] == "email":
+        _email_api(handler, method, route, parts, who, body)
+        return
     limit = int(query("limit") or 50)
     if route == ("users",):
         page = service.list_users(
@@ -548,6 +570,69 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
             changes=_flag(query("changes"), "changes"),
         )
         handler._json(HTTPStatus.OK, _page(page, "events", audit_json))
+
+
+def test_email_json(message: TestEmail) -> dict[str, object]:
+    return {
+        "id": message.id,
+        "request_id": str(message.request_id),
+        "requested_by": {"id": str(message.requested_by), "name": message.requested_by_name},
+        "recipient_hint": message.recipient_hint,
+        "status": message.status,
+        "attempts": message.attempts,
+        "max_attempts": message.max_attempts,
+        "last_error": message.last_error,
+        "last_error_kind": message.last_error_kind,
+        "created_at": _iso(message.created_at),
+        "updated_at": _iso(message.updated_at),
+        "next_attempt_at": _iso(message.next_attempt_at),
+        "sent_at": _iso(message.sent_at),
+    }
+
+
+def _email_api(
+    handler: _Handler, method: str, route: tuple[str, ...], parts: list[str], who, body: dict
+) -> None:
+    """`/api/admin/email`: settings, and test messages (see [`authz.EmailTestService`])."""
+    service = handler.app.email_tests
+    if route == ("email",):
+        answer = settings_json(service.settings(who), service.limits)
+        handler._json(HTTPStatus.OK, answer)
+    elif route == ("email", "tests") and method == "GET":
+        tests = service.history(who)
+        handler._json(HTTPStatus.OK, {"tests": [test_email_json(t) for t in tests]})
+    elif route == ("email", "tests"):
+        try:
+            # Only these two fields: no subject, body, sender, headers or second address.
+            # The service refuses any other after authorization, so probes are audited.
+            message = service.send(
+                who,
+                body.get("recipient"),
+                body.get("request_id"),
+                other_fields=set(body) - {"recipient", "request_id"},
+            )
+        except EmailDisabledError:
+            handler._json(HTTPStatus.CONFLICT, {"error": "email_disabled"})
+            return
+        except EmailTestConflictError:
+            handler._json(HTTPStatus.CONFLICT, {"error": "request_id_reused"})
+            return
+        except EmailTestLimitError as exc:
+            handler._json(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                {"error": "rate_limited", "limit": exc.scope, "retry_after": exc.retry_after},
+                headers={"Retry-After": str(exc.retry_after)},
+            )
+            return
+        status = HTTPStatus.OK if message.replayed else HTTPStatus.CREATED
+        handler._json(status, {**test_email_json(message), "replayed": message.replayed})
+    else:
+        try:
+            message = service.get(who, int(parts[2]))
+        except LookupError:
+            handler._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+            return
+        handler._json(HTTPStatus.OK, test_email_json(message))
 
 
 def _flag(value: str | None, name: str) -> bool:

@@ -90,6 +90,10 @@ class _ConsoleBase(_Base):
         """The execution access check the listener asks for eligibility; none by default."""
         return None
 
+    def email_service(self) -> Any:
+        """The listener's email service (a `mail.EmailService`); email is off by default."""
+        return None
+
     def setUp(self):
         super().setUp()
         self.fake = FakeGoogle()
@@ -114,6 +118,7 @@ class _ConsoleBase(_Base):
             sign_in=sign_in,
             provider_policy=self.provider_policy,
             eligibility=self.eligibility(),
+            email=self.email_service(),
         )
         self.addCleanup(self.http.stop)
         self.sessions = SessionStore(self.db)
@@ -323,6 +328,8 @@ class ConsoleHTTPTests(_ConsoleBase):
                 "/api/invitations/",
                 "/api/invitations/preview",
                 "/api/invitations/redeem",
+                "/api/admin/email",
+                "/api/admin/email/tests",
                 "/api/admin/audit",
                 "/api/admin/platforms",
                 "/api/admin/platforms/",

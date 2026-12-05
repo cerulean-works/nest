@@ -24,7 +24,11 @@ export const ERRORS: Record<string, string> = {
 	unauthenticated: 'Your session has ended. Sign in again.',
 	platform_not_granted: 'Grant the Platform to this Project before linking an account on it.',
 	account_not_found: 'That Slurm account isn’t registered on this Platform.',
-	account_rule: 'That account link isn’t allowed.'
+	account_rule: 'That account link isn’t allowed.',
+	email_disabled: 'Email delivery is off on this Nest, so nothing was sent.',
+	request_id_reused:
+		'That send was already used, so nothing was sent. Send again for a new message.',
+	rate_limited: 'Too many test emails for now. Try again later.'
 };
 
 /** Why a 403 refused. */

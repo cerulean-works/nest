@@ -185,6 +185,20 @@ admin.project_access(principal, project.id)  # grants, account links, approvals
 
 [[autodoc]] authz.AdminService
 
+[[autodoc]] authz.EmailTestService
+
+[[autodoc]] authz.TestEmail
+
+[[autodoc]] authz.EmailTestSettings
+
+[[autodoc]] authz.TestEmailLimits
+
+[[autodoc]] authz.EmailTestLimitError
+
+[[autodoc]] authz.EmailTestConflictError
+
+[[autodoc]] authz.EmailDisabledError
+
 [[autodoc]] authz.DirectoryUser
 
 [[autodoc]] authz.ProjectAccess

@@ -101,6 +101,7 @@ from ..authz import (
     ProviderPolicy,
     UserDeletionBlockedError,
 )
+from ..authz.email_test import EmailTestService
 from ..authz.workload import (
     ServiceAccess,
     ServiceCaller,
@@ -2416,7 +2417,8 @@ class AuthHTTPServer(ThreadingHTTPServer):
         invitations ([`authz.InvitationService`], *optional*): Invitation service.
             Defaults to one on the Projects service and `email`, whose links use
             `NEST_PUBLIC_URL` with email enabled and this listener's origin otherwise.
-        email ([`mail.EmailService`], *optional*): Email delivery for invitations.
+        email ([`mail.EmailService`], *optional*): Email delivery for invitations
+            and administrators' test messages (`/api/admin/email`).
         organizations ([`authz.OrganizationService`], *optional*): Organizations API
             service. Defaults to one on the Projects service's authorizer.
         admin ([`authz.AdminService`], *optional*): Privileged management API
@@ -2481,6 +2483,7 @@ class AuthHTTPServer(ThreadingHTTPServer):
             sign_in.database, self.projects, email, link_base_url=self.origin
         )
         self.admin = admin or AdminService(sign_in.database, self.projects, policy=provider_policy)
+        self.email_tests = EmailTestService(self.admin, email)
         super().__init__(address, _Handler)
 
 

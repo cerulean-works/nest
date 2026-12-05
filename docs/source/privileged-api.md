@@ -64,6 +64,22 @@ credential.
 | `POST` | `/api/admin/provider-approvals/approve`, `/revoke` | `provider`, `project_id`, `reason` | `{"changed": bool, "policy"}` |
 | `GET` | `/api/admin/provider-policy` | | `{"source", "provider", "approvals_effective"}` |
 | `GET` | `/api/admin/audit` | `limit`, `before`, `event`, `project_id`, `actor_user_id`, `target_user_id` | `{"events": [...], "next_after"}` (newest first; pass `next_after` as `before`) |
+| `GET` | `/api/admin/email` | | `{"enabled", "provider", "sender", "tls_mode", "authenticated", "custom_ca", "max_attempts", "public_url", "limits"}` |
+| `GET` | `/api/admin/email/tests` | | `{"tests": [...]}`: the last 20 test messages of the past 30 days, newest first |
+| `POST` | `/api/admin/email/tests` | `recipient` (one address), `request_id` (a UUID per deliberate send) | `201` the queued test message; `200` with `"replayed": true` for a retried `request_id` |
+| `GET` | `/api/admin/email/tests/<id>` | | One test message |
+
+A test message has `id`, `request_id`, `requested_by` (`id`, `name`),
+`recipient_hint` (masked, such as `a•••@example.org`), `status` (`pending`,
+`sending`, `sent` meaning accepted by the SMTP server, or `failed`), `attempts`,
+`max_attempts`, `last_error` (error class and SMTP code only), `last_error_kind`,
+`created_at`, `updated_at`, `next_attempt_at` and `sent_at`. Sending answers
+`409 email_disabled` when email delivery is off, `409 request_id_reused` when the
+request ID was used for another address or its message was deleted after 30 days,
+and `429 rate_limited` with `limit` and
+`retry_after` at a limit. Any field other than `recipient` and `request_id` is
+refused, after the caller is authorized. No body, SMTP host, port, username,
+password or server reply is ever returned. See [Send a test email from the Console](email#send-a-test-email-from-the-console).
 
 A User in the directory has only `id`, `display_name`, `email` (the last verified
 address, informational: an address never identifies a User by itself), `status`,
@@ -258,7 +274,9 @@ transfer and deletion are unchanged and need no administrator.
 
 Every grant, revocation, account link and approval made here is recorded by the
 database's triggers in `security_audit_events`, with `actor_user_id` (the
-administrator), `note` (your reason) and `database_role`. Read them with
+administrator), `note` (your reason) and `database_role`. A test email is
+recorded as `admin.email.test` in the same transaction that queues it, without
+the recipient address, and needs no reason. Read them with
 `GET /api/admin/audit`, `nest-db audit list`, or
 [`audit.AuditLog.events`].
 
