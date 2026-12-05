@@ -136,7 +136,7 @@ class ConsoleUserDeletionTests(_AdminBrowserBase):
         self.open_person("future", "future owner")
         dialog = self.open_delete()
         blockers = dialog.get_by_test_id("delete-blockers")
-        self.assertIn("ownership has to be transferred", blockers.inner_text())
+        self.assertIn("Only its current Owner can transfer it", blockers.inner_text())
         self.assertIn("Owned: lab", blockers.inner_text())
         self.assertEqual(dialog.get_by_label("Type owner@example.org to confirm").count(), 0)
         self.assertTrue(dialog.get_by_role("button", name="Delete user", exact=True).is_disabled())

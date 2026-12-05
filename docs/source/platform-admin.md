@@ -154,7 +154,9 @@ The rules:
 - **Never a required Owner.** Someone who owns a live Project can't be deleted
   until its ownership is transferred (`project_owner`). The same applies to the
   only active `org_admin` of an Organization (`last_org_admin`). Nest never
-  deletes or transfers a Project on its own.
+  deletes or transfers a Project on its own. Only the Project's current Owner can
+  transfer it, so a disabled Owner has to be re-enabled to do that first. No
+  platform-admin transfer path exists yet.
 - **Serialized with role changes.** A deletion takes the same lock as role
   changes and re-reads your own role in its transaction.
 - **Audited.** `user.deleted` is recorded with you as actor and your reason, and

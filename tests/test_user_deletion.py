@@ -549,6 +549,40 @@ class DeletionConcurrencyTests(_DeletionBase):
             [("org_admin",)],
         )
 
+    def test_a_deletion_waiting_behind_a_co_admins_step_down_is_refused(self):
+        """The opposite order: a co-admin's demotion holds the Organization's admin rows
+        (and share-locks their Users, as `OrganizationService._admins` does) when the
+        deletion starts. The deletion waits for it, then sees no other active admin."""
+        bob = self.user("bob")
+        carol = self.user("carol")
+        orgs = OrganizationService(self.db, self.projects.authorizer)
+        org = orgs.create_organization(browser(bob), "Physics")
+        orgs.add_member(browser(bob), org.id, carol, "org_admin")
+        demotion = connect(self.url)
+        self.addCleanup(demotion.close)
+        demotion.autocommit = False
+        demotion.execute(
+            "SELECT m.user_id FROM organization_memberships m "
+            "JOIN users u ON u.id = m.user_id AND u.status <> 'deleted' "
+            "WHERE m.organization_id = %s AND m.role = 'org_admin' "
+            "FOR UPDATE OF m FOR SHARE OF u",
+            (org.id,),
+        )
+        demotion.execute(
+            "UPDATE organization_memberships SET role = 'member' "
+            "WHERE organization_id = %s AND user_id = %s",
+            (org.id, carol),
+        )
+        deletion, d = self.in_background(lambda: self.delete(bob))
+        self.wait_for_lock_waiters(1)
+        self.assertTrue(deletion.is_alive())
+        demotion.commit()
+        deletion.join(30)
+        error = d.get("error")
+        self.assertIsInstance(error, UserDeletionBlockedError)
+        self.assertEqual(getattr(error, "reason", None), "last_org_admin")
+        self.assertEqual(self.status(bob), "active")
+
     def test_transfer_waiting_behind_a_deletion_is_refused(self):
         owner = self.user("owner")
         bob = self.user("bob")
