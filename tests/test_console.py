@@ -2150,10 +2150,31 @@ class ConsoleProjectCreationTests(_AdminBrowserBase):
         table = self.page.get_by_role("table", name="Projects you’re a member of")
         table.get_by_role("link", name="mine").wait_for()
         self.assertEqual(table.get_by_role("link", name="theirs").count(), 0)
+        # With Projects listed, the header still offers creation; the empty state is gone.
+        self.header().get_by_role("link", name="New project").wait_for()
+        self.assertEqual(self.page.get_by_text("You aren’t in any Project yet").count(), 0)
         self.assertEqual(self.nav.get_by_role("link", name="theirs").count(), 0)
         # Exactly one Project, and one creation record, per confirmed action.
         self.assertEqual(self.conn.execute("SELECT count(*) FROM projects").fetchone(), (2,))
         self.assertEqual(self.posted.count("/api/admin/projects"), 2)
+        self.assert_clean()
+
+    def test_the_action_is_shown_where_nothing_hovers(self):
+        self.admin_signs_in()
+        # A touch screen wide enough for the sidebar: the action can't wait for a hover.
+        browser = self.context.browser
+        assert browser is not None
+        touch = browser.new_context(storage_state=self.context.storage_state(), has_touch=True)
+        self.addCleanup(touch.close)
+        page = touch.new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(f"{self.base}/console#/projects")
+        page.get_by_role("heading", name="Projects", level=1).wait_for()
+        self.assertTrue(page.evaluate("matchMedia('(pointer: coarse)').matches"))
+        plus = page.get_by_role("navigation", name="Main").get_by_role("link", name="New project")
+        self.assertEqual(plus.evaluate("e => getComputedStyle(e).opacity"), "1")
+        self.assertEqual(errors, [])
         self.assert_clean()
 
     def test_the_old_address_opens_the_new_page(self):
