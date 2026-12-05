@@ -45,11 +45,13 @@ credential.
 
 | Method | Route | Body or query | Answer |
 | --- | --- | --- | --- |
-| `GET` | `/api/admin/users` | `limit`, `after`, `email` (exact, any case), `q` (part of a name or address) | `{"users": [...], "next_after"}` |
-| `GET` | `/api/admin/users/<user-id>` | | One User |
+| `GET` | `/api/admin/users` | `limit`, `after`, `email` (exact, any case), `q` (part of a name or address), `deleted=true` (deleted Users only) | `{"users": [...], "next_after"}`; deleted Users are left out unless `deleted=true` |
+| `GET` | `/api/admin/users/<user-id>` | | One User, deleted ones included |
 | `GET` | `/api/admin/users/<user-id>/projects` | | `{"memberships": [{"project", "role", "created_at"}]}`, live Projects only |
 | `POST` | `/api/admin/users/<user-id>/platform-admin/grant`, `/revoke` | `reason` | `{"changed": bool, "user"}` (see [Manage platform administrators](#manage-platform-administrators)) |
 | `GET` | `/api/admin/users/<user-id>/role-events` | `limit` | `{"events": [...]}`, their platform role history, newest first |
+| `GET` | `/api/admin/users/<user-id>/deletion-impact` | | What deleting them would affect, and `blockers` (see [Delete a User](#delete-a-user)) |
+| `POST` | `/api/admin/users/<user-id>/delete` | `reason` | `{"changed": bool, "revoked_sessions": int, "user"}` |
 | `GET` | `/api/admin/projects` | `limit`, `after`, `include_deleted=true`, `q` (part of the name, or the start of the ID) | `{"projects": [...], "next_after"}`, each with `owner`, `member_count` and `readiness` |
 | `POST` | `/api/admin/projects` | `name`, `owner_user_id` (default: you), `organization_id`, `reason` | `201` the Project |
 | `GET` | `/api/admin/projects/<id>/access` | | `{"project", "members", "platforms", "accounts", "provider_approvals", "policy", "readiness"}` |
@@ -175,6 +177,83 @@ names with outcome `denied`.
 for one User, newest first, whoever made them: each has `id`, `occurred_at`,
 `event`, `role`, `target_user_id`, `actor_user_id`, `actor_operator` (set for
 `nest-db admin` changes), `database_role` and `reason`.
+
+## Delete a User
+
+`POST /api/admin/users/<user-id>/delete` deletes another User. It takes
+`{"reason": "..."}` and answers `200 {"changed": bool, "revoked_sessions": int,
+"user": {...}}`. Deletion is a final, audited tombstone (migration 0024), not
+erasure. A repeated request answers `changed: false` and writes and records
+nothing.
+
+On top of the checks every route makes, the server does this in one transaction:
+
+1. It takes the same advisory lock as every platform role change through Nest, so
+   deletions and role changes run one at a time. It then re-reads the caller's own
+   `platform_admin` (`403 platform_admin_required`).
+2. It refuses the caller's own account (`403 forbidden`, `reason` `self_deletion`)
+   and an unknown User (`404 user_not_found`).
+3. It locks the target's row, then refuses with `409 deletion_blocked`:
+   - `reason` `project_owner` while they own a live Project, until its ownership is
+     transferred through the Project's normal flow. `ids` lists those Projects.
+   - `reason` `last_org_admin` where no other active `org_admin` would remain in
+     an Organization.
+
+   It refuses with `409 last_platform_admin` if no other active administrator
+   would remain.
+4. It sets `status = 'deleted'` and `deleted_at`. `disabled_at` keeps the first
+   time access stopped.
+5. It revokes every browser and CLI session (`revoked_reason` `user_deleted`) and
+   their access tokens.
+6. It ends their platform roles.
+
+From the commit on, the User is refused everywhere because every check requires an
+active User. That covers sign-in, session refresh, CLI approval, Project and
+platform roles, and admission of new work. The same Google issuer and subject still
+resolve to the deleted row, so sign-in is refused (`user_deleted`) and never
+creates a new account. Concurrent requests behave as follows:
+
+- **Sign-in, refresh or admission.** These share-lock the User row. One that
+  committed first is revoked by the deletion. One that started later waits, then
+  finds the User not active.
+- **Ownership transfer or new membership.** One that committed first is seen, and
+  the deletion is refused. One that started later is refused by the database
+  (`memberships_not_deleted_user`).
+
+**Kept as is:**
+
+- the User row and their identities
+- Project and Organization memberships, which grant nothing now
+- executions already admitted (none is cancelled, and operator reconciliation still
+  works), reservations and accounting
+- invitations they sent and invite links they created, which their Projects'
+  administrators can revoke
+- HPC account bindings and every audit record
+
+No Project is deleted or transferred. No Platform grant, Slurm account link,
+Provider approval or service principal changes. A deleted User cannot be enabled,
+disabled, made an administrator or given a membership again: the database refuses
+it. Restoring or physically erasing a User is not supported.
+
+The security audit log records `user.deleted`, with the caller as actor and the
+reason as `note`. Each ended role is recorded as `platform_role_revoked` in
+`platform_audit_events`. Refusals are recorded as `admin.user.delete` with outcome
+`denied`.
+
+`GET /api/admin/users/<user-id>/deletion-impact` is the read the confirmation
+shows. It returns:
+
+- `user`
+- `owned_projects` (`id`, `name`)
+- `sole_org_admin` (Organization IDs)
+- counts of `project_memberships`, `organization_memberships`,
+  `active_executions` (an attempt in flight), `active_sessions`,
+  `pending_invitations` (pending email invitations they sent, plus live invite
+  links they created) and `hpc_bindings`
+- `blockers`: any of `self_deletion`, `already_deleted`, `project_owner`,
+  `last_org_admin` and `last_platform_admin`
+
+It changes nothing. The deletion checks everything again.
 
 ## Create a Project
 

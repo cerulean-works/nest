@@ -19,8 +19,8 @@ platform role history in `platform_audit_events` (see
 | `execution.admit` | Controller | A registry-backed submission refused before anything was submitted, with its reason (such as `platform_not_served`, `hpc_binding_unavailable` or `ambiguous`). |
 | `execution.reconciled` | `nest-db` | An operator reconciled an `unknown` execution attempt: the operator, the evidence, the outcome and the Slurm job ID. |
 | `identity.linked` | Trigger | A sign-in identity is linked to a User (the issuer only). |
-| `session.created`, `session.revoked` | Trigger | A sign-in (browser or CLI, with its scope) and every revocation with its reason, such as `logout`, `refresh_reuse`, `user_disabled` or `admin_revoked`. Routine refreshes are not recorded. |
-| `user.disabled`, `user.enabled` | Trigger | A User's status changes. |
+| `session.created`, `session.revoked` | Trigger | A sign-in (browser or CLI, with its scope) and every revocation with its reason, such as `logout`, `refresh_reuse`, `user_disabled`, `user_deleted` or `admin_revoked`. Routine refreshes are not recorded. |
+| `user.disabled`, `user.enabled`, `user.deleted` | Trigger | A User's status changes. `user.deleted` is final; a deletion through the Console names the administrator and the reason. |
 | `cli_login.approved`, `cli_login.denied` | Trigger | A CLI sign-in is decided in the browser, with the approving session. |
 | `invitation.created`, `.token_issued`, `.accepted`, `.declined`, `.revoked`, `.expired` | Trigger | Each step of an email invitation, with its role and actor. |
 | `invitation.email_queued`, `invitation.email_requeued` | Trigger | An invitation email is queued, sent again, or a failed one queued again. |

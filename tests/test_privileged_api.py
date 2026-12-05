@@ -283,6 +283,7 @@ class AdminServiceTests(_Base):
                 "status",
                 "created_at",
                 "disabled_at",
+                "deleted_at",
                 "platform_roles",
             },
         )
@@ -1082,6 +1083,7 @@ class AdminHTTPTests(_Base):
                 "status",
                 "created_at",
                 "disabled_at",
+                "deleted_at",
                 "platform_roles",
             },
         )

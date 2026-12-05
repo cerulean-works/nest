@@ -40,6 +40,7 @@ from ..db import (
     SessionStore,
     TooManyPendingSignInsError,
     User,
+    UserDeletedError,
     UserNotActiveError,
     hash_token,
 )
@@ -124,6 +125,7 @@ SIGN_IN_ERRORS: dict[str, tuple[int, str]] = {
     "invalid_token": (401, "Google's answer could not be verified."),
     "unverified_email": (403, "Your Google account's email address is not verified."),
     "user_disabled": (403, "Your Nest account is disabled."),
+    "user_deleted": (403, "Your Nest account was deleted. A Nest administrator can tell you more."),
 }
 """HTTP status and user-facing message for each [`auth.SignInError`] reason."""
 
@@ -473,6 +475,11 @@ class GoogleSignIn:
                     if created
                     else ()
                 )
+        except UserDeletedError:
+            # The same (issuer, subject) still resolves to the deleted User, so no new
+            # account is created for it.
+            logger.warning("Sign-in refused for a deleted User")
+            raise SignInError("user_deleted") from None
         except UserNotActiveError:
             logger.warning("Sign-in refused for a disabled User")
             raise SignInError("user_disabled") from None

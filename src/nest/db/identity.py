@@ -40,7 +40,11 @@ class IdentityConflictError(Exception):
 
 
 class UserNotActiveError(Exception):
-    """The User is disabled, so no new session can be created for them."""
+    """The User is disabled or deleted, so no new session can be created for them."""
+
+
+class UserDeletedError(UserNotActiveError):
+    """The User is deleted. Deletion is final: the User is never enabled or disabled again."""
 
 
 SESSION_FAMILY_LOCK_CLASS = 0x4E53534E
@@ -81,9 +85,10 @@ class User:
         id (`UUID`): Generated, immutable User ID.
         display_name (`str | None`): Name for display.
         email (`str | None`): Last verified address seen. Informational, not a key.
-        status (`str`): `active` or `disabled`.
+        status (`str`): `active`, `disabled` or `deleted` (final).
         created_at, updated_at (`datetime`): Row timestamps.
-        disabled_at (`datetime | None`): When the User was disabled.
+        disabled_at (`datetime | None`): When the User lost access: disabled, or
+            deleted if never disabled before.
     """
 
     id: UUID
@@ -362,12 +367,18 @@ class IdentityStore:
         Enables or disables a User. Disabling also revokes all their sessions.
 
         Raises:
+            [`db.UserDeletedError`]: If the User is deleted; that is final.
             `LookupError`: If the User does not exist.
         """
         uid = as_uuid(user_id, "user_id")
         if status not in ("active", "disabled"):
             raise ValueError("status must be 'active' or 'disabled'")
         with transaction(self.database, conn, "change a User's status") as cursor:
+            current = cursor.execute(
+                "SELECT status FROM users WHERE id = %s FOR UPDATE", (uid,)
+            ).fetchone()
+            if current is not None and current["status"] == "deleted":
+                raise UserDeletedError("A deleted User cannot be enabled or disabled")
             row = cursor.execute(
                 "UPDATE users SET status = %s, updated_at = now(), disabled_at = CASE "
                 "WHEN %s::text = 'disabled' THEN COALESCE(disabled_at, now()) END "
@@ -389,6 +400,50 @@ class IdentityStore:
                 )
         logger.info("User status changed user_id=%s status=%s", uid, status)
         return User(**row)
+
+    def delete_user(self, user_id: UUID | str, *, conn: psycopg.Connection | None = None) -> bool:
+        """
+        Marks a User deleted and revokes every session and access token they have,
+        in one transaction. Returns whether they were not deleted until now.
+
+        Nothing is erased: the User row, identities, memberships, executions and
+        audit history stay, so the same (issuer, subject) can never sign in as a
+        new User. Deletion is final. Callers decide who may delete whom and check
+        ownership first, with the row locked by this transaction (see
+        [`authz.AdminService.delete_user`]); this method enforces no policy.
+
+        Raises:
+            `LookupError`: If the User does not exist.
+        """
+        uid = as_uuid(user_id, "user_id")
+        with transaction(self.database, conn, "delete a User") as cursor:
+            # Conflicts with sign-in's, rotation's and admission's FOR SHARE: each
+            # either commits first (and its session is revoked below) or waits and
+            # then finds the User not active.
+            current = cursor.execute(
+                "SELECT status FROM users WHERE id = %s FOR UPDATE", (uid,)
+            ).fetchone()
+            if current is None:
+                raise LookupError("The User does not exist")
+            if current["status"] == "deleted":
+                return False
+            cursor.execute(
+                "UPDATE users SET status = 'deleted', updated_at = now(), "
+                "disabled_at = COALESCE(disabled_at, now()), deleted_at = now() WHERE id = %s",
+                (uid,),
+            )
+            cursor.execute(
+                "UPDATE user_sessions SET revoked_at = now(), revoked_reason = 'user_deleted' "
+                "WHERE user_id = %s AND revoked_at IS NULL",
+                (uid,),
+            )
+            cursor.execute(
+                "DELETE FROM session_access_tokens WHERE session_id IN "
+                "(SELECT id FROM user_sessions WHERE user_id = %s)",
+                (uid,),
+            )
+        logger.info("User deleted user_id=%s", uid)
+        return True
 
     # Sessions ------------------------------------------------------------------
 
@@ -446,6 +501,8 @@ class IdentityStore:
             ).fetchone()
             if user is None:
                 raise LookupError("The User does not exist")
+            if user["status"] == "deleted":
+                raise UserDeletedError("The User is deleted")
             if user["status"] != "active":
                 raise UserNotActiveError("The User is disabled")
             row = cursor.execute(

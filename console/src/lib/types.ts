@@ -92,6 +92,8 @@ export interface DirectoryUser {
 	status: string;
 	created_at: string | null;
 	disabled_at: string | null;
+	/** Set once the user is deleted: final, and nothing about them is erased. */
+	deleted_at?: string | null;
 	platform_roles: string[];
 }
 
@@ -130,6 +132,24 @@ export interface TestEmail {
 	next_attempt_at: string;
 	sent_at: string | null;
 	replayed?: boolean;
+}
+
+/** Why deleting a user is refused now, from `GET /api/admin/users/<id>/deletion-impact`. */
+export type DeletionBlocker =
+	'self_deletion' | 'already_deleted' | 'project_owner' | 'last_org_admin' | 'last_platform_admin';
+
+/** What deleting a user would affect. Counts only: no session, token or credential. */
+export interface DeletionImpact {
+	user: DirectoryUser;
+	owned_projects: { id: string; name: string }[];
+	sole_org_admin: string[];
+	project_memberships: number;
+	organization_memberships: number;
+	active_executions: number;
+	active_sessions: number;
+	pending_invitations: number;
+	hpc_bindings: number;
+	blockers: DeletionBlocker[];
 }
 
 /** What a Project still needs before it can run work on this Controller (stage 2). */

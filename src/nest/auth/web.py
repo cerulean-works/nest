@@ -99,6 +99,7 @@ from ..authz import (
     ProjectPlatforms,
     ProjectService,
     ProviderPolicy,
+    UserDeletionBlockedError,
 )
 from ..authz.email_test import EmailTestService
 from ..authz.workload import (
@@ -1683,6 +1684,15 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.CONFLICT, {"error": "owner_rule"})
         except LastPlatformAdminError:
             self._json(HTTPStatus.CONFLICT, {"error": "last_platform_admin"})
+        except UserDeletionBlockedError as exc:
+            self._json(
+                HTTPStatus.CONFLICT,
+                {
+                    "error": "deletion_blocked",
+                    "reason": exc.reason,
+                    "ids": [str(i) for i in exc.ids],
+                },
+            )
         except UserNotActiveError:
             self._json(HTTPStatus.CONFLICT, {"error": "user_not_active"})
         except OrganizationRuleError as exc:

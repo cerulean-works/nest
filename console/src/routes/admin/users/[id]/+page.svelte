@@ -2,6 +2,7 @@
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import type { Shell } from '#lib/api.ts';
+	import DeleteUserDialog from '#lib/components/admin/DeleteUserDialog.svelte';
 	import PlatformRoleDialog from '#lib/components/admin/PlatformRoleDialog.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import ActivityList from '#lib/components/admin/ActivityList.svelte';
@@ -20,6 +21,7 @@
 	const user = $derived(data.user);
 	const isAdmin = $derived(!!user?.platform_roles.includes('platform_admin'));
 	const active = $derived(user?.status === 'active');
+	const deleted = $derived(user?.status === 'deleted');
 	/** Whose page this is: one's own role is left to another administrator, or the operator. */
 	const self = $derived((page.data.shell as Shell | null)?.session.user_id === user?.id);
 	let dialog = $state<'grant' | 'revoke' | null>(null);
@@ -28,6 +30,7 @@
 		dialog = action;
 		dialogOpen = true;
 	}
+	let deleting = $state(false);
 
 	const ROLE_COLUMNS: Column[] = [
 		{ id: 'when', label: 'When' },
@@ -66,6 +69,19 @@
 			{ label: 'Users', href: resolve('/admin/users') }
 		]}
 	>
+		{#if deleted}
+			<div
+				class="mb-5 max-w-[36rem] rounded-md border border-divider bg-muted/40 p-3 text-[13px]"
+				role="status"
+				data-testid="deleted-notice"
+			>
+				<p class="font-medium">Deleted user</p>
+				<p class="text-muted-foreground">
+					Deleted {day(user.deleted_at)}. They can’t sign in or start work, and they’re hidden from
+					the directory. Their Projects, past work and audit history below are kept as records.
+				</p>
+			</div>
+		{/if}
 		<dl class="max-w-[36rem] rounded-md border border-divider px-3">
 			<div class={FACT}>
 				<dt class="text-muted-foreground">Email</dt>
@@ -74,8 +90,9 @@
 			<div class={FACT}>
 				<dt class="text-muted-foreground">Status</dt>
 				<dd>
-					<Status tone={user.status === 'active' ? 'ok' : 'bad'}>{title(user.status)}</Status>
-					{#if user.disabled_at}<span class="text-muted-foreground"
+					<Status tone={active ? 'ok' : deleted ? 'plain' : 'bad'}>{title(user.status)}</Status>
+					{#if deleted}<span class="text-muted-foreground">since {day(user.deleted_at)}</span
+						>{:else if user.disabled_at}<span class="text-muted-foreground"
 							>since {day(user.disabled_at)}</span
 						>{/if}
 				</dd>
@@ -112,7 +129,7 @@
 				lead="Platform administrators manage this whole Nest. This is separate from Project roles and grants no compute access."
 			>
 				{#snippet action()}
-					{#if !self}
+					{#if !self && !deleted}
 						{#if isAdmin}
 							<Button size="sm" variant="outline" onclick={() => ask('revoke')}
 								>Remove administrator</Button
@@ -125,7 +142,9 @@
 					{/if}
 				{/snippet}
 				<p class="mb-3 text-[13px] text-muted-foreground" data-testid="service-role-note">
-					{#if self}
+					{#if deleted}
+						Deleted users have no service role.
+					{:else if self}
 						This is you. You can’t change your own service role here; another platform administrator
 						can, or the operator with <code class="font-mono text-[12px]">nest-db admin</code>.
 					{:else if !active && !isAdmin}
@@ -205,9 +224,36 @@
 					<p class="text-[13px] text-muted-foreground">The audit log couldn’t be read.</p>
 				{/if}
 			</Section>
+			{#if !deleted}
+				<Section
+					id="delete-h"
+					title="Delete user"
+					lead="Offboard this person: end their sessions and access for good, keeping their history."
+				>
+					{#snippet action()}
+						{#if !self}
+							<Button size="sm" variant="destructive" onclick={() => (deleting = true)}
+								>Delete user…</Button
+							>
+						{/if}
+					{/snippet}
+					<p class="text-[13px] text-muted-foreground" data-testid="delete-note">
+						{#if self}
+							This is you. Another platform administrator can delete your account.
+						{:else}
+							You’ll see what it affects before anything changes. Someone who still owns a Project
+							can’t be deleted until its ownership is transferred.
+						{/if}
+					</p>
+				</Section>
+			{/if}
 		</div>
 	</Page>
 	{#if dialog}
 		<PlatformRoleDialog bind:open={dialogOpen} {user} action={dialog} />
+	{/if}
+	<!-- Kept mounted until it closes itself: the page reads the user as deleted before that. -->
+	{#if deleting && !self}
+		<DeleteUserDialog bind:open={deleting} {user} />
 	{/if}
 {/if}
