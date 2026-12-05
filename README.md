@@ -15,63 +15,52 @@ cluster.
 
 ## Early Access
 
-Nest is in Early Access, and the API is experimental and may change before 1.0.
-The package version is `0.1.0a5`, the version of the planned pre-release
-`v0.1.0a5`, the first that includes sign-in. Install that release (below) once it
-is listed on the [Releases page](https://github.com/cerulean-works/nest/releases);
-until then, `@v0.1.0a5` installs nothing, and only the development build from
-`main` exists. The older tags (`v0.1.0a1` to `v0.1.0a4`) predate
-sign-in, so the authenticated Controller refuses them, and every commit of `main`
-reports the same version, so compare commits rather than version strings. See
+Nest is in **Early Access**: Cerulean-hosted Nest is open to an approved cohort of
+trusted partners by invitation, and the API may change before 1.0. It is not a
+public or self-service service: signing in grants no compute until an operator
+approves your Project. See
+[Hosted Early Access pilot](docs/source/early-access.md) for who can join, current
+limits and troubleshooting.
+
+The hosted Release deployment runs commit
+`5aeb74acf464f80ad6da9433dfad79c9b64af486` (package version `0.1.0a5`,
+operator-confirmed on 2026-11-29), which the Quickstart installs. The planned
+pre-release `v0.1.0a5` is not published yet: install it only once it is listed on
+the [Releases page](https://github.com/cerulean-works/nest/releases). Until then
+`@v0.1.0a5` installs nothing, and the development build `@main` can be
+incompatible with the hosted deployment. The older tags (`v0.1.0a1` to
+`v0.1.0a4`) predate sign-in, so the authenticated Controller refuses them. See
 [Install Nest](docs/source/installation.md#releases-and-main) and
 [Release status and checklist](docs/source/releasing.md).
 
 ## Quickstart
 
-You need [uv](https://docs.astral.sh/uv/), a Google account, and a Nest Project you
-may run in (an invitation from its Owner or an Admin, and the operator's approval;
-see [Get access to a Project](docs/source/get-access.md)).
+You need [uv](https://docs.astral.sh/uv/), a Google account, an eligible Project
+(an invitation to it, admission to the Early Access cohort, and the operator's
+approval; see [Who can join](docs/source/early-access.md#who-can-join)) and a
+terminal without `NEST_*` settings from another connection. No Tailscale,
+Controller address, certificate or Project ID is needed.
 
-**Connection settings.** Cerulean-hosted Nest is reachable today over its
-authorized Tailnet. Connect Tailscale (Tailnet membership or the Controller node
-share), then, in a new terminal or after clearing settings left from another
-connection (the SDK refuses conflicting settings instead of guessing):
-
-```bash
-unset NEST_PROFILE NEST_CONTROLLER_TLS_CA_FILE NEST_HOSTED_SESSION_ADDRESS NEST_PROJECT_ID
-export NEST_AUTH_URL="https://nest.cerulean.works"
-export NEST_CONTROLLER_ADDRESS="nest-controller-release.tail8e5ba1.ts.net:50051"
-export NEST_CONTROLLER_TLS=false    # plaintext gRPC, only inside the encrypted Tailnet
-```
-
-The public gateway (no Tailscale) is an operator-run staging pilot until the H09
-production sign-off, not a default; for your own Nest or local development, see
-the [full Quickstart](docs/source/quickstart.md).
-
-**1. Install** the release, after checking that `v0.1.0a5` is listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases):
+**1. Install** the SDK at the commit the hosted deployment runs:
 
 ```bash
 uv init --python 3.14 hello-nest
 cd hello-nest
-uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
+uv add "nest @ git+https://github.com/cerulean-works/nest@5aeb74acf464f80ad6da9433dfad79c9b64af486"
 ```
 
-Not listed yet, or developing against the Main deployment? Install the
-development build instead,
-`uv add "nest @ git+https://github.com/cerulean-works/nest@main"`; it can be
-newer than, and incompatible with, the Release deployment. See
-[Releases and `@main`](docs/source/installation.md#releases-and-main).
-
-**2. Log in** by approving the CLI in a browser, then check your Project:
+**2. Log in** with the hosted profile, approving the CLI in a browser, then check
+your Project:
 
 ```bash
+export NEST_PROFILE=hosted    # explicit opt-in, in every new terminal
 uv run nest login
 uv run nest projects current    # "<project-id> (only eligible)": no Project ID needed
 ```
 
-`only eligible` (or `saved`) is checked against the Controller's list of Projects
-you may run in; `uv run nest projects list` shows that list.
+`NEST_PROFILE=hosted` connects to `grpc.nest.cerulean.works:443` over verified TLS
+with the session from `https://nest.cerulean.works`. It is needed until the hosted
+profile becomes the SDK's default after the separate H09 sign-off.
 
 **3. Create `main.py`:**
 
@@ -101,11 +90,21 @@ uv run python main.py
 ```
 
 `.local()` runs the function in your process; `.remote()` sends it to the
-Controller, which checks your session and Project and runs it as a Slurm job. With
-several Projects, choose one with `uv run nest projects select` (scripts and CI set
-`NEST_PROJECT_ID`). A refused call raises `AuthenticationRequiredError` or
-`RemoteAccessDeniedError` and names the reason; see
-[Access and onboarding errors](docs/source/remote-errors.md#access-and-onboarding-errors).
+Controller, which checks your session and Project and runs it as a Slurm job, and
+**blocks** until the job finishes. Today:
+
+- A CPU-only call can still reserve one GPU on the current platform.
+- A client timeout (`NEST_RPC_TIMEOUT`, 900 s) does not cancel the Slurm job, and
+  Nest never retries: do not blindly rerun a call that timed out or lost its
+  connection; ask your operator.
+- With several Projects, choose one with `uv run nest projects select` (scripts
+  and CI set `NEST_PROJECT_ID`).
+
+A refused call raises `AuthenticationRequiredError`, `RemoteAccessDeniedError` or,
+for settings left from another connection, `ConfigError`, and names the reason;
+see [Troubleshooting](docs/source/early-access.md#troubleshooting). Private
+Tailnet, staging, self-hosted and local setups are in the
+[full Quickstart](docs/source/quickstart.md#other-ways-to-connect).
 
 ## Project Dependencies
 
@@ -245,8 +244,12 @@ See [Security and limitations](docs/source/security.md).
 - No authentication without a database (local development mode).
 - Users cannot create Projects themselves: a platform administrator or operator
   creates them for a named Owner.
-- The public gateway is a staging pilot; the hosted profile is not a default until
-  the H09 production sign-off.
+- The public gateway (`grpc.nest.cerulean.works:443`) is offered only to the
+  approved, trusted Early Access cohort, by explicit `NEST_PROFILE=hosted` opt-in.
+  The cohort is operator policy, enforced through Project membership, Provider
+  approval and Platform grants; there is no separate per-user allowlist. Making
+  the hosted profile the default, and any broader access, still need the H09
+  production sign-off.
 - Controller and backend deployment are managed by the host.
 
 ## Development

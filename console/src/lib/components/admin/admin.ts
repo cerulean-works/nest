@@ -1,0 +1,159 @@
+import { error } from '@sveltejs/kit';
+import { invalidate } from '$app/navigation';
+import { ApiError, get, post, SHELL, SignedOut, type Shell } from '#lib/api.ts';
+import { change } from '#lib/change.ts';
+import { describe } from '#lib/messages.ts';
+import type {
+	AdminProject,
+	AuditEvent,
+	Person,
+	ProjectAccess,
+	Readiness,
+	Requirement
+} from '#lib/types.ts';
+
+/**
+ * Whether the server no longer lets the caller administer: the session ended, or they are no
+ * longer a platform administrator. The shell is read again, so the sidebar drops Platform (or
+ * the sign-in page shows), wherever the refusal arrives.
+ */
+export function revoked(failure: unknown): boolean {
+	const gone =
+		failure instanceof SignedOut ||
+		(failure instanceof ApiError && failure.reason === 'platform_admin_required');
+	// After the load that failed has settled: a load can't invalidate its own layout.
+	if (gone) setTimeout(() => void invalidate(SHELL));
+	return gone;
+}
+
+/** A Platform page's read, in a `load`: a refusal becomes the error page, or sign-in. */
+export async function adminGet<T>(path: string, fetch: typeof globalThis.fetch): Promise<T> {
+	try {
+		return await get<T>(path, fetch);
+	} catch (failure) {
+		revoked(failure);
+		const status = failure instanceof ApiError ? failure.status : 503;
+		error(status === 404 ? 404 : status, describe(failure));
+	}
+}
+
+/** Whether the shell counts the caller as a platform admin: Platform loads read nothing else. */
+export async function isAdmin(parent: () => Promise<Record<string, unknown>>) {
+	const { shell } = await parent();
+	return !!(shell as Shell | null)?.admin;
+}
+
+/** A person, by name, then email. */
+export const nameOf = (p: Pick<Person, 'display_name' | 'email'> | null | undefined) =>
+	p?.display_name || p?.email || 'Unnamed user';
+
+/** What each requirement is called, short, and what it means, for someone new to Nest. */
+export const REQUIREMENTS: Record<Requirement, { label: string; need: string; gloss: string }> = {
+	provider: {
+		label: 'Provider approval',
+		need: 'Provider approval',
+		gloss: 'The operator’s sign-off that this Project may use this Controller’s HPC provider.'
+	},
+	platform: {
+		label: 'Platform granted',
+		need: 'a Platform grant',
+		gloss: 'The HPC system (cluster) the Project may run work on.'
+	},
+	account: {
+		label: 'Default Slurm account',
+		need: 'a Slurm account',
+		gloss: 'The account on that Platform that the Project’s work is charged to.'
+	}
+};
+
+export const ORDER: Requirement[] = ['provider', 'platform', 'account'];
+
+/**
+ * What a Project still needs, from its access, where the server doesn't say (an older server):
+ * the old Console's rule. An approval counts only where recorded approvals decide admission.
+ */
+export function readinessOf(access: ProjectAccess): Readiness {
+	if (access.readiness) return access.readiness;
+	const policy = access.policy;
+	if (!policy || policy.source === 'unknown') return { evaluated: false, missing: [] };
+	const approved =
+		policy.approvals_effective &&
+		policy.source === 'database' &&
+		access.provider_approvals.some(
+			(a) => a.status === 'approved' && a.provider === policy.provider
+		);
+	const missing: Requirement[] = [];
+	if (!approved) missing.push('provider');
+	if (!access.platforms.length) missing.push('platform');
+	if (!access.accounts.some((l) => l.is_default)) missing.push('account');
+	return { evaluated: true, missing };
+}
+
+/** A Project's state in a list, in words. */
+export function statusOf(project: AdminProject): {
+	tone: 'ok' | 'warn' | 'plain';
+	text: string;
+} {
+	const r = project.readiness;
+	if (!r || !r.evaluated) return { tone: 'plain', text: 'Unknown' };
+	if (!r.missing.length) return { tone: 'ok', text: 'Ready to run' };
+	const needs = ORDER.filter((k) => r.missing.includes(k)).map((k) => REQUIREMENTS[k].need);
+	return { tone: 'warn', text: `Needs ${list(needs)}` };
+}
+
+/** "a, b and c". */
+export function list(words: string[]): string {
+	return words.length < 2
+		? (words[0] ?? '')
+		: `${words.slice(0, -1).join(', ')} and ${words[words.length - 1]}`;
+}
+
+/** The security audit's events, in words. Reads (`.list`, `.read`) are left out of activity. */
+const EVENTS: Record<string, string> = {
+	'admin.account.link': 'Slurm account linked',
+	'admin.account.unlink': 'Slurm account unlinked',
+	'admin.platform.grant': 'Platform granted',
+	'admin.platform.revoke': 'Platform revoked',
+	'admin.provider.approve': 'Provider approved',
+	'admin.provider.revoke': 'Provider approval revoked',
+	'admin.platform_role.grant': 'Made platform administrator',
+	'admin.platform_role.revoke': 'Platform administrator role removed',
+	'project.create': 'Project created',
+	'project.delete': 'Project deleted',
+	'project.update': 'Project renamed',
+	'project.transfer': 'Ownership transferred',
+	'project.platform.default.set': 'Default Platform set',
+	'member.invite': 'Invitation sent',
+	'member.remove': 'Member removed',
+	'member.role.change': 'Role changed',
+	'invitation.accept': 'Invitation accepted',
+	'invitation.decline': 'Invitation declined',
+	'invitation.manage': 'Invitation changed',
+	'auth.failed': 'Sign-in failed'
+};
+
+export const eventName = (e: AuditEvent) => EVENTS[e.event] ?? e.event;
+
+/** A change worth showing: not a read, which every page view records. */
+export const isChange = (e: AuditEvent) => !/\.(list|read|policy|preview)$/.test(e.event);
+
+/** "Refused" or "Failed" after a change that didn't happen. */
+export const outcomeNote = (e: AuditEvent) =>
+	e.outcome === 'denied' ? 'Refused' : e.outcome === 'failed' ? 'Failed' : null;
+
+/**
+ * A Platform change: posts it, reads the page again and says how it went; a failure throws its
+ * sentence for the dialog (see `change`), and a lost admin role or session reads the shell again.
+ */
+export async function adminChange<T>(
+	path: string,
+	body: Record<string, unknown>,
+	done: string | ((r: T) => string)
+): Promise<T> {
+	try {
+		return await change(() => post<T>(path, body), done);
+	} catch (failure) {
+		revoked((failure as Error).cause);
+		throw failure;
+	}
+}

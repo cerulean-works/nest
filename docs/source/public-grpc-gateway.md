@@ -5,10 +5,17 @@ This page deploys, validates and rolls back the public gRPC gateway for the
 `grpc.nest.cerulean.works:443` over verified TLS, without a VPN or Tailnet.
 
 > [!WARNING]
-> This is a pilot gateway, not a production release. **H09** (production rollout
-> and security sign-off) must approve the public endpoint before any production DNS
-> record points at it and before the SDK's hosted default is switched on (see
-> [Connect to Cerulean-hosted Nest](hosted-connection)). Reaching the gateway grants
+> This is a pilot gateway, not a production release. On the production name it is
+> offered only to the approved, trusted [Early Access](early-access) cohort, which
+> opts in explicitly with `NEST_PROFILE=hosted`, within the operator-directed scope
+> of [#133](https://github.com/cerulean-works/nest/issues/133). The cohort is
+> operator policy, enforced only through Project membership, Provider approval and
+> Platform grants: the gateway has no per-user allowlist, and the Console pilot
+> mark (`nest-db pilot`) controls visibility only. **H09** (production
+> rollout and security sign-off) must still approve switching the SDK's hosted
+> default on, any access beyond the approved cohort, and any further public DNS,
+> route or firewall change (see [Connect to Cerulean-hosted Nest](hosted-connection)
+> and the [rollout runbook](hosted-rollout)). Reaching the gateway grants
 > nothing: every call still needs a Nest session, Project membership, Provider
 > approval and a Platform grant. Execution is still trusted Python run as one HPC
 > account (see [Security](security)). Untrusted users and untrusted code stay out of
@@ -54,14 +61,15 @@ Controller :50051 (NEST_PUBLIC_PILOT=true; publishes no port)
 | --- | --- |
 | `deploy/public-grpc/envoy.yaml.template` | The gateway's Envoy configuration, with placeholders only for deployment values |
 | `deploy/public-grpc/gateway-entrypoint.sh` | Validates those values (refusing a missing, wide or default-route edge address and malformed names), renders the configuration and runs Envoy. `--render DIR` only renders, for review and `envoy --mode validate` |
-| `deploy/public-grpc/renew-certificate.sh` | Obtains and renews the certificate with lego (DNS-01 through Cloudflare) and installs it by rename |
+| `deploy/public-grpc/renew-certificate.sh` | Obtains and renews the certificate with lego (DNS-01 through Cloudflare) and hands a newly issued pair to the publisher's inbox; never writes the live pair |
+| `deploy/public-grpc/publish-certificate.sh` | Validates a candidate pair and makes it live atomically, keeps the previous pair on any failure, adopts a volume from the earlier layout, rolls back ([Certificate publication](#certificate-publication)) |
 | `deploy/public-grpc/traefik/nest-grpc.yml` | The Traefik TCP passthrough router for Traefik v2.x to v3.4 (`proxyProtocol` on the load balancer), for `/etc/dokploy/traefik/dynamic/` |
 | `deploy/public-grpc/traefik/nest-grpc.servers-transport.yml` | The same router for Traefik v3.5 and later (`proxyProtocol` on a TCP `serversTransport`) |
 | `deploy/public-grpc/traefik/render.sh` | Prints the right one of the two for a name and a Traefik version; `--instance ID` gives one deployment's file its own router, service, transport and target alias (`--edge-alias`) |
 | `deploy/environments/main.env.example`, `release.env.example` | The settings that keep two deployments on one host apart ([Run Main and Release side by side](multi-environment)) |
 | `deploy/public-grpc/staging.env.example` | Every staging setting, with placeholders, for the Dokploy Environment panel |
 | `scripts/nest-deploy-doctor.py` | `preflight`: before a deploy, checks the origin subnet against Docker networks and host routes and checks the gateway settings against the running Traefik and Tailnet bridge (see [Preflight and recover a Dokploy deployment](deployment-recovery)). `gateway-runtime`: after a deploy, checks what the running gateway resolves and which address the Controller actually sees (see [The upstream name and the private path](#the-upstream-name-and-the-private-path)) |
-| `compose.dokploy.yaml` profiles `public-grpc` and `public-grpc-acme` | The `grpc-gateway` (Envoy `v1.36.2`) and `grpc-certificates` (lego) services, the internal `grpc-origin` network, and the external edge network |
+| `compose.dokploy.yaml` profiles `public-grpc` and `public-grpc-acme` | The `grpc-gateway` (Envoy `v1.36.2`), `grpc-certificate-publisher` (the same Envoy image) and `grpc-certificates` (lego) services, the internal `grpc-origin` network, and the external edge network |
 | `scripts/verify-public-grpc.py` | The live validation checks below |
 | `tests/check_traefik_passthrough.sh` | Runs a Traefik image with the rendered route and checks that it delivers a PROXY v2 header on SNI passthrough |
 | `tests/smoke_two_environments.sh` | Two deployments on one edge network with one real Traefik: reproduces the shared-alias collision, then checks per-deployment routing, certificates, attribution, and redeploy and rollback of one without disturbing the other |
@@ -124,9 +132,10 @@ performs them.
    another address, the gateway refuses every connection (it fails closed) until
    this setting is updated.
 
-4. **Certificate.** Either let the `public-grpc-acme` profile obtain it, or place
-   your own `fullchain.pem` and `privkey.pem` (readable by group 101) in the
-   `grpc-certificates` volume. For the ACME profile set:
+4. **Certificate.** Either let the `public-grpc-acme` profile obtain it, or publish
+   your own pair with `publish-certificate.sh --publish` (see
+   [Certificate publication](#certificate-publication)); do not copy files over
+   `fullchain.pem` and `privkey.pem` by hand. For the ACME profile set:
 
    ```bash
    NEST_GRPC_PUBLIC_HOST=grpc.staging.<domain>
@@ -138,8 +147,9 @@ performs them.
 
    lego adds and removes only the `_acme-challenge` TXT record. The token reaches
    only the `grpc-certificates` container, as a secret file. Renewal runs twice a
-   day and renews 30 days before expiry; Envoy reloads the moved-in pair without a
-   restart. Alert when `verify-public-grpc.py` reports `days_left` under 14.
+   day and renews 30 days before expiry; the publisher validates the renewed pair
+   and Envoy reloads it without a restart. Alert when `verify-public-grpc.py`
+   reports `days_left` under 14.
 
 5. **Preflight, then start the gateway**: set
    `COMPOSE_PROFILES=public-grpc,public-grpc-acme` (plus any profile already in
@@ -405,6 +415,110 @@ each, and the evidence each one needs:
   (`client_address`, actor, Project, reason) in [the security audit log](audit-log).
 - `days_left` from the validation script, daily.
 
+## Certificate publication
+
+Issuance and publication are separate (#126). Before, `renew-certificate.sh`
+renamed the new key and then the new chain into the directory Envoy watches. Each
+rename triggered a reload, so between them Envoy read a new key with the old
+certificate and refused the pair (`KEY_VALUES_MISMATCH`). Had the gateway restarted
+at that moment, it could not have started TLS at all.
+
+| Step | Who | What |
+| --- | --- | --- |
+| Issue | `grpc-certificates` (lego) | `lego run` once, then `lego renew --days 30` twice a day. The ACME account and issued certificates stay in `grpc-acme-state`, which only this service mounts |
+| Hand off | `grpc-certificates` | Only when the certificate volume holds the issued pair's exact bytes neither live nor waiting in the inbox: copies it to `inbox/<id>/` (root-only, `0700`) and makes it appear with one directory rename. An unchanged certificate is never republished. The decision rests on the certificate volume alone, so a volume that is missing, replaced or restored from an older snapshot gets the pair back on the next check without a new issuance |
+| Validate | `grpc-certificate-publisher` | Holding a lock, on a private copy: certificate and key parse; the key is not encrypted, and the certificate file holds no key; the public keys match; the leaf is valid for `NEST_GRPC_PUBLIC_HOST`, for TLS servers, is within its validity period and has more than an hour left; it verifies against the intermediates sent with it (`NEST_GRPC_CERT_TRUST=chain`) or a CA bundle; and it does not expire before the active certificate |
+| Publish | `grpc-certificate-publisher` | Writes `generations/<id>/` (directory `0750`, key `0640`, group 101), syncs it, then renames one symlink, `current -> generations/<id>`. That rename is the only change Envoy can observe |
+| Serve | `grpc-gateway` | Unchanged SDS paths: `fullchain.pem -> current/fullchain.pem` and `privkey.pem -> current/privkey.pem`, read-only. `watched_directory` reloads on the rename, and both files resolve through the same generation |
+
+Guarantees, each covered by `tests/test_certificate_publication.py` with the real
+Envoy:
+
+- **Previous pair kept, renewal not lost.** A refused candidate (mismatched,
+  malformed, wrong name, expired, foreign chain, encrypted key) is never written to
+  a generation. It stays in the inbox and is retried on every pass, so a refusal
+  caused by configuration or by the volume is published once that is fixed: the
+  ACME client hands each pair off only once. A candidate leaves the inbox only when
+  it is published, already active, older than the active certificate, or was handed
+  off before one that was published. An error that is not a verdict on the pair,
+  such as a full or unreadable volume, stops the run and keeps the candidate. A
+  publisher killed at any step before the switch leaves the active pair serving,
+  and its partial files are removed by the next run. One killed after the switch
+  serves the new pair.
+- **Idempotent and serialized.** Publishing the active pair again changes nothing.
+  "The active pair" means the byte-identical chain and key. The same leaf and key
+  with a different chain, for example the complete chain for an adopted pair whose
+  chain was missing, is published as a new generation.
+  Concurrent runs (the `--watch` loop, an operator's `--publish`, a restart) wait
+  for one lock. A candidate older than the active certificate is refused, so a stale
+  hand-off can never replace a newer pair.
+- **Existing volumes.** On first start, the publisher adopts regular
+  `fullchain.pem`/`privkey.pem` from the earlier layout as a generation. It first
+  checks that they parse and match, and replaces the names with symlinks to the
+  same bytes, so the served pair does not change. A live pair that does not match
+  is left as it is (logged) until a valid candidate replaces it. Volumes are never
+  deleted, and Main and Release keep their own volumes.
+- **Restarts.** A restarted gateway reads the active generation. Restarting the
+  gateway is never part of renewal.
+
+Commands, run inside the publisher (`dc` as in [the rollout runbook](hosted-rollout)):
+
+```bash
+P='dc exec grpc-certificate-publisher /bin/sh /opt/nest-grpc/publish-certificate.sh'
+$P --status                   # active generation, serial, SHA-256, expiry; kept generations
+$P --rollback                 # back to the previous generation (validated again; the pair left is held)
+$P --rollback <generation>    # or a named one from --status
+```
+
+An operator-supplied pair (`./pair/fullchain.pem` and `./pair/privkey.pem`). The
+publisher's root filesystem is read-only and its `/tmp` is a tmpfs, which
+`docker cp` cannot write to. Stream the pair in through `exec` instead. It lands in
+a private directory on the tmpfs, is published (or refused, with the reason), and
+the copy is removed in either case. The publisher holds no `CAP_FOWNER`, so `tar`
+must not restore the archive's owner and modes:
+
+```bash
+tar -C ./pair -cf - fullchain.pem privkey.pem \
+  | dc exec -T grpc-certificate-publisher sh -euc '
+      umask 077; d=$(mktemp -d); trap "rm -rf \"$d\"" EXIT
+      tar --no-same-owner --no-same-permissions -C "$d" -xf -
+      /bin/sh /opt/nest-grpc/publish-certificate.sh --publish "$d"'
+```
+
+`tests/smoke_public_grpc_networks.sh` runs this exact command against the real
+service.
+
+`--status` and the publisher log print serials and fingerprints, never key
+material. `--publish DIR --force` accepts a pair that expires before the active one.
+That is deliberate: switching from a production certificate back to a staging one
+is refused without it.
+
+**Operator choices hold.** `--rollback` and `--publish` record the pair they replace
+in `held/` on the certificate volume (named by the SHA-256 of chain and key; no key
+material). lego usually still holds that pair, but the ACME client does not hand it
+off again, and the publisher drops any candidate with those bytes. The next 12-hour
+check, or a restart of `grpc-certificates`, therefore cannot undo a rollback.
+`--status` lists the holds. A hold is released in two ways:
+- **explicitly:** publishing those exact bytes with `--publish`;
+- **automatically:** a newly issued pair is published, and the age check then
+  refuses the older held pair anyway.
+
+**Staging and production CA.** `NEST_GRPC_ACME_SERVER` selects the CA, and it is
+Let's Encrypt staging unless set. lego keeps one certificate per name in
+`grpc-acme-state`. Changing the server does not reissue by itself: `renew --days 30`
+renews only near expiry. So the switch from staging to production is one deliberate
+issuance by the operator against the production directory:
+
+```bash
+dc exec grpc-certificates sh -c 'CLOUDFLARE_DNS_API_TOKEN_FILE=/run/secrets/cloudflare_dns_api_token /lego --accept-tos --email "$NEST_GRPC_ACME_EMAIL" --server "$NEST_GRPC_ACME_SERVER" --path /var/lib/lego --dns cloudflare --domains "$NEST_GRPC_PUBLIC_HOST" run'
+dc exec grpc-certificates /bin/sh /opt/nest-grpc/renew-certificate.sh --once   # hands it off
+```
+
+The production certificate expires later than the staging one it replaces, so the
+publisher accepts it. `NEST_GRPC_CERT_TRUST=/etc/ssl/certs/ca-certificates.crt` then
+additionally requires a publicly trusted chain. This change does not alter the
+configured CA, and it never forces a renewal.
+
 ## Roll back
 
 Fastest first. The Tailnet path stays in place throughout, so only clients that
@@ -416,6 +530,11 @@ Tailnet `NEST_CONTROLLER_ADDRESS`).
 2. **Remove the gateway:** take `public-grpc` and `public-grpc-acme` out of
    `COMPOSE_PROFILES` and redeploy. The `grpc-certificates` and `grpc-acme-state`
    volumes keep the certificate for a later retry; delete them to discard it.
+   To go back to a release before #126 instead, redeploy it as usual: its
+   `renew-certificate.sh` renames regular files over the two symlinks, and its
+   gateway reads the same paths. The `generations/`, `inbox/` and `current` entries
+   it leaves are unused; nothing needs deleting, and a later upgrade adopts
+   whatever pair is live then.
 3. **DNS:** delete the staging record; revoke the Cloudflare token.
 4. **Controller:** unset `NEST_PUBLIC_PILOT` (or leave it: the settings it
    requires are safe for the Tailnet path), and remove the grpc-origin subnet from

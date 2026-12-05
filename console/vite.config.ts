@@ -1,0 +1,60 @@
+import tailwindcss from '@tailwindcss/vite';
+import { defineConfig } from 'vitest/config';
+import { playwright } from '@vitest/browser-playwright';
+import adapter from '@sveltejs/adapter-static';
+import { sveltekit } from '@sveltejs/kit/vite';
+
+// The built Console is committed into the Python package, which serves it at /console with no
+// Node at run time. CI rebuilds it and fails if the committed files differ.
+const OUT = '../src/nest/auth/console_assets/app';
+
+export default defineConfig({
+	// Every asset as a file: the CSP admits images from 'self' only, never a data: URL.
+	build: { assetsInlineLimit: 0 },
+	plugins: [
+		tailwindcss(),
+		sveltekit({
+			compilerOptions: {
+				// Force runes mode for the project, except for libraries. Can be removed in svelte 6.
+				runes: ({ filename }) =>
+					filename.split(/[/\\]/).includes('node_modules') ? undefined : true
+			},
+			// One page, rendered in the browser: the listener serves index.html at /console and the
+			// hashed files under /console/_app/.
+			adapter: adapter({ pages: OUT, assets: OUT, fallback: 'index.html', strict: true }),
+			paths: { base: '/console', relative: false },
+			// Pages live in the address's hash (/console#/projects/<id>), as the Console's always
+			// have, so old links keep working and the server needs no route per page.
+			router: { type: 'hash' },
+			// The same build on every machine: no timestamp in the version, so CI's rebuild matches.
+			version: { name: 'console', pollInterval: 0 },
+			output: { bundleStrategy: 'single' }
+		})
+	],
+	test: {
+		expect: { requireAssertions: true },
+		projects: [
+			{
+				extends: './vite.config.ts',
+				test: {
+					name: 'client',
+					browser: {
+						enabled: true,
+						provider: playwright(),
+						instances: [{ browser: 'chromium', headless: true }]
+					},
+					include: ['src/**/*.svelte.{test,spec}.{js,ts}']
+				}
+			},
+			{
+				extends: './vite.config.ts',
+				test: {
+					name: 'server',
+					environment: 'node',
+					include: ['src/**/*.{test,spec}.{js,ts}'],
+					exclude: ['src/**/*.svelte.{test,spec}.{js,ts}']
+				}
+			}
+		]
+	}
+});

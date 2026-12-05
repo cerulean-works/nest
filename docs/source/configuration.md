@@ -399,6 +399,7 @@ for TLS, pooling, migrations, and backups.
 | --- | --- | --- |
 | `NEST_DATABASE_URL` | Unset (stateless) | Externally managed PostgreSQL, such as `postgresql://nest@db.example.internal:5432/nest`. Must name the host and database. A secret: its password and query string are always redacted. |
 | `NEST_DATABASE_REQUIRED` | `false` | `true` makes an unset `NEST_DATABASE_URL` a configuration error. |
+| `NEST_DATABASE_TLS_REQUIRED` | `false` | `true` accepts only a verified, encrypted connection: requires `sslmode=verify-full`, a CA (`NEST_DATABASE_SSLROOTCERT[_DATA]` or the URL's `sslrootcert`), a TCP host and no libpq `PGSSL*` variable, and refuses any connection the server's `pg_stat_ssl` does not report as encrypted. Required for hosted deployments; see [Verify the database connection with TLS](database-tls). |
 | `NEST_DATABASE_PASSWORD` | Unset | The password directly. A secret: passed to libpq as its own keyword, so any character is safe, and never logged. Set only one of the URL password, this, and `NEST_DATABASE_PASSWORD_FILE`. |
 | `NEST_DATABASE_PASSWORD_FILE` | Unset | Absolute path to a file holding the password, on one line. Do not also put a password in the URL. |
 | `NEST_DATABASE_SSLMODE` | URL's `sslmode`, else libpq's `prefer` | One of `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`. Use `verify-full` for remote databases. `verify-full` when only `NEST_DATABASE_SSLROOTCERT` is set. |

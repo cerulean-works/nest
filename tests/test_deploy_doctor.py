@@ -662,6 +662,179 @@ class PreflightTests(unittest.TestCase):
         self.assertIn(f"${{NEST_GRPC_EDGE_NETWORK:-{doctor.DEFAULT_EDGE_NETWORK}}}", compose)
 
 
+class DatabaseTLSCheckTests(unittest.TestCase):
+    """`database_tls` (#127): presence and host names only, never a value."""
+
+    URL = "postgresql://nest@nest-postgres-main:5432/nest"
+    PEM = "-----BEGIN CERTIFICATE-----"
+    # Built at run time so the tracked file holds no key-shaped text.
+    KEY = "-----BEGIN " + "PRIVATE KEY----- secret-key-marker"
+
+    def check(self, values, profiles=("local-db", "migrate")):
+        result = doctor.database_tls_check({"NEST_DATABASE_URL": self.URL, **values}, set(profiles))
+        self.assertNotIn("secret-key-marker", result.detail)
+        self.assertNotIn(self.PEM, result.detail)
+        return result
+
+    def verified(self, **overrides):
+        values = {
+            "NEST_DATABASE_TLS_REQUIRED": "true",
+            "NEST_DATABASE_SSLROOTCERT_DATA": self.PEM,
+            "NEST_POSTGRES_TLS_CERT": self.PEM,
+            "NEST_POSTGRES_TLS_KEY": self.KEY,
+            "NEST_POSTGRES_TLS_HOSTNAME": "nest-postgres-main",
+        }
+        values.update(overrides)
+        return {k: v for k, v in values.items() if v is not None}
+
+    def test_verified_local_db_passes(self):
+        result = self.check(self.verified())
+        self.assertEqual(result.status, "PASS", result.detail)
+        self.assertIn("local-db server nest-postgres-main", result.detail)
+
+    def test_verified_external_database_passes(self):
+        result = self.check(
+            {"NEST_DATABASE_TLS_REQUIRED": "true", "NEST_DATABASE_SSLROOTCERT_DATA": self.PEM},
+            profiles=("migrate",),
+        )
+        self.assertEqual(result.status, "PASS", result.detail)
+
+    def test_incomplete_required_settings_fail(self):
+        cases = {
+            "sslmode is require": {"NEST_DATABASE_SSLMODE": "require"},
+            "no CA": {"NEST_DATABASE_SSLROOTCERT_DATA": None},
+            "NEST_POSTGRES_TLS_KEY unset: the local-db server would not start": {
+                "NEST_POSTGRES_TLS_KEY": None
+            },
+            "would have no TLS": {"NEST_POSTGRES_TLS_KEY": None, "NEST_POSTGRES_TLS_CERT": None},
+            "NEST_POSTGRES_TLS_HOSTNAME is unset": {"NEST_POSTGRES_TLS_HOSTNAME": None},
+            "not NEST_POSTGRES_TLS_HOSTNAME nest-postgres-release": {
+                "NEST_POSTGRES_TLS_HOSTNAME": "nest-postgres-release"
+            },
+        }
+        for message, overrides in cases.items():
+            with self.subTest(message=message):
+                result = self.check(self.verified(**overrides))
+                self.assertEqual(result.status, "FAIL", result.detail)
+                self.assertIn(message, result.detail)
+
+    def test_hosted_without_verified_tls_is_reported(self):
+        result = self.check({}, profiles=("local-db", "migrate", "public-grpc"))
+        self.assertEqual(result.status, "WARN")
+        self.assertIn("may be unencrypted and unverified", result.detail)
+        self.assertEqual(self.check({}).status, "SKIP")
+        result = self.check({"NEST_POSTGRES_TLS_CERT": self.PEM, "NEST_POSTGRES_TLS_KEY": self.KEY})
+        self.assertEqual(result.status, "WARN")
+        self.assertIn("do not verify the server", result.detail)
+
+    def test_preflight_agrees_with_the_controllers_loader(self):
+        """Review of #129: database_tls PASS must mean the Controller accepts the
+        client settings, for external databases where only they matter."""
+        from nest.config import ConfigError, load_database_config
+
+        with tempfile.TemporaryDirectory() as directory:
+            ca = Path(directory) / "ca.crt"
+            ca.write_text(self.PEM + "\nAAAA\n-----END CERTIFICATE-----\n")
+            quoted = str(ca).replace("/", "%2F")
+            base = "postgresql://nest@db.example.internal:5432/nest"
+            cases = {
+                "nest CA only": ({"NEST_DATABASE_SSLROOTCERT": str(ca)}, base),
+                "nest inline CA only": ({"NEST_DATABASE_SSLROOTCERT_DATA": self.PEM + "\\n"}, base),
+                "nest CA and verify-full": (
+                    {"NEST_DATABASE_SSLROOTCERT": str(ca), "NEST_DATABASE_SSLMODE": "verify-full"},
+                    base,
+                ),
+                "URL verify-full and CA": ({}, f"{base}?sslmode=verify-full&sslrootcert={quoted}"),
+                "URL CA without sslmode": ({}, f"{base}?sslrootcert={quoted}"),
+                "URL and env sslmode": (
+                    {"NEST_DATABASE_SSLROOTCERT": str(ca), "NEST_DATABASE_SSLMODE": "verify-full"},
+                    f"{base}?sslmode=verify-full",
+                ),
+                "URL and env CA": (
+                    {"NEST_DATABASE_SSLROOTCERT": str(ca)},
+                    f"{base}?sslmode=verify-full&sslrootcert={quoted}",
+                ),
+                "both CA forms": (
+                    {
+                        "NEST_DATABASE_SSLROOTCERT": str(ca),
+                        "NEST_DATABASE_SSLROOTCERT_DATA": self.PEM,
+                    },
+                    base,
+                ),
+                "require": (
+                    {"NEST_DATABASE_SSLROOTCERT": str(ca), "NEST_DATABASE_SSLMODE": "require"},
+                    base,
+                ),
+                "invalid URL sslmode": ({}, f"{base}?sslmode=secret-marker&sslrootcert={quoted}"),
+                "percent-encoded socket": (
+                    {"NEST_DATABASE_SSLROOTCERT": str(ca)},
+                    "postgresql://nest@%2Fvar%2Frun%2Fpostgresql/nest",
+                ),
+                "query socket": ({"NEST_DATABASE_SSLROOTCERT": str(ca)}, f"{base}?host=/tmp"),
+                "gssencmode": ({"NEST_DATABASE_SSLROOTCERT": str(ca)}, f"{base}?gssencmode=prefer"),
+                "no CA": ({"NEST_DATABASE_SSLMODE": "verify-full"}, base),
+            }
+            for name, (settings, url) in cases.items():
+                with self.subTest(case=name):
+                    env = {
+                        "NEST_DATABASE_URL": url,
+                        "NEST_DATABASE_TLS_REQUIRED": "true",
+                        **settings,
+                    }
+                    try:
+                        load_database_config(env)
+                        accepted = True
+                    except ConfigError:
+                        accepted = False
+                    result = doctor.database_tls_check(env, {"migrate"})
+                    self.assertNotIn("secret-marker", result.detail)
+                    self.assertEqual(result.status == "PASS", accepted, (name, result.detail))
+
+    def test_placeholder_server_values_count_as_unset(self):
+        result = self.check(
+            self.verified(NEST_POSTGRES_TLS_CERT="none", NEST_POSTGRES_TLS_KEY="none")
+        )
+        self.assertEqual(result.status, "FAIL")
+        self.assertIn("would have no TLS", result.detail)
+
+    def test_an_invalid_server_name_fails(self):
+        for name in ("Nest_Postgres", "a.b", "-x", "x" * 64):
+            with self.subTest(name=name):
+                result = self.check(self.verified(NEST_POSTGRES_TLS_HOSTNAME=name))
+                self.assertEqual(result.status, "FAIL", result.detail)
+                self.assertIn("one lowercase DNS label", result.detail)
+
+    def test_the_generic_host_name_is_a_warning(self):
+        result = doctor.database_tls_check(
+            {
+                **self.verified(NEST_POSTGRES_TLS_HOSTNAME="postgres"),
+                "NEST_DATABASE_URL": "postgresql://nest@postgres:5432/nest",
+            },
+            {"local-db"},
+        )
+        self.assertEqual(result.status, "WARN", result.detail)
+
+    def test_preflight_reads_a_multiline_env_file_without_printing_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = Path(directory) / ".env"
+            env.write_text(
+                "COMPOSE_PROFILES='local-db,migrate'\n"
+                f"NEST_DATABASE_URL='{self.URL}'\n"
+                "NEST_DATABASE_TLS_REQUIRED='true'\n"
+                f"NEST_DATABASE_SSLROOTCERT_DATA='{self.PEM}\\nAAAA\\n'\n"
+                f'NEST_POSTGRES_TLS_CERT="{self.PEM}\nMIIBbase64line==\n-----END CERTIFICATE-----"\n'
+                f"NEST_POSTGRES_TLS_KEY='{self.KEY}\\n'\n"
+                "NEST_POSTGRES_TLS_HOSTNAME='nest-postgres-main'\n"
+            )
+            _, out = run(
+                ["preflight", "--project", "nest-main", "--env-file", str(env)], FakeDocker(), {}
+            )
+        line = next(line for line in out.splitlines() if "database_tls" in line)
+        self.assertTrue(line.startswith("PASS"), out)
+        self.assertNotIn("secret-key-marker", out)
+        self.assertNotIn("MIIBbase64line", out)
+
+
 class SettingsPrecedenceTests(unittest.TestCase):
     """Preflight checks what `docker compose --env-file .env` would use."""
 
@@ -1388,7 +1561,9 @@ class RunbookCommandTests(unittest.TestCase):
         seen = 0
         for name, line in self.commands():
             match = re.search(
-                r"(?:^|\s|\()dc\s+(?:logs|exec|restart|up -d --force-recreate)\s+((?:-[\w-]+\s+\S+\s+)*)([a-z][a-z0-9-]*)",
+                # `-T` (no TTY, for piped input) takes no value; other options do.
+                r"(?:^|\s|\()dc\s+(?:logs|exec|restart|up -d --force-recreate)\s+"
+                r"((?:-T\s+|-[\w-]+\s+\S+\s+)*)([a-z][a-z0-9-]*)",
                 line,
             )
             if match:

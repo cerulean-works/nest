@@ -43,12 +43,11 @@ Waiting for approval...
 ```
 
 `.remote()` is different: it applies the hosted sign-in on its own only for the
-hosted gateway (`NEST_PROFILE=hosted`). Hosted users who reach
-the Controller by its verified MagicDNS name,
-`nest-controller-release.tail8e5ba1.ts.net:50051`, set
-`NEST_AUTH_URL=https://nest.cerulean.works` so their calls carry the
-session (see [Run your first remote function](quickstart#connection-settings)).
-With it set, `nest login` prints no *Signing in to Cerulean-hosted Nest* line.
+hosted gateway (`NEST_PROFILE=hosted`), which is the path of the
+[Quickstart](quickstart). Users who reach the hosted Controller over its private
+Tailnet set `NEST_AUTH_URL=https://nest.cerulean.works` so their calls carry the
+session (see [Private Tailnet path](hosted-connection#private-tailnet-path)). With
+it set, `nest login` prints no *Signing in to Cerulean-hosted Nest* line.
 
 For a self-hosted Nest, name its origin; every `nest` command, and `.remote()`,
 then uses it:

@@ -87,6 +87,7 @@ from ..authz import (
     AdminService,
     ExecutionAccess,
     InvitationService,
+    LastPlatformAdminError,
     Organization,
     OrganizationMembership,
     OrganizationRuleError,
@@ -138,6 +139,7 @@ from ..db import (
     InviteLink,
     MemberNotFoundError,
     Membership,
+    NoAccountForEmailError,
     OwnerRuleError,
     PendingInvitation,
     PlatformNotFoundError,
@@ -165,6 +167,7 @@ from .cli import (
 from .console import (
     CONSOLE_HEADERS,
     CONSOLE_INDEX_PATHS,
+    IMMUTABLE,
     PAGE_CSP,
     connect_payload,
     console_asset,
@@ -281,7 +284,7 @@ def _frame(title: str, body: str, *, root: str = "") -> str:
         f'<link rel="stylesheet" href="{CONSOLE_PATH}/console.css"></head>'
         '<body class="page"><header class="page-bar">'
         f'<a class="brand" href="{CONSOLE_PATH}">'
-        f'<img class="brand-mark" src="{CONSOLE_PATH}/nest-mark.svg" alt="" width="28" height="28">'
+        f'<img class="brand-mark" src="{CONSOLE_PATH}/cerulean-mark.png" alt="" width="28" height="28">'
         '<span class="brand-name">Nest</span></a></header>'
         '<main class="page-main"><div class="card page-card">'
         f"<h1>{title}</h1>{body}</div>"
@@ -396,11 +399,11 @@ class _Handler(BaseHTTPRequestHandler):
     def _send(
         self,
         status: int,
-        body: str = "",
+        body: str | bytes = "",
         headers: dict[str, str] | None = None,
         content_type: str = "text/html; charset=utf-8",
     ):
-        data = body.encode()
+        data = body if isinstance(body, bytes) else body.encode()
         self.send_response(status)
         for name, value in {**_SECURITY_HEADERS, **(headers or {})}.items():
             self.send_header(name, value)
@@ -952,17 +955,26 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _console(self, path: str):
         """The Console page and its static files: no session needed to load them."""
+        # The privileged UI is shown only where the G03 management API is served.
+        available = getattr(self.app, "admin", None) is not None
         if path in CONSOLE_INDEX_PATHS:
-            # The privileged UI is shown only where the G03 management API is served.
-            available = getattr(self.app, "admin", None) is not None
             self._send(HTTPStatus.OK, console_page(privileged_api=available), CONSOLE_HEADERS)
+            return
+        if path in ("/console/legacy", "/console/legacy/"):
+            # The previous Console's address while stage 2 ported its pages: now the Console.
+            self._send(HTTPStatus.SEE_OTHER, headers={"Location": CONSOLE_PATH})
             return
         asset = console_asset(path[len(CONSOLE_PATH) + 1 :])
         if asset is None:
             self._fail(HTTPStatus.NOT_FOUND, "Not found", "There is nothing here.")
             return
-        content, content_type = asset
-        self._send(HTTPStatus.OK, content, CONSOLE_HEADERS, content_type=content_type)
+        headers = {**CONSOLE_HEADERS, "Cache-Control": IMMUTABLE} if asset.immutable else None
+        self._send(
+            HTTPStatus.OK,
+            asset.content,
+            headers or CONSOLE_HEADERS,
+            content_type=asset.content_type,
+        )
 
     # CLI sign-in: the browser's approval page --------------------------------
 
@@ -1651,6 +1663,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.NOT_FOUND, {"error": "member_not_found"})
         except UserNotFoundError:
             self._json(HTTPStatus.NOT_FOUND, {"error": "user_not_found"})
+        except NoAccountForEmailError:
+            self._json(HTTPStatus.NOT_FOUND, {"error": "no_account_for_email"})
         except DuplicateMemberError:
             self._json(HTTPStatus.CONFLICT, {"error": "already_member"})
         except AlreadyInvitedError as exc:
@@ -1666,6 +1680,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.GONE, {"error": "invitation_unavailable", "reason": exc.reason})
         except OwnerRuleError:
             self._json(HTTPStatus.CONFLICT, {"error": "owner_rule"})
+        except LastPlatformAdminError:
+            self._json(HTTPStatus.CONFLICT, {"error": "last_platform_admin"})
+        except UserNotActiveError:
+            self._json(HTTPStatus.CONFLICT, {"error": "user_not_active"})
         except OrganizationRuleError as exc:
             self._json(HTTPStatus.CONFLICT, {"error": "organization_rule", "reason": exc.reason})
         except LookupError:
@@ -1754,7 +1772,17 @@ class _Handler(BaseHTTPRequestHandler):
             members = [_member_json(m, names.get(m.user_id)) for m in listed]
             self._json(HTTPStatus.OK, {"members": members})
         elif action == "members":
-            member = service.add_member(who, pid, _string(body, "user_id"), _string(body, "role"))
+            # Exactly one of `user_id` and `email` (stage 2: the Console adds by email).
+            if ("user_id" in body) == ("email" in body):
+                raise ValueError("give exactly one of user_id and email")
+            if "email" in body:
+                member = service.add_member_by_email(
+                    who, pid, _string(body, "email"), _string(body, "role")
+                )
+            else:
+                member = service.add_member(
+                    who, pid, _string(body, "user_id"), _string(body, "role")
+                )
             self._json(HTTPStatus.CREATED, _member_json(member))
         elif action == "audit":
             limit = int(self._query_value("limit") or 100)

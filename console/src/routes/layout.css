@@ -1,0 +1,272 @@
+@import 'tailwindcss';
+@import 'tw-animate-css';
+@import 'shadcn-svelte/tailwind.css';
+/* Self-hosted, so the Console's CSP stays 'self': Host Grotesk for the interface, Geist for
+   reading text, as in Flock. */
+@import '@fontsource-variable/host-grotesk';
+@import '@fontsource-variable/geist';
+
+@custom-variant dark (&:is(.dark *));
+
+/*
+ * Flock's system, copied from flock/app/web/src/routes/layout.css: the same tokens, planes, type
+ * and spacing, so moving between Nest and Flock feels like one product. Keep it in step with
+ * Flock's file; the only additions are Nest's two roles below (`--nest`, `--nest-wash`).
+ *
+ * Nest stays recognizable through its mark and Nest blue (#8db8e4) as its accent: the current
+ * row in the sidebar wears a wash of it, with the text in ink. Links, focus and the reading blue
+ * stay Flock's, which pass contrast where Nest blue on a light plane would not.
+ *
+ * Two planes, as in Linear's reset: the sidebar is the base surface (a faint grey, or the
+ * darkest graphite), and the content sits one step lifted (white, or a step lighter). Greys,
+ * rules and surfaces carry almost no blue; the ink keeps its navy, a shade deeper.
+ */
+:root {
+	color-scheme: light;
+	--radius: 0.5rem;
+
+	--background: #ffffff; /* Content plane: pure white */
+	--foreground: #1a1c21; /* Ink: neutral, no navy cast */
+	--card: #f6f7f8; /* Panel: ink 4% over white, the site's card tint. Chart and log panels */
+	--card-foreground: #1a1c21;
+	--popover: #ffffff;
+	--popover-foreground: #1a1c21;
+	--primary: #145a9a; /* Reading blue: small functional emphasis (switches, sliders, checks) */
+	--primary-foreground: #ffffff;
+	--secondary: #eeeff1; /* Panel hover: ink 7% over white */
+	--secondary-foreground: #1a1c21;
+	--muted: #eeeff1; /* hover and quiet surfaces */
+	--muted-foreground: #5f6470; /* Slate: neutral grey */
+	--accent: #eeeff1;
+	--accent-foreground: #1a1c21;
+	--destructive: #c0392f;
+	--border: #d3d6db; /* Quiet rule */
+	--input: #d3d6db;
+	--ring: #1768af; /* Focus blue */
+	--chart-1: #2a78d6;
+	--chart-2: #eb6834;
+	--chart-3: #1baf7a;
+	--chart-4: #eda100;
+	--chart-5: #e87ba4;
+	--sidebar: #f7f7f8; /* Base plane, behind the content */
+	--sidebar-foreground: #1a1c21;
+	--sidebar-primary: #145a9a;
+	--sidebar-primary-foreground: #ffffff;
+	--sidebar-accent: #ebecee; /* hover, on the base plane (Flock's current row too) */
+	--sidebar-accent-foreground: #1a1c21;
+	--sidebar-border: #d3d6db;
+	--sidebar-ring: #1768af;
+
+	/* Nest's accent: the mark's blue, and its wash (24% over the base plane) on the current row. */
+	--nest: #8db8e4;
+	--nest-wash: #dee8f3;
+
+	/* Cerulean roles shadcn has no slot for. */
+	--subtle: #3b3f47; /* secondary text, a step under the ink: header actions */
+	--faint: #7f838b; /* tertiary text: counts, empty cells */
+	--divider: #e8e9ec; /* row and section dividers, lighter than a rule */
+	--selection: #cce7fb; /* Selection wash */
+	--link: #145a9a;
+	--deep: #102c60;
+	--state-running: #1768af;
+	--state-finished: #23804f;
+	--state-preempting: #b86e00; /* amber: a warning, not a decoration */
+	--state-failed: #c0392f;
+	/* Terminal colors, for console output: ANSI codes and log levels. */
+	--ansi-red: #c0392f;
+	--ansi-green: #23804f;
+	--ansi-yellow: #94660c;
+	--ansi-blue: #1768af;
+	--ansi-magenta: #8a3f8f;
+	--ansi-cyan: #18727a;
+	/* Code highlighting, the docs site's palette */
+	--hl-comment: #596b85;
+	--hl-keyword: #b31b8b;
+	--hl-string: #087a39;
+	--hl-number: #b94c00;
+	--hl-title: #0067c8;
+	--hl-type: #7229d6;
+	--hl-attr: #007a8a;
+	--hl-meta: #526b91;
+	--hl-deletion: #cf222e;
+	--hl-addition: #087a39;
+}
+
+.dark {
+	/*
+	 * Neutral near-black, in the manner of Linear: graphite surfaces with no blue cast, lifted
+	 * a step for each layer (canvas, panel, hover, popover), and the reading blue lightened so
+	 * links and focus stay the only saturated thing on the page.
+	 */
+	color-scheme: dark;
+
+	--background: #17181b; /* Content plane, a step above the sidebar */
+	--foreground: #eceef1;
+	--card: #1e1f23; /* Panel */
+	--card-foreground: #eceef1;
+	--popover: #232428; /* Menus and dialogs sit a step above the page */
+	--popover-foreground: #eceef1;
+	--primary: #7ab4f5;
+	--primary-foreground: #0f1012;
+	--secondary: #27292d; /* Panel hover */
+	--secondary-foreground: #eceef1;
+	--muted: #27292d;
+	--muted-foreground: #a3a8b0;
+	--accent: #27292d;
+	--accent-foreground: #eceef1;
+	--destructive: #f07167;
+	--border: #33363c;
+	--input: #33363c;
+	--ring: #7ab4f5;
+	--sidebar: #0e0f11; /* Base plane */
+	--sidebar-foreground: #eceef1;
+	--sidebar-primary: #7ab4f5;
+	--sidebar-primary-foreground: #0f1012;
+	--sidebar-accent: #1d1e22;
+	--sidebar-accent-foreground: #eceef1;
+	--sidebar-border: #33363c;
+	--sidebar-ring: #7ab4f5;
+	--nest: #8db8e4;
+	--nest-wash: #252d37; /* 18% over the base plane */
+	--subtle: #c8cbd1;
+	--faint: #6e747e;
+	--divider: #2a2c30;
+	--selection: #1e3a5f;
+	--link: #85bcf7;
+	--deep: #24406f;
+	--state-running: #5ea2ec;
+	--state-finished: #45b87f;
+	--state-preempting: #e3a33c;
+	--state-failed: #f07167;
+	--ansi-red: #f07167;
+	--ansi-green: #6fcf97;
+	--ansi-yellow: #e6c271;
+	--ansi-blue: #7ab4f5;
+	--ansi-magenta: #d9a2dd;
+	--ansi-cyan: #6fd0d6;
+	--hl-comment: #7d838d;
+	--hl-keyword: #f472d0;
+	--hl-string: #4ade80;
+	--hl-number: #fb923c;
+	--hl-title: #60a5fa;
+	--hl-type: #a78bfa;
+	--hl-attr: #22d3ee;
+	--hl-meta: #94a3b8;
+	--hl-deletion: #fb7185;
+	--hl-addition: #4ade80;
+}
+
+@theme inline {
+	--font-sans: 'Host Grotesk Variable', 'Host Grotesk', Arial, sans-serif;
+	--font-reading: 'Geist Variable', 'Geist', Arial, sans-serif;
+	--font-mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace;
+
+	--color-background: var(--background);
+	--color-foreground: var(--foreground);
+	--color-card: var(--card);
+	--color-card-foreground: var(--card-foreground);
+	--color-popover: var(--popover);
+	--color-popover-foreground: var(--popover-foreground);
+	--color-primary: var(--primary);
+	--color-primary-foreground: var(--primary-foreground);
+	--color-secondary: var(--secondary);
+	--color-secondary-foreground: var(--secondary-foreground);
+	--color-muted: var(--muted);
+	--color-muted-foreground: var(--muted-foreground);
+	--color-accent: var(--accent);
+	--color-accent-foreground: var(--accent-foreground);
+	--color-destructive: var(--destructive);
+	--color-border: var(--border);
+	--color-input: var(--input);
+	--color-ring: var(--ring);
+	--color-chart-1: var(--chart-1);
+	--color-chart-2: var(--chart-2);
+	--color-chart-3: var(--chart-3);
+	--color-chart-4: var(--chart-4);
+	--color-chart-5: var(--chart-5);
+	--color-sidebar: var(--sidebar);
+	--color-sidebar-foreground: var(--sidebar-foreground);
+	--color-sidebar-primary: var(--sidebar-primary);
+	--color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+	--color-sidebar-accent: var(--sidebar-accent);
+	--color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+	--color-sidebar-border: var(--sidebar-border);
+	--color-sidebar-ring: var(--sidebar-ring);
+	--color-nest: var(--nest);
+	--color-nest-wash: var(--nest-wash);
+
+	--color-subtle: var(--subtle);
+	--color-faint: var(--faint);
+	--color-divider: var(--divider);
+	--color-selection: var(--selection);
+	--color-link: var(--link);
+	--color-deep: var(--deep);
+	--color-state-running: var(--state-running);
+	--color-state-finished: var(--state-finished);
+	--color-state-preempting: var(--state-preempting);
+	--color-state-failed: var(--state-failed);
+	--color-ansi-red: var(--ansi-red);
+	--color-ansi-green: var(--ansi-green);
+	--color-ansi-yellow: var(--ansi-yellow);
+	--color-ansi-blue: var(--ansi-blue);
+	--color-ansi-magenta: var(--ansi-magenta);
+	--color-ansi-cyan: var(--ansi-cyan);
+
+	--radius-sm: calc(var(--radius) * 0.6);
+	--radius-md: calc(var(--radius) * 0.8);
+	--radius-lg: var(--radius);
+	--radius-xl: calc(var(--radius) * 1.4);
+	--radius-2xl: calc(var(--radius) * 1.8);
+	--radius-3xl: calc(var(--radius) * 2.2);
+	--radius-4xl: calc(var(--radius) * 2.6);
+
+	/* Pulse on the one live mark in the page header; every other live dot is still. */
+	--animate-live: live 1.6s ease-out infinite;
+	/* Full-screen panel opening. */
+	--animate-enter: enter 0.16s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@keyframes live {
+	0% {
+		box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 45%, transparent);
+	}
+	100% {
+		box-shadow: 0 0 0 6px transparent;
+	}
+}
+
+@keyframes enter {
+	from {
+		opacity: 0;
+		transform: scale(0.985);
+	}
+}
+
+@layer base {
+	* {
+		@apply border-border outline-ring/50;
+	}
+
+	html,
+	body {
+		@apply h-full overflow-hidden;
+	}
+
+	/* app.html's mount point takes no box: the shell fills the body. */
+	#app {
+		display: contents;
+	}
+
+	body {
+		@apply bg-background font-sans text-sm/[1.45] text-foreground antialiased;
+	}
+
+	::selection {
+		@apply bg-selection;
+	}
+
+	button:not(:disabled),
+	[role='button']:not(:disabled) {
+		@apply cursor-pointer;
+	}
+}

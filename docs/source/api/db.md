@@ -28,6 +28,8 @@ Settings are read by [`config.load_database_config`] into a [`config.DatabaseCon
 
 [[autodoc]] db.DatabaseError
 
+[[autodoc]] db.Transport
+
 ## Migrations
 
 [[autodoc]] db.upgrade

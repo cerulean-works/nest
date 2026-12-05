@@ -4,7 +4,7 @@ The privileged management API's service: platform administration through Nest (G
 [`authz.AdminService`] is the one enforcement point for operations only an active
 `platform_admin` may perform: the User directory, creating Projects with an
 explicit Owner, Platform grants, Slurm account links, Provider approvals and audit
-readback. Every call:
+readback, and granting or revoking `platform_admin` for another User. Every call:
 
 - needs a **browser** session (`browser_only` otherwise): no CLI scope grants
   platform administration;
@@ -14,6 +14,14 @@ readback. Every call:
   between check and change (`platform_admin_required` otherwise);
 - names the administrator as actor and requires a reason for every change, which
   the database's audit triggers record together with the PostgreSQL role.
+
+Granting and revoking `platform_admin` adds a narrower policy on top (see
+[`authz.AdminService.grant_platform_admin`]): never one's own role, never to a
+disabled or missing User, and never removing the last active administrator.
+Role changes through Nest serialize on one transaction-scoped lock, so
+concurrent opposite revocations end with one of them refused, never with no
+administrator; the operator CLI (`nest-db admin grant|revoke`) stays the recovery
+path and is not subject to this policy.
 
 Every refusal is recorded in the security audit log. Being a `platform_admin`
 grants no Project role, Platform, Slurm account, Provider approval or HPC
@@ -29,7 +37,7 @@ from __future__ import annotations
 
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -38,12 +46,20 @@ import psycopg
 
 from .._logging import get_logger
 from ..audit import AuditLog, SecurityAuditEvent
-from ..db._transaction import as_uuid, transaction
+from ..db._transaction import as_uuid, audit_context, transaction
 from ..db.accounts import ProjectAccountLink, SlurmAccount, SlurmAccountStore
 from ..db.approvals import ProviderApproval, ProviderApprovalStore, normalize_provider
+from ..db.bootstrap import AuditEvent, audit_events
 from ..db.connection import Database
+from ..db.identity import IdentityStore, UserNotActiveError
 from ..db.platforms import Platform, PlatformStore
-from ..db.projects import Project, ProjectNotFoundError, ProjectStore
+from ..db.projects import (
+    Project,
+    ProjectNotFoundError,
+    ProjectStore,
+    UserNotFoundError,
+    like_pattern,
+)
 from .policy import Decision, Principal
 from .service import (
     AccessDeniedError,
@@ -55,10 +71,39 @@ from .service import (
 
 logger = get_logger("nest.authz.admin")
 
-__all__ = ["AdminService", "DirectoryUser", "Page", "ProjectAccess", "ProviderPolicy"]
+__all__ = [
+    "AdminService",
+    "DirectoryUser",
+    "LastPlatformAdminError",
+    "Page",
+    "PlatformRoleChange",
+    "ProjectAccess",
+    "ProjectMember",
+    "ProjectSummary",
+    "ProviderPolicy",
+    "UserMembership",
+]
 
 MAX_PAGE = 200
 """Largest page the directory and listings return."""
+
+MIN_SEARCH = 2
+"""Fewest non-space characters a directory search (`q`) takes."""
+
+ROLE_CHANGE_LOCK = 0x6E657374_726F6C65  # "nestrole"
+"""The transaction-scoped advisory lock every platform role change through Nest takes
+first, before the caller's authority is read, so those changes run one at a time."""
+
+_ACTIVE_ADMINS_QUERY = (
+    "SELECT r.user_id FROM platform_role_assignments r "
+    "JOIN users u ON u.id = r.user_id AND u.status = 'active' "
+    "WHERE r.role = 'platform_admin' FOR UPDATE OF r FOR SHARE OF u"
+)
+
+
+class LastPlatformAdminError(Exception):
+    """The change would leave no active `platform_admin`. Nothing was changed."""
+
 
 _USER_COLUMNS = (
     "u.id, u.display_name, u.email, u.status, u.created_at, u.disabled_at, "
@@ -92,6 +137,22 @@ class DirectoryUser:
     created_at: datetime
     disabled_at: datetime | None
     platform_roles: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PlatformRoleChange:
+    """
+    The result of granting or revoking `platform_admin` through Nest.
+
+    Attributes:
+        changed (`bool`): `False` when the User already had (grant) or did not
+            have (revoke) the role: nothing was written or audited.
+        user (`DirectoryUser`): The User as stored after the change, read in the
+            same transaction.
+    """
+
+    changed: bool
+    user: DirectoryUser
 
 
 @dataclass(frozen=True)
@@ -133,6 +194,57 @@ class ProviderPolicy:
 
 
 @dataclass(frozen=True)
+class ProjectMember:
+    """
+    A Project member as administration lists them: who, and their role.
+
+    Attributes:
+        user_id (`UUID`): The User.
+        display_name (`str | None`): Name for display.
+        email (`str | None`): Last verified address seen.
+        role (`str`): Their Project role.
+        created_at (`datetime`): When they joined.
+    """
+
+    user_id: UUID
+    display_name: str | None
+    email: str | None
+    role: str
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class UserMembership:
+    """
+    One of a User's live Projects, with the User's role in it.
+
+    Attributes:
+        project ([`db.Project`]): The Project.
+        role (`str`): The User's role.
+        created_at (`datetime`): When the User joined it.
+    """
+
+    project: Project
+    role: str
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class ProjectSummary:
+    """
+    What the administrator's Project list shows beside each Project.
+
+    Attributes:
+        owner (`DirectoryUser | None`): Its Owner; `None` only if the Owner's User
+            row is gone.
+        member_count (`int`): How many members it has, the Owner included.
+    """
+
+    owner: DirectoryUser | None
+    member_count: int
+
+
+@dataclass(frozen=True)
 class ProjectAccess:
     """
     Readback of everything that lets a Project's members compute, each granted
@@ -145,18 +257,29 @@ class ProjectAccess:
             those Platforms.
         approvals (`list[db.ProviderApproval]`): Its Provider approval records,
             approved or revoked.
+        members (`list[ProjectMember]`): Its members, Owner first.
     """
 
     project: Project
     platforms: list[Platform]
     accounts: list[ProjectAccountLink]
     approvals: list[ProviderApproval]
+    members: list[ProjectMember] = field(default_factory=list)
 
 
 def _limit(limit: int) -> int:
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_PAGE:
         raise ValueError(f"limit must be between 1 and {MAX_PAGE}")
     return limit
+
+
+def _search(search: str | None, fewest: int) -> str | None:
+    # The listings' one rule for `q`: absent filters nothing, anything else needs `fewest`
+    # characters other than spaces, so a search of only spaces is refused, not empty.
+    term = search.strip().lower() if search is not None else None
+    if term is not None and len(term.replace(" ", "")) < fewest:
+        raise ValueError(f"search needs at least {fewest} non-space characters")
+    return term
 
 
 def _reason(reason: str | None) -> str:
@@ -196,6 +319,7 @@ class AdminService:
         self.accounts = SlurmAccountStore(database)
         self.approvals = ProviderApprovalStore(database)
         self.project_store = ProjectStore(database)
+        self.identities = IdentityStore(database)
 
     # Authorization -------------------------------------------------------------
 
@@ -250,14 +374,21 @@ class AdminService:
         limit: int = 50,
         after: UUID | str | None = None,
         email: str | None = None,
+        search: str | None = None,
     ) -> Page[DirectoryUser]:
         """
         The User directory, oldest first. `email` keeps only Users whose last
-        verified address matches, ignoring case.
+        verified address matches, ignoring case; `search` only those whose name or
+        address contains it, ignoring case, for finding a person without their ID.
+
+        Raises:
+            `ValueError`: If `search` has fewer than [`authz.MIN_SEARCH`]
+                non-space characters.
         """
         limit = _limit(limit)
         cursor_id = as_uuid(after, "after") if after else None
         wanted = email.strip().lower() if email else None
+        term = _search(search, MIN_SEARCH)
         with (
             self._admin(principal, "admin.user.list", "list Users") as conn,
             transaction(self.database, conn, "list Users") as cursor,
@@ -268,8 +399,17 @@ class AdminService:
                 "WHERE (%(after)s::uuid IS NULL OR (u.created_at, u.id) > "
                 "       (SELECT created_at, id FROM users WHERE id = %(after)s)) "
                 "AND (%(email)s::text IS NULL OR lower(u.email) = %(email)s) "
+                "AND (%(term)s::text IS NULL "
+                "     OR lower(coalesce(u.display_name, '')) LIKE %(like)s ESCAPE '\\' "
+                "     OR lower(coalesce(u.email, '')) LIKE %(like)s ESCAPE '\\') "
                 "GROUP BY u.id ORDER BY u.created_at, u.id LIMIT %(limit)s",
-                {"after": cursor_id, "email": wanted, "limit": limit + 1},
+                {
+                    "after": cursor_id,
+                    "email": wanted,
+                    "term": term,
+                    "like": like_pattern(term) if term else None,
+                    "limit": limit + 1,
+                },
             ).fetchall()
         users = [self._user(row) for row in rows[:limit]]
         return Page(users, str(users[-1].id) if len(rows) > limit else None)
@@ -296,6 +436,174 @@ class AdminService:
             raise LookupError("No such User")
         return self._user(row)
 
+    def user_memberships(self, principal: Principal, user_id: UUID | str) -> list[UserMembership]:
+        """
+        A User's live Projects and their role in each, oldest membership first.
+
+        Raises:
+            `LookupError`: If there is no such User.
+        """
+        uid = as_uuid(user_id, "user_id")
+        with (
+            self._admin(principal, "admin.user.read", "read a User's Projects") as conn,
+            transaction(self.database, conn, "read a User's Projects") as cursor,
+        ):
+            if cursor.execute("SELECT 1 FROM users WHERE id = %s", (uid,)).fetchone() is None:
+                raise LookupError("No such User")
+            # One query in the same transaction: each Project read with its membership.
+            rows = self.project_store.user_memberships(uid, conn=conn)
+        return [UserMembership(project, role, joined) for project, role, joined in rows]
+
+    def grant_platform_admin(
+        self, principal: Principal, user_id: UUID | str, *, reason: str | None
+    ) -> PlatformRoleChange:
+        """
+        Makes another active User a `platform_admin`, effective at their next request.
+
+        The caller's own authority is read in the changing transaction, after the
+        role-change lock, so a caller revoked or disabled meanwhile is refused. The
+        grant is recorded in the platform audit log with the caller as actor, and
+        the reason; no operator name is recorded for a change made through Nest.
+        It grants no Project role, Platform, Slurm account, Provider approval,
+        HPC identity or service principal authority, and ends no session.
+
+        Returns:
+            [`authz.PlatformRoleChange`]: `changed` is `False` when they already
+            were one.
+
+        Raises:
+            [`authz.AccessDeniedError`]: `browser_only`,
+                `platform_admin_required`, or `self_role_change` when `user_id`
+                is the caller.
+            [`db.UserNotFoundError`]: If there is no such User.
+            [`db.UserNotActiveError`]: If the User is disabled.
+            `ValueError`: If the reason is missing, blank or too long.
+        """
+        return self._change_platform_admin(principal, user_id, grant=True, reason=reason)
+
+    def revoke_platform_admin(
+        self, principal: Principal, user_id: UUID | str, *, reason: str | None
+    ) -> PlatformRoleChange:
+        """
+        Removes another User's `platform_admin`, effective at their next request.
+
+        Their sessions are not ended: every privileged request reads the role
+        again, so the next one is refused. Revoking never reopens the one-time
+        bootstrap. Revoking a disabled User's dormant assignment is allowed.
+
+        Returns:
+            [`authz.PlatformRoleChange`]: `changed` is `False` when they were not one.
+
+        Raises:
+            [`authz.AccessDeniedError`]: As for
+                [`authz.AdminService.grant_platform_admin`].
+            [`authz.LastPlatformAdminError`]: If no other active `platform_admin`
+                would remain.
+            [`db.UserNotFoundError`]: If there is no such User.
+            `ValueError`: If the reason is missing, blank or too long.
+        """
+        return self._change_platform_admin(principal, user_id, grant=False, reason=reason)
+
+    def _change_platform_admin(
+        self, principal: Principal, user_id: UUID | str, *, grant: bool, reason: str | None
+    ) -> PlatformRoleChange:
+        uid = as_uuid(user_id, "user_id")
+        action = "admin.platform_role." + ("grant" if grant else "revoke")
+        details: dict[str, object] = {"role": "platform_admin"}
+        if principal.session_kind != "browser":
+            raise self._deny(principal, action, "browser_only", details=details)
+        refused: str | None = None
+        changed = False
+        row: dict[str, Any] | None = None
+        with (
+            self.database.connection() as conn,
+            transaction(self.database, conn, "change a platform role") as cursor,
+        ):
+            # First: every web role change waits here for the one in progress, so its
+            # authority check below sees that change committed.
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", (ROLE_CHANGE_LOCK,))
+            if not is_platform_admin(cursor, principal.user_id):
+                refused = "platform_admin_required"
+            elif uid == principal.user_id:
+                refused = "self_role_change"
+            if refused is None:
+                # The reason is checked only for an authorized caller, as elsewhere.
+                why = _reason(reason)
+                target = cursor.execute(
+                    "SELECT status FROM users WHERE id = %s FOR SHARE", (uid,)
+                ).fetchone()
+                if target is None:
+                    raise UserNotFoundError("No such User")
+                if grant:
+                    if target["status"] != "active":
+                        raise UserNotActiveError(
+                            "A disabled User cannot be granted a platform role"
+                        )
+                    changed = self.identities.grant_platform_role(
+                        uid, granted_by_user_id=principal.user_id, reason=why, conn=conn
+                    )
+                else:
+                    # The caller is one, so this holds by construction; checked anyway,
+                    # with every active administrator locked, so no change elsewhere
+                    # (the operator CLI included) can make it false before commit.
+                    admins = {a["user_id"] for a in cursor.execute(_ACTIVE_ADMINS_QUERY).fetchall()}
+                    if not admins - {uid}:
+                        raise LastPlatformAdminError(
+                            "At least one active platform administrator must remain"
+                        )
+                    changed = self.identities.revoke_platform_role(
+                        uid, revoked_by_user_id=principal.user_id, reason=why, conn=conn
+                    )
+                if changed:
+                    # The same change in the hash-chained security audit log, so the
+                    # User's activity shows it; the platform audit log row is the
+                    # trigger's (migration 0005), in this transaction too.
+                    with audit_context(cursor, actor_user_id=principal.user_id, reason=why):
+                        cursor.execute(
+                            "SELECT nest_security_audit(%s, p_target => %s, "
+                            "p_resource_type => 'platform_role', "
+                            "p_resource_id => 'platform_admin')",
+                            (action, uid),
+                        )
+                row = cursor.execute(
+                    f"SELECT {_USER_COLUMNS} FROM users u "
+                    "LEFT JOIN platform_role_assignments r ON r.user_id = u.id "
+                    "WHERE u.id = %s GROUP BY u.id",
+                    (uid,),
+                ).fetchone()
+        if refused is not None:
+            raise self._deny(principal, action, refused, details={**details, "target": str(uid)})
+        if changed:
+            logger.info(
+                "Platform role %s user_id=%s role=platform_admin actor_user_id=%s",
+                "granted" if grant else "revoked",
+                uid,
+                principal.user_id,
+            )
+        assert row is not None
+        return PlatformRoleChange(changed, self._user(row))
+
+    def platform_role_history(
+        self, principal: Principal, user_id: UUID | str, *, limit: int = 20
+    ) -> list[AuditEvent]:
+        """
+        The platform audit log's entries about a User, newest first: who granted or
+        revoked their platform role, when and why, whether through Nest (an actor
+        User) or the operator CLI (an operator name and database role).
+
+        Raises:
+            `LookupError`: If there is no such User.
+        """
+        uid = as_uuid(user_id, "user_id")
+        limit = _limit(limit)
+        with (
+            self._admin(principal, "admin.user.read", "read a User's role history") as conn,
+            transaction(self.database, conn, "read a User's role history") as cursor,
+        ):
+            if cursor.execute("SELECT 1 FROM users WHERE id = %s", (uid,)).fetchone() is None:
+                raise LookupError("No such User")
+        return audit_events(self.database, target_user_id=uid, limit=limit)
+
     @staticmethod
     def _user(row: dict[str, Any]) -> DirectoryUser:
         return DirectoryUser(
@@ -317,15 +625,58 @@ class AdminService:
         limit: int = 50,
         after: UUID | str | None = None,
         include_deleted: bool = False,
+        search: str | None = None,
     ) -> Page[Project]:
-        """Every Project, oldest first, whether or not the caller is a member."""
+        """
+        Every Project, oldest first, whether or not the caller is a member.
+        `search` keeps those whose name contains it (ignoring case) or whose ID
+        starts with it.
+
+        Raises:
+            `ValueError`: If `search` has no character other than spaces.
+        """
         limit = _limit(limit)
         self._read(principal, "admin.project.list", "list Projects")
+        term = _search(search, 1)
         rows = self.project_store.list_projects(
-            limit=limit + 1, after=after, include_deleted=include_deleted
+            limit=limit + 1, after=after, include_deleted=include_deleted, search=term
         )
         items = rows[:limit]
         return Page(items, str(items[-1].id) if len(rows) > limit else None)
+
+    def project_summaries(
+        self, principal: Principal, projects: Iterable[Project]
+    ) -> dict[UUID, ProjectSummary]:
+        """
+        The Owner and member count of each Project, read together in one query, for
+        a page of [`authz.AdminService.list_projects`].
+        """
+        by_id = {p.id: p for p in projects}
+        with (
+            self._admin(principal, "admin.project.list", "summarize Projects") as conn,
+            transaction(self.database, conn, "summarize Projects") as cursor,
+        ):
+            counts = {
+                row["project_id"]: row["n"]
+                for row in cursor.execute(
+                    "SELECT project_id, count(*) AS n FROM project_memberships "
+                    "WHERE project_id = ANY(%s) GROUP BY project_id",
+                    (list(by_id),),
+                ).fetchall()
+            }
+            owners = {
+                row["id"]: self._user(row)
+                for row in cursor.execute(
+                    f"SELECT {_USER_COLUMNS} FROM users u "
+                    "LEFT JOIN platform_role_assignments r ON r.user_id = u.id "
+                    "WHERE u.id = ANY(%s) GROUP BY u.id",
+                    (list({p.owner_user_id for p in by_id.values()}),),
+                ).fetchall()
+            }
+        return {
+            pid: ProjectSummary(owners.get(p.owner_user_id), counts.get(pid, 0))
+            for pid, p in by_id.items()
+        }
 
     def create_project(
         self,
@@ -370,7 +721,16 @@ class AdminService:
         for platform in platforms:
             links.extend(self.accounts.mapping(pid, platform.id).links)
         approvals = self.approvals.list_approvals(project_id=pid, limit=1000)
-        return ProjectAccess(project, platforms, links, approvals)
+        with transaction(self.database, None, "list a Project's members") as cursor:
+            rows = cursor.execute(
+                "SELECT m.user_id, u.display_name, u.email, m.role, m.created_at "
+                "FROM project_memberships m JOIN users u ON u.id = m.user_id "
+                "WHERE m.project_id = %s "
+                "ORDER BY m.role <> 'owner', m.created_at, m.user_id",
+                (pid,),
+            ).fetchall()
+        members = [ProjectMember(**row) for row in rows]
+        return ProjectAccess(project, platforms, links, approvals, members)
 
     # Platforms and Slurm accounts --------------------------------------------
 
@@ -566,14 +926,23 @@ class AdminService:
         event: str | None = None,
         project_id: UUID | str | None = None,
         actor_user_id: UUID | str | None = None,
+        target_user_id: UUID | str | None = None,
+        changes: bool = False,
     ) -> Page[SecurityAuditEvent]:
-        """The security audit log, newest first."""
+        """The security audit log, newest first; with `changes`, changes only (no reads)."""
         limit = _limit(limit)
         pid = as_uuid(project_id, "project_id") if project_id else None
         actor = as_uuid(actor_user_id, "actor_user_id") if actor_user_id else None
+        target = as_uuid(target_user_id, "target_user_id") if target_user_id else None
         self._read(principal, "admin.audit.read", "read the audit log")
         rows = self.audit.events(
-            limit=limit + 1, before_id=before_id, event=event, project_id=pid, actor_user_id=actor
+            limit=limit + 1,
+            before_id=before_id,
+            event=event,
+            project_id=pid,
+            actor_user_id=actor,
+            target_user_id=target,
+            changes=changes,
         )
         items = rows[:limit]
         return Page(items, str(items[-1].id) if len(rows) > limit else None)

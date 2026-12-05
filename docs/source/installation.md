@@ -5,10 +5,52 @@ it from the GitHub repository. The recommended way is to add it to a
 [uv](https://docs.astral.sh/uv/) project, which pins the exact commit in
 `uv.lock`.
 
+| You are | Install |
+| --- | --- |
+| A member of the [hosted Early Access pilot](early-access) | The pinned commit, [below](#install-for-the-hosted-early-access-pilot) |
+| A user of the Release deployment once `v0.1.0a5` is published | The release tag, see [Install with uv](#install-with-uv) |
+| A developer, or an operator of the Main deployment | The development build, see [Releases and `@main`](#releases-and-main) |
+| A user of a self-hosted Nest | The version your operator names |
+
+## Install for the hosted Early Access pilot
+
+Cerulean-hosted Nest's Release deployment runs commit
+`5aeb74acf464f80ad6da9433dfad79c9b64af486` (operator-confirmed on 2026-11-29; see
+[What is available today](early-access#what-is-available-today)). Install exactly
+that commit:
+
+```bash
+uv init --python 3.14 hello-nest   # only for a new project
+cd hello-nest
+uv add "nest @ git+https://github.com/cerulean-works/nest@5aeb74acf464f80ad6da9433dfad79c9b64af486"
+```
+
+```toml
+# pyproject.toml
+[tool.uv.sources]
+nest = { git = "https://github.com/cerulean-works/nest", rev = "5aeb74acf464f80ad6da9433dfad79c9b64af486" }
+```
+
+```toml
+# uv.lock
+[[package]]
+name = "nest"
+version = "0.1.0a5"
+source = { git = "https://github.com/cerulean-works/nest?rev=5aeb74acf464f80ad6da9433dfad79c9b64af486#5aeb74acf464f80ad6da9433dfad79c9b64af486" }
+```
+
+A full commit hash names exactly one tree, so `uv lock --upgrade-package nest`
+keeps the same commit. The package reports version `0.1.0a5`, like every commit of
+`main` since the version bump, so compare the commit, not the version string.
+Change the commit only when your operator announces that the Release deployment
+runs a new one. Then follow the [Quickstart](quickstart) from step 2.
+
 ## Install with uv
 
-These docs describe the release `v0.1.0a5`, the first pre-release that includes
-sign-in. **First check** that `v0.1.0a5` is listed on the
+These docs also describe the planned release `v0.1.0a5`, the first pre-release that
+includes sign-in. Until it is published, members of the hosted Early Access pilot
+install the [pinned commit](#install-for-the-hosted-early-access-pilot) instead.
+**First check** that `v0.1.0a5` is listed on the
 [Releases page](https://github.com/cerulean-works/nest/releases): until it is
 published there, it is only *planned*, the tag does not exist and the command
 below fails; see [Releases and `@main`](#releases-and-main) for what to install
@@ -52,13 +94,17 @@ or after the commit the Controller was deployed from (see
 
 ### Releases and `@main`
 
+**Early Access commit** (`5aeb74acf464f80ad6da9433dfad79c9b64af486`, see
+[above](#install-for-the-hosted-early-access-pilot)) is what members of the hosted
+Early Access pilot install while `v0.1.0a5` is not published.
+
 **Release `v0.1.0a5`** (above) is what an ordinary user of the Release deployment
 installs, once it is listed on the
 [Releases page](https://github.com/cerulean-works/nest/releases).
 
 **Development build (`@main`).** `main` always exists and gets every fix first,
 but it moves with every merge. It is for developers and operators of the Main
-deployment, and the only install while `v0.1.0a5` is not published:
+deployment. Do not use it with the hosted Early Access profile:
 
 ```bash
 uv add "nest @ git+https://github.com/cerulean-works/nest@main"
@@ -103,6 +149,9 @@ updates it.
 
 ## Update the SDK
 
+With the Early Access commit pin, update by changing the commit in
+`pyproject.toml` when your operator announces a new one (see
+[Install for the hosted Early Access pilot](#install-for-the-hosted-early-access-pilot)).
 With a release pin, update by changing the tag in `pyproject.toml` (see
 [Install with uv](#install-with-uv)). With the development build,
 `rev = "main"` names a branch, but `uv.lock` pins the commit that `main` pointed
@@ -152,6 +201,8 @@ updates the Controller or the HPC runtime.
 ## Next steps
 
 - [Quickstart](quickstart): log in, write `main.py` and run it.
+- [Hosted Early Access pilot](early-access): who can join, current limits and
+  troubleshooting.
 - [Run a local Controller](local-controller) to develop without a cluster or a
   sign-in.
 - Hosts running their own Controller also need the

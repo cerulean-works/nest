@@ -1,34 +1,31 @@
 # /// script
 # requires-python = ">=3.14"
-# dependencies = ["nest @ git+https://github.com/cerulean-works/nest@main"]
+# dependencies = ["nest @ git+https://github.com/cerulean-works/nest@5aeb74acf464f80ad6da9433dfad79c9b64af486"]
 # ///
 """
 The smallest program that runs a function on Cerulean-hosted Nest, with uv.
 
-Private path (over the Controller's Tailnet; available today, see
-docs/source/quickstart.md), in a terminal without settings from another
-connection:
-
-    unset NEST_PROFILE NEST_CONTROLLER_TLS_CA_FILE NEST_HOSTED_SESSION_ADDRESS NEST_PROJECT_ID
-    export NEST_AUTH_URL=https://nest.cerulean.works
-    export NEST_CONTROLLER_ADDRESS=nest-controller-release.tail8e5ba1.ts.net:50051
-    export NEST_CONTROLLER_TLS=false
-    uv run nest login
-    uv run examples/hosted_remote.py
-
-Hosted profile (public gateway, no Tailscale): production only, once H09 opens
-the public endpoint; the current staging pilot uses the operator's explicit
-staging settings instead (docs/source/hosted-connection.md):
+Hosted Early Access profile (public gateway with verified TLS, no Tailscale; see
+docs/source/quickstart.md and docs/source/early-access.md). The dependency above
+pins the commit the hosted Release deployment runs. In a terminal without
+settings from another connection:
 
     unset NEST_AUTH_URL NEST_CONTROLLER_ADDRESS NEST_CONTROLLER_TLS NEST_CONTROLLER_TLS_CA_FILE
-    unset NEST_HOSTED_SESSION_ADDRESS
+    unset NEST_HOSTED_SESSION_ADDRESS NEST_PROJECT_ID
     export NEST_PROFILE=hosted
-    uv run nest login            # or let the first call open the browser approval
     uv run examples/hosted_remote.py
+
+The first call opens the browser approval on a terminal; or sign in beforehand
+with `uv run nest login` from a uv project with the same pinned dependency (the
+Quickstart's `hello-nest`). The private Tailnet path, for existing private users
+and rollback, uses the settings in docs/source/hosted-connection.md#private-tailnet-path
+instead.
 
 No `NEST_PROJECT_ID` is needed when you may run in one Project only; see
 `nest projects current`. Prints 42 twice: once computed here, once on the HPC
-Platform. Submits one small Slurm job.
+Platform. Submits one small Slurm job; `.remote()` blocks until it finishes, and
+a client timeout does not cancel it, so do not blindly rerun a call that timed
+out.
 """
 
 import nest
