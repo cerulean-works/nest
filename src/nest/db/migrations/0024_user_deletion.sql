@@ -1,4 +1,4 @@
--- 0023: deleting a User through Nest (#139): a durable tombstone, not erasure.
+-- 0024: deleting a User through Nest (#139): a durable tombstone, not erasure.
 --
 -- Applied migrations are immutable: never edit this file. Change the schema by
 -- adding the next numbered file (see "Database migrations" in the docs).

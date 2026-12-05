@@ -851,7 +851,7 @@ class AdminService:
                 # Lock the User first: a concurrent sign-in, refresh, admission,
                 # membership or ownership transfer to them either committed before
                 # this lock, and is seen by the checks below (READ COMMITTED: each is
-                # a new statement), or waits and then finds them deleted (0023).
+                # a new statement), or waits and then finds them deleted (0024).
                 target = cursor.execute(
                     "SELECT status FROM users WHERE id = %s FOR UPDATE", (uid,)
                 ).fetchone()
@@ -881,7 +881,7 @@ class AdminService:
                         (uid,),
                     ).fetchone()
                     revoked = live["n"] if live else 0
-                    # The 0023 trigger records user.deleted in the security audit log,
+                    # The 0024 trigger records user.deleted in the security audit log,
                     # and the 0005 trigger each ended role in the platform audit log,
                     # both with the caller as actor and the reason, in this transaction.
                     with audit_context(cursor, actor_user_id=principal.user_id, reason=why):

@@ -212,7 +212,7 @@ class ProjectStore:
     @staticmethod
     def _refuse_deleted(cursor: psycopg.Cursor[dict[str, Any]], user_id: UUID) -> None:
         # A clear refusal for the usual case; a deletion racing this transaction is
-        # refused by the 0023 trigger instead, which share-locks the User.
+        # refused by the 0024 trigger instead, which share-locks the User.
         row = cursor.execute("SELECT status FROM users WHERE id = %s", (user_id,)).fetchone()
         if row is not None and row["status"] == "deleted":
             raise UserDeletedError("A deleted User cannot be given a membership")

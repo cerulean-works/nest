@@ -20,11 +20,13 @@ from ._logging import (
     request_context,
 )
 from .admission import (
+    REMOTE_APPLICATION_ERROR,
     AdmissionRefusedError,
     BuildSlot,
     DuplicateSubmissionError,
     RecoverySweeper,
     RegistryAdmission,
+    SubmissionFencedError,
     SubmissionRequest,
     completion,
     digest,
@@ -70,6 +72,8 @@ from .db import (
     sync_platforms,
     verify,
 )
+from .db.executions import request_digest
+from .detached import DetachedRunner, execution_status
 from .errors import (
     ERROR_KIND_METADATA,
     EXECUTION_AUTHORITY_METADATA,
@@ -238,6 +242,19 @@ class ClientGoneError(InfrastructureError):
     status = grpc.StatusCode.CANCELLED
 
 
+DETACHED_PREPARATIONS = 8
+"""Detached executions one Controller stages and submits at once (C03); a further
+`SubmitExecution` is refused with `RESOURCE_EXHAUSTED` before anything is registered."""
+
+
+class _ConcurrentRepeatError(Exception):
+    """A detached submission lost a same-key race; the winner's execution answers it."""
+
+
+class _BuildOutcomeUnknown(Exception):
+    """An environment build may still be running; its attempt is recorded `unknown`."""
+
+
 def _still_wanted(context) -> bool:
     """Whether the client still waits for this call: not cancelled, deadline not passed."""
     if not context.is_active():
@@ -271,6 +288,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         admission: RegistryAdmission | None = None,
         guard: RpcGuard | None = None,
         local_execution: bool = True,
+        detached: DetachedRunner | None = None,
     ):
         """
         Stores the optional Slurm backend and job store used by the RPC handlers.
@@ -295,6 +313,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 local executor may deserialize and run the call in this process
                 (`NEST_CONTROLLER_LOCAL_EXECUTION`). Without authentication it
                 always may, as before.
+            detached ([`detached.DetachedRunner`], *optional*): Prepares and
+                submits `SubmitExecution` calls (C03). Needs `admission`; without
+                it `SubmitExecution` is refused (`detached_unavailable`).
         """
         if admission is not None and access is None:
             raise ValueError("Registry-backed admission needs session authentication")
@@ -305,6 +326,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         self.admission = admission
         self.guard = guard
         self.local_execution = local_execution
+        self.detached = detached if admission is not None else None
 
     def _guarded(self, context, call):
         """Runs an access check, turning a database failure into `UNAVAILABLE`."""
@@ -533,6 +555,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 lambda: admission.admit(principal, project_id, request, execution_id=execution_id),
             )
         except AdmissionRefusedError as exc:
+            if request.detached and exc.reason == "attempt_in_flight":
+                # A concurrent first request with the same key won the attempt.
+                raise _ConcurrentRepeatError from None
             context.abort(exc.code, _status_details(f"{exc} [{exc.reason}]"))
         except AccessDeniedError as exc:
             _abort_denied(context, exc, "Platform")
@@ -565,29 +590,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         """`Execute` on Slurm through the Execution Registry."""
         admission_service = self.admission
         assert admission_service is not None
-        environment_digest = None
-        if request.HasField("environment"):
-            env = request.environment
-            environment_digest = "sha256:" + environment_id(env.pyproject_toml, env.uv_lock)
-        submission = SubmissionRequest(
-            "execution",
-            gpu=request.gpu,
-            cpu=request.cpu,
-            source_digest=digest(request.payload),
-            environment_digest=environment_digest,
-            **self._submission_metadata(context),
-        )
-        try:
-            slot = (
-                admission_service.environment_slot()
-                if request.HasField("environment")
-                else BuildSlot(None)
-            )
-        except AdmissionRefusedError as exc:
-            # Refused before admission: nothing is registered or reserved.
-            context.set_trailing_metadata(((ERROR_KIND_METADATA, exc.reason),))
-            context.abort(exc.code, _status_details(f"{exc} [{exc.reason}]"))
-            raise AssertionError("context.abort raises") from None
+        submission = self._execution_submission(request, context)
+        slot = self._environment_slot(context, request)
         try:
             try:
                 admission = self._admit(context, principal, attribution, submission, execution_id)
@@ -604,95 +608,165 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         finally:
             slot.release()
 
-    def _abandon_if_gone(self, context, admission_service, admission, step: str) -> None:
-        """
-        Before a side effect: when the client has gone, settles the attempt as a
-        known failure (releasing its reservation) and aborts; nothing more runs.
-        """
-        if _still_wanted(context):
-            return
-        error = ClientGoneError(
-            f"The call was cancelled or its deadline passed before {step}; nothing was submitted"
+    def _execution_submission(self, request, context, *, detached: bool = False):
+        """The [`admission.SubmissionRequest`] of an `Execute` or `SubmitExecution`."""
+        environment_digest = None
+        if request.HasField("environment"):
+            env = request.environment
+            environment_digest = "sha256:" + environment_id(env.pyproject_toml, env.uv_lock)
+        return SubmissionRequest(
+            "execution",
+            gpu=request.gpu,
+            cpu=request.cpu,
+            source_digest=digest(request.payload),
+            environment_digest=environment_digest,
+            detached=detached,
+            **self._submission_metadata(context),
         )
-        logger.warning(
-            "Execution abandoned before %s execution_id=%s", step, admission.execution_id
+
+    def _environment_slot(self, context, request) -> BuildSlot:
+        """An environment-build slot for a call with an environment, else a no-op."""
+        admission_service = self.admission
+        assert admission_service is not None
+        try:
+            return (
+                admission_service.environment_slot()
+                if request.HasField("environment")
+                else BuildSlot(None)
+            )
+        except AdmissionRefusedError as exc:
+            # Refused before admission: nothing is registered or reserved.
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, exc.reason),))
+            context.abort(exc.code, _status_details(f"{exc} [{exc.reason}]"))
+            raise AssertionError("context.abort raises") from None
+
+    def _prepare_and_submit(
+        self, request, admission_service, admission, slot, check
+    ) -> tuple[int, str, int]:
+        """
+        Prepares the environment, stages the payload and submits the worker for an
+        admitted attempt: the part `Execute` and `SubmitExecution` share.
+
+        `check(step)` runs before each side effect and may raise to stop (a blocking
+        call whose client has gone). Immediately before every `sbatch` the
+        attempt's durable fence is passed ([`admission.RegistryAdmission.fence`]),
+        so a cancellation or a restart recovery that got there first stops it.
+
+        Returns:
+            `tuple[int, str, int]`: The worker's Slurm job ID, its artifact
+                directory and the pinned worker protocol.
+
+        Raises:
+            [`admission.SubmissionFencedError`]: If a fence refused; nothing more
+                was submitted.
+            `_BuildOutcomeUnknown`: If the environment build may still be running;
+                the attempt is already recorded `unknown`.
+            [`errors.InfrastructureError`], `RuntimeError`, `ValueError`: Failures
+                before the worker's job ID arrived (submitted is still `False`).
+        """
+        backend = admission.backend
+
+        def before(step: str):
+            def hook() -> None:
+                check(step)
+                admission_service.fence(admission, step)
+
+            return hook
+
+        build = BuildProgress(before_submit=before("the environment build's sbatch"))
+        environment = None
+        if request.HasField("environment"):
+            env = request.environment
+            check("the environment build")
+            logger.info("Preparing Python environment")
+            try:
+                env_dir = backend.prepare_environment_bytes(
+                    pyproject_toml=env.pyproject_toml,
+                    uv_lock=env.uv_lock,
+                    progress=build,
+                    # The account and partition authorized and recorded for
+                    # this attempt, never the Profile's defaults.
+                    account=admission.account,
+                    partition=admission.partition,
+                )
+            except (InfrastructureError, RuntimeError, ValueError) as exc:
+                if build.may_be_running and not isinstance(exc, SlurmJobError):
+                    # The build job may still hold its allocation: keep the
+                    # reservation (unknown) rather than release it as failed.
+                    logger.exception("Environment build outcome unknown")
+                    admission_service.build_unknown(admission, exc, build.job_id)
+                    raise _BuildOutcomeUnknown(exc) from exc
+                raise
+            environment = env_dir.rsplit("/", 1)[-1]
+            logger.info("Environment ready environment_id=%s", environment)
+        # The build slot is only needed for the build itself.
+        slot.release()
+        check("staging the payload")
+        # Pinned before staging: decides the attempt's artifact directory and how
+        # its completion settles, whatever is deployed later.
+        protocol = admission_service.pin_worker_protocol(admission, backend)
+        job_id, job_dir = backend.submit_payload(
+            request.payload,
+            gpu=request.gpu,
+            cpu=request.cpu,
+            environment_id=environment,
+            execution_id=admission.execution_id,
+            account=admission.account,
+            partition=admission.partition,
+            time=admission.time,
+            bounded=admission.bounded,
+            # Staging takes time: check again right before the worker's sbatch.
+            before_submit=before("the worker's sbatch"),
+            # Its own directory: a retry under the same key never touches it.
+            attempt=(admission.attempt.attempt_number if protocol >= WORKER_PROTOCOL else None),
         )
-        admission_service.failed(admission, error, submitted=False)
-        _abort_infrastructure(context, error, execution_id=admission.execution_id)
+        logger.info("Worker submitted job_id=%s job_dir=%s", job_id, job_dir)
+        return job_id, job_dir, protocol
 
     def _run_registry_execution(self, request, context, admission_service, admission, slot):
-        backend = admission.backend
         submitted = False
 
-        def still_wanted(step: str):
-            def check() -> None:
-                if not _still_wanted(context):
-                    raise ClientGoneError(
-                        f"The call was cancelled or its deadline passed before {step}; "
-                        "nothing was submitted"
-                    )
-
-            return check
-
-        build = BuildProgress(before_submit=still_wanted("the environment build's sbatch"))
-        try:
-            environment = None
-            if request.HasField("environment"):
-                env = request.environment
-                self._abandon_if_gone(
-                    context, admission_service, admission, "the environment build"
+        def check(step: str) -> None:
+            if not _still_wanted(context):
+                logger.warning(
+                    "Execution abandoned before %s execution_id=%s", step, admission.execution_id
                 )
-                logger.info("Preparing Python environment")
-                try:
-                    env_dir = backend.prepare_environment_bytes(
-                        pyproject_toml=env.pyproject_toml,
-                        uv_lock=env.uv_lock,
-                        progress=build,
-                        # The account and partition authorized and recorded for
-                        # this attempt, never the Profile's defaults.
-                        account=admission.account,
-                        partition=admission.partition,
+                raise ClientGoneError(
+                    f"The call was cancelled or its deadline passed before {step}; "
+                    "nothing was submitted"
+                )
+
+        try:
+            try:
+                job_id, job_dir, protocol = self._prepare_and_submit(
+                    request, admission_service, admission, slot, check
+                )
+            except _BuildOutcomeUnknown as unknown:
+                exc = unknown.__cause__
+                if isinstance(exc, InfrastructureError):
+                    _abort_infrastructure(context, exc, execution_id=admission.execution_id)
+                context.abort(grpc.StatusCode.INTERNAL, _status_details(str(exc)))
+                raise AssertionError("context.abort raises") from None
+            except SubmissionFencedError as exc:
+                admission_service.settle_fenced(admission, exc)
+                context.set_trailing_metadata(
+                    (
+                        (ERROR_KIND_METADATA, "execution_cancelled" if exc.cancelled else "fenced"),
+                        (EXECUTION_ID_METADATA, admission.execution_id),
                     )
-                except (InfrastructureError, RuntimeError, ValueError) as exc:
-                    if build.may_be_running and not isinstance(exc, SlurmJobError):
-                        # The build job may still hold its allocation: keep the
-                        # reservation (unknown) rather than release it as failed.
-                        logger.exception("Environment build outcome unknown")
-                        admission_service.build_unknown(admission, exc, build.job_id)
-                        if isinstance(exc, InfrastructureError):
-                            _abort_infrastructure(context, exc, execution_id=admission.execution_id)
-                        context.abort(grpc.StatusCode.INTERNAL, _status_details(str(exc)))
-                    raise
-                environment = env_dir.rsplit("/", 1)[-1]
-                logger.info("Environment ready environment_id=%s", environment)
-            # The build slot is only needed for the build itself.
-            slot.release()
-            self._abandon_if_gone(context, admission_service, admission, "staging the payload")
-            # Pinned before staging: decides the attempt's artifact directory and how
-            # its completion settles, whatever is deployed later.
-            protocol = admission_service.pin_worker_protocol(admission, backend)
-            job_id, job_dir = backend.submit_payload(
-                request.payload,
-                gpu=request.gpu,
-                cpu=request.cpu,
-                environment_id=environment,
-                execution_id=admission.execution_id,
-                account=admission.account,
-                partition=admission.partition,
-                time=admission.time,
-                bounded=admission.bounded,
-                # Staging takes time: check again right before the worker's sbatch.
-                before_submit=still_wanted("the worker's sbatch"),
-                # Its own directory: a retry under the same key never touches it.
-                attempt=(admission.attempt.attempt_number if protocol >= WORKER_PROTOCOL else None),
-            )
+                )
+                context.abort(
+                    grpc.StatusCode.CANCELLED if exc.cancelled else grpc.StatusCode.ABORTED,
+                    _status_details(str(exc)),
+                )
+                raise AssertionError("context.abort raises") from None
             submitted = True
-            logger.info("Worker submitted job_id=%s job_dir=%s", job_id, job_dir)
             if not admission_service.submitted(admission, job_id):
                 self._abort_unrecorded(context, admission, job_id)
-            result_bytes = backend.wait_result(job_id, job_dir)
+            admission_service.after_submission(admission)
+            result_bytes = admission.backend.wait_result(job_id, job_dir)
             try:
-                remote = admission_service.read_outcome(backend, job_dir)
+                remote = admission_service.read_outcome(admission.backend, job_dir)
             except InfrastructureError as exc:
                 # The result is in hand and is returned, but whether the function
                 # raised is unknown: the attempt stays live for the settle sweep or a
@@ -720,6 +794,59 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             admission_service.failed(admission, exc, submitted=submitted)
             context.abort(grpc.StatusCode.INTERNAL, _status_details(str(exc)))
         raise AssertionError("context.abort raises")
+
+    def _abandon_if_gone(self, context, admission_service, admission, step: str) -> None:
+        """
+        Before a side effect: when the client has gone, settles the attempt as a
+        known failure (releasing its reservation) and aborts; nothing more runs.
+        """
+        if _still_wanted(context):
+            return
+        error = ClientGoneError(
+            f"The call was cancelled or its deadline passed before {step}; nothing was submitted"
+        )
+        logger.warning(
+            "Execution abandoned before %s execution_id=%s", step, admission.execution_id
+        )
+        admission_service.failed(admission, error, submitted=False)
+        _abort_infrastructure(context, error, execution_id=admission.execution_id)
+
+    def _run_detached(self, request, admission_service, admission, slot) -> None:
+        """
+        A detached execution's staging and `sbatch`, on a [`detached.DetachedRunner`]
+        thread. Every outcome is recorded on the attempt; nothing is raised.
+        """
+        try:
+            try:
+                job_id, _, _ = self._prepare_and_submit(
+                    request, admission_service, admission, slot, lambda step: None
+                )
+            except _BuildOutcomeUnknown:
+                return  # Recorded unknown; the build may still hold its allocation.
+            except SubmissionFencedError as exc:
+                admission_service.settle_fenced(admission, exc)
+                return
+            except InfrastructureError as exc:
+                logger.error(
+                    "Detached submission failed execution_id=%s kind=%s: %s",
+                    admission.execution_id,
+                    exc.kind,
+                    exc,
+                )
+                admission_service.failed(admission, exc, submitted=False)
+                return
+            except Exception as exc:
+                logger.exception(
+                    "Detached submission failed execution_id=%s", admission.execution_id
+                )
+                admission_service.failed(admission, exc, submitted=False)
+                return
+        finally:
+            slot.release()
+        if admission_service.submitted(admission, job_id):
+            admission_service.after_submission(admission)
+        # Otherwise the job ID is kept and recorded by the next recovery sweep; the
+        # attempt is never acknowledged, or resubmitted, without it.
 
     @staticmethod
     def _abort_unrecorded(context, admission, job_id: int) -> None:
@@ -766,6 +893,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             return execution_pb2.SubmitJobResponse(job_id=exc.attempt.slurm_job_id)
         self._abandon_if_gone(context, admission_service, admission, "sbatch")
         try:
+            admission_service.fence(admission, "sbatch")
             job_id = admission.backend.submit(
                 workdir=request.workdir,
                 script=request.script,
@@ -776,6 +904,18 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 time=admission.time,
                 script_args=tuple(request.script_args),
             )
+        except SubmissionFencedError as exc:
+            context.set_trailing_metadata(
+                (
+                    (ERROR_KIND_METADATA, "execution_cancelled" if exc.cancelled else "fenced"),
+                    (EXECUTION_ID_METADATA, admission.execution_id),
+                )
+            )
+            context.abort(
+                grpc.StatusCode.CANCELLED if exc.cancelled else grpc.StatusCode.ABORTED,
+                _status_details(str(exc)),
+            )
+            raise AssertionError("context.abort raises") from None
         except RemoteCommandError as exc:
             logger.exception("Batch job submission failed script=%s", request.script)
             admission_service.failed(admission, exc, submitted=False)
@@ -793,6 +933,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         logger.info("Batch job submitted job_id=%s", job_id)
         if not admission_service.submitted(admission, job_id):
             self._abort_unrecorded(context, admission, job_id)
+        admission_service.after_submission(admission)
         context.set_trailing_metadata(((EXECUTION_ID_METADATA, admission.execution_id),))
         return execution_pb2.SubmitJobResponse(job_id=job_id)
 
@@ -876,6 +1017,30 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             raise AssertionError("context.abort raises")
         return self.slurm_backend
 
+    @staticmethod
+    def _validate_execute(request, context) -> None:
+        """Refuses empty environment files and negative resource counts."""
+        if request.HasField("environment"):
+            env = request.environment
+
+            if not env.pyproject_toml or not env.uv_lock:
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    "Environment requires pyproject.toml and uv.lock",
+                )
+
+            logger.debug(
+                "Environment received pyproject_bytes=%s lock_bytes=%s",
+                len(env.pyproject_toml),
+                len(env.uv_lock),
+            )
+
+        if request.gpu < 0 or request.cpu < 0:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "Resource counts cannot be negative",
+            )
+
     @_logged_rpc
     def Execute(self, request, context):
         """
@@ -908,26 +1073,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         [`authz.ExecutionAccess`].
         """
         principal = self._authenticate(context, "Execute")
-        if request.HasField("environment"):
-            env = request.environment
-
-            if not env.pyproject_toml or not env.uv_lock:
-                context.abort(
-                    grpc.StatusCode.INVALID_ARGUMENT,
-                    "Environment requires pyproject.toml and uv.lock",
-                )
-
-            logger.debug(
-                "Environment received pyproject_bytes=%s lock_bytes=%s",
-                len(env.pyproject_toml),
-                len(env.uv_lock),
-            )
-
-        if request.gpu < 0 or request.cpu < 0:
-            context.abort(
-                grpc.StatusCode.INVALID_ARGUMENT,
-                "Resource counts cannot be negative",
-            )
+        self._validate_execute(request, context)
 
         mode = self.executor or load_executor()
         logger.info(
@@ -1267,6 +1413,428 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 for p in projects
             ],
             projects_required=True,
+        )
+
+    # Detached executions (C03/C04) ---------------------------------------------
+
+    def _require_registry(self, context, rpc: str) -> RegistryAdmission:
+        """The registry admission, or `FAILED_PRECONDITION` (`detached_unavailable`)."""
+        if self.admission is None or (self.executor or load_executor()) != "slurm":
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "detached_unavailable"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"{rpc} needs the Execution Registry (NEST_EXECUTOR=slurm and "
+                "NEST_EXECUTION_REGISTRY=required) [detached_unavailable]",
+            )
+            raise AssertionError("context.abort raises")
+        return self.admission
+
+    @staticmethod
+    def _execution_ref(request, context) -> str:
+        execution_id = request.execution_id
+        if not re.fullmatch(r"[0-9a-f]{32}", execution_id):
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "execution_id must be a Nest execution ID (32 lowercase hexadecimal characters)",
+            )
+        return execution_id
+
+    def _authorize_execution(
+        self, context, principal: Principal | None, action: Action, execution_id: str
+    ) -> dict:
+        """Checks `run.read` or `run.cancel` on an execution; returns its record."""
+        access, admission = self.access, self.admission
+        assert access is not None and admission is not None and principal is not None
+        record: dict | None = None
+
+        def check():
+            nonlocal record
+            record = admission.registry.execution_owner(execution_id)
+            access.authorize_execution(principal, action, record, execution_id)
+
+        try:
+            self._guarded(context, check)
+        except AccessDeniedError as exc:
+            _abort_denied(context, exc, "Execution")
+        assert record is not None
+        return record
+
+    def _latest(self, context, record: dict):
+        """The execution and its latest attempt, within the record's Project."""
+        admission = self.admission
+        assert admission is not None
+        project_id = record["project_id"]
+        execution_id = record["execution_id"]
+
+        def load():
+            execution = admission.registry.get(execution_id, project_id=project_id)
+            attempts = admission.registry.attempts(execution_id, project_id=project_id)
+            return execution, (attempts[-1] if attempts else None)
+
+        return self._guarded(context, load)
+
+    def _observed_status(self, context, record: dict) -> execution_pb2.ExecutionStatus:
+        """
+        The execution's state, refreshed from Slurm through this Controller's own
+        channel when its latest attempt has a live job this Controller may operate.
+        Missing evidence never settles anything: a failed query, or a job Slurm no
+        longer reports, leaves the recorded state with `evidence` `unavailable`.
+        """
+        admission = self.admission
+        assert admission is not None
+        execution, attempt = self._latest(context, record)
+        evidence = "recorded"
+        if (
+            attempt is not None
+            and attempt.status in ("submitted", "running")
+            and attempt.slurm_job_id is not None
+        ):
+            refusal = admission.operable(attempt)
+            if refusal is not None:
+                evidence = refusal
+            else:
+                try:
+                    state = admission.backend.status(attempt.slurm_job_id)
+                except InfrastructureError as exc:
+                    logger.warning(
+                        "Execution status not refreshed execution_id=%s job_id=%s kind=%s",
+                        attempt.execution_id,
+                        attempt.slurm_job_id,
+                        exc.kind,
+                    )
+                    evidence = "unavailable"
+                else:
+                    base = state.split()[0] if state else ""
+                    # A job Slurm no longer reports is not evidence of anything.
+                    evidence = "unavailable" if base in ("", "UNKNOWN") else "current"
+                    admission.observe(
+                        {
+                            "attempt_id": attempt.id,
+                            "execution_id": attempt.execution_id,
+                            "kind": execution.kind if execution else None,
+                            "status": attempt.status,
+                        },
+                        state,
+                    )
+                    execution, attempt = self._latest(context, record)
+        elif attempt is not None and attempt.status == "unknown":
+            evidence = admission.operable(attempt) or "recorded"
+        assert execution is not None
+        return execution_status(execution, attempt, evidence)
+
+    def _repeated_submission(self, context, principal, attribution, submission):
+        """
+        The current state of the execution this caller already registered under the
+        submission's idempotency key, or `None` when the key is new (or registered
+        no attempt yet). A different request under the key is `idempotency_conflict`.
+        """
+        admission = self.admission
+        assert admission is not None and principal is not None
+        key = submission.idempotency_key
+        assert key is not None
+        existing = self._guarded(
+            context,
+            lambda: admission.registry.find_by_key(
+                attribution["project_id"], principal.user_id, key
+            ),
+        )
+        if existing is None:
+            return None
+        if existing.request_digest != request_digest(
+            submission.kind, submission.requested_options()
+        ):
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "idempotency_conflict"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"{IDEMPOTENCY_METADATA} was already used for a different request in this "
+                "Project; nothing was submitted [idempotency_conflict]",
+            )
+        record = self._guarded(
+            context, lambda: admission.registry.execution_owner(existing.execution_id)
+        )
+        if record is None or record.get("attempt_id") is None:
+            return None  # Registered without an attempt: admission continues it.
+        logger.info("Detached submission repeated execution_id=%s", existing.execution_id)
+        context.set_trailing_metadata(((EXECUTION_ID_METADATA, existing.execution_id),))
+        return self._observed_status(context, record)
+
+    @_logged_rpc
+    def SubmitExecution(self, request, context):
+        """
+        Durably accepts a serialized call and returns its stable Nest execution ID
+        without waiting for it to run (C03).
+
+        Authorized and admitted exactly as a registry-backed `Execute` (the same
+        `run.submit`, Platform, account and authority resolution, admission limits
+        and atomic reservation, committed before anything irreversible). The reply
+        (`ACCEPTED`, state `PREPARING`) is sent once that is durable; the
+        environment build, staging and `sbatch` then run on this Controller's
+        [`detached.DetachedRunner`], whatever the client does next. Query the
+        execution with `GetExecution`, fetch its result with `GetExecutionResult`
+        and cancel it with `CancelExecution`.
+
+        The call needs `x-nest-idempotency-key` (`INVALID_ARGUMENT` otherwise). A
+        repeat with the same key and request answers the same execution in its
+        current state and never starts another attempt, so a retry after a lost
+        reply is safe; the same key with another request is refused
+        (`idempotency_conflict`). `FAILED_PRECONDITION` (`detached_unavailable`)
+        without the Execution Registry; `RESOURCE_EXHAUSTED`
+        (`limit_detached_preparations`) when every preparation slot is busy, with
+        nothing registered.
+        """
+        principal = self._authenticate(context, "SubmitExecution")
+        self._validate_execute(request, context)
+        admission_service = self._require_registry(context, "SubmitExecution")
+        self._require_slurm_backend(context)
+        runner = self.detached
+        if runner is None:
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "detached_unavailable"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "This Controller does not run detached executions [detached_unavailable]",
+            )
+            raise AssertionError("context.abort raises")
+        submission = self._execution_submission(request, context, detached=True)
+        if submission.idempotency_key is None:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"SubmitExecution needs {IDEMPOTENCY_METADATA}, so a retried call never "
+                "submits twice",
+            )
+        execution_id = new_execution_id()
+        attribution = self._authorize_submit(
+            context,
+            principal,
+            execution_id,
+            {
+                "rpc": "SubmitExecution",
+                "executor": "slurm",
+                "gpu": request.gpu,
+                "cpu": request.cpu,
+                "environment": request.HasField("environment"),
+            },
+        )
+        # A repeat of an accepted submission is answered before any capacity check:
+        # a busy Controller must never refuse a lost-reply retry as "not submitted".
+        repeated = self._repeated_submission(context, principal, attribution, submission)
+        if repeated is not None:
+            return repeated
+        if not runner.reserve():
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "limit_detached_preparations"),))
+            context.abort(
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                f"This Controller is already preparing {runner.capacity} detached executions; "
+                "nothing was submitted, retry shortly [limit_detached_preparations]",
+            )
+            raise AssertionError("context.abort raises")
+        handed_off = False
+        slot: BuildSlot | None = None
+        try:
+            slot = self._environment_slot(context, request)
+            try:
+                admission = self._admit(context, principal, attribution, submission, execution_id)
+            except DuplicateSubmissionError as exc:
+                repeated = exc.execution.execution_id
+                logger.info("Detached submission repeated execution_id=%s", repeated)
+                context.set_trailing_metadata(((EXECUTION_ID_METADATA, repeated),))
+                record = self._guarded(
+                    context, lambda: admission_service.registry.execution_owner(repeated)
+                )
+                return self._observed_status(context, record)
+            except _ConcurrentRepeatError:
+                repeated_status = self._repeated_submission(
+                    context, principal, attribution, submission
+                )
+                if repeated_status is None:  # pragma: no cover - the winner has an attempt
+                    context.abort(
+                        grpc.StatusCode.ABORTED,
+                        "The same submission is being admitted concurrently; retry with the "
+                        "same key [attempt_in_flight]",
+                    )
+                return repeated_status
+            build_slot = slot
+            try:
+                runner.run(
+                    lambda: self._run_detached(request, admission_service, admission, build_slot)
+                )
+            except RuntimeError as exc:
+                # Shutting down: nothing was staged, so this is a known failure.
+                admission_service.failed(
+                    admission,
+                    DatabaseUnavailableError(f"The Controller is stopping ({exc})"),
+                    submitted=False,
+                )
+                context.abort(
+                    grpc.StatusCode.UNAVAILABLE,
+                    "The Controller is stopping; nothing was submitted",
+                )
+            handed_off = True
+            logger.info("Detached execution accepted execution_id=%s", admission.execution_id)
+            context.set_trailing_metadata(((EXECUTION_ID_METADATA, admission.execution_id),))
+            return execution_status(admission.execution, admission.attempt, "recorded")
+        finally:
+            if not handed_off:
+                if slot is not None:
+                    slot.release()
+                runner.release()
+
+    @_logged_rpc
+    def GetExecution(self, request, context):
+        """
+        Returns an execution's lifecycle state from its per-attempt evidence (C04),
+        refreshed from Slurm through this Controller's own authorized channel when
+        its latest attempt has a live job. Needs `run.read` in the execution's
+        Project and the served Platform to be eligible for it; an execution the
+        caller may not see is `NOT_FOUND`.
+
+        Instead of `execution_id`, `idempotency_key` finds the execution the caller
+        submitted under that key in the `x-nest-project-id` Project, so a client
+        whose every `SubmitExecution` reply was lost recovers it (and never needs
+        to submit again under a new key).
+        """
+        principal = self._authenticate(context, "GetExecution")
+        admission = self._require_registry(context, "GetExecution")
+        if not request.execution_id and request.idempotency_key:
+            execution_id = self._execution_by_key(context, principal, admission, request)
+        else:
+            execution_id = self._execution_ref(request, context)
+        record = self._authorize_execution(context, principal, Action.RUN_READ, execution_id)
+        return self._observed_status(context, record)
+
+    def _execution_by_key(self, context, principal, admission, request) -> str:
+        """
+        The execution the caller submitted under `request.idempotency_key` in the
+        `x-nest-project-id` Project, for recovering a submission whose every reply
+        was lost. Another User's key, an unknown one, or one registered but never
+        admitted (no attempt) is `NOT_FOUND`.
+        """
+        key = request.idempotency_key
+        if not re.fullmatch(r"[\x21-\x7e]{1,200}", key):
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "idempotency_key must be 1 to 200 printable ASCII characters",
+            )
+        access = self.access
+        assert access is not None and principal is not None
+        try:
+            project_id = access.project_of(context.invocation_metadata())
+        except ProjectRequiredError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+            raise AssertionError("context.abort raises") from None
+        found = self._guarded(
+            context, lambda: admission.registry.find_by_key(project_id, principal.user_id, key)
+        )
+        record = (
+            self._guarded(context, lambda: admission.registry.execution_owner(found.execution_id))
+            if found is not None
+            else None
+        )
+        if found is None or record is None or record.get("attempt_id") is None:
+            # A key registered without an attempt was never admitted: nothing is
+            # reserved or prepared, so it is not reported as accepted. Submitting
+            # again under the key continues its admission.
+            context.abort(grpc.StatusCode.NOT_FOUND, "Execution not found")
+            raise AssertionError("context.abort raises")
+        return found.execution_id
+
+    @_logged_rpc
+    def GetExecutionResult(self, request, context):
+        """
+        Returns a finished execution's serialized result: the function's return
+        value, or the worker's remote error record when it raised (C03, matching
+        `Execute`). Never unpickled by the Controller.
+
+        Answered `FAILED_PRECONDITION` with `nest-error-kind`
+        `execution_not_finished` while the execution is live, and
+        `execution_failed`, `execution_cancelled` or `execution_unknown` when it
+        ended without a result. Authorized like `GetExecution`.
+        """
+        principal = self._authenticate(context, "GetExecutionResult")
+        admission = self._require_registry(context, "GetExecutionResult")
+        execution_id = self._execution_ref(request, context)
+        record = self._authorize_execution(context, principal, Action.RUN_READ, execution_id)
+        execution, attempt = self._latest(context, record)
+        assert execution is not None
+        state = execution_status(execution, attempt, "recorded")
+        has_result = attempt is not None and (
+            attempt.status == "succeeded"
+            or (attempt.status == "failed" and attempt.error_kind == REMOTE_APPLICATION_ERROR)
+        )
+        if not has_result or execution.kind != "execution":
+            kind = {
+                "FAILED": "execution_failed",
+                "CANCELLED": "execution_cancelled",
+                "UNKNOWN": "execution_unknown",
+                "SUCCEEDED": "execution_no_result",
+            }.get(state.state, "execution_not_finished")
+            context.set_trailing_metadata(
+                ((ERROR_KIND_METADATA, kind), (EXECUTION_ID_METADATA, execution_id))
+            )
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                _status_details(
+                    f"Execution {execution_id} is {state.state} and has no result to return"
+                    + (f" ({state.error_kind})" if state.error_kind else "")
+                    + f" [{kind}]"
+                ),
+            )
+        assert attempt is not None and attempt.slurm_job_id is not None
+        refusal = admission.operable(attempt)
+        if refusal is not None:
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, refusal),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"This Controller cannot read execution {execution_id}'s result through its "
+                f"own channel [{refusal}]",
+            )
+        job_dir = admission.artifact_dir(
+            admission.backend, execution_id, attempt.attempt_number, attempt.worker_protocol
+        )
+        try:
+            result = admission.backend.download_result(attempt.slurm_job_id, job_dir)
+        except InfrastructureError as exc:
+            logger.warning(
+                "Execution result not read execution_id=%s kind=%s", execution_id, exc.kind
+            )
+            _abort_infrastructure(context, exc, execution_id=execution_id)
+        context.set_trailing_metadata(((EXECUTION_ID_METADATA, execution_id),))
+        return execution_pb2.ExecuteResponse(result=result)
+
+    @_logged_rpc
+    def CancelExecution(self, request, context):
+        """
+        Cancels an execution (C04). Only its submitter may, with `run.cancel` in its
+        Project, while the served Platform is eligible; recorded in the audit log.
+
+        - Before any `sbatch`: `CANCELLED` at once; no Slurm job exists and the
+          reservation is released.
+        - Afterwards: `CANCEL_REQUESTED`. `scancel` is sent for the exact recorded
+          job (`signalled`), or, when it could not be sent now or no job ID has
+          arrived yet, by the recovery sweep. The execution stays live, keeping its
+          reservation, until Slurm reports a final state, recorded as reported. An
+          `UNKNOWN` submission keeps the request until it is reconciled.
+        - Nothing live: `ALREADY_FINAL`. A repeated cancellation changes nothing.
+        """
+        principal = self._authenticate(context, "CancelExecution")
+        admission = self._require_registry(context, "CancelExecution")
+        execution_id = self._execution_ref(request, context)
+        record = self._authorize_execution(context, principal, Action.RUN_CANCEL, execution_id)
+        assert principal is not None
+        result, signalled = self._guarded(
+            context, lambda: admission.cancel(principal, record["project_id"], execution_id)
+        )
+        outcome = {
+            "cancelled": "CANCELLED",
+            "requested": "CANCEL_REQUESTED",
+            "already_requested": "CANCEL_REQUESTED",
+        }.get(result.outcome, "ALREADY_FINAL")
+        evidence = "recorded"
+        if result.attempt is not None and result.outcome in ("requested", "already_requested"):
+            evidence = admission.operable(result.attempt) or "recorded"
+        return execution_pb2.CancelExecutionResponse(
+            outcome=outcome,
+            signalled=signalled,
+            execution=execution_status(result.execution, result.attempt, evidence),
         )
 
 
@@ -1671,6 +2239,7 @@ def main():
         else None
     )
 
+    detached = DetachedRunner(DETACHED_PREPARATIONS) if admission is not None else None
     execution_pb2_grpc.add_ExecutionServiceServicer_to_server(
         ExecutionService(
             slurm_backend,
@@ -1680,6 +2249,7 @@ def main():
             admission=admission,
             guard=guard,
             local_execution=config.rpc.local_execution,
+            detached=detached,
         ),
         server,
     )
@@ -1750,6 +2320,10 @@ def main():
         raise
     finally:
         server.stop(grace=0)
+        if detached is not None:
+            # Daemon threads: an execution still preparing is settled by restart
+            # recovery from its durable fence, never resubmitted.
+            detached.shutdown(wait=False)
         if sweeper is not None:
             sweeper.stop()
         if auth is not None:

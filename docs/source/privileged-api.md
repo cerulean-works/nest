@@ -166,7 +166,7 @@ for one User, newest first, whoever made them: each has `id`, `occurred_at`,
 
 `POST /api/admin/users/<user-id>/delete` deletes another User. It takes
 `{"reason": "..."}` and answers `200 {"changed": bool, "revoked_sessions": int,
-"user": {...}}`. Deletion is a final, audited tombstone (migration 0023), not
+"user": {...}}`. Deletion is a final, audited tombstone (migration 0024), not
 erasure. A repeated request answers `changed: false` and writes and records
 nothing.
 

@@ -4,7 +4,7 @@
   against a real PostgreSQL: who may delete, the conservative policy (no self
   deletion, never the last active administrator, never a required Owner or the
   last active org_admin), what is revoked, what is kept, audit attribution,
-  finality (0023) and the directory.
+  finality (0024) and the directory.
 - `DeletionConcurrencyTests`: a deletion racing role changes (#137), an ownership
   transfer and a session refresh, serialized deterministically.
 - `DeletionHTTPTests`: `/api/admin/users/<id>/deletion-impact` and `/delete` over
@@ -504,7 +504,7 @@ class DeletionConcurrencyTests(_DeletionBase):
             "UPDATE project_memberships SET role = 'owner' WHERE project_id = %s AND user_id = %s",
             (pid, bob),
         )
-        # The 0023 trigger share-locked bob's row, so the deletion waits for the commit.
+        # The 0024 trigger share-locked bob's row, so the deletion waits for the commit.
         deletion, d = self.in_background(lambda: self.delete(bob))
         self.wait_for_lock_waiters(1)
         self.assertTrue(deletion.is_alive())
@@ -550,34 +550,36 @@ class DeletionConcurrencyTests(_DeletionBase):
         )
 
     def test_a_deletion_waiting_behind_a_co_admins_step_down_is_refused(self):
-        """The opposite order: a co-admin's demotion holds the Organization's admin rows
-        (and share-locks their Users, as `OrganizationService._admins` does) when the
-        deletion starts. The deletion waits for it, then sees no other active admin."""
+        """The opposite order, through the real service: a co-admin's
+        `OrganizationService.change_role` is paused just after `_admins()` took its locks
+        when the deletion starts. The deletion waits for it, then sees no other active
+        admin. This fails if `_admins()` stops share-locking the Users it counts."""
         bob = self.user("bob")
         carol = self.user("carol")
         orgs = OrganizationService(self.db, self.projects.authorizer)
         org = orgs.create_organization(browser(bob), "Physics")
         orgs.add_member(browser(bob), org.id, carol, "org_admin")
-        demotion = connect(self.url)
-        self.addCleanup(demotion.close)
-        demotion.autocommit = False
-        demotion.execute(
-            "SELECT m.user_id FROM organization_memberships m "
-            "JOIN users u ON u.id = m.user_id AND u.status <> 'deleted' "
-            "WHERE m.organization_id = %s AND m.role = 'org_admin' "
-            "FOR UPDATE OF m FOR SHARE OF u",
-            (org.id,),
-        )
-        demotion.execute(
-            "UPDATE organization_memberships SET role = 'member' "
-            "WHERE organization_id = %s AND user_id = %s",
-            (org.id, carol),
-        )
-        deletion, d = self.in_background(lambda: self.delete(bob))
-        self.wait_for_lock_waiters(1)
-        self.assertTrue(deletion.is_alive())
-        demotion.commit()
-        deletion.join(30)
+        counted, release = threading.Event(), threading.Event()
+        original = OrganizationService._admins
+
+        def paused(cursor, oid):
+            admins = original(cursor, oid)
+            counted.set()  # its locks are held until change_role commits
+            release.wait(30)
+            return admins
+
+        with mock.patch.object(OrganizationService, "_admins", staticmethod(paused)):
+            demotion, m = self.in_background(
+                lambda: orgs.change_role(browser(carol), org.id, carol, "member")
+            )
+            self.assertTrue(counted.wait(30))
+            deletion, d = self.in_background(lambda: self.delete(bob))
+            self.wait_for_lock_waiters(1)
+            self.assertTrue(deletion.is_alive())
+            release.set()
+            demotion.join(30)
+            deletion.join(30)
+        self.assertNotIn("error", m)
         error = d.get("error")
         self.assertIsInstance(error, UserDeletionBlockedError)
         self.assertEqual(getattr(error, "reason", None), "last_org_admin")
@@ -604,7 +606,7 @@ class DeletionConcurrencyTests(_DeletionBase):
         )
         holder.commit()
         transfer.join(30)
-        # Its plain status read saw an active User; the 0023 trigger, waiting for the
+        # Its plain status read saw an active User; the 0024 trigger, waiting for the
         # deletion's lock, refused the promotion.
         self.assertIsInstance(t.get("error"), DatabaseError)
         self.assertIn("memberships_not_deleted_user", str(t.get("error")))

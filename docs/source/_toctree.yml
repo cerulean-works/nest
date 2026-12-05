@@ -21,6 +21,8 @@ guide:
         title: Run functions on GPUs
       - local: remote-errors
         title: Handle remote errors
+      - local: detached-executions
+        title: Submit detached executions and cancel them
       - local: project-selection
         title: Choose the Project your calls run in
       - local: cli-login
