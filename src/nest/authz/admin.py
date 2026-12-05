@@ -4,7 +4,7 @@ The privileged management API's service: platform administration through Nest (G
 [`authz.AdminService`] is the one enforcement point for operations only an active
 `platform_admin` may perform: the User directory, creating Projects with an
 explicit Owner, Platform grants, Slurm account links, Provider approvals and audit
-readback. Every call:
+readback, and granting or revoking `platform_admin` for another User. Every call:
 
 - needs a **browser** session (`browser_only` otherwise): no CLI scope grants
   platform administration;
@@ -14,6 +14,14 @@ readback. Every call:
   between check and change (`platform_admin_required` otherwise);
 - names the administrator as actor and requires a reason for every change, which
   the database's audit triggers record together with the PostgreSQL role.
+
+Granting and revoking `platform_admin` adds a narrower policy on top (see
+[`authz.AdminService.grant_platform_admin`]): never one's own role, never to a
+disabled or missing User, and never removing the last active administrator.
+Role changes through Nest serialize on one transaction-scoped lock, so
+concurrent opposite revocations end with one of them refused, never with no
+administrator; the operator CLI (`nest-db admin grant|revoke`) stays the recovery
+path and is not subject to this policy.
 
 Every refusal is recorded in the security audit log. Being a `platform_admin`
 grants no Project role, Platform, Slurm account, Provider approval or HPC
@@ -38,12 +46,20 @@ import psycopg
 
 from .._logging import get_logger
 from ..audit import AuditLog, SecurityAuditEvent
-from ..db._transaction import as_uuid, transaction
+from ..db._transaction import as_uuid, audit_context, transaction
 from ..db.accounts import ProjectAccountLink, SlurmAccount, SlurmAccountStore
 from ..db.approvals import ProviderApproval, ProviderApprovalStore, normalize_provider
+from ..db.bootstrap import AuditEvent, audit_events
 from ..db.connection import Database
+from ..db.identity import IdentityStore, UserNotActiveError
 from ..db.platforms import Platform, PlatformStore
-from ..db.projects import Project, ProjectNotFoundError, ProjectStore, like_pattern
+from ..db.projects import (
+    Project,
+    ProjectNotFoundError,
+    ProjectStore,
+    UserNotFoundError,
+    like_pattern,
+)
 from .policy import Decision, Principal
 from .service import (
     AccessDeniedError,
@@ -58,7 +74,9 @@ logger = get_logger("nest.authz.admin")
 __all__ = [
     "AdminService",
     "DirectoryUser",
+    "LastPlatformAdminError",
     "Page",
+    "PlatformRoleChange",
     "ProjectAccess",
     "ProjectMember",
     "ProjectSummary",
@@ -71,6 +89,21 @@ MAX_PAGE = 200
 
 MIN_SEARCH = 2
 """Fewest non-space characters a directory search (`q`) takes."""
+
+ROLE_CHANGE_LOCK = 0x6E657374_726F6C65  # "nestrole"
+"""The transaction-scoped advisory lock every platform role change through Nest takes
+first, before the caller's authority is read, so those changes run one at a time."""
+
+_ACTIVE_ADMINS_QUERY = (
+    "SELECT r.user_id FROM platform_role_assignments r "
+    "JOIN users u ON u.id = r.user_id AND u.status = 'active' "
+    "WHERE r.role = 'platform_admin' FOR UPDATE OF r FOR SHARE OF u"
+)
+
+
+class LastPlatformAdminError(Exception):
+    """The change would leave no active `platform_admin`. Nothing was changed."""
+
 
 _USER_COLUMNS = (
     "u.id, u.display_name, u.email, u.status, u.created_at, u.disabled_at, "
@@ -104,6 +137,22 @@ class DirectoryUser:
     created_at: datetime
     disabled_at: datetime | None
     platform_roles: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PlatformRoleChange:
+    """
+    The result of granting or revoking `platform_admin` through Nest.
+
+    Attributes:
+        changed (`bool`): `False` when the User already had (grant) or did not
+            have (revoke) the role: nothing was written or audited.
+        user (`DirectoryUser`): The User as stored after the change, read in the
+            same transaction.
+    """
+
+    changed: bool
+    user: DirectoryUser
 
 
 @dataclass(frozen=True)
@@ -270,6 +319,7 @@ class AdminService:
         self.accounts = SlurmAccountStore(database)
         self.approvals = ProviderApprovalStore(database)
         self.project_store = ProjectStore(database)
+        self.identities = IdentityStore(database)
 
     # Authorization -------------------------------------------------------------
 
@@ -403,6 +453,156 @@ class AdminService:
             # One query in the same transaction: each Project read with its membership.
             rows = self.project_store.user_memberships(uid, conn=conn)
         return [UserMembership(project, role, joined) for project, role, joined in rows]
+
+    def grant_platform_admin(
+        self, principal: Principal, user_id: UUID | str, *, reason: str | None
+    ) -> PlatformRoleChange:
+        """
+        Makes another active User a `platform_admin`, effective at their next request.
+
+        The caller's own authority is read in the changing transaction, after the
+        role-change lock, so a caller revoked or disabled meanwhile is refused. The
+        grant is recorded in the platform audit log with the caller as actor, and
+        the reason; no operator name is recorded for a change made through Nest.
+        It grants no Project role, Platform, Slurm account, Provider approval,
+        HPC identity or service principal authority, and ends no session.
+
+        Returns:
+            [`authz.PlatformRoleChange`]: `changed` is `False` when they already
+            were one.
+
+        Raises:
+            [`authz.AccessDeniedError`]: `browser_only`,
+                `platform_admin_required`, or `self_role_change` when `user_id`
+                is the caller.
+            [`db.UserNotFoundError`]: If there is no such User.
+            [`db.UserNotActiveError`]: If the User is disabled.
+            `ValueError`: If the reason is missing, blank or too long.
+        """
+        return self._change_platform_admin(principal, user_id, grant=True, reason=reason)
+
+    def revoke_platform_admin(
+        self, principal: Principal, user_id: UUID | str, *, reason: str | None
+    ) -> PlatformRoleChange:
+        """
+        Removes another User's `platform_admin`, effective at their next request.
+
+        Their sessions are not ended: every privileged request reads the role
+        again, so the next one is refused. Revoking never reopens the one-time
+        bootstrap. Revoking a disabled User's dormant assignment is allowed.
+
+        Returns:
+            [`authz.PlatformRoleChange`]: `changed` is `False` when they were not one.
+
+        Raises:
+            [`authz.AccessDeniedError`]: As for
+                [`authz.AdminService.grant_platform_admin`].
+            [`authz.LastPlatformAdminError`]: If no other active `platform_admin`
+                would remain.
+            [`db.UserNotFoundError`]: If there is no such User.
+            `ValueError`: If the reason is missing, blank or too long.
+        """
+        return self._change_platform_admin(principal, user_id, grant=False, reason=reason)
+
+    def _change_platform_admin(
+        self, principal: Principal, user_id: UUID | str, *, grant: bool, reason: str | None
+    ) -> PlatformRoleChange:
+        uid = as_uuid(user_id, "user_id")
+        action = "admin.platform_role." + ("grant" if grant else "revoke")
+        details: dict[str, object] = {"role": "platform_admin"}
+        if principal.session_kind != "browser":
+            raise self._deny(principal, action, "browser_only", details=details)
+        refused: str | None = None
+        changed = False
+        row: dict[str, Any] | None = None
+        with (
+            self.database.connection() as conn,
+            transaction(self.database, conn, "change a platform role") as cursor,
+        ):
+            # First: every web role change waits here for the one in progress, so its
+            # authority check below sees that change committed.
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", (ROLE_CHANGE_LOCK,))
+            if not is_platform_admin(cursor, principal.user_id):
+                refused = "platform_admin_required"
+            elif uid == principal.user_id:
+                refused = "self_role_change"
+            if refused is None:
+                # The reason is checked only for an authorized caller, as elsewhere.
+                why = _reason(reason)
+                target = cursor.execute(
+                    "SELECT status FROM users WHERE id = %s FOR SHARE", (uid,)
+                ).fetchone()
+                if target is None:
+                    raise UserNotFoundError("No such User")
+                if grant:
+                    if target["status"] != "active":
+                        raise UserNotActiveError(
+                            "A disabled User cannot be granted a platform role"
+                        )
+                    changed = self.identities.grant_platform_role(
+                        uid, granted_by_user_id=principal.user_id, reason=why, conn=conn
+                    )
+                else:
+                    # The caller is one, so this holds by construction; checked anyway,
+                    # with every active administrator locked, so no change elsewhere
+                    # (the operator CLI included) can make it false before commit.
+                    admins = {a["user_id"] for a in cursor.execute(_ACTIVE_ADMINS_QUERY).fetchall()}
+                    if not admins - {uid}:
+                        raise LastPlatformAdminError(
+                            "At least one active platform administrator must remain"
+                        )
+                    changed = self.identities.revoke_platform_role(
+                        uid, revoked_by_user_id=principal.user_id, reason=why, conn=conn
+                    )
+                if changed:
+                    # The same change in the hash-chained security audit log, so the
+                    # User's activity shows it; the platform audit log row is the
+                    # trigger's (migration 0005), in this transaction too.
+                    with audit_context(cursor, actor_user_id=principal.user_id, reason=why):
+                        cursor.execute(
+                            "SELECT nest_security_audit(%s, p_target => %s, "
+                            "p_resource_type => 'platform_role', "
+                            "p_resource_id => 'platform_admin')",
+                            (action, uid),
+                        )
+                row = cursor.execute(
+                    f"SELECT {_USER_COLUMNS} FROM users u "
+                    "LEFT JOIN platform_role_assignments r ON r.user_id = u.id "
+                    "WHERE u.id = %s GROUP BY u.id",
+                    (uid,),
+                ).fetchone()
+        if refused is not None:
+            raise self._deny(principal, action, refused, details={**details, "target": str(uid)})
+        if changed:
+            logger.info(
+                "Platform role %s user_id=%s role=platform_admin actor_user_id=%s",
+                "granted" if grant else "revoked",
+                uid,
+                principal.user_id,
+            )
+        assert row is not None
+        return PlatformRoleChange(changed, self._user(row))
+
+    def platform_role_history(
+        self, principal: Principal, user_id: UUID | str, *, limit: int = 20
+    ) -> list[AuditEvent]:
+        """
+        The platform audit log's entries about a User, newest first: who granted or
+        revoked their platform role, when and why, whether through Nest (an actor
+        User) or the operator CLI (an operator name and database role).
+
+        Raises:
+            `LookupError`: If there is no such User.
+        """
+        uid = as_uuid(user_id, "user_id")
+        limit = _limit(limit)
+        with (
+            self._admin(principal, "admin.user.read", "read a User's role history") as conn,
+            transaction(self.database, conn, "read a User's role history") as cursor,
+        ):
+            if cursor.execute("SELECT 1 FROM users WHERE id = %s", (uid,)).fetchone() is None:
+                raise LookupError("No such User")
+        return audit_events(self.database, target_user_id=uid, limit=limit)
 
     @staticmethod
     def _user(row: dict[str, Any]) -> DirectoryUser:

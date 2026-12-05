@@ -76,7 +76,7 @@
 		{ id: 'name', label: 'Name', fill: true },
 		{ id: 'email', label: 'Email', from: 'sm' },
 		{ id: 'status', label: 'Status' },
-		{ id: 'roles', label: 'Platform role', from: 'md' },
+		{ id: 'roles', label: 'Service role', from: 'sm' },
 		{ id: 'joined', label: 'Joined', align: 'end', from: 'lg' }
 	];
 </script>
@@ -111,7 +111,11 @@
 				{:else if id === 'status'}
 					<Status tone={u.status === 'active' ? 'ok' : 'bad'}>{title(u.status)}</Status>
 				{:else if id === 'roles'}
-					{u.platform_roles.includes('platform_admin') ? 'Administrator' : '—'}
+					{#if u.platform_roles.includes('platform_admin')}
+						<Status tone={u.status === 'active' ? 'info' : 'plain'}>Platform admin</Status>
+					{:else}
+						<span class="text-muted-foreground">—</span>
+					{/if}
 				{:else}
 					<span class="text-muted-foreground">{day(u.created_at)}</span>
 				{/if}

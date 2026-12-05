@@ -87,6 +87,7 @@ from ..authz import (
     AdminService,
     ExecutionAccess,
     InvitationService,
+    LastPlatformAdminError,
     Organization,
     OrganizationMembership,
     OrganizationRuleError,
@@ -1679,6 +1680,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.GONE, {"error": "invitation_unavailable", "reason": exc.reason})
         except OwnerRuleError:
             self._json(HTTPStatus.CONFLICT, {"error": "owner_rule"})
+        except LastPlatformAdminError:
+            self._json(HTTPStatus.CONFLICT, {"error": "last_platform_admin"})
+        except UserNotActiveError:
+            self._json(HTTPStatus.CONFLICT, {"error": "user_not_active"})
         except OrganizationRuleError as exc:
             self._json(HTTPStatus.CONFLICT, {"error": "organization_rule", "reason": exc.reason})
         except LookupError:

@@ -13,6 +13,9 @@ export const ERRORS: Record<string, string> = {
 	email_mismatch: 'This invitation was sent to a different email address.',
 	invitation_unavailable: 'This invitation is no longer available.',
 	owner_rule: 'The Owner’s membership can’t be changed this way.',
+	last_platform_admin:
+		'Nest needs at least one active platform administrator, so this one can’t be removed.',
+	user_not_active: 'This person is disabled. Only active users can become platform administrators.',
 	invalid_request: 'A value is missing or not valid. Check the form and try again.',
 	cross_origin: 'The request was refused because it didn’t come from this Console.',
 	unavailable: 'Nest is unavailable. Try again later.',
@@ -31,7 +34,9 @@ export const REASONS: Record<string, string> = {
 	invalid_role: 'Choose Admin, Member or Viewer.',
 	browser_only: 'This needs a browser session.',
 	not_a_member: 'You aren’t a member.',
-	platform_admin_required: 'Only platform administrators can do this.'
+	platform_admin_required: 'Only platform administrators can do this.',
+	self_role_change:
+		'You can’t change your own platform role here. Another administrator, or the operator, can.'
 };
 
 /** What a Project still needs to run work on this Controller, for its members. */
