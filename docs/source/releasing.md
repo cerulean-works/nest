@@ -28,8 +28,10 @@ initiative.
 
 **Consequence for users:** the [Quickstart](quickstart) and
 [Install Nest](installation) install the release `v0.1.0a5`, once it is listed on
-the Releases page. Until then the only install is the development build from
-`main`, labeled as such. The existing tags predate session authentication: an SDK
+the Releases page. Until then, members of the hosted Early Access pilot install
+the historical Early Access commit `5aeb74a` (no `.submit()`), and developers the
+development build from `main`, labeled as such. Rechecked on 2026-12-05: the
+newest tag is still `v0.1.0a4`. The existing tags predate session authentication: an SDK
 installed from `v0.1.0a4` has no `nest` command and sends no session, so an
 authenticated Controller refuses its calls with `UNAUTHENTICATED`.
 
@@ -122,7 +124,13 @@ order below follows from that.
      README, landing page, [Hosted Early Access pilot](early-access) and
      `examples/hosted_remote.py` install until a tag is published), replaced by
      the release pin once the Release deployment runs the tag, keeping the
-     `NEST_PROFILE=hosted` opt-in until H09 makes the profile the default;
+     `NEST_PROFILE=hosted` opt-in until H09 makes the profile the default. That
+     pin is historical (operator-confirmed on 2026-11-29) and has no `.submit()`.
+     A replacement commit pin before the tag needs recorded evidence of the
+     Release deployment's actual Controller revision and image, applied
+     migrations and HPC runtime, and a check that the new SDK commit works with
+     them, including `.submit()` if the docs offer it. The Console bundle, the
+     `release` branch head and `main` are not that evidence;
    - the Console's install command (`nest.auth.console.INSTALL_COMMAND`), which a
      Release deployment must serve as the release pin (see the gates below);
    - this page's *Current state* table.
@@ -153,10 +161,13 @@ all of these:
 - production TLS and the gateway at `grpc.nest.cerulean.works:443` are verified
   against system roots;
 - a clean client with **no `NEST_*` settings and no Tailnet** passes on the
-  production endpoint: the Release Console shows the install command for the
-  `v0.1.0a5` tag, then `nest login` at the new origin, automatic selection of the
-  sole eligible Project, `42` locally and remotely, the matching audit records,
-  and no unauthorized work;
+  production endpoint **before the tag**, with the SDK installed from the exact
+  candidate commit (`@<candidate SHA>`, since the tag does not exist yet): `nest
+  login` at the new origin, automatic selection of the sole eligible Project, `42`
+  locally and remotely, the matching audit records, and no unauthorized work. The
+  Release Console's *Connect* command is checked as text: it names the `v0.1.0a5`
+  tag (`NEST_CONSOLE_INSTALL_REF=v0.1.0a5`). Installing from the tag itself is
+  verified **after** the tag, in step 7; no tag is pushed merely to run this check;
 - H09 is explicitly approved (#90), including the reviewed switch of
   `nest.config.HOSTED_PROFILE_DEFAULT`;
 - the release docs are re-checked after #96, so that the tagged Quickstart,
@@ -167,9 +178,11 @@ all of these:
   `examples/hosted_remote.py` no longer offers `@main` to Release users;
 - the Console's install command (`nest.auth.console.INSTALL_COMMAND`, served by
   `GET /api/connect`) pins the `v0.1.0a5` tag on the Release deployment and
-  `@main` on the Main deployment. One constant cannot be right for both, so this needs a
-  deployment-configured or version-derived ref, a code change tracked in #96 or
-  #118;
+  `@main` on the Main deployment. The deployment setting `NEST_CONSOLE_INSTALL_REF`
+  (default `main`, #96) provides this; the operator records the running value of
+  each deployment read-only. It accepts only `main` or a tag, so before the tag
+  the Release Console cannot show the Early Access commit, and users follow the
+  Quickstart;
 - Main and Release run as independent deployments on the shared host (#118),
   reviewed and verified by the operator: distinct edge gateway aliases and
   Traefik router, service and transport names, separate routes and certificates
@@ -188,10 +201,13 @@ all of these:
 
 7. **Verifies the published release:** the tag's docs version exists and its
    Install page shows the pinned command for this tag; a fresh
-   `uv add "nest @ git+https://github.com/cerulean-works/nest@<tag>"` installs
-   the package version that matches the tag, and `uv run nest --help` works; the runtime image tag points
-   at the reviewed digest; and the operator confirms the deployed checkout SHA, a
-   healthy Controller and a migration success.
+   `uv add "nest @ git+https://github.com/cerulean-works/nest@<tag>"` resolves in
+   `uv.lock` to the commit verified before the tag, installs the package version
+   that matches the tag, and `uv run nest --help` works; the same install from a
+   clean client completes the hosted run checked before the tag; the runtime image
+   tag points at the reviewed digest; and the operator confirms the deployed
+   checkout SHA, a healthy Controller and a migration success. A failure here is
+   fixed forward (step 8), not by moving the tag.
 8. **Fixes forward, never by moving the tag.** If the tagged docs or release are
    wrong, publish a corrected follow-up tag through the same steps; published tags
    and image tags are not rewritten.

@@ -117,7 +117,10 @@ The policy is deliberately narrower than the operator CLI:
   with the administrator as `actor_user_id`, the target, the reason, the time and
   the database role, and no operator name, together with an
   `admin.platform_role.grant` or `.revoke` entry in the security audit log.
-  Refusals are recorded in the security audit log. A duplicate request (granting
+  Authorization refusals (`browser_only`, `platform_admin_required`,
+  `self_role_change`) are recorded in the security audit log with outcome
+  `denied`. A `400`, `404` or `409` answer (bad reason, unknown or disabled User,
+  last platform administrator) changes nothing and is not recorded. A duplicate request (granting
   to an administrator, removing from someone who isn't one) changes and records
   nothing and answers `changed: false`.
 
@@ -137,8 +140,9 @@ confirmation reads the current impact before anything changes:
 - pending invitations and HPC bindings
 
 It lists what deletion changes and what it keeps, and stays disabled while
-anything blocks it. To confirm, you type the person's email address (or their
-name) and give a reason.
+anything blocks it. To confirm, you type the person's email address (their name
+if they have none, otherwise their ID; case does not matter) and give a reason,
+which starts empty. Deletion is final.
 
 Deletion is final and keeps history. The person is signed out everywhere and can
 never sign in again with the same Google account. That account still resolves to

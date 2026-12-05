@@ -4,14 +4,16 @@ Cerulean-hosted Nest's canonical origin is `https://nest.cerulean.works`. It
 serves the Web Console, browser sign-in, CLI approval, invitation links and
 `nest login`, and is served by the **Release** deployment. SDK calls to Release go
 to `grpc.nest.cerulean.works:443` over verified TLS, or on the Tailnet to
-Release's own node. The earlier origin, `https://auth.nest.cerulean.works`,
-belongs to the **Main** (development and staging) deployment. Main has its own
-database.
+Release's own node. The **Main** (development and staging) deployment has its
+own origin, `https://main.nest.cerulean.works`, and its own database. The earlier
+origin, `https://auth.nest.cerulean.works`, is **retired** (see
+[Retired: `auth.nest.cerulean.works`](#retired-authnestceruleanworks)).
 
-This page covers three things:
+This page covers four things:
 
 - the two deployments and which sessions reach which Controller;
-- how Main keeps or moves its own origin;
+- the retirement of `auth.nest.cerulean.works`, and what users do about it;
+- the Google OAuth client the two deployments share for now;
 - the generic same-deployment move (`NEST_AUTH_LEGACY_ORIGINS`) for any Nest,
   including a self-hosted one.
 
@@ -23,10 +25,13 @@ itself.
 
 | | Release | Main |
 | --- | --- | --- |
-| Sign-in origin | `https://nest.cerulean.works` (`nest.config.HOSTED_AUTH_URL`) | `https://auth.nest.cerulean.works` today; `https://main.nest.cerulean.works` after its move (#118) |
+| Sign-in origin | `https://nest.cerulean.works` (`nest.config.HOSTED_AUTH_URL`) | `https://main.nest.cerulean.works` (`nest.config.MAIN_AUTH_URL`). Before that, Main signed in at `https://auth.nest.cerulean.works`, now retired |
 | Database | Its own (fresh) | Its own; holds every session, invitation and Project created at `auth.nest.cerulean.works` |
 | Tailnet (plaintext gRPC inside the Tailnet) | `nest-controller-release.tail8e5ba1.ts.net:50051` | `nest-controller.tail8e5ba1.ts.net:50051` |
-| Public gRPC (verified TLS) | `grpc.nest.cerulean.works:443` (the hosted profile) | `grpc.main.nest.cerulean.works:443` |
+| Public gRPC (verified TLS) | `grpc.nest.cerulean.works:443` (the hosted profile) | `grpc.main.nest.cerulean.works:443`. The operator reported adding it and removing the earlier `grpc.staging.nest.cerulean.works` (2026-12-06); not yet independently verified |
+
+These are the canonical targets the SDK knows, not a live check. Verify the
+current DNS, certificate and route of a name before relying on it.
 
 The SDK binds each origin's session to its own deployment's Controllers only
 (`nest.config.HOSTED_DEPLOYMENTS`):
@@ -49,7 +54,7 @@ The SDK binds each origin's session to its own deployment's Controllers only
 | --- | --- |
 | `NEST_AUTH_URL=https://nest.cerulean.works`, `NEST_CONTROLLER_ADDRESS=nest-controller-release.tail8e5ba1.ts.net:50051`, `NEST_CONTROLLER_TLS=false` | Release, private path (verified end to end) |
 | `NEST_PROFILE=hosted`, or nothing once H09 switches the default | Release, public gateway |
-| `NEST_AUTH_URL=https://auth.nest.cerulean.works`, `NEST_CONTROLLER_ADDRESS=nest-controller.tail8e5ba1.ts.net:50051`, `NEST_CONTROLLER_TLS=false` | Main, private path |
+| `NEST_AUTH_URL=https://main.nest.cerulean.works`, `NEST_CONTROLLER_ADDRESS=nest-controller.tail8e5ba1.ts.net:50051`, `NEST_CONTROLLER_TLS=false` | Main, private path |
 | `NEST_AUTH_URL=https://main.nest.cerulean.works`, `NEST_CONTROLLER_ADDRESS=grpc.main.nest.cerulean.works:443`, `NEST_CONTROLLER_TLS=true` | Main, public gateway |
 | Release's origin with Main's node or gateway, or Main's origin with Release's | Configuration error, before any credential is read |
 
@@ -57,16 +62,11 @@ The SDK binds each origin's session to its own deployment's Controllers only
 
 - **Release users** sign in at `https://nest.cerulean.works`. That is the CLI's
   default, so they need no `NEST_AUTH_URL`.
-- **Sessions, invitations and Projects created at `auth.nest.cerulean.works`
-  are Main's.** They are not moved to Release, and an old invitation link opens
-  Main's invitation. Release users are onboarded on Release: accounts there are
-  created at first sign-in, then invited to Release Projects.
-- **Main developers** keep `NEST_AUTH_URL=https://auth.nest.cerulean.works` (or
-  Main's new origin once it moves) with Main's node or gateway. `nest login`
-  prints a notice that this is not Cerulean-hosted Nest's canonical origin.
-- **Older CLIs and SDKs** (`v0.1.0a4` and earlier) default to
-  `auth.nest.cerulean.works`, so they reach Main. To use Release, upgrade, or set
-  `NEST_AUTH_URL=https://nest.cerulean.works`, and sign in again.
+- **Main developers** set `NEST_AUTH_URL=https://main.nest.cerulean.works` with
+  Main's node or gateway, and sign in again there.
+- **`auth.nest.cerulean.works` no longer signs anyone in.** Sessions, invitation
+  links and bookmarks from it do not carry over; see
+  [below](#retired-authnestceruleanworks).
 
 ## Operator checks for Release
 
@@ -96,18 +96,72 @@ Release's `NEST_AUTH_LEGACY_ORIGINS`.** Its sessions, invitations and CLI tokens
 live in Main's database. On Release they would be refused or, worse, appear to
 belong to different accounts.
 
-## Main keeps or moves its origin
+## Retired: `auth.nest.cerulean.works`
 
-Main has two options. Record the choice in #118:
+`https://auth.nest.cerulean.works` was the first sign-in origin of Cerulean-hosted
+Nest, and later the Main deployment's. On 2026-12-06 the maintainer **retired** it
+instead of keeping it as a legacy origin of Main (#96, #118, #152). It is not
+restored as a redirect, and it is never routed to Release. The earlier plan,
+answering it on Main with `303` redirects and `410` refusals through
+`NEST_AUTH_LEGACY_ORIGINS`, is superseded for this host.
 
-- **Keep `auth.nest.cerulean.works`.** Nothing changes for Main: its callback,
-  Domain, `NEST_GOOGLE_REDIRECT_URL` and `NEST_PUBLIC_URL` stay as they are.
-- **Move to `https://main.nest.cerulean.works`, its own name.** Follow the generic
-  sequence below **on Main**, with `OLD=https://auth.nest.cerulean.works` and
-  `NEW=https://main.nest.cerulean.works`. Both names reach Main and Main's
-  database, so old links, older CLIs and existing sessions keep working there
-  through `NEST_AUTH_LEGACY_ORIGINS=https://auth.nest.cerulean.works`. Developers
-  sign in again at the new origin, because sessions are never moved.
+What this means:
+
+- **Sign in again.** Release users sign in at `https://nest.cerulean.works`, the
+  CLI's default, so they need no `NEST_AUTH_URL`. Main developers sign in at
+  `https://main.nest.cerulean.works`. Unset or change any
+  `NEST_AUTH_URL=https://auth.nest.cerulean.works` left in a shell profile or
+  `.env` file.
+- **Nothing is moved.** Sessions, invitations and Projects created there stay in
+  Main's database. They are never moved to Release. An old invitation link or
+  bookmark on the retired host no longer opens; ask for a new invitation on the
+  deployment you use.
+- **Stored sessions stay bound.** The SDK still knows the retired origin
+  (`nest.config.LEGACY_HOSTED_AUTH_URLS`) only so that a session stored for it is
+  sent nowhere but Main's Controllers, and the hosted profile refuses it with a
+  re-login hint. `nest login --url https://auth.nest.cerulean.works` prints a
+  notice to sign in at the current origin instead. Delete a leftover session with
+  `uv run nest logout --url https://auth.nest.cerulean.works --local`.
+- **Older CLIs and SDKs** (`v0.1.0a4` and earlier) default to the retired origin
+  and cannot sign in there. Upgrade to the SDK your operator names.
+- **Self-hosted Nest is unaffected.** `NEST_AUTH_LEGACY_ORIGINS` and the
+  [same-deployment move](#move-a-deployments-own-origin-same-database) below stay
+  supported for any deployment that keeps an earlier origin on purpose.
+
+The operator records evidence that the retired host serves no sign-in and does
+not reach Release. The 2026-12-05 public acceptance probe observed `404` from
+the bare host; that is a historical observation, not a live check (#90).
+
+## Shared Google OAuth client
+
+Main and Release currently use **one** Google OAuth client. The maintainer accepted
+this as a temporary choice on 2026-12-06; no OAuth registration or secret changes
+with this documentation. What stays separate:
+
+- **Callback URIs.** The client lists each deployment's own exact callback
+  (`https://nest.cerulean.works/auth/google/callback` and
+  `https://main.nest.cerulean.works/auth/google/callback`), and each Controller's
+  `NEST_GOOGLE_REDIRECT_URL` names only its own. The retired host's callback has no
+  listener and is a candidate for removal from the client.
+- **Sessions and accounts.** Each deployment verifies the Google ID token itself
+  and keeps its sessions, CLI tokens and accounts in its own database. Cookies are
+  host-only. A Google sign-in at one origin creates no session at the other.
+
+What is shared, and the risk the maintainer accepted:
+
+- **One client secret.** Both deployments hold the same secret. Rotating it, or
+  revoking it after a leak from either deployment, affects both at once, so a
+  rotation is a coordinated change of both environments and a redeploy of both.
+- **One consent screen and one client ID.** Google shows the same application name
+  for both, and quotas, verification status and client-level settings apply to
+  both. A user cannot tell the deployments apart from Google's consent screen;
+  the origin in the address bar does that.
+- **No authorization effect.** Signing in with the shared client grants nothing on
+  either deployment: Project membership, Provider approval, Platform grants and
+  execution authority are each deployment's own.
+
+Separate clients per deployment remain the target; when that changes, it is an
+operator change with its own rotation runbook.
 
 ## Move a deployment's own origin (same database)
 
@@ -176,9 +230,10 @@ Security properties that are unchanged:
 
    Revoke leftover sessions early with `nest-db sessions revoke` if required.
 
-For Cerulean's Main, the SDK already binds both `auth.nest.cerulean.works` and
-`main.nest.cerulean.works` to Main's Controllers, so no SDK change is needed for
-that move.
+For Cerulean's Main, the SDK binds both `main.nest.cerulean.works` and the retired
+`auth.nest.cerulean.works` to Main's Controllers. Main did **not** use this
+sequence: its earlier origin was retired instead (see
+[above](#retired-authnestceruleanworks)).
 
 ### Rollback
 
@@ -229,6 +284,8 @@ Find a User ID with `nest-db admin find-user --email ADDRESS`.
 
 A self-hosted Nest keeps one same-origin listener. Set `NEST_GOOGLE_REDIRECT_URL`
 to your origin, and `NEST_AUTH_URL` (or `nest login --url`) on clients. To move to
-a new origin, follow the same sequence with your own hostnames. A self-hosted
-Nest's sessions are never sent to Cerulean-hosted Controllers, and the reverse
-is also true.
+a new origin, follow the same sequence with your own hostnames. Cerulean-hosted
+sessions are never sent to a self-hosted Controller. A self-hosted session is sent
+only to the Controller you configure: the SDK does not check where a self-hosted
+origin's session goes, so do not point `NEST_CONTROLLER_ADDRESS` at a Controller
+you do not trust with it.

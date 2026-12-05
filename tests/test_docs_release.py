@@ -25,7 +25,8 @@ WORKER_SCRIPT = ROOT / "scripts" / "worker.sbatch"
 RELEASES_PAGE = "https://github.com/cerulean-works/nest/releases"
 TAG_INSTALL = re.compile(r"cerulean-works/nest(?:\.git)?@(v\d[\w.]*)")
 COMMIT_INSTALL = re.compile(r"cerulean-works/nest(?:\.git)?@([0-9a-f]{40})\b")
-# The commit the hosted Release deployment runs (operator-confirmed 2026-11-29, #133).
+# The Early Access commit: operator-confirmed on the Release deployment on 2026-11-29
+# (#133). Historical evidence; it is replaced only from R0 evidence (#112, #152).
 EARLY_ACCESS_PIN = "5aeb74acf464f80ad6da9433dfad79c9b64af486"
 PIN_INSTALL = f'uv add "nest @ git+https://github.com/cerulean-works/nest@{EARLY_ACCESS_PIN}"'
 
@@ -308,11 +309,47 @@ class ReleaseGateTests(unittest.TestCase):
             with self.subTest(gate=gate):
                 self.assertIn(gate, gates)
 
-    def test_draft_notes_document_the_legacy_origin(self):
-        legacy = section(self.notes(), "## Legacy sign-in origin")
-        self.assertIn("auth.nest.cerulean.works", legacy)
-        self.assertIn("nest login", legacy)
-        self.assertIn("invitation", legacy)
+    def test_draft_notes_document_the_retired_origin(self):
+        retired = section(self.notes(), "## Retired sign-in origin")
+        self.assertIn("auth.nest.cerulean.works", retired)
+        self.assertIn("retired", retired)
+        self.assertIn("nest login", retired)
+        self.assertIn("invitation", retired)
+        self.assertIn("NEST_AUTH_LEGACY_ORIGINS", retired)  # self-hosted support kept
+        self.assertNotIn("If Main moves", retired)
+
+    def test_draft_notes_name_the_candidate_schema_head(self):
+        # #152: the notes must not lag the migration chain of the candidate.
+        migrations = sorted((ROOT / "src" / "nest" / "db" / "migrations").glob("[0-9]*.sql"))
+        head = migrations[-1].stem
+        notes = self.notes()
+        (facts,) = [
+            line for line in notes.splitlines() if "Minimum Controller database schema" in line
+        ]
+        self.assertIn(f"`{head}`", facts)
+        number = head.split("_", 1)[0]
+        self.assertIn(f"schema `{number}`", notes)
+
+    def test_the_tag_gate_is_not_circular(self):
+        # #152 (G4): the candidate is checked before the tag from its commit, and the
+        # immutable tag install only after it; no tag is pushed merely to test.
+        gates = section(self.notes(), "## Release status: BLOCKED")
+        (g4,) = [line for line in gates.splitlines() if line.startswith("| G4 |")]
+        self.assertIn("@<candidate SHA>", g4)
+        self.assertIn("only after the tag", g4)
+        checklist = section(RELEASING.read_text(), "## Release-prep checklist")
+        self.assertIn("@<candidate SHA>", checklist)
+        self.assertIn("**after** the tag, in step 7", checklist)
+
+    def test_the_early_access_pin_is_labeled_with_its_limits(self):
+        # #152 (F3): the historical pin lacks `.submit()`; say so wherever it is
+        # explained, and keep the deployed-revision evidence gap visible.
+        for page in (README, DOCS / "installation.md", DOCS / "early-access.md", QUICKSTART):
+            with self.subTest(page=page.name):
+                text = page.read_text()
+                self.assertIn(".submit()", text)
+                self.assertIn("2026-11-29", text)
+        self.assertIn("no `.submit()`", (DOCS / "detached-executions.md").read_text())
 
     def test_draft_notes_do_not_exclude_h09_from_the_release(self):
         notes = self.notes()

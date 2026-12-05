@@ -1234,3 +1234,34 @@ class DeploymentFileTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PerEnvironmentInstallDocsTests(unittest.TestCase):
+    """#152: the documented per-deployment unit copies name their environment
+    everywhere, so Main and Release never share state, cache or series labels."""
+
+    def test_documented_copies_rename_every_path_and_add_the_environment(self):
+        text = (ROOT / "docs" / "source" / "monitoring.md").read_text()
+        part = text[text.index("### One set per deployment") :]
+        found = re.search(r"```bash\n(.*?)```", part, re.DOTALL)
+        assert found is not None
+        script = found.group(1)
+        loop = script[script.index("for unit in") : script.index("done") + len("done")]
+        source = ROOT / "deploy" / "monitoring" / "systemd"
+        with tempfile.TemporaryDirectory() as out:
+            loop = (
+                loop.replace("/opt/nest-monitor/deploy/monitoring/systemd", str(source))
+                .replace("/etc/systemd/system", out)
+                .replace("sudo ", "")
+            )
+            subprocess.run(["bash", "-euc", f"env=release\n{loop}"], check=True)
+            for unit in ("nest-monitor", "nest-monitor-probe"):
+                with self.subTest(unit=unit):
+                    copy = Path(out, f"{unit}-release.service").read_text()
+                    self.assertTrue(Path(out, f"{unit}-release.timer").is_file())
+                    self.assertIn("/etc/nest-monitor/nest-monitor-release.env", copy)
+                    self.assertIn(f"StateDirectory={unit}-release\n", copy)
+                    self.assertIn(
+                        f"--state-dir /var/lib/{unit}-release --environment release", copy
+                    )
+                    self.assertIsNone(re.search(rf"/var/(lib|cache)/{unit}(?![-\w])", copy), copy)

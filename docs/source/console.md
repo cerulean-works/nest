@@ -54,7 +54,8 @@ picks a new Project's Owner by searching. IDs appear only where they help suppor
 small, with a copy button.
 
 These are left out on purpose: renaming, transferring or deleting a Project (use
-the CLI or the API), changing a User's status (operator CLI), changing your own
+the CLI or the API), disabling or re-enabling a User (operator CLI; deleting a User is in
+**Admin > Users**), changing your own
 platform role (another administrator, or `nest-db admin`), and Organizations. **Executions, usage, results, budgets and HPC
 account binding** (G01, G02b, Mode B) are later milestones: the Console has no
 navigation entry, count or placeholder data for them.
@@ -206,7 +207,8 @@ confirmation that reads the current impact first:
 
 It says what changes now and what is kept. Deleting someone who still owns a
 Project, or who is an Organization's only active admin, is refused until that
-changes. Confirming needs their email address typed out and a reason. Cancel
+changes. Confirming needs their email address typed out (their name if they have
+none, otherwise their ID; case does not matter) and a reason. Cancel
 changes nothing. A deleted user's page shows a **Deleted user** notice and keeps
 their Projects and activity as records. Deleted users are hidden from the Users
 directory and from people pickers, and listed under **Deleted** on the Users page.
