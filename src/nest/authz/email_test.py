@@ -96,7 +96,10 @@ class EmailDisabledError(Exception):
 
 
 class EmailTestConflictError(Exception):
-    """The `request_id` was already used for another recipient; nothing was queued."""
+    """
+    The `request_id` was already used, for another recipient or for a message that
+    has since been deleted by the retention policy; nothing was queued.
+    """
 
 
 class EmailTestLimitError(Exception):

@@ -100,7 +100,7 @@ class Shots(Base):
             self.shot("03-connect")
             self.goto(f"#/projects/{pid}/invitations", "Email invitations")
             self.shot("04b-project-invitations")
-            self.goto("#/admin/new", "Create a Project")
+            self.goto("#/projects/new", "New project")
             self.shot("06b-admin-create")
         if NEW:
             self.page.goto(f"{self.base}/console#/projects/{pid}")

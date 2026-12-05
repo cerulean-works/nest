@@ -150,6 +150,25 @@
 
 		<div class={SECTION}>
 			<h2 class="flex-1 text-xs font-medium text-muted-foreground">Projects</h2>
+			{#if shell.admin}
+				<!-- Platform administrators only, as the server allows. It shows while the section is
+				     hovered or focused, as Linear's do, and always where nothing can hover. -->
+				<Button
+					variant="ghost"
+					size="icon-xs"
+					class={[
+						'text-muted-foreground group-focus-within/section:opacity-100 group-hover/section:opacity-100 hover:bg-sidebar-accent',
+						!drawer && 'opacity-0 pointer-coarse:opacity-100',
+						route === '/projects/new' && 'bg-nest-wash opacity-100'
+					]}
+					href={resolve('/projects/new')}
+					aria-label="New project"
+					aria-current={current(route === '/projects/new')}
+					{@attach hint('New project')}
+				>
+					<PlusIcon />
+				</Button>
+			{/if}
 		</div>
 		<!-- One column no wider than the sidebar, so a long name truncates instead of widening every row. -->
 		<ul class="grid grid-cols-1 gap-px">
@@ -185,23 +204,8 @@
 		{/if}
 
 		{#if shell.admin}
-			<!-- Its action shows while the section is hovered or focused, as Linear's do. -->
 			<div class={SECTION}>
 				<h2 class="flex-1 text-xs font-medium text-muted-foreground">Platform</h2>
-				<Button
-					variant="ghost"
-					size="icon-xs"
-					class={[
-						'text-muted-foreground opacity-0 group-focus-within/section:opacity-100 group-hover/section:opacity-100 hover:bg-sidebar-accent',
-						route === '/admin/new' && 'bg-nest-wash opacity-100'
-					]}
-					href={resolve('/admin/new')}
-					aria-label="Create a Project"
-					aria-current={current(route === '/admin/new')}
-					{@attach hint('Create a Project')}
-				>
-					<PlusIcon />
-				</Button>
 			</div>
 			<div class="grid gap-px">
 				<a

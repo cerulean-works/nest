@@ -91,7 +91,7 @@
 
 <Page title="All projects" trail={[{ label: 'Platform', href: resolve('/admin') }]}>
 	{#snippet actions()}
-		<Button size="sm" href={resolve('/admin/new')}><PlusIcon /> New project</Button>
+		<Button size="sm" href={resolve('/projects/new')}><PlusIcon /> New project</Button>
 	{/snippet}
 	{#if listing}
 		<p class="mb-4 max-w-[40rem] text-[13px] text-muted-foreground">
@@ -136,7 +136,7 @@
 				{#if applied}
 					No project matches “{applied}”.
 				{:else}
-					No projects yet. <a class="text-link hover:underline" href={resolve('/admin/new')}
+					No projects yet. <a class="text-link hover:underline" href={resolve('/projects/new')}
 						>Create the first one</a
 					>.
 				{/if}

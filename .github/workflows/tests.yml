@@ -2,15 +2,15 @@ name: Tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
     tags: ["v*"]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
 
 permissions: {}
 
 # A new commit on a pull request cancels that pull request's superseded run. Pushes to
-# main and tags get a group of their own (the run ID), so they are never cancelled.
+# main or dev and tags get a group of their own (the run ID), so they are never cancelled.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
