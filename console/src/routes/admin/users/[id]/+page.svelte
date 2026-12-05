@@ -1,5 +1,9 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import { page } from '$app/state';
+	import type { Shell } from '#lib/api.ts';
+	import PlatformRoleDialog from '#lib/components/admin/PlatformRoleDialog.svelte';
+	import { Button } from '#lib/components/ui/button/index.js';
 	import ActivityList from '#lib/components/admin/ActivityList.svelte';
 	import { nameOf, statusOf } from '#lib/components/admin/admin.ts';
 	import CopyButton from '#lib/components/CopyButton.svelte';
@@ -7,12 +11,42 @@
 	import Page from '#lib/components/Page.svelte';
 	import Section from '#lib/components/Section.svelte';
 	import Status from '#lib/components/Status.svelte';
-	import { day, title } from '#lib/messages.ts';
+	import { day, title, when } from '#lib/messages.ts';
+	import type { RoleEvent } from '#lib/types.ts';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
 
 	const user = $derived(data.user);
+	const isAdmin = $derived(!!user?.platform_roles.includes('platform_admin'));
+	const active = $derived(user?.status === 'active');
+	/** Whose page this is: one's own role is left to another administrator, or the operator. */
+	const self = $derived((page.data.shell as Shell | null)?.session.user_id === user?.id);
+	let dialog = $state<'grant' | 'revoke' | null>(null);
+	let dialogOpen = $state(false);
+	function ask(action: 'grant' | 'revoke') {
+		dialog = action;
+		dialogOpen = true;
+	}
+
+	const ROLE_COLUMNS: Column[] = [
+		{ id: 'when', label: 'When' },
+		{ id: 'event', label: 'Change', fill: true },
+		{ id: 'by', label: 'By', from: 'sm' },
+		{ id: 'reason', label: 'Reason', from: 'md' }
+	];
+	const roleBy = (e: RoleEvent) =>
+		e.actor_user_id
+			? (data.names?.[e.actor_user_id] ?? 'Unknown user')
+			: e.actor_operator
+				? `${e.actor_operator} (operator)`
+				: 'Nest';
+	const roleChange = (e: RoleEvent) =>
+		e.event === 'platform_role_granted'
+			? 'Made platform administrator'
+			: e.event === 'platform_role_revoked'
+				? 'Platform administrator role removed'
+				: e.event;
 
 	const COLUMNS: Column[] = [
 		{ id: 'name', label: 'Project', fill: true },
@@ -47,11 +81,15 @@
 				</dd>
 			</div>
 			<div class={FACT}>
-				<dt class="text-muted-foreground">Platform role</dt>
-				<dd>
-					{user.platform_roles.includes('platform_admin')
-						? 'Platform administrator'
-						: 'None (a regular user)'}
+				<dt class="text-muted-foreground">Service role</dt>
+				<dd data-testid="service-role">
+					{#if isAdmin && active}
+						<Status tone="info">Platform administrator</Status>
+					{:else if isAdmin}
+						<Status tone="plain">Platform administrator (inactive while disabled)</Status>
+					{:else}
+						None (a regular user)
+					{/if}
 				</dd>
 			</div>
 			<div class={FACT}>
@@ -68,6 +106,61 @@
 		</dl>
 
 		<div class="mt-9">
+			<Section
+				id="service-role-h"
+				title="Service role"
+				lead="Platform administrators manage this whole Nest. This is separate from Project roles and grants no compute access."
+			>
+				{#snippet action()}
+					{#if !self}
+						{#if isAdmin}
+							<Button size="sm" variant="outline" onclick={() => ask('revoke')}
+								>Remove administrator</Button
+							>
+						{:else if active}
+							<Button size="sm" variant="outline" onclick={() => ask('grant')}
+								>Make administrator</Button
+							>
+						{/if}
+					{/if}
+				{/snippet}
+				<p class="mb-3 text-[13px] text-muted-foreground" data-testid="service-role-note">
+					{#if self}
+						This is you. You can’t change your own service role here; another platform administrator
+						can, or the operator with <code class="font-mono text-[12px]">nest-db admin</code>.
+					{:else if !active && !isAdmin}
+						Disabled users can’t be made platform administrators.
+					{:else if isAdmin}
+						{nameOf(user)} is a platform administrator. Their Projects and compute access are listed separately
+						below.
+					{:else}
+						{nameOf(user)} is a regular user.
+					{/if}
+				</p>
+				{#if data.roleEvents}
+					<DataTable
+						columns={ROLE_COLUMNS}
+						rows={data.roleEvents}
+						key={(e) => String(e.id)}
+						label="Service role history"
+					>
+						{#snippet cell(e, id)}
+							{#if id === 'when'}
+								<span class="text-muted-foreground tabular-nums">{when(e.occurred_at)}</span>
+							{:else if id === 'event'}
+								{roleChange(e)}
+							{:else if id === 'by'}
+								{roleBy(e)}
+							{:else}
+								<span class="text-muted-foreground">{e.reason || '—'}</span>
+							{/if}
+						{/snippet}
+						{#snippet empty()}No service role changes recorded.{/snippet}
+					</DataTable>
+				{:else}
+					<p class="text-[13px] text-muted-foreground">The role history couldn’t be read.</p>
+				{/if}
+			</Section>
 			<Section
 				id="projects-h"
 				title="Projects"
@@ -114,4 +207,7 @@
 			</Section>
 		</div>
 	</Page>
+	{#if dialog}
+		<PlatformRoleDialog bind:open={dialogOpen} {user} action={dialog} />
+	{/if}
 {/if}
