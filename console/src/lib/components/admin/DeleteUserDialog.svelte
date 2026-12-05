@@ -131,7 +131,9 @@
 				</li>
 				<li>No Project is deleted or given a new Owner.</li>
 			</ul>
-			<p class="text-muted-foreground">Deletion can’t be undone from the Console.</p>
+			<p class="text-muted-foreground">
+				Deletion is final: it can’t be undone, by you or anyone else.
+			</p>
 		</div>
 		{#if !blocked}
 			<div class="grid gap-1.5">

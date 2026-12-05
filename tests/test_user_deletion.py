@@ -26,6 +26,7 @@ from test_privileged_api import OPS, _Base, browser
 
 from nest.authz import (
     LastPlatformAdminError,
+    OrganizationRuleError,
     OrganizationService,
     Principal,
     UserDeletionBlockedError,
@@ -299,6 +300,37 @@ class DeletionServiceTests(_DeletionBase):
         self.identities.set_user_status(carol, "active")
         self.assertTrue(self.delete(bob).changed)
 
+    def test_the_remaining_admin_cannot_step_down_after_a_deletion(self):
+        """The deleted admin's kept org_admin row never counts as an admin that remains."""
+        bob = self.user("bob")
+        carol = self.user("carol")
+        dave = self.user("dave")
+        orgs = OrganizationService(self.db, self.projects.authorizer)
+        org = orgs.create_organization(browser(bob), "Physics")
+        orgs.add_member(browser(bob), org.id, carol, "org_admin")
+        orgs.add_member(browser(carol), org.id, dave, "member")
+        self.delete(bob)
+        for name, step_down in (
+            ("demote", lambda: orgs.change_role(browser(carol), org.id, carol, "member")),
+            ("leave", lambda: orgs.remove_member(browser(carol), org.id, carol)),
+        ):
+            with self.subTest(name), self.assertRaises(OrganizationRuleError) as caught:
+                step_down()
+            self.assertEqual(caught.exception.reason, "last_org_admin")
+        # The deleted admin's row can still be cleaned up, and a new admin added.
+        orgs.change_role(browser(carol), org.id, bob, "member")
+        orgs.remove_member(browser(carol), org.id, bob)
+        orgs.change_role(browser(carol), org.id, dave, "org_admin")
+        orgs.change_role(browser(carol), org.id, carol, "member")
+        self.assertEqual(
+            self.sql(
+                "SELECT user_id FROM organization_memberships "
+                "WHERE organization_id = %s AND role = 'org_admin'",
+                org.id,
+            ),
+            [(dave,)],
+        )
+
     def test_the_last_active_administrator_is_never_removed(self):
         """The caller is always another active administrator, so this holds by
         construction; the explicit check is exercised by pretending the caller passed."""
@@ -481,6 +513,41 @@ class DeletionConcurrencyTests(_DeletionBase):
         self.assertIsInstance(d.get("error"), UserDeletionBlockedError)
         self.assertEqual(self.status(bob), "active")
         self.assertEqual(self.store.role_of(pid, bob), "owner")
+
+    def test_an_admin_stepping_down_while_a_co_admin_is_deleted_is_refused(self):
+        bob = self.user("bob")
+        carol = self.user("carol")
+        orgs = OrganizationService(self.db, self.projects.authorizer)
+        org = orgs.create_organization(browser(bob), "Physics")
+        orgs.add_member(browser(bob), org.id, carol, "org_admin")
+        # A deletion of bob in progress: his row is locked and marked, uncommitted.
+        holder = connect(self.url)
+        self.addCleanup(holder.close)
+        holder.autocommit = False
+        holder.execute("SELECT 1 FROM users WHERE id = %s FOR UPDATE", (bob,))
+        holder.execute(
+            "UPDATE users SET status = 'deleted', disabled_at = now(), deleted_at = now() "
+            "WHERE id = %s",
+            (bob,),
+        )
+        step_down, s = self.in_background(
+            lambda: orgs.change_role(browser(carol), org.id, carol, "member")
+        )
+        self.wait_for_lock_waiters(1)
+        self.assertTrue(step_down.is_alive())
+        holder.commit()
+        step_down.join(30)
+        self.assertIsInstance(s.get("error"), OrganizationRuleError)
+        self.assertEqual(getattr(s["error"], "reason", None), "last_org_admin")
+        self.assertEqual(
+            self.sql(
+                "SELECT role FROM organization_memberships "
+                "WHERE organization_id = %s AND user_id = %s",
+                org.id,
+                carol,
+            ),
+            [("org_admin",)],
+        )
 
     def test_transfer_waiting_behind_a_deletion_is_refused(self):
         owner = self.user("owner")
