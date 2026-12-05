@@ -228,7 +228,12 @@ python3 scripts/nest-deploy-doctor.py gateway-runtime --project <release appName
   own name, with its own ACME account in its own volume. Both start on Let's
   Encrypt **staging**. Switching Release to the production directory is part of H09
   (#90) and needs its approval. Main stays on staging unless a production
-  certificate for its name is approved separately.
+  certificate for its name is approved separately. Observation, not a live
+  check: on 2026-12-05 the public probe found `grpc.nest.cerulean.works` serving a
+  certificate that verifies against public roots (Let's Encrypt, ISRG Root X2,
+  expiring 2027-02-27), and the earlier staging name a Let's Encrypt staging
+  certificate (#90). Which ACME directory Release is configured for, and the
+  approval behind it, are recorded with the operator's R0 and R3 evidence.
 
 ## Web and sign-in
 
@@ -242,17 +247,31 @@ python3 scripts/nest-deploy-doctor.py gateway-runtime --project <release appName
   `NEST_PUBLIC_URL`. Session cookies are `__Host-` cookies, host-only, so a browser
   session for one origin is never sent to the other, and each Controller accepts
   only the sessions in its own database.
-- The canonical origin, Main's `auth.nest.cerulean.works` origin and the Console's
+- The canonical origin, the retired `auth.nest.cerulean.works` and the Console's
   connection profiles are in [Move the sign-in origin](origin-migration) (#96).
-  `auth.nest.cerulean.works` belongs to Main and must never route to Release. A
-  legacy origin (`NEST_AUTH_LEGACY_ORIGINS`) must route to the same application,
-  and so the same database, as its canonical origin. Keep
+  `auth.nest.cerulean.works` was Main's origin; the maintainer retired it on
+  2026-12-06, so it routes to neither application and is listed in neither
+  `NEST_AUTH_LEGACY_ORIGINS`. Any legacy origin a deployment does keep must route to
+  the same application, and so the same database, as its canonical origin.
+- Both applications currently share one Google OAuth client, each with its own
+  callback URI, sessions and database. The maintainer accepted this for now; see
+  [Shared Google OAuth client](origin-migration#shared-google-oauth-client) for the
+  rotation risk. Keep
   `NEST_CONSOLE_HOSTED_PROFILE=off` and `HOSTED_PROFILE_DEFAULT=False` until H09.
 
 ## Migrate the existing staging application to Main
 
 The existing application keeps its appName, volumes, database, Tailnet node and
 staging route until the maintainer decides otherwise (decision 5).
+
+**Current state (operator report, 2026-12-06; not independently verified).** The
+operator reports that `grpc.main.nest.cerulean.works` was added and
+`grpc.staging.nest.cerulean.works` removed, and the maintainer retired
+`auth.nest.cerulean.works`. The 2026-12-05 public probe, made before that report,
+saw no DNS record for `grpc.main.nest.cerulean.works` and a staging certificate on
+the earlier name (#90). Phase 2 counts as done only once step 3 below is recorded
+with the trusted CA named: exact DNS, TLS, SNI and ALPN `h2` checks,
+`gateway-runtime`, and sign-in on `https://main.nest.cerulean.works`.
 
 1. **Phase 1, no change to Main.** Create Release as above with alias
    `nest-grpc-gateway-release` and origin subnet `10.253.251.0/28`. Main keeps the
@@ -268,7 +287,8 @@ staging route until the maintainer decides otherwise (decision 5).
    `--instance main`. Then set the *PHASE 2 ONLY* values of `main.env.example`:
    `NEST_GRPC_PUBLIC_HOST=grpc.main.nest.cerulean.works`,
    `NEST_GRPC_EDGE_ALIAS=nest-grpc-gateway-main`, and `NEST_GOOGLE_REDIRECT_URL` and
-   `NEST_PUBLIC_URL` on the Main origin. `preflight` now fails on `route_change`,
+   `NEST_PUBLIC_URL` on the Main origin, with no `NEST_AUTH_LEGACY_ORIGINS` (the
+   earlier origin is retired). `preflight` now fails on `route_change`,
    because the staging route `nest-grpc.yml` depends on the old alias and name. Pass
    `--retire-route nest-grpc.yml` only once retiring the staging name is the recorded
    decision, and the check turns into a warning. Then redeploy Main. Its
@@ -429,7 +449,8 @@ uv run nest login        # a Main session, stored for that origin
 The R10 collectors and alerts ([Monitor the hosted pilot](monitoring)) identify one
 deployment unless they are given `--environment`. For two deployments on one host:
 
-- Run one set of collector units per deployment, each with its own
+- Run one set of collector units per deployment
+  ([One set per deployment](monitoring#one-set-per-deployment)), each with its own
   `--project <appName>`, `--environment main` or `--environment release`, and its
   own `--state-dir` (for example `/var/lib/nest-monitor-release`). Copy the units
   under new names, such as `nest-monitor-release.service`, with their own
@@ -445,7 +466,7 @@ deployment unless they are given `--environment`. For two deployments on one hos
   its own group, rule UIDs and titles and an `environment` label, so a Main alert
   never fires for Release and Main's series never satisfy a Release rule. The same
   `nest` scrape job serves both.
-- An environment name is 1 to 8 lower-case letters or digits. Without
+- An environment name is a lower-case letter followed by up to 7 lower-case letters or digits. Without
   `--environment`, the output is exactly the single-deployment output. Re-render
   and re-provision when moving an existing single deployment to a named one, and
   delete its old unnamed rules only after the named ones work.

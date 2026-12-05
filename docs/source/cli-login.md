@@ -189,5 +189,5 @@ On the CLI side:
 
 | Variable | Default | Behavior |
 | --- | --- | --- |
-| `NEST_AUTH_URL` | Unset: `https://nest.cerulean.works` (sessions stored for the earlier `https://auth.nest.cerulean.works` are kept but not used for it: sign in again) | Origin of your Nest, such as `https://nest.example.com`: the origin of `NEST_GOOGLE_REDIRECT_URL`. `https://` only (`http://` for localhost). `--url` overrides it. |
+| `NEST_AUTH_URL` | Unset: `https://nest.cerulean.works` (sessions stored for the retired `https://auth.nest.cerulean.works` are kept but not used for it: sign in again) | Origin of your Nest, such as `https://nest.example.com`: the origin of `NEST_GOOGLE_REDIRECT_URL`. `https://` only (`http://` for localhost). `--url` overrides it. |
 | `NEST_CLI_CREDENTIALS_FILE` | `$XDG_CONFIG_HOME/nest/credentials.json` (`~/.config/nest/credentials.json`) | Absolute path of the stored sessions. |

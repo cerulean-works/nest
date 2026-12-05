@@ -323,9 +323,14 @@ class TemplateTests(unittest.TestCase):
         for line in release.splitlines():
             if "NEST_AUTH_LEGACY_ORIGINS" in line and "=" in line:
                 self.fail(f"release.env.example suggests a legacy origin: {line!r}")
-        # Main may keep answering it after moving to its own name.
+        # #152: the maintainer retired auth.nest.cerulean.works, so Main no longer
+        # answers it either; neither template suggests it as a legacy origin.
         main = (ENVIRONMENTS / "main.env.example").read_text()
-        self.assertIn("# NEST_AUTH_LEGACY_ORIGINS='https://auth.nest.cerulean.works'", main)
+        self.assertNotIn("NEST_AUTH_LEGACY_ORIGINS", self.MAIN_PHASE2)
+        for line in main.splitlines():
+            if "NEST_AUTH_LEGACY_ORIGINS" in line and "=" in line:
+                self.fail(f"main.env.example suggests a legacy origin: {line!r}")
+        self.assertIn("auth.nest.cerulean.works is retired", main)
 
     def test_identities_differ(self):
         for key in (
@@ -364,8 +369,6 @@ class TemplateTests(unittest.TestCase):
                 "NEST_GRPC_EDGE_ALIAS": "nest-grpc-gateway-main",
                 "NEST_GOOGLE_REDIRECT_URL": "https://main.nest.cerulean.works/auth/google/callback",
                 "NEST_PUBLIC_URL": "https://main.nest.cerulean.works",
-                # Main keeps answering its earlier origin after the move (#96).
-                "NEST_AUTH_LEGACY_ORIGINS": "https://auth.nest.cerulean.works",
             },
         )
 
@@ -1427,6 +1430,11 @@ class MainClientConfigTests(unittest.TestCase):
         # Main has its own database: a Release session is never sent there, not even
         # when NEST_HOSTED_SESSION_ADDRESS names it (review of #122).
         self.assertIn("Main deployment's Controller", str(caught.exception))
+        # #152: the hint names Main's current origin, never the retired one.
+        self.assertIn(
+            "Set NEST_AUTH_URL to https://main.nest.cerulean.works (", str(caught.exception)
+        )
+        self.assertNotIn("auth.nest.cerulean.works", str(caught.exception))
         with self.assertRaises(ConfigError):
             self.load(
                 **{

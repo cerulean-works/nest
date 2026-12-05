@@ -243,6 +243,12 @@ sudo systemd-analyze verify /etc/systemd/system/nest-monitor*.service
 sudo systemctl daemon-reload
 ```
 
+These steps install **one** unnamed set, for a host with a single deployment. For
+Main and Release on one host, run only the shared preparation above (the clone,
+users, group, textfile directory, `/etc/nest-monitor` and the CA). Skip the unnamed
+env-file `install`, the `cp` of the units and their `verify` and `daemon-reload`,
+and continue with [One set per deployment](#one-set-per-deployment).
+
 The probe runs the verifier with `uv` (`/usr/local/bin/uv` in the unit; adjust the
 path). Its virtual environment and cache are under `/var/cache/nest-monitor-probe`,
 so the checkout stays unchanged.
@@ -282,8 +288,9 @@ checkout.
    `--job <name>`. Optionally drop the copy from the node_exporter job with
    `metric_relabel_configs: [{source_labels: [__name__], regex: "nest_.*", action: drop}]`.
 3. In Prometheus, check that the series arrive
-   (`nest_monitor_collector_success{job="nest"}`: four collectors, all 1) and that
-   `node_textfile_scrape_error` is 0.
+   (`nest_monitor_collector_success{job="nest"}`: four collectors, all 1, per
+   deployment; with one set per deployment, four series for each `environment`
+   label, eight for Main and Release) and that `node_textfile_scrape_error` is 0.
 
 ## Provision the alerts
 
@@ -379,14 +386,84 @@ Each step is independent and leaves the deployment untouched:
    deleting the file; add a `deleteRules` entry for each UID, or delete the folder).
 3. Remove the `nest` scrape job and the textfile mount.
 
+### One set per deployment
+
+The shipped units pass no `--environment` and use fixed state directories, so
+install a renamed copy per deployment.
+
+1. **Shared preparation, once per host.** From
+   [Install the collectors](#install-the-collectors), run the clone and checkout,
+   the `useradd`, `groupadd` and `usermod` lines, the `2775` textfile directory,
+   `/etc/nest-monitor`, and the staging CA if a probe needs one. Do **not** run the
+   unnamed env-file `install`, the `cp` of the units, or their `verify` and
+   `daemon-reload`: the steps below replace them.
+2. **Per deployment.** For each `<env>` (`main`, `release`; a lower-case letter,
+   then up to 7 lower-case letters or digits), install its env file and renamed
+   units, then edit `/etc/nest-monitor/nest-monitor-<env>.env` (that deployment's
+   `NEST_MONITOR_PROJECT` appName, `NEST_MONITOR_PROBE_ADDRESS` and, for a staging
+   certificate, `NEST_MONITOR_PROBE_CA_FILE`):
+
+```bash
+env=release   # then again with env=main
+sudo install -m 0644 /opt/nest-monitor/deploy/monitoring/systemd/nest-monitor.env.example \
+    /etc/nest-monitor/nest-monitor-$env.env   # this deployment's appName and public name
+for unit in nest-monitor nest-monitor-probe; do
+  sed -e "s#/etc/nest-monitor/nest-monitor.env#/etc/nest-monitor/nest-monitor-$env.env#" \
+      -e "s#/var/\(lib\|cache\)/$unit\([/ ]\|\$\)#/var/\1/$unit-$env\2#g" \
+      -e "s#\(Directory=\)$unit\$#\1$unit-$env#" \
+      -e "s#\(--state-dir /var/lib/$unit-$env\)#\1 --environment $env#" \
+      /opt/nest-monitor/deploy/monitoring/systemd/$unit.service \
+    | sudo tee /etc/systemd/system/$unit-$env.service >/dev/null
+  sudo cp /opt/nest-monitor/deploy/monitoring/systemd/$unit.timer /etc/systemd/system/$unit-$env.timer
+done
+sudo systemd-analyze verify /etc/systemd/system/nest-monitor*-$env.service
+```
+
+3. **Start each deployment's set**, reviewing its first output before enabling the
+   timers:
+
+```bash
+sudo systemctl daemon-reload
+for env in main release; do
+  sudo systemctl start nest-monitor-$env.service nest-monitor-probe-$env.service
+  journalctl -u nest-monitor-$env.service -u nest-monitor-probe-$env.service -n 20
+  cat /var/lib/node_exporter/textfile/nest/nest_${env}_*.prom
+done
+```
+
+Expected for each `<env>`: the same as for a single set, and every series carries
+`environment="<env>"`. Then enable the renamed timers:
+
+```bash
+sudo systemctl enable --now nest-monitor-main.timer nest-monitor-probe-main.timer \
+    nest-monitor-release.timer nest-monitor-probe-release.timer
+```
+
+Check each copied unit by eye: its `EnvironmentFile`, `StateDirectory`, the
+probe's `CacheDirectory` and uv paths, `ReadWritePaths`, `--state-dir` and
+`--environment` must all name `<env>`, and the renamed timer starts the
+same-named service. The shipped probe unit trusts
+`--ca-file ${NEST_MONITOR_PROBE_CA_FILE}`, which suits a staging certificate. For a
+name with a publicly trusted certificate, such as Release's, replace
+`--ca-file ${NEST_MONITOR_PROBE_CA_FILE}` with `--system-roots` in that copy. Do not
+install the unnamed units on the same host. Render the alert rules once per
+deployment with the same `--environment` (see
+[Run Main and Release side by side](multi-environment#monitoring)).
+
 ## Live acceptance (R10)
 
-**PENDING** until the operator records each item in the rollout issue:
+**PENDING** until the operator records each item in the rollout issue. Record, for
+each item, which deployment it covers: the `environment="<name>"` label of its
+series and alerts (`main`, `release`), or *unlabeled, single deployment*. Evidence
+for one deployment does not cover the other.
 
-- [ ] Collectors installed from a reviewed commit; first manual run output reviewed
-      (no address, token or ID in any `.prom` file).
+- [ ] Collectors installed from a reviewed commit, one set per deployment on a
+      shared host, each with its own `--environment`, state directory and units;
+      first manual run output reviewed (no address, token or ID in any `.prom`
+      file; every series carries the expected `environment` label).
 - [ ] Monitoring-stack change reviewed by its owner: textfile mount, `nest` job,
-      `node_textfile_scrape_error` 0, four collectors reporting 1.
+      `node_textfile_scrape_error` 0, four collectors reporting 1 per
+      `environment` label (eight series for Main and Release on one host).
 - [ ] Probe series match the R4 verifier output (`days_left`, every check passing).
 - [ ] Gateway and Controller counters move with the normal R4/R9 traffic already
       planned (no extra load).

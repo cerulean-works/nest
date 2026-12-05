@@ -308,8 +308,9 @@ uv run python scripts/verify-public-grpc.py grpc.staging.<domain>:443 \
 Each check prints one JSON line and the script exits 1 if any fails. Then, with the
 SDK pointed at the staging name (`NEST_CONTROLLER_ADDRESS=grpc.staging.<domain>:443`,
 `NEST_CONTROLLER_TLS=true`, `NEST_CONTROLLER_TLS_CA_FILE` for the staging roots,
-`NEST_AUTH_URL=https://auth.nest.cerulean.works`, and
-`NEST_HOSTED_SESSION_ADDRESS=grpc.staging.<domain>:443` to entrust the staging
+`NEST_AUTH_URL` set to the origin of the deployment under test (for Cerulean's
+Main, `https://main.nest.cerulean.works`; the earlier `https://auth.nest.cerulean.works`
+is retired), and `NEST_HOSTED_SESSION_ADDRESS=grpc.staging.<domain>:443` to entrust the staging
 gateway with the hosted session), add `--signed-in` and, only in
 the approved pilot, `--execute`, which submits one real Slurm job. Both first run
 the `sdk_target` check: the SDK must name the same address over TLS with the same
@@ -502,6 +503,10 @@ check, or a restart of `grpc-certificates`, therefore cannot undo a rollback.
 - **explicitly:** publishing those exact bytes with `--publish`;
 - **automatically:** a newly issued pair is published, and the age check then
   refuses the older held pair anyway.
+
+A rolled-back pair stays active until its own expiry, while lego schedules renewal
+from the newer pair. Check `expires` in `--status` after a rollback and return
+with `--publish` of the held pair, or a deliberate issuance, before it lapses.
 
 **Staging and production CA.** `NEST_GRPC_ACME_SERVER` selects the CA, and it is
 Let's Encrypt staging unless set. lego keeps one certificate per name in

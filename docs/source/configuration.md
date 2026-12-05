@@ -104,9 +104,9 @@ The CLI and the SDK resolve the sign-in origin the same way
 | Order | Source | CLI (`nest ...`) | SDK (`.remote()`, [`client.session_metadata`]) |
 | --- | --- | --- | --- |
 | 1 | `--url` | yes | not applicable |
-| 2 | `NEST_AUTH_URL` | yes | yes; but a hosted origin (`https://nest.cerulean.works`, or the earlier `https://auth.nest.cerulean.works`) only for a hosted Controller, its MagicDNS name, or an address also set in `NEST_HOSTED_SESSION_ADDRESS` over TLS (otherwise `ConfigError`, before any session is read) |
+| 2 | `NEST_AUTH_URL` | yes | yes; but a hosted origin (`https://nest.cerulean.works`, Main's `https://main.nest.cerulean.works`, or the retired `https://auth.nest.cerulean.works`) only for a hosted Controller, its MagicDNS name, or an address also set in `NEST_HOSTED_SESSION_ADDRESS` over TLS (otherwise `ConfigError`, before any session is read) |
 | 3 | Hosted default, `https://nest.cerulean.works` | yes | only for the hosted gateway `grpc.nest.cerulean.works:443`; not for the MagicDNS name |
-| - | Hosted profile (`NEST_PROFILE=hosted`) | not applicable | always `https://nest.cerulean.works`; another `NEST_AUTH_URL`, including the earlier `https://auth.nest.cerulean.works`, is an error asking you to run `nest login` again |
+| - | Hosted profile (`NEST_PROFILE=hosted`) | not applicable | always `https://nest.cerulean.works`; another `NEST_AUTH_URL`, including the retired `https://auth.nest.cerulean.works`, is an error asking you to run `nest login` again |
 | - | None | never | no session is sent and no sign-in starts |
 
 Hosted users who connect by the MagicDNS name therefore set
@@ -115,8 +115,8 @@ sends no session and the call fails with `AuthenticationRequiredError`.
 
 The hosted session is a credential for Cerulean-hosted Nest, so naming its issuer
 is not enough to send it elsewhere: with `NEST_AUTH_URL=https://nest.cerulean.works`
-(or the earlier `https://auth.nest.cerulean.works`, whose stored session is bound the
-same way and never moved to the new origin),
+(or another hosted origin: a session stored for the retired
+`https://auth.nest.cerulean.works` is bound the same way, to Main, and never moved),
 any other `NEST_CONTROLLER_ADDRESS` (`nest.config.HOSTED_DEPLOYMENTS` lists each deployment's
 MagicDNS name, and another deployment's Controller is always refused) is a configuration error unless `NEST_HOSTED_SESSION_ADDRESS` names
 the same address and `NEST_CONTROLLER_TLS` is on. Use that only for a hosted
@@ -169,8 +169,9 @@ export NEST_PROJECT_ID="<project-id>"
 MagicDNS name, verified end to end with `https://nest.cerulean.works` (sign-in,
 automatic Project selection, a GPU `.remote()` call). Main, the development and
 staging deployment, has its own node, `nest-controller.tail8e5ba1.ts.net`, and its
-own database: its sessions come from its own origin (today
-`https://auth.nest.cerulean.works`), and the SDK refuses to send one deployment's
+own database: its sessions come from its own origin,
+`https://main.nest.cerulean.works` (the earlier `https://auth.nest.cerulean.works`
+is retired), and the SDK refuses to send one deployment's
 session to the other's Controller (`nest.config.HOSTED_DEPLOYMENTS`). `nest.cerulean.works:50051`
 (`nest.config.HOSTED_CONTROLLER_ADDRESS`) is retired: `nest.cerulean.works` is now
 the hosted Web Console origin, so the SDK refuses that address rather than send a
