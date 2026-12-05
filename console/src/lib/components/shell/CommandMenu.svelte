@@ -162,7 +162,18 @@
 					icon: PlugIcon,
 					href: resolve('/connect')
 				},
-				{ label: 'Your projects', icon: FolderIcon, href: resolve('/projects') }
+				{ label: 'Your projects', icon: FolderIcon, href: resolve('/projects') },
+				// Platform administrators only, as the server allows.
+				...(shell.admin
+					? [
+							{
+								label: 'New project',
+								keywords: ['create', 'add', 'project', 'owner', 'admin'],
+								icon: PlusIcon,
+								href: resolve('/projects/new')
+							}
+						]
+					: [])
 			]
 		]);
 		if (all.length)
@@ -188,12 +199,6 @@
 						keywords: ['platform', 'admin', 'setup', 'ready'],
 						icon: LayersIcon,
 						href: resolve('/admin')
-					},
-					{
-						label: 'Create a project',
-						keywords: ['new', 'platform', 'admin', 'owner'],
-						icon: PlusIcon,
-						href: resolve('/admin/new')
 					},
 					{
 						label: 'Users',

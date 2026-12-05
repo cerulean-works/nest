@@ -68,7 +68,7 @@ protections to work around it.
 
 1. Ask the User to sign in to Nest once (the Console or `nest login`). In the
    Console, a `platform_admin` then finds them by name or email address under
-   *Platform → Create a project* and needs no ID. Do not collect session files.
+   *Projects → New project* and needs no ID. Do not collect session files.
    For the operator CLI, `nest-db admin find-user --email ...`,
    `GET /api/admin/users?q=...` or the User's own `nest auth status` (`user:`,
    not secret) gives the User ID.

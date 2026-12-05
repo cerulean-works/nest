@@ -2,6 +2,8 @@
 	import CheckIcon from '@lucide/svelte/icons/circle-check';
 	import CircleIcon from '@lucide/svelte/icons/circle-dashed';
 	import { resolve } from '$app/paths';
+	import { page } from '$app/state';
+	import type { Shell } from '#lib/api.ts';
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
 	import ActivityList from '#lib/components/admin/ActivityList.svelte';
 	import {
@@ -46,6 +48,10 @@
 		return access.provider_approvals.some((a) => a.status === 'approved');
 	};
 	const ready = $derived(!!readiness?.evaluated && !readiness.missing.length);
+	/** The caller's own membership, from the shell: administering a Project doesn't make it theirs. */
+	const membership = $derived(
+		(page.data.shell as Shell).projects.find((p) => p.id === project?.id) ?? null
+	);
 
 	const platformName = (id: string) => {
 		const p = access?.platforms.find((x) => x.id === id) ?? data.catalog?.find((x) => x.id === id);
@@ -118,6 +124,18 @@
 				ID <span class="font-mono text-[12px]">{project.id}</span>
 				<CopyButton text={project.id} label="Copy Project ID" />
 			</span>
+		</p>
+		<p class="mt-1 text-[13px] text-muted-foreground">
+			{#if membership}
+				You’re its {title(membership.role)}.
+				<a
+					href={resolve('/projects/[id]', { id: project.id })}
+					class="text-link underline-offset-3 hover:underline">Open it in your Projects</a
+				>
+			{:else}
+				You aren’t a member, so it isn’t in your Projects. Administering it here gives you no
+				compute access in it.
+			{/if}
 		</p>
 
 		<div class="mt-6">
