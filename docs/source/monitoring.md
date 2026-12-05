@@ -245,9 +245,9 @@ sudo systemctl daemon-reload
 
 These steps install **one** unnamed set, for a host with a single deployment. For
 Main and Release on one host, run only the shared preparation above (the clone,
-users, group, textfile directory, `/etc/nest-monitor` and the CA), skip the last
-four commands, which install the unnamed env file and units, and continue with
-[One set per deployment](#one-set-per-deployment).
+users, group, textfile directory, `/etc/nest-monitor` and the CA). Skip the unnamed
+env-file `install`, the `cp` of the units and their `verify` and `daemon-reload`,
+and continue with [One set per deployment](#one-set-per-deployment).
 
 The probe runs the verifier with `uv` (`/usr/local/bin/uv` in the unit; adjust the
 path). Its virtual environment and cache are under `/var/cache/nest-monitor-probe`,
