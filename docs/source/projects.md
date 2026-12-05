@@ -160,7 +160,7 @@ under `/api/projects`. Browsers authenticate with the session cookie, and their
 | `POST /api/projects/<id>/delete` | | Deletes it |
 | `POST /api/projects/<id>/transfer` | `user_id`, optional `previous_owner_role` | Transfers ownership |
 | `GET /api/projects/<id>/members` | | Lists members, Owner first |
-| `POST /api/projects/<id>/members` | `user_id`, `role` | Adds an existing User |
+| `POST /api/projects/<id>/members` | `role` and exactly one of `user_id`, `email` | Adds an existing User, by ID or by verified email address |
 | `POST /api/projects/<id>/members/<user_id>/role` | `role` | Changes a role |
 | `POST /api/projects/<id>/members/<user_id>/remove` | | Removes a member, or leaves |
 | `GET /api/projects/<id>/audit?limit=&before=` | | Audit history, newest first |
@@ -176,8 +176,8 @@ Only an active `platform_admin` may create a Project. Anyone else is refused wit
 `403 {"error": "forbidden", "reason": "platform_admin_required"}`, and a CLI
 session with `browser_only`. The Owner is `owner_user_id`, or the administrator
 when it is omitted; the Project and its Owner are created in one transaction, and
-an administrator who names another Owner becomes no member. Nest serves no page
-that calls it yet; see [Use the privileged management API](privileged-api) and
+an administrator who names another Owner becomes no member. The Console creates
+Projects through the privileged API instead; see [Use the privileged management API](privileged-api) and
 [Create a Project for a User](project-onboarding#create-a-project-for-a-user).
 
 Errors are JSON `{"error": ...}`:
@@ -189,8 +189,19 @@ Errors are JSON `{"error": ...}`:
 | `403` | `cross_origin` | A browser `POST` from another site, or without `Origin` |
 | `404` | `not_found` | No such Project, or you are not a member: the two look the same |
 | `404` | `member_not_found`, `user_not_found` | The named User is not a member, or does not exist |
+| `404` | `no_account_for_email` | Adding by `email`: no single active User has that verified address (invite it instead) |
 | `409` | `already_member`, `owner_rule` | The User is already a member, or the change would break the one-Owner rule |
 | `400` | `invalid_request` | A malformed body or value |
+
+Adding a member by `email` matches the one active User whose verified address it
+is, ignoring case; several Users with the address, or a disabled one, count as no
+account. Sending both `user_id` and `email`, or neither, is `400
+invalid_request`. The role check comes first, so only the Project's Owner and
+Admins learn whether an address has a Nest account, a disclosure accepted so the
+Console can add members without an ID. Each lookup that matches no account is
+recorded in the security audit log as `member.email_lookup` (outcome `failed`,
+reason `no_account_for_email`, with the caller, the Project and the role asked
+for), never with the address itself.
 
 Email invitations and Invite Links have their own routes under
 `/api/projects/<id>/invitations` and `/api/projects/<id>/invite-links`; see

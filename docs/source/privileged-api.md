@@ -44,11 +44,12 @@ credential.
 
 | Method | Route | Body or query | Answer |
 | --- | --- | --- | --- |
-| `GET` | `/api/admin/users` | `limit`, `after`, `email` (exact, any case) | `{"users": [...], "next_after"}` |
+| `GET` | `/api/admin/users` | `limit`, `after`, `email` (exact, any case), `q` (part of a name or address) | `{"users": [...], "next_after"}` |
 | `GET` | `/api/admin/users/<user-id>` | | One User |
-| `GET` | `/api/admin/projects` | `limit`, `after`, `include_deleted=true` | `{"projects": [...], "next_after"}` |
+| `GET` | `/api/admin/users/<user-id>/projects` | | `{"memberships": [{"project", "role", "created_at"}]}`, live Projects only |
+| `GET` | `/api/admin/projects` | `limit`, `after`, `include_deleted=true`, `q` (part of the name, or the start of the ID) | `{"projects": [...], "next_after"}`, each with `owner`, `member_count` and `readiness` |
 | `POST` | `/api/admin/projects` | `name`, `owner_user_id` (default: you), `organization_id`, `reason` | `201` the Project |
-| `GET` | `/api/admin/projects/<id>/access` | | `{"project", "platforms", "accounts", "provider_approvals"}` |
+| `GET` | `/api/admin/projects/<id>/access` | | `{"project", "members", "platforms", "accounts", "provider_approvals", "policy", "readiness"}` |
 | `POST` | `/api/admin/projects/<id>/platforms/grant`, `/revoke` | `platform` (slug or ID), `reason` | `{"changed": bool}` |
 | `POST` | `/api/admin/projects/<id>/accounts/link` | `platform`, `account`, `modes` (`["A"]`), `default`, `reason` | The link |
 | `POST` | `/api/admin/projects/<id>/accounts/unlink` | `platform`, `account`, `reason` | `{"changed": true}` |
@@ -57,11 +58,41 @@ credential.
 | `GET` | `/api/admin/provider-approvals` | `provider`, `project_id`, `status`, `limit`, `after` | `{"provider_approvals": [...], "next_after"}` |
 | `POST` | `/api/admin/provider-approvals/approve`, `/revoke` | `provider`, `project_id`, `reason` | `{"changed": bool, "policy"}` |
 | `GET` | `/api/admin/provider-policy` | | `{"source", "provider", "approvals_effective"}` |
-| `GET` | `/api/admin/audit` | `limit`, `before`, `event`, `project_id`, `actor_user_id` | `{"events": [...], "next_after"}` (newest first; pass `next_after` as `before`) |
+| `GET` | `/api/admin/audit` | `limit`, `before`, `event`, `project_id`, `actor_user_id`, `target_user_id` | `{"events": [...], "next_after"}` (newest first; pass `next_after` as `before`) |
 
 A User in the directory has only `id`, `display_name`, `email` (the last verified
 address, informational: an address never identifies a User by itself), `status`,
 `created_at`, `disabled_at` and `platform_roles`.
+
+`q` finds without an ID, ignoring case: Users whose name or address contains it,
+Projects whose name contains it or whose ID starts with it. `%` and `_` match
+themselves. A User search needs at least two characters other than spaces and a
+Project search at least one (`400 invalid_request`); an empty `q` filters nothing.
+Paging and order are unchanged.
+
+Each listed Project and a Project's `access` also carry:
+
+- `owner`: `{"id", "display_name", "email"}`, or `null`;
+- `member_count` (in the listing);
+- `members` (in `access`): `[{"user_id", "display_name", "email", "role",
+  "created_at"}]`, the Owner first;
+- `readiness`: `{"evaluated": bool, "missing": [...]}`, what the Project still
+  needs before its members may run work on this Controller: `provider` (no
+  effective Provider approval), `platform` (the Controller's Platform is not active
+  or not granted) and `account` (no default Slurm account). It is decided by the
+  Controller's own checks ([`authz.ExecutionAccess.project_readiness`]), the
+  Project-level part of the eligibility the SDK and the *Connect* page use, with
+  the same Provider policy (database approvals or the environment allow-list, and
+  recorded revocations). The Platform check asks only whether the Project is
+  granted the served Platform, without the member check a User's eligibility adds,
+  since the administrator asking is usually not a member. `evaluated` is `false`,
+  with nothing missing, where this listener has no execution access to ask or the
+  Controller serves no Platform.
+
+`GET /api/admin/users/<user-id>/projects` answers `404 user_not_found` for an
+unknown User. `target_user_id` on the audit log selects the events about a User
+(a membership added or a role granted), where `actor_user_id` selects those they
+made.
 
 Errors use the Projects API's shapes: `404 not_found`, `404 user_not_found` (the
 Owner is missing or disabled), `404 account_not_found`, `409 platform_not_granted`

@@ -10,11 +10,12 @@ session, identity subject, host, port, host key or HPC credential is returned.
 
 | Method | Route | Does |
 | --- | --- | --- |
-| `GET` | `/api/admin/users?limit&after&email` | User directory |
+| `GET` | `/api/admin/users?limit&after&email&q` | User directory |
 | `GET` | `/api/admin/users/<user-id>` | One User |
-| `GET` | `/api/admin/projects?limit&after&include_deleted` | Every Project |
+| `GET` | `/api/admin/users/<user-id>/projects` | Their live Projects and roles |
+| `GET` | `/api/admin/projects?limit&after&include_deleted&q` | Every Project |
 | `POST` | `/api/admin/projects` | Create a Project with an explicit Owner |
-| `GET` | `/api/admin/projects/<id>/access` | Its Platform grants, account links and Provider approvals |
+| `GET` | `/api/admin/projects/<id>/access` | Its members, Platform grants, account links and Provider approvals |
 | `POST` | `/api/admin/projects/<id>/platforms/grant`, `/revoke` | Platform grant |
 | `POST` | `/api/admin/projects/<id>/accounts/link`, `/unlink` | Slurm account link |
 | `GET` | `/api/admin/platforms` | The Platform catalog |
@@ -27,7 +28,21 @@ Every Provider approval answer carries `policy`: the serving Controller's
 `source` (`database`, `environment` or `unknown`), its `provider`, and
 `approvals_effective`, which is `false` unless recorded approvals decide here.
 Recorded revocations refuse new submissions in either mode.
-| `GET` | `/api/admin/audit?limit&before&event&project_id&actor_user_id` | Security audit log |
+| `GET` | `/api/admin/audit?limit&before&event&project_id&actor_user_id&target_user_id&changes` | Security audit log |
+
+`changes=true` on the audit log returns changes only: events whose name ends in
+`.list`, `.read`, `.policy` or `.preview` (reads) are left out before `limit`
+applies ([`audit.READ_EVENT_PATTERN`]).
+
+`q` finds without an ID: Users whose name or address contains it (at least two
+characters), Projects whose name contains it or whose ID starts with it, ignoring
+case. Each Project in the listing and the access readback also carries its `owner`
+(`id`, `display_name`, `email`), `member_count` and `readiness`: `evaluated`, and
+`missing`, what it still needs before its members may run work on this Controller
+(`provider`, `platform`, `account`), decided by the Controller's own checks
+([`authz.ExecutionAccess.project_readiness`]). `evaluated` is `false`, with nothing
+missing, where this listener has no execution access to ask or the Controller
+serves no Platform.
 """
 
 from __future__ import annotations
@@ -38,7 +53,16 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from ..audit import SecurityAuditEvent
-from ..authz import DirectoryUser, Page, Principal, ProjectAccess, ProviderPolicy
+from ..authz import (
+    DirectoryUser,
+    Page,
+    Principal,
+    ProjectAccess,
+    ProjectMember,
+    ProjectSummary,
+    ProviderPolicy,
+    UserMembership,
+)
 from ..config import ADMIN_API_PATH
 from ..db.accounts import ProjectAccountLink, SlurmAccount
 from ..db.approvals import ProviderApproval
@@ -53,6 +77,7 @@ __all__ = ["ADMIN_ROUTES", "admin_api"]
 ADMIN_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("users",): ("GET",),
     ("users", "{id}"): ("GET",),
+    ("users", "{id}", "projects"): ("GET",),
     ("projects",): ("GET", "POST"),
     ("projects", "{id}", "access"): ("GET",),
     ("projects", "{id}", "platforms", "grant"): ("POST",),
@@ -122,6 +147,46 @@ def project_json(project: Project) -> dict[str, object]:
         "created_by_user_id": str(project.created_by_user_id),
         "created_at": _iso(project.created_at),
         "deleted_at": _iso(project.deleted_at),
+    }
+
+
+def summary_json(summary: ProjectSummary | None) -> dict[str, object]:
+    """The stage 2 fields of a listed Project: its Owner and member count."""
+    if summary is None:
+        return {"owner": None, "member_count": 0}
+    owner = summary.owner
+    return {
+        "owner": (
+            {"id": str(owner.id), "display_name": owner.display_name, "email": owner.email}
+            if owner
+            else None
+        ),
+        "member_count": summary.member_count,
+    }
+
+
+def readiness_json(missing: tuple[str, ...] | None) -> dict[str, object]:
+    """`readiness`: what the Project still needs here, or not evaluated (`None`)."""
+    if missing is None:
+        return {"evaluated": False, "missing": []}
+    return {"evaluated": True, "missing": list(missing)}
+
+
+def member_json(member: ProjectMember) -> dict[str, object]:
+    return {
+        "user_id": str(member.user_id),
+        "display_name": member.display_name,
+        "email": member.email,
+        "role": member.role,
+        "created_at": _iso(member.created_at),
+    }
+
+
+def membership_json(membership: UserMembership) -> dict[str, object]:
+    return {
+        "project": project_json(membership.project),
+        "role": membership.role,
+        "created_at": _iso(membership.created_at),
     }
 
 
@@ -205,7 +270,22 @@ def access_json(access: ProjectAccess) -> dict[str, object]:
         "platforms": [platform_json(p) for p in access.platforms],
         "accounts": [link_json(link) for link in access.accounts],
         "provider_approvals": [approval_json(a) for a in access.approvals],
+        "members": [member_json(m) for m in access.members],
     }
+
+
+def _readiness(handler: _Handler, who: Principal, project_id: UUID) -> tuple[str, ...] | None:
+    """The Controller's own answer, `None` where this listener can't ask it."""
+    access = handler.app.eligibility
+    return access.project_readiness(who, project_id) if access is not None else None
+
+
+def _readiness_page(
+    handler: _Handler, who: Principal, project_ids: list[UUID]
+) -> dict[UUID, tuple[str, ...]] | None:
+    """[`_readiness`] for a page of Projects, in a fixed number of queries."""
+    access = handler.app.eligibility
+    return access.projects_readiness(who, project_ids) if access is not None else None
 
 
 def _page[T](page: Page[T], key: str, render: Callable[[T], dict[str, Any]]) -> dict[str, object]:
@@ -234,18 +314,60 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
     route = tuple(shape)
     limit = int(query("limit") or 50)
     if route == ("users",):
-        page = service.list_users(who, limit=limit, after=query("after"), email=query("email"))
+        page = service.list_users(
+            who, limit=limit, after=query("after"), email=query("email"), search=query("q")
+        )
         handler._json(HTTPStatus.OK, _page(page, "users", user_json))
     elif route == ("users", "{id}"):
         handler._json(HTTPStatus.OK, user_json(service.get_user(who, parts[1])))
+    elif route == ("users", "{id}", "projects"):
+        memberships = service.user_memberships(who, parts[1])
+        # Each Project as the listing shows it: Owner, members and readiness, batched.
+        listed = [m.project for m in memberships]
+        summaries = service.project_summaries(who, listed) if listed else {}
+        ready = _readiness_page(handler, who, [p.id for p in listed])
+        handler._json(
+            HTTPStatus.OK,
+            {
+                "memberships": [
+                    {
+                        **membership_json(m),
+                        "project": {
+                            **project_json(m.project),
+                            **summary_json(summaries.get(m.project.id)),
+                            "readiness": readiness_json(
+                                None if ready is None else ready[m.project.id]
+                            ),
+                        },
+                    }
+                    for m in memberships
+                ]
+            },
+        )
     elif route == ("projects",) and method == "GET":
         page = service.list_projects(
             who,
             limit=limit,
             after=query("after"),
             include_deleted=query("include_deleted") == "true",
+            search=query("q"),
         )
-        handler._json(HTTPStatus.OK, _page(page, "projects", project_json))
+        summaries = service.project_summaries(who, page.items) if page.items else {}
+        ready = _readiness_page(handler, who, [p.id for p in page.items])
+        handler._json(
+            HTTPStatus.OK,
+            {
+                "projects": [
+                    {
+                        **project_json(p),
+                        **summary_json(summaries.get(p.id)),
+                        "readiness": readiness_json(None if ready is None else ready[p.id]),
+                    }
+                    for p in page.items
+                ],
+                "next_after": page.next_after,
+            },
+        )
     elif route == ("projects",):
         project = service.create_project(
             who,
@@ -256,7 +378,11 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
         )
         handler._json(HTTPStatus.CREATED, project_json(project))
     elif route == ("projects", "{id}", "access"):
-        access = access_json(service.project_access(who, parts[1]))
+        found = service.project_access(who, parts[1])
+        access = {
+            **access_json(found),
+            "readiness": readiness_json(_readiness(handler, who, found.project.id)),
+        }
         handler._json(HTTPStatus.OK, {**access, "policy": policy_json(service.policy)})
     elif route[:3] == ("projects", "{id}", "platforms"):
         change = service.grant_platform if route[3] == "grant" else service.revoke_platform
@@ -334,8 +460,19 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
             event=query("event"),
             project_id=_uuid(query("project_id"), "project_id"),
             actor_user_id=_uuid(query("actor_user_id"), "actor_user_id"),
+            target_user_id=_uuid(query("target_user_id"), "target_user_id"),
+            changes=_flag(query("changes"), "changes"),
         )
         handler._json(HTTPStatus.OK, _page(page, "events", audit_json))
+
+
+def _flag(value: str | None, name: str) -> bool:
+    """A `true`/`false` query value; absent is false."""
+    if value is None or value == "false":
+        return False
+    if value == "true":
+        return True
+    raise ValueError(f"{name} must be true or false")
 
 
 def _uuid_or_none(value: str) -> UUID | None:
