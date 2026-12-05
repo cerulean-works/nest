@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from .client import execute_remote
+from .execution import Execution, submit_call
 
 
 @dataclass(frozen=True)
@@ -107,6 +108,60 @@ class RemoteFunction:
             [`errors.RemoteExecutionError`]: If the worker returns a remote error record.
         """
         return execute_remote(self.func, self.resources, self.project, *args, **kwargs)
+
+    def submit(self, *args: Any, **kwargs: Any) -> Execution:
+        """
+        Submits the wrapped function as a detached execution and returns its handle
+        without waiting for it to run (C03).
+
+        The Controller has durably accepted the call (authorized, admitted and its
+        resources reserved) when this returns; environment preparation, staging and
+        Slurm submission continue on the Controller even if this process exits.
+        Each call is a separate, independent execution: nothing orders them, and
+        whether they run at the same time is up to Slurm. `.remote()` is unchanged
+        and still blocks.
+
+        Args:
+            *args (`Any`): Positional arguments passed to the wrapped function.
+            **kwargs (`Any`): Keyword arguments passed to the wrapped function.
+
+        Returns:
+            [`execution.Execution`]: Its handle, with `.id`, `.status()`,
+                `.result()`, `.wait()` and `.cancel()`.
+
+        Raises:
+            `OSError`: If project environment files cannot be read.
+            `ConnectionError`: If the Controller stays unreachable.
+            `grpc.RpcError`: If the Controller refused the submission, such as an
+                admission limit or a Controller without the Execution Registry.
+            [`errors.SubmissionNotAcknowledgedError`]: If no reply arrived after
+                every automatic resend; the Controller may have accepted it. Recover
+                it with the error's `recover()`, never by submitting again.
+        """
+        return submit_call(self.func, self.resources, self.project, args, kwargs)
+
+    def submit_with_key(self, idempotency_key: str, /, *args: Any, **kwargs: Any) -> Execution:
+        """
+        [`remote.RemoteFunction.submit`] under an idempotency key you choose and
+        keep, such as one derived from your own job name. Submitting the same call
+        again under the same key (also from another process, after a crash)
+        answers the execution the Controller already accepted instead of running it
+        again; [`execution.Execution.find`] finds it by the key.
+
+        Args:
+            idempotency_key (`str`): 1 to 200 printable ASCII characters, unique
+                per call you mean to run once in the Project. Positional only, so a
+                keyword argument of the wrapped function with that name reaches it.
+            *args, **kwargs: Passed to the wrapped function.
+
+        Raises:
+            `ValueError`: If the key is not 1 to 200 printable ASCII characters.
+            [`errors.SubmissionNotAcknowledgedError`]: If no reply arrived; recover
+                it with its `recover()`.
+        """
+        return submit_call(
+            self.func, self.resources, self.project, args, kwargs, idempotency_key=idempotency_key
+        )
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """
