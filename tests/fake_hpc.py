@@ -18,6 +18,8 @@ then run unmodified:
 - `uv run ... python` uses the test interpreter, which has Nest installed;
   `uv sync` creates a real virtual environment at `UV_PROJECT_ENVIRONMENT`. Each
   call logs its HOME, uv cache, and Git and SSH environment variables.
+- `flock -x FD` and `flock -u FD` really lock and unlock the inherited descriptor,
+  so concurrent builds of one environment are serialized as on a real node.
 
 Every shim appends its invocation to a JSON-lines log so tests can assert the
 exact commands the Controller sends to the cluster.
@@ -32,6 +34,9 @@ Failure injection, for timeout and ambiguity regressions:
 - `FakeHpc.hold_jobs(state, reason)` makes `sbatch` record `state` (for example
   `PENDING`, `RUNNING`, or `TIMEOUT`) instead of running the batch script, and
   `squeue` report `reason` (for example `Priority` or `MaxGRESPerAccount`).
+  `FakeHpc.set_job_state` then moves a held job on.
+- `FakeHpc.scancel_keeps_final_states()` makes `scancel` refuse a finished job, as
+  Slurm does, instead of recording it cancelled.
 """
 
 import json
@@ -105,9 +110,15 @@ flags = []
 while args and args[0].startswith("--"):
     flags.append(args.pop(0))
 script, script_args = args[0], args[1:]
-counter = STATE / "next-job-id"
-job_id = int(counter.read_text()) if counter.exists() else 1000
-counter.write_text(str(job_id + 1))
+import fcntl
+# Concurrent sbatch calls must each get a distinct job ID, as from Slurm.
+with open(STATE / "next-job-id", "a+") as counter:
+    fcntl.flock(counter, fcntl.LOCK_EX)
+    counter.seek(0)
+    job_id = int(counter.read() or 1000)
+    counter.seek(0)
+    counter.truncate()
+    counter.write(str(job_id + 1))
 log("sbatch", cwd=os.getcwd(), flags=flags, script=script, args=script_args, job_id=job_id)
 hold = STATE / "hold-state"
 options = dict(flag[2:].split("=", 1) for flag in flags if "=" in flag)
@@ -205,6 +216,15 @@ path = state_file(job_id)
 if not path.exists():
     print(f"scancel: error: Invalid job id {job_id}", file=sys.stderr)
     sys.exit(1)
+if (STATE / "scancel-keeps-final").exists() and path.read_text() not in (
+    "PENDING", "RUNNING", "CONFIGURING", "COMPLETING"
+):
+    print(
+        f"scancel: error: Kill job error on job id {job_id}: "
+        "Job/step already completing or completed",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 path.write_text("CANCELLED by 0")
 """,
     "scontrol": """
@@ -284,6 +304,14 @@ if args[0] == "sync":
 sys.exit(f"unsupported uv command {args[0]}")
 """,
     "flock": """
+import fcntl
+# `flock -x FD` and `flock -u FD` act on the descriptor inherited from the calling
+# shell, as util-linux flock(1) does: the lock stays held after this process exits,
+# until the shell unlocks or closes the descriptor.
+args = sys.argv[1:]
+if len(args) != 2 or args[0] not in ("-x", "-u") or not args[1].isdigit():
+    sys.exit(f"fake flock supports only -x FD and -u FD, got {args}")
+fcntl.flock(int(args[1]), fcntl.LOCK_EX if args[0] == "-x" else fcntl.LOCK_UN)
 """,
 }
 
@@ -450,6 +478,14 @@ class FakeHpc:
         (self.state / "hold-state").write_text(state)
         if reason is not None:
             (self.state / "hold-reason").write_text(reason)
+
+    def scancel_keeps_final_states(self) -> None:
+        """Makes `scancel` refuse a job that already finished, as Slurm does."""
+        (self.state / "scancel-keeps-final").write_text("1")
+
+    def set_job_state(self, job_id: int, state: str) -> None:
+        """Records a job's state, as if Slurm had moved it (for example to `COMPLETED`)."""
+        (self.state / f"job-{job_id}.state").write_text(state)
 
     def job_state(self, job_id: int) -> str | None:
         """Returns the recorded state of a job, or `None` if it was never submitted."""

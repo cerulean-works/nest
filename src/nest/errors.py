@@ -1,4 +1,5 @@
-from typing import ClassVar
+from collections.abc import Callable
+from typing import Any, ClassVar
 
 import grpc
 
@@ -135,9 +136,16 @@ class RemoteCommandError(InfrastructureError):
 
 
 class SlurmJobError(InfrastructureError):
-    """A submitted Slurm job ended in a failure state such as `FAILED` or `NODE_FAIL`."""
+    """
+    A submitted Slurm job ended in a failure state such as `FAILED`, `NODE_FAIL` or
+    `CANCELLED`.
+
+    Attributes:
+        slurm_state (`str | None`): The final state Slurm reported, when known.
+    """
 
     kind = "slurm_job_failed"
+    slurm_state: str | None = None
 
 
 class SubmissionUnknownError(InfrastructureError):
@@ -341,6 +349,93 @@ class ProjectSelectionError(RuntimeError):
         super().__init__(message)
         self.reason = reason
         self.project_ids = project_ids
+
+
+class ExecutionStateError(RuntimeError):
+    """
+    A detached execution has no result to return in its current state (C03/C04).
+
+    Raised by [`execution.Execution.result`] and its subclasses below. Never a
+    claim about the job beyond what the Controller recorded.
+
+    Attributes:
+        execution_id (`str`): The Nest execution ID.
+        state (`str`): Its state when asked, such as `FAILED`.
+        error_kind (`str | None`): The recorded error kind, if any.
+        slurm_job_id (`int | None`): Its Slurm job ID on its Platform, if any.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        execution_id: str,
+        state: str,
+        error_kind: str | None = None,
+        slurm_job_id: int | None = None,
+    ):
+        super().__init__(message)
+        self.execution_id = execution_id
+        self.state = state
+        self.error_kind = error_kind
+        self.slurm_job_id = slurm_job_id
+
+
+class ExecutionFailedError(ExecutionStateError):
+    """The execution failed outside the function (Slurm, SSH, staging, an interruption)."""
+
+
+class ExecutionCancelledError(ExecutionStateError):
+    """The execution was cancelled; it returned no result."""
+
+
+class ExecutionOutcomeUnknownError(ExecutionStateError):
+    """
+    Whether the execution was submitted is unknown (`UNKNOWN`). It is never
+    resubmitted automatically; an operator reconciles it from Slurm evidence.
+    """
+
+
+class SubmissionNotAcknowledgedError(ConnectionError):
+    """
+    A detached submission got no reply after every automatic resend: the
+    Controller may or may not have accepted it.
+
+    Recover it with [`errors.SubmissionNotAcknowledgedError.recover`], which
+    resends the identical request under the same key: the Controller answers the
+    execution it accepted, continues one it registered but never admitted, or
+    accepts it now if it never arrived. Never submit again under a new key: that
+    could run the call twice.
+
+    Attributes:
+        idempotency_key (`str`): The key the submission was sent with.
+        project_id (`str | None`): The Project it was sent to.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        idempotency_key: str,
+        project_id: str | None,
+        recover: Callable[[], Any],
+    ):
+        super().__init__(message)
+        self.idempotency_key = idempotency_key
+        self.project_id = project_id
+        self._recover = recover
+
+    def recover(self) -> Any:
+        """
+        Resends the identical request under the same key and returns the
+        `nest.Execution` the Controller answers with: the one it already accepted,
+        or this request, admitted now. Never starts a second execution.
+
+        Raises:
+            [`errors.SubmissionNotAcknowledgedError`]: If the Controller still does
+                not reply; call `recover()` on that new error later.
+        """
+        return self._recover()
 
 
 INFRASTRUCTURE_ERRORS: dict[str, type[InfrastructureError]] = {

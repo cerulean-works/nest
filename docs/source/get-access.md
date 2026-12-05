@@ -52,7 +52,7 @@ listed in the [Management Console](console) under *Your invitations*.
 ## Ask for a new Project
 
 You cannot create a Project yourself. Only a **platform administrator** creates
-Projects, in the Console's *Platform → Create a project* page or through the
+Projects, from *New project* under *Projects* in the Console or through the
 [privileged management API](privileged-api), or an **operator** with
 `nest-db project create`. Each time, they name an explicit Owner.
 

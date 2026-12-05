@@ -10,9 +10,13 @@ session, identity subject, host, port, host key or HPC credential is returned.
 
 | Method | Route | Does |
 | --- | --- | --- |
-| `GET` | `/api/admin/users?limit&after&email&q` | User directory |
-| `GET` | `/api/admin/users/<user-id>` | One User |
+| `GET` | `/api/admin/users?limit&after&email&q&deleted` | User directory (`deleted=true`: deleted Users only) |
+| `GET` | `/api/admin/users/<user-id>` | One User, deleted ones included |
 | `GET` | `/api/admin/users/<user-id>/projects` | Their live Projects and roles |
+| `POST` | `/api/admin/users/<user-id>/platform-admin/grant`, `/revoke` | Another User's `platform_admin` role |
+| `GET` | `/api/admin/users/<user-id>/role-events?limit` | Their platform role history (platform audit log) |
+| `GET` | `/api/admin/users/<user-id>/deletion-impact` | What deleting them would affect, and what blocks it now |
+| `POST` | `/api/admin/users/<user-id>/delete` | Delete another User (final; nothing is erased) |
 | `GET` | `/api/admin/projects?limit&after&include_deleted&q` | Every Project |
 | `POST` | `/api/admin/projects` | Create a Project with an explicit Owner |
 | `GET` | `/api/admin/projects/<id>/access` | Its members, Platform grants, account links and Provider approvals |
@@ -23,12 +27,33 @@ session, identity subject, host, port, host key or HPC credential is returned.
 | `GET` | `/api/admin/provider-approvals?provider&project_id&status&limit&after` | Provider approvals |
 | `POST` | `/api/admin/provider-approvals/approve`, `/revoke` | Provider approval |
 | `GET` | `/api/admin/provider-policy` | Where this Controller takes Provider approvals from |
+| `GET` | `/api/admin/email` | Whether email delivery is on, its non-secret settings and the test limits |
+| `GET` | `/api/admin/email/tests` | Recent test messages, newest first |
+| `POST` | `/api/admin/email/tests` | Queue the fixed test message: `{"recipient", "request_id"}` |
+| `GET` | `/api/admin/email/tests/<id>` | One test message's delivery state |
 
 Every Provider approval answer carries `policy`: the serving Controller's
 `source` (`database`, `environment` or `unknown`), its `provider`, and
 `approvals_effective`, which is `false` unless recorded approvals decide here.
 Recorded revocations refuse new submissions in either mode.
 | `GET` | `/api/admin/audit?limit&before&event&project_id&actor_user_id&target_user_id&changes` | Security audit log |
+
+Granting or revoking `platform_admin` takes `{"reason": "..."}` and answers
+`{"changed": bool, "user": {...}}`, the User as stored after the change; `changed`
+is `false` for a duplicate request, which writes and audits nothing. Refusals:
+`403 forbidden` with `reason` `self_role_change` (one's own role: use the operator
+CLI), `404 user_not_found`, `409 user_not_active` (granting to a disabled User) and
+`409 last_platform_admin` (no other active administrator would remain).
+
+Deleting a User takes `{"reason": "..."}` and answers `{"changed": bool,
+"revoked_sessions": int, "user": {...}}`; `changed` is `false` when they were already
+deleted. Refusals: `403 forbidden` with `reason` `self_deletion`, `404
+user_not_found`, `409 last_platform_admin`, and `409 deletion_blocked` with `reason`
+`project_owner` (transfer each live Project in `ids` first) or `last_org_admin` (no
+other active `org_admin` in each Organization in `ids`). The deletion impact
+answers the User, `owned_projects`, `sole_org_admin`, counts of
+`project_memberships`, `organization_memberships`, `active_executions`,
+`active_sessions`, `pending_invitations` and `hpc_bindings`, and `blockers`.
 
 `changes=true` on the audit log returns changes only: events whose name ends in
 `.list`, `.read`, `.policy` or `.preview` (reads) are left out before `limit`
@@ -54,6 +79,7 @@ from uuid import UUID
 
 from ..audit import SecurityAuditEvent
 from ..authz import (
+    DeletionImpact,
     DirectoryUser,
     Page,
     Principal,
@@ -63,9 +89,17 @@ from ..authz import (
     ProviderPolicy,
     UserMembership,
 )
+from ..authz.email_test import (
+    EmailDisabledError,
+    EmailTestConflictError,
+    EmailTestLimitError,
+    TestEmail,
+    settings_json,
+)
 from ..config import ADMIN_API_PATH
 from ..db.accounts import ProjectAccountLink, SlurmAccount
 from ..db.approvals import ProviderApproval
+from ..db.bootstrap import AuditEvent
 from ..db.platforms import Platform
 from ..db.projects import Project
 
@@ -78,6 +112,11 @@ ADMIN_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("users",): ("GET",),
     ("users", "{id}"): ("GET",),
     ("users", "{id}", "projects"): ("GET",),
+    ("users", "{id}", "platform-admin", "grant"): ("POST",),
+    ("users", "{id}", "platform-admin", "revoke"): ("POST",),
+    ("users", "{id}", "role-events"): ("GET",),
+    ("users", "{id}", "deletion-impact"): ("GET",),
+    ("users", "{id}", "delete"): ("POST",),
     ("projects",): ("GET", "POST"),
     ("projects", "{id}", "access"): ("GET",),
     ("projects", "{id}", "platforms", "grant"): ("POST",),
@@ -91,6 +130,9 @@ ADMIN_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("provider-approvals", "revoke"): ("POST",),
     ("provider-policy",): ("GET",),
     ("audit",): ("GET",),
+    ("email",): ("GET",),
+    ("email", "tests"): ("GET", "POST"),
+    ("email", "tests", "{n}"): ("GET",),
 }
 """Routes under `ADMIN_API_PATH` and their methods."""
 
@@ -134,7 +176,23 @@ def user_json(user: DirectoryUser) -> dict[str, object]:
         "status": user.status,
         "created_at": _iso(user.created_at),
         "disabled_at": _iso(user.disabled_at),
+        "deleted_at": _iso(user.deleted_at),
         "platform_roles": list(user.platform_roles),
+    }
+
+
+def impact_json(impact: DeletionImpact) -> dict[str, object]:
+    return {
+        "user": user_json(impact.user),
+        "owned_projects": [{"id": str(p.id), "name": p.name} for p in impact.owned_projects],
+        "sole_org_admin": [str(o) for o in impact.sole_org_admin],
+        "project_memberships": impact.project_memberships,
+        "organization_memberships": impact.organization_memberships,
+        "active_executions": impact.active_executions,
+        "active_sessions": impact.active_sessions,
+        "pending_invitations": impact.pending_invitations,
+        "hpc_bindings": impact.hpc_bindings,
+        "blockers": list(impact.blockers),
     }
 
 
@@ -254,6 +312,20 @@ def audit_json(event: SecurityAuditEvent) -> dict[str, object]:
     }
 
 
+def role_event_json(event: AuditEvent) -> dict[str, object]:
+    return {
+        "id": event.id,
+        "occurred_at": _iso(event.occurred_at),
+        "event": event.event,
+        "role": event.role,
+        "target_user_id": _id(event.target_user_id),
+        "actor_user_id": _id(event.actor_user_id),
+        "actor_operator": event.actor_operator,
+        "database_role": event.database_role,
+        "reason": event.reason,
+    }
+
+
 def policy_json(policy: ProviderPolicy | None) -> dict[str, object]:
     if policy is None:
         return {"source": "unknown", "provider": None, "approvals_effective": False}
@@ -305,6 +377,11 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
             shape.append("{id}")
         elif i == 1 and parts[0] == "platforms":
             shape.append("{ref}")
+        elif i == 2 and parts[0] == "email":
+            if not (part.isascii() and part.isdigit() and len(part) <= 18):
+                handler._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+                return
+            shape.append("{n}")
         else:
             shape.append(part)
     if not handler._route(method, ADMIN_ROUTES.get(tuple(shape))):
@@ -312,10 +389,18 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
     service = handler.app.admin
     query = handler._query_value
     route = tuple(shape)
+    if route[0] == "email":
+        _email_api(handler, method, route, parts, who, body)
+        return
     limit = int(query("limit") or 50)
     if route == ("users",):
         page = service.list_users(
-            who, limit=limit, after=query("after"), email=query("email"), search=query("q")
+            who,
+            limit=limit,
+            after=query("after"),
+            email=query("email"),
+            search=query("q"),
+            deleted=_flag(query("deleted"), "deleted"),
         )
         handler._json(HTTPStatus.OK, _page(page, "users", user_json))
     elif route == ("users", "{id}"):
@@ -344,6 +429,27 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
                 ]
             },
         )
+    elif route[:3] == ("users", "{id}", "platform-admin"):
+        change = (
+            service.grant_platform_admin if route[3] == "grant" else service.revoke_platform_admin
+        )
+        result = change(who, parts[1], reason=_optional_text(body, "reason"))
+        handler._json(HTTPStatus.OK, {"changed": result.changed, "user": user_json(result.user)})
+    elif route == ("users", "{id}", "deletion-impact"):
+        handler._json(HTTPStatus.OK, impact_json(service.deletion_impact(who, parts[1])))
+    elif route == ("users", "{id}", "delete"):
+        deletion = service.delete_user(who, parts[1], reason=_optional_text(body, "reason"))
+        handler._json(
+            HTTPStatus.OK,
+            {
+                "changed": deletion.changed,
+                "revoked_sessions": deletion.revoked_sessions,
+                "user": user_json(deletion.user),
+            },
+        )
+    elif route == ("users", "{id}", "role-events"):
+        events = service.platform_role_history(who, parts[1], limit=limit)
+        handler._json(HTTPStatus.OK, {"events": [role_event_json(e) for e in events]})
     elif route == ("projects",) and method == "GET":
         page = service.list_projects(
             who,
@@ -464,6 +570,69 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
             changes=_flag(query("changes"), "changes"),
         )
         handler._json(HTTPStatus.OK, _page(page, "events", audit_json))
+
+
+def test_email_json(message: TestEmail) -> dict[str, object]:
+    return {
+        "id": message.id,
+        "request_id": str(message.request_id),
+        "requested_by": {"id": str(message.requested_by), "name": message.requested_by_name},
+        "recipient_hint": message.recipient_hint,
+        "status": message.status,
+        "attempts": message.attempts,
+        "max_attempts": message.max_attempts,
+        "last_error": message.last_error,
+        "last_error_kind": message.last_error_kind,
+        "created_at": _iso(message.created_at),
+        "updated_at": _iso(message.updated_at),
+        "next_attempt_at": _iso(message.next_attempt_at),
+        "sent_at": _iso(message.sent_at),
+    }
+
+
+def _email_api(
+    handler: _Handler, method: str, route: tuple[str, ...], parts: list[str], who, body: dict
+) -> None:
+    """`/api/admin/email`: settings, and test messages (see [`authz.EmailTestService`])."""
+    service = handler.app.email_tests
+    if route == ("email",):
+        answer = settings_json(service.settings(who), service.limits)
+        handler._json(HTTPStatus.OK, answer)
+    elif route == ("email", "tests") and method == "GET":
+        tests = service.history(who)
+        handler._json(HTTPStatus.OK, {"tests": [test_email_json(t) for t in tests]})
+    elif route == ("email", "tests"):
+        try:
+            # Only these two fields: no subject, body, sender, headers or second address.
+            # The service refuses any other after authorization, so probes are audited.
+            message = service.send(
+                who,
+                body.get("recipient"),
+                body.get("request_id"),
+                other_fields=set(body) - {"recipient", "request_id"},
+            )
+        except EmailDisabledError:
+            handler._json(HTTPStatus.CONFLICT, {"error": "email_disabled"})
+            return
+        except EmailTestConflictError:
+            handler._json(HTTPStatus.CONFLICT, {"error": "request_id_reused"})
+            return
+        except EmailTestLimitError as exc:
+            handler._json(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                {"error": "rate_limited", "limit": exc.scope, "retry_after": exc.retry_after},
+                headers={"Retry-After": str(exc.retry_after)},
+            )
+            return
+        status = HTTPStatus.OK if message.replayed else HTTPStatus.CREATED
+        handler._json(status, {**test_email_json(message), "replayed": message.replayed})
+    else:
+        try:
+            message = service.get(who, int(parts[2]))
+        except LookupError:
+            handler._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+            return
+        handler._json(HTTPStatus.OK, test_email_json(message))
 
 
 def _flag(value: str | None, name: str) -> bool:

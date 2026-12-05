@@ -26,10 +26,13 @@
 	let latest = 0;
 	let pending = $state(false);
 	let error = $state<string | null>(null);
+	/** `deleted` lists deleted users only, as history; they're hidden everywhere else. */
+	let view = $state<'current' | 'deleted'>('current');
 	const listing = $derived(shown ?? data.first);
 
 	async function fetchPage(text: string, after: string | null): Promise<Listing | null> {
 		const params = ['limit=50'];
+		if (view === 'deleted') params.push('deleted=true');
 		if (text) params.push(`q=${q(text)}`);
 		if (after) params.push(`after=${q(after)}`);
 		const id = ++latest;
@@ -58,6 +61,12 @@
 		}
 	}
 
+	function show(next: 'current' | 'deleted') {
+		if (view === next) return;
+		view = next;
+		void search(term);
+	}
+
 	async function more() {
 		const from = listing;
 		if (!from?.next_after) return;
@@ -76,7 +85,7 @@
 		{ id: 'name', label: 'Name', fill: true },
 		{ id: 'email', label: 'Email', from: 'sm' },
 		{ id: 'status', label: 'Status' },
-		{ id: 'roles', label: 'Platform role', from: 'md' },
+		{ id: 'roles', label: 'Service role', from: 'sm' },
 		{ id: 'joined', label: 'Joined', align: 'end', from: 'lg' }
 	];
 </script>
@@ -87,6 +96,25 @@
 			Everyone who has signed in to this Nest. Open someone to see their Projects and recent
 			activity. People appear here after their first sign-in.
 		</p>
+		<div class="mb-3 flex gap-1" role="group" aria-label="Which users">
+			<Button
+				size="sm"
+				variant={view === 'current' ? 'secondary' : 'ghost'}
+				aria-pressed={view === 'current'}
+				onclick={() => show('current')}>Current</Button
+			>
+			<Button
+				size="sm"
+				variant={view === 'deleted' ? 'secondary' : 'ghost'}
+				aria-pressed={view === 'deleted'}
+				onclick={() => show('deleted')}>Deleted</Button
+			>
+		</div>
+		{#if view === 'deleted'}
+			<p class="mb-3 max-w-[40rem] text-[13px] text-muted-foreground" data-testid="deleted-view">
+				Deleted users, kept as records. They can’t sign in and don’t appear anywhere else.
+			</p>
+		{/if}
 		<div class="mb-5">
 			<SearchBox
 				id="user-search"
@@ -99,7 +127,8 @@
 			columns={COLUMNS}
 			rows={listing.users}
 			key={(u) => u.id}
-			label={applied ? `Users matching ${applied}` : 'Users'}
+			label={(view === 'deleted' ? 'Deleted users' : 'Users') +
+				(applied ? ` matching ${applied}` : '')}
 		>
 			{#snippet cell(u, id)}
 				{#if id === 'name'}
@@ -109,15 +138,25 @@
 				{:else if id === 'email'}
 					<span class="text-muted-foreground">{u.email ?? '—'}</span>
 				{:else if id === 'status'}
-					<Status tone={u.status === 'active' ? 'ok' : 'bad'}>{title(u.status)}</Status>
+					<Status tone={u.status === 'active' ? 'ok' : u.status === 'deleted' ? 'plain' : 'bad'}
+						>{title(u.status)}</Status
+					>
 				{:else if id === 'roles'}
-					{u.platform_roles.includes('platform_admin') ? 'Administrator' : '—'}
+					{#if u.platform_roles.includes('platform_admin')}
+						<Status tone={u.status === 'active' ? 'info' : 'plain'}>Platform admin</Status>
+					{:else}
+						<span class="text-muted-foreground">—</span>
+					{/if}
 				{:else}
 					<span class="text-muted-foreground">{day(u.created_at)}</span>
 				{/if}
 			{/snippet}
 			{#snippet empty()}
-				{applied ? `Nobody matches “${applied}”.` : 'Nobody has signed in yet.'}
+				{applied
+					? `Nobody matches “${applied}”.`
+					: view === 'deleted'
+						? 'No user has been deleted.'
+						: 'Nobody has signed in yet.'}
 			{/snippet}
 			{#snippet footer()}
 				{#if listing.next_after}

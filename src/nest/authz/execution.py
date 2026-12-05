@@ -12,6 +12,9 @@ cancelled only by someone the Project policy and the Provider allow:
 | `GetJobStatus` | `run.read` | the job's recorded Project |
 | `CancelJob` | `run.cancel` (own Runs only) | the job's recorded Project |
 | `ListEligibleProjects` | `run.submit`, evaluated without recording | each of the caller's Projects |
+| `SubmitExecution` | `run.submit` | `x-nest-project-id` metadata |
+| `GetExecution`, `GetExecutionResult` | `run.read` | the execution's recorded Project |
+| `CancelExecution` | `run.cancel` (own Runs only) | the execution's recorded Project |
 
 Every operation that reaches the HPC Platform (a Slurm submission on the
 Controller's legacy path, a status query, a cancellation) also needs the
@@ -110,6 +113,10 @@ SERVICE_RPC_ACTIONS = {
     "GetJobStatus": "run.read",
     "CancelJob": "run.cancel",
     "ListEligibleProjects": "run.submit",
+    "SubmitExecution": "run.submit",
+    "GetExecution": "run.read",
+    "GetExecutionResult": "run.read",
+    "CancelExecution": "run.cancel",
 }
 """The audit event recorded when a service principal calls each RPC."""
 
@@ -743,8 +750,41 @@ class ExecutionAccess:
             [`errors.DatabaseUnavailableError`]: If a cancellation's record cannot
                 be written.
         """
+        return self._authorize_run(
+            principal,
+            action,
+            record,
+            ("slurm_job", str(slurm_job_id)),
+            {"slurm_job_id": slurm_job_id},
+        )
+
+    def authorize_execution(
+        self,
+        principal: Principal,
+        action: Action,
+        record: Mapping[str, Any] | None,
+        execution_id: str,
+    ) -> JobAccess:
+        """
+        Checks `run.read` or `run.cancel` on an execution by its Nest execution ID
+        (C03), exactly as [`authz.ExecutionAccess.authorize_job`] does for a Slurm
+        job: same roles, submitter rule, audit and Platform eligibility, with the
+        record of [`db.ExecutionRegistry.execution_owner`]. An execution the caller
+        may not see is refused as not found.
+        """
+        return self._authorize_run(
+            principal, action, record, ("execution", execution_id), {"execution_id": execution_id}
+        )
+
+    def _authorize_run(
+        self,
+        principal: Principal,
+        action: Action,
+        record: Mapping[str, Any] | None,
+        resource: tuple[str, str],
+        ident: Mapping[str, object],
+    ) -> JobAccess:
         project_id = record.get("project_id") if record else None
-        resource = ("slurm_job", str(slurm_job_id))
         if record is None or project_id is None:
             decision = Decision(False, "not_a_member")
             self.authorizer.denied(
@@ -752,7 +792,7 @@ class ExecutionAccess:
                 str(action),
                 None,
                 decision.reason,
-                {"provider": self.provider_id, "slurm_job_id": slurm_job_id},
+                {"provider": self.provider_id, **ident},
             )
             raise AccessDeniedError(action, decision)
         target = Target(
@@ -763,12 +803,12 @@ class ExecutionAccess:
             action,
             project_id,
             target,
-            details={"provider": self.provider_id, "slurm_job_id": slurm_job_id},
+            details={"provider": self.provider_id, **ident},
         )
         if not decision:
             raise AccessDeniedError(action, decision)
         recorded = record.get("platform_id")
-        check: dict[str, object] = {"slurm_job_id": slurm_job_id}
+        check: dict[str, object] = dict(ident)
         platform = self.platform_id
         if recorded is not None and recorded != self.platform_id:
             # A job of another Platform: this Controller would act on the wrong

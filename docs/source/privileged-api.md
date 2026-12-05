@@ -4,8 +4,9 @@
 privileged management API lets an active `platform_admin` run the routine
 onboarding steps through Nest instead of with database credentials: find Users,
 create Projects with an explicit Owner, grant Platforms, link Slurm accounts,
-approve Projects for a Provider, and read the audit log. It is the backend for the
-G02a Console; Nest itself serves no page for it yet.
+approve Projects for a Provider, grant or remove another User's `platform_admin`
+role, and read the audit log. It is the backend for the Console's **Platform** pages
+(see [Console](console)).
 
 It is served by the Controller's auth listener under `/api/admin`, next to the
 Projects API (see [Share Projects and manage roles](projects)).
@@ -44,9 +45,13 @@ credential.
 
 | Method | Route | Body or query | Answer |
 | --- | --- | --- | --- |
-| `GET` | `/api/admin/users` | `limit`, `after`, `email` (exact, any case), `q` (part of a name or address) | `{"users": [...], "next_after"}` |
-| `GET` | `/api/admin/users/<user-id>` | | One User |
+| `GET` | `/api/admin/users` | `limit`, `after`, `email` (exact, any case), `q` (part of a name or address), `deleted=true` (deleted Users only) | `{"users": [...], "next_after"}`; deleted Users are left out unless `deleted=true` |
+| `GET` | `/api/admin/users/<user-id>` | | One User, deleted ones included |
 | `GET` | `/api/admin/users/<user-id>/projects` | | `{"memberships": [{"project", "role", "created_at"}]}`, live Projects only |
+| `POST` | `/api/admin/users/<user-id>/platform-admin/grant`, `/revoke` | `reason` | `{"changed": bool, "user"}` (see [Manage platform administrators](#manage-platform-administrators)) |
+| `GET` | `/api/admin/users/<user-id>/role-events` | `limit` | `{"events": [...]}`, their platform role history, newest first |
+| `GET` | `/api/admin/users/<user-id>/deletion-impact` | | What deleting them would affect, and `blockers` (see [Delete a User](#delete-a-user)) |
+| `POST` | `/api/admin/users/<user-id>/delete` | `reason` | `{"changed": bool, "revoked_sessions": int, "user"}` |
 | `GET` | `/api/admin/projects` | `limit`, `after`, `include_deleted=true`, `q` (part of the name, or the start of the ID) | `{"projects": [...], "next_after"}`, each with `owner`, `member_count` and `readiness` |
 | `POST` | `/api/admin/projects` | `name`, `owner_user_id` (default: you), `organization_id`, `reason` | `201` the Project |
 | `GET` | `/api/admin/projects/<id>/access` | | `{"project", "members", "platforms", "accounts", "provider_approvals", "policy", "readiness"}` |
@@ -59,6 +64,22 @@ credential.
 | `POST` | `/api/admin/provider-approvals/approve`, `/revoke` | `provider`, `project_id`, `reason` | `{"changed": bool, "policy"}` |
 | `GET` | `/api/admin/provider-policy` | | `{"source", "provider", "approvals_effective"}` |
 | `GET` | `/api/admin/audit` | `limit`, `before`, `event`, `project_id`, `actor_user_id`, `target_user_id` | `{"events": [...], "next_after"}` (newest first; pass `next_after` as `before`) |
+| `GET` | `/api/admin/email` | | `{"enabled", "provider", "sender", "tls_mode", "authenticated", "custom_ca", "max_attempts", "public_url", "limits"}` |
+| `GET` | `/api/admin/email/tests` | | `{"tests": [...]}`: the last 20 test messages of the past 30 days, newest first |
+| `POST` | `/api/admin/email/tests` | `recipient` (one address), `request_id` (a UUID per deliberate send) | `201` the queued test message; `200` with `"replayed": true` for a retried `request_id` |
+| `GET` | `/api/admin/email/tests/<id>` | | One test message |
+
+A test message has `id`, `request_id`, `requested_by` (`id`, `name`),
+`recipient_hint` (masked, such as `a•••@example.org`), `status` (`pending`,
+`sending`, `sent` meaning accepted by the SMTP server, or `failed`), `attempts`,
+`max_attempts`, `last_error` (error class and SMTP code only), `last_error_kind`,
+`created_at`, `updated_at`, `next_attempt_at` and `sent_at`. Sending answers
+`409 email_disabled` when email delivery is off, `409 request_id_reused` when the
+request ID was used for another address or its message was deleted after 30 days,
+and `429 rate_limited` with `limit` and
+`retry_after` at a limit. Any field other than `recipient` and `request_id` is
+refused, after the caller is authorized. No body, SMTP host, port, username,
+password or server reply is ever returned. See [Send a test email from the Console](email#send-a-test-email-from-the-console).
 
 A User in the directory has only `id`, `display_name`, `email` (the last verified
 address, informational: an address never identifies a User by itself), `status`,
@@ -115,6 +136,125 @@ default Platform Profile ID (`default` for the `NEST_SLURM_*` form, otherwise th
 `NEST_PROVIDER_APPROVALS=database` (see
 [Onboard a Project](project-onboarding#1-approve-the-project-for-the-provider)).
 
+## Manage platform administrators
+
+`POST /api/admin/users/<user-id>/platform-admin/grant` makes another active User a
+`platform_admin`; `/revoke` removes the role. Both take `{"reason": "..."}` and
+answer `200 {"changed": bool, "user": {...}}`, the User as stored after the change,
+read in the same transaction. A duplicate request (granting to an administrator,
+or removing from someone who isn't one) answers `changed: false` and writes and
+records nothing, so retrying is safe.
+
+On top of the checks every route makes, the server, in the changing transaction:
+
+1. takes a transaction-scoped advisory lock that every role change through Nest
+   takes, so they run one at a time;
+2. re-reads the caller's own role (`403 platform_admin_required`), so a caller
+   whose role was removed, or who was disabled, while their request waited is
+   refused, and two administrators removing each other at once end with exactly
+   one of them removed;
+3. refuses a change to the caller's own role (`403 forbidden`, `reason`
+   `self_role_change`): recover your own role with `nest-db admin` or ask another
+   administrator;
+4. refuses an unknown User (`404 user_not_found`) and a grant to a disabled User
+   (`409 user_not_active`; the database refuses it too, migration 0016); removing
+   a disabled User's dormant role is allowed;
+5. refuses a removal that would leave no active `platform_admin`
+   (`409 last_platform_admin`), with every active administrator's assignment
+   locked until commit.
+
+The role takes effect at the User's next request: no session is created or
+ended. It grants or removes no Project role, Platform, Slurm account, Provider
+approval, HPC identity or service principal authority. Each change is recorded in
+`platform_audit_events` (`platform_role_granted` or `platform_role_revoked`, with
+`actor_user_id` the caller, `target_user_id`, `reason`, `occurred_at` and
+`database_role`, and no `actor_operator`) and in the security audit log
+(`admin.platform_role.grant` or `.revoke`, `note` the reason) in the same
+transaction. Refusals are recorded in the security audit log under the same event
+names with outcome `denied`.
+
+`GET /api/admin/users/<user-id>/role-events` returns those platform audit entries
+for one User, newest first, whoever made them: each has `id`, `occurred_at`,
+`event`, `role`, `target_user_id`, `actor_user_id`, `actor_operator` (set for
+`nest-db admin` changes), `database_role` and `reason`.
+
+## Delete a User
+
+`POST /api/admin/users/<user-id>/delete` deletes another User. It takes
+`{"reason": "..."}` and answers `200 {"changed": bool, "revoked_sessions": int,
+"user": {...}}`. Deletion is a final, audited tombstone (migration 0024), not
+erasure. A repeated request answers `changed: false` and writes and records
+nothing.
+
+On top of the checks every route makes, the server does this in one transaction:
+
+1. It takes the same advisory lock as every platform role change through Nest, so
+   deletions and role changes run one at a time. It then re-reads the caller's own
+   `platform_admin` (`403 platform_admin_required`).
+2. It refuses the caller's own account (`403 forbidden`, `reason` `self_deletion`)
+   and an unknown User (`404 user_not_found`).
+3. It locks the target's row, then refuses with `409 deletion_blocked`:
+   - `reason` `project_owner` while they own a live Project, until its ownership is
+     transferred through the Project's normal flow. `ids` lists those Projects.
+   - `reason` `last_org_admin` where no other active `org_admin` would remain in
+     an Organization.
+
+   It refuses with `409 last_platform_admin` if no other active administrator
+   would remain.
+4. It sets `status = 'deleted'` and `deleted_at`. `disabled_at` keeps the first
+   time access stopped.
+5. It revokes every browser and CLI session (`revoked_reason` `user_deleted`) and
+   their access tokens.
+6. It ends their platform roles.
+
+From the commit on, the User is refused everywhere because every check requires an
+active User. That covers sign-in, session refresh, CLI approval, Project and
+platform roles, and admission of new work. The same Google issuer and subject still
+resolve to the deleted row, so sign-in is refused (`user_deleted`) and never
+creates a new account. Concurrent requests behave as follows:
+
+- **Sign-in, refresh or admission.** These share-lock the User row. One that
+  committed first is revoked by the deletion. One that started later waits, then
+  finds the User not active.
+- **Ownership transfer or new membership.** One that committed first is seen, and
+  the deletion is refused. One that started later is refused by the database
+  (`memberships_not_deleted_user`).
+
+**Kept as is:**
+
+- the User row and their identities
+- Project and Organization memberships, which grant nothing now
+- executions already admitted (none is cancelled, and operator reconciliation still
+  works), reservations and accounting
+- invitations they sent and invite links they created, which their Projects'
+  administrators can revoke
+- HPC account bindings and every audit record
+
+No Project is deleted or transferred. No Platform grant, Slurm account link,
+Provider approval or service principal changes. A deleted User cannot be enabled,
+disabled, made an administrator or given a membership again: the database refuses
+it. Restoring or physically erasing a User is not supported.
+
+The security audit log records `user.deleted`, with the caller as actor and the
+reason as `note`. Each ended role is recorded as `platform_role_revoked` in
+`platform_audit_events`. Refusals are recorded as `admin.user.delete` with outcome
+`denied`.
+
+`GET /api/admin/users/<user-id>/deletion-impact` is the read the confirmation
+shows. It returns:
+
+- `user`
+- `owned_projects` (`id`, `name`)
+- `sole_org_admin` (Organization IDs)
+- counts of `project_memberships`, `organization_memberships`,
+  `active_executions` (an attempt in flight), `active_sessions`,
+  `pending_invitations` (pending email invitations they sent, plus live invite
+  links they created) and `hpc_bindings`
+- `blockers`: any of `self_deletion`, `already_deleted`, `project_owner`,
+  `last_org_admin` and `last_platform_admin`
+
+It changes nothing. The deletion checks everything again.
+
 ## Create a Project
 
 Only an active `platform_admin` may create Projects, through either
@@ -134,7 +274,9 @@ transfer and deletion are unchanged and need no administrator.
 
 Every grant, revocation, account link and approval made here is recorded by the
 database's triggers in `security_audit_events`, with `actor_user_id` (the
-administrator), `note` (your reason) and `database_role`. Read them with
+administrator), `note` (your reason) and `database_role`. A test email is
+recorded as `admin.email.test` in the same transaction that queues it, without
+the recipient address, and needs no reason. Read them with
 `GET /api/admin/audit`, `nest-db audit list`, or
 [`audit.AuditLog.events`].
 
@@ -142,14 +284,17 @@ administrator), `note` (your reason) and `database_role`. Read them with
 
 Registering, changing or disabling Platforms and login nodes, registering or
 disabling Slurm accounts, the Mode A operator default, native-default policy,
-granting or revoking `platform_admin`, session revocation and Execution Registry
+recovering `platform_admin` (your own role, or when no usable administrator is
+left), session revocation and Execution Registry
 reconciliation stay with `nest-db` and database credentials (see
 [Register HPC Platforms and login nodes](platforms),
 [Map Slurm accounts to Projects](slurm-accounts) and
 [Bootstrap and recover platform administration](platform-admin)). The database
 enforces this too: an administrator acting through Nest may change only Platform
-grants, Project account links and Provider approvals; every other operator-managed
-table still needs an operator name (migration `0017_provider_project_approvals`).
+grants, Project account links and Provider approvals among the operator-managed
+tables; every other one still needs an operator name (migration
+`0017_provider_project_approvals`). Platform role assignments were never
+operator-only in the database; the policy above is enforced by the service.
 
 ## Compatibility
 

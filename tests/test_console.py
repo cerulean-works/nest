@@ -90,6 +90,10 @@ class _ConsoleBase(_Base):
         """The execution access check the listener asks for eligibility; none by default."""
         return None
 
+    def email_service(self) -> Any:
+        """The listener's email service (a `mail.EmailService`); email is off by default."""
+        return None
+
     def setUp(self):
         super().setUp()
         self.fake = FakeGoogle()
@@ -114,6 +118,7 @@ class _ConsoleBase(_Base):
             sign_in=sign_in,
             provider_policy=self.provider_policy,
             eligibility=self.eligibility(),
+            email=self.email_service(),
         )
         self.addCleanup(self.http.stop)
         self.sessions = SessionStore(self.db)
@@ -323,6 +328,8 @@ class ConsoleHTTPTests(_ConsoleBase):
                 "/api/invitations/",
                 "/api/invitations/preview",
                 "/api/invitations/redeem",
+                "/api/admin/email",
+                "/api/admin/email/tests",
                 "/api/admin/audit",
                 "/api/admin/platforms",
                 "/api/admin/platforms/",
@@ -1239,7 +1246,7 @@ class _AdminBrowserBase(_EligibilityBrowserBase):
 
     def create_project(self, name: str = "lab") -> uuid.UUID:
         """Creates a Project, picking its Owner by searching for them: no ID is typed."""
-        self.page.get_by_role("link", name="New project").click()
+        self.header().get_by_role("link", name="New project").click()
         self.page.get_by_role("heading", name="New project", level=1).wait_for()
         self.page.get_by_label("Project name").fill(name)
         owner = self.page.get_by_role("combobox", name="Owner")
@@ -1256,10 +1263,15 @@ class _AdminBrowserBase(_EligibilityBrowserBase):
         reason.fill(f"onboard {name}")
         self.page.get_by_role("button", name="Create project").click()
         self.page.get_by_role("heading", name=name, level=1).wait_for()
-        self.note(f"Created {name}.")
+        # Created for someone else: the admin is told it isn't theirs and can't run yet.
+        self.note(f"Created {name} for future owner. You aren’t a member")
         row = self.conn.execute("SELECT id FROM projects WHERE name = %s", (name,)).fetchone()
         assert row is not None
         return row[0]
+
+    def header(self):
+        """The page's header row: its breadcrumbs, title and actions (not the sidebar)."""
+        return self.page.locator("header", has=self.page.get_by_role("heading", level=1))
 
     def checklist(self) -> dict[str, bool]:
         """Each Ready to run row: whether it's in place."""
@@ -2030,6 +2042,234 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
             # Nothing global was changed: the saved choice is still the other Project.
             self.assertEqual(project_selection.PreferenceStore(prefs).get(key), str(first.id))
         self.assertEqual(done.stdout.split(), [str(second.id), "NEST_PROJECT_ID"])
+        self.assert_clean()
+
+
+class ConsoleProjectCreationTests(_AdminBrowserBase):
+    """Creating a Project starts under Projects (#144), for platform administrators only: the
+    same form and the same privileged API as before, which the server still decides."""
+
+    provider_policy = ProviderPolicy("database", "nano")
+
+    def created(self, name: str) -> list[tuple[uuid.UUID, str | None, str | None]]:
+        """Each `project_created` record for Projects named `name`: id, actor, reason."""
+        return self.conn.execute(
+            "SELECT p.id, e.actor_user_id::text, e.reason FROM projects p "
+            "JOIN project_audit_events e ON e.project_id = p.id AND e.event = 'project_created' "
+            "WHERE p.name = %s",
+            (name,),
+        ).fetchall()
+
+    def grants(self, pid) -> int:
+        """Every compute grant the Project holds: Platforms, Slurm accounts, approvals."""
+        row = self.conn.execute(
+            "SELECT (SELECT count(*) FROM hpc_platform_project_grants WHERE project_id = %(p)s)"
+            " + (SELECT count(*) FROM project_platform_accounts WHERE project_id = %(p)s)"
+            " + (SELECT count(*) FROM provider_project_approvals WHERE project_id = %(p)s)",
+            {"p": pid},
+        ).fetchone()
+        assert row is not None
+        return row[0]
+
+    def shown(self, element):
+        """Waits until `element` is fully visible (it fades in)."""
+        self.page.wait_for_function(
+            "e => getComputedStyle(e).opacity === '1'", arg=element.element_handle()
+        )
+
+    def fill(self, name: str, owner: str, reason: str):
+        self.page.get_by_label("Project name").fill(name)
+        self.page.get_by_role("combobox", name="Owner").fill(owner)
+        self.page.get_by_role("option", name=re.compile(owner)).click()
+        self.page.get_by_label("Reason", exact=True).fill(reason)
+
+    def test_admin_creates_from_projects_for_self_and_another_owner(self):
+        me = self.admin_signs_in()
+        # Projects, empty: the admin is offered creation, in the header and the empty state.
+        self.go("/projects", "Projects")
+        self.page.get_by_text("As a platform administrator, you can create one").wait_for()
+        self.assertEqual(self.page.get_by_role("link", name="New project").count(), 3)
+        # The sidebar's action sits on the Projects heading now, not on Platform's.
+        plus = self.nav.get_by_role("link", name="New project")
+        self.assertEqual(plus.get_attribute("href"), "#/projects/new")
+        self.assertEqual(plus.evaluate("e => getComputedStyle(e).opacity"), "0")
+        plus.focus()  # Reached from the keyboard, it shows.
+        self.shown(plus)
+        self.page.screenshot(path=os.path.join(_evidence(), "console-projects-admin-empty.png"))
+        self.page.keyboard.press("Enter")
+        self.page.get_by_role("heading", name="New project", level=1).wait_for()
+        self.assertTrue(self.page.url.endswith("#/projects/new"), self.page.url)
+        self.assertEqual(plus.get_attribute("aria-current"), "page")
+        crumbs = self.page.get_by_role("navigation", name="Breadcrumbs")
+        self.assertEqual(crumbs.get_by_role("link").all_inner_texts(), ["Projects"])
+        self.assertIn("gives nobody compute access", self.page.locator("main").inner_text())
+        # Cancel returns to Projects; nothing is created.
+        self.page.get_by_role("link", name="Cancel").click()
+        self.page.get_by_role("heading", name="Projects", level=1).wait_for()
+
+        # The command menu opens the same page.
+        self.page.keyboard.press("Control+k")
+        menu = self.page.get_by_role("dialog")
+        menu.get_by_role("combobox").fill("new project")
+        self.page.keyboard.press("Enter")
+        self.page.get_by_role("heading", name="New project", level=1).wait_for()
+        # A refresh keeps the page.
+        self.page.reload()
+        self.page.get_by_role("heading", name="New project", level=1).wait_for()
+
+        # For themself: they're its Owner, it's in their Projects, and it can't run yet.
+        self.fill("mine", "Test Researcher", "my own lab")
+        self.page.get_by_role("button", name="Create project").click()
+        self.page.get_by_role("heading", name="mine", level=1).wait_for()
+        self.note("Created mine. You’re its Owner.")
+        self.page.locator("main").get_by_text("You’re its Owner.").wait_for()
+        [(mine, actor, why)] = self.created("mine")
+        self.assertEqual((actor, why), (str(me), "my own lab"))
+        self.assertEqual(self.role(mine, me), "owner")
+        self.assertEqual(self.grants(mine), 0)
+        self.assertEqual(set(self.checklist().values()), {False})
+        self.nav.get_by_role("link", name="mine").wait_for()
+        self.page.reload()
+        self.page.get_by_role("heading", name="mine", level=1).wait_for()
+        self.page.get_by_role("link", name="Open it in your Projects").click()
+        self.page.get_by_role("heading", name="Members", level=1).wait_for()
+
+        # From Platform > All projects, for someone else: Cancel goes back there.
+        self.nav.get_by_role("link", name="All projects").click()
+        self.page.get_by_role("heading", name="All projects", level=1).wait_for()
+        self.header().get_by_role("link", name="New project").click()
+        self.page.get_by_role("heading", name="New project", level=1).wait_for()
+        self.page.get_by_role("link", name="Cancel").click()
+        self.page.get_by_role("heading", name="All projects", level=1).wait_for()
+        self.header().get_by_role("link", name="New project").click()
+        self.fill("theirs", "future owner", "onboard theirs")
+        self.page.get_by_role("button", name="Create project").click()
+        self.page.get_by_role("heading", name="theirs", level=1).wait_for()
+        self.note("Created theirs for future owner. You aren’t a member")
+        self.page.get_by_text("You aren’t a member, so it isn’t in your Projects.").wait_for()
+        [(theirs, actor, why)] = self.created("theirs")
+        self.assertEqual((actor, why), (str(me), "onboard theirs"))
+        self.assertEqual(self.role(theirs, self.owner), "owner")
+        self.assertIsNone(self.role(theirs, me))
+        self.assertEqual(self.grants(theirs), 0)
+        # It isn't shown as one of theirs: not in the sidebar, nor on Projects.
+        self.go("/projects", "Projects")
+        table = self.page.get_by_role("table", name="Projects you’re a member of")
+        table.get_by_role("link", name="mine").wait_for()
+        self.assertEqual(table.get_by_role("link", name="theirs").count(), 0)
+        # With Projects listed, the header still offers creation; the empty state is gone.
+        self.header().get_by_role("link", name="New project").wait_for()
+        self.assertEqual(self.page.get_by_text("You aren’t in any Project yet").count(), 0)
+        self.assertEqual(self.nav.get_by_role("link", name="theirs").count(), 0)
+        # Exactly one Project, and one creation record, per confirmed action.
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM projects").fetchone(), (2,))
+        self.assertEqual(self.posted.count("/api/admin/projects"), 2)
+        self.assert_clean()
+
+    def test_the_action_is_shown_where_nothing_hovers(self):
+        self.admin_signs_in()
+        # A touch screen wide enough for the sidebar: the action can't wait for a hover.
+        browser = self.context.browser
+        assert browser is not None
+        touch = browser.new_context(storage_state=self.context.storage_state(), has_touch=True)
+        self.addCleanup(touch.close)
+        page = touch.new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(f"{self.base}/console#/projects")
+        page.get_by_role("heading", name="Projects", level=1).wait_for()
+        self.assertTrue(page.evaluate("matchMedia('(pointer: coarse)').matches"))
+        plus = page.get_by_role("navigation", name="Main").get_by_role("link", name="New project")
+        self.assertEqual(plus.evaluate("e => getComputedStyle(e).opacity"), "1")
+        self.assertEqual(errors, [])
+        self.assert_clean()
+
+    def test_the_old_address_opens_the_new_page(self):
+        self.admin_signs_in()
+        self.page.goto(f"{self.base}/console#/admin/new")
+        self.page.get_by_role("heading", name="New project", level=1).wait_for()
+        self.page.wait_for_url(re.compile(r"#/projects/new$"))
+        self.assert_clean()
+
+    def test_members_are_offered_no_creation_and_cannot_create(self):
+        me = self.sign_in()
+        # No Project: they are told whom to ask; there is no action anywhere.
+        self.go("/projects", "Projects")
+        self.page.get_by_text("Ask a platform administrator to create one for you").wait_for()
+        self.assertEqual(self.page.get_by_role("link", name="New project").count(), 0)
+        self.page.keyboard.press("Control+k")
+        menu = self.page.get_by_role("dialog")
+        menu.get_by_role("combobox").fill("project")
+        menu.get_by_role("option", name=re.compile("Your projects")).wait_for()
+        self.assertEqual(menu.get_by_role("option", name=re.compile("New project")).count(), 0)
+        self.page.keyboard.press("Escape")
+        # An Owner of one, too.
+        owned_project(self.service, me, "own")
+        self.page.reload()
+        self.page.get_by_role("table", name="Projects you’re a member of").wait_for()
+        self.assertEqual(self.page.get_by_role("link", name="New project").count(), 0)
+        # Opened directly, at the new address or the old one, the page offers no form.
+        for route in ("/projects/new", "/admin/new"):
+            self.page.goto(f"{self.base}/console#{route}")
+            self.page.get_by_role(
+                "heading", name="Only platform administrators can create Projects"
+            ).wait_for()
+            self.assertEqual(self.page.get_by_label("Project name").count(), 0)
+        # And the server refuses the request itself.
+        answer = self.page.evaluate(
+            """async (owner) => {
+                const r = await fetch('/api/admin/projects', {
+                    method: 'POST', credentials: 'same-origin',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({name: 'sneaky', owner_user_id: owner, reason: 'x'})});
+                return [r.status, await r.json()];
+            }""",
+            str(me),
+        )
+        self.assertEqual(answer, [403, {"error": "forbidden", "reason": "platform_admin_required"}])
+        self.assertEqual(self.created("sneaky"), [])
+        self.assert_clean()
+
+    def test_an_admin_revoked_while_creating_is_refused(self):
+        me = self.admin_signs_in()
+        self.go("/projects/new", "New project")
+        self.fill("late", "future owner", "too late")
+        self.page.wait_for_load_state("networkidle")
+        self.identities.revoke_platform_role(me, **OPS)
+        self.page.get_by_role("button", name="Create project").click()
+        self.page.get_by_role(
+            "heading", name="Only platform administrators can create Projects"
+        ).wait_for()
+        self.assertEqual(self.nav.get_by_role("link", name="New project").count(), 0)
+        self.assertEqual(self.nav.get_by_role("link", name="All projects").count(), 0)
+        self.assertEqual(self.created("late"), [])
+        self.assert_clean()
+
+    def test_the_action_is_found_on_a_phone(self):
+        self.admin_signs_in()
+        self.page.set_viewport_size({"width": 360, "height": 740})
+        self.go("/projects", "Projects")
+        self.page.get_by_role("button", name="Show sidebar").click()
+        plus = self.page.get_by_role("navigation", name="Main").get_by_role(
+            "link", name="New project"
+        )
+        # Nothing hovers on a phone: in the drawer the action is always shown.
+        self.shown(plus)
+        plus.click()
+        self.page.get_by_role("heading", name="New project", level=1).wait_for()
+        self.assertLessEqual(
+            self.page.evaluate(
+                "document.documentElement.scrollWidth - document.documentElement.clientWidth"
+            ),
+            0,
+        )
+        # After the drawer's closing animation, so the evidence shows the page as people see it.
+        self.page.evaluate(
+            "Promise.all(document.getAnimations().map((a) => a.finished.catch(() => null)))"
+        )
+        self.page.screenshot(
+            path=os.path.join(_evidence(), "console-new-project-mobile.png"), full_page=True
+        )
         self.assert_clean()
 
 

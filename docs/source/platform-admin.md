@@ -5,8 +5,9 @@ Project role and no Provider or HPC access (see
 [Users, Projects and memberships](database#users-projects-and-memberships)). A new
 deployment has no administrator. Nest creates the first one exactly once, from
 the Google account you name in `NEST_BOOTSTRAP_ADMIN_GOOGLE_EMAIL`. After that, only
-an existing administrator or an operator with database credentials can grant the
-role.
+an existing administrator (in the Console, see
+[Manage administrators in the Console](#manage-administrators-in-the-console)) or an
+operator with database credentials can grant the role.
 
 The bootstrap needs the PostgreSQL database (`NEST_DATABASE_URL`) with migration
 `0005_platform_admin_bootstrap` applied (`nest-db upgrade`), and
@@ -74,6 +75,96 @@ The bootstrap needs the PostgreSQL database (`NEST_DATABASE_URL`) with migration
 If the claim is refused, for example because the address was not yet verified,
 the sign-in itself still succeeds without the role, a `bootstrap_refused` event
 records why, and a later verified sign-in can still claim.
+
+## Manage administrators in the Console
+
+An active platform administrator can make another User a platform administrator,
+or remove the role, from **Platform > Users** in the [Console](console): find the
+person by name or email, open them, and use **Make administrator** or **Remove
+administrator** under **Service role**. The dialog explains what the role does and
+does not cover and needs a reason, which is recorded. The page then shows the new
+role and its history (who changed it, when and why) from the platform audit log.
+Behind it are two routes of the [privileged management API](privileged-api).
+
+The policy is deliberately narrower than the operator CLI:
+
+- **Only other Users.** Nobody can change their own role through Nest; the Console
+  offers no button on your own page and the server refuses
+  (`self_role_change`). Another administrator, or an operator with `nest-db admin`,
+  can.
+- **Only active Users can be granted it.** A disabled or unknown User is refused.
+  Removing a disabled User's dormant role is allowed.
+- **Never the last active administrator.** A removal that would leave no active
+  `platform_admin` is refused (`last_platform_admin`). Every role change through
+  Nest takes the same transaction-scoped lock before it re-reads the caller's own
+  role, so two administrators removing each other at the same moment end with one
+  of them removed and the other refused, never with none.
+- **Checked when the change is made.** The caller must be an active
+  `platform_admin` with a browser session, re-read in the changing transaction:
+  a stale page, a caller whose role was removed or who was disabled meanwhile,
+  CLI tokens and service principals are all refused.
+- **Effective from the next request.** Every privileged request reads the role
+  from the database, so the change applies without a redeploy or a new sign-in.
+  No session is ended: someone whose role is removed stays signed in and keeps
+  their Projects, but every Platform page and administration route refuses them
+  from their next request. To also end their sessions, see
+  [Revoke sessions](authentication#revoke-sessions).
+- **Nothing else changes.** `platform_admin` grants no Project role, HPC Platform,
+  Slurm account, Provider approval, HPC identity or service principal authority,
+  and granting or removing it changes none of those.
+- **Audited as the administrator.** Each change writes
+  `platform_role_granted` or `platform_role_revoked` to `platform_audit_events`
+  with the administrator as `actor_user_id`, the target, the reason, the time and
+  the database role, and no operator name, together with an
+  `admin.platform_role.grant` or `.revoke` entry in the security audit log.
+  Refusals are recorded in the security audit log. A duplicate request (granting
+  to an administrator, removing from someone who isn't one) changes and records
+  nothing and answers `changed: false`.
+
+The one-time bootstrap and the recovery below are unchanged: removing every
+administrator through any path never reopens the bootstrap, and `nest-db admin`
+remains the way to recover when no usable administrator is left.
+
+## Delete a user
+
+An active platform administrator can offboard another User from **Platform > Users**.
+Open the person, then choose **Delete user…** at the foot of their page. The
+confirmation reads the current impact before anything changes:
+
+- their active sessions
+- the Projects and Organizations they belong to
+- work they have in flight
+- pending invitations and HPC bindings
+
+It lists what deletion changes and what it keeps, and stays disabled while
+anything blocks it. To confirm, you type the person's email address (or their
+name) and give a reason.
+
+Deletion is final and keeps history. The person is signed out everywhere and can
+never sign in again with the same Google account. That account still resolves to
+the deleted User, so no new account is created for it. They lose every Project,
+Organization and platform role, and their new work is refused. Work already
+running is not cancelled. Their memberships, executions, invitations, accounting
+and audit records stay as records. Deleted users are hidden from the directory and
+the people pickers, and listed under **Deleted** on the Users page.
+
+The rules:
+
+- **Never yourself**, and never the last active administrator.
+- **Never a required Owner.** Someone who owns a live Project can't be deleted
+  until its ownership is transferred (`project_owner`). The same applies to the
+  only active `org_admin` of an Organization (`last_org_admin`). Nest never
+  deletes or transfers a Project on its own. Only the Project's current Owner can
+  transfer it, so a disabled Owner has to be re-enabled to do that first. No
+  platform-admin transfer path exists yet.
+- **Serialized with role changes.** A deletion takes the same lock as role
+  changes and re-reads your own role in its transaction.
+- **Audited.** `user.deleted` is recorded with you as actor and your reason, and
+  `platform_role_revoked` for any role it ended.
+
+Restoring a deleted User, physically erasing one, and retention policy are not
+supported through Nest. The [privileged management API](privileged-api#delete-a-user)
+lists every refusal.
 
 ## Recover platform administration
 
@@ -153,10 +244,12 @@ and truncate. It records:
 | `platform_role_granted`, `platform_role_revoked` | Any change to `platform_role_assignments`, however it was made, including plain SQL and the cascade when a User row is deleted. |
 
 Each entry has `target_user_id`, `actor_user_id` (an administrator acting through
-Nest), `actor_operator` and `reason` (from `nest-db admin`), and `database_role`.
+Nest, such as in the Console), `actor_operator` (from `nest-db admin` only),
+`reason`, and `database_role`.
 User IDs are kept even after the User is deleted. No email address is stored in
-the log. Read it with `nest-db admin audit [--user-id UUID] [--limit N]` or
-[`db.audit_events`].
+the log. Read it with `nest-db admin audit [--user-id UUID] [--limit N]`,
+[`db.audit_events`], or for one User in the Console's user page
+(`GET /api/admin/users/<id>/role-events`).
 
 ## Integrate the bootstrap with sign-in
 

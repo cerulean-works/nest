@@ -37,7 +37,7 @@ from nest.admission import (
     RegistryAdmission,
     SubmissionRequest,
 )
-from nest.authz import Principal
+from nest.authz import AdminService, Principal
 from nest.backends.slurm import (
     ENVIRONMENT_BUILD_CPUS,
     ENVIRONMENT_BUILD_GPUS,
@@ -428,13 +428,34 @@ class LifecycleTests(_LimitsBase):
         self.hpc.hold_jobs("RUNNING")
         request = SubmissionRequest("batch", workdir=self.batch_dir(), script="hello.sbatch")
         principal = Principal.from_session(self.sessions_for(self.member))
-        self.admission.admit(principal, self.project, request, execution_id=uuid.uuid4().hex)
-        # The Controller stops before sbatch. Recovery marks the attempt unknown.
+        admitted = self.admission.admit(
+            principal, self.project, request, execution_id=uuid.uuid4().hex
+        )
+        # The Controller stops at sbatch (its fence passed, so a job may exist).
+        # Recovery marks the attempt unknown and it keeps its reservation.
+        self.assertTrue(self.admission.registry.pass_sbatch_fence(admitted.attempt.id))
         restarted = self.limited_admission(db=self.open_database())
         self.sql("UPDATE execution_attempts SET updated_at = now() - interval '1 hour'")
         restarted.recover(timedelta(minutes=5))
         [held] = self.held()
         self.assertEqual(held["status"], "unknown")
+
+    def test_restart_before_any_sbatch_releases_the_reservation(self):
+        request = SubmissionRequest("batch", workdir=self.batch_dir(), script="hello.sbatch")
+        principal = Principal.from_session(self.sessions_for(self.member))
+        self.admission.admit(principal, self.project, request, execution_id=uuid.uuid4().hex)
+        self.assertEqual(len(self.held()), 1)
+        # The Controller stops before its fence: no sbatch was issued, so no job
+        # can hold the allocation and recovery releases it as a known failure.
+        restarted = self.limited_admission(db=self.open_database())
+        self.sql("UPDATE execution_attempts SET updated_at = now() - interval '1 hour'")
+        restarted.recover(timedelta(minutes=5))
+        self.assertEqual(self.held(), [])
+        [attempt] = self.attempts()
+        self.assertEqual(
+            (attempt["status"], attempt["error_kind"]), ("failed", "interrupted_before_sbatch")
+        )
+        self.assertEqual(self.hpc.calls("sbatch"), [])
 
     def sessions_for(self, user_id):
         _, session_id = self.session(user_id)
@@ -671,6 +692,26 @@ class RecheckTests(_LimitsBase):
 
     def test_concurrent_disable_waits_for_the_admitted_attempt(self):
         self.race_revocation(lambda _: self.identities.set_user_status(self.member, "disabled"))
+
+    def test_concurrent_deletion_waits_for_the_admitted_attempt(self):
+        admin = self.identities.create_user(display_name="admin").id
+        self.identities.grant_platform_role(admin, **OPS)
+        service = AdminService(self.db)
+        self.race_revocation(
+            lambda _: service.delete_user(browser(admin), self.member, reason="offboarded")
+        )
+        deleted = self.identities.get_user(self.member)
+        assert deleted is not None
+        self.assertEqual(deleted.status, "deleted")
+        # The attempt admitted before the deletion is kept, with its owner, for
+        # status, reconciliation and accounting; nothing was cancelled.
+        [attempt] = self.attempts()
+        self.assertNotEqual(attempt["status"], "cancelled")
+        owners = self.sql(
+            "SELECT owner_user_id FROM executions WHERE execution_id = %s",
+            attempt["execution_id"],
+        )
+        self.assertEqual(owners[0]["owner_user_id"], self.member)
 
     def test_concurrent_member_removal_waits_for_the_admitted_attempt(self):
         self.race_revocation(
