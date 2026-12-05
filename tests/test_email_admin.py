@@ -21,6 +21,7 @@ from test_email import CERTS, PASSWORD, email_config
 
 from nest.authz.email_test import TEST_EMAIL_LIMITS, TestEmailLimits
 from nest.db import EmailOutbox
+from nest.db.identity import UserDeletedError
 from nest.mail import EmailService, OutboxWorker, SMTPEmailSender
 
 OUTSIDER = "no-account.tester@example.net"
@@ -240,6 +241,27 @@ class EmailTestAPITests(_EmailBase):
             "AND outcome = 'denied'"
         ).fetchone()[0]
         self.assertGreaterEqual(denied, 4)
+
+    def test_a_deleted_admin_is_refused_and_their_queued_message_still_delivers(self):
+        other = self.identities.create_user(display_name="Bo Gone").id
+        self.identities.grant_platform_role(other, **OPS)
+        other_cookie = self.token(other)
+        _, queued = self.send(cookie=other_cookie)
+        self.identities.delete_user(other)
+        before = self.business_state()
+        # Deletion revokes every session, and a deleted User gets no new one.
+        status, _ = self.send(cookie=other_cookie)
+        self.assertEqual(status, 401)
+        with self.assertRaises(UserDeletedError):
+            self.token(other)
+        # A message already queued is the deployment's: it is delivered and still listed.
+        self.assertEqual(self.deliver()["sent"], 1)
+        status, history = self.call("GET", TESTS, self.cookie)
+        [shown] = history["tests"]
+        self.assertEqual((shown["id"], shown["status"]), (queued["id"], "sent"))
+        self.assertEqual(shown["requested_by"], {"id": str(other), "name": "Bo Gone"})
+        self.assertEqual(len(self.rows()), 1)
+        self.assertEqual(self.business_state(), before)
 
     def test_an_expired_or_revoked_session_is_refused(self):
         self.conn.execute(
