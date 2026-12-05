@@ -17,10 +17,17 @@ concurrency:
 
 jobs:
   test:
+    name: test (${{ matrix.python-version }}, shard ${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
+    # The suite saturates one 4-vCPU runner at eight workers, so it is split into
+    # disjoint shards that run in parallel (tests/sharding.py); coverage is combined
+    # by the coverage job. Each shard provisions every fixture, because a test of any
+    # kind can land in any shard and the *_REQUIRED flags turn a skip into a failure.
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.14"]
+        shard: [1, 2, 3]
     # A real PostgreSQL for the persistence, migration, and restart tests.
     services:
       postgres:
@@ -101,6 +108,37 @@ jobs:
         run: uv run --frozen playwright install --with-deps chromium
       # Eight pytest-xdist workers: the suite mostly waits on subprocesses, servers and
       # PostgreSQL, and on the 4-vCPU runner wall time stops improving beyond eight
-      # (see docs/source/developing.md). Coverage is combined across the workers.
+      # (see docs/source/developing.md). Each shard leaves its combined coverage data
+      # in its own file for the coverage job.
       - name: Test with python ${{ matrix.python-version }}
-        run: uv run --frozen pytest --cov=src/nest --numprocesses 8 --durations 20
+        env:
+          NEST_TEST_SHARD: ${{ matrix.shard }}/3
+          COVERAGE_FILE: .coverage.shard-${{ matrix.shard }}
+        run: uv run --frozen pytest --cov=src/nest --cov-report= --numprocesses 8 --durations 20
+      - name: Upload the coverage data
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-${{ matrix.python-version }}-shard-${{ matrix.shard }}
+          path: .coverage.shard-${{ matrix.shard }}
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  coverage:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install the latest version of uv and set the python version
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.14"
+      - name: Download the coverage data of every shard
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-*
+          merge-multiple: true
+      - name: Combine and report coverage
+        run: |
+          uv run --frozen coverage combine .coverage.shard-*
+          uv run --frozen coverage report
