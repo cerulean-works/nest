@@ -32,6 +32,9 @@ Failure injection, for timeout and ambiguity regressions:
 - `FakeHpc.hold_jobs(state, reason)` makes `sbatch` record `state` (for example
   `PENDING`, `RUNNING`, or `TIMEOUT`) instead of running the batch script, and
   `squeue` report `reason` (for example `Priority` or `MaxGRESPerAccount`).
+  `FakeHpc.set_job_state` then moves a held job on.
+- `FakeHpc.scancel_keeps_final_states()` makes `scancel` refuse a finished job, as
+  Slurm does, instead of recording it cancelled.
 """
 
 import json
@@ -204,6 +207,15 @@ log("scancel", job_id=job_id)
 path = state_file(job_id)
 if not path.exists():
     print(f"scancel: error: Invalid job id {job_id}", file=sys.stderr)
+    sys.exit(1)
+if (STATE / "scancel-keeps-final").exists() and path.read_text() not in (
+    "PENDING", "RUNNING", "CONFIGURING", "COMPLETING"
+):
+    print(
+        f"scancel: error: Kill job error on job id {job_id}: "
+        "Job/step already completing or completed",
+        file=sys.stderr,
+    )
     sys.exit(1)
 path.write_text("CANCELLED by 0")
 """,
@@ -450,6 +462,14 @@ class FakeHpc:
         (self.state / "hold-state").write_text(state)
         if reason is not None:
             (self.state / "hold-reason").write_text(reason)
+
+    def scancel_keeps_final_states(self) -> None:
+        """Makes `scancel` refuse a job that already finished, as Slurm does."""
+        (self.state / "scancel-keeps-final").write_text("1")
+
+    def set_job_state(self, job_id: int, state: str) -> None:
+        """Records a job's state, as if Slurm had moved it (for example to `COMPLETED`)."""
+        (self.state / f"job-{job_id}.state").write_text(state)
 
     def job_state(self, job_id: int) -> str | None:
         """Returns the recorded state of a job, or `None` if it was never submitted."""

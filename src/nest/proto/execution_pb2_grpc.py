@@ -60,6 +60,26 @@ class ExecutionServiceStub:
                 request_serializer=nest_dot_proto_dot_execution__pb2.ListEligibleProjectsRequest.SerializeToString,
                 response_deserializer=nest_dot_proto_dot_execution__pb2.ListEligibleProjectsResponse.FromString,
                 _registered_method=True)
+        self.SubmitExecution = channel.unary_unary(
+                '/nest.ExecutionService/SubmitExecution',
+                request_serializer=nest_dot_proto_dot_execution__pb2.ExecuteRequest.SerializeToString,
+                response_deserializer=nest_dot_proto_dot_execution__pb2.ExecutionStatus.FromString,
+                _registered_method=True)
+        self.GetExecution = channel.unary_unary(
+                '/nest.ExecutionService/GetExecution',
+                request_serializer=nest_dot_proto_dot_execution__pb2.ExecutionRef.SerializeToString,
+                response_deserializer=nest_dot_proto_dot_execution__pb2.ExecutionStatus.FromString,
+                _registered_method=True)
+        self.GetExecutionResult = channel.unary_unary(
+                '/nest.ExecutionService/GetExecutionResult',
+                request_serializer=nest_dot_proto_dot_execution__pb2.ExecutionRef.SerializeToString,
+                response_deserializer=nest_dot_proto_dot_execution__pb2.ExecuteResponse.FromString,
+                _registered_method=True)
+        self.CancelExecution = channel.unary_unary(
+                '/nest.ExecutionService/CancelExecution',
+                request_serializer=nest_dot_proto_dot_execution__pb2.ExecutionRef.SerializeToString,
+                response_deserializer=nest_dot_proto_dot_execution__pb2.CancelExecutionResponse.FromString,
+                _registered_method=True)
 
 
 class ExecutionServiceServicer:
@@ -101,6 +121,36 @@ class ExecutionServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def SubmitExecution(self, request, context):
+        """Durably accepts a serialized Python call and returns its stable execution ID
+        without waiting for it to run (C03). Needs x-nest-idempotency-key.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetExecution(self, request, context):
+        """Returns an execution's lifecycle state from its per-attempt evidence (C04).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetExecutionResult(self, request, context):
+        """Returns a finished execution's serialized result (or remote error record).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def CancelExecution(self, request, context):
+        """Cancels an execution: before sbatch at once, afterwards by scancel of the
+        exact recorded Slurm job, settled only by the state Slurm reports.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_ExecutionServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -128,6 +178,26 @@ def add_ExecutionServiceServicer_to_server(servicer, server):
                     servicer.ListEligibleProjects,
                     request_deserializer=nest_dot_proto_dot_execution__pb2.ListEligibleProjectsRequest.FromString,
                     response_serializer=nest_dot_proto_dot_execution__pb2.ListEligibleProjectsResponse.SerializeToString,
+            ),
+            'SubmitExecution': grpc.unary_unary_rpc_method_handler(
+                    servicer.SubmitExecution,
+                    request_deserializer=nest_dot_proto_dot_execution__pb2.ExecuteRequest.FromString,
+                    response_serializer=nest_dot_proto_dot_execution__pb2.ExecutionStatus.SerializeToString,
+            ),
+            'GetExecution': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetExecution,
+                    request_deserializer=nest_dot_proto_dot_execution__pb2.ExecutionRef.FromString,
+                    response_serializer=nest_dot_proto_dot_execution__pb2.ExecutionStatus.SerializeToString,
+            ),
+            'GetExecutionResult': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetExecutionResult,
+                    request_deserializer=nest_dot_proto_dot_execution__pb2.ExecutionRef.FromString,
+                    response_serializer=nest_dot_proto_dot_execution__pb2.ExecuteResponse.SerializeToString,
+            ),
+            'CancelExecution': grpc.unary_unary_rpc_method_handler(
+                    servicer.CancelExecution,
+                    request_deserializer=nest_dot_proto_dot_execution__pb2.ExecutionRef.FromString,
+                    response_serializer=nest_dot_proto_dot_execution__pb2.CancelExecutionResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -266,6 +336,114 @@ class ExecutionService:
             '/nest.ExecutionService/ListEligibleProjects',
             nest_dot_proto_dot_execution__pb2.ListEligibleProjectsRequest.SerializeToString,
             nest_dot_proto_dot_execution__pb2.ListEligibleProjectsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SubmitExecution(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/nest.ExecutionService/SubmitExecution',
+            nest_dot_proto_dot_execution__pb2.ExecuteRequest.SerializeToString,
+            nest_dot_proto_dot_execution__pb2.ExecutionStatus.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetExecution(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/nest.ExecutionService/GetExecution',
+            nest_dot_proto_dot_execution__pb2.ExecutionRef.SerializeToString,
+            nest_dot_proto_dot_execution__pb2.ExecutionStatus.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetExecutionResult(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/nest.ExecutionService/GetExecutionResult',
+            nest_dot_proto_dot_execution__pb2.ExecutionRef.SerializeToString,
+            nest_dot_proto_dot_execution__pb2.ExecuteResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CancelExecution(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/nest.ExecutionService/CancelExecution',
+            nest_dot_proto_dot_execution__pb2.ExecutionRef.SerializeToString,
+            nest_dot_proto_dot_execution__pb2.CancelExecutionResponse.FromString,
             options,
             channel_credentials,
             insecure,
