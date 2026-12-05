@@ -179,6 +179,110 @@ The table holds recipient addresses and, until delivery, message bodies with
 invitation links. Restrict database access accordingly, and include it in your
 encrypted backups.
 
+## Send a test email from the Console
+
+A platform administrator can check the configured delivery without creating a
+User, Project or invitation: open **Platform › Email** in the Console. The page
+shows whether email delivery is on and the non-secret settings: the sender
+address, provider, TLS mode, whether SMTP credentials and a private CA are set
+(never which), the attempts per message and `NEST_PUBLIC_URL`. When delivery is
+off it says what the operator must set, and nothing can be sent. The page never
+turns email on.
+
+**Send test email** queues one fixed message to one address, which need not
+belong to a Nest User. The default is your own verified address. The subject is
+`Nest test email (<host of NEST_PUBLIC_URL>)`. The body names the deployment, the
+request time in UTC and a reference. It holds no link to act on and no token, and
+nothing you type except the address goes into it. The request accepts only the
+address and a request ID. A subject, body, sender, extra recipient or SMTP setting
+is refused (`400`). The message is queued in the outbox with kind `test_email`
+and delivered by the same worker, sender, credentials and certificate checks as
+invitations. There is no separate SMTP client.
+
+Each click sends one more message, so the same address can receive as many tests
+as you ask for. The Console sends a new request ID per click and reuses it only
+to retry a request that got no answer, and only for the same address. The message key is
+`test_email:<administrator>:<request ID>`, so a retried request answers the
+message it already queued instead of queuing a second (delivery itself stays at
+least once, as above). Reusing a request ID for another address, or one whose
+message has since been deleted (see *Retention* below), is refused and sends
+nothing (`409 request_id_reused`).
+
+The **Recent test emails** table shows each message's state and refreshes every
+few seconds while one is on its way, for up to five minutes (or use
+**Refresh**):
+
+| Shown | Status | Meaning |
+| --- | --- | --- |
+| Queued | `pending`, no attempt yet | Waiting for the delivery worker. |
+| Retrying | `pending` after a failed attempt | A transient failure; the next attempt time is shown. |
+| Sending | `sending` | A worker holds it now. |
+| Accepted by SMTP | `sent` | The SMTP server accepted it. |
+| Failed | `failed` | Rejected permanently, or out of attempts. |
+
+Failures show the error class and SMTP code, such as `SMTPRecipientsRefused
+code=550` or `SMTPAuthenticationError code=535`. The server's reply text is never
+shown. **Accepted by SMTP does not mean the message reached the inbox**: the
+provider can still drop it, bounce it later or file it as spam. Check the inbox
+and spam folder, and the sender domain's SPF, DKIM and DMARC (see
+[Deliverability](#deliverability)).
+
+The history covers the last 20 test messages from the past 30 days, from every
+administrator, with the recipient masked (`a•••@example.org`). Invitation messages
+are never shown there, and the test routes cannot read them.
+
+### Retention
+
+A test message's body is cleared once it is sent, as for every outbox message.
+The delivery worker deletes finished test messages (`sent` or `failed`) 30 days
+after they were queued (`nest.mail.TEST_EMAIL_RETENTION_DAYS`), checking once an
+hour, so the recipient addresses of people without a Nest account are not kept
+for good. A message still `pending` or `sending` is kept until it finishes.
+Invitation messages are not affected: their retention is unchanged.
+
+Deleting a message does not make its request ID reusable. The security audit
+record of the send (`admin.email.test`, append-only) keeps the administrator and
+the request ID, without the address, and a request that names that ID again is
+refused (`409 request_id_reused`) instead of sending a second message.
+
+### Limits
+
+Checked in the database under one lock, so concurrent requests cannot exceed
+them. A refused request queues nothing and answers `429 rate_limited` with
+`limit` and `retry_after` (seconds; also the `Retry-After` header):
+
+| Limit | Value | `limit` |
+| --- | --- | --- |
+| Test messages per administrator, any rolling hour | 5 | `admin` |
+| Test messages for the whole deployment, any rolling hour | 20 | `deployment` |
+| Test messages waiting (`pending` or `sending`) at once | 5 | `unsent` |
+
+The last limit keeps test traffic from filling the worker's batches ahead of
+invitations. A retried request that only answers an already queued message
+counts against nothing. The limits are fixed in this release
+(`nest.authz.TEST_EMAIL_LIMITS`).
+
+### Who may send
+
+Only an active `platform_admin`, through a browser session, checked in the same
+transaction that queues the message. A Project Owner or Admin, a disabled or
+revoked administrator, a CLI session and a service token are refused. The
+request must come from the Console's own origin, as JSON (the same-origin check
+of every Console change). The security audit log records, as
+`admin.email.test`, every queued message (the administrator, the outbox ID as
+`resource_id`, `resource_type` `email_test`, and the request ID) and every refusal
+by authorization, disabled delivery, a limit or a reused request ID, as `denied`
+with `platform_admin_required`, `browser_only`, `email_disabled`, `rate_limited`
+or `request_id_reused`. A request with a field other than the address and request
+ID is checked for authorization first, so an unauthorized probe is recorded too.
+Two outcomes write nothing, because nothing happens: a retried request answered
+with its already queued message, and an administrator's invalid input (`400`).
+The recipient address is not recorded, and neither are the body or any SMTP
+setting. The delivery outcome is the outbox row's status, shown in the table.
+Each deployment has its own database, so Main and Release never see each
+other's test messages. See [Use the privileged management API](privileged-api)
+for the routes.
+
 ## Disable email
 
 Set `NEST_EMAIL_ENABLED=false`, or unset it, and restart. Other `NEST_SMTP_*`
@@ -206,9 +310,16 @@ authentication and injected failures. `tests/test_email.py` covers:
 - the Controller process: starting with email disabled, rejecting invalid enabled
   settings, starting while SMTP is unreachable, and delivering a queued message.
 
+`tests/test_email_admin.py` covers the Console's test email: who may send, the
+same-origin check, address and field validation, retried and repeated requests,
+the limits under concurrency, delivery through the fake server (acceptance,
+transient retries, permanent rejection, wrong credentials and an untrusted
+certificate), that no User, Project, membership or invitation changes, and the
+Console page in Chromium.
+
 ```bash
 export NEST_TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/postgres
-uv run pytest tests/test_email.py
+uv run pytest tests/test_email.py tests/test_email_admin.py
 ```
 
 Without `NEST_TEST_DATABASE_URL` the outbox and delivery tests are skipped (or fail

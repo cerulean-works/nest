@@ -7,6 +7,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from email.errors import HeaderParseError
 from email.headerregistry import Address
 from typing import Any
 
@@ -118,7 +119,8 @@ def normalize_recipient(address: str) -> str:
         parsed = Address(addr_spec=value)
         if not parsed.username or "." not in parsed.domain:
             raise ValueError
-    except ValueError:
+    except ValueError, HeaderParseError:
+        # The parser raises HeaderParseError, not ValueError, for "", "a@" or "a@b..c".
         raise ValueError("The recipient is not a single valid email address") from None
     return f"{parsed.username}@{parsed.domain.lower()}"
 
@@ -436,6 +438,26 @@ class EmailOutbox:
                 (subject_ref,),
             ).fetchall()
         return [DeliveryStatus(**row) for row in rows]
+
+    def purge(self, kind: str, older_than: float) -> int:
+        """
+        Deletes `kind` messages that are finished (`sent` or `failed`) and were
+        queued more than `older_than` seconds ago. A message still `pending` or
+        `sending` is kept, so retention never interrupts delivery.
+
+        Returns:
+            `int`: How many messages were deleted.
+        """
+        with self._cursor() as cursor:
+            cursor.execute(
+                "DELETE FROM email_outbox WHERE kind = %s AND status IN ('sent', 'failed') "
+                "AND created_at < now() - make_interval(secs => %s)",
+                (kind, older_than),
+            )
+            deleted = cursor.rowcount
+        if deleted:
+            logger.info("Email outbox retention deleted=%s kind=%s", deleted, kind)
+        return deleted
 
     def counts(self) -> dict[str, Any]:
         """Returns the number of messages in each status, for monitoring."""

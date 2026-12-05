@@ -461,11 +461,34 @@ class AttemptTests(_Base):
 
 
 class RecoveryTests(_Base):
+    def test_interrupted_before_any_sbatch_is_a_known_failure(self):
+        execution, _ = self.register()
+        attempt = self.begin(execution.execution_id)
+        self.assertEqual(attempt.sbatch_fence, "armed")
+        self.conn.execute(
+            "UPDATE execution_attempts SET updated_at = now() - interval '1 hour' WHERE id = %s",
+            (attempt.id,),
+        )
+        [settled] = self.registry.mark_interrupted(timedelta(minutes=5))
+        # The fence proves no sbatch was issued: no job can exist, nothing is held.
+        self.assertEqual(
+            (settled.status, settled.error_kind, settled.slurm_job_id),
+            ("failed", "interrupted_before_sbatch", None),
+        )
+        self.assertIsNotNone(settled.finished_at)
+        closed = self.registry.get(execution.execution_id, project_id=self.project)
+        assert closed is not None
+        self.assertEqual(closed.status, "failed")
+        # The Controller that was still working on it may not sbatch any more.
+        self.assertFalse(self.registry.pass_sbatch_fence(attempt.id))
+
     def test_interrupted_submissions_become_unknown_and_block_blind_retry(self):
         execution, _ = self.register()
         attempt = self.begin(execution.execution_id)
         # A recent attempt may still be in progress on another Controller.
         self.assertEqual(self.registry.mark_interrupted(timedelta(minutes=5)), [])
+        # Its sbatch may have run.
+        self.assertTrue(self.registry.pass_sbatch_fence(attempt.id))
         self.conn.execute(
             "UPDATE execution_attempts SET updated_at = now() - interval '1 hour' WHERE id = %s",
             (attempt.id,),
@@ -841,7 +864,7 @@ class SlurmIdentityTests(_Base):
         self.assertEqual((unchanged.status, unchanged.slurm_job_id), ("submitting", None))
 
     def test_pre_submission_outcomes_may_lack_a_job_id(self):
-        for status in ("failed", "cancelled", "unknown"):
+        for status in ("failed", "unknown"):
             with self.subTest(status=status):
                 execution, _ = self.register()
                 attempt = self.begin(execution.execution_id)
@@ -849,6 +872,21 @@ class SlurmIdentityTests(_Base):
                 self.assertEqual(
                     (done.status, done.slurm_job_id, done.submitted_at), (status, None, None)
                 )
+        with self.subTest(status="cancelled"):
+            execution, _ = self.register()
+            attempt = self.begin(execution.execution_id)
+            # A submitting attempt is cancelled only on request (migration 0023).
+            with self.assertRaises(DatabaseError):
+                self.registry.finish_attempt(attempt.id, "cancelled")
+            result = self.registry.request_cancel(
+                execution.execution_id, project_id=self.project, user_id=None
+            )
+            done = result.attempt
+            assert done is not None
+            self.assertEqual(
+                (result.outcome, done.status, done.slurm_job_id, done.submitted_at),
+                ("cancelled", "cancelled", None, None),
+            )
 
     def test_reconciling_an_unknown_attempt_records_when_its_job_was_learned(self):
         execution, _ = self.register()

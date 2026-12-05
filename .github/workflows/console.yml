@@ -2,13 +2,13 @@ name: Console
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
 
 permissions: {}
 
-# Cancels a pull request's superseded run; main pushes are never cancelled.
+# Cancels a pull request's superseded run; main and dev pushes are never cancelled.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}

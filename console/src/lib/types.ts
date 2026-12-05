@@ -92,7 +92,64 @@ export interface DirectoryUser {
 	status: string;
 	created_at: string | null;
 	disabled_at: string | null;
+	/** Set once the user is deleted: final, and nothing about them is erased. */
+	deleted_at?: string | null;
 	platform_roles: string[];
+}
+
+/** `GET /api/admin/email`: whether email delivery is on, and nothing secret about it. */
+export interface EmailSettings {
+	enabled: boolean;
+	provider: string | null;
+	sender: string | null;
+	tls_mode: string | null;
+	authenticated: boolean;
+	custom_ca: boolean;
+	max_attempts: number | null;
+	public_url: string | null;
+	limits: {
+		per_admin_per_hour: number;
+		per_deployment_per_hour: number;
+		unsent: number;
+		history_days: number;
+		history_size: number;
+	};
+}
+
+/** One test message's delivery state, from `/api/admin/email/tests`. */
+export interface TestEmail {
+	id: number;
+	request_id: string;
+	requested_by: { id: string; name: string | null };
+	recipient_hint: string;
+	status: 'pending' | 'sending' | 'sent' | 'failed';
+	attempts: number;
+	max_attempts: number;
+	last_error: string | null;
+	last_error_kind: 'transient' | 'permanent' | null;
+	created_at: string;
+	updated_at: string;
+	next_attempt_at: string;
+	sent_at: string | null;
+	replayed?: boolean;
+}
+
+/** Why deleting a user is refused now, from `GET /api/admin/users/<id>/deletion-impact`. */
+export type DeletionBlocker =
+	'self_deletion' | 'already_deleted' | 'project_owner' | 'last_org_admin' | 'last_platform_admin';
+
+/** What deleting a user would affect. Counts only: no session, token or credential. */
+export interface DeletionImpact {
+	user: DirectoryUser;
+	owned_projects: { id: string; name: string }[];
+	sole_org_admin: string[];
+	project_memberships: number;
+	organization_memberships: number;
+	active_executions: number;
+	active_sessions: number;
+	pending_invitations: number;
+	hpc_bindings: number;
+	blockers: DeletionBlocker[];
 }
 
 /** What a Project still needs before it can run work on this Controller (stage 2). */

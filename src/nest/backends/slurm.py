@@ -1276,7 +1276,10 @@ class SlurmBackend:
                 )
 
             if state.startswith(_FAILED_STATES):
-                raise SlurmJobError(f"{label} {job_id} failed: {state}{history}", job_id=job_id)
+                error = SlurmJobError(f"{label} {job_id} failed: {state}{history}", job_id=job_id)
+                # The final state Slurm reported, so a cancellation is recorded as one.
+                error.slurm_state = state.split()[0]
+                raise error
 
             started = started or state.startswith(_STARTED_STATES)
             now = time.monotonic()
@@ -1386,6 +1389,26 @@ class SlurmBackend:
             self.config.poll_interval if poll_interval is None else poll_interval,
         )
 
+        return self.download_result(job_id, job_dir)
+
+    def download_result(self, job_id: int, job_dir: str) -> bytes:
+        """
+        Downloads a completed job's serialized result over SSH, bounded by
+        `max_result_bytes`. Never waits, unpickles or resubmits.
+
+        Args:
+            job_id (`int`): The job's Slurm ID, attached to any error.
+            job_dir (`str`): The attempt's artifact directory containing `output.pkl`.
+
+        Returns:
+            `bytes`: Nonempty contents of `output.pkl`.
+
+        Raises:
+            [`errors.ResultTooLargeError`]: If the result exceeds `max_result_bytes`.
+            [`errors.InfrastructureError`]: If a remote command fails or the result
+                file is empty.
+        """
+        self._require_session(Operation.RESULT, job_id)
         # Download binary result through SSH stdout
         output_path = f"{job_dir}/output.pkl"
         logger.info("Downloading result job_id=%s job_dir=%s", job_id, job_dir)

@@ -604,6 +604,29 @@ class GoogleSignInFlowTests(PostgresTestCase):
         self.assertEqual(row[0], 0)
         self.assertEqual(self.count("users"), 1)
 
+    def test_deleted_user_is_refused_and_never_recreated(self):
+        """A deleted User's Google identity still resolves to them: refused, not re-created."""
+        _, status, _, _ = self.login()
+        self.assertEqual(status, 200)
+        user = self.identities.find_user(issuer=GOOGLE_ISSUER, subject=self.fake.account.sub)
+        assert user is not None
+        self.assertTrue(self.identities.delete_user(user.id))
+        browser, status, _, body = self.login()
+        self.assert_refused(status, body, 403, "deleted")
+        self.assertNotIn(INSECURE_SESSION_COOKIE, browser.cookies)
+        with connect(self.url) as conn:
+            row = conn.execute(
+                "SELECT count(*) FROM user_sessions WHERE revoked_at IS NULL"
+            ).fetchone()
+        assert row is not None
+        self.assertEqual(row[0], 0)
+        # No new User or identity: the same row, still deleted.
+        self.assertEqual(self.count("users"), 1)
+        self.assertEqual(self.count("user_identities"), 1)
+        again = self.identities.find_user(issuer=GOOGLE_ISSUER, subject=self.fake.account.sub)
+        assert again is not None
+        self.assertEqual((again.id, again.status), (user.id, "deleted"))
+
     # Listener and storage -------------------------------------------------------
 
     def test_other_routes(self):

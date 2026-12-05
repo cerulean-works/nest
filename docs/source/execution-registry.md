@@ -86,6 +86,7 @@ submission idempotent for its owner and Project:
 | Still being submitted, or outcome `unknown` | `ABORTED`; nothing is submitted |
 | Failed (including a function that raised), or reconciled as not submitted | A new attempt, in its own artifact directory |
 | A different request | `FAILED_PRECONDITION` (`idempotency_conflict`) |
+| Any state, for a detached `SubmitExecution` | The same execution in its current state; never a new attempt |
 
 Concurrent requests with one key submit at most once: the registry allows a single
 attempt in flight per execution.
@@ -106,10 +107,22 @@ attempt in flight per execution.
 | A timeout or lost status query while waiting | stays `submitted` | The classified error; the job is not cancelled |
 
 An `unknown` attempt is never resubmitted. At start, and every five minutes, the
-Controller marks `submitting` attempts older than
-`NEST_ENVIRONMENT_TIMEOUT + 4 × NEST_SSH_TIMEOUT + 5 minutes` as `unknown`
-(`error_kind` `controller_interrupted`): their Controller stopped between recording
-them and receiving a job ID.
+Controller settles `submitting` attempts older than
+`NEST_ENVIRONMENT_TIMEOUT + 4 × NEST_SSH_TIMEOUT + 5 minutes`: their Controller
+stopped between recording them and receiving a job ID. What happens depends on the
+attempt's durable `sbatch` fence (migration 0023):
+
+| Fence | Proves | Recovery |
+| --- | --- | --- |
+| `armed` | No `sbatch` (environment build or worker) was issued | `failed` (`interrupted_before_sbatch`), or `cancelled` (`cancelled_before_sbatch`) if cancellation was requested; the reservation is released |
+| `passed` | An `sbatch` may have run | `unknown` (`controller_interrupted`); the reservation is kept until it is reconciled |
+| none (recorded before 0023) | Nothing | `unknown` (`controller_interrupted`), as before |
+
+Every `sbatch` first passes the fence with a conditional, row-locked update that
+succeeds only while the attempt is still `submitting` and nobody asked to cancel
+it. Recovery and cancellation lock the same row, so a Controller that is still
+working on an attempt that was settled meanwhile finds its fence closed and
+submits nothing. See [Detached executions](detached-executions) for cancellation.
 
 ## Application failures
 
@@ -239,6 +252,10 @@ attempt or a legacy `jobs` row, so a job ID that Slurm reused never authorizes
 against an older record, and a job of another Project is `NOT_FOUND`. The B07
 rules are unchanged: any member may read, only the submitter cancels.
 
+`GetExecution`, `GetExecutionResult` and `CancelExecution` (C03/C04) address an
+execution by its Nest execution ID instead, with the same rules; see
+[Detached executions](detached-executions).
+
 ## Legacy path
 
 `NEST_EXECUTION_REGISTRY=legacy` keeps the trusted Mode A behavior from before the
@@ -267,3 +284,5 @@ use the registry.
   recorded for `Execute` (`<execution directory>/output.pkl`).
 - `GetJobStatus` and `CancelJob` take a Slurm job ID, so they cannot address an
   `unknown` attempt, which has none; reconcile it first.
+  `CancelExecution` addresses it by execution ID and records the request, but
+  nothing can be signalled until it is reconciled.

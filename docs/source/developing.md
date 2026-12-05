@@ -96,7 +96,15 @@ set (852 tests) with coverage:
 | 8       | 88 s      |
 | 12      | 84 s      |
 
-CI uses eight workers: beyond that, wall time stops improving.
+CI uses eight workers: beyond that, wall time stops improving. To go faster, CI splits
+the suite into disjoint shards that run on separate runners. `NEST_TEST_SHARD` selects
+one shard locally the same way (`tests/sharding.py`): tests are grouped by unittest
+class, or by module for plain test functions, and the groups are balanced by test
+count. Unset, every test runs.
+
+```bash
+NEST_TEST_SHARD=2/3 uv run pytest --numprocesses 8   # the second of three shards
+```
 
 ### CI topology
 
@@ -104,9 +112,11 @@ Each pull request runs four workflows concurrently. A new commit cancels the pul
 request's superseded runs; runs for pushes to `main`, tags and manual dispatches are
 never cancelled.
 
-- **Tests** (`test (3.14)`): one job with PostgreSQL 17, a TLS PostgreSQL, the
-  PostgreSQL 17 client tools and Chromium, running the full suite with coverage on
-  eight workers.
+- **Tests** (`test (3.14, shard N/3)` and `coverage`): three parallel shard jobs,
+  each with PostgreSQL 17, a TLS PostgreSQL, the PostgreSQL 17 client tools, Envoy,
+  promtool and Chromium, running its third of the suite with coverage on eight
+  workers. Every shard provisions every fixture, since any test can land in any
+  shard. The `coverage` job combines the shards' coverage data and reports it.
 - **Code Quality**: ruff lint, ruff format and ty.
 - **Controller container**: five parallel `smoke (...)` jobs, each on its own
   runner with its own Controller image build: `controller` (Compose file validation,

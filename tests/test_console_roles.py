@@ -148,7 +148,7 @@ class ConsoleRoleManagementTests(_AdminBrowserBase):
         dialog.get_by_label("Reason", exact=True).fill("cover")
         dialog.get_by_role("button", name="Make administrator", exact=True).click()
         dialog.get_by_text(
-            "This person is disabled. Only active users can become platform administrators."
+            "This person is disabled or deleted. Only active users can become platform administrators."
         ).wait_for()
         self.dismiss()
         self.assertEqual(self.roles(self.bob), [])
@@ -160,7 +160,7 @@ class ConsoleRoleManagementTests(_AdminBrowserBase):
 
         # One's own page offers no change, and the server refuses one sent around the Console.
         self.open_person("researcher", "Test Researcher")
-        self.page.get_by_text("This is you.").wait_for()
+        self.page.get_by_test_id("service-role-note").get_by_text("This is you.").wait_for()
         self.assertEqual(
             self.page.get_by_role("button", name=re.compile("administrator$")).count(), 0
         )

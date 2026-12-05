@@ -32,6 +32,7 @@ import psycopg
 from .._logging import get_logger
 from ._transaction import as_uuid, transaction
 from .connection import Database
+from .identity import UserDeletedError
 
 logger = get_logger("nest.db.projects")
 
@@ -209,6 +210,14 @@ class ProjectStore:
             raise ProjectNotFoundError("The Project does not exist or was deleted")
 
     @staticmethod
+    def _refuse_deleted(cursor: psycopg.Cursor[dict[str, Any]], user_id: UUID) -> None:
+        # A clear refusal for the usual case; a deletion racing this transaction is
+        # refused by the 0024 trigger instead, which share-locks the User.
+        row = cursor.execute("SELECT status FROM users WHERE id = %s", (user_id,)).fetchone()
+        if row is not None and row["status"] == "deleted":
+            raise UserDeletedError("A deleted User cannot be given a membership")
+
+    @staticmethod
     def _membership(
         cursor: psycopg.Cursor[dict[str, Any]], project_id: UUID, user_id: UUID
     ) -> dict[str, Any]:
@@ -280,6 +289,7 @@ class ProjectStore:
                 and cursor.execute("SELECT 1 FROM users WHERE id = %s", (owner,)).fetchone() is None
             ):
                 raise UserNotFoundError("The Owner does not exist")
+            self._refuse_deleted(cursor, owner)
             row = cursor.execute(
                 "INSERT INTO projects (name, organization_id, created_by_user_id) "
                 "VALUES (%s, %s, %s) RETURNING id",
@@ -419,6 +429,7 @@ class ProjectStore:
                 the role; change roles with [`db.ProjectStore.set_role`].
             [`db.OwnerRuleError`]: If `role` is `owner`.
             [`db.ProjectNotFoundError`], [`db.UserNotFoundError`]: If either is missing.
+            [`db.UserDeletedError`]: If the User is deleted.
         """
         pid = as_uuid(project_id, "project_id")
         uid = as_uuid(user_id, "user_id")
@@ -428,6 +439,7 @@ class ProjectStore:
             self._lock(cursor, pid)
             if cursor.execute("SELECT 1 FROM users WHERE id = %s", (uid,)).fetchone() is None:
                 raise UserNotFoundError("The User does not exist")
+            self._refuse_deleted(cursor, uid)
             row = cursor.execute(
                 "INSERT INTO project_memberships (project_id, user_id, role, added_by_user_id) "
                 "VALUES (%s, %s, %s, %s) ON CONFLICT (project_id, user_id) DO NOTHING "
@@ -544,6 +556,7 @@ class ProjectStore:
             [`db.OwnerRuleError`]: If the actor is not the Owner, or the target is
                 the Owner already.
             [`db.MemberNotFoundError`]: If the target is not a member.
+            [`db.UserDeletedError`]: If the target is a deleted User.
         """
         pid = as_uuid(project_id, "project_id")
         actor = as_uuid(actor_user_id, "actor_user_id")
@@ -555,6 +568,7 @@ class ProjectStore:
             if target == actor:
                 raise OwnerRuleError("The User is already the Project's Owner")
             self._membership(cursor, pid, target)
+            self._refuse_deleted(cursor, target)
             # Demote first: the unique index allows at most one Owner at any moment.
             cursor.execute(
                 "UPDATE project_memberships SET role = %s, updated_at = now() "

@@ -284,10 +284,12 @@ class TemplateTests(unittest.TestCase):
 
     def test_recipients_are_validated_without_echoing_them(self):
         self.assertEqual(normalize_recipient(" Ada@Example.ORG "), "Ada@example.org")
-        for value in ("not-an-address", f"{RECIPIENT}\r\nBcc: x@y.co", "a@b.co, c@d.co"):
+        for value in ("not-an-address", f"{RECIPIENT}\r\nBcc: x@y.co", "a@b.co, c@d.co",
+                      "", " ", "@", "a@", "a@b..co"):  # fmt: skip
             with self.subTest(value=value), self.assertRaises(ValueError) as caught:
                 normalize_recipient(value)
-            self.assertNotIn(value, str(caught.exception))
+            if value.strip(" @"):
+                self.assertNotIn(value, str(caught.exception))
 
     def test_message_ids_are_stable_per_key(self):
         first = message_id_for("invitation:1:send:1", "example.com")

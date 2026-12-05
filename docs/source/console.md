@@ -18,22 +18,26 @@ use, but hiding a control changes nothing on the server.
 | Sign in, account menu, sign out | `/console` | Everyone | Google sign-in; the account menu shows your name and email, the theme (Light, Dark, System) and sign out |
 | Home | `/console#/` | Any signed-in User | The next steps that apply to you (invitations to answer, connecting your computer, what a Project you manage still needs), then your Projects with whether each can run here |
 | Connect | `/console#/connect` | Any signed-in User | Copyable install, connection, sign-in and `nest projects use` commands for the Project chosen on the page (G02c) |
-| Your projects | `/console#/projects` | Any signed-in User | Searchable list with a role filter, your role and whether each Project can run here |
+| Your projects | `/console#/projects` | Any signed-in User | Searchable list with a role filter, your role and whether each Project can run here; platform administrators also get *New project* |
+| New project | `/console#/projects/new` | `platform_admin` | A name and an Owner found by searching names and email addresses. The old address `#/admin/new` opens this page |
 | Project: members | `/console#/projects/<id>` | Every role | Members by name; Owner and Admin add members by email, change roles and remove; non-Owners leave |
 | Project: invitations | `/console#/projects/<id>/invitations` | Owner, Admin | Email invitations (invite, resend, revoke) and Invite Links (create, revoke) |
 | Project: activity | `/console#/projects/<id>/activity` | Owner, Admin | Recent membership changes (Project audit) |
 | Invitations | `/console#/invitations` | Any signed-in User | Accept or decline; join with an invitation link or Invite Link |
 | Platform: All projects | `/console#/admin` | `platform_admin` | Every Project, searched on the server by name, with its Owner, member count and whether it is ready to run |
-| Platform: Create a project | `/console#/admin/new` | `platform_admin` | A name and an Owner found by searching names and email addresses |
 | Platform: a Project's setup | `/console#/admin/projects/<id>` | `platform_admin` | The *Ready to run* checklist, members, Platform grants, Slurm account links, Provider approvals and recent changes |
 | Platform: Users | `/console#/admin/users`, `#/admin/users/<id>` | `platform_admin` | The user directory, searched by name or email, with each person's service role; a user's details, Projects and recent activity, and making another active user a platform administrator or removing the role, with its history |
+| Platform: Email | `/console#/admin/email` | `platform_admin` | Whether email delivery is on and its non-secret settings; send a test email to one address and watch its delivery state ([Send a test email from the Console](email#send-a-test-email-from-the-console)) |
 
 The sidebar lists Home, Invitations (with the number pending) and Connect, then
 your Projects. The Project you are viewing opens in place with its pages. Platform
-administrators also see a *Platform* section. **Cmd+K** (Ctrl+K elsewhere), or
+administrators also see a **+** (*New project*) on the Projects heading, shown on
+hover or keyboard focus, and always on touch screens and in the phone menu, and a
+*Platform* section. **Cmd+K** (Ctrl+K elsewhere), or
 *Search* at the top of the sidebar, opens a command menu that finds any page, any
-of your Projects and the theme by name; for a platform administrator it also
-searches every Project and every person on the server as you type. In lists, **j**
+of your Projects and the theme by name; for a platform administrator it also offers
+*New project* and searches every Project and every person on the server as you
+type. In lists, **j**
 and **k** (then the arrow keys) move through the rows, **Enter** opens one and
 **Escape** lets go. **[** hides and shows the sidebar.
 
@@ -146,10 +150,22 @@ another route, a direct database write or a client-side shortcut for these actio
   revoking the role takes effect on the next request, and the sidebar drops the
   section as soon as a Platform page is refused.
 
-**Create a project.** Name the Project and search for its Owner by part of their
-name or email address (`GET /api/admin/users?q=`). People appear after their first
-sign-in; when nobody matches, the page says so and gives this Console's address to
-send them, to sign in once and be found. The creator does not become a member.
+**Create a project.** Creation starts under Projects: *New project* in the
+sidebar's Projects heading, on the *Your projects* page (also in its empty state)
+or in the command menu, and *New project* on *Platform → All projects* opens the
+same page. Only platform administrators see these actions; anyone else who opens
+the address is told only a platform administrator can create Projects, and the
+server refuses the request itself (`platform_admin_required`). Name the Project and
+search for its Owner by part of their name or email address
+(`GET /api/admin/users?q=`). People appear after their first sign-in; when nobody
+matches, the page says so and gives this Console's address to send them, to sign in
+once and be found. *Cancel* returns to the list you came from.
+
+The creator becomes a member only by naming themself as the Owner. A Project
+created for someone else is listed under *Platform → All projects*, not under *Your
+projects*, and its setup page says you are not a member. Creating a Project grants
+no compute access to anyone: after creation the Console opens the Project's setup
+page, where its Platform, Slurm account and Provider approval are granted.
 
 **A Project's setup page** starts with a *Ready to run* checklist: a Provider
 approval that is effective on this Controller, a Platform grant, and a default
@@ -180,6 +196,22 @@ without a new sign-in; someone whose role is removed stays signed in and loses t
 Platform section at their next page. See
 [Manage administrators in the Console](platform-admin#manage-administrators-in-the-console)
 for the exact rules.
+
+**Deleting users.** **Delete user…** at the foot of a user's page opens a
+confirmation that reads the current impact first:
+
+- their sessions, Projects and Organizations
+- work in flight
+- pending invitations and HPC bindings
+
+It says what changes now and what is kept. Deleting someone who still owns a
+Project, or who is an Organization's only active admin, is refused until that
+changes. Confirming needs their email address typed out and a reason. Cancel
+changes nothing. A deleted user's page shows a **Deleted user** notice and keeps
+their Projects and activity as records. Deleted users are hidden from the Users
+directory and from people pickers, and listed under **Deleted** on the Users page.
+Your own page offers no deletion. See
+[Delete a user](platform-admin#delete-a-user).
 
 Being a platform admin grants no Project membership and no compute access. A
 Project's Provider approval, its Platform grant and its Slurm account link are

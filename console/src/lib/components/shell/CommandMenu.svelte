@@ -7,6 +7,7 @@
 	import HouseIcon from '@lucide/svelte/icons/house';
 	import InboxIcon from '@lucide/svelte/icons/inbox';
 	import LayersIcon from '@lucide/svelte/icons/layers';
+	import MailIcon from '@lucide/svelte/icons/mail';
 	import LoaderCircleIcon from '@lucide/svelte/icons/loader-circle';
 	import LogOutIcon from '@lucide/svelte/icons/log-out';
 	import MonitorIcon from '@lucide/svelte/icons/monitor';
@@ -162,7 +163,18 @@
 					icon: PlugIcon,
 					href: resolve('/connect')
 				},
-				{ label: 'Your projects', icon: FolderIcon, href: resolve('/projects') }
+				{ label: 'Your projects', icon: FolderIcon, href: resolve('/projects') },
+				// Platform administrators only, as the server allows.
+				...(shell.admin
+					? [
+							{
+								label: 'New project',
+								keywords: ['create', 'add', 'project', 'owner', 'admin'],
+								icon: PlusIcon,
+								href: resolve('/projects/new')
+							}
+						]
+					: [])
 			]
 		]);
 		if (all.length)
@@ -190,16 +202,16 @@
 						href: resolve('/admin')
 					},
 					{
-						label: 'Create a project',
-						keywords: ['new', 'platform', 'admin', 'owner'],
-						icon: PlusIcon,
-						href: resolve('/admin/new')
-					},
-					{
 						label: 'Users',
 						keywords: ['people', 'platform', 'admin', 'directory'],
 						icon: UsersRoundIcon,
 						href: resolve('/admin/users')
+					},
+					{
+						label: 'Email',
+						keywords: ['smtp', 'mail', 'test', 'platform', 'admin', 'delivery'],
+						icon: MailIcon,
+						href: resolve('/admin/email')
 					}
 				]
 			]);

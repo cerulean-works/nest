@@ -45,7 +45,9 @@ export class ApiError extends Error {
 	constructor(
 		readonly status: number,
 		readonly code: string | null,
-		readonly reason: string | null = null
+		readonly reason: string | null = null,
+		/** The whole answer, for refusals that say more, such as a limit's `retry_after`. */
+		readonly body: Record<string, unknown> = {}
 	) {
 		super(code ?? `HTTP ${status}`);
 	}
@@ -128,7 +130,7 @@ export async function call<T>(
 	if (response.status === 401) throw new SignedOut();
 	const answer = await response.json().catch(() => ({}));
 	if (!response.ok)
-		throw new ApiError(response.status, answer?.error ?? null, answer?.reason ?? null);
+		throw new ApiError(response.status, answer?.error ?? null, answer?.reason ?? null, answer);
 	return answer as T;
 }
 

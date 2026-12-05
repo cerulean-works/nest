@@ -77,7 +77,7 @@ import threading
 import time
 from collections.abc import Collection, Generator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import Any, Protocol
 from uuid import UUID
@@ -107,6 +107,7 @@ from .db.executions import (
     AttemptInFlightError,
     AuthorityNotPermittedError,
     BindingNotVerifiedError,
+    CancelResult,
     Execution,
     ExecutionClosedError,
     ExecutionRegistry,
@@ -155,6 +156,7 @@ __all__ = [
     "HPCIdentitySource",
     "RecoverySweeper",
     "RegistryAdmission",
+    "SubmissionFencedError",
     "SubmissionRequest",
     "TrustedHPCIdentity",
     "completion",
@@ -343,9 +345,32 @@ class DuplicateSubmissionError(Exception):
         self.execution = execution
         self.attempt = attempt
         super().__init__(
-            f"Execution {execution.execution_id} was already submitted as Slurm job "
-            f"{attempt.slurm_job_id}; it is not submitted again"
+            f"Execution {execution.execution_id} was already submitted"
+            + (f" as Slurm job {attempt.slurm_job_id}" if attempt.slurm_job_id else "")
+            + "; it is not submitted again"
         )
+
+
+class SubmissionFencedError(Exception):
+    """
+    The attempt's durable `sbatch` fence refused: it was cancelled, or restart
+    recovery settled it, before the `sbatch` about to run. Nothing was submitted.
+
+    Attributes:
+        cancelled (`bool`): Whether a cancellation closed the fence.
+        status (`str | None`): The attempt's status when the fence refused.
+    """
+
+    def __init__(self, message: str, *, cancelled: bool, status: str | None):
+        super().__init__(message)
+        self.cancelled = cancelled
+        self.status = status
+
+
+def _already_finished(exc: InfrastructureError) -> bool:
+    """Whether `scancel` refused because the job had already finished or left Slurm."""
+    text = str(exc).lower()
+    return "already completing or completed" in text or "invalid job id" in text
 
 
 @dataclass(frozen=True)
@@ -365,6 +390,9 @@ class SubmissionRequest:
         idempotency_key (`str | None`): `x-nest-idempotency-key`.
         authority (`str | None`): Execution authority asked for
             (`x-nest-execution-authority`); only a request, never a grant.
+        detached (`bool`): A detached `SubmitExecution` (C03), not a blocking
+            `Execute`. Part of the request digest, so one idempotency key never
+            names both.
     """
 
     kind: str
@@ -381,6 +409,7 @@ class SubmissionRequest:
     environment_digest: str | None = None
     idempotency_key: str | None = None
     authority: str | None = None
+    detached: bool = False
 
     def requested_options(self) -> dict[str, Any]:
         """The options as requested, before any default; part of the request digest."""
@@ -397,6 +426,8 @@ class SubmissionRequest:
             options["environment_digest"] = self.environment_digest
         if self.authority is not None:
             options["execution_authority"] = self.authority
+        if self.detached:
+            options["detached"] = True
         return options
 
 
@@ -755,7 +786,7 @@ class RegistryAdmission:
         except IdempotencyConflictError as exc:
             raise AdmissionRefusedError("idempotency_conflict", str(exc)) from None
         if not created:
-            self._check_repeat(execution, project_id)
+            self._check_repeat(execution, project_id, detached=request.detached)
         try:
             attempt = self.registry.begin_attempt(
                 execution.execution_id,
@@ -873,10 +904,19 @@ class RegistryAdmission:
             walltime = max(walltime, build) if walltime and build else walltime
         return Reservation(cpu=cpu, gpu=gpu, walltime_seconds=walltime)
 
-    def _check_repeat(self, execution: Execution, project_id: UUID) -> None:
-        """Decides what a repeated idempotency key may do. Never resubmits blindly."""
+    def _check_repeat(self, execution: Execution, project_id: UUID, *, detached: bool) -> None:
+        """
+        Decides what a repeated idempotency key may do. Never resubmits blindly.
+
+        A detached submission's key names its execution for good: any repeat,
+        whatever state the execution is in, answers that execution
+        ([`admission.DuplicateSubmissionError`]) and never starts another attempt,
+        so a client retrying after a lost reply cannot run the call twice.
+        """
         attempts = self.registry.attempts(execution.execution_id, project_id=project_id)
         latest = attempts[-1] if attempts else None
+        if detached and latest is not None:
+            raise DuplicateSubmissionError(execution, latest)
         if (
             latest is not None
             and latest.slurm_job_id is not None
@@ -1242,6 +1282,17 @@ class RegistryAdmission:
         kind = exc.kind if isinstance(exc, InfrastructureError) else "internal"
         job_id = exc.job_id if isinstance(exc, InfrastructureError) else None
         message = str(exc)
+        slurm_state = exc.slurm_state if isinstance(exc, SlurmJobError) else None
+        if submitted and slurm_state is not None and slurm_state.startswith("CANCELLED"):
+            # Slurm reported the job cancelled: record what happened, not a failure.
+            self._write(
+                "cancelled",
+                admission,
+                lambda: self.registry.finish_attempt(
+                    admission.attempt.id, "cancelled", slurm_job_id=job_id, slurm_state=slurm_state
+                ),
+            )
+            return
         if isinstance(exc, SubmissionUnknownError) and not submitted:
             status = "unknown"
         elif not submitted or isinstance(exc, (SlurmJobError, ResultTooLargeError)):
@@ -1260,6 +1311,7 @@ class RegistryAdmission:
                 admission.attempt.id,
                 status,
                 slurm_job_id=job_id,
+                slurm_state=slurm_state,
                 error_kind=kind,
                 error_message=message,
             ),
@@ -1305,6 +1357,209 @@ class RegistryAdmission:
             reason=kind,
             details={"attempt_id": admission.attempt.id, "build_job_id": build_job_id},
         )
+
+    # Fence and cancellation (C03/C04) -----------------------------------------
+
+    def fence(self, admission: Admission, step: str) -> None:
+        """
+        Passes the attempt's durable `sbatch` fence immediately before an `sbatch`
+        ([`db.ExecutionRegistry.pass_sbatch_fence`]).
+
+        Raises:
+            [`admission.SubmissionFencedError`]: If the fence is closed: the attempt
+                was cancelled, or recovery settled it, meanwhile. Nothing may be
+                submitted. A cancellation is reported with `cancelled` set.
+            [`errors.DatabaseUnavailableError`]: If it cannot be recorded; nothing
+                may be submitted then either.
+        """
+        try:
+            passed = self.registry.pass_sbatch_fence(admission.attempt.id)
+        except (DatabaseError, ExecutionRegistryError) as exc:
+            raise DatabaseUnavailableError(
+                f"The Controller could not record that {step} was about to run ({exc}); "
+                "nothing was submitted"
+            ) from exc
+        if passed:
+            return
+        current = self.registry.get_attempt(admission.attempt.id)
+        cancelled = current is not None and current.cancel_requested_at is not None
+        logger.warning(
+            "Submission fenced before %s execution_id=%s attempt=%s status=%s cancelled=%s",
+            step,
+            admission.execution_id,
+            admission.attempt.attempt_number,
+            current.status if current else None,
+            cancelled,
+        )
+        raise SubmissionFencedError(
+            f"Execution {admission.execution_id} was "
+            + ("cancelled" if cancelled else "settled by the Controller's recovery")
+            + f" before {step}; nothing was submitted",
+            cancelled=cancelled,
+            status=current.status if current else None,
+        )
+
+    def settle_fenced(self, admission: Admission, exc: SubmissionFencedError) -> None:
+        """
+        After a fence refused because of a cancellation while the attempt was still
+        `submitting` (its environment build had passed the fence and is now seen
+        finished), cancels it: no worker job exists. Never raises.
+        """
+        if not exc.cancelled or exc.status != "submitting":
+            return
+        self._write(
+            "cancelled",
+            admission,
+            lambda: self.registry.cancel_before_sbatch(
+                admission.attempt.id,
+                "Cancelled after its environment build finished and before the worker's "
+                "sbatch; no worker job exists",
+            ),
+        )
+
+    def operable(self, attempt: Attempt) -> str | None:
+        """
+        Why this Controller may not query, cancel or read the attempt through its
+        own channel, or `None` when it may: the attempt must have run on the served
+        Platform, over Mode A, as the Controller's own identity. A Mode B or
+        `user_owned` attempt is never operated with the Controller's credentials.
+        """
+        if attempt.platform_id != self.platform_id:
+            return "other_platform"
+        if attempt.endpoint.mode != "A" or attempt.principal.binding_id is not None:
+            return "user_session_required"
+        if attempt.authority is not None and attempt.authority.authority != "controller_owned":
+            return "user_session_required"
+        return None
+
+    def cancel(
+        self, principal: Principal, project_id: UUID, execution_id: str
+    ) -> tuple[CancelResult, bool]:
+        """
+        Cancels an execution (`CancelExecution`), already authorized for
+        `run.cancel`. See [`db.ExecutionRegistry.request_cancel`]: before any
+        `sbatch` it is cancelled at once; afterwards `scancel` is sent for the exact
+        recorded Slurm job, and the attempt stays live, keeping its reservation,
+        until Slurm reports a final state, which is recorded as it is (a job that
+        completed first stays completed).
+
+        Returns:
+            `tuple[CancelResult, bool]`: The outcome, and whether `scancel` was sent
+                now. A signal that could not be sent (or an attempt without a job ID
+                yet) is retried by [`admission.RegistryAdmission.signal_cancels`].
+
+        Raises:
+            [`db.executions.ExecutionNotFoundError`]: If it is not in `project_id`.
+            [`db.DatabaseError`]: If the database is unavailable.
+        """
+        result = self.registry.request_cancel(
+            execution_id, project_id=project_id, user_id=principal.user_id
+        )
+        signalled = False
+        attempt = result.attempt
+        if (
+            result.outcome in ("requested", "already_requested")
+            and attempt is not None
+            and attempt.slurm_job_id is not None
+            and attempt.status in ("submitted", "running")
+            and self.operable(attempt) is None
+        ):
+            signalled = self._signal(attempt)
+            if signalled:
+                result = replace(result, attempt=self.registry.get_attempt(attempt.id) or attempt)
+        self.audit.record(
+            "execution.cancel",
+            "succeeded",
+            actor_user_id=principal.user_id,
+            session_id=principal.session_id,
+            project_id=project_id,
+            resource_type="execution",
+            resource_id=execution_id,
+            details={
+                "outcome": result.outcome,
+                "attempt": attempt.attempt_number if attempt else None,
+                "status": result.attempt.status if result.attempt else None,
+                "slurm_job_id": attempt.slurm_job_id if attempt else None,
+                "platform_id": str(attempt.platform_id) if attempt else None,
+                "signalled": signalled,
+            },
+        )
+        return result, signalled
+
+    def after_submission(self, admission: Admission) -> None:
+        """
+        Right after a Slurm job ID was recorded: when a cancellation was requested
+        while `sbatch` was in flight (past the fence, before the job ID), signals
+        the job now instead of waiting for the sweep. Never raises.
+        """
+        try:
+            attempt = self.registry.get_attempt(admission.attempt.id)
+        except DatabaseError as exc:
+            logger.error(
+                "Attempt not reread after submission attempt_id=%s: %s", admission.attempt.id, exc
+            )
+            return
+        if (
+            attempt is not None
+            and attempt.cancel_requested_at is not None
+            and attempt.slurm_job_id is not None
+            and attempt.status in ("submitted", "running")
+        ):
+            logger.info(
+                "Cancellation requested during sbatch; signalling execution_id=%s job_id=%s",
+                attempt.execution_id,
+                attempt.slurm_job_id,
+            )
+            self._signal(attempt)
+
+    def _signal(self, attempt: Attempt) -> bool:
+        """Sends `scancel` for the attempt's exact recorded job; never raises."""
+        assert attempt.slurm_job_id is not None
+        try:
+            self.backend.cancel(attempt.slurm_job_id)
+        except InfrastructureError as exc:
+            # A job that already finished refuses scancel; its state is observed, not
+            # assumed. Anything else is retried by the sweep.
+            logger.warning(
+                "Cancellation signal not delivered attempt_id=%s job_id=%s kind=%s",
+                attempt.id,
+                attempt.slurm_job_id,
+                exc.kind,
+            )
+            if not _already_finished(exc):
+                return False
+        try:
+            self.registry.note_cancel_signalled(attempt.id)
+        except (DatabaseError, ExecutionRegistryError) as exc:
+            logger.error("Cancellation signal not recorded attempt_id=%s: %s", attempt.id, exc)
+        logger.info(
+            "Cancellation signalled execution_id=%s attempt=%s job_id=%s",
+            attempt.execution_id,
+            attempt.attempt_number,
+            attempt.slurm_job_id,
+        )
+        return True
+
+    CANCEL_RESIGNAL_AFTER = timedelta(minutes=2)
+    """How long after a `scancel` the sweep sends it again while the job is still live."""
+
+    def signal_cancels(self) -> int:
+        """
+        Sends `scancel` for the served Platform's live attempts whose cancellation
+        was requested but not (recently) signalled: one recorded after its job ID
+        arrived, a lost reply, or a request made before a restart. Only the exact
+        recorded job of an attempt this Controller may operate is signalled.
+
+        Returns:
+            `int`: How many signals were delivered.
+        """
+        delivered = 0
+        for attempt in self.registry.cancel_signal_candidates(
+            self.platform_id, self.CANCEL_RESIGNAL_AFTER
+        )[: self.SETTLE_BATCH]:
+            if self.operable(attempt) is None and self._signal(attempt):
+                delivered += 1
+        return delivered
 
     # Job operations -----------------------------------------------------------
 
@@ -1462,6 +1717,7 @@ class RegistryAdmission:
         recording any Slurm job ID this Controller received but could not store.
         """
         self._record_unrecorded()
+        # Settles attempts whose fence proves no sbatch ran; the rest become unknown.
         interrupted = self.registry.mark_interrupted(older_than)
         live = self.registry.live_attempts(self.platform_id)
         unknown = sum(1 for attempt in live if attempt.status == "unknown")
@@ -1504,6 +1760,10 @@ class RecoverySweeper:
         except DatabaseError as exc:
             logger.error("Execution recovery sweep failed: %s", exc)
             return
+        try:
+            self.admission.signal_cancels()
+        except DatabaseError as exc:
+            logger.error("Execution cancellation sweep failed: %s", exc)
         if self.settle_after is None:
             return
         try:

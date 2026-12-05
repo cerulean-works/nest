@@ -60,7 +60,7 @@ implementation ([#88](https://github.com/cerulean-works/nest/pull/88),
 | B5. Non-member, revoked member, wrong Project, unauthenticated, spoofed `x-forwarded-for`, batch script: refused, nothing submitted | Yes | **CI** | **PENDING** (R6) | |
 | B6. Size, rate, concurrency and admission limits; saturation measured | Yes | **CI** (rate limits) | **PENDING** (R7) | |
 | B7. Deadlines; cancellation before `sbatch` | Yes (H07) | **CI** | **PENDING** (R8) | |
-| B8. Cancellation after `sbatch` reconciled | **No**: C04 | n/a | **BLOCKED** on C03/C04. The pilot accepts it only if the agreed scope allows bounded short jobs, and the operator records that decision. | |
+| B8. Cancellation after `sbatch` reconciled | Yes (C03/C04, [#125](https://github.com/cerulean-works/nest/issues/125)): `SubmitExecution`, `CancelExecution` | **CI** (`tests/test_detached.py`, synthetic FakeHpc) | **PENDING**: operator-only [R8 live runbook](detached-executions#r8-live-acceptance-operator-only) on the exact candidate | |
 | B9. Tailnet path unchanged throughout; rollback | Yes | **CI** | **PENDING** (R9) | |
 | C1. Hosted opt-in without Tailscale from an external client; verified TLS; no plaintext or insecure fallback | Yes (E08) | **CI** (`test_hosted_profile.py`) | Staging with the explicit staging CA from an external client: passed as part of R5 above (operator report; Tailscale-off instructed, not independently observed). Production name with `NEST_PROFILE=hosted`, 2026-11-29 at `5aeb74a`: verified TLS against public roots and a signed-in remote result (historical operator report, [#112](https://github.com/cerulean-works/nest/issues/112#issuecomment-7365673208); not independently observed, and not from an independent client proven to be off the Tailnet). Independent outside client and the approved-partner [clean-client check](early-access#clean-client-check-for-an-approved-partner): **PENDING** | |
 | C2. Project discovery and selection: one eligible, saved, override, several, revoked, none | Yes (E07) | **CI** (`test_project_selection.py`) | One eligible: private path passed 2026-11-26, staging gateway passed in R5 (operator reports). Saved, override, several, revoked, none: **PENDING** live | |
@@ -69,8 +69,9 @@ implementation ([#88](https://github.com/cerulean-works/nest/pull/88),
 | D2. Approved cohort, NCHC/HPC workload policy, public ingress | n/a | n/a | n/a | **PENDING** (operator). The maintainer's request in [#133](https://github.com/cerulean-works/nest/issues/133) directs Early Access onboarding docs for a trusted, approved cohort; the formal sign-off record (name, date, cohort and workload policy) is not yet recorded here |
 | D3. `HOSTED_PROFILE_DEFAULT=True` (default activation) and access beyond the approved Early Access cohort | **Not done, on purpose** | n/a | n/a | **BLOCKED** on every row above |
 
-Prerequisites outside this pilot: C03/C04 for broad or long-running public use and
-for a Cloudflare-proxied edge; D02, D05, D06 and H05 for untrusted users or code.
+Prerequisites outside this pilot: live acceptance of C03/C04 (implemented in
+#125, R8 runbook pending) for broad or long-running public use and for a
+Cloudflare-proxied edge; D02, D05, D06 and H05 for untrusted users or code.
 
 ## Record each live run
 
@@ -409,9 +410,11 @@ concurrent small calls: the extra one is refused with `limit_active_per_user`.
   through the gateway (idle bound 1200 s).
 - Interrupt a call (Ctrl-C) while the result is still uploading or waiting for
   admission. Expected: `CANCELLED` before `sbatch`, with no job in `sacct`.
-- Interrupt a call after `sbatch`. Record what happens to the job and its
-  reservation. Without C04 the job is not reconciled. Mark B8 **BLOCKED**, unless
-  the operator records that the pilot's bounded job length accepts it.
+- Cancellation before and after `sbatch` (B8), with a candidate that includes
+  C03/C04: follow the operator-only
+  [R8 live runbook](detached-executions#r8-live-acceptance-operator-only). On a
+  candidate without them, mark B8 **BLOCKED**, unless the operator records that
+  the pilot's bounded job length accepts it.
 
 ### R9. Tailnet regression and rollback (B9)
 
