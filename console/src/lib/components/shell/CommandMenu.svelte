@@ -7,6 +7,7 @@
 	import HouseIcon from '@lucide/svelte/icons/house';
 	import InboxIcon from '@lucide/svelte/icons/inbox';
 	import LayersIcon from '@lucide/svelte/icons/layers';
+	import MailIcon from '@lucide/svelte/icons/mail';
 	import LoaderCircleIcon from '@lucide/svelte/icons/loader-circle';
 	import LogOutIcon from '@lucide/svelte/icons/log-out';
 	import MonitorIcon from '@lucide/svelte/icons/monitor';
@@ -200,6 +201,12 @@
 						keywords: ['people', 'platform', 'admin', 'directory'],
 						icon: UsersRoundIcon,
 						href: resolve('/admin/users')
+					},
+					{
+						label: 'Email',
+						keywords: ['smtp', 'mail', 'test', 'platform', 'admin', 'delivery'],
+						icon: MailIcon,
+						href: resolve('/admin/email')
 					}
 				]
 			]);

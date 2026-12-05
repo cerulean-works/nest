@@ -118,6 +118,7 @@ const EVENTS: Record<string, string> = {
 	'admin.provider.revoke': 'Provider approval revoked',
 	'admin.platform_role.grant': 'Made platform administrator',
 	'admin.platform_role.revoke': 'Platform administrator role removed',
+	'admin.email.test': 'Test email queued',
 	'project.create': 'Project created',
 	'project.delete': 'Project deleted',
 	'project.update': 'Project renamed',

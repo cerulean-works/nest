@@ -7,6 +7,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from email.errors import HeaderParseError
 from email.headerregistry import Address
 from typing import Any
 
@@ -118,7 +119,8 @@ def normalize_recipient(address: str) -> str:
         parsed = Address(addr_spec=value)
         if not parsed.username or "." not in parsed.domain:
             raise ValueError
-    except ValueError:
+    except ValueError, HeaderParseError:
+        # The parser raises HeaderParseError, not ValueError, for "", "a@" or "a@b..c".
         raise ValueError("The recipient is not a single valid email address") from None
     return f"{parsed.username}@{parsed.domain.lower()}"
 

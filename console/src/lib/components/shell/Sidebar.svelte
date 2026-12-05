@@ -5,6 +5,7 @@
 	import HouseIcon from '@lucide/svelte/icons/house';
 	import InboxIcon from '@lucide/svelte/icons/inbox';
 	import LayersIcon from '@lucide/svelte/icons/layers';
+	import MailIcon from '@lucide/svelte/icons/mail';
 	import PlugIcon from '@lucide/svelte/icons/plug';
 	import PlusIcon from '@lucide/svelte/icons/plus';
 	import SearchIcon from '@lucide/svelte/icons/search';
@@ -216,6 +217,13 @@
 					aria-current={current(!!route?.startsWith('/admin/users'))}
 				>
 					<UsersRoundIcon /> Users
+				</a>
+				<a
+					class={ITEM}
+					href={resolve('/admin/email')}
+					aria-current={current(route === '/admin/email')}
+				>
+					<MailIcon /> Email
 				</a>
 			</div>
 		{/if}

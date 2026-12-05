@@ -95,6 +95,43 @@ export interface DirectoryUser {
 	platform_roles: string[];
 }
 
+/** `GET /api/admin/email`: whether email delivery is on, and nothing secret about it. */
+export interface EmailSettings {
+	enabled: boolean;
+	provider: string | null;
+	sender: string | null;
+	tls_mode: string | null;
+	authenticated: boolean;
+	custom_ca: boolean;
+	max_attempts: number | null;
+	public_url: string | null;
+	limits: {
+		per_admin_per_hour: number;
+		per_deployment_per_hour: number;
+		unsent: number;
+		history_days: number;
+		history_size: number;
+	};
+}
+
+/** One test message's delivery state, from `/api/admin/email/tests`. */
+export interface TestEmail {
+	id: number;
+	request_id: string;
+	requested_by: { id: string; name: string | null };
+	recipient_hint: string;
+	status: 'pending' | 'sending' | 'sent' | 'failed';
+	attempts: number;
+	max_attempts: number;
+	last_error: string | null;
+	last_error_kind: 'transient' | 'permanent' | null;
+	created_at: string;
+	updated_at: string;
+	next_attempt_at: string;
+	sent_at: string | null;
+	replayed?: boolean;
+}
+
 /** What a Project still needs before it can run work on this Controller (stage 2). */
 export type Requirement = 'provider' | 'platform' | 'account';
 
