@@ -120,7 +120,8 @@ What this means:
   (`nest.config.LEGACY_HOSTED_AUTH_URLS`) only so that a session stored for it is
   sent nowhere but Main's Controllers, and the hosted profile refuses it with a
   re-login hint. `nest login --url https://auth.nest.cerulean.works` prints a
-  notice to sign in at the current origin instead. Delete a leftover session with
+  notice naming the current origins before it tries the retired host, which no
+  longer completes a sign-in. Delete a leftover session with
   `uv run nest logout --url https://auth.nest.cerulean.works --local`.
 - **Older CLIs and SDKs** (`v0.1.0a4` and earlier) default to the retired origin
   and cannot sign in there. Upgrade to the SDK your operator names.
