@@ -18,6 +18,8 @@ then run unmodified:
 - `uv run ... python` uses the test interpreter, which has Nest installed;
   `uv sync` creates a real virtual environment at `UV_PROJECT_ENVIRONMENT`. Each
   call logs its HOME, uv cache, and Git and SSH environment variables.
+- `flock -x FD` and `flock -u FD` really lock and unlock the inherited descriptor,
+  so concurrent builds of one environment are serialized as on a real node.
 
 Every shim appends its invocation to a JSON-lines log so tests can assert the
 exact commands the Controller sends to the cluster.
@@ -302,6 +304,14 @@ if args[0] == "sync":
 sys.exit(f"unsupported uv command {args[0]}")
 """,
     "flock": """
+import fcntl
+# `flock -x FD` and `flock -u FD` act on the descriptor inherited from the calling
+# shell, as util-linux flock(1) does: the lock stays held after this process exits,
+# until the shell unlocks or closes the descriptor.
+args = sys.argv[1:]
+if len(args) != 2 or args[0] not in ("-x", "-u") or not args[1].isdigit():
+    sys.exit(f"fake flock supports only -x FD and -u FD, got {args}")
+fcntl.flock(int(args[1]), fcntl.LOCK_EX if args[0] == "-x" else fcntl.LOCK_UN)
 """,
 }
 
