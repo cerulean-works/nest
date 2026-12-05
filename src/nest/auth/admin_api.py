@@ -13,6 +13,8 @@ session, identity subject, host, port, host key or HPC credential is returned.
 | `GET` | `/api/admin/users?limit&after&email&q` | User directory |
 | `GET` | `/api/admin/users/<user-id>` | One User |
 | `GET` | `/api/admin/users/<user-id>/projects` | Their live Projects and roles |
+| `POST` | `/api/admin/users/<user-id>/platform-admin/grant`, `/revoke` | Another User's `platform_admin` role |
+| `GET` | `/api/admin/users/<user-id>/role-events?limit` | Their platform role history (platform audit log) |
 | `GET` | `/api/admin/projects?limit&after&include_deleted&q` | Every Project |
 | `POST` | `/api/admin/projects` | Create a Project with an explicit Owner |
 | `GET` | `/api/admin/projects/<id>/access` | Its members, Platform grants, account links and Provider approvals |
@@ -29,6 +31,13 @@ Every Provider approval answer carries `policy`: the serving Controller's
 `approvals_effective`, which is `false` unless recorded approvals decide here.
 Recorded revocations refuse new submissions in either mode.
 | `GET` | `/api/admin/audit?limit&before&event&project_id&actor_user_id&target_user_id&changes` | Security audit log |
+
+Granting or revoking `platform_admin` takes `{"reason": "..."}` and answers
+`{"changed": bool, "user": {...}}`, the User as stored after the change; `changed`
+is `false` for a duplicate request, which writes and audits nothing. Refusals:
+`403 forbidden` with `reason` `self_role_change` (one's own role: use the operator
+CLI), `404 user_not_found`, `409 user_not_active` (granting to a disabled User) and
+`409 last_platform_admin` (no other active administrator would remain).
 
 `changes=true` on the audit log returns changes only: events whose name ends in
 `.list`, `.read`, `.policy` or `.preview` (reads) are left out before `limit`
@@ -66,6 +75,7 @@ from ..authz import (
 from ..config import ADMIN_API_PATH
 from ..db.accounts import ProjectAccountLink, SlurmAccount
 from ..db.approvals import ProviderApproval
+from ..db.bootstrap import AuditEvent
 from ..db.platforms import Platform
 from ..db.projects import Project
 
@@ -78,6 +88,9 @@ ADMIN_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("users",): ("GET",),
     ("users", "{id}"): ("GET",),
     ("users", "{id}", "projects"): ("GET",),
+    ("users", "{id}", "platform-admin", "grant"): ("POST",),
+    ("users", "{id}", "platform-admin", "revoke"): ("POST",),
+    ("users", "{id}", "role-events"): ("GET",),
     ("projects",): ("GET", "POST"),
     ("projects", "{id}", "access"): ("GET",),
     ("projects", "{id}", "platforms", "grant"): ("POST",),
@@ -254,6 +267,20 @@ def audit_json(event: SecurityAuditEvent) -> dict[str, object]:
     }
 
 
+def role_event_json(event: AuditEvent) -> dict[str, object]:
+    return {
+        "id": event.id,
+        "occurred_at": _iso(event.occurred_at),
+        "event": event.event,
+        "role": event.role,
+        "target_user_id": _id(event.target_user_id),
+        "actor_user_id": _id(event.actor_user_id),
+        "actor_operator": event.actor_operator,
+        "database_role": event.database_role,
+        "reason": event.reason,
+    }
+
+
 def policy_json(policy: ProviderPolicy | None) -> dict[str, object]:
     if policy is None:
         return {"source": "unknown", "provider": None, "approvals_effective": False}
@@ -344,6 +371,15 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
                 ]
             },
         )
+    elif route[:3] == ("users", "{id}", "platform-admin"):
+        change = (
+            service.grant_platform_admin if route[3] == "grant" else service.revoke_platform_admin
+        )
+        result = change(who, parts[1], reason=_optional_text(body, "reason"))
+        handler._json(HTTPStatus.OK, {"changed": result.changed, "user": user_json(result.user)})
+    elif route == ("users", "{id}", "role-events"):
+        events = service.platform_role_history(who, parts[1], limit=limit)
+        handler._json(HTTPStatus.OK, {"events": [role_event_json(e) for e in events]})
     elif route == ("projects",) and method == "GET":
         page = service.list_projects(
             who,

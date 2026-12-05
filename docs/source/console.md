@@ -26,7 +26,7 @@ use, but hiding a control changes nothing on the server.
 | Platform: All projects | `/console#/admin` | `platform_admin` | Every Project, searched on the server by name, with its Owner, member count and whether it is ready to run |
 | Platform: Create a project | `/console#/admin/new` | `platform_admin` | A name and an Owner found by searching names and email addresses |
 | Platform: a Project's setup | `/console#/admin/projects/<id>` | `platform_admin` | The *Ready to run* checklist, members, Platform grants, Slurm account links, Provider approvals and recent changes |
-| Platform: Users | `/console#/admin/users`, `#/admin/users/<id>` | `platform_admin` | The user directory, searched by name or email; a user's details, Projects and recent activity (read only) |
+| Platform: Users | `/console#/admin/users`, `#/admin/users/<id>` | `platform_admin` | The user directory, searched by name or email, with each person's service role; a user's details, Projects and recent activity, and making another active user a platform administrator or removing the role, with its history |
 
 The sidebar lists Home, Invitations (with the number pending) and Connect, then
 your Projects. The Project you are viewing opens in place with its pages. Platform
@@ -50,8 +50,8 @@ picks a new Project's Owner by searching. IDs appear only where they help suppor
 small, with a copy button.
 
 These are left out on purpose: renaming, transferring or deleting a Project (use
-the CLI or the API), changing a User's status or platform roles (operator CLI,
-`nest-db admin`), and Organizations. **Executions, usage, results, budgets and HPC
+the CLI or the API), changing a User's status (operator CLI), changing your own
+platform role (another administrator, or `nest-db admin`), and Organizations. **Executions, usage, results, budgets and HPC
 account binding** (G01, G02b, Mode B) are later milestones: the Console has no
 navigation entry, count or placeholder data for them.
 
@@ -132,8 +132,8 @@ command. The tests load each profile's settings through the SDK's own
 
 ## Platform pages use the G03 API
 
-Creating a Project, the user directory, Platform grants, Slurm account links and
-Provider approvals all go through the privileged management API under `/api/admin`
+Creating a Project, the user directory, platform administrator roles, Platform
+grants, Slurm account links and Provider approvals all go through the privileged management API under `/api/admin`
 ([#79](https://github.com/cerulean-works/nest/issues/79)). The Console never uses
 another route, a direct database write or a client-side shortcut for these actions:
 
@@ -164,6 +164,22 @@ unlink, and the Project's recent changes from the security audit log.
 **Every change asks for its own reason** in its dialog, prefilled with a short
 description you can edit, and the reason goes to the security audit log with your
 name.
+
+**Platform administrators.** A user's page shows their **Service role**: whether
+they are a platform administrator, kept apart from their Project roles (listed
+below it) and from compute access. **Make administrator** and **Remove
+administrator** open a confirmation that says what the role covers and what it
+leaves alone (Projects and their roles; HPC Platforms, Slurm accounts, Provider
+approvals and HPC identities; sessions and service principals), and ask for a
+reason, which starts empty: say why in your own words. Cancel changes nothing. The
+page then shows the new role and its history from the platform audit log (who,
+when, why; operator changes name the operator). Your own page offers no change,
+disabled users can't be made administrators, and the server refuses removing the
+last active administrator. The change applies from the person's next request,
+without a new sign-in; someone whose role is removed stays signed in and loses the
+Platform section at their next page. See
+[Manage administrators in the Console](platform-admin#manage-administrators-in-the-console)
+for the exact rules.
 
 Being a platform admin grants no Project membership and no compute access. A
 Project's Provider approval, its Platform grant and its Slurm account link are
@@ -331,7 +347,7 @@ real-browser tests against a PostgreSQL server:
 ```bash
 export NEST_TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/postgres
 uv run playwright install chromium   # once
-uv run pytest tests/test_console.py
+uv run pytest tests/test_console.py tests/test_console_roles.py
 ```
 
 The browser tests sign in through the Console's own button. They then manage
@@ -345,7 +361,12 @@ the *Ready to run* checklist, and record and revoke Provider approvals in
 `database`, `environment` and unreported policy modes, checking each label against
 the admission authority the Controller would use (`DatabaseProviderApprovals` or
 `AllowedProjects`). They also revoke the admin role and then the sessions while
-the page is open. The Connect tests check the eligibility reasons as each grant is
+the page is open. `tests/test_console_roles.py` finds a person by search, makes
+them a platform administrator and removes the role through the confirmation
+(cancelling, submitting without a reason, and the persisted result and audit
+history), and checks the refusals the page shows: the person disabled meanwhile,
+the admin's own role removed meanwhile, one's own page, and a self change sent
+around the Console. The Connect tests check the eligibility reasons as each grant is
 added and revoked, that no account name is returned, profile gating, duplicate
 names, a Project named with markup and shell metacharacters, and the exact
 clipboard contents. They fail on any script error or CSP violation, and on any

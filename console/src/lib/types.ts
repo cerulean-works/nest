@@ -194,6 +194,23 @@ export interface Membership {
 	created_at: string | null;
 }
 
+/**
+ * One platform audit log entry about a User's service role, from
+ * `GET /api/admin/users/<id>/role-events`: a change through the Console names the
+ * administrator (`actor_user_id`), one by the operator CLI names the operator.
+ */
+export interface RoleEvent {
+	id: number;
+	occurred_at: string;
+	event: 'platform_role_granted' | 'platform_role_revoked' | string;
+	role: string | null;
+	target_user_id: string | null;
+	actor_user_id: string | null;
+	actor_operator: string | null;
+	database_role: string;
+	reason: string | null;
+}
+
 export interface AuditEvent {
 	id: number;
 	occurred_at: string;
