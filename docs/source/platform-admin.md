@@ -125,6 +125,45 @@ The one-time bootstrap and the recovery below are unchanged: removing every
 administrator through any path never reopens the bootstrap, and `nest-db admin`
 remains the way to recover when no usable administrator is left.
 
+## Delete a user
+
+An active platform administrator can offboard another User from **Platform > Users**.
+Open the person, then choose **Delete user…** at the foot of their page. The
+confirmation reads the current impact before anything changes:
+
+- their active sessions
+- the Projects and Organizations they belong to
+- work they have in flight
+- pending invitations and HPC bindings
+
+It lists what deletion changes and what it keeps, and stays disabled while
+anything blocks it. To confirm, you type the person's email address (or their
+name) and give a reason.
+
+Deletion is final and keeps history. The person is signed out everywhere and can
+never sign in again with the same Google account. That account still resolves to
+the deleted User, so no new account is created for it. They lose every Project,
+Organization and platform role, and their new work is refused. Work already
+running is not cancelled. Their memberships, executions, invitations, accounting
+and audit records stay as records. Deleted users are hidden from the directory and
+the people pickers, and listed under **Deleted** on the Users page.
+
+The rules:
+
+- **Never yourself**, and never the last active administrator.
+- **Never a required Owner.** Someone who owns a live Project can't be deleted
+  until its ownership is transferred (`project_owner`). The same applies to the
+  only active `org_admin` of an Organization (`last_org_admin`). Nest never
+  deletes or transfers a Project on its own.
+- **Serialized with role changes.** A deletion takes the same lock as role
+  changes and re-reads your own role in its transaction.
+- **Audited.** `user.deleted` is recorded with you as actor and your reason, and
+  `platform_role_revoked` for any role it ended.
+
+Restoring a deleted User, physically erasing one, and retention policy are not
+supported through Nest. The [privileged management API](privileged-api#delete-a-user)
+lists every refusal.
+
 ## Recover platform administration
 
 Use this when no usable administrator is left: the only administrator left the

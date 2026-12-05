@@ -10,11 +10,13 @@ session, identity subject, host, port, host key or HPC credential is returned.
 
 | Method | Route | Does |
 | --- | --- | --- |
-| `GET` | `/api/admin/users?limit&after&email&q` | User directory |
-| `GET` | `/api/admin/users/<user-id>` | One User |
+| `GET` | `/api/admin/users?limit&after&email&q&deleted` | User directory (`deleted=true`: deleted Users only) |
+| `GET` | `/api/admin/users/<user-id>` | One User, deleted ones included |
 | `GET` | `/api/admin/users/<user-id>/projects` | Their live Projects and roles |
 | `POST` | `/api/admin/users/<user-id>/platform-admin/grant`, `/revoke` | Another User's `platform_admin` role |
 | `GET` | `/api/admin/users/<user-id>/role-events?limit` | Their platform role history (platform audit log) |
+| `GET` | `/api/admin/users/<user-id>/deletion-impact` | What deleting them would affect, and what blocks it now |
+| `POST` | `/api/admin/users/<user-id>/delete` | Delete another User (final; nothing is erased) |
 | `GET` | `/api/admin/projects?limit&after&include_deleted&q` | Every Project |
 | `POST` | `/api/admin/projects` | Create a Project with an explicit Owner |
 | `GET` | `/api/admin/projects/<id>/access` | Its members, Platform grants, account links and Provider approvals |
@@ -38,6 +40,16 @@ is `false` for a duplicate request, which writes and audits nothing. Refusals:
 `403 forbidden` with `reason` `self_role_change` (one's own role: use the operator
 CLI), `404 user_not_found`, `409 user_not_active` (granting to a disabled User) and
 `409 last_platform_admin` (no other active administrator would remain).
+
+Deleting a User takes `{"reason": "..."}` and answers `{"changed": bool,
+"revoked_sessions": int, "user": {...}}`; `changed` is `false` when they were already
+deleted. Refusals: `403 forbidden` with `reason` `self_deletion`, `404
+user_not_found`, `409 last_platform_admin`, and `409 deletion_blocked` with `reason`
+`project_owner` (transfer each live Project in `ids` first) or `last_org_admin` (no
+other active `org_admin` in each Organization in `ids`). The deletion impact
+answers the User, `owned_projects`, `sole_org_admin`, counts of
+`project_memberships`, `organization_memberships`, `active_executions`,
+`active_sessions`, `pending_invitations` and `hpc_bindings`, and `blockers`.
 
 `changes=true` on the audit log returns changes only: events whose name ends in
 `.list`, `.read`, `.policy` or `.preview` (reads) are left out before `limit`
@@ -63,6 +75,7 @@ from uuid import UUID
 
 from ..audit import SecurityAuditEvent
 from ..authz import (
+    DeletionImpact,
     DirectoryUser,
     Page,
     Principal,
@@ -91,6 +104,8 @@ ADMIN_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("users", "{id}", "platform-admin", "grant"): ("POST",),
     ("users", "{id}", "platform-admin", "revoke"): ("POST",),
     ("users", "{id}", "role-events"): ("GET",),
+    ("users", "{id}", "deletion-impact"): ("GET",),
+    ("users", "{id}", "delete"): ("POST",),
     ("projects",): ("GET", "POST"),
     ("projects", "{id}", "access"): ("GET",),
     ("projects", "{id}", "platforms", "grant"): ("POST",),
@@ -147,7 +162,23 @@ def user_json(user: DirectoryUser) -> dict[str, object]:
         "status": user.status,
         "created_at": _iso(user.created_at),
         "disabled_at": _iso(user.disabled_at),
+        "deleted_at": _iso(user.deleted_at),
         "platform_roles": list(user.platform_roles),
+    }
+
+
+def impact_json(impact: DeletionImpact) -> dict[str, object]:
+    return {
+        "user": user_json(impact.user),
+        "owned_projects": [{"id": str(p.id), "name": p.name} for p in impact.owned_projects],
+        "sole_org_admin": [str(o) for o in impact.sole_org_admin],
+        "project_memberships": impact.project_memberships,
+        "organization_memberships": impact.organization_memberships,
+        "active_executions": impact.active_executions,
+        "active_sessions": impact.active_sessions,
+        "pending_invitations": impact.pending_invitations,
+        "hpc_bindings": impact.hpc_bindings,
+        "blockers": list(impact.blockers),
     }
 
 
@@ -342,7 +373,12 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
     limit = int(query("limit") or 50)
     if route == ("users",):
         page = service.list_users(
-            who, limit=limit, after=query("after"), email=query("email"), search=query("q")
+            who,
+            limit=limit,
+            after=query("after"),
+            email=query("email"),
+            search=query("q"),
+            deleted=_flag(query("deleted"), "deleted"),
         )
         handler._json(HTTPStatus.OK, _page(page, "users", user_json))
     elif route == ("users", "{id}"):
@@ -377,6 +413,18 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
         )
         result = change(who, parts[1], reason=_optional_text(body, "reason"))
         handler._json(HTTPStatus.OK, {"changed": result.changed, "user": user_json(result.user)})
+    elif route == ("users", "{id}", "deletion-impact"):
+        handler._json(HTTPStatus.OK, impact_json(service.deletion_impact(who, parts[1])))
+    elif route == ("users", "{id}", "delete"):
+        deletion = service.delete_user(who, parts[1], reason=_optional_text(body, "reason"))
+        handler._json(
+            HTTPStatus.OK,
+            {
+                "changed": deletion.changed,
+                "revoked_sessions": deletion.revoked_sessions,
+                "user": user_json(deletion.user),
+            },
+        )
     elif route == ("users", "{id}", "role-events"):
         events = service.platform_role_history(who, parts[1], limit=limit)
         handler._json(HTTPStatus.OK, {"events": [role_event_json(e) for e in events]})
