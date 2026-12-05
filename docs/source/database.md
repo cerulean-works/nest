@@ -443,6 +443,7 @@ and a database upgraded release by release end with the same schema.
 | 0021 | `attempt_worker_protocol` | **#73:** each `Execute` attempt pins `worker_protocol`, set once before `sbatch`, which decides its artifact directory and whether a completion without an outcome record can be a success |
 | 0022 | `hosted_pilot_access` | **#96 C:** per-User hosted pilot visibility in the Console, operator managed with `nest-db pilot`, audited, never deleted; additive |
 | 0023 | `attempt_submission_fence` | **C03/C04 (#125):** each attempt's durable `sbatch` fence (`armed` until an `sbatch` may run, then `passed`), and its cancellation request (`cancel_requested_at`, `cancel_requested_by`, `cancel_signalled_at`), enforced by a trigger; additive, existing attempts stay unfenced and recover as before |
+| 0024 | `user_deletion` | **#139:** a final `deleted` User status with `deleted_at` (a tombstone; nothing is erased), refused from being undone; a deleted User gets no new membership, ownership or `org_admin`; `user.deleted` in the security audit log; additive |
 
 D07 (0012) owns Platform identity: the Platform UUID and slug, its login nodes and
 its Project grants. D08 (0013) owns Slurm accounts, which reference D07's Platform,

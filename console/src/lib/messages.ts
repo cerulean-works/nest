@@ -15,7 +15,9 @@ export const ERRORS: Record<string, string> = {
 	owner_rule: 'The Owner’s membership can’t be changed this way.',
 	last_platform_admin:
 		'Nest needs at least one active platform administrator, so this one can’t be removed.',
-	user_not_active: 'This person is disabled. Only active users can become platform administrators.',
+	user_not_active:
+		'This person is disabled or deleted. Only active users can become platform administrators.',
+	deletion_blocked: 'This person can’t be deleted yet.',
 	invalid_request: 'A value is missing or not valid. Check the form and try again.',
 	cross_origin: 'The request was refused because it didn’t come from this Console.',
 	unavailable: 'Nest is unavailable. Try again later.',
@@ -36,7 +38,12 @@ export const REASONS: Record<string, string> = {
 	not_a_member: 'You aren’t a member.',
 	platform_admin_required: 'Only platform administrators can do this.',
 	self_role_change:
-		'You can’t change your own platform role here. Another administrator, or the operator, can.'
+		'You can’t change your own platform role here. Another administrator, or the operator, can.',
+	self_deletion: 'You can’t delete yourself. Another platform administrator can.',
+	project_owner:
+		'They still own a Project. Only its current Owner can transfer it to another member, so a disabled Owner has to be re-enabled to do that first.',
+	last_org_admin:
+		'They are the only active admin of an Organization. Add another org admin there first.'
 };
 
 /** What a Project still needs to run work on this Controller, for its members. */

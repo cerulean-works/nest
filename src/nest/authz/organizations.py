@@ -199,14 +199,20 @@ class OrganizationService:
         return Organization(**row)
 
     @staticmethod
-    def _admins(cursor: psycopg.Cursor[dict[str, Any]], oid: UUID) -> int:
+    def _admins(cursor: psycopg.Cursor[dict[str, Any]], oid: UUID) -> set[UUID]:
         # Locks every org_admin row, so two concurrent demotions cannot both pass.
+        # A deleted User's row is kept for history but never counts: deletion is
+        # final, so an Organization whose only other admin is deleted would be left
+        # with no admin for good. The User is share-locked, so a deletion in progress
+        # is waited for and its result seen. Disabled admins still count, as before:
+        # re-enabling them restores the Organization's administration.
         rows = cursor.execute(
-            "SELECT user_id FROM organization_memberships "
-            "WHERE organization_id = %s AND role = 'org_admin' FOR UPDATE",
+            "SELECT m.user_id FROM organization_memberships m "
+            "JOIN users u ON u.id = m.user_id AND u.status <> 'deleted' "
+            "WHERE m.organization_id = %s AND m.role = 'org_admin' FOR UPDATE OF m FOR SHARE OF u",
             (oid,),
         ).fetchall()
-        return len(rows)
+        return {r["user_id"] for r in rows}
 
     # Organizations -------------------------------------------------------------
 
@@ -407,10 +413,12 @@ class OrganizationService:
                 (oid, uid),
             ).fetchone()
             assert current is not None
+            # Another counted admin must remain. Demoting a deleted User's kept row
+            # never removes a counted admin.
             if (
                 current["role"] == "org_admin"
                 and role != "org_admin"
-                and self._admins(cursor, oid) <= 1
+                and not self._admins(cursor, oid) - {uid}
             ):
                 raise OrganizationRuleError("last_org_admin")
             row = cursor.execute(
@@ -448,7 +456,7 @@ class OrganizationService:
                 (oid, uid),
             ).fetchone()
             assert current is not None
-            if current["role"] == "org_admin" and self._admins(cursor, oid) <= 1:
+            if current["role"] == "org_admin" and not self._admins(cursor, oid) - {uid}:
                 raise OrganizationRuleError("last_org_admin")
             cursor.execute(
                 "DELETE FROM organization_memberships WHERE organization_id = %s AND user_id = %s",

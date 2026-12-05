@@ -24,6 +24,7 @@ from .accounts import (
 from .admin import (
     MIN_SEARCH,
     AdminService,
+    DeletionImpact,
     DirectoryUser,
     LastPlatformAdminError,
     Page,
@@ -32,6 +33,8 @@ from .admin import (
     ProjectMember,
     ProjectSummary,
     ProviderPolicy,
+    UserDeletion,
+    UserDeletionBlockedError,
     UserMembership,
 )
 from .execution import (
@@ -136,6 +139,7 @@ __all__ = [
     "Authorizer",
     "DatabaseProviderApprovals",
     "Decision",
+    "DeletionImpact",
     "DenyAllProviders",
     "DirectoryUser",
     "EligibleProject",
@@ -172,6 +176,8 @@ __all__ = [
     "ServicePrincipalCall",
     "Target",
     "UnauthenticatedError",
+    "UserDeletion",
+    "UserDeletionBlockedError",
     "UserMembership",
     "decide",
     "decide_organization",

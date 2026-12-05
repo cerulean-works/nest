@@ -196,6 +196,22 @@ Platform section at their next page. See
 [Manage administrators in the Console](platform-admin#manage-administrators-in-the-console)
 for the exact rules.
 
+**Deleting users.** **Delete user…** at the foot of a user's page opens a
+confirmation that reads the current impact first:
+
+- their sessions, Projects and Organizations
+- work in flight
+- pending invitations and HPC bindings
+
+It says what changes now and what is kept. Deleting someone who still owns a
+Project, or who is an Organization's only active admin, is refused until that
+changes. Confirming needs their email address typed out and a reason. Cancel
+changes nothing. A deleted user's page shows a **Deleted user** notice and keeps
+their Projects and activity as records. Deleted users are hidden from the Users
+directory and from people pickers, and listed under **Deleted** on the Users page.
+Your own page offers no deletion. See
+[Delete a user](platform-admin#delete-a-user).
+
 Being a platform admin grants no Project membership and no compute access. A
 Project's Provider approval, its Platform grant and its Slurm account link are
 separate checks, and the Console shows and changes each one separately. Running

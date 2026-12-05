@@ -37,7 +37,7 @@ from nest.admission import (
     RegistryAdmission,
     SubmissionRequest,
 )
-from nest.authz import Principal
+from nest.authz import AdminService, Principal
 from nest.backends.slurm import (
     ENVIRONMENT_BUILD_CPUS,
     ENVIRONMENT_BUILD_GPUS,
@@ -692,6 +692,26 @@ class RecheckTests(_LimitsBase):
 
     def test_concurrent_disable_waits_for_the_admitted_attempt(self):
         self.race_revocation(lambda _: self.identities.set_user_status(self.member, "disabled"))
+
+    def test_concurrent_deletion_waits_for_the_admitted_attempt(self):
+        admin = self.identities.create_user(display_name="admin").id
+        self.identities.grant_platform_role(admin, **OPS)
+        service = AdminService(self.db)
+        self.race_revocation(
+            lambda _: service.delete_user(browser(admin), self.member, reason="offboarded")
+        )
+        deleted = self.identities.get_user(self.member)
+        assert deleted is not None
+        self.assertEqual(deleted.status, "deleted")
+        # The attempt admitted before the deletion is kept, with its owner, for
+        # status, reconciliation and accounting; nothing was cancelled.
+        [attempt] = self.attempts()
+        self.assertNotEqual(attempt["status"], "cancelled")
+        owners = self.sql(
+            "SELECT owner_user_id FROM executions WHERE execution_id = %s",
+            attempt["execution_id"],
+        )
+        self.assertEqual(owners[0]["owner_user_id"], self.member)
 
     def test_concurrent_member_removal_waits_for_the_admitted_attempt(self):
         self.race_revocation(
