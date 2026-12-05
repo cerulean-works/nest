@@ -108,9 +108,15 @@ flags = []
 while args and args[0].startswith("--"):
     flags.append(args.pop(0))
 script, script_args = args[0], args[1:]
-counter = STATE / "next-job-id"
-job_id = int(counter.read_text()) if counter.exists() else 1000
-counter.write_text(str(job_id + 1))
+import fcntl
+# Concurrent sbatch calls must each get a distinct job ID, as from Slurm.
+with open(STATE / "next-job-id", "a+") as counter:
+    fcntl.flock(counter, fcntl.LOCK_EX)
+    counter.seek(0)
+    job_id = int(counter.read() or 1000)
+    counter.seek(0)
+    counter.truncate()
+    counter.write(str(job_id + 1))
 log("sbatch", cwd=os.getcwd(), flags=flags, script=script, args=script_args, job_id=job_id)
 hold = STATE / "hold-state"
 options = dict(flag[2:].split("=", 1) for flag in flags if "=" in flag)
