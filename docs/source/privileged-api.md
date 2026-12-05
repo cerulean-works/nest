@@ -73,10 +73,11 @@ A test message has `id`, `request_id`, `requested_by` (`id`, `name`),
 `max_attempts`, `last_error` (error class and SMTP code only), `last_error_kind`,
 `created_at`, `updated_at`, `next_attempt_at` and `sent_at`. Sending answers
 `409 email_disabled` when email delivery is off, `409 request_id_reused` when the
-request ID was used for another address, and `429 rate_limited` with `limit` and
+request ID was used for another address or its message was deleted after 30 days,
+and `429 rate_limited` with `limit` and
 `retry_after` at a limit. Any field other than `recipient` and `request_id` is
-refused. No body, SMTP host, port, username, password or server reply is ever
-returned. See [Send a test email from the Console](email#send-a-test-email-from-the-console).
+refused, after the caller is authorized. No body, SMTP host, port, username,
+password or server reply is ever returned. See [Send a test email from the Console](email#send-a-test-email-from-the-console).
 
 A User in the directory has only `id`, `display_name`, `email` (the last verified
 address, informational: an address never identifies a User by itself), `status`,

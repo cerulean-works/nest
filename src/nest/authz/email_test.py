@@ -24,6 +24,7 @@ requests cannot overshoot them: [`authz.TEST_EMAIL_LIMITS`].
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -35,7 +36,7 @@ from psycopg.types.json import Jsonb
 from .._logging import get_logger
 from ..db._transaction import as_uuid, transaction
 from ..db.outbox import normalize_recipient
-from ..mail import EmailService, RenderedEmail
+from ..mail import TEST_EMAIL_KIND, TEST_EMAIL_RETENTION_DAYS, EmailService, RenderedEmail
 from .admin import AdminService
 from .policy import Principal
 
@@ -53,8 +54,6 @@ __all__ = [
     "TestEmailLimits",
 ]
 
-TEST_EMAIL_KIND = "test_email"
-"""The outbox `kind` of test messages; only these rows are ever read here."""
 
 _LOCK_KEY = "nest.email_test"
 _KEY_PREFIX = "test_email:"
@@ -73,7 +72,9 @@ class TestEmailLimits:
         unsent (`int`): Test messages that may wait (`pending` or `sending`) at
             once, so test traffic never fills the worker's batches ahead of
             invitations.
-        history_days (`int`): How far back the history and status reads look.
+        history_days (`int`): How far back the history and status reads look; the
+            delivery worker deletes finished test messages after the same time
+            ([`mail.TEST_EMAIL_RETENTION_DAYS`]).
         history_size (`int`): Most messages the history returns.
     """
 
@@ -82,7 +83,7 @@ class TestEmailLimits:
     per_admin_per_hour: int = 5
     per_deployment_per_hour: int = 20
     unsent: int = 5
-    history_days: int = 30
+    history_days: int = TEST_EMAIL_RETENTION_DAYS
     history_size: int = 20
 
 
@@ -326,7 +327,14 @@ class EmailTestService:
             raise LookupError("No such test email")
         return _test_email(row)
 
-    def send(self, principal: Principal, recipient: object, request_id: object) -> TestEmail:
+    def send(
+        self,
+        principal: Principal,
+        recipient: object,
+        request_id: object,
+        *,
+        other_fields: Iterable[str] = (),
+    ) -> TestEmail:
         """
         Queues the fixed test message to one address.
 
@@ -335,6 +343,8 @@ class EmailTestService:
             recipient (`str`): One address. It need not belong to a Nest User.
             request_id (`str`): A UUID the client generates per deliberate send and
                 reuses when it retries the same request.
+            other_fields (`Iterable[str]`, *optional*): Any other field the request
+                named. Refused, after authorization: nothing else is accepted.
 
         Returns:
             [`authz.TestEmail`]: The queued message, or with `replayed` the one this
@@ -345,7 +355,7 @@ class EmailTestService:
             `ValueError`: If the recipient or `request_id` is invalid.
             [`authz.EmailDisabledError`]: If email delivery is off.
             [`authz.EmailTestConflictError`]: If `request_id` was used for another
-                address.
+                address, or already queued a message that has since been deleted.
             [`authz.EmailTestLimitError`]: If a limit is reached.
         """
         action = "admin.email.test"
@@ -354,6 +364,8 @@ class EmailTestService:
             transaction(self.database, conn, "queue a test email") as cursor,
         ):
             # Validated only after authorization, so a refusal says nothing about input.
+            if set(other_fields):
+                raise ValueError("only recipient and request_id may be given")
             if not isinstance(recipient, str) or len(recipient) > 320:
                 raise ValueError("recipient must be one email address")
             address = normalize_recipient(recipient)
@@ -371,16 +383,27 @@ class EmailTestService:
             known = cursor.execute(
                 "SELECT recipient FROM email_outbox WHERE message_key = %s", (key,)
             ).fetchone()
-            if known is not None:
-                if known["recipient"] != address:
-                    raise EmailTestConflictError("request_id was used for another recipient")
+            row = None
+            if known is not None and known["recipient"] == address:
                 row = cursor.execute(
                     f"SELECT {_COLUMNS} {_FROM} AND o.message_key = %(key)s",
                     {"days": self.limits.history_days, "key": key},
                 ).fetchone()
-                if row is None:
-                    raise EmailTestConflictError("request_id is too old to reuse")
+            if row is not None:
                 return _test_email(row, replayed=True)
+            # The audit record outlives the deleted message: an old key never sends again.
+            used = known is not None or (
+                cursor.execute(
+                    "SELECT 1 FROM security_audit_events WHERE actor_user_id = %s "
+                    "AND event = %s AND outcome = 'succeeded' "
+                    "AND details->>'request_id' = %s LIMIT 1",
+                    (principal.user_id, action, str(request)),
+                ).fetchone()
+                is not None
+            )
+            if used:
+                self.admin._deny(principal, action, "request_id_reused")
+                raise EmailTestConflictError("request_id was already used")
             self._admit(cursor, principal)
             config = self.email.config
             rendered = render_test_email(
@@ -432,7 +455,8 @@ class EmailTestService:
             "                 AND split_part(message_key, ':', 2) = %(actor)s) AS mine_first, "
             "count(*) FILTER (WHERE status IN ('pending', 'sending')) AS unsent, "
             "now() AS now "
-            "FROM email_outbox WHERE kind = 'test_email'",
+            "FROM email_outbox WHERE kind = 'test_email' "
+            "AND (created_at > now() - interval '1 hour' OR status IN ('pending', 'sending'))",
             {"actor": str(principal.user_id)},
         ).fetchone()
 

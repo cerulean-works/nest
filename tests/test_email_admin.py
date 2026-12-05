@@ -10,6 +10,7 @@ Console's Platform › Email page in Chromium.
 import re
 import secrets
 import threading
+import time
 import uuid
 from typing import Any, ClassVar
 
@@ -161,6 +162,13 @@ class EmailTestAPITests(_EmailBase):
         # The same key for another address is a client bug, not a send.
         status, answer = self.send("someone.else@example.net", request)
         self.assertEqual((status, answer), (409, {"error": "request_id_reused"}))
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT outcome, reason, actor_user_id FROM security_audit_events "
+                "WHERE event = 'admin.email.test' AND outcome = 'denied'"
+            ).fetchall(),
+            [("denied", "request_id_reused", self.admin)],
+        )
         status, second = self.send(OUTSIDER)
         self.assertEqual(status, 201)
         self.assertNotEqual(second["id"], first["id"])
@@ -306,6 +314,28 @@ class EmailTestAPITests(_EmailBase):
                 self.assertEqual(status, 400)
         self.assertEqual(self.rows(), [])
 
+    def test_content_fields_are_refused_only_after_authorization(self):
+        probe = {"recipient": OUTSIDER, "request_id": str(uuid.uuid4()), "subject": "x"}
+        status, answer = self.call("POST", TESTS, self.token(self.user("plain")), probe)
+        self.assertEqual((status, answer["reason"]), (403, "platform_admin_required"))
+        status, _, _ = self.request(
+            "POST",
+            TESTS,
+            headers={"Authorization": f"Bearer {self.token(self.admin, kind='cli')}"},
+            body=probe,
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT reason FROM security_audit_events WHERE event = 'admin.email.test' "
+                "ORDER BY id"
+            ).fetchall(),
+            [("platform_admin_required",), ("browser_only",)],
+        )
+        status, answer = self.call("POST", TESTS, self.cookie, probe)
+        self.assertEqual((status, answer), (400, {"error": "invalid_request"}))
+        self.assertEqual(self.rows(), [])
+
     def test_limits_per_admin_and_per_deployment(self):
         for _ in range(TEST_EMAIL_LIMITS.per_admin_per_hour):
             self.assertEqual(self.send()[0], 201)
@@ -408,6 +438,82 @@ class EmailTestAPITests(_EmailBase):
         for path in (f"{TESTS}/abc", f"{TESTS}/-1", f"{TESTS}/{'9' * 30}", f"{TESTS}/1/x"):
             status, _ = self.call("GET", path, self.cookie)
             self.assertEqual(status, 404, path)
+
+
+class EmailTestRetentionTests(_EmailBase):
+    """Finished test messages are deleted after the retention; their keys stay used."""
+
+    def age(self, message_id: int, days: int) -> None:
+        self.conn.execute(
+            "UPDATE email_outbox SET created_at = created_at - make_interval(days => %s) "
+            "WHERE id = %s",
+            (days, message_id),
+        )
+
+    def test_finished_test_messages_are_deleted_and_never_sent_again(self):
+        request = str(uuid.uuid4())
+        _, old = self.send(OUTSIDER, request)
+        _, failed = self.send("will-bounce@example.net")
+        self.smtp.fail("RCPT", 250, 550)
+        self.assertEqual(self.deliver(), {"sent": 1, "retrying": 0, "failed": 1, "superseded": 0})
+        _, recent = self.send("recent@example.net")
+        self.deliver()
+        _, waiting = self.send("waiting@example.net")
+        invitation = self.outbox.enqueue(
+            message_key="invitation:1:send:1",
+            kind="project_invitation",
+            recipient="invitee@example.org",
+            subject="Invitation",
+            body_text="https://nest.example.com/invitations/accept#token=x\n",
+            subject_ref="invitation:1",
+        )
+        for row in (old["id"], failed["id"], waiting["id"], invitation.id):
+            self.age(row, 31)
+        self.age(recent["id"], 29)
+        self.assertEqual(self.worker.purge_expired(), 2)
+        kept = {r[0] for r in self.conn.execute("SELECT id FROM email_outbox").fetchall()}
+        # Unsent messages wait for their outcome; invitations and recent tests stay.
+        self.assertEqual(kept, {recent["id"], waiting["id"], invitation.id})
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT count(*) FROM email_outbox WHERE recipient IN (%s, %s)",
+                (OUTSIDER, "will-bounce@example.net"),
+            ).fetchone(),
+            (0,),
+        )
+        # The audit record keeps the key used: a late retry sends nothing.
+        sent_before = len(self.smtp.messages)
+        status, answer = self.send(OUTSIDER, request)
+        self.assertEqual((status, answer), (409, {"error": "request_id_reused"}))
+        self.assertNotIn(OUTSIDER, self.conn.execute(
+            "SELECT string_agg(details::text, ' ') FROM security_audit_events"
+        ).fetchone()[0])  # fmt: skip
+        self.deliver()
+        # Only what was still waiting: the unsent test message and the invitation.
+        self.assertEqual(
+            sorted(m.recipients[0] for m in self.smtp.messages[sent_before:]),
+            ["invitee@example.org", "waiting@example.net"],
+        )
+        # Another administrator's identical request ID is a different send.
+        other = self.identities.create_user(display_name="Bo").id
+        self.identities.grant_platform_role(other, **OPS)
+        self.assertEqual(self.send(OUTSIDER, request, cookie=self.token(other))[0], 201)
+        # `waiting` has finished since, and is past the retention; the invitation stays.
+        self.assertEqual(self.worker.purge_expired(), 1)
+        self.assertIsNotNone(self.outbox.status("invitation:1:send:1"))
+
+    def test_the_worker_applies_retention_on_its_own(self):
+        _, old = self.send()
+        self.deliver()
+        self.age(old["id"], 31)
+        worker = OutboxWorker(self.outbox, self.worker.sender, poll_interval=0.05)
+        worker.start()
+        self.addCleanup(worker.stop, 5)
+        for _ in range(100):
+            if self.rows() == []:
+                break
+            time.sleep(0.05)
+        self.assertEqual(self.rows(), [])
 
 
 class EmailTestDeliveryTests(_EmailBase):
@@ -590,6 +696,54 @@ class EmailTestBrowserTests(_EmailBrowserBase):
         page.get_by_role("button", name="Send test email").click()
         page.get_by_text("You have sent the most test emails allowed", exact=False).wait_for()
         self.assertEqual(len(self.rows()), 1)
+        self.assert_clean()
+
+    def test_a_lost_answer_is_retried_as_the_same_send_unless_the_address_changes(self):
+        self.open_email()
+        page = self.page
+        recipient = page.get_by_label("Recipient")
+
+        drops = []
+
+        def drop_answer(route):
+            # The server queues the message; the browser never hears back.
+            if route.request.method != "POST" or not drops:
+                route.continue_()
+                return
+            drops.pop()
+            route.fetch()
+            route.abort()
+
+        page.route("**/api/admin/email/tests", drop_answer)
+
+        drops.append(1)
+        recipient.fill(OUTSIDER)
+        recipient.press("Enter")
+        page.get_by_text("Nest couldn’t be reached").wait_for()
+        self.assertEqual(len(self.rows()), 1)
+        # The same address again: the same send, answered without a second message.
+        recipient.press("Enter")
+        self.note(f"Test email queued for {OUTSIDER}.")
+        self.assertEqual(len(self.rows()), 1)
+        drops.append(1)
+        recipient.press("Enter")
+        page.get_by_text("Nest couldn’t be reached").wait_for()
+        self.assertEqual(len(self.rows()), 2)
+        # Another address after a lost answer is a new send, not a conflict.
+        recipient.fill("second.address@example.net")
+        recipient.press("Enter")
+        self.note("Test email queued for second.address@example.net.")
+        self.assertEqual(len(self.rows()), 3)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT count(*) FROM security_audit_events WHERE reason = 'request_id_reused'"
+            ).fetchone(),
+            (0,),
+        )
+        # The two answers dropped on purpose are the only failed loads.
+        aborted = "Failed to load resource: net::ERR_FAILED"
+        self.assertEqual(self.problems.count(aborted), 2)
+        self.problems = [p for p in self.problems if p != aborted]
         self.assert_clean()
 
 

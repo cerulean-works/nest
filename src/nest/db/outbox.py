@@ -439,6 +439,26 @@ class EmailOutbox:
             ).fetchall()
         return [DeliveryStatus(**row) for row in rows]
 
+    def purge(self, kind: str, older_than: float) -> int:
+        """
+        Deletes `kind` messages that are finished (`sent` or `failed`) and were
+        queued more than `older_than` seconds ago. A message still `pending` or
+        `sending` is kept, so retention never interrupts delivery.
+
+        Returns:
+            `int`: How many messages were deleted.
+        """
+        with self._cursor() as cursor:
+            cursor.execute(
+                "DELETE FROM email_outbox WHERE kind = %s AND status IN ('sent', 'failed') "
+                "AND created_at < now() - make_interval(secs => %s)",
+                (kind, older_than),
+            )
+            deleted = cursor.rowcount
+        if deleted:
+            logger.info("Email outbox retention deleted=%s kind=%s", deleted, kind)
+        return deleted
+
     def counts(self) -> dict[str, Any]:
         """Returns the number of messages in each status, for monitoring."""
         with self._cursor() as cursor:

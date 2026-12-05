@@ -39,6 +39,8 @@
 	 * than queuing a second; any answer ends it, and the next click is a new, deliberate send.
 	 */
 	let requestId: string | null = null;
+	/** The address that `requestId` was sent with: another address is another send. */
+	let requestFor: string | null = null;
 	let pending = $state(false);
 	let error = $state<string | null>(null);
 
@@ -71,7 +73,9 @@
 		if (!ADDRESS.test(address))
 			return (error = 'Enter one email address, such as ada@example.org.');
 		pending = true;
+		if (requestFor !== address) requestId = null;
 		requestId ??= crypto.randomUUID();
+		requestFor = address;
 		try {
 			const queued = await post<TestEmail>('/api/admin/email/tests', {
 				recipient: address,

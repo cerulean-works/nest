@@ -18,6 +18,8 @@ from __future__ import annotations
 import smtplib
 import ssl
 import threading
+import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from email.message import EmailMessage
 from email.utils import formatdate
@@ -32,6 +34,14 @@ from .db.outbox import EmailOutbox, QueuedEmail
 logger = get_logger("nest.mail")
 
 INVITATION_KIND = "project_invitation"
+TEST_EMAIL_KIND = "test_email"
+"""Kind of the administrators' test messages ([`authz.EmailTestService`])."""
+
+TEST_EMAIL_RETENTION_DAYS = 30
+"""Days a finished test message is kept before the delivery worker deletes it."""
+
+RETENTION: dict[str, float] = {TEST_EMAIL_KIND: TEST_EMAIL_RETENTION_DAYS * 86400.0}
+"""Seconds finished messages of each kind are kept. Other kinds are kept for good."""
 INVITATION_PATH = INVITATION_PAGE_PATH
 
 
@@ -323,6 +333,10 @@ class OutboxWorker:
         sender ([`mail.EmailSender`]): Transport.
         poll_interval (`float`, *optional*): Seconds between scans.
         batch_size (`int`, *optional*): Messages claimed per scan.
+        retention (`Mapping[str, float]`, *optional*): Seconds finished messages of
+            each kind are kept ([`mail.RETENTION`]); applied at most once per
+            `purge_interval` seconds.
+        purge_interval (`float`, *optional*): Seconds between retention passes.
     """
 
     def __init__(
@@ -332,11 +346,16 @@ class OutboxWorker:
         *,
         poll_interval: float = 15.0,
         batch_size: int = 10,
+        retention: Mapping[str, float] = RETENTION,
+        purge_interval: float = 3600.0,
     ):
         self.outbox = outbox
         self.sender = sender
         self.poll_interval = poll_interval
         self.batch_size = batch_size
+        self.retention = dict(retention)
+        self.purge_interval = purge_interval
+        self._next_purge = 0.0
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -354,6 +373,13 @@ class OutboxWorker:
         for message in self.outbox.claim(self.batch_size):
             result[self._deliver(message)] += 1
         return result
+
+    def purge_expired(self) -> int:
+        """
+        Applies the retention policy now: deletes finished messages older than their
+        kind's retention. Returns how many were deleted.
+        """
+        return sum(self.outbox.purge(kind, age) for kind, age in self.retention.items())
 
     def _deliver(self, message: QueuedEmail) -> str:
         try:
@@ -413,6 +439,9 @@ class OutboxWorker:
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
+                if time.monotonic() >= self._next_purge:
+                    self._next_purge = time.monotonic() + self.purge_interval
+                    self.purge_expired()
                 self.deliver_once()
             except DatabaseError as exc:
                 logger.error("Email outbox scan failed: %s", exc)

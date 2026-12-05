@@ -554,11 +554,15 @@ def _email_api(
         tests = service.history(who)
         handler._json(HTTPStatus.OK, {"tests": [test_email_json(t) for t in tests]})
     elif route == ("email", "tests"):
-        # Only these two fields: no subject, body, sender, headers or second address.
-        if set(body) - {"recipient", "request_id"}:
-            raise ValueError("only recipient and request_id may be given")
         try:
-            message = service.send(who, body.get("recipient"), body.get("request_id"))
+            # Only these two fields: no subject, body, sender, headers or second address.
+            # The service refuses any other after authorization, so probes are audited.
+            message = service.send(
+                who,
+                body.get("recipient"),
+                body.get("request_id"),
+                other_fields=set(body) - {"recipient", "request_id"},
+            )
         except EmailDisabledError:
             handler._json(HTTPStatus.CONFLICT, {"error": "email_disabled"})
             return
