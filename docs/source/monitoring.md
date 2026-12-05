@@ -244,8 +244,10 @@ sudo systemctl daemon-reload
 ```
 
 These steps install **one** unnamed set, for a host with a single deployment. For
-Main and Release on one host, follow
-[One set per deployment](#one-set-per-deployment) instead.
+Main and Release on one host, run only the shared preparation above (the clone,
+users, group, textfile directory, `/etc/nest-monitor` and the CA), skip the last
+four commands, which install the unnamed env file and units, and continue with
+[One set per deployment](#one-set-per-deployment).
 
 The probe runs the verifier with `uv` (`/usr/local/bin/uv` in the unit; adjust the
 path). Its virtual environment and cache are under `/var/cache/nest-monitor-probe`,
@@ -286,8 +288,9 @@ checkout.
    `--job <name>`. Optionally drop the copy from the node_exporter job with
    `metric_relabel_configs: [{source_labels: [__name__], regex: "nest_.*", action: drop}]`.
 3. In Prometheus, check that the series arrive
-   (`nest_monitor_collector_success{job="nest"}`: four collectors, all 1) and that
-   `node_textfile_scrape_error` is 0.
+   (`nest_monitor_collector_success{job="nest"}`: four collectors, all 1, per
+   deployment; with one set per deployment, four series for each `environment`
+   label, eight for Main and Release) and that `node_textfile_scrape_error` is 0.
 
 ## Provision the alerts
 
@@ -386,8 +389,19 @@ Each step is independent and leaves the deployment untouched:
 ### One set per deployment
 
 The shipped units pass no `--environment` and use fixed state directories, so
-install a renamed copy per deployment. For each `<env>` (`main`, `release`; a lower-case
-letter, then up to 7 lower-case letters or digits), from the checkout above:
+install a renamed copy per deployment.
+
+1. **Shared preparation, once per host.** From
+   [Install the collectors](#install-the-collectors), run the clone and checkout,
+   the `useradd`, `groupadd` and `usermod` lines, the `2775` textfile directory,
+   `/etc/nest-monitor`, and the staging CA if a probe needs one. Do **not** run the
+   unnamed env-file `install`, the `cp` of the units, or their `verify` and
+   `daemon-reload`: the steps below replace them.
+2. **Per deployment.** For each `<env>` (`main`, `release`; a lower-case letter,
+   then up to 7 lower-case letters or digits), install its env file and renamed
+   units, then edit `/etc/nest-monitor/nest-monitor-<env>.env` (that deployment's
+   `NEST_MONITOR_PROJECT` appName, `NEST_MONITOR_PROBE_ADDRESS` and, for a staging
+   certificate, `NEST_MONITOR_PROBE_CA_FILE`):
 
 ```bash
 env=release   # then again with env=main
@@ -403,6 +417,26 @@ for unit in nest-monitor nest-monitor-probe; do
   sudo cp /opt/nest-monitor/deploy/monitoring/systemd/$unit.timer /etc/systemd/system/$unit-$env.timer
 done
 sudo systemd-analyze verify /etc/systemd/system/nest-monitor*-$env.service
+```
+
+3. **Start each deployment's set**, reviewing its first output before enabling the
+   timers:
+
+```bash
+sudo systemctl daemon-reload
+for env in main release; do
+  sudo systemctl start nest-monitor-$env.service nest-monitor-probe-$env.service
+  journalctl -u nest-monitor-$env.service -u nest-monitor-probe-$env.service -n 20
+  cat /var/lib/node_exporter/textfile/nest/nest_${env}_*.prom
+done
+```
+
+Expected for each `<env>`: the same as for a single set, and every series carries
+`environment="<env>"`. Then enable the renamed timers:
+
+```bash
+sudo systemctl enable --now nest-monitor-main.timer nest-monitor-probe-main.timer \
+    nest-monitor-release.timer nest-monitor-probe-release.timer
 ```
 
 Check each copied unit by eye: its `EnvironmentFile`, `StateDirectory`, the
@@ -428,7 +462,8 @@ for one deployment does not cover the other.
       first manual run output reviewed (no address, token or ID in any `.prom`
       file; every series carries the expected `environment` label).
 - [ ] Monitoring-stack change reviewed by its owner: textfile mount, `nest` job,
-      `node_textfile_scrape_error` 0, four collectors reporting 1.
+      `node_textfile_scrape_error` 0, four collectors reporting 1 per
+      `environment` label (eight series for Main and Release on one host).
 - [ ] Probe series match the R4 verifier output (`days_left`, every check passing).
 - [ ] Gateway and Controller counters move with the normal R4/R9 traffic already
       planned (no extra load).
