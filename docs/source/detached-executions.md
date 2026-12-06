@@ -61,6 +61,54 @@ other Controller refuses `.submit()` with `FAILED_PRECONDITION`
 - **`.remote()` is unchanged.** It still blocks, with the same deadline and
   errors as before.
 
+## Long-running work
+
+Every worker job has a Slurm time limit. Without `time=` it is the Platform
+default (`NEST_SLURM_TIME`, `00:05:00` unless the operator changed it), and Slurm
+stops a longer call with state `TIMEOUT`. Ask for the time the call needs on the
+decorator, and submit it detached:
+
+```python
+from datetime import timedelta
+
+import nest
+
+
+@nest.remote(gpu=1, time="0:45:00")  # or time=timedelta(minutes=45)
+def evaluate(checkpoint): ...
+
+
+job = evaluate.submit_with_key("eval-2026-12-06-step-12000", "step-12000")
+print(job.id)  # your process may exit now
+result = job.result()  # later, from this or another process (Execution.find)
+```
+
+- **Format.** A Slurm time string (`"45"` is 45 minutes, `"2:00:00"`,
+  `"1-00:00:00"`) or a `datetime.timedelta` (rounded up to whole seconds). `0`
+  and `UNLIMITED` are refused: every call runs bounded. An invalid value raises
+  `ValueError` when the decorator is created, and the Controller refuses it from
+  any client with `INVALID_ARGUMENT` (`invalid_time`) before anything is recorded.
+- **Ceiling.** Under `NEST_ADMISSION_POLICY=bounded` the Controller refuses a time
+  above `NEST_LIMIT_WALLTIME` (one day by default; ask your operator for your
+  deployment's value) with `FAILED_PRECONDITION` (`limit_walltime`), before the
+  call is registered or anything is sent to Slurm. The admitted time is reserved
+  with the call and recorded on its attempt. Slurm's partition and QoS limits
+  still apply on top.
+- **Why `.submit()`.** A blocking `.remote()` waits at most the Controller's
+  `NEST_RESULT_TIMEOUT` (600 seconds by default) and the client's
+  `NEST_RPC_TIMEOUT`, and the public gateway drops a call that stays silent much
+  longer. A `.remote()` of a 35-minute job therefore raises a timeout while the
+  job keeps running to its own limit; nothing cancels it, and its result is not
+  returned to that call. `.submit()` holds no connection while the job runs:
+  `job.result()` polls in short requests for as long as you let it.
+- **Retries.** The time is part of the request: submitting the same key with a
+  different `time` is refused as `idempotency_conflict`. A call without `time`
+  keeps the request digest it had before this option existed.
+- **Older Controllers.** A Controller older than this option (`ExecuteRequest`
+  field 7) ignores `time` without an error and runs the job with its default
+  limit. Check with your operator that the Controller you use supports it before
+  relying on it for long work.
+
 ## The execution handle
 
 | Method | Does |

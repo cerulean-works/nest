@@ -359,7 +359,12 @@ def submit_call(
     with request_context(), operation(logger, "Detached submission"):
         payload = cloudpickle.dumps((func, args, kwargs))
         request = execution_pb2.ExecuteRequest(
-            payload=payload, gpu=resources.gpu, cpu=resources.cpu, nodes=resources.nodes or 0
+            payload=payload,
+            gpu=resources.gpu,
+            cpu=resources.cpu,
+            nodes=resources.nodes or 0,
+            # Unset (empty) keeps the Platform's default time limit.
+            time=getattr(resources, "time", None) or "",
         )
         if project is not None:
             request.environment.CopyFrom(
@@ -375,13 +380,14 @@ def submit_call(
             else f"nest-submit-{uuid.uuid4().hex}"
         )
         logger.info(
-            "Submitting detached execution address=%s key=%s gpu=%s cpu=%s nodes=%s "
+            "Submitting detached execution address=%s key=%s gpu=%s cpu=%s nodes=%s time=%s "
             "payload_bytes=%s",
             config.address,
             key,
             resources.gpu,
             resources.cpu,
             resources.nodes,
+            request.time or None,
             len(payload),
         )
         return _send_submission(config, request, key)
