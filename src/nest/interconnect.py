@@ -393,9 +393,11 @@ def _well_formed(report: Any) -> bool:
         return isinstance(value, list) and all(isinstance(item, str) for item in value)
 
     def port(value: Any) -> bool:
-        return isinstance(value, dict) and all(
-            value.get(key) is None or isinstance(value.get(key), str)
-            for key in ("port", "state", "link_layer")
+        return (
+            isinstance(value, dict)
+            and isinstance(value.get("port"), str)
+            and all(key in value for key in ("state", "link_layer"))
+            and all(isinstance(value[key], str | None) for key in ("state", "link_layer"))
         )
 
     def hca(value: Any) -> bool:
@@ -407,8 +409,11 @@ def _well_formed(report: Any) -> bool:
         )
 
     def interface(value: Any) -> bool:
-        return isinstance(value, dict) and all(
-            isinstance(value.get(key), str | None) for key in ("name", "kind", "state")
+        return (
+            isinstance(value, dict)
+            and isinstance(value.get("name"), str)
+            and all(key in value for key in ("kind", "state"))
+            and all(isinstance(value[key], str | None) for key in ("kind", "state"))
         )
 
     if not isinstance(report, dict):
@@ -426,6 +431,8 @@ def _well_formed(report: Any) -> bool:
         and strings(verbs.get("devices"))
         and isinstance(report.get("interfaces"), list)
         and all(interface(item) for item in report["interfaces"])
+        and "node_gpus" in report
+        and (report["node_gpus"] is None or type(report["node_gpus"]) is int)
         and isinstance(report.get("nccl_env"), dict)
     )
 

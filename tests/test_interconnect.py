@@ -166,6 +166,12 @@ def test_an_invalid_node_report_counts_as_missing(tmp_path):
         lambda report: report.update(hcas=[{"name": "mlx5_0"}]),
         lambda report: report.update(interfaces=[{"name": 3}]),
         lambda report: report.update(devices="uverbs0"),
+        lambda report: report.pop("node_gpus"),
+        lambda report: report.update(node_gpus="8"),
+        lambda report: report.update(
+            hcas=[{"name": "mlx5_0", "ports": [{"state": "ACTIVE", "link_layer": "InfiniBand"}]}]
+        ),
+        lambda report: report.update(interfaces=[{"kind": "ether", "state": "up"}]),
     ],
 )
 def test_a_malformed_node_report_is_inconclusive_not_an_error(tmp_path, damage):
