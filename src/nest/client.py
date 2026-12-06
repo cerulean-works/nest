@@ -1,5 +1,5 @@
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
@@ -266,7 +266,7 @@ _source_setting: ContextVar[SourceSetting] = ContextVar("nest_source_setting", d
 
 
 @contextmanager
-def source_setting(setting: SourceSetting) -> Iterator[None]:
+def source_setting(setting: SourceSetting) -> Generator[None]:
     """Applies a function's `source=` to the remote calls made inside the block."""
     token = _source_setting.set(setting)
     try:

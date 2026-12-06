@@ -41,7 +41,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-import cloudpickle
 import grpc
 
 from ._logging import get_logger, operation, request_context

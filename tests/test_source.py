@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import types
 import uuid
 from pathlib import Path
@@ -23,6 +24,7 @@ from typing import cast
 import cloudpickle
 import grpc
 import pytest
+import test_registry_admission as registry
 from fake_hpc import FakeHpc
 from test_controller import controller_at_free_port
 
@@ -68,7 +70,7 @@ def load(monkeypatch):
     def run(path: Path, name: str | None = None, *, root: Path | None = None):
         name = name or f"{path.stem}_{uuid.uuid4().hex[:8]}"
         target = path
-        if path.stem != name and not path.stem == "__init__":
+        if path.stem not in (name.rsplit(".", 1)[-1], "__init__"):
             target = path.with_name(f"{name}.py")
             shutil.copyfile(path, target)
         monkeypatch.syspath_prepend(str(root or target.parent))
@@ -110,6 +112,13 @@ def _crafted(*members: tuple[str, str, bytes | str]) -> tuple[bytes, str]:
     return gzip.compress(data, mtime=0), "sha256:" + hashlib.sha256(data).hexdigest()
 
 
+def _function(filename: str) -> types.FunctionType:
+    """A function whose code says it was defined in `filename`, which may not exist."""
+    module = compile("def f():\n    return 1\n", filename, "exec")
+    [code] = [c for c in module.co_consts if isinstance(c, types.CodeType)]
+    return types.FunctionType(code, {})
+
+
 def _call(error: BaseException) -> grpc.Call:
     return cast(grpc.Call, error)
 
@@ -126,16 +135,12 @@ def test_discovery_starts_at_the_defining_script(tmp_path, load):
     assert "scripts" in found.python_paths and "." in found.python_paths
 
 
-def test_discovery_uses_the_main_script_for_a_function_without_a_file(
-    tmp_path, monkeypatch
-):
+def test_discovery_uses_the_main_script_for_a_function_without_a_file(tmp_path, monkeypatch):
     root = _project(tmp_path / "proj")
     main = types.ModuleType("__main__")
     main.__file__ = str(_write(root / "main.py"))
     monkeypatch.setitem(sys.modules, "__main__", main)
-    namespace: dict = {}
-    exec(compile("def f():\n    return 1\n", "<string>", "exec"), namespace)
-    found = discover(namespace["f"])
+    found = discover(_function("<string>"))
     assert found is not None and found.root == root.resolve()
 
 
@@ -144,10 +149,8 @@ def test_a_notebook_falls_back_to_the_working_directory(tmp_path, monkeypatch):
     (root / "notebooks").mkdir()
     monkeypatch.setitem(sys.modules, "__main__", types.ModuleType("__main__"))
     monkeypatch.chdir(root / "notebooks")
-    namespace: dict = {}
     # Jupyter names cells after files that do not exist.
-    exec(compile("def cell():\n    return 1\n", "/tmp/ipykernel_1/123.py", "exec"), namespace)
-    found = discover(namespace["cell"])
+    found = discover(_function("/tmp/ipykernel_1/123.py"))
     assert found is not None and found.root == root.resolve()
 
 
@@ -161,11 +164,9 @@ def test_installed_code_never_locates_the_project(tmp_path, monkeypatch):
     library = _write(
         tmp_path / "env" / "lib" / "site-packages" / "lib.py", "def f():\n    return 1\n"
     )
-    namespace: dict = {}
-    exec(compile(library.read_text(), str(library), "exec"), namespace)
     monkeypatch.setitem(sys.modules, "__main__", types.ModuleType("__main__"))
     monkeypatch.chdir(root)
-    found = discover(namespace["f"])
+    found = discover(_function(str(library)))
     assert found is not None and found.root == root.resolve()
 
 
@@ -173,13 +174,11 @@ def test_a_virtual_environment_inside_the_project_is_not_a_project(tmp_path, mon
     root = _project(tmp_path / "proj")
     _write(root / ".venv" / "pyvenv.cfg", "home = /usr/bin\n")
     vendored = _write(root / ".venv" / "lib" / "dep.py", "def f():\n    return 1\n")
-    namespace: dict = {}
-    exec(compile(vendored.read_text(), str(vendored), "exec"), namespace)
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     monkeypatch.setitem(sys.modules, "__main__", types.ModuleType("__main__"))
     monkeypatch.chdir(elsewhere)
-    assert discover(namespace["f"]) is None
+    assert discover(_function(str(vendored))) is None
 
 
 def test_nests_own_repository_is_never_packaged():
@@ -217,6 +216,15 @@ def test_src_layout_and_imported_packages_are_on_the_path(tmp_path, load):
     found = discover(core.f)
     assert found is not None
     assert "src" in found.python_paths
+    # A package loaded from another directory adds its import root.
+    other = f"lib_{uuid.uuid4().hex[:8]}"
+    load(
+        _write(root / "vendor" / "code" / other / "__init__.py"),
+        other,
+        root=root / "vendor" / "code",
+    )
+    found = discover(core.f)
+    assert found is not None and "vendor/code" in found.python_paths
 
 
 def test_an_explicit_root_replaces_discovery(tmp_path, load):
@@ -526,7 +534,7 @@ def test_the_request_carries_the_source_unless_disabled(tmp_path, load):
 
 def test_source_setting_is_validated():
     with pytest.raises(TypeError, match="source must be"):
-        nest.remote(source=1)(lambda: None)  # type: ignore[arg-type]
+        nest.remote(source=1)(lambda: None)  # ty: ignore[invalid-argument-type]
 
 
 def test_a_packaging_error_sends_nothing(tmp_path, load, monkeypatch):
@@ -713,3 +721,75 @@ def test_the_local_executor_ignores_the_source(tmp_path):
             timeout=30,
         )
     assert cloudpickle.loads(response.result) == 7
+
+
+# The Execution Registry path (PostgreSQL)
+
+
+class RegistrySourceTests(registry._Base):
+    """`Execute` through the registry stages, pins protocol 4 and runs the source."""
+
+    def setUp(self):
+        super().setUp()
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        self.project_root = _project(
+            root / "proj", {"helpers.py": "def double(x):\n    return 2 * x\n"}
+        )
+        name = f"tasks_{uuid.uuid4().hex[:8]}"
+        _write(
+            self.project_root / f"{name}.py",
+            "import helpers\n\n\ndef compute(x):\n    return helpers.double(x), helpers.__file__\n",
+        )
+        sys.path.insert(0, str(self.project_root))
+        self.addCleanup(sys.path.remove, str(self.project_root))
+        sys.modules.pop("helpers", None)
+        self.addCleanup(sys.modules.pop, "helpers", None)
+        self.addCleanup(sys.modules.pop, name, None)
+        self.compute = importlib.import_module(name).compute
+
+    def request(self):
+        request = client.build_request(self.compute, Resources(), None, (3,), {})
+        self.assertTrue(request.HasField("source"))
+        return request
+
+    def test_the_source_is_staged_and_imported(self):
+        response = self.stub.Execute(self.request(), timeout=60, metadata=self.metadata())
+        value, helper_file = cloudpickle.loads(response.result)
+        self.assertEqual(value, 6)
+        [attempt] = self.attempts()
+        self.assertEqual(
+            (attempt["status"], attempt["worker_protocol"]), ("succeeded", outcome.SOURCE_PROTOCOL)
+        )
+        job_dir = Path(self.backend.attempt_dir(attempt["execution_id"], attempt["attempt_number"]))
+        self.assertEqual(Path(helper_file), job_dir / "source" / "helpers.py")
+
+    def test_an_older_script_fails_the_attempt_before_staging(self):
+        script = self.hpc.base / "project" / "scripts" / "worker.sbatch"
+        script.write_text(
+            script.read_text().replace(
+                f"# nest-worker-protocol: {outcome.SCRIPT_PROTOCOL}",
+                f"# nest-worker-protocol: {outcome.DISTRIBUTED_PROTOCOL}",
+            )
+        )
+        error = self.refused(
+            lambda: self.stub.Execute(self.request(), timeout=60, metadata=self.metadata())
+        )
+        self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertEqual(self.sbatch_calls(), [])
+        [attempt] = self.attempts()
+        self.assertEqual(attempt["status"], "failed")
+        self.assertFalse(any(self.hpc.base.joinpath("jobs").rglob(source.ARCHIVE_FILE)))
+
+    def test_an_unsafe_archive_is_refused_before_admission(self):
+        request = self.request()
+        archive, digest = _crafted(("../escape.py", "file", b"x"))
+        request.source.CopyFrom(
+            execution_pb2.SourceArchive(archive=archive, digest=digest, python_paths=["."])
+        )
+        error = self.refused(
+            lambda: self.stub.Execute(request, timeout=60, metadata=self.metadata())
+        )
+        self.assertEqual(error.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertEqual(self.attempts(), [])
+        self.assert_nothing_sent()

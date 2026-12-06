@@ -251,11 +251,14 @@ def _inside(path: Path, root: Path) -> bool:
     return path == root or root in path.parents
 
 
-def _is_installation(path: Path) -> bool:
-    """Whether `path` lies in a Python installation, a virtual environment or Nest."""
+def _is_installation(path: Path, *, nest: bool = True) -> bool:
+    """
+    Whether `path` lies in a Python installation, a virtual environment or (unless
+    `nest` is `False`) the running Nest package.
+    """
     if any(part in ("site-packages", "dist-packages") for part in path.parts):
         return True
-    if _inside(path, _nest_package_dir()):
+    if nest and _inside(path, _nest_package_dir()):
         return True
     for parent in (path, *path.parents):
         if (parent / "pyvenv.cfg").is_file():
@@ -270,8 +273,9 @@ def _defining_file(func: Callable) -> Path | None:
     target = inspect.unwrap(func)
     code = getattr(target, "__code__", None)
     if code is None:
-        call = getattr(target, "__call__", None)
-        code = getattr(getattr(call, "__func__", call), "__code__", None)
+        # A callable instance: the code of its class's `__call__`.
+        call = inspect.getattr_static(type(target), "__call__", None)
+        code = getattr(call, "__code__", None)
     if code is not None and code.co_filename and not code.co_filename.startswith("<"):
         return Path(code.co_filename)
     module = sys.modules.get(getattr(target, "__module__", "") or "")
@@ -343,9 +347,7 @@ def _import_root(module_name: str, file: Path) -> Path | None:
 
 
 def _excluded_parts(relative: PurePosixPath) -> bool:
-    return any(
-        part in EXCLUDED_DIRS or part.endswith(".egg-info") for part in relative.parts[:-1]
-    )
+    return any(part in EXCLUDED_DIRS or part.endswith(".egg-info") for part in relative.parts[:-1])
 
 
 def _python_paths(root: Path) -> list[str]:
@@ -413,7 +415,7 @@ def discover(func: Callable, root: Path | None = None) -> SourceRoot | None:
     if project is None:
         return None
     nest_dir = _nest_package_dir()
-    if _inside(nest_dir, project) and not _is_installation(nest_dir):
+    if _inside(nest_dir, project) and not _is_installation(nest_dir, nest=False):
         return None
     return SourceRoot(project, tuple(_python_paths(project)))
 
@@ -698,8 +700,9 @@ def verify(archive: bytes, digest: str, python_paths: Iterable[str]) -> Verified
                         not target
                         or "\0" in target
                         or target.startswith("/")
-                        or posixpath.normpath(posixpath.join(posixpath.dirname(name), target))
-                        .split("/")[0]
+                        or posixpath.normpath(
+                            posixpath.join(posixpath.dirname(name), target)
+                        ).split("/")[0]
                         == ".."
                     ):
                         raise InvalidSourceError(
