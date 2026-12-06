@@ -264,13 +264,14 @@ def submit_call(
             else f"nest-submit-{uuid.uuid4().hex}"
         )
         logger.info(
-            "Submitting detached execution address=%s key=%s gpu=%s cpu=%s nodes=%s "
+            "Submitting detached execution address=%s key=%s gpu=%s cpu=%s nodes=%s time=%s "
             "payload_bytes=%s",
             config.address,
             key,
             resources.gpu,
             resources.cpu,
             resources.nodes,
+            request.time or None,
             len(payload),
         )
         return _send_submission(config, request, key)

@@ -326,6 +326,8 @@ def build_request(
         gpu=resources.gpu,
         cpu=resources.cpu,
         nodes=resources.nodes or 0,
+        # Unset (empty) keeps the Platform's default time limit.
+        time=getattr(resources, "time", None) or "",
     )
     if project is not None:
         request.environment.CopyFrom(
@@ -430,13 +432,15 @@ def execute_remote(
     address, timeout = config.address, config.rpc_timeout
 
     logger.info(
-        "Calling controller address=%s profile=%s tls=%s gpu=%s cpu=%s nodes=%s payload_bytes=%s",
+        "Calling controller address=%s profile=%s tls=%s gpu=%s cpu=%s nodes=%s time=%s "
+        "payload_bytes=%s",
         address,
         config.profile,
         config.tls,
         resources.gpu,
         resources.cpu,
         resources.nodes,
+        request.time or None,
         len(payload),
     )
 

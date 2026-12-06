@@ -49,6 +49,17 @@ message ExecuteRequest {
     // sys.path before the call is unpickled. Unset sends no source, as before this
     // field existed. Needs worker script protocol 4.
     SourceArchive source = 6;
+
+    // Slurm time limit (`sbatch --time`) of the call's worker job, such as
+    // "2:00:00", "120" (minutes) or "1-00:00:00". Empty (unset) uses the
+    // Platform's NEST_SLURM_TIME, as before this field existed. 0 and UNLIMITED
+    // are refused. Nest bounds it by NEST_LIMIT_WALLTIME only under
+    // NEST_ADMISSION_POLICY=bounded, and by a Project limit or Platform ceiling
+    // (F02c), once set, under either policy. On the legacy
+    // (NEST_EXECUTION_REGISTRY=legacy) path only Slurm's partition and QoS
+    // limits bound it. A Controller older than this field ignores it and
+    // applies its default.
+    string time = 7;
 }
 
 message EnvironmentFiles {

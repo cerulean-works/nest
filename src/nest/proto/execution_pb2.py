@@ -24,7 +24,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1anest/proto/execution.proto\x12\x04nest\"\x9c\x01\n\x0e\x45xecuteRequest\x12\x0f\n\x07payload\x18\x01 \x01(\x0c\x12\x0b\n\x03gpu\x18\x02 \x01(\x05\x12\x0b\n\x03\x63pu\x18\x03 \x01(\x05\x12+\n\x0b\x65nvironment\x18\x04 \x01(\x0b\x32\x16.nest.EnvironmentFiles\x12\r\n\x05nodes\x18\x05 \x01(\x05\x12#\n\x06source\x18\x06 \x01(\x0b\x32\x13.nest.SourceArchive\";\n\x10\x45nvironmentFiles\x12\x16\n\x0epyproject_toml\x18\x01 \x01(\x0c\x12\x0f\n\x07uv_lock\x18\x02 \x01(\x0c\"F\n\rSourceArchive\x12\x0f\n\x07\x61rchive\x18\x01 \x01(\x0c\x12\x0e\n\x06\x64igest\x18\x02 \x01(\t\x12\x14\n\x0cpython_paths\x18\x03 \x03(\t\"!\n\x0f\x45xecuteResponse\x12\x0e\n\x06result\x18\x01 \x01(\x0c\"\"\n\x10JobStatusRequest\x12\x0e\n\x06job_id\x18\x01 \x01(\x03\"\"\n\x11JobStatusResponse\x12\r\n\x05state\x18\x01 \x01(\t\"\x94\x01\n\x10SubmitJobRequest\x12\x0f\n\x07workdir\x18\x01 \x01(\t\x12\x0e\n\x06script\x18\x02 \x01(\t\x12\x0b\n\x03gpu\x18\x03 \x01(\x05\x12\x0f\n\x07\x61\x63\x63ount\x18\x04 \x01(\t\x12\x11\n\tpartition\x18\x05 \x01(\t\x12\x0c\n\x04time\x18\x06 \x01(\t\x12\x0b\n\x03\x63pu\x18\x07 \x01(\x05\x12\x13\n\x0bscript_args\x18\x08 \x03(\t\"#\n\x11SubmitJobResponse\x12\x0e\n\x06job_id\x18\x01 \x01(\x03\"\"\n\x10\x43\x61ncelJobRequest\x12\x0e\n\x06job_id\x18\x01 \x01(\x03\"\x13\n\x11\x43\x61ncelJobResponse\"\x1d\n\x1bListEligibleProjectsRequest\"9\n\x0f\x45ligibleProject\x12\n\n\x02id\x18\x01 \x01(\t\x12\x0c\n\x04name\x18\x02 \x01(\t\x12\x0c\n\x04role\x18\x03 \x01(\t\"b\n\x1cListEligibleProjectsResponse\x12\'\n\x08projects\x18\x01 \x03(\x0b\x32\x15.nest.EligibleProject\x12\x19\n\x11projects_required\x18\x02 \x01(\x08\"=\n\x0c\x45xecutionRef\x12\x14\n\x0c\x65xecution_id\x18\x01 \x01(\t\x12\x17\n\x0fidempotency_key\x18\x02 \x01(\t\"\xae\x02\n\x0f\x45xecutionStatus\x12\x14\n\x0c\x65xecution_id\x18\x01 \x01(\t\x12\r\n\x05state\x18\x02 \x01(\t\x12\x17\n\x0f\x61\x63knowledgement\x18\x03 \x01(\t\x12\x0f\n\x07\x61ttempt\x18\x04 \x01(\x05\x12\x14\n\x0cslurm_job_id\x18\x05 \x01(\x03\x12\x13\n\x0bslurm_state\x18\x06 \x01(\t\x12\x10\n\x08platform\x18\x07 \x01(\t\x12\x12\n\nerror_kind\x18\x08 \x01(\t\x12\x15\n\rerror_message\x18\t \x01(\t\x12\x18\n\x10\x63\x61ncel_requested\x18\n \x01(\x08\x12\x10\n\x08\x65vidence\x18\x0b \x01(\t\x12\x10\n\x08terminal\x18\x0c \x01(\x08\x12\x12\n\ncreated_at\x18\r \x01(\t\x12\x12\n\nupdated_at\x18\x0e \x01(\t\"g\n\x17\x43\x61ncelExecutionResponse\x12\x0f\n\x07outcome\x18\x01 \x01(\t\x12\x11\n\tsignalled\x18\x02 \x01(\x08\x12(\n\texecution\x18\x03 \x01(\x0b\x32\x15.nest.ExecutionStatus2\xe8\x04\n\x10\x45xecutionService\x12\x36\n\x07\x45xecute\x12\x14.nest.ExecuteRequest\x1a\x15.nest.ExecuteResponse\x12?\n\x0cGetJobStatus\x12\x16.nest.JobStatusRequest\x1a\x17.nest.JobStatusResponse\x12<\n\tSubmitJob\x12\x16.nest.SubmitJobRequest\x1a\x17.nest.SubmitJobResponse\x12<\n\tCancelJob\x12\x16.nest.CancelJobRequest\x1a\x17.nest.CancelJobResponse\x12]\n\x14ListEligibleProjects\x12!.nest.ListEligibleProjectsRequest\x1a\".nest.ListEligibleProjectsResponse\x12>\n\x0fSubmitExecution\x12\x14.nest.ExecuteRequest\x1a\x15.nest.ExecutionStatus\x12\x39\n\x0cGetExecution\x12\x12.nest.ExecutionRef\x1a\x15.nest.ExecutionStatus\x12?\n\x12GetExecutionResult\x12\x12.nest.ExecutionRef\x1a\x15.nest.ExecuteResponse\x12\x44\n\x0f\x43\x61ncelExecution\x12\x12.nest.ExecutionRef\x1a\x1d.nest.CancelExecutionResponseb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1anest/proto/execution.proto\x12\x04nest\"\xaa\x01\n\x0e\x45xecuteRequest\x12\x0f\n\x07payload\x18\x01 \x01(\x0c\x12\x0b\n\x03gpu\x18\x02 \x01(\x05\x12\x0b\n\x03\x63pu\x18\x03 \x01(\x05\x12+\n\x0b\x65nvironment\x18\x04 \x01(\x0b\x32\x16.nest.EnvironmentFiles\x12\r\n\x05nodes\x18\x05 \x01(\x05\x12#\n\x06source\x18\x06 \x01(\x0b\x32\x13.nest.SourceArchive\x12\x0c\n\x04time\x18\x07 \x01(\t\";\n\x10\x45nvironmentFiles\x12\x16\n\x0epyproject_toml\x18\x01 \x01(\x0c\x12\x0f\n\x07uv_lock\x18\x02 \x01(\x0c\"F\n\rSourceArchive\x12\x0f\n\x07\x61rchive\x18\x01 \x01(\x0c\x12\x0e\n\x06\x64igest\x18\x02 \x01(\t\x12\x14\n\x0cpython_paths\x18\x03 \x03(\t\"!\n\x0f\x45xecuteResponse\x12\x0e\n\x06result\x18\x01 \x01(\x0c\"\"\n\x10JobStatusRequest\x12\x0e\n\x06job_id\x18\x01 \x01(\x03\"\"\n\x11JobStatusResponse\x12\r\n\x05state\x18\x01 \x01(\t\"\x94\x01\n\x10SubmitJobRequest\x12\x0f\n\x07workdir\x18\x01 \x01(\t\x12\x0e\n\x06script\x18\x02 \x01(\t\x12\x0b\n\x03gpu\x18\x03 \x01(\x05\x12\x0f\n\x07\x61\x63\x63ount\x18\x04 \x01(\t\x12\x11\n\tpartition\x18\x05 \x01(\t\x12\x0c\n\x04time\x18\x06 \x01(\t\x12\x0b\n\x03\x63pu\x18\x07 \x01(\x05\x12\x13\n\x0bscript_args\x18\x08 \x03(\t\"#\n\x11SubmitJobResponse\x12\x0e\n\x06job_id\x18\x01 \x01(\x03\"\"\n\x10\x43\x61ncelJobRequest\x12\x0e\n\x06job_id\x18\x01 \x01(\x03\"\x13\n\x11\x43\x61ncelJobResponse\"\x1d\n\x1bListEligibleProjectsRequest\"9\n\x0f\x45ligibleProject\x12\n\n\x02id\x18\x01 \x01(\t\x12\x0c\n\x04name\x18\x02 \x01(\t\x12\x0c\n\x04role\x18\x03 \x01(\t\"b\n\x1cListEligibleProjectsResponse\x12\'\n\x08projects\x18\x01 \x03(\x0b\x32\x15.nest.EligibleProject\x12\x19\n\x11projects_required\x18\x02 \x01(\x08\"=\n\x0c\x45xecutionRef\x12\x14\n\x0c\x65xecution_id\x18\x01 \x01(\t\x12\x17\n\x0fidempotency_key\x18\x02 \x01(\t\"\xae\x02\n\x0f\x45xecutionStatus\x12\x14\n\x0c\x65xecution_id\x18\x01 \x01(\t\x12\r\n\x05state\x18\x02 \x01(\t\x12\x17\n\x0f\x61\x63knowledgement\x18\x03 \x01(\t\x12\x0f\n\x07\x61ttempt\x18\x04 \x01(\x05\x12\x14\n\x0cslurm_job_id\x18\x05 \x01(\x03\x12\x13\n\x0bslurm_state\x18\x06 \x01(\t\x12\x10\n\x08platform\x18\x07 \x01(\t\x12\x12\n\nerror_kind\x18\x08 \x01(\t\x12\x15\n\rerror_message\x18\t \x01(\t\x12\x18\n\x10\x63\x61ncel_requested\x18\n \x01(\x08\x12\x10\n\x08\x65vidence\x18\x0b \x01(\t\x12\x10\n\x08terminal\x18\x0c \x01(\x08\x12\x12\n\ncreated_at\x18\r \x01(\t\x12\x12\n\nupdated_at\x18\x0e \x01(\t\"g\n\x17\x43\x61ncelExecutionResponse\x12\x0f\n\x07outcome\x18\x01 \x01(\t\x12\x11\n\tsignalled\x18\x02 \x01(\x08\x12(\n\texecution\x18\x03 \x01(\x0b\x32\x15.nest.ExecutionStatus2\xe8\x04\n\x10\x45xecutionService\x12\x36\n\x07\x45xecute\x12\x14.nest.ExecuteRequest\x1a\x15.nest.ExecuteResponse\x12?\n\x0cGetJobStatus\x12\x16.nest.JobStatusRequest\x1a\x17.nest.JobStatusResponse\x12<\n\tSubmitJob\x12\x16.nest.SubmitJobRequest\x1a\x17.nest.SubmitJobResponse\x12<\n\tCancelJob\x12\x16.nest.CancelJobRequest\x1a\x17.nest.CancelJobResponse\x12]\n\x14ListEligibleProjects\x12!.nest.ListEligibleProjectsRequest\x1a\".nest.ListEligibleProjectsResponse\x12>\n\x0fSubmitExecution\x12\x14.nest.ExecuteRequest\x1a\x15.nest.ExecutionStatus\x12\x39\n\x0cGetExecution\x12\x12.nest.ExecutionRef\x1a\x15.nest.ExecutionStatus\x12?\n\x12GetExecutionResult\x12\x12.nest.ExecutionRef\x1a\x15.nest.ExecuteResponse\x12\x44\n\x0f\x43\x61ncelExecution\x12\x12.nest.ExecutionRef\x1a\x1d.nest.CancelExecutionResponseb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -32,37 +32,37 @@ _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'nest.proto.execution_pb2', 
 if not _descriptor._USE_C_DESCRIPTORS:
   DESCRIPTOR._loaded_options = None
   _globals['_EXECUTEREQUEST']._serialized_start=37
-  _globals['_EXECUTEREQUEST']._serialized_end=193
-  _globals['_ENVIRONMENTFILES']._serialized_start=195
-  _globals['_ENVIRONMENTFILES']._serialized_end=254
-  _globals['_SOURCEARCHIVE']._serialized_start=256
-  _globals['_SOURCEARCHIVE']._serialized_end=326
-  _globals['_EXECUTERESPONSE']._serialized_start=328
-  _globals['_EXECUTERESPONSE']._serialized_end=361
-  _globals['_JOBSTATUSREQUEST']._serialized_start=363
-  _globals['_JOBSTATUSREQUEST']._serialized_end=397
-  _globals['_JOBSTATUSRESPONSE']._serialized_start=399
-  _globals['_JOBSTATUSRESPONSE']._serialized_end=433
-  _globals['_SUBMITJOBREQUEST']._serialized_start=436
-  _globals['_SUBMITJOBREQUEST']._serialized_end=584
-  _globals['_SUBMITJOBRESPONSE']._serialized_start=586
-  _globals['_SUBMITJOBRESPONSE']._serialized_end=621
-  _globals['_CANCELJOBREQUEST']._serialized_start=623
-  _globals['_CANCELJOBREQUEST']._serialized_end=657
-  _globals['_CANCELJOBRESPONSE']._serialized_start=659
-  _globals['_CANCELJOBRESPONSE']._serialized_end=678
-  _globals['_LISTELIGIBLEPROJECTSREQUEST']._serialized_start=680
-  _globals['_LISTELIGIBLEPROJECTSREQUEST']._serialized_end=709
-  _globals['_ELIGIBLEPROJECT']._serialized_start=711
-  _globals['_ELIGIBLEPROJECT']._serialized_end=768
-  _globals['_LISTELIGIBLEPROJECTSRESPONSE']._serialized_start=770
-  _globals['_LISTELIGIBLEPROJECTSRESPONSE']._serialized_end=868
-  _globals['_EXECUTIONREF']._serialized_start=870
-  _globals['_EXECUTIONREF']._serialized_end=931
-  _globals['_EXECUTIONSTATUS']._serialized_start=934
-  _globals['_EXECUTIONSTATUS']._serialized_end=1236
-  _globals['_CANCELEXECUTIONRESPONSE']._serialized_start=1238
-  _globals['_CANCELEXECUTIONRESPONSE']._serialized_end=1341
-  _globals['_EXECUTIONSERVICE']._serialized_start=1344
-  _globals['_EXECUTIONSERVICE']._serialized_end=1960
+  _globals['_EXECUTEREQUEST']._serialized_end=207
+  _globals['_ENVIRONMENTFILES']._serialized_start=209
+  _globals['_ENVIRONMENTFILES']._serialized_end=268
+  _globals['_SOURCEARCHIVE']._serialized_start=270
+  _globals['_SOURCEARCHIVE']._serialized_end=340
+  _globals['_EXECUTERESPONSE']._serialized_start=342
+  _globals['_EXECUTERESPONSE']._serialized_end=375
+  _globals['_JOBSTATUSREQUEST']._serialized_start=377
+  _globals['_JOBSTATUSREQUEST']._serialized_end=411
+  _globals['_JOBSTATUSRESPONSE']._serialized_start=413
+  _globals['_JOBSTATUSRESPONSE']._serialized_end=447
+  _globals['_SUBMITJOBREQUEST']._serialized_start=450
+  _globals['_SUBMITJOBREQUEST']._serialized_end=598
+  _globals['_SUBMITJOBRESPONSE']._serialized_start=600
+  _globals['_SUBMITJOBRESPONSE']._serialized_end=635
+  _globals['_CANCELJOBREQUEST']._serialized_start=637
+  _globals['_CANCELJOBREQUEST']._serialized_end=671
+  _globals['_CANCELJOBRESPONSE']._serialized_start=673
+  _globals['_CANCELJOBRESPONSE']._serialized_end=692
+  _globals['_LISTELIGIBLEPROJECTSREQUEST']._serialized_start=694
+  _globals['_LISTELIGIBLEPROJECTSREQUEST']._serialized_end=723
+  _globals['_ELIGIBLEPROJECT']._serialized_start=725
+  _globals['_ELIGIBLEPROJECT']._serialized_end=782
+  _globals['_LISTELIGIBLEPROJECTSRESPONSE']._serialized_start=784
+  _globals['_LISTELIGIBLEPROJECTSRESPONSE']._serialized_end=882
+  _globals['_EXECUTIONREF']._serialized_start=884
+  _globals['_EXECUTIONREF']._serialized_end=945
+  _globals['_EXECUTIONSTATUS']._serialized_start=948
+  _globals['_EXECUTIONSTATUS']._serialized_end=1250
+  _globals['_CANCELEXECUTIONRESPONSE']._serialized_start=1252
+  _globals['_CANCELEXECUTIONRESPONSE']._serialized_end=1355
+  _globals['_EXECUTIONSERVICE']._serialized_start=1358
+  _globals['_EXECUTIONSERVICE']._serialized_end=1974
 # @@protoc_insertion_point(module_scope)
