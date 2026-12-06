@@ -78,6 +78,7 @@ def distributed() -> bool:
     """Whether this process is a rank of a distributed call (`NEST_DISTRIBUTED=1`)."""
     return os.environ.get("NEST_DISTRIBUTED") == "1"
 
+
 _MAX_ERROR_TYPE = 256
 # A module path and qualified name, such as `torch.cuda.OutOfMemoryError` or
 # `__main__.train.<locals>.Boom`.
