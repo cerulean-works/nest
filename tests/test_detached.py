@@ -459,6 +459,25 @@ class CancellationTests(_Limited):
         )
         self.assertEqual([a["details"]["outcome"] for a in audit], ["cancelled", "final"])
 
+    def test_cancel_before_the_worker_protocol_is_pinned_is_a_quiet_exit(self):
+        # R8 on Main: the cancel won before the runner recorded the worker protocol,
+        # which then reported a false database outage and tried cancelled -> failed.
+        gate = self.gate(SlurmBackend, "worker_protocol")
+        status = self.submit_detached()
+        self.assertTrue(gate.reached.wait(30))
+        cancelled = self.cancel(status.execution_id)
+        self.assertEqual(cancelled.execution.error_kind, "cancelled_before_sbatch")
+        with self.assertNoLogs("nest", level="ERROR"):
+            gate.release.set()
+            self.idle()
+        self.assertEqual(self.sbatch_calls(), [])
+        [attempt] = self.attempts()
+        self.assertEqual(
+            (attempt["status"], attempt["error_kind"], attempt["worker_protocol"]),
+            ("cancelled", "cancelled_before_sbatch", None),
+        )
+        self.assertEqual(self.held(), [])
+
     def test_cancel_after_sbatch_signals_the_exact_job_and_keeps_the_reservation(self):
         self.hpc.hold_jobs("RUNNING")
         status = self.submit_detached()

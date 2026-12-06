@@ -114,6 +114,7 @@ from .db.executions import (
     ExecutionRegistryError,
     HPCPrincipal,
     IdempotencyConflictError,
+    InvalidTransitionError,
     PlatformUnavailableError,
     ProviderNotApprovedError,
     Reservation,
@@ -1143,6 +1144,8 @@ class RegistryAdmission:
             [`errors.SharedArtifactsRetryError`]: If the worker predates it, and an
                 earlier attempt of the execution already reached Slurm in the
                 shared directory this retry would use.
+            [`admission.SubmissionFencedError`]: If the attempt was cancelled, or
+                recovery settled it, meanwhile; nothing is submitted.
             [`errors.DatabaseUnavailableError`]: If it cannot be recorded; nothing is
                 submitted then.
             [`errors.InfrastructureError`]: If the script cannot be read.
@@ -1168,6 +1171,15 @@ class RegistryAdmission:
         try:
             self.registry.record_worker_protocol(admission.attempt.id, protocol)
         except (DatabaseError, ExecutionRegistryError) as exc:
+            if isinstance(exc, InvalidTransitionError):
+                # Refused because the attempt is no longer `submitting`: a cancellation
+                # or recovery got there first, exactly as at the fence.
+                try:
+                    current = self.registry.get_attempt(admission.attempt.id)
+                except DatabaseError:
+                    current = None
+                if current is not None and current.status != "submitting":
+                    raise self._fenced(admission, current, "staging the payload") from exc
             raise DatabaseUnavailableError(
                 f"The attempt's worker protocol could not be recorded ({exc}); nothing was "
                 "submitted"
@@ -1381,7 +1393,14 @@ class RegistryAdmission:
             ) from exc
         if passed:
             return
-        current = self.registry.get_attempt(admission.attempt.id)
+        raise self._fenced(admission, self.registry.get_attempt(admission.attempt.id), step)
+
+    @staticmethod
+    def _fenced(admission: Admission, current: Attempt | None, step: str) -> SubmissionFencedError:
+        """
+        Logs that a cancellation or recovery stopped the attempt before `step`, and
+        returns the [`admission.SubmissionFencedError`] to raise.
+        """
         cancelled = current is not None and current.cancel_requested_at is not None
         logger.warning(
             "Submission fenced before %s execution_id=%s attempt=%s status=%s cancelled=%s",
@@ -1391,7 +1410,7 @@ class RegistryAdmission:
             current.status if current else None,
             cancelled,
         )
-        raise SubmissionFencedError(
+        return SubmissionFencedError(
             f"Execution {admission.execution_id} was "
             + ("cancelled" if cancelled else "settled by the Controller's recovery")
             + f" before {step}; nothing was submitted",
