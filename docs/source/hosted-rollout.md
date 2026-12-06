@@ -116,12 +116,18 @@ does. Never run plain `dc config`: it prints every secret in `.env`.
 ### R0. Revision and rollback point
 
 ```bash
-git -C "$CODE" rev-parse --short HEAD
+git -C "$CODE" rev-parse HEAD
 docker compose ls
 docker image ls --digests | grep -E 'nest-controller|envoy|lego|traefik'
+python3 scripts/nest-deploy-doctor.py migrate-status --project "$APP"
 ```
 
-Record them. The rollback point is the previous Dokploy deployment of the same
+Record them, sanitized, in one shared R0 record per deployment (Main or Release),
+together with the applied migration head (`nest-db status` in the Controller
+image) and the HPC runtime: the Platform checkout's commit and the SIF or image
+digest (see [Build and roll out the HPC runtime image](runtime-image)). This is
+the evidence a new SDK pin needs: the Console bundle, a branch head or a docs
+page does not establish what is deployed. The rollback point is the previous Dokploy deployment of the same
 application. Its volumes (`postgres-data`, `tailscale-state`) are kept by every
 step on this page.
 
@@ -161,11 +167,13 @@ docker logs --since 2m dokploy-traefik 2>&1 | grep -iE 'nest-grpc|error' | head
 Expected: no error naming `nest-grpc`. Confirm the DNS record is **DNS only**
 (grey cloud): `dig +short grpc.staging.<domain>` returns the Dokploy host's
 public address, not a Cloudflare one. Check that no host port 50051 or 8443 is
-open and that the HTTPS Auth Domain still answers:
+open and that the deployment's own HTTPS Web/Auth Domain still answers (for Main,
+`https://main.nest.cerulean.works`; `auth.nest.cerulean.works` is retired and is
+expected to serve no sign-in):
 
 ```bash
 docker ps --format '{{.Names}} {{.Ports}}' | grep -E ':(50051|8443)->' || echo "no published gRPC ports"
-curl -sS -o /dev/null -w '%{http_code}\n' https://auth.nest.cerulean.works/console
+curl -sS -o /dev/null -w '%{http_code}\n' https://<web origin of this deployment>/console
 ```
 
 ### R3. Certificate (B2)
@@ -239,6 +247,11 @@ refused; the log line gives the reason.
 - To go back to the previous pair: `publish-certificate.sh --rollback`. The pair
   left is held, so later renewal checks do not bring it back. Only a newly issued
   pair, or an explicit `--publish` of the held one, replaces the rollback.
+  A rollback checks only that the older pair is still valid for
+  `NEST_GRPC_CERT_MIN_VALIDITY` (3600 s by default), and lego schedules renewal
+  from the newer pair it holds, so the older pair can lapse first. After a
+  rollback, record the active pair's `expires` from `--status`, and before that
+  date return with `--publish` of the held pair or a deliberate issuance.
 - A certificate volume that was lost, replaced or restored from an older snapshot
   gets lego's current pair back on the next check, without a new issuance. The
   hand-off follows a successful `lego renew`, so that check still needs the ACME
@@ -284,7 +297,7 @@ explicitly; the hosted profile itself accepts only public roots:
 export NEST_CONTROLLER_ADDRESS=grpc.staging.<domain>:443
 export NEST_CONTROLLER_TLS=true
 export NEST_CONTROLLER_TLS_CA_FILE=letsencrypt-staging-roots.pem
-export NEST_AUTH_URL=https://auth.nest.cerulean.works
+export NEST_AUTH_URL=https://main.nest.cerulean.works   # the web origin of the deployment under test
 export NEST_HOSTED_SESSION_ADDRESS=grpc.staging.<domain>:443
 uv run nest login
 uv run nest projects list

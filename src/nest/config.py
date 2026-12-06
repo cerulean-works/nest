@@ -86,15 +86,16 @@ Tailnet name when `NEST_AUTH_URL` names this origin, or an unlisted address also
 named in `NEST_HOSTED_SESSION_ADDRESS` over TLS."""
 
 MAIN_AUTH_URL = "https://main.nest.cerulean.works"
-"""Sign-in origin of the Main (development and staging) deployment once it moves to
-its own name (#118). Main has its own database, so its sessions are not Release's."""
+"""Sign-in origin of the Main (development and staging) deployment, its own name
+(#118). Main has its own database, so its sessions are not Release's."""
 
 LEGACY_HOSTED_AUTH_URLS = ("https://auth.nest.cerulean.works",)
-"""Earlier sign-in origins of Cerulean-hosted Nest. Today `auth.nest.cerulean.works`
-is the Main deployment's origin, with Main's database: its sessions are Main's and
-are bound to Main's Controllers. They are never moved to [`config.HOSTED_AUTH_URL`]
-(a fresh Release database), and the hosted profile refuses them: sign in again at
-[`config.HOSTED_AUTH_URL`]."""
+"""Retired sign-in origins of Cerulean-hosted Nest. `auth.nest.cerulean.works` was
+the Main deployment's origin, with Main's database, until the maintainer retired it
+(#152). A session stored for it is still Main's and stays bound to Main's
+Controllers. It is never moved to [`config.HOSTED_AUTH_URL`] (a fresh Release
+database), and the hosted profile refuses it: sign in again at
+[`config.HOSTED_AUTH_URL`], or at [`config.MAIN_AUTH_URL`] for Main."""
 
 RELEASE_TAILNET_ADDRESS = "nest-controller-release.tail8e5ba1.ts.net:50051"
 """Release's private Tailnet name (MagicDNS), for internal and operator access."""
@@ -143,7 +144,7 @@ HOSTED_DEPLOYMENTS = (
     ),
     HostedDeployment(
         "Main",
-        # The live origin first: Main signs in at auth.nest until it moves (#118).
+        # The retired origin stays listed so its stored sessions reach only Main (#152).
         (*LEGACY_HOSTED_AUTH_URLS, MAIN_AUTH_URL),
         (MAIN_TAILNET_ADDRESS,),
         (MAIN_GRPC_ADDRESS,),
@@ -3540,8 +3541,9 @@ def _require_hosted_session_binding(
         reader.fail(
             f"{address} is the {owner.name} deployment's Controller, which has its own "
             f"database and never accepts {own.name} sessions from NEST_AUTH_URL={auth_url}. "
-            f"Set NEST_AUTH_URL to {' or '.join(owner.origins)} (the {owner.name} "
-            "deployment's sign-in origins) and run `nest login` for it"
+            f"Set NEST_AUTH_URL to "
+            f"{' or '.join(o for o in owner.origins if o not in LEGACY_HOSTED_AUTH_URLS)} "
+            f"(the {owner.name} deployment's sign-in origin) and run `nest login` for it"
         )
         return
     bound = reader.get("NEST_HOSTED_SESSION_ADDRESS")

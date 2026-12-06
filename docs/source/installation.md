@@ -14,9 +14,13 @@ it from the GitHub repository. The recommended way is to add it to a
 
 ## Install for the hosted Early Access pilot
 
-Cerulean-hosted Nest's Release deployment runs commit
-`5aeb74acf464f80ad6da9433dfad79c9b64af486` (operator-confirmed on 2026-11-29; see
-[What is available today](early-access#what-is-available-today)). Install exactly
+The Early Access commit is `5aeb74acf464f80ad6da9433dfad79c9b64af486`. On
+2026-11-29 the operator confirmed that Cerulean-hosted Nest's Release deployment
+ran it (see [What is available today](early-access#what-is-available-today)). That
+is historical evidence. A read-only record on 2026-12-05 found the Release
+Controller at `ad64942` (the code tree of `main`'s `ce6d195`, schema `0024`), so
+the Controller is now newer than this SDK. A newer pin needs a verified signed-in
+run against Release and the maintainer's approval; until then, install exactly
 that commit:
 
 ```bash
@@ -44,6 +48,12 @@ keeps the same commit. The package reports version `0.1.0a5`, like every commit 
 `main` since the version bump, so compare the commit, not the version string.
 Change the commit only when your operator announces that the Release deployment
 runs a new one. Then follow the [Quickstart](quickstart) from step 2.
+
+**What this commit includes.** Sign-in, Project selection and the blocking
+`.remote()` call. It predates [detached executions](detached-executions):
+`.submit()`, execution handles and SDK cancellation are not in it. The Release
+Controller recorded on 2026-12-05 supports them, but they have not been accepted
+live there.
 
 ## Install with uv
 

@@ -24,6 +24,14 @@ Detached executions need a Controller that runs the Execution Registry
 other Controller refuses `.submit()` with `FAILED_PRECONDITION`
 (`detached_unavailable`); `.remote()` still works there.
 
+> [!NOTE]
+> The SDK of the hosted Early Access pilot (commit `5aeb74a`, see
+> [Install Nest](installation#install-for-the-hosted-early-access-pilot)) predates
+> this page and has no `.submit()`. The Release Controller recorded on 2026-12-05
+> (`ad64942`, the code of `ce6d195`) includes detached executions, but they have
+> not been accepted live there (R8) and no newer SDK pin is approved; use
+> `.remote()` there until your operator announces otherwise.
+
 ## What `.submit()` guarantees
 
 - **Durable acceptance.** When `.submit()` returns, the Controller has already
@@ -213,6 +221,7 @@ not replace it.
 
 Record the following before you start:
 
+- the deployment under test (Main or Release) and its database;
 - the candidate commit;
 - the Platform;
 - the Project, a test Project only;
@@ -222,7 +231,7 @@ Record the following before you start:
 Keep tokens, real user IDs and account names out of the record. Use the
 execution IDs and Slurm job IDs only.
 
-1. **Baseline.** Record the held reservation count for the Release database, and
+1. **Baseline.** Record the held reservation count for the database of the deployment under test (Main for the authorized Main run), and
    the test account's jobs in `squeue`, with the service account as usual.
    Expected: no live test attempts.
 2. **Cancel before `sbatch` (no job).** Submit a call with a project

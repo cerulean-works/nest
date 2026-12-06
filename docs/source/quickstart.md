@@ -25,8 +25,8 @@ No Tailscale, VPN, Controller address, certificate file or Project ID is needed.
 
 ## 1. Install
 
-Create a project and add the Nest SDK at the commit that the hosted Release
-deployment runs:
+Create a project and add the Nest SDK at the Early Access commit, the one the
+operator confirmed on the hosted Release deployment on 2026-11-29:
 
 ```bash
 uv init --python 3.14 hello-nest
@@ -37,7 +37,8 @@ uv add "nest @ git+https://github.com/cerulean-works/nest@5aeb74acf464f80ad6da94
 `uv.lock` now pins exactly this commit. Run every command below from this directory
 with `uv run`. Install this commit, not a tag or `main`: the planned release tag
 `v0.1.0a5` is not published yet, so its tag does not exist, and the
-development build `@main` can be incompatible with the hosted deployment. See
+development build `@main` can be incompatible with the hosted deployment. This
+commit has the blocking `.remote()` call used below, but not `.submit()`. See
 [Install for the hosted Early Access pilot](installation#install-for-the-hosted-early-access-pilot).
 
 ## 2. Log in

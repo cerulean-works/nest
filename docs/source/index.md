@@ -35,8 +35,9 @@ uv run python main.py
 ```
 
 You need uv, a Google account and an eligible Project; no Tailscale, Controller
-address or Project ID. The commit is the one the hosted Release deployment runs;
-the planned release `v0.1.0a5` is not published yet (see
+address or Project ID. The commit is the Early Access commit the operator confirmed
+on the hosted Release deployment on 2026-11-29 (historical evidence; it has
+`.remote()` but not `.submit()`); the planned release `v0.1.0a5` is not published yet (see
 [Install Nest](installation)).
 
 No access yet? See [Who can join](early-access#who-can-join). Something wrong? See
