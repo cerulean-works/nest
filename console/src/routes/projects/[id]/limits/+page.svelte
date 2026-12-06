@@ -143,8 +143,8 @@
 		<div class="mb-6 grid max-w-[44rem] gap-2 text-[13px] text-muted-foreground">
 			<p>
 				Nest refuses new work that would go over these limits. Each one is the smallest of the
-				Project’s own value, the Platform’s ceiling (set by a platform administrator) and this Nest’s
-				own setting.
+				Project’s own value, the Platform’s ceiling (set by a platform administrator) and this
+				Nest’s own setting.
 			</p>
 			<p>
 				Slurm’s own QoS and account limits still apply on each Platform, and a shared Slurm account
@@ -156,8 +156,8 @@
 		{#if view.admission_policy === 'slurm'}
 			<div class="mb-6 max-w-[44rem]">
 				<Callout
-					>This Nest leaves its own compute quotas to Slurm. The limits set here and Platform ceilings
-					still apply.</Callout
+					>This Nest leaves its own compute quotas to Slurm. The limits set here and Platform
+					ceilings still apply.</Callout
 				>
 			</div>
 		{/if}
@@ -226,8 +226,7 @@
 							{#if own}
 								{when(own.updated_at)}
 								<span class="block text-xs text-muted-foreground"
-									>by {own.updated_by?.display_name ??
-										'someone outside the Project'}</span
+									>by {own.updated_by?.display_name ?? 'someone outside the Project'}</span
 								>
 							{:else}
 								<span class="text-muted-foreground">—</span>
@@ -274,8 +273,7 @@
 			ready={!!typedCheck && !('error' in typedCheck)}
 		>
 			<div class="grid gap-1.5">
-				<Label for="limit-value"
-					>{editingLabel}{isWalltime(editing.name) ? ' (minutes)' : ''}</Label
+				<Label for="limit-value">{editingLabel}{isWalltime(editing.name) ? ' (minutes)' : ''}</Label
 				>
 				<Input
 					id="limit-value"
