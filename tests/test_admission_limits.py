@@ -878,14 +878,26 @@ class EffectiveAllocationTests(_LimitsBase):
             dataclasses.replace(self.backend.config, shape=JobShapePolicy(memory_per_gpu_mb=1024))
         )
         self.stub = self.serve(self.limited_admission(limits=AdmissionLimits(active_per_user=10)))
-        response = self.stub.Execute(
-            execution_pb2.ExecuteRequest(
-                payload=cloudpickle.dumps((ranks, (), {})), gpu=2, cpu=3, nodes=2
-            ),
-            timeout=60,
-            metadata=self.metadata(),
+        request = execution_pb2.ExecuteRequest(
+            payload=cloudpickle.dumps((ranks, (), {})), gpu=2, cpu=3, nodes=2
         )
+        # `Execute` never carries a distributed call; nothing is admitted for it.
+        refused = self.refused(
+            lambda: self.stub.Execute(request, timeout=60, metadata=self.metadata())
+        )
+        self.assertEqual(refused.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertIn("ExecuteDistributed", refused.details() or "")
+        self.assertEqual((self.attempts(), self.sbatch_calls()), ([], []))
+        response = self.stub.ExecuteDistributed(request, timeout=60, metadata=self.metadata())
         self.assertEqual(cloudpickle.loads(response.result), ("0", "4", "fake-node1"))
+        # Authorized and audited as a submission, naming the RPC.
+        self.assertEqual(
+            self.sql(
+                "SELECT details->>'rpc' AS rpc, (details->>'nodes')::int AS nodes "
+                "FROM security_audit_events WHERE event = 'run.submit' AND outcome = 'succeeded'"
+            ),
+            [{"rpc": "ExecuteDistributed", "nodes": 2}],
+        )
         [worker] = self.sbatch_calls()
         for flag in (
             "--nodes=2",

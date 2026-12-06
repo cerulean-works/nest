@@ -19,6 +19,7 @@ from test_controller import controller_at_free_port
 
 import nest
 from nest import outcome
+from nest.authz.execution import SERVICE_RPC_ACTIONS
 from nest.backends.slurm import (
     WORKER_DEFAULT_GPUS,
     InvalidShapeError,
@@ -33,9 +34,11 @@ from nest.config import (
     JobShapePolicy,
     load_controller_config,
 )
+from nest.controller import DISTRIBUTED_RPCS
 from nest.db.executions import AdmissionLimitError, Reservation, check_request_limits
 from nest.errors import (
     ERROR_KIND_METADATA,
+    DistributedUnsupportedError,
     RemoteExecutionError,
     SlurmJobError,
     WorkerProtocolError,
@@ -542,7 +545,7 @@ def test_the_local_executor_refuses_distributed_calls(monkeypatch):
         controller_at_free_port() as (_, stub, _address),
         pytest.raises(grpc.RpcError) as caught,
     ):
-        stub.Execute(
+        stub.ExecuteDistributed(
             execution_pb2.ExecuteRequest(payload=cloudpickle.dumps((lambda: 1, (), {})), nodes=2),
             timeout=30,
         )
@@ -552,12 +555,162 @@ def test_the_local_executor_refuses_distributed_calls(monkeypatch):
     )
 
 
-def test_negative_nodes_are_invalid(start, hpc):
+@pytest.mark.parametrize("rpc", ["Execute", "ExecuteDistributed"])
+def test_negative_nodes_are_invalid(start, hpc, rpc):
     stub = start()
     with pytest.raises(grpc.RpcError) as caught:
-        stub.Execute(execution_pb2.ExecuteRequest(payload=b"x", nodes=-1), timeout=30)
+        getattr(stub, rpc)(execution_pb2.ExecuteRequest(payload=b"x", nodes=-1), timeout=30)
     assert _call(caught.value).code() == grpc.StatusCode.INVALID_ARGUMENT
     assert hpc.calls("sbatch") == []
+
+
+# Only the distributed RPCs carry `nodes` (#165 review)
+
+
+def test_every_rpc_is_authorized_and_the_distributed_ones_as_submissions():
+    service = execution_pb2.DESCRIPTOR.services_by_name["ExecutionService"]
+    # An RPC missing here would be audited as `run.read` for a service principal.
+    assert {method.name for method in service.methods} == set(SERVICE_RPC_ACTIONS)
+    assert set(DISTRIBUTED_RPCS) == {"ExecuteDistributed", "SubmitDistributed"}
+    for distributed, single in DISTRIBUTED_RPCS.items():
+        assert SERVICE_RPC_ACTIONS[distributed] == SERVICE_RPC_ACTIONS[single] == "run.submit"
+        method, base = service.methods_by_name[distributed], service.methods_by_name[single]
+        assert (method.input_type, method.output_type) == (base.input_type, base.output_type)
+
+
+@pytest.mark.parametrize(
+    ("rpc", "distributed"),
+    [("Execute", "ExecuteDistributed"), ("SubmitExecution", "SubmitDistributed")],
+)
+def test_the_single_process_rpcs_refuse_nodes(start, hpc, rpc, distributed):
+    stub = start()
+    with pytest.raises(grpc.RpcError) as caught:
+        getattr(stub, rpc)(
+            execution_pb2.ExecuteRequest(payload=cloudpickle.dumps((lambda: 1, (), {})), nodes=2),
+            timeout=30,
+            metadata=(("x-nest-idempotency-key", "k"),),
+        )
+    error = _call(caught.value)
+    assert error.code() == grpc.StatusCode.FAILED_PRECONDITION
+    assert dict(error.trailing_metadata() or ())[ERROR_KIND_METADATA] == "distributed_rpc_required"
+    assert distributed in (error.details() or "")
+    assert "Upgrade the Nest SDK" in (error.details() or "")
+    assert hpc.calls("sbatch") == []
+    assert list((hpc.base / "jobs").iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("rpc", "single"),
+    [("ExecuteDistributed", "Execute"), ("SubmitDistributed", "SubmitExecution")],
+)
+def test_the_distributed_rpcs_need_nodes(start, hpc, rpc, single):
+    stub = start()
+    with pytest.raises(grpc.RpcError) as caught:
+        getattr(stub, rpc)(
+            execution_pb2.ExecuteRequest(payload=cloudpickle.dumps((lambda: 1, (), {})), gpu=1),
+            timeout=30,
+            metadata=(("x-nest-idempotency-key", "k"),),
+        )
+    assert _call(caught.value).code() == grpc.StatusCode.INVALID_ARGUMENT
+    assert single in (_call(caught.value).details() or "")
+    assert hpc.calls("sbatch") == []
+
+
+def test_single_process_calls_still_use_execute(start, hpc):
+    start()
+
+    @nest.remote(gpu=1)
+    def single():
+        return os.environ.get("NEST_DISTRIBUTED"), os.environ.get("WORLD_SIZE")
+
+    assert single.remote() == (None, None)
+    [job] = _workers(hpc)
+    assert job["args"][-1] != "distributed"
+
+
+class _OldController:
+    """
+    A Controller from before distributed calls: its service has no distributed RPCs,
+    so gRPC answers them `UNIMPLEMENTED`, while `Execute` and `SubmitExecution`
+    would parse the request, drop the unknown `nodes` and run one process.
+    """
+
+    def __init__(self):
+        self.calls: list[tuple[str, int]] = []
+
+    def _record(self, rpc):
+        def handle(request, context):
+            self.calls.append((rpc, request.nodes))
+            context.abort(grpc.StatusCode.INTERNAL, "an old Controller would have run this")
+
+        return handle
+
+    def handler(self) -> grpc.GenericRpcHandler:
+        old = ("Execute", "SubmitExecution", "ListEligibleProjects", "GetExecution")
+        return grpc.method_handlers_generic_handler(
+            "nest.ExecutionService",
+            {
+                name: grpc.unary_unary_rpc_method_handler(
+                    self._record(name),
+                    request_deserializer=execution_pb2.ExecuteRequest.FromString,
+                    response_serializer=execution_pb2.ExecuteResponse.SerializeToString,
+                )
+                for name in old
+            },
+        )
+
+
+@pytest.fixture
+def old_controller(monkeypatch):
+    from concurrent import futures
+
+    old = _OldController()
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+    server.add_generic_rpc_handlers((old.handler(),))
+    port = server.add_insecure_port("127.0.0.1:0")
+    server.start()
+    for name in [n for n in os.environ if n.startswith("NEST_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("NEST_CONTROLLER_ADDRESS", f"127.0.0.1:{port}")
+    monkeypatch.setenv("NEST_PROJECT_ID", "00000000-0000-4000-8000-000000000001")
+    monkeypatch.setattr("nest.execution.time.sleep", lambda _seconds: None)
+    try:
+        yield old
+    finally:
+        server.stop(None)
+
+
+@pytest.mark.parametrize(
+    ("send", "rpc"),
+    [
+        (lambda f: f.remote(), "ExecuteDistributed"),
+        (lambda f: f.submit(), "SubmitDistributed"),
+    ],
+    ids=["blocking", "detached"],
+)
+def test_an_old_controller_fails_closed_before_any_submission(old_controller, send, rpc):
+    @nest.remote(gpu=8, nodes=2)
+    def train():
+        return os.environ.get("WORLD_SIZE")
+
+    with pytest.raises(DistributedUnsupportedError) as caught:
+        send(train)
+    message = str(caught.value)
+    assert rpc in message and "UNIMPLEMENTED" in message
+    assert "v0.1.0a5 or later" in message and "worker protocol 3" in message
+    assert "Nothing was submitted" in message
+    # Never resent through the RPC an old Controller would run as one process.
+    assert old_controller.calls == []
+
+
+def test_an_old_controller_still_runs_single_process_calls(old_controller):
+    @nest.remote(gpu=1)
+    def single():
+        return 1
+
+    with pytest.raises(grpc.RpcError):
+        single.remote()
+    assert old_controller.calls == [("Execute", 0)]
 
 
 def test_rank_zero_is_never_confused_with_a_single_process(start, hpc):

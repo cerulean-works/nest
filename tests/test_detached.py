@@ -200,8 +200,23 @@ class SubmissionTests(_Limited):
             dataclasses.replace(self.backend.config, shape=JobShapePolicy(memory_per_gpu_mb=1024))
         )
         self.stub = self.serve(None)
-        status = self.stub.SubmitExecution(
-            execution_pb2.ExecuteRequest(payload=payload(world), gpu=1, nodes=2),
+        request = execution_pb2.ExecuteRequest(payload=payload(world), gpu=1, nodes=2)
+        # `SubmitExecution` never carries a distributed call; nothing is registered.
+        with self.assertRaises(grpc.RpcError) as caught:
+            self.stub.SubmitExecution(
+                request,
+                timeout=30,
+                metadata=self.metadata(x_nest_idempotency_key=uuid.uuid4().hex),
+            )
+        refused = cast(grpc.Call, caught.exception)
+        self.assertEqual(refused.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertIn("SubmitDistributed", refused.details() or "")
+        self.assertEqual(
+            dict(refused.trailing_metadata() or ())["nest-error-kind"], "distributed_rpc_required"
+        )
+        self.assertEqual(self.sql("SELECT execution_id FROM executions"), [])
+        status = self.stub.SubmitDistributed(
+            request,
             timeout=30,
             metadata=self.metadata(x_nest_idempotency_key=uuid.uuid4().hex),
         )

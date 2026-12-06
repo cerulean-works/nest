@@ -334,6 +334,33 @@ class RemoteAccessDeniedError(PermissionError):
     """
 
 
+class DistributedUnsupportedError(RuntimeError):
+    """
+    The Controller predates distributed calls (`nodes=`): it answered the distributed
+    RPC with `UNIMPLEMENTED`. Nothing was submitted, and the SDK never sends the call
+    through the single-process RPC instead, which such a Controller would run as
+    one process.
+
+    `nodes=` needs a Controller from Nest v0.1.0a5 or later and a worker at protocol 3.
+    """
+
+
+DISTRIBUTED_REQUIREMENT = (
+    "nodes= needs a Nest Controller from v0.1.0a5 or later, whose Platform runs worker protocol 3"
+)
+"""What a distributed call needs, named in [`errors.DistributedUnsupportedError`]."""
+
+
+def distributed_unsupported(address: str, rpc: str) -> DistributedUnsupportedError:
+    """The error for a Controller at `address` that answered `rpc` with `UNIMPLEMENTED`."""
+    return DistributedUnsupportedError(
+        f"Nest Controller at {address} does not support distributed calls: it answered "
+        f"{rpc} with UNIMPLEMENTED, so it predates them. {DISTRIBUTED_REQUIREMENT}. "
+        "Nothing was submitted; ask the Controller's operator to upgrade it, or run "
+        "without nodes=."
+    )
+
+
 class ProjectSelectionError(RuntimeError):
     """
     `NEST_PROJECT_ID` is unset and the SDK could not choose a Project. Nothing was run.

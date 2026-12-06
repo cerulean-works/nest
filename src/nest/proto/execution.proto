@@ -32,6 +32,15 @@ service ExecutionService {
     // Cancels an execution: before sbatch at once, afterwards by scancel of the
     // exact recorded Slurm job, settled only by the state Slurm reports.
     rpc CancelExecution(ExecutionRef) returns (CancelExecutionResponse);
+
+    // Execute for a distributed call (nodes >= 1). A separate RPC, so a Controller
+    // that predates distributed calls answers UNIMPLEMENTED instead of dropping
+    // `nodes` and running one process.
+    rpc ExecuteDistributed(ExecuteRequest) returns (ExecuteResponse);
+
+    // SubmitExecution for a distributed call (nodes >= 1), for the same reason.
+    // Needs x-nest-idempotency-key.
+    rpc SubmitDistributed(ExecuteRequest) returns (ExecutionStatus);
 }
 
 message ExecuteRequest {
@@ -42,7 +51,9 @@ message ExecuteRequest {
     EnvironmentFiles environment = 4;
 
     // Nodes of a distributed call: one rank per GPU on each node. 0 (unset) runs
-    // one process on one node, as before this field existed.
+    // one process on one node. Sent only to ExecuteDistributed and
+    // SubmitDistributed, which need nodes >= 1; Execute and
+    // SubmitExecution refuse nodes > 0 with FAILED_PRECONDITION.
     int32 nodes = 5;
 }
 

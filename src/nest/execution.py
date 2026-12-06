@@ -60,6 +60,7 @@ from .errors import (
     ExecutionOutcomeUnknownError,
     RemoteAccessDeniedError,
     SubmissionNotAcknowledgedError,
+    distributed_unsupported,
 )
 from .project_selection import ProjectChoice, forget_refused, select_project
 from .proto import execution_pb2, execution_pb2_grpc
@@ -250,6 +251,10 @@ def submit_call(
         `ConnectionError`: If the Controller stays unreachable.
         [`errors.AuthenticationRequiredError`], [`errors.RemoteAccessDeniedError`],
             [`errors.ProjectSelectionError`]: As for `.remote()`.
+        [`errors.DistributedUnsupportedError`]: If `resources.nodes` is set and the
+            Controller predates distributed calls (`SubmitDistributed` is
+            `UNIMPLEMENTED`). Nothing was submitted; the call is never resent
+            through `SubmitExecution`.
         `grpc.RpcError`: If the Controller refused the submission otherwise, such
             as an admission limit (`RESOURCE_EXHAUSTED`).
     """
@@ -341,11 +346,18 @@ def _send_submission(
                     choice = select_project(config, channel, token, user_id)
             project = choice.project_id if choice is not None else None
         metadata = (*call_metadata(config, token, project), (IDEMPOTENCY_METADATA, key))
+        # A distributed call goes only through SubmitDistributed: a
+        # Controller that predates it answers UNIMPLEMENTED, where SubmitExecution
+        # would drop `nodes`.
+        distributed = request.nodes > 0
+        send = stub.SubmitDistributed if distributed else stub.SubmitExecution
         for retry in range(SUBMIT_RETRIES + 1):
             try:
-                return stub.SubmitExecution(request, timeout=timeout, metadata=metadata)
+                return send(request, timeout=timeout, metadata=metadata)
             except grpc.RpcError as exc:
                 code = cast(grpc.Call, exc).code()
+                if distributed and code == grpc.StatusCode.UNIMPLEMENTED:
+                    raise distributed_unsupported(config.address, "SubmitDistributed") from exc
                 if code in _RETRYABLE and pinned is _UNPINNED:
                     # This send may have been accepted for this User: pin them.
                     pinned = user_id

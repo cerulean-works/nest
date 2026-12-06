@@ -32,6 +32,34 @@ print(train.remote())  # 16.0
 The function, its arguments and the project are sent once. Every rank runs the
 same function, so write it the way you would write a `torchrun` script.
 
+## Requirements
+
+- **A Controller from Nest v0.1.0a5 or later**, with the `ExecuteDistributed` and
+  `SubmitDistributed` RPCs. The SDK sends a call with `nodes` only
+  through these RPCs. An older Controller answers them with `UNIMPLEMENTED`, and
+  the SDK raises `nest.errors.DistributedUnsupportedError` before anything is
+  submitted:
+
+  ```text
+  Nest Controller at <address> does not support distributed calls: it answered
+  ExecuteDistributed with UNIMPLEMENTED, so it predates them. nodes= needs a Nest
+  Controller from v0.1.0a5 or later, whose Platform runs worker protocol 3.
+  Nothing was submitted; ask the Controller's operator to upgrade it, or run
+  without nodes=.
+  ```
+
+  (`SubmitDistributed` for `.submit()`.) The SDK never falls back to
+  `Execute` or `SubmitExecution`: an older Controller would drop `nodes` and run
+  the function as one process. Calls without `nodes` work as before on older
+  Controllers.
+- **Worker protocol 3**: the Platform's `scripts/worker.sbatch` must declare
+  protocol 3, or the call is refused with `WorkerProtocolError` before staging.
+- **`NEST_SLURM_MEMORY_PER_GPU`** (or `NEST_PLATFORM_<ID>_MEMORY_PER_GPU`) set on
+  the Platform, or the call is refused with `FAILED_PRECONDITION`
+  (`shape_memory_unset`).
+
+See [Limits and refusals](#limits-and-refusals) for every refusal.
+
 ## What each rank sees
 
 | Variable | Value |
@@ -158,6 +186,12 @@ Other refusals:
   `WorkerProtocolError`, before anything is staged. Update `scripts/worker.sbatch`
   in the Platform's `project/` checkout.
 - `nodes=0` or a negative count: `ValueError` in the decorator.
+- `nodes` against a Controller older than this release:
+  `DistributedUnsupportedError` in the SDK, before anything is submitted (see
+  [Requirements](#requirements)).
+- `nodes` above 0 sent through `Execute` or `SubmitExecution` (an SDK built from
+  `dev` before the distributed RPCs): `FAILED_PRECONDITION`
+  (`distributed_rpc_required`), before anything is registered. Upgrade the SDK.
 
 ## Accounting
 

@@ -80,6 +80,16 @@ class ExecutionServiceStub:
                 request_serializer=nest_dot_proto_dot_execution__pb2.ExecutionRef.SerializeToString,
                 response_deserializer=nest_dot_proto_dot_execution__pb2.CancelExecutionResponse.FromString,
                 _registered_method=True)
+        self.ExecuteDistributed = channel.unary_unary(
+                '/nest.ExecutionService/ExecuteDistributed',
+                request_serializer=nest_dot_proto_dot_execution__pb2.ExecuteRequest.SerializeToString,
+                response_deserializer=nest_dot_proto_dot_execution__pb2.ExecuteResponse.FromString,
+                _registered_method=True)
+        self.SubmitDistributed = channel.unary_unary(
+                '/nest.ExecutionService/SubmitDistributed',
+                request_serializer=nest_dot_proto_dot_execution__pb2.ExecuteRequest.SerializeToString,
+                response_deserializer=nest_dot_proto_dot_execution__pb2.ExecutionStatus.FromString,
+                _registered_method=True)
 
 
 class ExecutionServiceServicer:
@@ -151,6 +161,23 @@ class ExecutionServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def ExecuteDistributed(self, request, context):
+        """Execute for a distributed call (nodes >= 1). A separate RPC, so a Controller
+        that predates distributed calls answers UNIMPLEMENTED instead of dropping
+        `nodes` and running one process.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SubmitDistributed(self, request, context):
+        """SubmitExecution for a distributed call (nodes >= 1), for the same reason.
+        Needs x-nest-idempotency-key.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_ExecutionServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -198,6 +225,16 @@ def add_ExecutionServiceServicer_to_server(servicer, server):
                     servicer.CancelExecution,
                     request_deserializer=nest_dot_proto_dot_execution__pb2.ExecutionRef.FromString,
                     response_serializer=nest_dot_proto_dot_execution__pb2.CancelExecutionResponse.SerializeToString,
+            ),
+            'ExecuteDistributed': grpc.unary_unary_rpc_method_handler(
+                    servicer.ExecuteDistributed,
+                    request_deserializer=nest_dot_proto_dot_execution__pb2.ExecuteRequest.FromString,
+                    response_serializer=nest_dot_proto_dot_execution__pb2.ExecuteResponse.SerializeToString,
+            ),
+            'SubmitDistributed': grpc.unary_unary_rpc_method_handler(
+                    servicer.SubmitDistributed,
+                    request_deserializer=nest_dot_proto_dot_execution__pb2.ExecuteRequest.FromString,
+                    response_serializer=nest_dot_proto_dot_execution__pb2.ExecutionStatus.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -444,6 +481,60 @@ class ExecutionService:
             '/nest.ExecutionService/CancelExecution',
             nest_dot_proto_dot_execution__pb2.ExecutionRef.SerializeToString,
             nest_dot_proto_dot_execution__pb2.CancelExecutionResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ExecuteDistributed(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/nest.ExecutionService/ExecuteDistributed',
+            nest_dot_proto_dot_execution__pb2.ExecuteRequest.SerializeToString,
+            nest_dot_proto_dot_execution__pb2.ExecuteResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SubmitDistributed(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/nest.ExecutionService/SubmitDistributed',
+            nest_dot_proto_dot_execution__pb2.ExecuteRequest.SerializeToString,
+            nest_dot_proto_dot_execution__pb2.ExecutionStatus.FromString,
             options,
             channel_credentials,
             insecure,

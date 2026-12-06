@@ -26,6 +26,7 @@ from .errors import (
     RemoteAccessDeniedError,
     RemoteExecutionError,
     RpcTimeoutError,
+    distributed_unsupported,
 )
 from .project_selection import ProjectChoice, forget_refused, is_interactive, select_project
 from .proto import execution_pb2, execution_pb2_grpc
@@ -294,7 +295,9 @@ def execute_remote(
 
     Args:
         func (`Callable`): Function to serialize with cloudpickle.
-        resources (`Any`): Object with `gpu` and `cpu` resource counts.
+        resources (`Any`): Object with `gpu` and `cpu` resource counts, and
+            `nodes` (`None` or at least 1); a call with `nodes` is sent through
+            `ExecuteDistributed`, any other through `Execute`.
         project (`Path | None`): Directory whose `pyproject.toml` and `uv.lock`
             are sent with the request. `None` omits environment files.
         *args (`Any`): Positional arguments for the function.
@@ -313,6 +316,10 @@ def execute_remote(
             Provider refused the call. A refused saved Project choice is forgotten.
         [`errors.ProjectSelectionError`]: If `NEST_PROJECT_ID` is unset and no
             Project can be chosen.
+        [`errors.DistributedUnsupportedError`]: If `resources.nodes` is set and the
+            Controller predates distributed calls (`ExecuteDistributed` is
+            `UNIMPLEMENTED`). Nothing was submitted; the call is never resent
+            through `Execute`.
         [`login.AuthError`]: If signing in fails.
         [`errors.RpcTimeoutError`]: If the RPC deadline expires.
         [`errors.InfrastructureError`]: If the Controller reports a classified SSH or
@@ -331,6 +338,7 @@ def execute_remote(
         cpu=resources.cpu,
         nodes=resources.nodes or 0,
     )
+    distributed = request.nodes > 0
 
     if project is not None:
         pyproject_path = project / "pyproject.toml"
@@ -369,9 +377,10 @@ def execute_remote(
         project = choice.project_id if choice is not None else None
         if choice is not None and choice.source != "NEST_PROJECT_ID":
             logger.info("Running in Project project_id=%s source=%s", project, choice.source)
-        return stub.Execute(
-            request, timeout=timeout, metadata=call_metadata(config, token, project)
-        )
+        # A distributed call goes only through ExecuteDistributed: a Controller
+        # that predates it answers UNIMPLEMENTED, where Execute would drop `nodes`.
+        send = stub.ExecuteDistributed if distributed else stub.Execute
+        return send(request, timeout=timeout, metadata=call_metadata(config, token, project))
 
     # Connect to Controller
     try:
@@ -395,6 +404,8 @@ def execute_remote(
         # Errors raised by stub calls are also `grpc.Call`s, which carry the status.
         status = cast(grpc.Call, exc).code()
         logger.error("Controller RPC failed address=%s status=%s", address, status.name)
+        if distributed and status == grpc.StatusCode.UNIMPLEMENTED:
+            raise distributed_unsupported(address, "ExecuteDistributed") from exc
         error = _controller_error(
             exc, address, timeout, auth_url=config.auth_url, hosted=config.profile == "hosted"
         )
