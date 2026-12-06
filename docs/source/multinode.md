@@ -43,7 +43,7 @@ same function, so write it the way you would write a `torchrun` script.
 | `LOCAL_WORLD_SIZE` | Ranks per node: `gpu`, or `1` for a CPU-only call |
 | `NNODES` | `nodes` |
 | `MASTER_ADDR` | The first node of the allocation |
-| `MASTER_PORT` | `20000 + job ID mod 20000`, the same on every rank |
+| `MASTER_PORT` | `20000 + job ID mod 10000` (20000 to 29999, below Linux's ephemeral port range), the same on every rank |
 | `NEST_DISTRIBUTED` | `1` |
 
 Every rank on a node sees **all** of that node's GPUs in `CUDA_VISIBLE_DEVICES`;
@@ -119,7 +119,7 @@ on each node. Things that differ from a single-node call:
   interface (`mlx5_1`, `mlx5_2`); confirm the right values with your site.
 - **Ports.** Rank 0 listens on `MASTER_PORT` on the first node. A site firewall
   between compute nodes must allow it; on a shared node, two jobs whose IDs
-  differ by a multiple of 20000 would pick the same port.
+  differ by a multiple of 10000 would pick the same port.
 - **Memory.** Nest asks for `--mem=G × MEMORY_PER_GPU` per node (`G` is `gpu`, or
   the worker script's default of 1 for a CPU-only call). A distributed call needs
   `NEST_SLURM_MEMORY_PER_GPU` (or `NEST_PLATFORM_<ID>_MEMORY_PER_GPU`): without it,

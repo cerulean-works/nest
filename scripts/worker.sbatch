@@ -295,13 +295,14 @@ else
         exit 1
     }
     # Rank 0 runs on the first node; a port derived from the job ID keeps two jobs
-    # sharing that node apart.
+    # sharing that node apart. 20000-29999 stays below Linux's ephemeral port range
+    # (32768 and up), where an outbound connection could already hold the port.
     # Read the whole list: `| head -n 1` under pipefail fails the job whenever head
     # exits before scontrol finishes writing (SIGPIPE).
     NEST_MASTER_ADDR="$(scontrol show hostnames "$SLURM_JOB_NODELIST")"
     NEST_MASTER_ADDR="${NEST_MASTER_ADDR%%$'\n'*}"
     [[ -n "$NEST_MASTER_ADDR" ]] || { echo "Cannot resolve the first node of $SLURM_JOB_NODELIST" >&2; exit 1; }
-    NEST_MASTER_PORT=$(( 20000 + SLURM_JOB_ID % 20000 ))
+    NEST_MASTER_PORT=$(( 20000 + SLURM_JOB_ID % 10000 ))
     echo "Distributed call nodes=$NEST_NNODES world_size=$NEST_WORLD_SIZE tasks_per_node=$NEST_TASKS_PER_NODE master=$NEST_MASTER_ADDR:$NEST_MASTER_PORT"
 
     # Sync the project environment once, here, so the ranks never write it at once.

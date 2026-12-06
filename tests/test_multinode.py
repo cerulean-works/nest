@@ -310,7 +310,8 @@ def test_distributed_call_runs_every_rank_and_returns_rank_zero(start, hpc, tmp_
     assert result["RANK"] == "0"
     assert (result["WORLD_SIZE"], result["LOCAL_WORLD_SIZE"], result["NNODES"]) == ("4", "2", "2")
     assert result["MASTER_ADDR"] == "fake-node1"
-    assert result["MASTER_PORT"] == str(20000 + job["job_id"] % 20000)
+    assert result["MASTER_PORT"] == str(20000 + job["job_id"] % 10000)
+    assert 20000 <= int(result["MASTER_PORT"]) < 30000  # below the ephemeral range
     # Every rank ran, and sees all of its node's GPUs, not one per task.
     ranks = {p.name: json.loads(p.read_text()) for p in marks.iterdir()}
     assert sorted(ranks) == [f"rank-{r}" for r in range(4)]
