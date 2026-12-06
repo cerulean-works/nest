@@ -1,0 +1,165 @@
+# Run distributed functions on several nodes
+
+Pass `nodes=` to run one function as a distributed job across several nodes. Nest
+starts one process (rank) per GPU on every node, sets the variables that
+`torch.distributed`, NCCL and similar libraries read, and returns **rank 0's**
+return value.
+
+```python
+import nest
+
+
+@nest.remote(gpu=8, nodes=2, project=".")
+def train():
+    import os
+
+    import torch
+    import torch.distributed as dist
+
+    dist.init_process_group("nccl")  # reads MASTER_ADDR, MASTER_PORT, RANK, WORLD_SIZE
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    x = torch.ones(1, device="cuda")
+    dist.all_reduce(x)
+    dist.destroy_process_group()
+    return x.item()  # only rank 0's value comes back
+
+
+print(train.remote())  # 16.0
+```
+
+`gpu` is still the number of GPUs **per node**, so the call above uses 16 GPUs.
+The function, its arguments and the project are sent once. Every rank runs the
+same function, so write it the way you would write a `torchrun` script.
+
+## What each rank sees
+
+| Variable | Value |
+| --- | --- |
+| `RANK` | Global rank, `0` to `WORLD_SIZE - 1` (Slurm's `SLURM_PROCID`) |
+| `LOCAL_RANK` | Rank on its node, `0` to `LOCAL_WORLD_SIZE - 1` |
+| `NODE_RANK` | Index of its node, `0` to `NNODES - 1` |
+| `WORLD_SIZE` | `nodes × gpu` (or `nodes` for a CPU-only call) |
+| `LOCAL_WORLD_SIZE` | Ranks per node: `gpu`, or `1` for a CPU-only call |
+| `NNODES` | `nodes` |
+| `MASTER_ADDR` | The first node of the allocation |
+| `MASTER_PORT` | `20000 + job ID mod 20000`, the same on every rank |
+| `NEST_DISTRIBUTED` | `1` |
+
+Every rank on a node sees **all** of that node's GPUs in `CUDA_VISIBLE_DEVICES`;
+pick yours with `LOCAL_RANK`, as above. Nest does not give each rank only its own
+GPU, because NCCL needs to see the node's other GPUs for peer-to-peer transfers.
+
+`nodes=1` also runs as ranks (`WORLD_SIZE == gpu`), so code tried on one node
+behaves the same on more. Without `nodes`, a call is a single process as before.
+
+## Results and errors
+
+- **Return value:** rank 0's. The other ranks' return values are discarded on
+  the node without being serialized, so they may return anything, even objects
+  that cannot be pickled.
+- **An exception** in any rank is raised as `RemoteExecutionError`. Its message
+  starts with the rank, for example `rank 3 of 16: CUDA out of memory`. If several
+  ranks raise, the lowest rank's exception wins. A raised exception is an
+  application error: the Slurm job still completes.
+- **A rank that dies** without reporting (a segfault, `kill -9`, an out-of-memory
+  kill, a lost node) ends the whole step: Nest runs it with
+  `srun --kill-on-bad-exit=1`, so no rank waits forever in a collective. The call
+  fails with `SlurmJobError`, never with a partial result.
+- Hangs inside a collective (for example a rank that skips an `all_reduce`) are
+  bounded only by the job's time limit and `NEST_RESULT_TIMEOUT`; set a timeout on
+  your process group.
+
+## How Nest runs it
+
+For `@nest.remote(gpu=G, cpu=C, nodes=N)` the Controller submits:
+
+```text
+sbatch --nodes=N --ntasks-per-node=G --gpus-per-node=G --cpus-per-task=C [--mem=...] worker.sbatch ... distributed
+```
+
+and the worker script:
+
+1. syncs the project's environment **once**, in the batch step, before any rank
+   starts (the shared filesystem holds one copy; ranks never run `uv sync`);
+2. starts every rank with
+   `srun --kill-on-bad-exit=1 --ntasks-per-node=G --cpus-per-task=C`, each in its
+   own `apptainer exec --cleanenv --nv` with the variables above passed
+   explicitly with `--env` (`--cleanenv` would otherwise drop them);
+3. gives each rank its own output directory, `jobs/<job>/ranks/<rank>/`;
+4. merges the ranks' outcomes into the job's single result, as described above.
+
+`cpu=0` uses the Platform's `NEST_SLURM_DISTRIBUTED_CPUS` per rank (1 when
+unset), `gpu=0` runs one CPU-only rank per node. Nest never asks for
+`--gpus-per-task` or `--gpu-bind`.
+
+## Apptainer and the interconnect
+
+Apptainer runs the same image on every node; it does not need the image unpacked
+on each node. Things that differ from a single-node call:
+
+- **InfiniBand.** Apptainer binds `/dev/infiniband` into the container, but NCCL
+  and MPI also need the user-space verbs libraries in the image. The HPC runtime
+  image carries `rdma-core`, `libibverbs1` and `ibverbs-providers` (see
+  [Build and roll out the HPC runtime image](runtime-image)). With an older image,
+  NCCL silently falls back to TCP sockets: correct, but slow. Check the log of
+  rank 0 with `NCCL_DEBUG=INFO`: `NET/IB` means InfiniBand, `NET/Socket` means TCP.
+- **NCCL settings.** Nest sets no `NCCL_*` variable. Set the ones your site needs
+  in your function before the process group starts, for example
+  `os.environ.setdefault("NCCL_IB_HCA", "mlx5_0,mlx5_3,...")`. On NCHC Nano4's
+  H200 nodes, a read-only probe found one InfiniBand HCA per GPU
+  (`mlx5_0`, `mlx5_3` to `mlx5_9`) and two RoCE ports on a bonded Ethernet
+  interface (`mlx5_1`, `mlx5_2`); confirm the right values with your site.
+- **Ports.** Rank 0 listens on `MASTER_PORT` on the first node. A site firewall
+  between compute nodes must allow it; on a shared node, two jobs whose IDs
+  differ by a multiple of 20000 would pick the same port.
+- **Memory.** With `NEST_SLURM_MEMORY_PER_GPU` set, Nest asks for
+  `--mem=G × MEMORY_PER_GPU` per node; otherwise Slurm's partition default applies.
+- **Architecture.** Every node must run the image's architecture. The runtime
+  image is x86_64; Arm nodes such as NVIDIA GB200 are not supported.
+
+## Limits and refusals
+
+Nest leaves capacity to Slurm: it does not cap `nodes`, GPUs or CPUs below what
+Slurm allows unless an operator sets `NEST_LIMIT_NODES_PER_REQUEST` or another
+[admission limit](admission-limits). It refuses only requests that Slurm would
+accept but could **never** start, so they do not wait in the queue forever. The
+operator describes the Platform with these settings (`NEST_SLURM_*`, or
+`NEST_PLATFORM_<ID>_*`); each one left unset checks nothing:
+
+| Setting | Refused when | Status (`nest-error-kind`) |
+| --- | --- | --- |
+| `NEST_SLURM_MAX_GPUS` | `nodes × gpu` is larger, for example above the account's QoS `MaxTRESPA=gres/gpu=256` | `INVALID_ARGUMENT` (`shape_gpus`) |
+| `NEST_SLURM_CPUS_PER_NODE` | `gpu × cpu` (the CPUs on one node) is larger | `INVALID_ARGUMENT` (`shape_cpus_per_node`) |
+| `NEST_SLURM_MAX_NODES` | `nodes` is larger than the partition | `INVALID_ARGUMENT` (`shape_nodes`) |
+
+Nothing is registered or submitted for a refused request. Everything else is
+Slurm's to decide: a request above a QoS or association limit waits (`PENDING`)
+or is refused by Slurm, and Nest reports Slurm's answer.
+
+Other refusals:
+
+- `nodes` with the local executor: `FAILED_PRECONDITION` (`distributed_unavailable`).
+- `nodes` against a deployed worker script older than protocol 3:
+  `WorkerProtocolError`, before anything is staged. Update `scripts/worker.sbatch`
+  in the Platform's `project/` checkout.
+- `nodes=0` or a negative count: `ValueError` in the decorator.
+
+## Accounting
+
+A distributed call reserves its whole allocation: `nodes × gpu` GPUs and
+`nodes × ranks × cpu` CPUs, and counts against the per-request and per-Project
+[admission limits](admission-limits) with those totals.
+
+## Limitations
+
+- Only rank 0's return value comes back; gather results to rank 0 yourself.
+- One rank per GPU, the same count on every node. Other layouts (several GPUs per
+  rank, heterogeneous nodes, MPI launchers) are not supported yet; `SubmitJob`
+  batch scripts remain available to trusted users for those.
+- `MASTER_ADDR` is the first node's host name as Slurm lists it; the interface
+  NCCL and Gloo use for bootstrap is whatever that name resolves to.
+- Detached calls (`.submit()`) accept `nodes` too, with the same rules.
+- The CI suite runs ranks with an emulated `srun` on one machine. InfiniBand,
+  NCCL and cross-node behavior are verified only by live checks on an authorized
+  allocation.

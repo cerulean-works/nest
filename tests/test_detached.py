@@ -188,6 +188,24 @@ class SubmissionTests(_Limited):
         record = cloudpickle.loads(self.result(status.execution_id).result)
         self.assertEqual((record["type"], record["message"]), ("builtins.ValueError", "bad input"))
 
+    def test_a_distributed_call_runs_detached_with_its_whole_shape(self):
+        def world():
+            import os
+
+            return os.environ["RANK"], os.environ["WORLD_SIZE"]
+
+        status = self.stub.SubmitExecution(
+            execution_pb2.ExecuteRequest(payload=payload(world), gpu=1, nodes=2),
+            timeout=30,
+            metadata=self.metadata(x_nest_idempotency_key=uuid.uuid4().hex),
+        )
+        self.idle()
+        [worker] = self.sbatch_calls()
+        self.assertIn("--nodes=2", worker["flags"])
+        self.assertEqual(worker["args"][-1], "distributed")
+        self.assertEqual(self.get(status.execution_id).state, "SUCCEEDED")
+        self.assertEqual(cloudpickle.loads(self.result(status.execution_id).result), ("0", "2"))
+
     def test_the_same_key_answers_the_same_execution_and_never_submits_twice(self):
         first = self.submit_detached(key="once")
         self.idle()

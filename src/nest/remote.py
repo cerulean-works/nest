@@ -14,14 +14,21 @@ class Resources:
     Stores the resource counts sent with a remote execution request.
 
     Attributes:
-        gpu (`int`, *optional*, defaults to `0`): Number of requested GPUs.
-        cpu (`int`, *optional*, defaults to `1`): Number of requested CPUs. The Slurm
-            controller requests them with `sbatch --cpus-per-task`; `0` keeps the
-            worker script's own setting.
+        gpu (`int`, *optional*, defaults to `0`): Number of requested GPUs per node.
+        cpu (`int`, *optional*, defaults to `0`): Number of requested CPUs per task,
+            requested with `sbatch --cpus-per-task`. `0` uses the Platform's default:
+            one CPU for a single process, the operator's distributed default (for
+            example 12) for each rank of a distributed call.
+        nodes (`int | None`, *optional*): Number of nodes for a distributed call.
+            `None` runs the call as one process on one node. A number (`1` or more)
+            runs it as one rank per GPU on every node, with `RANK`, `WORLD_SIZE`,
+            `LOCAL_RANK`, `MASTER_ADDR` and `MASTER_PORT` set for
+            `torch.distributed`; the call returns rank 0's value.
     """
 
     gpu: int = 0
-    cpu: int = 1
+    cpu: int = 0
+    nodes: int | None = None
 
     def __post_init__(self):
         """
@@ -29,14 +36,18 @@ class Resources:
 
         Raises:
             `TypeError`: If a count is not an integer.
-            `ValueError`: If a count is negative.
+            `ValueError`: If a count is negative, or `nodes` is less than one.
         """
-        for name in ("gpu", "cpu"):
+        for name in ("gpu", "cpu", "nodes"):
             value = getattr(self, name)
+            if name == "nodes" and value is None:
+                continue
             if isinstance(value, bool) or not isinstance(value, int):
                 raise TypeError(f"{name} must be an integer")
             if value < 0:
                 raise ValueError(f"{name} cannot be negative")
+        if self.nodes is not None and self.nodes < 1:
+            raise ValueError("nodes must be at least 1")
 
 
 class RemoteFunction:
@@ -183,16 +194,20 @@ class RemoteFunction:
 def remote(
     *,
     gpu: int = 0,
-    cpu: int = 1,
+    cpu: int = 0,
+    nodes: int | None = None,
     project: str | Path | None = None,
 ):
     """
     Creates a decorator that adds local and remote execution to a function.
 
     Args:
-        gpu (`int`, *optional*, defaults to `0`): Number of requested GPUs.
-        cpu (`int`, *optional*, defaults to `1`): Number of requested CPUs. The Slurm
-            controller requests them with `sbatch --cpus-per-task`.
+        gpu (`int`, *optional*, defaults to `0`): Number of requested GPUs per node.
+        cpu (`int`, *optional*, defaults to `0`): Number of requested CPUs per task,
+            requested with `sbatch --cpus-per-task`. `0` uses the Platform's default.
+        nodes (`int`, *optional*): Number of nodes for a distributed call: one rank
+            per GPU on every node, returning rank 0's value. Omit it to run one
+            process on one node. See [`remote.Resources`].
         project (`str | Path`, *optional*): Directory containing `pyproject.toml`
             and `uv.lock`. Remote calls send these files to the controller.
             Project source files and data are not transferred.
@@ -211,7 +226,7 @@ def remote(
     42
     ```
     """
-    resources = Resources(gpu=gpu, cpu=cpu)
+    resources = Resources(gpu=gpu, cpu=cpu, nodes=nodes)
 
     def decorator(func: Callable) -> RemoteFunction:
         """

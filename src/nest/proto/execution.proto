@@ -40,6 +40,10 @@ message ExecuteRequest {
     int32 cpu = 3;
 
     EnvironmentFiles environment = 4;
+
+    // Nodes of a distributed call: one rank per GPU on each node. 0 (unset) runs
+    // one process on one node, as before this field existed.
+    int32 nodes = 5;
 }
 
 message EnvironmentFiles {

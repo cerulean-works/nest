@@ -12,6 +12,7 @@ is made; only the decorator's own behavior is under test.
 
 import sys
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -56,13 +57,31 @@ class TestDecoratorConstruction:
         assert fn.resources == Resources(gpu=2, cpu=4)
 
     def test_resources_default(self):
-        """Default resources are 0 GPU and 1 CPU."""
+        """Default resources leave GPU and CPU to the Platform and run one process."""
 
         @remote()
         def fn():
             return None
 
-        assert fn.resources == Resources(gpu=0, cpu=1)
+        assert fn.resources == Resources(gpu=0, cpu=0, nodes=None)
+
+    def test_nodes_makes_a_distributed_call(self):
+        @remote(gpu=8, nodes=2)
+        def fn():
+            return None
+
+        assert fn.resources == Resources(gpu=8, cpu=0, nodes=2)
+
+    def test_invalid_nodes_are_refused_at_decoration(self):
+        invalid: list[tuple[object, type[Exception]]] = [
+            (0, ValueError),
+            (-1, ValueError),
+            (True, TypeError),
+            (1.5, TypeError),
+        ]
+        for value, error in invalid:
+            with pytest.raises(error):
+                remote(nodes=cast(int, value))
 
     def test_project_none_by_default(self):
         """Without ``project``, the resolved project is ``None``."""

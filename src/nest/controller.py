@@ -49,14 +49,18 @@ from .authz.service import AccessDeniedError, ProviderAuthority
 from .authz.workload import HPC_AUTHORITY_REASON, ServiceDeniedError
 from .backends.slurm import (
     BuildProgress,
+    InvalidShapeError,
     SlurmBackend,
     SlurmConfig,
+    check_worker_shape,
     environment_id,
     new_execution_id,
+    worker_shape,
 )
 from .config import (
     ConfigError,
     ControllerConfig,
+    JobShapePolicy,
     _is_loopback_address,
     load_controller_config,
     load_executor,
@@ -618,6 +622,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             "execution",
             gpu=request.gpu,
             cpu=request.cpu,
+            nodes=request.nodes,
             source_digest=digest(request.payload),
             environment_digest=environment_digest,
             detached=detached,
@@ -719,6 +724,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             before_submit=before("the worker's sbatch"),
             # Its own directory: a retry under the same key never touches it.
             attempt=(admission.attempt.attempt_number if protocol >= WORKER_PROTOCOL else None),
+            nodes=request.nodes,
+            worker_protocol=protocol,
         )
         logger.info("Worker submitted job_id=%s job_dir=%s", job_id, job_dir)
         return job_id, job_dir, protocol
@@ -1035,10 +1042,40 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 len(env.uv_lock),
             )
 
-        if request.gpu < 0 or request.cpu < 0:
+        if request.gpu < 0 or request.cpu < 0 or request.nodes < 0:
             context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT,
                 "Resource counts cannot be negative",
+            )
+
+    def _check_shape(self, request, context, mode: str) -> None:
+        """
+        Refuses a call this Platform could never start (more GPUs than one job can
+        hold, more CPUs than a node has, more nodes than the partition), from the
+        Platform's site values, before anything is authorized or recorded; and a
+        distributed call without Slurm.
+        """
+        if mode != "slurm":
+            if request.nodes > 0:
+                context.set_trailing_metadata(((ERROR_KIND_METADATA, "distributed_unavailable"),))
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "Distributed calls (nodes=) run only on a Slurm Platform; nothing was run "
+                    "[distributed_unavailable]",
+                )
+            return
+        policy = getattr(getattr(self.slurm_backend, "config", None), "shape", None)
+        if not isinstance(policy, JobShapePolicy):
+            return  # No backend (_require_slurm_backend refuses it) or no site values
+        try:
+            check_worker_shape(
+                worker_shape(request.gpu, request.cpu, request.nodes, policy), policy
+            )
+        except InvalidShapeError as exc:
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, exc.reason),))
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                _status_details(f"{exc}; nothing was submitted [{exc.reason}]"),
             )
 
     @_logged_rpc
@@ -1077,12 +1114,14 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
 
         mode = self.executor or load_executor()
         logger.info(
-            "Execution received executor=%s gpu=%s cpu=%s payload_bytes=%s",
+            "Execution received executor=%s gpu=%s cpu=%s nodes=%s payload_bytes=%s",
             mode,
             request.gpu,
             request.cpu,
+            request.nodes,
             len(request.payload),
         )
+        self._check_shape(request, context, mode)
         if mode != "slurm" and self.access is not None and not self.local_execution:
             # Deserializing runs the caller's code inside the Controller, next to
             # its database and SSH credentials: never for a non-loopback listener
@@ -1108,6 +1147,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 "executor": mode,
                 "gpu": request.gpu,
                 "cpu": request.cpu,
+                "nodes": request.nodes,
                 "environment": request.HasField("environment"),
             },
             # The registry's admission selects and authorizes the Platform itself.
@@ -1168,6 +1208,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     cpu=request.cpu,
                     environment_id=environment_id,
                     execution_id=execution_id,
+                    nodes=request.nodes,
+                    worker_protocol=protocol,
                 )
 
                 logger.info("Worker submitted job_id=%s job_dir=%s", job_id, job_dir)
@@ -1586,6 +1628,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         self._validate_execute(request, context)
         admission_service = self._require_registry(context, "SubmitExecution")
         self._require_slurm_backend(context)
+        self._check_shape(request, context, "slurm")
         runner = self.detached
         if runner is None:
             context.set_trailing_metadata(((ERROR_KIND_METADATA, "detached_unavailable"),))
@@ -1611,6 +1654,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 "executor": "slurm",
                 "gpu": request.gpu,
                 "cpu": request.cpu,
+                "nodes": request.nodes,
                 "environment": request.HasField("environment"),
             },
         )
@@ -1873,6 +1917,7 @@ def build_backend(config: ControllerConfig) -> SlurmBackend | None:
             account=profile.account,
             partition=profile.partition,
             time=profile.time,
+            shape=profile.shape,
             work_root=f"{workdir.rstrip('/')}/jobs" if workdir else None,
             worker_workdir=workdir,
             ssh_timeout=config.ssh_timeout,

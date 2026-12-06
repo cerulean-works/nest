@@ -526,7 +526,7 @@ class CustomControllerDisclosureTests(_Credentials):
             "NEST_CONTROLLER_TLS_CA_FILE": "",
             **env,
         }
-        resources = types.SimpleNamespace(gpu=0, cpu=0)
+        resources = types.SimpleNamespace(gpu=0, cpu=0, nodes=None)
         with unittest.mock.patch.dict(os.environ, environment):
             return nest_client.execute_remote(lambda x: x * 2, resources, None, 21)
 

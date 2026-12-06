@@ -4,13 +4,13 @@ import shlex
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import ClassVar
 
 from .. import outcome
 from .._logging import current_request_id, get_logger, operation
-from ..config import DEFAULT_PARTITION, load_log_level
+from ..config import DEFAULT_PARTITION, JobShapePolicy, load_log_level
 from ..errors import (
     ExecutionTimeoutError,
     InfrastructureError,
@@ -22,6 +22,7 @@ from ..errors import (
     SSHError,
     SSHTimeoutError,
     SubmissionUnknownError,
+    WorkerProtocolError,
 )
 from .transport import (
     ControllerSSHTransport,
@@ -361,6 +362,8 @@ class SlurmConfig:
             Unset downloads any size, as before.
         allowed_hosts (`tuple[str, ...]`, *optional*): Approved login nodes. When
             nonempty, `ssh_host` must be one of them.
+        shape ([`config.JobShapePolicy`], *optional*): The Platform's site values for
+            worker job shapes. Unset checks nothing and adds no memory request.
     """
 
     ssh_host: str
@@ -383,6 +386,7 @@ class SlurmConfig:
     known_hosts_file: str | None = None
     allowed_hosts: tuple[str, ...] = ()
     max_result_bytes: int | None = None
+    shape: JobShapePolicy = field(default_factory=JobShapePolicy)
 
     def __post_init__(self):
         if self.max_result_bytes is not None and self.max_result_bytes < 1:
@@ -430,6 +434,113 @@ def worker_allocation(gpu: int, cpu: int) -> tuple[int, int]:
     request, or `scripts/worker.sbatch`'s default where it asks for `0`.
     """
     return (gpu or WORKER_DEFAULT_GPUS, cpu or WORKER_DEFAULT_CPUS)
+
+
+@dataclass(frozen=True)
+class WorkerShape:
+    """
+    The allocation a worker job holds: nodes, tasks per node, GPUs per node, CPUs per
+    task and memory per node, after the worker script's and the Platform's defaults.
+
+    A single-process call (`distributed` false) is one task on one node. A
+    distributed call runs one rank per requested GPU on each node (one per node for
+    `gpu=0`), every rank seeing all of its node's GPUs.
+    """
+
+    nodes: int
+    tasks_per_node: int
+    gpus_per_node: int
+    cpus_per_task: int
+    memory_mb: int | None
+    distributed: bool
+
+    @property
+    def gpus(self) -> int:
+        """GPUs of the whole job."""
+        return self.nodes * self.gpus_per_node
+
+    @property
+    def cpus(self) -> int:
+        """CPUs of the whole job."""
+        return self.nodes * self.tasks_per_node * self.cpus_per_task
+
+    @property
+    def tasks(self) -> int:
+        """Ranks of the whole job."""
+        return self.nodes * self.tasks_per_node
+
+
+class InvalidShapeError(ValueError):
+    """A request Slurm would accept but could never start on this Platform."""
+
+    def __init__(self, reason: str, message: str):
+        self.reason = reason
+        super().__init__(message)
+
+
+def worker_shape(gpu: int, cpu: int, nodes: int, policy: JobShapePolicy) -> WorkerShape:
+    """
+    The allocation of a worker job for a request's `gpu`, `cpu` and `nodes` (`0`:
+    a single process, not distributed) under the Platform's site values.
+
+    `0` GPUs or CPUs take the worker script's default (one each); a distributed rank
+    with `0` CPUs takes the Platform's `DISTRIBUTED_CPUS`. Memory per node is the
+    node's GPU count times the Platform's `MEMORY_PER_GPU`, when set.
+    """
+    if gpu < 0 or cpu < 0 or nodes < 0:
+        raise ValueError("Resource counts cannot be negative")
+    distributed = nodes > 0
+    gpus_per_node = gpu or WORKER_DEFAULT_GPUS
+    if distributed:
+        tasks_per_node = gpu or 1
+        cpus_per_task = cpu or policy.distributed_cpus
+    else:
+        tasks_per_node = 1
+        cpus_per_task = cpu or WORKER_DEFAULT_CPUS
+    memory = (
+        gpus_per_node * policy.memory_per_gpu_mb if policy.memory_per_gpu_mb is not None else None
+    )
+    return WorkerShape(
+        nodes=max(nodes, 1),
+        tasks_per_node=tasks_per_node,
+        gpus_per_node=gpus_per_node,
+        cpus_per_task=cpus_per_task,
+        memory_mb=memory,
+        distributed=distributed,
+    )
+
+
+def check_worker_shape(shape: WorkerShape, policy: JobShapePolicy) -> None:
+    """
+    Refuses a shape the Platform could never start. Validity only: how much may run
+    at once is left to Slurm's account and QoS limits, which make an oversized job
+    pend forever (`QOSMaxGRESPerAccount`) instead of rejecting it.
+
+    Raises:
+        [`backends.slurm.InvalidShapeError`]: If the job needs more GPUs than one job
+            can hold (`MAX_GPUS`), more CPUs on a node than it has (`CPUS_PER_NODE`),
+            or more nodes than the partition has (`MAX_NODES`).
+    """
+    if policy.max_gpus is not None and shape.gpus > policy.max_gpus:
+        raise InvalidShapeError(
+            "shape_gpus",
+            f"The job needs {shape.gpus} GPUs ({shape.nodes} node(s) x {shape.gpus_per_node}), "
+            f"but at most {policy.max_gpus} can ever be allocated to one job on this "
+            "Platform; Slurm would queue it forever",
+        )
+    node_cpus = shape.tasks_per_node * shape.cpus_per_task
+    if policy.cpus_per_node is not None and node_cpus > policy.cpus_per_node:
+        raise InvalidShapeError(
+            "shape_cpus_per_node",
+            f"Each node needs {node_cpus} CPUs ({shape.tasks_per_node} task(s) x "
+            f"{shape.cpus_per_task}), but a node has {policy.cpus_per_node}; request fewer "
+            "CPUs per task",
+        )
+    if policy.max_nodes is not None and shape.nodes > policy.max_nodes:
+        raise InvalidShapeError(
+            "shape_nodes",
+            f"The job asks for {shape.nodes} nodes, but the partition has {policy.max_nodes}",
+        )
 
 
 class BuildProgress:
@@ -624,6 +735,9 @@ class SlurmBackend:
         inherit_time: bool = True,
         script_args: tuple[str, ...] = (),
         single_task: bool = False,
+        nodes: int | None = None,
+        tasks_per_node: int | None = None,
+        memory_mb: int | None = None,
     ) -> int:
         """
         Submits a batch script from a remote working directory exactly once.
@@ -653,6 +767,12 @@ class SlurmBackend:
             single_task (`bool`, *optional*, defaults to `False`): Pass `--nodes=1`
                 and `--ntasks=1`, which override the script's own node and task
                 counts, so the job holds at most one node and one task.
+            nodes, tasks_per_node (`int`, *optional*): Pass `--nodes` and
+                `--ntasks-per-node` for a distributed worker, in place of
+                `single_task`. GPUs stay per node (`--gpus-per-node`), never per task:
+                with `ConstrainDevices` a per-task binding hides the other GPUs of the
+                node from each rank and breaks NCCL peer-to-peer transfers.
+            memory_mb (`int`, *optional*): Memory per node, passed as `--mem`.
 
         Returns:
             `int`: Job ID parsed from the last line of `sbatch --parsable` output.
@@ -683,7 +803,13 @@ class SlurmBackend:
             f"--partition={partition or self.config.partition}",
         ]
 
-        if single_task:
+        if nodes is not None:
+            if nodes < 1 or (tasks_per_node is not None and tasks_per_node < 1):
+                raise ValueError("Node and task counts must be positive")
+            args.append(f"--nodes={nodes}")
+            if tasks_per_node is not None:
+                args.append(f"--ntasks-per-node={tasks_per_node}")
+        elif single_task:
             args.extend(("--nodes=1", "--ntasks=1"))
 
         if gpu > 0:
@@ -691,6 +817,11 @@ class SlurmBackend:
 
         if cpu > 0:
             args.append(f"--cpus-per-task={cpu}")
+
+        if memory_mb is not None:
+            if memory_mb < 1:
+                raise ValueError("Memory must be positive")
+            args.append(f"--mem={memory_mb}M")
 
         time_limit = time or (self.config.time if inherit_time else None)
 
@@ -732,11 +863,12 @@ class SlurmBackend:
             raise SubmissionUnknownError(f"Unexpected sbatch output: {output!r}. {unknown}")
 
         logger.info(
-            "Slurm job submitted job_id=%s script=%s gpu=%s cpu=%s partition=%s",
+            "Slurm job submitted job_id=%s script=%s gpu=%s cpu=%s nodes=%s partition=%s",
             job_id,
             script,
             gpu,
             cpu,
+            nodes or (1 if single_task else None),
             partition or self.config.partition,
         )
         return int(job_id)
@@ -1077,6 +1209,8 @@ class SlurmBackend:
         bounded: bool = False,
         before_submit: Callable[[], None] | None = None,
         attempt: int | None = None,
+        nodes: int = 0,
+        worker_protocol: int | None = None,
     ) -> tuple[int, str]:
         """
         Stages a serialized call and submits the deployed worker batch script once.
@@ -1101,10 +1235,10 @@ class SlurmBackend:
                 defaults, as before. The registry-backed Controller passes the values
                 it resolved and recorded.
             bounded (`bool`, *optional*, defaults to `False`): Pin the allocation to
-                [`backends.slurm.worker_allocation`]: one node, one task, and an
-                explicit `--cpus-per-task`, so the job holds exactly what admission
-                reserved. With `gpu` `0` the worker's own GPU default still applies,
-                and is reserved.
+                [`backends.slurm.worker_shape`]: one node, one task, and an explicit
+                `--cpus-per-task`, so the job holds exactly what admission reserved (a
+                distributed call is always submitted with its full shape). With `gpu`
+                `0` the worker's own GPU default still applies, and is reserved.
             before_submit (`Callable[[], None]`, *optional*): Called after staging,
                 immediately before `sbatch`. An exception it raises propagates and
                 nothing is submitted.
@@ -1113,6 +1247,16 @@ class SlurmBackend:
                 worker receives it as its seventh argument; only a worker that
                 declares protocol 2 (see
                 [`backends.slurm.SlurmBackend.worker_protocol`]) honors it.
+            nodes (`int`, *optional*, defaults to `0`): Nodes of a distributed call;
+                `0` runs one process on one node. A distributed call is submitted as
+                [`backends.slurm.worker_shape`] lays it out (`--nodes`,
+                `--ntasks-per-node`, explicit GPUs and CPUs) and needs a worker of
+                [`outcome.DISTRIBUTED_PROTOCOL`].
+            worker_protocol (`int`, *optional*): The deployed worker's protocol, when
+                the caller already read it; a distributed call reads it otherwise.
+
+        Every worker job also requests `--mem` per node when the Platform sets
+        `MEMORY_PER_GPU`.
 
         Returns:
             `tuple[int, str]`: Submitted job ID and the attempt's artifact directory.
@@ -1120,6 +1264,8 @@ class SlurmBackend:
         Raises:
             `ValueError`: If required working paths are missing or invalid, the
                 environment ID is invalid, or a resource count is negative.
+            [`errors.WorkerProtocolError`]: If the call is distributed and the
+                deployed worker predates distributed ranks; nothing was staged.
             [`errors.SubmissionUnknownError`]: If a worker job may have been
                 submitted; the message names its execution directory.
             [`errors.InfrastructureError`]: If staging or submission fails over SSH.
@@ -1130,12 +1276,21 @@ class SlurmBackend:
         if environment_id is not None and not re.fullmatch(r"[0-9a-f]{64}", environment_id):
             raise ValueError("Invalid environment ID")
 
-        if gpu < 0 or cpu < 0:
+        if gpu < 0 or cpu < 0 or nodes < 0:
             raise ValueError("Resource counts cannot be negative")
 
         # Validate before any SSH command.
         execution_id = execution_id or new_execution_id()
         self.attempt_dir(execution_id, attempt)
+        shape = worker_shape(gpu, cpu, nodes, self.config.shape)
+        if shape.distributed:
+            protocol = worker_protocol if worker_protocol is not None else self.worker_protocol()
+            if protocol < outcome.DISTRIBUTED_PROTOCOL:
+                raise WorkerProtocolError(
+                    f"The deployed worker script declares protocol {protocol}, which predates "
+                    f"distributed calls (protocol {outcome.DISTRIBUTED_PROTOCOL}); update the "
+                    "Platform's Nest checkout. Nothing was staged or submitted"
+                )
 
         # Upload payload into the attempt's directory
         job_dir = self.stage_payload(payload, execution_id, attempt=attempt)
@@ -1154,23 +1309,42 @@ class SlurmBackend:
             str(gpu),
             "" if attempt is None else str(attempt),
         )
+        if shape.distributed:
+            # Protocol 3: run one rank per task through srun.
+            script_args += ("distributed",)
 
         if before_submit is not None:
             before_submit()
 
         # Submit Slurm job exactly once; an ambiguous outcome is reported, not retried.
         try:
-            job_id = self.submit(
-                workdir=self.config.worker_workdir,
-                script=WORKER_SCRIPT,
-                gpu=gpu,
-                cpu=(worker_allocation(gpu, cpu)[1] if bounded else cpu),
-                account=account,
-                partition=partition,
-                time=time,
-                script_args=script_args,
-                single_task=bounded,
-            )
+            if shape.distributed:
+                job_id = self.submit(
+                    workdir=self.config.worker_workdir,
+                    script=WORKER_SCRIPT,
+                    gpu=shape.gpus_per_node,
+                    cpu=shape.cpus_per_task,
+                    account=account,
+                    partition=partition,
+                    time=time,
+                    script_args=script_args,
+                    nodes=shape.nodes,
+                    tasks_per_node=shape.tasks_per_node,
+                    memory_mb=shape.memory_mb,
+                )
+            else:
+                job_id = self.submit(
+                    workdir=self.config.worker_workdir,
+                    script=WORKER_SCRIPT,
+                    gpu=gpu,
+                    cpu=(shape.cpus_per_task if bounded else cpu),
+                    account=account,
+                    partition=partition,
+                    time=time,
+                    script_args=script_args,
+                    single_task=bounded,
+                    memory_mb=shape.memory_mb,
+                )
         except SubmissionUnknownError as exc:
             logger.error(
                 "Worker submission status unknown execution_id=%s job_dir=%s",

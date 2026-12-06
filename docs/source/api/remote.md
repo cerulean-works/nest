@@ -52,13 +52,17 @@ failures, `grpc.RpcError` for other RPC failures, or
 ## Resource requests
 
 The Slurm Controller requests `gpu` with `sbatch --gpus-per-node` and `cpu` with
-`--cpus-per-task` for the worker job. A count of `0` uses the worker script's
-own directive. Environment builds use the resources in the deployed build
-script. The local Controller does not allocate Slurm resources.
+`--cpus-per-task` for the worker job. `cpu=0` (the default) means the Platform
+default: one CPU, or `NEST_SLURM_DISTRIBUTED_CPUS` per rank for a distributed
+call. `nodes=N` runs a distributed call with one rank per GPU on each of `N`
+nodes; see [Run distributed functions on several nodes](../multinode).
+Environment builds use the resources in the deployed build script. The local
+Controller does not allocate Slurm resources and refuses `nodes`.
 
-`nest.remote.Resources(gpu=0, cpu=1)` is a frozen dataclass with integer `gpu` and
-`cpu` fields. It raises `TypeError` for non-integer counts and `ValueError` for
-negative counts, so `@nest.remote(cpu=-1)` fails when the decorator is created.
+`nest.remote.Resources(gpu=0, cpu=0, nodes=None)` is a frozen dataclass with
+integer `gpu` and `cpu` fields and an optional integer `nodes`. It raises
+`TypeError` for non-integer counts and `ValueError` for negative counts or
+`nodes` below one, so `@nest.remote(cpu=-1)` fails when the decorator is created.
 Nest creates it from the decorator arguments; callers normally do not need to
 construct it directly.
 

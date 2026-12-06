@@ -44,10 +44,20 @@ OUTCOME_VERSION = 1
 
 WORKER_PROTOCOL = 2
 """
-Protocol of this worker: per-attempt artifact directories, atomic publication and
-a mandatory outcome record. `scripts/worker.sbatch` declares it on a line
-`# nest-worker-protocol: 2`, which the Controller reads before submitting.
+Lowest worker protocol with per-attempt artifact directories, atomic publication and
+a mandatory outcome record. `scripts/worker.sbatch` declares its protocol on a line
+`# nest-worker-protocol: N`, which the Controller reads before submitting.
 """
+
+DISTRIBUTED_PROTOCOL = 3
+"""
+Lowest worker protocol that runs a distributed call (`nodes=`): one rank per GPU on
+every node through `srun`, rank 0's result published as the call's. Protocol 3 keeps
+every protocol 2 behavior for a single-process call.
+"""
+
+SCRIPT_PROTOCOL = DISTRIBUTED_PROTOCOL
+"""The protocol `scripts/worker.sbatch` in this repository declares."""
 
 MAX_OUTCOME_BYTES = 1024
 """Largest sidecar the Controller reads; a larger one is invalid."""

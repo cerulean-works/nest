@@ -1,6 +1,6 @@
 """A local stand-in for an HPC login node used by end-to-end runtime tests.
 
-`FakeHpc` writes shim executables for `ssh`, `sbatch`, `squeue`, `sacct`,
+`FakeHpc` writes shim executables for `ssh`, `sbatch`, `srun`, `squeue`, `sacct`,
 `scancel`, `scontrol`, `apptainer`, `uv`, and `flock` into a directory that is placed first
 on `PATH`. The real Controller, `SlurmBackend`, and `scripts/*.sbatch` files
 then run unmodified:
@@ -12,6 +12,11 @@ then run unmodified:
 - `sbatch` emulates the node's GPU allocation: `--gpus-per-node`, or the script's
   `#SBATCH --gpus-per-node` default, sets `SLURM_GPUS_ON_NODE`, `SLURM_JOB_GPUS`,
   and `CUDA_VISIBLE_DEVICES` as Slurm does. `FakeHpc.gpu_environment` overrides them.
+- `sbatch --nodes=N --ntasks-per-node=T` exports Slurm's task layout
+  (`SLURM_NNODES`, `SLURM_NTASKS`, `SLURM_NTASKS_PER_NODE`, `SLURM_JOB_NODELIST`), and
+  `srun` runs all N x T tasks locally at once with `SLURM_PROCID`, `SLURM_LOCALID` and
+  `SLURM_NODEID`. `FakeHpc.kill_rank` makes one rank die without reporting.
+  `scontrol show hostnames` expands `fake-node[1-N]`.
 - `apptainer exec --bind SRC:DST` rewrites `DST` to `SRC` in the command. `--nv`
   puts a fake NVIDIA driver (`libcuda.so.1`, built with `cc`) on `LD_LIBRARY_PATH`;
   `FakeHpc.nvidia_driver` makes it fail or removes it.
@@ -143,6 +148,17 @@ else:
     env = {**os.environ, "SLURM_JOB_ID": str(job_id)}
     for name in ("SLURM_GPUS_ON_NODE", "SLURM_JOB_GPUS", "CUDA_VISIBLE_DEVICES"):
         env.pop(name, None)
+    # The task layout Slurm exports to the batch step; srun's shim runs the ranks.
+    nodes = int(options.get("nodes", "1"))
+    env.update(
+        SLURM_NNODES=str(nodes),
+        SLURM_JOB_NODELIST=f"fake-node[1-{nodes}]" if nodes > 1 else "fake-node1",
+    )
+    if "ntasks-per-node" in options:
+        per_node = int(options["ntasks-per-node"])
+        env.update(SLURM_NTASKS_PER_NODE=str(per_node), SLURM_NTASKS=str(nodes * per_node))
+    if "cpus-per-task" in options:
+        env["SLURM_CPUS_PER_TASK"] = options["cpus-per-task"]
     if gpus and int(gpus) > 0:
         ids = ",".join(str(i) for i in range(int(gpus)))
         env.update(SLURM_GPUS_ON_NODE=gpus, SLURM_JOB_GPUS=ids, CUDA_VISIBLE_DEVICES=ids)
@@ -227,9 +243,48 @@ if (STATE / "scancel-keeps-final").exists() and path.read_text() not in (
     sys.exit(1)
 path.write_text("CANCELLED by 0")
 """,
+    "srun": """
+# Runs every task of the job's layout locally and at once, as srun runs one per
+# allocated slot, with the per-task variables Slurm sets.
+args = sys.argv[1:]
+flags = []
+while args and args[0].startswith("--"):
+    flags.append(args.pop(0))
+log("srun", flags=flags, argv=args)
+nodes = int(os.environ["SLURM_NNODES"])
+per_node = int(os.environ["SLURM_NTASKS_PER_NODE"])
+kill = STATE / "srun-kill-rank"
+fail_rank = kill.read_text() if kill.exists() else None
+processes = []
+for rank in range(nodes * per_node):
+    env = {
+        **os.environ,
+        "SLURM_PROCID": str(rank),
+        "SLURM_LOCALID": str(rank % per_node),
+        "SLURM_NODEID": str(rank // per_node),
+        "SLURMD_NODENAME": f"fake-node{rank // per_node + 1}",
+    }
+    if fail_rank is not None and int(fail_rank) == rank:
+        # As if the rank were killed (for example out of memory) before reporting.
+        processes.append(subprocess.Popen(["bash", "-c", "exit 137"], env=env))
+    else:
+        processes.append(subprocess.Popen(args, env=env))
+codes = [p.wait() for p in processes]
+log("srun-exit", codes=codes)
+sys.exit(next((c for c in codes if c), 0))
+""",
     "scontrol": """
 args = sys.argv[1:]
 log("scontrol", argv=args)
+if args[:2] == ["show", "hostnames"]:
+    import re
+    match = re.fullmatch(r"(.*)\\[(\\d+)-(\\d+)\\]", args[2])
+    if match:
+        for i in range(int(match.group(2)), int(match.group(3)) + 1):
+            print(f"{match.group(1)}{i}")
+    else:
+        print("\\n".join(args[2].split(",")))
+    sys.exit(0)
 if args[:3] != ["show", "job", "--oneliner"]:
     sys.exit("fake scontrol supports only show job --oneliner")
 job_id = args[3]
@@ -478,6 +533,10 @@ class FakeHpc:
         (self.state / "hold-state").write_text(state)
         if reason is not None:
             (self.state / "hold-reason").write_text(reason)
+
+    def kill_rank(self, rank: int) -> None:
+        """Makes `srun` start rank `rank` as a process that dies (status 137) at once."""
+        (self.state / "srun-kill-rank").write_text(str(rank))
 
     def scancel_keeps_final_states(self) -> None:
         """Makes `scancel` refuse a job that already finished, as Slurm does."""

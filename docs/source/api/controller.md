@@ -13,7 +13,7 @@ are set, bounded and guarded as described in
 
 | RPC | Request fields | Response fields |
 | --- | --- | --- |
-| `Execute` | `payload` (bytes), `gpu` and `cpu` (int32), optional `environment` | `result` (bytes) |
+| `Execute` | `payload` (bytes), `gpu`, `cpu` and `nodes` (int32), optional `environment` | `result` (bytes) |
 | `GetJobStatus` | `job_id` (int64) | `state` (string) |
 | `SubmitJob` | `workdir`, `script`, `account`, `partition`, `time` (strings), `gpu` and `cpu` (int32), `script_args` (repeated string) | `job_id` (int64) |
 | `CancelJob` | `job_id` (int64) | Empty response |
@@ -21,6 +21,9 @@ are set, bounded and guarded as described in
 
 `environment` contains `pyproject_toml` and `uv_lock` bytes. When supplied, both
 must be nonempty. `gpu` and `cpu` must not be negative; `0` omits the Slurm flag.
+`nodes` (field 5, also on `SubmitExecution`) must not be negative; `0`, the value an
+older client sends, is a single-process call, and a positive count is a
+distributed call (see [Run distributed functions on several nodes](../multinode)).
 `SubmitJob` passes each `script_args` element to the script, after its path,
 verbatim as one argument, so an element is never an `sbatch` option. Slurm job
 operations require a configured backend, even when `Execute` uses local mode.

@@ -272,6 +272,9 @@ LEGACY_PROVIDER_ID = "default"
 """Platform Profile created from the `NEST_SLURM_*` settings."""
 LEGACY_PLATFORM_ID = LEGACY_PROVIDER_ID
 
+SHAPE_FIELDS = ("CPUS_PER_NODE", "MEMORY_PER_GPU", "DISTRIBUTED_CPUS", "MAX_GPUS", "MAX_NODES")
+"""Suffixes of a Platform's optional site values for job shapes; see `PlatformProfile`."""
+
 PLATFORM_FIELDS = (
     "SSH_MODE",
     "LOGIN_NODES",
@@ -282,6 +285,7 @@ PLATFORM_FIELDS = (
     "WORKDIR",
     "OPERATOR",
     "NAME",
+    *SHAPE_FIELDS,
 )
 """Suffixes of the `NEST_PLATFORM_<ID>_*` settings that define one HPC Platform."""
 
@@ -626,6 +630,54 @@ class LoginNode:
         return self.host if self.port is None else f"{self.host}:{self.port}"
 
 
+DEFAULT_DISTRIBUTED_CPUS = 1
+"""CPUs per rank of a distributed call when the Platform sets no `DISTRIBUTED_CPUS`."""
+
+
+@dataclass(frozen=True)
+class JobShapePolicy:
+    """
+    A Platform's site values for job shapes: what one node offers and what Slurm will
+    ever start on the default partition. Operator settings, never hard-coded, since
+    they differ by site and partition. Every value is optional: an unset ceiling is
+    not checked, an unset default leaves Slurm's or the worker script's own.
+
+    These are validity checks, not quotas: they refuse only a request Slurm would
+    accept but never start (for example a job above the account's GPU cap, which
+    pends forever instead of being rejected). How much may run at once is left to
+    Slurm's account and QoS limits.
+
+    Attributes:
+        cpus_per_node (`int | None`): `<prefix>CPUS_PER_NODE`: usable CPUs per node
+            (Slurm's `CPUEfctv`). A request whose tasks on one node need more is
+            refused.
+        memory_per_gpu_mb (`int | None`): `<prefix>MEMORY_PER_GPU` (a Slurm size such
+            as `200G`), in MiB. Each node of an execution requests `--mem` of its GPU
+            count times this, for partitions with no memory default.
+        distributed_cpus (`int`): `<prefix>DISTRIBUTED_CPUS`: CPUs per rank of a
+            distributed call that leaves `cpu` unset. Defaults to 1.
+        max_gpus (`int | None`): `<prefix>MAX_GPUS`: most GPUs one job can hold, such
+            as the account's QoS `MaxTRESPA` cap. A larger request is refused.
+        max_nodes (`int | None`): `<prefix>MAX_NODES`: nodes in the partition. A
+            request for more is refused.
+    """
+
+    cpus_per_node: int | None = None
+    memory_per_gpu_mb: int | None = None
+    distributed_cpus: int = DEFAULT_DISTRIBUTED_CPUS
+    max_gpus: int | None = None
+    max_nodes: int | None = None
+
+    def summary(self) -> dict[str, int | None]:
+        return {
+            "cpus_per_node": self.cpus_per_node,
+            "memory_per_gpu_mb": self.memory_per_gpu_mb,
+            "distributed_cpus": self.distributed_cpus,
+            "max_gpus": self.max_gpus,
+            "max_nodes": self.max_nodes,
+        }
+
+
 @dataclass(frozen=True)
 class PlatformProfile:
     """
@@ -650,6 +702,9 @@ class PlatformProfile:
             organization that operates the Platform. Metadata only; it never selects
             a login node or account.
         display_name (`str | None`): `NEST_PLATFORM_<ID>_NAME`: human-readable name.
+        shape ([`config.JobShapePolicy`]): The site's node size and job-size ceilings
+            for the default partition, from the `<prefix>CPUS_PER_NODE`,
+            `MEMORY_PER_GPU`, `DISTRIBUTED_CPUS`, `MAX_GPUS` and `MAX_NODES` settings.
     """
 
     id: str
@@ -662,6 +717,7 @@ class PlatformProfile:
     ssh_user: str | None = None
     operator: str | None = None
     display_name: str | None = None
+    shape: JobShapePolicy = field(default_factory=JobShapePolicy)
 
     @property
     def slurm_account(self) -> tuple[str, str]:
@@ -1088,13 +1144,20 @@ DEFAULT_GRPC_MAX_METADATA_BYTES = 16 * 1024
 DEFAULT_GRPC_PEER_RATE = 600
 DEFAULT_GRPC_USER_RATE = 300
 
+MAX_LIMIT = 1_000_000
+"""Upper bound of every count limit: a limit is always bounded, never unlimited."""
+
 DEFAULT_LIMIT_ACTIVE_PER_USER = 8
 DEFAULT_LIMIT_ACTIVE_PER_PROJECT = 32
 DEFAULT_LIMIT_ACTIVE_PER_PLATFORM = 128
-DEFAULT_LIMIT_CPU_PER_REQUEST = 128
-DEFAULT_LIMIT_GPU_PER_REQUEST = 8
-DEFAULT_LIMIT_CPU_PER_PROJECT = 512
-DEFAULT_LIMIT_GPU_PER_PROJECT = 16
+# The size limits default to MAX_LIMIT: Nest adds no usage cap stricter than Slurm's own
+# account and QoS limits unless the operator sets one. A request Slurm could never start
+# is refused by the Platform's shape checks instead (see `PlatformProfile`).
+DEFAULT_LIMIT_CPU_PER_REQUEST = MAX_LIMIT
+DEFAULT_LIMIT_GPU_PER_REQUEST = MAX_LIMIT
+DEFAULT_LIMIT_NODES_PER_REQUEST = MAX_LIMIT
+DEFAULT_LIMIT_CPU_PER_PROJECT = MAX_LIMIT
+DEFAULT_LIMIT_GPU_PER_PROJECT = MAX_LIMIT
 DEFAULT_LIMIT_WALLTIME = "1-00:00:00"
 DEFAULT_LIMIT_SUBMISSIONS_PER_MINUTE = 30
 DEFAULT_LIMIT_ENVIRONMENT_BUILDS = 2
@@ -1108,6 +1171,7 @@ COMPUTE_QUOTAS = (
     "active_per_platform",
     "cpu_per_request",
     "gpu_per_request",
+    "nodes_per_request",
     "cpu_per_project",
     "gpu_per_project",
     "walltime_seconds",
@@ -1121,6 +1185,7 @@ COMPUTE_QUOTA_SETTINGS = (
     "NEST_LIMIT_ACTIVE_PER_PLATFORM",
     "NEST_LIMIT_CPU_PER_REQUEST",
     "NEST_LIMIT_GPU_PER_REQUEST",
+    "NEST_LIMIT_NODES_PER_REQUEST",
     "NEST_LIMIT_CPU_PER_PROJECT",
     "NEST_LIMIT_GPU_PER_PROJECT",
     "NEST_LIMIT_WALLTIME",
@@ -1131,8 +1196,6 @@ PUBLIC_GATEWAY_IDLE_TIMEOUT = 1200.0
 lets a call send nothing. A pilot `Execute` must answer before it (H06)."""
 """`NEST_LIMIT_BATCH_SCRIPTS`: how admission treats `SubmitJob` scripts, whose own
 `#SBATCH` directives Nest cannot bound."""
-MAX_LIMIT = 1_000_000
-"""Upper bound of every count limit: a limit is always bounded, never unlimited."""
 
 
 def slurm_time_seconds(value: str) -> int | None:
@@ -1238,10 +1301,17 @@ class AdmissionLimits:
             `NEST_LIMIT_ACTIVE_PER_USER`, `_PER_PROJECT`, `_PER_PLATFORM`: live
             attempts (submitting, submitted, running or unknown) at once.
         cpu_per_request, gpu_per_request (`int`): `NEST_LIMIT_CPU_PER_REQUEST`,
-            `NEST_LIMIT_GPU_PER_REQUEST`: largest `cpu` and `gpu` count asked for.
+            `NEST_LIMIT_GPU_PER_REQUEST`: most CPUs and GPUs one request reserves in
+            total, across all its nodes and tasks.
+        nodes_per_request (`int`): `NEST_LIMIT_NODES_PER_REQUEST`: most nodes one
+            request asks for.
         cpu_per_project, gpu_per_project (`int`): `NEST_LIMIT_CPU_PER_PROJECT`,
             `NEST_LIMIT_GPU_PER_PROJECT`: CPUs and GPUs reserved by a Project's live
             attempts together.
+
+        The size limits (CPU, GPU and nodes) default to [`config.MAX_LIMIT`], so
+        Nest leaves usage to Slurm's account and QoS limits unless the operator
+        sets a stricter bound.
         walltime_seconds (`int`): `NEST_LIMIT_WALLTIME` (a Slurm time): longest
             `--time` an attempt may run with.
         submissions_per_minute (`int`): `NEST_LIMIT_SUBMISSIONS_PER_MINUTE`: new
@@ -1262,6 +1332,7 @@ class AdmissionLimits:
     active_per_platform: int = DEFAULT_LIMIT_ACTIVE_PER_PLATFORM
     cpu_per_request: int = DEFAULT_LIMIT_CPU_PER_REQUEST
     gpu_per_request: int = DEFAULT_LIMIT_GPU_PER_REQUEST
+    nodes_per_request: int = DEFAULT_LIMIT_NODES_PER_REQUEST
     cpu_per_project: int = DEFAULT_LIMIT_CPU_PER_PROJECT
     gpu_per_project: int = DEFAULT_LIMIT_GPU_PER_PROJECT
     walltime_seconds: int = slurm_time_seconds(DEFAULT_LIMIT_WALLTIME) or 86_400
@@ -1301,6 +1372,7 @@ class AdmissionLimits:
             "active_per_platform": self.active_per_platform,
             "cpu_per_request": self.cpu_per_request,
             "gpu_per_request": self.gpu_per_request,
+            "nodes_per_request": self.nodes_per_request,
             "cpu_per_project": self.cpu_per_project,
             "gpu_per_project": self.gpu_per_project,
             "walltime_seconds": self.walltime_seconds,
@@ -1466,6 +1538,7 @@ class ControllerConfig:
                     "time": p.time,
                     "workdir": p.workdir,
                     "ssh_user": p.ssh_user,
+                    "shape": p.shape.summary(),
                 }
                 for p in self.platforms.values()
             },
@@ -1778,6 +1851,7 @@ def _profile(
         workdir=prefix + "WORKDIR",
     )
     user = reader.get(prefix + "SSH_USER")
+    shape = _shape_policy(reader, prefix)
 
     if legacy and executor != "slurm" and (nodes_raw is None or account is None):
         # Without both a host and an account there is no backend, as before.
@@ -1839,6 +1913,48 @@ def _profile(
         ssh_user=user,
         operator=operator,
         display_name=display_name,
+        shape=shape,
+    )
+
+
+_SLURM_SIZE = re.compile(r"([1-9][0-9]{0,9})([KMGT]?)", re.IGNORECASE)
+_SIZE_MIB = {"K": 1 / 1024, "": 1, "M": 1, "G": 1024, "T": 1024 * 1024}
+
+
+def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
+    """Reads a Platform's optional job-shape site values (`<prefix>CPUS_PER_NODE`, ...)."""
+
+    def optional(name: str) -> int | None:
+        raw = reader.get(prefix + name)
+        if raw is None:
+            return None
+        return _bounded(reader, prefix + name, 1)
+
+    memory_raw = reader.get(prefix + "MEMORY_PER_GPU")
+    memory_mb = None
+    if memory_raw is not None:
+        match = _SLURM_SIZE.fullmatch(memory_raw.strip())
+        mib = int(int(match.group(1)) * _SIZE_MIB[match.group(2).upper()]) if match else 0
+        if mib < 1:
+            reader.fail(
+                f"{prefix}MEMORY_PER_GPU must be a Slurm memory size such as 204800M or "
+                f"200G, got {memory_raw!r}"
+            )
+        else:
+            memory_mb = mib
+    cpus_per_node = optional("CPUS_PER_NODE")
+    distributed = optional("DISTRIBUTED_CPUS") or DEFAULT_DISTRIBUTED_CPUS
+    if cpus_per_node is not None and distributed > cpus_per_node:
+        reader.fail(
+            f"{prefix}DISTRIBUTED_CPUS ({distributed}) exceeds {prefix}CPUS_PER_NODE "
+            f"({cpus_per_node})"
+        )
+    return JobShapePolicy(
+        cpus_per_node=cpus_per_node,
+        memory_per_gpu_mb=memory_mb,
+        distributed_cpus=distributed,
+        max_gpus=optional("MAX_GPUS"),
+        max_nodes=optional("MAX_NODES"),
     )
 
 
@@ -3352,6 +3468,9 @@ def _admission_limits(reader: _Reader, execution_registry: str) -> AdmissionLimi
         ),
         gpu_per_request=_bounded(
             reader, "NEST_LIMIT_GPU_PER_REQUEST", DEFAULT_LIMIT_GPU_PER_REQUEST
+        ),
+        nodes_per_request=_bounded(
+            reader, "NEST_LIMIT_NODES_PER_REQUEST", DEFAULT_LIMIT_NODES_PER_REQUEST
         ),
         cpu_per_project=_bounded(
             reader, "NEST_LIMIT_CPU_PER_PROJECT", DEFAULT_LIMIT_CPU_PER_PROJECT

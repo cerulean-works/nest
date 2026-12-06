@@ -97,7 +97,7 @@ from .backends.slurm import (
     ENVIRONMENT_BUILD_GPUS,
     ENVIRONMENT_BUILD_TIME,
     SlurmBackend,
-    worker_allocation,
+    worker_shape,
 )
 from .config import AdmissionLimits, PlatformProfile, slurm_time_seconds
 from .db.connection import Database, DatabaseError
@@ -384,6 +384,7 @@ class SubmissionRequest:
     Attributes:
         kind (`str`): `execution` (`Execute`) or `batch` (`SubmitJob`).
         gpu, cpu (`int`): Requested counts; `0` omits the flag.
+        nodes (`int`): Nodes of a distributed call; `0` is a single process.
         platform (`str | None`): Platform asked for (`x-nest-platform`).
         account, partition, time (`str | None`): Slurm options asked for.
         workdir, script (`str | None`): The batch script (`SubmitJob`).
@@ -401,6 +402,7 @@ class SubmissionRequest:
     kind: str
     gpu: int = 0
     cpu: int = 0
+    nodes: int = 0
     platform: str | None = None
     account: str | None = None
     partition: str | None = None
@@ -417,6 +419,9 @@ class SubmissionRequest:
     def requested_options(self) -> dict[str, Any]:
         """The options as requested, before any default; part of the request digest."""
         options: dict[str, Any] = {"gpu": self.gpu, "cpu": self.cpu}
+        if self.nodes:
+            # Only when set, so the digest of a single-process request is unchanged.
+            options["nodes"] = self.nodes
         for name in ("platform", "account", "partition", "time", "workdir", "script"):
             value = getattr(self, name)
             if value is not None:
@@ -520,7 +525,7 @@ class Admission:
     resolution: AccountResolution
     details: Mapping[str, Any] = field(default_factory=dict)
     bounded: bool = False
-    """Whether the job must be submitted pinned to its reservation (one node, one task,
+    """Whether the job must be submitted pinned to its reservation (its nodes and tasks,
     explicit CPUs); see [`backends.slurm.SlurmBackend.submit_payload`]."""
 
     @property
@@ -853,6 +858,7 @@ class RegistryAdmission:
             "account_origin": resolution.origin,
             "cpu": reservation.cpu,
             "gpu": reservation.gpu,
+            "nodes": reservation.nodes,
             "walltime_seconds": reservation.walltime_seconds,
             "reserved": self.limits is not None,
             "admission_policy": self.limits.policy if self.limits is not None else None,
@@ -887,16 +893,17 @@ class RegistryAdmission:
             bounded=self.limits is not None and reservation.bounded,
         )
 
-    @staticmethod
-    def _reservation(request: SubmissionRequest, time_limit: str | None) -> Reservation:
+    def _reservation(self, request: SubmissionRequest, time_limit: str | None) -> Reservation:
         """
         What the job is allocated, not just what was asked for.
 
-        `Execute`: the worker runs on one node as one task, with the request's GPUs
-        and CPUs or the worker script's defaults where it asks for `0` (the default
-        GPU is allocated even for a CPU-only call). With an environment, a build may
-        run first with its own allocation, so the larger of the two is reserved.
-        `SubmitJob`: only what was requested, marked not bounded.
+        `Execute`: the worker's whole allocation as [`backends.slurm.worker_shape`]
+        lays it out: one task on one node, or for a distributed call one rank per
+        GPU on each of its nodes, with the request's GPUs and CPUs or the defaults
+        where it asks for `0` (the default GPU is allocated even for a CPU-only
+        call). With an environment, a build may run first with its own allocation,
+        so the larger of the two is reserved. `SubmitJob`: only what was requested,
+        marked not bounded.
 
         A time of `0` is Slurm's "no time limit", so it is no walltime (`None`),
         like `UNLIMITED`.
@@ -906,12 +913,13 @@ class RegistryAdmission:
             return Reservation(
                 cpu=request.cpu, gpu=request.gpu, walltime_seconds=walltime, bounded=False
             )
-        gpu, cpu = worker_allocation(request.gpu, request.cpu)
+        shape = worker_shape(request.gpu, request.cpu, request.nodes, self.profile.shape)
+        gpu, cpu = shape.gpus, shape.cpus
         if request.environment_digest is not None:
             build = slurm_time_seconds(ENVIRONMENT_BUILD_TIME)
             gpu, cpu = max(gpu, ENVIRONMENT_BUILD_GPUS), max(cpu, ENVIRONMENT_BUILD_CPUS)
             walltime = max(walltime, build) if walltime and build else walltime
-        return Reservation(cpu=cpu, gpu=gpu, walltime_seconds=walltime)
+        return Reservation(cpu=cpu, gpu=gpu, walltime_seconds=walltime, nodes=shape.nodes)
 
     def _check_repeat(self, execution: Execution, project_id: UUID, *, detached: bool) -> None:
         """
@@ -974,6 +982,7 @@ class RegistryAdmission:
         options = {
             "gpu": ResolvedOption.requested(request.gpu),
             "cpu": ResolvedOption.requested(request.cpu),
+            **({"nodes": ResolvedOption.requested(request.nodes)} if request.nodes else {}),
             "platform": (
                 ResolvedOption.requested(platform_id)
                 if selection.origin == "explicit"

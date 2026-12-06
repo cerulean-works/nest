@@ -21,11 +21,12 @@ Full GPU-hour accounting and showback are F02b (M3).
 | `NEST_LIMIT_ACTIVE_PER_USER` | 8 | live attempts owned by one User, across Projects and Platforms | `RESOURCE_EXHAUSTED` (`limit_active_per_user`) |
 | `NEST_LIMIT_ACTIVE_PER_PROJECT` | 32 | live attempts of one Project | `RESOURCE_EXHAUSTED` (`limit_active_per_project`) |
 | `NEST_LIMIT_ACTIVE_PER_PLATFORM` | 128 | live attempts on one Platform | `RESOURCE_EXHAUSTED` (`limit_active_per_platform`) |
-| `NEST_LIMIT_CPU_PER_PROJECT` | 512 | CPUs requested by a Project's live attempts | `RESOURCE_EXHAUSTED` (`limit_cpu_per_project`) |
-| `NEST_LIMIT_GPU_PER_PROJECT` | 16 | GPUs requested by a Project's live attempts | `RESOURCE_EXHAUSTED` (`limit_gpu_per_project`) |
+| `NEST_LIMIT_CPU_PER_PROJECT` | no cap (1,000,000) | CPUs requested by a Project's live attempts | `RESOURCE_EXHAUSTED` (`limit_cpu_per_project`) |
+| `NEST_LIMIT_GPU_PER_PROJECT` | no cap (1,000,000) | GPUs requested by a Project's live attempts | `RESOURCE_EXHAUSTED` (`limit_gpu_per_project`) |
 | `NEST_LIMIT_SUBMISSIONS_PER_MINUTE` | 30 | new attempts by one User in any 60 s, finished or not | `RESOURCE_EXHAUSTED` (`limit_submissions_per_minute`) |
-| `NEST_LIMIT_CPU_PER_REQUEST` | 128 | `cpu` of one request | `FAILED_PRECONDITION` (`limit_cpu_per_request`) |
-| `NEST_LIMIT_GPU_PER_REQUEST` | 8 | `gpu` of one request | `FAILED_PRECONDITION` (`limit_gpu_per_request`) |
+| `NEST_LIMIT_CPU_PER_REQUEST` | no cap (1,000,000) | CPUs of one request, every node and rank together | `FAILED_PRECONDITION` (`limit_cpu_per_request`) |
+| `NEST_LIMIT_GPU_PER_REQUEST` | no cap (1,000,000) | GPUs of one request, every node together | `FAILED_PRECONDITION` (`limit_gpu_per_request`) |
+| `NEST_LIMIT_NODES_PER_REQUEST` | no cap (1,000,000) | `nodes` of one request | `FAILED_PRECONDITION` (`limit_nodes_per_request`) |
 | `NEST_LIMIT_WALLTIME` | `1-00:00:00` | the `--time` of one request (or the Platform default) | `FAILED_PRECONDITION` (`limit_walltime`; `limit_walltime_unbounded` for `UNLIMITED`, `0` or no time) |
 | `NEST_LIMIT_ENVIRONMENT_BUILDS` | 2 | environment builds one Controller runs at once | `RESOURCE_EXHAUSTED` (`limit_environment_builds`) |
 | `NEST_LIMIT_BATCH_SCRIPTS` | `trusted` | how `SubmitJob` batch scripts are admitted; see [Batch scripts](#batch-scripts) | `FAILED_PRECONDITION` (`limit_batch_scripts_unbounded`) with `refuse` |
@@ -37,6 +38,14 @@ that is `submitting`, `submitted`, `running` or `unknown`. These are the limits 
 the default policy, `NEST_ADMISSION_POLICY=bounded`; see
 [Slurm-authoritative admission](#slurm-authoritative-admission) for the
 alternative.
+
+The CPU, GPU and node limits have no cap by default: how much compute one request
+or one Project may hold is Slurm's decision (its QoS, association and partition
+limits), not a second, more conservative Nest default. An operator who wants a
+Nest cap sets the variable. Requests that Slurm could never start are refused
+separately by the Platform's [job shape](configuration#job-shape). Earlier
+releases defaulted to 128 CPUs and 8 GPUs per request and 512 CPUs and 16 GPUs per
+Project; set those values explicitly to keep them.
 
 ## Slurm-authoritative admission
 
@@ -50,7 +59,7 @@ Nest runs work on existing HPC infrastructure; it is not a second scheduler.
 
 Under `slurm`, Nest does **not** refuse an otherwise authorized submission for
 `NEST_LIMIT_ACTIVE_PER_USER`, `_PER_PROJECT`, `_PER_PLATFORM`,
-`NEST_LIMIT_CPU_PER_REQUEST`, `NEST_LIMIT_GPU_PER_REQUEST`,
+`NEST_LIMIT_CPU_PER_REQUEST`, `NEST_LIMIT_GPU_PER_REQUEST`, `NEST_LIMIT_NODES_PER_REQUEST`,
 `NEST_LIMIT_CPU_PER_PROJECT`, `NEST_LIMIT_GPU_PER_PROJECT` or `NEST_LIMIT_WALLTIME`.
 It sends the request to Slurm as asked: no resource is reduced and no Slurm
 policy is bypassed. A request with no bounded time (`UNLIMITED`, `0`, or none and
@@ -87,7 +96,7 @@ The Controller refuses to start when:
 - `NEST_ADMISSION_POLICY` is anything but `bounded` or `slurm`;
 - `NEST_ADMISSION_POLICY=slurm` without `NEST_EXECUTION_REGISTRY=required`
   (the legacy path records no reservations, so it is no substitute);
-- `NEST_ADMISSION_POLICY=slurm` together with any of the eight compute-quota
+- `NEST_ADMISSION_POLICY=slurm` together with any of the nine compute-quota
   variables above, set to a non-empty value. A quota that is configured but not
   enforced would be misleading, so unset it (Compose's empty `${VAR:-}` counts as
   unset);
@@ -155,6 +164,11 @@ Limits count what Slurm is asked to allocate, not only the counts in the RPC.
   between sites. That GPU is not visible to the function (see
   [Run functions on GPUs](gpus)). Changing this is E04's site-supported
   zero-GPU policy.
+- **Distributed `Execute` (`nodes=N`).** The whole job: `--nodes=N
+  --ntasks-per-node=R --gpus-per-node=G --cpus-per-task=C`, with one rank per GPU
+  (`R = G`, or one CPU-only rank per node), reserved as `N × G` GPUs, `N × R × C`
+  CPUs and `N` nodes. The per-request and per-Project limits count those totals.
+  See [Run distributed functions on several nodes](multinode).
 - **`Execute` with an environment.** A cache miss runs the build job
   (`scripts/environment-smoke.sbatch`: one node, 1 GPU, 12 CPUs, 10 minutes)
   before the worker, within the same attempt. Since admission cannot know in
@@ -184,8 +198,9 @@ admission limit can bound its allocation. Nest therefore makes no claim to:
 - `NEST_LIMIT_BATCH_SCRIPTS=refuse`: every `SubmitJob` is refused before anything
   is registered. **Set this for a bounded pilot.** `Execute` is unaffected.
 
-Memory is not limited: Nest's API has no memory request, so Slurm's partition
-defaults decide it. Repeated requests are bounded by the per-minute limit and the
+Memory is not limited: Nest's API has no memory request. Worker jobs ask for
+`--mem` only when the Platform sets `NEST_SLURM_MEMORY_PER_GPU`; otherwise Slurm's
+partition defaults decide it. Repeated requests are bounded by the per-minute limit and the
 [per-User RPC rate limit](public-api-security); an idempotent retry of a request
 Slurm already accepted is answered with the existing job and reserves nothing.
 

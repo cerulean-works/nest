@@ -70,6 +70,7 @@ from nest.db import (
     upgrade,
 )
 from nest.db.cli import main as nest_db
+from nest.outcome import SCRIPT_PROTOCOL
 from nest.proto import execution_pb2, execution_pb2_grpc
 
 OPS: dict[str, Any] = {"operator": "ops-test", "reason": "registry admission tests"}
@@ -307,7 +308,7 @@ class SubmissionPathTests(_Base):
             ("succeeded", worker["job_id"], "COMPLETED"),
         )
         # Its own artifact directory, by the worker protocol pinned before sbatch.
-        self.assertEqual(attempt.worker_protocol, 2)
+        self.assertEqual(attempt.worker_protocol, SCRIPT_PROTOCOL)
         self.assertEqual(
             attempt.output_ref,
             f"{self.hpc.base}/jobs/{committed['execution_id']}/attempts/1/output.pkl",
@@ -456,7 +457,8 @@ class ApplicationOutcomeTests(_Base):
         [attempt] = self.attempts()
         self.assert_application_failure(attempt)
         self.assertEqual(
-            (attempt["slurm_job_id"], attempt["worker_protocol"]), (worker["job_id"], 2)
+            (attempt["slurm_job_id"], attempt["worker_protocol"]),
+            (worker["job_id"], SCRIPT_PROTOCOL),
         )
         # Its own artifact directory, passed to the worker as the attempt number.
         self.assertEqual(worker["args"][6], "1")
@@ -848,7 +850,7 @@ class ApplicationOutcomeTests(_Base):
         self.assertEqual(results["a"]["message"], "first try fails")
         self.assertEqual(results["b"], "ok")
         a, b = self.attempts()
-        self.assertEqual((a["worker_protocol"], b["worker_protocol"]), (1, 2))
+        self.assertEqual((a["worker_protocol"], b["worker_protocol"]), (1, SCRIPT_PROTOCOL))
         self.assert_application_failure(a)
         self.assertEqual((b["status"], b["error_kind"]), ("succeeded", None))
         shared = self.hpc.base / "jobs" / a["execution_id"]
@@ -956,7 +958,7 @@ class ApplicationOutcomeTests(_Base):
             self.sql(
                 "UPDATE execution_attempts SET worker_protocol = 1 WHERE id = %s", attempt["id"]
             )
-        self.assertEqual(self.attempts()[0]["worker_protocol"], 2)
+        self.assertEqual(self.attempts()[0]["worker_protocol"], SCRIPT_PROTOCOL)
 
     # Other kinds and paths -------------------------------------------------------
 

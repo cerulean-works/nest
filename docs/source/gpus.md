@@ -103,7 +103,8 @@ before replacing it.
 - With `gpu=0` the script's `#SBATCH --gpus-per-node=1` default still allocates
   a GPU, which is held but not exposed. Remove that directive on a site whose GPU
   partition accepts CPU-only jobs.
-- Allocation checks cover the node the batch script runs on; multi-node GPU jobs
-  are not supported.
+- A single-process call runs on one node. For several nodes, see
+  [Run distributed functions on several nodes](multinode): each rank applies the
+  checks above on its own node.
 - CI uses an emulated driver. Hardware behavior is verified only by the live checks
   above.

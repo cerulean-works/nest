@@ -616,7 +616,7 @@ class ExecutionAccessTests(_DatabaseCase):
                 "NEST_CLI_CREDENTIALS_FILE": credentials,
                 "NEST_PROJECT_ID": str(self.project),
             }
-            resources = types.SimpleNamespace(gpu=0, cpu=0)
+            resources = types.SimpleNamespace(gpu=0, cpu=0, nodes=None)
             with unittest.mock.patch.dict("os.environ", environment):
                 self.assertEqual(execute_remote(lambda x: x * 2, resources, None, 21), 42)
                 other = {"NEST_PROJECT_ID": str(self.other)}

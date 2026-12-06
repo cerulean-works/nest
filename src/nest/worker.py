@@ -36,7 +36,15 @@ def main():
         `RuntimeError`: If the user process does not produce a nonempty result file
             and its outcome sidecar.
         `OSError`: If bootstrap files or the result file cannot be written.
+
+    A rank of a distributed call other than rank 0 runs with `NEST_DISCARD_RESULT=1`:
+    it writes `None` in place of its return value, so only rank 0's value is kept.
+    `python -m nest.worker --merge-ranks <job_dir> <world_size>` then publishes the
+    call's result from the ranks' own directories; see [`worker.merge_ranks`].
     """
+    if len(sys.argv) == 4 and sys.argv[1] == "--merge-ranks":
+        merge_ranks(Path(sys.argv[2]), int(sys.argv[3]))
+        return
     if len(sys.argv) not in (3, 4):
         raise ValueError("Usage: python -m nest.worker <input_path> <output_path> [user_python]")
 
@@ -64,8 +72,9 @@ def main():
         )
 
     if user_python:
-        # Prepare cloudpickle bootstrap for the user process
-        bootstrap_dir = input_path.parent / ".nest-bootstrap"
+        # Prepare cloudpickle bootstrap for the user process, beside this process's
+        # own output: the ranks of a distributed call share the input's directory.
+        bootstrap_dir = output_path.parent / ".nest-bootstrap"
         cloudpickle_source = Path(cloudpickle.__file__).parent
 
         shutil.copytree(
@@ -121,6 +130,8 @@ def main():
 
         # Execute function
         result = func(*args, **kwargs)
+        if os.environ.get("NEST_DISCARD_RESULT") == "1":
+            result = None
 
         # Serializing return value
         with outcome.publish(output_path) as f:
@@ -134,21 +145,87 @@ def main():
     outcome.write(output_path.parent, outcome.RETURNED)
 
 
+class RankLostError(RuntimeError):
+    """A rank of a distributed call ended without reporting whether it returned or raised."""
+
+
+def merge_ranks(job_dir: Path, world_size: int) -> None:
+    """
+    Publishes a distributed call's result in `job_dir` from its ranks' directories
+    (`ranks/<rank>/`), each holding that rank's `output.pkl` and outcome record.
+
+    - If any rank raised, the lowest such rank's error record and outcome become the
+      call's, so the caller sees the first failure, not a rank that was killed
+      because of it.
+    - Otherwise, if every rank returned, rank 0's value becomes the call's.
+    - Otherwise a rank ended without an outcome (killed, crashed, or out of
+      memory): nothing is published and [`worker.RankLostError`] is raised, so the
+      job fails as a Slurm failure, as a single process killed this way does.
+
+    Results are copied byte for byte and never unpickled here.
+
+    Raises:
+        `ValueError`: If `world_size` is less than one.
+        [`worker.RankLostError`]: If no rank raised and some rank has no valid outcome.
+    """
+    if world_size < 1:
+        raise ValueError("world_size must be at least 1")
+    outcome.clear(job_dir)
+    reported: dict[int, outcome.RemoteOutcome] = {}
+    for rank in range(world_size):
+        record = job_dir / "ranks" / str(rank) / outcome.OUTCOME_FILE
+        try:
+            reported[rank] = outcome.parse(record.read_bytes()[: outcome.MAX_OUTCOME_BYTES + 1])
+        except OSError, outcome.InvalidOutcomeError:
+            continue
+    raised = [rank for rank, result in reported.items() if result.raised]
+    if raised:
+        chosen = raised[0]
+    elif len(reported) == world_size:
+        chosen = 0
+    else:
+        lost = sorted(set(range(world_size)) - set(reported))
+        logger.error("Distributed call lost ranks=%s job_dir=%s", lost, job_dir)
+        raise RankLostError(
+            f"Rank(s) {', '.join(map(str, lost[:16]))} of {world_size} ended without reporting "
+            "an outcome; see the job's output for the first failure"
+        )
+    source = job_dir / "ranks" / str(chosen) / "output.pkl"
+    with source.open("rb") as src, outcome.publish(job_dir / "output.pkl") as f:
+        shutil.copyfileobj(src, f)
+    result = reported[chosen]
+    outcome.write(job_dir, result.status, result.error_type)
+    logger.info(
+        "Distributed call merged world_size=%s status=%s from_rank=%s",
+        world_size,
+        result.status,
+        chosen,
+    )
+
+
 def _write_error(output_path: Path, exc: BaseException) -> None:
     """
     Writes the remote error record for `exc`, with its traceback, as the result,
-    then the `raised` outcome sidecar.
+    then the `raised` outcome sidecar. A rank of a distributed call names itself in
+    the message.
     """
     error = {
         "__nest_remote_error_v1__": True,
         "type": outcome.error_type_of(exc),
-        "message": str(exc),
+        "message": _rank_prefix() + str(exc),
         "traceback": "".join(traceback.format_exception(exc)),
     }
 
     with outcome.publish(output_path) as f:
         cloudpickle.dump(error, f)
     outcome.write(output_path.parent, outcome.RAISED, error["type"])
+
+
+def _rank_prefix() -> str:
+    """`"rank 3 of 16: "` inside a distributed call, else empty."""
+    if os.environ.get("NEST_DISTRIBUTED") != "1":
+        return ""
+    return f"rank {os.environ.get('RANK')} of {os.environ.get('WORLD_SIZE')}: "
 
 
 if __name__ == "__main__":
