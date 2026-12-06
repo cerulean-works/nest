@@ -5,7 +5,7 @@
   "version": 1,
   "status": "proposed",
   "synthetic": true,
-  "description": "Synthetic CPU-only Platform for portability tests. It describes no real hardware and contains no measurements: without task/affinity and with SMT and four NUMA nodes, it makes binding variants unsupported where the Nano4 profile allows them.",
+  "description": "Synthetic CPU-only Platform for portability tests. It describes no real hardware and contains no measurements: without task/affinity but with SMT and four NUMA nodes, it makes every binding and hint variant unsupported where the Nano4 profile allows or cannot yet rule on them, so its only step default is native.",
   "applicability": {
     "partition": {"value": "cpu", "origin": "synthetic"},
     "architecture": {"value": "aarch64", "origin": "synthetic"}
@@ -18,7 +18,5 @@
     "cpus_per_node": {"value": 128, "origin": "synthetic"},
     "rdma_devices": {"value": 0, "origin": "synthetic"}
   },
-  "srun": {
-    "hint": {"value": "nomultithread", "origin": "synthetic"}
-  }
+  "srun": {}
 }

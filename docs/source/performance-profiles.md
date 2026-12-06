@@ -76,8 +76,13 @@ scripts, runs inside their `srun` tasks, and reads what they wrote.
 
 **Controlled comparison.** Every variant runs in the same allocation, step after
 step, so nodes, allocation and workload stay fixed and only the `srun` step options
-change. Steps are interleaved and rotated per job and round so no variant always
-runs first. Each step runs `warmup` untimed and `trials` timed iterations; `rounds`
+change. Each (job, round) runs the variants in the next order of a Williams
+design: over the design's orders (as many as there are variants, twice as many for
+an odd count) every variant runs in every position, and directly after every other
+variant, equally often, so drift within an allocation (clocks, temperature, caches,
+NCCL state) is not attributed to one variant. A variant's workloads run together.
+`plan.json` records the design under `order`, and `plan` warns when `jobs × rounds`
+is not a multiple of its orders (`balanced: false`). Each step runs `warmup` untimed and `trials` timed iterations; `rounds`
 repeats every step inside a job, and `jobs` repeats the whole allocation, to capture
 node-to-node variation.
 
@@ -97,7 +102,8 @@ Free-form flags, allocation-changing options (such as `--exclusive`) and anythin
 that changes GPU visibility or rank mapping are refused, matching the managed rank
 contract of [Run distributed functions on several nodes](multinode) and the option
 model planned in #166. A variant whose prerequisites the Platform profile says are
-missing (for example CPU binding without `task/affinity`) is reported as
+missing (for example CPU binding, or any `hint`, which implies a binding, without
+`task/affinity`) is reported as
 `unsupported` and not planned; one whose prerequisites are unknown is `unverified`
 and planned, so the probe can tell.
 
@@ -118,11 +124,23 @@ mean, standard deviation, coefficient of variation, minimum and maximum. Against
 the baseline, a change counts as an `improvement` or `regression` only when it is
 larger than both the matrix's threshold (default 3 %) and twice the larger
 coefficient of variation; otherwise it is `inconclusive`, and fewer than three
-samples are `insufficient-samples`. A variant's status is `failed` (a failed step,
-or a rank layout or GPU visibility that breaks the rank contract),
-`unavailable` (a workload could not run there), `incomplete` (planned steps
-missing), `binding-not-effective` (ranks bound to cores still share CPUs: Slurm
-did not apply the binding), `unsupported`, or `ok`.
+samples are `insufficient-samples`. A variant's status is, in order of
+precedence: `failed` (a failed step, or a rank layout or GPU visibility that breaks
+the rank contract), `unreconciled` (the jobs do not match the plan, below),
+`unavailable` (any of its workloads could not run there; listed under
+`unavailable_workloads`), `incomplete` (planned steps missing),
+`binding-not-effective` (ranks bound to cores still share CPUs: Slurm did not
+apply the binding), `unsupported`, or `ok`. A variant's `summary` (improvement,
+regression, mixed, inconclusive) is given only when it and the baseline are both
+`ok`; otherwise it is `not-comparable`, so partial evidence never reads as a result.
+
+**Job reconciliation.** Every batch script exports its plan job index, which each
+record carries, and writes it to `results/<job>/job-index`. The report's
+`reconciliation` lists, per planned job index, the Slurm job IDs that ran it, and
+flags planned jobs that left nothing (`missing_job_indexes`, whose steps all count
+as missing), job indexes run more than once (`duplicate_job_indexes`, such as a
+resubmission), and jobs without a valid index. It is `complete` only when every
+planned job ran exactly once.
 
 **Transport evidence.** NCCL logs are classified into the channels NCCL reported
 (`P2P`, `SHM`, `NET/IB`, `NET/Socket`, GPUDirect RDMA). RDMA devices visible to a
@@ -174,7 +192,8 @@ Two profiles ship:
   native, which is exactly today's launch.
 - `profiles/synthetic-contrast.json`: a synthetic CPU-only Platform without
   `task/affinity` but with SMT and four NUMA nodes, used only to test that the same
-  variants resolve differently on contrasting Platforms.
+  variants resolve differently on contrasting Platforms. Every binding and hint
+  variant is unsupported there, so its only step default is native.
 
 **Proposed profile names** (not final, not implemented): `native` (today's launch),
 `throughput` and `latency` (if measurements show distinct winners for compute
@@ -211,6 +230,10 @@ Main or Release capacity without that approval.
    Do not use `--cleanenv` unless you pass `SLURM_*`, `MASTER_ADDR`,
    `MASTER_PORT`, `CUDA_VISIBLE_DEVICES` and the `NCCL_*` variables with `--env`.
    Building the benchmark environment is a job and counts toward the budget.
+   Size `time` and `rounds` from a dry timing of one step per workload with this
+   runner (interpreter start, PyTorch/CUDA import and NCCL setup on every rank add
+   to each step); that timing job is part of the approved budget too. The draft
+   matrix's 72 steps in 45 minutes is a placeholder, not a measured fit.
 3. **Plan.** Copy `matrix.nano4-h200.json`, set `allocation.account` to the
    approved account (planning refuses `null`), adjust variants, `jobs`, `rounds`
    and the budget to the approval, then:

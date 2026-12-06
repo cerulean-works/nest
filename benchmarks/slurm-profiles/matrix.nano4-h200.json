@@ -1,7 +1,7 @@
 {
   "schema": "nest.bench.matrix/v1",
   "name": "nano4-h200-binding",
-  "description": "Draft Stage B matrix: one H200 node, eight ranks, Nest's current launch against candidate CPU/NUMA binding, distribution and SMT settings. Not authorized for submission: the account, budget and runner must be approved by the operator first.",
+  "description": "Draft Stage B matrix: one H200 node, eight ranks, Nest's current launch against candidate CPU/NUMA binding, distribution and SMT settings. Six variants give six balanced orders, covered exactly by 2 jobs x 3 rounds. Size time and rounds from an approved dry timing before the Stage B request. Not authorized for submission: the account, budget and runner must be approved by the operator first.",
   "profile": "profiles/nano4-h200.json",
   "allocation": {
     "partition": "h200_256gpu",
@@ -10,7 +10,7 @@
     "gpus_per_node": 8,
     "cpus_per_task": 12,
     "memory": "1600G",
-    "time": "00:30:00"
+    "time": "00:45:00"
   },
   "runner": ["python3"],
   "workloads": [
@@ -25,7 +25,6 @@
     {"name": "cores-local", "srun": {"cpu_bind": "cores", "mem_bind": "local"}},
     {"name": "ldoms-local", "srun": {"cpu_bind": "ldoms", "mem_bind": "local"}},
     {"name": "block-cyclic", "srun": {"cpu_bind": "cores", "distribution": "block:cyclic"}},
-    {"name": "nomultithread", "srun": {"hint": "nomultithread"}},
     {"name": "smt-off-6cpu", "srun": {"cpu_bind": "cores", "threads_per_core": 1, "cpus_per_task": 6}}
   ],
   "baseline": "native",
@@ -34,5 +33,5 @@
   "warmup": 3,
   "trials": 10,
   "threshold": 0.03,
-  "budget": {"max_jobs": 2, "max_gpu_hours": 8}
+  "budget": {"max_jobs": 2, "max_gpu_hours": 12}
 }

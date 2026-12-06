@@ -2,6 +2,7 @@
 
 import copy
 import importlib.util
+import itertools
 import json
 import re
 import subprocess
@@ -106,7 +107,6 @@ def test_profile_field_origins(field, value, message):
 def test_profile_refuses_defaults_the_platform_cannot_support():
     profile = copy.deepcopy(SYNTHETIC)
     profile["srun"]["cpu_bind"] = {"value": "cores", "origin": "synthetic"}
-    profile["srun"].pop("hint")
     with pytest.raises(bench.BenchError, match="task_affinity"):
         bench.validate_profile(profile)
 
@@ -140,7 +140,8 @@ def test_two_contrasting_profiles_resolve_support_deterministically():
     cases = {
         "cores": ({"cpu_bind": "cores"}, "supported", "unsupported"),
         "cores-local": ({"cpu_bind": "cores", "mem_bind": "local"}, "unverified", "unsupported"),
-        "multithread": ({"hint": "multithread"}, "unverified", "supported"),
+        "multithread": ({"hint": "multithread"}, "unverified", "unsupported"),
+        "nomultithread": ({"hint": "nomultithread"}, "supported", "unsupported"),
         "native": ({}, "supported", "supported"),
     }
     for options, nano4, synthetic in cases.values():
@@ -154,11 +155,14 @@ def test_two_contrasting_profiles_resolve_support_deterministically():
 def test_plan_is_deterministic_and_budgeted():
     first, second = plan_for(), plan_for()
     assert first["digest"] == second["digest"]
-    assert first["budget"]["gpu_hours_reserved"] == 2 * 8 * 0.5
+    assert first["budget"]["gpu_hours_reserved"] == 2 * 8 * 0.75
     assert first["allocation"]["world_size"] == 8
     steps = first["jobs"][0]
-    assert len(steps) == 3 * 7 * 4  # rounds x variants x workloads
-    # Each job runs the same steps, in a different rotated order.
+    assert len(steps) == 3 * 6 * 4  # rounds x variants x workloads
+    assert first["order"] == dict(
+        first["order"], design="williams", sequences=6, used=6, balanced=True
+    )
+    # Each job runs the same steps, in a different order.
     assert sorted(map(json.dumps, steps)) == sorted(map(json.dumps, first["jobs"][1]))
     assert steps != first["jobs"][1]
     assert "Not authorized" in first["authorization"]
@@ -202,8 +206,67 @@ def test_unsupported_variants_are_reported_not_planned():
     value["allocation"].update(gpus_per_node=0, memory=None)
     plan = plan_for(value, SYNTHETIC)
     support = {v["name"]: v["support"] for v in plan["variants"]}
-    assert support == {"native": "supported", "cores": "unsupported", "nomt": "supported"}
-    assert {s["variant"] for s in plan["jobs"][0]} == {"native", "nomt"}
+    assert support == {"native": "supported", "cores": "unsupported", "nomt": "unsupported"}
+    assert {s["variant"] for s in plan["jobs"][0]} == {"native"}
+
+
+def test_hint_needs_task_affinity():
+    profile = copy.deepcopy(SYNTHETIC)
+    profile["srun"]["hint"] = {"value": "nomultithread", "origin": "synthetic"}
+    with pytest.raises(bench.BenchError, match="task_affinity"):
+        bench.validate_profile(profile)
+
+
+def variant_orders(plan):
+    """The variant order of every (job, round), in plan order."""
+    orders = []
+    for steps in plan["jobs"]:
+        for r in range(plan["rounds"]):
+            order = []
+            for step in steps:
+                if step["round"] == r and step["variant"] not in order:
+                    order.append(step["variant"])
+            orders.append(order)
+    return orders
+
+
+@pytest.mark.parametrize("count", [2, 3, 5, 6])
+def test_variant_order_is_balanced(count):
+    """Every variant runs in every position, and after every other, equally often."""
+    sequences = bench.williams_sequences(count)
+    assert len(sequences) == (count if count % 2 == 0 else 2 * count)
+    variants = [{"name": "native", "srun": {}}] + [
+        {"name": f"v{i}", "srun": {"cpu_bind": "cores"}} for i in range(1, count)
+    ]
+    value = matrix(
+        variants=variants,
+        workloads=[{"name": "probe"}, {"name": "cpu-triad"}],
+        jobs=2,
+        rounds=len(sequences) // 2,
+    )
+    value["budget"] = {"max_jobs": 2, "max_gpu_hours": 100}
+    plan = plan_for(value)
+    assert plan["order"]["balanced"] is True
+    orders = variant_orders(plan)
+    names = [v["name"] for v in variants]
+    per_position = len(orders) // count
+    for position in range(count):
+        column = [order[position] for order in orders]
+        assert all(column.count(name) == per_position for name in names)
+    pairs = {}
+    for order in orders:
+        for before, after in itertools.pairwise(order):
+            pairs[before, after] = pairs.get((before, after), 0) + 1
+    assert len(pairs) == count * (count - 1)
+    assert len(set(pairs.values())) == 1
+    # Each variant's workloads stay together within a round.
+    first_round = [s for s in plan["jobs"][0] if s["round"] == 0]
+    assert [s["workload"] for s in first_round[:2]] == ["probe", "cpu-triad"]
+
+
+def test_unbalanced_order_is_reported():
+    plan = plan_for(matrix(jobs=1, rounds=1, budget={"max_jobs": 2, "max_gpu_hours": 100}))
+    assert plan["order"] == dict(plan["order"], sequences=6, used=1, balanced=False)
 
 
 def test_baseline_srun_matches_worker_script():
@@ -405,7 +468,7 @@ def two_rank_plan():
         warmup=0,
         trials=4,
     )
-    value["allocation"].update(gpus_per_node=2, memory="400G")
+    value["allocation"].update(gpus_per_node=2, memory="400G", time="00:30:00")
     value["budget"] = {"max_jobs": 1, "max_gpu_hours": 1}
     return plan_for(value)
 
@@ -422,6 +485,8 @@ def write_records(
     status="ok",
     rounds=(0, 1),
     job=7,
+    job_index=0,
+    workload="gpu-matmul",
 ):
     for round_index in rounds:
         for rank in range(2):
@@ -441,8 +506,9 @@ def write_records(
                 "schema": bench.RECORD_SCHEMA,
                 "plan": plan["digest"],
                 "variant": variant,
-                "workload": "gpu-matmul",
+                "workload": workload,
                 "round": round_index,
+                "job_index": job_index,
                 "layout": layout,
                 "versions": {"python": "3.14.0"},
                 "status": status,
@@ -459,7 +525,7 @@ def write_records(
                     }
                 ],
             }
-            name = f"{variant}.gpu-matmul.{round_index}.rank{rank}.json"
+            name = f"{job}.{variant}.{workload}.{round_index}.rank{rank}.json"
             (results / name).write_text(json.dumps(record))
 
 
@@ -504,6 +570,102 @@ def test_report_flags_ineffective_binding_and_missing_steps(tmp_path):
     assert variants["slower"]["steps"]["missing"] == 1
     assert variants["noisy"]["status"] == "failed"
     assert variants["broken"]["status"] == "unavailable"
+
+
+def two_job_plan(workloads=("gpu-matmul",)):
+    value = matrix(
+        variants=[
+            {"name": "native", "srun": {}},
+            {"name": "faster", "srun": {"cpu_bind": "cores"}},
+        ],
+        workloads=[
+            {"name": w, "size": 128} if w == "gpu-matmul" else {"name": w} for w in workloads
+        ],
+        jobs=2,
+        rounds=1,
+        warmup=0,
+        trials=4,
+    )
+    value["allocation"].update(gpus_per_node=2, memory="400G", time="00:30:00")
+    value["budget"] = {"max_jobs": 2, "max_gpu_hours": 2}
+    return plan_for(value)
+
+
+def test_report_counts_a_planned_job_without_records_as_missing(tmp_path):
+    plan = two_job_plan()
+    for variant, value in (("native", 100.0), ("faster", 110.0)):
+        write_records(plan, tmp_path, variant, value, rounds=(0,), job=7, job_index=0)
+    report = bench.build_report(plan, tmp_path)
+    assert report["reconciliation"]["missing_job_indexes"] == [1]
+    assert report["reconciliation"]["complete"] is False
+    for name in ("native", "faster"):
+        assert report["variants"][name]["status"] == "unreconciled"
+        assert report["variants"][name]["steps"]["missing"] == 1
+    assert report["variants"]["faster"]["summary"] == "not-comparable"
+
+
+def test_report_flags_a_job_index_run_twice_or_unindexed(tmp_path):
+    plan = two_job_plan()
+    for job, index in ((7, 0), (8, 1), (9, 1)):  # job-1.sbatch submitted twice
+        for variant in ("native", "faster"):
+            write_records(plan, tmp_path, variant, 100.0, rounds=(0,), job=job, job_index=index)
+    reconciliation = bench.build_report(plan, tmp_path)["reconciliation"]
+    assert reconciliation["duplicate_job_indexes"] == [1]
+    assert reconciliation["observed"]["1"] == [8, 9]
+    assert reconciliation["complete"] is False
+
+    other = tmp_path / "unindexed"
+    other.mkdir()
+    for job, index in ((7, 0), (8, None)):
+        for variant in ("native", "faster"):
+            write_records(plan, other, variant, 100.0, rounds=(0,), job=job, job_index=index)
+    reconciliation = bench.build_report(plan, other)["reconciliation"]
+    assert reconciliation["unindexed_job_ids"] == [8]
+    assert reconciliation["missing_job_indexes"] == [1]
+
+
+def test_report_reads_the_job_index_of_a_job_without_records(tmp_path):
+    plan = two_job_plan()
+    for job, index in ((7, 0), (8, 1)):
+        for variant in ("native", "faster"):
+            write_records(plan, tmp_path, variant, 100.0, rounds=(0,), job=job, job_index=index)
+    (tmp_path / "10").mkdir()
+    (tmp_path / "10" / "job-index").write_text("1\n")  # started, wrote nothing else
+    report = bench.build_report(plan, tmp_path)
+    assert report["reconciliation"]["duplicate_job_indexes"] == [1]
+    assert report["variants"]["native"]["steps"]["missing"] == 1
+
+
+def test_a_partly_unavailable_variant_is_not_ok(tmp_path):
+    plan = two_job_plan(workloads=("probe", "gpu-matmul"))
+    for job, index in ((7, 0), (8, 1)):
+        for variant, value in (("native", 100.0), ("faster", 120.0)):
+            write_records(
+                plan,
+                tmp_path,
+                variant,
+                value,
+                rounds=(0,),
+                job=job,
+                job_index=index,
+                workload="probe",
+            )
+            write_records(
+                plan,
+                tmp_path,
+                variant,
+                value,
+                rounds=(0,),
+                job=job,
+                job_index=index,
+                workload="gpu-matmul",
+                status="unavailable" if variant == "faster" else "ok",
+            )
+    variants = bench.build_report(plan, tmp_path)["variants"]
+    assert variants["native"]["status"] == "ok"
+    assert variants["faster"]["status"] == "unavailable"
+    assert variants["faster"]["unavailable_workloads"] == ["gpu-matmul"]
+    assert variants["faster"]["summary"] == "not-comparable"
 
 
 def test_report_refuses_records_of_another_plan(tmp_path):
@@ -572,6 +734,7 @@ def test_cli_end_to_end_with_fake_allocation(tmp_path):
                 "SLURM_NTASKS_PER_NODE": "1",
                 "SLURM_JOB_ID": "99",
                 "SLURMD_NODENAME": f"node{rank}",
+                "NEST_BENCH_JOB_INDEX": "0",
             }
             subprocess.run(
                 [
@@ -609,6 +772,8 @@ def test_cli_end_to_end_with_fake_allocation(tmp_path):
     )
     report = json.loads(report_path.read_text())
     assert report["jobs"] == [99]
+    assert report["reconciliation"]["complete"] is True
+    assert report["reconciliation"]["observed"] == {"0": [99]}
     assert report["hosts"] == ["node0", "node1"]
     for variant in ("native", "cores"):
         assert report["variants"][variant]["status"] == "ok"

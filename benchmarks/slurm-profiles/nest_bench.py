@@ -240,6 +240,9 @@ def capability_requirements(options: dict) -> dict:
     if options.get("mem_bind", "none") != "none":
         needs["task_affinity"] = True
         needs["numa_nodes_per_node"] = 1
+    if "hint" in options:
+        # Every --hint implies a CPU binding, which needs task/affinity to take effect.
+        needs["task_affinity"] = True
     if options.get("threads_per_core") == 2 or options.get("hint") == "multithread":
         needs["smt"] = True
     return needs
@@ -442,6 +445,30 @@ def _workload(value: Any, allocation: Allocation) -> dict:
     return resolved
 
 
+def williams_sequences(count: int) -> list:
+    """
+    Variant orders of a Williams design: across all sequences every variant runs in
+    every position equally often and directly follows every other variant equally
+    often, so drift within an allocation (clocks, temperature, caches, NCCL state)
+    is not confounded with one variant. `count` sequences for an even count, twice
+    as many for an odd one.
+    """
+    if count < 2:
+        return [list(range(count))]
+    first, low, high = [0], 1, count - 1
+    while len(first) < count:
+        if len(first) % 2:
+            first.append(low)
+            low += 1
+        else:
+            first.append(high)
+            high -= 1
+    rows = [[(item + shift) % count for item in first] for shift in range(count)]
+    if count % 2:
+        rows += [row[::-1] for row in rows]
+    return rows
+
+
 def build_plan(matrix: Any, profile: dict, *, harness_sha256: str) -> dict:
     """
     Resolves a matrix into a deterministic plan: variants with support status, the
@@ -561,16 +588,20 @@ def build_plan(matrix: Any, profile: dict, *, harness_sha256: str) -> dict:
         raise _fail("matrix.budget.max_gpu_hours must be a non-negative number")
 
     runnable = [v for v in variants if v["support"] != "unsupported"]
-    steps = [(v["name"], w["name"], r) for r in range(rounds) for v in runnable for w in workloads]
+    sequences = williams_sequences(len(runnable))
     order = []
     for job in range(jobs):
-        # Rotate by job and round so no variant always runs first (warm caches, thermals).
-        per_round = []
-        for r in range(rounds):
-            block = [s for s in steps if s[2] == r]
-            shift = (job * len(runnable) // max(jobs, 1) + r) % max(len(block), 1)
-            per_round.extend(block[shift:] + block[:shift])
-        order.append([{"variant": v, "workload": w, "round": r} for v, w, r in per_round])
+        # Each (job, round) takes the next variant order of the design; a variant's
+        # workloads run together in plan order.
+        order.append(
+            [
+                {"variant": runnable[i]["name"], "workload": w["name"], "round": r}
+                for r in range(rounds)
+                for i in sequences[(job * rounds + r) % len(sequences)]
+                for w in workloads
+            ]
+        )
+    used = jobs * rounds
 
     hours = slurm_seconds(allocation.time) / 3600
     gpu_hours = round(jobs * allocation.nodes * allocation.gpus_per_node * hours, 3)
@@ -615,6 +646,14 @@ def build_plan(matrix: Any, profile: dict, *, harness_sha256: str) -> dict:
         "trials": trials,
         "threshold": threshold,
         "jobs": order,
+        "order": {
+            "design": "williams",
+            "sequences": len(sequences),
+            "used": used,
+            "balanced": used % len(sequences) == 0,
+            "note": "Balanced when jobs x rounds is a multiple of the design's sequences; "
+            "otherwise some variants run in some positions more often than others.",
+        },
         "budget": {
             "jobs": jobs,
             "max_jobs": max_jobs,
@@ -690,6 +729,7 @@ def render_job(plan: dict, index: int) -> str:
             "MASTER_ADDR=\"${MASTER_ADDR%%$'\\n'*}\"",
             "export MASTER_ADDR",
             f'echo {shlex.quote(str(index))} > "$RESULTS/job-index"',
+            f"export NEST_BENCH_JOB_INDEX={index}",
         ]
     )
     if plan["profile"]["synthetic"]:
@@ -1026,6 +1066,11 @@ def _size_label(size: int) -> str:
     return f"{size}B"
 
 
+def _job_index(env: dict, plan: dict) -> int | None:
+    value = env.get("NEST_BENCH_JOB_INDEX", "")
+    return int(value) if value.isdigit() and int(value) < len(plan["jobs"]) else None
+
+
 def run_step(
     plan: dict,
     results: Path,
@@ -1049,6 +1094,7 @@ def run_step(
         "variant": variant,
         "workload": workload,
         "round": round_index,
+        "job_index": _job_index(env, plan),
         "layout": layout,
         "versions": environment_versions(),
         "status": "ok",
@@ -1189,6 +1235,44 @@ def check_layout(plan: dict, variant: dict, records: list) -> tuple[list, list]:
     return findings, warnings
 
 
+def reconcile_jobs(plan: dict, results: Path, records: list) -> dict:
+    """
+    Matches the Slurm jobs that left results against the plan's job indexes, from
+    each record's `job_index` and each job directory's `job-index` file. Complete
+    only when every planned index ran exactly once and every job has one index.
+    """
+    indexes: dict[Any, set] = {}
+    for marker in sorted(results.rglob("job-index")):
+        if marker.parent.name.isdigit():
+            text = (_read(marker) or "").strip()
+            indexes.setdefault(int(marker.parent.name), set()).add(
+                int(text) if text.isdigit() and int(text) < len(plan["jobs"]) else None
+            )
+    for record in records:
+        indexes.setdefault(record["layout"].get("job_id"), set()).add(record.get("job_index"))
+    observed: dict[str, list] = {}
+    unindexed, conflicting = [], []
+    for job, found in sorted(indexes.items(), key=lambda item: (item[0] is None, item[0])):
+        known = {index for index in found if index is not None}
+        if job is None or None in found or not known:
+            unindexed.append(job)
+        if len(known) > 1:
+            conflicting.append(job)
+        for index in known:
+            observed.setdefault(str(index), []).append(job)
+    missing = [i for i in range(len(plan["jobs"])) if str(i) not in observed]
+    duplicate = sorted(int(i) for i, jobs in observed.items() if len(jobs) > 1)
+    return {
+        "planned_jobs": len(plan["jobs"]),
+        "observed": observed,
+        "missing_job_indexes": missing,
+        "duplicate_job_indexes": duplicate,
+        "unindexed_job_ids": unindexed,
+        "conflicting_job_ids": conflicting,
+        "complete": not (missing or duplicate or unindexed or conflicting),
+    }
+
+
 def build_report(plan: dict, results: Path) -> dict:
     records = []
     for path in sorted(results.rglob("*.json")):
@@ -1201,6 +1285,7 @@ def build_report(plan: dict, results: Path) -> dict:
         if record.get("plan") != plan["digest"]:
             raise _fail(f"{path} belongs to another plan ({record.get('plan')})")
         records.append(record)
+    reconciliation = reconcile_jobs(plan, results, records)
     steps: dict[tuple, list] = {}
     for record in records:
         key = (
@@ -1224,12 +1309,6 @@ def build_report(plan: dict, results: Path) -> dict:
         merged["gpudirect_rdma"] = merged["gpudirect_rdma"] or found["gpudirect_rdma"]
 
     variants = {v["name"]: v for v in plan["variants"]}
-    expected = {
-        (v, w, r)
-        for job in plan["jobs"]
-        for item in job
-        for v, w, r in [(item["variant"], item["workload"], item["round"])]
-    }
     pooled: dict[tuple, dict[str, Any]] = {}
     entries: dict[str, Any] = {}
     for name, variant in variants.items():
@@ -1241,12 +1320,14 @@ def build_report(plan: dict, results: Path) -> dict:
             "violations": [],
             "warnings": [],
             "steps": {"complete": 0, "failed": 0, "unavailable": 0, "missing": 0},
+            "unavailable_workloads": [],
             "metrics": {},
         }
         if variant["support"] == "unsupported":
             entries[name]["status"] = "unsupported"
     seen_steps = set()
     jobs = sorted({key[0] for key in steps}, key=lambda j: (j is None, j))
+    unavailable: dict[str, set] = {}
     for (job, variant, workload, round_index), step in sorted(
         steps.items(), key=lambda item: (item[0][0] is None, item[0])
     ):
@@ -1258,6 +1339,7 @@ def build_report(plan: dict, results: Path) -> dict:
             continue
         if "unavailable" in statuses:
             entry["steps"]["unavailable"] += 1
+            unavailable.setdefault(variant, set()).add(workload)
             continue
         violations, warnings = check_layout(plan, variants[variant], step)
         where = f"job {job} {workload} round {round_index}"
@@ -1287,10 +1369,17 @@ def build_report(plan: dict, results: Path) -> dict:
                 },
             )
             slot["samples"].extend(samples)
-    for job in jobs:
-        for variant, workload, round_index in expected:
-            if (job, variant, workload, round_index) not in seen_steps:
-                entries[variant]["steps"]["missing"] += 1
+    # Every planned job index must have produced its steps under each job ID that ran
+    # it; a planned job that never ran misses all of its steps.
+    for index, planned in enumerate(plan["jobs"]):
+        job_ids = reconciliation["observed"].get(str(index)) or [None]
+        for job in job_ids:
+            for item in planned:
+                key = (job, item["variant"], item["workload"], item["round"])
+                if job is None or key not in seen_steps:
+                    entries[item["variant"]]["steps"]["missing"] += 1
+    for variant, names in unavailable.items():
+        entries[variant]["unavailable_workloads"] = sorted(names)
 
     for (variant, workload, metric_name), slot in sorted(pooled.items()):
         entries[variant]["metrics"][f"{workload}/{metric_name}"] = {
@@ -1298,19 +1387,22 @@ def build_report(plan: dict, results: Path) -> dict:
             "higher_is_better": slot["higher_is_better"],
             **summarize(slot["samples"]),
         }
-    baseline = entries[plan["baseline"]]
-    for name, entry in entries.items():
+    for entry in entries.values():
         if entry["status"] == "unsupported":
             continue
         if entry["steps"]["failed"]:
             entry["status"] = "failed"
-        elif entry["steps"]["unavailable"] and not entry["steps"]["complete"]:
+        elif not reconciliation["complete"]:
+            entry["status"] = "unreconciled"
+        elif entry["steps"]["unavailable"]:
             entry["status"] = "unavailable"
         elif entry["steps"]["missing"] or not entry["steps"]["complete"]:
             entry["status"] = "incomplete"
         elif entry["warnings"]:
             entry["status"] = "binding-not-effective"
-        if name == plan["baseline"]:
+    baseline = entries[plan["baseline"]]
+    for name, entry in entries.items():
+        if entry["status"] == "unsupported" or name == plan["baseline"]:
             continue
         for metric_name, stats in entry["metrics"].items():
             reference = baseline["metrics"].get(metric_name)
@@ -1325,6 +1417,10 @@ def build_report(plan: dict, results: Path) -> dict:
                 else {"outcome": "no-baseline"}
             )
         outcomes = {s["vs_baseline"]["outcome"] for s in entry["metrics"].values()}
+        if entry["status"] != "ok" or baseline["status"] != "ok":
+            # Partial evidence never counts as an improvement or regression.
+            entry["summary"] = "not-comparable"
+            continue
         entry["summary"] = (
             "regression"
             if "regression" in outcomes
@@ -1357,6 +1453,8 @@ def build_report(plan: dict, results: Path) -> dict:
         "baseline": plan["baseline"],
         "threshold": plan["threshold"],
         "jobs": [j for j in jobs if j is not None],
+        "reconciliation": reconciliation,
+        "order": plan["order"],
         "hosts": hosts,
         "environments": [json.loads(e) for e in environments],
         "rdma_devices_visible": rdma,
@@ -1408,6 +1506,12 @@ def main(argv: list | None = None) -> int:
             )
             if skipped:
                 print(f"Unsupported on this Platform (not planned): {', '.join(skipped)}")
+            order = result["order"]
+            if not order["balanced"]:
+                print(
+                    f"Warning: jobs x rounds = {order['used']} is not a multiple of the "
+                    f"{order['sequences']} variant orders; positions are not balanced."
+                )
         elif args.command == "run":
             _, status = run_step(
                 load_plan(args.plan), args.results, args.variant, args.workload, args.round
