@@ -149,9 +149,10 @@ The HPC backend prepares an isolated Python environment and caches it for reuse.
 
 The project's own modules are sent with each remote call automatically, from the
 nearest `pyproject.toml` above the calling code, without `.git`, virtual
-environments, caches, credentials or data files (see the
-[source packaging guide](docs/source/source-packaging.md)). Data files are not
-transferred.
+environments, caches or common credential files. Dataset and output directories
+and data, media and model files are left out by default (see the
+[source packaging guide](docs/source/source-packaging.md) for the exact rules and
+how to exclude or include more). Keep large data on the HPC filesystem.
 
 ## Remote Exceptions
 

@@ -38,8 +38,9 @@ you use dependencies.
 The HPC backend prepares an isolated Python environment and caches it for reuse.
 
 Your project's own modules are sent separately and automatically; see
-[Send your local source code](source-packaging). Data files are not transferred:
-keep them on the HPC filesystem.
+[Send your local source code](source-packaging). Dataset and output directories and
+data, media and model files are left out by default (the guide lists the rules and
+how to change them): keep data on the HPC filesystem.
 
 ## Prepare the dependency files
 

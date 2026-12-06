@@ -65,24 +65,37 @@ the project work.
 
 In a Git work tree Nest takes the files Git would track (tracked and untracked
 files that `.gitignore` does not ignore); elsewhere it takes every file under the
-root. It then always leaves out:
+root. Names are matched without regard to case. It always leaves out:
 
 | Category | Examples |
 | --- | --- |
 | Version control and environments | `.git`, `.hg`, `.venv`, `venv`, any directory with `pyvenv.cfg`, `site-packages`, `node_modules` |
 | Caches and build output | `__pycache__`, `*.pyc`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.tox`, `build`, `dist`, `*.egg-info` |
-| Credentials | `.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `.netrc`, `.pypirc`, `.git-credentials`, `credentials.json`, `.ssh`, `.aws` |
-| Data and model files | `*.pt`, `*.ckpt`, `*.safetensors`, `*.npy`, `*.h5`, `*.parquet`, `*.arrow`, `*.zip`, `*.tar.gz`, `*.db` |
+| Credentials | `.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `.netrc`, `.pypirc`, `.pgpass`, `.htpasswd`, `.git-credentials`, `credentials.json`, `client_secret*.json`, `service-account*.json`, `token.json`, `kubeconfig`, `*.tfvars`, `*.tfstate`, `*.ovpn`, `.ssh`, `.aws`, `.kube` |
+| Files named like secrets, unless they are Python source | `*secret*` (`secrets.yaml`, `.streamlit/secrets.toml`), `*credential*`, `*password*`, `*passwd*` |
 
-Keep datasets and checkpoints on the HPC filesystem and read them by path.
-Exclude anything else with `.gitignore`, or in `pyproject.toml`:
+It also leaves out data by default:
+
+| Category | Examples |
+| --- | --- |
+| Dataset, output and run directories, unless they are Python packages (hold `__init__.py`) | `data`, `datasets`, `outputs`, `checkpoints`, `logs`, `runs`, `wandb`, `mlruns`, `lightning_logs` |
+| Data and model files | `*.csv`, `*.tsv`, `*.jsonl`, `*.pkl`, `*.pickle`, `*.joblib`, `*.npy`, `*.h5`, `*.parquet`, `*.arrow`, `*.xlsx`, `*.pt`, `*.ckpt`, `*.safetensors`, `*.onnx`, `*.bin`, `*.db`, `*.log` |
+| Media and archives | `*.png`, `*.jpg`, `*.wav`, `*.mp3`, `*.mp4`, `*.zip`, `*.tar`, `*.gz` |
+
+Keep datasets and checkpoints on the HPC filesystem and read them by path. The
+lists are a safety net, not a guarantee: list anything else private in
+`.gitignore`, or in `pyproject.toml`:
 
 ```toml
 [tool.nest.source]
-exclude = ["notebooks", "outputs/*", "*.csv"]
+exclude = ["notebooks", "private/*", "*.yaml"]
+# Small data files the code needs, brought back from the data rules above.
+include = ["assets/*.png", "config/labels.csv"]
 ```
 
-Each pattern matches a relative path or any path component.
+Each pattern matches a relative path or any path component. `include` only brings
+back files that the data rules leave out; credentials, environments and caches
+are never sent, and `exclude` wins over `include`.
 
 ## Limits and errors
 
@@ -98,6 +111,11 @@ symlink that leaves it (for example `data -> /scratch/data`) is refused with
 `nest.source.SourcePackagingError`, which names the file. So are files and
 projects over a limit. Nothing is sent then; exclude the file, or pass
 `source=False`.
+
+The archive travels in the same request as the pickled arguments, and the two
+together must fit the 4 MiB message limit. A call over it raises
+`SourcePackagingError` with both sizes before anything is sent; pass large data by
+path on the HPC filesystem instead.
 
 ## Reproducibility
 

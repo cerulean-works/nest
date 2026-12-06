@@ -1191,6 +1191,49 @@ class SlurmBackend:
         )
         return int(output) if output.isdigit() else 1
 
+    def require_worker_features(
+        self, *, distributed: bool, source: bool, worker_protocol: int | None = None
+    ) -> int | None:
+        """
+        Refuses a call the deployed worker script cannot run: a distributed call
+        before [`outcome.DISTRIBUTED_PROTOCOL`], or a call with source before
+        [`outcome.SOURCE_PROTOCOL`]. The Controller calls it before an environment
+        build too, so such a call never spends a build first.
+
+        Args:
+            distributed (`bool`): The call runs ranks on several nodes.
+            source (`bool`): The call carries the caller's source archive.
+            worker_protocol (`int`, *optional*): The protocol, when the caller
+                already read it; read here otherwise (only when either feature is
+                asked for).
+
+        Returns:
+            `int` | `None`: The protocol read or given, or `None` when neither
+                feature is asked for and none was given.
+
+        Raises:
+            [`errors.WorkerProtocolError`]: If the worker predates a feature the
+                call needs; nothing was staged or submitted.
+            [`errors.InfrastructureError`]: If the script cannot be read.
+        """
+        if not (distributed or source):
+            return worker_protocol
+        protocol = worker_protocol if worker_protocol is not None else self.worker_protocol()
+        if distributed and protocol < outcome.DISTRIBUTED_PROTOCOL:
+            raise WorkerProtocolError(
+                f"The deployed worker script declares protocol {protocol}, which predates "
+                f"distributed calls (protocol {outcome.DISTRIBUTED_PROTOCOL}); update the "
+                "Platform's Nest checkout. Nothing was staged or submitted"
+            )
+        if source and protocol < outcome.SOURCE_PROTOCOL:
+            raise WorkerProtocolError(
+                f"The deployed worker script declares protocol {protocol}, which predates "
+                f"source packaging (protocol {outcome.SOURCE_PROTOCOL}); update the "
+                "Platform's Nest checkout, or call with @nest.remote(source=False) to send "
+                "no source. Nothing was staged or submitted"
+            )
+        return protocol
+
     @operation(logger, "Slurm stage_payload")
     def stage_payload(
         self, payload: bytes, execution_id: str | None = None, *, attempt: int | None = None
@@ -1365,21 +1408,9 @@ class SlurmBackend:
         execution_id = execution_id or new_execution_id()
         self.attempt_dir(execution_id, attempt)
         shape = worker_shape(gpu, cpu, nodes, self.config.shape)
-        if shape.distributed or source is not None:
-            protocol = worker_protocol if worker_protocol is not None else self.worker_protocol()
-            if shape.distributed and protocol < outcome.DISTRIBUTED_PROTOCOL:
-                raise WorkerProtocolError(
-                    f"The deployed worker script declares protocol {protocol}, which predates "
-                    f"distributed calls (protocol {outcome.DISTRIBUTED_PROTOCOL}); update the "
-                    "Platform's Nest checkout. Nothing was staged or submitted"
-                )
-            if source is not None and protocol < outcome.SOURCE_PROTOCOL:
-                raise WorkerProtocolError(
-                    f"The deployed worker script declares protocol {protocol}, which predates "
-                    f"source packaging (protocol {outcome.SOURCE_PROTOCOL}); update the "
-                    "Platform's Nest checkout, or call with @nest.remote(source=False) to send "
-                    "no source. Nothing was staged or submitted"
-                )
+        self.require_worker_features(
+            distributed=shape.distributed, source=source is not None, worker_protocol=worker_protocol
+        )
 
         # Upload the source, then the payload, into the attempt's directory
         if source is not None:

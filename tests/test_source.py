@@ -287,6 +287,95 @@ def test_invalid_project_exclusions_are_refused(tmp_path):
         package(SourceRoot(root, (".",)))
 
 
+PRIVATE_FILES = [
+    ".pgpass",
+    ".htpasswd",
+    ".streamlit/secrets.toml",
+    "secrets.yaml",
+    "deploy/Secrets.YAML",
+    "config/db_password.txt",
+    "aws_credentials.ini",
+    "service-account.json",
+    "client_secret_123.json",
+    "token.json",
+    "prod.tfvars",
+    "terraform.tfstate",
+    "kubeconfig",
+    "vpn.ovpn",
+    ".ENV",
+    "model.pkl",
+    "data/train.csv",
+    "datasets/raw/a.jsonl",
+    "outputs/run1/metrics.txt",
+    "checkpoints/epoch1.txt",
+    "wandb/run/files.txt",
+    "mlruns/0/meta.yaml",
+    "logs/train.txt",
+    "results.tsv",
+    "figure.PNG",
+    "audio.wav",
+    "bundle.tar.gz",
+]
+"""Credentials and data the review reproduced (or that are like them)."""
+
+KEPT_FILES = [
+    "helpers.py",
+    "secret_sharing.py",
+    "pkg/data/__init__.py",
+    "pkg/data/loader.py",
+    "conf/model.yaml",
+    "README.md",
+]
+"""Source that looks like the above but must still be sent."""
+
+
+@pytest.mark.parametrize("git", [False, True], ids=["plain", "git-untracked"])
+def test_credentials_and_data_are_left_out_by_default(tmp_path, git):
+    if git and shutil.which("git") is None:
+        pytest.skip("needs git")
+    root = _project(tmp_path / "proj")
+    for name in PRIVATE_FILES + KEPT_FILES:
+        _write(root / name, "x" * (1_600_000 if name == "data/train.csv" else 8))
+    _write(root / "pkg/data/table.csv", "1,2\n")
+    if git:
+        # Untracked and not ignored: `git ls-files --others` lists them all.
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    names = sorted(_members(package(SourceRoot(root, (".",))).archive))
+    assert names == sorted(["pyproject.toml", *KEPT_FILES])
+
+
+def test_include_brings_back_data_but_never_credentials(tmp_path):
+    root = _project(
+        tmp_path / "proj",
+        {
+            "assets/logo.png": "png",
+            "data/labels.csv": "a,b\n",
+            "data/big.csv": "1\n",
+            "secrets.yaml": "k: v\n",
+            ".env": "K=V\n",
+        },
+    )
+    with (root / "pyproject.toml").open("a") as f:
+        f.write(
+            "[tool.nest.source]\n"
+            'include = ["assets/*.png", "data/*.csv", "secrets.yaml", ".env"]\n'
+            'exclude = ["data/big.csv"]\n'
+        )
+    assert sorted(_members(package(SourceRoot(root, (".",))).archive)) == [
+        "assets/logo.png",
+        "data/labels.csv",
+        "pyproject.toml",
+    ]
+
+
+def test_invalid_project_includes_are_refused(tmp_path):
+    root = _project(tmp_path / "proj")
+    with (root / "pyproject.toml").open("a") as f:
+        f.write('[tool.nest.source]\ninclude = ["ok", 1]\n')
+    with pytest.raises(SourcePackagingError, match="include must be a list"):
+        package(SourceRoot(root, (".",)))
+
+
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 def test_a_git_work_tree_follows_gitignore(tmp_path):
     root = _project(
@@ -301,11 +390,11 @@ def test_a_git_work_tree_follows_gitignore(tmp_path):
 
 def test_a_symlink_that_leaves_the_root_is_refused(tmp_path):
     root = _project(tmp_path / "proj")
-    outside = _write(tmp_path / "outside" / "data.csv", "1\n")
-    (root / "data.csv").symlink_to(outside)
-    with pytest.raises(SourcePackagingError, match="data.csv is a symlink that leaves"):
+    outside = _write(tmp_path / "outside" / "shared.py", "X = 1\n")
+    (root / "shared.py").symlink_to(outside)
+    with pytest.raises(SourcePackagingError, match="shared.py is a symlink that leaves"):
         package(SourceRoot(root, (".",)))
-    (root / "data.csv").unlink()
+    (root / "shared.py").unlink()
     (root / "up").symlink_to(tmp_path / "outside", target_is_directory=True)
     with pytest.raises(SourcePackagingError, match="up is a symlink that leaves"):
         package(SourceRoot(root, (".",)))
@@ -530,6 +619,18 @@ def test_the_request_carries_the_source_unless_disabled(tmp_path, load):
     # `project=` still sends only dependency metadata, and leaves the source to discovery.
     both = client.build_request(module.f, Resources(), root, (), {})
     assert both.HasField("environment") and both.HasField("source")
+
+
+def test_a_call_over_the_message_limit_names_both_sizes(tmp_path, load, monkeypatch):
+    root = _project(tmp_path / "proj", {"helpers.py": "X = 1\n"})
+    module = load(_write(root / "job.py", "def f(data):\n    return len(data)\n"))
+    monkeypatch.setattr(client, "DEFAULT_GRPC_MAX_MESSAGE_BYTES", 64 * 1024)
+    big = os.urandom(70 * 1024)
+    with pytest.raises(SourcePackagingError, match=r"source archive \(\d+ bytes\).*source=False"):
+        client.build_request(module.f, Resources(), None, (big,), {})
+    # Without source the request is left to the transport, as before.
+    with client.source_setting(False):
+        assert client.build_request(module.f, Resources(), None, (big,), {}).payload
 
 
 def test_source_setting_is_validated():
@@ -780,6 +881,25 @@ class RegistrySourceTests(registry._Base):
         [attempt] = self.attempts()
         self.assertEqual(attempt["status"], "failed")
         self.assertFalse(any(self.hpc.base.joinpath("jobs").rglob(source.ARCHIVE_FILE)))
+
+    def test_an_older_script_is_refused_before_the_environment_build(self):
+        script = self.hpc.base / "project" / "scripts" / "worker.sbatch"
+        script.write_text(
+            script.read_text().replace(
+                f"# nest-worker-protocol: {outcome.SCRIPT_PROTOCOL}",
+                f"# nest-worker-protocol: {outcome.DISTRIBUTED_PROTOCOL}",
+            )
+        )
+        _write(self.project_root / "uv.lock", "version = 1\n")
+        request = client.build_request(self.compute, Resources(), self.project_root, (3,), {})
+        self.assertTrue(request.HasField("environment") and request.HasField("source"))
+        error = self.refused(lambda: self.stub.Execute(request, timeout=60, metadata=self.metadata()))
+        self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertIn("source packaging", error.details() or "")
+        # Neither the environment build nor the worker was submitted.
+        self.assertEqual(self.sbatch_calls(), [])
+        [attempt] = self.attempts()
+        self.assertEqual(attempt["status"], "failed")
 
     def test_an_unsafe_archive_is_refused_before_admission(self):
         request = self.request()

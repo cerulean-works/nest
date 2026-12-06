@@ -19,9 +19,12 @@ brings its own Nest.
 Packaging ([`source.package`]) takes the files Git would track (`git ls-files
 --cached --others --exclude-standard`, so `.gitignore` applies) or, outside a Git
 work tree, every file under the root, then always drops version-control and
-virtual-environment directories, caches, credentials and data/model files (see
-`EXCLUDED_DIRS`, `EXCLUDED_FILES` and `DATA_FILES`) and any pattern listed in the
-project's `[tool.nest.source] exclude`. A symlink that leaves the root is refused,
+virtual-environment directories, caches and credentials (`EXCLUDED_DIRS`,
+`EXCLUDED_FILES`, and non-Python files named like secrets, `SECRET_WORDS`), any
+pattern listed in the project's `[tool.nest.source] exclude`, and by default data:
+dataset and output directories (`DATA_DIRS`) and data, media, archive and model
+files (`DATA_FILES`), which `[tool.nest.source] include` can bring back. A symlink
+that leaves the root is refused,
 as are oversized files and archives over the limits below. The archive is a gzip
 of a deterministic tar (sorted names, no timestamps or owners, normalized modes),
 identified by `sha256:` of the uncompressed tar.
@@ -130,18 +133,104 @@ EXCLUDED_FILES = (
     "id_dsa*",
     "id_ecdsa*",
     "id_ed25519*",
+    "*.ppk",
+    "*.gpg",
+    "*.asc",
+    "*.ovpn",
     ".netrc",
     ".pypirc",
     ".npmrc",
+    ".pgpass",
+    ".htpasswd",
+    ".boto",
+    ".s3cfg",
+    ".dockercfg",
     ".git-credentials",
     "credentials.json",
+    "client_secret*.json",
+    "service-account*.json",
+    "service_account*.json",
+    "*serviceaccount*.json",
+    "token.json",
+    "*.token",
+    "kubeconfig",
+    "*.kubeconfig",
+    "*.tfvars",
+    "*.tfvars.json",
+    "*.tfstate",
+    "*.tfstate.*",
     "*.pyc",
     "*.pyo",
     ".DS_Store",
 )
-"""File names (shell patterns) never packaged: credentials, bytecode and clutter."""
+"""File names (shell patterns, matched case-insensitively) never packaged:
+credentials, bytecode and clutter."""
+
+SECRET_WORDS = ("*secret*", "*credential*", "*password*", "*passwd*")
+"""Name patterns (case-insensitive) never packaged unless the file is Python
+source: `secrets.yaml`, `.streamlit/secrets.toml`, `db_password.txt`. A module
+such as `secret_sharing.py` is still packaged, so it stays importable."""
+
+DATA_DIRS = frozenset(
+    {
+        "data",
+        "dataset",
+        "datasets",
+        "output",
+        "outputs",
+        "checkpoints",
+        "logs",
+        "runs",
+        "wandb",
+        "mlruns",
+        "lightning_logs",
+    }
+)
+"""Directory names (case-insensitive) holding datasets, outputs and run logs,
+never packaged unless the directory is a Python package (holds `__init__.py`); its
+data files are still dropped by `DATA_FILES`. `[tool.nest.source] include` brings
+files back."""
 
 DATA_FILES = (
+    "*.csv",
+    "*.tsv",
+    "*.jsonl",
+    "*.ndjson",
+    "*.pkl",
+    "*.pickle",
+    "*.joblib",
+    "*.xls",
+    "*.xlsx",
+    "*.mat",
+    "*.nc",
+    "*.avro",
+    "*.orc",
+    "*.msgpack",
+    "*.bin",
+    "*.log",
+    "*.png",
+    "*.jpg",
+    "*.jpeg",
+    "*.gif",
+    "*.bmp",
+    "*.tif",
+    "*.tiff",
+    "*.webp",
+    "*.wav",
+    "*.mp3",
+    "*.flac",
+    "*.ogg",
+    "*.m4a",
+    "*.mp4",
+    "*.avi",
+    "*.mov",
+    "*.mkv",
+    "*.webm",
+    "*.gz",
+    "*.bz2",
+    "*.xz",
+    "*.zst",
+    "*.rar",
     "*.pt",
     "*.pth",
     "*.ckpt",
@@ -165,7 +254,11 @@ DATA_FILES = (
     "*.tgz",
     "*.7z",
 )
-"""Data and model files never packaged: keep them on the HPC filesystem."""
+"""Data, media, archive and model files (case-insensitive) never packaged: keep
+them on the HPC filesystem. `[tool.nest.source] include` brings files back."""
+
+SOURCE_SUFFIXES = frozenset({".py", ".pyi"})
+"""Python source, never dropped by `SECRET_WORDS`."""
 
 _TAR_OVERHEAD = MAX_FILES * 4096 + 10240
 """Bound on tar headers and padding in an archive of `MAX_FILES` members."""
@@ -423,18 +516,35 @@ def discover(func: Callable, root: Path | None = None) -> SourceRoot | None:
 # Packaging
 
 
-def _project_excludes(root: Path) -> tuple[str, ...]:
-    """`[tool.nest.source] exclude` of the root's `pyproject.toml`."""
+@dataclass(frozen=True)
+class _Patterns:
+    """`[tool.nest.source]` of the root's `pyproject.toml`."""
+
+    exclude: tuple[str, ...] = ()
+    include: tuple[str, ...] = ()
+
+
+def _project_patterns(root: Path) -> _Patterns:
+    """`[tool.nest.source] exclude` and `include` of the root's `pyproject.toml`."""
     try:
         config = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return ()
+        return _Patterns()
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise SourcePackagingError(f"Cannot read {root / 'pyproject.toml'}: {exc}") from exc
-    patterns = config.get("tool", {}).get("nest", {}).get("source", {}).get("exclude", [])
-    if not isinstance(patterns, list) or not all(isinstance(p, str) for p in patterns):
-        raise SourcePackagingError("[tool.nest.source] exclude must be a list of strings")
-    return tuple(p.strip("/") for p in patterns if p.strip("/"))
+    table = config.get("tool", {}).get("nest", {}).get("source", {})
+    found = {}
+    for key in ("exclude", "include"):
+        patterns = table.get(key, [])
+        if not isinstance(patterns, list) or not all(isinstance(p, str) for p in patterns):
+            raise SourcePackagingError(f"[tool.nest.source] {key} must be a list of strings")
+        found[key] = tuple(p.strip("/") for p in patterns if p.strip("/"))
+    return _Patterns(**found)
+
+
+def _data_dir(directory: Path) -> bool:
+    """A dataset or output directory that is not a Python package."""
+    return directory.name.lower() in DATA_DIRS and not (directory / "__init__.py").exists()
 
 
 def _git_files(root: Path) -> list[str] | None:
@@ -486,20 +596,29 @@ def _matches(relative: str, patterns: Iterable[str]) -> bool:
     return False
 
 
-def _excluded(relative: str, root: Path, project_excludes: tuple[str, ...]) -> bool:
+def _excluded(relative: str, root: Path, patterns: _Patterns) -> bool:
     path = PurePosixPath(relative)
     name = path.name
+    lowered = name.lower()
     # A `.git` file (a worktree's pointer) is excluded like the directory.
     if _excluded_parts(path) or name in EXCLUDED_DIRS:
         return True
-    if any(fnmatchcase(name, p) for p in EXCLUDED_FILES + DATA_FILES):
+    if any(fnmatchcase(lowered, p.lower()) for p in EXCLUDED_FILES):
         return True
-    if _matches(relative, project_excludes):
+    if path.suffix.lower() not in SOURCE_SUFFIXES and any(
+        fnmatchcase(lowered, p) for p in SECRET_WORDS
+    ):
         return True
-    for parent in path.parents:
-        if parent != PurePosixPath(".") and (root / parent / "pyvenv.cfg").exists():
-            return True
-    return False
+    if _matches(relative, patterns.exclude):
+        return True
+    parents = [p for p in path.parents if p != PurePosixPath(".")]
+    if any((root / parent / "pyvenv.cfg").exists() for parent in parents):
+        return True
+    # Data is dropped by default; `include` brings it back, never credentials.
+    is_data = any(fnmatchcase(lowered, p) for p in DATA_FILES) or any(
+        _data_dir(root / parent) for parent in parents
+    )
+    return is_data and not _matches(relative, patterns.include)
 
 
 def _read_regular(path: Path, limit: int) -> tuple[bytes, int]:
@@ -531,7 +650,7 @@ def package(source: SourceRoot) -> SourcePackage:
             invalid. The message names the file and how to exclude it.
     """
     root = source.root
-    project_excludes = _project_excludes(root)
+    patterns = _project_patterns(root)
     listed = _git_files(root)
     candidates = listed if listed is not None else _walk_files(root)
     hint = (
@@ -542,7 +661,7 @@ def package(source: SourceRoot) -> SourcePackage:
     entries: list[tuple[str, bytes | None, int, str | None]] = []
     total = 0
     for relative in candidates:
-        if _excluded(relative, root, project_excludes):
+        if _excluded(relative, root, patterns):
             continue
         path = root / relative
         try:

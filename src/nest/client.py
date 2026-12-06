@@ -13,6 +13,7 @@ from . import source as nest_source
 from ._logging import current_request_id, get_logger, operation, request_context
 from .config import (
     DEFAULT_CONTROLLER_ADDRESS,
+    DEFAULT_GRPC_MAX_MESSAGE_BYTES,
     HOSTED_GRPC_ADDRESS,
     ClientConfig,
     load_client_config,
@@ -336,6 +337,17 @@ def build_request(
     archive = _source_archive(func)
     if archive is not None:
         request.source.CopyFrom(archive)
+        # The archive shares the Controller's (and gateway's) 4 MiB message limit
+        # with the arguments: say so here rather than as an opaque RESOURCE_EXHAUSTED.
+        if request.ByteSize() > DEFAULT_GRPC_MAX_MESSAGE_BYTES:
+            raise nest_source.SourcePackagingError(
+                f"The call is {request.ByteSize()} bytes with its source archive "
+                f"({len(archive.archive)} bytes) and pickled arguments "
+                f"({len(request.payload)} bytes), over the {DEFAULT_GRPC_MAX_MESSAGE_BYTES}-byte "
+                "message limit. Exclude large files from the source ([tool.nest.source] "
+                "exclude), pass large data by path on the HPC filesystem, or call with "
+                "@nest.remote(source=False). Nothing was sent"
+            )
     return request
 
 

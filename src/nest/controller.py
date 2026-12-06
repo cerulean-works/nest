@@ -698,6 +698,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         if request.HasField("environment"):
             env = request.environment
             check("the environment build")
+            # A worker that cannot run this call refuses it before the build, not after.
+            backend.require_worker_features(
+                distributed=request.nodes > 0, source=request.HasField("source")
+            )
             logger.info("Preparing Python environment")
             try:
                 env_dir = backend.prepare_environment_bytes(
@@ -1229,6 +1233,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 # Prepare Python environment
                 if request.HasField("environment"):
                     env = request.environment
+                    # Refused before the build when the worker cannot run the call.
+                    backend.require_worker_features(
+                        distributed=request.nodes > 0, source=request.HasField("source")
+                    )
                     logger.info("Preparing Python environment")
 
                     env_dir = backend.prepare_environment_bytes(
