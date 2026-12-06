@@ -28,8 +28,9 @@ import nest
 from nest import execution as execution_module
 from nest.admission import SubmissionRequest, digest
 from nest.backends.slurm import ENVIRONMENT_BUILD_TIME
-from nest.config import check_call_time, slurm_time_seconds
+from nest.config import AdmissionLimits, check_call_time, slurm_time_seconds
 from nest.controller import ExecutionService
+from nest.db._transaction import transaction
 from nest.db.executions import ResolvedOption, request_digest
 from nest.errors import ERROR_KIND_METADATA
 from nest.proto import execution_pb2
@@ -334,6 +335,27 @@ class RegistryWalltimeTests(_LimitsBase):
     def test_exactly_the_limit_is_admitted(self):
         self.assertEqual(self.call(time="60"), 42)
         self.assertIn("--time=60", self.sbatch_calls()[0]["flags"])
+
+    def test_a_project_walltime_limit_bounds_the_time_under_either_policy(self):
+        # F02c: a Project's own limit is below NEST_LIMIT_WALLTIME (one hour here)
+        # and, unlike the deployment's, is enforced under the slurm policy too.
+        with transaction(self.db, None, "test limit") as cursor:
+            cursor.execute(
+                "INSERT INTO project_usage_limits (project_id, platform_id, limit_name, value) "
+                "VALUES (%s, NULL, 'walltime_seconds', 1800)",
+                (self.project,),
+            )
+        slurm = self.limited_admission(limits=AdmissionLimits(policy="slurm"))
+        for policy, admission in (("bounded", None), ("slurm", slurm)):
+            with self.subTest(policy):
+                if admission is not None:
+                    self.stub = self.serve(admission)
+                error = self.refused(lambda: self.call(time="00:35:00"))
+                self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertIn("limit_walltime", error.details())
+                self.assert_nothing_sent()
+        self.assertEqual(self.call(time="00:30:00"), 42)
+        self.assertIn("--time=00:30:00", self.sbatch_calls()[0]["flags"])
 
     def test_invalid_time_is_refused_before_authorization(self):
         for time in ("0", "UNLIMITED", "1:2:3:4"):

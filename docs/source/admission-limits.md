@@ -294,11 +294,13 @@ Limits count what Slurm is asked to allocate, not only the counts in the RPC.
   (`INVALID_ARGUMENT`, `invalid_time`) before authorization, under either policy.
   Under `bounded`, a time above `NEST_LIMIT_WALLTIME` is refused
   (`limit_walltime`) before the execution is registered, so nothing is recorded,
-  reserved or sent to Slurm; under `slurm`, and on the legacy path
-  (`NEST_EXECUTION_REGISTRY=legacy`), the partition's and QoS's limits decide. This
+  reserved or sent to Slurm. A Project's *Wall time per job* limit or a Platform
+  ceiling ([F02c](#project-usage-limits-and-platform-ceilings-f02c)) lowers that
+  bound the same way, under either policy. Under `slurm`, `NEST_LIMIT_WALLTIME`
+  itself is not enforced; on the legacy path (`NEST_EXECUTION_REGISTRY=legacy`)
+  Nest sets no ceiling at all, and the partition's and QoS's limits decide. This
   is how a pilot runs long work without trusted batch scripts: the call's whole
-  allocation, time included, stays known to admission. A per-Project walltime
-  ceiling is F02c's.
+  allocation, time included, stays known to admission.
 
   `NEST_LIMIT_WALLTIME` is therefore the longest job **any user** can choose, not
   only the bound of the operator's own default. Its default is one day. Set it to
