@@ -55,6 +55,10 @@ class Action(StrEnum):
     """See the Project's eligible HPC Platforms and its default Platform."""
     PLATFORM_DEFAULT_SET = "project.platform.default.set"
     """Choose or clear the Project's default Platform among its eligible ones."""
+    LIMITS_READ = "project.limits.read"
+    """See the Project's usage limits, the Platform ceilings and its current use (F02c)."""
+    LIMITS_UPDATE = "project.limits.update"
+    """Set or clear the Project's own usage limits, up to the Platform ceilings (F02c)."""
 
 
 READ_ACTIONS = frozenset(
@@ -64,6 +68,7 @@ READ_ACTIONS = frozenset(
         Action.RUN_READ,
         Action.ARTIFACT_READ,
         Action.PLATFORM_READ,
+        Action.LIMITS_READ,
     }
 )
 """Actions every role, including `viewer`, may take."""
@@ -80,6 +85,7 @@ CLI_ACTION_SCOPES: dict[Action, frozenset[str]] = {
     Action.ARTIFACT_READ: frozenset({"jobs:run"}),
     Action.ARTIFACT_READ_SENSITIVE: frozenset({"jobs:run"}),
     Action.PLATFORM_READ: frozenset({"projects:read", "jobs:run"}),
+    Action.LIMITS_READ: frozenset({"projects:read", "jobs:run"}),
 }
 """Which CLI scopes allow each action; a CLI session needs any one of them. An
 action missing here, such as every change to a Project or its members, needs a
@@ -197,6 +203,8 @@ def decide(
     | See eligible Platforms and the default Platform | yes | yes | yes | yes |
     | Change settings, read audit history | yes | yes | no | no |
     | Choose the default among eligible Platforms | yes | yes | no | no |
+    | See the Project's usage limits and current use | yes | yes | yes | yes |
+    | Set or clear the Project's usage limits | yes | yes | no | no |
     | Invite or add `admin`, `member`, `viewer` | yes | yes | no | no |
     | List, resend, revoke invitations and Invite Links | yes | yes | no | no |
     | Change a non-Owner's role among those | yes | yes | no | no |
@@ -236,6 +244,7 @@ def decide(
         Action.PROJECT_AUDIT_READ,
         Action.INVITATION_MANAGE,
         Action.PLATFORM_DEFAULT_SET,
+        Action.LIMITS_UPDATE,
     ):
         return ALLOW if role in managers else _deny("role")
     if action in (Action.PROJECT_DELETE, Action.PROJECT_TRANSFER):

@@ -1,4 +1,4 @@
--- 0025: executions owned by a service principal (D10).
+-- 0026: executions owned by a service principal (D10).
 --
 -- Applied migrations are immutable: never edit this file. Change the schema by
 -- adding the next numbered file (see "Database migrations" in the docs).

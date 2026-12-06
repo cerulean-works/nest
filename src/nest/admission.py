@@ -79,9 +79,16 @@ while the attempt is live and released only when it reaches a final state:
 `cancelled`. A timeout, a lost RPC or a restart never releases it, and neither does
 `unknown`. [`admission.RegistryAdmission.settle`] polls Slurm for live attempts
 nobody is waiting on, so a finished job's reservation is released even when no
-client asks for its status. Under `NEST_ADMISSION_POLICY=slurm` the compute quotas
-are left to Slurm, while the per-minute rate, build slots, batch-script policy and
-the reservation itself are kept.
+client asks for its status. Under `NEST_ADMISSION_POLICY=slurm` the deployment's
+compute quotas are left to Slurm, while the per-minute rate, build slots,
+batch-script policy and the reservation itself are kept.
+
+Project usage limits (F02c): the CPU, GPU, node, walltime and per-Project limits
+checked in that transaction are the effective ones: the smallest of the limit the
+Project's Owners and Admins set, the Platform's ceiling a platform administrator
+set, and the deployment's `NEST_LIMIT_*` (see [`db.limits.effective_limits`]).
+Limits stored in the database are enforced under either admission policy. A
+refusal names the limit's source in its audit details (`limit_source`).
 """
 
 from __future__ import annotations
@@ -339,12 +346,24 @@ class AdmissionRefusedError(Exception):
 
 
 _PER_REQUEST_LIMITS = frozenset(
-    {"cpu_per_request", "gpu_per_request", "walltime", "walltime_unbounded"}
+    {"cpu_per_request", "gpu_per_request", "nodes_per_request", "walltime", "walltime_unbounded"}
 )
 
 
 def _limit_refusal(exc: AdmissionLimitError) -> AdmissionRefusedError:
-    """A refusal for an admission limit: per-request bounds are the caller's to fix."""
+    """
+    A refusal for an admission limit: per-request bounds are the caller's to fix.
+    Its details name the limit's source (`deployment`, `project` or
+    `platform_ceiling`, F02c) and, for a per-Project limit, its scope.
+    """
+    details: dict[str, Any] = {
+        "limit": exc.limit,
+        "current": exc.current,
+        "requested": exc.requested,
+        "limit_source": exc.source,
+    }
+    if exc.scope is not None:
+        details["limit_scope"] = exc.scope
     return AdmissionRefusedError(
         f"limit_{exc.reason}",
         str(exc),
@@ -353,7 +372,7 @@ def _limit_refusal(exc: AdmissionLimitError) -> AdmissionRefusedError:
             if exc.reason in _PER_REQUEST_LIMITS
             else grpc.StatusCode.RESOURCE_EXHAUSTED
         ),
-        {"limit": exc.limit, "current": exc.current, "requested": exc.requested},
+        details,
     )
 
 

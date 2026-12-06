@@ -318,7 +318,7 @@ repository of their own, so such tokens must not be able to fill the database.
 no existing row, and creates no principal, so nothing changes until an operator
 creates one and sets `NEST_WORKLOAD_OIDC_AUDIENCE`.
 
-D10 adds `0025_service_principal_executions`. It lets an Execution, its
+D10 adds `0026_service_principal_executions`. It lets an Execution, its
 reservation and a cancellation name a service principal instead of a User, with
 exactly one owner per Execution, and adds the database check on service
 attempts. Every existing row names a User and is unchanged.
