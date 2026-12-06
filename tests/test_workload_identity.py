@@ -1050,7 +1050,8 @@ class ServiceAuthorizationTests(_Base):
             self.assertEqual(event.session_id, caller.session_id)
             self.assertEqual(event.details["principal_type"], "service")
 
-    def test_execution_capabilities_never_give_hpc_authority(self):
+    def test_execution_capabilities_hold_only_where_granted(self):
+        """D10: run.* is checked like any capability, per Project and Platform."""
         self.store.grant(
             self.principal.id,
             self.project,
@@ -1061,9 +1062,12 @@ class ServiceAuthorizationTests(_Base):
         access = ServiceAccess(self.db, self.audit)
         caller = self.caller()
         for capability in ("run.submit", "run.read", "run.cancel"):
-            with self.subTest(capability), self.assertRaises(ServiceDeniedError) as caught:
+            with self.subTest(capability):
                 access.require(caller, capability, self.project, platform_id=self.platform_id)
-            self.assertEqual(caught.exception.reason, HPC_AUTHORITY_REASON)
+                for project, platform in ((self.other, self.platform_id), (self.project, None)):
+                    with self.assertRaises(ServiceDeniedError) as caught:
+                        access.require(caller, capability, project, platform_id=platform)
+                    self.assertEqual(caught.exception.reason, "not_found")
 
     def test_a_service_principal_is_no_project_member(self):
         principal = Principal(self.principal.id, "cli", frozenset({"jobs:run", "projects:read"}))
@@ -1156,9 +1160,14 @@ class GrpcTests(_Base):
             ),
         }
 
-    def test_every_execution_rpc_refuses_a_service_principal(self):
+    def test_raw_job_rpcs_and_off_registry_execute_refuse_a_service_principal(self):
+        """Granted run.* still never reaches SubmitJob, raw job RPCs, or an Execute
+        served off the Execution Registry (here the local executor); D10 runs a
+        principal's Executions only through registry admission."""
         token = self.exchange().token
-        for rpc, call in self.calls(token).items():
+        calls = self.calls(token)
+        del calls["ListEligibleProjects"]
+        for rpc, call in calls.items():
             with self.subTest(rpc), self.assertRaises(grpc.RpcError) as caught:
                 call()
             error: Any = caught.exception
@@ -1174,7 +1183,7 @@ class GrpcTests(_Base):
             for e in self.events(name)
             if e.reason == HPC_AUTHORITY_REASON
         ]
-        self.assertEqual(len(denied), 5)
+        self.assertEqual(len(denied), 4)
         for event in denied:
             self.assertIsNone(event.actor_user_id)
             self.assertEqual(event.project_id, self.project)

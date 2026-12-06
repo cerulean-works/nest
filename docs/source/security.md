@@ -39,6 +39,17 @@ one server-side, deny-by-default policy on the Projects API and the gRPC executi
 service alike. They grant no HPC authority: Run actions also need the Provider's
 permission, which no Project role or Platform Admin role implies.
 
+A CI service principal (see [CI workload identity](workload-identity)) is never a
+Project member. It may run Executions only where an explicit `run.submit` grant on
+the Project and the served Platform is in force, read and cancel only its own
+Executions with `run.read` and `run.cancel`, and always runs as the Controller's
+Mode A account with the Project's mapped Slurm account: never Mode B, a person's
+HPC binding or a fallback account. Grants are read on every request and checked
+again, with the session, trust policy and principal locked, in the transaction
+that records each attempt; the database refuses a service attempt without one.
+`SubmitJob`, `GetJobStatus`, `CancelJob` and every User API refuse service
+sessions.
+
 ## Authenticated execution
 
 `NEST_CONTROLLER_AUTH=session`, the default when `NEST_DATABASE_URL` is set, makes

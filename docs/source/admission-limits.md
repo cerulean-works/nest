@@ -31,6 +31,11 @@ Full GPU-hour accounting and showback are F02b (M3).
 | `NEST_LIMIT_ENVIRONMENT_BUILDS` | 2 | environment builds one Controller runs at once | `RESOURCE_EXHAUSTED` (`limit_environment_builds`) |
 | `NEST_LIMIT_BATCH_SCRIPTS` | `trusted` | how `SubmitJob` batch scripts are admitted; see [Batch scripts](#batch-scripts) | `FAILED_PRECONDITION` (`limit_batch_scripts_unbounded`) with `refuse` |
 
+A CI service principal's Executions (see [CI workload identity](workload-identity))
+count against `NEST_LIMIT_ACTIVE_PER_USER` and `NEST_LIMIT_SUBMISSIONS_PER_MINUTE`
+for that principal on its own, apart from every User's, and against the Project,
+Platform, CPU and GPU limits together with everyone else's.
+
 Every limit is a positive bound of at most 1,000,000 (`NEST_LIMIT_WALLTIME` is a
 bounded Slurm time); none can be switched off one at a time, and an invalid value
 stops the Controller at start with every problem listed. A live attempt is one

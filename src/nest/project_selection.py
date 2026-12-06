@@ -393,6 +393,8 @@ def select_project(
     """
     if config.project_id is not None:
         return ProjectChoice(config.project_id, "NEST_PROJECT_ID")
+    if config.service_identity and config.auth_url is not None and token is not None:
+        return _select_service_project(config, channel, token)
     if config.auth_url is None or token is None or user_id is None:
         return None
     try:
@@ -450,6 +452,39 @@ def select_project(
             file=out,
         )
     return ProjectChoice(chosen.id, "chosen")
+
+
+def _select_service_project(
+    config: ClientConfig, channel: grpc.Channel, token: str
+) -> ProjectChoice | None:
+    """
+    The Project of a CI service session (D10) without `NEST_PROJECT_ID`: the only
+    Project its grants let it run in on this Controller. Nothing is prompted, saved
+    or read from the preferences file, since a service principal is not a User.
+    """
+    try:
+        projects = list_eligible(channel, token, timeout=min(LIST_TIMEOUT, config.rpc_timeout))
+    except ProjectSelectionError:
+        logger.info("The Controller cannot list Projects; sending none")
+        return None
+    if projects is None:
+        return None
+    if len(projects) == 1:
+        return ProjectChoice(projects[0].id, "only eligible")
+    if not projects:
+        raise ProjectSelectionError(
+            "This service principal has no grant to run on this Controller's HPC "
+            "Platform. An operator grants `run.submit` to it with "
+            "`nest-db service-principal grant`. Nothing was run.",
+            "none_eligible",
+        )
+    listed = "\n".join(f"  {describe(p)}" for p in projects[:_MAX_LISTED])
+    raise ProjectSelectionError(
+        "This service principal may run in several Nest Projects. Set NEST_PROJECT_ID "
+        "in the workflow to the one this job runs in. Nothing was run.\n" + listed,
+        "ambiguous",
+        tuple(p.id for p in projects),
+    )
 
 
 def forget_refused(config: ClientConfig, user_id: UUID | str | None, choice: ProjectChoice) -> bool:

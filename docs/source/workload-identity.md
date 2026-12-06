@@ -7,16 +7,18 @@ workflow run it is with a short-lived GitHub OIDC token, and the Controller's au
 listener exchanges that token for a **service session**. A service session is an
 opaque bearer token that lasts minutes and can't be refreshed.
 
-This is B09. It sets up machine identity only:
+B09 sets up the machine identity. D10 lets a granted service principal run
+Executions on Slurm (see [Run CI Executions on Slurm](#run-ci-executions-on-slurm)):
 
-- **Service principals get no HPC authority.** Every gRPC execution RPC (`Execute`,
-  `SubmitJob`, `GetJobStatus`, `CancelJob`, `ListEligibleProjects`) refuses a
-  service session with `PERMISSION_DENIED` and `nest-error-kind:
-  noninteractive_auth_unavailable`. No grant, Project, Platform, mode or other
-  metadata changes that, and nothing reaches the HPC Platform. Running CI jobs
-  needs a platform-authorized noninteractive HPC credential and per-execution
-  routing. Those are later work (D09/D10) and are never replaced by the
-  Controller's credentials or a person's.
+- **Only what a grant allows, only in Mode A.** A service principal with
+  `run.submit` on a Project and the Controller's Platform may call `Execute` and
+  `SubmitExecution` for that Project. With `run.read` it may read its own
+  Executions (`GetExecution`, `GetExecutionResult`), and with `run.cancel` cancel
+  them (`CancelExecution`). Each Run uses the Controller's Mode A access and the
+  Project's mapped Slurm account, never a person's HPC identity, Mode B, or a
+  fallback to another account. `SubmitJob`, `GetJobStatus` and `CancelJob` still
+  refuse every service session with `PERMISSION_DENIED` and `nest-error-kind:
+  noninteractive_auth_unavailable`.
 - **Human sign-in is unchanged.** Google, browser and CLI sessions, Project roles
   and Mode A work exactly as before. A service token is never accepted as a
   browser or CLI session, and a User's token is never accepted as a service
@@ -142,7 +144,11 @@ then enable the exchange and use it from GitHub Actions.
 | `GET /api/workload/projects` | Projects where the principal holds `project.read`, with its grants. |
 | `GET /api/workload/projects/<id>` | One of them. Any other Project is `404`, so a principal can't probe for Projects. |
 | Any other `/api/...` route | `403` with `reason: service_principal`. No User API (Projects, invitations, Console, administration) accepts a service session. |
-| Any gRPC execution RPC | `PERMISSION_DENIED`, `noninteractive_auth_unavailable`. |
+| `Execute`, `SubmitExecution` | With `run.submit` on the Project and this Controller's Platform, through the Execution Registry only. See [Run CI Executions on Slurm](#run-ci-executions-on-slurm). |
+| `GetExecution`, `GetExecutionResult` | Its own Executions, with `run.read`. |
+| `CancelExecution` | Its own Executions, with `run.cancel`. |
+| `ListEligibleProjects` | Projects where it holds `run.submit` on this Platform, the Provider accepts the Project and a mapped Mode A account resolves. The role is `service`. |
+| `SubmitJob`, `GetJobStatus`, `CancelJob` | `PERMISSION_DENIED`, `noninteractive_auth_unavailable`, whatever is granted. |
 
 A service principal is never a Project member and has no Project, Organization or
 platform role. It can do only what a grant in force allows. A grant is in force
@@ -150,11 +156,111 @@ when it is active, on a live Project, and for a Platform capability, on an activ
 Platform still granted to that Project. Grants are read on every request, never
 cached.
 
-| Capability | Scope | Effect in B09 |
+| Capability | Scope | Effect |
 | --- | --- | --- |
 | `project.read` | Project | Read the Project's name and the principal's grants. |
 | `platform.read` | Project and Platform | Recorded; shown with the grant. |
-| `run.read`, `run.submit`, `run.cancel` | Project and Platform | Recorded only, for D09/D10. Every HPC-bound call is refused whatever is granted. |
+| `run.submit` | Project and Platform | Submit Executions in the Project on that Platform (D10). |
+| `run.read` | Project and Platform | Read the status and result of the principal's own Executions there. |
+| `run.cancel` | Project and Platform | Cancel the principal's own Executions there. |
+
+## Run CI Executions on Slurm
+
+A service principal runs Executions much as a member does with `jobs:run`, with
+these differences (D10):
+
+- **Grants decide, on every request.** `run.submit` is checked when the call
+  arrives and again in the database transaction that records the attempt, which
+  also locks the principal, its trust policy, its session and the grant. Revoking
+  the grant, the trust policy, the session or the principal, an expired session,
+  a deleted Project, a deactivated Platform or a Platform withdrawn from the
+  Project refuses the next call. A revocation that races an admission waits for
+  that attempt to commit, then refuses every later one. The database also refuses
+  a service attempt that isn't `controller_owned` or whose grant isn't in force,
+  whatever wrote it.
+- **Its own Executions only.** A principal reads and cancels only the Executions
+  it submitted, in Projects and on the Platform where it still holds `run.read` or
+  `run.cancel`. Another principal's or a User's Execution is `NOT_FOUND`, the same
+  answer as for an ID that doesn't exist. Project Owners and Admins may read a
+  principal's Executions in their Project, like any member's. Nobody but the
+  principal may cancel them.
+- **Mode A, the mapped account, nothing else.** The Run uses the Controller's
+  Mode A access to the served Platform and the Project's default mapped Slurm
+  account. Naming another account, another Platform, `user_owned` authority or a
+  batch script is refused. Nothing falls back to Mode B, to a person's binding,
+  or to another account. The Controller needs the Execution Registry
+  (`NEST_EXECUTOR=slurm`); a Controller without it refuses service Executions.
+- **Attributed to the principal.** The Execution, its reservation and any
+  cancellation name the service principal (`owner_service_principal_id`,
+  `cancel_requested_by_service_principal_id`), never a User. Audit events
+  (`run.submit`, `run.read`, `run.cancel`, `execution.admit`, `execution.cancel`)
+  leave `actor_user_id` empty, name the service session in `session_id`, and carry
+  `principal_type: service` and `service_principal_id` in `details`.
+- **Admission limits count per principal.** The per-owner limits
+  (`NEST_LIMIT_ACTIVE_PER_USER` and the per-minute submission limit) count each principal's
+  Executions on their own, apart from every User's. A pipeline's Runs never use a
+  person's allowance, and a person's never block a pipeline. The Project and
+  Platform limits count everyone's Runs together, principals included.
+
+### From GitHub Actions
+
+The SDK authenticates as the principal when the job sets either
+`NEST_SERVICE_TOKEN` (a service session an earlier step exchanged) or
+`NEST_SERVICE_PRINCIPAL_ID` with `NEST_WORKLOAD_AUDIENCE`. With the second, the SDK
+requests the job's GitHub OIDC token itself and exchanges it in memory. Either way
+it needs `NEST_AUTH_URL` (or `NEST_PROFILE=hosted`): the token is sent only to the
+Controller that origin pairs with, never written to a file and never logged. The
+browser is never opened. Without `NEST_PROJECT_ID`, the SDK uses the only Project
+the principal may run in, and refuses when there are none or several. It doesn't
+read or save Project preferences.
+
+```yaml
+name: nest
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+  id-token: write   # the job's only credential: no secret is stored
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    env:
+      NEST_AUTH_URL: https://auth.nest.example.org
+      NEST_CONTROLLER_ADDRESS: grpc.nest.example.org:443
+      NEST_CONTROLLER_TLS: "true"
+      NEST_SERVICE_PRINCIPAL_ID: 00000000-0000-0000-0000-000000000000  # not a secret
+      NEST_WORKLOAD_AUDIENCE: https://auth.nest.example.org/workload
+      NEST_PROJECT_ID: 11111111-1111-1111-1111-111111111111
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run python train.py   # calls a @nest.remote function
+```
+
+Grant the principal what the pipeline needs, on the Platform the Controller
+serves:
+
+```bash
+nest-db service-principal grant nest-ci --project-id "$PROJECT_ID" \
+    --platform nano --capabilities run.submit,run.read,run.cancel \
+    --operator ops --reason "CI training runs"
+```
+
+### Residual risks
+
+- Whoever controls the trusted workflow file controls the principal's Runs, and
+  those Runs execute as the Controller's Mode A HPC account. Protect the branch,
+  review the workflow, and grant only the Projects the pipeline needs.
+- A session stays valid until it expires (`NEST_WORKLOAD_TOKEN_TTL`, default 10
+  minutes) unless revoked. A leaked token can submit within its grants until
+  then. Revoke the session, policy or principal to stop it at once.
+- A principal's Executions that are already running keep running after a
+  revocation, which stops new submissions, reads and cancels. No Project role
+  may cancel them, so an operator stops them with `scancel` if needed.
+- Per-principal limits mean several principals in one Project can together
+  exceed what one User could run. The Project and Platform limits still bound
+  the total.
 
 ## Revoke and audit
 
@@ -189,6 +295,13 @@ repository of their own, so such tokens must not be able to fill the database.
 `nest-db upgrade` applies `0020_service_principals`. It only adds tables, changes
 no existing row, and creates no principal, so nothing changes until an operator
 creates one and sets `NEST_WORKLOAD_OIDC_AUDIENCE`.
+
+D10 adds `0025_service_principal_executions`. It lets an Execution, its
+reservation and a cancellation name a service principal instead of a User, with
+exactly one owner per Execution, and adds the database check on service
+attempts. Every existing row names a User and is unchanged. Nothing runs as a
+principal until an operator grants it `run.submit`; revoke those grants to stop
+CI Executions without a rollback.
 
 - **Turn the exchange off** by unsetting `NEST_WORKLOAD_OIDC_AUDIENCE` and
   redeploying. `/auth/workload/token` then answers `404` and every service token

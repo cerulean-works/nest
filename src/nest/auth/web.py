@@ -2155,8 +2155,11 @@ def _service_project_json(project_id: UUID, project: Project | None, grants: lis
             }
             for grant in grants
         ],
-        # Execution capabilities are recorded, never exercised: see ServiceAccess.
-        "hpc_authority": False,
+        # Whether a grant here carries an execution capability (D10). The
+        # Controller still checks each call against the grants in force then.
+        "hpc_authority": any(
+            capability.startswith("run.") for grant in grants for capability in grant.capabilities
+        ),
     }
 
 
