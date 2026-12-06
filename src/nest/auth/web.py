@@ -1528,6 +1528,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._not_allowed("GET")
             return
         grants = access.grants(caller)
+        exchange = self.app.workload
+        executes = exchange is not None and exchange.config.service_execution
         if len(parts) == 1:
             # Grants in force now, read once; a Project is listed only with project.read.
             readable = dict.fromkeys(
@@ -1538,6 +1540,7 @@ class _Handler(BaseHTTPRequestHandler):
                     pid,
                     self.app.projects.store.get_project(pid),
                     [g for g in grants if g.project_id == pid],
+                    executes=executes,
                 )
                 for pid in readable
             ]
@@ -1559,7 +1562,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         items = [g for g in grants if g.project_id == project_id]
         access.record(caller, "project.read", "succeeded", project_id=project_id)
-        self._json(HTTPStatus.OK, _service_project_json(project_id, project, items))
+        self._json(
+            HTTPStatus.OK, _service_project_json(project_id, project, items, executes=executes)
+        )
 
     def _cli_logout(self, payload: dict):
         session_id = None
@@ -2142,8 +2147,14 @@ _UNAVAILABLE = {
 """What the invitation page says for each [`db.InvitationUnavailableError`] reason."""
 
 
-def _service_project_json(project_id: UUID, project: Project | None, grants: list) -> dict:
-    """A granted Project as a service principal sees it: no members, no roles."""
+def _service_project_json(
+    project_id: UUID, project: Project | None, grants: list, *, executes: bool
+) -> dict:
+    """
+    A granted Project as a service principal sees it: no members, no roles.
+    `executes` says whether this deployment honours `run.*` grants at all
+    (`NEST_SERVICE_EXECUTION=enabled`).
+    """
     return {
         "id": str(project_id),
         "name": project.name if project else None,
@@ -2155,9 +2166,11 @@ def _service_project_json(project_id: UUID, project: Project | None, grants: lis
             }
             for grant in grants
         ],
-        # Whether a grant here carries an execution capability (D10). The
-        # Controller still checks each call against the grants in force then.
-        "hpc_authority": any(
+        # Whether a grant here carries an execution capability that this
+        # deployment honours (D10). The Controller still checks each call against
+        # the grants in force then.
+        "hpc_authority": executes
+        and any(
             capability.startswith("run.") for grant in grants for capability in grant.capabilities
         ),
     }

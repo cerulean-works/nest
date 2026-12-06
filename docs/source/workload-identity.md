@@ -10,6 +10,9 @@ opaque bearer token that lasts minutes and can't be refreshed.
 B09 sets up the machine identity. D10 lets a granted service principal run
 Executions on Slurm (see [Run CI Executions on Slurm](#run-ci-executions-on-slurm)):
 
+- **Off until the operator turns it on.** A Controller honours `run.*` grants
+  only with `NEST_SERVICE_EXECUTION=enabled`. Without it, every execution RPC
+  refuses a service session as in B09, whatever was granted.
 - **Only what a grant allows, only in Mode A.** A service principal with
   `run.submit` on a Project and the Controller's Platform may call `Execute` and
   `SubmitExecution` for that Project. With `run.read` it may read its own
@@ -169,6 +172,17 @@ cached.
 A service principal runs Executions much as a member does with `jobs:run`, with
 these differences (D10):
 
+- **The operator opts in per Controller.** Set `NEST_SERVICE_EXECUTION=enabled`
+  on the Controller that serves the Platform, next to `NEST_WORKLOAD_OIDC_AUDIENCE`.
+  It defaults to `disabled`. B09 accepted `run.*` grants as "recorded only", so a
+  grant may predate this feature. Review the grants first (see
+  [Upgrade and rollback](#upgrade-and-rollback)). While it is off, `Execute`,
+  `SubmitExecution`, `GetExecution`, `GetExecutionResult`, `CancelExecution` and
+  `ListEligibleProjects` all refuse a service session with `PERMISSION_DENIED`
+  and `noninteractive_auth_unavailable`, recorded in the audit log, and
+  `hpc_authority` in `/api/workload/projects` is `false`. The Compose files don't
+  forward this setting, so turning it on takes an explicit change to the
+  Controller's environment.
 - **Grants decide, on every request.** `run.submit` is checked when the call
   arrives and again in the database transaction that records the attempt, which
   also locks the principal, its trust policy, its session and the grant. Revoking
@@ -192,10 +206,13 @@ these differences (D10):
   (`NEST_EXECUTOR=slurm`); a Controller without it refuses service Executions.
 - **Attributed to the principal.** The Execution, its reservation and any
   cancellation name the service principal (`owner_service_principal_id`,
-  `cancel_requested_by_service_principal_id`), never a User. Audit events
-  (`run.submit`, `run.read`, `run.cancel`, `execution.admit`, `execution.cancel`)
-  leave `actor_user_id` empty, name the service session in `session_id`, and carry
-  `principal_type: service` and `service_principal_id` in `details`.
+  `cancel_requested_by_service_principal_id`), never a User. Audit events leave
+  `actor_user_id` empty, name the service session in `session_id`, and carry
+  `principal_type: service` and `service_principal_id` in `details`. Allowed
+  submissions (`run.submit`, `execution.admit`) and cancellations (`run.cancel`,
+  `execution.cancel`) are recorded, as is every refusal, including refused reads
+  (`run.read`). Allowed reads of an Execution's state or result
+  (`GetExecution`, `GetExecutionResult`) are not, as for a User's.
 - **Admission limits count per principal.** The per-owner limits
   (`NEST_LIMIT_ACTIVE_PER_USER` and the per-minute submission limit) count each principal's
   Executions on their own, apart from every User's. A pipeline's Runs never use a
@@ -239,7 +256,7 @@ jobs:
 ```
 
 Grant the principal what the pipeline needs, on the Platform the Controller
-serves:
+serves, and set `NEST_SERVICE_EXECUTION=enabled` on that Controller:
 
 ```bash
 nest-db service-principal grant nest-ci --project-id "$PROJECT_ID" \
@@ -255,6 +272,9 @@ nest-db service-principal grant nest-ci --project-id "$PROJECT_ID" \
 - A session stays valid until it expires (`NEST_WORKLOAD_TOKEN_TTL`, default 10
   minutes) unless revoked. A leaked token can submit within its grants until
   then. Revoke the session, policy or principal to stop it at once.
+- Allowed Execution reads aren't audited. If a session leaks, the log shows what
+  it submitted and cancelled, and every refused call, but not which of its own
+  Executions' states or results it read before it expired or was revoked.
 - A principal's Executions that are already running keep running after a
   revocation, which stops new submissions, reads and cancels. No Project role
   may cancel them, so an operator stops them with `scancel` if needed.
@@ -282,8 +302,10 @@ refuses changes that don't name an operator.
 The security audit log records each principal, policy and grant change
 (`service_principal.*`, `workload_policy.*`, `service_grant.*`), each session
 issued and revoked (`service_session.*`), each refused exchange of a token from a
-trusted repository (`workload.exchange`, with the failed checks by name), and each
-decision on a service session's request. These records leave `actor_user_id`
+trusted repository (`workload.exchange`, with the failed checks by name), each
+refused request of a service session, each allowed submission, cancellation and
+Project listing or read. Allowed Execution reads (`run.read`: `GetExecution`,
+`GetExecutionResult`) aren't recorded, as for Users. These records leave `actor_user_id`
 empty, because no User acted. They name the service session in `session_id` and
 the principal in `details`. Tokens and claim values are never recorded. A
 token that fails verification, or whose repository no policy of the principal
@@ -299,9 +321,27 @@ creates one and sets `NEST_WORKLOAD_OIDC_AUDIENCE`.
 D10 adds `0025_service_principal_executions`. It lets an Execution, its
 reservation and a cancellation name a service principal instead of a User, with
 exactly one owner per Execution, and adds the database check on service
-attempts. Every existing row names a User and is unchanged. Nothing runs as a
-principal until an operator grants it `run.submit`; revoke those grants to stop
-CI Executions without a rollback.
+attempts. Every existing row names a User and is unchanged.
+
+Upgrading alone runs nothing as a principal. B09 already accepted `run.submit`,
+`run.read` and `run.cancel` grants and documented them as "recorded only", so a
+database may hold such grants from before D10. They give no HPC authority until
+an operator sets `NEST_SERVICE_EXECUTION=enabled` on the Controller. Before you
+enable it, list the active grants that carry a `run.*` capability, and revoke any
+that weren't meant as Mode A authority on that Platform:
+
+```sql
+SELECT g.id, p.name AS principal, g.project_id, g.platform_id, g.capabilities,
+       g.created_at
+FROM service_principal_grants g
+JOIN service_principals p ON p.id = g.service_principal_id
+WHERE g.status = 'active' AND p.revoked_at IS NULL
+  AND g.capabilities && ARRAY['run.submit', 'run.read', 'run.cancel']::text[]
+ORDER BY g.created_at;
+```
+
+To stop CI Executions without a rollback, set `NEST_SERVICE_EXECUTION=disabled`
+(or unset it) and redeploy, or revoke the grants.
 
 - **Turn the exchange off** by unsetting `NEST_WORKLOAD_OIDC_AUDIENCE` and
   redeploying. `/auth/workload/token` then answers `404` and every service token

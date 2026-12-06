@@ -40,8 +40,10 @@ service alike. They grant no HPC authority: Run actions also need the Provider's
 permission, which no Project role or Platform Admin role implies.
 
 A CI service principal (see [CI workload identity](workload-identity)) is never a
-Project member. It may run Executions only where an explicit `run.submit` grant on
-the Project and the served Platform is in force, read and cancel only its own
+Project member. It may run Executions only on a Controller where the operator set
+`NEST_SERVICE_EXECUTION=enabled` (off by default, so `run.*` grants recorded under
+B09 give no authority until then), and only where an explicit `run.submit` grant on
+the Project and the served Platform is in force. It may read and cancel only its own
 Executions with `run.read` and `run.cancel`, and always runs as the Controller's
 Mode A account with the Project's mapped Slurm account: never Mode B, a person's
 HPC binding or a fallback account. Grants are read on every request and checked

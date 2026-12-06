@@ -318,6 +318,10 @@ class ExecutionAccess:
         workload (`bool`): Whether CI workload identity is enabled
             (`NEST_WORKLOAD_OIDC_AUDIENCE`). Without it, every service token is
             refused as unauthenticated, as though it never existed.
+        service_execution (`bool`): Whether service principals' `run.*` grants
+            are honoured (`NEST_SERVICE_EXECUTION=enabled`, D10). Without it, every
+            RPC refuses an authenticated service session with
+            `noninteractive_auth_unavailable`, whatever was granted.
     """
 
     def __init__(
@@ -329,7 +333,9 @@ class ExecutionAccess:
         platform_id: UUID | None = None,
         audit: AuditLog | None = None,
         workload: bool = False,
+        service_execution: bool = False,
     ):
+        self.service_execution = workload and service_execution
         self.audit = audit or AuditLog(database)
         self.authorizer = Authorizer(database, providers, self.audit)
         self.platforms = PlatformCatalog(database, self.audit)

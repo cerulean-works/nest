@@ -491,10 +491,19 @@ GOOGLE_SETTINGS = (
 """Google sign-in settings, read by [`config.load_controller_config`] when any of the
 `NEST_GOOGLE_*` settings is set."""
 
-WORKLOAD_SETTINGS = ("NEST_WORKLOAD_OIDC_AUDIENCE", "NEST_WORKLOAD_TOKEN_TTL")
-"""CI workload identity settings (B09), read by [`config.load_controller_config`].
+WORKLOAD_SETTINGS = (
+    "NEST_WORKLOAD_OIDC_AUDIENCE",
+    "NEST_WORKLOAD_TOKEN_TTL",
+    "NEST_SERVICE_EXECUTION",
+)
+"""CI workload identity settings (B09, D10), read by [`config.load_controller_config`].
 `NEST_WORKLOAD_OIDC_AUDIENCE` enables the exchange; it needs Google sign-in (the
-auth listener), the database and `NEST_CONTROLLER_AUTH=session`."""
+auth listener), the database and `NEST_CONTROLLER_AUTH=session`.
+`NEST_SERVICE_EXECUTION=enabled` additionally lets granted service principals run
+CI Executions (D10); it is off by default."""
+
+SERVICE_EXECUTION_MODES = ("disabled", "enabled")
+"""Values of `NEST_SERVICE_EXECUTION`; `disabled` is the default."""
 
 DEFAULT_WORKLOAD_TOKEN_TTL = 600.0
 """Seconds a service session lasts by default: ten minutes."""
@@ -1125,14 +1134,24 @@ class WorkloadIdentityConfig:
             this deployment, such as its auth URL.
         token_ttl (`float`): `NEST_WORKLOAD_TOKEN_TTL`: seconds a service session
             lasts, 60 to 3600. It is never refreshed.
+        service_execution (`bool`): `NEST_SERVICE_EXECUTION=enabled`: whether a
+            service principal's `run.*` grants are honoured on this Controller (D10).
+            Off by default, so grants recorded before an operator opts in (B09 took
+            `run.*` as "recorded only") give no HPC authority; every execution RPC
+            then refuses a service session with `noninteractive_auth_unavailable`.
     """
 
     audience: str
     token_ttl: float = DEFAULT_WORKLOAD_TOKEN_TTL
+    service_execution: bool = False
 
     def summary(self) -> dict[str, object]:
         """Returns a log-safe description; nothing here is secret."""
-        return {"audience": self.audience, "token_ttl": self.token_ttl}
+        return {
+            "audience": self.audience,
+            "token_ttl": self.token_ttl,
+            "service_execution": self.service_execution,
+        }
 
 
 DEFAULT_GRPC_MAX_WORKERS = 4
@@ -3190,7 +3209,8 @@ def _workload(
     auth: str,
 ) -> WorkloadIdentityConfig | None:
     """
-    Reads `NEST_WORKLOAD_OIDC_AUDIENCE` and `NEST_WORKLOAD_TOKEN_TTL` (B09).
+    Reads `NEST_WORKLOAD_OIDC_AUDIENCE`, `NEST_WORKLOAD_TOKEN_TTL` (B09) and
+    `NEST_SERVICE_EXECUTION` (D10).
 
     The exchange is served by the auth listener, stores principals and sessions in
     the database, and is meaningless without session authentication, so each is
@@ -3200,7 +3220,12 @@ def _workload(
     if audience is None:
         if reader.get("NEST_WORKLOAD_TOKEN_TTL"):
             reader.fail("NEST_WORKLOAD_TOKEN_TTL needs NEST_WORKLOAD_OIDC_AUDIENCE")
+        if reader.get("NEST_SERVICE_EXECUTION"):
+            reader.fail("NEST_SERVICE_EXECUTION needs NEST_WORKLOAD_OIDC_AUDIENCE")
         return None
+    service_execution = (
+        reader.choice("NEST_SERVICE_EXECUTION", SERVICE_EXECUTION_MODES, "disabled") == "enabled"
+    )
     before = len(reader.problems)
     if not re.fullmatch(r"[\x21-\x7e]{1,255}", audience):
         reader.fail("NEST_WORKLOAD_OIDC_AUDIENCE must be 1 to 255 printable ASCII characters")
@@ -3221,7 +3246,9 @@ def _workload(
         reader.fail("NEST_WORKLOAD_OIDC_AUDIENCE needs NEST_CONTROLLER_AUTH=session")
     if len(reader.problems) > before:
         return None
-    return WorkloadIdentityConfig(audience=audience, token_ttl=ttl)
+    return WorkloadIdentityConfig(
+        audience=audience, token_ttl=ttl, service_execution=service_execution
+    )
 
 
 def _provider_approvals(reader: _Reader, auth: str) -> str:

@@ -10,7 +10,9 @@ are deliberately separate from the human Project matrix ([`authz.decide`]):
   live Project, and for a Platform capability, on an active Platform still granted
   to that Project. Nothing is cached, so a revoked grant, principal, trust policy
   or session is refused from the next request.
-- Execution (D10) is narrow. With `run.submit` on a Project and the Controller's
+- Execution (D10) is narrow, and off unless the operator sets
+  `NEST_SERVICE_EXECUTION=enabled` (grants recorded under B09 confer nothing
+  before that). With `run.submit` on a Project and the Controller's
   served Platform, a principal may submit registry-backed executions (`Execute`,
   `SubmitExecution`) to that Project, run only as the Controller's Mode A identity
   (`controller_owned`) with the Project's mapped Slurm account: never Mode B,

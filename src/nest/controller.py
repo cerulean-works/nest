@@ -360,7 +360,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         Returns the caller, or `None` when authentication is off. Aborts with
         `UNAUTHENTICATED` when no accepted Nest session was presented. A service
         principal is returned only for [`authz.SERVICE_EXECUTION_RPCS`] (D10),
-        rate-limited like a User; every other RPC refuses it.
+        and only when the operator enabled service execution
+        (`NEST_SERVICE_EXECUTION=enabled`), rate-limited like a User; every other
+        RPC refuses it.
         """
         if self.access is None:
             return None
@@ -377,7 +379,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             )
             raise AssertionError("context.abort raises") from None
         except ServicePrincipalCall as call:
-            if rpc not in SERVICE_EXECUTION_RPCS:
+            if rpc not in SERVICE_EXECUTION_RPCS or not access.service_execution:
                 self._refuse_service(context, access, call.caller, rpc)
             if self.guard is not None:
                 self.guard.allow_user(context, f"service:{call.caller.service_principal_id}")
@@ -416,7 +418,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 grpc.StatusCode.PERMISSION_DENIED,
                 f"Service principals cannot call {rpc} on this Controller: only "
                 "registry-backed Execute, SubmitExecution, GetExecution, GetExecutionResult, "
-                "CancelExecution and ListEligibleProjects are available to CI workloads "
+                "CancelExecution and ListEligibleProjects are available to CI workloads, "
+                "and only where the operator enabled service execution "
                 f"[{HPC_AUTHORITY_REASON}]",
             )
         raise AssertionError("context.abort raises")
@@ -2150,6 +2153,7 @@ def build_access(config: ControllerConfig, database: Database | None) -> Executi
         provider_id=provider_id,
         platform_id=platform_id,
         workload=config.workload is not None,
+        service_execution=config.workload is not None and config.workload.service_execution,
     )
 
 

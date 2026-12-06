@@ -70,7 +70,8 @@ class _ServiceBase(_Limited):
         self.svc, self.svc_session = issued.token, issued.session.id
 
     def serve(self, admission, backend=None):
-        # The Controller accepts service sessions only with the exchange enabled.
+        # The Controller accepts service sessions only with the exchange enabled,
+        # and honours run.* grants only with the operator's opt-in.
         self.access = ExecutionAccess(
             self.db,
             AllowedProjects([str(self.project), str(self.other)]),
@@ -78,6 +79,7 @@ class _ServiceBase(_Limited):
             platform_id=self.platform_id,
             audit=self.audit,
             workload=True,
+            service_execution=True,
         )
         return super().serve(admission, backend)
 
