@@ -50,7 +50,6 @@ from nest.authz import (
 from nest.config import AdmissionLimits, load_controller_config
 from nest.db import PlatformNotFoundError, SessionStore, hash_token, load_migrations, upgrade
 from nest.db._transaction import transaction
-from nest.db.projects import ProjectNotFoundError
 from nest.db.limits import (
     LIMIT_NAMES,
     AboveCeilingError,
@@ -59,6 +58,7 @@ from nest.db.limits import (
     ProjectLimit,
     effective_limits,
 )
+from nest.db.projects import ProjectNotFoundError
 
 ROLES = ("owner", "admin", "member", "viewer")
 
@@ -170,9 +170,7 @@ class ServiceTests(_ServiceBase):
         first, _, third, last = events
         self.assertEqual(first[3], session)
         self.assertEqual(first[4], self.lab)
-        self.assertEqual(
-            first[6], {"limit": "gpu_per_project", "new_value": 8, "version": 1}
-        )
+        self.assertEqual(first[6], {"limit": "gpu_per_project", "new_value": 8, "version": 1})
         self.assertEqual(
             third[6], {"limit": "gpu_per_project", "old_value": 8, "new_value": 6, "version": 2}
         )
@@ -448,7 +446,10 @@ class SchemaTests(_ServiceBase):
             (None, "walltime_seconds", 100_000_001),
             (None, "gpu_hours_per_period", 1),
         ):
-            with self.subTest(name=name, value=value), self.assertRaises(psycopg.errors.CheckViolation):
+            with (
+                self.subTest(name=name, value=value),
+                self.assertRaises(psycopg.errors.CheckViolation),
+            ):
                 self.conn.execute(insert, (self.lab, platform, name, value))
         self.conn.execute(insert, (self.lab, None, "walltime_seconds", 100_000_000))
         self.conn.execute(insert, (self.lab, None, "gpu_per_project", 3))
@@ -485,9 +486,7 @@ class MigrationTests(PostgresTestCase):
         with connect(url) as conn:
             applied = [m.label for m in upgrade(conn, migrations[:head])]
             self.assertEqual(applied[-1], "0024_user_deletion")
-            conn.execute(
-                "INSERT INTO users (display_name) VALUES ('keeper') RETURNING id"
-            )
+            conn.execute("INSERT INTO users (display_name) VALUES ('keeper') RETURNING id")
             self.assertIsNone(
                 conn.execute("SELECT to_regclass('project_usage_limits')").fetchone()[0]
             )
@@ -803,9 +802,7 @@ class AdmissionTests(_LimitsBase):
             thread.join()
         admitted = [o for o in outcomes if isinstance(o, int)]
         self.assertEqual(len(admitted), 3)
-        self.assertEqual(
-            outcomes.count(grpc.StatusCode.RESOURCE_EXHAUSTED), len(tokens) - 3
-        )
+        self.assertEqual(outcomes.count(grpc.StatusCode.RESOURCE_EXHAUSTED), len(tokens) - 3)
         self.assertEqual(sum(r["gpu"] for r in self.held()), 3)
 
     def test_a_limit_being_changed_is_waited_for(self):
