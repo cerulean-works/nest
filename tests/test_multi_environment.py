@@ -347,6 +347,9 @@ class TemplateTests(unittest.TestCase):
                     before = flat[max(0, match.start() - 60) : match.start()]
                     self.assertRegex(before, r"(?i)never", before)
         self.assertIn("Main's only live gRPC route", docs)
+        # Decision 5 is settled: the live route file is kept, not removed.
+        self.assertNotIn("staging route file is removed", " ".join(docs.split()))
+        self.assertNotIn("staging route until the maintainer decides", " ".join(docs.split()))
         self.assertIn("restore the backed-up `nest-grpc.yml`", docs)
 
     def test_identities_differ(self):
