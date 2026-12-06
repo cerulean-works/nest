@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 import sys
+import unittest
 from pathlib import Path
 
 import pytest
@@ -14,8 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 BENCH = ROOT / "benchmarks" / "slurm-profiles"
 HARNESS = BENCH / "nest_bench.py"
 
+# Inside the Controller image only tests/ is present, and it runs them with unittest.
 if not HARNESS.is_file():
-    pytest.skip("requires the repository's benchmarks/", allow_module_level=True)
+    raise unittest.SkipTest("requires the repository's benchmarks/")
 
 spec = importlib.util.spec_from_file_location("nest_bench", HARNESS)
 assert spec is not None and spec.loader is not None
