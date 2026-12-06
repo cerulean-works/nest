@@ -36,7 +36,8 @@ the submitter's session and membership still allow it, takes the `nest.admission
 advisory lock, counts the reservations held by live attempts, and records the new
 attempt's reservation, all in the transaction that records the attempt. A
 reservation is held while its attempt is live and released only by the attempt
-reaching a final state (see migration 0018).
+reaching a final state (see migration 0018). Under `NEST_ADMISSION_POLICY=slurm`
+the compute quotas are not checked, but the reservation is recorded and held alike.
 """
 
 from __future__ import annotations
@@ -53,7 +54,7 @@ from psycopg.types.json import Jsonb
 
 from .._logging import get_logger
 from ..backends.slurm import new_execution_id
-from ..config import AdmissionLimits
+from ..config import COMPUTE_QUOTAS, AdmissionLimits
 from ._transaction import as_uuid, transaction
 from .connection import Database
 from .hpc_access import AuthorityPin, effective_policy
@@ -245,12 +246,16 @@ _SUBMIT_ROLES = ["owner", "admin", "member"]
 
 def check_request_limits(limits: AdmissionLimits, reservation: Reservation) -> None:
     """
-    Checks the per-request bounds of `limits` that need no database.
+    Checks the per-request bounds of `limits` that need no database. Under
+    `NEST_ADMISSION_POLICY=slurm` these are compute quotas Nest does not enforce:
+    Slurm's partition and QoS limits decide, so nothing is checked.
 
     Raises:
         [`db.AdmissionLimitError`]: If one is exceeded, or the walltime is
             unknown, which cannot be bounded.
     """
+    if not limits.compute_quotas:
+        return
     if reservation.cpu > limits.cpu_per_request:
         raise AdmissionLimitError(
             "cpu_per_request",
@@ -283,6 +288,13 @@ def check_request_limits(limits: AdmissionLimits, reservation: Reservation) -> N
             reservation.walltime_seconds,
             f"The time limit may be at most {limits.walltime_seconds} seconds per submission",
         )
+
+
+def _storable_walltime(seconds: int | None) -> int | None:
+    """The walltime as the reservation records it: positive and within an `integer`."""
+    if seconds is None or not 0 < seconds <= MAX_RESERVED_WALLTIME:
+        return None
+    return seconds
 
 
 def _check_submitter(cursor: Any, submitter: Submitter, project_id: UUID) -> None:
@@ -345,6 +357,11 @@ def _check_submitter(cursor: Any, submitter: Submitter, project_id: UUID) -> Non
 
 _ADMISSION_LOCK = "SELECT pg_advisory_xact_lock(hashtextextended('nest.admission', 0))"
 
+MAX_RESERVED_WALLTIME = 2**31 - 1
+"""Longest walltime, in seconds, `execution_reservations.walltime_seconds` (an
+`integer`) can hold. A longer one can only pass admission under
+`NEST_ADMISSION_POLICY=slurm`, where Slurm decides; it is recorded as unknown."""
+
 
 def _reserve(
     cursor: Any,
@@ -357,6 +374,10 @@ def _reserve(
     """
     Counts held reservations under the admission lock and records this attempt's,
     or raises [`db.AdmissionLimitError`] (rolling the attempt back).
+
+    Under `NEST_ADMISSION_POLICY=slurm` only the limits outside
+    [`config.COMPUTE_QUOTAS`] (the per-minute submission rate) are checked; the
+    reservation is recorded all the same, with the policy in its `limits`.
     """
     check_request_limits(limits, reservation)
     cursor.execute(_ADMISSION_LOCK)
@@ -414,6 +435,8 @@ def _reserve(
         ),
     )
     for reason, limit, current, requested, what in checks:
+        if not limits.compute_quotas and reason in COMPUTE_QUOTAS:
+            continue
         if requested and current + requested > limit:
             window = " in the last minute" if reason == "submissions_per_minute" else ""
             raise AdmissionLimitError(
@@ -435,7 +458,7 @@ def _reserve(
             platform_id,
             reservation.cpu,
             reservation.gpu,
-            reservation.walltime_seconds,
+            _storable_walltime(reservation.walltime_seconds),
             reservation.bounded,
             _jsonb(limits.summary()),
         ),

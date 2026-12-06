@@ -1099,6 +1099,32 @@ DEFAULT_LIMIT_WALLTIME = "1-00:00:00"
 DEFAULT_LIMIT_SUBMISSIONS_PER_MINUTE = 30
 DEFAULT_LIMIT_ENVIRONMENT_BUILDS = 2
 BATCH_SCRIPT_MODES = ("trusted", "refuse")
+ADMISSION_POLICIES = ("bounded", "slurm")
+"""`NEST_ADMISSION_POLICY`: whether Nest enforces its own compute quotas (`bounded`)
+or leaves compute allocation to Slurm's associations, QoS and partitions (`slurm`)."""
+COMPUTE_QUOTAS = (
+    "active_per_user",
+    "active_per_project",
+    "active_per_platform",
+    "cpu_per_request",
+    "gpu_per_request",
+    "cpu_per_project",
+    "gpu_per_project",
+    "walltime_seconds",
+)
+"""The Nest compute quotas `NEST_ADMISSION_POLICY=slurm` does not enforce. The other
+limits (`submissions_per_minute`, `environment_builds`, `batch_scripts`) protect the
+Controller and apply under either policy."""
+COMPUTE_QUOTA_SETTINGS = (
+    "NEST_LIMIT_ACTIVE_PER_USER",
+    "NEST_LIMIT_ACTIVE_PER_PROJECT",
+    "NEST_LIMIT_ACTIVE_PER_PLATFORM",
+    "NEST_LIMIT_CPU_PER_REQUEST",
+    "NEST_LIMIT_GPU_PER_REQUEST",
+    "NEST_LIMIT_CPU_PER_PROJECT",
+    "NEST_LIMIT_GPU_PER_PROJECT",
+    "NEST_LIMIT_WALLTIME",
+)
 
 PUBLIC_GATEWAY_IDLE_TIMEOUT = 1200.0
 """Seconds the public gateway (`deploy/public-grpc/envoy.yaml`, `stream_idle_timeout`)
@@ -1198,9 +1224,16 @@ class AdmissionLimits:
     Server-enforced trusted-pilot admission limits (F02a), checked by the Execution
     Registry in the transaction that records each attempt. See *Admission limits*.
 
-    Every limit is a positive bound; none can be turned off.
+    Every limit is a positive bound. Under `policy="slurm"` the compute quotas
+    ([`config.COMPUTE_QUOTAS`]) are not enforced; the rest still are.
 
     Attributes:
+        policy (`str`): `NEST_ADMISSION_POLICY`. `bounded` (the default) enforces
+            every limit below. `slurm` leaves compute allocation to Slurm's
+            associations, QoS and partition limits: it skips the active-attempt,
+            per-request and per-Project CPU/GPU quotas, and still enforces
+            `submissions_per_minute`, `environment_builds` and `batch_scripts`,
+            and still records every attempt's reservation. Trusted deployments only.
         active_per_user, active_per_project, active_per_platform (`int`):
             `NEST_LIMIT_ACTIVE_PER_USER`, `_PER_PROJECT`, `_PER_PLATFORM`: live
             attempts (submitting, submitted, running or unknown) at once.
@@ -1235,6 +1268,7 @@ class AdmissionLimits:
     submissions_per_minute: int = DEFAULT_LIMIT_SUBMISSIONS_PER_MINUTE
     environment_builds: int = DEFAULT_LIMIT_ENVIRONMENT_BUILDS
     batch_scripts: str = "trusted"
+    policy: str = "bounded"
 
     def __post_init__(self) -> None:
         for name, value in self.bounds().items():
@@ -1242,9 +1276,22 @@ class AdmissionLimits:
                 raise ValueError(f"Admission limit {name} must be a positive bound, got {value!r}")
         if self.batch_scripts not in BATCH_SCRIPT_MODES:
             raise ValueError(f"batch_scripts must be one of {', '.join(BATCH_SCRIPT_MODES)}")
+        if self.policy not in ADMISSION_POLICIES:
+            raise ValueError(f"policy must be one of {', '.join(ADMISSION_POLICIES)}")
+
+    @property
+    def compute_quotas(self) -> bool:
+        """Whether Nest enforces its compute quotas (`policy="bounded"`)."""
+        return self.policy == "bounded"
 
     def summary(self) -> dict[str, object]:
-        return {**self.bounds(), "batch_scripts": self.batch_scripts}
+        """The policy and the limits it enforces, for the start and audit records."""
+        enforced = {
+            name: value
+            for name, value in self.bounds().items()
+            if self.compute_quotas or name not in COMPUTE_QUOTAS
+        }
+        return {"policy": self.policy, **enforced, "batch_scripts": self.batch_scripts}
 
     def bounds(self) -> dict[str, int]:
         """The numeric limits by name."""
@@ -2647,7 +2694,7 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
     execution_authorities = _execution_authorities(reader, execution_registry)
     legacy_workers = reader.choice("NEST_LEGACY_WORKERS", LEGACY_WORKER_POLICIES, "refuse")
     rpc = _rpc_policy(reader, bind, auth, executor)
-    limits = _admission_limits(reader)
+    limits = _admission_limits(reader, execution_registry)
     public_pilot = reader.boolean("NEST_PUBLIC_PILOT")
     if public_pilot and not reader.problems:
         _check_public_pilot(
@@ -3163,6 +3210,7 @@ PUBLIC_PILOT_REQUIREMENTS = (
     "NEST_EXECUTOR=slurm",
     "NEST_EXECUTION_REGISTRY=required",
     "NEST_LIMIT_BATCH_SCRIPTS=refuse",
+    "NEST_ADMISSION_POLICY=bounded (Nest compute quotas)",
     "NEST_GRPC_ALLOWED_PEERS set to the gateway's private network (no default route)",
     "NEST_GRPC_TRUSTED_PROXIES set, inside NEST_GRPC_ALLOWED_PEERS",
     "NEST_GRPC_RATE_LIMIT_PER_PEER and NEST_GRPC_RATE_LIMIT_PER_USER above 0",
@@ -3221,6 +3269,11 @@ def _check_public_pilot(
         reader.fail(f"{prefix} NEST_EXECUTION_REGISTRY=required (registry-backed admission)")
     if limits.batch_scripts != "refuse":
         reader.fail(f"{prefix} NEST_LIMIT_BATCH_SCRIPTS=refuse")
+    if limits.policy != "bounded":
+        reader.fail(
+            f"{prefix} NEST_ADMISSION_POLICY=bounded: the public pilot's H09 contract relies "
+            "on Nest compute quotas until a Slurm-authoritative hosted policy is approved"
+        )
     if not rpc.allowed_peers:
         reader.fail(f"{prefix} NEST_GRPC_ALLOWED_PEERS (the gateway's private network)")
     elif any(network.prefixlen == 0 for network in rpc.allowed_peers):
@@ -3255,8 +3308,27 @@ def _check_public_pilot(
         )
 
 
-def _admission_limits(reader: _Reader) -> AdmissionLimits:
-    """Reads the `NEST_LIMIT_*` admission limits (F02a); every one is a positive bound."""
+def _admission_limits(reader: _Reader, execution_registry: str) -> AdmissionLimits:
+    """
+    Reads `NEST_ADMISSION_POLICY` and the `NEST_LIMIT_*` admission limits (F02a);
+    every limit is a positive bound.
+
+    `NEST_ADMISSION_POLICY=slurm` needs the Execution Registry, which still records
+    every reservation, and refuses an explicit compute quota it would not enforce.
+    """
+    policy = reader.choice("NEST_ADMISSION_POLICY", ADMISSION_POLICIES, "bounded")
+    if policy == "slurm":
+        if execution_registry != "required":
+            reader.fail(
+                "NEST_ADMISSION_POLICY=slurm requires NEST_EXECUTION_REGISTRY=required: "
+                "admission, reservations and reconciliation stay registry-backed"
+            )
+        for name in COMPUTE_QUOTA_SETTINGS:
+            if reader.get(name) is not None:
+                reader.fail(
+                    f"{name} is a Nest compute quota, which NEST_ADMISSION_POLICY=slurm does "
+                    "not enforce; unset it, or use NEST_ADMISSION_POLICY=bounded"
+                )
     walltime_raw = reader.get("NEST_LIMIT_WALLTIME") or DEFAULT_LIMIT_WALLTIME
     walltime = slurm_time_seconds(walltime_raw)
     if walltime is None or walltime <= 0:
@@ -3295,6 +3367,7 @@ def _admission_limits(reader: _Reader) -> AdmissionLimits:
             reader, "NEST_LIMIT_ENVIRONMENT_BUILDS", DEFAULT_LIMIT_ENVIRONMENT_BUILDS
         ),
         batch_scripts=reader.choice("NEST_LIMIT_BATCH_SCRIPTS", BATCH_SCRIPT_MODES, "trusted"),
+        policy=policy,
     )
 
 

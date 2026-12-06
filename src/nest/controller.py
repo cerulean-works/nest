@@ -2062,6 +2062,15 @@ def build_admission(
         platform_id,
         config.platform.ssh_mode,
     )
+    if not config.limits.compute_quotas:
+        logger.warning(
+            "NEST_ADMISSION_POLICY=slurm: Nest enforces no compute quotas (active Runs, "
+            "per-request or per-Project CPUs, GPUs and walltime); Slurm associations, QoS "
+            "and partition limits of account(s) on %r decide. Submission rate, build slots, "
+            "batch-script policy, authorization and reservations still apply. Trusted "
+            "deployments only",
+            config.platform.id,
+        )
     if config.platform.ssh_mode == "B":
         logger.warning(
             "Platform %r uses legacy transport Mode B (Controller-managed key SSH), which "
@@ -2157,6 +2166,7 @@ def record_start(config: ControllerConfig, database: Database | None) -> None:
             "grpc_max_message_bytes": config.rpc.max_message_bytes,
             "local_execution": config.rpc.local_execution,
             "admission_limits": config.limits.summary(),
+            "admission_policy": config.limits.policy,
             "public_pilot": config.public_pilot,
         },
     )

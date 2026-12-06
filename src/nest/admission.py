@@ -67,7 +67,9 @@ while the attempt is live and released only when it reaches a final state:
 `cancelled`. A timeout, a lost RPC or a restart never releases it, and neither does
 `unknown`. [`admission.RegistryAdmission.settle`] polls Slurm for live attempts
 nobody is waiting on, so a finished job's reservation is released even when no
-client asks for its status.
+client asks for its status. Under `NEST_ADMISSION_POLICY=slurm` the compute quotas
+are left to Slurm, while the per-minute rate, build slots, batch-script policy and
+the reservation itself are kept.
 """
 
 from __future__ import annotations
@@ -853,7 +855,10 @@ class RegistryAdmission:
             "gpu": reservation.gpu,
             "walltime_seconds": reservation.walltime_seconds,
             "reserved": self.limits is not None,
-            "quota_enforced": self.limits is not None and reservation.bounded,
+            "admission_policy": self.limits.policy if self.limits is not None else None,
+            "quota_enforced": self.limits is not None
+            and self.limits.compute_quotas
+            and reservation.bounded,
         }
         logger.info(
             "Submission admitted " + " ".join(f"{key}=%s" for key in details),
@@ -892,8 +897,11 @@ class RegistryAdmission:
         GPU is allocated even for a CPU-only call). With an environment, a build may
         run first with its own allocation, so the larger of the two is reserved.
         `SubmitJob`: only what was requested, marked not bounded.
+
+        A time of `0` is Slurm's "no time limit", so it is no walltime (`None`),
+        like `UNLIMITED`.
         """
-        walltime = slurm_time_seconds(time_limit) if time_limit else None
+        walltime = (slurm_time_seconds(time_limit) or None) if time_limit else None
         if request.kind == "batch":
             return Reservation(
                 cpu=request.cpu, gpu=request.gpu, walltime_seconds=walltime, bounded=False

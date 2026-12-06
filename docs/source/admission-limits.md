@@ -26,14 +26,121 @@ Full GPU-hour accounting and showback are F02b (M3).
 | `NEST_LIMIT_SUBMISSIONS_PER_MINUTE` | 30 | new attempts by one User in any 60 s, finished or not | `RESOURCE_EXHAUSTED` (`limit_submissions_per_minute`) |
 | `NEST_LIMIT_CPU_PER_REQUEST` | 128 | `cpu` of one request | `FAILED_PRECONDITION` (`limit_cpu_per_request`) |
 | `NEST_LIMIT_GPU_PER_REQUEST` | 8 | `gpu` of one request | `FAILED_PRECONDITION` (`limit_gpu_per_request`) |
-| `NEST_LIMIT_WALLTIME` | `1-00:00:00` | the `--time` of one request (or the Platform default) | `FAILED_PRECONDITION` (`limit_walltime`; `limit_walltime_unbounded` for `UNLIMITED` or no time) |
+| `NEST_LIMIT_WALLTIME` | `1-00:00:00` | the `--time` of one request (or the Platform default) | `FAILED_PRECONDITION` (`limit_walltime`; `limit_walltime_unbounded` for `UNLIMITED`, `0` or no time) |
 | `NEST_LIMIT_ENVIRONMENT_BUILDS` | 2 | environment builds one Controller runs at once | `RESOURCE_EXHAUSTED` (`limit_environment_builds`) |
 | `NEST_LIMIT_BATCH_SCRIPTS` | `trusted` | how `SubmitJob` batch scripts are admitted; see [Batch scripts](#batch-scripts) | `FAILED_PRECONDITION` (`limit_batch_scripts_unbounded`) with `refuse` |
 
 Every limit is a positive bound of at most 1,000,000 (`NEST_LIMIT_WALLTIME` is a
-bounded Slurm time); none can be switched off, and an invalid value stops the
-Controller at start with every problem listed. A live attempt is one that is
-`submitting`, `submitted`, `running` or `unknown`.
+bounded Slurm time); none can be switched off one at a time, and an invalid value
+stops the Controller at start with every problem listed. A live attempt is one
+that is `submitting`, `submitted`, `running` or `unknown`. These are the limits of
+the default policy, `NEST_ADMISSION_POLICY=bounded`; see
+[Slurm-authoritative admission](#slurm-authoritative-admission) for the
+alternative.
+
+## Slurm-authoritative admission
+
+Nest runs work on existing HPC infrastructure; it is not a second scheduler.
+`NEST_ADMISSION_POLICY` chooses who caps compute:
+
+| `NEST_ADMISSION_POLICY` | Compute quotas | Who decides how much may run |
+| --- | --- | --- |
+| `bounded` (default) | Nest enforces every `NEST_LIMIT_*` above | Nest, and then Slurm |
+| `slurm` | Nest enforces none of its compute quotas | Slurm associations, QoS, partition limits, scheduling and fairshare |
+
+Under `slurm`, Nest does **not** refuse an otherwise authorized submission for
+`NEST_LIMIT_ACTIVE_PER_USER`, `_PER_PROJECT`, `_PER_PLATFORM`,
+`NEST_LIMIT_CPU_PER_REQUEST`, `NEST_LIMIT_GPU_PER_REQUEST`,
+`NEST_LIMIT_CPU_PER_PROJECT`, `NEST_LIMIT_GPU_PER_PROJECT` or `NEST_LIMIT_WALLTIME`.
+It sends the request to Slurm as asked: no resource is reduced and no Slurm
+policy is bypassed. A request with no bounded time (`UNLIMITED`, `0`, or none and
+no Platform default) is reserved with no walltime, and the partition's
+`DefaultTime` and `MaxTime` decide. So is a time too long for the reservation to
+store (over about 68 years), which Slurm still accepts or refuses. When Slurm refuses a job (for example `sbatch: error: ...
+Job violates accounting/QOS policy`), the call fails with Slurm's message, the
+attempt is recorded `failed`, and its reservation is released. A job Slurm
+queues is reported `PENDING` until Slurm runs it.
+
+`slurm` is not unrestricted access to the cluster. Under either policy:
+
+| Still applies | Why |
+| --- | --- |
+| Authentication, `run.submit` RBAC, Provider approval, Platform grant, Slurm account and partition mapping, execution authority, rechecked in the admission transaction | authorization |
+| `NEST_LIMIT_SUBMISSIONS_PER_MINUTE` | protects the Controller and Slurm controller from bursts |
+| `NEST_LIMIT_ENVIRONMENT_BUILDS` | build backpressure on each Controller |
+| `NEST_LIMIT_BATCH_SCRIPTS` | the batch-script trust policy is separate; `refuse` still refuses every `SubmitJob` |
+| `NEST_GRPC_RATE_LIMIT_PER_*`, `NEST_GRPC_MAX_*`, transport deadlines | [Public API security](public-api-security) |
+| Idempotency, durable reservation of the effective allocation, attempt fencing, unknown-outcome handling, cancellation and reconciliation | the [Execution Registry](execution-registry) |
+
+Each attempt still records its reservation in `execution_reservations` (the
+effective allocation, as in [What is reserved](#what-is-reserved)), held until
+the attempt is final exactly as in [Release](#release). Reservations count
+nothing toward a quota under `slurm`, but they keep showing what Nest has
+in flight and attribute it, and F02b accounting reads them under either policy.
+If the database cannot verify authorization or record the attempt, admission
+still fails closed with `UNAVAILABLE`.
+
+### Configuration rules
+
+The Controller refuses to start when:
+
+- `NEST_ADMISSION_POLICY` is anything but `bounded` or `slurm`;
+- `NEST_ADMISSION_POLICY=slurm` without `NEST_EXECUTION_REGISTRY=required`
+  (the legacy path records no reservations, so it is no substitute);
+- `NEST_ADMISSION_POLICY=slurm` together with any of the eight compute-quota
+  variables above, set to a non-empty value. A quota that is configured but not
+  enforced would be misleading, so unset it (Compose's empty `${VAR:-}` counts as
+  unset);
+- `NEST_PUBLIC_PILOT=true` with anything but `bounded` (see below).
+
+```bash
+# Trusted deployment where Slurm's association/QoS caps the shared account
+NEST_EXECUTION_REGISTRY=required
+NEST_ADMISSION_POLICY=slurm
+NEST_LIMIT_SUBMISSIONS_PER_MINUTE=30   # optional; service protection
+NEST_LIMIT_ENVIRONMENT_BUILDS=2        # optional; service protection
+NEST_LIMIT_BATCH_SCRIPTS=refuse        # optional; independent of the policy
+```
+
+### Trusted deployments only
+
+`slurm` gives every authorized User whatever the Controller's Slurm account may
+take, so the account's association and QoS limits are the only cap on concurrent
+compute, shared by every User of that account. Under Mode A every job runs as the
+Controller's UNIX identity, so Slurm's per-user limits do not tell Nest Users
+apart and isolate no one. Use it where every User is trusted with the
+Controller's account, and where the cluster administrator has set the account's
+`GrpTRES`, `GrpJobs`, `MaxTRESPerJob` and partition limits to what the deployment
+may use. Two deployments sharing one account then share Slurm's caps, which is
+what [HPC capacity](multi-environment#hpc-capacity) asks for anyway.
+
+The public pilot (`NEST_PUBLIC_PILOT=true`) and the H09 contract rely on bounded
+admission, so the pilot refuses `slurm` at start. Before hosted Main or Release
+may use it, a reviewed policy needs at least: scheduler-side evidence of the
+account's association/QoS limits (`sacctmgr show assoc`, `sacctmgr show qos`) and
+the approved allocation they enforce; the aggregate policy for accounts shared
+between deployments (#118); and revised H09 negative tests that show a request
+above the approved allocation is refused or held by Slurm, not just by Nest.
+Until that is approved, keep hosted deployments on `bounded`.
+
+### Diagnostics
+
+The Controller's `controller.started` audit record carries `admission_policy`,
+and under `slurm` it logs a warning at start. Each `execution.admit` record and
+the `Submission admitted` log line carry `admission_policy` and `quota_enforced`
+(always `false` under `slurm`). Each reservation's `limits` names its `policy` and
+lists only the limits that were enforced.
+
+### Switching and rollback
+
+Switching is a configuration change; no migration or data change is needed.
+From `bounded` to `slurm`, unset the compute-quota variables, set
+`NEST_ADMISSION_POLICY=slurm` and redeploy (recreate the container; a restart
+does not change its environment). Live attempts keep their reservations. To go
+back, set `bounded` (or unset it) and the quotas you want, and redeploy: attempts
+admitted under `slurm` stay counted, so new admissions may be refused until
+enough of them finish. A Controller older than this setting ignores
+`NEST_ADMISSION_POLICY` and enforces its `NEST_LIMIT_*` defaults.
 
 ## What is reserved
 
@@ -155,7 +262,8 @@ Controller is waiting on, at most 50 per sweep, each sweep resuming after the la
   finished, reconcile with `nest-db execution reconcile ATTEMPT --not-submitted`
   (the worker never ran).
 - The legacy path (`NEST_EXECUTION_REGISTRY=legacy`) enforces no admission
-  limits; the Controller says so at start. Use it only for trusted Mode A.
+  limits; the Controller says so at start. Use it only for trusted Mode A. It is
+  not Slurm-authoritative admission, which keeps the registry.
 
 ## Audit and observability
 
@@ -164,9 +272,10 @@ Every admission writes an `execution.admit` record to the
 Platform, account, CPUs, GPUs and walltime, or `denied` with the reason
 (`limit_*`, `submitter_not_authorized`, `provider_denied`, ...) and, for a
 limit, `limit`, `current` and `requested`. Records carry the actor, session and
-Project, never a token or a payload. The Controller's start record lists the
-limits in force (`admission_limits`), and the log line `Submission admitted`
-carries the reservation.
+Project, never a token or a payload. The Controller's start record names the
+policy (`admission_policy`), and the log line `Submission admitted` carries the
+reservation, `admission_policy` and `quota_enforced`; the limits in force are in
+each reservation's `limits`.
 
 To see what is held now:
 

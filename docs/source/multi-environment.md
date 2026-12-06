@@ -428,6 +428,9 @@ admits up to its own limits, so the cluster sees the sum. Two deployments with
    account name and names the deployments, also when their login hosts differ.
    Only the operator can confirm that two accounts of the same name belong to
    separate clusters; record that in #118. It never changes a limit.
+   A deployment with `NEST_ADMISSION_POLICY=slurm` has no Nest quotas to split:
+   there the account's Slurm association and QoS limits are the whole policy, and
+   they must already cap both deployments together.
 3. **Attribution.** Jobs from both deployments are named `nest-worker`. The working
    directory tells them apart:
    `sacct --format=JobID,JobName,Account,WorkDir%60,AllocTRES%40`. Each deployment's
