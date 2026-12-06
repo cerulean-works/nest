@@ -1244,6 +1244,43 @@ def slurm_time_seconds(value: str) -> int | None:
     return ((days * 24 + hours) * 60 + minutes) * 60 + seconds
 
 
+CALL_TIME_MAX_LENGTH = 32
+"""Longest per-call time string a Controller accepts (`ExecuteRequest.time`)."""
+
+
+def check_call_time(value: str) -> str:
+    """
+    Validates the Slurm time limit asked for one function call (`@nest.remote(time=...)`,
+    `ExecuteRequest.time`) and returns it unchanged.
+
+    It must be a bounded, positive Slurm `--time` value in ASCII digits, such as
+    `120` (minutes), `2:00:00` or `1-00:00:00`. `0`, `UNLIMITED` and `INFINITE`
+    mean no limit in Slurm and are refused: a call always runs bounded.
+
+    Raises:
+        `ValueError`: If it is not such a value.
+    """
+    if (
+        not value
+        or len(value) > CALL_TIME_MAX_LENGTH
+        or not value.isascii()
+        or value != value.strip()
+    ):
+        raise ValueError(
+            f"time must be a Slurm time limit such as '2:00:00', '120' (minutes) or "
+            f"'1-00:00:00', got {value!r}"
+        )
+    seconds = slurm_time_seconds(value)
+    if seconds is None:
+        raise ValueError(
+            f"time must be a Slurm time limit such as '2:00:00', '120' (minutes) or "
+            f"'1-00:00:00', got {value!r}; UNLIMITED is not accepted"
+        )
+    if seconds <= 0:
+        raise ValueError("time must be positive; 0 (no time limit) is not accepted")
+    return value
+
+
 Network = IPv4Network | IPv6Network
 
 
