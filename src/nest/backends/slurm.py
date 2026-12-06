@@ -364,6 +364,8 @@ class SlurmConfig:
             nonempty, `ssh_host` must be one of them.
         shape ([`config.JobShapePolicy`], *optional*): The Platform's site values for
             worker job shapes. Unset checks nothing and adds no memory request.
+        platform_id (`str`, *optional*): The Platform's ID, recorded in a distributed
+            call's interconnect report. Empty records none.
     """
 
     ssh_host: str
@@ -387,8 +389,11 @@ class SlurmConfig:
     allowed_hosts: tuple[str, ...] = ()
     max_result_bytes: int | None = None
     shape: JobShapePolicy = field(default_factory=JobShapePolicy)
+    platform_id: str = ""
 
     def __post_init__(self):
+        if not re.fullmatch(r"[a-z0-9_-]{0,64}", self.platform_id):
+            raise ValueError(f"Invalid Platform ID {self.platform_id!r}")
         if self.max_result_bytes is not None and self.max_result_bytes < 1:
             raise ValueError("max_result_bytes must be positive")
         if self.blocked_timeout < 0 or (self.limit_timeout is not None and self.limit_timeout < 0):
@@ -1331,7 +1336,9 @@ class SlurmBackend:
                     f"distributed calls (protocol {outcome.DISTRIBUTED_PROTOCOL}); update the "
                     "Platform's Nest checkout. Nothing was staged or submitted"
                 )
-            if preflight == "fail" and gpu > 0 and not self.worker_interconnect_preflight():
+            # Only a multi-node GPU call is checked; see scripts/worker.sbatch.
+            checked = preflight == "fail" and gpu > 0 and nodes > 1
+            if checked and not self.worker_interconnect_preflight():
                 raise WorkerProtocolError(
                     "The Platform requires a passing interconnect preflight, but the deployed "
                     "worker script does not run one; update the Platform's Nest checkout. "
@@ -1357,11 +1364,12 @@ class SlurmBackend:
         )
         if shape.distributed:
             # Protocol 3: run one rank per task through srun. A script without the
-            # interconnect preflight ignores the last two.
+            # interconnect preflight ignores the last three.
             script_args += (
                 "distributed",
                 preflight,
                 str(self.config.shape.interconnect_preflight_timeout),
+                self.config.platform_id,
             )
 
         if before_submit is not None:

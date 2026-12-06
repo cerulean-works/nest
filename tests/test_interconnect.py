@@ -5,7 +5,9 @@ SDK through a real Controller and `FakeHpc`, so `scripts/worker.sbatch` runs its
 per-node probe step and summary unchanged.
 """
 
+import hashlib
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
@@ -18,7 +20,7 @@ from test_controller import controller_at_free_port
 import nest
 from nest import interconnect, outcome
 from nest.config import ConfigError, JobShapePolicy, load_controller_config
-from nest.errors import RemoteExecutionError, WorkerProtocolError
+from nest.errors import RemoteExecutionError, SlurmJobError, WorkerProtocolError
 
 WORKER_SCRIPT = "project/scripts/worker.sbatch"
 NANO4_HCAS = {
@@ -156,6 +158,85 @@ def test_an_invalid_node_report_counts_as_missing(tmp_path):
     assert report["reason"] == "node(s) 0 of 1 did not report (probe step exit status 1)"
 
 
+@pytest.mark.parametrize(
+    "damage",
+    [
+        lambda report: report.pop("hostname"),
+        lambda report: report["verbs"].pop("loaded"),
+        lambda report: report.update(hcas=[{"name": "mlx5_0"}]),
+        lambda report: report.update(interfaces=[{"name": 3}]),
+        lambda report: report.update(devices="uverbs0"),
+    ],
+)
+def test_a_malformed_node_report_is_inconclusive_not_an_error(tmp_path, damage):
+    _node(tmp_path, 0, interconnect.PASS)
+    path = tmp_path / interconnect.NODE_DIR / "node-0.json"
+    report = json.loads(path.read_text())
+    damage(report)
+    path.write_text(json.dumps(report))
+    assert interconnect.summarize(tmp_path, "warn", 1, 0) == 0
+    summary = json.loads((tmp_path / interconnect.REPORT_FILE).read_text())
+    assert summary["status"] == interconnect.INCONCLUSIVE
+
+
+def test_the_summary_records_its_provenance(tmp_path):
+    _node(tmp_path, 0, interconnect.PASS)
+    provenance = {
+        "platform_id": "nano4",
+        "slurm_job_id": "978471",
+        "image": "/nest/images/uv-python314.sif",
+        "image_sha256": "ab" * 32,
+        "started_at": "2026-12-07T01:02:03+00:00",
+        "absent": "",
+    }
+    assert interconnect.summarize(tmp_path, "warn", 1, 0, provenance) == 0
+    summary = json.loads((tmp_path / interconnect.REPORT_FILE).read_text())
+    for key, value in provenance.items():
+        assert summary.get(key) == (value or None)
+    assert summary["finished_at"] >= summary["started_at"]
+
+
+# Communication libraries
+
+
+def test_libraries_report_what_the_loader_resolved(tmp_path, monkeypatch):
+    lib = tmp_path / "lib"
+    (lib / "libibverbs").mkdir(parents=True)
+    (lib / "libibverbs" / "libmlx5-rdmav34.so").write_text("")
+    (lib / "libibverbs.so.1.14.50.0").write_text("")
+    maps = tmp_path / "maps"
+    maps.write_text(
+        "7f00-7f01 r--p 00000000 00:00 0\n"
+        f"7f01-7f02 r-xp 00000000 08:01 42                         {lib}/libibverbs.so.1.14.50.0\n"
+        "7f02-7f03 rw-p 00000000 00:00 0                          [heap]\n"
+    )
+
+    class Nccl:
+        def ncclGetVersion(self, out):
+            out._obj.value = 22105
+            return 0
+
+    def cdll(name):
+        if name == "libibverbs.so.1":
+            return object()
+        if name == "libnccl.so.2":
+            return Nccl()
+        raise OSError(f"{name}: cannot open shared object file")
+
+    monkeypatch.setattr(interconnect.ctypes, "CDLL", cdll)
+    libraries = interconnect.load_libraries(maps)
+    assert libraries["libibverbs.so.1"] == {
+        "loaded": True,
+        "path": str(lib / "libibverbs.so.1.14.50.0"),
+        "error": None,
+        "providers": ["libmlx5-rdmav34.so"],
+    }
+    assert libraries["libnccl.so.2"]["version"] == "2.21.5"
+    assert libraries["libnccl.so.2"]["path"] is None
+    assert libraries["libucp.so.0"]["loaded"] is False
+    assert "cannot open" in libraries["libmpi.so.40"]["error"]
+
+
 def test_fail_mode_publishes_a_classified_refusal(tmp_path):
     _node(tmp_path, 0, interconnect.UNSUPPORTED, "no RDMA device")
     assert interconnect.summarize(tmp_path, "fail", 1, 0) == interconnect.REFUSED_EXIT
@@ -270,11 +351,22 @@ def test_a_supported_fabric_passes_and_the_ranks_run(start, hpc):
     start(NEST_SLURM_INTERCONNECT_PREFLIGHT="fail")
     assert _train_call().remote() == "4"
     job = _worker(hpc)
-    assert job["args"][7:] == ["distributed", "fail", "60"]
+    assert job["args"][7:] == ["distributed", "fail", "60", "default"]
     report = _report(hpc, job)
     assert report["status"] == interconnect.PASS
     assert [node["node"] for node in report["nodes"]] == [0, 1]
     assert report["nodes"][0]["verbs"]["devices"] == ["mlx5_0", "mlx5_1", "mlx5_3"]
+    # Provenance: which Platform, job and image the report is about, and when.
+    assert report["platform_id"] == "default"
+    assert report["slurm_job_id"] == str(job["job_id"])
+    assert report["image"] == str(hpc.image)
+    assert report["image_sha256"] == hashlib.sha256(hpc.image.read_bytes()).hexdigest()
+    assert report["started_at"] <= report["finished_at"]
+    node = report["nodes"][0]
+    assert report["started_at"] <= node["started_at"] <= node["finished_at"]
+    assert set(node["libraries"]) == set(interconnect.LIBRARIES)
+    verbs = node["libraries"]["libibverbs.so.1"]
+    assert verbs["loaded"] and verbs["path"].startswith(str(hpc.rdma_libs))
     output = hpc.job_output(job["job_id"])
     assert "Interconnect preflight status=PASS mode=fail nodes=2" in output
     assert "Interconnect node=1 host=" in output
@@ -343,12 +435,59 @@ def test_a_single_process_call_records_skipped(start, hpc):
 
     assert single.remote() == "ok"
     job = _worker(hpc)
-    assert _report(hpc, job) == {
+    report = _report(hpc, job)
+    assert report.pop("recorded_at") <= datetime.now(UTC).isoformat()
+    assert report == {
         "nest_interconnect": 1,
         "status": "SKIPPED",
         "reason": "single-process call",
+        # Only a distributed call is passed the Platform ID.
+        "platform_id": "",
+        "slurm_job_id": str(job["job_id"]),
     }
     assert hpc.calls("srun") == []
+
+
+def test_a_single_node_call_is_not_checked_and_never_refused(start, hpc):
+    # No RDMA device at all, and a script that predates the preflight: a single-node
+    # call's ranks never use the fabric, so fail mode neither checks nor refuses it.
+    script = hpc.base / "project" / "scripts" / "worker.sbatch"
+    script.write_text(script.read_text().replace("# nest-worker-interconnect-preflight: 1\n", ""))
+    start(NEST_SLURM_INTERCONNECT_PREFLIGHT="fail")
+
+    @nest.remote(gpu=2, nodes=1)
+    def train():
+        import os
+
+        return os.environ["WORLD_SIZE"]
+
+    assert train.remote() == "2"
+    job = _worker(hpc)
+    report = _report(hpc, job)
+    assert (report["status"], report["reason"]) == ("SKIPPED", "single-node call")
+    assert report["platform_id"] == "default"
+    assert len(hpc.calls("srun")) == 1  # the ranks only
+
+
+def test_a_summary_failure_in_warn_mode_still_runs_the_ranks(start, hpc):
+    hpc.fabric(NANO4_HCAS, verbs=["mlx5_0"])
+    hpc.fail_interconnect_summary()
+    start()
+    assert _train_call().remote() == "4"
+    output = hpc.job_output(_worker(hpc)["job_id"])
+    assert "Interconnect preflight could not be summarized" in output
+    assert "starting the ranks anyway" in output
+
+
+def test_a_summary_failure_in_fail_mode_fails_the_job(start, hpc):
+    hpc.fabric(NANO4_HCAS, verbs=["mlx5_0"])
+    hpc.fail_interconnect_summary()
+    start(NEST_SLURM_INTERCONNECT_PREFLIGHT="fail")
+    with pytest.raises(SlurmJobError):
+        _train_call().remote()
+    job = _worker(hpc)
+    assert hpc.job_state(job["job_id"]) == "FAILED"
+    assert not (hpc.base / "jobs" / job["args"][0] / "ranks").exists()
 
 
 def test_a_cpu_only_distributed_call_records_skipped(start, hpc):
@@ -368,7 +507,7 @@ def test_off_records_skipped_and_runs_no_probe(start, hpc):
     start(NEST_SLURM_INTERCONNECT_PREFLIGHT="off")
     assert _train_call().remote() == "4"
     job = _worker(hpc)
-    assert job["args"][7:] == ["distributed", "off", "60"]
+    assert job["args"][7:] == ["distributed", "off", "60", "default"]
     report = _report(hpc, job)
     assert (report["status"], report["reason"]) == ("SKIPPED", "disabled by the Platform")
     assert len(hpc.calls("srun")) == 1

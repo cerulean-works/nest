@@ -399,6 +399,8 @@ if verbs.exists():
     env["FAKE_IBV_DEVICES"] = ",".join(verbs["devices"])
     if verbs.get("hang"):
         env["FAKE_IBV_HANG"] = "1"
+if (STATE / "fabric-summary-fails").exists() and "nest.interconnect summarize" in " ".join(command):
+    sys.exit("fake apptainer: interconnect summary failed")
 os.execvpe(command[0], command, env)
 """,
     "uv": """
@@ -627,6 +629,10 @@ class FakeHpc:
             (self.state / "fabric-verbs.json").write_text(
                 json.dumps({"devices": verbs, "hang": verbs_hang})
             )
+
+    def fail_interconnect_summary(self) -> None:
+        """Makes the worker script's interconnect `summarize` step exit with an error."""
+        (self.state / "fabric-summary-fails").write_text("")
 
     def gpu_environment(self, **variables: str | None) -> None:
         """Overrides the GPU allocation variables later batch jobs start with.

@@ -351,7 +351,7 @@ the reason in `nest-error-kind`, before anything is registered or submitted.
 
 #### Interconnect preflight
 
-Before the ranks of a distributed GPU call start, the worker checks each node's
+Before the ranks of a multi-node GPU call start, the worker checks each node's
 high-speed network stack as the ranks' container sees it, and records the result;
 see [Interconnect preflight](multinode#interconnect-preflight). Like the job shape,
 these are Platform fields (`NEST_PLATFORM_<ID>_INTERCONNECT_PREFLIGHT`, ...).
@@ -363,11 +363,13 @@ these are Platform fields (`NEST_PLATFORM_<ID>_INTERCONNECT_PREFLIGHT`, ...).
 
 The check reads devices, sysfs and the image's verbs library only; it sends no
 traffic and does not prove that NCCL will use RDMA. It adds one short `srun` step
-with one task per node to each distributed GPU call. Use `fail` only on a
-Platform whose nodes are expected to pass: on a site without RDMA every
-distributed GPU call would fail. `fail` also requires a deployed worker script
-that runs the preflight; with an older script, a distributed GPU call is refused
-with `WorkerProtocolError` before anything is staged.
+with one task per node to each multi-node GPU call; single-node calls are recorded
+as `SKIPPED` and never refused. Use `fail` only on a Platform whose nodes are
+expected to pass: on a site without RDMA every multi-node GPU call would fail.
+`fail` also requires a deployed worker script that runs the preflight; with an
+older script, a multi-node GPU call is refused with `WorkerProtocolError` before
+anything is staged. In `warn` mode a failure of the check itself never stops the
+call.
 
 #### Migrating from Compute Provider settings
 
