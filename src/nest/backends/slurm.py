@@ -1409,7 +1409,9 @@ class SlurmBackend:
         self.attempt_dir(execution_id, attempt)
         shape = worker_shape(gpu, cpu, nodes, self.config.shape)
         self.require_worker_features(
-            distributed=shape.distributed, source=source is not None, worker_protocol=worker_protocol
+            distributed=shape.distributed,
+            source=source is not None,
+            worker_protocol=worker_protocol,
         )
 
         # Upload the source, then the payload, into the attempt's directory

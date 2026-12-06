@@ -893,7 +893,9 @@ class RegistrySourceTests(registry._Base):
         _write(self.project_root / "uv.lock", "version = 1\n")
         request = client.build_request(self.compute, Resources(), self.project_root, (3,), {})
         self.assertTrue(request.HasField("environment") and request.HasField("source"))
-        error = self.refused(lambda: self.stub.Execute(request, timeout=60, metadata=self.metadata()))
+        error = self.refused(
+            lambda: self.stub.Execute(request, timeout=60, metadata=self.metadata())
+        )
         self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
         self.assertIn("source packaging", error.details() or "")
         # Neither the environment build nor the worker was submitted.
