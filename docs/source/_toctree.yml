@@ -103,6 +103,8 @@ guide:
         title: Deployment validation and roadmap
       - local: ssh-relay-feasibility
         title: Public SSH egress feasibility and relay contract (D03)
+      - local: performance-profiles
+        title: Benchmark Slurm launch settings for performance profiles (E04)
   - title: Contributing
     sections:
       - local: developing
