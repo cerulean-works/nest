@@ -217,12 +217,15 @@ class SlurmOptions:
         for section in SECTIONS:
             pairs = getattr(self, section)
             if not isinstance(pairs, tuple) or not all(
-                isinstance(pair, tuple) and len(pair) == 2 for pair in pairs
+                isinstance(pair, tuple) and len(pair) == 2 and isinstance(pair[0], str)
+                for pair in pairs
             ):
                 raise SlurmOptionError(
-                    "invalid", f"SlurmOptions.{section} must be a tuple of (name, value)", section
+                    "invalid",
+                    f"SlurmOptions.{section} must be a tuple of (name, value) with string names",
+                    section,
                 )
-            names = [name.replace("-", "_") if isinstance(name, str) else name for name, _ in pairs]
+            names = [name.replace("-", "_") for name, _ in pairs]
             for index, name in enumerate(names):
                 if name in names[:index]:
                     option = _qualified(section, str(name))
@@ -380,6 +383,10 @@ class SlurmProfile:
             raise ValueError(f"Invalid Slurm profile ID {self.id!r}")
         if self.version < 0:
             raise ValueError("Slurm profile version cannot be negative")
+        if not isinstance(self.defaults, SlurmOptions):
+            raise SlurmOptionError(
+                "invalid", "SlurmProfile.defaults must be SlurmOptions; build it with parse()"
+            )
         known = {_qualified(section, name) for section in SECTIONS for name in SPECS[section]}
         unknown = set(self.overridable) - known
         if unknown:
@@ -498,7 +505,7 @@ def resolve(
     *,
     distributed: bool,
     profile: SlurmProfile = NATIVE_PROFILE,
-    project: SlurmOptions | None = None,
+    project: Mapping[str, Any] | SlurmOptions | None = None,
     entitlement: SlurmEntitlement | None = None,
 ) -> ResolvedSlurmOptions:
     """
@@ -515,8 +522,8 @@ def resolve(
         distributed (`bool`): Whether the call runs ranks through `srun`.
         profile ([`slurm_options.SlurmProfile`], *optional*): Defaults to
             `slurm_options.NATIVE_PROFILE`.
-        project ([`slurm_options.SlurmOptions`], *optional*): The Project's defaults
-            on this Platform.
+        project (`Mapping | SlurmOptions | None`, *optional*): The Project's defaults
+            on this Platform, validated like `requested`.
         entitlement ([`slurm_options.SlurmEntitlement`], *optional*): Values the
             Project may select; none by default.
 
@@ -526,7 +533,7 @@ def resolve(
             option on a single-process call.
     """
     requested = SlurmOptions.parse(requested)
-    project = project or SlurmOptions()
+    project = SlurmOptions.parse(project)
     entitlement = entitlement or SlurmEntitlement()
     layers = {"request": requested, "project": project, "profile": profile.defaults}
 

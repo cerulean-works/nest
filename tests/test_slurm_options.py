@@ -442,6 +442,8 @@ def test_parse_is_idempotent_and_order_independent():
         ((("cpu_bind", "cores"), ("cpu_bind", "cores")), "duplicate"),
         ((("cpu_bind",),), "invalid"),
         ("cpu_bind=cores", "invalid"),
+        (((["cpu_bind"], "cores"),), "invalid"),
+        (((1, "cores"),), "invalid"),
     ],
 )
 def test_direct_construction_is_validated(srun, code):
@@ -480,6 +482,23 @@ def test_no_layer_can_lower_an_unvetted_value(layer, srun):
     with pytest.raises(SlurmOptionError):
         kwargs = layer(SlurmOptions(srun=srun))
         resolve(kwargs.pop("requested"), distributed=True, **kwargs)
+
+
+def test_project_mapping_is_validated_like_a_request():
+    resolved = resolve(None, distributed=True, project={"srun": {"cpu_bind": "cores"}})
+
+    assert resolved.srun_args() == ("--cpu-bind=cores",)
+    assert resolved.record()["resolved"]["srun"]["cpu_bind"]["origin"] == "project"
+    with pytest.raises(SlurmOptionError) as caught:
+        resolve(None, distributed=True, project={"srun": {"cpu_bind": "--export=ALL"}})
+    assert caught.value.code == "invalid"
+
+
+def test_profile_defaults_must_be_slurm_options():
+    with pytest.raises(SlurmOptionError) as caught:
+        SlurmProfile("x", 1, defaults={"srun": {"gpu_bind": "single:1"}})  # ty: ignore[invalid-argument-type]
+
+    assert caught.value.code == "invalid"
 
 
 @pytest.mark.parametrize(
