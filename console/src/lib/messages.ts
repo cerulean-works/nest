@@ -28,7 +28,12 @@ export const ERRORS: Record<string, string> = {
 	email_disabled: 'Email delivery is off on this Nest, so nothing was sent.',
 	request_id_reused:
 		'That send was already used, so nothing was sent. Send again for a new message.',
-	rate_limited: 'Too many test emails for now. Try again later.'
+	rate_limited: 'Too many test emails for now. Try again later.',
+	version_conflict:
+		'Someone changed this limit after you opened the page. The page now shows the current value: check it, then try again.',
+	above_platform_ceiling:
+		'That is above this Platform’s ceiling, which a platform administrator sets. Choose a lower value.',
+	invalid_limit: 'Enter a whole number, 1 or more, within the limit’s maximum.'
 };
 
 /** Why a 403 refused. */
@@ -40,6 +45,7 @@ export const REASONS: Record<string, string> = {
 	invalid_role: 'Choose Admin, Member or Viewer.',
 	browser_only: 'This needs a browser session.',
 	not_a_member: 'You aren’t a member.',
+	not_project_admin: 'Only the Project’s Owner and Admins can change its limits.',
 	platform_admin_required: 'Only platform administrators can do this.',
 	self_role_change:
 		'You can’t change your own platform role here. Another administrator, or the operator, can.',

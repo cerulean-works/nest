@@ -70,6 +70,10 @@ credential.
 | `GET` | `/api/admin/email/tests` | | `{"tests": [...]}`: the last 20 test messages of the past 30 days, newest first |
 | `POST` | `/api/admin/email/tests` | `recipient` (one address), `request_id` (a UUID per deliberate send) | `201` the queued test message; `200` with `"replayed": true` for a retried `request_id` |
 | `GET` | `/api/admin/email/tests/<id>` | | One test message |
+| `GET` | `/api/admin/limits` | | `{"limit_names", "max_values", "admission_policy", "platforms", "ceilings", "deployment", "projects"}`: every Platform's ceilings and the Projects that set limits of their own ([F02c](admission-limits#project-usage-limits-and-platform-ceilings-f02c)) |
+| `POST` | `/api/admin/platforms/<platform>/ceilings` | `limit`, `value` (`null` clears), `expected_version` (`0` when none was set), `reason` | `{"changed": bool, ...}` the ceilings view; `409 version_conflict` with `current_version` |
+| `GET` | `/api/admin/projects/<id>/limits` | | A Project's limits, as its members see them on *Usage limits* (`role` is `null`) |
+| `POST` | `/api/admin/projects/<id>/limits` | `platform` (slug, ID or `null` for every Platform), `limit`, `value` (`null` clears), `expected_version`, `reason` | `{"changed": bool, ...}`; an override, still within the Platform's ceiling (`409 above_platform_ceiling`) |
 
 A test message has `id`, `request_id`, `requested_by` (`id`, `name`),
 `recipient_hint` (masked, such as `a•••@example.org`), `status` (`pending`,
