@@ -27,7 +27,7 @@ Full GPU-hour accounting and showback are F02b (M3).
 | `NEST_LIMIT_CPU_PER_REQUEST` | no cap (1,000,000) | CPUs of one request, every node and rank together | `FAILED_PRECONDITION` (`limit_cpu_per_request`) |
 | `NEST_LIMIT_GPU_PER_REQUEST` | no cap (1,000,000) | GPUs of one request, every node together | `FAILED_PRECONDITION` (`limit_gpu_per_request`) |
 | `NEST_LIMIT_NODES_PER_REQUEST` | no cap (1,000,000) | `nodes` of one request | `FAILED_PRECONDITION` (`limit_nodes_per_request`) |
-| `NEST_LIMIT_WALLTIME` | `1-00:00:00` | the `--time` of one request (or the Platform default) | `FAILED_PRECONDITION` (`limit_walltime`; `limit_walltime_unbounded` for `UNLIMITED`, `0` or no time) |
+| `NEST_LIMIT_WALLTIME` | `1-00:00:00` | the `--time` of one request: a function call's `@nest.remote(time=...)`, or the Platform default | `FAILED_PRECONDITION` (`limit_walltime`; `limit_walltime_unbounded` for `UNLIMITED`, `0` or no time) |
 | `NEST_LIMIT_ENVIRONMENT_BUILDS` | 2 | environment builds one Controller runs at once | `RESOURCE_EXHAUSTED` (`limit_environment_builds`) |
 | `NEST_LIMIT_BATCH_SCRIPTS` | `trusted` | how `SubmitJob` batch scripts are admitted; see [Batch scripts](#batch-scripts) | `FAILED_PRECONDITION` (`limit_batch_scripts_unbounded`) with `refuse` |
 
@@ -174,6 +174,18 @@ Limits count what Slurm is asked to allocate, not only the counts in the RPC.
   before the worker, within the same attempt. Since admission cannot know in
   advance whether the cache is warm, it reserves the larger of the two
   allocations: at least 1 GPU, 12 CPUs and 10 minutes.
+- **Walltime of a call.** `@nest.remote(time=...)` (`ExecuteRequest.time`) is the
+  worker job's `--time`, reserved with the attempt; without it, the Platform's
+  `NEST_SLURM_TIME`. With an environment, the larger of that and the build's 10
+  minutes is reserved; the build itself keeps its own limit. A function call never
+  runs unbounded: the SDK and the Controller refuse `time` of `0` or `UNLIMITED`
+  (`INVALID_ARGUMENT`, `invalid_time`) before authorization, under either policy.
+  Under `bounded`, a time above `NEST_LIMIT_WALLTIME` is refused
+  (`limit_walltime`) before the execution is registered, so nothing is recorded,
+  reserved or sent to Slurm; under `slurm`, the partition's `MaxTime` decides. This
+  is how a pilot runs long work without trusted batch scripts: the call's whole
+  allocation, time included, stays known to admission. A per-Project walltime
+  ceiling is F02c's.
 - **Account.** The environment build is charged to the same Slurm account and partition that admission authorized and recorded for the attempt, never to the Platform Profile's default account.
 - **`SubmitJob`.** See [Batch scripts](#batch-scripts).
 

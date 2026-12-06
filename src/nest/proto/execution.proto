@@ -44,6 +44,13 @@ message ExecuteRequest {
     // Nodes of a distributed call: one rank per GPU on each node. 0 (unset) runs
     // one process on one node, as before this field existed.
     int32 nodes = 5;
+
+    // Slurm time limit (`sbatch --time`) of the call's worker job, such as
+    // "2:00:00", "120" (minutes) or "1-00:00:00". Empty (unset) uses the
+    // Platform's NEST_SLURM_TIME, as before this field existed. Bounded by
+    // NEST_LIMIT_WALLTIME; 0 and UNLIMITED are refused. A Controller older than
+    // this field ignores it and applies its default.
+    string time = 7;
 }
 
 message EnvironmentFiles {
