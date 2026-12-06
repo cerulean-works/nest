@@ -645,7 +645,7 @@ def test_a_user_environment_imports_the_source_too(start, hpc, tasks):
 
 
 def test_ranks_of_a_distributed_call_share_one_extraction(start, hpc, tasks):
-    start()
+    start(NEST_SLURM_MEMORY_PER_GPU="1G")
     _, module = tasks("nodes=2")
     value, helper_file, _, rank = module.compute.remote(5)
     assert (value, rank) == (10, "0")
