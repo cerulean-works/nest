@@ -12,7 +12,7 @@ Usage:
     nest projects list [--json]              # Projects you may run in on this Controller
     nest projects current [--json]           # the Project the SDK would use, and why
     nest projects select                     # choose it by name, on a terminal
-    nest projects use UUID                   # save the Project the SDK uses here
+    nest projects use ID|NAME                # save the Project the SDK uses here
     nest projects forget                     # forget the saved Project
 
 Every command talks to the Nest named by `--url`, else `NEST_AUTH_URL`, else the
@@ -34,7 +34,8 @@ names none runs on, and why; a Project Owner or Admin chooses it in a browser.
 Projects you may run in, and keeps the SDK's saved choice for that Controller and
 account in `NEST_PREFERENCES_FILE`. `NEST_PROJECT_ID` always overrides it.
 `nest projects select` lists them by name and role and saves your choice; it needs
-a terminal, and scripts use `nest projects use UUID` instead.
+a terminal. `nest projects use` takes a Project's ID or a name only one of them
+has, and needs none. `nest project` is the same command.
 
 Exit status: 0 on success, 1 when not signed in or the sign-in was denied or
 expired, the Platform or Project is not available, or no Project can be chosen,
@@ -131,7 +132,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     default_platform.add_argument("--json", action="store_true", help="print JSON")
     projects = commands.add_parser(
-        "projects", help="choose the Nest Project the SDK runs in on this Controller"
+        "projects",
+        aliases=["project"],
+        help="choose the Nest Project the SDK runs in on this Controller",
     )
     project_actions = projects.add_subparsers(dest="action", required=True)
     as_json = argparse.ArgumentParser(add_help=False)
@@ -146,7 +149,11 @@ def _parser() -> argparse.ArgumentParser:
         "select", help="choose the Project the SDK runs in here from a list, by name"
     )
     use = project_actions.add_parser("use", help="save the Project the SDK runs in here")
-    use.add_argument("project_id", type=UUID, metavar="UUID", help="an eligible Project's ID")
+    use.add_argument(
+        "project",
+        metavar="PROJECT",
+        help="an eligible Project's ID, or a name only one eligible Project has",
+    )
     project_actions.add_parser("forget", help="forget the saved Project")
     return parser
 
@@ -330,19 +337,7 @@ def _projects(args) -> int:
         return 0
     saved = store.get(key) if store is not None and key is not None else None
     if args.action == "use":
-        wanted = str(args.project_id)
-        if not any(p.id == wanted for p in eligible):
-            print(
-                f"nest: Project {wanted} is not one you may run in on {client.address}; "
-                "see `nest projects list`.",
-                file=sys.stderr,
-            )
-            return 1
-        if store is None or key is None:
-            return 2
-        store.set(key, wanted)
-        print(f"The SDK now runs in {wanted} on {client.address} (unless NEST_PROJECT_ID is set).")
-        return 0
+        return _use(client, args.project, eligible, store, key)
     if args.json:
         payload = {
             "controller": client.address,
@@ -361,6 +356,62 @@ def _projects(args) -> int:
             marker = "*" if project.id == saved else " "
             print(f"{marker} {selection.describe(project)}")
     return 0
+
+
+def _use(client, wanted: str, eligible, store, key) -> int:
+    """
+    `nest projects use PROJECT`: save an eligible Project named by its ID or, without
+    a terminal and without copying an ID (E07a), by a name only one eligible Project
+    has. A name several Projects share is refused with their IDs, never guessed.
+    """
+    from . import project_selection as selection
+
+    matches = selection.find_projects(eligible, wanted)
+    shown = selection.printable(wanted)
+    if not matches:
+        print(
+            f"nest: {shown!r} is not the ID or name of a Project you may run in on "
+            f"{client.address}; see `nest projects list`.",
+            file=sys.stderr,
+        )
+        return 1
+    if len(matches) > 1:
+        listed = "\n".join(f"  {selection.describe(p)}" for p in matches)
+        print(
+            f"nest: several Projects you may run in are named {shown!r}; nothing was "
+            "saved. Name one by its ID with `nest projects use <ID>`, or choose it with "
+            "`nest projects select`.\n" + listed,
+            file=sys.stderr,
+        )
+        return 1
+    if store is None or key is None:
+        return 2
+    chosen = matches[0]
+    store.set(key, chosen.id)
+    if client.project_id is not None:
+        print(
+            f"nest: NEST_PROJECT_ID is set to {client.project_id}, so the SDK keeps running "
+            "in that Project until you unset it.",
+            file=sys.stderr,
+        )
+    if _same_id(chosen.id, wanted):
+        print(
+            f"The SDK now runs in {chosen.id} on {client.address} (unless NEST_PROJECT_ID is set)."
+        )
+    else:
+        label = selection.labels([chosen])[0]
+        print(
+            f"The SDK now runs in {label} [{chosen.id}] on {client.address} "
+            "(unless NEST_PROJECT_ID is set)."
+        )
+    return 0
+
+
+def _same_id(project_id: str, text: str) -> bool:
+    try:
+        return UUID(text.strip()) == UUID(project_id)
+    except ValueError:
+        return False
 
 
 def _select(client, channel, token, eligible, store, key) -> int:
@@ -398,7 +449,8 @@ def _select(client, channel, token, eligible, store, key) -> int:
         listed = "\n".join(f"  {selection.describe(p)}" for p in eligible)
         print(
             "nest: `nest projects select` needs a terminal to ask. Save a Project with "
-            "`nest projects use <ID>`, or set NEST_PROJECT_ID. Nothing was saved.\n" + listed,
+            "`nest projects use <ID>` (or `nest projects use <NAME>` for a name only one "
+            "of them has), or set NEST_PROJECT_ID. Nothing was saved.\n" + listed,
             file=sys.stderr,
         )
         return 1
@@ -435,7 +487,7 @@ def _select(client, channel, token, eligible, store, key) -> int:
 def main(argv: list[str] | None = None) -> int:
     """Runs `nest`. Returns the exit status."""
     args = _parser().parse_args(argv)
-    if args.command == "projects":
+    if args.command in ("projects", "project"):
         try:
             return _projects(args)
         except ConfigError as exc:
