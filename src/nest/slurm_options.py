@@ -48,6 +48,8 @@ ORIGINS = ("request", "project", "profile")
 
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _DISTRIBUTION_LEVEL = frozenset({"block", "cyclic", "fcyclic", "*"})
+_REORDERS_RANKS = re.compile(r"cyclic|fcyclic|arbitrary|plane(=[0-9]+)?")
+"""Node-level distributions that break the managed rank contract's blocks per node."""
 
 
 class SlurmOptionError(ValueError):
@@ -88,7 +90,11 @@ class _Spec:
 
 def _valid_distribution(value: str) -> bool:
     levels = value.split(":")
-    return 1 <= len(levels) <= 3 and all(level in _DISTRIBUTION_LEVEL for level in levels)
+    return (
+        1 <= len(levels) <= 3
+        and levels[0] in ("block", "*")
+        and all(level in _DISTRIBUTION_LEVEL for level in levels)
+    )
 
 
 SPECS: dict[str, dict[str, _Spec]] = {
@@ -118,8 +124,14 @@ _UNSUPPORTED: dict[str, dict[str, str]] = {
             "changes the allocation beyond what admission reserves and accounts for, so "
             "it is not supported yet"
         ),
-        "account": "is chosen through the Project's Slurm account grant; pass `account=`",
-        "partition": "is chosen through the Platform's partition selection; pass `partition=`",
+        "account": (
+            "is not selectable per call: the Controller chooses the account from the "
+            "Project's Slurm account grants and default on the Platform (see 'Map Slurm "
+            "accounts to Projects')"
+        ),
+        "partition": (
+            "is not selectable per call: managed calls run on the Platform's configured partition"
+        ),
         "constraint": "is not supported yet",
         "gres": "is not supported yet; GPUs are requested with the portable `gpu` field",
     },
@@ -188,8 +200,10 @@ class SlurmOptions:
     """
     Validated Slurm options of one layer: a request, a Project default, or a profile.
 
-    Build with [`slurm_options.SlurmOptions.parse`]. Options are kept sorted, so two
-    equal mappings give equal objects and equal digests.
+    Build with [`slurm_options.SlurmOptions.parse`]. The constructor validates too, with
+    the same rules, so an instance rebuilt from a protocol message, a database row or
+    operator configuration can never hold an option outside the vocabulary. Options are
+    kept sorted, so two equal mappings give equal objects and equal digests.
 
     Attributes:
         sbatch (`tuple[tuple[str, str], ...]`): Allocation options.
@@ -198,6 +212,22 @@ class SlurmOptions:
 
     sbatch: tuple[tuple[str, str], ...] = ()
     srun: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        for section in SECTIONS:
+            pairs = getattr(self, section)
+            if not isinstance(pairs, tuple) or not all(
+                isinstance(pair, tuple) and len(pair) == 2 for pair in pairs
+            ):
+                raise SlurmOptionError(
+                    "invalid", f"SlurmOptions.{section} must be a tuple of (name, value)", section
+                )
+            names = [name.replace("-", "_") if isinstance(name, str) else name for name, _ in pairs]
+            for index, name in enumerate(names):
+                if name in names[:index]:
+                    option = _qualified(section, str(name))
+                    raise SlurmOptionError("duplicate", f"{option} is given more than once", option)
+            object.__setattr__(self, section, _parse_section(section, dict(pairs)))
 
     @classmethod
     def parse(cls, value: Mapping[str, Any] | SlurmOptions | None) -> SlurmOptions:
@@ -290,20 +320,19 @@ def _parse_section(section: str, options: Any) -> tuple[tuple[str, str], ...]:
             raise SlurmOptionError("unknown", f"Unknown Slurm option {option}{hint}", option)
         if not isinstance(value, str):
             raise SlurmOptionError("invalid", f"{option} must be a string", option)
+        if name == "distribution" and _REORDERS_RANKS.fullmatch(value.split(":")[0]):
+            raise SlurmOptionError(
+                "incompatible",
+                f"{option}={value!r} would not place consecutive ranks in blocks per node, "
+                "as the managed rank contract does; the node level must be 'block' or '*'",
+                option,
+            )
         if not spec.accepts(value):
             allowed = (
                 f"one of {', '.join(sorted(spec.values))}" if spec.values is not None else None
             )
             detail = f"; use {allowed}" if allowed else ""
             raise SlurmOptionError("invalid", f"{option} does not accept {value!r}{detail}", option)
-        if name == "distribution" and value.split(":")[0] not in ("block", "*"):
-            raise SlurmOptionError(
-                "incompatible",
-                f"{option}={value!r} would spread consecutive ranks across nodes; the managed "
-                "rank contract places them in blocks per node (the first level must be "
-                "'block')",
-                option,
-            )
         parsed[name] = value
     return tuple(sorted(parsed.items()))
 

@@ -37,7 +37,9 @@ shape the request Nest submits; they never schedule.
 
 Names may be written with `_` or `-`. Values are exact, case-sensitive words from
 the table, so a value can never carry a second flag, a shell metacharacter or a
-path.
+path. The same checks run whenever options are constructed, whether parsed from a
+mapping or rebuilt from a protocol message, a database row or a profile, so no layer
+can carry an unvetted value to the command line.
 
 Everything else is refused before anything is staged, with a stable reason code:
 
@@ -49,8 +51,11 @@ Everything else is refused before anything is staged, with a stable reason code:
   `kill_on_bad_exit`.
 - `unsupported`: `sbatch.exclusive` changes the allocation beyond what admission
   reserves and accounts for, so it is refused until it is. `sbatch.account` and
-  `sbatch.partition` keep their existing, separately authorized selection (see
-  [Map Slurm accounts to Projects](./slurm-accounts)). `srun.gpus_per_task` would
+  `sbatch.partition` are not selectable per call today: the Controller chooses the
+  account from the Project's grants and default on the Platform (see
+  [Map Slurm accounts to Projects](./slurm-accounts)) and runs managed calls on the
+  Platform's configured partition. Whether per-call account and partition selection
+  joins this contract is a pending maintainer decision. `srun.gpus_per_task` would
   hide a node's other GPUs from each rank.
 - `unknown`, `duplicate` (the same option twice, in either spelling) and `invalid`
   (a raw flag such as `--cpu-bind`, a non-string or an out-of-vocabulary value).
@@ -63,8 +68,9 @@ by `LOCAL_RANK` ([Run distributed functions on several nodes](./multinode)). Nes
 refuses anything that would silently change that layout:
 
 - `gpu_bind` other than `none` narrows each rank's visible GPUs.
-- A node-level `cyclic`, `plane` or `arbitrary` distribution spreads consecutive
-  ranks across nodes; only the socket and core levels may vary.
+- A node-level `cyclic`, `fcyclic`, `plane`, `plane=<n>` or `arbitrary`
+  distribution does not keep consecutive ranks in blocks per node
+  (`incompatible`); only the socket and core levels may vary.
 - A step option on a single-process call is refused (`no_step`), not dropped,
   since that call has no `srun` step.
 

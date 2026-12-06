@@ -423,3 +423,82 @@ def test_parse_is_idempotent_and_order_independent():
     assert SlurmOptions.parse(first) is first
     assert first == SlurmOptions.parse({"srun": {"cpu_bind": "cores", "mem_bind": "local"}})
     assert hash(first) == hash(SlurmOptions.parse(first.to_dict()))
+
+
+# Direct construction is validated like a mapping -----------------------------------
+
+
+@pytest.mark.parametrize(
+    ("srun", "code"),
+    [
+        ((("cpu_bind", "map_cpu:0,1"),), "invalid"),
+        ((("cpu_bind", "--export=ALL"),), "invalid"),
+        ((("gpu_bind", "single:1"),), "invalid"),
+        ((("distribution", "cyclic"),), "incompatible"),
+        ((("cpu_freq", "high"),), "unknown"),
+        ((("export", "ALL"),), "managed"),
+        ((("cpu_bind", 1),), "invalid"),
+        ((("cpu_bind", "cores"), ("cpu-bind", "threads")), "duplicate"),
+        ((("cpu_bind", "cores"), ("cpu_bind", "cores")), "duplicate"),
+        ((("cpu_bind",),), "invalid"),
+        ("cpu_bind=cores", "invalid"),
+    ],
+)
+def test_direct_construction_is_validated(srun, code):
+    with pytest.raises(SlurmOptionError) as caught:
+        SlurmOptions(srun=srun)
+
+    assert caught.value.code == code
+
+
+def test_direct_construction_is_canonical():
+    built = SlurmOptions(srun=(("mem_bind", "local"), ("cpu-bind", "cores")))
+
+    assert built == SlurmOptions.parse({"srun": {"cpu_bind": "cores", "mem_bind": "local"}})
+    assert built.srun == (("cpu_bind", "cores"), ("mem_bind", "local"))
+
+
+@pytest.mark.parametrize(
+    "layer",
+    [
+        lambda bad: {"requested": bad},
+        lambda bad: {"requested": None, "project": bad},
+        lambda bad: {"requested": None, "profile": SlurmProfile("x", 1, defaults=bad)},
+    ],
+)
+@pytest.mark.parametrize(
+    "srun",
+    [
+        (("cpu_bind", "map_cpu:0,1"),),
+        (("distribution", "cyclic"),),
+        (("gpu_bind", "single:1"),),
+        (("cpu_freq", "high"),),
+    ],
+)
+def test_no_layer_can_lower_an_unvetted_value(layer, srun):
+    # The instance never exists, so none of request, project or profile can carry it.
+    with pytest.raises(SlurmOptionError):
+        kwargs = layer(SlurmOptions(srun=srun))
+        resolve(kwargs.pop("requested"), distributed=True, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "value", ["plane", "plane=4", "plane=4:block", "arbitrary", "fcyclic:block", "cyclic"]
+)
+def test_node_level_reordering_distributions_are_incompatible(value):
+    error = refused("incompatible", {"srun": {"distribution": value}}, distributed=True)
+
+    assert "blocks per node" in str(error)
+
+
+@pytest.mark.parametrize("value", ["plane=x", "planes", "block:block:block:block", "block:plane"])
+def test_malformed_distributions_are_invalid(value):
+    refused("invalid", {"srun": {"distribution": value}}, distributed=True)
+
+
+@pytest.mark.parametrize("name", ["account", "partition"])
+def test_account_and_partition_refusals_name_no_nonexistent_parameter(name):
+    error = refused("unsupported", {"sbatch": {name: "x"}}, distributed=False)
+
+    assert "not selectable per call" in str(error)
+    assert f"{name}=" not in str(error)
