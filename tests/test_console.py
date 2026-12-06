@@ -331,6 +331,7 @@ class ConsoleHTTPTests(_ConsoleBase):
                 "/api/admin/email",
                 "/api/admin/email/tests",
                 "/api/admin/audit",
+                "/api/admin/limits",
                 "/api/admin/platforms",
                 "/api/admin/platforms/",
                 "/api/admin/projects",
