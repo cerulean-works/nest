@@ -85,8 +85,10 @@ each decision in #118 before you take the step that depends on it.
 4. **Which Dokploy trigger the Release application uses** (a fixed tag, or a tag
    pattern). Verify what your Dokploy version actually does before you rely on it:
    see [Create the Release application](#create-the-release-application).
-5. **When Main stops serving the existing staging name,** and whether the existing
-   staging route file is removed afterwards: see
+5. **When Main stops serving the existing staging name.** Settled on 2026-12-05
+   (#118): Main serves `grpc.main.nest.cerulean.works` and the staging name was
+   removed. The route file `nest-grpc.yml` was edited in place and is now Main's
+   live route, so it is **not** removed: see
    [Migrate the existing staging application](#migrate-the-existing-staging-application-to-main).
 
 ## Before you start
@@ -263,8 +265,9 @@ python3 scripts/nest-deploy-doctor.py gateway-runtime --project <release appName
 
 ## Migrate the existing staging application to Main
 
-The existing application keeps its appName, volumes, database, Tailnet node and
-staging route until the maintainer decides otherwise (decision 5).
+The existing application keeps its appName, volumes, database and Tailnet node.
+Its route file `nest-grpc.yml` was kept too, edited in place for Main's new name
+(decision 5).
 
 **Current state (recorded 2026-12-05, #118).** Main's gRPC name is now
 `grpc.main.nest.cerulean.works`. The operator changed `NEST_GRPC_PUBLIC_HOST` and
