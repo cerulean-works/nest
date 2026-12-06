@@ -186,7 +186,7 @@ def test_the_summary_records_its_provenance(tmp_path):
         "slurm_job_id": "978471",
         "image": "/nest/images/uv-python314.sif",
         "image_sha256": "ab" * 32,
-        "started_at": "2026-12-07T01:02:03+00:00",
+        "started_at": "2026-01-02T03:04:05+00:00",
         "absent": "",
     }
     assert interconnect.summarize(tmp_path, "warn", 1, 0, provenance) == 0
