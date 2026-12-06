@@ -50,6 +50,7 @@ from .authz.workload import HPC_AUTHORITY_REASON, ServiceDeniedError
 from .backends.slurm import (
     BuildProgress,
     InvalidShapeError,
+    ShapeMemoryUnsetError,
     SlurmBackend,
     SlurmConfig,
     check_worker_shape,
@@ -1053,7 +1054,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         Refuses a call this Platform could never start (more GPUs than one job can
         hold, more CPUs than a node has, more nodes than the partition), from the
         Platform's site values, before anything is authorized or recorded; and a
-        distributed call without Slurm.
+        distributed call without Slurm or on a Platform without `MEMORY_PER_GPU`
+        (`FAILED_PRECONDITION`, `shape_memory_unset`).
         """
         if mode != "slurm":
             if request.nodes > 0:
@@ -1072,9 +1074,15 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 worker_shape(request.gpu, request.cpu, request.nodes, policy), policy
             )
         except InvalidShapeError as exc:
+            # A Platform not configured for distributed calls is the operator's to fix.
+            code = (
+                grpc.StatusCode.FAILED_PRECONDITION
+                if isinstance(exc, ShapeMemoryUnsetError)
+                else grpc.StatusCode.INVALID_ARGUMENT
+            )
             context.set_trailing_metadata(((ERROR_KIND_METADATA, exc.reason),))
             context.abort(
-                grpc.StatusCode.INVALID_ARGUMENT,
+                code,
                 _status_details(f"{exc}; nothing was submitted [{exc.reason}]"),
             )
 

@@ -331,12 +331,13 @@ operator values, not Nest quotas: Nest uses them only to size jobs and to refuse
 requests that Slurm would accept but could never start. Each is also a Platform
 field (`NEST_PLATFORM_<ID>_CPUS_PER_NODE`, ...; `NEST_PROVIDER_<ID>_*` for the
 legacy form). Every one is unset by default, which checks nothing and keeps the
-earlier behavior.
+earlier behavior for single-process calls; distributed calls (`nodes=`) need
+`MEMORY_PER_GPU`.
 
 | Variable | Behavior | NCHC Nano4 `h200_256gpu` |
 | --- | --- | --- |
 | `NEST_SLURM_CPUS_PER_NODE` | Usable CPUs of one node (Slurm's `CPUEfctv`). A request whose `gpu × cpu` (distributed) or `cpu` exceeds it is refused (`shape_cpus_per_node`). | `104` |
-| `NEST_SLURM_MEMORY_PER_GPU` | Slurm memory size (`200G`, `204800M`, ...). Each worker job asks for `--mem=` this times its GPUs per node; unset leaves memory to the partition default. | `200G` |
+| `NEST_SLURM_MEMORY_PER_GPU` | Slurm memory size (`200G`, `204800M`, ...). Each worker job asks for `--mem=` this times its GPUs per node. Unset, a single-process worker job gets the worker script's `#SBATCH --mem=1G`, and distributed calls are refused with `FAILED_PRECONDITION` (`shape_memory_unset`) before anything is registered or submitted. | `200G` |
 | `NEST_SLURM_DISTRIBUTED_CPUS` | CPUs per rank when a distributed call asks for `cpu=0`. Default `1`; at most `CPUS_PER_NODE`. | `12` |
 | `NEST_SLURM_MAX_GPUS` | Most GPUs one job could ever start with, such as the account's QoS `MaxTRESPA=gres/gpu`. Larger requests are refused (`shape_gpus`). | `256` |
 | `NEST_SLURM_MAX_NODES` | Nodes in the partition. Larger `nodes` are refused (`shape_nodes`). | `151` |
@@ -344,8 +345,8 @@ earlier behavior.
 The Nano4 column is what a read-only survey found on 2026-12-05; take your own
 values from `scontrol show partition`, `scontrol show node` and
 `sacctmgr show qos`, and update them when the site changes. A refused request
-fails with `INVALID_ARGUMENT` and the reason in `nest-error-kind`, before anything
-is registered or submitted.
+fails with `INVALID_ARGUMENT` (`FAILED_PRECONDITION` for `shape_memory_unset`) and
+the reason in `nest-error-kind`, before anything is registered or submitted.
 
 #### Migrating from Compute Provider settings
 

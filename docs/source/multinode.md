@@ -113,8 +113,11 @@ on each node. Things that differ from a single-node call:
 - **Ports.** Rank 0 listens on `MASTER_PORT` on the first node. A site firewall
   between compute nodes must allow it; on a shared node, two jobs whose IDs
   differ by a multiple of 20000 would pick the same port.
-- **Memory.** With `NEST_SLURM_MEMORY_PER_GPU` set, Nest asks for
-  `--mem=G × MEMORY_PER_GPU` per node; otherwise Slurm's partition default applies.
+- **Memory.** Nest asks for `--mem=G × MEMORY_PER_GPU` per node (`G` is `gpu`, or
+  the worker script's default of 1 for a CPU-only call). A distributed call needs
+  `NEST_SLURM_MEMORY_PER_GPU` (or `NEST_PLATFORM_<ID>_MEMORY_PER_GPU`): without it,
+  every node would get the worker script's `#SBATCH --mem=1G`, so Nest refuses the
+  call (see below).
 - **Architecture.** Every node must run the image's architecture. The runtime
   image is x86_64; Arm nodes such as NVIDIA GB200 are not supported.
 
@@ -140,6 +143,10 @@ or is refused by Slurm, and Nest reports Slurm's answer.
 Other refusals:
 
 - `nodes` with the local executor: `FAILED_PRECONDITION` (`distributed_unavailable`).
+- `nodes` on a Platform without `NEST_SLURM_MEMORY_PER_GPU` (or
+  `NEST_PLATFORM_<ID>_MEMORY_PER_GPU`): `FAILED_PRECONDITION`
+  (`shape_memory_unset`), before anything is registered or submitted. The operator
+  sets the memory per GPU; single-process calls are not affected.
 - `nodes` against a deployed worker script older than protocol 3:
   `WorkerProtocolError`, before anything is staged. Update `scripts/worker.sbatch`
   in the Platform's `project/` checkout.

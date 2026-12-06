@@ -478,6 +478,19 @@ class InvalidShapeError(ValueError):
         super().__init__(message)
 
 
+class ShapeMemoryUnsetError(InvalidShapeError):
+    """A distributed call on a Platform whose operator has not set `MEMORY_PER_GPU`."""
+
+    def __init__(self):
+        super().__init__(
+            "shape_memory_unset",
+            "Distributed calls (nodes=) need the Platform's memory per GPU, which is not "
+            "configured; without it every node would get the worker script's default "
+            "memory. The operator must set NEST_SLURM_MEMORY_PER_GPU (or "
+            "NEST_PLATFORM_<ID>_MEMORY_PER_GPU)",
+        )
+
+
 def worker_shape(gpu: int, cpu: int, nodes: int, policy: JobShapePolicy) -> WorkerShape:
     """
     The allocation of a worker job for a request's `gpu`, `cpu` and `nodes` (`0`:
@@ -485,7 +498,9 @@ def worker_shape(gpu: int, cpu: int, nodes: int, policy: JobShapePolicy) -> Work
 
     `0` GPUs or CPUs take the worker script's default (one each); a distributed rank
     with `0` CPUs takes the Platform's `DISTRIBUTED_CPUS`. Memory per node is the
-    node's GPU count times the Platform's `MEMORY_PER_GPU`, when set.
+    node's GPU count times the Platform's `MEMORY_PER_GPU`, when set; otherwise no
+    `--mem` is passed and the worker script's `#SBATCH --mem` applies, which
+    [`backends.slurm.check_worker_shape`] refuses for a distributed call.
     """
     if gpu < 0 or cpu < 0 or nodes < 0:
         raise ValueError("Resource counts cannot be negative")
@@ -517,10 +532,15 @@ def check_worker_shape(shape: WorkerShape, policy: JobShapePolicy) -> None:
     pend forever (`QOSMaxGRESPerAccount`) instead of rejecting it.
 
     Raises:
+        [`backends.slurm.ShapeMemoryUnsetError`]: If the call is distributed and the
+            Platform has no `MEMORY_PER_GPU`, so no node would get a deliberate
+            memory request.
         [`backends.slurm.InvalidShapeError`]: If the job needs more GPUs than one job
             can hold (`MAX_GPUS`), more CPUs on a node than it has (`CPUS_PER_NODE`),
             or more nodes than the partition has (`MAX_NODES`).
     """
+    if shape.distributed and policy.memory_per_gpu_mb is None:
+        raise ShapeMemoryUnsetError()
     if policy.max_gpus is not None and shape.gpus > policy.max_gpus:
         raise InvalidShapeError(
             "shape_gpus",

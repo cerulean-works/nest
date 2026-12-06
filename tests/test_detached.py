@@ -16,6 +16,7 @@ The central guarantees:
   missing evidence.
 """
 
+import dataclasses
 import threading
 import time
 import uuid
@@ -31,7 +32,7 @@ from test_registry_admission import _Base
 
 from nest.admission import RecoverySweeper, RegistryAdmission
 from nest.backends.slurm import SlurmBackend
-from nest.config import AdmissionLimits
+from nest.config import AdmissionLimits, JobShapePolicy
 from nest.controller import ExecutionService
 from nest.db import ExecutionRegistry
 from nest.detached import DetachedRunner, execution_status
@@ -194,6 +195,11 @@ class SubmissionTests(_Limited):
 
             return os.environ["RANK"], os.environ["WORLD_SIZE"]
 
+        # Distributed calls need the Platform's memory per GPU.
+        self.backend = SlurmBackend(
+            dataclasses.replace(self.backend.config, shape=JobShapePolicy(memory_per_gpu_mb=1024))
+        )
+        self.stub = self.serve(None)
         status = self.stub.SubmitExecution(
             execution_pb2.ExecuteRequest(payload=payload(world), gpu=1, nodes=2),
             timeout=30,
@@ -202,6 +208,7 @@ class SubmissionTests(_Limited):
         self.idle()
         [worker] = self.sbatch_calls()
         self.assertIn("--nodes=2", worker["flags"])
+        self.assertIn("--mem=1024M", worker["flags"])
         self.assertEqual(worker["args"][-1], "distributed")
         self.assertEqual(self.get(status.execution_id).state, "SUCCEEDED")
         self.assertEqual(cloudpickle.loads(self.result(status.execution_id).result), ("0", "2"))

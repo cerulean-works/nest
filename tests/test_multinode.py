@@ -21,6 +21,7 @@ from nest import outcome
 from nest.backends.slurm import (
     WORKER_DEFAULT_GPUS,
     InvalidShapeError,
+    ShapeMemoryUnsetError,
     check_worker_shape,
     worker_shape,
 )
@@ -64,8 +65,13 @@ def start(monkeypatch, hpc):
     with ExitStack() as stack:
 
         def run(**settings):
+            # Distributed calls need the Platform's memory per GPU; `None` leaves a
+            # setting unset.
+            merged = {"NEST_SLURM_MEMORY_PER_GPU": "1G", **hpc.controller_settings(), **settings}
             _, stub, address = stack.enter_context(
-                controller_at_free_port(**{**hpc.controller_settings(), **settings})
+                controller_at_free_port(
+                    **{name: value for name, value in merged.items() if value is not None}
+                )
             )
             monkeypatch.setenv("NEST_CONTROLLER_ADDRESS", address)
             return stub
@@ -134,8 +140,20 @@ def test_largest_valid_shapes_pass():
 
 
 def test_unset_site_values_check_nothing():
-    check_worker_shape(worker_shape(8, 64, 1000, JobShapePolicy()), JobShapePolicy())
+    memory_only = JobShapePolicy(memory_per_gpu_mb=1024)
+    check_worker_shape(worker_shape(8, 64, 1000, memory_only), memory_only)
+    check_worker_shape(worker_shape(8, 64, 0, JobShapePolicy()), JobShapePolicy())
     assert worker_shape(8, 0, 2, JobShapePolicy()).memory_mb is None
+
+
+def test_a_distributed_shape_without_memory_per_gpu_is_refused():
+    # Unset, every node would get the worker script's `#SBATCH --mem=1G`.
+    with pytest.raises(ShapeMemoryUnsetError) as caught:
+        check_worker_shape(worker_shape(8, 0, 2, JobShapePolicy()), JobShapePolicy())
+    assert caught.value.reason == "shape_memory_unset"
+    assert "NEST_SLURM_MEMORY_PER_GPU" in str(caught.value)
+    # A single-process call keeps the script's memory.
+    check_worker_shape(worker_shape(1, 1, 0, JobShapePolicy()), JobShapePolicy())
 
 
 # Configuration
@@ -304,7 +322,13 @@ def test_distributed_call_runs_every_rank_and_returns_rank_zero(start, hpc, tmp_
     assert {e["CUDA_VISIBLE_DEVICES"] for e in ranks.values()} == {"0,1"}
 
     flags = job["flags"]
-    for flag in ("--nodes=2", "--ntasks-per-node=2", "--gpus-per-node=2", "--cpus-per-task=1"):
+    for flag in (
+        "--nodes=2",
+        "--ntasks-per-node=2",
+        "--gpus-per-node=2",
+        "--cpus-per-task=1",
+        "--mem=2048M",  # 2 GPUs x NEST_SLURM_MEMORY_PER_GPU=1G, per node
+    ):
         assert flag in flags
     assert not any(f.startswith(("--gpus-per-task", "--ntasks=")) for f in flags)
     assert job["args"][-1] == "distributed"
@@ -411,6 +435,33 @@ def test_impossible_shapes_are_refused_before_anything_is_sent(start, hpc, gpu, 
     assert _call(caught.value).code() == grpc.StatusCode.INVALID_ARGUMENT
     assert dict(_call(caught.value).trailing_metadata() or ())[ERROR_KIND_METADATA] == reason
     assert hpc.calls("sbatch") == []
+
+
+def test_a_platform_without_memory_per_gpu_refuses_distributed_calls(start, hpc):
+    start(NEST_SLURM_MEMORY_PER_GPU=None)
+
+    @nest.remote(gpu=2, nodes=2)
+    def train():
+        return "ok"
+
+    with pytest.raises(grpc.RpcError) as caught:
+        train.remote()
+    assert _call(caught.value).code() == grpc.StatusCode.FAILED_PRECONDITION
+    assert dict(_call(caught.value).trailing_metadata() or ())[ERROR_KIND_METADATA] == (
+        "shape_memory_unset"
+    )
+    assert "NEST_SLURM_MEMORY_PER_GPU" in (_call(caught.value).details() or "")
+    assert hpc.calls("sbatch") == []
+    assert list((hpc.base / "jobs").iterdir()) == []
+
+    # A single-process call keeps the worker script's memory and still runs.
+    @nest.remote()
+    def single():
+        return "ok"
+
+    assert single.remote() == "ok"
+    [job] = _workers(hpc)
+    assert not any(flag.startswith("--mem") for flag in job["flags"])
 
 
 def test_a_worker_script_without_distributed_ranks_is_refused_before_staging(start, hpc):

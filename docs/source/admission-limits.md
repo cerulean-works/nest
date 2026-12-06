@@ -199,8 +199,9 @@ admission limit can bound its allocation. Nest therefore makes no claim to:
   is registered. **Set this for a bounded pilot.** `Execute` is unaffected.
 
 Memory is not limited: Nest's API has no memory request. Worker jobs ask for
-`--mem` only when the Platform sets `NEST_SLURM_MEMORY_PER_GPU`; otherwise Slurm's
-partition defaults decide it. Repeated requests are bounded by the per-minute limit and the
+`--mem` only when the Platform sets `NEST_SLURM_MEMORY_PER_GPU`; otherwise a
+single-process worker job gets the worker script's `#SBATCH --mem=1G`, and a
+distributed call (`nodes=`) is refused (`shape_memory_unset`). Repeated requests are bounded by the per-minute limit and the
 [per-User RPC rate limit](public-api-security); an idempotent retry of a request
 Slurm already accepted is answered with the existing job and reserves nothing.
 
