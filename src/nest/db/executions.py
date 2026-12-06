@@ -95,7 +95,10 @@ _EXECUTION_AFTER_ATTEMPT = {"succeeded": "succeeded", "failed": "failed", "cance
 _MAX_ERROR_MESSAGE = 4000
 
 _EXECUTION_COLUMNS = (
-    "execution_id, project_id, owner_user_id, owner_service_principal_id, kind, "
+    "execution_id, project_id, owner_user_id, "
+    # Added by 0025. Read through to_jsonb so a database not yet upgraded reads NULL.
+    "(to_jsonb(executions) ->> 'owner_service_principal_id')::uuid "
+    "AS owner_service_principal_id, kind, "
     "idempotency_key, request_digest, requested_options, status, created_at, updated_at, "
     "finished_at"
 )
@@ -496,9 +499,12 @@ def _reserve(
         "user": execution["owner_user_id"],
         "service": execution.get("owner_service_principal_id"),
     }
-    same_owner = (
-        "r.owner_user_id IS NOT DISTINCT FROM %(user)s "
-        "AND r.owner_service_principal_id IS NOT DISTINCT FROM %(service)s"
+    # A User's own Runs are those with that owner_user_id (a principal's have none),
+    # so the User path names no 0025 column and works on a database not yet upgraded.
+    same_owner: LiteralString = (
+        "r.owner_user_id = %(user)s"
+        if owner["service"] is None
+        else "r.owner_service_principal_id = %(service)s"
     )
     held = cursor.execute(
         f"SELECT count(*) FILTER (WHERE {same_owner}) AS user_active, "
@@ -566,15 +572,17 @@ def _reserve(
                 f"Admission limit reached: {what}{window} would be {int(current) + requested}, "
                 f"above the limit of {limit}. Nothing was submitted; retry once a Run finishes",
             )
+    owner_column: LiteralString = (
+        "owner_user_id" if owner["service"] is None else "owner_service_principal_id"
+    )
     cursor.execute(
-        "INSERT INTO execution_reservations (attempt_id, project_id, owner_user_id, "
-        "owner_service_principal_id, platform_id, cpu, gpu, walltime_seconds, bounded, limits) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        f"INSERT INTO execution_reservations (attempt_id, project_id, {owner_column}, "
+        "platform_id, cpu, gpu, walltime_seconds, bounded, limits) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
         (
             attempt_id,
             execution["project_id"],
-            execution["owner_user_id"],
-            owner["service"],
+            owner["user"] if owner["service"] is None else owner["service"],
             platform_id,
             reservation.cpu,
             reservation.gpu,
@@ -1077,6 +1085,11 @@ class ExecutionRegistry:
             raise ValueError(f"Unknown execution kind {kind!r}")
         digest = request_digest(kind, requested_options)
         new_id = execution_id or new_execution_id()
+        # A User's execution names only owner_user_id, so registering one needs no
+        # 0025 column (a database not yet upgraded still works).
+        owner_column: LiteralString = (
+            "owner_user_id" if service is None else "owner_service_principal_id"
+        )
         conflict: LiteralString = (
             "(project_id, owner_user_id, idempotency_key) WHERE idempotency_key IS NOT NULL"
             if service is None
@@ -1086,18 +1099,16 @@ class ExecutionRegistry:
         with transaction(self.database, None, "register an execution") as cursor:
             row = cursor.execute(
                 f"""
-                INSERT INTO executions (execution_id, project_id, owner_user_id,
-                    owner_service_principal_id, kind, idempotency_key, request_digest,
-                    requested_options)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO executions (execution_id, project_id, {owner_column}, kind,
+                    idempotency_key, request_digest, requested_options)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT {conflict} DO NOTHING
                 RETURNING {_EXECUTION_COLUMNS}
                 """,
                 (
                     new_id,
                     project,
-                    user,
-                    service,
+                    user if service is None else service,
                     kind,
                     idempotency_key,
                     digest,
@@ -1115,10 +1126,8 @@ class ExecutionRegistry:
                 return created, True
             existing = cursor.execute(
                 f"SELECT {_EXECUTION_COLUMNS} FROM executions "
-                "WHERE project_id = %s AND owner_user_id IS NOT DISTINCT FROM %s "
-                "AND owner_service_principal_id IS NOT DISTINCT FROM %s "
-                "AND idempotency_key = %s",
-                (project, user, service, idempotency_key),
+                f"WHERE project_id = %s AND {owner_column} = %s AND idempotency_key = %s",
+                (project, user if service is None else service, idempotency_key),
             ).fetchone()
         assert existing is not None
         found = _execution(existing)
@@ -1242,7 +1251,9 @@ class ExecutionRegistry:
             check_request_limits(limits, reservation)
         with transaction(self.database, None, "record an execution attempt") as cursor:
             execution = cursor.execute(
-                "SELECT status, project_id, owner_user_id, owner_service_principal_id "
+                "SELECT status, project_id, owner_user_id, "
+                "(to_jsonb(executions) ->> 'owner_service_principal_id')::uuid "
+                "AS owner_service_principal_id "
                 "FROM executions WHERE execution_id = %s FOR UPDATE",
                 (execution_id,),
             ).fetchone()
@@ -1522,16 +1533,22 @@ class ExecutionRegistry:
                 attempt = self._load(cursor, latest["id"]) if latest else None
                 outcome = "final" if attempt is not None else "none"
                 return CancelResult(outcome, _execution(execution), attempt)
+            # A User's request names only cancel_requested_by (no 0025 column).
+            requester: LiteralString = (
+                "cancel_requested_by"
+                if service_principal_id is None
+                else "cancel_requested_by_service_principal_id"
+            )
+            requested_by = user_id if service_principal_id is None else service_principal_id
             if live["cancel_requested_at"] is not None:
                 outcome = "already_requested"
             elif live["status"] == "submitting" and live["sbatch_fence"] == "armed":
                 cursor.execute(
                     "UPDATE execution_attempts SET status = 'cancelled', updated_at = now(), "
-                    "cancel_requested_at = now(), cancel_requested_by = %s, "
-                    "cancel_requested_by_service_principal_id = %s, "
+                    f"cancel_requested_at = now(), {requester} = %s, "
                     "error_kind = 'cancelled_before_sbatch', error_message = %s, "
                     "finished_at = now() WHERE id = %s",
-                    (user_id, service_principal_id, _CANCELLED_BEFORE_SBATCH, live["id"]),
+                    (requested_by, _CANCELLED_BEFORE_SBATCH, live["id"]),
                 )
                 cursor.execute(
                     "UPDATE executions SET status = 'cancelled', updated_at = now(), "
@@ -1541,10 +1558,9 @@ class ExecutionRegistry:
                 outcome = "cancelled"
             else:
                 cursor.execute(
-                    "UPDATE execution_attempts SET cancel_requested_at = now(), "
-                    "cancel_requested_by = %s, cancel_requested_by_service_principal_id = %s "
+                    f"UPDATE execution_attempts SET cancel_requested_at = now(), {requester} = %s "
                     "WHERE id = %s",
-                    (user_id, service_principal_id, live["id"]),
+                    (requested_by, live["id"]),
                 )
                 outcome = "requested"
             attempt = self._load(cursor, live["id"])
@@ -1953,7 +1969,8 @@ class ExecutionRegistry:
         with transaction(self.database, None, "read an admission reservation") as cursor:
             return cursor.execute(
                 "SELECT r.attempt_id, r.project_id, r.owner_user_id, "
-                "r.owner_service_principal_id, r.platform_id, r.cpu, "
+                "(to_jsonb(r) ->> 'owner_service_principal_id')::uuid "
+                "AS owner_service_principal_id, r.platform_id, r.cpu, "
                 "r.gpu, r.walltime_seconds, r.bounded, r.limits, r.created_at, a.status, "
                 "a.status = ANY(%s) AS held FROM execution_reservations r "
                 "JOIN execution_attempts a ON a.id = r.attempt_id WHERE r.attempt_id = %s",
@@ -1978,7 +1995,8 @@ class ExecutionRegistry:
         with transaction(self.database, None, "find an execution attempt") as cursor:
             return cursor.execute(
                 "SELECT e.project_id, e.owner_user_id AS submitted_by_user_id, "
-                "e.owner_service_principal_id AS submitted_by_service_principal_id, "
+                "(to_jsonb(e) ->> 'owner_service_principal_id')::uuid "
+                "AS submitted_by_service_principal_id, "
                 "e.execution_id, e.kind, a.id AS attempt_id, a.status, a.created_at "
                 f"FROM {_ATTEMPT_FROM} JOIN executions e ON e.execution_id = a.execution_id "
                 "WHERE a.platform_id = %s AND a.slurm_job_id = %s ORDER BY a.id DESC LIMIT 1",
@@ -2007,13 +2025,18 @@ class ExecutionRegistry:
             if owner_service_principal_id is not None
             else None
         )
+        owner_column: LiteralString = (
+            "owner_user_id" if service is None else "owner_service_principal_id"
+        )
         with transaction(self.database, None, "find an execution by key") as cursor:
             row = cursor.execute(
                 f"SELECT {_EXECUTION_COLUMNS} FROM executions WHERE project_id = %s "
-                "AND owner_user_id IS NOT DISTINCT FROM %s "
-                "AND owner_service_principal_id IS NOT DISTINCT FROM %s "
-                "AND idempotency_key = %s",
-                (as_uuid(project_id, "project_id"), user, service, idempotency_key),
+                f"AND {owner_column} = %s AND idempotency_key = %s",
+                (
+                    as_uuid(project_id, "project_id"),
+                    user if service is None else service,
+                    idempotency_key,
+                ),
             ).fetchone()
         return _execution(row) if row else None
 
@@ -2030,7 +2053,8 @@ class ExecutionRegistry:
         with transaction(self.database, None, "find an execution") as cursor:
             return cursor.execute(
                 "SELECT e.project_id, e.owner_user_id AS submitted_by_user_id, "
-                "e.owner_service_principal_id AS submitted_by_service_principal_id, "
+                "(to_jsonb(e) ->> 'owner_service_principal_id')::uuid "
+                "AS submitted_by_service_principal_id, "
                 "e.execution_id, e.kind, e.created_at, a.id AS attempt_id, a.status, "
                 "a.platform_id FROM executions e LEFT JOIN LATERAL ("
                 "SELECT id, status, platform_id FROM execution_attempts "
