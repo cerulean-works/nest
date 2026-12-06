@@ -616,7 +616,7 @@ The image healthcheck runs `python -m nest.healthcheck`, which reads the same
 | Environment build polling | 1,800 seconds | `NEST_ENVIRONMENT_TIMEOUT` | `QueueTimeoutError` or `ExecutionTimeoutError` |
 | Job pending for a reason it cannot outwait | 120 seconds | `NEST_PENDING_BLOCKED_TIMEOUT` | `JobBlockedError` |
 | Job pending on a QoS or association limit | Polling deadline | `NEST_PENDING_LIMIT_TIMEOUT` | `JobBlockedError` |
-| Slurm job time limit | `00:05:00` | `@nest.remote(time=...)` per call, bounded by `NEST_LIMIT_WALLTIME`; otherwise `NEST_SLURM_TIME` or `NEST_PROVIDER_<ID>_TIME` | `ExecutionTimeoutError` (Slurm state `TIMEOUT`) |
+| Slurm job time limit | `00:05:00` | `@nest.remote(time=...)` per call, bounded by `NEST_LIMIT_WALLTIME` under `NEST_ADMISSION_POLICY=bounded` (under `slurm` or `NEST_EXECUTION_REGISTRY=legacy`, only by Slurm's partition and QoS limits); otherwise `NEST_SLURM_TIME` or `NEST_PROVIDER_<ID>_TIME` | `ExecutionTimeoutError` (Slurm state `TIMEOUT`) |
 | Environment build time limit | `00:10:00` | `#SBATCH --time` in `scripts/environment-smoke.sbatch` | `ExecutionTimeoutError` (Slurm state `TIMEOUT`) |
 
 The client RPC deadline covers the whole call: environment preparation, queueing,
@@ -653,7 +653,10 @@ job as `--gpus-per-node`, `cpu` as `--cpus-per-task` and `time` as `--time`.
 the decorator is created and, from older clients, by the Controller
 (`INVALID_ARGUMENT`, `invalid_time`). Under `NEST_ADMISSION_POLICY=bounded` a time
 above `NEST_LIMIT_WALLTIME` is refused (`limit_walltime`) before anything is
-registered; see [Admission limits](admission-limits). `cpu=0` asks for one CPU (a distributed call asks
+registered; see [Admission limits](admission-limits). Under
+`NEST_ADMISSION_POLICY=slurm` and on the legacy path
+(`NEST_EXECUTION_REGISTRY=legacy`), Nest sets no ceiling of its own and Slurm's
+partition and QoS limits decide. `cpu=0` asks for one CPU (a distributed call asks
 for `NEST_SLURM_DISTRIBUTED_CPUS` per rank); `gpu=0` uses the worker script's
 `#SBATCH` GPU directive. `nodes` makes the call distributed; see
 [Run distributed functions on several nodes](multinode) and

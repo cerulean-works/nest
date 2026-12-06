@@ -399,6 +399,14 @@ class DetachedWalltimeTests(_Limited):
         self.assertIn("idempotency_conflict", conflict.details())
         self.assertEqual(len(self.sbatch_calls()), 1)
 
+    def test_the_default_limit_admits_a_time_of_one_day(self):
+        # Pins the upgrade note: without NEST_LIMIT_WALLTIME set, a user may
+        # choose up to the one-day default, not only NEST_SLURM_TIME.
+        self.submit_timed(uuid.uuid4().hex, time="1-00:00:00")
+        self.idle()
+        [worker] = self.sbatch_calls()
+        self.assertIn("--time=1-00:00:00", worker["flags"])
+
     def test_time_above_the_default_limit_is_refused_before_acceptance(self):
         # The default NEST_LIMIT_WALLTIME is one day.
         refused = self.refused(lambda: self.submit_timed(uuid.uuid4().hex, time="1-00:00:01"))
