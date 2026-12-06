@@ -33,7 +33,9 @@ export const ERRORS: Record<string, string> = {
 		'Someone changed this limit after you opened the page. The page now shows the current value: check it, then try again.',
 	above_platform_ceiling:
 		'That is above this Platform’s ceiling, which a platform administrator sets. Choose a lower value.',
-	invalid_limit: 'Enter a whole number, 1 or more, within the limit’s maximum.'
+	invalid_limit: 'Enter a whole number, 1 or more, within the limit’s maximum.',
+	locked_by_platform_override:
+		'A platform administrator set this limit. Only a platform administrator can change or clear it.'
 };
 
 /** Why a 403 refused. */

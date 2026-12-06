@@ -14,6 +14,11 @@
 -- execution_reservations.limits. Changing a limit never touches a reservation:
 -- live attempts keep what they hold, and only new admissions see the new value.
 --
+-- A platform administrator may override a Project's limit through the privileged
+-- API. The override locks the row: the Project's Owners and Admins can no longer
+-- raise, lower or clear it until a platform administrator clears or replaces it.
+-- The trigger below enforces that for every writer, not only the application.
+--
 -- Nothing here grants anything. Slurm's own account, QoS and partition limits
 -- still apply to every job and stay the final authority.
 --
@@ -41,7 +46,10 @@ CREATE TABLE project_usage_limits (
     updated_by_user_id  uuid REFERENCES users (id) ON DELETE SET NULL,
     updated_at          timestamptz NOT NULL DEFAULT now(),
     -- Optimistic concurrency: every update increments it (trigger below).
-    version             integer NOT NULL DEFAULT 1 CHECK (version >= 1)
+    version             integer NOT NULL DEFAULT 1 CHECK (version >= 1),
+    -- Set by a platform administrator's override: the Project's Owners and Admins
+    -- may not raise, lower or clear it; only another override may (trigger below).
+    locked              boolean NOT NULL DEFAULT false
 );
 
 -- One value per Project, Platform (or all Platforms) and limit.
@@ -75,6 +83,38 @@ BEGIN
 END;
 $$;
 
+-- A limit a platform administrator set as an override is theirs: changing,
+-- clearing, locking or unlocking it needs a transaction marked as an override
+-- (nest.audit_limit_override, set by the privileged API), whoever writes it.
+-- Foreign-key actions (a Project or Platform deleted, an updater's User row
+-- removed) are not limit changes and pass.
+CREATE FUNCTION nest_usage_limit_lock() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    result project_usage_limits := CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
+BEGIN
+    IF pg_trigger_depth() > 1
+       OR nest_audit_setting('nest.audit_limit_override') = 'true' THEN
+        RETURN result;
+    END IF;
+    IF TG_OP <> 'INSERT' THEN
+        IF OLD.locked THEN
+            RAISE EXCEPTION 'this limit was set by a platform administrator and is locked'
+                USING ERRCODE = 'insufficient_privilege';
+        END IF;
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+        IF NEW.locked THEN
+            RAISE EXCEPTION 'only a platform administrator''s override may lock a limit'
+                USING ERRCODE = 'insufficient_privilege';
+        END IF;
+    END IF;
+    RETURN result;
+END;
+$$;
+
+CREATE TRIGGER project_usage_limits_lock BEFORE INSERT OR UPDATE OR DELETE ON project_usage_limits
+    FOR EACH ROW EXECUTE FUNCTION nest_usage_limit_lock();
 CREATE TRIGGER project_usage_limits_key_immutable BEFORE UPDATE ON project_usage_limits
     FOR EACH ROW EXECUTE FUNCTION nest_forbid_column_change('id', 'project_id', 'platform_id', 'limit_name');
 CREATE TRIGGER project_usage_limits_version BEFORE UPDATE ON project_usage_limits
@@ -105,7 +145,8 @@ BEGIN
                 'platform_id', OLD.platform_id, 'limit', OLD.limit_name,
                 'old_value', OLD.value, 'version', OLD.version,
                 'override', CASE WHEN override THEN true END));
-    ELSIF TG_OP = 'INSERT' OR NEW.value IS DISTINCT FROM OLD.value THEN
+    ELSIF TG_OP = 'INSERT' OR NEW.value IS DISTINCT FROM OLD.value
+          OR NEW.locked IS DISTINCT FROM OLD.locked THEN
         PERFORM nest_security_audit(
             'project.limits.updated', p_actor => NEW.updated_by_user_id,
             p_project => NEW.project_id,
@@ -115,7 +156,8 @@ BEGIN
                 'platform_id', NEW.platform_id, 'limit', NEW.limit_name,
                 'old_value', CASE WHEN TG_OP = 'UPDATE' THEN OLD.value END,
                 'new_value', NEW.value, 'version', NEW.version,
-                'override', CASE WHEN override THEN true END));
+                'override', CASE WHEN override THEN true END,
+                'locked', CASE WHEN NEW.locked THEN true END));
     END IF;
     RETURN NULL;
 END;

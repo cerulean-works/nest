@@ -109,6 +109,25 @@ class AboveCeilingError(LimitError):
         super().__init__(f"The value is above this Platform's ceiling of {ceiling}")
 
 
+class LimitLockedError(LimitError):
+    """
+    A platform administrator set this limit as an override: the Project's Owners
+    and Admins may not raise, lower or clear it. Only another override may.
+
+    Attributes:
+        current_version (`int`): The version now stored.
+    """
+
+    reason = "locked_by_platform_override"
+
+    def __init__(self, current_version: int):
+        self.current_version = current_version
+        super().__init__(
+            "A platform administrator set this limit; only a platform administrator "
+            "can change or clear it"
+        )
+
+
 @dataclass(frozen=True)
 class ProjectLimit:
     """
@@ -123,6 +142,8 @@ class ProjectLimit:
         version (`int`): Optimistic-concurrency version; `1` when first set.
         updated_by_user_id (`UUID | None`): Who set the current value.
         updated_at (`datetime`): When.
+        locked (`bool`): Set by a platform administrator's override; the
+            Project's Owners and Admins may not change or clear it.
     """
 
     project_id: UUID
@@ -132,6 +153,7 @@ class ProjectLimit:
     version: int
     updated_by_user_id: UUID | None
     updated_at: datetime
+    locked: bool = False
 
 
 @dataclass(frozen=True)
@@ -206,6 +228,7 @@ def _project_limit(row: dict[str, Any]) -> ProjectLimit:
         row["version"],
         row["updated_by_user_id"],
         row["updated_at"],
+        bool(row["locked"]),
     )
 
 
@@ -221,7 +244,7 @@ def _ceiling(row: dict[str, Any]) -> PlatformCeiling:
 
 
 _PROJECT_COLUMNS = (
-    "project_id, platform_id, limit_name, value, version, updated_by_user_id, updated_at"
+    "project_id, platform_id, limit_name, value, version, updated_by_user_id, updated_at, locked"
 )
 _CEILING_COLUMNS = "platform_id, limit_name, value, version, updated_by_user_id, updated_at"
 
@@ -299,10 +322,16 @@ def set_project_limit(
     expected_version: object,
     actor_user_id: UUID,
     check_ceiling: bool = True,
+    override: bool = False,
 ) -> tuple[ProjectLimit, bool]:
     """
     Sets one of the Project's limits, if it is still at `expected_version` (`0`:
     not set). A Platform-specific value may not exceed that Platform's ceiling.
+
+    A platform administrator's `override` stores the value locked: afterwards
+    only another override may change or clear it. The caller marks the
+    transaction as an override (`nest.audit_limit_override`), which the
+    database requires for that too.
 
     Returns:
         `(limit, changed)`: The stored limit, and whether anything was written
@@ -310,17 +339,13 @@ def set_project_limit(
 
     Raises:
         [`db.limits.LimitError`]: If the name or value is invalid.
+        [`db.limits.LimitLockedError`]: If an override locked it and this is none.
         [`db.limits.LimitVersionConflictError`]: If it changed meanwhile.
         [`db.limits.AboveCeilingError`]: If the value is above the ceiling.
     """
     value = _check_value(name, value)
     expected = _check_version(expected_version)
-    _lock_key(cursor, "project", project_id, platform_id, name)
-    row = cursor.execute(
-        f"SELECT {_PROJECT_COLUMNS} FROM project_usage_limits WHERE project_id = %s "
-        "AND platform_id IS NOT DISTINCT FROM %s AND limit_name = %s FOR UPDATE",
-        (project_id, platform_id, name),
-    ).fetchone()
+    row = _locked_row(cursor, project_id, platform_id, name, override=override)
     current = row["version"] if row else 0
     if current != expected:
         raise LimitVersionConflictError(current)
@@ -332,23 +357,41 @@ def set_project_limit(
         ).fetchone()
         if ceiling is not None and value > ceiling["value"]:
             raise AboveCeilingError(int(ceiling["value"]))
-    if row is not None and int(row["value"]) == value:
+    if row is not None and int(row["value"]) == value and bool(row["locked"]) == override:
         return _project_limit(row), False
     if row is None:
         row = cursor.execute(
             "INSERT INTO project_usage_limits "
-            "(project_id, platform_id, limit_name, value, updated_by_user_id) "
-            f"VALUES (%s, %s, %s, %s, %s) RETURNING {_PROJECT_COLUMNS}",
-            (project_id, platform_id, name, value, actor_user_id),
+            "(project_id, platform_id, limit_name, value, updated_by_user_id, locked) "
+            f"VALUES (%s, %s, %s, %s, %s, %s) RETURNING {_PROJECT_COLUMNS}",
+            (project_id, platform_id, name, value, actor_user_id, override),
         ).fetchone()
     else:
         row = cursor.execute(
-            "UPDATE project_usage_limits SET value = %s, updated_by_user_id = %s "
+            "UPDATE project_usage_limits SET value = %s, updated_by_user_id = %s, locked = %s "
             "WHERE project_id = %s AND platform_id IS NOT DISTINCT FROM %s AND limit_name = %s "
             f"RETURNING {_PROJECT_COLUMNS}",
-            (value, actor_user_id, project_id, platform_id, name),
+            (value, actor_user_id, override, project_id, platform_id, name),
         ).fetchone()
     return _project_limit(row), True
+
+
+def _locked_row(
+    cursor: Any, project_id: UUID, platform_id: UUID | None, name: str, *, override: bool
+) -> dict[str, Any] | None:
+    """
+    The stored row of one limit key, locked for this transaction's write, after
+    refusing a write that is no override to a limit an override locked.
+    """
+    _lock_key(cursor, "project", project_id, platform_id, name)
+    row = cursor.execute(
+        f"SELECT {_PROJECT_COLUMNS} FROM project_usage_limits WHERE project_id = %s "
+        "AND platform_id IS NOT DISTINCT FROM %s AND limit_name = %s FOR UPDATE",
+        (project_id, platform_id, name),
+    ).fetchone()
+    if row is not None and row["locked"] and not override:
+        raise LimitLockedError(row["version"])
+    return row
 
 
 def clear_project_limit(
@@ -358,21 +401,24 @@ def clear_project_limit(
     name: str,
     *,
     expected_version: object,
+    override: bool = False,
 ) -> ProjectLimit | None:
     """
     Clears one of the Project's limits, if it is still at `expected_version`.
+    A limit an override locked is cleared only by another `override`.
 
     Returns:
         The limit that was cleared, or `None` when none was set (and `0` expected).
 
     Raises:
         [`db.limits.LimitError`]: If the name is unknown.
+        [`db.limits.LimitLockedError`]: If an override locked it and this is none.
         [`db.limits.LimitVersionConflictError`]: If it changed meanwhile.
     """
     if name not in LIMIT_NAMES:
         raise LimitError(f"Unknown limit {name!r}")
     expected = _check_version(expected_version)
-    _lock_key(cursor, "project", project_id, platform_id, name)
+    _locked_row(cursor, project_id, platform_id, name, override=override)
     row = cursor.execute(
         f"DELETE FROM project_usage_limits WHERE project_id = %s "
         "AND platform_id IS NOT DISTINCT FROM %s AND limit_name = %s AND version = %s "

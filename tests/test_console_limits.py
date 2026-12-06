@@ -149,6 +149,53 @@ class UsageLimitsBrowserTests(_BrowserBase):
         self.page.get_by_role("heading", name="Project not available", level=1).wait_for()
         self.assert_clean()
 
+    def test_a_platform_administrators_override_is_read_only_for_admins(self):
+        me = self.sign_in()
+        pid, users = self.team()
+        self.service.add_member(browser(users["owner"]), pid, me, "admin")
+        self.limits.set_project_limit(
+            browser(users["owner"]), pid, None, "active_per_project", 30, expected_version=0
+        )
+        root = self.user("root")
+        self.identities.grant_platform_role(root, **OPS)
+        self.limits.override_project_limit(
+            browser(root), pid, None, "active_per_project", 3, expected_version=1,
+            reason="incident",
+        )  # fmt: skip
+        self.go(f"/projects/{pid}/limits", "Usage limits")
+        table = "Usage limits: All Platforms"
+        self.table(table).wait_for()
+        self.assertEqual(self.row(table, "Jobs in flight")[1], "3\nSet by a platform administrator")
+        for name in ("Set", "Clear"):
+            self.assertEqual(
+                self.page.get_by_role(
+                    "button", name=f"{name} jobs in flight on All Platforms"
+                ).count(),
+                0,
+            )
+        # The Project's other limits stay theirs to change.
+        self.assertEqual(
+            self.page.get_by_role("button", name="Set gpus in use on All Platforms").count(), 1
+        )
+        # The request a hidden button would send, made from the page itself.
+        answer = self.page.evaluate(
+            """async (pid) => {
+                const r = await fetch(`/api/projects/${pid}/limits/clear`, {
+                    method: 'POST', credentials: 'same-origin',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({platform: null, limit: 'active_per_project',
+                                          expected_version: 2})});
+                return [r.status, (await r.json()).error];
+            }""",
+            str(pid),
+        )
+        self.assertEqual(answer, [409, "locked_by_platform_override"])
+        self.assertEqual(
+            self.conn.execute("SELECT value, locked FROM project_usage_limits").fetchall(),
+            [(3, True)],
+        )
+        self.assert_clean()
+
     def test_platform_admins_set_ceilings_with_a_reason(self):
         me = self.sign_in()
         self.go("/admin/limits", "Administration not available")

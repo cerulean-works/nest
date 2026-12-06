@@ -366,6 +366,8 @@ def project_limit_json(limit: ProjectLimit, names: dict[UUID, str]) -> dict[str,
         "limit": limit.name,
         "value": limit.value,
         "version": limit.version,
+        # Set by a platform administrator's override: read-only for the Project.
+        "locked": limit.locked,
         "updated_by": {"id": str(by), "display_name": names.get(by)} if by else None,
         "updated_at": _iso(limit.updated_at),
     }

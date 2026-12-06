@@ -39,6 +39,7 @@ const limit = (platform_id: string | null, name: LimitName, value: number) => ({
 	limit: name,
 	value,
 	version: 1,
+	locked: false,
 	updated_by: null,
 	updated_at: null
 });

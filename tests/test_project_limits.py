@@ -54,6 +54,7 @@ from nest.db.limits import (
     LIMIT_NAMES,
     AboveCeilingError,
     LimitError,
+    LimitLockedError,
     LimitVersionConflictError,
     ProjectLimit,
     effective_limits,
@@ -419,15 +420,85 @@ class ServiceTests(_ServiceBase):
         )
         events = [e for e in self.events("project.limits.") if e[1] == "succeeded"]
         self.assertEqual(
-            [(e[0], e[2], e[6].get("override"), e[7]) for e in events],
+            [(e[0], e[2], e[6].get("override"), e[6].get("locked"), e[7]) for e in events],
             [
-                ("project.limits.updated", self.alice, None, None),
-                ("project.limits.updated", self.root, True, "incident 7"),
-                ("project.limits.cleared", self.root, True, "over"),
+                ("project.limits.updated", self.alice, None, None, None),
+                ("project.limits.updated", self.root, True, True, "incident 7"),
+                ("project.limits.cleared", self.root, True, None, "over"),
             ],
         )
         with self.assertRaises(ProjectNotFoundError):
             self.limits.admin_project_view(root, uuid.uuid4())
+
+    def test_an_override_is_locked_until_a_platform_admin_clears_it(self):
+        root, alice, dave = browser(self.root), browser(self.alice), browser(self.dave)
+        self.limits.set_project_limit(alice, self.lab, "nano4", "gpu_per_project", 8,
+                                      expected_version=0)  # fmt: skip
+        override = self.limits.override_project_limit(
+            root, self.lab, "nano4", "gpu_per_project", 4, expected_version=1, reason="incident"
+        )
+        self.assertTrue(stored(override).locked)
+        self.assertEqual(stored(override).version, 2)
+        # The Project's Owners and Admins can neither raise, lower nor clear it,
+        # even with the current version: the platform administrator's value stays.
+        for who, call in (
+            (alice, lambda w: self.limits.set_project_limit(
+                w, self.lab, "nano4", "gpu_per_project", 16, expected_version=2)),
+            (dave, lambda w: self.limits.set_project_limit(
+                w, self.lab, "nano4", "gpu_per_project", 1, expected_version=2)),
+            (alice, lambda w: self.limits.set_project_limit(
+                w, self.lab, "nano4", "gpu_per_project", 4, expected_version=2)),
+            (dave, lambda w: self.limits.clear_project_limit(
+                w, self.lab, str(self.nano4.id), "gpu_per_project", expected_version=2)),
+        ):  # fmt: skip
+            with self.subTest(who=who), self.assertRaises(LimitLockedError) as caught:
+                call(who)
+            self.assertEqual(caught.exception.reason, "locked_by_platform_override")
+            self.assertEqual(caught.exception.current_version, 2)
+        [limit] = self.limits.project_view(alice, self.lab).limits
+        self.assertEqual((limit.value, limit.version, limit.locked), (4, 2, True))
+        # Other keys stay the Project's own.
+        self.limits.set_project_limit(dave, self.lab, None, "gpu_per_project", 6,
+                                      expected_version=0)  # fmt: skip
+        denials = [e for e in self.events("project.limits.") if e[1] == "denied"]
+        self.assertEqual(
+            [(e[0], e[2], e[5]) for e in denials],
+            [("project.limits.updated", self.alice, "locked_by_platform_override"),
+             ("project.limits.updated", self.dave, "locked_by_platform_override"),
+             ("project.limits.updated", self.alice, "locked_by_platform_override"),
+             ("project.limits.cleared", self.dave, "locked_by_platform_override")],
+        )  # fmt: skip
+        # A platform administrator may change it again, and it stays locked.
+        lowered = self.limits.override_project_limit(
+            root, self.lab, "nano4", "gpu_per_project", 2, expected_version=2, reason="worse"
+        )
+        self.assertEqual((stored(lowered).value, stored(lowered).locked), (2, True))
+        # Once a platform administrator clears it, the Project's admins edit again.
+        self.limits.override_project_limit(
+            root,
+            self.lab,
+            str(self.nano4.id),
+            "gpu_per_project",
+            None,
+            expected_version=3,
+            reason="over",
+        )
+        again = self.limits.set_project_limit(
+            dave, self.lab, "nano4", "gpu_per_project", 8, expected_version=0
+        )
+        self.assertEqual((stored(again).value, stored(again).locked), (8, False))
+        self.limits.set_project_limit(alice, self.lab, "nano4", "gpu_per_project", 3,
+                                      expected_version=1)  # fmt: skip
+        self.limits.clear_project_limit(alice, self.lab, str(self.nano4.id), "gpu_per_project",
+                                        expected_version=2)  # fmt: skip
+        # Overriding an unlocked value with the same number still locks it.
+        self.limits.set_project_limit(alice, self.lab, "f1", "cpu_per_project", 5,
+                                      expected_version=0)  # fmt: skip
+        same = self.limits.override_project_limit(
+            root, self.lab, "f1", "cpu_per_project", 5, expected_version=1, reason="hold"
+        )
+        self.assertTrue(same.changed)
+        self.assertEqual((stored(same).version, stored(same).locked), (2, True))
 
     def test_audit_details_hold_no_secret(self):
         token = secrets.token_urlsafe(32)
@@ -479,6 +550,44 @@ class SchemaTests(_ServiceBase):
         self.assertEqual(
             [e[0] for e in self.events("project.limits.")],
             ["project.limits.updated"] * 4,
+        )
+
+    def test_a_locked_limit_needs_an_override_whoever_writes_it(self):
+        conn = self.conn
+        frank = self.user("frank")
+        insert = (
+            "INSERT INTO project_usage_limits "
+            "(project_id, platform_id, limit_name, value, locked, updated_by_user_id) "
+            "VALUES (%s, NULL, 'gpu_per_project', 4, %s, %s)"
+        )
+        # Only a transaction marked as an override may lock a limit.
+        with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+            conn.execute(insert, (self.lab, True, frank))
+        with conn.transaction():
+            conn.execute("SELECT set_config('nest.audit_limit_override', 'true', true)")
+            conn.execute(insert, (self.lab, True, frank))
+        for statement in (
+            "UPDATE project_usage_limits SET value = 9",
+            "UPDATE project_usage_limits SET locked = false",
+            "DELETE FROM project_usage_limits",
+        ):
+            with (
+                self.subTest(statement=statement),
+                self.assertRaises(psycopg.errors.InsufficientPrivilege),
+            ):
+                conn.execute(statement)
+        self.assertEqual(
+            conn.execute("SELECT value, locked FROM project_usage_limits").fetchall(),
+            [(4, True)],
+        )
+        # Foreign-key actions are no limit change: removing the User who set it
+        # forgets who did, and the locked value stays.
+        conn.execute("DELETE FROM users WHERE id = %s", (frank,))
+        self.assertEqual(
+            conn.execute(
+                "SELECT value, locked, updated_by_user_id FROM project_usage_limits"
+            ).fetchall(),
+            [(4, True, None)],
         )
 
 
@@ -670,6 +779,21 @@ class HTTPTests(_ServiceBase):
         status, member_view = self.call("GET", f"/api/projects/{self.lab}/limits", cookie=alice)
         self.assertEqual(member_view["limits"][0]["updated_by"],
                          {"id": str(self.root), "display_name": None})  # fmt: skip
+        self.assertTrue(member_view["limits"][0]["locked"])
+        # The override is locked: calling the Project API directly is refused too.
+        own = f"/api/projects/{self.lab}/limits"
+        key = {"platform": None, "limit": "active_per_project", "expected_version": 1}
+        for route, body in ((own, {**key, "value": 50}), (own, {**key, "value": 1}),
+                            (own + "/clear", key)):  # fmt: skip
+            status, answer = self.call("POST", route, cookie=alice, body=body)
+            self.assertEqual(
+                (status, answer["error"], answer["current_version"]),
+                (409, "locked_by_platform_override", 1),
+            )
+        self.assertEqual(
+            self.conn.execute("SELECT value, locked FROM project_usage_limits").fetchall(),
+            [(1, True)],
+        )
         self.assertEqual(self.call("GET", path, cookie=alice)[0], 403)
         self.assertEqual(
             self.call("GET", f"/api/admin/projects/{uuid.uuid4()}/limits", cookie=root)[0], 404

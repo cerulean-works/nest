@@ -81,7 +81,9 @@ use, jobs in flight) it shows:
 
 Owners and Admins get *Set*, *Change* and *Clear*. A Platform's value can't go
 above its ceiling (the dialog says so before sending, and the server refuses it
-anyway). Every change names the version the page read: if someone else changed
+anyway). A value a platform administrator set as an override is shown
+read-only, marked *Set by a platform administrator*, with no *Change* or
+*Clear*: only a platform administrator can change or clear it. Every change names the version the page read: if someone else changed
 the limit meanwhile, the change is refused, the page reads the current value
 again and the dialog says to check it and try again. Members and Viewers see the
 same page read-only; a page whose Project you lost says it is not available, and

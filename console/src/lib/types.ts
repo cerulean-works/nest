@@ -284,6 +284,8 @@ export interface ProjectLimit {
 	limit: LimitName;
 	value: number;
 	version: number;
+	/** Set by a platform administrator's override: the Project's admins cannot change it. */
+	locked: boolean;
 	/** The name only for a current member: a platform administrator's override shows none. */
 	updated_by: { id: string; display_name: string | null } | null;
 	updated_at: string | null;

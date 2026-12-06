@@ -182,9 +182,9 @@ deployment-only.
 
 | Who | May |
 | --- | --- |
-| Project Owner, Admin | read; set and clear the Project's own limits, up to each Platform's ceiling |
+| Project Owner, Admin | read; set and clear the Project's own limits, up to each Platform's ceiling, except a value a platform administrator set |
 | Member, Viewer | read only |
-| Platform administrator | set and clear ceilings; override or clear any Project's limits through the [privileged API](privileged-api), with a reason, still within the ceilings |
+| Platform administrator | set and clear ceilings; override or clear any Project's limits through the [privileged API](privileged-api), with a reason, still within the ceilings. An override is locked (see below) |
 | Anyone else | nothing: another Project's limits are answered as not found |
 
 Each check runs on the server on the caller's role **at the time of the call**,
@@ -197,6 +197,17 @@ overwriting someone else's change. A Platform value above that Platform's
 ceiling is refused with `409 above_platform_ceiling`. A Project-wide value is
 not refused against any ceiling; the ceiling still applies on its Platform at
 admission.
+
+A platform administrator's override **locks** the value it sets. While it is
+locked, the Project's Owners and Admins cannot raise, lower or clear it: the
+Console shows it read-only, marked *Set by a platform administrator*, and a
+direct API call is refused with `409 locked_by_platform_override` (with the
+row's `current_version`) and recorded as a denial in the audit log. Only a
+platform administrator may change it, which keeps it locked, or clear it
+through the privileged API; once it is cleared, the Project's admins may set
+that limit again. The lock is enforced by the database too: a write to a locked
+row, or one that locks a row, is refused unless its transaction is marked as an
+override. The Project's other limits stay theirs to change.
 
 ### The effective limit
 

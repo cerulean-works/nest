@@ -196,6 +196,11 @@
 						{:else if col === 'value'}
 							{#if own}
 								{formatLimit(r.name, own.value)}
+								{#if own.locked}
+									<span class="block text-xs text-muted-foreground"
+										>Set by a platform administrator</span
+									>
+								{/if}
 							{:else}
 								<span class="text-muted-foreground">Not set</span>
 							{/if}
@@ -231,6 +236,9 @@
 							{:else}
 								<span class="text-muted-foreground">—</span>
 							{/if}
+						{:else if view.can_edit && own?.locked}
+							<!-- A platform administrator's override: only they may change or clear it. -->
+							<span class="sr-only">Read-only: set by a platform administrator</span>
 						{:else if view.can_edit}
 							<div class="flex justify-end gap-1">
 								<Button

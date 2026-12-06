@@ -448,9 +448,17 @@ class LimitService:
                 refusal = ("platform_not_authorized", PlatformNotFoundError("No such Platform"))
             else:
                 try:
+                    # An override locks what it sets: only another override may
+                    # change or clear it afterwards.
+                    override = admin_reason is not None
                     if clearing:
                         cleared = store.clear_project_limit(
-                            cursor, pid, platform_id, name, expected_version=expected_version
+                            cursor,
+                            pid,
+                            platform_id,
+                            name,
+                            expected_version=expected_version,
+                            override=override,
                         )
                         result = LimitChange(cleared is not None, None)
                     else:
@@ -462,6 +470,7 @@ class LimitService:
                             value,
                             expected_version=expected_version,
                             actor_user_id=principal.user_id,
+                            override=override,
                         )
                         result = LimitChange(changed, stored)
                 except LimitError as exc:
@@ -503,9 +512,11 @@ class LimitService:
                 `browser_only` for a CLI session, invisible for a non-member.
             [`db.PlatformNotFoundError`]: If `platform` is not one of the Project's
                 granted Platforms, whether or not it exists.
-            [`db.limits.LimitError`]: `invalid_limit`, `version_conflict` or
-                `above_platform_ceiling`; `invalid_limit` for a `None` value
-                (clearing is [`clear_project_limit`]).
+            [`db.limits.LimitError`]: `invalid_limit`, `version_conflict`,
+                `above_platform_ceiling`, or `locked_by_platform_override` for a
+                value a platform administrator set as an override;
+                `invalid_limit` for a `None` value (clearing is
+                [`clear_project_limit`]).
         """
         if value is None:
             raise LimitError("value must be a whole number")
@@ -542,6 +553,10 @@ class LimitService:
         A platform administrator sets (`value`) or clears (`None`) a Project's
         limit, for example during an incident, naming a `reason` for the audit
         log. Recorded like the Project's own changes, with `override: true`.
+
+        A value set this way is **locked**: the Project's Owners and Admins can
+        no longer raise, lower or clear it (`locked_by_platform_override`), until
+        a platform administrator clears it here, or sets it again.
 
         Raises:
             [`authz.AccessDeniedError`]: `platform_admin_required` or `browser_only`.

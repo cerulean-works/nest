@@ -163,7 +163,12 @@ from ..db import (
     UserNotFoundError,
     hash_token,
 )
-from ..db.limits import AboveCeilingError, LimitError, LimitVersionConflictError
+from ..db.limits import (
+    AboveCeilingError,
+    LimitError,
+    LimitLockedError,
+    LimitVersionConflictError,
+)
 from .admin_api import admin_api, limits_view_json
 from .cli import (
     CLI_LOGIN_TTL,
@@ -1709,6 +1714,15 @@ class _Handler(BaseHTTPRequestHandler):
                 HTTPStatus.CONFLICT,
                 {
                     "error": "version_conflict",
+                    "current_version": exc.current_version,
+                    "message": str(exc),
+                },
+            )
+        except LimitLockedError as exc:
+            self._json(
+                HTTPStatus.CONFLICT,
+                {
+                    "error": "locked_by_platform_override",
                     "current_version": exc.current_version,
                     "message": str(exc),
                 },
