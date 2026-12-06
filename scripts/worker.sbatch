@@ -296,7 +296,10 @@ else
     }
     # Rank 0 runs on the first node; a port derived from the job ID keeps two jobs
     # sharing that node apart.
-    NEST_MASTER_ADDR="$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n 1)"
+    # Read the whole list: `| head -n 1` under pipefail fails the job whenever head
+    # exits before scontrol finishes writing (SIGPIPE).
+    NEST_MASTER_ADDR="$(scontrol show hostnames "$SLURM_JOB_NODELIST")"
+    NEST_MASTER_ADDR="${NEST_MASTER_ADDR%%$'\n'*}"
     [[ -n "$NEST_MASTER_ADDR" ]] || { echo "Cannot resolve the first node of $SLURM_JOB_NODELIST" >&2; exit 1; }
     NEST_MASTER_PORT=$(( 20000 + SLURM_JOB_ID % 20000 ))
     echo "Distributed call nodes=$NEST_NNODES world_size=$NEST_WORLD_SIZE tasks_per_node=$NEST_TASKS_PER_NODE master=$NEST_MASTER_ADDR:$NEST_MASTER_PORT"
