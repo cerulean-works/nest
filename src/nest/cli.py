@@ -637,12 +637,16 @@ def _execution(args) -> int:
         if log.complete:
             break
         first = False
+        # The deadline holds on every read, also while catching up with a backlog.
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            print(
+                f"nest: stopped following after {args.timeout:g}s; the execution is {log.state}",
+                file=sys.stderr,
+            )
+            return _outcome_status(log)
         if not (log.exists and log.next_offset < log.size):
-            # Caught up: wait for more output, unless the time is up.
-            remaining = None if deadline is None else deadline - time.monotonic()
-            if remaining is not None and remaining <= 0:
-                print(f"nest: still {log.state} after {args.timeout:g}s", file=sys.stderr)
-                return _outcome_status(log)
+            # Caught up: wait for more output.
             time.sleep(interval if remaining is None else min(interval, remaining))
         # A log that did not exist yet is read from its start once it does.
         log = job.logs(args.tail, offset=log.next_offset if log.exists else 0)

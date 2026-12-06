@@ -239,8 +239,19 @@ def test_logs_follow_timeout_is_not_a_pass(controller, capsys):
     code, out, err = run(capsys, "logs", EXECUTION_ID, "--follow", "--timeout", "0")
     assert code == cli.EXIT_NOT_FINAL
     assert out == "epoch 1\n"
-    assert "still RUNNING" in err
+    assert "the execution is RUNNING" in err
     assert len(controller.log_requests) == 1
+
+
+def test_logs_follow_timeout_holds_while_catching_up(controller, capsys):
+    controller.log = b"x" * 40
+    controller.terminal_after = 10**6  # still RUNNING, with a backlog to read
+    code, out, _ = run(
+        capsys, "logs", EXECUTION_ID, "--follow", "--timeout", "0", "--offset", "0", "--tail", "4"
+    )
+    assert code == cli.EXIT_NOT_FINAL
+    assert out == "xxxx"
+    assert controller.log_requests == [(0, 4)]
 
 
 @pytest.mark.parametrize(

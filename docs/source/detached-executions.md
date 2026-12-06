@@ -221,7 +221,7 @@ exit $status
 | `nest execution status ID [--json]` | State, Slurm job, exit code and signal, outcome, error | `0` `SUCCEEDED`; `4` `FAILED`, `CANCELLED` or `UNKNOWN`; `5` not final yet |
 | `nest execution status ID --wait [--timeout S]` | The same, once final (or `UNKNOWN`) | As above; `5` if the timeout passed first (nothing is cancelled) |
 | `nest execution logs ID [--tail BYTES] [--offset N] [--json]` | The raw log bytes, or one JSON object with `text`, `data_base64` and the offsets | `0` once read |
-| `nest execution logs ID --follow [--interval S] [--timeout S]` | New output as it arrives, until the execution is final (or `UNKNOWN`) | As `status --wait`; `5` if the timeout passed first |
+| `nest execution logs ID --follow [--interval S] [--timeout S]` | New output as it arrives, until the execution is final (or `UNKNOWN`) | As `status --wait`; when the timeout passes first (checked after every read), as `status` at that read: `5` if not final yet |
 
 Every command also exits `1` when you are not signed in, or the execution is not
 found or not yours to read, `2` for an invalid argument, and `3` when the
