@@ -515,7 +515,9 @@ def test_a_platform_without_memory_per_gpu_refuses_distributed_calls(start, hpc)
 def test_a_worker_script_without_distributed_ranks_is_refused_before_staging(start, hpc):
     script = hpc.base / "project" / "scripts" / "worker.sbatch"
     script.write_text(
-        script.read_text().replace("# nest-worker-protocol: 3", "# nest-worker-protocol: 2")
+        script.read_text().replace(
+            f"# nest-worker-protocol: {outcome.SCRIPT_PROTOCOL}", "# nest-worker-protocol: 2"
+        )
     )
     start()
 

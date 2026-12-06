@@ -1,0 +1,151 @@
+# Send your local source code
+
+A remote call sends your **local Python source project** with it, so the modules
+next to your script import on the HPC worker as they do on your machine. You do
+not pass a path:
+
+```text
+my-training/
+├── pyproject.toml
+├── uv.lock
+├── train.py
+└── models/
+    └── model.py
+```
+
+```python
+# train.py
+import nest
+from models.model import Model
+
+
+@nest.remote(gpu=1)
+def train():
+    """Builds the model from the project's own `models` package."""
+    return Model().describe()
+
+
+print(train.remote())
+```
+
+Run it from anywhere: `python my-training/train.py`. Local calls (`train()` and
+`train.local()`) package nothing and open no connection.
+
+This is unrelated to the **Nest Project** (`NEST_PROJECT_ID`), which decides who
+may run and which Slurm account is charged.
+
+## How Nest finds the project
+
+Nest starts from the first of these that exists and is not part of a Python
+installation (`site-packages`, a virtual environment, the interpreter's own
+directories, or the installed `nest` package):
+
+1. the file that defines the function,
+2. the `__main__` script,
+3. the working directory (a notebook or the REPL).
+
+From there it walks up to the nearest directory with a `pyproject.toml`. If an
+ancestor's `pyproject.toml` declares a uv workspace (`[tool.uv.workspace]`) that
+lists that directory as a member, the whole workspace is sent, so path
+dependencies between members work. Nest never uses its own installation path to
+choose the project.
+
+If there is no `pyproject.toml`, no source is sent and simple functions run in
+the standard Nest runtime, as before. A project that contains the running `nest`
+package itself (Nest's own repository) is not sent either: the worker uses its own
+Nest.
+
+On the worker, these directories of the project are importable: the root, `src/`
+(for a src layout), the `__main__` script's directory, and the import root of
+every project module your process has loaded. The function runs with the
+extracted project as its working directory, so relative paths to small files in
+the project work.
+
+## What is sent
+
+In a Git work tree Nest takes the files Git would track (tracked and untracked
+files that `.gitignore` does not ignore); elsewhere it takes every file under the
+root. It then always leaves out:
+
+| Category | Examples |
+| --- | --- |
+| Version control and environments | `.git`, `.hg`, `.venv`, `venv`, any directory with `pyvenv.cfg`, `site-packages`, `node_modules` |
+| Caches and build output | `__pycache__`, `*.pyc`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.tox`, `build`, `dist`, `*.egg-info` |
+| Credentials | `.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `.netrc`, `.pypirc`, `.git-credentials`, `credentials.json`, `.ssh`, `.aws` |
+| Data and model files | `*.pt`, `*.ckpt`, `*.safetensors`, `*.npy`, `*.h5`, `*.parquet`, `*.arrow`, `*.zip`, `*.tar.gz`, `*.db` |
+
+Keep datasets and checkpoints on the HPC filesystem and read them by path.
+Exclude anything else with `.gitignore`, or in `pyproject.toml`:
+
+```toml
+[tool.nest.source]
+exclude = ["notebooks", "outputs/*", "*.csv"]
+```
+
+Each pattern matches a relative path or any path component.
+
+## Limits and errors
+
+| Limit | Value |
+| --- | --- |
+| Files (and symlinks) | 2,000 |
+| One file | 16 MiB |
+| All files, uncompressed | 32 MiB |
+| Compressed archive | 3 MiB (the request must fit the 4 MiB message limit) |
+
+A symlink is sent as a link only when its target stays inside the project; a
+symlink that leaves it (for example `data -> /scratch/data`) is refused with
+`nest.source.SourcePackagingError`, which names the file. So are files and
+projects over a limit. Nothing is sent then; exclude the file, or pass
+`source=False`.
+
+## Reproducibility
+
+The archive is deterministic: sorted names, no timestamps or owners, and only
+`0644` or `0755` modes. Its identity is `sha256:` of the uncompressed tar, the same
+for the same files on any machine. The Controller logs it and records it in the
+submission's audit details.
+
+## How it runs
+
+1. The SDK packages the project when `.remote()` or `.submit()` is called and
+   sends it in `ExecuteRequest.source`.
+2. The Controller verifies the whole archive before anything is authorized,
+   recorded, staged or deserialized: sizes, digest, only regular files and
+   in-archive symlinks, unique normalized relative names. An invalid archive is
+   refused with `INVALID_ARGUMENT` (`invalid_source`).
+3. The Controller stages it beside the call's payload. The worker script verifies
+   it again and extracts it once per job, before the call starts; the ranks of a
+   distributed call share that extraction.
+4. The worker puts the project on `sys.path` before it unpickles the call, in
+   the Nest runtime and in a [project environment](project-dependencies) alike.
+
+A local Controller (`NEST_EXECUTOR=local`) runs calls in its own Python
+environment and ignores the archive, as it ignores dependency files.
+
+## Compatibility
+
+- **Worker script protocol 4.** Calls with source need the Platform's
+  `scripts/worker.sbatch` to declare `# nest-worker-protocol: 4`. On an older
+  script the Controller refuses such a call with `WorkerProtocolError`
+  (`FAILED_PRECONDITION`) before staging anything; ask the operator to update the
+  Platform's Nest checkout, or pass `source=False`. Calls without source run on
+  older scripts as before.
+- **Older Controllers** ignore the new request field: the call runs without
+  source, as before.
+- **`project=` is unchanged.** It still names the directory whose `pyproject.toml`
+  and `uv.lock` build the remote environment (see
+  [Use project dependencies](project-dependencies)); it does not choose the source
+  sent. It is not deprecated yet: dependency files are not discovered
+  automatically, so `project=` remains the way to install dependencies.
+
+## Choose or turn off the source
+
+```python
+@nest.remote(source=False)  # send no source
+def standalone(): ...
+
+
+@nest.remote(source="~/work/mono")  # package this root instead of discovering one
+def from_root(): ...
+```

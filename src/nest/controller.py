@@ -53,6 +53,7 @@ from .backends.slurm import (
     ShapeMemoryUnsetError,
     SlurmBackend,
     SlurmConfig,
+    StagedSource,
     check_worker_shape,
     environment_id,
     new_execution_id,
@@ -99,6 +100,8 @@ from .mail import start_email_service
 from .outcome import WORKER_PROTOCOL, InvalidOutcomeError
 from .proto import execution_pb2, execution_pb2_grpc
 from .rpc_guard import RpcGuard, current_client, server_options
+from .source import InvalidSourceError
+from .source import verify as verify_source
 
 logger = get_logger("nest.controller")
 
@@ -266,6 +269,17 @@ def _still_wanted(context) -> bool:
         return False
     remaining = context.time_remaining()
     return remaining is None or remaining > 0
+
+
+def _staged_source(request) -> StagedSource | None:
+    """The source archive of a request `_validate_execute` already verified, or `None`."""
+    if not request.HasField("source"):
+        return None
+    return StagedSource(
+        archive=request.source.archive,
+        digest=request.source.digest,
+        python_paths=tuple(request.source.python_paths),
+    )
 
 
 def _single_metadata(context, key: str) -> str | None:
@@ -727,6 +741,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             attempt=(admission.attempt.attempt_number if protocol >= WORKER_PROTOCOL else None),
             nodes=request.nodes,
             worker_protocol=protocol,
+            source=_staged_source(request),
         )
         logger.info("Worker submitted job_id=%s job_dir=%s", job_id, job_dir)
         return job_id, job_dir, protocol
@@ -1049,6 +1064,28 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 "Resource counts cannot be negative",
             )
 
+        if request.HasField("source"):
+            # Checked in full before anything is authorized, recorded, staged or
+            # deserialized; the worker checks it again before extracting it.
+            try:
+                verified = verify_source(
+                    request.source.archive, request.source.digest, request.source.python_paths
+                )
+            except InvalidSourceError as exc:
+                context.set_trailing_metadata(((ERROR_KIND_METADATA, "invalid_source"),))
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    _status_details(f"{exc}; nothing was run [invalid_source]"),
+                )
+                raise AssertionError("context.abort raises") from None
+            logger.info(
+                "Source received digest=%s files=%s bytes=%s archive_bytes=%s",
+                verified.digest,
+                verified.files,
+                verified.size,
+                len(request.source.archive),
+            )
+
     def _check_shape(self, request, context, mode: str) -> None:
         """
         Refuses a call this Platform could never start (more GPUs than one job can
@@ -1157,6 +1194,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 "cpu": request.cpu,
                 "nodes": request.nodes,
                 "environment": request.HasField("environment"),
+                "source": request.source.digest if request.HasField("source") else None,
             },
             # The registry's admission selects and authorizes the Platform itself.
             platform_bound=mode == "slurm" and self.admission is None,
@@ -1218,6 +1256,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     execution_id=execution_id,
                     nodes=request.nodes,
                     worker_protocol=protocol,
+                    source=_staged_source(request),
                 )
 
                 logger.info("Worker submitted job_id=%s job_dir=%s", job_id, job_dir)
@@ -1243,7 +1282,11 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     _status_details(str(exc)),
                 )
 
-        # Original local executor
+        # Original local executor. Like dependency files, a source archive is not
+        # installed into the Controller's own process: the call imports what the
+        # Controller's environment already has.
+        if request.HasField("source"):
+            logger.info("Local executor: the call's source archive is not used")
         func, args, kwargs = cloudpickle.loads(request.payload)
         result = execute(func, *args, **kwargs)
         return execution_pb2.ExecuteResponse(result=cloudpickle.dumps(result))
@@ -1664,6 +1707,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 "cpu": request.cpu,
                 "nodes": request.nodes,
                 "environment": request.HasField("environment"),
+                "source": request.source.digest if request.HasField("source") else None,
             },
         )
         # A repeat of an accepted submission is answered before any capacity check:

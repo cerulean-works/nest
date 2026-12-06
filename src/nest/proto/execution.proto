@@ -44,11 +44,26 @@ message ExecuteRequest {
     // Nodes of a distributed call: one rank per GPU on each node. 0 (unset) runs
     // one process on one node, as before this field existed.
     int32 nodes = 5;
+
+    // The caller's local source project (E02), extracted on the worker and put on
+    // sys.path before the call is unpickled. Unset sends no source, as before this
+    // field existed. Needs worker script protocol 4.
+    SourceArchive source = 6;
 }
 
 message EnvironmentFiles {
     bytes pyproject_toml = 1;
     bytes uv_lock = 2;
+}
+
+// A deterministic source snapshot; see nest.source.
+message SourceArchive {
+    // gzip-compressed tar of regular files and in-archive symlinks.
+    bytes archive = 1;
+    // "sha256:" and the hexadecimal SHA-256 of the uncompressed tar.
+    string digest = 2;
+    // Archive directories to put on sys.path, relative ("." is the archive root).
+    repeated string python_paths = 3;
 }
 
 message ExecuteResponse {

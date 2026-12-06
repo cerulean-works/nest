@@ -56,7 +56,15 @@ every node through `srun`, rank 0's result published as the call's. Protocol 3 k
 every protocol 2 behavior for a single-process call.
 """
 
-SCRIPT_PROTOCOL = DISTRIBUTED_PROTOCOL
+SOURCE_PROTOCOL = 4
+"""
+Lowest worker protocol that runs a call with the caller's source project (E02): the
+script extracts the staged archive once per job (`python -m nest.worker
+--extract-source`), and the worker puts it on `sys.path` before unpickling. Protocol
+4 keeps every protocol 3 behavior for a call without source.
+"""
+
+SCRIPT_PROTOCOL = SOURCE_PROTOCOL
 """The protocol `scripts/worker.sbatch` in this repository declares."""
 
 MAX_OUTCOME_BYTES = 1024

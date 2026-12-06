@@ -50,6 +50,7 @@ from .client import (
     _controller_error,
     _decode_remote_result,
     _session,
+    build_request,
     call_metadata,
 )
 from .config import ClientConfig, load_client_config
@@ -247,6 +248,7 @@ def submit_call(
 
     Raises:
         `OSError`: If project environment files cannot be read.
+        [`source.SourcePackagingError`]: If the source project cannot be packaged.
         `ConnectionError`: If the Controller stays unreachable.
         [`errors.AuthenticationRequiredError`], [`errors.RemoteAccessDeniedError`],
             [`errors.ProjectSelectionError`]: As for `.remote()`.
@@ -254,17 +256,8 @@ def submit_call(
             as an admission limit (`RESOURCE_EXHAUSTED`).
     """
     with request_context(), operation(logger, "Detached submission"):
-        payload = cloudpickle.dumps((func, args, kwargs))
-        request = execution_pb2.ExecuteRequest(
-            payload=payload, gpu=resources.gpu, cpu=resources.cpu, nodes=resources.nodes or 0
-        )
-        if project is not None:
-            request.environment.CopyFrom(
-                execution_pb2.EnvironmentFiles(
-                    pyproject_toml=(project / "pyproject.toml").read_bytes(),
-                    uv_lock=(project / "uv.lock").read_bytes(),
-                )
-            )
+        request = build_request(func, resources, project, args, kwargs)
+        payload = request.payload
         config = load_client_config()
         key = (
             check_idempotency_key(idempotency_key)

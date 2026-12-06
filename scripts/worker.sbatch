@@ -9,7 +9,8 @@
 #
 # The Controller reads the next line before submitting; see nest.outcome.WORKER_PROTOCOL.
 # Protocol 3 adds distributed calls (the eighth argument); see nest.outcome.DISTRIBUTED_PROTOCOL.
-# nest-worker-protocol: 3
+# Protocol 4 adds the caller's source archive; see nest.outcome.SOURCE_PROTOCOL.
+# nest-worker-protocol: 4
 
 set -euo pipefail
 
@@ -282,6 +283,15 @@ run_rank() {
     # The batch step already synced the project: ranks only read it.
     run_worker "ranks/$rank/output.pkl" "${ranks[@]}" -- --no-sync
 }
+
+# Protocol 4: verify and extract the caller's source archive, once per job, before the
+# call or any rank starts; the worker puts it on sys.path. Jobs without source skip it.
+if [[ -f "$BASE/jobs/$JOB_PATH/source.json" ]]; then
+    apptainer exec --cleanenv --env "CUDA_VISIBLE_DEVICES=" --env "NEST_LOG_LEVEL=$LOG_LEVEL" \
+        --bind "$BASE:/workspace" "$IMAGE" \
+        sh -c 'cd /workspace/project && uv run --frozen --no-dev python -m nest.worker --extract-source "/workspace/jobs/$1"' \
+        sh "$JOB_PATH"
+fi
 
 if [[ "$MODE" != distributed ]]; then
     gpu_setup

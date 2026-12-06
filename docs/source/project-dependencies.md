@@ -37,7 +37,9 @@ you use dependencies.
 
 The HPC backend prepares an isolated Python environment and caches it for reuse.
 
-**Note:** Automatic project source-code synchronization is not yet supported. Project-local modules and data files are not automatically transferred.
+Your project's own modules are sent separately and automatically; see
+[Send your local source code](source-packaging). Data files are not transferred:
+keep them on the HPC filesystem.
 
 ## Prepare the dependency files
 

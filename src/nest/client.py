@@ -1,5 +1,7 @@
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -7,6 +9,7 @@ from typing import TYPE_CHECKING, Any, cast
 import cloudpickle
 import grpc
 
+from . import source as nest_source
 from ._logging import current_request_id, get_logger, operation, request_context
 from .config import (
     DEFAULT_CONTROLLER_ADDRESS,
@@ -255,6 +258,87 @@ def session_metadata(
     return call_metadata(config, token, choice.project_id if choice else None)
 
 
+SourceSetting = bool | str | Path | None
+"""`source=` of [`remote.remote`]: `None` or `True` discovers, `False` sends none, a
+path names the root."""
+
+_source_setting: ContextVar[SourceSetting] = ContextVar("nest_source_setting", default=None)
+
+
+@contextmanager
+def source_setting(setting: SourceSetting) -> Iterator[None]:
+    """Applies a function's `source=` to the remote calls made inside the block."""
+    token = _source_setting.set(setting)
+    try:
+        yield
+    finally:
+        _source_setting.reset(token)
+
+
+def _source_archive(func: Callable) -> execution_pb2.SourceArchive | None:
+    """
+    The caller's packaged source project for a remote call of `func` (see
+    [`source`]), or `None` when `source=False` or no project is found.
+
+    Raises:
+        [`source.SourcePackagingError`]: If the project cannot be packaged safely.
+    """
+    setting = _source_setting.get()
+    if setting is False:
+        return None
+    root = None if setting is None or setting is True else Path(setting)
+    found = nest_source.discover(func, root)
+    if found is None:
+        logger.debug("No source project found; sending no source")
+        return None
+    package = nest_source.package(found)
+    logger.info(
+        "Source packaged digest=%s files=%s bytes=%s archive_bytes=%s",
+        package.digest,
+        package.files,
+        package.size,
+        len(package.archive),
+    )
+    return execution_pb2.SourceArchive(
+        archive=package.archive, digest=package.digest, python_paths=package.python_paths
+    )
+
+
+def build_request(
+    func: Callable,
+    resources: Any,
+    project: Path | None,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> execution_pb2.ExecuteRequest:
+    """
+    The `ExecuteRequest` of `func(*args, **kwargs)`: the serialized call, its
+    resources, the dependency files of `project` when given, and the caller's
+    source project (see [`source`]) unless the function's `source=` is `False`.
+
+    Raises:
+        `OSError`: If project environment files cannot be read.
+        [`source.SourcePackagingError`]: If the source project cannot be packaged.
+    """
+    request = execution_pb2.ExecuteRequest(
+        payload=cloudpickle.dumps((func, args, kwargs)),
+        gpu=resources.gpu,
+        cpu=resources.cpu,
+        nodes=resources.nodes or 0,
+    )
+    if project is not None:
+        request.environment.CopyFrom(
+            execution_pb2.EnvironmentFiles(
+                pyproject_toml=(project / "pyproject.toml").read_bytes(),
+                uv_lock=(project / "uv.lock").read_bytes(),
+            )
+        )
+    archive = _source_archive(func)
+    if archive is not None:
+        request.source.CopyFrom(archive)
+    return request
+
+
 def _logged_execution(method):
     @wraps(method)
     def wrapper(*args, **kwargs):
@@ -303,8 +387,13 @@ def execute_remote(
     Returns:
         `Any`: The decoded worker result.
 
+    The caller's local source project, discovered from where `func` is defined, is
+    packaged and sent with the call (see [`source`] and [`client.build_request`]).
+
     Raises:
         `OSError`: If project environment files cannot be read.
+        [`source.SourcePackagingError`]: If the source project cannot be packaged
+            safely; nothing was sent.
         [`config.ConfigError`]: If a client setting is invalid. It is a `ValueError`.
         `ConnectionError`: If gRPC reports that the controller is unavailable.
         [`errors.AuthenticationRequiredError`]: If the Controller requires a Nest
@@ -322,26 +411,8 @@ def execute_remote(
         `grpc.RpcError`: If another RPC error occurs.
         [`errors.RemoteExecutionError`]: If the result contains a remote error record.
     """
-    # Serialize function and arguments
-    payload = cloudpickle.dumps((func, args, kwargs))
-
-    request = execution_pb2.ExecuteRequest(
-        payload=payload,
-        gpu=resources.gpu,
-        cpu=resources.cpu,
-        nodes=resources.nodes or 0,
-    )
-
-    if project is not None:
-        pyproject_path = project / "pyproject.toml"
-        lock_path = project / "uv.lock"
-
-        request.environment.CopyFrom(
-            execution_pb2.EnvironmentFiles(
-                pyproject_toml=pyproject_path.read_bytes(),
-                uv_lock=lock_path.read_bytes(),
-            )
-        )
+    request = build_request(func, resources, project, args, kwargs)
+    payload = request.payload
 
     config = load_client_config()
     address, timeout = config.address, config.rpc_timeout

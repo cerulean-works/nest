@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from .. import outcome
+from .. import source as nest_source
 from .._logging import current_request_id, get_logger, operation
 from ..config import DEFAULT_PARTITION, JobShapePolicy, load_log_level
 from ..errors import (
@@ -59,6 +60,23 @@ _STARTED_STATES = (
 
 _EXECUTION_ID = re.compile(r"[0-9a-f]{32}")
 """Execution IDs: a UUID4 as 32 lowercase hexadecimal characters."""
+
+
+@dataclass(frozen=True)
+class StagedSource:
+    """
+    A source archive the Controller verified ([`source.verify`]) and stages for the
+    worker.
+
+    Attributes:
+        archive (`bytes`): The gzip-compressed tar, as the caller sent it.
+        digest (`str`): `sha256:` of the uncompressed tar.
+        python_paths (`tuple[str, ...]`): Archive directories for `sys.path`.
+    """
+
+    archive: bytes
+    digest: str
+    python_paths: tuple[str, ...]
 
 
 def new_execution_id() -> str:
@@ -1215,6 +1233,44 @@ class SlurmBackend:
         self._ssh(command, input=payload)
         return job_dir
 
+    @operation(logger, "Slurm stage_source")
+    def stage_source(
+        self, source: StagedSource, execution_id: str, *, attempt: int | None = None
+    ) -> str:
+        """
+        Uploads a verified source archive and its manifest (`source.tar.gz`,
+        `source.json`; see [`source`]) into the attempt's artifact directory,
+        removing any earlier extraction there. The worker script verifies and
+        extracts it before the call runs.
+
+        Returns:
+            `str`: The artifact directory.
+
+        Raises:
+            `ValueError`: If the ID is malformed, or `work_root` is missing or relative.
+            [`errors.InfrastructureError`]: If the upload fails over SSH.
+        """
+        job_dir = self.attempt_dir(execution_id, attempt)
+        self._require_session(Operation.SUBMIT)
+        logger.info(
+            "Staging source host=%s job_dir=%s digest=%s archive_bytes=%s",
+            self.transport.target,
+            job_dir,
+            source.digest,
+            len(source.archive),
+        )
+        manifest = nest_source.manifest(source.digest, source.python_paths)
+        directory = shlex.quote(job_dir)
+        archive = shlex.quote(f"{job_dir}/{nest_source.ARCHIVE_FILE}")
+        record = shlex.quote(f"{job_dir}/{nest_source.MANIFEST_FILE}")
+        extracted = shlex.quote(f"{job_dir}/{nest_source.SOURCE_DIR}")
+        self._ssh(
+            f"mkdir -p {directory} && rm -rf {extracted} {record} && cat > {archive} && "
+            f"printf %s {shlex.quote(manifest.decode())} > {record}",
+            input=source.archive,
+        )
+        return job_dir
+
     def submit_payload(
         self,
         payload: bytes,
@@ -1231,6 +1287,7 @@ class SlurmBackend:
         attempt: int | None = None,
         nodes: int = 0,
         worker_protocol: int | None = None,
+        source: StagedSource | None = None,
     ) -> tuple[int, str]:
         """
         Stages a serialized call and submits the deployed worker batch script once.
@@ -1273,7 +1330,12 @@ class SlurmBackend:
                 `--ntasks-per-node`, explicit GPUs and CPUs) and needs a worker of
                 [`outcome.DISTRIBUTED_PROTOCOL`].
             worker_protocol (`int`, *optional*): The deployed worker's protocol, when
-                the caller already read it; a distributed call reads it otherwise.
+                the caller already read it; a distributed call or a call with source
+                reads it otherwise.
+            source ([`backends.slurm.StagedSource`], *optional*): The caller's
+                verified source archive, staged beside the payload (see
+                [`backends.slurm.SlurmBackend.stage_source`]). Needs a worker of
+                [`outcome.SOURCE_PROTOCOL`].
 
         Every worker job also requests `--mem` per node when the Platform sets
         `MEMORY_PER_GPU`.
@@ -1284,8 +1346,8 @@ class SlurmBackend:
         Raises:
             `ValueError`: If required working paths are missing or invalid, the
                 environment ID is invalid, or a resource count is negative.
-            [`errors.WorkerProtocolError`]: If the call is distributed and the
-                deployed worker predates distributed ranks; nothing was staged.
+            [`errors.WorkerProtocolError`]: If the call is distributed, or carries
+                source, and the deployed worker predates it; nothing was staged.
             [`errors.SubmissionUnknownError`]: If a worker job may have been
                 submitted; the message names its execution directory.
             [`errors.InfrastructureError`]: If staging or submission fails over SSH.
@@ -1303,16 +1365,25 @@ class SlurmBackend:
         execution_id = execution_id or new_execution_id()
         self.attempt_dir(execution_id, attempt)
         shape = worker_shape(gpu, cpu, nodes, self.config.shape)
-        if shape.distributed:
+        if shape.distributed or source is not None:
             protocol = worker_protocol if worker_protocol is not None else self.worker_protocol()
-            if protocol < outcome.DISTRIBUTED_PROTOCOL:
+            if shape.distributed and protocol < outcome.DISTRIBUTED_PROTOCOL:
                 raise WorkerProtocolError(
                     f"The deployed worker script declares protocol {protocol}, which predates "
                     f"distributed calls (protocol {outcome.DISTRIBUTED_PROTOCOL}); update the "
                     "Platform's Nest checkout. Nothing was staged or submitted"
                 )
+            if source is not None and protocol < outcome.SOURCE_PROTOCOL:
+                raise WorkerProtocolError(
+                    f"The deployed worker script declares protocol {protocol}, which predates "
+                    f"source packaging (protocol {outcome.SOURCE_PROTOCOL}); update the "
+                    "Platform's Nest checkout, or call with @nest.remote(source=False) to send "
+                    "no source. Nothing was staged or submitted"
+                )
 
-        # Upload payload into the attempt's directory
+        # Upload the source, then the payload, into the attempt's directory
+        if source is not None:
+            self.stage_source(source, execution_id, attempt=attempt)
         job_dir = self.stage_payload(payload, execution_id, attempt=attempt)
         if attempt is None:
             execution_id = job_dir.rsplit("/", 1)[-1]

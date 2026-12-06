@@ -147,7 +147,11 @@ your calls run in.
 
 The HPC backend prepares an isolated Python environment and caches it for reuse.
 
-**Note:** Automatic project source-code synchronization is not yet supported. Project-local modules and data files are not automatically transferred.
+The project's own modules are sent with each remote call automatically, from the
+nearest `pyproject.toml` above the calling code, without `.git`, virtual
+environments, caches, credentials or data files (see the
+[source packaging guide](docs/source/source-packaging.md)). Data files are not
+transferred.
 
 ## Remote Exceptions
 

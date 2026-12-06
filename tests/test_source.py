@@ -1,0 +1,715 @@
+"""Automatic local source discovery and safe source packaging (E02).
+
+Unit tests cover discovery, packaging, verification and extraction. End-to-end tests
+drive the SDK through a real Controller and `FakeHpc`, so `scripts/worker.sbatch`
+extracts the archive and the worker imports the caller's local modules.
+"""
+
+import gzip
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import types
+import uuid
+from pathlib import Path
+from typing import cast
+
+import cloudpickle
+import grpc
+import pytest
+from fake_hpc import FakeHpc
+from test_controller import controller_at_free_port
+
+import nest
+from nest import client, outcome, source
+from nest.errors import ERROR_KIND_METADATA, RemoteExecutionError, WorkerProtocolError
+from nest.proto import execution_pb2
+from nest.remote import Resources
+from nest.source import (
+    InvalidSourceError,
+    SourcePackagingError,
+    SourceRoot,
+    discover,
+    extract,
+    package,
+    verify,
+)
+
+WORKER_SCRIPT = "project/scripts/worker.sbatch"
+
+
+# Helpers
+
+
+def _write(path: Path, text: str = "") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+def _project(root: Path, files: dict[str, str] | None = None) -> Path:
+    """A source project: `pyproject.toml` plus `files`, by relative path."""
+    _write(root / "pyproject.toml", '[project]\nname = "demo"\nversion = "0"\n')
+    for name, text in (files or {}).items():
+        _write(root / name, text)
+    return root
+
+
+@pytest.fixture
+def load(monkeypatch):
+    """Imports a module from a file under a unique name, as a script's imports do."""
+
+    def run(path: Path, name: str | None = None, *, root: Path | None = None):
+        name = name or f"{path.stem}_{uuid.uuid4().hex[:8]}"
+        target = path
+        if path.stem != name and not path.stem == "__init__":
+            target = path.with_name(f"{name}.py")
+            shutil.copyfile(path, target)
+        monkeypatch.syspath_prepend(str(root or target.parent))
+        spec = importlib.util.spec_from_file_location(name, target)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, name, module)
+        spec.loader.exec_module(module)
+        return module
+
+    return run
+
+
+def _members(archive: bytes) -> dict[str, tarfile.TarInfo]:
+    with tarfile.open(fileobj=io.BytesIO(gzip.decompress(archive))) as tar:
+        return {m.name: m for m in tar.getmembers()}
+
+
+def _crafted(*members: tuple[str, str, bytes | str]) -> tuple[bytes, str]:
+    """A gzip tar of `(name, kind, data_or_target)` members and its digest."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        for name, kind, value in members:
+            info = tarfile.TarInfo(name)
+            if kind == "file":
+                assert isinstance(value, bytes)
+                info.size = len(value)
+                tar.addfile(info, io.BytesIO(value))
+            else:
+                info.type = {
+                    "symlink": tarfile.SYMTYPE,
+                    "hardlink": tarfile.LNKTYPE,
+                    "dir": tarfile.DIRTYPE,
+                    "fifo": tarfile.FIFOTYPE,
+                }[kind]
+                info.linkname = value if isinstance(value, str) else ""
+                tar.addfile(info)
+    data = buffer.getvalue()
+    return gzip.compress(data, mtime=0), "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def _call(error: BaseException) -> grpc.Call:
+    return cast(grpc.Call, error)
+
+
+# Discovery
+
+
+def test_discovery_starts_at_the_defining_script(tmp_path, load):
+    root = _project(tmp_path / "proj", {"models/model.py": "X = 1\n"})
+    script = _write(root / "scripts" / "train.py", "def train():\n    return 1\n")
+    module = load(script)
+    found = discover(module.train)
+    assert found is not None and found.root == root.resolve()
+    assert "scripts" in found.python_paths and "." in found.python_paths
+
+
+def test_discovery_uses_the_main_script_for_a_function_without_a_file(
+    tmp_path, monkeypatch
+):
+    root = _project(tmp_path / "proj")
+    main = types.ModuleType("__main__")
+    main.__file__ = str(_write(root / "main.py"))
+    monkeypatch.setitem(sys.modules, "__main__", main)
+    namespace: dict = {}
+    exec(compile("def f():\n    return 1\n", "<string>", "exec"), namespace)
+    found = discover(namespace["f"])
+    assert found is not None and found.root == root.resolve()
+
+
+def test_a_notebook_falls_back_to_the_working_directory(tmp_path, monkeypatch):
+    root = _project(tmp_path / "proj")
+    (root / "notebooks").mkdir()
+    monkeypatch.setitem(sys.modules, "__main__", types.ModuleType("__main__"))
+    monkeypatch.chdir(root / "notebooks")
+    namespace: dict = {}
+    # Jupyter names cells after files that do not exist.
+    exec(compile("def cell():\n    return 1\n", "/tmp/ipykernel_1/123.py", "exec"), namespace)
+    found = discover(namespace["cell"])
+    assert found is not None and found.root == root.resolve()
+
+
+def test_no_pyproject_sends_no_source(tmp_path, load):
+    module = load(_write(tmp_path / "loose" / "job.py", "def f():\n    return 1\n"))
+    assert discover(module.f) is None
+
+
+def test_installed_code_never_locates_the_project(tmp_path, monkeypatch):
+    root = _project(tmp_path / "proj")
+    library = _write(
+        tmp_path / "env" / "lib" / "site-packages" / "lib.py", "def f():\n    return 1\n"
+    )
+    namespace: dict = {}
+    exec(compile(library.read_text(), str(library), "exec"), namespace)
+    monkeypatch.setitem(sys.modules, "__main__", types.ModuleType("__main__"))
+    monkeypatch.chdir(root)
+    found = discover(namespace["f"])
+    assert found is not None and found.root == root.resolve()
+
+
+def test_a_virtual_environment_inside_the_project_is_not_a_project(tmp_path, monkeypatch):
+    root = _project(tmp_path / "proj")
+    _write(root / ".venv" / "pyvenv.cfg", "home = /usr/bin\n")
+    vendored = _write(root / ".venv" / "lib" / "dep.py", "def f():\n    return 1\n")
+    namespace: dict = {}
+    exec(compile(vendored.read_text(), str(vendored), "exec"), namespace)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.setitem(sys.modules, "__main__", types.ModuleType("__main__"))
+    monkeypatch.chdir(elsewhere)
+    assert discover(namespace["f"]) is None
+
+
+def test_nests_own_repository_is_never_packaged():
+    def here():
+        return 1
+
+    assert discover(here) is None
+
+
+def test_a_uv_workspace_member_packages_the_workspace(tmp_path, load):
+    root = tmp_path / "mono"
+    _write(
+        root / "pyproject.toml",
+        '[project]\nname = "mono"\nversion = "0"\n'
+        '[tool.uv.workspace]\nmembers = ["packages/*"]\nexclude = ["packages/solo"]\n',
+    )
+    _project(root / "packages" / "app")
+    _project(root / "packages" / "solo")
+    app = load(_write(root / "packages" / "app" / "run.py", "def f():\n    return 1\n"))
+    solo = load(_write(root / "packages" / "solo" / "run.py", "def f():\n    return 1\n"))
+    found = discover(app.f)
+    assert found is not None and found.root == root.resolve()
+    assert "packages/app" in found.python_paths
+    lone = discover(solo.f)
+    assert lone is not None and lone.root == (root / "packages" / "solo").resolve()
+
+
+def test_src_layout_and_imported_packages_are_on_the_path(tmp_path, load):
+    root = _project(tmp_path / "proj")
+    name = f"pkg_{uuid.uuid4().hex[:8]}"
+    init = _write(root / "src" / name / "__init__.py")
+    _write(root / "src" / name / "core.py", "def f():\n    return 1\n")
+    load(init, name, root=root / "src")
+    core = load(root / "src" / name / "core.py", f"{name}.core", root=root / "src")
+    found = discover(core.f)
+    assert found is not None
+    assert "src" in found.python_paths
+
+
+def test_an_explicit_root_replaces_discovery(tmp_path, load):
+    module = load(_write(tmp_path / "loose" / "job.py", "def f():\n    return 1\n"))
+    chosen = tmp_path / "chosen"
+    chosen.mkdir()
+    found = discover(module.f, chosen)
+    assert found is not None and found.root == chosen.resolve()
+    with pytest.raises(SourcePackagingError, match="not a directory"):
+        discover(module.f, tmp_path / "missing")
+
+
+# Packaging
+
+
+def test_packaging_excludes_vcs_environments_caches_secrets_and_data(tmp_path):
+    root = _project(tmp_path / "proj", {"train.py": "print(1)\n", "conf/model.yaml": "a: 1\n"})
+    excluded = [
+        ".git/config",
+        ".venv/lib/x.py",
+        "myenv/pyvenv.cfg",
+        "myenv/lib/y.py",
+        "__pycache__/train.cpython-314.pyc",
+        "pkg/__pycache__/m.pyc",
+        ".env",
+        ".env.local",
+        "keys/id_ed25519",
+        "keys/server.pem",
+        "deploy.key",
+        ".netrc",
+        "weights/model.pt",
+        "data/train.parquet",
+        "node_modules/x/index.js",
+        "demo.egg-info/PKG-INFO",
+        ".pytest_cache/v",
+        ".ssh/config",
+    ]
+    for name in excluded:
+        _write(root / name, "secret")
+    packaged = package(SourceRoot(root, (".",)))
+    assert sorted(_members(packaged.archive)) == ["conf/model.yaml", "pyproject.toml", "train.py"]
+    assert packaged.files == 3
+
+
+def test_project_exclusions_from_pyproject(tmp_path):
+    root = _project(tmp_path / "proj", {"keep.py": "", "notes/a.md": "", "out/run1/log.txt": ""})
+    with (root / "pyproject.toml").open("a") as f:
+        f.write('[tool.nest.source]\nexclude = ["notes", "out/*", "*.md"]\n')
+    assert sorted(_members(package(SourceRoot(root, (".",))).archive)) == [
+        "keep.py",
+        "pyproject.toml",
+    ]
+
+
+def test_invalid_project_exclusions_are_refused(tmp_path):
+    root = _project(tmp_path / "proj")
+    with (root / "pyproject.toml").open("a") as f:
+        f.write('[tool.nest.source]\nexclude = "notes"\n')
+    with pytest.raises(SourcePackagingError, match="must be a list"):
+        package(SourceRoot(root, (".",)))
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_a_git_work_tree_follows_gitignore(tmp_path):
+    root = _project(
+        tmp_path / "proj", {"tracked.py": "", "untracked.py": "", "scratch/big.csv": "1,2\n"}
+    )
+    _write(root / ".gitignore", "scratch/\n")
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "add", "tracked.py", ".gitignore"], cwd=root, check=True)
+    names = sorted(_members(package(SourceRoot(root, (".",))).archive))
+    assert names == [".gitignore", "pyproject.toml", "tracked.py", "untracked.py"]
+
+
+def test_a_symlink_that_leaves_the_root_is_refused(tmp_path):
+    root = _project(tmp_path / "proj")
+    outside = _write(tmp_path / "outside" / "data.csv", "1\n")
+    (root / "data.csv").symlink_to(outside)
+    with pytest.raises(SourcePackagingError, match="data.csv is a symlink that leaves"):
+        package(SourceRoot(root, (".",)))
+    (root / "data.csv").unlink()
+    (root / "up").symlink_to(tmp_path / "outside", target_is_directory=True)
+    with pytest.raises(SourcePackagingError, match="up is a symlink that leaves"):
+        package(SourceRoot(root, (".",)))
+
+
+def test_a_symlink_inside_the_root_is_kept_as_a_relative_link(tmp_path):
+    root = _project(tmp_path / "proj", {"lib/impl.py": "X = 1\n"})
+    (root / "alias.py").symlink_to(root / "lib" / "impl.py")
+    packaged = package(SourceRoot(root, (".",)))
+    member = _members(packaged.archive)["alias.py"]
+    assert member.issym() and member.linkname == "lib/impl.py"
+    verify(packaged.archive, packaged.digest, packaged.python_paths)
+
+
+def test_size_limits_name_the_offending_file(tmp_path, monkeypatch):
+    root = _project(tmp_path / "proj", {"small.py": "x = 1\n"})
+    _write(root / "huge.py", "x" * 2000)
+    monkeypatch.setattr(source, "MAX_FILE_BYTES", 1000)
+    with pytest.raises(SourcePackagingError, match=r"huge.py is 2000 bytes, over the 1000-byte"):
+        package(SourceRoot(root, (".",)))
+
+
+def test_total_and_count_limits(tmp_path, monkeypatch):
+    root = _project(tmp_path / "proj")
+    for i in range(5):
+        _write(root / f"m{i}.py", "x" * 400)
+    monkeypatch.setattr(source, "MAX_TOTAL_BYTES", 1000)
+    with pytest.raises(SourcePackagingError, match="more than 1000 bytes.*largest files"):
+        package(SourceRoot(root, (".",)))
+    monkeypatch.setattr(source, "MAX_TOTAL_BYTES", 10**6)
+    monkeypatch.setattr(source, "MAX_FILES", 3)
+    with pytest.raises(SourcePackagingError, match="more than 3 files"):
+        package(SourceRoot(root, (".",)))
+
+
+def test_compressed_archive_limit(tmp_path, monkeypatch):
+    root = _project(tmp_path / "proj")
+    _write(root / "noise.py", os.urandom(4000).hex())
+    monkeypatch.setattr(source, "MAX_ARCHIVE_BYTES", 1000)
+    with pytest.raises(SourcePackagingError, match="compresses to .* over the 1000-byte limit"):
+        package(SourceRoot(root, (".",)))
+
+
+def test_the_archive_and_digest_are_deterministic(tmp_path):
+    first = _project(tmp_path / "a", {"b/c.py": "C = 1\n", "a.py": "A = 1\n"})
+    second = tmp_path / "b"
+    second.mkdir()
+    # Same content, created in another order, at other times, with other modes.
+    _write(second / "a.py", "A = 1\n")
+    _write(second / "b" / "c.py", "C = 1\n")
+    shutil.copyfile(first / "pyproject.toml", second / "pyproject.toml")
+    os.utime(second / "a.py", (1, 1))
+    (second / "a.py").chmod(0o600)
+    one = package(SourceRoot(first, (".",)))
+    two = package(SourceRoot(second, (".",)))
+    assert (one.archive, one.digest) == (two.archive, two.digest)
+    assert one.digest.startswith("sha256:")
+    assert {m.mtime for m in _members(one.archive).values()} == {0}
+    _write(second / "a.py", "A = 2\n")
+    assert package(SourceRoot(second, (".",))).digest != one.digest
+
+
+def test_executable_bits_are_kept(tmp_path):
+    root = _project(tmp_path / "proj", {"run.sh": "#!/bin/sh\n"})
+    (root / "run.sh").chmod(0o755)
+    members = _members(package(SourceRoot(root, (".",))).archive)
+    assert members["run.sh"].mode == 0o755 and members["pyproject.toml"].mode == 0o644
+
+
+def test_python_paths_outside_the_archive_are_dropped(tmp_path):
+    root = _project(tmp_path / "proj", {"lib/m.py": ""})
+    packaged = package(SourceRoot(root, (".", "lib", "ignored")))
+    assert packaged.python_paths == (".", "lib")
+
+
+# Verification
+
+
+def test_a_packaged_archive_verifies(tmp_path):
+    root = _project(tmp_path / "proj", {"pkg/m.py": ""})
+    packaged = package(SourceRoot(root, (".",)))
+    verified = verify(packaged.archive, packaged.digest, [".", "pkg"])
+    assert (verified.files, verified.python_paths) == (2, (".", "pkg"))
+
+
+@pytest.mark.parametrize(
+    ("members", "message"),
+    [
+        ((("../escape.py", "file", b"x"),), "not a normalized path"),
+        ((("/etc/passwd", "file", b"x"),), "not a relative path"),
+        ((("a/./b.py", "file", b"x"),), "not a normalized path"),
+        ((("a\\b.py", "file", b"x"),), "not a relative path"),
+        ((("link", "symlink", "../../etc/passwd"),), "points outside"),
+        ((("link", "symlink", "/etc/passwd"),), "points outside"),
+        ((("link", "symlink", "."), ("link/x.py", "file", b"x")), "lies under"),
+        ((("hard", "hardlink", "a.py"),), "neither a regular file nor a symlink"),
+        ((("pipe", "fifo", b""),), "neither a regular file nor a symlink"),
+        ((("d", "dir", b""),), "neither a regular file nor a symlink"),
+        ((("a.py", "file", b"1"), ("a.py", "file", b"2")), "repeats"),
+        ((("a.py", "file", b"1"), ("a.py/b.py", "file", b"2")), "lies under"),
+    ],
+)
+def test_unsafe_archives_are_refused(members, message):
+    archive, digest = _crafted(*members)
+    with pytest.raises(InvalidSourceError, match=message):
+        verify(archive, digest, ["."])
+
+
+def test_a_tampered_archive_does_not_match_its_digest():
+    archive, _ = _crafted(("a.py", "file", b"1"))
+    _, other = _crafted(("a.py", "file", b"2"))
+    with pytest.raises(InvalidSourceError, match="does not match its digest"):
+        verify(archive, other, ["."])
+    with pytest.raises(InvalidSourceError, match="digest is not"):
+        verify(archive, "md5:abc", ["."])
+
+
+def test_malformed_and_oversized_archives_are_refused(monkeypatch):
+    archive, digest = _crafted(("a.py", "file", b"1"))
+    with pytest.raises(InvalidSourceError, match="not gzip"):
+        verify(b"not gzip", digest, ["."])
+    with pytest.raises(InvalidSourceError, match="trailing data"):
+        verify(archive + b"junk", digest, ["."])
+    with pytest.raises(InvalidSourceError, match="truncated"):
+        verify(archive[:-8], digest, ["."])
+    bomb, bomb_digest = _crafted(("zeros.bin", "file", bytes(200_000)))
+    monkeypatch.setattr(source, "MAX_TOTAL_BYTES", 1000)
+    monkeypatch.setattr(source, "_TAR_OVERHEAD", 10_000)
+    with pytest.raises(InvalidSourceError, match="too large once decompressed"):
+        verify(bomb, bomb_digest, ["."])
+    monkeypatch.setattr(source, "MAX_ARCHIVE_BYTES", 10)
+    with pytest.raises(InvalidSourceError, match="exceeds 10 bytes"):
+        verify(archive, digest, ["."])
+
+
+def test_python_paths_must_be_archive_directories():
+    archive, digest = _crafted(("pkg/m.py", "file", b""))
+    verify(archive, digest, [".", "pkg"])
+    for paths, message in (
+        (["missing"], "not in the archive"),
+        (["pkg/m.py"], "not in the archive"),
+        (["../pkg"], "not a normalized path"),
+        (["pkg", "pkg"], "repeated"),
+    ):
+        with pytest.raises(InvalidSourceError, match=message):
+            verify(archive, digest, paths)
+
+
+# Extraction on the worker
+
+
+def _stage(job_dir: Path, packaged) -> None:
+    job_dir.mkdir(parents=True, exist_ok=True)
+    (job_dir / source.ARCHIVE_FILE).write_bytes(packaged.archive)
+    (job_dir / source.MANIFEST_FILE).write_bytes(
+        source.manifest(packaged.digest, packaged.python_paths)
+    )
+
+
+def test_extraction_verifies_and_replaces_an_earlier_one(tmp_path):
+    root = _project(tmp_path / "proj", {"lib/m.py": "X = 1\n"})
+    (root / "alias.py").symlink_to(root / "lib" / "m.py")
+    packaged = package(SourceRoot(root, (".", "lib")))
+    job = tmp_path / "job"
+    _stage(job, packaged)
+    _write(job / "source" / "stale.py")
+    assert extract(job) == job / "source"
+    assert (job / "source" / "lib" / "m.py").read_text() == "X = 1\n"
+    assert (job / "source" / "alias.py").read_text() == "X = 1\n"
+    assert not (job / "source" / "stale.py").exists()
+    assert source.python_paths(job) == [job / "source", job / "source" / "lib"]
+
+
+def test_a_job_without_source_extracts_nothing(tmp_path):
+    assert extract(tmp_path) is None
+    assert source.python_paths(tmp_path) is None
+
+
+def test_a_corrupted_staged_archive_is_never_extracted(tmp_path):
+    root = _project(tmp_path / "proj", {"m.py": ""})
+    packaged = package(SourceRoot(root, (".",)))
+    job = tmp_path / "job"
+    _stage(job, packaged)
+    (job / source.ARCHIVE_FILE).write_bytes(packaged.archive[:-20])
+    with pytest.raises(InvalidSourceError):
+        extract(job)
+    assert not (job / "source").exists()
+    with pytest.raises(InvalidSourceError, match="was not extracted"):
+        source.python_paths(job)
+
+
+# The SDK
+
+
+def test_local_calls_never_package_or_connect(monkeypatch):
+    def boom(*args, **kwargs):
+        raise AssertionError("a local call must not package source or connect")
+
+    monkeypatch.setattr(source, "discover", boom)
+    monkeypatch.setattr(client, "_channel", boom)
+    monkeypatch.setattr(grpc, "insecure_channel", boom)
+    monkeypatch.setattr(grpc, "secure_channel", boom)
+
+    @nest.remote(gpu=1)
+    def double(x):
+        return 2 * x
+
+    assert double(21) == 42
+    assert double.local(21) == 42
+
+
+def test_the_request_carries_the_source_unless_disabled(tmp_path, load):
+    root = _project(tmp_path / "proj", {"helpers.py": "def h():\n    return 1\n"})
+    _write(root / "uv.lock", "version = 1\n")
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    request = client.build_request(module.f, Resources(), None, (), {})
+    assert request.HasField("source") and not request.HasField("environment")
+    assert "helpers.py" in _members(request.source.archive)
+    verify(request.source.archive, request.source.digest, request.source.python_paths)
+    with client.source_setting(False):
+        assert not client.build_request(module.f, Resources(), None, (), {}).HasField("source")
+    # `project=` still sends only dependency metadata, and leaves the source to discovery.
+    both = client.build_request(module.f, Resources(), root, (), {})
+    assert both.HasField("environment") and both.HasField("source")
+
+
+def test_source_setting_is_validated():
+    with pytest.raises(TypeError, match="source must be"):
+        nest.remote(source=1)(lambda: None)  # type: ignore[arg-type]
+
+
+def test_a_packaging_error_sends_nothing(tmp_path, load, monkeypatch):
+    root = _project(tmp_path / "proj")
+    (root / "escape").symlink_to(tmp_path)
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    monkeypatch.setattr(
+        client, "_channel", lambda *a: (_ for _ in ()).throw(AssertionError("connected"))
+    )
+    remote = nest.remote()(module.f)
+    with pytest.raises(SourcePackagingError, match="escape is a symlink"):
+        remote.remote()
+
+
+# End to end through the Controller and worker script
+
+
+@pytest.fixture
+def hpc(tmp_path):
+    return FakeHpc(tmp_path / "cluster")
+
+
+@pytest.fixture
+def start(monkeypatch, hpc):
+    from contextlib import ExitStack
+
+    with ExitStack() as stack:
+
+        def run(**settings):
+            _, stub, address = stack.enter_context(
+                controller_at_free_port(**{**hpc.controller_settings(), **settings})
+            )
+            monkeypatch.setenv("NEST_CONTROLLER_ADDRESS", address)
+            return stub
+
+        yield run
+
+
+TASKS = """\
+import os
+
+import helpers
+
+import nest
+
+
+@nest.remote({options})
+def compute(x):
+    return helpers.double(x), helpers.__file__, os.getcwd(), os.environ.get("RANK")
+"""
+
+
+@pytest.fixture
+def tasks(tmp_path, load, monkeypatch):
+    def make(options: str = ""):
+        root = _project(
+            tmp_path / "proj",
+            {
+                "helpers.py": "def double(x):\n    return 2 * x\n",
+                "data/train.parquet": "data",
+                ".env": "TOKEN=canary-not-sent",
+            },
+        )
+        # A `helpers` module imported by an earlier test is not this project's.
+        monkeypatch.delitem(sys.modules, "helpers", raising=False)
+        return root, load(_write(root / "tasks.py", TASKS.format(options=options)))
+
+    return make
+
+
+def _workers(hpc):
+    return [call for call in hpc.calls("sbatch") if call["script"] == WORKER_SCRIPT]
+
+
+def _job_dir(hpc, job) -> Path:
+    return hpc.base / "jobs" / job["args"][0]
+
+
+def test_a_remote_call_imports_a_local_helper_module(start, hpc, tasks):
+    start()
+    _, module = tasks()
+    value, helper_file, cwd, _ = module.compute.remote(21)
+    assert value == 42
+    [job] = _workers(hpc)
+    job_dir = _job_dir(hpc, job)
+    # Imported from the job's extraction, not from the caller's directory.
+    assert Path(helper_file) == job_dir / "source" / "helpers.py"
+    assert Path(cwd) == job_dir / "source"
+    assert (job_dir / source.ARCHIVE_FILE).is_file()
+    manifest = json.loads((job_dir / source.MANIFEST_FILE).read_text())
+    assert manifest["digest"].startswith("sha256:")
+    assert not (job_dir / "source" / ".env").exists()
+    assert not (job_dir / "source" / "data").exists()
+    extractions = [c for c in hpc.calls("uv") if "--extract-source" in c["argv"]]
+    assert len(extractions) == 1
+
+
+def test_a_user_environment_imports_the_source_too(start, hpc, tasks):
+    start()
+    root, _ = tasks()
+    _write(root / "uv.lock", "version = 1\n")
+    _, module = tasks(f"project={str(root)!r}")
+    value, helper_file, _, _ = module.compute.remote(4)
+    assert value == 8
+    [job] = _workers(hpc)
+    assert job["args"][1]  # ran in the prepared user environment
+    assert Path(helper_file) == _job_dir(hpc, job) / "source" / "helpers.py"
+
+
+def test_ranks_of_a_distributed_call_share_one_extraction(start, hpc, tasks):
+    start()
+    _, module = tasks("nodes=2")
+    value, helper_file, _, rank = module.compute.remote(5)
+    assert (value, rank) == (10, "0")
+    [job] = _workers(hpc)
+    assert Path(helper_file) == _job_dir(hpc, job) / "source" / "helpers.py"
+    extractions = [c for c in hpc.calls("uv") if "--extract-source" in c["argv"]]
+    assert len(extractions) == 1
+
+
+def test_source_false_runs_without_source(start, hpc, tasks):
+    start()
+    _, module = tasks("source=False")
+    with pytest.raises(RemoteExecutionError) as caught:
+        module.compute.remote(1)
+    # As before E02, the worker cannot import the caller's local helper module.
+    assert caught.value.remote_type == "builtins.ModuleNotFoundError"
+    [job] = _workers(hpc)
+    assert not (_job_dir(hpc, job) / source.MANIFEST_FILE).exists()
+
+
+def test_an_older_worker_script_is_refused_before_staging(start, hpc, tasks):
+    script = hpc.base / "project" / "scripts" / "worker.sbatch"
+    script.write_text(
+        script.read_text().replace(
+            f"# nest-worker-protocol: {outcome.SCRIPT_PROTOCOL}",
+            f"# nest-worker-protocol: {outcome.DISTRIBUTED_PROTOCOL}",
+        )
+    )
+    start()
+    _, module = tasks()
+    with pytest.raises(WorkerProtocolError) as caught:
+        module.compute.remote(1)
+    assert _call(caught.value).code() == grpc.StatusCode.FAILED_PRECONDITION
+    assert "source=False" in (_call(caught.value).details() or "")
+    assert hpc.calls("sbatch") == []
+    assert list((hpc.base / "jobs").iterdir()) == []
+
+    # The dependency-only path still runs on that script.
+    @nest.remote()
+    def plain():
+        return "ok"
+
+    assert plain.remote() == "ok"
+
+
+def test_the_controller_refuses_an_unsafe_archive_before_anything_runs(start, hpc):
+    stub = start()
+    archive, digest = _crafted(("../escape.py", "file", b"import os"))
+    request = execution_pb2.ExecuteRequest(
+        payload=cloudpickle.dumps((lambda: 1, (), {})),
+        source=execution_pb2.SourceArchive(archive=archive, digest=digest, python_paths=["."]),
+    )
+    with pytest.raises(grpc.RpcError) as caught:
+        stub.Execute(request, timeout=30)
+    assert _call(caught.value).code() == grpc.StatusCode.INVALID_ARGUMENT
+    assert dict(_call(caught.value).trailing_metadata() or ())[ERROR_KIND_METADATA] == (
+        "invalid_source"
+    )
+    assert hpc.calls("ssh") == []
+
+
+def test_the_local_executor_ignores_the_source(tmp_path):
+    root = _project(tmp_path / "proj", {"m.py": ""})
+    packaged = package(SourceRoot(root, (".",)))
+    with controller_at_free_port() as (_, stub, _address):
+        response = stub.Execute(
+            execution_pb2.ExecuteRequest(
+                payload=cloudpickle.dumps((lambda: 7, (), {})),
+                source=execution_pb2.SourceArchive(
+                    archive=packaged.archive, digest=packaged.digest, python_paths=["."]
+                ),
+            ),
+            timeout=30,
+        )
+    assert cloudpickle.loads(response.result) == 7
