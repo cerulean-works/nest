@@ -30,7 +30,6 @@
     "mem_bind": {"value": null, "origin": "native"},
     "gpu_bind": {"value": null, "origin": "native"},
     "distribution": {"value": null, "origin": "native"},
-    "hint": {"value": null, "origin": "native"},
-    "threads_per_core": {"value": null, "origin": "native"}
+    "hint": {"value": null, "origin": "native"}
   }
 }

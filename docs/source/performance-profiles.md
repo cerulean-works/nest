@@ -85,12 +85,12 @@ node-to-node variation.
 
 | Option | Accepted values | Notes |
 | --- | --- | --- |
-| `cpu_bind` | `none`, `cores`, `threads`, `sockets`, `ldoms`, `rank_ldom` | no CPU lists or masks |
+| `cpu_bind` | `none`, `cores`, `threads`, `sockets`, `ldoms` | no CPU lists or masks |
 | `mem_bind` | `none`, `local` | no node lists |
 | `distribution` | `block`, `block:{block,cyclic,fcyclic}[:{…}]` | node level stays `block`, so global ranks stay contiguous per node |
 | `hint` | `multithread`, `nomultithread`, `compute_bound`, `memory_bound` | conflicts with `cpu_bind` and `threads_per_core` |
-| `threads_per_core` | `1`, `2` | |
-| `cpus_per_task` | up to the allocation's CPUs per task | never changes the allocation |
+| `threads_per_core` | `1`, `2` | benchmark only |
+| `cpus_per_task` | up to the allocation's CPUs per task | benchmark only; never changes the allocation |
 | `gpu_bind` | `none` only | other values change which GPUs a rank sees |
 
 Free-form flags, allocation-changing options (such as `--exclusive`) and anything
@@ -147,7 +147,11 @@ A profile (`nest.bench.profile/v1`) is versioned Platform data:
 - `capabilities`: `task_affinity`, `smt`, `numa_nodes_per_node`, `gpus_per_node`,
   `cpus_per_node`, `rdma_devices`, which decide whether a step option is
   supported.
-- `srun`: one entry per step option. `null` means native (omitted).
+- `srun`: one entry per step option of #166's `srun` namespace (`cpu_bind`,
+  `mem_bind`, `gpu_bind`, `distribution`, `hint`). `null` means native (omitted).
+  `threads_per_core` and `cpus_per_task` are benchmark variables only: a finding
+  about CPUs per rank informs the portable `cpu` default (the Platform's
+  `DISTRIBUTED_CPUS`), and SMT control would need an extension of #166.
 
 Every field is `{"value", "origin", "evidence"?, "note"?}`, with `origin` one of
 `measured`, `operator-reported`, `design-doc`, `synthetic`, `assumed`, `unknown`
@@ -158,9 +162,11 @@ hardware, cannot be reviewed, and its plans' batch scripts exit before any `srun
 A profile only fills the Platform-default layer of E04's precedence (an authorized
 explicit request, then the Project × Platform default, then the Platform profile,
 then native omission). It never grants authority, never changes allocation, and
-policy, entitlement, shape and admission checks still refuse conflicts. When #166's
-typed option model lands, these step fields map one-to-one onto its `srun`
-namespace; the profile ID and version belong in per-attempt provenance (C07/F05).
+policy, entitlement, shape and admission checks still refuse conflicts. These step fields map
+one-to-one onto the `srun` options of #166's `nest.slurm_options` (PR #169), whose
+`SlurmProfile` carries the profile ID and version; the harness accepts a stricter
+subset (node-level `distribution` stays `block`, so global ranks stay contiguous
+per node); the profile ID and version belong in per-attempt provenance (C07/F05).
 
 Two profiles ship:
 

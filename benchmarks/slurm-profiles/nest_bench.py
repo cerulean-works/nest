@@ -49,7 +49,7 @@ PROFILE_SCHEMA = "nest.bench.profile/v1"
 WORKLOADS = ("probe", "cpu-triad", "gpu-matmul", "nccl-allreduce")
 """`probe` records layout only; the others also measure."""
 
-BIND_CPU = ("none", "cores", "threads", "sockets", "ldoms", "rank_ldom")
+BIND_CPU = ("none", "cores", "threads", "sockets", "ldoms")
 """`--cpu-bind` values without CPU lists. Lists and masks are site-specific and refused."""
 BIND_MEM = ("none", "local")
 """`--mem-bind` values without node lists."""
@@ -66,6 +66,13 @@ STEP_OPTIONS = (
     "threads_per_core",
     "cpus_per_task",
 )
+"""Options a benchmark variant may set."""
+
+PROFILE_STEP_OPTIONS = ("cpu_bind", "mem_bind", "gpu_bind", "distribution", "hint")
+"""Options a profile may default: the `srun` namespace of #166's option model. A
+benchmark can also vary `threads_per_core` and `cpus_per_task`, but a finding about
+them informs the portable `cpu` default (the Platform's `DISTRIBUTED_CPUS`) or a
+later extension of #166, not a profile field."""
 
 ORIGINS = (
     "measured",
@@ -311,7 +318,7 @@ def validate_profile(profile: Any) -> dict:
             _positive_int(f"profile.capabilities.{key}", value, zero=True)
         if synthetic and field["origin"] == "measured":
             raise _fail("A synthetic profile cannot contain measured values")
-    srun = _expect_keys("profile.srun", profile["srun"], (), STEP_OPTIONS)
+    srun = _expect_keys("profile.srun", profile["srun"], (), PROFILE_STEP_OPTIONS)
     values = {}
     for key, field in srun.items():
         field = _check_field(f"profile.srun.{key}", field)

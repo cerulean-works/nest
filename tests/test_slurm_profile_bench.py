@@ -611,3 +611,11 @@ def test_cli_end_to_end_with_fake_allocation(tmp_path):
     for variant in ("native", "cores"):
         assert report["variants"][variant]["status"] == "ok"
         assert report["variants"][variant]["steps"]["complete"] == 1
+
+
+def test_profiles_default_only_options_of_the_166_namespace():
+    profile = copy.deepcopy(NANO4)
+    profile["srun"]["threads_per_core"] = {"value": None, "origin": "native"}
+    with pytest.raises(bench.BenchError, match="unknown field"):
+        bench.validate_profile(profile)
+    assert set(bench.PROFILE_STEP_OPTIONS) < set(bench.STEP_OPTIONS)
