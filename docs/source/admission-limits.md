@@ -62,7 +62,9 @@ Under `slurm`, Nest does **not** refuse an otherwise authorized submission for
 `NEST_LIMIT_CPU_PER_REQUEST`, `NEST_LIMIT_GPU_PER_REQUEST`, `NEST_LIMIT_NODES_PER_REQUEST`,
 `NEST_LIMIT_CPU_PER_PROJECT`, `NEST_LIMIT_GPU_PER_PROJECT` or `NEST_LIMIT_WALLTIME`.
 It sends the request to Slurm as asked: no resource is reduced and no Slurm
-policy is bypassed. A request with no bounded time (`UNLIMITED`, `0`, or none and
+policy is bypassed. Limits a Project's Owners and Admins or a platform
+administrator stored in the database still apply; see
+[Project usage limits and Platform ceilings](#project-usage-limits-and-platform-ceilings-f02c). A request with no bounded time (`UNLIMITED`, `0`, or none and
 no Platform default) is reserved with no walltime, and the partition's
 `DefaultTime` and `MaxTime` decide. So is a time too long for the reservation to
 store (over about 68 years), which Slurm still accepts or refuses. When Slurm refuses a job (for example `sbatch: error: ...
@@ -151,6 +153,116 @@ admitted under `slurm` stay counted, so new admissions may be refused until
 enough of them finish. A Controller older than this setting ignores
 `NEST_ADMISSION_POLICY` and enforces its `NEST_LIMIT_*` defaults.
 
+## Project usage limits and Platform ceilings (F02c)
+
+The `NEST_LIMIT_*` variables are one deployment-wide setting. On top of them, a
+Project's Owners and Admins may set the Project's **own** limits in the Console
+(*Project → Usage limits*), and platform administrators set a **ceiling** per
+Platform that no Project may go above. They are stored in the database
+(`project_usage_limits`, `platform_limit_ceilings`, migration
+`0025_project_usage_limits`), take effect at the next admission, and need no
+redeploy.
+
+| Limit | Console label | Kind |
+| --- | --- | --- |
+| `gpu_per_request` | GPUs per job | per request |
+| `cpu_per_request` | CPUs per job | per request |
+| `nodes_per_request` | Nodes per job | per request |
+| `walltime_seconds` | Wall time per job | per request, in seconds (set in minutes in the Console) |
+| `gpu_per_project` | GPUs in use | held by the Project's live attempts |
+| `cpu_per_project` | CPUs in use | held by the Project's live attempts |
+| `active_per_project` | Jobs in flight | the Project's live attempts |
+
+A Project value applies either on every Platform or on one Platform the Project
+is granted. Values are whole numbers from 1 to 1,000,000 (wall time: up to
+100,000,000 s). The per-User, per-Platform and per-minute limits stay
+deployment-only.
+
+### Who may change them
+
+| Who | May |
+| --- | --- |
+| Project Owner, Admin | read; set and clear the Project's own limits, up to each Platform's ceiling, except a value a platform administrator set |
+| Member, Viewer | read only |
+| Platform administrator | set and clear ceilings; override or clear any Project's limits through the [privileged API](privileged-api), with a reason, still within the ceilings. An override is locked (see below) |
+| Anyone else | nothing: another Project's limits are answered as not found |
+
+Each check runs on the server on the caller's role **at the time of the call**,
+deny-by-default: a demoted or removed Admin, a disabled User or a CLI session
+cannot change anything, and a Platform the Project is not granted, or a forged
+Platform or Project ID, is refused as not found. Changes are optimistic: each
+write names the version it read (`expected_version`, `0` for none), and a write
+based on an older version is refused with `409 version_conflict` instead of
+overwriting someone else's change. A Platform value above that Platform's
+ceiling is refused with `409 above_platform_ceiling`. A Project-wide value is
+not refused against any ceiling; the ceiling still applies on its Platform at
+admission.
+
+A platform administrator's override **locks** the value it sets. While it is
+locked, the Project's Owners and Admins cannot raise, lower or clear it: the
+Console shows it read-only, marked *Set by a platform administrator*, and a
+direct API call is refused with `409 locked_by_platform_override` (with the
+row's `current_version`) and recorded as a denial in the audit log. Only a
+platform administrator may change it, which keeps it locked, or clear it
+through the privileged API; once it is cleared, the Project's admins may set
+that limit again. The lock is enforced by the database too: a write to a locked
+row, or one that locks a row, is refused unless its transaction is marked as an
+override. The Project's other limits stay theirs to change.
+
+### The effective limit
+
+Admission applies, for each limit, the **smallest** of:
+
+1. the Project's value (Project-wide, and for the Platform being used);
+2. that Platform's ceiling;
+3. the deployment's `NEST_LIMIT_*` value.
+
+For the per-request limits every candidate bounds the one request. For
+`*_per_project` limits, a Project-wide value and the deployment's bound all of
+the Project's live attempts, while a Platform value and that Platform's ceiling
+bound only its attempts on that Platform. Where two candidates are equal, the
+refusal names the Project, then the ceiling, then the deployment.
+
+The values are read inside the admission transaction (step 2 of
+[Reservations](#reservations)) with share locks on the rows read, so a change
+committed before the admission is applied, a change in progress is waited for,
+and two replicas never see different limits for one admission. Each
+reservation's `limits` records the effective values and their source:
+
+```json
+{"policy": "bounded", "...": "...",
+ "effective": [{"limit": "gpu_per_project", "value": 4, "source": "project", "scope": "project"}]}
+```
+
+A refusal names its source in the status message ("the Project's own limit of
+4", "this Platform's ceiling of 8") and in the `execution.admit` record
+(`limit_source`: `project`, `platform_ceiling` or `deployment`; `limit_scope`
+for a per-Project limit). Refusals of per-request limits are
+`FAILED_PRECONDITION`; per-Project limits are `RESOURCE_EXHAUSTED`, as above.
+
+**Lowering a limit never cancels or releases anything.** Attempts already
+admitted keep running and keep their reservations; new admissions are refused
+until enough of them finish. Raising a limit admits new work at once.
+
+### Under `NEST_ADMISSION_POLICY=slurm`
+
+Under `slurm` the deployment's compute quotas are not enforced, but **limits set
+in the database are**: a Project's own limits and the Platform ceilings still
+refuse work above them. They are an explicit choice by the Project's Owners and
+Admins or a platform administrator, not a configured default, so Nest honours
+them under either policy. A Project with a wall-time limit (its own or a
+ceiling) refuses requests with no bounded time even under `slurm`. Slurm's
+associations, QoS and partition limits apply on top as always.
+
+### What these limits are not
+
+They are Nest admission limits, not Slurm policy. Slurm may still queue or
+refuse admitted work. Projects that share a Slurm account share that account's
+association limits, so one Project's work can use up the account before another
+reaches its own Nest limit; overcommitting the account (Project limits that add
+up to more than it allows) is allowed, and the account's `GrpTRES` decides. Nest
+counts only what it submits.
+
 ## What is reserved
 
 Limits count what Slurm is asked to allocate, not only the counts in the RPC.
@@ -217,7 +329,10 @@ Admission and reservation are one step. In the transaction that records the
 2. rechecks that the submitter's session is still valid (a session rotated by a
    refresh counts while its family is live), the User active, and their
    membership one that may submit, together with the Platform grant, the login
-   node, the Slurm account link and the Provider approval, share-locking each;
+   node, the Slurm account link and the Provider approval, share-locking each,
+   and reads the Project's own limits and the Platform's ceilings
+   ([F02c](#project-usage-limits-and-platform-ceilings-f02c)), share-locking the
+   rows read;
 3. takes the exclusive `nest.admission` advisory lock, so admissions on every
    replica sharing the database apply one after another;
 4. counts the reservations held by live attempts and refuses if this one would
@@ -287,7 +402,9 @@ Every admission writes an `execution.admit` record to the
 [security audit log](audit-log): `succeeded` with the execution, attempt,
 Platform, account, CPUs, GPUs and walltime, or `denied` with the reason
 (`limit_*`, `submitter_not_authorized`, `provider_denied`, ...) and, for a
-limit, `limit`, `current` and `requested`. Records carry the actor, session and
+limit, `limit`, `current`, `requested` and `limit_source` (with `limit_scope`
+for a per-Project limit). Changes to Project limits and Platform ceilings are
+recorded as `project.limits.*` and `platform.limit_ceiling.*`. Records carry the actor, session and
 Project, never a token or a payload. The Controller's start record names the
 policy (`admission_policy`), and the log line `Submission admitted` carries the
 reservation, `admission_policy` and `quota_enforced`; the limits in force are in
@@ -310,7 +427,14 @@ WHERE a.status IN ('submitting', 'submitted', 'running', 'unknown');
 walltime) for every attempt that is live at the time, so the first admission
 after the upgrade counts them. It changes no existing row.
 
+`0025_project_usage_limits` adds `project_usage_limits` and
+`platform_limit_ceilings`, empty: admission is unchanged until someone sets a
+limit or a ceiling. An older Controller refuses to start on the new schema, as
+for every migration.
+
 To loosen limits, raise the `NEST_LIMIT_*` values and redeploy; no data changes.
+Project limits and ceilings change in the Console or the privileged API, with no
+redeploy.
 To roll the Controller back, take a backup before `nest-db upgrade` as usual:
 Nest has no down-migrations, and an older Controller refuses to start on a schema
 with a migration it lacks, so restore that backup and deploy the previous image
