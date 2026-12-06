@@ -20,6 +20,8 @@ call's Python environment comes from (`remote(project=...)`).
 `nest projects select` (E07a) asks explicitly with the same prompt,
 [`project_selection.choose_project`], which shows Projects by name and role and
 tells duplicate names apart by ID (see [`project_selection.labels`]).
+`nest projects use` takes an ID or a name only one eligible Project has, without
+a terminal (see [`project_selection.find_projects`]).
 
 "Eligible" is the Controller's answer to `ListEligibleProjects`: Projects where
 the signed-in User's role allows submitting, the Provider approves the Project and
@@ -253,13 +255,13 @@ def list_eligible(
     return [EligibleProject(p.id, p.name, p.role) for p in response.projects]
 
 
-def _printable(text: str, limit: int = 80) -> str:
+def printable(text: str, limit: int = 80) -> str:
     """`text` without terminal control characters, at most `limit` characters."""
     return "".join(ch if ch.isprintable() else "?" for ch in text)[:limit]
 
 
 def describe(project: EligibleProject) -> str:
-    return f"{project.id}  {_printable(project.name)} ({project.role})"
+    return f"{project.id}  {printable(project.name)} ({project.role})"
 
 
 def labels(projects: list[EligibleProject]) -> list[str]:
@@ -274,7 +276,7 @@ def labels(projects: list[EligibleProject]) -> list[str]:
         by_name.setdefault(project.name.casefold(), []).append(project.id)
     result = []
     for project in projects:
-        label = f"{_printable(project.name)} ({project.role})"
+        label = f"{printable(project.name)} ({project.role})"
         twins = by_name[project.name.casefold()]
         if len(twins) > 1:
             size = 8
@@ -285,6 +287,24 @@ def labels(projects: list[EligibleProject]) -> list[str]:
             label += f"  id {project.id[:size]}"
         result.append(label)
     return result
+
+
+def find_projects(projects: list[EligibleProject], wanted: str) -> list[EligibleProject]:
+    """
+    The listed Projects `wanted` names (E07a): the one with that full ID, else every
+    one with that name, ignoring case. Callers save a match only when there is
+    exactly one; a name several Projects share is never guessed.
+    """
+    text = wanted.strip()
+    try:
+        project_id = str(UUID(text))
+    except ValueError:
+        project_id = None
+    if project_id is not None:
+        by_id = [p for p in projects if p.id.lower() == project_id]
+        if by_id:
+            return by_id
+    return [p for p in projects if text and p.name.casefold() == text.casefold()]
 
 
 def choose_project(
@@ -332,15 +352,12 @@ def choose_project(
             return None
         if answer.isdecimal() and 1 <= int(answer) <= len(projects):
             return projects[int(answer) - 1]
-        match = [p for p in projects if p.id == answer.lower()]
-        if match:
-            return match[0]
-        named = [p for p in projects if answer and p.name.casefold() == answer.casefold()]
+        named = find_projects(projects, answer)
         if len(named) == 1:
             return named[0]
         if named:
             print(
-                f"Several Projects are named {_printable(answer)!r}; enter the number of "
+                f"Several Projects are named {printable(answer)!r}; enter the number of "
                 "the one you mean.",
                 file=out,
             )
@@ -438,7 +455,8 @@ def select_project(
         raise ProjectSelectionError(
             "You can run in several Nest Projects and there is no terminal to ask which. "
             "Set NEST_PROJECT_ID to one of them, or save a choice with "
-            "`nest projects use <ID>`. Nothing was run.\n" + listed + more,
+            "`nest projects use <ID>` (or `nest projects use <NAME>` for a name only one "
+            "of them has). Nothing was run.\n" + listed + more,
             "ambiguous",
             tuple(p.id for p in projects),
         )
