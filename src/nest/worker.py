@@ -118,6 +118,7 @@ def main() -> int:
                 str(output_path),
             ],
             env=env,
+            check=False,  # A distributed rank's non-zero status is checked below.
         )
         # A rank whose call raised exits non-zero after recording it.
         rank_raised = outcome.distributed() and completed.returncode == outcome.RANK_RAISED_EXIT
