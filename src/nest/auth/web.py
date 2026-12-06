@@ -23,6 +23,10 @@ It serves these routes and nothing else:
   default Platform and what a request naming none resolves to, and `POST
   /api/projects/<id>/platforms/default` lets its Owners and Admins choose or clear
   that default among the eligible Platforms (see [`authz.PlatformCatalog`]).
+- `GET /api/projects/<id>/limits` describes a Project's usage limits, its
+  Platforms' ceilings and its current use to any member, and `POST
+  /api/projects/<id>/limits` and `/limits/clear` let its Owners and Admins set and
+  clear them (see [`authz.LimitService`]).
 - `/api/organizations` and below serve Organization CRUD and membership (see
   [`authz.OrganizationService`]).
 - `GET /api/platforms` lists the HPC Platforms the signed-in User may use, with the
@@ -102,6 +106,7 @@ from ..authz import (
     UserDeletionBlockedError,
 )
 from ..authz.email_test import EmailTestService
+from ..authz.limits import LimitService, ProjectLimitsView
 from ..authz.workload import (
     ServiceAccess,
     ServiceCaller,
@@ -120,6 +125,7 @@ from ..config import (
     ORGANIZATIONS_API_PATH,
     PLATFORMS_API_PATH,
     PROJECTS_API_PATH,
+    AdmissionLimits,
     ConsoleConnectConfig,
     GoogleAuthConfig,
 )
@@ -157,7 +163,13 @@ from ..db import (
     UserNotFoundError,
     hash_token,
 )
-from .admin_api import admin_api
+from ..db.limits import (
+    AboveCeilingError,
+    LimitError,
+    LimitLockedError,
+    LimitVersionConflictError,
+)
+from .admin_api import admin_api, limits_view_json
 from .cli import (
     CLI_LOGIN_TTL,
     CLISignIn,
@@ -1697,6 +1709,31 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.CONFLICT, {"error": "user_not_active"})
         except OrganizationRuleError as exc:
             self._json(HTTPStatus.CONFLICT, {"error": "organization_rule", "reason": exc.reason})
+        except LimitVersionConflictError as exc:
+            self._json(
+                HTTPStatus.CONFLICT,
+                {
+                    "error": "version_conflict",
+                    "current_version": exc.current_version,
+                    "message": str(exc),
+                },
+            )
+        except LimitLockedError as exc:
+            self._json(
+                HTTPStatus.CONFLICT,
+                {
+                    "error": "locked_by_platform_override",
+                    "current_version": exc.current_version,
+                    "message": str(exc),
+                },
+            )
+        except AboveCeilingError as exc:
+            self._json(
+                HTTPStatus.CONFLICT,
+                {"error": "above_platform_ceiling", "ceiling": exc.ceiling, "message": str(exc)},
+            )
+        except LimitError as exc:
+            self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_limit", "message": str(exc)})
         except LookupError:
             self._json(HTTPStatus.NOT_FOUND, {"error": "user_not_found"})
         except ValueError, TypeError:
@@ -1730,6 +1767,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if len(parts) >= 2 and parts[1] == "platforms":
             self._project_platforms_api(method, parts, who, body)
+            return
+        if len(parts) >= 2 and parts[1] == "limits":
+            self._project_limits_api(method, parts, who, body)
             return
         ids = [_parse_uuid(part) for part in parts[0:1] + parts[2:3]]
         pid, uid = (ids + [None, None])[:2]
@@ -1921,6 +1961,43 @@ class _Handler(BaseHTTPRequestHandler):
             raise TypeError("platform must be a string or null")
         view = catalog.set_project_default(who, pid, reference)
         self._json(HTTPStatus.OK, _project_platforms_json(view))
+
+    def _project_limits_api(self, method: str, parts: list[str], who: Principal, body: dict):
+        """
+        `/api/projects/<id>/limits[/clear]`: the Project's usage limits (F02c).
+
+        `GET` answers the limits, the Platform ceilings and current use to any
+        member. `POST` sets one, `POST .../clear` clears one: Owners and Admins
+        only, each with `{"platform": <id, slug or null for all>, "limit": <name>,
+        "expected_version": <version read, 0 for none>}` and, to set, `"value"`.
+        """
+        pid = _parse_uuid(parts[0])
+        shape = tuple(parts[1:])
+        allowed = {("limits",): ("GET", "POST"), ("limits", "clear"): ("POST",)}.get(shape)
+        if pid is None:
+            allowed = None
+        if not self._route(method, allowed):
+            return
+        assert pid is not None
+        service: LimitService = self.app.limits
+        if method == "GET":
+            self._json(HTTPStatus.OK, limits_view_json(service.project_view(who, pid)))
+            return
+        platform, name, expected = _limit_body(body)
+        if shape == ("limits", "clear"):
+            change = service.clear_project_limit(
+                who, pid, platform, name, expected_version=expected
+            )
+        else:
+            # Setting never clears: a missing or null value is a malformed request, and
+            # clearing is its own route.
+            if body.get("value") is None:
+                raise TypeError("value must be a whole number; use /limits/clear to clear")
+            change = service.set_project_limit(
+                who, pid, platform, name, body["value"], expected_version=expected
+            )
+        view: ProjectLimitsView = service.project_view(who, pid)
+        self._json(HTTPStatus.OK, {"changed": change.changed, **limits_view_json(view)})
 
     def _organizations_api(self, method: str, path: str, who: Principal, body: dict):
         """`/api/organizations`: Organization CRUD and membership."""
@@ -2213,6 +2290,19 @@ def _string(body: dict, name: str) -> str:
     return value
 
 
+def _limit_body(body: dict) -> tuple[str | None, str, int]:
+    """`platform` (a string or null), `limit` and `expected_version` of a limit change."""
+    if "platform" not in body:
+        raise TypeError("platform must be given: a Platform ID or slug, or null for all")
+    platform = body["platform"]
+    if platform is not None and not isinstance(platform, str):
+        raise TypeError("platform must be a string or null")
+    expected = body.get("expected_version")
+    if isinstance(expected, bool) or not isinstance(expected, int):
+        raise TypeError("expected_version must be the version read, 0 when none was set")
+    return platform, _string(body, "limit"), expected
+
+
 def _optional_int(value: str | None) -> int | None:
     return int(value) if value else None
 
@@ -2433,6 +2523,10 @@ class AuthHTTPServer(ThreadingHTTPServer):
             token is accepted.
         pilot ([`db.HostedPilotStore`], *optional*): Who may be shown the hosted
             pilot profile. Defaults to one on the sign-in's database.
+        limits ([`authz.LimitService`], *optional*): Project usage limits and
+            Platform ceilings (F02c). Defaults to one on the Projects service.
+        admission_limits ([`config.AdmissionLimits`], *optional*): The deployment's
+            limits the default `limits` service shows as context.
     """
 
     daemon_threads = True
@@ -2454,6 +2548,8 @@ class AuthHTTPServer(ThreadingHTTPServer):
         eligibility: ExecutionAccess | None = None,
         workload: WorkloadExchange | None = None,
         pilot: HostedPilotStore | None = None,
+        limits: LimitService | None = None,
+        admission_limits: AdmissionLimits | None = None,
     ):
         self.sign_in = sign_in
         self.eligibility = eligibility
@@ -2484,6 +2580,9 @@ class AuthHTTPServer(ThreadingHTTPServer):
         )
         self.admin = admin or AdminService(sign_in.database, self.projects, policy=provider_policy)
         self.email_tests = EmailTestService(self.admin, email)
+        self.limits = limits or LimitService(
+            sign_in.database, self.projects, deployment=admission_limits
+        )
         super().__init__(address, _Handler)
 
 
@@ -2553,6 +2652,7 @@ def start_auth_service(
     provider_policy: ProviderPolicy | None = None,
     eligibility: ExecutionAccess | None = None,
     workload: WorkloadExchange | None = None,
+    admission_limits: AdmissionLimits | None = None,
 ) -> AuthService:
     """
     Starts the auth listener when Google sign-in is configured.
@@ -2576,6 +2676,8 @@ def start_auth_service(
             execution access check, for the Console's Project eligibility.
         workload ([`auth.WorkloadExchange`], *optional*): The CI workload token
             exchange (`NEST_WORKLOAD_OIDC_AUDIENCE`).
+        admission_limits ([`config.AdmissionLimits`], *optional*): The deployment's
+            admission limits, shown beside the Project usage limits (F02c).
 
     Raises:
         `OSError`: If `NEST_AUTH_HTTP_BIND` cannot be bound.
@@ -2594,6 +2696,7 @@ def start_auth_service(
         provider_policy=provider_policy,
         eligibility=eligibility,
         workload=workload,
+        admission_limits=admission_limits,
     )
     thread = threading.Thread(target=server.serve_forever, name="nest-auth-http", daemon=True)
     thread.start()
