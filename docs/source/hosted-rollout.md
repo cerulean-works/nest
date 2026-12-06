@@ -401,6 +401,10 @@ per second) and from the Controller (`rate_limited`). Record the latency
 percentiles, the error mix, and Envoy's and the Controller's memory
 (`docker stats --no-stream`). Check admission with `NEST_LIMIT_ACTIVE_PER_USER + 1`
 concurrent small calls: the extra one is refused with `limit_active_per_user`.
+The pilot runs with `NEST_ADMISSION_POLICY=bounded` (the default; the pilot refuses
+`slurm` at start). Slurm-authoritative admission on hosted Main or Release needs
+its own reviewed policy and revised negative tests first; see
+[Slurm-authoritative admission](admission-limits#trusted-deployments-only).
 
 ### R8. Deadlines and cancellation (B7, B8)
 

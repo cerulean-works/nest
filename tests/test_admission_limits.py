@@ -965,6 +965,214 @@ class BatchScriptTests(_LimitsBase):
         self.assertIn("limit_active_per_user", error.details())
 
 
+SLURM_LIMITS = dataclasses.replace(LIMITS, policy="slurm")
+"""`LIMITS` under `NEST_ADMISSION_POLICY=slurm`: the same small bounds, so a request
+admitted here would have been refused by a Nest compute quota."""
+
+
+class SlurmPolicyTests(_LimitsBase):
+    """`NEST_ADMISSION_POLICY=slurm`: no Nest compute quotas, everything else kept."""
+
+    limits = SLURM_LIMITS
+
+    def admitted(self):
+        return [e for e in self.audit.events(event="execution.admit") if e.outcome == "succeeded"]
+
+    def test_former_compute_quotas_reach_sbatch_and_are_still_reserved(self):
+        self.hpc.hold_jobs("PENDING", reason="QOSMaxGRESPerUser")
+        over = LIMITS.active_per_user + LIMITS.active_per_platform
+        # Above every per-request bound, the walltime bound and the Project sums.
+        jobs = [self.batch(gpu=3, cpu=17, time="02:00:00") for _ in range(over)]
+        self.assertEqual(len({job.job_id for job in jobs}), over)
+        calls = self.sbatch_calls()
+        self.assertEqual(len(calls), over)
+        # The request is passed to Slurm unchanged: nothing is downgraded.
+        self.assertIn("--gpus-per-node=3", calls[0]["flags"])
+        self.assertIn("--cpus-per-task=17", calls[0]["flags"])
+        self.assertIn("--time=02:00:00", calls[0]["flags"])
+        self.assertEqual(self.denials(), [])
+        # Every attempt still holds a durable reservation of what it asked for,
+        # recording the policy it was admitted under and no compute quota.
+        held = self.held()
+        self.assertEqual(len(held), over)
+        self.assertEqual(
+            {(r["gpu"], r["cpu"], r["walltime_seconds"]) for r in held}, {(3, 17, 7200)}
+        )
+        limits = held[0]["limits"]
+        self.assertEqual(limits["policy"], "slurm")
+        self.assertNotIn("active_per_user", limits)
+        self.assertNotIn("gpu_per_project", limits)
+        self.assertEqual(limits["submissions_per_minute"], LIMITS.submissions_per_minute)
+        details = self.admitted()[0].details
+        self.assertEqual(details["admission_policy"], "slurm")
+        self.assertIs(details["reserved"], True)
+        self.assertIs(details["quota_enforced"], False)
+        # Slurm's own queueing is reported as it is.
+        status = self.stub.GetJobStatus(
+            execution_pb2.JobStatusRequest(job_id=jobs[0].job_id),
+            timeout=30,
+            metadata=self.metadata(),
+        )
+        self.assertEqual(status.state, "PENDING")
+
+    def test_unbounded_walltime_is_left_to_the_partition(self):
+        self.batch(time="UNLIMITED")
+        [held] = self.held()
+        self.assertIsNone(held["walltime_seconds"])
+        self.assertIn("--time=UNLIMITED", self.sbatch_calls()[0]["flags"])
+
+    def test_execute_beyond_former_quotas_runs_with_its_effective_allocation(self):
+        request = execution_pb2.ExecuteRequest(
+            payload=cloudpickle.dumps((lambda: 7, (), {})), gpu=3, cpu=17
+        )
+        response = self.stub.Execute(request, timeout=60, metadata=self.metadata())
+        self.assertEqual(cloudpickle.loads(response.result), 7)
+        [sbatch] = self.sbatch_calls()
+        # Still pinned to one node and one task: the effective allocation is exact.
+        for flag in ("--nodes=1", "--ntasks=1", "--gpus-per-node=3", "--cpus-per-task=17"):
+            self.assertIn(flag, sbatch["flags"])
+        [attempt] = self.attempts()
+        reservation = self.registry.reservation(attempt["id"])
+        assert reservation is not None
+        self.assertTrue(reservation["bounded"])
+        self.assertEqual((reservation["gpu"], reservation["cpu"]), (3, 17))
+        self.assertEqual(self.held(), [])
+
+    def test_native_slurm_refusal_is_propagated_and_releases_the_reservation(self):
+        sbatch = self.hpc.bin / "sbatch"
+        sbatch.write_text(
+            "#!/bin/sh\necho 'sbatch: error: Batch job submission failed: "
+            "Job violates accounting/QOS policy (job submit limit, user size and/or "
+            "time limits)' >&2\nexit 1\n"
+        )
+        sbatch.chmod(0o755)
+        error = self.refused(lambda: self.batch(gpu=3))
+        self.assertNotIn("limit_", dict(error.trailing_metadata()).get("nest-error-kind", ""))
+        self.assertIn("accounting/QOS policy", error.details())
+        self.assertEqual(self.held(), [])
+        [attempt] = self.attempts()
+        self.assertEqual(attempt["status"], "failed")
+
+    def test_submission_rate_still_applies(self):
+        self.admission = self.limited_admission(
+            limits=AdmissionLimits(submissions_per_minute=2, policy="slurm")
+        )
+        self.stub = self.serve(self.admission)
+        self.batch()
+        self.batch()
+        error = self.refused(self.batch)
+        self.assertEqual(error.code(), grpc.StatusCode.RESOURCE_EXHAUSTED)
+        self.assertIn("limit_submissions_per_minute", error.details())
+        self.assertEqual(len(self.sbatch_calls()), 2)
+
+    def test_environment_build_slots_still_apply(self):
+        slot = self.admission.environment_slot()
+        self.addCleanup(slot.release)
+        error = self.refused(
+            lambda: self.stub.Execute(
+                execution_pb2.ExecuteRequest(
+                    payload=b"x",
+                    environment=execution_pb2.EnvironmentFiles(
+                        pyproject_toml=b"[project]\nname='x'\n", uv_lock=b"version = 1\n"
+                    ),
+                ),
+                timeout=30,
+                metadata=self.metadata(),
+            )
+        )
+        self.assertEqual(
+            dict(error.trailing_metadata())["nest-error-kind"], "limit_environment_builds"
+        )
+        self.assert_nothing_sent()
+
+    def test_batch_script_refusal_is_independent_of_the_policy(self):
+        self.admission = self.limited_admission(
+            limits=AdmissionLimits(batch_scripts="refuse", policy="slurm")
+        )
+        self.stub = self.serve(self.admission)
+        error = self.refused(self.batch)
+        self.assertIn("limit_batch_scripts_unbounded", error.details())
+        self.assert_nothing_sent()
+
+    def test_authorization_is_still_rechecked(self):
+        # An outsider is not a member of the Project: no quota policy admits them.
+        error = self.refused(lambda: self.batch(token=self.token_outsider))
+        self.assertEqual(error.code(), grpc.StatusCode.NOT_FOUND)
+        self.assert_nothing_sent()
+        # A revoked session is refused in the admission transaction itself.
+        access, session_id = self.session(self.member)
+        self.identities.revoke_session(session_id)
+        error = self.refused(lambda: self.batch(token=access))
+        self.assertIn(
+            error.code(), (grpc.StatusCode.UNAUTHENTICATED, grpc.StatusCode.PERMISSION_DENIED)
+        )
+        self.assert_nothing_sent()
+
+    def test_concurrent_admissions_on_two_replicas_all_reserve(self):
+        self.hpc.hold_jobs("RUNNING")
+        replica = self.limited_admission(db=self.open_database())
+        stubs = [self.stub, self.serve(replica)]
+        tokens = [self.token(self.member) for _ in range(8)]
+        barrier = threading.Barrier(len(tokens))
+        outcomes: list[object] = [None] * len(tokens)
+
+        def submit(index):
+            barrier.wait()
+            try:
+                outcomes[index] = self.batch(stub=stubs[index % 2], token=tokens[index]).job_id
+            except grpc.RpcError as exc:
+                outcomes[index] = cast(grpc.Call, exc).code()
+
+        threads = [threading.Thread(target=submit, args=(i,)) for i in range(len(tokens))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        self.assertTrue(all(isinstance(o, int) for o in outcomes), outcomes)
+        self.assertEqual(len(set(outcomes)), len(tokens))
+        self.assertEqual(len(self.sbatch_calls()), len(tokens))
+        self.assertEqual(len(self.held()), len(tokens))
+
+    def test_duplicate_retry_submits_once(self):
+        self.hpc.hold_jobs("RUNNING")
+        first = self.batch(x_nest_idempotency_key="key-1")
+        again = self.batch(x_nest_idempotency_key="key-1")
+        self.assertEqual(again.job_id, first.job_id)
+        self.assertEqual(len(self.sbatch_calls()), 1)
+        self.assertEqual(self.sql("SELECT count(*) AS n FROM execution_reservations"), [{"n": 1}])
+
+    def test_cancellation_releases_only_once_slurm_reports_it(self):
+        self.hpc.hold_jobs("RUNNING")
+        job = self.batch()
+        self.stub.CancelJob(
+            execution_pb2.CancelJobRequest(job_id=job.job_id), timeout=30, metadata=self.metadata()
+        )
+        self.assertEqual(len(self.held()), 1)
+        self.admission.settle(timedelta(0))
+        self.assertEqual(self.held(), [])
+        [attempt] = self.attempts()
+        self.assertEqual(attempt["status"], "cancelled")
+
+    def test_unknown_outcome_is_held_until_reconciled(self):
+        self.hpc.hang_ssh("sbatch --parsable", after=True)
+        error = self.refused(self.batch)
+        self.assertEqual(error.code(), grpc.StatusCode.UNKNOWN)
+        (self.hpc.state / "ssh-fault.json").unlink()
+        [held] = self.held()
+        self.assertEqual(held["status"], "unknown")
+        # Never resubmitted under the same key while its outcome is unknown.
+        restarted = self.limited_admission(db=self.open_database())
+        RecoverySweeper(
+            restarted, timedelta(seconds=1), interval=3600, settle_after=timedelta(0)
+        ).sweep()
+        self.assertEqual(len(self.held()), 1)
+        code, _, err = self.nest_db(
+            "execution", "reconcile", str(held["attempt_id"]), "--not-submitted"
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.held(), [])
+
+
 ENV_ID = "c" * 64
 
 
@@ -1242,6 +1450,98 @@ class LimitConfigTests(unittest.TestCase):
             with self.subTest(name=name, value=value), self.assertRaises(ConfigError) as caught:
                 load_controller_config({name: value})
             self.assertIn(name, str(caught.exception))
+
+    def test_admission_policy_is_bounded_by_default(self):
+        limits = load_controller_config({}).limits
+        self.assertEqual(limits.policy, "bounded")
+        self.assertTrue(limits.compute_quotas)
+        self.assertEqual(limits.summary()["policy"], "bounded")
+        self.assertEqual(set(limits.summary()), {"policy", "batch_scripts", *limits.bounds()})
+        explicit = load_controller_config({"NEST_ADMISSION_POLICY": "bounded"}).limits
+        self.assertEqual(explicit, limits)
+
+    def test_slurm_policy_is_parsed_and_needs_the_registry(self):
+        registry = {
+            "NEST_EXECUTION_REGISTRY": "required",
+            "NEST_CONTROLLER_AUTH": "session",
+            "NEST_DATABASE_URL": "postgresql://nest@db.example.internal/nest",
+        }
+        limits = load_controller_config({**registry, "NEST_ADMISSION_POLICY": "slurm"}).limits
+        self.assertEqual(limits.policy, "slurm")
+        self.assertFalse(limits.compute_quotas)
+        # The start record and each reservation list only what is enforced.
+        self.assertEqual(
+            limits.summary(),
+            {
+                "policy": "slurm",
+                "submissions_per_minute": limits.submissions_per_minute,
+                "environment_builds": limits.environment_builds,
+                "batch_scripts": "trusted",
+            },
+        )
+        # Service-protection limits stay configurable under either policy.
+        limits = load_controller_config(
+            {
+                **registry,
+                "NEST_ADMISSION_POLICY": "slurm",
+                "NEST_LIMIT_SUBMISSIONS_PER_MINUTE": "5",
+                "NEST_LIMIT_ENVIRONMENT_BUILDS": "1",
+                "NEST_LIMIT_BATCH_SCRIPTS": "refuse",
+            }
+        ).limits
+        self.assertEqual(
+            (limits.submissions_per_minute, limits.environment_builds, limits.batch_scripts),
+            (5, 1, "refuse"),
+        )
+        # Without the registry nothing would record or reserve: refused.
+        for env in ({}, {"NEST_EXECUTION_REGISTRY": "legacy"}):
+            with self.subTest(env=env), self.assertRaises(ConfigError) as caught:
+                load_controller_config({**env, "NEST_ADMISSION_POLICY": "slurm"})
+            self.assertIn("requires NEST_EXECUTION_REGISTRY=required", str(caught.exception))
+
+    def test_invalid_admission_policies_are_refused(self):
+        for value in ("unbounded", "SLURM", "none", "off", "0"):
+            with self.subTest(value), self.assertRaises(ConfigError) as caught:
+                load_controller_config({"NEST_ADMISSION_POLICY": value})
+            self.assertIn(
+                "NEST_ADMISSION_POLICY must be one of bounded, slurm", str(caught.exception)
+            )
+        with self.assertRaises(ValueError):
+            AdmissionLimits(policy="unbounded")
+
+    def test_slurm_policy_refuses_compute_quotas_it_would_ignore(self):
+        registry = {
+            "NEST_EXECUTION_REGISTRY": "required",
+            "NEST_CONTROLLER_AUTH": "session",
+            "NEST_DATABASE_URL": "postgresql://nest@db.example.internal/nest",
+            "NEST_ADMISSION_POLICY": "slurm",
+        }
+        for name, value in (
+            ("NEST_LIMIT_ACTIVE_PER_USER", "4"),
+            ("NEST_LIMIT_ACTIVE_PER_PROJECT", "4"),
+            ("NEST_LIMIT_ACTIVE_PER_PLATFORM", "4"),
+            ("NEST_LIMIT_CPU_PER_REQUEST", "4"),
+            ("NEST_LIMIT_GPU_PER_REQUEST", "4"),
+            ("NEST_LIMIT_CPU_PER_PROJECT", "4"),
+            ("NEST_LIMIT_GPU_PER_PROJECT", "4"),
+            ("NEST_LIMIT_WALLTIME", "04:00:00"),
+        ):
+            with self.subTest(name), self.assertRaises(ConfigError) as caught:
+                load_controller_config({**registry, name: value})
+            self.assertIn(f"{name} is a Nest compute quota", str(caught.exception))
+        # An empty value (Compose's `${VAR:-}`) is unset, not a conflict.
+        load_controller_config({**registry, "NEST_LIMIT_ACTIVE_PER_USER": ""})
+        # Under bounded, the same settings are the quotas themselves.
+        load_controller_config(
+            {"NEST_LIMIT_ACTIVE_PER_USER": "4", "NEST_ADMISSION_POLICY": "bounded"}
+        )
+
+    def test_slurm_policy_skips_only_per_request_compute_quotas(self):
+        slurm = dataclasses.replace(LIMITS, policy="slurm")
+        check_request_limits(slurm, Reservation(cpu=10_000, gpu=64, walltime_seconds=10**7))
+        check_request_limits(slurm, Reservation(walltime_seconds=None))
+        with self.assertRaises(AdmissionLimitError):
+            check_request_limits(LIMITS, Reservation(cpu=10_000, walltime_seconds=60))
 
     def test_slurm_time_forms(self):
         for value, seconds in (
