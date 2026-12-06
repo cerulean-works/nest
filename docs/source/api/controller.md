@@ -14,6 +14,10 @@ are set, bounded and guarded as described in
 | RPC | Request fields | Response fields |
 | --- | --- | --- |
 | `Execute` | `payload` (bytes), `gpu`, `cpu` and `nodes` (int32, must be `0`), optional `environment` | `result` (bytes) |
+| `SubmitExecution` | As `Execute`, with `x-nest-idempotency-key` metadata | `ExecutionStatus`: `execution_id`, `state`, `acknowledgement`, `attempt`, `slurm_job_id`, `slurm_state`, `platform`, `error_kind`, `error_message`, `cancel_requested`, `evidence`, `terminal`, `created_at`, `updated_at` |
+| `GetExecution` | `ExecutionRef`: `execution_id`, or `idempotency_key` in the `x-nest-project-id` Project | `ExecutionStatus` |
+| `GetExecutionResult` | `ExecutionRef` | `result` (bytes) |
+| `CancelExecution` | `ExecutionRef` | `outcome`, `signalled` (bool), `execution` (`ExecutionStatus`) |
 | `ExecuteDistributed` | As `Execute`, with `nodes` of at least 1 | `result` (bytes) |
 | `SubmitDistributed` | As `SubmitExecution`, with `nodes` of at least 1 | `ExecutionStatus` |
 | `GetCapabilities` | Empty | `features` (repeated string): the request features honored, `distributed` and `walltime` |
