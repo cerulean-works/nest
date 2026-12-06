@@ -158,10 +158,10 @@ class ServiceSubmissionTests(_ServiceBase):
         self.assertEqual(done.state, "CANCELLED")
         [cancel] = [r for r in self.audit_rows("execution.cancel") if r["outcome"] == "succeeded"]
         self.assert_service_actor(cancel)
-        reads = [r for r in self.audit_rows("run.read") if r["outcome"] == "succeeded"]
-        self.assertTrue(reads)
-        for row in reads:
-            self.assert_service_actor(row)
+        # Allowed reads are not audited (as for Users); a refused one is, as the principal.
+        self.refused(lambda: self.get(uuid.uuid4().hex, token=self.svc))
+        [denied] = [r for r in self.audit_rows("run.read") if r["outcome"] == "denied"]
+        self.assert_service_actor(denied)
 
     def test_a_finished_result_is_returned_to_the_principal(self):
         status = self.submit_ci()
