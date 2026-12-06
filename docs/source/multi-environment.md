@@ -287,25 +287,31 @@ drill are still pending (#118).
    its Main values are commented out under *PHASE 2 ONLY*. `preflight`'s
    `route_change` fails if Main's settings would change the running gateway's alias
    or name while an installed route still depends on it.
-2. **Phase 2, Main's new names (when approved).** First verify the
-   `main.nest.cerulean.works` Tunnel route, its Google callback and the DNS-only
-   `grpc.main` record. Render and install `nest-grpc-main.yml` with
-   `--instance main`. Then set the *PHASE 2 ONLY* values of `main.env.example`:
-   `NEST_GRPC_PUBLIC_HOST=grpc.main.nest.cerulean.works`,
-   `NEST_GRPC_EDGE_ALIAS=nest-grpc-gateway-main`, and `NEST_GOOGLE_REDIRECT_URL` and
-   `NEST_PUBLIC_URL` on the Main origin, with no `NEST_AUTH_LEGACY_ORIGINS` (the
-   earlier origin is retired). `preflight` now fails on `route_change`,
-   because the staging route `nest-grpc.yml` depends on the old alias and name. Pass
-   `--retire-route nest-grpc.yml` only once retiring the staging name is the recorded
-   decision, and the check turns into a warning. Then redeploy Main. Its
-   certificate service requests the new name, and the gateway starts serving it.
-   From then on the gateway no longer serves the old staging name.
-3. Verify Main (`preflight`, `gateway-runtime`, external checks with the staging
-   CA, and sign-in on the Main origin). Remove the old staging route file only
-   after an explicit decision, and keep a copy.
-4. **Rollback of phase 2:** restore Main's previous Environment values and
-   redeploy, then remove `nest-grpc-main.yml`. The staging route file was never
-   changed. Release is not touched at any point.
+2. **Phase 2, Main's new names: done on 2026-12-05 by a variant path (#118).**
+   The planned path rendered a second route, `nest-grpc-main.yml`, for a new alias
+   `nest-grpc-gateway-main`. Instead, the operator set
+   `NEST_GRPC_PUBLIC_HOST=grpc.main.nest.cerulean.works`, edited `HostSNI` in place
+   in the existing `nest-grpc.yml` (keeping a backup outside the Traefik dynamic
+   directory) and redeployed Main. The alias stayed `nest-grpc-gateway`. So
+   `nest-grpc.yml` is now **Main's only live gRPC route**, no `nest-grpc-main.yml`
+   exists, and `NEST_GOOGLE_REDIRECT_URL` and `NEST_PUBLIC_URL` name Main's own
+   origin, with no `NEST_AUTH_LEGACY_ORIGINS` (the earlier origin is retired).
+   - **Never** pass `--retire-route nest-grpc.yml` to `preflight` and never remove
+     that file: it carries `grpc.main`.
+   - Renaming the alias to `nest-grpc-gateway-main` is not part of this phase and
+     not needed for isolation (Release's alias already differs). It would need its
+     own reviewed runbook that installs the new alias's route first and never
+     leaves two routers claiming the same `HostSNI`.
+3. **Verify Main** with `preflight`, `gateway-runtime`, the external checks with
+   **system roots** (Main's certificate is from the Let's Encrypt production
+   directory; use a staging CA file only while a staging certificate is served),
+   and sign-in on the Main origin. The gRPC checks are recorded in #118; the
+   signed-in checks are pending.
+4. **Rollback of phase 2:** restore the backed-up `nest-grpc.yml` into the Traefik
+   dynamic directory and Main's previous `NEST_GRPC_PUBLIC_HOST`, then redeploy
+   Main. Serving the earlier name again also needs its DNS record, which was
+   removed: that is a separate operator decision. Release is not touched at any
+   point.
 
 ## Starting data for Release
 

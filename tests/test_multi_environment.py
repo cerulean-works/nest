@@ -332,6 +332,23 @@ class TemplateTests(unittest.TestCase):
                 self.fail(f"main.env.example suggests a legacy origin: {line!r}")
         self.assertIn("auth.nest.cerulean.works is retired", main)
 
+    def test_no_doc_retires_mains_live_route(self):
+        """Review of #153 (P2): since the #118 cutover, nest-grpc.yml carries
+        grpc.main; nothing may tell the operator to retire it."""
+        main = (ENVIRONMENTS / "main.env.example").read_text()
+        docs = (ROOT / "docs" / "source" / "multi-environment.md").read_text()
+        alias = main.index("# NEST_GRPC_EDGE_ALIAS='nest-grpc-gateway-main'")
+        self.assertIn("NOT DONE", main[main.index("PHASE 2 ONLY") : alias])
+        self.assertIn("takes grpc.main down", main[main.index("NOT DONE") : alias])
+        for name, text in (("main.env.example", main), ("multi-environment.md", docs)):
+            with self.subTest(name):
+                flat = " ".join(text.replace("#", " ").split())
+                for match in re.finditer(r"--retire-route nest-grpc\.yml", flat):
+                    before = flat[max(0, match.start() - 60) : match.start()]
+                    self.assertRegex(before, r"(?i)never", before)
+        self.assertIn("Main's only live gRPC route", docs)
+        self.assertIn("restore the backed-up `nest-grpc.yml`", docs)
+
     def test_identities_differ(self):
         for key in (
             "NEST_GRPC_ORIGIN_SUBNET",
@@ -366,6 +383,7 @@ class TemplateTests(unittest.TestCase):
             self.MAIN_PHASE2,
             {
                 "NEST_GRPC_PUBLIC_HOST": "grpc.main.nest.cerulean.works",
+                # The reviewed target alias; not done (#153: the cutover kept the default).
                 "NEST_GRPC_EDGE_ALIAS": "nest-grpc-gateway-main",
                 "NEST_GOOGLE_REDIRECT_URL": "https://main.nest.cerulean.works/auth/google/callback",
                 "NEST_PUBLIC_URL": "https://main.nest.cerulean.works",
