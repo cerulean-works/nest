@@ -68,7 +68,7 @@ from nest.rpc_guard import RpcGuard
 
 ROOT = Path(__file__).resolve().parents[1]
 GATEWAY = ROOT / "deploy" / "public-grpc"
-RESOURCES = types.SimpleNamespace(gpu=0, cpu=0)
+RESOURCES = types.SimpleNamespace(gpu=0, cpu=0, nodes=None)
 CLIENT = "203.0.113.7"
 """The client address the stand-in edge proxy announces by PROXY protocol."""
 

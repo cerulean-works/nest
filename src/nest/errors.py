@@ -261,10 +261,12 @@ class DatabaseUnavailableError(InfrastructureError):
 
 class WorkerProtocolError(InfrastructureError):
     """
-    The deployed worker script predates the outcome record (worker protocol 1), and
-    this Controller refuses legacy workers (`NEST_LEGACY_WORKERS=refuse`, the
-    default). Raised before anything is staged or submitted: update the Platform's
-    Nest checkout, or have the operator allow legacy workers during a rollout.
+    The deployed worker script cannot run this call: it predates the outcome record
+    (worker protocol 1) and this Controller refuses legacy workers
+    (`NEST_LEGACY_WORKERS=refuse`, the default), or the call is distributed
+    (`nodes=`) and the script predates distributed ranks (protocol 3). Raised before
+    anything is staged or submitted: update the Platform's Nest checkout, or have
+    the operator allow legacy workers during a rollout.
     """
 
     kind = "worker_protocol_unsupported"

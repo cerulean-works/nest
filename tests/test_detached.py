@@ -16,6 +16,7 @@ The central guarantees:
   missing evidence.
 """
 
+import dataclasses
 import threading
 import time
 import uuid
@@ -31,7 +32,7 @@ from test_registry_admission import _Base
 
 from nest.admission import RecoverySweeper, RegistryAdmission
 from nest.backends.slurm import SlurmBackend
-from nest.config import AdmissionLimits
+from nest.config import AdmissionLimits, JobShapePolicy
 from nest.controller import ExecutionService
 from nest.db import ExecutionRegistry
 from nest.detached import DetachedRunner, execution_status
@@ -187,6 +188,30 @@ class SubmissionTests(_Limited):
         self.assertEqual((done.state, done.error_kind), ("FAILED", "remote_application_error"))
         record = cloudpickle.loads(self.result(status.execution_id).result)
         self.assertEqual((record["type"], record["message"]), ("builtins.ValueError", "bad input"))
+
+    def test_a_distributed_call_runs_detached_with_its_whole_shape(self):
+        def world():
+            import os
+
+            return os.environ["RANK"], os.environ["WORLD_SIZE"]
+
+        # Distributed calls need the Platform's memory per GPU.
+        self.backend = SlurmBackend(
+            dataclasses.replace(self.backend.config, shape=JobShapePolicy(memory_per_gpu_mb=1024))
+        )
+        self.stub = self.serve(None)
+        status = self.stub.SubmitExecution(
+            execution_pb2.ExecuteRequest(payload=payload(world), gpu=1, nodes=2),
+            timeout=30,
+            metadata=self.metadata(x_nest_idempotency_key=uuid.uuid4().hex),
+        )
+        self.idle()
+        [worker] = self.sbatch_calls()
+        self.assertIn("--nodes=2", worker["flags"])
+        self.assertIn("--mem=1024M", worker["flags"])
+        self.assertEqual(worker["args"][-1], "distributed")
+        self.assertEqual(self.get(status.execution_id).state, "SUCCEEDED")
+        self.assertEqual(cloudpickle.loads(self.result(status.execution_id).result), ("0", "2"))
 
     def test_the_same_key_answers_the_same_execution_and_never_submits_twice(self):
         first = self.submit_detached(key="once")

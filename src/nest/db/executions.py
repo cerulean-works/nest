@@ -212,18 +212,20 @@ class Reservation:
     What an attempt reserves while it is live.
 
     Attributes:
-        cpu, gpu (`int`): CPUs per task and GPUs per node the job is allocated (one
-            node, one task), including the batch script's defaults.
+        cpu, gpu (`int`): CPUs and GPUs the whole job is allocated, across all its
+            nodes and tasks, including the worker script's defaults.
         walltime_seconds (`int | None`): The `--time` it is submitted with.
         bounded (`bool`): Whether the job's allocation is pinned to `cpu` and `gpu`.
             `False` for a `SubmitJob` script, whose own directives Nest cannot
             bound: the counts are then only what was requested.
+        nodes (`int`): Nodes the job is allocated.
     """
 
     cpu: int = 0
     gpu: int = 0
     walltime_seconds: int | None = None
     bounded: bool = True
+    nodes: int = 1
 
 
 @dataclass(frozen=True)
@@ -271,6 +273,14 @@ def check_request_limits(limits: AdmissionLimits, reservation: Reservation) -> N
             reservation.gpu,
             reservation.gpu,
             f"At most {limits.gpu_per_request} GPUs may be requested per submission",
+        )
+    if reservation.nodes > limits.nodes_per_request:
+        raise AdmissionLimitError(
+            "nodes_per_request",
+            limits.nodes_per_request,
+            reservation.nodes,
+            reservation.nodes,
+            f"At most {limits.nodes_per_request} nodes may be requested per submission",
         )
     if reservation.walltime_seconds is None:
         raise AdmissionLimitError(

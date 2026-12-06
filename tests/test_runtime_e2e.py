@@ -526,7 +526,8 @@ def test_controller_ssh_and_sbatch_commands_are_stable(slurm_controller, hpc, pr
     (build,) = _build_jobs(hpc)
     gpu_job, cpu_job = _worker_jobs(hpc)
     common = ["--parsable", "--account=test-account", "--partition=h200_256gpu"]
-    resources = ["--gpus-per-node=1", "--cpus-per-task=1"]
+    # The SDK's default cpu=0 leaves the CPU count to the worker script.
+    resources = ["--gpus-per-node=1"]
     # The build reads its resources and time limit from its script.
     assert build["flags"] == common
     assert gpu_job["flags"] == [*common, *resources, "--time=00:05:00"]
@@ -1059,6 +1060,5 @@ def test_managed_ssh_profile_runs_without_any_ssh_config(start_slurm_controller,
         "--parsable",
         "--account=managed-account",
         "--partition=gpu",
-        "--cpus-per-task=1",
         "--time=00:10:00",
     ]

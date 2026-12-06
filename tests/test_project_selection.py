@@ -46,7 +46,7 @@ from nest.project_selection import (
 from nest.proto import execution_pb2, execution_pb2_grpc
 
 AUTH_URL = "https://nest.example.com"
-RESOURCES = types.SimpleNamespace(gpu=0, cpu=0)
+RESOURCES = types.SimpleNamespace(gpu=0, cpu=0, nodes=None)
 
 
 # A lambda is pickled by value: the worker on the (fake) cluster cannot import tests.

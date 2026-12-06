@@ -264,6 +264,7 @@ These are kept apart on purpose:
 | `NEST_PLATFORM_<ID>_SSH_USER` | Unset | Remote user. Required in Mode B. |
 | `NEST_PLATFORM_<ID>_PARTITION` | `h200_256gpu` | Default Slurm partition. |
 | `NEST_PLATFORM_<ID>_TIME` | `00:05:00` | Default `sbatch --time`. |
+| `NEST_PLATFORM_<ID>_CPUS_PER_NODE`, `_MEMORY_PER_GPU`, `_DISTRIBUTED_CPUS`, `_MAX_GPUS`, `_MAX_NODES` | Unset | The Platform's job shape; see [Job shape](#job-shape). |
 | `NEST_PLATFORM_<ID>_OPERATOR` | Unset | Operator label: lowercase letters, digits, `.`, `-` and `_`, at most 64. Input is lowercased. |
 | `NEST_PLATFORM_<ID>_NAME` | Unset | Display name, 1 to 100 printable characters. |
 
@@ -322,6 +323,30 @@ Platform `default`. This is the form Compose passes through from `.env`:
 With `NEST_EXECUTOR=slurm`, a login node, account and work directory are required.
 In local mode a login node and account are enough to enable the job status and
 cancel RPCs.
+
+#### Job shape
+
+These settings describe the Platform's hardware and scheduler limits. They are
+operator values, not Nest quotas: Nest uses them only to size jobs and to refuse
+requests that Slurm would accept but could never start. Each is also a Platform
+field (`NEST_PLATFORM_<ID>_CPUS_PER_NODE`, ...; `NEST_PROVIDER_<ID>_*` for the
+legacy form). Every one is unset by default, which checks nothing and keeps the
+earlier behavior for single-process calls; distributed calls (`nodes=`) need
+`MEMORY_PER_GPU`.
+
+| Variable | Behavior | NCHC Nano4 `h200_256gpu` |
+| --- | --- | --- |
+| `NEST_SLURM_CPUS_PER_NODE` | Usable CPUs of one node (Slurm's `CPUEfctv`). A request whose `gpu × cpu` (distributed) or `cpu` exceeds it is refused (`shape_cpus_per_node`). | `104` |
+| `NEST_SLURM_MEMORY_PER_GPU` | Slurm memory size (`200G`, `204800M`, ...). Each worker job asks for `--mem=` this times its GPUs per node. Unset, a single-process worker job gets the worker script's `#SBATCH --mem=1G`, and distributed calls are refused with `FAILED_PRECONDITION` (`shape_memory_unset`) before anything is registered or submitted. | `200G` |
+| `NEST_SLURM_DISTRIBUTED_CPUS` | CPUs per rank when a distributed call asks for `cpu=0`. Default `1`; at most `CPUS_PER_NODE`. | `12` |
+| `NEST_SLURM_MAX_GPUS` | Most GPUs one job could ever start with, such as the account's QoS `MaxTRESPA=gres/gpu`. Larger requests are refused (`shape_gpus`). | `256` |
+| `NEST_SLURM_MAX_NODES` | Nodes in the partition. Larger `nodes` are refused (`shape_nodes`). | `151` |
+
+The Nano4 column is what a read-only survey found on 2026-12-05; take your own
+values from `scontrol show partition`, `scontrol show node` and
+`sacctmgr show qos`, and update them when the site changes. A refused request
+fails with `INVALID_ARGUMENT` (`FAILED_PRECONDITION` for `shape_memory_unset`) and
+the reason in `nest-error-kind`, before anything is registered or submitted.
 
 #### Migrating from Compute Provider settings
 
@@ -609,10 +634,13 @@ call again.
 
 ### Resources
 
-`@nest.remote(gpu=..., cpu=...)` defaults to `gpu=0`, `cpu=1`. The Slurm
-Controller passes `gpu` to the worker job as `--gpus-per-node` and `cpu` as
-`--cpus-per-task`. A count of `0` uses the worker script's `#SBATCH` directive
-(one CPU in `scripts/worker.sbatch`). The worker exposes GPUs to the function only
+`@nest.remote(gpu=..., cpu=..., nodes=...)` defaults to `gpu=0`, `cpu=0` and no
+`nodes`. The Slurm Controller passes `gpu` to the worker job as `--gpus-per-node`
+and `cpu` as `--cpus-per-task`. `cpu=0` asks for one CPU (a distributed call asks
+for `NEST_SLURM_DISTRIBUTED_CPUS` per rank); `gpu=0` uses the worker script's
+`#SBATCH` GPU directive. `nodes` makes the call distributed; see
+[Run distributed functions on several nodes](multinode) and
+[Job shape](#job-shape). The worker exposes GPUs to the function only
 when `gpu` is positive; see [Run functions on GPUs](gpus). Environment builds use the resource
 counts and time limit in the deployed `scripts/environment-smoke.sbatch`.
 Use `gpu=1` for a smoke test on the team's Nano4 partition.

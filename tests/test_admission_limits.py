@@ -47,7 +47,13 @@ from nest.backends.slurm import (
     SlurmBackend,
     SlurmConfig,
 )
-from nest.config import AdmissionLimits, ConfigError, load_controller_config, slurm_time_seconds
+from nest.config import (
+    AdmissionLimits,
+    ConfigError,
+    JobShapePolicy,
+    load_controller_config,
+    slurm_time_seconds,
+)
 from nest.db import executions as executions_module
 from nest.db import hash_token
 from nest.db.cli import main as nest_db_main
@@ -860,6 +866,56 @@ class EffectiveAllocationTests(_LimitsBase):
             self.assertIn(flag, worker["flags"])
         reservation = self.reservation_of_latest()
         self.assertEqual((reservation["gpu"], reservation["cpu"]), (2, 4))
+
+    def test_distributed_call_is_submitted_and_reserved_with_its_whole_shape(self):
+        def ranks():
+            import os
+
+            return (os.environ["RANK"], os.environ["WORLD_SIZE"], os.environ["MASTER_ADDR"])
+
+        # Distributed calls need the Platform's memory per GPU.
+        self.backend = SlurmBackend(
+            dataclasses.replace(self.backend.config, shape=JobShapePolicy(memory_per_gpu_mb=1024))
+        )
+        self.stub = self.serve(self.limited_admission(limits=AdmissionLimits(active_per_user=10)))
+        response = self.stub.Execute(
+            execution_pb2.ExecuteRequest(
+                payload=cloudpickle.dumps((ranks, (), {})), gpu=2, cpu=3, nodes=2
+            ),
+            timeout=60,
+            metadata=self.metadata(),
+        )
+        self.assertEqual(cloudpickle.loads(response.result), ("0", "4", "fake-node1"))
+        [worker] = self.sbatch_calls()
+        for flag in (
+            "--nodes=2",
+            "--ntasks-per-node=2",
+            "--gpus-per-node=2",
+            "--cpus-per-task=3",
+            "--mem=2048M",
+        ):
+            self.assertIn(flag, worker["flags"])
+        self.assertNotIn("--ntasks=1", worker["flags"])
+        self.assertEqual(worker["args"][-1], "distributed")
+        reservation = self.reservation_of_latest()
+        # Every GPU and CPU of every node: 2 nodes x 2 GPUs, 2 x 2 ranks x 3 CPUs.
+        self.assertEqual((reservation["gpu"], reservation["cpu"]), (4, 12))
+
+    def test_nodes_limit_refuses_before_anything_is_registered(self):
+        admission = self.limited_admission(
+            limits=AdmissionLimits(nodes_per_request=2, active_per_user=10)
+        )
+        self.admit_directly(admission, nodes=2, gpu=1)
+        with self.assertRaises(AdmissionRefusedError) as caught:
+            self.admit_directly(admission, nodes=3, gpu=1)
+        self.assertEqual(caught.exception.reason, "limit_nodes_per_request")
+        self.assertEqual(len(self.attempts()), 1)
+
+    def test_default_size_limits_do_not_block_a_multinode_call(self):
+        admission = self.limited_admission(limits=AdmissionLimits(active_per_user=10))
+        self.admit_directly(admission, nodes=32, gpu=8, cpu=12)
+        reservation = self.reservation_of_latest()
+        self.assertEqual((reservation["gpu"], reservation["cpu"]), (256, 32 * 8 * 12))
 
     def test_default_gpus_count_against_the_project_limit(self):
         admission = self.limited_admission(
