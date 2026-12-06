@@ -84,8 +84,10 @@ It also leaves out data by default:
 
 Keep datasets and checkpoints on the HPC filesystem and read them by path. The
 lists are a safety net, not a guarantee: list anything else private in
-`.gitignore`, or in `pyproject.toml`. With `NEST_LOG_LEVEL=DEBUG` the SDK logs which
-files it left out, so you can spot a file the code needs.
+`.gitignore`, or in `pyproject.toml`. The SDK follows your application's Python
+logging configuration; to see which files were left out (to spot one the code
+needs), enable debug logging for `nest.source`, for example with
+`logging.basicConfig(level=logging.DEBUG)`.
 
 ```toml
 [tool.nest.source]
