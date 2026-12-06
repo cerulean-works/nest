@@ -328,7 +328,7 @@ class SlurmProfile:
     A Platform's versioned Slurm tuning: defaults and which options callers may set.
 
     Operators change a profile by publishing a new `version`; attempts record the
-    version they ran with. [`slurm_options.NATIVE_PROFILE`] sets nothing, which keeps
+    version they ran with. `slurm_options.NATIVE_PROFILE` sets nothing, which keeps
     today's behavior until a reviewed tuned profile exists.
 
     Attributes:
@@ -485,7 +485,7 @@ def resolve(
         requested (`Mapping | SlurmOptions | None`): The caller's `slurm=` options.
         distributed (`bool`): Whether the call runs ranks through `srun`.
         profile ([`slurm_options.SlurmProfile`], *optional*): Defaults to
-            [`slurm_options.NATIVE_PROFILE`].
+            `slurm_options.NATIVE_PROFILE`.
         project ([`slurm_options.SlurmOptions`], *optional*): The Project's defaults
             on this Platform.
         entitlement ([`slurm_options.SlurmEntitlement`], *optional*): Values the
