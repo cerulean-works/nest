@@ -62,9 +62,16 @@ behaves the same on more. Without `nodes`, a call is a single process as before.
   starts with the rank, for example `rank 3 of 16: CUDA out of memory`. If several
   ranks raise, the lowest rank's exception wins. A raised exception is an
   application error: the Slurm job still completes.
+- **A rank that raises** records its error, then exits non-zero. Nest runs the
+  ranks with `srun --kill-on-bad-exit=1`, so Slurm kills the other ranks at once
+  instead of leaving them blocked in a collective until a timeout, and the call
+  returns that rank's `RemoteExecutionError` as soon as the step ends. A killed
+  rank reports nothing, so it never replaces the exception that caused the kill.
+  A rank that raises on its own before being killed (for example a collective
+  that fails because its peer is gone) is still a raising rank, and the lowest one
+  wins.
 - **A rank that dies** without reporting (a segfault, `kill -9`, an out-of-memory
-  kill, a lost node) ends the whole step: Nest runs it with
-  `srun --kill-on-bad-exit=1`, so no rank waits forever in a collective. The call
+  kill, a lost node) ends the whole step the same way. If no rank raised, the call
   fails with `SlurmJobError`, never with a partial result.
 - Hangs inside a collective (for example a rank that skips an `all_reduce`) are
   bounded only by the job's time limit and `NEST_RESULT_TIMEOUT`; set a timeout on

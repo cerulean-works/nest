@@ -14,7 +14,7 @@ from .gpu import GpuUnavailableError, check_gpu_access
 logger = get_logger("nest.worker")
 
 
-def main():
+def main() -> int:
     """
     Executes a serialized call from the worker's command-line paths.
 
@@ -30,9 +30,16 @@ def main():
     [`gpu.check_gpu_access`]; if the GPUs Slurm assigned are unusable, writes a
     `nest.gpu.GpuUnavailableError` record instead and does not run the call.
 
+    Returns:
+        `int`: The process exit status: `0`, or [`outcome.RANK_RAISED_EXIT`] when a
+        rank of a distributed call recorded a `raised` outcome, so that `srun
+        --kill-on-bad-exit=1` stops the other ranks. A single process exits `0`
+        after recording either outcome.
+
     Raises:
         `ValueError`: If the command line does not contain two or three arguments.
-        `subprocess.CalledProcessError`: If the user interpreter exits unsuccessfully.
+        `subprocess.CalledProcessError`: If the user interpreter exits unsuccessfully
+            (other than a distributed rank's [`outcome.RANK_RAISED_EXIT`]).
         `RuntimeError`: If the user process does not produce a nonempty result file
             and its outcome sidecar.
         `OSError`: If bootstrap files or the result file cannot be written.
@@ -44,7 +51,7 @@ def main():
     """
     if len(sys.argv) == 4 and sys.argv[1] == "--merge-ranks":
         merge_ranks(Path(sys.argv[2]), int(sys.argv[3]))
-        return
+        return 0
     if len(sys.argv) not in (3, 4):
         raise ValueError("Usage: python -m nest.worker <input_path> <output_path> [user_python]")
 
@@ -61,7 +68,7 @@ def main():
     except GpuUnavailableError as exc:
         logger.error("GPU check failed job_dir=%s: %s", input_path.parent, exc)
         _write_error(output_path, exc)
-        return
+        return _raised_status()
 
     if gpus is not None:
         logger.info(
@@ -102,7 +109,7 @@ def main():
         env.pop("PYTHONHOME", None)
         env["VIRTUAL_ENV"] = str(Path(user_python).parent.parent)
 
-        subprocess.run(
+        completed = subprocess.run(
             [
                 user_python,
                 "-I",
@@ -111,8 +118,11 @@ def main():
                 str(output_path),
             ],
             env=env,
-            check=True,
         )
+        # A rank whose call raised exits non-zero after recording it.
+        rank_raised = outcome.distributed() and completed.returncode == outcome.RANK_RAISED_EXIT
+        if completed.returncode != 0 and not rank_raised:
+            raise subprocess.CalledProcessError(completed.returncode, completed.args)
 
         if not output_path.is_file() or output_path.stat().st_size == 0:
             raise RuntimeError("User process did not produce a result")
@@ -120,7 +130,7 @@ def main():
             raise RuntimeError("User process did not report whether the call returned or raised")
 
         logger.info("User interpreter completed job_dir=%s", input_path.parent)
-        return
+        return completed.returncode
 
     # Execute in Nest Runtime when no user environment is specified
     try:
@@ -140,9 +150,15 @@ def main():
     except Exception as exc:
         logger.exception("User function failed job_dir=%s", input_path.parent)
         _write_error(output_path, exc)
-        return
+        return _raised_status()
 
     outcome.write(output_path.parent, outcome.RETURNED)
+    return 0
+
+
+def _raised_status() -> int:
+    """Exit status after recording a `raised` outcome; see [`worker.main`]."""
+    return outcome.RANK_RAISED_EXIT if outcome.distributed() else 0
 
 
 class RankLostError(RuntimeError):
@@ -223,7 +239,7 @@ def _write_error(output_path: Path, exc: BaseException) -> None:
 
 def _rank_prefix() -> str:
     """`"rank 3 of 16: "` inside a distributed call, else empty."""
-    if os.environ.get("NEST_DISTRIBUTED") != "1":
+    if not outcome.distributed():
         return ""
     return f"rank {os.environ.get('RANK')} of {os.environ.get('WORLD_SIZE')}: "
 
@@ -231,4 +247,5 @@ def _rank_prefix() -> str:
 if __name__ == "__main__":
     configure_logging()
     with request_context(os.getenv("NEST_REQUEST_ID")), operation(logger, "Worker execution"):
-        main()
+        status = main()
+    sys.exit(status)

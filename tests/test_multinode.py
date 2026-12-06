@@ -7,6 +7,7 @@ End-to-end tests drive the SDK through a real Controller and `FakeHpc`, so
 
 import json
 import os
+import time
 from pathlib import Path
 from typing import cast
 
@@ -363,6 +364,44 @@ def test_a_failing_rank_is_reported_with_its_rank(start, hpc):
     assert "Worker finished successfully" in hpc.job_output(job["job_id"])
 
 
+def test_a_raising_rank_stops_the_ranks_blocked_waiting_for_it(start, hpc, tmp_path):
+    """Rank 0 waits for rank 1 as in a collective; rank 1 raises instead of arriving."""
+    start()
+    never = tmp_path / "never-written"
+    blocked = 120  # seconds rank 0 waits before giving up on its own
+
+    @nest.remote(nodes=2)
+    def train():
+        import time
+        from pathlib import Path
+
+        if os.environ["RANK"] == "1":
+            raise ValueError("bad shard")
+        deadline = time.monotonic() + blocked
+        while not Path(never).exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        return "rank 0 was never stopped"
+
+    started = time.monotonic()
+    with pytest.raises(RemoteExecutionError) as caught:
+        train.remote()
+    elapsed = time.monotonic() - started
+    assert caught.value.remote_type == "builtins.ValueError"
+    assert caught.value.remote_message == "rank 1 of 2: bad shard"
+    assert elapsed < blocked / 2, f"the call took {elapsed:.0f}s: rank 0 was not stopped"
+    # srun killed rank 0 when rank 1 exited non-zero; rank 0 reported nothing.
+    [exited] = hpc.calls("srun-exit")
+    assert exited["codes"][1] == outcome.RANK_RAISED_EXIT
+    assert exited["killed"] == [0]
+    assert exited["codes"][0] < 0
+    [job] = _workers(hpc)
+    assert not (_job_dir(hpc, job) / "ranks" / "0" / outcome.OUTCOME_FILE).exists()
+    # Still an application error: the job completed with the merged error.
+    output = hpc.job_output(job["job_id"])
+    assert f"srun_status={outcome.RANK_RAISED_EXIT}" in output
+    assert "Worker finished successfully" in output
+
+
 def test_a_lost_rank_fails_the_job_instead_of_returning(start, hpc):
     start()
     hpc.kill_rank(1)
@@ -384,10 +423,18 @@ def test_cpu_only_distributed_call_runs_one_rank_per_node(start, hpc):
 
     @nest.remote(nodes=3, cpu=2)
     def where():
-        return os.environ["WORLD_SIZE"], os.environ.get("CUDA_VISIBLE_DEVICES")
+        return (
+            os.environ["WORLD_SIZE"],
+            os.environ.get("CUDA_VISIBLE_DEVICES"),
+            os.environ["MASTER_ADDR"],
+        )
 
-    assert where.remote() == ("3", "")
+    # `scontrol show hostnames` lists three hosts: the first is read without a
+    # SIGPIPE-prone pipe, which would fail the job under pipefail.
+    assert where.remote() == ("3", "", "fake-node1")
     [job] = _workers(hpc)
+    [hostnames] = [c for c in hpc.calls("scontrol") if c["argv"][:2] == ["show", "hostnames"]]
+    assert hostnames["argv"][2] == "fake-node[1-3]"
     for flag in ("--nodes=3", "--ntasks-per-node=1", f"--gpus-per-node={WORKER_DEFAULT_GPUS}"):
         assert flag in job["flags"]
 

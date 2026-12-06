@@ -4,14 +4,15 @@ import traceback
 from pathlib import Path
 
 
-def main():
+def main() -> int:
     """
     Runs a serialized call inside the user's Python environment.
 
     Reads input and output paths from `sys.argv`. Loads cloudpickle from the
     `.nest-bootstrap` directory beside the output file. Writes the return value
     or a remote error record to the output file, then the outcome sidecar
-    (`nest_outcome`, a copy of `nest.outcome`) saying which.
+    (`nest_outcome`, a copy of `nest.outcome`) saying which. Returns the exit
+    status: non-zero (`RANK_RAISED_EXIT`) only for a distributed rank that raised.
 
     Raises:
         `ValueError`: If the command line does not contain exactly two arguments.
@@ -46,10 +47,15 @@ def main():
         request_context(os.getenv("NEST_REQUEST_ID")),
         operation(logger, "User environment execution"),
     ):
-        _execute(input_path, output_path, cloudpickle, nest_outcome, logger)
+        return _execute(input_path, output_path, cloudpickle, nest_outcome, logger)
 
 
-def _execute(input_path, output_path, cloudpickle, outcome, logger):
+def _execute(input_path, output_path, cloudpickle, outcome, logger) -> int:
+    """
+    Runs the call and records its outcome. Returns the exit status: `0`, or
+    `outcome.RANK_RAISED_EXIT` for a distributed rank whose call raised, so that srun
+    stops the other ranks.
+    """
     try:
         with input_path.open("rb") as f:
             func, args, kwargs = cloudpickle.load(f)
@@ -66,7 +72,7 @@ def _execute(input_path, output_path, cloudpickle, outcome, logger):
         logger.exception("User function failed job_dir=%s", input_path.parent)
         rank = (
             f"rank {os.environ.get('RANK')} of {os.environ.get('WORLD_SIZE')}: "
-            if os.environ.get("NEST_DISTRIBUTED") == "1"
+            if outcome.distributed()
             else ""
         )
         error = {
@@ -79,10 +85,11 @@ def _execute(input_path, output_path, cloudpickle, outcome, logger):
         with outcome.publish(output_path) as f:
             cloudpickle.dump(error, f)
         outcome.write(output_path.parent, outcome.RAISED, error["type"])
-        return
+        return outcome.RANK_RAISED_EXIT if outcome.distributed() else 0
 
     outcome.write(output_path.parent, outcome.RETURNED)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

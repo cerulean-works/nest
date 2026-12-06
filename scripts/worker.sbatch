@@ -312,8 +312,11 @@ else
     export BASE IMAGE JOB_PATH USER_PYTHON_CONTAINER GPU_REQUEST REQUEST_ID LOG_LEVEL \
         NEST_NNODES NEST_WORLD_SIZE NEST_TASKS_PER_NODE NEST_MASTER_ADDR NEST_MASTER_PORT
 
-    # One task per rank. A rank that exits early kills the rest (--kill-on-bad-exit),
-    # instead of leaving them blocked in a collective until the time limit.
+    # One task per rank. A rank that exits non-zero kills the rest (--kill-on-bad-exit),
+    # instead of leaving them blocked in a collective until the time limit. That
+    # includes a rank whose function raised: it records the error, then exits with
+    # nest.outcome.RANK_RAISED_EXIT. A non-zero srun status therefore does not fail
+    # the job by itself; the merge below decides.
     SRUN_STATUS=0
     srun --kill-on-bad-exit=1 \
         --ntasks-per-node="$NEST_TASKS_PER_NODE" \
@@ -322,7 +325,9 @@ else
         SRUN_STATUS=$?
     echo "Ranks finished srun_status=$SRUN_STATUS"
 
-    # The call's result: rank 0's value, or the lowest rank's error.
+    # The call's result: rank 0's value, or the lowest raising rank's error, which
+    # completes the job as an application error. With a lost rank and no raised one,
+    # the merge fails and so does the job.
     GPU_ARGS=(--env "CUDA_VISIBLE_DEVICES=")
     apptainer exec --cleanenv "${GPU_ARGS[@]}" --env "NEST_LOG_LEVEL=$LOG_LEVEL" \
         --bind "$BASE:/workspace" "$IMAGE" \
