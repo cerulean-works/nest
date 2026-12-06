@@ -2117,11 +2117,12 @@ def build_admission(
     )
     if not config.limits.compute_quotas:
         logger.warning(
-            "NEST_ADMISSION_POLICY=slurm: Nest enforces no compute quotas (active Runs, "
-            "per-request or per-Project CPUs, GPUs and walltime); Slurm associations, QoS "
-            "and partition limits of account(s) on %r decide. Submission rate, build slots, "
-            "batch-script policy, authorization and reservations still apply. Trusted "
-            "deployments only",
+            "NEST_ADMISSION_POLICY=slurm: Nest enforces none of its NEST_LIMIT_* compute "
+            "quotas (active Runs, per-request or per-Project CPUs, GPUs and walltime); Slurm "
+            "associations, QoS and partition limits of account(s) on %r decide. Submission "
+            "rate, build slots, batch-script policy, authorization, reservations, and the "
+            "usage limits Projects and platform administrators set in the Console still "
+            "apply. Trusted deployments only",
             config.platform.id,
         )
     if config.platform.ssh_mode == "B":
@@ -2350,6 +2351,8 @@ def main():
             ),
             # The Console reports the same eligibility the SDK's Project selection gets.
             eligibility=access,
+            # Shown beside the Project usage limits only where admission applies them.
+            admission_limits=config.limits if config.execution_registry == "required" else None,
             workload=(
                 WorkloadExchange(config.workload, database)
                 if config.workload is not None and database is not None
