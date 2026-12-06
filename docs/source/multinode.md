@@ -43,7 +43,7 @@ same function, so write it the way you would write a `torchrun` script.
 | `LOCAL_WORLD_SIZE` | Ranks per node: `gpu`, or `1` for a CPU-only call |
 | `NNODES` | `nodes` |
 | `MASTER_ADDR` | The first node of the allocation |
-| `MASTER_PORT` | `20000 + job ID mod 20000`, the same on every rank |
+| `MASTER_PORT` | `20000 + job ID mod 10000` (20000 to 29999, below Linux's ephemeral port range), the same on every rank |
 | `NEST_DISTRIBUTED` | `1` |
 
 Every rank on a node sees **all** of that node's GPUs in `CUDA_VISIBLE_DEVICES`;
@@ -62,9 +62,16 @@ behaves the same on more. Without `nodes`, a call is a single process as before.
   starts with the rank, for example `rank 3 of 16: CUDA out of memory`. If several
   ranks raise, the lowest rank's exception wins. A raised exception is an
   application error: the Slurm job still completes.
+- **A rank that raises** records its error, then exits non-zero. Nest runs the
+  ranks with `srun --kill-on-bad-exit=1`, so Slurm kills the other ranks at once
+  instead of leaving them blocked in a collective until a timeout, and the call
+  returns that rank's `RemoteExecutionError` as soon as the step ends. A killed
+  rank reports nothing, so it never replaces the exception that caused the kill.
+  A rank that raises on its own before being killed (for example a collective
+  that fails because its peer is gone) is still a raising rank, and the lowest one
+  wins.
 - **A rank that dies** without reporting (a segfault, `kill -9`, an out-of-memory
-  kill, a lost node) ends the whole step: Nest runs it with
-  `srun --kill-on-bad-exit=1`, so no rank waits forever in a collective. The call
+  kill, a lost node) ends the whole step the same way. If no rank raised, the call
   fails with `SlurmJobError`, never with a partial result.
 - Hangs inside a collective (for example a rank that skips an `all_reduce`) are
   bounded only by the job's time limit and `NEST_RESULT_TIMEOUT`; set a timeout on
@@ -115,9 +122,12 @@ on each node. Things that differ from a single-node call:
   interface (`mlx5_1`, `mlx5_2`); confirm the right values with your site.
 - **Ports.** Rank 0 listens on `MASTER_PORT` on the first node. A site firewall
   between compute nodes must allow it; on a shared node, two jobs whose IDs
-  differ by a multiple of 20000 would pick the same port.
-- **Memory.** With `NEST_SLURM_MEMORY_PER_GPU` set, Nest asks for
-  `--mem=G × MEMORY_PER_GPU` per node; otherwise Slurm's partition default applies.
+  differ by a multiple of 10000 would pick the same port.
+- **Memory.** Nest asks for `--mem=G × MEMORY_PER_GPU` per node (`G` is `gpu`, or
+  the worker script's default of 1 for a CPU-only call). A distributed call needs
+  `NEST_SLURM_MEMORY_PER_GPU` (or `NEST_PLATFORM_<ID>_MEMORY_PER_GPU`): without it,
+  every node would get the worker script's `#SBATCH --mem=1G`, so Nest refuses the
+  call (see below).
 - **Architecture.** Every node must run the image's architecture. The runtime
   image is x86_64; Arm nodes such as NVIDIA GB200 are not supported.
 
@@ -186,6 +196,10 @@ or is refused by Slurm, and Nest reports Slurm's answer.
 Other refusals:
 
 - `nodes` with the local executor: `FAILED_PRECONDITION` (`distributed_unavailable`).
+- `nodes` on a Platform without `NEST_SLURM_MEMORY_PER_GPU` (or
+  `NEST_PLATFORM_<ID>_MEMORY_PER_GPU`): `FAILED_PRECONDITION`
+  (`shape_memory_unset`), before anything is registered or submitted. The operator
+  sets the memory per GPU; single-process calls are not affected.
 - `nodes` against a deployed worker script older than protocol 3:
   `WorkerProtocolError`, before anything is staged. Update `scripts/worker.sbatch`
   in the Platform's `project/` checkout.

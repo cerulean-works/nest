@@ -47,7 +47,13 @@ from nest.backends.slurm import (
     SlurmBackend,
     SlurmConfig,
 )
-from nest.config import AdmissionLimits, ConfigError, load_controller_config, slurm_time_seconds
+from nest.config import (
+    AdmissionLimits,
+    ConfigError,
+    JobShapePolicy,
+    load_controller_config,
+    slurm_time_seconds,
+)
 from nest.db import executions as executions_module
 from nest.db import hash_token
 from nest.db.cli import main as nest_db_main
@@ -867,6 +873,10 @@ class EffectiveAllocationTests(_LimitsBase):
 
             return (os.environ["RANK"], os.environ["WORLD_SIZE"], os.environ["MASTER_ADDR"])
 
+        # Distributed calls need the Platform's memory per GPU.
+        self.backend = SlurmBackend(
+            dataclasses.replace(self.backend.config, shape=JobShapePolicy(memory_per_gpu_mb=1024))
+        )
         self.stub = self.serve(self.limited_admission(limits=AdmissionLimits(active_per_user=10)))
         response = self.stub.Execute(
             execution_pb2.ExecuteRequest(
@@ -877,7 +887,13 @@ class EffectiveAllocationTests(_LimitsBase):
         )
         self.assertEqual(cloudpickle.loads(response.result), ("0", "4", "fake-node1"))
         [worker] = self.sbatch_calls()
-        for flag in ("--nodes=2", "--ntasks-per-node=2", "--gpus-per-node=2", "--cpus-per-task=3"):
+        for flag in (
+            "--nodes=2",
+            "--ntasks-per-node=2",
+            "--gpus-per-node=2",
+            "--cpus-per-task=3",
+            "--mem=2048M",
+        ):
             self.assertIn(flag, worker["flags"])
         self.assertNotIn("--ntasks=1", worker["flags"])
         self.assertEqual(worker["args"][7:], ["distributed", "warn", "60"])

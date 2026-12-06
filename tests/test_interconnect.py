@@ -235,9 +235,9 @@ def start(monkeypatch, hpc):
     with ExitStack() as stack:
 
         def run(**settings):
-            _, stub, address = stack.enter_context(
-                controller_at_free_port(**{**hpc.controller_settings(), **settings})
-            )
+            # Distributed calls need the Platform's memory per GPU.
+            merged = {"NEST_SLURM_MEMORY_PER_GPU": "1G", **hpc.controller_settings(), **settings}
+            _, stub, address = stack.enter_context(controller_at_free_port(**merged))
             monkeypatch.setenv("NEST_CONTROLLER_ADDRESS", address)
             return stub
 
@@ -318,6 +318,8 @@ def test_a_probe_that_runs_out_of_time_is_inconclusive(start, hpc):
     report = _report(hpc, _worker(hpc))
     assert report["status"] == interconnect.INCONCLUSIVE
     assert "did not report within the preflight time limit" in report["reason"]
+    # The time limit ended the probe step and its tasks, as srun does when signalled.
+    assert hpc.calls("srun-terminated")
 
 
 def test_a_probe_timeout_refuses_the_call_in_fail_mode(start, hpc):

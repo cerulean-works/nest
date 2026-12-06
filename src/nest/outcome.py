@@ -65,6 +65,20 @@ MAX_OUTCOME_BYTES = 1024
 RETURNED = "returned"
 RAISED = "raised"
 
+RANK_RAISED_EXIT = 3
+"""
+Exit status of a distributed rank that recorded a `raised` outcome. Non-zero so that
+`srun --kill-on-bad-exit=1` stops the other ranks instead of leaving them blocked in
+a collective; the worker script still completes the job with the merged error.
+A single process exits 0 after recording either outcome.
+"""
+
+
+def distributed() -> bool:
+    """Whether this process is a rank of a distributed call (`NEST_DISTRIBUTED=1`)."""
+    return os.environ.get("NEST_DISTRIBUTED") == "1"
+
+
 _MAX_ERROR_TYPE = 256
 # A module path and qualified name, such as `torch.cuda.OutOfMemoryError` or
 # `__main__.train.<locals>.Boom`.

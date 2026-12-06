@@ -324,10 +324,14 @@ else
         exit 1
     }
     # Rank 0 runs on the first node; a port derived from the job ID keeps two jobs
-    # sharing that node apart.
-    NEST_MASTER_ADDR="$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n 1)"
+    # sharing that node apart. 20000-29999 stays below Linux's ephemeral port range
+    # (32768 and up), where an outbound connection could already hold the port.
+    # Read the whole list: `| head -n 1` under pipefail fails the job whenever head
+    # exits before scontrol finishes writing (SIGPIPE).
+    NEST_MASTER_ADDR="$(scontrol show hostnames "$SLURM_JOB_NODELIST")"
+    NEST_MASTER_ADDR="${NEST_MASTER_ADDR%%$'\n'*}"
     [[ -n "$NEST_MASTER_ADDR" ]] || { echo "Cannot resolve the first node of $SLURM_JOB_NODELIST" >&2; exit 1; }
-    NEST_MASTER_PORT=$(( 20000 + SLURM_JOB_ID % 20000 ))
+    NEST_MASTER_PORT=$(( 20000 + SLURM_JOB_ID % 10000 ))
     echo "Distributed call nodes=$NEST_NNODES world_size=$NEST_WORLD_SIZE tasks_per_node=$NEST_TASKS_PER_NODE master=$NEST_MASTER_ADDR:$NEST_MASTER_PORT"
 
     # Sync the project environment once, here, so the ranks never write it at once.
@@ -377,8 +381,11 @@ else
         exit 0
     fi
 
-    # One task per rank. A rank that exits early kills the rest (--kill-on-bad-exit),
-    # instead of leaving them blocked in a collective until the time limit.
+    # One task per rank. A rank that exits non-zero kills the rest (--kill-on-bad-exit),
+    # instead of leaving them blocked in a collective until the time limit. That
+    # includes a rank whose function raised: it records the error, then exits with
+    # nest.outcome.RANK_RAISED_EXIT. A non-zero srun status therefore does not fail
+    # the job by itself; the merge below decides.
     SRUN_STATUS=0
     srun --kill-on-bad-exit=1 \
         --ntasks-per-node="$NEST_TASKS_PER_NODE" \
@@ -387,7 +394,9 @@ else
         SRUN_STATUS=$?
     echo "Ranks finished srun_status=$SRUN_STATUS"
 
-    # The call's result: rank 0's value, or the lowest rank's error.
+    # The call's result: rank 0's value, or the lowest raising rank's error, which
+    # completes the job as an application error. With a lost rank and no raised one,
+    # the merge fails and so does the job.
     GPU_ARGS=(--env "CUDA_VISIBLE_DEVICES=")
     apptainer exec --cleanenv "${GPU_ARGS[@]}" --env "NEST_LOG_LEVEL=$LOG_LEVEL" \
         --bind "$BASE:/workspace" "$IMAGE" \

@@ -15,8 +15,10 @@ then run unmodified:
 - `sbatch --nodes=N --ntasks-per-node=T` exports Slurm's task layout
   (`SLURM_NNODES`, `SLURM_NTASKS`, `SLURM_NTASKS_PER_NODE`, `SLURM_JOB_NODELIST`), and
   `srun` runs all N x T tasks locally at once with `SLURM_PROCID`, `SLURM_LOCALID` and
-  `SLURM_NODEID`. `FakeHpc.kill_rank` makes one rank die without reporting.
-  `scontrol show hostnames` expands `fake-node[1-N]`.
+  `SLURM_NODEID`, each in its own process group. With `--kill-on-bad-exit=1`, the
+  first task to exit non-zero has the others killed (`SIGKILL` to their groups) and
+  sets srun's status, as Slurm does. `FakeHpc.kill_rank` makes one rank die without
+  reporting. `scontrol show hostnames` expands `fake-node[1-N]`, one per line.
 - `apptainer exec --bind SRC:DST` rewrites `DST` to `SRC` in the command. `--nv`
   puts a fake NVIDIA driver (`libcuda.so.1`, built with `cc`) on `LD_LIBRARY_PATH`;
   `FakeHpc.nvidia_driver` makes it fail or removes it. Every container inspects a
@@ -260,8 +262,12 @@ for flag in flags:
         per_node = int(flag.split("=", 1)[1])
 kill = STATE / "srun-kill-rank"
 fail_rank = kill.read_text() if kill.exists() else None
-processes = []
-for rank in range(nodes * per_node):
+world = nodes * per_node
+processes = [None] * world
+running = {}
+
+
+def start(rank, command):
     env = {
         **os.environ,
         "SLURM_PROCID": str(rank),
@@ -269,14 +275,56 @@ for rank in range(nodes * per_node):
         "SLURM_NODEID": str(rank // per_node),
         "SLURMD_NODENAME": f"fake-node{rank // per_node + 1}",
     }
-    if fail_rank is not None and int(fail_rank) == rank:
-        # As if the rank were killed (for example out of memory) before reporting.
-        processes.append(subprocess.Popen(["bash", "-c", "exit 137"], env=env))
-    else:
-        processes.append(subprocess.Popen(args, env=env))
-codes = [p.wait() for p in processes]
-log("srun-exit", codes=codes)
-sys.exit(next((c for c in codes if c), 0))
+    # Each task in its own process group, so killing it reaches everything it started.
+    processes[rank] = subprocess.Popen(command, env=env, start_new_session=True)
+    running[processes[rank].pid] = rank
+
+
+def terminate(signum, frame):
+    # Like srun, which ends the step's tasks when it is signalled (for example by
+    # `timeout`): each task runs in its own process group, so signal each group.
+    for rank in list(running.values()):
+        try:
+            os.killpg(processes[rank].pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    log("srun-terminated", signal=signum)
+    os._exit(128 + signum)
+
+
+import signal
+signal.signal(signal.SIGTERM, terminate)
+for rank in range(world):
+    if str(rank) != fail_rank:
+        start(rank, args)
+# --kill-on-bad-exit=1: the first task to exit non-zero gets the others killed, and
+# srun exits with that task's status.
+kill_on_bad_exit = "--kill-on-bad-exit=1" in flags
+codes = [None] * world
+killed = []
+first_bad = 0
+while running or (fail_rank is not None and codes[int(fail_rank)] is None):
+    if not running:
+        # The injected rank dies (as if killed out of memory) without reporting, once
+        # the others have ended, so which ranks are lost does not depend on timing.
+        start(int(fail_rank), ["bash", "-c", "exit 137"])
+    pid, status = os.wait()
+    rank = running.pop(pid, None)
+    if rank is None:
+        continue
+    codes[rank] = processes[rank].returncode = os.waitstatus_to_exitcode(status)
+    if codes[rank] != 0 and not first_bad:
+        first_bad = codes[rank] if codes[rank] > 0 else 128 - codes[rank]
+        if kill_on_bad_exit:
+            import signal
+            for other in running.values():
+                killed.append(other)
+                try:
+                    os.killpg(processes[other].pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+log("srun-exit", codes=codes, killed=sorted(killed))
+sys.exit(first_bad)
 """,
     "scontrol": """
 args = sys.argv[1:]
@@ -639,7 +687,10 @@ class FakeHpc:
             (self.state / "hold-reason").write_text(reason)
 
     def kill_rank(self, rank: int) -> None:
-        """Makes `srun` start rank `rank` as a process that dies (status 137) at once."""
+        """
+        Makes `srun` run rank `rank` as a process that dies (status 137) without
+        reporting, once the other ranks have ended.
+        """
         (self.state / "srun-kill-rank").write_text(str(rank))
 
     def scancel_keeps_final_states(self) -> None:
