@@ -73,6 +73,8 @@ use, jobs in flight) it shows:
 - **Applies**: the limit admission uses, the smallest of the Project's value, the
   Platform's ceiling and this Nest's own `NEST_LIMIT_*` setting, with where it
   comes from; *No Nest limit — Slurm decides* where none applies;
+- **Platform ceiling**: on a Platform's table, the ceiling a platform
+  administrator set there (*None* if none), whichever value applies;
 - **In use**: for GPUs, CPUs and jobs in flight, what the Project's live
   attempts hold now (their reservations), against the limit;
 - **Last changed**: when and by whom.

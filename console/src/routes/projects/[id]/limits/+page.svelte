@@ -52,6 +52,7 @@
 		{ id: 'limit', label: 'Limit', fill: true },
 		{ id: 'value', label: 'Project’s limit' },
 		{ id: 'applies', label: 'Applies', from: 'sm' },
+		{ id: 'ceiling', label: 'Platform ceiling', from: 'md' },
 		{ id: 'use', label: 'In use', align: 'end', from: 'sm' },
 		{ id: 'changed', label: 'Last changed', from: 'lg' },
 		{ id: 'actions', label: 'Actions', quiet: true }
@@ -204,6 +205,13 @@
 								<span class="block text-xs text-muted-foreground">{SOURCES[applied.source]}</span>
 							{:else}
 								<span class="text-muted-foreground">No Nest limit — Slurm decides</span>
+							{/if}
+						{:else if col === 'ceiling'}
+							{@const c = scope.id ? ceilingOf(view.ceilings, scope.id, r.name) : null}
+							{#if c}
+								{formatLimit(r.name, c.value)}
+							{:else}
+								<span class="text-muted-foreground">{scope.id ? 'None' : '—'}</span>
 							{/if}
 						{:else if col === 'use'}
 							{@const used = usageOf(r.name, usage)}

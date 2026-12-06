@@ -280,10 +280,15 @@ class ServiceTests(_ServiceBase):
             ("gpu_per_project", "4"),
             ("walltime_seconds", 100_000_001),
             ("gpu_hours_per_period", 1),
+            ("active_per_project", None),  # Setting never clears.
         ):
             with self.subTest(name=name, value=value), self.assertRaises(LimitError):
                 self.limits.set_project_limit(alice, self.lab, None, name, value,
                                               expected_version=0)  # fmt: skip
+        self.assertEqual(
+            self.conn.execute("SELECT limit_name, value FROM project_usage_limits").fetchall(),
+            [("active_per_project", 5)],
+        )
         # Clearing a limit that is not set, expecting none, changes nothing.
         self.assertFalse(
             self.limits.clear_project_limit(
@@ -607,9 +612,17 @@ class HTTPTests(_ServiceBase):
         status, answer = self.call("POST", path, cookie=alice, body={**body, "value": 0,
                                                                      "expected_version": 1})  # fmt: skip
         self.assertEqual((status, answer["error"]), (400, "invalid_limit"))
+        without_value = {k: v for k, v in body.items() if k != "value"}
         for broken in ({}, {"platform": None}, {**body, "expected_version": "1"},
-                       {**body, "platform": 3}):  # fmt: skip
+                       {**body, "platform": 3},
+                       # Setting never clears: a missing or null value is refused.
+                       {**without_value, "expected_version": 1},
+                       {**body, "value": None, "expected_version": 1}):  # fmt: skip
             self.assertEqual(self.call("POST", path, cookie=alice, body=broken)[0], 400)
+        self.assertEqual(
+            self.conn.execute("SELECT value, version FROM project_usage_limits").fetchall(),
+            [(4, 1)],
+        )
         status, answer = self.call(
             "POST", path + "/clear", cookie=alice,
             body={"platform": str(self.nano4.id), "limit": "gpu_per_project", "expected_version": 1},

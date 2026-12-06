@@ -504,8 +504,11 @@ class LimitService:
             [`db.PlatformNotFoundError`]: If `platform` is not one of the Project's
                 granted Platforms, whether or not it exists.
             [`db.limits.LimitError`]: `invalid_limit`, `version_conflict` or
-                `above_platform_ceiling`.
+                `above_platform_ceiling`; `invalid_limit` for a `None` value
+                (clearing is [`clear_project_limit`]).
         """
+        if value is None:
+            raise LimitError("value must be a whole number")
         return self._change_project(
             principal, project_id, platform, name, value, expected_version=expected_version
         )

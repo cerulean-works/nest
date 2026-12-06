@@ -1975,8 +1975,12 @@ class _Handler(BaseHTTPRequestHandler):
                 who, pid, platform, name, expected_version=expected
             )
         else:
+            # Setting never clears: a missing or null value is a malformed request, and
+            # clearing is its own route.
+            if body.get("value") is None:
+                raise TypeError("value must be a whole number; use /limits/clear to clear")
             change = service.set_project_limit(
-                who, pid, platform, name, body.get("value"), expected_version=expected
+                who, pid, platform, name, body["value"], expected_version=expected
             )
         view: ProjectLimitsView = service.project_view(who, pid)
         self._json(HTTPStatus.OK, {"changed": change.changed, **limits_view_json(view)})

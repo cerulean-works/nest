@@ -31,6 +31,11 @@ class UsageLimitsBrowserTests(_BrowserBase):
     def table(self, name: str):
         return self.page.get_by_role("table", name=name)
 
+    def row(self, table: str, limit: str) -> list[str]:
+        """The cells' text of one limit's row in a scope's table."""
+        row = self.table(table).get_by_role("row").filter(has_text=limit)
+        return [text.strip() for text in row.get_by_role("cell").all_inner_texts()]
+
     def test_an_admin_sets_changes_and_clears_and_a_stale_change_is_refused(self):
         me = self.sign_in()
         pid, users = self.team()
@@ -75,21 +80,30 @@ class UsageLimitsBrowserTests(_BrowserBase):
         )
         self.page.reload()
         self.table("Usage limits: Nano").wait_for()
+        # Columns: limit, Project's limit, applies, Platform ceiling, in use, changed, actions.
+        self.assertEqual(
+            self.row("Usage limits: Nano", "GPUs per job")[1:4],
+            ["Not set", "2\nPlatform ceiling", "2"],
+        )
         self.page.get_by_role("button", name="Set gpus per job on Nano").click()
         dialog = self.dialog()
         field = dialog.get_by_label("GPUs per job", exact=True)
         field.fill("3")
         dialog.get_by_text("This Platform’s ceiling is 2.").wait_for()
         self.assertTrue(dialog.get_by_role("button", name="Save limit").is_disabled())
-        field.fill("2")
+        field.fill("1")
         dialog.get_by_role("button", name="Save limit").click()
-        self.note("GPUs per job on Nano set to 2.")
-        self.assertIn("Platform ceiling", self.table("Usage limits: Nano").inner_text())
+        self.note("GPUs per job on Nano set to 1.")
+        # Below the ceiling, the Project's value applies and the ceiling is still shown.
+        self.assertEqual(
+            self.row("Usage limits: Nano", "GPUs per job")[1:4],
+            ["1", "1\nThis Project", "2"],
+        )
 
         self.page.get_by_role("button", name="Clear gpus in use on All Platforms").click()
         self.confirm("Clear limit")
         self.note("limit on All Platforms was cleared.")
-        self.assertEqual(self.stored(pid), [(self.nano.id, "gpu_per_request", 2, 1)])
+        self.assertEqual(self.stored(pid), [(self.nano.id, "gpu_per_request", 1, 1)])
         events = self.conn.execute(
             "SELECT event, actor_user_id FROM security_audit_events "
             "WHERE event LIKE 'project.limits.%%' AND outcome = 'succeeded' ORDER BY id"
