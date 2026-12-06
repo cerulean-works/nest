@@ -1915,8 +1915,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
 
         Authorized like `GetExecution` (`run.read` in the execution's Project, the
         served Platform eligible; an execution the caller may not see is
-        `NOT_FOUND`), and every allowed read is recorded in the audit log
-        (`run.read` with `read: logs`) before anything is read. `state` and
+        `NOT_FOUND`), and every allowed read that is not refused below is
+        recorded in the audit log (`run.read` with `read: logs`) before anything
+        is read. `state` and
         `terminal` are refreshed from Slurm first, as `GetExecution` does, so a
         client that only follows the log still sees it end. An execution with
         no Slurm job yet, or whose output file does not exist, answers
@@ -1938,8 +1939,33 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         offset = request.offset if request.HasField("offset") else None
         if offset is not None and offset < 0:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "offset must not be negative")
-        # An allowed read is recorded before anything is read, and refused if it
-        # cannot be recorded.
+        record = self._authorize_execution(context, principal, Action.RUN_READ, execution_id)
+        execution, attempt = self._latest(context, record)
+        assert execution is not None
+        if execution.kind != "execution":
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "execution_no_log"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"Execution {execution_id} is a batch job; its output is where its own "
+                "script writes it [execution_no_log]",
+            )
+
+        def refuse_inoperable(attempt) -> None:
+            if attempt is None or attempt.slurm_job_id is None:
+                return
+            refusal = admission.operable(attempt)
+            if refusal is not None:
+                context.set_trailing_metadata(((ERROR_KIND_METADATA, refusal),))
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"This Controller cannot read execution {execution_id}'s log through its "
+                    f"own channel [{refusal}]",
+                )
+
+        refuse_inoperable(attempt)
+        # Only a read that can go ahead is recorded, before anything is read (no
+        # SSH call yet), and it is refused if it cannot be recorded. Authorizing
+        # again here also covers access revoked since the check above.
         record = self._authorize_execution(
             context,
             principal,
@@ -1950,24 +1976,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         # The state is refreshed from Slurm before the log is read, so once it is
         # final, the bytes read include everything the job wrote.
         state = self._observed_status(context, record, exit_code=False)
-        execution, attempt = self._latest(context, record)
-        assert execution is not None
-        if execution.kind != "execution":
-            context.set_trailing_metadata(((ERROR_KIND_METADATA, "execution_no_log"),))
-            context.abort(
-                grpc.StatusCode.FAILED_PRECONDITION,
-                f"Execution {execution_id} is a batch job; its output is where its own "
-                "script writes it [execution_no_log]",
-            )
-        if attempt is not None and attempt.slurm_job_id is not None:
-            refusal = admission.operable(attempt)
-            if refusal is not None:
-                context.set_trailing_metadata(((ERROR_KIND_METADATA, refusal),))
-                context.abort(
-                    grpc.StatusCode.FAILED_PRECONDITION,
-                    f"This Controller cannot read execution {execution_id}'s log through its "
-                    f"own channel [{refusal}]",
-                )
+        _, attempt = self._latest(context, record)
+        refuse_inoperable(attempt)  # It may have got its Slurm job meanwhile.
         job_id = attempt.slurm_job_id if attempt is not None else None
         answer = execution_pb2.ExecutionLog(
             execution_id=execution_id,

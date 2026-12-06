@@ -15,7 +15,7 @@ Usage:
     nest projects use ID|NAME                # save the Project the SDK uses here
     nest projects forget                     # forget the saved Project
     nest execution status ID [--wait [--timeout S]] [--json]
-    nest execution logs ID [--tail BYTES] [--offset N] [--follow] [--json]
+    nest execution logs ID [--tail BYTES] [--offset N] [--follow [--timeout S]] [--json]
 
 Every command talks to the Nest named by `--url`, else `NEST_AUTH_URL`, else the
 Cerulean-hosted Nest at `https://nest.cerulean.works`. Its earlier origin,
@@ -43,7 +43,7 @@ has, and needs none. `nest project` is the same command.
 example in a CI step: `status` prints its state, the Slurm job's exit code and the
 function's outcome, and `--wait` polls until it is final; `logs` prints its worker
 job log (the last 64 KiB by default), and `--follow` keeps printing new output
-until the execution is final. `--json` prints machine-readable JSON (one object per
+until the execution is final or `UNKNOWN`. `--json` prints machine-readable JSON (one object per
 read with `logs --follow`).
 
 Exit status: 0 on success, 1 when not signed in or the sign-in was denied or
@@ -205,6 +205,12 @@ def _parser() -> argparse.ArgumentParser:
         "--follow",
         action="store_true",
         help="keep printing new output until it is final; exit 0 only if it succeeded",
+    )
+    read_log.add_argument(
+        "--timeout",
+        type=float,
+        metavar="SECONDS",
+        help="with --follow, stop after this long (exit 5 if it is not final yet)",
     )
     read_log.add_argument(
         "--interval",
@@ -613,6 +619,9 @@ def _execution(args) -> int:
         else:
             _print_status(status)
         return _outcome_status(status)
+    if args.timeout is not None and args.timeout < 0:
+        raise ValueError("--timeout must not be negative")
+    deadline = None if args.timeout is None else time.monotonic() + args.timeout
     log = job.logs(args.tail, offset=args.offset)
     interval = max(args.interval, 0.5)
     first = True
@@ -629,7 +638,12 @@ def _execution(args) -> int:
             break
         first = False
         if not (log.exists and log.next_offset < log.size):
-            time.sleep(interval)  # Caught up: wait for more output.
+            # Caught up: wait for more output, unless the time is up.
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                print(f"nest: still {log.state} after {args.timeout:g}s", file=sys.stderr)
+                return _outcome_status(log)
+            time.sleep(interval if remaining is None else min(interval, remaining))
         # A log that did not exist yet is read from its start once it does.
         log = job.logs(args.tail, offset=log.next_offset if log.exists else 0)
     return _outcome_status(job.status())

@@ -179,8 +179,10 @@ print(part.text, end="")
 
 - `tail` is at most 1 MiB per call (64 KiB by default). Without `offset` you get
   the end of the log; with it, at most `tail` bytes from there. `next_offset` is
-  where the next read continues, and `complete` is true once the execution is
-  final and the log is read to its end.
+  where the next read continues, and `complete` is true once the log is read to
+  its end and the execution is final or `UNKNOWN`. `UNKNOWN` stops a follower as
+  it stops `job.wait()`, because Nest can no longer tell whether more output will
+  come; check `part.state` to tell it from a final state.
 - `exists` is `False` while there is no log yet (no Slurm job, or no output file),
   or when the file is gone. A distributed call writes every rank's output to its
   one job log, in arrival order.
@@ -198,7 +200,9 @@ Reading a log needs the same access as reading the execution: `run.read` in its
 Project and the served Platform still granted. Anyone else gets `NOT_FOUND`. Each
 allowed read is recorded in the audit log as `run.read` with `read: logs` before
 anything is read; a read whose record cannot be written is refused. A batch job
-submitted with `SubmitJob` has no worker log (`execution_no_log`).
+submitted with `SubmitJob` has no worker log (`execution_no_log`), and such
+refusals are not recorded as reads. Every read is recorded, so `--follow` adds one
+audit row per poll: 720 an hour at the default 5-second interval.
 
 ### Use it in CI
 
@@ -217,7 +221,7 @@ exit $status
 | `nest execution status ID [--json]` | State, Slurm job, exit code and signal, outcome, error | `0` `SUCCEEDED`; `4` `FAILED`, `CANCELLED` or `UNKNOWN`; `5` not final yet |
 | `nest execution status ID --wait [--timeout S]` | The same, once final (or `UNKNOWN`) | As above; `5` if the timeout passed first (nothing is cancelled) |
 | `nest execution logs ID [--tail BYTES] [--offset N] [--json]` | The raw log bytes, or one JSON object with `text`, `data_base64` and the offsets | `0` once read |
-| `nest execution logs ID --follow [--interval S]` | New output as it arrives, until the execution is final | As `status` |
+| `nest execution logs ID --follow [--interval S] [--timeout S]` | New output as it arrives, until the execution is final (or `UNKNOWN`) | As `status --wait`; `5` if the timeout passed first |
 
 Every command also exits `1` when you are not signed in, or the execution is not
 found or not yours to read, `2` for an invalid argument, and `3` when the

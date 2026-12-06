@@ -297,6 +297,8 @@ class BatchJobLogTests(_LogBase):
         refused = self.refused(lambda: self.log(execution_id))
         self.assertEqual(refused.code(), grpc.StatusCode.FAILED_PRECONDITION)
         self.assertIn("execution_no_log", refused.details())
+        # A refused read is not recorded as a read that succeeded.
+        self.assertEqual(self.audited_reads(), [])
 
 
 class LogAuthorizationTests(_LogBase):

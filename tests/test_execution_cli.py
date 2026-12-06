@@ -39,6 +39,7 @@ class Controller(execution_pb2_grpc.ExecutionServiceServicer):
         self.states = [status("SUCCEEDED", exit_code_known=True, outcome="returned")]
         self.log = b""
         self.terminal_after = 0
+        self.live_state = "RUNNING"
         self.log_requests = []
         self.refuse = None
 
@@ -65,7 +66,7 @@ class Controller(execution_pb2_grpc.ExecutionServiceServicer):
             next_offset=start + len(data),
             size=len(self.log),
             slurm_job_id=7,
-            state="SUCCEEDED" if terminal else "RUNNING",
+            state="SUCCEEDED" if terminal else self.live_state,
             terminal=terminal,
         )
 
@@ -215,11 +216,39 @@ def test_logs_follow_exit_status_reflects_the_outcome(controller, capsys):
     assert "Traceback" in out
 
 
+def test_logs_follow_stops_on_unknown_once_caught_up(controller, capsys):
+    controller.log = b"0123456789"
+    controller.terminal_after = 10**6  # never final
+    controller.live_state = "UNKNOWN"
+    controller.states = [status("UNKNOWN")]
+    job = Execution.attach(EXECUTION_ID)
+    # Read to the end of an UNKNOWN execution's log: following stops, as wait() does.
+    assert job.logs(offset=0).complete
+    # Not read to the end yet: keep reading.
+    assert not job.logs(4, offset=0).complete
+    controller.log_requests.clear()
+    code, out, _ = run(capsys, "logs", EXECUTION_ID, "--follow", "--offset", "0", "--tail", "4")
+    assert code == cli.EXIT_NOT_SUCCEEDED
+    assert out == "0123456789"
+    assert controller.log_requests == [(0, 4), (4, 4), (8, 4)]
+
+
+def test_logs_follow_timeout_is_not_a_pass(controller, capsys):
+    controller.log = b"epoch 1\n"
+    controller.terminal_after = 10**6  # still RUNNING
+    code, out, err = run(capsys, "logs", EXECUTION_ID, "--follow", "--timeout", "0")
+    assert code == cli.EXIT_NOT_FINAL
+    assert out == "epoch 1\n"
+    assert "still RUNNING" in err
+    assert len(controller.log_requests) == 1
+
+
 @pytest.mark.parametrize(
     ("argv", "expected"),
     [
         (("status", "not-an-id"), 2),
         (("logs", EXECUTION_ID, "--tail", "0"), 2),
+        (("logs", EXECUTION_ID, "--follow", "--timeout", "-1"), 2),
     ],
 )
 def test_invalid_arguments_exit_2(controller, capsys, argv, expected):

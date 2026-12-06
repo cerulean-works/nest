@@ -214,8 +214,16 @@ class ExecutionLog:
 
     @property
     def complete(self) -> bool:
-        """Whether nothing more will be written: final, and read to the end."""
-        return self.terminal and (not self.exists or self.next_offset >= self.size)
+        """
+        Whether to stop following: read to the end of a final execution's log, or
+        of one whose state is `UNKNOWN`.
+
+        `UNKNOWN` stops following as it stops [`execution.Execution.wait`]: Nest
+        can no longer tell whether more output will come, so a follower does not
+        poll forever. Check `state` to tell the two apart.
+        """
+        stopped = self.terminal or self.state == "UNKNOWN"
+        return stopped and (not self.exists or self.next_offset >= self.size)
 
     @classmethod
     def from_proto(cls, log: execution_pb2.ExecutionLog) -> ExecutionLog:
