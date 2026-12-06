@@ -290,6 +290,13 @@ def check_request_limits(limits: AdmissionLimits, reservation: Reservation) -> N
         )
 
 
+def _storable_walltime(seconds: int | None) -> int | None:
+    """The walltime as the reservation records it: positive and within an `integer`."""
+    if seconds is None or not 0 < seconds <= MAX_RESERVED_WALLTIME:
+        return None
+    return seconds
+
+
 def _check_submitter(cursor: Any, submitter: Submitter, project_id: UUID) -> None:
     """
     Re-checks the session, User and membership, holding the locks every
@@ -349,6 +356,11 @@ def _check_submitter(cursor: Any, submitter: Submitter, project_id: UUID) -> Non
 
 
 _ADMISSION_LOCK = "SELECT pg_advisory_xact_lock(hashtextextended('nest.admission', 0))"
+
+MAX_RESERVED_WALLTIME = 2**31 - 1
+"""Longest walltime, in seconds, `execution_reservations.walltime_seconds` (an
+`integer`) can hold. A longer one can only pass admission under
+`NEST_ADMISSION_POLICY=slurm`, where Slurm decides; it is recorded as unknown."""
 
 
 def _reserve(
@@ -446,7 +458,7 @@ def _reserve(
             platform_id,
             reservation.cpu,
             reservation.gpu,
-            reservation.walltime_seconds,
+            _storable_walltime(reservation.walltime_seconds),
             reservation.bounded,
             _jsonb(limits.summary()),
         ),

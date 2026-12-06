@@ -741,6 +741,30 @@ class IsolationPreflightTests(unittest.TestCase):
         self.assertEqual(checks["hpc_account"][0], "WARN")
         self.assertIn("NEST_LIMIT_ACTIVE_PER_PLATFORM is unset", checks["hpc_account"][1])
 
+    def test_shared_account_advice_under_slurm_admission(self):
+        """#154 review: under NEST_ADMISSION_POLICY=slurm there are no Nest quotas to
+        split, and setting one would stop the Controller, so the advice names Slurm."""
+        legacy = {
+            "NEST_SLURM_HOST": "login.hpc.example",
+            "NEST_SLURM_ACCOUNT": "a",
+            "NEST_SLURM_WORKDIR": "/w/nest-main",
+        }
+        env = {
+            **RELEASE_ENV,
+            "NEST_PLATFORMS_ENV": "",
+            **legacy,
+            "NEST_SLURM_WORKDIR": "/w/nest-release",
+            "NEST_ADMISSION_POLICY": "slurm",
+        }
+        del env["NEST_LIMIT_ACTIVE_PER_PLATFORM"]
+        _, checks = self.preflight(main_deployment(controller_env=legacy), env)
+        status, message = checks["hpc_account"]
+        self.assertEqual(status, "WARN")
+        self.assertIn("NEST_ADMISSION_POLICY=slurm", message)
+        self.assertIn("association and QoS limits must cap both deployments", message)
+        self.assertNotIn("NEST_LIMIT_ACTIVE_PER_PLATFORM", message)
+        self.assertNotIn("Split the operator-approved allocation", message)
+
     def test_platforms_file_of_another_deployment_is_compared(self):
         """Review of #119: Compose's env_file puts a platforms.env file's Platforms into
         the container as plain variables; they must be compared, not ignored."""

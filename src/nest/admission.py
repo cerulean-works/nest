@@ -896,8 +896,11 @@ class RegistryAdmission:
         GPU is allocated even for a CPU-only call). With an environment, a build may
         run first with its own allocation, so the larger of the two is reserved.
         `SubmitJob`: only what was requested, marked not bounded.
+
+        A time of `0` is Slurm's "no time limit", so it is no walltime (`None`),
+        like `UNLIMITED`.
         """
-        walltime = slurm_time_seconds(time_limit) if time_limit else None
+        walltime = (slurm_time_seconds(time_limit) or None) if time_limit else None
         if request.kind == "batch":
             return Reservation(
                 cpu=request.cpu, gpu=request.gpu, walltime_seconds=walltime, bounded=False

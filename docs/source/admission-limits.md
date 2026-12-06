@@ -26,7 +26,7 @@ Full GPU-hour accounting and showback are F02b (M3).
 | `NEST_LIMIT_SUBMISSIONS_PER_MINUTE` | 30 | new attempts by one User in any 60 s, finished or not | `RESOURCE_EXHAUSTED` (`limit_submissions_per_minute`) |
 | `NEST_LIMIT_CPU_PER_REQUEST` | 128 | `cpu` of one request | `FAILED_PRECONDITION` (`limit_cpu_per_request`) |
 | `NEST_LIMIT_GPU_PER_REQUEST` | 8 | `gpu` of one request | `FAILED_PRECONDITION` (`limit_gpu_per_request`) |
-| `NEST_LIMIT_WALLTIME` | `1-00:00:00` | the `--time` of one request (or the Platform default) | `FAILED_PRECONDITION` (`limit_walltime`; `limit_walltime_unbounded` for `UNLIMITED` or no time) |
+| `NEST_LIMIT_WALLTIME` | `1-00:00:00` | the `--time` of one request (or the Platform default) | `FAILED_PRECONDITION` (`limit_walltime`; `limit_walltime_unbounded` for `UNLIMITED`, `0` or no time) |
 | `NEST_LIMIT_ENVIRONMENT_BUILDS` | 2 | environment builds one Controller runs at once | `RESOURCE_EXHAUSTED` (`limit_environment_builds`) |
 | `NEST_LIMIT_BATCH_SCRIPTS` | `trusted` | how `SubmitJob` batch scripts are admitted; see [Batch scripts](#batch-scripts) | `FAILED_PRECONDITION` (`limit_batch_scripts_unbounded`) with `refuse` |
 
@@ -53,9 +53,10 @@ Under `slurm`, Nest does **not** refuse an otherwise authorized submission for
 `NEST_LIMIT_CPU_PER_REQUEST`, `NEST_LIMIT_GPU_PER_REQUEST`,
 `NEST_LIMIT_CPU_PER_PROJECT`, `NEST_LIMIT_GPU_PER_PROJECT` or `NEST_LIMIT_WALLTIME`.
 It sends the request to Slurm as asked: no resource is reduced and no Slurm
-policy is bypassed. A request with no bounded time (`UNLIMITED`, or none and no
-Platform default) is reserved with no walltime, and the partition's `DefaultTime`
-and `MaxTime` decide. When Slurm refuses a job (for example `sbatch: error: ...
+policy is bypassed. A request with no bounded time (`UNLIMITED`, `0`, or none and
+no Platform default) is reserved with no walltime, and the partition's
+`DefaultTime` and `MaxTime` decide. So is a time too long for the reservation to
+store (over about 68 years), which Slurm still accepts or refuses. When Slurm refuses a job (for example `sbatch: error: ...
 Job violates accounting/QOS policy`), the call fails with Slurm's message, the
 attempt is recorded `failed`, and its reservation is released. A job Slurm
 queues is reported `PENDING` until Slurm runs it.
@@ -273,7 +274,8 @@ Platform, account, CPUs, GPUs and walltime, or `denied` with the reason
 limit, `limit`, `current` and `requested`. Records carry the actor, session and
 Project, never a token or a payload. The Controller's start record names the
 policy (`admission_policy`), and the log line `Submission admitted` carries the
-reservation and the limits in force.
+reservation, `admission_policy` and `quota_enforced`; the limits in force are in
+each reservation's `limits`.
 
 To see what is held now:
 

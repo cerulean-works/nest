@@ -160,6 +160,7 @@ HPC_SETTINGS = (
     "NEST_PLATFORMS_ENV",
     "NEST_PLATFORMS_ENV_FILE",
     "NEST_LIMIT_ACTIVE_PER_PLATFORM",
+    "NEST_ADMISSION_POLICY",
     # Only its host name is used; the URL itself may hold a password.
     "NEST_DATABASE_URL",
 )
@@ -1411,7 +1412,21 @@ def check_isolation(
                 "hpc_workdir", "PASS", "no other deployment on this host uses the same HPC workdir"
             )
         )
-    if shared_accounts:
+    if shared_accounts and values.get("NEST_ADMISSION_POLICY", "").strip() == "slurm":
+        # No Nest quota to split: Slurm alone caps the shared account (#154).
+        checks.append(
+            Check(
+                "hpc_account",
+                "WARN",
+                "the Slurm account (not printed) is shared with another deployment: "
+                + "; ".join(sorted(set(shared_accounts)))
+                + ". This deployment runs NEST_ADMISSION_POLICY=slurm, so it has no Nest "
+                "quotas to split: the shared account's Slurm association and QoS limits "
+                "must cap both deployments together, or record that the accounts belong to "
+                "separate clusters (docs/source/multi-environment.md, HPC capacity)",
+            )
+        )
+    elif shared_accounts:
         limit = values.get("NEST_LIMIT_ACTIVE_PER_PLATFORM", "")
         checks.append(
             Check(

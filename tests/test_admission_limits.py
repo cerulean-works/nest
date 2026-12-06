@@ -229,6 +229,8 @@ class LimitTests(_LimitsBase):
             ("gpu", {"gpu": 3}, "limit_gpu_per_request"),
             ("walltime", {"time": "02:00:00"}, "limit_walltime"),
             ("unlimited", {"time": "UNLIMITED"}, "limit_walltime_unbounded"),
+            ("no limit", {"time": "0"}, "limit_walltime_unbounded"),
+            ("huge", {"time": "100000-00:00:00"}, "limit_walltime"),
         ):
             with self.subTest(label):
                 error = self.refused(lambda kwargs=kwargs: self.batch(**kwargs))
@@ -236,7 +238,7 @@ class LimitTests(_LimitsBase):
                 self.assertIn(reason, error.details())
         self.assert_nothing_sent()
         self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
-        self.assertEqual(len(self.denials()), 4)
+        self.assertEqual(len(self.denials()), 6)
 
     def test_submissions_per_minute_counts_finished_attempts_too(self):
         self.admission = self.limited_admission(
@@ -1020,6 +1022,22 @@ class SlurmPolicyTests(_LimitsBase):
         [held] = self.held()
         self.assertIsNone(held["walltime_seconds"])
         self.assertIn("--time=UNLIMITED", self.sbatch_calls()[0]["flags"])
+
+    def test_no_time_limit_and_huge_times_reach_slurm_not_a_database_error(self):
+        # `--time=0` is Slurm's "no limit"; a time beyond what the reservation can
+        # store is still Slurm's to accept or refuse. Neither is a database outage.
+        for limit, flag in (
+            ("0", "--time=0"),
+            ("00:00:00", "--time=00:00:00"),
+            ("100000-00:00:00", "--time=100000-00:00:00"),
+        ):
+            with self.subTest(limit):
+                job = self.batch(time=limit)
+                self.assertIn(flag, self.sbatch_calls()[-1]["flags"])
+                [attempt] = [a for a in self.attempts() if a["slurm_job_id"] == job.job_id]
+                reservation = self.registry.reservation(attempt["id"])
+                assert reservation is not None
+                self.assertIsNone(reservation["walltime_seconds"])
 
     def test_execute_beyond_former_quotas_runs_with_its_effective_allocation(self):
         request = execution_pb2.ExecuteRequest(
