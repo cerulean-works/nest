@@ -1,0 +1,246 @@
+"""`Execution.status()` exit codes, `Execution.logs()` and `nest execution status|logs`
+against a scripted in-process Controller: JSON output and CI exit statuses."""
+
+import base64
+import io
+import json
+import os
+import tempfile
+import uuid
+from concurrent import futures
+from typing import Any
+from unittest import mock
+
+import grpc
+import pytest
+
+from nest import cli
+from nest.execution import Execution
+from nest.proto import execution_pb2, execution_pb2_grpc
+
+EXECUTION_ID = uuid.uuid4().hex
+
+
+def status(state, **fields):
+    terminal = state in ("SUCCEEDED", "FAILED", "CANCELLED")
+    return execution_pb2.ExecutionStatus(
+        execution_id=EXECUTION_ID,
+        state=state,
+        acknowledgement="CONFIRMED",
+        terminal=terminal,
+        slurm_job_id=7,
+        platform="nano",
+        **fields,
+    )
+
+
+class Controller(execution_pb2_grpc.ExecutionServiceServicer):
+    def __init__(self):
+        self.states = [status("SUCCEEDED", exit_code_known=True, outcome="returned")]
+        self.log = b""
+        self.terminal_after = 0
+        self.log_requests = []
+        self.refuse = None
+
+    def GetExecution(self, request, context):
+        if self.refuse is not None:
+            context.abort(self.refuse, "Execution not found")
+        assert request.execution_id == EXECUTION_ID
+        return self.states.pop(0) if len(self.states) > 1 else self.states[0]
+
+    def GetExecutionLog(self, request, context):
+        if self.refuse is not None:
+            context.abort(self.refuse, "Execution not found")
+        offset = request.offset if request.HasField("offset") else None
+        self.log_requests.append((offset, request.limit))
+        limit = request.limit or 65536
+        start = max(len(self.log) - limit, 0) if offset is None else offset
+        data = self.log[start : start + limit]
+        terminal = len(self.log_requests) > self.terminal_after
+        return execution_pb2.ExecutionLog(
+            execution_id=EXECUTION_ID,
+            exists=bool(self.log),
+            data=data,
+            offset=start,
+            next_offset=start + len(data),
+            size=len(self.log),
+            slurm_job_id=7,
+            state="SUCCEEDED" if terminal else "RUNNING",
+            terminal=terminal,
+        )
+
+
+@pytest.fixture
+def controller():
+    servicer = Controller()
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
+    execution_pb2_grpc.add_ExecutionServiceServicer_to_server(servicer, server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    server.start()
+    environ = {k: v for k, v in os.environ.items() if not k.startswith("NEST_")}
+    with tempfile.TemporaryDirectory() as home:
+        environ.update(
+            HOME=home,
+            XDG_CONFIG_HOME=home,
+            NEST_CONTROLLER_ADDRESS=f"127.0.0.1:{port}",
+            NEST_PROJECT_ID=str(uuid.uuid4()),
+        )
+        with (
+            mock.patch.dict(os.environ, environ, clear=True),
+            mock.patch("nest.execution.time.sleep"),
+            mock.patch("time.sleep"),
+        ):
+            yield servicer
+    server.stop(None)
+
+
+def run(capsys, *argv):
+    code = cli.main(["execution", *argv])
+    out, err = capsys.readouterr()
+    return code, out, err
+
+
+def test_status_exposes_exit_code_signal_and_outcome(controller):
+    controller.states = [
+        status("FAILED", exit_code_known=True, exit_code=0, exit_signal=9, error_kind="x")
+    ]
+    seen = Execution.attach(EXECUTION_ID).status()
+    assert (seen.exit_code, seen.exit_signal, seen.outcome) == (0, 9, None)
+    assert not seen.succeeded
+    controller.states = [status("RUNNING")]
+    running = Execution.attach(EXECUTION_ID).status()
+    # Unknown is None, never a fabricated 0.
+    assert (running.exit_code, running.exit_signal) == (None, None)
+
+
+def test_logs_returns_a_bounded_window_with_a_cursor(controller):
+    controller.log = b"line 1\nline 2\n"
+    job = Execution.attach(EXECUTION_ID)
+    tail = job.logs()
+    assert (tail.text, tail.offset, tail.next_offset, tail.size) == ("line 1\nline 2\n", 0, 14, 14)
+    assert tail.complete
+    part = job.logs(5, offset=7)
+    assert (part.data, part.next_offset) == (b"line ", 12)
+    assert controller.log_requests == [(None, 65536), (7, 5)]
+    bad: list[dict[str, Any]] = [
+        {"tail": 0},
+        {"tail": 1024 * 1024 + 1},
+        {"offset": -1},
+        {"tail": "64"},
+    ]
+    for kwargs in bad:
+        with pytest.raises(ValueError):
+            job.logs(**kwargs)
+    assert len(controller.log_requests) == 2
+
+
+@pytest.mark.parametrize(
+    ("state", "fields", "expected"),
+    [
+        ("SUCCEEDED", {"exit_code_known": True, "outcome": "returned"}, 0),
+        ("FAILED", {"exit_code_known": True, "outcome": "raised"}, cli.EXIT_NOT_SUCCEEDED),
+        ("FAILED", {"exit_code_known": True, "exit_signal": 15}, cli.EXIT_NOT_SUCCEEDED),
+        ("CANCELLED", {"exit_code_known": True, "exit_signal": 9}, cli.EXIT_NOT_SUCCEEDED),
+        ("UNKNOWN", {}, cli.EXIT_NOT_SUCCEEDED),
+        ("RUNNING", {}, cli.EXIT_NOT_FINAL),
+        ("QUEUED", {}, cli.EXIT_NOT_FINAL),
+    ],
+)
+def test_status_json_and_exit_code_for_ci(controller, capsys, state, fields, expected):
+    controller.states = [status(state, **fields)]
+    code, out, _ = run(capsys, "status", EXECUTION_ID, "--json")
+    assert code == expected
+    payload = json.loads(out)
+    assert payload["execution_id"] == EXECUTION_ID
+    assert payload["state"] == state
+    assert payload["succeeded"] is (state == "SUCCEEDED")
+    known = fields.get("exit_code_known", False)
+    assert payload["exit_code"] == (fields.get("exit_code", 0) if known else None)
+    assert payload["exit_signal"] == (fields.get("exit_signal", 0) if known else None)
+    assert payload["outcome"] == fields.get("outcome")
+
+
+def test_status_wait_polls_until_final(controller, capsys):
+    controller.states = [status("QUEUED"), status("RUNNING"), status("FAILED", outcome="raised")]
+    code, out, _ = run(capsys, "status", EXECUTION_ID, "--wait")
+    assert code == cli.EXIT_NOT_SUCCEEDED
+    assert f"{EXECUTION_ID}  FAILED" in out
+    assert "outcome:    raised" in out
+
+
+def test_status_wait_timeout_is_not_a_pass(controller, capsys):
+    controller.states = [status("RUNNING")]
+    code, _, err = run(capsys, "status", EXECUTION_ID, "--wait", "--timeout", "0")
+    assert code == cli.EXIT_NOT_FINAL
+    assert "not cancelled" in err
+
+
+def test_logs_print_raw_bytes_and_json(controller, capsys, monkeypatch):
+    controller.log = b"caf\xc3\xa9 \xff done\n"
+    buffer = io.BytesIO()
+    monkeypatch.setattr("sys.stdout", io.TextIOWrapper(buffer))
+    assert cli.main(["execution", "logs", EXECUTION_ID]) == 0
+    assert buffer.getvalue() == controller.log  # unchanged, even if not UTF-8
+    monkeypatch.undo()
+    code, out, _ = run(capsys, "logs", EXECUTION_ID, "--json", "--tail", "4")
+    assert code == 0
+    payload = json.loads(out)
+    assert base64.b64decode(payload["data_base64"]) == controller.log[-4:]
+    assert (payload["offset"], payload["next_offset"], payload["size"]) == (
+        len(controller.log) - 4,
+        len(controller.log),
+        len(controller.log),
+    )
+    assert payload["exists"] is True
+
+
+def test_logs_follow_reads_from_the_cursor_until_final(controller, capsys):
+    controller.log = b"epoch 1\n"
+    controller.terminal_after = 2  # final from the third read on
+    controller.states = [status("SUCCEEDED", outcome="returned")]
+    code, out, _ = run(capsys, "logs", EXECUTION_ID, "--follow", "--json")
+    assert code == 0
+    lines = [json.loads(line) for line in out.splitlines()]
+    assert [line["text"] for line in lines] == ["epoch 1\n", ""]
+    assert lines[-1]["terminal"] is True
+    # The first read is a tail; every later read continues at the cursor.
+    assert controller.log_requests == [(None, 65536), (8, 65536), (8, 65536)]
+
+
+def test_logs_follow_exit_status_reflects_the_outcome(controller, capsys):
+    controller.log = b"Traceback ...\n"
+    controller.states = [status("FAILED", outcome="raised")]
+    code, out, _ = run(capsys, "logs", EXECUTION_ID, "--follow")
+    assert code == cli.EXIT_NOT_SUCCEEDED
+    assert "Traceback" in out
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (("status", "not-an-id"), 2),
+        (("logs", EXECUTION_ID, "--tail", "0"), 2),
+    ],
+)
+def test_invalid_arguments_exit_2(controller, capsys, argv, expected):
+    code, _, err = run(capsys, *argv)
+    assert code == expected
+    assert err.startswith("nest: ")
+
+
+@pytest.mark.parametrize("code", [grpc.StatusCode.NOT_FOUND, grpc.StatusCode.PERMISSION_DENIED])
+def test_a_refused_execution_is_never_a_pass(controller, capsys, code):
+    controller.refuse = code
+    for action in ("status", "logs"):
+        exit_status, out, err = run(capsys, action, EXECUTION_ID, "--json")
+        assert exit_status == 1
+        assert out == ""
+        assert "refused" in err
+
+
+def test_an_unreachable_controller_exits_3(controller, capsys, monkeypatch):
+    monkeypatch.setenv("NEST_CONTROLLER_ADDRESS", "127.0.0.1:1")
+    monkeypatch.setenv("NEST_RPC_TIMEOUT", "2")
+    code, _, err = run(capsys, "status", EXECUTION_ID)
+    assert code == 3
+    assert err.startswith("nest: ")
