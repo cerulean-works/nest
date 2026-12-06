@@ -1,10 +1,13 @@
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import timedelta
 from functools import update_wrapper
 from pathlib import Path
 from typing import Any
 
 from .client import execute_remote
+from .config import check_call_time
 from .execution import Execution, submit_call
 
 
@@ -24,19 +27,25 @@ class Resources:
             runs it as one rank per GPU on every node, with `RANK`, `WORLD_SIZE`,
             `LOCAL_RANK`, `MASTER_ADDR` and `MASTER_PORT` set for
             `torch.distributed`; the call returns rank 0's value.
+        time (`str | None`, *optional*): Slurm time limit (`sbatch --time`) of the
+            call's worker job, as a Slurm time string. A `datetime.timedelta` given
+            to [`remote.remote`] is converted to one. `None` uses the Platform's
+            default (`NEST_SLURM_TIME`).
     """
 
     gpu: int = 0
     cpu: int = 0
     nodes: int | None = None
+    time: str | None = None
 
     def __post_init__(self):
         """
-        Validates the resource counts.
+        Validates the resource counts and the time limit.
 
         Raises:
-            `TypeError`: If a count is not an integer.
-            `ValueError`: If a count is negative, or `nodes` is less than one.
+            `TypeError`: If a count is not an integer, or `time` is not a string.
+            `ValueError`: If a count is negative, `nodes` is less than one, or
+                `time` is not a bounded, positive Slurm time.
         """
         for name in ("gpu", "cpu", "nodes"):
             value = getattr(self, name)
@@ -48,6 +57,38 @@ class Resources:
                 raise ValueError(f"{name} cannot be negative")
         if self.nodes is not None and self.nodes < 1:
             raise ValueError("nodes must be at least 1")
+        if self.time is not None:
+            if not isinstance(self.time, str):
+                raise TypeError("time must be a Slurm time string or a datetime.timedelta")
+            check_call_time(self.time)
+
+
+def slurm_time(value: str | timedelta) -> str:
+    """
+    A per-call time limit as the Slurm time string sent to the Controller.
+
+    Args:
+        value (`str | timedelta`): A Slurm time string, returned unchanged, or a
+            `datetime.timedelta`, rounded up to whole seconds and written as
+            `H:MM:SS` (or `D-HH:MM:SS` from one day).
+
+    Raises:
+        `TypeError`: If it is neither.
+        `ValueError`: If it is not a bounded, positive time.
+    """
+    if isinstance(value, timedelta):
+        seconds = math.ceil(value.total_seconds())
+        if seconds <= 0:
+            raise ValueError("time must be positive")
+        days, rest = divmod(seconds, 86_400)
+        hours, rest = divmod(rest, 3_600)
+        minutes, seconds = divmod(rest, 60)
+        if days:
+            return check_call_time(f"{days}-{hours:02d}:{minutes:02d}:{seconds:02d}")
+        return check_call_time(f"{hours}:{minutes:02d}:{seconds:02d}")
+    if not isinstance(value, str):
+        raise TypeError("time must be a Slurm time string or a datetime.timedelta")
+    return check_call_time(value)
 
 
 class RemoteFunction:
@@ -102,6 +143,13 @@ class RemoteFunction:
         """
         Sends the wrapped function to the controller and waits for its result.
 
+        The wait is bounded: the Controller waits at most its result timeout
+        (`NEST_RESULT_TIMEOUT`, 600 seconds by default) and the client its RPC
+        deadline, whatever `time=` allows the job. When either expires, the call
+        raises while the Slurm job keeps running to its own time limit; nothing
+        cancels it. Use [`remote.RemoteFunction.submit`] for work that can outlast
+        that wait.
+
         Args:
             *args (`Any`): Positional arguments passed to the wrapped function.
             **kwargs (`Any`): Keyword arguments passed to the wrapped function.
@@ -130,7 +178,9 @@ class RemoteFunction:
         Slurm submission continue on the Controller even if this process exits.
         Each call is a separate, independent execution: nothing orders them, and
         whether they run at the same time is up to Slurm. `.remote()` is unchanged
-        and still blocks.
+        and still blocks. This is the path for long work: with `time=` on the
+        decorator, the job may run up to that limit (within the Controller's
+        `NEST_LIMIT_WALLTIME`) and no connection is held while it runs.
 
         Args:
             *args (`Any`): Positional arguments passed to the wrapped function.
@@ -196,6 +246,7 @@ def remote(
     gpu: int = 0,
     cpu: int = 0,
     nodes: int | None = None,
+    time: str | timedelta | None = None,
     project: str | Path | None = None,
 ):
     """
@@ -208,6 +259,14 @@ def remote(
         nodes (`int`, *optional*): Number of nodes for a distributed call: one rank
             per GPU on every node, returning rank 0's value. Omit it to run one
             process on one node. See [`remote.Resources`].
+        time (`str | timedelta`, *optional*): Slurm time limit of each call's
+            worker job (`sbatch --time`): a Slurm time string such as `"2:00:00"`,
+            `"120"` (minutes) or `"1-00:00:00"`, or a `datetime.timedelta`. It must
+            be positive and bounded (`0` and `UNLIMITED` are refused), and the
+            Controller refuses one above its `NEST_LIMIT_WALLTIME`. Omit it to use
+            the Platform's default (`NEST_SLURM_TIME`). For long work, use
+            `.submit()`: a blocking `.remote()` still stops waiting after the
+            Controller's result timeout while the job keeps running.
         project (`str | Path`, *optional*): Directory containing `pyproject.toml`
             and `uv.lock`. Remote calls send these files to the controller.
             Project source files and data are not transferred.
@@ -215,18 +274,25 @@ def remote(
     Returns:
         `Callable`: A decorator that wraps a function in [`remote.RemoteFunction`].
 
+    Raises:
+        `TypeError`: If a count is not an integer or `time` has another type.
+        `ValueError`: If a count is out of range or `time` is not a bounded,
+            positive Slurm time.
+
     Example:
 
     ```python
     >>> import nest
-    >>> @nest.remote(gpu=1)
+    >>> @nest.remote(gpu=1, time="2:00:00")
     ... def compute(x):
     ...     return x * 2
     >>> compute.local(21)
     42
     ```
     """
-    resources = Resources(gpu=gpu, cpu=cpu, nodes=nodes)
+    resources = Resources(
+        gpu=gpu, cpu=cpu, nodes=nodes, time=slurm_time(time) if time is not None else None
+    )
 
     def decorator(func: Callable) -> RemoteFunction:
         """

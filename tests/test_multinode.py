@@ -616,6 +616,19 @@ def test_the_distributed_rpcs_need_nodes(start, hpc, rpc, single):
     assert hpc.calls("sbatch") == []
 
 
+def test_a_distributed_call_carries_its_walltime(start, hpc):
+    start()
+
+    @nest.remote(gpu=2, nodes=2, time="00:30:00")
+    def train():
+        return os.environ["WORLD_SIZE"]
+
+    assert train.remote() == "4"
+    [job] = _workers(hpc)
+    assert "--time=00:30:00" in job["flags"]
+    assert "--nodes=2" in job["flags"] and job["args"][-1] == "distributed"
+
+
 def test_single_process_calls_still_use_execute(start, hpc):
     start()
 

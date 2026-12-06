@@ -197,7 +197,7 @@ on a trusted private network such as an authorized Tailnet.
 | `NEST_EXECUTOR` | `local` | `local` runs calls in a subprocess; `slurm` submits them to the default Provider Profile. Other values are rejected. |
 | `NEST_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`. The Controller rejects other values; workers fall back to `INFO`. |
 | `NEST_SSH_TIMEOUT` | `60` | Seconds allowed for each SSH command or file transfer. When it expires, the call raises `SSHTimeoutError`, or `SubmissionUnknownError` during `sbatch`. |
-| `NEST_RESULT_TIMEOUT` | `600` | Seconds the Controller polls a worker job. When it expires, the call raises `QueueTimeoutError` or `ExecutionTimeoutError`. |
+| `NEST_RESULT_TIMEOUT` | `600` | Seconds the Controller polls a worker job for a blocking `.remote()` call. When it expires, the call raises `QueueTimeoutError` or `ExecutionTimeoutError`; the job keeps running to its own time limit. Detached `.submit()` calls do not wait on it. |
 | `NEST_ENVIRONMENT_TIMEOUT` | `1800` | Seconds the Controller polls an environment build job. When it expires, the same timeout classes are raised. |
 | `NEST_POLL_INTERVAL` | `5` | Seconds between Slurm status queries. |
 | `NEST_PENDING_BLOCKED_TIMEOUT` | `120` | Seconds a job may stay pending for a reason it cannot outwait, such as `PartitionConfig`, `InvalidQOS`, a per-job limit, or a hold, before the call raises `JobBlockedError`. `0` stops at the first such observation. Set it above `NEST_RESULT_TIMEOUT` to wait for the full deadline instead. |
@@ -317,7 +317,7 @@ Platform `default`. This is the form Compose passes through from `.env`:
 | `NEST_SLURM_SSH_USER` | Unset | Remote user. Required in Mode B; in Mode A it overrides the SSH config. |
 | `NEST_SLURM_ACCOUNT` | Unset | Default Slurm account. |
 | `NEST_SLURM_PARTITION` | `h200_256gpu` | Slurm partition for the team allocation. Set this to a partition available to the configured account for other deployments. |
-| `NEST_SLURM_TIME` | `00:05:00` | Default `sbatch --time`, in a Slurm format such as `30`, `00:05:00` or `1-00:00:00`. Environment builds keep their script's limit. |
+| `NEST_SLURM_TIME` | `00:05:00` | Default `sbatch --time`, in a Slurm format such as `30`, `00:05:00` or `1-00:00:00`, for a call without `@nest.remote(time=...)`. Environment builds keep their script's limit. |
 | `NEST_SLURM_WORKDIR` | Unset | Absolute shared HPC directory containing `project/`, `images/`, `environments/` and `jobs/`. |
 
 With `NEST_EXECUTOR=slurm`, a login node, account and work directory are required.
@@ -616,7 +616,7 @@ The image healthcheck runs `python -m nest.healthcheck`, which reads the same
 | Environment build polling | 1,800 seconds | `NEST_ENVIRONMENT_TIMEOUT` | `QueueTimeoutError` or `ExecutionTimeoutError` |
 | Job pending for a reason it cannot outwait | 120 seconds | `NEST_PENDING_BLOCKED_TIMEOUT` | `JobBlockedError` |
 | Job pending on a QoS or association limit | Polling deadline | `NEST_PENDING_LIMIT_TIMEOUT` | `JobBlockedError` |
-| Slurm job time limit | `00:05:00` | `NEST_SLURM_TIME` or `NEST_PROVIDER_<ID>_TIME` | `ExecutionTimeoutError` (Slurm state `TIMEOUT`) |
+| Slurm job time limit | `00:05:00` | `@nest.remote(time=...)` per call, bounded by `NEST_LIMIT_WALLTIME` under `NEST_ADMISSION_POLICY=bounded` and by a Project limit or Platform ceiling under either policy (on `NEST_EXECUTION_REGISTRY=legacy`, only by Slurm's partition and QoS limits); otherwise `NEST_SLURM_TIME` or `NEST_PROVIDER_<ID>_TIME` | `ExecutionTimeoutError` (Slurm state `TIMEOUT`) |
 | Environment build time limit | `00:10:00` | `#SBATCH --time` in `scripts/environment-smoke.sbatch` | `ExecutionTimeoutError` (Slurm state `TIMEOUT`) |
 
 The client RPC deadline covers the whole call: environment preparation, queueing,
@@ -627,6 +627,16 @@ end with `RpcTimeoutError` while the Controller keeps waiting. Raise
 Controller error. Status queries and downloads can extend each polling deadline by
 up to one SSH timeout.
 
+The job's time limit and the wait for its result are separate. `time=` lets the
+job run longer, but a blocking `.remote()` still waits only
+`NEST_RESULT_TIMEOUT` on the Controller (600 seconds by default; a public pilot
+Controller keeps `NEST_ENVIRONMENT_TIMEOUT` plus `NEST_RESULT_TIMEOUT` under 1,200
+seconds) and `NEST_RPC_TIMEOUT` on the client. When either expires, the call
+raises `ExecutionTimeoutError` or `RpcTimeoutError` while the job keeps running
+to its own limit. For work longer than that wait, such as a 35-minute
+evaluation, use `.submit()`; see
+[Submit detached executions](detached-executions#long-running-work).
+
 No timeout cancels a submitted Slurm job, and Nest never retries a submission.
 `JobBlockedError` cancels the job only when `NEST_CANCEL_BLOCKED_JOBS` is `true`.
 [Handle remote errors](remote-errors) describes each error and when it is safe to
@@ -634,15 +644,27 @@ call again.
 
 ### Resources
 
-`@nest.remote(gpu=..., cpu=..., nodes=...)` defaults to `gpu=0`, `cpu=0` and no
-`nodes`. The Slurm Controller passes `gpu` to the worker job as `--gpus-per-node`
-and `cpu` as `--cpus-per-task`. `cpu=0` asks for one CPU (a distributed call asks
+`@nest.remote(gpu=..., cpu=..., nodes=..., time=...)` defaults to `gpu=0`,
+`cpu=0`, no `nodes` and no `time`. The Slurm Controller passes `gpu` to the worker
+job as `--gpus-per-node`, `cpu` as `--cpus-per-task` and `time` as `--time`.
+`time` is a Slurm time string (`"120"` is 120 minutes, `"2:00:00"`,
+`"1-00:00:00"`) or a `datetime.timedelta`; unset, the Platform's
+`NEST_SLURM_TIME` applies. `0`, `UNLIMITED` and unparsable values are refused when
+the decorator is created and, from older clients, by the Controller
+(`INVALID_ARGUMENT`, `invalid_time`). Under `NEST_ADMISSION_POLICY=bounded` a time
+above `NEST_LIMIT_WALLTIME` is refused (`limit_walltime`) before anything is
+registered; a Project's wall-time limit or a Platform ceiling, once set, bounds
+it the same way under either policy; see [Admission limits](admission-limits).
+Under `NEST_ADMISSION_POLICY=slurm`, `NEST_LIMIT_WALLTIME` itself is not
+enforced, and on the legacy path (`NEST_EXECUTION_REGISTRY=legacy`) Nest sets no
+ceiling at all: Slurm's partition and QoS limits decide. `cpu=0` asks for one CPU (a distributed call asks
 for `NEST_SLURM_DISTRIBUTED_CPUS` per rank); `gpu=0` uses the worker script's
 `#SBATCH` GPU directive. `nodes` makes the call distributed; see
 [Run distributed functions on several nodes](multinode) and
 [Job shape](#job-shape). The worker exposes GPUs to the function only
 when `gpu` is positive; see [Run functions on GPUs](gpus). Environment builds use the resource
-counts and time limit in the deployed `scripts/environment-smoke.sbatch`.
+counts and time limit in the deployed `scripts/environment-smoke.sbatch`, whatever
+the call's `time`.
 Use `gpu=1` for a smoke test on the team's Nano4 partition.
 Negative counts are rejected before anything is submitted. The local Controller
 does not allocate resources.

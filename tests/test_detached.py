@@ -200,7 +200,9 @@ class SubmissionTests(_Limited):
             dataclasses.replace(self.backend.config, shape=JobShapePolicy(memory_per_gpu_mb=1024))
         )
         self.stub = self.serve(None)
-        request = execution_pb2.ExecuteRequest(payload=payload(world), gpu=1, nodes=2)
+        request = execution_pb2.ExecuteRequest(
+            payload=payload(world), gpu=1, nodes=2, time="00:30:00"
+        )
         # `SubmitExecution` never carries a distributed call; nothing is registered.
         with self.assertRaises(grpc.RpcError) as caught:
             self.stub.SubmitExecution(
@@ -223,6 +225,7 @@ class SubmissionTests(_Limited):
         self.idle()
         [worker] = self.sbatch_calls()
         self.assertIn("--nodes=2", worker["flags"])
+        self.assertIn("--time=00:30:00", worker["flags"])  # the call's walltime
         self.assertIn("--mem=1024M", worker["flags"])
         self.assertEqual(worker["args"][-1], "distributed")
         self.assertEqual(self.get(status.execution_id).state, "SUCCEEDED")
