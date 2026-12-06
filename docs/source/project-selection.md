@@ -60,11 +60,11 @@ Controller, never reuses it. An unreadable file is ignored and replaced.
 nest projects list            # the Projects you may run in here; * marks the saved one
 nest projects current         # what the next call would use, and why (never prompts)
 nest projects select          # choose one from a list, by name, and save it
-nest projects use <ID>        # save one (it must be eligible)
+nest projects use <ID|NAME>   # save one (it must be eligible); no terminal needed
 nest projects forget          # forget the saved choice
 ```
 
-`--json` prints machine-readable output for `list` and `current`. In scripts and
+`nest project` is the same command. `--json` prints machine-readable output for `list` and `current`. In scripts and
 CI, set `NEST_PROJECT_ID` instead: it is the only choice that never depends on what
 is stored on the machine. The [Management Console](console#connect-to-a-project)
 shows the `nest projects use` command with your Project's ID filled in.
@@ -95,8 +95,28 @@ The SDK now runs in Protein folding (member) [5a92...] on grpc.nest.cerulean.wor
 - With `NEST_PROJECT_ID` set, it says that the variable keeps overriding what you
   save, and `nest projects current` keeps reporting the variable.
 - Without a terminal it changes nothing and exits 1, listing the Projects and
-  pointing to `nest projects use <ID>`. With no eligible Project it exits 1 with
+  pointing to `nest projects use`. With no eligible Project it exits 1 with
   onboarding guidance.
+
+### Choose by name without a terminal
+
+`nest projects use` takes either a Project's ID or its name, so a script, a
+notebook or a remote shell can switch without looking up an ID:
+
+```bash
+nest projects use "Protein folding"
+```
+
+- The name is matched exactly, ignoring case and surrounding spaces, against the
+  Projects the Controller lists as eligible right now. A Project that is no longer
+  eligible is refused and nothing is saved.
+- A name several eligible Projects share is never guessed: the command exits 1,
+  lists their IDs and saves nothing. Use the ID, or `nest projects select`.
+- An ID is checked first, in any spelling (upper case, without hyphens). With an
+  ID the output is the same as before, for scripts that parse it.
+- With `NEST_PROJECT_ID` set, it saves the choice and says that the variable keeps
+  overriding it.
+- A saved choice grants nothing: the Controller authorizes every call again.
 
 ## Compatibility
 
@@ -116,6 +136,9 @@ reports either case.
 - [x] The choice is re-authorized before it is saved; `list`, `current`, `use`,
   `forget` and their JSON output are unchanged
   (`tests/test_project_selection.py::ProjectsCommandTests`).
+- [x] `nest projects use` selects by a name only one eligible Project has, without a
+  terminal; shared, unknown and no-longer-eligible names save nothing; an active
+  `NEST_PROJECT_ID` is explained.
 
 ## Acceptance checklist (E07)
 
