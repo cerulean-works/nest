@@ -1153,6 +1153,25 @@ class SlurmBackend:
         )
         return int(output) if output.isdigit() else 1
 
+    def worker_interconnect_preflight(self) -> bool:
+        """
+        Whether the deployed worker script runs the interconnect preflight
+        (`# nest-worker-interconnect-preflight: 1`), read before a distributed
+        submission the Platform requires it to pass. A script without the line ignores
+        the preflight arguments, so `fail` mode could not be enforced.
+
+        Raises:
+            Like [`backends.slurm.SlurmBackend.worker_protocol`].
+        """
+        if not self.config.worker_workdir:
+            raise ValueError("worker_workdir is not configured")
+        self._require_session(Operation.SUBMIT)
+        script = shlex.quote(f"{self.config.worker_workdir.rstrip('/')}/{WORKER_SCRIPT}")
+        output = self._run_remote(
+            f"grep -c '^# nest-worker-interconnect-preflight: 1$' {script} || true"
+        )
+        return output.strip() not in ("", "0")
+
     @operation(logger, "Slurm stage_payload")
     def stage_payload(
         self, payload: bytes, execution_id: str | None = None, *, attempt: int | None = None
@@ -1283,6 +1302,7 @@ class SlurmBackend:
         execution_id = execution_id or new_execution_id()
         self.attempt_dir(execution_id, attempt)
         shape = worker_shape(gpu, cpu, nodes, self.config.shape)
+        preflight = self.config.shape.interconnect_preflight
         if shape.distributed:
             protocol = worker_protocol if worker_protocol is not None else self.worker_protocol()
             if protocol < outcome.DISTRIBUTED_PROTOCOL:
@@ -1290,6 +1310,12 @@ class SlurmBackend:
                     f"The deployed worker script declares protocol {protocol}, which predates "
                     f"distributed calls (protocol {outcome.DISTRIBUTED_PROTOCOL}); update the "
                     "Platform's Nest checkout. Nothing was staged or submitted"
+                )
+            if preflight == "fail" and gpu > 0 and not self.worker_interconnect_preflight():
+                raise WorkerProtocolError(
+                    "The Platform requires a passing interconnect preflight, but the deployed "
+                    "worker script does not run one; update the Platform's Nest checkout. "
+                    "Nothing was staged or submitted"
                 )
 
         # Upload payload into the attempt's directory
@@ -1310,8 +1336,13 @@ class SlurmBackend:
             "" if attempt is None else str(attempt),
         )
         if shape.distributed:
-            # Protocol 3: run one rank per task through srun.
-            script_args += ("distributed",)
+            # Protocol 3: run one rank per task through srun. A script without the
+            # interconnect preflight ignores the last two.
+            script_args += (
+                "distributed",
+                preflight,
+                str(self.config.shape.interconnect_preflight_timeout),
+            )
 
         if before_submit is not None:
             before_submit()

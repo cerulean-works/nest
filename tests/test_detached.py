@@ -202,7 +202,7 @@ class SubmissionTests(_Limited):
         self.idle()
         [worker] = self.sbatch_calls()
         self.assertIn("--nodes=2", worker["flags"])
-        self.assertEqual(worker["args"][-1], "distributed")
+        self.assertEqual(worker["args"][7:], ["distributed", "warn", "60"])
         self.assertEqual(self.get(status.execution_id).state, "SUCCEEDED")
         self.assertEqual(cloudpickle.loads(self.result(status.execution_id).result), ("0", "2"))
 

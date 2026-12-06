@@ -307,8 +307,10 @@ def test_distributed_call_runs_every_rank_and_returns_rank_zero(start, hpc, tmp_
     for flag in ("--nodes=2", "--ntasks-per-node=2", "--gpus-per-node=2", "--cpus-per-task=1"):
         assert flag in flags
     assert not any(f.startswith(("--gpus-per-task", "--ntasks=")) for f in flags)
-    assert job["args"][-1] == "distributed"
-    [srun] = hpc.calls("srun")
+    assert job["args"][7:] == ["distributed", "warn", "60"]
+    # The interconnect preflight's step (one task per node), then the ranks'.
+    probe, srun = hpc.calls("srun")
+    assert "--ntasks-per-node=1" in probe["flags"]
     assert "--kill-on-bad-exit=1" in srun["flags"]
     assert "--ntasks-per-node=2" in srun["flags"]
     # Only rank 0's value is kept; the others record whether they raised.

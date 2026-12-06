@@ -10,6 +10,9 @@
 # The Controller reads the next line before submitting; see nest.outcome.WORKER_PROTOCOL.
 # Protocol 3 adds distributed calls (the eighth argument); see nest.outcome.DISTRIBUTED_PROTOCOL.
 # nest-worker-protocol: 3
+# The next line says this script honors the interconnect preflight arguments (ninth
+# and tenth); see nest.interconnect.
+# nest-worker-interconnect-preflight: 1
 
 set -euo pipefail
 
@@ -40,6 +43,15 @@ MODE="${8-}"
 
 if [[ -n "$MODE" && "$MODE" != distributed ]]; then
     printf 'Invalid worker mode: %q\n' "$MODE"
+    exit 1
+fi
+
+# Interconnect preflight of a distributed call: off, warn or fail, and its time limit
+# in seconds. Unset (an older Controller) checks and warns.
+PREFLIGHT_MODE="${9:-warn}"
+PREFLIGHT_TIMEOUT="${10:-60}"
+if [[ ! "$PREFLIGHT_MODE" =~ ^(off|warn|fail)$ || ! "$PREFLIGHT_TIMEOUT" =~ ^[1-9][0-9]{0,2}$ ]]; then
+    printf 'Invalid interconnect preflight: %q %q\n' "$PREFLIGHT_MODE" "$PREFLIGHT_TIMEOUT"
     exit 1
 fi
 
@@ -283,8 +295,25 @@ run_rank() {
     run_worker "ranks/$rank/output.pkl" "${ranks[@]}" -- --no-sync
 }
 
+# Records that the interconnect preflight did not run, and why (a constant phrase).
+skip_preflight() {
+    local report="$BASE/jobs/$JOB_PATH/interconnect.json"
+    printf '{"nest_interconnect":1,"status":"SKIPPED","reason":"%s"}\n' "$1" > "$report.tmp"
+    mv -f "$report.tmp" "$report"
+    echo "Interconnect preflight status=SKIPPED: $1"
+}
+
+# Run by srun once per node: records what the ranks' container sees of the node's
+# high-speed network (see nest.interconnect). Reads only; opens no device.
+probe_node() {
+    apptainer exec --cleanenv --env "CUDA_VISIBLE_DEVICES=" --bind "$BASE:/workspace" "$IMAGE" \
+        sh -c 'cd /workspace/project && uv run --frozen --no-dev --no-sync python -m nest.interconnect probe "$1"' \
+        sh "/workspace/jobs/$JOB_PATH/interconnect/node-${SLURM_NODEID:?}.json"
+}
+
 if [[ "$MODE" != distributed ]]; then
     gpu_setup
+    skip_preflight "single-process call"
     run_worker output.pkl
 else
     NEST_NNODES="${SLURM_NNODES:?Slurm did not set SLURM_NNODES}"
@@ -308,6 +337,45 @@ else
 
     export BASE IMAGE JOB_PATH USER_PYTHON_CONTAINER GPU_REQUEST REQUEST_ID LOG_LEVEL \
         NEST_NNODES NEST_WORLD_SIZE NEST_TASKS_PER_NODE NEST_MASTER_ADDR NEST_MASTER_PORT
+
+    # Interconnect preflight, before any rank starts. In fail mode, a result other
+    # than PASS publishes a classified error as the call's result (exit status 3).
+    PREFLIGHT_STATUS=0
+    if [[ "$PREFLIGHT_MODE" == off ]]; then
+        skip_preflight "disabled by the Platform"
+    elif (( GPU_REQUEST == 0 )); then
+        skip_preflight "CPU-only call"
+    else
+        rm -rf "$BASE/jobs/$JOB_PATH/interconnect"
+        mkdir -p "$BASE/jobs/$JOB_PATH/interconnect"
+        echo "Interconnect preflight mode=$PREFLIGHT_MODE timeout=${PREFLIGHT_TIMEOUT}s"
+        HOST_NCCL="$(compgen -e NCCL_ || true)"
+        if [[ -n "$HOST_NCCL" ]]; then
+            echo "Host NCCL settings not passed into the containers (--cleanenv): ${HOST_NCCL//$'\n'/,}"
+        fi
+        PROBE_STATUS=0
+        timeout --kill-after=10 "$PREFLIGHT_TIMEOUT" \
+            srun --ntasks="$NEST_NNODES" --ntasks-per-node=1 --cpus-per-task=1 \
+            bash -c "set -euo pipefail; $(declare -f probe_node); probe_node" ||
+            PROBE_STATUS=$?
+        apptainer exec --cleanenv --env "CUDA_VISIBLE_DEVICES=" --env "NEST_LOG_LEVEL=$LOG_LEVEL" \
+            --bind "$BASE:/workspace" "$IMAGE" \
+            sh -c 'cd /workspace/project && uv run --frozen --no-dev --no-sync python -m nest.interconnect summarize "/workspace/jobs/$1" "$2" "$3" "$4"' \
+            sh "$JOB_PATH" "$PREFLIGHT_MODE" "$NEST_NNODES" "$PROBE_STATUS" ||
+            PREFLIGHT_STATUS=$?
+        if (( PREFLIGHT_STATUS != 0 && PREFLIGHT_STATUS != 3 )); then
+            echo "Interconnect preflight could not be summarized status=$PREFLIGHT_STATUS" >&2
+            exit 1
+        fi
+    fi
+
+    if (( PREFLIGHT_STATUS == 3 )); then
+        # The refusal is the call's result, already published with its outcome.
+        test -s "$BASE/jobs/$JOB_PATH/output.pkl"
+        test -s "$BASE/jobs/$JOB_PATH/outcome.json"
+        echo "Interconnect preflight refused the call; no rank was started"
+        exit 0
+    fi
 
     # One task per rank. A rank that exits early kills the rest (--kill-on-bad-exit),
     # instead of leaving them blocked in a collective until the time limit.
