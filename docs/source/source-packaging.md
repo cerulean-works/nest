@@ -71,8 +71,8 @@ root. Names are matched without regard to case. It always leaves out:
 | --- | --- |
 | Version control and environments | `.git`, `.hg`, `.venv`, `venv`, any directory with `pyvenv.cfg`, `site-packages`, `node_modules` |
 | Caches and build output | `__pycache__`, `*.pyc`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.tox`, `build`, `dist`, `*.egg-info` |
-| Credentials | `.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `.netrc`, `.pypirc`, `.pgpass`, `.htpasswd`, `.git-credentials`, `credentials.json`, `client_secret*.json`, `service-account*.json`, `token.json`, `kubeconfig`, `*.tfvars`, `*.tfstate`, `*.ovpn`, `.ssh`, `.aws`, `.kube` |
-| Files named like secrets, unless they are Python source | `*secret*` (`secrets.yaml`, `.streamlit/secrets.toml`), `*credential*`, `*password*`, `*passwd*` |
+| Credentials | `.env`, `.env.*`, `.envrc`, `.vault-token`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `.netrc`, `.pypirc`, `.pgpass`, `.htpasswd`, `.git-credentials`, `credentials.json`, `client_secret*.json`, `service-account*.json`, `token.json`, `kubeconfig`, `*.tfvars`, `*.tfstate`, `*.ovpn`, `.ssh`, `.aws`, `.kube` |
+| Files named like secrets, unless they are Python source | `*secret*` (`secrets.yaml`, `.streamlit/secrets.toml`), `*credential*`, `*password*`, `*passwd*`, `*api_key*`, `*apikey*`, `*api-key*` |
 
 It also leaves out data by default:
 
@@ -84,7 +84,8 @@ It also leaves out data by default:
 
 Keep datasets and checkpoints on the HPC filesystem and read them by path. The
 lists are a safety net, not a guarantee: list anything else private in
-`.gitignore`, or in `pyproject.toml`:
+`.gitignore`, or in `pyproject.toml`. With `NEST_LOG_LEVEL=DEBUG` the SDK logs which
+files it left out, so you can spot a file the code needs.
 
 ```toml
 [tool.nest.source]

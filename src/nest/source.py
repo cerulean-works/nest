@@ -42,6 +42,7 @@ import gzip
 import hashlib
 import io
 import json
+import logging
 import os
 import posixpath
 import shutil
@@ -56,6 +57,8 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
+
+logger = logging.getLogger(__name__)
 
 MAX_FILES = 2000
 """Most files (and symlinks) one source archive holds."""
@@ -122,6 +125,9 @@ EXCLUDED_DIRS = frozenset(
 EXCLUDED_FILES = (
     ".env",
     ".env.*",
+    ".envrc",
+    ".vault-token",
+    "vault-token",
     "*.pem",
     "*.key",
     "*.p12",
@@ -166,7 +172,15 @@ EXCLUDED_FILES = (
 """File names (shell patterns, matched case-insensitively) never packaged:
 credentials, bytecode and clutter."""
 
-SECRET_WORDS = ("*secret*", "*credential*", "*password*", "*passwd*")
+SECRET_WORDS = (
+    "*secret*",
+    "*credential*",
+    "*password*",
+    "*passwd*",
+    "*api_key*",
+    "*apikey*",
+    "*api-key*",
+)
 """Name patterns (case-insensitive) never packaged unless the file is Python
 source: `secrets.yaml`, `.streamlit/secrets.toml`, `db_password.txt`. A module
 such as `secret_sharing.py` is still packaged, so it stays importable."""
@@ -660,8 +674,10 @@ def package(source: SourceRoot) -> SourcePackage:
 
     entries: list[tuple[str, bytes | None, int, str | None]] = []
     total = 0
+    left_out: list[str] = []
     for relative in candidates:
         if _excluded(relative, root, patterns):
+            left_out.append(relative)
             continue
         path = root / relative
         try:
@@ -729,6 +745,14 @@ def package(source: SourceRoot) -> SourcePackage:
         )
     directories = _directories(name for name, *_ in entries)
     python_paths = tuple(p for p in source.python_paths if p in directories)[:MAX_PYTHON_PATHS]
+    if left_out:
+        # A file the code needs may have matched a default rule: say which were left out.
+        logger.debug(
+            "Source files left out root=%s count=%s files=%s",
+            root,
+            len(left_out),
+            ", ".join(left_out[:200]) + (" ..." if len(left_out) > 200 else ""),
+        )
     return SourcePackage(
         root=root,
         archive=archive,
