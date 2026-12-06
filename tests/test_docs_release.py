@@ -351,6 +351,25 @@ class ReleaseGateTests(unittest.TestCase):
                 self.assertIn("2026-11-29", text)
         self.assertIn("no `.submit()`", (DOCS / "detached-executions.md").read_text())
 
+    def test_recorded_r0_provenance_is_stated_but_not_compatibility(self):
+        # Review of #153 (P2): R0 of 2026-12-05 is recorded; the docs state the
+        # deployed revision but keep the pin until a compatibility run and approval.
+        for page in (
+            README,
+            DOCS / "installation.md",
+            DOCS / "early-access.md",
+            DOCS / "detached-executions.md",
+            ROOT / "docs" / "release-notes" / f"v{package_version()}.md",
+        ):
+            with self.subTest(page=page.name):
+                text = page.read_text()
+                self.assertIn("ad64942", text)
+                self.assertNotIn("No newer evidence", text)
+                self.assertNotIn("no sanitized record yet", text)
+        self.assertIn(
+            "approv", section((DOCS / "early-access.md").read_text(), "## What is available today")
+        )
+
     def test_draft_notes_do_not_exclude_h09_from_the_release(self):
         notes = self.notes()
         self.assertNotIn("not part of this release", notes)

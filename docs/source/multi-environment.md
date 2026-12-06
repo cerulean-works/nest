@@ -233,7 +233,9 @@ python3 scripts/nest-deploy-doctor.py gateway-runtime --project <release appName
   certificate that verifies against public roots (Let's Encrypt, ISRG Root X2,
   expiring 2027-02-27), and the earlier staging name a Let's Encrypt staging
   certificate (#90). Which ACME directory Release is configured for, and the
-  approval behind it, are recorded with the operator's R0 and R3 evidence.
+  approval behind it, are recorded with the operator's R0 and R3 evidence. On
+  2026-12-05 Main's lego also issued from the Let's Encrypt production directory
+  for `grpc.main.nest.cerulean.works` (expiring 2027-03-05, #118).
 
 ## Web and sign-in
 
@@ -264,14 +266,18 @@ python3 scripts/nest-deploy-doctor.py gateway-runtime --project <release appName
 The existing application keeps its appName, volumes, database, Tailnet node and
 staging route until the maintainer decides otherwise (decision 5).
 
-**Current state (operator report, 2026-12-06; not independently verified).** The
-operator reports that `grpc.main.nest.cerulean.works` was added and
-`grpc.staging.nest.cerulean.works` removed, and the maintainer retired
-`auth.nest.cerulean.works`. The 2026-12-05 public probe, made before that report,
-saw no DNS record for `grpc.main.nest.cerulean.works` and a staging certificate on
-the earlier name (#90). Phase 2 counts as done only once step 3 below is recorded
-with the trusted CA named: exact DNS, TLS, SNI and ALPN `h2` checks,
-`gateway-runtime`, and sign-in on `https://main.nest.cerulean.works`.
+**Current state (recorded 2026-12-05, #118).** Main's gRPC name is now
+`grpc.main.nest.cerulean.works`. The operator changed `NEST_GRPC_PUBLIC_HOST` and
+the route's `HostSNI` and redeployed Main; the edge alias stayed
+`nest-grpc-gateway`. At 20:10 UTC an external probe off the Tailnet, and the
+host's own checks, found: the name resolving DNS-only, a Let's Encrypt
+**production** certificate for that name only verifying against system roots,
+ALPN `h2`, the public gRPC verifier 7/7, `gateway-runtime` all passing, and
+`grpc.staging.nest.cerulean.works` no longer resolving. Release's containers and
+certificate were unchanged. These are dated, recorded observations, not a check
+made when you read this. The maintainer retired `auth.nest.cerulean.works`.
+Signed-in checks on `https://main.nest.cerulean.works` and the redeploy-isolation
+drill are still pending (#118).
 
 1. **Phase 1, no change to Main.** Create Release as above with alias
    `nest-grpc-gateway-release` and origin subnet `10.253.251.0/28`. Main keeps the
@@ -428,10 +434,14 @@ Developers name Main explicitly, over verified TLS:
 ```bash
 export NEST_CONTROLLER_ADDRESS=grpc.main.nest.cerulean.works:443
 export NEST_CONTROLLER_TLS=true
-export NEST_CONTROLLER_TLS_CA_FILE=/path/to/lets-encrypt-staging-roots.pem  # while Main has a staging certificate
 export NEST_AUTH_URL=https://main.nest.cerulean.works
 uv run nest login        # a Main session, stored for that origin
 ```
+
+Main's certificate verified against system roots when it was recorded on
+2026-12-05, so no CA file is needed. Only while Main serves a Let's Encrypt
+staging certificate, add
+`export NEST_CONTROLLER_TLS_CA_FILE=/path/to/lets-encrypt-staging-roots.pem`.
 
 - Sessions are stored per sign-in origin, so a Main session and a Release session
   live side by side.

@@ -28,7 +28,7 @@ itself.
 | Sign-in origin | `https://nest.cerulean.works` (`nest.config.HOSTED_AUTH_URL`) | `https://main.nest.cerulean.works` (`nest.config.MAIN_AUTH_URL`). Before that, Main signed in at `https://auth.nest.cerulean.works`, now retired |
 | Database | Its own (fresh) | Its own; holds every session, invitation and Project created at `auth.nest.cerulean.works` |
 | Tailnet (plaintext gRPC inside the Tailnet) | `nest-controller-release.tail8e5ba1.ts.net:50051` | `nest-controller.tail8e5ba1.ts.net:50051` |
-| Public gRPC (verified TLS) | `grpc.nest.cerulean.works:443` (the hosted profile) | `grpc.main.nest.cerulean.works:443`. The operator reported adding it and removing the earlier `grpc.staging.nest.cerulean.works` (2026-12-06); not yet independently verified |
+| Public gRPC (verified TLS) | `grpc.nest.cerulean.works:443` (the hosted profile) | `grpc.main.nest.cerulean.works:443`, replacing the earlier `grpc.staging.nest.cerulean.works`. On 2026-12-05 at 20:10 UTC an external probe off the Tailnet verified it with system roots (Let's Encrypt production certificate, ALPN `h2`, the public gRPC verifier 7/7), and `grpc.staging` no longer resolved (#118) |
 
 These are the canonical targets the SDK knows, not a live check. Verify the
 current DNS, certificate and route of a name before relying on it.

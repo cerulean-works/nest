@@ -130,7 +130,10 @@ order below follows from that.
      Release deployment's actual Controller revision and image, applied
      migrations and HPC runtime, and a check that the new SDK commit works with
      them, including `.submit()` if the docs offer it. The Console bundle, the
-     `release` branch head and `main` are not that evidence;
+     `release` branch head and `main` are not that evidence. The R0 record of
+     2026-12-05 (#152) gives the deployed side (Release Controller `ad64942` =
+     `ce6d195` tree, schema `0024`, HPC runtime from `454fe71`); the compatibility
+     run and the maintainer's approval of a pin are still open;
    - the Console's install command (`nest.auth.console.INSTALL_COMMAND`), which a
      Release deployment must serve as the release pin (see the gates below);
    - this page's *Current state* table.

@@ -27,9 +27,10 @@ other Controller refuses `.submit()` with `FAILED_PRECONDITION`
 > [!NOTE]
 > The SDK of the hosted Early Access pilot (commit `5aeb74a`, see
 > [Install Nest](installation#install-for-the-hosted-early-access-pilot)) predates
-> this page and has no `.submit()`. Whether Cerulean's Release deployment runs a
-> Controller with detached executions is not established yet; use `.remote()`
-> there until your operator announces otherwise.
+> this page and has no `.submit()`. The Release Controller recorded on 2026-12-05
+> (`ad64942`, the code of `ce6d195`) includes detached executions, but they have
+> not been accepted live there (R8) and no newer SDK pin is approved; use
+> `.remote()` there until your operator announces otherwise.
 
 ## What `.submit()` guarantees
 
