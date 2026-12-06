@@ -2,6 +2,7 @@
 	import ActivityIcon from '@lucide/svelte/icons/activity';
 	import FolderIcon from '@lucide/svelte/icons/folder';
 	import FolderOpenIcon from '@lucide/svelte/icons/folder-open';
+	import GaugeIcon from '@lucide/svelte/icons/gauge';
 	import HouseIcon from '@lucide/svelte/icons/house';
 	import InboxIcon from '@lucide/svelte/icons/inbox';
 	import LayersIcon from '@lucide/svelte/icons/layers';
@@ -64,8 +65,8 @@
 	const current = (match: boolean) => (match ? ('page' as const) : undefined);
 </script>
 
-<!-- The Project open in the list: its pages, one step in. Invitations and Activity are its
-     managers' only, as the server allows. -->
+<!-- The Project open in the list: its pages, one step in. Every member reads Usage limits;
+     Invitations and Activity are its managers' only, as the server allows. -->
 {#snippet children(id: string, role: string)}
 	<div class="ml-6 grid gap-px py-px" role="group" aria-label="Project pages">
 		<a
@@ -74,6 +75,13 @@
 			aria-current={current(route === '/projects/[id]')}
 		>
 			<UsersIcon /> Members
+		</a>
+		<a
+			class={ITEM}
+			href={resolve('/projects/[id]/limits', { id })}
+			aria-current={current(route === '/projects/[id]/limits')}
+		>
+			<GaugeIcon /> Usage limits
 		</a>
 		{#if MANAGERS.includes(role)}
 			<a
@@ -228,6 +236,13 @@
 					aria-current={current(route === '/admin/email')}
 				>
 					<MailIcon /> Email
+				</a>
+				<a
+					class={ITEM}
+					href={resolve('/admin/limits')}
+					aria-current={current(route === '/admin/limits')}
+				>
+					<GaugeIcon /> Usage limits
 				</a>
 			</div>
 		{/if}
