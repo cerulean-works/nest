@@ -23,7 +23,9 @@ and is classified:
   active. The stack NCCL needs for RDMA is present; whether the application uses it
   is not checked.
 - `WARN`: HCAs are visible but the stack is incomplete (for example the image lacks
-  `libibverbs`, or no port is active): NCCL will fall back to TCP sockets.
+  `libibverbs`, or no port is active): NCCL would likely fall back to TCP sockets.
+  Every result is a static capability check: what transport the application
+  actually uses is not observed.
 - `UNSUPPORTED`: no RDMA device is visible in the container.
 - `INCONCLUSIVE`: the check could not finish (a node did not report in time, or a
   port state was unreadable).
@@ -101,6 +103,7 @@ _MAX_ENTRIES = 64
 _MAX_VALUE = 256
 # /sys/class/net/<if>/type (ARPHRD_*)
 _LINK_TYPES = {1: "ether", 32: "infiniband", 772: "loopback"}
+_STATIC = " (static capability check; the transport the application uses is not observed)"
 
 Verbs = dict[str, Any]
 
@@ -247,24 +250,24 @@ def classify(report: Mapping[str, Any]) -> tuple[str, str]:
     if not devices and not hcas:
         return UNSUPPORTED, (
             "no RDMA device is visible in the container (/dev/infiniband is absent or "
-            "empty); NCCL can only use TCP sockets"
+            "empty); NCCL could only use TCP sockets" + _STATIC
         )
     names = ", ".join(hca["name"] for hca in hcas[:12]) or "none in sysfs"
     if not verbs["loaded"]:
         return WARN, (
             f"{len(hcas)} HCA(s) visible ({names}) but libibverbs does not load in the "
-            "runtime image; NCCL will fall back to TCP sockets"
+            "runtime image; NCCL would likely fall back to TCP sockets" + _STATIC
         )
     if not verbs["devices"]:
         return WARN, (
             f"libibverbs loads but lists no device although {len(hcas)} HCA(s) are visible "
             f"({names}); the provider library (for example libmlx5) may be missing. NCCL "
-            "will fall back to TCP sockets"
+            "would likely fall back to TCP sockets" + _STATIC
         )
     if not any(name.startswith("uverbs") for name in devices):
         return WARN, (
             "libibverbs lists devices but /dev/infiniband has no uverbs device; NCCL "
-            "cannot open the HCAs and will fall back to TCP sockets"
+            "cannot open the HCAs and would likely fall back to TCP sockets" + _STATIC
         )
     ports = [port for hca in hcas for port in hca["ports"]]
     if not ports or any(port["state"] is None for port in ports):
@@ -273,7 +276,7 @@ def classify(report: Mapping[str, Any]) -> tuple[str, str]:
     if not active:
         return WARN, (
             f"verbs lists {len(verbs['devices'])} device(s) but no IB/RoCE port is active; "
-            "NCCL will fall back to TCP sockets"
+            "NCCL would likely fall back to TCP sockets" + _STATIC
         )
     ib = sum(port["link_layer"] == "InfiniBand" for port in active)
     return PASS, (

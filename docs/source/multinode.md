@@ -162,7 +162,7 @@ Each node, and the call (its worst node), gets one of:
 | Result | Meaning |
 | --- | --- |
 | `PASS` | HCAs are visible, the verbs library loads and lists them, and at least one port is active. The stack NCCL needs for RDMA is present; whether NCCL uses it is not checked. |
-| `WARN` | HCAs are visible but the stack is incomplete, for example the image lacks `libibverbs` or its provider, there is no `uverbs` device, or no port is active. NCCL will fall back to TCP sockets. |
+| `WARN` | HCAs are visible but the stack is incomplete, for example the image lacks `libibverbs` or its provider, there is no `uverbs` device, or no port is active. NCCL would likely fall back to TCP sockets. Like every result, this is a static capability check, not the transport the application actually uses. |
 | `UNSUPPORTED` | No RDMA device is visible in the container. |
 | `INCONCLUSIVE` | The check could not finish: a node did not report within the time limit, or a port state was unreadable. |
 | `SKIPPED` | Not checked: a single-process call, a single-node call, a CPU-only distributed call (`gpu=0`), or the Platform set `off`. |
