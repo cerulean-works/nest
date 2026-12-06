@@ -38,9 +38,11 @@ from nest.controller import DISTRIBUTED_RPCS
 from nest.db.executions import AdmissionLimitError, Reservation, check_request_limits
 from nest.errors import (
     ERROR_KIND_METADATA,
+    REQUEST_FEATURES,
     DistributedUnsupportedError,
     RemoteExecutionError,
     SlurmJobError,
+    UnsupportedFeatureError,
     WorkerProtocolError,
 )
 from nest.proto import execution_pb2
@@ -641,89 +643,183 @@ def test_single_process_calls_still_use_execute(start, hpc):
     assert job["args"][-1] != "distributed"
 
 
-class _OldController:
+_EXECUTION_ID = "0" * 32
+_SEND = {"blocking": lambda f: f.remote(), "detached": lambda f: f.submit()}
+
+
+class _StubController:
     """
-    A Controller from before distributed calls: its service has no distributed RPCs,
-    so gRPC answers them `UNIMPLEMENTED`, while `Execute` and `SubmitExecution`
-    would parse the request, drop the unknown `nodes` and run one process.
+    A scripted Controller that records each call.
+
+    With `features=None` it is a Controller from before `GetCapabilities` and the
+    distributed RPCs: gRPC answers those `UNIMPLEMENTED`, while `Execute` and
+    `SubmitExecution` parse the request, drop the fields they do not know (`nodes`,
+    `time`) and run it, which is exactly what must never happen. Otherwise it lists
+    `features` and serves every RPC.
     """
 
-    def __init__(self):
-        self.calls: list[tuple[str, int]] = []
+    def __init__(self, features: tuple[str, ...] | None = None):
+        self.features = features
+        self.calls: list[tuple[str, int, str]] = []
 
-    def _record(self, rpc):
+    def _run(self, rpc):
         def handle(request, context):
-            self.calls.append((rpc, request.nodes))
-            context.abort(grpc.StatusCode.INTERNAL, "an old Controller would have run this")
+            self.calls.append((rpc, request.nodes, request.time))
+            if rpc.startswith("Execute"):
+                return execution_pb2.ExecuteResponse(result=cloudpickle.dumps("ran"))
+            return execution_pb2.ExecutionStatus(
+                execution_id=_EXECUTION_ID, state="PREPARING", acknowledgement="ACCEPTED"
+            )
 
         return handle
 
+    def _capabilities(self, request, context):
+        self.calls.append(("GetCapabilities", 0, ""))
+        return execution_pb2.Capabilities(features=self.features)
+
     def handler(self) -> grpc.GenericRpcHandler:
-        old = ("Execute", "SubmitExecution", "ListEligibleProjects", "GetExecution")
-        return grpc.method_handlers_generic_handler(
-            "nest.ExecutionService",
-            {
-                name: grpc.unary_unary_rpc_method_handler(
-                    self._record(name),
-                    request_deserializer=execution_pb2.ExecuteRequest.FromString,
-                    response_serializer=execution_pb2.ExecuteResponse.SerializeToString,
-                )
-                for name in old
-            },
-        )
+        def method(handle, response):
+            return grpc.unary_unary_rpc_method_handler(
+                handle,
+                request_deserializer=execution_pb2.ExecuteRequest.FromString,
+                response_serializer=response.SerializeToString,
+            )
+
+        methods = {
+            "Execute": method(self._run("Execute"), execution_pb2.ExecuteResponse),
+            "SubmitExecution": method(self._run("SubmitExecution"), execution_pb2.ExecutionStatus),
+        }
+        if self.features is not None:
+            methods["ExecuteDistributed"] = method(
+                self._run("ExecuteDistributed"), execution_pb2.ExecuteResponse
+            )
+            methods["SubmitDistributed"] = method(
+                self._run("SubmitDistributed"), execution_pb2.ExecutionStatus
+            )
+            methods["GetCapabilities"] = grpc.unary_unary_rpc_method_handler(
+                self._capabilities,
+                request_deserializer=execution_pb2.CapabilitiesRequest.FromString,
+                response_serializer=execution_pb2.Capabilities.SerializeToString,
+            )
+        return grpc.method_handlers_generic_handler("nest.ExecutionService", methods)
 
 
 @pytest.fixture
-def old_controller(monkeypatch):
+def stub_controller(monkeypatch):
     from concurrent import futures
+    from contextlib import ExitStack
 
-    old = _OldController()
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
-    server.add_generic_rpc_handlers((old.handler(),))
-    port = server.add_insecure_port("127.0.0.1:0")
-    server.start()
-    for name in [n for n in os.environ if n.startswith("NEST_")]:
-        monkeypatch.delenv(name)
-    monkeypatch.setenv("NEST_CONTROLLER_ADDRESS", f"127.0.0.1:{port}")
-    monkeypatch.setenv("NEST_PROJECT_ID", "00000000-0000-4000-8000-000000000001")
-    monkeypatch.setattr("nest.execution.time.sleep", lambda _seconds: None)
-    try:
-        yield old
-    finally:
-        server.stop(None)
+    with ExitStack() as stack:
+
+        def serve(features: tuple[str, ...] | None = None) -> _StubController:
+            controller = _StubController(features)
+            server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+            server.add_generic_rpc_handlers((controller.handler(),))
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            stack.callback(server.stop, None)
+            monkeypatch.setenv("NEST_CONTROLLER_ADDRESS", f"127.0.0.1:{port}")
+            return controller
+
+        for name in [n for n in os.environ if n.startswith("NEST_")]:
+            monkeypatch.delenv(name)
+        monkeypatch.setenv("NEST_PROJECT_ID", "00000000-0000-4000-8000-000000000001")
+        monkeypatch.setattr("nest.execution.time.sleep", lambda _seconds: None)
+        yield serve
 
 
+@pytest.mark.parametrize("path", ["blocking", "detached"])
 @pytest.mark.parametrize(
-    ("send", "rpc"),
+    ("resources", "features"),
     [
-        (lambda f: f.remote(), "ExecuteDistributed"),
-        (lambda f: f.submit(), "SubmitDistributed"),
+        ({"gpu": 8, "nodes": 2}, ("distributed",)),
+        ({"gpu": 1, "time": "00:30:00"}, ("walltime",)),
+        ({"gpu": 8, "nodes": 2, "time": "00:30:00"}, ("distributed", "walltime")),
     ],
-    ids=["blocking", "detached"],
+    ids=["nodes", "time", "both"],
 )
-def test_an_old_controller_fails_closed_before_any_submission(old_controller, send, rpc):
-    @nest.remote(gpu=8, nodes=2)
+def test_an_old_controller_fails_closed_before_any_submission(
+    stub_controller, path, resources, features
+):
+    old = stub_controller(None)
+
+    @nest.remote(**resources)
     def train():
         return os.environ.get("WORLD_SIZE")
 
-    with pytest.raises(DistributedUnsupportedError) as caught:
-        send(train)
+    expected = DistributedUnsupportedError if "nodes" in resources else UnsupportedFeatureError
+    with pytest.raises(expected) as caught:
+        _SEND[path](train)
+    assert caught.value.features == features
     message = str(caught.value)
-    assert rpc in message and "UNIMPLEMENTED" in message
-    assert "v0.1.0a5 or later" in message and "worker protocol 3" in message
-    assert "Nothing was submitted" in message
-    # Never resent through the RPC an old Controller would run as one process.
-    assert old_controller.calls == []
+    assert "GetCapabilities with UNIMPLEMENTED" in message
+    assert "v0.1.0a5 or later" in message and "Nothing was submitted" in message
+    assert ("nodes=" in message) == ("nodes" in resources)
+    assert ("time=" in message) == ("time" in resources)
+    assert ("worker protocol 3" in message) == ("nodes" in resources)
+    # Never sent without the argument through an RPC the old Controller would run.
+    assert old.calls == []
 
 
-def test_an_old_controller_still_runs_single_process_calls(old_controller):
+@pytest.mark.parametrize("path", ["blocking", "detached"])
+def test_a_controller_without_walltime_refuses_time_before_any_submission(stub_controller, path):
+    controller = stub_controller(("distributed",))
+
+    @nest.remote(gpu=1, time="00:30:00")
+    def timed():
+        return 1
+
+    with pytest.raises(UnsupportedFeatureError) as caught:
+        _SEND[path](timed)
+    assert not isinstance(caught.value, DistributedUnsupportedError)
+    assert caught.value.features == ("walltime",)
+    assert "does not list walltime" in str(caught.value)
+    assert controller.calls == [("GetCapabilities", 0, "")]
+
+
+@pytest.mark.parametrize(
+    ("path", "resources", "sent"),
+    [
+        ("blocking", {"gpu": 1, "time": "00:30:00"}, ("Execute", 0, "00:30:00")),
+        ("blocking", {"gpu": 2, "nodes": 2}, ("ExecuteDistributed", 2, "")),
+        ("detached", {"gpu": 1, "time": "00:30:00"}, ("SubmitExecution", 0, "00:30:00")),
+        (
+            "detached",
+            {"gpu": 2, "nodes": 2, "time": "1:00:00"},
+            ("SubmitDistributed", 2, "1:00:00"),
+        ),
+    ],
+)
+def test_a_current_controller_is_asked_once_then_sent_the_call(
+    stub_controller, path, resources, sent
+):
+    controller = stub_controller(("distributed", "walltime"))
+
+    @nest.remote(**resources)
+    def call():
+        return 1
+
+    _SEND[path](call)
+    assert controller.calls == [("GetCapabilities", 0, ""), sent]
+
+
+@pytest.mark.parametrize("features", [None, ("distributed", "walltime")], ids=["old", "current"])
+def test_calls_with_default_values_make_no_extra_rpc(stub_controller, features):
+    controller = stub_controller(features)
+
     @nest.remote(gpu=1)
     def single():
         return 1
 
-    with pytest.raises(grpc.RpcError):
-        single.remote()
-    assert old_controller.calls == [("Execute", 0)]
+    assert single.remote() == "ran"
+    assert single.submit().id == _EXECUTION_ID
+    assert controller.calls == [("Execute", 0, ""), ("SubmitExecution", 0, "")]
+
+
+def test_the_controller_lists_the_features_it_honors(start):
+    stub = start()
+    reply = stub.GetCapabilities(execution_pb2.CapabilitiesRequest(), timeout=30)
+    assert list(reply.features) == ["distributed", "walltime"] == sorted(REQUEST_FEATURES)
 
 
 def test_rank_zero_is_never_confused_with_a_single_process(start, hpc):

@@ -25,6 +25,16 @@ stub.SubmitJob(request, timeout=30, metadata=session_metadata())
 
 [[autodoc]] client.channel_options
 
+## Controller features
+
+Before a call that sets `nodes` or `time`, which a Controller older than Nest
+v0.1.0a5 would drop without an error, the SDK checks that the Controller honors
+them with `GetCapabilities`. A call with default values makes no extra request.
+
+[[autodoc]] client.ControllerFeatures
+
+[[autodoc]] client.required_features
+
 ## Project selection
 
 When `NEST_PROJECT_ID` is unset, each call chooses its Project as described in

@@ -334,30 +334,59 @@ class RemoteAccessDeniedError(PermissionError):
     """
 
 
-class DistributedUnsupportedError(RuntimeError):
+REQUEST_FEATURES = {
+    "distributed": (
+        "nodes=",
+        "a Nest Controller from v0.1.0a5 or later, whose Platform runs worker protocol 3",
+    ),
+    "walltime": ("time=", "a Nest Controller from v0.1.0a5 or later"),
+}
+"""
+Each request feature an older Controller would silently drop, as `GetCapabilities`
+names it: the SDK argument that uses it, and what it needs. The SDK sends such an
+argument only to a Controller that lists the feature; the Controller lists every
+name here. A new optional request field adds its own name.
+"""
+
+
+class UnsupportedFeatureError(RuntimeError):
     """
-    The Controller predates distributed calls (`nodes=`): it answered the distributed
-    RPC with `UNIMPLEMENTED`. Nothing was submitted, and the SDK never sends the call
-    through the single-process RPC instead, which such a Controller would run as
-    one process.
+    The Controller does not honor a request feature the call uses, such as `time=`
+    or `nodes=`: it does not list it in `GetCapabilities`, or predates that RPC.
+    Nothing was submitted. The SDK never sends the call without the argument, which
+    an older Controller would drop silently (a five-minute job, or one process).
 
-    `nodes=` needs a Controller from Nest v0.1.0a5 or later and a worker at protocol 3.
+    Attributes:
+        features (`tuple[str, ...]`): The missing features, such as `walltime`.
+    """
+
+    def __init__(self, message: str, features: tuple[str, ...]):
+        super().__init__(message)
+        self.features = features
+
+
+class DistributedUnsupportedError(UnsupportedFeatureError):
+    """
+    An [`errors.UnsupportedFeatureError`] for a distributed call (`nodes=`), which
+    needs a Controller from Nest v0.1.0a5 or later and a worker at protocol 3.
     """
 
 
-DISTRIBUTED_REQUIREMENT = (
-    "nodes= needs a Nest Controller from v0.1.0a5 or later, whose Platform runs worker protocol 3"
-)
-"""What a distributed call needs, named in [`errors.DistributedUnsupportedError`]."""
-
-
-def distributed_unsupported(address: str, rpc: str) -> DistributedUnsupportedError:
-    """The error for a Controller at `address` that answered `rpc` with `UNIMPLEMENTED`."""
-    return DistributedUnsupportedError(
-        f"Nest Controller at {address} does not support distributed calls: it answered "
-        f"{rpc} with UNIMPLEMENTED, so it predates them. {DISTRIBUTED_REQUIREMENT}. "
-        "Nothing was submitted; ask the Controller's operator to upgrade it, or run "
-        "without nodes=."
+def unsupported_features(
+    address: str, features: tuple[str, ...], reason: str
+) -> UnsupportedFeatureError:
+    """
+    The error for a Controller at `address` that does not honor `features`
+    (names in [`errors.REQUEST_FEATURES`]), for `reason`.
+    """
+    arguments = " and ".join(REQUEST_FEATURES[f][0] for f in features)
+    needs = "; ".join(f"{REQUEST_FEATURES[f][0]} needs {REQUEST_FEATURES[f][1]}" for f in features)
+    error = DistributedUnsupportedError if "distributed" in features else UnsupportedFeatureError
+    return error(
+        f"Nest Controller at {address} does not support {arguments}: {reason}. {needs}. "
+        f"Nothing was submitted; ask the Controller's operator to upgrade it, or run "
+        f"without {arguments}.",
+        features,
     )
 
 

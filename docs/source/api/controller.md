@@ -16,6 +16,7 @@ are set, bounded and guarded as described in
 | `Execute` | `payload` (bytes), `gpu`, `cpu` and `nodes` (int32, must be `0`), optional `environment` | `result` (bytes) |
 | `ExecuteDistributed` | As `Execute`, with `nodes` of at least 1 | `result` (bytes) |
 | `SubmitDistributed` | As `SubmitExecution`, with `nodes` of at least 1 | `ExecutionStatus` |
+| `GetCapabilities` | Empty | `features` (repeated string): the request features honored, `distributed` and `walltime` |
 | `GetJobStatus` | `job_id` (int64) | `state` (string) |
 | `SubmitJob` | `workdir`, `script`, `account`, `partition`, `time` (strings), `gpu` and `cpu` (int32), `script_args` (repeated string) | `job_id` (int64) |
 | `CancelJob` | `job_id` (int64) | Empty response |
@@ -35,6 +36,15 @@ is authorized or recorded. They are separate RPCs so that a Controller that
 predates distributed calls answers `UNIMPLEMENTED`, which the SDK reports as
 `DistributedUnsupportedError`, instead of dropping the unknown field and running
 the call as one process.
+
+`GetCapabilities` lists the request features this Controller honors: fields an
+older Controller would drop without an error (`distributed` for `nodes`,
+`walltime` for `time`). The SDK asks it once per connection, only before a call
+that sets one of them, and raises `UnsupportedFeatureError` before submitting
+when the feature is missing or the RPC is `UNIMPLEMENTED`. It needs a session
+with session authentication, like every execution RPC, and counts against the
+caller's rate limit, but reveals nothing about a Project or Platform. A new
+optional request field adds its own feature name.
 `SubmitJob` passes each `script_args` element to the script, after its path,
 verbatim as one argument, so an element is never an `sbatch` option. Slurm job
 operations require a configured backend, even when `Execute` uses local mode.

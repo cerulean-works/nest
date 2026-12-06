@@ -88,6 +88,7 @@ from .errors import (
     JOB_ID_METADATA,
     PENDING_REASON_METADATA,
     PLATFORM_METADATA,
+    REQUEST_FEATURES,
     DatabaseUnavailableError,
     InfrastructureError,
     QueueTimeoutError,
@@ -1826,6 +1827,22 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 if slot is not None:
                     slot.release()
                 runner.release()
+
+    @_logged_rpc
+    def GetCapabilities(self, request, context):
+        """
+        Lists the request features this Controller honors
+        ([`errors.REQUEST_FEATURES`]), so the SDK never sends a field such as
+        `time` or `nodes` to a Controller that would silently drop it. A Controller
+        older than this RPC answers `UNIMPLEMENTED`.
+
+        Reveals nothing about the caller, a Project or the Platform, but with
+        session authentication it still needs a Nest CLI session
+        (`UNAUTHENTICATED` otherwise) and counts against the caller's rate limit;
+        a service principal is refused as on every RPC.
+        """
+        self._authenticate(context, "GetCapabilities")
+        return execution_pb2.Capabilities(features=sorted(REQUEST_FEATURES))
 
     @_logged_rpc
     def GetExecution(self, request, context):

@@ -41,6 +41,21 @@ service ExecutionService {
     // SubmitExecution for a distributed call (nodes >= 1), for the same reason.
     // Needs x-nest-idempotency-key.
     rpc SubmitDistributed(ExecuteRequest) returns (ExecutionStatus);
+
+    // Lists the request features this Controller honors. The SDK asks before it
+    // sends a non-default field that an older Controller would silently drop; a
+    // Controller older than this RPC answers UNIMPLEMENTED. Needs a session.
+    rpc GetCapabilities(CapabilitiesRequest) returns (Capabilities);
+}
+
+message CapabilitiesRequest {}
+
+message Capabilities {
+    // Request features honored, such as "distributed" (ExecuteRequest.nodes,
+    // through ExecuteDistributed and SubmitDistributed) and "walltime"
+    // (ExecuteRequest.time). A feature added later gets a new name; the SDK
+    // refuses to send a field whose feature is missing.
+    repeated string features = 1;
 }
 
 message ExecuteRequest {
@@ -64,7 +79,8 @@ message ExecuteRequest {
     // (F02c), once set, under either policy. On the legacy
     // (NEST_EXECUTION_REGISTRY=legacy) path only Slurm's partition and QoS
     // limits bound it. A Controller older than this field ignores it and
-    // applies its default.
+    // applies its default, so the SDK sends it only to a Controller whose
+    // GetCapabilities lists "walltime".
     string time = 7;
 }
 

@@ -865,9 +865,14 @@ class EnvoyGatewayTests(_Base):
             error = cast(grpc.Call, caught.exception)
             self.assertEqual(error.code(), grpc.StatusCode.UNAUTHENTICATED)
             self.assertIn("nest login", error.details() or "")
+        # The capability check needs a session through the gateway too.
+        with self.assertRaises(grpc.RpcError) as caught:
+            stub.GetCapabilities(execution_pb2.CapabilitiesRequest(), timeout=30)
+        self.assertEqual(cast(grpc.Call, caught.exception).code(), grpc.StatusCode.UNAUTHENTICATED)
         self.access_log(
             "/nest.ExecutionService/ExecuteDistributed",
             "/nest.ExecutionService/SubmitDistributed",
+            "/nest.ExecutionService/GetCapabilities",
         )
         self.assertEqual(self.sbatch_calls(), [])
 

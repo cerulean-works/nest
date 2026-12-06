@@ -51,6 +51,8 @@ what each error means and when it is safe to call again.
 
 [[autodoc]] errors.ProjectSelectionError
 
+[[autodoc]] errors.UnsupportedFeatureError
+
 [[autodoc]] errors.DistributedUnsupportedError
 
 ## Timeouts

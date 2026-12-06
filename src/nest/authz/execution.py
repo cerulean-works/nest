@@ -15,6 +15,7 @@ cancelled only by someone the Project policy and the Provider allow:
 | `SubmitExecution`, `SubmitDistributed` | `run.submit` | `x-nest-project-id` metadata |
 | `GetExecution`, `GetExecutionResult` | `run.read` | the execution's recorded Project |
 | `CancelExecution` | `run.cancel` (own Runs only) | the execution's recorded Project |
+| `GetCapabilities` | A session only: it lists the Controller's request features | None |
 
 Every operation that reaches the HPC Platform (a Slurm submission on the
 Controller's legacy path, a status query, a cancellation) also needs the
@@ -119,6 +120,7 @@ SERVICE_RPC_ACTIONS = {
     "CancelExecution": "run.cancel",
     "ExecuteDistributed": "run.submit",
     "SubmitDistributed": "run.submit",
+    "GetCapabilities": "run.read",
 }
 """The audit event recorded when a service principal calls each RPC."""
 
