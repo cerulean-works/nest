@@ -1196,8 +1196,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
 
         mode = self.executor or load_executor()
         logger.info(
-            "Execution received rpc=%s executor=%s gpu=%s cpu=%s nodes=%s time=%s "
-            "payload_bytes=%s",
+            "Execution received rpc=%s executor=%s gpu=%s cpu=%s nodes=%s time=%s payload_bytes=%s",
             rpc,
             mode,
             request.gpu,
