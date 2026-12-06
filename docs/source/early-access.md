@@ -34,8 +34,9 @@ whose worker scripts match `ce6d195`. So the Release Controller is now newer tha
 this pinned SDK. That establishes what is deployed, not that a newer SDK works with
 it: no signed-in run of a newer SDK against Release has been recorded, and the
 maintainer has not approved a new pin. Until both happen the Quickstart keeps
-this commit, which still has the blocking `.remote()` call it uses. The pin changes only when the operator announces a new compatible
-commit.
+this commit, which still has the blocking `.remote()` call it uses. The pin
+changes only after the maintainer approves a new compatible commit and the
+operator announces it.
 
 **Why a commit and not a tag.** The planned pre-release tag `v0.1.0a5` is not
 published yet, so its tag does not exist. The development build `@main`

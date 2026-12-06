@@ -366,9 +366,10 @@ class ReleaseGateTests(unittest.TestCase):
                 self.assertIn("ad64942", text)
                 self.assertNotIn("No newer evidence", text)
                 self.assertNotIn("no sanitized record yet", text)
-        self.assertIn(
-            "approv", section((DOCS / "early-access.md").read_text(), "## What is available today")
-        )
+        status = section((DOCS / "early-access.md").read_text(), "## What is available today")
+        # Review of #153 (P3): the maintainer approves a pin; the operator announces it.
+        self.assertIn("maintainer approves a new compatible commit", status)
+        self.assertNotIn("changes only when the operator announces", status)
 
     def test_draft_notes_do_not_exclude_h09_from_the_release(self):
         notes = self.notes()
