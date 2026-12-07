@@ -1,6 +1,4 @@
-
-
-# Nest
+<p align="center"><img src=".github/assets/banner.png" alt="Nest" width="100%"></p>
 
 [![Release](https://img.shields.io/github/v/release/cerulean-works/nest?include_prereleases&label=release)](https://github.com/cerulean-works/nest/releases)
 ![Python](https://img.shields.io/badge/python-3.14%2B-blue)
