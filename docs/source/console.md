@@ -33,13 +33,15 @@ The sidebar lists Home, Invitations (with the number pending) and Connect, then
 your Projects. The Project you are viewing opens in place with its pages. Platform
 administrators also see a **+** (*New project*) on the Projects heading, shown on
 hover or keyboard focus, and always on touch screens and in the phone menu, and a
-*Platform* section. **Cmd+K** (Ctrl+K elsewhere), or
+*Platform* section. **Cmd+K** on a Mac (Ctrl+K elsewhere), or
 *Search* at the top of the sidebar, opens a command menu that finds any page, any
 of your Projects and the theme by name; for a platform administrator it also offers
 *New project* and searches every Project and every person on the server as you
 type. In lists, **j**
 and **k** (then the arrow keys) move through the rows, **Enter** opens one and
-**Escape** lets go. **[** hides and shows the sidebar.
+**Escape** lets go. **[** hides and shows the sidebar. **G** then a letter jumps to
+a page (**G H** Home, **G I** Invitations, **G C** Connect, **G P** your Projects),
+and **?** lists every shortcut.
 
 Names several of your Projects share are told apart by the start of their ID
 (`Shared lab (3f0c1a2b)`), never by guessing. There is no global "current Project":
