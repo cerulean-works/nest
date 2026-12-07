@@ -2101,6 +2101,7 @@ def build_backend(config: ControllerConfig) -> SlurmBackend | None:
             partition=profile.partition,
             time=profile.time,
             shape=profile.shape,
+            platform_id=profile.id,
             work_root=f"{workdir.rstrip('/')}/jobs" if workdir else None,
             worker_workdir=workdir,
             ssh_timeout=config.ssh_timeout,
