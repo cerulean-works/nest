@@ -24,6 +24,10 @@ session, identity subject, host, port, host key or HPC credential is returned.
 | `POST` | `/api/admin/projects/<id>/accounts/link`, `/unlink` | Slurm account link |
 | `GET` | `/api/admin/platforms` | The Platform catalog |
 | `GET` | `/api/admin/platforms/<platform>/accounts` | A Platform's Slurm accounts |
+| `GET` | `/api/admin/limits` | Every Platform's limit ceilings and the Projects with limits of their own |
+| `POST` | `/api/admin/platforms/<platform>/ceilings` | Set or clear a ceiling: `{"limit", "value" (null clears), "expected_version", "reason"}` |
+| `GET` | `/api/admin/projects/<id>/limits` | A Project's usage limits, ceilings and current use |
+| `POST` | `/api/admin/projects/<id>/limits` | Override or clear a Project's limit: `{"platform", "limit", "value" (null clears), "expected_version", "reason"}` |
 | `GET` | `/api/admin/provider-approvals?provider&project_id&status&limit&after` | Provider approvals |
 | `POST` | `/api/admin/provider-approvals/approve`, `/revoke` | Provider approval |
 | `GET` | `/api/admin/provider-policy` | Where this Controller takes Provider approvals from |
@@ -96,10 +100,12 @@ from ..authz.email_test import (
     TestEmail,
     settings_json,
 )
+from ..authz.limits import AdminLimitsView, ProjectLimitsView
 from ..config import ADMIN_API_PATH
 from ..db.accounts import ProjectAccountLink, SlurmAccount
 from ..db.approvals import ProviderApproval
 from ..db.bootstrap import AuditEvent
+from ..db.limits import LIMIT_NAMES, PlatformCeiling, ProjectLimit, UsageTotals, max_value
 from ..db.platforms import Platform
 from ..db.projects import Project
 
@@ -123,8 +129,11 @@ ADMIN_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("projects", "{id}", "platforms", "revoke"): ("POST",),
     ("projects", "{id}", "accounts", "link"): ("POST",),
     ("projects", "{id}", "accounts", "unlink"): ("POST",),
+    ("projects", "{id}", "limits"): ("GET", "POST"),
     ("platforms",): ("GET",),
     ("platforms", "{ref}", "accounts"): ("GET",),
+    ("platforms", "{ref}", "ceilings"): ("POST",),
+    ("limits",): ("GET",),
     ("provider-approvals",): ("GET",),
     ("provider-approvals", "approve"): ("POST",),
     ("provider-approvals", "revoke"): ("POST",),
@@ -346,6 +355,92 @@ def access_json(access: ProjectAccess) -> dict[str, object]:
     }
 
 
+def _usage_json(usage: UsageTotals) -> dict[str, int]:
+    return {"active": usage.active, "cpu": usage.cpu, "gpu": usage.gpu}
+
+
+def project_limit_json(limit: ProjectLimit, names: dict[UUID, str]) -> dict[str, object]:
+    by = limit.updated_by_user_id
+    return {
+        "platform_id": _id(limit.platform_id),
+        "limit": limit.name,
+        "value": limit.value,
+        "version": limit.version,
+        # Set by a platform administrator's override: read-only for the Project.
+        "locked": limit.locked,
+        "updated_by": {"id": str(by), "display_name": names.get(by)} if by else None,
+        "updated_at": _iso(limit.updated_at),
+    }
+
+
+def ceiling_json(ceiling: PlatformCeiling) -> dict[str, object]:
+    return {
+        "platform_id": str(ceiling.platform_id),
+        "limit": ceiling.name,
+        "value": ceiling.value,
+        "version": ceiling.version,
+        "updated_at": _iso(ceiling.updated_at),
+    }
+
+
+def limits_view_json(view: ProjectLimitsView) -> dict[str, object]:
+    """A Project's *Usage limits* answer (F02c), the same for members and administrators."""
+    return {
+        "project_id": str(view.project_id),
+        "role": view.role,
+        "can_edit": view.can_edit,
+        "limit_names": list(LIMIT_NAMES),
+        "max_values": {name: max_value(name) for name in LIMIT_NAMES},
+        "admission_policy": view.policy,
+        "platforms": [
+            {
+                "id": str(p.id),
+                "slug": p.slug,
+                "display_name": p.display_name,
+                "granted": p.granted,
+            }
+            for p in view.platforms
+        ],
+        "limits": [project_limit_json(limit, view.names) for limit in view.limits],
+        "ceilings": [ceiling_json(c) for c in view.ceilings],
+        "deployment": view.deployment,
+        "usage": {
+            "total": _usage_json(view.usage),
+            "platforms": {str(k): _usage_json(v) for k, v in view.usage_by_platform.items()},
+        },
+    }
+
+
+def admin_limits_json(view: AdminLimitsView) -> dict[str, object]:
+    return {
+        "limit_names": list(LIMIT_NAMES),
+        "max_values": {name: max_value(name) for name in LIMIT_NAMES},
+        "admission_policy": view.policy,
+        "platforms": [platform_json(p) for p in view.platforms],
+        "ceilings": [ceiling_json(c) for c in view.ceilings],
+        "deployment": view.deployment,
+        "projects": [
+            {
+                "id": str(row["project_id"]),
+                "name": row["name"],
+                "limits": int(row["limits"]),
+                "updated_at": _iso(row["updated_at"]),
+            }
+            for row in view.projects
+        ],
+    }
+
+
+def _limit_change(body: dict) -> tuple[str, object, int]:
+    """`limit`, `value` (null clears) and `expected_version` of an administrator's change."""
+    if "value" not in body:
+        raise TypeError("value must be given, or null to clear")
+    expected = body.get("expected_version")
+    if isinstance(expected, bool) or not isinstance(expected, int):
+        raise TypeError("expected_version must be the version read, 0 when none was set")
+    return _text(body, "limit"), body["value"], expected
+
+
 def _readiness(handler: _Handler, who: Principal, project_id: UUID) -> tuple[str, ...] | None:
     """The Controller's own answer, `None` where this listener can't ask it."""
     access = handler.app.eligibility
@@ -522,6 +617,41 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
             reason=_optional_text(body, "reason"),
         )
         handler._json(HTTPStatus.OK, {"changed": True})
+    elif route == ("limits",):
+        handler._json(HTTPStatus.OK, admin_limits_json(handler.app.limits.admin_view(who)))
+    elif route == ("projects", "{id}", "limits") and method == "GET":
+        view = handler.app.limits.admin_project_view(who, parts[1])
+        handler._json(HTTPStatus.OK, limits_view_json(view))
+    elif route == ("projects", "{id}", "limits"):
+        if "platform" not in body:
+            raise TypeError("platform must be given: a Platform ID or slug, or null for all")
+        platform = body["platform"]
+        if platform is not None and not isinstance(platform, str):
+            raise TypeError("platform must be a string or null")
+        name, value, expected = _limit_change(body)
+        change = handler.app.limits.override_project_limit(
+            who,
+            parts[1],
+            platform,
+            name,
+            value,
+            expected_version=expected,
+            reason=_optional_text(body, "reason"),
+        )
+        view = handler.app.limits.admin_project_view(who, parts[1])
+        handler._json(HTTPStatus.OK, {"changed": change.changed, **limits_view_json(view)})
+    elif route == ("platforms", "{ref}", "ceilings"):
+        name, value, expected = _limit_change(body)
+        change = handler.app.limits.set_ceiling(
+            who,
+            parts[1],
+            name,
+            value,
+            expected_version=expected,
+            reason=_optional_text(body, "reason"),
+        )
+        answer = admin_limits_json(handler.app.limits.admin_view(who))
+        handler._json(HTTPStatus.OK, {"changed": change.changed, **answer})
     elif route == ("platforms",):
         platforms = service.list_platforms(who)
         handler._json(HTTPStatus.OK, {"platforms": [platform_json(p) for p in platforms]})
