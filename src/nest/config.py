@@ -62,6 +62,7 @@ from types import MappingProxyType
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 from uuid import UUID
 
+from . import interconnect
 from ._logging import LOG_LEVELS, parse_log_level
 from .runtime_files import (
     RuntimeFileError,
@@ -660,6 +661,13 @@ class JobShapePolicy:
             as the account's QoS `MaxTRESPA` cap. A larger request is refused.
         max_nodes (`int | None`): `<prefix>MAX_NODES`: nodes in the partition. A
             request for more is refused.
+        interconnect_preflight (`str`): `<prefix>INTERCONNECT_PREFLIGHT`: `warn`
+            (default) checks each node's high-speed network stack before a GPU
+            distributed call's ranks start and records the result; `fail` also
+            refuses to start the ranks unless it passes; `off` skips the check. See
+            [`interconnect`].
+        interconnect_preflight_timeout (`int`): `<prefix>INTERCONNECT_PREFLIGHT_TIMEOUT`:
+            seconds the per-node checks may take together (1 to 600, default 60).
     """
 
     cpus_per_node: int | None = None
@@ -667,14 +675,18 @@ class JobShapePolicy:
     distributed_cpus: int = DEFAULT_DISTRIBUTED_CPUS
     max_gpus: int | None = None
     max_nodes: int | None = None
+    interconnect_preflight: str = interconnect.DEFAULT_MODE
+    interconnect_preflight_timeout: int = interconnect.DEFAULT_TIMEOUT
 
-    def summary(self) -> dict[str, int | None]:
+    def summary(self) -> dict[str, int | str | None]:
         return {
             "cpus_per_node": self.cpus_per_node,
             "memory_per_gpu_mb": self.memory_per_gpu_mb,
             "distributed_cpus": self.distributed_cpus,
             "max_gpus": self.max_gpus,
             "max_nodes": self.max_nodes,
+            "interconnect_preflight": self.interconnect_preflight,
+            "interconnect_preflight_timeout": self.interconnect_preflight_timeout,
         }
 
 
@@ -1225,6 +1237,43 @@ def slurm_time_seconds(value: str) -> int | None:
     return ((days * 24 + hours) * 60 + minutes) * 60 + seconds
 
 
+CALL_TIME_MAX_LENGTH = 32
+"""Longest per-call time string a Controller accepts (`ExecuteRequest.time`)."""
+
+
+def check_call_time(value: str) -> str:
+    """
+    Validates the Slurm time limit asked for one function call (`@nest.remote(time=...)`,
+    `ExecuteRequest.time`) and returns it unchanged.
+
+    It must be a bounded, positive Slurm `--time` value in ASCII digits, such as
+    `120` (minutes), `2:00:00` or `1-00:00:00`. `0`, `UNLIMITED` and `INFINITE`
+    mean no limit in Slurm and are refused: a call always runs bounded.
+
+    Raises:
+        `ValueError`: If it is not such a value.
+    """
+    if (
+        not value
+        or len(value) > CALL_TIME_MAX_LENGTH
+        or not value.isascii()
+        or value != value.strip()
+    ):
+        raise ValueError(
+            f"time must be a Slurm time limit such as '2:00:00', '120' (minutes) or "
+            f"'1-00:00:00', got {value!r}"
+        )
+    seconds = slurm_time_seconds(value)
+    if seconds is None:
+        raise ValueError(
+            f"time must be a Slurm time limit such as '2:00:00', '120' (minutes) or "
+            f"'1-00:00:00', got {value!r}; UNLIMITED is not accepted"
+        )
+    if seconds <= 0:
+        raise ValueError("time must be positive; 0 (no time limit) is not accepted")
+    return value
+
+
 Network = IPv4Network | IPv6Network
 
 
@@ -1650,11 +1699,13 @@ class _Reader:
         self.fail(f"{name} must be true or false, got {raw!r}")
         return default
 
-    def choice(self, name: str, options: tuple[str, ...], default: str, *, upper=False) -> str:
+    def choice(
+        self, name: str, options: tuple[str, ...], default: str, *, upper=False, lower=False
+    ) -> str:
         raw = self.get(name)
         if raw is None:
             return default
-        value = raw.upper() if upper else raw
+        value = raw.upper() if upper else raw.lower() if lower else raw
         if value not in options:
             self.fail(f"{name} must be one of {', '.join(options)}, got {raw!r}")
             return default
@@ -1949,12 +2000,31 @@ def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
             f"{prefix}DISTRIBUTED_CPUS ({distributed}) exceeds {prefix}CPUS_PER_NODE "
             f"({cpus_per_node})"
         )
+    preflight = reader.choice(
+        prefix + "INTERCONNECT_PREFLIGHT",
+        interconnect.MODES,
+        interconnect.DEFAULT_MODE,
+        lower=True,
+    )
+    preflight_timeout = interconnect.DEFAULT_TIMEOUT
+    if reader.get(prefix + "INTERCONNECT_PREFLIGHT_TIMEOUT") is not None:
+        preflight_timeout = _bounded(
+            reader, prefix + "INTERCONNECT_PREFLIGHT_TIMEOUT", interconnect.DEFAULT_TIMEOUT
+        )
+        if preflight_timeout > interconnect.MAX_TIMEOUT:
+            reader.fail(
+                f"{prefix}INTERCONNECT_PREFLIGHT_TIMEOUT must be at most "
+                f"{interconnect.MAX_TIMEOUT} seconds, got {preflight_timeout}"
+            )
+            preflight_timeout = interconnect.DEFAULT_TIMEOUT
     return JobShapePolicy(
         cpus_per_node=cpus_per_node,
         memory_per_gpu_mb=memory_mb,
         distributed_cpus=distributed,
         max_gpus=optional("MAX_GPUS"),
         max_nodes=optional("MAX_NODES"),
+        interconnect_preflight=preflight,
+        interconnect_preflight_timeout=preflight_timeout,
     )
 
 
