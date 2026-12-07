@@ -44,6 +44,10 @@ A job pending for a reason it cannot outwait for `blocked_timeout` seconds raise
 
 [[autodoc]] backends.slurm.SlurmAccounting
 
+[[autodoc]] backends.slurm.LogWindow
+
+[[autodoc]] backends.slurm.parse_exit_code
+
 [[autodoc]] backends.slurm.classify_pending_reason
 
 [[autodoc]] backends.slurm.new_execution_id
