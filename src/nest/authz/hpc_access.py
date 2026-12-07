@@ -21,7 +21,9 @@ refused, even when the Controller has its own Mode A credentials configured.
 For `user_owned`, the caller must be a human Nest User (a browser or CLI
 session) with a **verified** HPC account binding on the Platform. A claimed
 username, a successful SSH relay or a client-reported `whoami` is not evidence
-of ownership. Service principals (B09) never have a user-owned binding.
+of ownership. Service principals (B09) never have a user-owned binding: a
+service principal's job (D10) runs only as `controller_owned`, when the policies
+permit it, and is refused otherwise, whatever it asks for.
 
 The decision pins the authority and both policy versions; the registry re-checks
 them, and the binding, in the transaction that records the attempt.
@@ -49,6 +51,7 @@ from ..db.hpc_access import (
 )
 from .accounts import HPCIdentity
 from .policy import Principal
+from .workload import ServiceCaller, actor_fields
 
 logger = get_logger("nest.authz.hpc_access")
 
@@ -158,7 +161,7 @@ class AuthorityResolver:
 
     def resolve(
         self,
-        principal: Principal,
+        principal: Principal | ServiceCaller,
         project_id: UUID | str,
         platform_id: UUID | str,
         requested: str | None = None,
@@ -166,20 +169,27 @@ class AuthorityResolver:
         """
         The execution authority of the caller's job in `project_id` on the
         Platform. The caller must already be authorized for the Project and
-        Platform (`run.submit`, the Platform grant).
+        Platform (`run.submit`, the Platform grant). A service principal gets
+        `controller_owned` or nothing.
 
         Raises:
             [`authz.AuthorityRefusedError`]: If no authority may be used.
         """
         pid = as_uuid(project_id, "project_id")
         platform = as_uuid(platform_id, "platform_id")
+        actor = actor_fields(principal)
+        who = (
+            f"service_principal_id={principal.service_principal_id}"
+            if isinstance(principal, ServiceCaller)
+            else f"user_id={principal.user_id}"
+        )
         try:
             decision = self._resolve(principal, pid, platform, requested)
         except AuthorityRefusedError as exc:
             logger.warning(
-                "Execution authority refused user_id=%s project_id=%s platform_id=%s "
+                "Execution authority refused %s project_id=%s platform_id=%s "
                 "requested=%s reason=%s",
-                principal.user_id,
+                who,
                 pid,
                 platform,
                 requested or "-",
@@ -188,8 +198,8 @@ class AuthorityResolver:
             self.audit.record(
                 "execution.authority",
                 "denied",
-                actor_user_id=principal.user_id,
-                session_id=principal.session_id,
+                actor_user_id=actor["actor_user_id"],
+                session_id=actor["session_id"],
                 project_id=pid,
                 resource_type="platform",
                 resource_id=str(platform),
@@ -197,14 +207,14 @@ class AuthorityResolver:
                 details={
                     "requested": (requested or "")[:40] or None,
                     "authority": exc.authority,
-                    "session_kind": principal.session_kind,
+                    "session_kind": getattr(principal, "session_kind", "service"),
+                    **actor["details"],
                 },
             )
             raise
         logger.info(
-            "Execution authority resolved user_id=%s project_id=%s platform_id=%s "
-            "authority=%s origin=%s",
-            principal.user_id,
+            "Execution authority resolved %s project_id=%s platform_id=%s authority=%s origin=%s",
+            who,
             pid,
             platform,
             decision.authority,
@@ -213,13 +223,27 @@ class AuthorityResolver:
         return decision
 
     def _resolve(
-        self, principal: Principal, project_id: UUID, platform_id: UUID, requested: str | None
+        self,
+        principal: Principal | ServiceCaller,
+        project_id: UUID,
+        platform_id: UUID,
+        requested: str | None,
     ) -> AuthorityDecision:
         if requested is not None and requested not in EXECUTION_AUTHORITIES:
             raise AuthorityRefusedError(
                 "invalid_authority",
                 "The execution authority must be one of " + ", ".join(EXECUTION_AUTHORITIES),
             )
+        if isinstance(principal, ServiceCaller):
+            if requested not in (None, "controller_owned"):
+                raise AuthorityRefusedError(
+                    "authority_not_permitted",
+                    "A service principal runs only as controller_owned (Mode A); no other "
+                    "authority is used instead",
+                    requested,
+                )
+            # Never the policy default: a principal has no user-owned binding.
+            requested = "controller_owned"
         policy = self.store.effective_policy(project_id, platform_id)
         permitted = tuple(a for a in policy.authorities if a in self.deployment)
         if requested is not None:
@@ -244,8 +268,13 @@ class AuthorityResolver:
             binding = self._verified_binding(principal, platform_id)
         return AuthorityDecision(authority, origin, permitted, policy, binding)
 
-    def _verified_binding(self, principal: Principal, platform_id: UUID) -> HPCBinding:
-        if principal.session_kind not in HUMAN_SESSION_KINDS:
+    def _verified_binding(
+        self, principal: Principal | ServiceCaller, platform_id: UUID
+    ) -> HPCBinding:
+        if (
+            isinstance(principal, ServiceCaller)
+            or principal.session_kind not in HUMAN_SESSION_KINDS
+        ):
             raise AuthorityRefusedError(
                 "hpc_binding_not_allowed",
                 "Only a signed-in Nest User can run under their own HPC account",
