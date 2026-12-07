@@ -1249,7 +1249,11 @@ def reconcile_jobs(plan: dict, results: Path, records: list) -> dict:
                 int(text) if text.isdigit() and int(text) < len(plan["jobs"]) else None
             )
     for record in records:
-        indexes.setdefault(record["layout"].get("job_id"), set()).add(record.get("job_index"))
+        # A record's index counts only if it names a planned job; anything else
+        # (out of range, not an integer) leaves its job ID unindexed.
+        index = record.get("job_index")
+        planned = type(index) is int and 0 <= index < len(plan["jobs"])
+        indexes.setdefault(record["layout"].get("job_id"), set()).add(index if planned else None)
     observed: dict[str, list] = {}
     unindexed, conflicting = [], []
     for job, found in sorted(indexes.items(), key=lambda item: (item[0] is None, item[0])):

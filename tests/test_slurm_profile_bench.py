@@ -624,6 +624,34 @@ def test_report_flags_a_job_index_run_twice_or_unindexed(tmp_path):
     assert reconciliation["missing_job_indexes"] == [1]
 
 
+@pytest.mark.parametrize("bad_index", [5, -1, "1", True])
+def test_report_flags_a_record_index_outside_the_plan(tmp_path, bad_index):
+    """A job whose records name no planned index is not pooled as complete evidence."""
+    plan = two_job_plan()
+    for job, index in ((7, 0), (8, 1), (9, bad_index)):
+        for variant in ("native", "faster"):
+            write_records(plan, tmp_path, variant, 100.0, rounds=(0,), job=job, job_index=index)
+    report = bench.build_report(plan, tmp_path)
+    reconciliation = report["reconciliation"]
+    assert reconciliation["unindexed_job_ids"] == [9]
+    assert reconciliation["observed"] == {"0": [7], "1": [8]}
+    assert reconciliation["complete"] is False
+    assert report["variants"]["faster"]["status"] == "unreconciled"
+    assert report["variants"]["faster"]["summary"] == "not-comparable"
+
+
+def test_report_flags_a_job_whose_marker_and_records_disagree(tmp_path):
+    plan = two_job_plan()
+    for job, index in ((7, 0), (8, 1)):
+        for variant in ("native", "faster"):
+            write_records(plan, tmp_path, variant, 100.0, rounds=(0,), job=job, job_index=index)
+    (tmp_path / "8").mkdir(exist_ok=True)
+    (tmp_path / "8" / "job-index").write_text("0\n")
+    reconciliation = bench.build_report(plan, tmp_path)["reconciliation"]
+    assert reconciliation["conflicting_job_ids"] == [8]
+    assert reconciliation["complete"] is False
+
+
 def test_report_reads_the_job_index_of_a_job_without_records(tmp_path):
     plan = two_job_plan()
     for job, index in ((7, 0), (8, 1)):
