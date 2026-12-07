@@ -301,6 +301,55 @@ class SlurmAccounting:
     alloc_tres: str | None = None
 
 
+FINAL_JOB_STATES = frozenset({*_FAILED_STATES, "COMPLETED", "TIMEOUT"})
+"""Slurm states after which a job's `ExitCode` no longer changes."""
+
+_EXIT_CODE = re.compile(r"([0-9]{1,3}):([0-9]{1,3})")
+
+
+def parse_exit_code(value: str | None) -> tuple[int, int] | None:
+    """
+    Parses Slurm's `ExitCode` (`<exit status>:<signal>`, as `sacct` reports it).
+
+    Args:
+        value (`str`, *optional*): The field, such as `"0:0"`, `"1:0"` or `"0:9"`.
+
+    Returns:
+        `tuple[int, int] | None`: `(exit status, signal)`, each 0 to 255, or `None`
+            for anything else (unset, malformed or out of range); never a guess.
+    """
+    match = _EXIT_CODE.fullmatch((value or "").strip())
+    if match is None:
+        return None
+    status, signal = int(match.group(1)), int(match.group(2))
+    if status > 255 or signal > 255:
+        return None
+    return status, signal
+
+
+@dataclass(frozen=True)
+class LogWindow:
+    """
+    A part of a job's Slurm output file, from
+    [`backends.slurm.SlurmBackend.read_log_window`].
+
+    Attributes:
+        data (`bytes`): The bytes read, as the job wrote them.
+        offset (`int`): Where `data` starts in the file.
+        size (`int`): The file's size when it was read. Smaller than `offset` only
+            when the read started past the end, such as after the file was replaced.
+    """
+
+    data: bytes
+    offset: int
+    size: int
+
+    @property
+    def next_offset(self) -> int:
+        """Where the next read continues: `offset + len(data)`."""
+        return self.offset + len(self.data)
+
+
 def _pending_detail(info: SlurmJobInfo) -> str:
     """Returns a message fragment naming a pending job's reason, context, and fix."""
     if info.state != "PENDING" or not info.reason:
@@ -1075,6 +1124,78 @@ class SlurmBackend:
         if not output.startswith(marker):
             return None
         return output[len(marker) :]
+
+    MAX_LOG_BYTES = 1024 * 1024
+    """Most bytes [`backends.slurm.SlurmBackend.read_log_window`] returns at once."""
+
+    _LOG_HEADER = re.compile(rb"nest-log ([0-9]{1,19}) ([0-9]{1,19})\n")
+
+    @operation(logger, "Slurm read_log_window")
+    def read_log_window(
+        self, job_id: int, *, offset: int | None = None, limit: int = DEFAULT_LOG_BYTES
+    ) -> LogWindow | None:
+        """
+        Reads a bounded part of a worker job's Slurm output file. Read-only.
+
+        The path is fixed by this backend: `<worker_workdir>/worker-<job_id>.out`,
+        the worker script's `#SBATCH --output`, from an integer job ID. Nothing a
+        client sends becomes part of it. A path that is not a regular file, or is a
+        symbolic link, is reported as no log and never followed. All of a
+        distributed call's ranks write to this one file.
+
+        Args:
+            job_id (`int`): Slurm job ID of a worker job.
+            offset (`int`, *optional*): Where to start reading. `None` reads the
+                last `limit` bytes.
+            limit (`int`, *optional*): Most bytes returned, 1 to
+                [`backends.slurm.SlurmBackend.MAX_LOG_BYTES`].
+
+        Returns:
+            [`backends.slurm.LogWindow`] or `None`: The bytes read and where they
+                lie in the file, or `None` when the file does not exist (yet, or any
+                more). An `offset` at or past the end returns no bytes.
+
+        Raises:
+            `ValueError`: If an argument is invalid or `worker_workdir` is missing.
+            [`errors.SessionUnavailableError`]: If the transport cannot read now.
+            [`errors.InfrastructureError`]: If the remote read fails or answers
+                something other than a log window.
+        """
+        if type(job_id) is not int or job_id < 1:
+            raise ValueError("job_id must be a positive integer")
+        if offset is not None and (type(offset) is not int or offset < 0):
+            raise ValueError("offset must be a non-negative integer")
+        if type(limit) is not int or not 1 <= limit <= self.MAX_LOG_BYTES:
+            raise ValueError(f"limit must be between 1 and {self.MAX_LOG_BYTES}")
+        if not self.config.worker_workdir:
+            raise ValueError("worker_workdir is not configured")
+        self._require_session(Operation.LOGS, job_id)
+        path = shlex.quote(f"{self.config.worker_workdir.rstrip('/')}/worker-{job_id}.out")
+        start = str(offset) if offset is not None else f"$(( s > {limit} ? s - {limit} : 0 ))"
+        command = (
+            f"test -f {path} && test ! -h {path} || exit 0; "
+            f"s=$(wc -c < {path}) || exit 1; s=$((s)); st={start}; "
+            'printf \'nest-log %s %s\\n\' "$s" "$st"; '
+            f'if [ "$st" -lt "$s" ]; then tail -c +$((st + 1)) {path} | head -c {limit}; fi'
+        )
+        try:
+            output = self._ssh_bounded(command, limit + 64)
+        except InfrastructureError as exc:
+            exc.job_id = job_id
+            raise
+        if not output:
+            return None
+        header = self._LOG_HEADER.match(output)
+        if header is None:
+            raise InfrastructureError(
+                "The login node answered something other than a log window", job_id=job_id
+            )
+        size, begin = int(header.group(1)), int(header.group(2))
+        data = output[header.end() :][:limit]
+        # A file that grew between measuring and reading is at least that long.
+        if data:
+            size = max(size, begin + len(data))
+        return LogWindow(data=data, offset=begin, size=size)
 
     _ACCOUNTING_FIELDS: ClassVar[tuple[str, ...]] = (
         "JobID",

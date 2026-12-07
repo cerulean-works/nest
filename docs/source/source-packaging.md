@@ -146,7 +146,8 @@ submission's audit details.
 4. The worker puts the project on `sys.path` before it unpickles the call, in
    the Nest runtime and in a [project environment](project-dependencies) alike.
 
-A local Controller (`NEST_EXECUTOR=local`, loopback only) does not use the
+A local Controller (`NEST_EXECUTOR=local`, loopback by default; see
+`NEST_CONTROLLER_LOCAL_EXECUTION`) does not use the
 archive: it verifies it, logs a warning, and runs the call with the modules its
 own Python environment imports, as it ignores dependency files. Start it from the
 same checkout as the caller, or pass `source=False` to make that explicit.
