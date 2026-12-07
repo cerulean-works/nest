@@ -118,12 +118,14 @@ and the worker script:
 
 1. syncs the project's environment **once**, in the batch step, before any rank
    starts (the shared filesystem holds one copy; ranks never run `uv sync`);
-2. starts every rank with
+2. for a GPU call on more than one node, runs the
+   [interconnect preflight](#interconnect-preflight), one task per node;
+3. starts every rank with
    `srun --kill-on-bad-exit=1 --ntasks-per-node=G --cpus-per-task=C`, each in its
    own `apptainer exec --cleanenv --nv` with the variables above passed
    explicitly with `--env` (`--cleanenv` would otherwise drop them);
-3. gives each rank its own output directory, `jobs/<job>/ranks/<rank>/`;
-4. merges the ranks' outcomes into the job's single result, as described above.
+4. gives each rank its own output directory, `jobs/<job>/ranks/<rank>/`;
+5. merges the ranks' outcomes into the job's single result, as described above.
 
 `cpu=0` uses the Platform's `NEST_SLURM_DISTRIBUTED_CPUS` per rank (1 when
 unset), `gpu=0` runs one CPU-only rank per node. Nest never asks for
@@ -138,8 +140,10 @@ on each node. Things that differ from a single-node call:
   and MPI also need the user-space verbs libraries in the image. The HPC runtime
   image carries `rdma-core`, `libibverbs1` and `ibverbs-providers` (see
   [Build and roll out the HPC runtime image](runtime-image)). With an older image,
-  NCCL silently falls back to TCP sockets: correct, but slow. Check the log of
-  rank 0 with `NCCL_DEBUG=INFO`: `NET/IB` means InfiniBand, `NET/Socket` means TCP.
+  NCCL silently falls back to TCP sockets: correct, but slow. The
+  [interconnect preflight](#interconnect-preflight) reports this as `WARN`. To see
+  what NCCL actually chose, check the log of rank 0 with `NCCL_DEBUG=INFO`:
+  `NET/IB` means InfiniBand, `NET/Socket` means TCP.
 - **NCCL settings.** Nest sets no `NCCL_*` variable. Set the ones your site needs
   in your function before the process group starts, for example
   `os.environ.setdefault("NCCL_IB_HCA", "mlx5_0,mlx5_3,...")`. On NCHC Nano4's
@@ -156,6 +160,68 @@ on each node. Things that differ from a single-node call:
   call (see below).
 - **Architecture.** Every node must run the image's architecture. The runtime
   image is x86_64; Arm nodes such as NVIDIA GB200 are not supported.
+
+## Interconnect preflight
+
+After Slurm allocates the nodes and before any rank starts, the worker runs a
+lightweight check on every node of a multi-node GPU call (one `srun` task per node,
+inside the same image and `--cleanenv` environment as the ranks). A single-node
+call is not checked: its ranks talk over NVLink, PCIe or shared memory, never the
+inter-node fabric, so `fail` never refuses it. The check reads, and never sends
+traffic:
+
+- the RDMA devices in `/dev/infiniband`;
+- each HCA in `/sys/class/infiniband`, with its ports' state, link layer
+  (`InfiniBand`, or `Ethernet` for RoCE) and rate;
+- whether the image's `libibverbs.so.1` loads and which devices it lists;
+- the network interfaces in `/sys/class/net` (what `ip -br link` shows);
+- the node's NVIDIA GPU count, as a topology hint;
+- the `NCCL_*` variables the ranks will see. The batch step also logs the names
+  of `NCCL_*` variables set on the host, which `--cleanenv` does not pass in;
+- which communication libraries the image provides and their versions:
+  `libibverbs.so.1` (the file the loader resolved, which names its version, and
+  the verbs providers beside it), `libnccl.so.2` (with `ncclGetVersion`, which
+  needs no GPU), `libucp.so.0` (UCX) and `libmpi.so.40` (Open MPI). These are the
+  libraries on the image's library path; an NCCL that the user's environment
+  bundles, such as PyTorch's `nvidia-nccl` wheel, is not inspected;
+- when each node's check started and finished.
+
+Each node, and the call (its worst node), gets one of:
+
+| Result | Meaning |
+| --- | --- |
+| `PASS` | HCAs are visible, the verbs library loads and lists them, and at least one port is active. The stack NCCL needs for RDMA is present; whether NCCL uses it is not checked. |
+| `WARN` | HCAs are visible but the stack is incomplete, for example the image lacks `libibverbs` or its provider, there is no `uverbs` device, or no port is active. NCCL would likely fall back to TCP sockets. Like every result, this is a static capability check, not the transport the application actually uses. |
+| `UNSUPPORTED` | No RDMA device is visible in the container. |
+| `INCONCLUSIVE` | The check could not finish: a node did not report within the time limit, or a port state was unreadable. |
+| `SKIPPED` | Not checked: a single-process call, a single-node call, a CPU-only distributed call (`gpu=0`), or the Platform set `off`. |
+
+The result is logged in the job's output (`Interconnect preflight status=...`,
+plus one `Interconnect node=...` line per node) and written to
+`interconnect.json` in the attempt's artifact directory, next to `output.pkl`.
+Besides the per-node reports, the file records the Platform ID, the Slurm job ID,
+the runtime image's path and SHA-256 (reusing the hash the worker already computes
+for a project environment), and when the preflight started and finished (UTC,
+ISO 8601). A `SKIPPED` record has the Slurm job ID, when it was written and, for a
+distributed call, the Platform ID. The file does not change the outcome record or
+the database schema.
+
+In `warn` mode the preflight never stops a call: if the summary step itself fails,
+the job log says so and the ranks start anyway. In `fail` mode such a failure fails
+the job before any rank starts.
+
+The operator chooses the policy with `NEST_SLURM_INTERCONNECT_PREFLIGHT` (or
+`NEST_PLATFORM_<ID>_INTERCONNECT_PREFLIGHT`): `warn` by default, `fail` to refuse
+a call that does not pass, or `off`; see
+[Interconnect preflight settings](configuration#interconnect-preflight). A refused
+call fails like a GPU check failure: Slurm reports the job `COMPLETED`, no rank
+started, and the caller gets a `RemoteExecutionError` whose `remote_type` is
+`nest.interconnect.InterconnectPreflightError`, recorded as a
+`remote_application_error` naming that type.
+
+On the deployed image of 2026-12-05, which lacked `libibverbs`, a Nano4 node would
+report `WARN`: eight InfiniBand HCAs and two RoCE ports visible, verbs library
+missing.
 
 ## Limits and refusals
 
@@ -186,6 +252,9 @@ Other refusals:
 - `nodes` against a deployed worker script older than protocol 3:
   `WorkerProtocolError`, before anything is staged. Update `scripts/worker.sbatch`
   in the Platform's `project/` checkout.
+- A multi-node GPU call when the Platform sets `INTERCONNECT_PREFLIGHT=fail` but
+  the deployed worker script does not run the preflight: `WorkerProtocolError`,
+  before anything is staged.
 - `nodes=0` or a negative count: `ValueError` in the decorator.
 - `nodes` against a Controller older than this release, or one whose
   `GetCapabilities` does not list `distributed`: `DistributedUnsupportedError` in
@@ -209,6 +278,7 @@ A distributed call reserves its whole allocation: `nodes × gpu` GPUs and
 - `MASTER_ADDR` is the first node's host name as Slurm lists it; the interface
   NCCL and Gloo use for bootstrap is whatever that name resolves to.
 - Detached calls (`.submit()`) accept `nodes` too, with the same rules.
-- The CI suite runs ranks with an emulated `srun` on one machine. InfiniBand,
-  NCCL and cross-node behavior are verified only by live checks on an authorized
-  allocation.
+- The CI suite runs ranks with an emulated `srun` on one machine, and the
+  interconnect preflight against a fake device tree and verbs library. InfiniBand,
+  NCCL, the preflight on real HCAs and cross-node behavior are verified only by
+  live checks on an authorized allocation.
