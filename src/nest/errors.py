@@ -334,6 +334,77 @@ class RemoteAccessDeniedError(PermissionError):
     """
 
 
+REQUEST_FEATURES = {
+    "distributed": (
+        "nodes=",
+        "a Nest Controller from v0.1.0a5 or later, whose Platform runs worker protocol 3",
+    ),
+    "walltime": ("time=", "a Nest Controller from v0.1.0a5 or later"),
+    "source": (
+        "source=",
+        "a Nest Controller from v0.1.0a5 or later, whose Platform runs worker protocol 4",
+    ),
+}
+"""
+Each request feature an older Controller would silently drop, as `GetCapabilities`
+names it: the SDK argument that uses it, and what it needs. The SDK sends such an
+argument only to a Controller that lists the feature; the Controller lists every
+name here. A new optional request field adds its own name.
+"""
+
+
+class UnsupportedFeatureError(RuntimeError):
+    """
+    The Controller does not honor a request feature the call uses, such as `time=`
+    or `nodes=`: it does not list it in `GetCapabilities`, or predates that RPC.
+    Nothing was submitted. The SDK never sends the call without the argument, which
+    an older Controller would drop silently (a five-minute job, or one process).
+
+    Attributes:
+        features (`tuple[str, ...]`): The missing features, such as `walltime`.
+    """
+
+    def __init__(self, message: str, features: tuple[str, ...]):
+        super().__init__(message)
+        self.features = features
+
+
+class DistributedUnsupportedError(UnsupportedFeatureError):
+    """
+    An [`errors.UnsupportedFeatureError`] for a distributed call (`nodes=`), which
+    needs a Controller from Nest v0.1.0a5 or later and a worker at protocol 3.
+    """
+
+
+def unsupported_features(
+    address: str, features: tuple[str, ...], reason: str
+) -> UnsupportedFeatureError:
+    """
+    The error for a Controller at `address` that does not honor `features`
+    (names in [`errors.REQUEST_FEATURES`]), for `reason`.
+    """
+    arguments = " and ".join(REQUEST_FEATURES[f][0] for f in features)
+    needs = "; ".join(f"{REQUEST_FEATURES[f][0]} needs {REQUEST_FEATURES[f][1]}" for f in features)
+    error = DistributedUnsupportedError if "distributed" in features else UnsupportedFeatureError
+    # Source is sent by default, so "without" it means saying so explicitly.
+    without = " and ".join(
+        "source (@nest.remote(source=False))" if f == "source" else REQUEST_FEATURES[f][0]
+        for f in features
+    )
+    message = (
+        f"Nest Controller at {address} does not support {arguments}: {reason}. {needs}. "
+        f"Nothing was submitted; ask the Controller's operator to upgrade it, or run "
+        f"without {without}."
+    )
+    if "source" in features:
+        message += (
+            " Source is sent by default from a project with a pyproject.toml; with a "
+            "Controller from before v0.1.0a5 (a mixed deployment), pass "
+            "@nest.remote(source=False) until it is upgraded."
+        )
+    return error(message, features)
+
+
 class ProjectSelectionError(RuntimeError):
     """
     `NEST_PROJECT_ID` is unset and the SDK could not choose a Project. Nothing was run.

@@ -161,8 +161,19 @@ the Controller's own state, so the local executor never does.
   (`FAILED_PRECONDITION`) before staging anything; ask the operator to update the
   Platform's Nest checkout, or pass `source=False`. Calls without source run on
   older scripts as before.
-- **Older Controllers** ignore the new request field: the call runs without
-  source, as before.
+- **Older Controllers** would drop the new request field and run the call against
+  their own installed code, so the SDK never sends source to one. Before a call
+  with source it asks the Controller once per connection (`GetCapabilities`) and
+  sends the call only if the Controller lists `source`. A Controller older than
+  that RPC, or one that does not list `source`, gets nothing: the call raises
+  `nest.errors.UnsupportedFeatureError` before anything is submitted, on
+  `.remote()` and `.submit()` alike. **This is a behaviour change:** because
+  source is sent by default, a Controller from before v0.1.0a5 now refuses every
+  call from a project with a `pyproject.toml`, where it used to run it against
+  its own installed code. In a mixed deployment (an SDK from this release, a
+  Controller from an earlier one), pass `@nest.remote(source=False)` until the
+  Controller is upgraded; a call without source makes no extra RPC and runs as
+  before.
 - **`project=` is unchanged.** It still names the directory whose `pyproject.toml`
   and `uv.lock` build the remote environment (see
   [Use project dependencies](project-dependencies)); it does not choose the source

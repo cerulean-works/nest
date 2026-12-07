@@ -45,12 +45,14 @@ import grpc
 
 from ._logging import get_logger, operation, request_context
 from .client import (
+    ControllerFeatures,
     _channel,
     _controller_error,
     _decode_remote_result,
     _session,
     build_request,
     call_metadata,
+    required_features,
 )
 from .config import ClientConfig, load_client_config
 from .errors import (
@@ -60,6 +62,7 @@ from .errors import (
     ExecutionOutcomeUnknownError,
     RemoteAccessDeniedError,
     SubmissionNotAcknowledgedError,
+    unsupported_features,
 )
 from .project_selection import ProjectChoice, forget_refused, select_project
 from .proto import execution_pb2, execution_pb2_grpc
@@ -251,6 +254,11 @@ def submit_call(
         `ConnectionError`: If the Controller stays unreachable.
         [`errors.AuthenticationRequiredError`], [`errors.RemoteAccessDeniedError`],
             [`errors.ProjectSelectionError`]: As for `.remote()`.
+        [`errors.UnsupportedFeatureError`]: If the call sets `nodes` or `time`, or
+            carries source, and the Controller does not honor it (see
+            [`client.ControllerFeatures`]); a [`errors.DistributedUnsupportedError`]
+            for `nodes`. Nothing was submitted, and the call is never sent without
+            that argument.
         `grpc.RpcError`: If the Controller refused the submission otherwise, such
             as an admission limit (`RESOURCE_EXHAUSTED`).
     """
@@ -317,6 +325,8 @@ def _send_submission(
     pinned = owner
     timeout = min(config.rpc_timeout, SUBMIT_TIMEOUT)
     choice: ProjectChoice | None = None
+    needed = required_features(request)
+    features = ControllerFeatures(config.address)  # this send's one channel
 
     def submit(stub, session) -> execution_pb2.ExecutionStatus:
         nonlocal choice, unacknowledged, pinned
@@ -333,12 +343,26 @@ def _send_submission(
                 with _channel(config) as channel:
                     choice = select_project(config, channel, token, user_id)
             project = choice.project_id if choice is not None else None
+        # Never send a field an older Controller would drop: check it honors them,
+        # before anything is sent.
+        features.require(stub, needed, metadata=call_metadata(config, token, project))
         metadata = (*call_metadata(config, token, project), (IDEMPOTENCY_METADATA, key))
+        # A distributed call goes only through SubmitDistributed: a
+        # Controller that predates it answers UNIMPLEMENTED, where SubmitExecution
+        # would drop `nodes`.
+        distributed = request.nodes > 0
+        send = stub.SubmitDistributed if distributed else stub.SubmitExecution
         for retry in range(SUBMIT_RETRIES + 1):
             try:
-                return stub.SubmitExecution(request, timeout=timeout, metadata=metadata)
+                return send(request, timeout=timeout, metadata=metadata)
             except grpc.RpcError as exc:
                 code = cast(grpc.Call, exc).code()
+                if distributed and code == grpc.StatusCode.UNIMPLEMENTED:
+                    raise unsupported_features(
+                        config.address,
+                        ("distributed",),
+                        "it answered SubmitDistributed with UNIMPLEMENTED",
+                    ) from exc
                 if code in _RETRYABLE and pinned is _UNPINNED:
                     # This send may have been accepted for this User: pin them.
                     pinned = user_id

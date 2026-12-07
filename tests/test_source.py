@@ -24,13 +24,19 @@ from typing import cast
 import cloudpickle
 import grpc
 import pytest
+import test_multinode as multinode
 import test_registry_admission as registry
 from fake_hpc import FakeHpc
 from test_controller import controller_at_free_port
 
 import nest
 from nest import client, outcome, source
-from nest.errors import ERROR_KIND_METADATA, RemoteExecutionError, WorkerProtocolError
+from nest.errors import (
+    ERROR_KIND_METADATA,
+    RemoteExecutionError,
+    UnsupportedFeatureError,
+    WorkerProtocolError,
+)
 from nest.proto import execution_pb2
 from nest.remote import Resources
 from nest.source import (
@@ -44,6 +50,9 @@ from nest.source import (
 )
 
 WORKER_SCRIPT = "project/scripts/worker.sbatch"
+_SEND = multinode._SEND
+# The scripted Controller of the capability tests.
+scripted_controller = multinode.stub_controller
 
 
 # Helpers
@@ -799,6 +808,50 @@ def test_source_false_runs_without_source(start, hpc, tasks):
     assert caught.value.remote_type == "builtins.ModuleNotFoundError"
     [job] = _workers(hpc)
     assert not (_job_dir(hpc, job) / source.MANIFEST_FILE).exists()
+
+
+@pytest.mark.parametrize("path", ["blocking", "detached"])
+@pytest.mark.parametrize(
+    "features", [None, ("distributed", "walltime")], ids=["old", "feature-aware-no-source"]
+)
+def test_a_controller_that_would_drop_the_source_gets_no_submission(
+    scripted_controller, tasks, path, features
+):
+    # An old Controller parses ExecuteRequest, drops field 6 and would run the call
+    # against its own installed code; one that predates source lists no `source`.
+    controller = scripted_controller(features)
+    _, module = tasks()
+    with pytest.raises(UnsupportedFeatureError) as caught:
+        _SEND[path](module.compute)
+    assert caught.value.features == ("source",)
+    message = str(caught.value)
+    assert "worker protocol 4" in message and "Nothing was submitted" in message
+    assert "@nest.remote(source=False)" in message
+    assert "mixed deployment" in message and "before v0.1.0a5" in message
+    expected = [] if features is None else [("GetCapabilities", 0, "")]
+    assert controller.calls == expected
+
+
+@pytest.mark.parametrize("path", ["blocking", "detached"])
+def test_a_controller_that_honors_source_is_asked_once_then_sent_it(
+    scripted_controller, tasks, path
+):
+    controller = scripted_controller(("distributed", "source", "walltime"))
+    _, module = tasks()
+    _SEND[path](module.compute)
+    rpc = "Execute" if path == "blocking" else "SubmitExecution"
+    assert controller.calls == [("GetCapabilities", 0, ""), (rpc, 0, "")]
+    [digest] = controller.sources
+    assert digest.startswith("sha256:")
+
+
+@pytest.mark.parametrize("features", [None, ("distributed", "walltime")], ids=["old", "no-source"])
+def test_source_false_needs_no_capability(scripted_controller, tasks, features):
+    controller = scripted_controller(features)
+    _, module = tasks("source=False")
+    assert module.compute.remote(1) == "ran"
+    assert controller.calls == [("Execute", 0, "")]
+    assert controller.sources == [""]
 
 
 def test_an_older_worker_script_is_refused_before_staging(start, hpc, tasks):

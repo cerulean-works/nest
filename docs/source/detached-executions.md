@@ -105,9 +105,13 @@ result = job.result()  # later, from this or another process (Execution.find)
   different `time` is refused as `idempotency_conflict`. A call without `time`
   keeps the request digest it had before this option existed.
 - **Older Controllers.** A Controller older than this option (`ExecuteRequest`
-  field 7) ignores `time` without an error and runs the job with its default
-  limit. Check with your operator that the Controller you use supports it before
-  relying on it for long work.
+  field 7) would ignore `time` without an error and run the job with its default
+  limit. So before sending `time`, the SDK asks the Controller's
+  `GetCapabilities` whether it honors `walltime` (once per connection; a call
+  without `time` makes no extra request). If not, or if the Controller predates
+  that RPC, it raises `nest.errors.UnsupportedFeatureError` before anything is
+  submitted, naming the minimum Controller (Nest v0.1.0a5 or later). It never
+  sends the call without `time`.
 
 ## The execution handle
 
