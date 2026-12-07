@@ -630,7 +630,7 @@ def test_a_distributed_call_carries_its_walltime(start, hpc):
     assert train.remote() == "4"
     [job] = _workers(hpc)
     assert "--time=00:30:00" in job["flags"]
-    assert "--nodes=2" in job["flags"] and job["args"][-1] == "distributed"
+    assert "--nodes=2" in job["flags"] and job["args"][7] == "distributed"
 
 
 def test_single_process_calls_still_use_execute(start, hpc):
@@ -642,7 +642,7 @@ def test_single_process_calls_still_use_execute(start, hpc):
 
     assert single.remote() == (None, None)
     [job] = _workers(hpc)
-    assert job["args"][-1] != "distributed"
+    assert "distributed" not in job["args"]
 
 
 _EXECUTION_ID = "0" * 32
