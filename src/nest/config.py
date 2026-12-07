@@ -492,10 +492,19 @@ GOOGLE_SETTINGS = (
 """Google sign-in settings, read by [`config.load_controller_config`] when any of the
 `NEST_GOOGLE_*` settings is set."""
 
-WORKLOAD_SETTINGS = ("NEST_WORKLOAD_OIDC_AUDIENCE", "NEST_WORKLOAD_TOKEN_TTL")
-"""CI workload identity settings (B09), read by [`config.load_controller_config`].
+WORKLOAD_SETTINGS = (
+    "NEST_WORKLOAD_OIDC_AUDIENCE",
+    "NEST_WORKLOAD_TOKEN_TTL",
+    "NEST_SERVICE_EXECUTION",
+)
+"""CI workload identity settings (B09, D10), read by [`config.load_controller_config`].
 `NEST_WORKLOAD_OIDC_AUDIENCE` enables the exchange; it needs Google sign-in (the
-auth listener), the database and `NEST_CONTROLLER_AUTH=session`."""
+auth listener), the database and `NEST_CONTROLLER_AUTH=session`.
+`NEST_SERVICE_EXECUTION=enabled` additionally lets granted service principals run
+CI Executions (D10); it is off by default."""
+
+SERVICE_EXECUTION_MODES = ("disabled", "enabled")
+"""Values of `NEST_SERVICE_EXECUTION`; `disabled` is the default."""
 
 DEFAULT_WORKLOAD_TOKEN_TTL = 600.0
 """Seconds a service session lasts by default: ten minutes."""
@@ -1137,14 +1146,24 @@ class WorkloadIdentityConfig:
             this deployment, such as its auth URL.
         token_ttl (`float`): `NEST_WORKLOAD_TOKEN_TTL`: seconds a service session
             lasts, 60 to 3600. It is never refreshed.
+        service_execution (`bool`): `NEST_SERVICE_EXECUTION=enabled`: whether a
+            service principal's `run.*` grants are honoured on this Controller (D10).
+            Off by default, so grants recorded before an operator opts in (B09 took
+            `run.*` as "recorded only") give no HPC authority; every execution RPC
+            then refuses a service session with `noninteractive_auth_unavailable`.
     """
 
     audience: str
     token_ttl: float = DEFAULT_WORKLOAD_TOKEN_TTL
+    service_execution: bool = False
 
     def summary(self) -> dict[str, object]:
         """Returns a log-safe description; nothing here is secret."""
-        return {"audience": self.audience, "token_ttl": self.token_ttl}
+        return {
+            "audience": self.audience,
+            "token_ttl": self.token_ttl,
+            "service_execution": self.service_execution,
+        }
 
 
 DEFAULT_GRPC_MAX_WORKERS = 4
@@ -1642,6 +1661,17 @@ class ClientConfig:
         preferences_file (`str | None`): `NEST_PREFERENCES_FILE`, where the SDK
             keeps each account's chosen Project (no secrets), by default
             `$XDG_CONFIG_HOME/nest/preferences.json`.
+        service_token (`str | None`): `NEST_SERVICE_TOKEN`, a CI service session
+            token (`nest_svc_...`) issued by `auth_url`'s Nest (D10). Sent instead of
+            any stored User session, never written anywhere, never refreshed.
+        service_principal_id (`str | None`): `NEST_SERVICE_PRINCIPAL_ID`: with
+            `workload_audience`, the SDK exchanges the GitHub Actions job's OIDC
+            token for a service session itself, held in memory only.
+        workload_audience (`str | None`): `NEST_WORKLOAD_AUDIENCE`, the audience
+            the Controller's `NEST_WORKLOAD_OIDC_AUDIENCE` names.
+        github_oidc (`tuple[str, str] | None`): The GitHub Actions runtime's
+            `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, read
+            only for the exchange.
     """
 
     address: str = DEFAULT_CONTROLLER_ADDRESS
@@ -1655,6 +1685,76 @@ class ClientConfig:
     keepalive: float = 0.0
     tls_root_certificates: bytes | None = field(default=None, repr=False)
     preferences_file: str | None = None
+    service_token: str | None = field(default=None, repr=False)
+    service_principal_id: str | None = None
+    workload_audience: str | None = None
+    github_oidc: tuple[str, str] | None = field(default=None, repr=False)
+
+    @property
+    def service_identity(self) -> bool:
+        """Whether calls authenticate as a CI service principal, never a User."""
+        return self.service_token is not None or self.service_principal_id is not None
+
+
+SERVICE_TOKEN_PATTERN = re.compile(r"nest_svc_[A-Za-z0-9_-]{16,200}")
+"""What `NEST_SERVICE_TOKEN` must look like: a Nest service session token."""
+
+
+def _service_identity(
+    reader: _Reader, auth_url: str | None
+) -> tuple[str | None, str | None, str | None, tuple[str, str] | None]:
+    """
+    The CI service identity settings (D10): `NEST_SERVICE_TOKEN`, or
+    `NEST_SERVICE_PRINCIPAL_ID` with `NEST_WORKLOAD_AUDIENCE` for the SDK's own
+    GitHub Actions exchange. Either needs a sign-in origin (`auth_url`), the Nest
+    that issues and accepts the token, exactly as a User session does. No message
+    ever repeats a token.
+    """
+    token = reader.get("NEST_SERVICE_TOKEN")
+    principal = reader.get("NEST_SERVICE_PRINCIPAL_ID")
+    audience = reader.get("NEST_WORKLOAD_AUDIENCE")
+    if token is None and principal is None and audience is None:
+        return None, None, None, None
+    if token is not None and (principal is not None or audience is not None):
+        reader.fail(
+            "Set NEST_SERVICE_TOKEN or NEST_SERVICE_PRINCIPAL_ID with NEST_WORKLOAD_AUDIENCE, "
+            "not both"
+        )
+        return None, None, None, None
+    if auth_url is None:
+        reader.fail(
+            "A CI service identity needs NEST_AUTH_URL naming the Nest that issues its "
+            "service sessions (or NEST_PROFILE=hosted); the token is sent only to that "
+            "Nest's Controller"
+        )
+    if token is not None:
+        if not SERVICE_TOKEN_PATTERN.fullmatch(token):
+            reader.fail("NEST_SERVICE_TOKEN is not a Nest service session token (nest_svc_...)")
+            return None, None, None, None
+        return token, None, None, None
+    if principal is None or audience is None:
+        reader.fail("NEST_SERVICE_PRINCIPAL_ID and NEST_WORKLOAD_AUDIENCE must be set together")
+        return None, None, None, None
+    try:
+        principal = str(UUID(principal))
+    except ValueError:
+        reader.fail("NEST_SERVICE_PRINCIPAL_ID must be a service principal ID (a UUID)")
+        return None, None, None, None
+    if not re.fullmatch(r"[\x21-\x7e]{1,255}", audience):
+        reader.fail("NEST_WORKLOAD_AUDIENCE must be 1 to 255 printable ASCII characters")
+        return None, None, None, None
+    url = reader.get("ACTIONS_ID_TOKEN_REQUEST_URL")
+    request_token = reader.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+    if url is None or request_token is None:
+        reader.fail(
+            "NEST_SERVICE_PRINCIPAL_ID exchanges the GitHub Actions OIDC token, which this "
+            "job cannot request: give the job `permissions: id-token: write`"
+        )
+        return None, None, None, None
+    if not url.startswith("https://"):
+        reader.fail("ACTIONS_ID_TOKEN_REQUEST_URL must be an https:// URL")
+        return None, None, None, None
+    return None, principal, audience, (url, request_token)
 
 
 class _Reader:
@@ -3179,7 +3279,8 @@ def _workload(
     auth: str,
 ) -> WorkloadIdentityConfig | None:
     """
-    Reads `NEST_WORKLOAD_OIDC_AUDIENCE` and `NEST_WORKLOAD_TOKEN_TTL` (B09).
+    Reads `NEST_WORKLOAD_OIDC_AUDIENCE`, `NEST_WORKLOAD_TOKEN_TTL` (B09) and
+    `NEST_SERVICE_EXECUTION` (D10).
 
     The exchange is served by the auth listener, stores principals and sessions in
     the database, and is meaningless without session authentication, so each is
@@ -3189,7 +3290,12 @@ def _workload(
     if audience is None:
         if reader.get("NEST_WORKLOAD_TOKEN_TTL"):
             reader.fail("NEST_WORKLOAD_TOKEN_TTL needs NEST_WORKLOAD_OIDC_AUDIENCE")
+        if reader.get("NEST_SERVICE_EXECUTION"):
+            reader.fail("NEST_SERVICE_EXECUTION needs NEST_WORKLOAD_OIDC_AUDIENCE")
         return None
+    service_execution = (
+        reader.choice("NEST_SERVICE_EXECUTION", SERVICE_EXECUTION_MODES, "disabled") == "enabled"
+    )
     before = len(reader.problems)
     if not re.fullmatch(r"[\x21-\x7e]{1,255}", audience):
         reader.fail("NEST_WORKLOAD_OIDC_AUDIENCE must be 1 to 255 printable ASCII characters")
@@ -3210,7 +3316,9 @@ def _workload(
         reader.fail("NEST_WORKLOAD_OIDC_AUDIENCE needs NEST_CONTROLLER_AUTH=session")
     if len(reader.problems) > before:
         return None
-    return WorkloadIdentityConfig(audience=audience, token_ttl=ttl)
+    return WorkloadIdentityConfig(
+        audience=audience, token_ttl=ttl, service_execution=service_execution
+    )
 
 
 def _provider_approvals(reader: _Reader, auth: str) -> str:
@@ -3723,6 +3831,7 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
             f"with NEST_AUTH_URL={HOSTED_AUTH_URL}; unset it"
         )
     keepalive = _keepalive(reader, hosted.keepalive if profile == "hosted" else 0.0)
+    service_token, service_principal, audience, github_oidc = _service_identity(reader, auth_url)
     if reader.problems:
         raise ConfigError(reader.problems)
     return ClientConfig(
@@ -3737,6 +3846,10 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
         keepalive=keepalive,
         tls_root_certificates=roots,
         preferences_file=preferences,
+        service_token=service_token,
+        service_principal_id=service_principal,
+        workload_audience=audience,
+        github_oidc=github_oidc,
     )
 
 

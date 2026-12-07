@@ -46,7 +46,12 @@ from .authz.execution import (
     UnauthenticatedError,
 )
 from .authz.service import AccessDeniedError, ProviderAuthority
-from .authz.workload import HPC_AUTHORITY_REASON, ServiceDeniedError
+from .authz.workload import (
+    HPC_AUTHORITY_REASON,
+    SERVICE_EXECUTION_RPCS,
+    ServiceCaller,
+    ServiceDeniedError,
+)
 from .backends.slurm import (
     FINAL_JOB_STATES,
     BuildProgress,
@@ -233,7 +238,7 @@ def _abort_infrastructure(context, exc: InfrastructureError, status=None, execut
     context.abort(status or exc.status, _status_details(str(exc)))
 
 
-def _abort_denied(context, exc: AccessDeniedError, what: str):
+def _abort_denied(context, exc: AccessDeniedError | ServiceDeniedError, what: str):
     """
     Aborts a refused RPC without revealing what the caller may not see: a Project
     or job they are not a member of is answered as not found.
@@ -363,10 +368,14 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             _abort_infrastructure(context, error)
             raise AssertionError("context.abort raises") from None
 
-    def _authenticate(self, context, rpc: str) -> Principal | None:
+    def _authenticate(self, context, rpc: str) -> Principal | ServiceCaller | None:
         """
         Returns the caller, or `None` when authentication is off. Aborts with
-        `UNAUTHENTICATED` when no accepted Nest session was presented.
+        `UNAUTHENTICATED` when no accepted Nest session was presented. A service
+        principal is returned only for [`authz.SERVICE_EXECUTION_RPCS`] (D10),
+        and only when the operator enabled service execution
+        (`NEST_SERVICE_EXECUTION=enabled`), rate-limited like a User; every other
+        RPC refuses it.
         """
         if self.access is None:
             return None
@@ -383,19 +392,34 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             )
             raise AssertionError("context.abort raises") from None
         except ServicePrincipalCall as call:
-            self._refuse_service(context, access, call.caller, rpc)
+            if rpc not in SERVICE_EXECUTION_RPCS or not access.service_execution:
+                self._refuse_service(context, access, call.caller, rpc)
+            if self.guard is not None:
+                self.guard.allow_user(context, f"service:{call.caller.service_principal_id}")
+            return call.caller
         if self.guard is not None:
             self.guard.allow_user(context, principal.user_id)
         return principal
 
-    def _refuse_service(self, context, access: ExecutionAccess, caller, rpc: str) -> NoReturn:
+    def _authenticate_user(self, context, rpc: str) -> Principal | None:
+        """[`controller.ExecutionService._authenticate`] for an RPC no service principal may call."""
+        principal = self._authenticate(context, rpc)
+        if isinstance(principal, ServiceCaller):
+            # Unreachable while `rpc` is outside SERVICE_EXECUTION_RPCS; never served.
+            self._refuse_service(context, self._service_access(), principal, rpc, limited=True)
+        return principal
+
+    def _refuse_service(
+        self, context, access: ExecutionAccess, caller, rpc: str, *, limited: bool = False
+    ) -> NoReturn:
         """
-        Refuses a service principal's RPC (B09): every execution RPC reaches the HPC
-        Platform under the Controller's credentials, which no service principal is
-        given. Rate-limited like a User, then recorded and answered
-        `PERMISSION_DENIED` with `nest-error-kind: noninteractive_auth_unavailable`.
+        Refuses a service principal's RPC that no grant allows: batch scripts, raw
+        Slurm job operations, and calls served off the Execution Registry.
+        Rate-limited like a User (unless `limited` says it already was), then
+        recorded and answered `PERMISSION_DENIED` with `nest-error-kind:
+        noninteractive_auth_unavailable`.
         """
-        if self.guard is not None:
+        if self.guard is not None and not limited:
             self.guard.allow_user(context, f"service:{caller.service_principal_id}")
         try:
             self._guarded(
@@ -405,16 +429,25 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             context.set_trailing_metadata(((ERROR_KIND_METADATA, exc.reason),))
             context.abort(
                 grpc.StatusCode.PERMISSION_DENIED,
-                "Service principals cannot run, read or cancel jobs on this Controller: no "
-                "noninteractive HPC authority is available for CI workloads "
+                f"Service principals cannot call {rpc} on this Controller: only "
+                "registry-backed Execute, SubmitExecution, GetExecution, GetExecutionResult, "
+                "GetExecutionLog, "
+                "CancelExecution, ListEligibleProjects and GetCapabilities are available "
+                "to CI workloads, "
+                "and only where the operator enabled service execution "
                 f"[{HPC_AUTHORITY_REASON}]",
             )
         raise AssertionError("context.abort raises")
 
+    def _service_access(self) -> ExecutionAccess:
+        access = self.access
+        assert access is not None, "a service caller exists only with authentication"
+        return access
+
     def _authorize_submit(
         self,
         context,
-        principal: Principal | None,
+        principal: Principal | ServiceCaller | None,
         execution_id: str,
         details: dict,
         *,
@@ -423,7 +456,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         """
         Checks `run.submit` for the Project in the call's metadata, and with
         `platform_bound` that the served Platform is eligible for it. Returns the
-        job record's attribution fields, empty when authentication is off.
+        job record's attribution fields, empty when authentication is off. A
+        service principal is checked against its grants (D10): the Project and the
+        served Platform, read now.
         """
         if self.access is None or principal is None:
             return {}
@@ -433,6 +468,20 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         except ProjectRequiredError as exc:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
             raise AssertionError("context.abort raises") from None
+        if isinstance(principal, ServiceCaller):
+            caller = principal
+            try:
+                self._guarded(
+                    context,
+                    lambda: access.authorize_service_submit(
+                        caller, project_id, execution_id=execution_id, details=details
+                    ),
+                )
+            except ServiceDeniedError as exc:
+                if exc.reason == "provider_denied":
+                    context.set_trailing_metadata(((ERROR_KIND_METADATA, exc.reason),))
+                _abort_denied(context, exc, "Project")
+            return {"project_id": project_id, "submitted_by_user_id": None}
         try:
             self._guarded(
                 context,
@@ -548,7 +597,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
     def _admit(
         self,
         context,
-        principal: Principal | None,
+        principal: Principal | ServiceCaller | None,
         attribution: dict,
         request: SubmissionRequest,
         execution_id: str,
@@ -1208,6 +1257,14 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             request.time or None,
             len(request.payload),
         )
+        registry = mode == "slurm" and self.admission is not None
+        if isinstance(principal, ServiceCaller) and not registry:
+            # D10: a service principal runs only through registry admission, which
+            # rechecks its grant with the attempt; never the legacy path or the
+            # local executor in this process.
+            self._refuse_service(
+                context, self._service_access(), principal, "Execute", limited=True
+            )
         self._check_shape(request, context, mode)
         if mode != "slurm" and self.access is not None and not self.local_execution:
             # Deserializing runs the caller's code inside the Controller, next to
@@ -1219,8 +1276,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 "This Controller does not run calls in its own process (NEST_EXECUTOR=local "
                 "on a non-loopback listener); nothing was run",
             )
-        registry = mode == "slurm" and self.admission is not None
         if not registry:
+            assert not isinstance(principal, ServiceCaller)
             self._refuse_unsupported_authority(context, principal, rpc)
         # The Execution ID is fixed, authorized and recorded before any side
         # effect; the backend then uses it for the remote directory and worker.
@@ -1347,7 +1404,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         the caller may `run.read`, on the served Platform, which must still be
         eligible for that Project; any other job is `NOT_FOUND`.
         """
-        principal = self._authenticate(context, "GetJobStatus")
+        principal = self._authenticate_user(context, "GetJobStatus")
         backend = self._require_slurm_backend(context)
         record = self._authorize_job(context, principal, Action.RUN_READ, request.job_id)
 
@@ -1393,7 +1450,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
 
         With session authentication, the call is authorized as `Execute` is.
         """
-        principal = self._authenticate(context, "SubmitJob")
+        principal = self._authenticate_user(context, "SubmitJob")
         backend = self._require_slurm_backend(context)
 
         if request.gpu < 0 or request.cpu < 0:
@@ -1486,7 +1543,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         `run.cancel` in its recorded Project, while the served Platform is still
         eligible for that Project; a job the caller cannot see is `NOT_FOUND`.
         """
-        principal = self._authenticate(context, "CancelJob")
+        principal = self._authenticate_user(context, "CancelJob")
         backend = self._require_slurm_backend(context)
 
         if request.job_id <= 0:
@@ -1533,7 +1590,12 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             return execution_pb2.ListEligibleProjectsResponse(projects_required=False)
         access = self.access
         try:
-            projects = self._guarded(context, lambda: access.eligible_projects(principal))
+            if isinstance(principal, ServiceCaller):
+                caller = principal
+                projects = self._guarded(context, lambda: access.service_eligible_projects(caller))
+            else:
+                user = principal
+                projects = self._guarded(context, lambda: access.eligible_projects(user))
         except AccessDeniedError as exc:
             _abort_denied(context, exc, "Project")
             raise AssertionError("context.abort raises") from None
@@ -1573,7 +1635,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
     def _authorize_execution(
         self,
         context,
-        principal: Principal | None,
+        principal: Principal | ServiceCaller | None,
         action: Action,
         execution_id: str,
         *,
@@ -1583,7 +1645,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         Checks `run.read` or `run.cancel` on an execution; returns its record. The
         one check of every execution-scoped RPC (see
         [`authz.ExecutionAccess.authorize_execution`], which also records an
-        allowed read when `audited` is given).
+        allowed read when `audited` is given). A service principal is checked by
+        [`authz.ExecutionAccess.authorize_service_run`] (D10), with the same
+        `audited`.
         """
         access, admission = self.access, self.admission
         assert access is not None and admission is not None and principal is not None
@@ -1592,14 +1656,31 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         def check():
             nonlocal record
             record = admission.registry.execution_owner(execution_id)
-            access.authorize_execution(principal, action, record, execution_id, audited=audited)
+            if isinstance(principal, ServiceCaller):
+                access.authorize_service_run(
+                    principal, action, record, execution_id, audited=audited
+                )
+            else:
+                access.authorize_execution(principal, action, record, execution_id, audited=audited)
 
         try:
             self._guarded(context, check)
-        except AccessDeniedError as exc:
+        except (AccessDeniedError, ServiceDeniedError) as exc:
+            if isinstance(exc, ServiceDeniedError) and exc.reason == "provider_denied":
+                context.set_trailing_metadata(((ERROR_KIND_METADATA, exc.reason),))
             _abort_denied(context, exc, "Execution")
         assert record is not None
         return record
+
+    @staticmethod
+    def _owner(principal: Principal | ServiceCaller) -> dict:
+        """The registry owner arguments of a caller: a User or a service principal."""
+        if isinstance(principal, ServiceCaller):
+            return {
+                "owner_user_id": None,
+                "owner_service_principal_id": principal.service_principal_id,
+            }
+        return {"owner_user_id": principal.user_id}
 
     def _latest(self, context, record: dict):
         """The execution and its latest attempt, within the record's Project."""
@@ -1709,10 +1790,11 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         assert admission is not None and principal is not None
         key = submission.idempotency_key
         assert key is not None
+        owner = self._owner(principal)
         existing = self._guarded(
             context,
             lambda: admission.registry.find_by_key(
-                attribution["project_id"], principal.user_id, key
+                attribution["project_id"], idempotency_key=key, **owner
             ),
         )
         if existing is None:
@@ -1886,8 +1968,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
 
         Reveals nothing about the caller, a Project or the Platform, but with
         session authentication it still needs a Nest CLI session
-        (`UNAUTHENTICATED` otherwise) and counts against the caller's rate limit;
-        a service principal is refused as on every RPC.
+        (`UNAUTHENTICATED` otherwise) and counts against the caller's rate limit.
+        A service principal may call it, without a grant, where the operator
+        enabled service execution (D10), so its SDK can send `time`; elsewhere it
+        is refused as on every other RPC.
         """
         self._authenticate(context, "GetCapabilities")
         return execution_pb2.Capabilities(features=sorted(REQUEST_FEATURES))
@@ -1935,8 +2019,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         except ProjectRequiredError as exc:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
             raise AssertionError("context.abort raises") from None
+        owner = self._owner(principal)
         found = self._guarded(
-            context, lambda: admission.registry.find_by_key(project_id, principal.user_id, key)
+            context,
+            lambda: admission.registry.find_by_key(project_id, idempotency_key=key, **owner),
         )
         record = (
             self._guarded(context, lambda: admission.registry.execution_owner(found.execution_id))
@@ -2332,6 +2418,7 @@ def build_access(config: ControllerConfig, database: Database | None) -> Executi
         provider_id=provider_id,
         platform_id=platform_id,
         workload=config.workload is not None,
+        service_execution=config.workload is not None and config.workload.service_execution,
     )
 
 
