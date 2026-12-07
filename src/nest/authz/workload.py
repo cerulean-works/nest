@@ -70,6 +70,7 @@ SERVICE_EXECUTION_RPCS = frozenset(
         "SubmitExecution",
         "GetExecution",
         "GetExecutionResult",
+        "GetExecutionLog",
         "CancelExecution",
         "ListEligibleProjects",
         "GetCapabilities",
@@ -317,6 +318,7 @@ class ServiceAccess:
         resource: tuple[str, str],
         *,
         provider_permits: Callable[[UUID], bool] = lambda project_id: False,
+        audited: Mapping[str, object] | None = None,
     ) -> UUID:
         """
         Checks `run.read` or `run.cancel` on one recorded execution: the one check
@@ -339,14 +341,18 @@ class ServiceAccess:
             platform_id (`UUID`, *optional*): The Controller's served Platform.
             resource (`tuple[str, str]`): What the audit record names, such as
                 `("execution", execution_id)`.
+            audited (`Mapping[str, object]`, *optional*): Also record an allowed
+                read (`run.read`, `succeeded`, with these details, such as
+                `{"read": "logs"}`), and refuse it if the record cannot be written;
+                as [`authz.ExecutionAccess.authorize_execution`] does for a User.
 
         Returns:
             `UUID`: The execution's Project.
 
         Raises:
             [`authz.ServiceDeniedError`]: `not_found` if refused.
-            [`errors.DatabaseUnavailableError`]: If a cancellation's record cannot
-                be written.
+            [`errors.DatabaseUnavailableError`]: If a cancellation's or an audited
+                read's record cannot be written.
         """
         if action not in ("run.read", "run.cancel"):
             raise ValueError(f"Not a per-execution capability: {action!r}")
@@ -393,6 +399,16 @@ class ServiceAccess:
                 "succeeded",
                 project_id=project_id,
                 details={"platform_id": str(platform_id)},
+                required=True,
+                resource=resource,
+            )
+        elif audited is not None:
+            self.record(
+                caller,
+                action,
+                "succeeded",
+                project_id=project_id,
+                details={"platform_id": str(platform_id), **audited},
                 required=True,
                 resource=resource,
             )

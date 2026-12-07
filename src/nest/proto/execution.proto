@@ -33,6 +33,11 @@ service ExecutionService {
     // exact recorded Slurm job, settled only by the state Slurm reports.
     rpc CancelExecution(ExecutionRef) returns (CancelExecutionResponse);
 
+    // Returns a bounded part of an execution's worker job log (its Slurm output
+    // file), read through the Controller's own channel. Authorized like
+    // GetExecution and recorded in the audit log.
+    rpc GetExecutionLog(ExecutionLogRequest) returns (ExecutionLog);
+
     // Execute for a distributed call (nodes >= 1). A separate RPC, so a Controller
     // that predates distributed calls answers UNIMPLEMENTED instead of dropping
     // `nodes` and running one process.
@@ -169,6 +174,48 @@ message ExecutionStatus {
     bool terminal = 12;
     string created_at = 13;
     string updated_at = 14;
+    // Whether exit_code and exit_signal hold Slurm's ExitCode of the job: set only
+    // once the attempt is final and Slurm accounting reported a final state now.
+    bool exit_code_known = 15;
+    // The job's exit status and the signal that ended it (0 when none), from
+    // Slurm's ExitCode "<status>:<signal>". A function that raised normally still
+    // exits 0: its outcome is "raised".
+    int32 exit_code = 16;
+    int32 exit_signal = 17;
+    // "returned" or "raised", from the worker's outcome record; "" when unknown
+    // (no final outcome yet, a legacy worker, or no record).
+    string outcome = 18;
+}
+
+message ExecutionLogRequest {
+    string execution_id = 1;
+    // Byte position in the log to read from. Unset reads the log's end (a tail).
+    optional int64 offset = 2;
+    // Most bytes to return: 0 (unset) means 64 KiB; at most 1 MiB.
+    int64 limit = 3;
+}
+
+// A part of an execution's worker job log. The bytes are the job's output as
+// written, neither redacted nor annotated by Nest.
+message ExecutionLog {
+    string execution_id = 1;
+    // False when the job has no log: no Slurm job yet, or its output file does
+    // not exist (yet, or any more). Nothing is guessed then.
+    bool exists = 2;
+    bytes data = 3;
+    // Where data starts in the log.
+    int64 offset = 4;
+    // offset + len(data): the offset to read from next, to follow the log.
+    int64 next_offset = 5;
+    // The log's size when it was read.
+    int64 size = 6;
+    // The latest attempt's Slurm job ID; 0 when there is none.
+    int64 slurm_job_id = 7;
+    // The execution's state (see ExecutionStatus.state), refreshed from Slurm
+    // before the log was read, and whether it is final: once final and
+    // next_offset reaches size, no more output follows.
+    string state = 8;
+    bool terminal = 9;
 }
 
 message CancelExecutionResponse {

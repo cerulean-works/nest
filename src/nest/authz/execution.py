@@ -14,6 +14,7 @@ cancelled only by someone the Project policy and the Provider allow:
 | `ListEligibleProjects` | `run.submit`, evaluated without recording | each of the caller's Projects |
 | `SubmitExecution`, `SubmitDistributed` | `run.submit` | `x-nest-project-id` metadata |
 | `GetExecution`, `GetExecutionResult` | `run.read` | the execution's recorded Project |
+| `GetExecutionLog` | `run.read`, each allowed read recorded | the execution's recorded Project |
 | `CancelExecution` | `run.cancel` (own Runs only) | the execution's recorded Project |
 | `GetCapabilities` | A session only: it lists the Controller's request features | None |
 
@@ -35,6 +36,7 @@ authorized by its grants instead of a role (D10):
 | --- | --- | --- |
 | `Execute` (registry path), `SubmitExecution` | `run.submit` | `x-nest-project-id` and the served Platform |
 | `GetExecution`, `GetExecutionResult` | `run.read` | executions it submitted, on the served Platform |
+| `GetExecutionLog` | `run.read`, each allowed read recorded | executions it submitted, on the served Platform |
 | `CancelExecution` | `run.cancel` | executions it submitted, on the served Platform |
 | `ListEligibleProjects` | `run.submit` | its granted Projects, evaluated without recording |
 | `GetCapabilities` | None: the session alone | None |
@@ -127,6 +129,7 @@ SERVICE_RPC_ACTIONS = {
     "SubmitExecution": "run.submit",
     "GetExecution": "run.read",
     "GetExecutionResult": "run.read",
+    "GetExecutionLog": "run.read",
     "CancelExecution": "run.cancel",
     "ExecuteDistributed": "run.submit",
     "SubmitDistributed": "run.submit",
@@ -507,10 +510,14 @@ class ExecutionAccess:
         action: Action,
         record: Mapping[str, Any] | None,
         execution_id: str,
+        *,
+        audited: Mapping[str, object] | None = None,
     ) -> UUID:
         """
         Checks a service principal's `run.read` or `run.cancel` on an execution it
         submitted (see [`authz.ServiceAccess.authorize_run`]). Returns its Project.
+        `audited` also records an allowed read, as in
+        [`authz.ExecutionAccess.authorize_execution`].
 
         Raises:
             [`authz.ServiceDeniedError`]: `not_found` or `provider_denied`.
@@ -522,6 +529,7 @@ class ExecutionAccess:
             self.platform_id,
             ("execution", execution_id),
             provider_permits=lambda pid: self._provider_permitted(pid, Action.RUN_CANCEL),
+            audited=audited,
         )
 
     def service_eligible_projects(self, caller: ServiceCaller) -> list[EligibleProject]:
@@ -895,6 +903,8 @@ class ExecutionAccess:
         action: Action,
         record: Mapping[str, Any] | None,
         execution_id: str,
+        *,
+        audited: Mapping[str, object] | None = None,
     ) -> JobAccess:
         """
         Checks `run.read` or `run.cancel` on an execution by its Nest execution ID
@@ -902,9 +912,29 @@ class ExecutionAccess:
         job: same roles, submitter rule, audit and Platform eligibility, with the
         record of [`db.ExecutionRegistry.execution_owner`]. An execution the caller
         may not see is refused as not found.
+
+        This is the one check for every execution-scoped RPC (status, result, log
+        and cancellation); a new kind of caller (such as a CI service principal
+        with `run.read`) belongs here, not in an RPC handler.
+
+        Args:
+            audited (`Mapping[str, object]`, *optional*): Also record an allowed
+                read in the audit log (`run.read`, `succeeded`, with these details,
+                such as `{"read": "logs"}`), and refuse it if the record cannot be
+                written. Refusals are always recorded.
+
+        Raises:
+            [`authz.AccessDeniedError`]: If refused.
+            [`errors.DatabaseUnavailableError`]: If a required record cannot be
+                written.
         """
         return self._authorize_run(
-            principal, action, record, ("execution", execution_id), {"execution_id": execution_id}
+            principal,
+            action,
+            record,
+            ("execution", execution_id),
+            {"execution_id": execution_id},
+            audited=audited,
         )
 
     def _authorize_run(
@@ -914,6 +944,8 @@ class ExecutionAccess:
         record: Mapping[str, Any] | None,
         resource: tuple[str, str],
         ident: Mapping[str, object],
+        *,
+        audited: Mapping[str, object] | None = None,
     ) -> JobAccess:
         project_id = record.get("project_id") if record else None
         if record is None or project_id is None:
@@ -955,6 +987,16 @@ class ExecutionAccess:
                 project_id,
                 resource=resource,
                 details={"execution_id": record.get("execution_id")},
+                required=True,
+            )
+        elif audited is not None:
+            self._record(
+                action,
+                "succeeded",
+                principal,
+                project_id,
+                resource=resource,
+                details={**ident, **audited},
                 required=True,
             )
         return JobAccess(principal, project_id, record)

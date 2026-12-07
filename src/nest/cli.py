@@ -14,6 +14,8 @@ Usage:
     nest projects select                     # choose it by name, on a terminal
     nest projects use ID|NAME                # save the Project the SDK uses here
     nest projects forget                     # forget the saved Project
+    nest execution status ID [--wait [--timeout S]] [--json]
+    nest execution logs ID [--tail BYTES] [--offset N] [--follow [--timeout S]] [--json]
 
 Every command talks to the Nest named by `--url`, else `NEST_AUTH_URL`, else the
 Cerulean-hosted Nest at `https://nest.cerulean.works`. Its earlier origin,
@@ -37,9 +39,19 @@ account in `NEST_PREFERENCES_FILE`. `NEST_PROJECT_ID` always overrides it.
 a terminal. `nest projects use` takes a Project's ID or a name only one of them
 has, and needs none. `nest project` is the same command.
 
+`nest execution` reads a detached execution by its ID from the same Controller, for
+example in a CI step: `status` prints its state, the Slurm job's exit code and the
+function's outcome, and `--wait` polls until it is final; `logs` prints its worker
+job log (the last 64 KiB by default), and `--follow` keeps printing new output
+until the execution is final or `UNKNOWN`. `--json` prints machine-readable JSON (one object per
+read with `logs --follow`).
+
 Exit status: 0 on success, 1 when not signed in or the sign-in was denied or
-expired, the Platform or Project is not available, or no Project can be chosen,
-2 for invalid configuration or arguments, 3 when Nest is unreachable.
+expired, the Platform, Project or execution is not available, or no Project can be
+chosen, 2 for invalid configuration or arguments, 3 when Nest is unreachable.
+`nest execution status` and `nest execution logs --follow` exit 0 only when the
+execution `SUCCEEDED`, 4 when it ended otherwise (`FAILED`, `CANCELLED` or
+`UNKNOWN`), and 5 when it is not final yet (or `--timeout` passed first).
 """
 
 from __future__ import annotations
@@ -49,6 +61,8 @@ import json
 import os
 import sys
 from uuid import UUID
+
+import grpc
 
 from .config import (
     HOSTED_AUTH_URL,
@@ -60,6 +74,7 @@ from .config import (
     load_client_config,
 )
 from .errors import ProjectSelectionError
+from .execution import DEFAULT_LOG_BYTES, MAX_LOG_BYTES
 from .login import (
     AuthError,
     CredentialsFileError,
@@ -155,6 +170,55 @@ def _parser() -> argparse.ArgumentParser:
         help="an eligible Project's ID, or a name only one eligible Project has",
     )
     project_actions.add_parser("forget", help="forget the saved Project")
+    execution = commands.add_parser(
+        "execution", help="read a detached execution's status or log by its ID"
+    )
+    execution_actions = execution.add_subparsers(dest="action", required=True)
+    target = argparse.ArgumentParser(add_help=False)
+    target.add_argument("execution_id", metavar="ID", help="the Nest execution ID")
+    target.add_argument("--json", action="store_true", help="print JSON")
+    show_execution = execution_actions.add_parser(
+        "status",
+        parents=[target],
+        help="show its state, exit code and outcome; exit 0 only if it succeeded",
+    )
+    show_execution.add_argument(
+        "--wait", action="store_true", help="poll until it is final (or UNKNOWN)"
+    )
+    show_execution.add_argument(
+        "--timeout", type=float, metavar="SECONDS", help="with --wait, give up after this long"
+    )
+    read_log = execution_actions.add_parser(
+        "logs", parents=[target], help="print its worker job log"
+    )
+    read_log.add_argument(
+        "--tail",
+        type=int,
+        metavar="BYTES",
+        default=DEFAULT_LOG_BYTES,
+        help=f"most bytes per read (default {DEFAULT_LOG_BYTES}, at most {MAX_LOG_BYTES})",
+    )
+    read_log.add_argument(
+        "--offset", type=int, metavar="N", help="read from byte N instead of the end"
+    )
+    read_log.add_argument(
+        "--follow",
+        action="store_true",
+        help="keep printing new output until it is final; exit 0 only if it succeeded",
+    )
+    read_log.add_argument(
+        "--timeout",
+        type=float,
+        metavar="SECONDS",
+        help="with --follow, stop after this long (exit 5 if it is not final yet)",
+    )
+    read_log.add_argument(
+        "--interval",
+        type=float,
+        metavar="SECONDS",
+        default=5.0,
+        help="with --follow, seconds between reads (default 5)",
+    )
     return parser
 
 
@@ -484,9 +548,130 @@ def _select(client, channel, token, eligible, store, key) -> int:
     return 0
 
 
+EXIT_NOT_SUCCEEDED = 4
+"""`nest execution` exit status: the execution ended without succeeding."""
+
+EXIT_NOT_FINAL = 5
+"""`nest execution` exit status: the execution is not final yet."""
+
+
+def _outcome_status(status) -> int:
+    """The exit status a CI step gets for an execution's state."""
+    if status.state == "SUCCEEDED":
+        return 0
+    if status.terminal or status.state == "UNKNOWN":
+        return EXIT_NOT_SUCCEEDED
+    return EXIT_NOT_FINAL
+
+
+def _print_status(status) -> None:
+    print(f"{status.execution_id}  {status.state}")
+    if status.slurm_job_id is not None:
+        where = f" on {status.platform}" if status.platform else ""
+        slurm_state = f" ({status.slurm_state})" if status.slurm_state else ""
+        print(f"  slurm job:  {status.slurm_job_id}{slurm_state}{where}")
+    if status.exit_code is not None:
+        print(f"  exit code:  {status.exit_code} (signal {status.exit_signal})")
+    if status.outcome is not None:
+        print(f"  outcome:    {status.outcome}")
+    if status.error_kind is not None:
+        print(f"  error:      {status.error_kind}: {status.error_message or ''}".rstrip())
+    print(f"  evidence:   {status.evidence}")
+
+
+def _log_json(log) -> str:
+    import base64
+
+    return json.dumps(
+        {
+            "execution_id": log.execution_id,
+            "exists": log.exists,
+            "offset": log.offset,
+            "next_offset": log.next_offset,
+            "size": log.size,
+            "slurm_job_id": log.slurm_job_id,
+            "state": log.state,
+            "terminal": log.terminal,
+            "text": log.text,
+            "data_base64": base64.b64encode(log.data).decode(),
+        }
+    )
+
+
+def _execution(args) -> int:
+    """`nest execution status|logs ID`: one detached execution, for scripts and CI."""
+    import time
+
+    from .execution import Execution
+
+    job = Execution.attach(args.execution_id)
+    if args.action == "status":
+        if args.wait:
+            try:
+                status = job.wait(timeout=args.timeout)
+            except TimeoutError as exc:
+                print(f"nest: {exc}", file=sys.stderr)
+                status = job.status()
+        else:
+            status = job.status()
+        if args.json:
+            print(json.dumps(status.as_dict(), indent=2))
+        else:
+            _print_status(status)
+        return _outcome_status(status)
+    if args.timeout is not None and args.timeout < 0:
+        raise ValueError("--timeout must not be negative")
+    deadline = None if args.timeout is None else time.monotonic() + args.timeout
+    log = job.logs(args.tail, offset=args.offset)
+    interval = max(args.interval, 0.5)
+    first = True
+    while True:
+        if args.json:
+            if first or log.data or log.complete:
+                print(_log_json(log), flush=True)
+        elif log.data:
+            sys.stdout.buffer.write(log.data)
+            sys.stdout.buffer.flush()
+        if not args.follow:
+            return 0
+        if log.complete:
+            break
+        first = False
+        # The deadline holds on every read, also while catching up with a backlog.
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            print(
+                f"nest: stopped following after {args.timeout:g}s; the execution is {log.state}",
+                file=sys.stderr,
+            )
+            return _outcome_status(log)
+        if not (log.exists and log.next_offset < log.size):
+            # Caught up: wait for more output.
+            time.sleep(interval if remaining is None else min(interval, remaining))
+        # A log that did not exist yet is read from its start once it does.
+        log = job.logs(args.tail, offset=log.next_offset if log.exists else 0)
+    return _outcome_status(job.status())
+
+
 def main(argv: list[str] | None = None) -> int:
     """Runs `nest`. Returns the exit status."""
     args = _parser().parse_args(argv)
+    if args.command == "execution":
+        try:
+            return _execution(args)
+        except (ConfigError, ValueError) as exc:
+            print(f"nest: {exc}", file=sys.stderr)
+            return 2
+        except (ConnectionError, NestUnavailableError) as exc:
+            print(f"nest: {exc}", file=sys.stderr)
+            return 3
+        except KeyboardInterrupt:
+            print("\nnest: cancelled", file=sys.stderr)
+            return 130
+        except (PermissionError, RuntimeError, OSError, AuthError, grpc.RpcError) as exc:
+            # Refused, not found, not signed in, or a Controller error: never a pass.
+            print(f"nest: {exc}", file=sys.stderr)
+            return 1
     if args.command in ("projects", "project"):
         try:
             return _projects(args)

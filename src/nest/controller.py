@@ -53,6 +53,7 @@ from .authz.workload import (
     ServiceDeniedError,
 )
 from .backends.slurm import (
+    FINAL_JOB_STATES,
     BuildProgress,
     InvalidShapeError,
     ShapeMemoryUnsetError,
@@ -61,6 +62,7 @@ from .backends.slurm import (
     check_worker_shape,
     environment_id,
     new_execution_id,
+    parse_exit_code,
     worker_shape,
 )
 from .config import (
@@ -429,6 +431,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 grpc.StatusCode.PERMISSION_DENIED,
                 f"Service principals cannot call {rpc} on this Controller: only "
                 "registry-backed Execute, SubmitExecution, GetExecution, GetExecutionResult, "
+                "GetExecutionLog, "
                 "CancelExecution, ListEligibleProjects and GetCapabilities are available "
                 "to CI workloads, "
                 "and only where the operator enabled service execution "
@@ -1635,11 +1638,16 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         principal: Principal | ServiceCaller | None,
         action: Action,
         execution_id: str,
+        *,
+        audited: dict[str, object] | None = None,
     ) -> dict:
         """
-        Checks `run.read` or `run.cancel` on an execution; returns its record. A
-        service principal is checked by [`authz.ExecutionAccess.authorize_service_run`],
-        the same check any later per-execution read (logs, exit code) must use.
+        Checks `run.read` or `run.cancel` on an execution; returns its record. The
+        one check of every execution-scoped RPC (see
+        [`authz.ExecutionAccess.authorize_execution`], which also records an
+        allowed read when `audited` is given). A service principal is checked by
+        [`authz.ExecutionAccess.authorize_service_run`] (D10), with the same
+        `audited`.
         """
         access, admission = self.access, self.admission
         assert access is not None and admission is not None and principal is not None
@@ -1649,9 +1657,13 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             nonlocal record
             record = admission.registry.execution_owner(execution_id)
             if isinstance(principal, ServiceCaller):
-                access.authorize_service_run(principal, action, record, execution_id)
+                access.authorize_service_run(
+                    principal, action, record, execution_id, audited=audited
+                )
             else:
-                access.authorize_execution(principal, action, record, execution_id)
+                access.authorize_execution(
+                    principal, action, record, execution_id, audited=audited
+                )
 
         try:
             self._guarded(context, check)
@@ -1686,12 +1698,15 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
 
         return self._guarded(context, load)
 
-    def _observed_status(self, context, record: dict) -> execution_pb2.ExecutionStatus:
+    def _observed_status(
+        self, context, record: dict, *, exit_code: bool = True
+    ) -> execution_pb2.ExecutionStatus:
         """
         The execution's state, refreshed from Slurm through this Controller's own
         channel when its latest attempt has a live job this Controller may operate.
         Missing evidence never settles anything: a failed query, or a job Slurm no
         longer reports, leaves the recorded state with `evidence` `unavailable`.
+        With `exit_code`, a final job's exit code is read from accounting too.
         """
         admission = self.admission
         assert admission is not None
@@ -1733,7 +1748,39 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         elif attempt is not None and attempt.status == "unknown":
             evidence = admission.operable(attempt) or "recorded"
         assert execution is not None
-        return execution_status(execution, attempt, evidence)
+        return execution_status(
+            execution, attempt, evidence, self._exit_code(attempt) if exit_code else None
+        )
+
+    def _exit_code(self, attempt) -> tuple[int, int] | None:
+        """
+        A final attempt's `(exit status, signal)` from Slurm accounting, read now
+        through this Controller's own channel; `None` when it is not final, has no
+        job, may not be operated here, or accounting does not report a final state
+        with a well-formed `ExitCode`. Never fails the status it is part of.
+        """
+        admission = self.admission
+        assert admission is not None
+        if (
+            attempt is None
+            or attempt.status not in ("succeeded", "failed", "cancelled")
+            or attempt.slurm_job_id is None
+            or admission.operable(attempt) is not None
+        ):
+            return None
+        try:
+            record = admission.backend.accounting(attempt.slurm_job_id)
+        except InfrastructureError as exc:
+            logger.warning(
+                "Exit code not read execution_id=%s job_id=%s kind=%s",
+                attempt.execution_id,
+                attempt.slurm_job_id,
+                exc.kind,
+            )
+            return None
+        if record is None or record.state.split()[0] not in FINAL_JOB_STATES:
+            return None
+        return parse_exit_code(record.exit_code)
 
     def _repeated_submission(self, context, principal, attribution, submission):
         """
@@ -2054,6 +2101,108 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             _abort_infrastructure(context, exc, execution_id=execution_id)
         context.set_trailing_metadata(((EXECUTION_ID_METADATA, execution_id),))
         return execution_pb2.ExecuteResponse(result=result)
+
+    @_logged_rpc
+    def GetExecutionLog(self, request, context):
+        """
+        Returns a bounded part of an execution's worker job log (C05/C06 subset):
+        the Slurm output file of its latest attempt's job, read through this
+        Controller's own channel, as the job wrote it.
+
+        Without `offset` it answers the log's last `limit` bytes; with one, at most
+        `limit` bytes from there, so a client follows a live log by passing back
+        each answer's `next_offset`. `limit` 0 means 64 KiB; more than 1 MiB is
+        `INVALID_ARGUMENT`. The file's path is fixed by the Controller from the
+        recorded Slurm job ID; nothing in the request names it.
+
+        Authorized like `GetExecution` (`run.read` in the execution's Project, the
+        served Platform eligible; an execution the caller may not see is
+        `NOT_FOUND`), and every allowed read that is not refused below is
+        recorded in the audit log (`run.read` with `read: logs`) before anything
+        is read. `state` and
+        `terminal` are refreshed from Slurm first, as `GetExecution` does, so a
+        client that only follows the log still sees it end. An execution with
+        no Slurm job yet, or whose output file does not exist, answers
+        `exists: false`. `FAILED_PRECONDITION` with `nest-error-kind`
+        `execution_no_log` for a batch job (its output is wherever its own script
+        writes), or `user_session_required` / `other_platform` for an attempt this
+        Controller may not read.
+        """
+        principal = self._authenticate(context, "GetExecutionLog")
+        admission = self._require_registry(context, "GetExecutionLog")
+        execution_id = self._execution_ref(request, context)
+        max_bytes = SlurmBackend.MAX_LOG_BYTES
+        limit = request.limit or SlurmBackend.DEFAULT_LOG_BYTES
+        if not 1 <= limit <= max_bytes:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"limit must be between 1 and {max_bytes} bytes (0 for the default)",
+            )
+        offset = request.offset if request.HasField("offset") else None
+        if offset is not None and offset < 0:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "offset must not be negative")
+        record = self._authorize_execution(context, principal, Action.RUN_READ, execution_id)
+        execution, attempt = self._latest(context, record)
+        assert execution is not None
+        if execution.kind != "execution":
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "execution_no_log"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"Execution {execution_id} is a batch job; its output is where its own "
+                "script writes it [execution_no_log]",
+            )
+
+        def refuse_inoperable(attempt) -> None:
+            if attempt is None or attempt.slurm_job_id is None:
+                return
+            refusal = admission.operable(attempt)
+            if refusal is not None:
+                context.set_trailing_metadata(((ERROR_KIND_METADATA, refusal),))
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"This Controller cannot read execution {execution_id}'s log through its "
+                    f"own channel [{refusal}]",
+                )
+
+        refuse_inoperable(attempt)
+        # Only a read that can go ahead is recorded, before anything is read (no
+        # SSH call yet), and it is refused if it cannot be recorded. Authorizing
+        # again here also covers access revoked since the check above.
+        record = self._authorize_execution(
+            context,
+            principal,
+            Action.RUN_READ,
+            execution_id,
+            audited={"read": "logs", "offset": offset, "limit": limit},
+        )
+        # The state is refreshed from Slurm before the log is read, so once it is
+        # final, the bytes read include everything the job wrote.
+        state = self._observed_status(context, record, exit_code=False)
+        _, attempt = self._latest(context, record)
+        refuse_inoperable(attempt)  # It may have got its Slurm job meanwhile.
+        job_id = attempt.slurm_job_id if attempt is not None else None
+        answer = execution_pb2.ExecutionLog(
+            execution_id=execution_id,
+            slurm_job_id=job_id or 0,
+            state=state.state,
+            terminal=state.terminal,
+        )
+        if job_id is None:
+            return answer
+        try:
+            window = admission.backend.read_log_window(job_id, offset=offset, limit=limit)
+        except InfrastructureError as exc:
+            logger.warning("Execution log not read execution_id=%s kind=%s", execution_id, exc.kind)
+            _abort_infrastructure(context, exc, execution_id=execution_id)
+            raise AssertionError("context.abort raises") from None
+        if window is None:
+            return answer
+        answer.exists = True
+        answer.data = window.data
+        answer.offset = window.offset
+        answer.next_offset = window.next_offset
+        answer.size = window.size
+        return answer
 
     @_logged_rpc
     def CancelExecution(self, request, context):

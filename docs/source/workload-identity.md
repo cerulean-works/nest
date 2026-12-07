@@ -16,7 +16,7 @@ Executions on Slurm (see [Run CI Executions on Slurm](#run-ci-executions-on-slur
 - **Only what a grant allows, only in Mode A.** A service principal with
   `run.submit` on a Project and the Controller's Platform may call `Execute` and
   `SubmitExecution` for that Project. With `run.read` it may read its own
-  Executions (`GetExecution`, `GetExecutionResult`), and with `run.cancel` cancel
+  Executions (`GetExecution`, `GetExecutionResult`, `GetExecutionLog`), and with `run.cancel` cancel
   them (`CancelExecution`). Each Run uses the Controller's Mode A access and the
   Project's mapped Slurm account, never a person's HPC identity, Mode B, or a
   fallback to another account. `SubmitJob`, `GetJobStatus` and `CancelJob` still
@@ -148,7 +148,7 @@ then enable the exchange and use it from GitHub Actions.
 | `GET /api/workload/projects/<id>` | One of them. Any other Project is `404`, so a principal can't probe for Projects. |
 | Any other `/api/...` route | `403` with `reason: service_principal`. No User API (Projects, invitations, Console, administration) accepts a service session. |
 | `Execute`, `SubmitExecution` | With `run.submit` on the Project and this Controller's Platform, through the Execution Registry only. See [Run CI Executions on Slurm](#run-ci-executions-on-slurm). |
-| `GetExecution`, `GetExecutionResult` | Its own Executions, with `run.read`. |
+| `GetExecution`, `GetExecutionResult`, `GetExecutionLog` | Its own Executions, with `run.read`. Each allowed log read is recorded. |
 | `CancelExecution` | Its own Executions, with `run.cancel`. |
 | `ListEligibleProjects` | Projects where it holds `run.submit` on this Platform, the Provider accepts the Project and a mapped Mode A account resolves. The role is `service`. |
 | `GetCapabilities` | The Controller's request features, with no grant needed. The SDK asks before it sends `time` or `nodes`. It reveals nothing about Projects or Platforms. |
@@ -179,7 +179,7 @@ these differences (D10):
   It defaults to `disabled`. B09 accepted `run.*` grants as "recorded only", so a
   grant may predate this feature. Review the grants first (see
   [Upgrade and rollback](#upgrade-and-rollback)). While it is off, `Execute`,
-  `SubmitExecution`, `GetExecution`, `GetExecutionResult`, `CancelExecution`,
+  `SubmitExecution`, `GetExecution`, `GetExecutionResult`, `GetExecutionLog`, `CancelExecution`,
   `ListEligibleProjects` and `GetCapabilities` all refuse a service session with `PERMISSION_DENIED`
   and `noninteractive_auth_unavailable`, recorded in the audit log, and
   `hpc_authority` in `/api/workload/projects` is `false`. The Compose files don't
@@ -213,7 +213,8 @@ these differences (D10):
   `principal_type: service` and `service_principal_id` in `details`. Allowed
   submissions (`run.submit`, `execution.admit`) and cancellations (`run.cancel`,
   `execution.cancel`) are recorded, as is every refusal, including refused reads
-  (`run.read`). Allowed reads of an Execution's state or result
+  (`run.read`), and every allowed log read (`GetExecutionLog`, `run.read` with
+  `read: logs`). Allowed reads of an Execution's state or result
   (`GetExecution`, `GetExecutionResult`) are not, as for a User's.
 - **Admission limits count per principal.** The per-owner limits
   (`NEST_LIMIT_ACTIVE_PER_USER` and the per-minute submission limit) count each principal's
@@ -274,9 +275,10 @@ nest-db service-principal grant nest-ci --project-id "$PROJECT_ID" \
 - A session stays valid until it expires (`NEST_WORKLOAD_TOKEN_TTL`, default 10
   minutes) unless revoked. A leaked token can submit within its grants until
   then. Revoke the session, policy or principal to stop it at once.
-- Allowed Execution reads aren't audited. If a session leaks, the log shows what
-  it submitted and cancelled, and every refused call, but not which of its own
-  Executions' states or results it read before it expired or was revoked.
+- Allowed state and result reads aren't audited. If a session leaks, the log
+  shows what it submitted and cancelled, which job logs it read, and every
+  refused call, but not which of its own Executions' states or results it read
+  before it expired or was revoked.
 - A principal's Executions that are already running keep running after a
   revocation, which stops new submissions, reads and cancels. No Project role
   may cancel them, so an operator stops them with `scancel` if needed.
@@ -306,7 +308,8 @@ The security audit log records each principal, policy and grant change
 issued and revoked (`service_session.*`), each refused exchange of a token from a
 trusted repository (`workload.exchange`, with the failed checks by name), each
 refused request of a service session, each allowed submission, cancellation and
-Project listing or read. Allowed Execution reads (`run.read`: `GetExecution`,
+Project listing or read, and each allowed Execution log read (`run.read` with
+`read: logs`). Allowed state and result reads (`GetExecution`,
 `GetExecutionResult`) aren't recorded, as for Users. These records leave `actor_user_id`
 empty, because no User acted. They name the service session in `session_id` and
 the principal in `details`. Tokens and claim values are never recorded. A

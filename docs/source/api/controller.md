@@ -25,6 +25,8 @@ are set, bounded and guarded as described in
 | `SubmitJob` | `workdir`, `script`, `account`, `partition`, `time` (strings), `gpu` and `cpu` (int32), `script_args` (repeated string) | `job_id` (int64) |
 | `CancelJob` | `job_id` (int64) | Empty response |
 | `ListEligibleProjects` | Empty | `projects` (repeated `id`, `name`, `role`), `projects_required` (bool) |
+| `GetExecution` | `execution_id` or `idempotency_key` | `ExecutionStatus`, including `exit_code_known`, `exit_code`, `exit_signal` (fields 15 to 17) and `outcome` (18) |
+| `GetExecutionLog` | `execution_id`, optional `offset` (int64), `limit` (int64, 0 for 64 KiB, at most 1 MiB) | `exists`, `data` (bytes), `offset`, `next_offset`, `size`, `slurm_job_id`, `state`, `terminal` |
 
 `environment` contains `pyproject_toml` and `uv_lock` bytes. When supplied, both
 must be nonempty. `gpu` and `cpu` must not be negative; `0` omits the Slurm flag.
@@ -53,6 +55,22 @@ optional request field adds its own feature name.
 verbatim as one argument, so an element is never an `sbatch` option. Slurm job
 operations require a configured backend, even when `Execute` uses local mode.
 Cancellation requests do not wait for a job to stop.
+
+`GetExecution` reports the worker job's exit code only once the execution is
+final, from a `sacct` query made when asked (`exit_code_known` false otherwise,
+with `exit_code` and `exit_signal` 0), and `outcome` (`returned` or `raised`) from
+the recorded outcome. `GetExecutionLog` returns at most `limit` bytes of the latest
+attempt's worker job output file (`<NEST_SLURM_WORKDIR>/worker-<job ID>.out`, a
+path the Controller derives from the recorded job ID): the last `limit` bytes
+without `offset`, otherwise from `offset`; pass `next_offset` back to follow a live
+log. `exists` is false when there is no job or file yet, and a symbolic link or
+non-regular file is never read. Both need `run.read` in the execution's Project,
+like `GetExecutionResult`; each allowed log read is recorded in the audit log
+(`run.read`, `read: logs`) before the file is read. A batch job is refused with
+`FAILED_PRECONDITION` (`execution_no_log`), an attempt this Controller may not read
+with `user_session_required` or `other_platform`, and an out-of-range `limit` or a
+negative `offset` with `INVALID_ARGUMENT`. See
+[Exit codes and logs](../detached-executions#exit-codes-and-logs).
 
 `ListEligibleProjects` answers which of the caller's Projects this Controller would
 accept a submission from now (role, Provider approval and the served Platform's

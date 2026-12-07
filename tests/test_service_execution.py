@@ -443,6 +443,64 @@ class ServiceReadTests(_ServiceBase):
                 self.assertEqual(error.code(), grpc.StatusCode.NOT_FOUND)
         self.assertEqual(self.hpc.calls("scancel"), [])
 
+    def log(self, execution_id, token=None):
+        return self.stub.GetExecutionLog(
+            execution_pb2.ExecutionLogRequest(execution_id=execution_id),
+            timeout=30,
+            metadata=self.metadata(token or self.svc),
+        )
+
+    def log_reads(self, outcome: str):
+        return [r for r in self.audit_rows("run.read") if r["outcome"] == outcome]
+
+    def test_it_reads_its_own_executions_log_and_each_read_is_audited(self):
+        def say():
+            print("ci-log-line", flush=True)
+            return 42
+
+        status = self.submit_ci(func=say)
+        self.idle()
+        answer = self.log(status.execution_id)
+        self.assertTrue(answer.exists)
+        self.assertIn(b"ci-log-line", answer.data)
+        # Recorded as the principal, like a User's log read (`read: logs`).
+        [read] = self.log_reads("succeeded")
+        self.assert_service_actor(read)
+        self.assertEqual(read["project_id"], self.project)
+        self.assertEqual(read["details"]["read"], "logs")
+        self.assertNotIn(self.svc, self.audit_text())
+
+    def test_a_log_it_may_not_read_is_not_found_and_audited(self):
+        mine = self.submit_ci()
+        theirs = self.submit_detached()
+        self.idle()
+        # A User's execution: refused as not found, recorded as the principal.
+        error = self.refused(lambda: self.log(theirs.execution_id))
+        self.assertEqual(error.code(), grpc.StatusCode.NOT_FOUND)
+        # Its own, without run.read: refused too.
+        self.principals.revoke_grant(self.grant.id, **OPS)
+        self.principals.grant(
+            self.principal.id, self.project, ["run.submit"], platform_id=self.platform_id, **OPS
+        )
+        error = self.refused(lambda: self.log(mine.execution_id))
+        self.assertEqual(error.code(), grpc.StatusCode.NOT_FOUND)
+        denied = self.log_reads("denied")
+        self.assertEqual(len(denied), 2)
+        for row in denied:
+            self.assert_service_actor(row)
+        self.assertEqual(denied[0]["reason"], "not_owner")
+        self.assertEqual(self.log_reads("succeeded"), [])
+        self.assertNotIn(self.svc, self.audit_text())
+
+    def test_without_the_opt_in_its_log_reads_refuse(self):
+        status = self.submit_ci()
+        self.idle()
+        self.access.service_execution = False
+        error = self.refused(lambda: self.log(status.execution_id))
+        self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
+        self.assertEqual(self.kind(error), HPC_AUTHORITY_REASON)
+        self.assertEqual(self.log_reads("succeeded"), [])
+
     def test_reading_never_falls_back_to_another_principal(self):
         mine = self.submit_ci()
         self.idle()
