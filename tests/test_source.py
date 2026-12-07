@@ -17,6 +17,7 @@ import sys
 import tarfile
 import tempfile
 import types
+import unittest
 import uuid
 from pathlib import Path
 from typing import cast
@@ -24,6 +25,7 @@ from typing import cast
 import cloudpickle
 import grpc
 import pytest
+import test_detached as detached
 import test_multinode as multinode
 import test_registry_admission as registry
 from fake_hpc import FakeHpc
@@ -914,8 +916,37 @@ def test_the_local_executor_ignores_the_source(tmp_path):
 # The Execution Registry path (PostgreSQL)
 
 
-class RegistrySourceTests(registry._Base):
-    """`Execute` through the registry stages, pins protocol 4 and runs the source."""
+def test_the_source_is_in_the_request_identity_only_when_sent():
+    from nest.admission import SubmissionRequest
+    from nest.db.executions import request_digest
+
+    plain = SubmissionRequest("execution", gpu=1, source_digest="sha256:" + "0" * 64)
+    # A call without source keeps the identity it had before E02.
+    assert "project_source" not in plain.requested_options()
+    with_source = SubmissionRequest(
+        "execution",
+        gpu=1,
+        source_digest="sha256:" + "0" * 64,
+        project_source=("sha256:" + "1" * 64, (".", "src")),
+    )
+    assert with_source.requested_options()["project_source"] == {
+        "digest": "sha256:" + "1" * 64,
+        "python_paths": [".", "src"],
+    }
+    reordered = SubmissionRequest(
+        "execution",
+        gpu=1,
+        source_digest="sha256:" + "0" * 64,
+        project_source=("sha256:" + "1" * 64, ("src", ".")),
+    )
+    digests = {
+        request_digest(r.kind, r.requested_options()) for r in (plain, with_source, reordered)
+    }
+    assert len(digests) == 3
+
+
+class _SourceProject(unittest.TestCase):
+    """A source project with a helper module and a function that imports it (no tests)."""
 
     def setUp(self):
         super().setUp()
@@ -940,6 +971,10 @@ class RegistrySourceTests(registry._Base):
         request = client.build_request(self.compute, Resources(), None, (3,), {})
         self.assertTrue(request.HasField("source"))
         return request
+
+
+class RegistrySourceTests(_SourceProject, registry._Base):
+    """`Execute` through the registry stages, pins protocol 4 and runs the source."""
 
     def test_the_source_is_staged_and_imported(self):
         response = self.stub.Execute(self.request(), timeout=60, metadata=self.metadata())
@@ -1002,3 +1037,72 @@ class RegistrySourceTests(registry._Base):
         self.assertEqual(error.code(), grpc.StatusCode.INVALID_ARGUMENT)
         self.assertEqual(self.attempts(), [])
         self.assert_nothing_sent()
+
+
+class DetachedSourceIdentityTests(_SourceProject, detached._DetachedBase):
+    """
+    A source snapshot is part of the request under an idempotency key: the same
+    request recovers its execution, other source under the key is a conflict.
+    """
+
+    def setUp(self):
+        super().setUp()
+        _write(self.project_root / "lib" / "extra.py", "X = 1\n")
+
+    def submit_source(self, request, key):
+        return self.stub.SubmitExecution(
+            request, timeout=30, metadata=self.metadata(x_nest_idempotency_key=key)
+        )
+
+    def assert_conflict(self, request, key):
+        error = self.refused(lambda: self.submit_source(request, key))
+        self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertIn("idempotency_conflict", error.details() or "")
+        self.idle()
+        # Only the first request was ever submitted.
+        self.assertEqual(len(self.attempts()), 1)
+        self.assertEqual(len(_workers(self.hpc)), 1)
+
+    def test_an_unchanged_retry_recovers_the_execution_and_submits_once(self):
+        first = self.submit_source(self.request(), "same-source")
+        again = self.submit_source(self.request(), "same-source")
+        self.assertEqual(again.execution_id, first.execution_id)
+        self.idle()
+        self.assertEqual(len(self.attempts()), 1)
+        self.assertEqual(len(_workers(self.hpc)), 1)
+
+    def test_a_changed_helper_under_the_same_key_is_a_conflict(self):
+        before = self.request()
+        self.submit_source(before, "changed-helper")
+        self.idle()
+        _write(self.project_root / "helpers.py", "def double(x):\n    return 999 * x\n")
+        after = self.request()
+        # The pickled call is the same; only the source differs.
+        self.assertEqual(after.payload, before.payload)
+        self.assertNotEqual(after.source.digest, before.source.digest)
+        self.assert_conflict(after, "changed-helper")
+
+    def test_changed_python_paths_under_the_same_key_are_a_conflict(self):
+        before = self.request()
+        self.submit_source(before, "changed-paths")
+        after = self.request()
+        after.source.python_paths.append("lib")
+        self.assertEqual(after.source.digest, before.source.digest)
+        self.assert_conflict(after, "changed-paths")
+
+    def test_adding_or_dropping_the_source_under_the_same_key_is_a_conflict(self):
+        with_source = self.request()
+        without = execution_pb2.ExecuteRequest()
+        without.CopyFrom(with_source)
+        without.ClearField("source")
+        for first, second, key in (
+            (with_source, without, "drop-source"),
+            (without, with_source, "add-source"),
+        ):
+            with self.subTest(key=key):
+                self.submit_source(first, key)
+                error = self.refused(lambda second=second, key=key: self.submit_source(second, key))
+                self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
+                self.assertIn("idempotency_conflict", error.details() or "")
+        self.idle()
+        self.assertEqual(len(self.attempts()), 2)

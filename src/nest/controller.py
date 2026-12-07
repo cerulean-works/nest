@@ -655,6 +655,14 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             time=request.time or None,
             source_digest=digest(request.payload),
             environment_digest=environment_digest,
+            # The source changes what runs, so a retry under the same key with
+            # other source is an idempotency conflict. The archive was verified
+            # (its digest recomputed) before this point.
+            project_source=(
+                (request.source.digest, tuple(request.source.python_paths))
+                if request.HasField("source")
+                else None
+            ),
             detached=detached,
             **self._submission_metadata(context),
         )
