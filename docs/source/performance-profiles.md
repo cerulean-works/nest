@@ -270,8 +270,10 @@ Main or Release capacity without that approval.
    silently or expand the budget.
 7. **Propose defaults (Stage C).** A profile change cites the report digest for
    each measured value, states where it applies, keeps override precedence and a
-   rollback to `native`, and is reviewed separately from the harness. It is
-   integrated only after #166's option contract is merged.
+   rollback to `native`, and is reviewed separately from the harness. #166's typed
+   option model (`nest.slurm_options`, PR #169) is merged; profile defaults reach
+   real calls only once #166's profile layer is wired into the SDK, admission and
+   worker, and the Stage B evidence has been reviewed.
 
 ## Develop and test
 
