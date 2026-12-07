@@ -8,13 +8,15 @@ cancelled only by someone the Project policy and the Provider allow:
 
 | RPC | Action | Project |
 | --- | --- | --- |
-| `Execute`, `SubmitJob` | `run.submit` | `x-nest-project-id` metadata |
+| `Execute`, `ExecuteDistributed`, `SubmitJob` | `run.submit` | `x-nest-project-id` metadata |
 | `GetJobStatus` | `run.read` | the job's recorded Project |
 | `CancelJob` | `run.cancel` (own Runs only) | the job's recorded Project |
 | `ListEligibleProjects` | `run.submit`, evaluated without recording | each of the caller's Projects |
-| `SubmitExecution` | `run.submit` | `x-nest-project-id` metadata |
+| `SubmitExecution`, `SubmitDistributed` | `run.submit` | `x-nest-project-id` metadata |
 | `GetExecution`, `GetExecutionResult` | `run.read` | the execution's recorded Project |
+| `GetExecutionLog` | `run.read`, each allowed read recorded | the execution's recorded Project |
 | `CancelExecution` | `run.cancel` (own Runs only) | the execution's recorded Project |
+| `GetCapabilities` | A session only: it lists the Controller's request features | None |
 
 Every operation that reaches the HPC Platform (a Slurm submission on the
 Controller's legacy path, a status query, a cancellation) also needs the
@@ -28,10 +30,21 @@ answered as not found. Submissions and cancellations, allowed or refused, and
 every other refusal are recorded in the security audit log (see [`audit.AuditLog`]).
 
 A service principal's token (B09, see [`authz.ServiceAccess`]) is recognized and
-refused on every RPC with `PERMISSION_DENIED` and `nest-error-kind:
-noninteractive_auth_unavailable`, recorded in the audit log: each of these RPCs
-reaches the HPC Platform under the Controller's credentials, and no service
-principal is given that authority, whatever it was granted or the call asks for.
+authorized by its grants instead of a role (D10):
+
+| RPC | Grant | Scope |
+| --- | --- | --- |
+| `Execute` (registry path), `SubmitExecution` | `run.submit` | `x-nest-project-id` and the served Platform |
+| `GetExecution`, `GetExecutionResult` | `run.read` | executions it submitted, on the served Platform |
+| `GetExecutionLog` | `run.read`, each allowed read recorded | executions it submitted, on the served Platform |
+| `CancelExecution` | `run.cancel` | executions it submitted, on the served Platform |
+| `ListEligibleProjects` | `run.submit` | its granted Projects, evaluated without recording |
+| `GetCapabilities` | None: the session alone | None |
+
+Every other RPC (`SubmitJob`, `GetJobStatus`, `CancelJob`, `ExecuteDistributed`,
+`SubmitDistributed`, and `Execute` off the Execution Registry) refuses a service session with `PERMISSION_DENIED` and
+`nest-error-kind: noninteractive_auth_unavailable`, recorded in the audit log,
+whatever it was granted.
 
 A Nest session is not an HPC credential: the Controller still submits every job
 with its own configured Provider credentials, and Slurm and UNIX permissions on
@@ -116,7 +129,11 @@ SERVICE_RPC_ACTIONS = {
     "SubmitExecution": "run.submit",
     "GetExecution": "run.read",
     "GetExecutionResult": "run.read",
+    "GetExecutionLog": "run.read",
     "CancelExecution": "run.cancel",
+    "ExecuteDistributed": "run.submit",
+    "SubmitDistributed": "run.submit",
+    "GetCapabilities": "run.read",
 }
 """The audit event recorded when a service principal calls each RPC."""
 
@@ -309,6 +326,10 @@ class ExecutionAccess:
         workload (`bool`): Whether CI workload identity is enabled
             (`NEST_WORKLOAD_OIDC_AUDIENCE`). Without it, every service token is
             refused as unauthenticated, as though it never existed.
+        service_execution (`bool`): Whether service principals' `run.*` grants
+            are honoured (`NEST_SERVICE_EXECUTION=enabled`, D10). Without it, every
+            RPC refuses an authenticated service session with
+            `noninteractive_auth_unavailable`, whatever was granted.
     """
 
     def __init__(
@@ -320,7 +341,9 @@ class ExecutionAccess:
         platform_id: UUID | None = None,
         audit: AuditLog | None = None,
         workload: bool = False,
+        service_execution: bool = False,
     ):
+        self.service_execution = workload and service_execution
         self.audit = audit or AuditLog(database)
         self.authorizer = Authorizer(database, providers, self.audit)
         self.platforms = PlatformCatalog(database, self.audit)
@@ -419,10 +442,10 @@ class ExecutionAccess:
         self, caller: ServiceCaller, rpc: str, metadata: Iterable[tuple[str, str | bytes]]
     ) -> None:
         """
-        Refuses an execution RPC from a service principal, recorded in the audit
-        log. Always raises: B09 gives service principals no Controller HPC
-        authority, and nothing in the call (Project, Platform, mode or any other
-        metadata) changes that.
+        Refuses an execution RPC that service principals may not call at all
+        (outside [`authz.SERVICE_EXECUTION_RPCS`], or served off the Execution
+        Registry), recorded in the audit log. Always raises: nothing in the call
+        (Project, Platform, mode or any other metadata) changes that.
 
         Raises:
             [`authz.ServiceDeniedError`]: Always, with `noninteractive_auth_unavailable`.
@@ -438,6 +461,122 @@ class ExecutionAccess:
             project_id=project_id,
             details={"rpc": rpc, "provider": self.provider_id},
         )
+
+    def _require_services(self) -> ServiceAccess:
+        assert self.services is not None, "only an authenticated service caller is authorized"
+        return self.services
+
+    def _provider_permitted(self, project_id: UUID, action: Action) -> bool:
+        """
+        Whether the Controller's Provider policy accepts `action` from the Project,
+        for a service principal: the batched form of
+        [`authz.ProviderAuthority.permits`], which reads no User. A Provider policy
+        without one refuses every service principal (deny by default).
+        """
+        batch = getattr(self.authorizer.providers, "permitted", None)
+        if not callable(batch):
+            return False
+        return project_id in batch([project_id], action, self.provider_id)
+
+    def authorize_service_submit(
+        self,
+        caller: ServiceCaller,
+        project_id: UUID,
+        *,
+        execution_id: str,
+        details: Mapping[str, object] | None = None,
+    ) -> None:
+        """
+        Checks a service principal's `run.submit` on `project_id` and the served
+        Platform, then the Provider policy, and records the allowed submission
+        (D10). Registry admission re-checks the grant when it records the attempt.
+
+        Raises:
+            [`authz.ServiceDeniedError`]: `not_found` or `provider_denied`.
+            [`errors.DatabaseUnavailableError`]: If the record cannot be written.
+        """
+        self._require_services().authorize_submit(
+            caller,
+            project_id,
+            self.platform_id,
+            execution_id=execution_id,
+            details={"provider": self.provider_id, **(details or {})},
+            provider_permits=lambda: self._provider_permitted(project_id, Action.RUN_SUBMIT),
+        )
+
+    def authorize_service_run(
+        self,
+        caller: ServiceCaller,
+        action: Action,
+        record: Mapping[str, Any] | None,
+        execution_id: str,
+        *,
+        audited: Mapping[str, object] | None = None,
+    ) -> UUID:
+        """
+        Checks a service principal's `run.read` or `run.cancel` on an execution it
+        submitted (see [`authz.ServiceAccess.authorize_run`]). Returns its Project.
+        `audited` also records an allowed read, as in
+        [`authz.ExecutionAccess.authorize_execution`].
+
+        Raises:
+            [`authz.ServiceDeniedError`]: `not_found` or `provider_denied`.
+        """
+        return self._require_services().authorize_run(
+            caller,
+            str(action),
+            record,
+            self.platform_id,
+            ("execution", execution_id),
+            provider_permits=lambda pid: self._provider_permitted(pid, Action.RUN_CANCEL),
+            audited=audited,
+        )
+
+    def service_eligible_projects(self, caller: ServiceCaller) -> list[EligibleProject]:
+        """
+        The Projects a service principal could submit to on this Controller now
+        (E07, D10): those where a grant in force gives it `run.submit` on the
+        served Platform, the Provider permits the Project, and a Mode A submission
+        naming no account resolves the Project's mapped Slurm account. Only
+        Projects it holds such a grant on are ever listed; reads only, records
+        nothing, names no account. Advice: every submission is authorized again.
+
+        Returns:
+            `list[EligibleProject]`: At most [`authz.MAX_ELIGIBLE_PROJECTS`], role
+                `service`, in grant order.
+        """
+        platform_id = self.platform_id
+        if platform_id is None:
+            return []
+        services = self._require_services()
+        pids = list(
+            dict.fromkeys(
+                g.project_id
+                for g in services.grants(caller)
+                if g.platform_id == platform_id and "run.submit" in g.capabilities
+            )
+        )
+        if not pids:
+            return []
+        batch = getattr(self.authorizer.providers, "permitted", None)
+        permitted = batch(pids, Action.RUN_SUBMIT, self.provider_id) if callable(batch) else set()
+        mappings = self.accounts.mappings(pids, platform_id)
+        identity = HPCIdentity.controller(platform_id)
+        eligible: list[EligibleProject] = []
+        for pid in pids:
+            if pid not in permitted:
+                continue
+            try:
+                resolve_account(mappings[pid], mode="A", identity=identity)
+            except AccountResolutionError:
+                continue
+            project = self.platforms.projects.store.get_project(pid)
+            if project is None:
+                continue
+            eligible.append(EligibleProject(pid, project.name, "service"))
+            if len(eligible) >= MAX_ELIGIBLE_PROJECTS:
+                break
+        return eligible
 
     @staticmethod
     def project_of(metadata: Iterable[tuple[str, str | bytes]]) -> UUID:
@@ -764,6 +903,8 @@ class ExecutionAccess:
         action: Action,
         record: Mapping[str, Any] | None,
         execution_id: str,
+        *,
+        audited: Mapping[str, object] | None = None,
     ) -> JobAccess:
         """
         Checks `run.read` or `run.cancel` on an execution by its Nest execution ID
@@ -771,9 +912,29 @@ class ExecutionAccess:
         job: same roles, submitter rule, audit and Platform eligibility, with the
         record of [`db.ExecutionRegistry.execution_owner`]. An execution the caller
         may not see is refused as not found.
+
+        This is the one check for every execution-scoped RPC (status, result, log
+        and cancellation); a new kind of caller (such as a CI service principal
+        with `run.read`) belongs here, not in an RPC handler.
+
+        Args:
+            audited (`Mapping[str, object]`, *optional*): Also record an allowed
+                read in the audit log (`run.read`, `succeeded`, with these details,
+                such as `{"read": "logs"}`), and refuse it if the record cannot be
+                written. Refusals are always recorded.
+
+        Raises:
+            [`authz.AccessDeniedError`]: If refused.
+            [`errors.DatabaseUnavailableError`]: If a required record cannot be
+                written.
         """
         return self._authorize_run(
-            principal, action, record, ("execution", execution_id), {"execution_id": execution_id}
+            principal,
+            action,
+            record,
+            ("execution", execution_id),
+            {"execution_id": execution_id},
+            audited=audited,
         )
 
     def _authorize_run(
@@ -783,6 +944,8 @@ class ExecutionAccess:
         record: Mapping[str, Any] | None,
         resource: tuple[str, str],
         ident: Mapping[str, object],
+        *,
+        audited: Mapping[str, object] | None = None,
     ) -> JobAccess:
         project_id = record.get("project_id") if record else None
         if record is None or project_id is None:
@@ -824,6 +987,16 @@ class ExecutionAccess:
                 project_id,
                 resource=resource,
                 details={"execution_id": record.get("execution_id")},
+                required=True,
+            )
+        elif audited is not None:
+            self._record(
+                action,
+                "succeeded",
+                principal,
+                project_id,
+                resource=resource,
+                details={**ident, **audited},
                 required=True,
             )
         return JobAccess(principal, project_id, record)

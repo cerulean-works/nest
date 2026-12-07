@@ -16,6 +16,7 @@ The central guarantees:
   missing evidence.
 """
 
+import dataclasses
 import threading
 import time
 import uuid
@@ -31,7 +32,7 @@ from test_registry_admission import _Base
 
 from nest.admission import RecoverySweeper, RegistryAdmission
 from nest.backends.slurm import SlurmBackend
-from nest.config import AdmissionLimits
+from nest.config import AdmissionLimits, JobShapePolicy
 from nest.controller import ExecutionService
 from nest.db import ExecutionRegistry
 from nest.detached import DetachedRunner, execution_status
@@ -187,6 +188,48 @@ class SubmissionTests(_Limited):
         self.assertEqual((done.state, done.error_kind), ("FAILED", "remote_application_error"))
         record = cloudpickle.loads(self.result(status.execution_id).result)
         self.assertEqual((record["type"], record["message"]), ("builtins.ValueError", "bad input"))
+
+    def test_a_distributed_call_runs_detached_with_its_whole_shape(self):
+        def world():
+            import os
+
+            return os.environ["RANK"], os.environ["WORLD_SIZE"]
+
+        # Distributed calls need the Platform's memory per GPU.
+        self.backend = SlurmBackend(
+            dataclasses.replace(self.backend.config, shape=JobShapePolicy(memory_per_gpu_mb=1024))
+        )
+        self.stub = self.serve(None)
+        request = execution_pb2.ExecuteRequest(
+            payload=payload(world), gpu=1, nodes=2, time="00:30:00"
+        )
+        # `SubmitExecution` never carries a distributed call; nothing is registered.
+        with self.assertRaises(grpc.RpcError) as caught:
+            self.stub.SubmitExecution(
+                request,
+                timeout=30,
+                metadata=self.metadata(x_nest_idempotency_key=uuid.uuid4().hex),
+            )
+        refused = cast(grpc.Call, caught.exception)
+        self.assertEqual(refused.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertIn("SubmitDistributed", refused.details() or "")
+        self.assertEqual(
+            dict(refused.trailing_metadata() or ())["nest-error-kind"], "distributed_rpc_required"
+        )
+        self.assertEqual(self.sql("SELECT execution_id FROM executions"), [])
+        status = self.stub.SubmitDistributed(
+            request,
+            timeout=30,
+            metadata=self.metadata(x_nest_idempotency_key=uuid.uuid4().hex),
+        )
+        self.idle()
+        [worker] = self.sbatch_calls()
+        self.assertIn("--nodes=2", worker["flags"])
+        self.assertIn("--time=00:30:00", worker["flags"])  # the call's walltime
+        self.assertIn("--mem=1024M", worker["flags"])
+        self.assertEqual(worker["args"][7:], ["distributed", "warn", "60", ""])
+        self.assertEqual(self.get(status.execution_id).state, "SUCCEEDED")
+        self.assertEqual(cloudpickle.loads(self.result(status.execution_id).result), ("0", "2"))
 
     def test_the_same_key_answers_the_same_execution_and_never_submits_twice(self):
         first = self.submit_detached(key="once")
@@ -458,6 +501,25 @@ class CancellationTests(_Limited):
             "SELECT outcome, details FROM security_audit_events WHERE event = 'execution.cancel'"
         )
         self.assertEqual([a["details"]["outcome"] for a in audit], ["cancelled", "final"])
+
+    def test_cancel_before_the_worker_protocol_is_pinned_is_a_quiet_exit(self):
+        # R8 on Main: the cancel won before the runner recorded the worker protocol,
+        # which then reported a false database outage and tried cancelled -> failed.
+        gate = self.gate(SlurmBackend, "worker_protocol")
+        status = self.submit_detached()
+        self.assertTrue(gate.reached.wait(30))
+        cancelled = self.cancel(status.execution_id)
+        self.assertEqual(cancelled.execution.error_kind, "cancelled_before_sbatch")
+        with self.assertNoLogs("nest", level="ERROR"):
+            gate.release.set()
+            self.idle()
+        self.assertEqual(self.sbatch_calls(), [])
+        [attempt] = self.attempts()
+        self.assertEqual(
+            (attempt["status"], attempt["error_kind"], attempt["worker_protocol"]),
+            ("cancelled", "cancelled_before_sbatch", None),
+        )
+        self.assertEqual(self.held(), [])
 
     def test_cancel_after_sbatch_signals_the_exact_job_and_keeps_the_reservation(self):
         self.hpc.hold_jobs("RUNNING")

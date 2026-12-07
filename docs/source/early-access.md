@@ -16,7 +16,7 @@ themselves are in the [Quickstart](quickstart).
 
 | Item | Value |
 | --- | --- |
-| SDK to install | Commit `5aeb74acf464f80ad6da9433dfad79c9b64af486` of `cerulean-works/nest` (package version `0.1.0a5`), with Python 3.14 and uv |
+| SDK to install | Early Access commit `5aeb74acf464f80ad6da9433dfad79c9b64af486` of `cerulean-works/nest` (package version `0.1.0a5`), with Python 3.14 and uv. Blocking `.remote()` only: it has no `.submit()` |
 | Sign-in and Console | `https://nest.cerulean.works` |
 | gRPC endpoint | `grpc.nest.cerulean.works:443`, verified TLS against public roots |
 | Connection setting | `export NEST_PROFILE=hosted`, one explicit opt-in per terminal |
@@ -25,9 +25,18 @@ themselves are in the [Quickstart](quickstart).
 deployment ran this exact commit, that its public gateway served verified TLS on
 `grpc.nest.cerulean.works:443`, and that a signed-in SDK at this commit returned a
 remote result there, with rate and resource limits enforced. That is historical
-evidence, not a live check made when you read this page. Before you rely on it, ask
-your operator to confirm that the Release deployment still runs the same commit.
-The pin changes only when the operator announces a new compatible commit.
+evidence, not a live check made when you read this page.
+
+**What the Release deployment runs now.** A read-only R0 record on 2026-12-05
+(#152) found the Release Controller at `ad64942`, the same code tree as `main`'s
+`ce6d195`, with database schema `0024`, and an HPC runtime built from `454fe71`
+whose worker scripts match `ce6d195`. So the Release Controller is now newer than
+this pinned SDK. That establishes what is deployed, not that a newer SDK works with
+it: no signed-in run of a newer SDK against Release has been recorded, and the
+maintainer has not approved a new pin. Until both happen the Quickstart keeps
+this commit, which still has the blocking `.remote()` call it uses. The pin
+changes only after the maintainer approves a new compatible commit and the
+operator announces it.
 
 **Why a commit and not a tag.** The planned pre-release tag `v0.1.0a5` is not
 published yet, so its tag does not exist. The development build `@main`
@@ -41,8 +50,11 @@ Quickstart installs. See [Install Nest](installation#install-for-the-hosted-earl
   `.remote()` still calls a local Controller at `127.0.0.1:50051`. Making it the
   default needs the separate H09 production sign-off.
 - Detached execution (submit now, collect later), cancellation from the SDK and
-  lifecycle reconciliation (C03/C04) are not deployed. Only the blocking
-  `.remote()` call described below is.
+  lifecycle reconciliation (C03/C04, [Submit detached executions](detached-executions))
+  are implemented in the repository after this commit, and the Release
+  Controller recorded on 2026-12-05 includes them. The pinned SDK has no
+  `.submit()`, and they have not been accepted live (R8). Only the blocking
+  `.remote()` call described below is part of Early Access.
 - The Console's *Connect* page may not show the hosted profile or this commit yet.
   Follow the Quickstart, not the Console, for the install command.
 - The tagged release `v0.1.0a5` and its tagged docs. See
@@ -142,7 +154,7 @@ that Project for the hosted Controller on purpose.
 
 `AuthenticationRequiredError`, or `uv run nest auth status --check` reporting that
 the session is not accepted, means the session expired or was revoked. Sign in
-again with `uv run nest login`. A session from the earlier origin
+again with `uv run nest login`. A session from the retired origin
 `https://auth.nest.cerulean.works` belongs to a different deployment and is never
 sent to the hosted gateway, and `NEST_AUTH_URL` set to any origin other than
 `https://nest.cerulean.works` is refused together with the profile. Unset

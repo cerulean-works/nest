@@ -10,8 +10,11 @@ RUN uv sync --locked --no-dev --no-editable --compile-bytecode
 # `uv sync` for user environments and `uv run` for the deployed Nest runtime, so it
 # carries the same Python and uv as the Controller, plus Git (uv's Git dependency
 # sources), CA certificates (verified HTTPS) and the OpenSSH client (ssh:// Git
-# URLs). Build it with `docker build --target hpc-runtime`; see
-# docs/source/runtime-image.md. It is not the default target.
+# URLs). It also carries the user-space InfiniBand verbs libraries and providers
+# (rdma-core), so NCCL and MPI in distributed calls can use the host HCAs that
+# Apptainer exposes under /dev/infiniband instead of falling back to TCP. Build it
+# with `docker build --target hpc-runtime`; see docs/source/runtime-image.md. It is
+# not the default target.
 FROM python:3.14-slim-bookworm AS hpc-runtime
 
 LABEL org.opencontainers.image.source="https://github.com/cerulean-works/nest"
@@ -20,6 +23,7 @@ LABEL org.opencontainers.image.description="Nest HPC runtime (Python, uv and Git
 COPY --from=ghcr.io/astral-sh/uv:0.13.1 /uv /uvx /usr/local/bin/
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git openssh-client \
+        ibverbs-providers libibverbs1 librdmacm1 rdma-core \
     && rm -rf /var/lib/apt/lists/*
 
 CMD ["python"]

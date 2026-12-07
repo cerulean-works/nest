@@ -317,9 +317,9 @@ class AuthURLResolutionTests(unittest.TestCase):
                     "NEST_AUTH_URL": HOSTED_AUTH_URL,
                 }
             )
-        self.assertIn(
-            f"NEST_AUTH_URL to {LEGACY_AUTH_URL} or {MAIN_AUTH_URL}", str(caught.exception)
-        )
+        # #152: the hint names Main's current origin only, not the retired one.
+        self.assertIn(f"NEST_AUTH_URL to {MAIN_AUTH_URL} (", str(caught.exception))
+        self.assertNotIn(LEGACY_AUTH_URL, str(caught.exception))
         # Main's gateway is TLS only; Release's gateway refuses Main's origins.
         with self.assertRaisesRegex(ConfigError, "never sent in plaintext"):
             load_client_config(
@@ -526,7 +526,7 @@ class CustomControllerDisclosureTests(_Credentials):
             "NEST_CONTROLLER_TLS_CA_FILE": "",
             **env,
         }
-        resources = types.SimpleNamespace(gpu=0, cpu=0)
+        resources = types.SimpleNamespace(gpu=0, cpu=0, nodes=None)
         with unittest.mock.patch.dict(os.environ, environment):
             return nest_client.execute_remote(lambda x: x * 2, resources, None, 21)
 
@@ -667,11 +667,13 @@ class CLIDefaultTests(_Credentials):
     def test_login_at_the_legacy_origin_says_where_sign_in_moved(self):
         code, login, _, err = self.run_cli(["login"], {"NEST_AUTH_URL": LEGACY_AUTH_URL})
         self.assertEqual(code, 0)
-        # Still that origin's own session (never moved), with a notice.
+        # Still that origin's own session (never moved), with a notice (#152: retired).
         self.assertEqual(login.call_args.args[0].url, LEGACY_AUTH_URL)
+        self.assertIn("is retired", err)
         self.assertIn(f"now {HOSTED_AUTH_URL}", err)
+        self.assertIn(MAIN_AUTH_URL, err)
         _, _, _, err = self.run_cli(["login"], {})
-        self.assertNotIn("signs in to the Main deployment", err)
+        self.assertNotIn("is retired", err)
 
     def test_login_warns_when_a_custom_controller_would_not_receive_it(self):
         _, login, _, err = self.run_cli(

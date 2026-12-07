@@ -8,7 +8,11 @@
 #SBATCH --output=worker-%j.out
 #
 # The Controller reads the next line before submitting; see nest.outcome.WORKER_PROTOCOL.
-# nest-worker-protocol: 2
+# Protocol 3 adds distributed calls (the eighth argument); see nest.outcome.DISTRIBUTED_PROTOCOL.
+# nest-worker-protocol: 3
+# The next line says this script honors the interconnect preflight arguments (ninth
+# to eleventh); see nest.interconnect.
+# nest-worker-interconnect-preflight: 1
 
 set -euo pipefail
 
@@ -34,6 +38,25 @@ GPU_REQUEST="${6-}"
 # Attempt number: its artifacts live in jobs/<execution ID>/attempts/<attempt>.
 # Unset or empty (an older Controller, or the legacy jobs path) uses jobs/<execution ID>.
 ATTEMPT="${7-}"
+# `distributed`: run one rank per task with srun (protocol 3). Unset or empty: one process.
+MODE="${8-}"
+
+if [[ -n "$MODE" && "$MODE" != distributed ]]; then
+    printf 'Invalid worker mode: %q\n' "$MODE"
+    exit 1
+fi
+
+# Interconnect preflight of a distributed call: off, warn or fail, and its time limit
+# in seconds. Unset (an older Controller) checks and warns. The Platform ID is
+# recorded in the report only.
+PREFLIGHT_MODE="${9:-warn}"
+PREFLIGHT_TIMEOUT="${10:-60}"
+PLATFORM_ID="${11-}"
+if [[ ! "$PREFLIGHT_MODE" =~ ^(off|warn|fail)$ || ! "$PREFLIGHT_TIMEOUT" =~ ^[1-9][0-9]{0,2}$ ||
+    ! "$PLATFORM_ID" =~ ^[a-z0-9_-]{0,64}$ ]]; then
+    printf 'Invalid interconnect preflight: %q %q %q\n' "$PREFLIGHT_MODE" "$PREFLIGHT_TIMEOUT" "$PLATFORM_ID"
+    exit 1
+fi
 
 if [[ -n "$ATTEMPT" ]]; then
     if [[ ! "$ATTEMPT" =~ ^[1-9][0-9]{0,8}$ ]]; then
@@ -120,21 +143,14 @@ if [[ -n "$ENV_ID" ]]; then
     echo "User Python (container): [$USER_PYTHON_CONTAINER]"
 fi
 
-# Decide GPU passthrough from the request and Slurm's allocation of this node.
+# Decide GPU passthrough from the request and Slurm's allocation of the node a task
+# runs on.
 #
 # The `#SBATCH --gpus-per-node` directive above is only a default: the job can hold
 # GPUs that the caller did not ask for. NVIDIA passthrough (`--nv`) is enabled only
 # for an explicit request, and the container sees exactly the devices Slurm assigned
 # (`CUDA_VISIBLE_DEVICES`, copied verbatim across `--cleanenv`). Slurm's cgroup
 # device constraints remain the isolation boundary; environment variables are not.
-gpu_error() {
-    echo "GPU allocation error: $*" >&2
-    echo "No GPU was exposed and the user function did not run." >&2
-    exit 1
-}
-
-GPU_ARGS=()
-
 if [[ -z "$GPU_REQUEST" ]]; then
     echo "GPU request: not passed by the Controller; running CPU-only without NVIDIA passthrough"
     GPU_REQUEST=0
@@ -143,51 +159,66 @@ elif [[ ! "$GPU_REQUEST" =~ ^(0|[1-9][0-9]{0,3})$ ]]; then
     exit 1
 fi
 
-if (( GPU_REQUEST == 0 )); then
-    if [[ "${SLURM_GPUS_ON_NODE:-0}" != 0 ]]; then
-        echo "CPU-only request: the ${SLURM_GPUS_ON_NODE} GPU(s) this job holds are not exposed"
+gpu_error() {
+    echo "GPU allocation error: $*" >&2
+    echo "No GPU was exposed and the user function did not run." >&2
+    exit 1
+}
+
+# Sets GPU_ARGS for this node's allocation. A distributed call runs it in every task,
+# on every node, since each node has its own allocation.
+gpu_setup() {
+    GPU_ARGS=()
+
+    if (( GPU_REQUEST == 0 )); then
+        if [[ "${SLURM_GPUS_ON_NODE:-0}" != 0 ]]; then
+            echo "CPU-only request: the ${SLURM_GPUS_ON_NODE} GPU(s) this job holds are not exposed"
+        fi
+
+        # Hide devices from CUDA even if a library inside the image could reach them.
+        GPU_ARGS=(--env "CUDA_VISIBLE_DEVICES=")
+        echo "GPU mode: disabled (gpu=0)"
+        return
     fi
 
-    # Hide devices from CUDA even if a library inside the image could reach them.
-    GPU_ARGS=(--env "CUDA_VISIBLE_DEVICES=")
-    echo "GPU mode: disabled (gpu=0)"
-else
     [[ -n "${SLURM_JOB_ID:-}" ]] ||
         gpu_error "gpu=$GPU_REQUEST requires a Slurm allocation, but SLURM_JOB_ID is unset"
 
-    ALLOCATED="${SLURM_GPUS_ON_NODE-}"
-    [[ "$ALLOCATED" =~ ^[0-9]+$ ]] ||
+    local allocated="${SLURM_GPUS_ON_NODE-}"
+    [[ "$allocated" =~ ^[0-9]+$ ]] ||
         gpu_error "Slurm did not report the GPUs allocated on this node" \
             "(SLURM_GPUS_ON_NODE=${SLURM_GPUS_ON_NODE-<unset>})"
 
-    (( ALLOCATED >= GPU_REQUEST )) ||
-        gpu_error "gpu=$GPU_REQUEST was requested, but Slurm allocated $ALLOCATED GPU(s) on this node"
+    (( allocated >= GPU_REQUEST )) ||
+        gpu_error "gpu=$GPU_REQUEST was requested, but Slurm allocated $allocated GPU(s) on this node"
 
     [[ -n "${CUDA_VISIBLE_DEVICES+set}" ]] ||
         gpu_error "Slurm did not set CUDA_VISIBLE_DEVICES for this allocation; Nest will not" \
             "expose GPUs without the scheduler's device mapping"
 
     [[ -n "$CUDA_VISIBLE_DEVICES" ]] ||
-        gpu_error "CUDA_VISIBLE_DEVICES is empty although Slurm allocated $ALLOCATED GPU(s)"
+        gpu_error "CUDA_VISIBLE_DEVICES is empty although Slurm allocated $allocated GPU(s)"
 
-    IFS=, read -r -a VISIBLE <<< "$CUDA_VISIBLE_DEVICES"
-    declare -A SEEN=()
+    local -a visible
+    local -A seen=()
+    local device
+    IFS=, read -r -a visible <<< "$CUDA_VISIBLE_DEVICES"
 
-    for device in "${VISIBLE[@]}"; do
+    for device in "${visible[@]}"; do
         # Ordinals, or GPU and MIG UUIDs as Slurm writes them.
         [[ "$device" =~ ^([0-9]+|(GPU|MIG)-[0-9A-Za-z/-]+)$ ]] ||
             gpu_error "CUDA_VISIBLE_DEVICES contains an unrecognized device '$device'"
-        [[ -z "${SEEN[$device]+set}" ]] ||
+        [[ -z "${seen[$device]+set}" ]] ||
             gpu_error "CUDA_VISIBLE_DEVICES lists device '$device' more than once"
-        SEEN[$device]=1
+        seen[$device]=1
     done
 
-    (( ${#VISIBLE[@]} == ALLOCATED )) ||
-        gpu_error "CUDA_VISIBLE_DEVICES lists ${#VISIBLE[@]} device(s), but Slurm allocated" \
-            "$ALLOCATED GPU(s) on this node"
+    (( ${#visible[@]} == allocated )) ||
+        gpu_error "CUDA_VISIBLE_DEVICES lists ${#visible[@]} device(s), but Slurm allocated" \
+            "$allocated GPU(s) on this node"
 
-    if (( ALLOCATED > GPU_REQUEST )); then
-        echo "GPU allocation: Slurm allocated $ALLOCATED GPU(s) for gpu=$GPU_REQUEST; exposing the allocation as assigned"
+    if (( allocated > GPU_REQUEST )); then
+        echo "GPU allocation: Slurm allocated $allocated GPU(s) for gpu=$GPU_REQUEST; exposing the allocation as assigned"
     fi
 
     GPU_ARGS=(--nv --env "CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES")
@@ -203,25 +234,195 @@ else
         echo "GPU warning: no nvidia-smi or /dev/nvidiactl on $(hostname); the NVIDIA driver may be missing" >&2
     fi
 
-    echo "GPU mode: enabled requested=$GPU_REQUEST allocated=$ALLOCATED CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES"
+    echo "GPU mode: enabled requested=$GPU_REQUEST allocated=$allocated CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES"
+}
+
+# Runs `nest.worker` once in the container, writing the result to jobs/<path>/<$1>.
+# Further arguments are extra `apptainer exec` options and, after `--`, extra `uv run`
+# options.
+run_worker() {
+    local output="$1"
+    shift
+    local -a container=() uv=()
+    while (( $# )) && [[ "$1" != -- ]]; do container+=("$1"); shift; done
+    (( $# )) && shift
+    uv=("$@")
+
+    apptainer exec \
+        --cleanenv \
+        "${GPU_ARGS[@]}" \
+        "${container[@]}" \
+        --env "NEST_GPU_REQUESTED=$GPU_REQUEST" \
+        --env "NEST_REQUEST_ID=$REQUEST_ID" \
+        --env "NEST_LOG_LEVEL=$LOG_LEVEL" \
+        --bind "$BASE:/workspace" \
+        "$IMAGE" \
+        sh -c '
+            cd /workspace/project
+            path="$1"; output="$2"; user_python="$3"; shift 3
+
+            uv run --frozen --no-dev "$@" python -m nest.worker \
+                "/workspace/jobs/$path/input.pkl" \
+                "/workspace/jobs/$path/$output" \
+                "$user_python"
+        ' sh "$JOB_PATH" "$output" "$USER_PYTHON_CONTAINER" "${uv[@]}"
+}
+
+# One rank of a distributed call, run by srun in each task. Every rank sees all of its
+# node's GPUs (the job holds them per node, never per task) and picks one by
+# LOCAL_RANK, so NCCL can use peer-to-peer transfers between them.
+run_rank() {
+    local rank="${SLURM_PROCID-}" local_rank="${SLURM_LOCALID-}" node_rank="${SLURM_NODEID-}"
+    [[ "$rank" =~ ^[0-9]+$ && "$local_rank" =~ ^[0-9]+$ && "$node_rank" =~ ^[0-9]+$ ]] || {
+        echo "srun did not set SLURM_PROCID, SLURM_LOCALID and SLURM_NODEID" >&2
+        exit 1
+    }
+    gpu_setup
+    mkdir -p "$BASE/jobs/$JOB_PATH/ranks/$rank"
+    local -a ranks=(
+        --env "NEST_DISTRIBUTED=1"
+        --env "RANK=$rank"
+        --env "LOCAL_RANK=$local_rank"
+        --env "NODE_RANK=$node_rank"
+        --env "WORLD_SIZE=$NEST_WORLD_SIZE"
+        --env "LOCAL_WORLD_SIZE=$NEST_TASKS_PER_NODE"
+        --env "NNODES=$NEST_NNODES"
+        --env "MASTER_ADDR=$NEST_MASTER_ADDR"
+        --env "MASTER_PORT=$NEST_MASTER_PORT"
+    )
+    if (( rank > 0 )); then
+        # Only rank 0's value is returned: the others record only whether they raised.
+        ranks+=(--env "NEST_DISCARD_RESULT=1")
+    fi
+    # The batch step already synced the project: ranks only read it.
+    run_worker "ranks/$rank/output.pkl" "${ranks[@]}" -- --no-sync
+}
+
+# Records that the interconnect preflight did not run, and why (a constant phrase).
+skip_preflight() {
+    local report="$BASE/jobs/$JOB_PATH/interconnect.json"
+    printf '{"nest_interconnect":1,"status":"SKIPPED","reason":"%s","platform_id":"%s","slurm_job_id":"%s","recorded_at":"%s"}\n' \
+        "$1" "$PLATFORM_ID" "${SLURM_JOB_ID:-}" "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" > "$report.tmp"
+    mv -f "$report.tmp" "$report"
+    echo "Interconnect preflight status=SKIPPED: $1"
+}
+
+# Run by srun once per node: records what the ranks' container sees of the node's
+# high-speed network (see nest.interconnect). Reads only; opens no device.
+probe_node() {
+    apptainer exec --cleanenv --env "CUDA_VISIBLE_DEVICES=" --bind "$BASE:/workspace" "$IMAGE" \
+        sh -c 'cd /workspace/project && uv run --frozen --no-dev --no-sync python -m nest.interconnect probe "$1"' \
+        sh "/workspace/jobs/$JOB_PATH/interconnect/node-${SLURM_NODEID:?}.json"
+}
+
+if [[ "$MODE" != distributed ]]; then
+    gpu_setup
+    skip_preflight "single-process call"
+    run_worker output.pkl
+else
+    NEST_NNODES="${SLURM_NNODES:?Slurm did not set SLURM_NNODES}"
+    NEST_WORLD_SIZE="${SLURM_NTASKS:?Slurm did not set SLURM_NTASKS}"
+    NEST_TASKS_PER_NODE="${SLURM_NTASKS_PER_NODE:?Slurm did not set SLURM_NTASKS_PER_NODE}"
+    [[ "$NEST_NNODES$NEST_WORLD_SIZE$NEST_TASKS_PER_NODE" =~ ^[0-9]+$ ]] || {
+        echo "Unexpected Slurm task layout: nodes=$NEST_NNODES tasks=$NEST_WORLD_SIZE per_node=$NEST_TASKS_PER_NODE" >&2
+        exit 1
+    }
+    # Rank 0 runs on the first node; a port derived from the job ID keeps two jobs
+    # sharing that node apart. 20000-29999 stays below Linux's ephemeral port range
+    # (32768 and up), where an outbound connection could already hold the port.
+    # Read the whole list: `| head -n 1` under pipefail fails the job whenever head
+    # exits before scontrol finishes writing (SIGPIPE).
+    NEST_MASTER_ADDR="$(scontrol show hostnames "$SLURM_JOB_NODELIST")"
+    NEST_MASTER_ADDR="${NEST_MASTER_ADDR%%$'\n'*}"
+    [[ -n "$NEST_MASTER_ADDR" ]] || { echo "Cannot resolve the first node of $SLURM_JOB_NODELIST" >&2; exit 1; }
+    NEST_MASTER_PORT=$(( 20000 + SLURM_JOB_ID % 10000 ))
+    echo "Distributed call nodes=$NEST_NNODES world_size=$NEST_WORLD_SIZE tasks_per_node=$NEST_TASKS_PER_NODE master=$NEST_MASTER_ADDR:$NEST_MASTER_PORT"
+
+    # Sync the project environment once, here, so the ranks never write it at once.
+    GPU_ARGS=(--env "CUDA_VISIBLE_DEVICES=")
+    apptainer exec --cleanenv "${GPU_ARGS[@]}" --bind "$BASE:/workspace" "$IMAGE" \
+        sh -c 'cd /workspace/project && uv run --frozen --no-dev python -c ""'
+
+    export BASE IMAGE JOB_PATH USER_PYTHON_CONTAINER GPU_REQUEST REQUEST_ID LOG_LEVEL \
+        NEST_NNODES NEST_WORLD_SIZE NEST_TASKS_PER_NODE NEST_MASTER_ADDR NEST_MASTER_PORT
+
+    # Interconnect preflight, before any rank starts. In fail mode, a result other
+    # than PASS publishes a classified error as the call's result (exit status 3).
+    # A single-node call is not checked: its ranks never use the inter-node fabric.
+    PREFLIGHT_STATUS=0
+    if [[ "$PREFLIGHT_MODE" == off ]]; then
+        skip_preflight "disabled by the Platform"
+    elif (( NEST_NNODES == 1 )); then
+        skip_preflight "single-node call"
+    elif (( GPU_REQUEST == 0 )); then
+        skip_preflight "CPU-only call"
+    else
+        rm -rf "$BASE/jobs/$JOB_PATH/interconnect"
+        mkdir -p "$BASE/jobs/$JOB_PATH/interconnect"
+        PREFLIGHT_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%S+00:00)"
+        echo "Interconnect preflight mode=$PREFLIGHT_MODE timeout=${PREFLIGHT_TIMEOUT}s"
+        HOST_NCCL="$(compgen -e NCCL_ || true)"
+        if [[ -n "$HOST_NCCL" ]]; then
+            echo "Host NCCL settings not passed into the containers (--cleanenv): ${HOST_NCCL//$'\n'/,}"
+        fi
+        PROBE_STATUS=0
+        timeout --kill-after=10 "$PREFLIGHT_TIMEOUT" \
+            srun --ntasks="$NEST_NNODES" --ntasks-per-node=1 --cpus-per-task=1 \
+            bash -c "set -euo pipefail; $(declare -f probe_node); probe_node" ||
+            PROBE_STATUS=$?
+        # The image's identity: reuse the hash computed for the environment, if any.
+        IMAGE_SHA256="${IMAGE_HASH:-$(sha256sum "$IMAGE" | cut -d' ' -f1 || true)}"
+        apptainer exec --cleanenv --env "CUDA_VISIBLE_DEVICES=" --env "NEST_LOG_LEVEL=$LOG_LEVEL" \
+            --env "NEST_PREFLIGHT_PLATFORM=$PLATFORM_ID" \
+            --env "NEST_PREFLIGHT_SLURM_JOB=${SLURM_JOB_ID:-}" \
+            --env "NEST_PREFLIGHT_IMAGE=$IMAGE" \
+            --env "NEST_PREFLIGHT_IMAGE_SHA256=$IMAGE_SHA256" \
+            --env "NEST_PREFLIGHT_STARTED_AT=$PREFLIGHT_STARTED_AT" \
+            --bind "$BASE:/workspace" "$IMAGE" \
+            sh -c 'cd /workspace/project && uv run --frozen --no-dev --no-sync python -m nest.interconnect summarize "/workspace/jobs/$1" "$2" "$3" "$4"' \
+            sh "$JOB_PATH" "$PREFLIGHT_MODE" "$NEST_NNODES" "$PROBE_STATUS" ||
+            PREFLIGHT_STATUS=$?
+        if (( PREFLIGHT_STATUS != 0 && PREFLIGHT_STATUS != 3 )); then
+            echo "Interconnect preflight could not be summarized status=$PREFLIGHT_STATUS" >&2
+            if [[ "$PREFLIGHT_MODE" == fail ]]; then
+                exit 1
+            fi
+            # warn never stops the call: start the ranks without a report.
+            echo "Interconnect preflight mode=warn: starting the ranks anyway" >&2
+            PREFLIGHT_STATUS=0
+        fi
+    fi
+
+    if (( PREFLIGHT_STATUS == 3 )); then
+        # The refusal is the call's result, already published with its outcome.
+        test -s "$BASE/jobs/$JOB_PATH/output.pkl"
+        test -s "$BASE/jobs/$JOB_PATH/outcome.json"
+        echo "Interconnect preflight refused the call; no rank was started"
+        exit 0
+    fi
+
+    # One task per rank. A rank that exits non-zero kills the rest (--kill-on-bad-exit),
+    # instead of leaving them blocked in a collective until the time limit. That
+    # includes a rank whose function raised: it records the error, then exits with
+    # nest.outcome.RANK_RAISED_EXIT. A non-zero srun status therefore does not fail
+    # the job by itself; the merge below decides.
+    SRUN_STATUS=0
+    srun --kill-on-bad-exit=1 \
+        --ntasks-per-node="$NEST_TASKS_PER_NODE" \
+        --cpus-per-task="${SLURM_CPUS_PER_TASK:-1}" \
+        bash -c "set -euo pipefail; $(declare -f gpu_error gpu_setup run_worker run_rank); run_rank" ||
+        SRUN_STATUS=$?
+    echo "Ranks finished srun_status=$SRUN_STATUS"
+
+    # The call's result: rank 0's value, or the lowest raising rank's error, which
+    # completes the job as an application error. With a lost rank and no raised one,
+    # the merge fails and so does the job.
+    GPU_ARGS=(--env "CUDA_VISIBLE_DEVICES=")
+    apptainer exec --cleanenv "${GPU_ARGS[@]}" --env "NEST_LOG_LEVEL=$LOG_LEVEL" \
+        --bind "$BASE:/workspace" "$IMAGE" \
+        sh -c 'cd /workspace/project && uv run --frozen --no-dev --no-sync python -m nest.worker --merge-ranks "/workspace/jobs/$1" "$2"' \
+        sh "$JOB_PATH" "$NEST_WORLD_SIZE"
 fi
-
-apptainer exec \
-    --cleanenv \
-    "${GPU_ARGS[@]}" \
-    --env "NEST_GPU_REQUESTED=$GPU_REQUEST" \
-    --env "NEST_REQUEST_ID=$REQUEST_ID" \
-    --env "NEST_LOG_LEVEL=$LOG_LEVEL" \
-    --bind "$BASE:/workspace" \
-    "$IMAGE" \
-    sh -c '
-        cd /workspace/project
-
-        uv run --frozen --no-dev python -m nest.worker \
-            "/workspace/jobs/$1/input.pkl" \
-            "/workspace/jobs/$1/output.pkl" \
-            "$2"
-    ' sh "$JOB_PATH" "$USER_PYTHON_CONTAINER"
 
 # Both the result and its outcome record must exist for the job to complete.
 test -s "$BASE/jobs/$JOB_PATH/output.pkl"

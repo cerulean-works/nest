@@ -70,6 +70,7 @@ from nest.db import (
     upgrade,
 )
 from nest.db.cli import main as nest_db
+from nest.outcome import SCRIPT_PROTOCOL
 from nest.proto import execution_pb2, execution_pb2_grpc
 
 OPS: dict[str, Any] = {"operator": "ops-test", "reason": "registry admission tests"}
@@ -307,7 +308,7 @@ class SubmissionPathTests(_Base):
             ("succeeded", worker["job_id"], "COMPLETED"),
         )
         # Its own artifact directory, by the worker protocol pinned before sbatch.
-        self.assertEqual(attempt.worker_protocol, 2)
+        self.assertEqual(attempt.worker_protocol, SCRIPT_PROTOCOL)
         self.assertEqual(
             attempt.output_ref,
             f"{self.hpc.base}/jobs/{committed['execution_id']}/attempts/1/output.pkl",
@@ -456,7 +457,8 @@ class ApplicationOutcomeTests(_Base):
         [attempt] = self.attempts()
         self.assert_application_failure(attempt)
         self.assertEqual(
-            (attempt["slurm_job_id"], attempt["worker_protocol"]), (worker["job_id"], 2)
+            (attempt["slurm_job_id"], attempt["worker_protocol"]),
+            (worker["job_id"], SCRIPT_PROTOCOL),
         )
         # Its own artifact directory, passed to the worker as the attempt number.
         self.assertEqual(worker["args"][6], "1")
@@ -485,9 +487,13 @@ class ApplicationOutcomeTests(_Base):
             json.loads(self.outcome_file(attempt["execution_id"]).read_text()),
             {"nest_outcome": 1, "status": "returned"},
         )
-        # Published atomically: no partial file is left beside the result.
+        # Published atomically: no partial file is left beside the result. A
+        # single-process call records its skipped interconnect preflight.
         names = {p.name for p in self.attempt_dir(attempt["execution_id"]).iterdir()}
-        self.assertEqual(names - {".nest-bootstrap"}, {"input.pkl", "outcome.json", "output.pkl"})
+        self.assertEqual(
+            names - {".nest-bootstrap"},
+            {"input.pkl", "outcome.json", "output.pkl", "interconnect.json"},
+        )
 
     def test_application_failure_may_be_retried_under_the_same_key(self):
         first = self.execute(self.flaky(), x_nest_idempotency_key="train-1")
@@ -848,7 +854,7 @@ class ApplicationOutcomeTests(_Base):
         self.assertEqual(results["a"]["message"], "first try fails")
         self.assertEqual(results["b"], "ok")
         a, b = self.attempts()
-        self.assertEqual((a["worker_protocol"], b["worker_protocol"]), (1, 2))
+        self.assertEqual((a["worker_protocol"], b["worker_protocol"]), (1, SCRIPT_PROTOCOL))
         self.assert_application_failure(a)
         self.assertEqual((b["status"], b["error_kind"]), ("succeeded", None))
         shared = self.hpc.base / "jobs" / a["execution_id"]
@@ -956,7 +962,7 @@ class ApplicationOutcomeTests(_Base):
             self.sql(
                 "UPDATE execution_attempts SET worker_protocol = 1 WHERE id = %s", attempt["id"]
             )
-        self.assertEqual(self.attempts()[0]["worker_protocol"], 2)
+        self.assertEqual(self.attempts()[0]["worker_protocol"], SCRIPT_PROTOCOL)
 
     # Other kinds and paths -------------------------------------------------------
 

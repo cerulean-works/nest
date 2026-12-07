@@ -19,6 +19,8 @@ guide:
         title: Use project dependencies
       - local: gpus
         title: Run functions on GPUs
+      - local: multinode
+        title: Run distributed functions on several nodes
       - local: remote-errors
         title: Handle remote errors
       - local: detached-executions

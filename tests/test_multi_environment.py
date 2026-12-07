@@ -323,9 +323,34 @@ class TemplateTests(unittest.TestCase):
         for line in release.splitlines():
             if "NEST_AUTH_LEGACY_ORIGINS" in line and "=" in line:
                 self.fail(f"release.env.example suggests a legacy origin: {line!r}")
-        # Main may keep answering it after moving to its own name.
+        # #152: the maintainer retired auth.nest.cerulean.works, so Main no longer
+        # answers it either; neither template suggests it as a legacy origin.
         main = (ENVIRONMENTS / "main.env.example").read_text()
-        self.assertIn("# NEST_AUTH_LEGACY_ORIGINS='https://auth.nest.cerulean.works'", main)
+        self.assertNotIn("NEST_AUTH_LEGACY_ORIGINS", self.MAIN_PHASE2)
+        for line in main.splitlines():
+            if "NEST_AUTH_LEGACY_ORIGINS" in line and "=" in line:
+                self.fail(f"main.env.example suggests a legacy origin: {line!r}")
+        self.assertIn("auth.nest.cerulean.works is retired", main)
+
+    def test_no_doc_retires_mains_live_route(self):
+        """Review of #153 (P2): since the #118 cutover, nest-grpc.yml carries
+        grpc.main; nothing may tell the operator to retire it."""
+        main = (ENVIRONMENTS / "main.env.example").read_text()
+        docs = (ROOT / "docs" / "source" / "multi-environment.md").read_text()
+        alias = main.index("# NEST_GRPC_EDGE_ALIAS='nest-grpc-gateway-main'")
+        self.assertIn("NOT DONE", main[main.index("PHASE 2 ONLY") : alias])
+        self.assertIn("takes grpc.main down", main[main.index("NOT DONE") : alias])
+        for name, text in (("main.env.example", main), ("multi-environment.md", docs)):
+            with self.subTest(name):
+                flat = " ".join(text.replace("#", " ").split())
+                for match in re.finditer(r"--retire-route nest-grpc\.yml", flat):
+                    before = flat[max(0, match.start() - 60) : match.start()]
+                    self.assertRegex(before, r"(?i)never", before)
+        self.assertIn("Main's only live gRPC route", docs)
+        # Decision 5 is settled: the live route file is kept, not removed.
+        self.assertNotIn("staging route file is removed", " ".join(docs.split()))
+        self.assertNotIn("staging route until the maintainer decides", " ".join(docs.split()))
+        self.assertIn("restore the backed-up `nest-grpc.yml`", docs)
 
     def test_identities_differ(self):
         for key in (
@@ -361,11 +386,10 @@ class TemplateTests(unittest.TestCase):
             self.MAIN_PHASE2,
             {
                 "NEST_GRPC_PUBLIC_HOST": "grpc.main.nest.cerulean.works",
+                # The reviewed target alias; not done (#153: the cutover kept the default).
                 "NEST_GRPC_EDGE_ALIAS": "nest-grpc-gateway-main",
                 "NEST_GOOGLE_REDIRECT_URL": "https://main.nest.cerulean.works/auth/google/callback",
                 "NEST_PUBLIC_URL": "https://main.nest.cerulean.works",
-                # Main keeps answering its earlier origin after the move (#96).
-                "NEST_AUTH_LEGACY_ORIGINS": "https://auth.nest.cerulean.works",
             },
         )
 
@@ -740,6 +764,30 @@ class IsolationPreflightTests(unittest.TestCase):
         self.assertEqual(checks["hpc_workdir"][0], "FAIL")
         self.assertEqual(checks["hpc_account"][0], "WARN")
         self.assertIn("NEST_LIMIT_ACTIVE_PER_PLATFORM is unset", checks["hpc_account"][1])
+
+    def test_shared_account_advice_under_slurm_admission(self):
+        """#154 review: under NEST_ADMISSION_POLICY=slurm there are no Nest quotas to
+        split, and setting one would stop the Controller, so the advice names Slurm."""
+        legacy = {
+            "NEST_SLURM_HOST": "login.hpc.example",
+            "NEST_SLURM_ACCOUNT": "a",
+            "NEST_SLURM_WORKDIR": "/w/nest-main",
+        }
+        env = {
+            **RELEASE_ENV,
+            "NEST_PLATFORMS_ENV": "",
+            **legacy,
+            "NEST_SLURM_WORKDIR": "/w/nest-release",
+            "NEST_ADMISSION_POLICY": "slurm",
+        }
+        del env["NEST_LIMIT_ACTIVE_PER_PLATFORM"]
+        _, checks = self.preflight(main_deployment(controller_env=legacy), env)
+        status, message = checks["hpc_account"]
+        self.assertEqual(status, "WARN")
+        self.assertIn("NEST_ADMISSION_POLICY=slurm", message)
+        self.assertIn("association and QoS limits must cap both deployments", message)
+        self.assertNotIn("NEST_LIMIT_ACTIVE_PER_PLATFORM", message)
+        self.assertNotIn("Split the operator-approved allocation", message)
 
     def test_platforms_file_of_another_deployment_is_compared(self):
         """Review of #119: Compose's env_file puts a platforms.env file's Platforms into
@@ -1427,6 +1475,11 @@ class MainClientConfigTests(unittest.TestCase):
         # Main has its own database: a Release session is never sent there, not even
         # when NEST_HOSTED_SESSION_ADDRESS names it (review of #122).
         self.assertIn("Main deployment's Controller", str(caught.exception))
+        # #152: the hint names Main's current origin, never the retired one.
+        self.assertIn(
+            "Set NEST_AUTH_URL to https://main.nest.cerulean.works (", str(caught.exception)
+        )
+        self.assertNotIn("auth.nest.cerulean.works", str(caught.exception))
         with self.assertRaises(ConfigError):
             self.load(
                 **{

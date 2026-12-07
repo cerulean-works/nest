@@ -4,6 +4,7 @@
 	import ChevronRightIcon from '@lucide/svelte/icons/chevron-right';
 	import ClockIcon from '@lucide/svelte/icons/clock';
 	import FolderIcon from '@lucide/svelte/icons/folder';
+	import GaugeIcon from '@lucide/svelte/icons/gauge';
 	import HouseIcon from '@lucide/svelte/icons/house';
 	import InboxIcon from '@lucide/svelte/icons/inbox';
 	import LayersIcon from '@lucide/svelte/icons/layers';
@@ -84,7 +85,13 @@
 			label: name,
 			rows: () => {
 				const rows: Entry[] = [
-					{ label: 'Members', icon: UsersIcon, href: resolve('/projects/[id]', { id }) }
+					{ label: 'Members', icon: UsersIcon, href: resolve('/projects/[id]', { id }) },
+					{
+						label: 'Usage limits',
+						keywords: ['quota', 'gpu', 'cpu', 'walltime', 'limit'],
+						icon: GaugeIcon,
+						href: resolve('/projects/[id]/limits', { id })
+					}
 				];
 				if (role && MANAGERS.includes(role))
 					rows.push(
@@ -212,6 +219,13 @@
 						keywords: ['smtp', 'mail', 'test', 'platform', 'admin', 'delivery'],
 						icon: MailIcon,
 						href: resolve('/admin/email')
+					},
+					{
+						label: 'Usage limits',
+						detail: 'Platform',
+						keywords: ['ceiling', 'quota', 'gpu', 'cpu', 'limit', 'platform', 'admin'],
+						icon: GaugeIcon,
+						href: resolve('/admin/limits')
 					}
 				]
 			]);

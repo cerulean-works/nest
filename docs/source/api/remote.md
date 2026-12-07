@@ -20,7 +20,7 @@ The decorator returns a `nest.remote.RemoteFunction`. The implementation is in
 | --- | --- | --- |
 | `local(*args, **kwargs)` | Calls the original function in the current process. | The function's return value; local exceptions propagate directly. |
 | `__call__(*args, **kwargs)` | Delegates to `local`. | The same result as calling `.local()`. |
-| `remote(*args, **kwargs)` | Sends the function, arguments, and optional project files to the Controller. | The decoded remote result; blocks until completion or failure. |
+| `remote(*args, **kwargs)` | Sends the function, arguments, and optional project files to the Controller. | The decoded remote result; blocks until completion, failure, or the Controller's `NEST_RESULT_TIMEOUT` (the job keeps running after a timeout). |
 | `submit_with_key(key, *args, **kwargs)` | `submit` under an idempotency key you choose and keep; repeating it returns the same execution. | An `nest.Execution` handle. |
 | `submit(*args, **kwargs)` | Submits the same call as a durable detached execution (C03); returns once the Controller accepted it. Needs a Controller with the Execution Registry. | An `nest.Execution` handle; see [Detached executions](../detached-executions). |
 
@@ -47,18 +47,41 @@ failures, `grpc.RpcError` for other RPC failures, or
 
 [[autodoc]] execution.ExecutionStatus
 
+[[autodoc]] execution.ExecutionLog
+
 [[autodoc]] execution.CancelOutcome
 
 ## Resource requests
 
 The Slurm Controller requests `gpu` with `sbatch --gpus-per-node` and `cpu` with
-`--cpus-per-task` for the worker job. A count of `0` uses the worker script's
-own directive. Environment builds use the resources in the deployed build
-script. The local Controller does not allocate Slurm resources.
+`--cpus-per-task` for the worker job. `cpu=0` (the default) means the Platform
+default: one CPU, or `NEST_SLURM_DISTRIBUTED_CPUS` per rank for a distributed
+call. `nodes=N` runs a distributed call with one rank per GPU on each of `N`
+nodes; see [Run distributed functions on several nodes](../multinode).
+Environment builds use the resources in the deployed build script. The local
+Controller does not allocate Slurm resources and refuses `nodes`.
 
-`nest.remote.Resources(gpu=0, cpu=1)` is a frozen dataclass with integer `gpu` and
-`cpu` fields. It raises `TypeError` for non-integer counts and `ValueError` for
-negative counts, so `@nest.remote(cpu=-1)` fails when the decorator is created.
+`time` sets the worker job's `sbatch --time`: a Slurm time string such as
+`"120"` (minutes), `"2:00:00"` or `"1-00:00:00"`, or a `datetime.timedelta`,
+which the decorator converts to `H:MM:SS` (`D-HH:MM:SS` from one day), rounding
+up to whole seconds. Unset, the Platform's `NEST_SLURM_TIME` applies. The
+Controller refuses a time above its `NEST_LIMIT_WALLTIME` under bounded admission
+(`limit_walltime`). Environment builds keep their own limit. A long `time` does
+not lengthen how long `.remote()` waits: use `.submit()` for long work; see
+[Long-running work](../detached-executions#long-running-work). The local
+Controller ignores `time`. A Controller older than Nest v0.1.0a5 would drop
+`time` (and `nodes`) silently, so the SDK first checks the Controller's
+`GetCapabilities` (once per connection, only for a call that sets one) and
+raises [`errors.UnsupportedFeatureError`] before anything is submitted when it
+does not honor them.
+
+`nest.remote.Resources(gpu=0, cpu=0, nodes=None, time=None)` is a frozen
+dataclass with integer `gpu` and `cpu` fields, an optional integer `nodes` and an
+optional Slurm time string `time`. It raises `TypeError` for non-integer counts
+or a `time` that is not a string, and `ValueError` for negative counts, `nodes`
+below one, or a `time` that is not a bounded, positive Slurm time (`0` and
+`UNLIMITED` included), so `@nest.remote(cpu=-1)` and
+`@nest.remote(time="UNLIMITED")` fail when the decorator is created.
 Nest creates it from the decorator arguments; callers normally do not need to
 construct it directly.
 

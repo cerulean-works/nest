@@ -23,7 +23,10 @@ concurrent opposite revocations end with one of them refused, never with no
 administrator; the operator CLI (`nest-db admin grant|revoke`) stays the recovery
 path and is not subject to this policy.
 
-Every refusal is recorded in the security audit log. Being a `platform_admin`
+Every authorization refusal (`browser_only`, `platform_admin_required`,
+`self_role_change`, `self_deletion`) is recorded in the security audit log; a
+validation or state refusal (unknown or inactive User, last administrator, a
+blocked deletion, a bad reason) changes nothing and is not recorded. Being a `platform_admin`
 grants no Project role, Platform, Slurm account, Provider approval or HPC
 identity: creating a Project for someone else does not make the administrator a
 member, and an approval made here is one of three independent checks a

@@ -46,18 +46,31 @@ from .authz.execution import (
     UnauthenticatedError,
 )
 from .authz.service import AccessDeniedError, ProviderAuthority
-from .authz.workload import HPC_AUTHORITY_REASON, ServiceDeniedError
+from .authz.workload import (
+    HPC_AUTHORITY_REASON,
+    SERVICE_EXECUTION_RPCS,
+    ServiceCaller,
+    ServiceDeniedError,
+)
 from .backends.slurm import (
+    FINAL_JOB_STATES,
     BuildProgress,
+    InvalidShapeError,
+    ShapeMemoryUnsetError,
     SlurmBackend,
     SlurmConfig,
+    check_worker_shape,
     environment_id,
     new_execution_id,
+    parse_exit_code,
+    worker_shape,
 )
 from .config import (
     ConfigError,
     ControllerConfig,
+    JobShapePolicy,
     _is_loopback_address,
+    check_call_time,
     load_controller_config,
     load_executor,
     materialize_ssh_credentials,
@@ -82,6 +95,7 @@ from .errors import (
     JOB_ID_METADATA,
     PENDING_REASON_METADATA,
     PLATFORM_METADATA,
+    REQUEST_FEATURES,
     DatabaseUnavailableError,
     InfrastructureError,
     QueueTimeoutError,
@@ -224,7 +238,7 @@ def _abort_infrastructure(context, exc: InfrastructureError, status=None, execut
     context.abort(status or exc.status, _status_details(str(exc)))
 
 
-def _abort_denied(context, exc: AccessDeniedError, what: str):
+def _abort_denied(context, exc: AccessDeniedError | ServiceDeniedError, what: str):
     """
     Aborts a refused RPC without revealing what the caller may not see: a Project
     or job they are not a member of is answered as not found.
@@ -245,6 +259,15 @@ class ClientGoneError(InfrastructureError):
 DETACHED_PREPARATIONS = 8
 """Detached executions one Controller stages and submits at once (C03); a further
 `SubmitExecution` is refused with `RESOURCE_EXHAUSTED` before anything is registered."""
+
+DISTRIBUTED_RPCS = {
+    "ExecuteDistributed": "Execute",
+    "SubmitDistributed": "SubmitExecution",
+}
+"""Each RPC that carries a distributed call (`nodes` >= 1), and the single-process
+RPC it mirrors. Only these accept `nodes`, so a Controller that predates them
+answers `UNIMPLEMENTED` instead of running a distributed call as one process.
+Names stay under 24 characters, which audit details would redact as token-like."""
 
 
 class _ConcurrentRepeatError(Exception):
@@ -345,10 +368,14 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             _abort_infrastructure(context, error)
             raise AssertionError("context.abort raises") from None
 
-    def _authenticate(self, context, rpc: str) -> Principal | None:
+    def _authenticate(self, context, rpc: str) -> Principal | ServiceCaller | None:
         """
         Returns the caller, or `None` when authentication is off. Aborts with
-        `UNAUTHENTICATED` when no accepted Nest session was presented.
+        `UNAUTHENTICATED` when no accepted Nest session was presented. A service
+        principal is returned only for [`authz.SERVICE_EXECUTION_RPCS`] (D10),
+        and only when the operator enabled service execution
+        (`NEST_SERVICE_EXECUTION=enabled`), rate-limited like a User; every other
+        RPC refuses it.
         """
         if self.access is None:
             return None
@@ -365,19 +392,34 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             )
             raise AssertionError("context.abort raises") from None
         except ServicePrincipalCall as call:
-            self._refuse_service(context, access, call.caller, rpc)
+            if rpc not in SERVICE_EXECUTION_RPCS or not access.service_execution:
+                self._refuse_service(context, access, call.caller, rpc)
+            if self.guard is not None:
+                self.guard.allow_user(context, f"service:{call.caller.service_principal_id}")
+            return call.caller
         if self.guard is not None:
             self.guard.allow_user(context, principal.user_id)
         return principal
 
-    def _refuse_service(self, context, access: ExecutionAccess, caller, rpc: str) -> NoReturn:
+    def _authenticate_user(self, context, rpc: str) -> Principal | None:
+        """[`controller.ExecutionService._authenticate`] for an RPC no service principal may call."""
+        principal = self._authenticate(context, rpc)
+        if isinstance(principal, ServiceCaller):
+            # Unreachable while `rpc` is outside SERVICE_EXECUTION_RPCS; never served.
+            self._refuse_service(context, self._service_access(), principal, rpc, limited=True)
+        return principal
+
+    def _refuse_service(
+        self, context, access: ExecutionAccess, caller, rpc: str, *, limited: bool = False
+    ) -> NoReturn:
         """
-        Refuses a service principal's RPC (B09): every execution RPC reaches the HPC
-        Platform under the Controller's credentials, which no service principal is
-        given. Rate-limited like a User, then recorded and answered
-        `PERMISSION_DENIED` with `nest-error-kind: noninteractive_auth_unavailable`.
+        Refuses a service principal's RPC that no grant allows: batch scripts, raw
+        Slurm job operations, and calls served off the Execution Registry.
+        Rate-limited like a User (unless `limited` says it already was), then
+        recorded and answered `PERMISSION_DENIED` with `nest-error-kind:
+        noninteractive_auth_unavailable`.
         """
-        if self.guard is not None:
+        if self.guard is not None and not limited:
             self.guard.allow_user(context, f"service:{caller.service_principal_id}")
         try:
             self._guarded(
@@ -387,16 +429,25 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             context.set_trailing_metadata(((ERROR_KIND_METADATA, exc.reason),))
             context.abort(
                 grpc.StatusCode.PERMISSION_DENIED,
-                "Service principals cannot run, read or cancel jobs on this Controller: no "
-                "noninteractive HPC authority is available for CI workloads "
+                f"Service principals cannot call {rpc} on this Controller: only "
+                "registry-backed Execute, SubmitExecution, GetExecution, GetExecutionResult, "
+                "GetExecutionLog, "
+                "CancelExecution, ListEligibleProjects and GetCapabilities are available "
+                "to CI workloads, "
+                "and only where the operator enabled service execution "
                 f"[{HPC_AUTHORITY_REASON}]",
             )
         raise AssertionError("context.abort raises")
 
+    def _service_access(self) -> ExecutionAccess:
+        access = self.access
+        assert access is not None, "a service caller exists only with authentication"
+        return access
+
     def _authorize_submit(
         self,
         context,
-        principal: Principal | None,
+        principal: Principal | ServiceCaller | None,
         execution_id: str,
         details: dict,
         *,
@@ -405,7 +456,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         """
         Checks `run.submit` for the Project in the call's metadata, and with
         `platform_bound` that the served Platform is eligible for it. Returns the
-        job record's attribution fields, empty when authentication is off.
+        job record's attribution fields, empty when authentication is off. A
+        service principal is checked against its grants (D10): the Project and the
+        served Platform, read now.
         """
         if self.access is None or principal is None:
             return {}
@@ -415,6 +468,20 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         except ProjectRequiredError as exc:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
             raise AssertionError("context.abort raises") from None
+        if isinstance(principal, ServiceCaller):
+            caller = principal
+            try:
+                self._guarded(
+                    context,
+                    lambda: access.authorize_service_submit(
+                        caller, project_id, execution_id=execution_id, details=details
+                    ),
+                )
+            except ServiceDeniedError as exc:
+                if exc.reason == "provider_denied":
+                    context.set_trailing_metadata(((ERROR_KIND_METADATA, exc.reason),))
+                _abort_denied(context, exc, "Project")
+            return {"project_id": project_id, "submitted_by_user_id": None}
         try:
             self._guarded(
                 context,
@@ -530,7 +597,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
     def _admit(
         self,
         context,
-        principal: Principal | None,
+        principal: Principal | ServiceCaller | None,
         attribution: dict,
         request: SubmissionRequest,
         execution_id: str,
@@ -618,6 +685,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             "execution",
             gpu=request.gpu,
             cpu=request.cpu,
+            nodes=request.nodes,
+            # Only when set, so the request digest of a call without it is unchanged.
+            time=request.time or None,
             source_digest=digest(request.payload),
             environment_digest=environment_digest,
             detached=detached,
@@ -719,6 +789,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             before_submit=before("the worker's sbatch"),
             # Its own directory: a retry under the same key never touches it.
             attempt=(admission.attempt.attempt_number if protocol >= WORKER_PROTOCOL else None),
+            nodes=request.nodes,
+            worker_protocol=protocol,
         )
         logger.info("Worker submitted job_id=%s job_dir=%s", job_id, job_dir)
         return job_id, job_dir, protocol
@@ -1019,7 +1091,20 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
 
     @staticmethod
     def _validate_execute(request, context) -> None:
-        """Refuses empty environment files and negative resource counts."""
+        """
+        Refuses empty environment files, negative resource counts and a time limit
+        that is not a bounded, positive Slurm time (`invalid_time`: unparsable, `0`
+        or `UNLIMITED`), before anything is authorized or recorded.
+        """
+        if request.time:
+            try:
+                check_call_time(request.time)
+            except ValueError as exc:
+                context.set_trailing_metadata(((ERROR_KIND_METADATA, "invalid_time"),))
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    _status_details(f"{exc}; nothing was submitted [invalid_time]"),
+                )
         if request.HasField("environment"):
             env = request.environment
 
@@ -1035,10 +1120,47 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 len(env.uv_lock),
             )
 
-        if request.gpu < 0 or request.cpu < 0:
+        if request.gpu < 0 or request.cpu < 0 or request.nodes < 0:
             context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT,
                 "Resource counts cannot be negative",
+            )
+
+    def _check_shape(self, request, context, mode: str) -> None:
+        """
+        Refuses a call this Platform could never start (more GPUs than one job can
+        hold, more CPUs than a node has, more nodes than the partition), from the
+        Platform's site values, before anything is authorized or recorded; and a
+        distributed call without Slurm or on a Platform without `MEMORY_PER_GPU`
+        (`FAILED_PRECONDITION`, `shape_memory_unset`).
+        """
+        if mode != "slurm":
+            if request.nodes > 0:
+                context.set_trailing_metadata(((ERROR_KIND_METADATA, "distributed_unavailable"),))
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "Distributed calls (nodes=) run only on a Slurm Platform; nothing was run "
+                    "[distributed_unavailable]",
+                )
+            return
+        policy = getattr(getattr(self.slurm_backend, "config", None), "shape", None)
+        if not isinstance(policy, JobShapePolicy):
+            return  # No backend (_require_slurm_backend refuses it) or no site values
+        try:
+            check_worker_shape(
+                worker_shape(request.gpu, request.cpu, request.nodes, policy), policy
+            )
+        except InvalidShapeError as exc:
+            # A Platform not configured for distributed calls is the operator's to fix.
+            code = (
+                grpc.StatusCode.FAILED_PRECONDITION
+                if isinstance(exc, ShapeMemoryUnsetError)
+                else grpc.StatusCode.INVALID_ARGUMENT
+            )
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, exc.reason),))
+            context.abort(
+                code,
+                _status_details(f"{exc}; nothing was submitted [{exc.reason}]"),
             )
 
     @_logged_rpc
@@ -1051,6 +1173,11 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         submitting the worker once and waits for its result (600 seconds by default).
         The request's `gpu` and `cpu` counts are forwarded to both the environment
         build and the worker job; a count of `0` omits the corresponding `sbatch` flag.
+        A request `time` is the worker job's `sbatch --time` (bounded by
+        `NEST_LIMIT_WALLTIME` under admission limits); unset uses the Platform's
+        `NEST_SLURM_TIME`. The environment build keeps its own limit, and the wait
+        for the result stays bounded by `NEST_RESULT_TIMEOUT` whatever the job's
+        time: a longer job keeps running after this call times out.
 
         Args:
             request (`execution_pb2.ExecuteRequest`): Serialized call, resource counts,
@@ -1071,18 +1198,74 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         Provider refuses it). A Slurm execution also needs the served Platform to
         be eligible for the Project (`NOT_FOUND` otherwise). See
         [`authz.ExecutionAccess`].
+
+        A distributed call (`nodes` above 0) is refused with `FAILED_PRECONDITION`
+        (`distributed_rpc_required`): it arrives only through `ExecuteDistributed`.
         """
-        principal = self._authenticate(context, "Execute")
+        return self._execute(request, context, "Execute")
+
+    @_logged_rpc
+    def ExecuteDistributed(self, request, context):
+        """
+        `Execute` for a distributed call: authorized, admitted, shape-checked and
+        audited exactly as `Execute`, and needs `nodes` of at least 1
+        (`INVALID_ARGUMENT` otherwise).
+
+        A separate RPC, so a Controller that predates distributed calls answers
+        `UNIMPLEMENTED` instead of silently dropping `nodes` and running one process.
+        """
+        return self._execute(request, context, "ExecuteDistributed")
+
+    def _check_distributed_rpc(self, request, context, rpc: str) -> None:
+        """
+        Refuses `nodes` that does not match the RPC: a distributed RPC needs `nodes`
+        of at least 1, and `Execute`/`SubmitExecution` refuse any `nodes` above 0.
+        Checked before anything is authorized or recorded.
+        """
+        if rpc in DISTRIBUTED_RPCS:
+            if request.nodes < 1:
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"{rpc} needs nodes of at least 1; send a single-process call with "
+                    f"{DISTRIBUTED_RPCS[rpc]}",
+                )
+            return
+        if request.nodes > 0:
+            distributed = next(name for name, base in DISTRIBUTED_RPCS.items() if base == rpc)
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "distributed_rpc_required"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"{rpc} does not run distributed calls (nodes={request.nodes}); they go "
+                f"through {distributed}. Upgrade the Nest SDK; nothing was run "
+                "[distributed_rpc_required]",
+            )
+
+    def _execute(self, request, context, rpc: str):
+        """`Execute` and `ExecuteDistributed`; `rpc` names the one called."""
+        principal = self._authenticate(context, rpc)
         self._validate_execute(request, context)
+        self._check_distributed_rpc(request, context, rpc)
 
         mode = self.executor or load_executor()
         logger.info(
-            "Execution received executor=%s gpu=%s cpu=%s payload_bytes=%s",
+            "Execution received rpc=%s executor=%s gpu=%s cpu=%s nodes=%s time=%s payload_bytes=%s",
+            rpc,
             mode,
             request.gpu,
             request.cpu,
+            request.nodes,
+            request.time or None,
             len(request.payload),
         )
+        registry = mode == "slurm" and self.admission is not None
+        if isinstance(principal, ServiceCaller) and not registry:
+            # D10: a service principal runs only through registry admission, which
+            # rechecks its grant with the attempt; never the legacy path or the
+            # local executor in this process.
+            self._refuse_service(
+                context, self._service_access(), principal, "Execute", limited=True
+            )
+        self._check_shape(request, context, mode)
         if mode != "slurm" and self.access is not None and not self.local_execution:
             # Deserializing runs the caller's code inside the Controller, next to
             # its database and SSH credentials: never for a non-loopback listener
@@ -1093,9 +1276,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 "This Controller does not run calls in its own process (NEST_EXECUTOR=local "
                 "on a non-loopback listener); nothing was run",
             )
-        registry = mode == "slurm" and self.admission is not None
         if not registry:
-            self._refuse_unsupported_authority(context, principal, "Execute")
+            assert not isinstance(principal, ServiceCaller)
+            self._refuse_unsupported_authority(context, principal, rpc)
         # The Execution ID is fixed, authorized and recorded before any side
         # effect; the backend then uses it for the remote directory and worker.
         execution_id = new_execution_id()
@@ -1104,11 +1287,13 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             principal,
             execution_id,
             {
-                "rpc": "Execute",
+                "rpc": rpc,
                 "executor": mode,
                 "gpu": request.gpu,
                 "cpu": request.cpu,
+                "nodes": request.nodes,
                 "environment": request.HasField("environment"),
+                **({"time": request.time} if request.time else {}),
             },
             # The registry's admission selects and authorizes the Platform itself.
             platform_bound=mode == "slurm" and self.admission is None,
@@ -1168,6 +1353,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     cpu=request.cpu,
                     environment_id=environment_id,
                     execution_id=execution_id,
+                    time=request.time or None,
+                    nodes=request.nodes,
+                    worker_protocol=protocol,
                 )
 
                 logger.info("Worker submitted job_id=%s job_dir=%s", job_id, job_dir)
@@ -1216,7 +1404,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         the caller may `run.read`, on the served Platform, which must still be
         eligible for that Project; any other job is `NOT_FOUND`.
         """
-        principal = self._authenticate(context, "GetJobStatus")
+        principal = self._authenticate_user(context, "GetJobStatus")
         backend = self._require_slurm_backend(context)
         record = self._authorize_job(context, principal, Action.RUN_READ, request.job_id)
 
@@ -1262,7 +1450,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
 
         With session authentication, the call is authorized as `Execute` is.
         """
-        principal = self._authenticate(context, "SubmitJob")
+        principal = self._authenticate_user(context, "SubmitJob")
         backend = self._require_slurm_backend(context)
 
         if request.gpu < 0 or request.cpu < 0:
@@ -1355,7 +1543,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         `run.cancel` in its recorded Project, while the served Platform is still
         eligible for that Project; a job the caller cannot see is `NOT_FOUND`.
         """
-        principal = self._authenticate(context, "CancelJob")
+        principal = self._authenticate_user(context, "CancelJob")
         backend = self._require_slurm_backend(context)
 
         if request.job_id <= 0:
@@ -1402,7 +1590,12 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             return execution_pb2.ListEligibleProjectsResponse(projects_required=False)
         access = self.access
         try:
-            projects = self._guarded(context, lambda: access.eligible_projects(principal))
+            if isinstance(principal, ServiceCaller):
+                caller = principal
+                projects = self._guarded(context, lambda: access.service_eligible_projects(caller))
+            else:
+                user = principal
+                projects = self._guarded(context, lambda: access.eligible_projects(user))
         except AccessDeniedError as exc:
             _abort_denied(context, exc, "Project")
             raise AssertionError("context.abort raises") from None
@@ -1440,9 +1633,22 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         return execution_id
 
     def _authorize_execution(
-        self, context, principal: Principal | None, action: Action, execution_id: str
+        self,
+        context,
+        principal: Principal | ServiceCaller | None,
+        action: Action,
+        execution_id: str,
+        *,
+        audited: dict[str, object] | None = None,
     ) -> dict:
-        """Checks `run.read` or `run.cancel` on an execution; returns its record."""
+        """
+        Checks `run.read` or `run.cancel` on an execution; returns its record. The
+        one check of every execution-scoped RPC (see
+        [`authz.ExecutionAccess.authorize_execution`], which also records an
+        allowed read when `audited` is given). A service principal is checked by
+        [`authz.ExecutionAccess.authorize_service_run`] (D10), with the same
+        `audited`.
+        """
         access, admission = self.access, self.admission
         assert access is not None and admission is not None and principal is not None
         record: dict | None = None
@@ -1450,14 +1656,31 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         def check():
             nonlocal record
             record = admission.registry.execution_owner(execution_id)
-            access.authorize_execution(principal, action, record, execution_id)
+            if isinstance(principal, ServiceCaller):
+                access.authorize_service_run(
+                    principal, action, record, execution_id, audited=audited
+                )
+            else:
+                access.authorize_execution(principal, action, record, execution_id, audited=audited)
 
         try:
             self._guarded(context, check)
-        except AccessDeniedError as exc:
+        except (AccessDeniedError, ServiceDeniedError) as exc:
+            if isinstance(exc, ServiceDeniedError) and exc.reason == "provider_denied":
+                context.set_trailing_metadata(((ERROR_KIND_METADATA, exc.reason),))
             _abort_denied(context, exc, "Execution")
         assert record is not None
         return record
+
+    @staticmethod
+    def _owner(principal: Principal | ServiceCaller) -> dict:
+        """The registry owner arguments of a caller: a User or a service principal."""
+        if isinstance(principal, ServiceCaller):
+            return {
+                "owner_user_id": None,
+                "owner_service_principal_id": principal.service_principal_id,
+            }
+        return {"owner_user_id": principal.user_id}
 
     def _latest(self, context, record: dict):
         """The execution and its latest attempt, within the record's Project."""
@@ -1473,12 +1696,15 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
 
         return self._guarded(context, load)
 
-    def _observed_status(self, context, record: dict) -> execution_pb2.ExecutionStatus:
+    def _observed_status(
+        self, context, record: dict, *, exit_code: bool = True
+    ) -> execution_pb2.ExecutionStatus:
         """
         The execution's state, refreshed from Slurm through this Controller's own
         channel when its latest attempt has a live job this Controller may operate.
         Missing evidence never settles anything: a failed query, or a job Slurm no
         longer reports, leaves the recorded state with `evidence` `unavailable`.
+        With `exit_code`, a final job's exit code is read from accounting too.
         """
         admission = self.admission
         assert admission is not None
@@ -1520,7 +1746,39 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         elif attempt is not None and attempt.status == "unknown":
             evidence = admission.operable(attempt) or "recorded"
         assert execution is not None
-        return execution_status(execution, attempt, evidence)
+        return execution_status(
+            execution, attempt, evidence, self._exit_code(attempt) if exit_code else None
+        )
+
+    def _exit_code(self, attempt) -> tuple[int, int] | None:
+        """
+        A final attempt's `(exit status, signal)` from Slurm accounting, read now
+        through this Controller's own channel; `None` when it is not final, has no
+        job, may not be operated here, or accounting does not report a final state
+        with a well-formed `ExitCode`. Never fails the status it is part of.
+        """
+        admission = self.admission
+        assert admission is not None
+        if (
+            attempt is None
+            or attempt.status not in ("succeeded", "failed", "cancelled")
+            or attempt.slurm_job_id is None
+            or admission.operable(attempt) is not None
+        ):
+            return None
+        try:
+            record = admission.backend.accounting(attempt.slurm_job_id)
+        except InfrastructureError as exc:
+            logger.warning(
+                "Exit code not read execution_id=%s job_id=%s kind=%s",
+                attempt.execution_id,
+                attempt.slurm_job_id,
+                exc.kind,
+            )
+            return None
+        if record is None or record.state.split()[0] not in FINAL_JOB_STATES:
+            return None
+        return parse_exit_code(record.exit_code)
 
     def _repeated_submission(self, context, principal, attribution, submission):
         """
@@ -1532,10 +1790,11 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         assert admission is not None and principal is not None
         key = submission.idempotency_key
         assert key is not None
+        owner = self._owner(principal)
         existing = self._guarded(
             context,
             lambda: admission.registry.find_by_key(
-                attribution["project_id"], principal.user_id, key
+                attribution["project_id"], idempotency_key=key, **owner
             ),
         )
         if existing is None:
@@ -1580,12 +1839,32 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         (`idempotency_conflict`). `FAILED_PRECONDITION` (`detached_unavailable`)
         without the Execution Registry; `RESOURCE_EXHAUSTED`
         (`limit_detached_preparations`) when every preparation slot is busy, with
-        nothing registered.
+        nothing registered. A distributed call (`nodes` above 0) is refused with
+        `FAILED_PRECONDITION` (`distributed_rpc_required`): it arrives only through
+        `SubmitDistributed`.
         """
-        principal = self._authenticate(context, "SubmitExecution")
+        return self._submit_execution(request, context, "SubmitExecution")
+
+    @_logged_rpc
+    def SubmitDistributed(self, request, context):
+        """
+        `SubmitExecution` for a distributed call: authorized, admitted,
+        shape-checked and audited exactly as `SubmitExecution`, with the same
+        idempotency, and needs `nodes` of at least 1 (`INVALID_ARGUMENT` otherwise).
+
+        A separate RPC, so a Controller that predates distributed calls answers
+        `UNIMPLEMENTED` instead of silently dropping `nodes` and running one process.
+        """
+        return self._submit_execution(request, context, "SubmitDistributed")
+
+    def _submit_execution(self, request, context, rpc: str):
+        """`SubmitExecution` and `SubmitDistributed`; `rpc` names the one called."""
+        principal = self._authenticate(context, rpc)
         self._validate_execute(request, context)
-        admission_service = self._require_registry(context, "SubmitExecution")
+        self._check_distributed_rpc(request, context, rpc)
+        admission_service = self._require_registry(context, rpc)
         self._require_slurm_backend(context)
+        self._check_shape(request, context, "slurm")
         runner = self.detached
         if runner is None:
             context.set_trailing_metadata(((ERROR_KIND_METADATA, "detached_unavailable"),))
@@ -1598,8 +1877,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         if submission.idempotency_key is None:
             context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT,
-                f"SubmitExecution needs {IDEMPOTENCY_METADATA}, so a retried call never "
-                "submits twice",
+                f"{rpc} needs {IDEMPOTENCY_METADATA}, so a retried call never submits twice",
             )
         execution_id = new_execution_id()
         attribution = self._authorize_submit(
@@ -1607,11 +1885,13 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             principal,
             execution_id,
             {
-                "rpc": "SubmitExecution",
+                "rpc": rpc,
                 "executor": "slurm",
                 "gpu": request.gpu,
                 "cpu": request.cpu,
+                "nodes": request.nodes,
                 "environment": request.HasField("environment"),
+                **({"time": request.time} if request.time else {}),
             },
         )
         # A repeat of an accepted submission is answered before any capacity check:
@@ -1679,6 +1959,24 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 runner.release()
 
     @_logged_rpc
+    def GetCapabilities(self, request, context):
+        """
+        Lists the request features this Controller honors
+        ([`errors.REQUEST_FEATURES`]), so the SDK never sends a field such as
+        `time` or `nodes` to a Controller that would silently drop it. A Controller
+        older than this RPC answers `UNIMPLEMENTED`.
+
+        Reveals nothing about the caller, a Project or the Platform, but with
+        session authentication it still needs a Nest CLI session
+        (`UNAUTHENTICATED` otherwise) and counts against the caller's rate limit.
+        A service principal may call it, without a grant, where the operator
+        enabled service execution (D10), so its SDK can send `time`; elsewhere it
+        is refused as on every other RPC.
+        """
+        self._authenticate(context, "GetCapabilities")
+        return execution_pb2.Capabilities(features=sorted(REQUEST_FEATURES))
+
+    @_logged_rpc
     def GetExecution(self, request, context):
         """
         Returns an execution's lifecycle state from its per-attempt evidence (C04),
@@ -1721,8 +2019,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         except ProjectRequiredError as exc:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
             raise AssertionError("context.abort raises") from None
+        owner = self._owner(principal)
         found = self._guarded(
-            context, lambda: admission.registry.find_by_key(project_id, principal.user_id, key)
+            context,
+            lambda: admission.registry.find_by_key(project_id, idempotency_key=key, **owner),
         )
         record = (
             self._guarded(context, lambda: admission.registry.execution_owner(found.execution_id))
@@ -1801,6 +2101,108 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         return execution_pb2.ExecuteResponse(result=result)
 
     @_logged_rpc
+    def GetExecutionLog(self, request, context):
+        """
+        Returns a bounded part of an execution's worker job log (C05/C06 subset):
+        the Slurm output file of its latest attempt's job, read through this
+        Controller's own channel, as the job wrote it.
+
+        Without `offset` it answers the log's last `limit` bytes; with one, at most
+        `limit` bytes from there, so a client follows a live log by passing back
+        each answer's `next_offset`. `limit` 0 means 64 KiB; more than 1 MiB is
+        `INVALID_ARGUMENT`. The file's path is fixed by the Controller from the
+        recorded Slurm job ID; nothing in the request names it.
+
+        Authorized like `GetExecution` (`run.read` in the execution's Project, the
+        served Platform eligible; an execution the caller may not see is
+        `NOT_FOUND`), and every allowed read that is not refused below is
+        recorded in the audit log (`run.read` with `read: logs`) before anything
+        is read. `state` and
+        `terminal` are refreshed from Slurm first, as `GetExecution` does, so a
+        client that only follows the log still sees it end. An execution with
+        no Slurm job yet, or whose output file does not exist, answers
+        `exists: false`. `FAILED_PRECONDITION` with `nest-error-kind`
+        `execution_no_log` for a batch job (its output is wherever its own script
+        writes), or `user_session_required` / `other_platform` for an attempt this
+        Controller may not read.
+        """
+        principal = self._authenticate(context, "GetExecutionLog")
+        admission = self._require_registry(context, "GetExecutionLog")
+        execution_id = self._execution_ref(request, context)
+        max_bytes = SlurmBackend.MAX_LOG_BYTES
+        limit = request.limit or SlurmBackend.DEFAULT_LOG_BYTES
+        if not 1 <= limit <= max_bytes:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"limit must be between 1 and {max_bytes} bytes (0 for the default)",
+            )
+        offset = request.offset if request.HasField("offset") else None
+        if offset is not None and offset < 0:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "offset must not be negative")
+        record = self._authorize_execution(context, principal, Action.RUN_READ, execution_id)
+        execution, attempt = self._latest(context, record)
+        assert execution is not None
+        if execution.kind != "execution":
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "execution_no_log"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"Execution {execution_id} is a batch job; its output is where its own "
+                "script writes it [execution_no_log]",
+            )
+
+        def refuse_inoperable(attempt) -> None:
+            if attempt is None or attempt.slurm_job_id is None:
+                return
+            refusal = admission.operable(attempt)
+            if refusal is not None:
+                context.set_trailing_metadata(((ERROR_KIND_METADATA, refusal),))
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"This Controller cannot read execution {execution_id}'s log through its "
+                    f"own channel [{refusal}]",
+                )
+
+        refuse_inoperable(attempt)
+        # Only a read that can go ahead is recorded, before anything is read (no
+        # SSH call yet), and it is refused if it cannot be recorded. Authorizing
+        # again here also covers access revoked since the check above.
+        record = self._authorize_execution(
+            context,
+            principal,
+            Action.RUN_READ,
+            execution_id,
+            audited={"read": "logs", "offset": offset, "limit": limit},
+        )
+        # The state is refreshed from Slurm before the log is read, so once it is
+        # final, the bytes read include everything the job wrote.
+        state = self._observed_status(context, record, exit_code=False)
+        _, attempt = self._latest(context, record)
+        refuse_inoperable(attempt)  # It may have got its Slurm job meanwhile.
+        job_id = attempt.slurm_job_id if attempt is not None else None
+        answer = execution_pb2.ExecutionLog(
+            execution_id=execution_id,
+            slurm_job_id=job_id or 0,
+            state=state.state,
+            terminal=state.terminal,
+        )
+        if job_id is None:
+            return answer
+        try:
+            window = admission.backend.read_log_window(job_id, offset=offset, limit=limit)
+        except InfrastructureError as exc:
+            logger.warning("Execution log not read execution_id=%s kind=%s", execution_id, exc.kind)
+            _abort_infrastructure(context, exc, execution_id=execution_id)
+            raise AssertionError("context.abort raises") from None
+        if window is None:
+            return answer
+        answer.exists = True
+        answer.data = window.data
+        answer.offset = window.offset
+        answer.next_offset = window.next_offset
+        answer.size = window.size
+        return answer
+
+    @_logged_rpc
     def CancelExecution(self, request, context):
         """
         Cancels an execution (C04). Only its submitter may, with `run.cancel` in its
@@ -1873,6 +2275,8 @@ def build_backend(config: ControllerConfig) -> SlurmBackend | None:
             account=profile.account,
             partition=profile.partition,
             time=profile.time,
+            shape=profile.shape,
+            platform_id=profile.id,
             work_root=f"{workdir.rstrip('/')}/jobs" if workdir else None,
             worker_workdir=workdir,
             ssh_timeout=config.ssh_timeout,
@@ -2014,6 +2418,7 @@ def build_access(config: ControllerConfig, database: Database | None) -> Executi
         provider_id=provider_id,
         platform_id=platform_id,
         workload=config.workload is not None,
+        service_execution=config.workload is not None and config.workload.service_execution,
     )
 
 
@@ -2062,6 +2467,16 @@ def build_admission(
         platform_id,
         config.platform.ssh_mode,
     )
+    if not config.limits.compute_quotas:
+        logger.warning(
+            "NEST_ADMISSION_POLICY=slurm: Nest enforces none of its NEST_LIMIT_* compute "
+            "quotas (active Runs, per-request or per-Project CPUs, GPUs and walltime); Slurm "
+            "associations, QoS and partition limits of account(s) on %r decide. Submission "
+            "rate, build slots, batch-script policy, authorization, reservations, and the "
+            "usage limits Projects and platform administrators set in the Console still "
+            "apply. Trusted deployments only",
+            config.platform.id,
+        )
     if config.platform.ssh_mode == "B":
         logger.warning(
             "Platform %r uses legacy transport Mode B (Controller-managed key SSH), which "
@@ -2157,6 +2572,7 @@ def record_start(config: ControllerConfig, database: Database | None) -> None:
             "grpc_max_message_bytes": config.rpc.max_message_bytes,
             "local_execution": config.rpc.local_execution,
             "admission_limits": config.limits.summary(),
+            "admission_policy": config.limits.policy,
             "public_pilot": config.public_pilot,
         },
     )
@@ -2287,6 +2703,8 @@ def main():
             ),
             # The Console reports the same eligibility the SDK's Project selection gets.
             eligibility=access,
+            # Shown beside the Project usage limits only where admission applies them.
+            admission_limits=config.limits if config.execution_registry == "required" else None,
             workload=(
                 WorkloadExchange(config.workload, database)
                 if config.workload is not None and database is not None

@@ -21,6 +21,15 @@ the Controller image and built from the same base and uv:
 | Git | Debian `git` | uv clones Git dependencies with the `git` executable |
 | CA certificates | Debian `ca-certificates` | Git verifies HTTPS servers |
 | OpenSSH client | Debian `openssh-client` | `ssh://` Git URLs |
+| InfiniBand verbs | Debian `rdma-core`, `libibverbs1`, `ibverbs-providers`, `librdmacm1` | NCCL and MPI in [distributed calls](multinode) use the HCAs Apptainer binds from `/dev/infiniband`; without them NCCL falls back to TCP |
+
+An image without the verbs libraries still runs distributed calls, over TCP
+sockets. On NCHC Nano4 (Apptainer 1.4.3, unprivileged, the SIF mounted with
+`squashfuse_ll` and `fuse-overlayfs` rather than unpacked), a probe job on
+2026-12-05 found `/dev/infiniband` visible in the container but no
+`libibverbs.so.1` or `/etc/libibverbs.d` in the image then deployed. Verify a new
+image with `apptainer exec --nv <sif> ibv_devinfo -l` on an allocated node, which
+should list the node's `mlx5_*` devices.
 
 An image without Git can install PyPI-only lockfiles but fails on a cold cache as
 soon as `uv.lock` pins a Git source, such as
@@ -414,7 +423,7 @@ IDs or credentials are recorded here.
 
 | Check | Result |
 | --- | --- |
-| Sign-in | Google browser sign-in and CLI approval (`nest login`) against `https://auth.nest.cerulean.works` |
+| Sign-in | Google browser sign-in and CLI approval (`nest login`) against `https://auth.nest.cerulean.works`, the sign-in origin at the time (retired since; see [Move the sign-in origin](origin-migration#retired-authnestceruleanworks)) |
 | Authorization | Project membership, operator Platform grant and Slurm account link, and Provider approval (`NEST_PROVIDER_ALLOWED_PROJECTS`) all in place; the call was accepted |
 | Transport | `NEST_CONTROLLER_ADDRESS=nest-controller.tail8e5ba1.ts.net:50051` with `NEST_CONTROLLER_TLS=false` over the authorized Tailnet |
 | Image | The deployed SIF lacked Git; Git builds failed with exit 3 as described [above](#updated-controller-old-image). It was replaced by a site-specific repaired image (built in node-local `/tmp`), not by the canonical `hpc-runtime` build |

@@ -247,7 +247,9 @@ def test_worker_protocol_is_read_from_the_deployed_script(tmp_path, script, prot
 
 def test_the_repository_worker_script_declares_this_protocol():
     script = (REPOSITORY / "scripts" / "worker.sbatch").read_text()
-    assert f"\n# nest-worker-protocol: {outcome.WORKER_PROTOCOL}\n" in script
+    assert f"\n# nest-worker-protocol: {outcome.SCRIPT_PROTOCOL}\n" in script
+    # A distributed-capable script keeps every protocol 2 behavior.
+    assert outcome.SCRIPT_PROTOCOL >= outcome.DISTRIBUTED_PROTOCOL > outcome.WORKER_PROTOCOL
 
 
 def test_read_outcome_reports_an_invalid_or_oversized_record():

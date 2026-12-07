@@ -46,7 +46,7 @@ from nest.project_selection import (
 from nest.proto import execution_pb2, execution_pb2_grpc
 
 AUTH_URL = "https://nest.example.com"
-RESOURCES = types.SimpleNamespace(gpu=0, cpu=0)
+RESOURCES = types.SimpleNamespace(gpu=0, cpu=0, nodes=None)
 
 
 # A lambda is pickled by value: the worker on the (fake) cluster cannot import tests.
@@ -256,7 +256,7 @@ class ProjectsCommandTests(_Selection):
         self.assertIn("several Nest Projects", err)
         code, _, err = self.nest("use", str(uuid.uuid4()))
         self.assertEqual(code, 1)
-        self.assertIn("not one you may run in", err)
+        self.assertIn("not the ID or name of a Project you may run in", err)
         self.assertEqual(self.nest("use", self.beta)[0], 0)
         code, out, _ = self.nest("current", "--json")
         self.assertEqual(json.loads(out), {"project_id": self.beta, "source": "saved"})
@@ -375,6 +375,76 @@ class ProjectsCommandTests(_Selection):
         self.assertEqual(code, 1)
         self.assertIn("no longer one you may run in", err)
         self.assertIsNone(self.saved())
+
+    def test_use_by_unique_name_needs_no_terminal_or_id(self):
+        self.controller((self.alpha, "Protein folding"), (self.beta, "Course: HPC 101", "admin"))
+        with mock.patch.object(selection, "is_interactive", return_value=False):
+            code, out, err = self.nest("use", "  protein FOLDING ")
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"The SDK now runs in Protein folding (member) [{self.alpha}]", out)
+        self.assertEqual(self.saved(), self.alpha)
+        code, out, _ = self.nest("current", "--json")
+        self.assertEqual(json.loads(out), {"project_id": self.alpha, "source": "saved"})
+        # An ID in any spelling still works, with the output scripts already parse.
+        code, out, _ = self.nest("use", self.beta.upper())
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            out.strip(),
+            f"The SDK now runs in {self.beta} on {self.env['NEST_CONTROLLER_ADDRESS']} "
+            "(unless NEST_PROJECT_ID is set).",
+        )
+        self.assertEqual(self.saved(), self.beta)
+
+    def test_use_never_guesses_a_shared_or_unknown_name(self):
+        twin = str(uuid.uuid4())
+        self.controller((self.alpha, "lab"), (twin, "Lab"), (self.beta, "other"))
+        self.assertEqual(self.nest("use", "other")[0], 0)
+        code, _, err = self.nest("use", "LAB")
+        self.assertEqual(code, 1)
+        self.assertIn("several Projects you may run in are named 'LAB'", err)
+        self.assertIn(self.alpha, err)
+        self.assertIn(twin, err)
+        self.assertEqual(self.saved(), self.beta)
+        code, _, err = self.nest("use", "nope\x1b[31m")
+        self.assertEqual(code, 1)
+        self.assertIn("not the ID or name", err)
+        self.assertNotIn("\x1b", err)
+        self.assertEqual(self.saved(), self.beta)
+
+    def test_use_by_name_refuses_a_project_no_longer_eligible(self):
+        controller = self.controller((self.alpha, "alpha"), (self.beta, "beta"))
+        self.assertEqual(self.nest("use", "beta")[0], 0)
+        controller.projects = [p for p in controller.projects if p[0] != self.beta]
+        self.assertEqual(self.nest("forget")[0], 0)
+        code, _, err = self.nest("use", "beta")
+        self.assertEqual(code, 1)
+        self.assertIn("not the ID or name", err)
+        self.assertIsNone(self.saved())
+
+    def test_use_explains_an_active_override(self):
+        self.controller((self.alpha, "alpha"), (self.beta, "beta"))
+        self.env["NEST_PROJECT_ID"] = self.alpha
+        code, _, err = self.nest("use", "beta")
+        self.assertEqual(code, 0)
+        self.assertIn(f"NEST_PROJECT_ID is set to {self.alpha}", err)
+        self.assertEqual(self.saved(), self.beta)
+        code, out, _ = self.nest("current")
+        self.assertEqual(out.strip(), f"{self.alpha} (NEST_PROJECT_ID)")
+
+    def test_singular_alias(self):
+        self.controller((self.alpha, "alpha"))
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), redirect_stdout(out):
+            code = nest_cli.main(["project", "list", "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual([p["id"] for p in json.loads(out.getvalue())["projects"]], [self.alpha])
+
+    def test_find_projects_prefers_an_id_over_a_name(self):
+        alpha = selection.EligibleProject(self.alpha, self.beta, "member")
+        beta = selection.EligibleProject(self.beta, "beta", "member")
+        self.assertEqual(selection.find_projects([alpha, beta], self.beta.upper()), [beta])
+        self.assertEqual(selection.find_projects([alpha, beta], self.beta.replace("-", "")), [beta])
+        self.assertEqual(selection.find_projects([beta], ""), [])
 
     def test_controller_without_a_session_origin(self):
         port = serve(self, RecordingController())

@@ -42,7 +42,7 @@ from nest.config import (
 )
 
 CUSTOM_AUTH_URL = "https://nest.example.com"
-RESOURCES = types.SimpleNamespace(gpu=0, cpu=0)
+RESOURCES = types.SimpleNamespace(gpu=0, cpu=0, nodes=None)
 
 
 def double(x):

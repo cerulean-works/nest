@@ -68,7 +68,7 @@ from nest.rpc_guard import RpcGuard
 
 ROOT = Path(__file__).resolve().parents[1]
 GATEWAY = ROOT / "deploy" / "public-grpc"
-RESOURCES = types.SimpleNamespace(gpu=0, cpu=0)
+RESOURCES = types.SimpleNamespace(gpu=0, cpu=0, nodes=None)
 CLIENT = "203.0.113.7"
 """The client address the stand-in edge proxy announces by PROXY protocol."""
 
@@ -364,6 +364,7 @@ class PublicPilotConfigTests(unittest.TestCase):
             },
             "NEST_EXECUTION_REGISTRY=required": {"NEST_EXECUTION_REGISTRY": "legacy"},
             "NEST_LIMIT_BATCH_SCRIPTS=refuse": {"NEST_LIMIT_BATCH_SCRIPTS": "trusted"},
+            "NEST_ADMISSION_POLICY=bounded": {"NEST_ADMISSION_POLICY": "slurm"},
             "NEST_GRPC_ALLOWED_PEERS (the gateway": {"NEST_GRPC_ALLOWED_PEERS": None},
             "without a default route": {"NEST_GRPC_ALLOWED_PEERS": "0.0.0.0/0"},
             "NEST_GRPC_TRUSTED_PROXIES (the gateway": {"NEST_GRPC_TRUSTED_PROXIES": None},
@@ -381,7 +382,7 @@ class PublicPilotConfigTests(unittest.TestCase):
             with self.subTest(expected):
                 self.assertIn(expected, self.problems(**changes))
         self.assertIn("NEST_EXECUTOR=slurm", self.problems(NEST_EXECUTOR="local"))
-        self.assertEqual(len(PUBLIC_PILOT_REQUIREMENTS), 11)
+        self.assertEqual(len(PUBLIC_PILOT_REQUIREMENTS), 12)
 
     def test_mapped_form_networks_cannot_hide_an_ipv4_range(self):
         """#109 review: `::ffff:0:0/96` is every IPv4 address; it must not slip past
@@ -405,6 +406,24 @@ class PublicPilotConfigTests(unittest.TestCase):
         rpc = load_controller_config({"NEST_GRPC_ALLOWED_PEERS": "fd00::/64,::/1"}).rpc
         self.assertEqual([str(n) for n in rpc.allowed_peers], ["fd00::/64", "::/1"])
 
+    def test_the_pilot_keeps_bounded_admission(self):
+        """#154: Slurm-authoritative admission is for trusted deployments; the pilot's
+        H09 contract keeps the Nest compute quotas until a hosted policy is approved."""
+        self.assertEqual(load_controller_config(self.PILOT).limits.policy, "bounded")
+        config = load_controller_config({**self.PILOT, "NEST_ADMISSION_POLICY": "bounded"})
+        self.assertTrue(config.limits.compute_quotas)
+        problems = self.problems(NEST_ADMISSION_POLICY="slurm")
+        self.assertIn("NEST_PUBLIC_PILOT=true requires NEST_ADMISSION_POLICY=bounded", problems)
+        # The same configuration without the pilot flag is a trusted deployment.
+        trusted = load_controller_config(
+            {**self.PILOT, "NEST_PUBLIC_PILOT": "", "NEST_ADMISSION_POLICY": "slurm"}
+        )
+        self.assertFalse(trusted.public_pilot)
+        self.assertEqual(trusted.limits.policy, "slurm")
+        with self.assertLogs("nest.audit", "INFO") as logs:
+            record_start(trusted, None)
+        self.assertIn('"admission_policy": "slurm"', "\n".join(logs.output))
+
     def test_tls_or_an_explicit_private_plaintext_is_required(self):
         problems = self.problems(NEST_CONTROLLER_ALLOW_PLAINTEXT=None)
         self.assertIn("ALLOW_PLAINTEXT", problems)
@@ -414,6 +433,7 @@ class PublicPilotConfigTests(unittest.TestCase):
         with self.assertLogs("nest.audit", "INFO") as logs:
             record_start(config, None)
         self.assertIn('"public_pilot": true', "\n".join(logs.output))
+        self.assertIn('"admission_policy": "bounded"', "\n".join(logs.output))
 
 
 class AuditClientAddressTests(unittest.TestCase):
@@ -831,6 +851,30 @@ class EnvoyGatewayTests(_Base):
             e for e in self.audit.events(event="execution.admit") if e.outcome == "succeeded"
         ]
         self.assertEqual(admit.details.get("client_address"), CLIENT)
+
+    def test_the_distributed_rpcs_are_routed_to_the_controller(self):
+        """Not 404/UNIMPLEMENTED at the gateway: the Controller itself answers them."""
+        stub = self.gateway_stub()
+        request = execution_pb2.ExecuteRequest(payload=b"x", nodes=2)
+        for name, call in (
+            ("ExecuteDistributed", stub.ExecuteDistributed),
+            ("SubmitDistributed", stub.SubmitDistributed),
+        ):
+            with self.subTest(name), self.assertRaises(grpc.RpcError) as caught:
+                call(request, timeout=30)
+            error = cast(grpc.Call, caught.exception)
+            self.assertEqual(error.code(), grpc.StatusCode.UNAUTHENTICATED)
+            self.assertIn("nest login", error.details() or "")
+        # The capability check needs a session through the gateway too.
+        with self.assertRaises(grpc.RpcError) as caught:
+            stub.GetCapabilities(execution_pb2.CapabilitiesRequest(), timeout=30)
+        self.assertEqual(cast(grpc.Call, caught.exception).code(), grpc.StatusCode.UNAUTHENTICATED)
+        self.access_log(
+            "/nest.ExecutionService/ExecuteDistributed",
+            "/nest.ExecutionService/SubmitDistributed",
+            "/nest.ExecutionService/GetCapabilities",
+        )
+        self.assertEqual(self.sbatch_calls(), [])
 
     def test_unauthenticated_and_unknown_paths_are_refused_before_anything_runs(self):
         with self.assertRaises(grpc.RpcError) as caught:

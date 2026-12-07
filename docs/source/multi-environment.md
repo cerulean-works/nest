@@ -85,8 +85,10 @@ each decision in #118 before you take the step that depends on it.
 4. **Which Dokploy trigger the Release application uses** (a fixed tag, or a tag
    pattern). Verify what your Dokploy version actually does before you rely on it:
    see [Create the Release application](#create-the-release-application).
-5. **When Main stops serving the existing staging name,** and whether the existing
-   staging route file is removed afterwards: see
+5. **When Main stops serving the existing staging name.** Settled on 2026-12-05
+   (#118): Main serves `grpc.main.nest.cerulean.works` and the staging name was
+   removed. The route file `nest-grpc.yml` was edited in place and is now Main's
+   live route, so it is **not** removed: see
    [Migrate the existing staging application](#migrate-the-existing-staging-application-to-main).
 
 ## Before you start
@@ -228,7 +230,14 @@ python3 scripts/nest-deploy-doctor.py gateway-runtime --project <release appName
   own name, with its own ACME account in its own volume. Both start on Let's
   Encrypt **staging**. Switching Release to the production directory is part of H09
   (#90) and needs its approval. Main stays on staging unless a production
-  certificate for its name is approved separately.
+  certificate for its name is approved separately. Observation, not a live
+  check: on 2026-12-05 the public probe found `grpc.nest.cerulean.works` serving a
+  certificate that verifies against public roots (Let's Encrypt, ISRG Root X2,
+  expiring 2027-02-27), and the earlier staging name a Let's Encrypt staging
+  certificate (#90). Which ACME directory Release is configured for, and the
+  approval behind it, are recorded with the operator's R0 and R3 evidence. On
+  2026-12-05 Main's lego also issued from the Let's Encrypt production directory
+  for `grpc.main.nest.cerulean.works` (expiring 2027-03-05, #118).
 
 ## Web and sign-in
 
@@ -242,17 +251,36 @@ python3 scripts/nest-deploy-doctor.py gateway-runtime --project <release appName
   `NEST_PUBLIC_URL`. Session cookies are `__Host-` cookies, host-only, so a browser
   session for one origin is never sent to the other, and each Controller accepts
   only the sessions in its own database.
-- The canonical origin, Main's `auth.nest.cerulean.works` origin and the Console's
+- The canonical origin, the retired `auth.nest.cerulean.works` and the Console's
   connection profiles are in [Move the sign-in origin](origin-migration) (#96).
-  `auth.nest.cerulean.works` belongs to Main and must never route to Release. A
-  legacy origin (`NEST_AUTH_LEGACY_ORIGINS`) must route to the same application,
-  and so the same database, as its canonical origin. Keep
+  `auth.nest.cerulean.works` was Main's origin; the maintainer retired it on
+  2026-12-06, so it routes to neither application and is listed in neither
+  `NEST_AUTH_LEGACY_ORIGINS`. Any legacy origin a deployment does keep must route to
+  the same application, and so the same database, as its canonical origin.
+- Both applications currently share one Google OAuth client, each with its own
+  callback URI, sessions and database. The maintainer accepted this for now; see
+  [Shared Google OAuth client](origin-migration#shared-google-oauth-client) for the
+  rotation risk. Keep
   `NEST_CONSOLE_HOSTED_PROFILE=off` and `HOSTED_PROFILE_DEFAULT=False` until H09.
 
 ## Migrate the existing staging application to Main
 
-The existing application keeps its appName, volumes, database, Tailnet node and
-staging route until the maintainer decides otherwise (decision 5).
+The existing application keeps its appName, volumes, database and Tailnet node.
+Its route file `nest-grpc.yml` was kept too, edited in place for Main's new name
+(decision 5).
+
+**Current state (recorded 2026-12-05, #118).** Main's gRPC name is now
+`grpc.main.nest.cerulean.works`. The operator changed `NEST_GRPC_PUBLIC_HOST` and
+the route's `HostSNI` and redeployed Main; the edge alias stayed
+`nest-grpc-gateway`. At 20:10 UTC an external probe off the Tailnet, and the
+host's own checks, found: the name resolving DNS-only, a Let's Encrypt
+**production** certificate for that name only verifying against system roots,
+ALPN `h2`, the public gRPC verifier 7/7, `gateway-runtime` all passing, and
+`grpc.staging.nest.cerulean.works` no longer resolving. Release's containers and
+certificate were unchanged. These are dated, recorded observations, not a check
+made when you read this. The maintainer retired `auth.nest.cerulean.works`.
+Signed-in checks on `https://main.nest.cerulean.works` and the redeploy-isolation
+drill are still pending (#118).
 
 1. **Phase 1, no change to Main.** Create Release as above with alias
    `nest-grpc-gateway-release` and origin subnet `10.253.251.0/28`. Main keeps the
@@ -262,24 +290,31 @@ staging route until the maintainer decides otherwise (decision 5).
    its Main values are commented out under *PHASE 2 ONLY*. `preflight`'s
    `route_change` fails if Main's settings would change the running gateway's alias
    or name while an installed route still depends on it.
-2. **Phase 2, Main's new names (when approved).** First verify the
-   `main.nest.cerulean.works` Tunnel route, its Google callback and the DNS-only
-   `grpc.main` record. Render and install `nest-grpc-main.yml` with
-   `--instance main`. Then set the *PHASE 2 ONLY* values of `main.env.example`:
-   `NEST_GRPC_PUBLIC_HOST=grpc.main.nest.cerulean.works`,
-   `NEST_GRPC_EDGE_ALIAS=nest-grpc-gateway-main`, and `NEST_GOOGLE_REDIRECT_URL` and
-   `NEST_PUBLIC_URL` on the Main origin. `preflight` now fails on `route_change`,
-   because the staging route `nest-grpc.yml` depends on the old alias and name. Pass
-   `--retire-route nest-grpc.yml` only once retiring the staging name is the recorded
-   decision, and the check turns into a warning. Then redeploy Main. Its
-   certificate service requests the new name, and the gateway starts serving it.
-   From then on the gateway no longer serves the old staging name.
-3. Verify Main (`preflight`, `gateway-runtime`, external checks with the staging
-   CA, and sign-in on the Main origin). Remove the old staging route file only
-   after an explicit decision, and keep a copy.
-4. **Rollback of phase 2:** restore Main's previous Environment values and
-   redeploy, then remove `nest-grpc-main.yml`. The staging route file was never
-   changed. Release is not touched at any point.
+2. **Phase 2, Main's new names: done on 2026-12-05 by a variant path (#118).**
+   The planned path rendered a second route, `nest-grpc-main.yml`, for a new alias
+   `nest-grpc-gateway-main`. Instead, the operator set
+   `NEST_GRPC_PUBLIC_HOST=grpc.main.nest.cerulean.works`, edited `HostSNI` in place
+   in the existing `nest-grpc.yml` (keeping a backup outside the Traefik dynamic
+   directory) and redeployed Main. The alias stayed `nest-grpc-gateway`. So
+   `nest-grpc.yml` is now **Main's only live gRPC route**, no `nest-grpc-main.yml`
+   exists, and `NEST_GOOGLE_REDIRECT_URL` and `NEST_PUBLIC_URL` name Main's own
+   origin, with no `NEST_AUTH_LEGACY_ORIGINS` (the earlier origin is retired).
+   - **Never** pass `--retire-route nest-grpc.yml` to `preflight` and never remove
+     that file: it carries `grpc.main`.
+   - Renaming the alias to `nest-grpc-gateway-main` is not part of this phase and
+     not needed for isolation (Release's alias already differs). It would need its
+     own reviewed runbook that installs the new alias's route first and never
+     leaves two routers claiming the same `HostSNI`.
+3. **Verify Main** with `preflight`, `gateway-runtime`, the external checks with
+   **system roots** (Main's certificate is from the Let's Encrypt production
+   directory; use a staging CA file only while a staging certificate is served),
+   and sign-in on the Main origin. The gRPC checks are recorded in #118; the
+   signed-in checks are pending.
+4. **Rollback of phase 2:** restore the backed-up `nest-grpc.yml` into the Traefik
+   dynamic directory and Main's previous `NEST_GRPC_PUBLIC_HOST`, then redeploy
+   Main. Serving the earlier name again also needs its DNS record, which was
+   removed: that is a separate operator decision. Release is not touched at any
+   point.
 
 ## Starting data for Release
 
@@ -393,6 +428,9 @@ admits up to its own limits, so the cluster sees the sum. Two deployments with
    account name and names the deployments, also when their login hosts differ.
    Only the operator can confirm that two accounts of the same name belong to
    separate clusters; record that in #118. It never changes a limit.
+   A deployment with `NEST_ADMISSION_POLICY=slurm` has no Nest quotas to split:
+   there the account's Slurm association and QoS limits are the whole policy, and
+   they must already cap both deployments together.
 3. **Attribution.** Jobs from both deployments are named `nest-worker`. The working
    directory tells them apart:
    `sacct --format=JobID,JobName,Account,WorkDir%60,AllocTRES%40`. Each deployment's
@@ -408,10 +446,14 @@ Developers name Main explicitly, over verified TLS:
 ```bash
 export NEST_CONTROLLER_ADDRESS=grpc.main.nest.cerulean.works:443
 export NEST_CONTROLLER_TLS=true
-export NEST_CONTROLLER_TLS_CA_FILE=/path/to/lets-encrypt-staging-roots.pem  # while Main has a staging certificate
 export NEST_AUTH_URL=https://main.nest.cerulean.works
 uv run nest login        # a Main session, stored for that origin
 ```
+
+Main's certificate verified against system roots when it was recorded on
+2026-12-05, so no CA file is needed. Only while Main serves a Let's Encrypt
+staging certificate, add
+`export NEST_CONTROLLER_TLS_CA_FILE=/path/to/lets-encrypt-staging-roots.pem`.
 
 - Sessions are stored per sign-in origin, so a Main session and a Release session
   live side by side.
@@ -429,7 +471,8 @@ uv run nest login        # a Main session, stored for that origin
 The R10 collectors and alerts ([Monitor the hosted pilot](monitoring)) identify one
 deployment unless they are given `--environment`. For two deployments on one host:
 
-- Run one set of collector units per deployment, each with its own
+- Run one set of collector units per deployment
+  ([One set per deployment](monitoring#one-set-per-deployment)), each with its own
   `--project <appName>`, `--environment main` or `--environment release`, and its
   own `--state-dir` (for example `/var/lib/nest-monitor-release`). Copy the units
   under new names, such as `nest-monitor-release.service`, with their own
@@ -445,7 +488,7 @@ deployment unless they are given `--environment`. For two deployments on one hos
   its own group, rule UIDs and titles and an `environment` label, so a Main alert
   never fires for Release and Main's series never satisfy a Release rule. The same
   `nest` scrape job serves both.
-- An environment name is 1 to 8 lower-case letters or digits. Without
+- An environment name is a lower-case letter followed by up to 7 lower-case letters or digits. Without
   `--environment`, the output is exactly the single-deployment output. Re-render
   and re-provision when moving an existing single deployment to a named one, and
   delete its old unnamed rules only after the named ones work.

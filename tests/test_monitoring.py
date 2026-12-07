@@ -1232,5 +1232,55 @@ class DeploymentFileTests(unittest.TestCase):
         self.assertNotIn("ports:", gateway)
 
 
+class PerEnvironmentInstallDocsTests(unittest.TestCase):
+    """#152: the documented per-deployment unit copies name their environment
+    everywhere, so Main and Release never share state, cache or series labels."""
+
+    def test_documented_copies_rename_every_path_and_add_the_environment(self):
+        text = (ROOT / "docs" / "source" / "monitoring.md").read_text()
+        part = text[text.index("### One set per deployment") :]
+        found = re.search(r"```bash\n(.*?)```", part, re.DOTALL)
+        assert found is not None
+        script = found.group(1)
+        loop = script[script.index("for unit in") : script.index("done") + len("done")]
+        source = ROOT / "deploy" / "monitoring" / "systemd"
+        with tempfile.TemporaryDirectory() as out:
+            loop = (
+                loop.replace("/opt/nest-monitor/deploy/monitoring/systemd", str(source))
+                .replace("/etc/systemd/system", out)
+                .replace("sudo ", "")
+            )
+            subprocess.run(["bash", "-euc", f"env=release\n{loop}"], check=True)
+            for unit in ("nest-monitor", "nest-monitor-probe"):
+                with self.subTest(unit=unit):
+                    copy = Path(out, f"{unit}-release.service").read_text()
+                    self.assertTrue(Path(out, f"{unit}-release.timer").is_file())
+                    self.assertIn("/etc/nest-monitor/nest-monitor-release.env", copy)
+                    self.assertIn(f"StateDirectory={unit}-release\n", copy)
+                    self.assertIn(
+                        f"--state-dir /var/lib/{unit}-release --environment release", copy
+                    )
+                    self.assertIsNone(re.search(rf"/var/(lib|cache)/{unit}(?![-\w])", copy), copy)
+
+    def test_the_per_deployment_procedure_starts_and_enables_the_renamed_units(self):
+        # Review of #153 (P2): a complete procedure, not only the unit copies.
+        text = (ROOT / "docs" / "source" / "monitoring.md").read_text()
+        part = text[text.index("### One set per deployment") : text.index("## Live acceptance")]
+        self.assertIn("Shared preparation", part)
+        self.assertIn("sudo systemctl daemon-reload", part)
+        self.assertIn(
+            "systemctl start nest-monitor-$env.service nest-monitor-probe-$env.service", part
+        )
+        self.assertIn("nest_${env}_*.prom", part)
+        enable = part[part.index("systemctl enable --now") :].split("```", 1)[0]
+        for env in ("main", "release"):
+            for unit in ("nest-monitor", "nest-monitor-probe"):
+                with self.subTest(env=env, unit=unit):
+                    self.assertIn(f"{unit}-{env}.timer", enable)
+        self.assertNotIn("nest-monitor.timer", enable)
+        r10 = text[text.index("## Live acceptance") :]
+        self.assertIn("per\n      `environment` label", r10)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -261,10 +261,12 @@ class DatabaseUnavailableError(InfrastructureError):
 
 class WorkerProtocolError(InfrastructureError):
     """
-    The deployed worker script predates the outcome record (worker protocol 1), and
-    this Controller refuses legacy workers (`NEST_LEGACY_WORKERS=refuse`, the
-    default). Raised before anything is staged or submitted: update the Platform's
-    Nest checkout, or have the operator allow legacy workers during a rollout.
+    The deployed worker script cannot run this call: it predates the outcome record
+    (worker protocol 1) and this Controller refuses legacy workers
+    (`NEST_LEGACY_WORKERS=refuse`, the default), or the call is distributed
+    (`nodes=`) and the script predates distributed ranks (protocol 3). Raised before
+    anything is staged or submitted: update the Platform's Nest checkout, or have
+    the operator allow legacy workers during a rollout.
     """
 
     kind = "worker_protocol_unsupported"
@@ -330,6 +332,62 @@ class RemoteAccessDeniedError(PermissionError):
     A Project or job the caller is not a member of is reported as not found, so this
     does not reveal whether it exists.
     """
+
+
+REQUEST_FEATURES = {
+    "distributed": (
+        "nodes=",
+        "a Nest Controller from v0.1.0a5 or later, whose Platform runs worker protocol 3",
+    ),
+    "walltime": ("time=", "a Nest Controller from v0.1.0a5 or later"),
+}
+"""
+Each request feature an older Controller would silently drop, as `GetCapabilities`
+names it: the SDK argument that uses it, and what it needs. The SDK sends such an
+argument only to a Controller that lists the feature; the Controller lists every
+name here. A new optional request field adds its own name.
+"""
+
+
+class UnsupportedFeatureError(RuntimeError):
+    """
+    The Controller does not honor a request feature the call uses, such as `time=`
+    or `nodes=`: it does not list it in `GetCapabilities`, or predates that RPC.
+    Nothing was submitted. The SDK never sends the call without the argument, which
+    an older Controller would drop silently (a five-minute job, or one process).
+
+    Attributes:
+        features (`tuple[str, ...]`): The missing features, such as `walltime`.
+    """
+
+    def __init__(self, message: str, features: tuple[str, ...]):
+        super().__init__(message)
+        self.features = features
+
+
+class DistributedUnsupportedError(UnsupportedFeatureError):
+    """
+    An [`errors.UnsupportedFeatureError`] for a distributed call (`nodes=`), which
+    needs a Controller from Nest v0.1.0a5 or later and a worker at protocol 3.
+    """
+
+
+def unsupported_features(
+    address: str, features: tuple[str, ...], reason: str
+) -> UnsupportedFeatureError:
+    """
+    The error for a Controller at `address` that does not honor `features`
+    (names in [`errors.REQUEST_FEATURES`]), for `reason`.
+    """
+    arguments = " and ".join(REQUEST_FEATURES[f][0] for f in features)
+    needs = "; ".join(f"{REQUEST_FEATURES[f][0]} needs {REQUEST_FEATURES[f][1]}" for f in features)
+    error = DistributedUnsupportedError if "distributed" in features else UnsupportedFeatureError
+    return error(
+        f"Nest Controller at {address} does not support {arguments}: {reason}. {needs}. "
+        f"Nothing was submitted; ask the Controller's operator to upgrade it, or run "
+        f"without {arguments}.",
+        features,
+    )
 
 
 class ProjectSelectionError(RuntimeError):

@@ -20,9 +20,14 @@ approves your Project. See
 [Hosted Early Access pilot](docs/source/early-access.md) for who can join, current
 limits and troubleshooting.
 
-The hosted Release deployment runs commit
-`5aeb74acf464f80ad6da9433dfad79c9b64af486` (package version `0.1.0a5`,
-operator-confirmed on 2026-11-29), which the Quickstart installs. The planned
+The Quickstart installs the Early Access commit
+`5aeb74acf464f80ad6da9433dfad79c9b64af486` (package version `0.1.0a5`). On
+2026-11-29 the operator confirmed that the hosted Release deployment ran it; that
+is historical evidence. A read-only record on 2026-12-05 found the Release
+Controller at `ad64942` (the code of `main`'s `ce6d195`), newer than this SDK; a
+newer pin waits for a verified signed-in run and the maintainer's approval. This
+commit has the blocking `.remote()` call but not `.submit()` (detached
+executions), which came later. The planned
 pre-release `v0.1.0a5` is not published yet: install it only once it is listed on
 the [Releases page](https://github.com/cerulean-works/nest/releases). Until then
 `@v0.1.0a5` installs nothing, and the development build `@main` can be
