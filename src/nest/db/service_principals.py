@@ -54,8 +54,9 @@ GITHUB_ACTIONS_ISSUER = "https://token.actions.githubusercontent.com"
 
 SERVICE_CAPABILITIES = ("project.read", "platform.read", "run.read", "run.submit", "run.cancel")
 """Capabilities a [`db.ServiceGrant`] may name. Every one but `project.read` needs a
-Platform. The `run.*` capabilities have no effect yet: no service principal is
-given Controller HPC authority (see *CI workload identity*)."""
+Platform. The `run.*` capabilities let a service principal submit, read and
+cancel its own registry executions in the Project on that Platform, in Mode A
+through the Project's mapped Slurm account only (D10, see *CI workload identity*)."""
 
 PLATFORM_CAPABILITIES = frozenset(SERVICE_CAPABILITIES) - {"project.read"}
 """Capabilities that only a Platform-scoped grant may carry."""

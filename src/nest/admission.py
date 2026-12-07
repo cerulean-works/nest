@@ -58,9 +58,21 @@ SSH) keeps its meaning and is not reinterpreted as a User's session: the default
 (`hpc_binding_unavailable`), and even a verified identity is refused at the
 transport step (`mode_b_transport_unavailable`), until D09 routes it.
 
+Service principals (D10): a [`authz.ServiceCaller`] already authorized for
+`run.submit` takes the same path with its own steps 1 to 4. The Platform is
+only the one this Controller serves, still granted to the Project (a named other
+Platform is refused as not found); the authority is `controller_owned` or
+nothing; the transport mode must be A; the HPC identity is the Controller's own;
+and the account is the Project's mapped default for Mode A (naming an account is
+refused). Nothing falls back to a User's identity, Mode B or another account.
+The execution is registered as the principal's, and step 5 rechecks its service
+session, trust policy, principal and `run.submit` grant under lock in the
+transaction that records the attempt, as it rechecks a User's membership.
+
 Admission limits (F02a): with [`config.AdmissionLimits`], step 5 also rechecks the
 submitter's session and membership and reserves the attempt's CPUs, GPUs and
-walltime against per-User, per-Project and per-Platform bounds, atomically with
+walltime against per-owner (a User, or a service principal counted on its own as
+one owner), per-Project and per-Platform bounds, atomically with
 the attempt (see [`db.ExecutionRegistry.begin_attempt`]). The reservation is held
 while the attempt is live and released only when it reaches a final state:
 `succeeded`, `failed` (including a failure known to precede `sbatch`) or
@@ -95,10 +107,22 @@ import grpc
 
 from ._logging import get_logger
 from .audit import AuditLog
-from .authz.accounts import AccountResolution, AccountResolutionError, AccountResolver, HPCIdentity
+from .authz.accounts import (
+    AccountResolution,
+    AccountResolutionError,
+    AccountResolver,
+    HPCIdentity,
+    resolve_account,
+)
 from .authz.hpc_access import AuthorityRefusedError, AuthorityResolver
-from .authz.platforms import PlatformCatalog, PlatformResolutionError, PlatformSelection
+from .authz.platforms import (
+    PlatformCatalog,
+    PlatformResolutionError,
+    PlatformSelection,
+    select_endpoint,
+)
 from .authz.policy import Principal
+from .authz.workload import ServiceCaller, actor_fields
 from .backends.slurm import (
     ENVIRONMENT_BUILD_CPUS,
     ENVIRONMENT_BUILD_GPUS,
@@ -652,7 +676,7 @@ class RegistryAdmission:
 
     def admit(
         self,
-        principal: Principal,
+        principal: Principal | ServiceCaller,
         project_id: UUID,
         request: SubmissionRequest,
         *,
@@ -663,7 +687,8 @@ class RegistryAdmission:
         has been submitted when this returns or raises.
 
         Args:
-            principal ([`authz.Principal`]): The authenticated caller, already
+            principal ([`authz.Principal`] or [`authz.ServiceCaller`]): The
+                authenticated caller (a User, or a service principal), already
                 authorized for `run.submit` in `project_id`.
             project_id (`UUID`): The execution's immutable Project.
             request ([`admission.SubmissionRequest`]): What was asked for.
@@ -676,12 +701,15 @@ class RegistryAdmission:
             [`authz.AccessDeniedError`]: If the session may not use Platforms.
             [`db.DatabaseError`]: If the database is unavailable.
         """
+        actor = actor_fields(principal)
         try:
             return self._admit(principal, project_id, request, execution_id)
         except AdmissionRefusedError as exc:
             logger.warning(
-                "Submission refused user_id=%s project_id=%s kind=%s reason=%s",
-                principal.user_id,
+                "Submission refused user_id=%s service_principal_id=%s project_id=%s kind=%s "
+                "reason=%s",
+                actor["actor_user_id"],
+                actor["details"].get("service_principal_id"),
                 project_id,
                 request.kind,
                 exc.reason,
@@ -689,8 +717,8 @@ class RegistryAdmission:
             self.audit.record(
                 "execution.admit",
                 "denied",
-                actor_user_id=principal.user_id,
-                session_id=principal.session_id,
+                actor_user_id=actor["actor_user_id"],
+                session_id=actor["session_id"],
                 project_id=project_id,
                 resource_type="execution",
                 resource_id=execution_id,
@@ -700,20 +728,99 @@ class RegistryAdmission:
                     "platform_id": str(self.platform_id),
                     "gpu": request.gpu,
                     "cpu": request.cpu,
+                    **actor["details"],
                     **exc.details,
                 },
             )
             raise
 
+    def _service_platform(self, project_id: UUID, request: SubmissionRequest) -> PlatformSelection:
+        """
+        The Platform of a service principal's submission: only the one this
+        Controller serves, active and granted to the live Project now. A request
+        naming another Platform is refused as not found, never served elsewhere.
+        """
+        platform = self.catalog.store.get_platform(self.platform_id)
+        if (
+            platform is None
+            or not platform.active
+            or not self.catalog.store.serves_project(platform.id, project_id)
+        ):
+            raise AdmissionRefusedError(
+                "platform_not_found", "Platform not found", grpc.StatusCode.NOT_FOUND
+            )
+        if request.platform is not None:
+            if request.platform.strip() not in (str(platform.id), platform.slug):
+                raise AdmissionRefusedError(
+                    "platform_not_found", "Platform not found", grpc.StatusCode.NOT_FOUND
+                )
+            return PlatformSelection(platform, "explicit", project_id)
+        # The Controller's own Platform is the operator's choice for every principal.
+        return PlatformSelection(platform, "server_default", project_id)
+
+    def _service_account(
+        self,
+        caller: ServiceCaller,
+        project_id: UUID,
+        platform: Platform,
+        identity: HPCIdentity,
+        requested: str | None,
+    ) -> AccountResolution:
+        """
+        The Slurm account of a service principal's Mode A submission: the
+        Project's mapped default on the Platform (D08), never one it names.
+        """
+        actor = actor_fields(caller)
+        try:
+            if requested is not None:
+                raise AccountResolutionError(
+                    "account_not_permitted",
+                    "A service principal's job charges the Project's mapped Slurm account; it "
+                    "cannot name one",
+                )
+            return resolve_account(
+                self.accounts.store.mapping(project_id, platform.id),
+                mode="A",
+                identity=identity,
+            )
+        except AccountResolutionError as exc:
+            self.audit.record(
+                "slurm_account.resolve",
+                "denied",
+                actor_user_id=None,
+                session_id=actor["session_id"],
+                project_id=project_id,
+                resource_type="platform",
+                resource_id=str(platform.id),
+                reason=exc.reason,
+                details={"platform_id": str(platform.id), "mode": "A", **actor["details"]},
+            )
+            raise
+
     def _admit(
         self,
-        principal: Principal,
+        principal: Principal | ServiceCaller,
         project_id: UUID,
         request: SubmissionRequest,
         execution_id: str,
     ) -> Admission:
+        service = principal if isinstance(principal, ServiceCaller) else None
+        user = principal if isinstance(principal, Principal) else None
+        if (service is None) == (user is None):
+            raise TypeError("A submission is a User's or a service principal's")
+        if service is not None and request.kind != "execution":
+            # Batch scripts carry their own #SBATCH directives: never for a principal.
+            raise AdmissionRefusedError(
+                "batch_not_permitted",
+                "A service principal may not submit batch scripts; nothing was submitted",
+                grpc.StatusCode.PERMISSION_DENIED,
+            )
         try:
-            selection = self.catalog.select_platform(principal, project_id, request.platform)
+            if service is not None:
+                selection = self._service_platform(project_id, request)
+            else:
+                assert isinstance(principal, Principal)
+                selection = self.catalog.select_platform(principal, project_id, request.platform)
         except PlatformNotFoundError:
             raise AdmissionRefusedError(
                 "platform_not_found", "Platform not found", grpc.StatusCode.NOT_FOUND
@@ -752,25 +859,56 @@ class RegistryAdmission:
                 details=decision.details(),
             )
         mode = self.profile.ssh_mode
-        try:
-            endpoint = self.catalog.select_login_node(
-                principal, platform.id, mode=mode, project_id=project_id
+        if service is not None and mode != "A":
+            raise AdmissionRefusedError(
+                "service_mode_unsupported",
+                f"A service principal runs only through the Controller's Mode A access to "
+                f"{platform.slug!r}; this Controller uses Mode {mode}, so nothing was submitted",
+                grpc.StatusCode.PERMISSION_DENIED,
             )
+        try:
+            if service is not None:
+                endpoint = select_endpoint(
+                    platform,
+                    self.catalog.store.login_nodes(platform.id, include_disabled=False),
+                    mode,
+                )
+            else:
+                assert isinstance(principal, Principal)
+                endpoint = self.catalog.select_login_node(
+                    principal, platform.id, mode=mode, project_id=project_id
+                )
         except NoLoginNodeError, EndpointNotApprovedError:
             raise AdmissionRefusedError(
                 "no_login_node",
                 f"Platform {platform.slug!r} has no approved login node for Mode {mode}",
             ) from None
-        trusted = self.identities.resolve(principal, platform, mode)
         try:
-            resolution = self.accounts.resolve(
-                principal,
-                project_id,
-                mode=mode,
-                identity=trusted.identity,
-                platform=platform.id,
-                account=request.account,
-            )
+            if service is not None:
+                if self.profile.ssh_user is None:
+                    raise AdmissionRefusedError(
+                        "hpc_identity_unconfigured",
+                        f"The operator's UNIX user for {platform.slug!r} is not configured",
+                    )
+                # The Controller's own identity, never a User's (no source consulted).
+                trusted = TrustedHPCIdentity(
+                    HPCIdentity.controller(platform.id),
+                    HPCPrincipal(unix_user=self.profile.ssh_user),
+                )
+                resolution = self._service_account(
+                    service, project_id, platform, trusted.identity, request.account
+                )
+            else:
+                assert isinstance(principal, Principal)
+                trusted = self.identities.resolve(principal, platform, mode)
+                resolution = self.accounts.resolve(
+                    principal,
+                    project_id,
+                    mode=mode,
+                    identity=trusted.identity,
+                    platform=platform.id,
+                    account=request.account,
+                )
         except AccountResolutionError as exc:
             raise AdmissionRefusedError(
                 exc.reason, str(exc), grpc.StatusCode.PERMISSION_DENIED
@@ -816,16 +954,24 @@ class RegistryAdmission:
         try:
             execution, created = self.registry.register(
                 project_id,
-                principal.user_id,
+                user.user_id if user is not None else None,
                 request.kind,
                 request.requested_options(),
                 idempotency_key=request.idempotency_key,
                 execution_id=execution_id,
+                owner_service_principal_id=(
+                    service.service_principal_id if service is not None else None
+                ),
             )
         except IdempotencyConflictError as exc:
             raise AdmissionRefusedError("idempotency_conflict", str(exc)) from None
         if not created:
             self._check_repeat(execution, project_id, detached=request.detached)
+        if user is not None:
+            submitter = Submitter(user.user_id, user.session_id)
+        else:
+            assert service is not None
+            submitter = Submitter.service(service.service_principal_id, service.session_id)
         try:
             attempt = self.registry.begin_attempt(
                 execution.execution_id,
@@ -837,7 +983,7 @@ class RegistryAdmission:
                 environment_digest=request.environment_digest,
                 provider=self.provider_approval,
                 provider_revocations=self.provider_revocations,
-                submitter=Submitter(principal.user_id, principal.session_id),
+                submitter=submitter,
                 reservation=reservation if self.limits is not None else None,
                 limits=self.limits,
                 authority=decision.pin(),
@@ -897,6 +1043,9 @@ class RegistryAdmission:
             and self.limits.compute_quotas
             and reservation.bounded,
         }
+        actor = actor_fields(principal)
+        if service is not None:
+            details["service_principal_id"] = str(service.service_principal_id)
         logger.info(
             "Submission admitted " + " ".join(f"{key}=%s" for key in details),
             *details.values(),
@@ -904,12 +1053,17 @@ class RegistryAdmission:
         self.audit.record(
             "execution.admit",
             "succeeded",
-            actor_user_id=principal.user_id,
-            session_id=principal.session_id,
+            actor_user_id=actor["actor_user_id"],
+            session_id=actor["session_id"],
             project_id=project_id,
             resource_type="execution",
             resource_id=execution.execution_id,
-            details={**details, "platform_id": str(platform.id), "kind": request.kind},
+            details={
+                **details,
+                **actor["details"],
+                "platform_id": str(platform.id),
+                "kind": request.kind,
+            },
         )
         return Admission(
             execution,
@@ -1500,7 +1654,7 @@ class RegistryAdmission:
         return None
 
     def cancel(
-        self, principal: Principal, project_id: UUID, execution_id: str
+        self, principal: Principal | ServiceCaller, project_id: UUID, execution_id: str
     ) -> tuple[CancelResult, bool]:
         """
         Cancels an execution (`CancelExecution`), already authorized for
@@ -1519,8 +1673,14 @@ class RegistryAdmission:
             [`db.executions.ExecutionNotFoundError`]: If it is not in `project_id`.
             [`db.DatabaseError`]: If the database is unavailable.
         """
+        actor = actor_fields(principal)
         result = self.registry.request_cancel(
-            execution_id, project_id=project_id, user_id=principal.user_id
+            execution_id,
+            project_id=project_id,
+            user_id=actor["actor_user_id"],
+            service_principal_id=(
+                principal.service_principal_id if isinstance(principal, ServiceCaller) else None
+            ),
         )
         signalled = False
         attempt = result.attempt
@@ -1537,12 +1697,13 @@ class RegistryAdmission:
         self.audit.record(
             "execution.cancel",
             "succeeded",
-            actor_user_id=principal.user_id,
-            session_id=principal.session_id,
+            actor_user_id=actor["actor_user_id"],
+            session_id=actor["session_id"],
             project_id=project_id,
             resource_type="execution",
             resource_id=execution_id,
             details={
+                **actor["details"],
                 "outcome": result.outcome,
                 "attempt": attempt.attempt_number if attempt else None,
                 "status": result.attempt.status if result.attempt else None,

@@ -34,6 +34,7 @@ from .errors import (
 )
 from .project_selection import ProjectChoice, forget_refused, is_interactive, select_project
 from .proto import execution_pb2, execution_pb2_grpc
+from .service_auth import ServiceCredential, service_credential
 
 if TYPE_CHECKING:
     from .login import NestSession
@@ -170,15 +171,22 @@ def _controller_error(
     return None
 
 
-def _session(config: ClientConfig, *, interactive: bool) -> NestSession | None:
+def _session(config: ClientConfig, *, interactive: bool) -> NestSession | ServiceCredential | None:
     """
     The stored Nest session of `config.auth_url`, refreshed when needed, or `None`
     when no sign-in origin applies to this Controller (see [`config.ClientConfig`])
     or no one is signed in and `interactive` is `False`. Only the session of
     `config.auth_url` is read, so a Controller never receives another Nest's session.
+
+    When the environment names a CI service identity (`NEST_SERVICE_TOKEN`, or
+    `NEST_SERVICE_PRINCIPAL_ID` with `NEST_WORKLOAD_AUDIENCE`, D10), that service
+    session is used instead, held in memory only; no stored User session is read
+    and the browser is never opened, whatever `interactive` says.
     """
     if config.auth_url is None:
         return None
+    if config.service_identity:
+        return service_credential(config)
     from .config import load_cli_auth_config
     from .login import NotSignedInError, ensure_session
 
