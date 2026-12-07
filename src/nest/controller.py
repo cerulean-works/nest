@@ -429,7 +429,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 grpc.StatusCode.PERMISSION_DENIED,
                 f"Service principals cannot call {rpc} on this Controller: only "
                 "registry-backed Execute, SubmitExecution, GetExecution, GetExecutionResult, "
-                "CancelExecution and ListEligibleProjects are available to CI workloads, "
+                "CancelExecution, ListEligibleProjects and GetCapabilities are available "
+                "to CI workloads, "
                 "and only where the operator enabled service execution "
                 f"[{HPC_AUTHORITY_REASON}]",
             )
@@ -1922,8 +1923,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
 
         Reveals nothing about the caller, a Project or the Platform, but with
         session authentication it still needs a Nest CLI session
-        (`UNAUTHENTICATED` otherwise) and counts against the caller's rate limit;
-        a service principal is refused as on every RPC.
+        (`UNAUTHENTICATED` otherwise) and counts against the caller's rate limit.
+        A service principal may call it, without a grant, where the operator
+        enabled service execution (D10), so its SDK can send `time`; elsewhere it
+        is refused as on every other RPC.
         """
         self._authenticate(context, "GetCapabilities")
         return execution_pb2.Capabilities(features=sorted(REQUEST_FEATURES))

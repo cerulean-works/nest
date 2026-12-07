@@ -1203,6 +1203,10 @@ class GrpcTests(_Base):
         token = self.exchange().token
         calls = self.calls(token)
         del calls["ListEligibleProjects"]
+        # The SDK probes GetCapabilities before it sends `time` or `nodes`: a
+        # service session gets the features, with no grant needed.
+        features = calls.pop("GetCapabilities")().features
+        self.assertIn("walltime", features)
         for rpc, call in calls.items():
             with self.subTest(rpc), self.assertRaises(grpc.RpcError) as caught:
                 call()
@@ -1219,7 +1223,7 @@ class GrpcTests(_Base):
             for e in self.events(name)
             if e.reason == HPC_AUTHORITY_REASON
         ]
-        self.assertEqual(len(denied), 7)
+        self.assertEqual(len(denied), 6)
         # The distributed RPCs are submissions, recorded as such (never `run.read`).
         self.assertEqual(
             sorted(

@@ -28,7 +28,8 @@ from fake_github_oidc import (
 from test_detached import _Limited
 
 from nest.auth import WorkloadExchange, WorkloadTokenVerifier
-from nest.authz import AllowedProjects, ExecutionAccess
+from nest.authz import HPC_AUTHORITY_REASON, AllowedProjects, ExecutionAccess
+from nest.client import ControllerFeatures, required_features
 from nest.config import AdmissionLimits, LoginNode, PlatformProfile, WorkloadIdentityConfig
 from nest.db import ServicePrincipalStore
 from nest.db import executions as executions_module
@@ -183,6 +184,38 @@ class ServiceSubmissionTests(_ServiceBase):
         member = self.submit_detached("ci-run-1")
         self.idle()
         self.assertNotEqual(member.execution_id, first.execution_id)
+
+    def test_the_sdk_sends_a_walltime_after_probing_capabilities(self):
+        """The SDK asks GetCapabilities before any call with `time` (as `nest.client`
+        and detached submission do); a service session gets the answer, so a CI
+        Execution with a walltime runs, blocking and detached, in Mode A."""
+        metadata = self.metadata(self.svc)
+        for rpc in ("Execute", "SubmitExecution"):
+            with self.subTest(rpc):
+                request = execution_pb2.ExecuteRequest(
+                    payload=cloudpickle.dumps((lambda: 42, (), {})), time="00:05:00"
+                )
+                features = required_features(request)
+                self.assertEqual(features, ("walltime",))
+                ControllerFeatures("controller").require(self.stub, features, metadata=metadata)
+                if rpc == "Execute":
+                    reply = self.stub.Execute(request, timeout=60, metadata=metadata)
+                    self.assertEqual(cloudpickle.loads(reply.result), 42)
+                else:
+                    self.stub.SubmitExecution(
+                        request,
+                        timeout=30,
+                        metadata=[*metadata, ("x-nest-idempotency-key", "ci-walltime")],
+                    )
+                    self.idle()
+        self.assertEqual(len(self.attempts()), 2)
+        self.assertEqual(
+            self.sql(
+                "SELECT count(*) AS n FROM security_audit_events WHERE reason = %s",
+                HPC_AUTHORITY_REASON,
+            ),
+            [{"n": 0}],
+        )
 
     def test_eligible_projects_are_only_the_granted_ones(self):
         response = self.stub.ListEligibleProjects(

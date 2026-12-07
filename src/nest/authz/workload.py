@@ -72,10 +72,13 @@ SERVICE_EXECUTION_RPCS = frozenset(
         "GetExecutionResult",
         "CancelExecution",
         "ListEligibleProjects",
+        "GetCapabilities",
     }
 )
 """The gRPC methods a service principal may call at all (D10); each still needs
-its grant. Every other method refuses a service session with
+its grant, except `GetCapabilities`, which reveals only the Controller's request
+features and which the SDK probes before sending `time` or `nodes`. Every other
+method (the distributed RPCs included) refuses a service session with
 [`authz.HPC_AUTHORITY_REASON`]."""
 
 SERVICE_TOKEN_PREFIX = "nest_svc_"

@@ -533,7 +533,7 @@ Service principals get no Controller HPC authority unless the operator sets
 | --- | --- | --- |
 | `NEST_WORKLOAD_OIDC_AUDIENCE` | Unset (disabled) | The exact `aud` a workload token must carry, and every trust policy must name, such as `https://auth.nest.example.org/workload`. 1 to 255 printable ASCII characters. Choose one unique to this deployment. |
 | `NEST_WORKLOAD_TOKEN_TTL` | `600` | Seconds a service session is accepted. 60 to 3600. Never refreshed: the job exchanges a new OIDC token instead. |
-| `NEST_SERVICE_EXECUTION` | `disabled` | `enabled` lets granted service principals run CI Executions on this Controller (D10): `Execute`, `SubmitExecution`, `GetExecution`, `GetExecutionResult`, `CancelExecution` and `ListEligibleProjects`, each still checked against the principal's `run.*` grants. `disabled` refuses them all with `noninteractive_auth_unavailable`, whatever is granted. Needs `NEST_WORKLOAD_OIDC_AUDIENCE`. Review existing `run.*` grants before enabling it (see [Upgrade and rollback](workload-identity#upgrade-and-rollback)). The Compose files don't forward it. |
+| `NEST_SERVICE_EXECUTION` | `disabled` | `enabled` lets granted service principals run CI Executions on this Controller (D10): `Execute`, `SubmitExecution`, `GetExecution`, `GetExecutionResult`, `CancelExecution` and `ListEligibleProjects`, each still checked against the principal's `run.*` grants, and `GetCapabilities`, which needs no grant. `disabled` refuses them all with `noninteractive_auth_unavailable`, whatever is granted. Needs `NEST_WORKLOAD_OIDC_AUDIENCE`. Review existing `run.*` grants before enabling it (see [Upgrade and rollback](workload-identity#upgrade-and-rollback)). The Compose files don't forward it. |
 
 ### Console connection profiles
 

@@ -37,9 +37,10 @@ authorized by its grants instead of a role (D10):
 | `GetExecution`, `GetExecutionResult` | `run.read` | executions it submitted, on the served Platform |
 | `CancelExecution` | `run.cancel` | executions it submitted, on the served Platform |
 | `ListEligibleProjects` | `run.submit` | its granted Projects, evaluated without recording |
+| `GetCapabilities` | None: the session alone | None |
 
-Every other RPC (`SubmitJob`, `GetJobStatus`, `CancelJob`, and `Execute` off the
-Execution Registry) refuses a service session with `PERMISSION_DENIED` and
+Every other RPC (`SubmitJob`, `GetJobStatus`, `CancelJob`, `ExecuteDistributed`,
+`SubmitDistributed`, and `Execute` off the Execution Registry) refuses a service session with `PERMISSION_DENIED` and
 `nest-error-kind: noninteractive_auth_unavailable`, recorded in the audit log,
 whatever it was granted.
 

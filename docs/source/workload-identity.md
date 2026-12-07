@@ -151,7 +151,9 @@ then enable the exchange and use it from GitHub Actions.
 | `GetExecution`, `GetExecutionResult` | Its own Executions, with `run.read`. |
 | `CancelExecution` | Its own Executions, with `run.cancel`. |
 | `ListEligibleProjects` | Projects where it holds `run.submit` on this Platform, the Provider accepts the Project and a mapped Mode A account resolves. The role is `service`. |
+| `GetCapabilities` | The Controller's request features, with no grant needed. The SDK asks before it sends `time` or `nodes`. It reveals nothing about Projects or Platforms. |
 | `SubmitJob`, `GetJobStatus`, `CancelJob` | `PERMISSION_DENIED`, `noninteractive_auth_unavailable`, whatever is granted. |
+| `ExecuteDistributed`, `SubmitDistributed` | `PERMISSION_DENIED`, `noninteractive_auth_unavailable`, whatever is granted. A CI workload can't run a distributed (multi-node) call yet. |
 
 A service principal is never a Project member and has no Project, Organization or
 platform role. It can do only what a grant in force allows. A grant is in force
@@ -177,8 +179,8 @@ these differences (D10):
   It defaults to `disabled`. B09 accepted `run.*` grants as "recorded only", so a
   grant may predate this feature. Review the grants first (see
   [Upgrade and rollback](#upgrade-and-rollback)). While it is off, `Execute`,
-  `SubmitExecution`, `GetExecution`, `GetExecutionResult`, `CancelExecution` and
-  `ListEligibleProjects` all refuse a service session with `PERMISSION_DENIED`
+  `SubmitExecution`, `GetExecution`, `GetExecutionResult`, `CancelExecution`,
+  `ListEligibleProjects` and `GetCapabilities` all refuse a service session with `PERMISSION_DENIED`
   and `noninteractive_auth_unavailable`, recorded in the audit log, and
   `hpc_authority` in `/api/workload/projects` is `false`. The Compose files don't
   forward this setting, so turning it on takes an explicit change to the
