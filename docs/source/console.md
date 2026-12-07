@@ -23,11 +23,13 @@ use, but hiding a control changes nothing on the server.
 | Project: members | `/console#/projects/<id>` | Every role | Members by name; Owner and Admin add members by email, change roles and remove; non-Owners leave |
 | Project: invitations | `/console#/projects/<id>/invitations` | Owner, Admin | Email invitations (invite, resend, revoke) and Invite Links (create, revoke) |
 | Project: activity | `/console#/projects/<id>/activity` | Owner, Admin | Recent membership changes (Project audit) |
+| Project: usage limits | `/console#/projects/<id>/limits` | Every role reads; Owner, Admin change | The Project's own limits, on every Platform and per Platform, beside the limit that applies and where it comes from, and what the Project's live work holds now; set, change and clear (see [Usage limits](#usage-limits)) |
 | Invitations | `/console#/invitations` | Any signed-in User | Accept or decline; join with an invitation link or Invite Link |
 | Platform: All projects | `/console#/admin` | `platform_admin` | Every Project, searched on the server by name, with its Owner, member count and whether it is ready to run |
 | Platform: a Project's setup | `/console#/admin/projects/<id>` | `platform_admin` | The *Ready to run* checklist, members, Platform grants, Slurm account links, Provider approvals and recent changes |
 | Platform: Users | `/console#/admin/users`, `#/admin/users/<id>` | `platform_admin` | The user directory, searched by name or email, with each person's service role; a user's details, Projects and recent activity, and making another active user a platform administrator or removing the role, with its history |
 | Platform: Email | `/console#/admin/email` | `platform_admin` | Whether email delivery is on and its non-secret settings; send a test email to one address and watch its delivery state ([Send a test email from the Console](email#send-a-test-email-from-the-console)) |
+| Platform: Usage limits | `/console#/admin/limits` | `platform_admin` | Each Platform's ceilings, set, changed and cleared with a reason, beside this Nest's own limits; the Projects that set limits of their own |
 
 The sidebar lists Home, Invitations (with the number pending) and Connect, then
 your Projects. The Project you are viewing opens in place with its pages. Platform
@@ -56,9 +58,42 @@ small, with a copy button.
 These are left out on purpose: renaming, transferring or deleting a Project (use
 the CLI or the API), disabling or re-enabling a User (operator CLI; deleting a User is in
 **Admin > Users**), changing your own
-platform role (another administrator, or `nest-db admin`), and Organizations. **Executions, usage, results, budgets and HPC
+platform role (another administrator, or `nest-db admin`), and Organizations. **Executions, usage accounting (GPU-hours), results, budgets and HPC
 account binding** (G01, G02b, Mode B) are later milestones: the Console has no
 navigation entry, count or placeholder data for them.
+
+## Usage limits
+
+*Project → Usage limits* shows one table for **All Platforms** and one for each
+Platform the Project is granted (and any it was granted and still has limits on).
+For each limit (GPUs, CPUs and nodes per job, wall time per job, GPUs and CPUs in
+use, jobs in flight) it shows:
+
+- **Project's limit**: the value the Project's Owners and Admins set, or *Not set*;
+- **Applies**: the limit admission uses, the smallest of the Project's value, the
+  Platform's ceiling and this Nest's own `NEST_LIMIT_*` setting, with where it
+  comes from; *No Nest limit — Slurm decides* where none applies;
+- **Platform ceiling**: on a Platform's table, the ceiling a platform
+  administrator set there (*None* if none), whichever value applies;
+- **In use**: for GPUs, CPUs and jobs in flight, what the Project's live
+  attempts hold now (their reservations), against the limit;
+- **Last changed**: when and by whom.
+
+Owners and Admins get *Set*, *Change* and *Clear*. A Platform's value can't go
+above its ceiling (the dialog says so before sending, and the server refuses it
+anyway). A value a platform administrator set as an override is shown
+read-only, marked *Set by a platform administrator*, with no *Change* or
+*Clear*: only a platform administrator can change or clear it. Every change names the version the page read: if someone else changed
+the limit meanwhile, the change is refused, the page reads the current value
+again and the dialog says to check it and try again. Members and Viewers see the
+same page read-only; a page whose Project you lost says it is not available, and
+an ended session shows sign-in. The page says plainly that Slurm's QoS and
+account limits still apply and that lowering a limit stops no running work.
+
+Platform administrators set ceilings on *Platform → Usage limits*, with a reason
+for the audit log, and see which Projects set limits of their own. Overriding a
+Project's limits is in the [privileged API](privileged-api), not the Console. See
+[Project usage limits and Platform ceilings](admission-limits#project-usage-limits-and-platform-ceilings-f02c).
 
 ## Add a member by email
 

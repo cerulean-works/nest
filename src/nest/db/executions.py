@@ -54,11 +54,12 @@ from psycopg.types.json import Jsonb
 
 from .._logging import get_logger
 from ..backends.slurm import new_execution_id
-from ..config import COMPUTE_QUOTAS, AdmissionLimits
+from ..config import AdmissionLimits
 from ._transaction import as_uuid, transaction
 from .connection import Database
 from .hpc_access import AuthorityPin, effective_policy
 from .identity import lock_session_family
+from .limits import EffectiveLimit, effective_limits
 from .platforms import DEFAULT_SSH_PORT, EndpointNotApprovedError, LoginEndpoint
 
 logger = get_logger("nest.db.executions")
@@ -196,13 +197,31 @@ class AdmissionLimitError(ExecutionRegistryError):
         current (`int`): What is already held (or, for a per-request limit, what was
             asked for).
         requested (`int`): What this attempt would add.
+        source (`str`): Where the limit comes from: `deployment` (`NEST_LIMIT_*`),
+            `project` (set by the Project's administrators) or `platform_ceiling`
+            (a platform administrator's ceiling) (F02c).
+        scope (`str | None`): For a per-Project limit, whether it counts the
+            Project's live attempts on every Platform (`project`) or only on the
+            attempt's Platform (`platform`).
     """
 
-    def __init__(self, reason: str, limit: int, current: int, requested: int, message: str):
+    def __init__(
+        self,
+        reason: str,
+        limit: int,
+        current: int,
+        requested: int,
+        message: str,
+        *,
+        source: str = "deployment",
+        scope: str | None = None,
+    ):
         self.reason = reason
         self.limit = limit
         self.current = current
         self.requested = requested
+        self.source = source
+        self.scope = scope
         super().__init__(message)
 
 
@@ -373,6 +392,68 @@ MAX_RESERVED_WALLTIME = 2**31 - 1
 `NEST_ADMISSION_POLICY=slurm`, where Slurm decides; it is recorded as unknown."""
 
 
+_LIMIT_SOURCE_TEXT = {
+    "deployment": "the limit of {limit}",
+    "project": "the Project's own limit of {limit} (set by its Owners and Admins)",
+    "platform_ceiling": "this Platform's ceiling of {limit} (set by a platform administrator)",
+}
+
+_CHECK_ORDER = (
+    "submissions_per_minute",
+    "active_per_user",
+    "active_per_project",
+    "active_per_platform",
+    "cpu_per_project",
+    "gpu_per_project",
+)
+
+_REQUEST_LIMIT_TEXT = {
+    "cpu_per_request": ("CPUs", "requested per submission"),
+    "gpu_per_request": ("GPUs", "requested per submission"),
+    "nodes_per_request": ("nodes", "requested per submission"),
+    "walltime_seconds": ("seconds of time limit", "per submission"),
+}
+
+
+def _check_effective_request(effective: list[EffectiveLimit], reservation: Reservation) -> None:
+    """
+    The per-request checks of the effective limits (F02c), with the source of
+    each. A deployment limit was already checked by [`db.check_request_limits`]
+    unless the policy leaves it to Slurm; checking it again here is harmless.
+    """
+    asked = {
+        "cpu_per_request": reservation.cpu,
+        "gpu_per_request": reservation.gpu,
+        "nodes_per_request": reservation.nodes,
+        "walltime_seconds": reservation.walltime_seconds,
+    }
+    for limit in effective:
+        if limit.scope != "request":
+            continue
+        value = asked[limit.name]
+        bound = _LIMIT_SOURCE_TEXT[limit.source].format(limit=limit.value)
+        if value is None:
+            raise AdmissionLimitError(
+                "walltime_unbounded",
+                limit.value,
+                0,
+                0,
+                "The submission has no bounded Slurm time limit, and "
+                f"{bound} seconds applies; request one such as 01:00:00",
+                source=limit.source,
+            )
+        if value > limit.value:
+            what, per = _REQUEST_LIMIT_TEXT[limit.name]
+            raise AdmissionLimitError(
+                "walltime" if limit.name == "walltime_seconds" else limit.name,
+                limit.value,
+                value,
+                value,
+                f"{value} {what} {per} is above {bound}. Nothing was submitted",
+                source=limit.source,
+            )
+
+
 def _reserve(
     cursor: Any,
     attempt_id: int,
@@ -385,18 +466,31 @@ def _reserve(
     Counts held reservations under the admission lock and records this attempt's,
     or raises [`db.AdmissionLimitError`] (rolling the attempt back).
 
-    Under `NEST_ADMISSION_POLICY=slurm` only the limits outside
-    [`config.COMPUTE_QUOTAS`] (the per-minute submission rate) are checked; the
-    reservation is recorded all the same, with the policy in its `limits`.
+    The CPU, GPU, node, walltime and per-Project limits are the effective ones
+    (F02c, [`db.limits.effective_limits`]): the smallest of the Project's own
+    limit, the Platform's ceiling and the deployment's `NEST_LIMIT_*`, read with
+    their rows share-locked in this transaction. Under
+    `NEST_ADMISSION_POLICY=slurm` the deployment's compute quotas
+    ([`config.COMPUTE_QUOTAS`]) are not checked, but the per-minute submission
+    rate and every limit stored in the database are; the reservation is recorded
+    all the same, with the policy and the effective limits in its `limits`.
     """
     check_request_limits(limits, reservation)
+    effective = effective_limits(cursor, execution["project_id"], platform_id, limits)
+    _check_effective_request(effective, reservation)
     cursor.execute(_ADMISSION_LOCK)
     held = cursor.execute(
         "SELECT count(*) FILTER (WHERE r.owner_user_id = %(user)s) AS user_active, "
         "count(*) FILTER (WHERE r.project_id = %(project)s) AS project_active, "
         "count(*) FILTER (WHERE r.platform_id = %(platform)s) AS platform_active, "
         "COALESCE(sum(r.cpu) FILTER (WHERE r.project_id = %(project)s), 0) AS project_cpu, "
-        "COALESCE(sum(r.gpu) FILTER (WHERE r.project_id = %(project)s), 0) AS project_gpu "
+        "COALESCE(sum(r.gpu) FILTER (WHERE r.project_id = %(project)s), 0) AS project_gpu, "
+        "count(*) FILTER (WHERE r.project_id = %(project)s AND r.platform_id = %(platform)s) "
+        "AS project_platform_active, "
+        "COALESCE(sum(r.cpu) FILTER (WHERE r.project_id = %(project)s "
+        "AND r.platform_id = %(platform)s), 0) AS project_platform_cpu, "
+        "COALESCE(sum(r.gpu) FILTER (WHERE r.project_id = %(project)s "
+        "AND r.platform_id = %(platform)s), 0) AS project_platform_gpu "
         "FROM execution_reservations r JOIN execution_attempts a ON a.id = r.attempt_id "
         "WHERE a.status = ANY(%(live)s) AND a.id <> %(attempt)s",
         {
@@ -412,51 +506,71 @@ def _reserve(
         "WHERE owner_user_id = %s AND created_at > now() - interval '60 seconds'",
         (execution["owner_user_id"],),
     ).fetchone()["n"]
-    checks = (
-        ("submissions_per_minute", limits.submissions_per_minute, recent, 1, "new submissions"),
-        ("active_per_user", limits.active_per_user, held["user_active"], 1, "your active Runs"),
+    checks: list[tuple[str, int, int, int, str, str, str | None]] = [
         (
-            "active_per_project",
-            limits.active_per_project,
-            held["project_active"],
+            "submissions_per_minute",
+            limits.submissions_per_minute,
+            recent,
             1,
-            "the Project's active Runs",
+            "new submissions",
+            "deployment",
+            None,
         ),
-        (
-            "active_per_platform",
-            limits.active_per_platform,
-            held["platform_active"],
-            1,
-            "the Platform's active Runs",
-        ),
-        (
-            "cpu_per_project",
-            limits.cpu_per_project,
-            held["project_cpu"],
-            reservation.cpu,
-            "CPUs reserved by the Project",
-        ),
-        (
-            "gpu_per_project",
-            limits.gpu_per_project,
-            held["project_gpu"],
-            reservation.gpu,
-            "GPUs reserved by the Project",
-        ),
-    )
-    for reason, limit, current, requested, what in checks:
-        if not limits.compute_quotas and reason in COMPUTE_QUOTAS:
+    ]
+    if limits.compute_quotas:
+        checks += [
+            (
+                "active_per_user",
+                limits.active_per_user,
+                held["user_active"],
+                1,
+                "your active Runs",
+                "deployment",
+                None,
+            ),
+            (
+                "active_per_platform",
+                limits.active_per_platform,
+                held["platform_active"],
+                1,
+                "the Platform's active Runs",
+                "deployment",
+                None,
+            ),
+        ]
+    per_project = {
+        "active_per_project": ("active", 1, "the Project's active Runs"),
+        "cpu_per_project": ("cpu", reservation.cpu, "CPUs reserved by the Project"),
+        "gpu_per_project": ("gpu", reservation.gpu, "GPUs reserved by the Project"),
+    }
+    for limit in effective:
+        if limit.name not in per_project:
             continue
-        if requested and current + requested > limit:
+        column, requested, what = per_project[limit.name]
+        if limit.scope == "platform":
+            current, what = held[f"project_platform_{column}"], what + " on this Platform"
+        else:
+            current = held[f"project_{column}"]
+        checks.append(
+            (limit.name, limit.value, current, requested, what, limit.source, limit.scope)
+        )
+    # The order refusals were always reported in: the first exceeded limit names the reason.
+    checks.sort(key=lambda check: _CHECK_ORDER.index(check[0]))
+    for reason, bound, current, requested, what, source, scope in checks:
+        if requested and current + requested > bound:
             window = " in the last minute" if reason == "submissions_per_minute" else ""
+            above = _LIMIT_SOURCE_TEXT[source].format(limit=bound)
             raise AdmissionLimitError(
                 reason,
-                limit,
+                bound,
                 int(current),
                 requested,
                 f"Admission limit reached: {what}{window} would be {int(current) + requested}, "
-                f"above the limit of {limit}. Nothing was submitted; retry once a Run finishes",
+                f"above {above}. Nothing was submitted; retry once a Run finishes",
+                source=source,
+                scope=scope,
             )
+    recorded = {**limits.summary(), "effective": [limit.summary() for limit in effective]}
     cursor.execute(
         "INSERT INTO execution_reservations (attempt_id, project_id, owner_user_id, "
         "platform_id, cpu, gpu, walltime_seconds, bounded, limits) "
@@ -470,7 +584,7 @@ def _reserve(
             reservation.gpu,
             _storable_walltime(reservation.walltime_seconds),
             reservation.bounded,
-            _jsonb(limits.summary()),
+            _jsonb(recorded),
         ),
     )
 
