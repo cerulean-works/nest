@@ -47,6 +47,8 @@ failures, `grpc.RpcError` for other RPC failures, or
 
 [[autodoc]] execution.ExecutionStatus
 
+[[autodoc]] execution.ExecutionLog
+
 [[autodoc]] execution.CancelOutcome
 
 ## Resource requests
@@ -67,7 +69,11 @@ Controller refuses a time above its `NEST_LIMIT_WALLTIME` under bounded admissio
 (`limit_walltime`). Environment builds keep their own limit. A long `time` does
 not lengthen how long `.remote()` waits: use `.submit()` for long work; see
 [Long-running work](../detached-executions#long-running-work). The local
-Controller ignores `time`.
+Controller ignores `time`. A Controller older than Nest v0.1.0a5 would drop
+`time` (and `nodes`) silently, so the SDK first checks the Controller's
+`GetCapabilities` (once per connection, only for a call that sets one) and
+raises [`errors.UnsupportedFeatureError`] before anything is submitted when it
+does not honor them.
 
 `nest.remote.Resources(gpu=0, cpu=0, nodes=None, time=None)` is a frozen
 dataclass with integer `gpu` and `cpu` fields, an optional integer `nodes` and an
