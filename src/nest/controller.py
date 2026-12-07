@@ -88,6 +88,7 @@ from .errors import (
     JOB_ID_METADATA,
     PENDING_REASON_METADATA,
     PLATFORM_METADATA,
+    REQUEST_FEATURES,
     DatabaseUnavailableError,
     InfrastructureError,
     QueueTimeoutError,
@@ -251,6 +252,15 @@ class ClientGoneError(InfrastructureError):
 DETACHED_PREPARATIONS = 8
 """Detached executions one Controller stages and submits at once (C03); a further
 `SubmitExecution` is refused with `RESOURCE_EXHAUSTED` before anything is registered."""
+
+DISTRIBUTED_RPCS = {
+    "ExecuteDistributed": "Execute",
+    "SubmitDistributed": "SubmitExecution",
+}
+"""Each RPC that carries a distributed call (`nodes` >= 1), and the single-process
+RPC it mirrors. Only these accept `nodes`, so a Controller that predates them
+answers `UNIMPLEMENTED` instead of running a distributed call as one process.
+Names stay under 24 characters, which audit details would redact as token-like."""
 
 
 class _ConcurrentRepeatError(Exception):
@@ -1137,13 +1147,58 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         Provider refuses it). A Slurm execution also needs the served Platform to
         be eligible for the Project (`NOT_FOUND` otherwise). See
         [`authz.ExecutionAccess`].
+
+        A distributed call (`nodes` above 0) is refused with `FAILED_PRECONDITION`
+        (`distributed_rpc_required`): it arrives only through `ExecuteDistributed`.
         """
-        principal = self._authenticate(context, "Execute")
+        return self._execute(request, context, "Execute")
+
+    @_logged_rpc
+    def ExecuteDistributed(self, request, context):
+        """
+        `Execute` for a distributed call: authorized, admitted, shape-checked and
+        audited exactly as `Execute`, and needs `nodes` of at least 1
+        (`INVALID_ARGUMENT` otherwise).
+
+        A separate RPC, so a Controller that predates distributed calls answers
+        `UNIMPLEMENTED` instead of silently dropping `nodes` and running one process.
+        """
+        return self._execute(request, context, "ExecuteDistributed")
+
+    def _check_distributed_rpc(self, request, context, rpc: str) -> None:
+        """
+        Refuses `nodes` that does not match the RPC: a distributed RPC needs `nodes`
+        of at least 1, and `Execute`/`SubmitExecution` refuse any `nodes` above 0.
+        Checked before anything is authorized or recorded.
+        """
+        if rpc in DISTRIBUTED_RPCS:
+            if request.nodes < 1:
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"{rpc} needs nodes of at least 1; send a single-process call with "
+                    f"{DISTRIBUTED_RPCS[rpc]}",
+                )
+            return
+        if request.nodes > 0:
+            distributed = next(name for name, base in DISTRIBUTED_RPCS.items() if base == rpc)
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "distributed_rpc_required"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"{rpc} does not run distributed calls (nodes={request.nodes}); they go "
+                f"through {distributed}. Upgrade the Nest SDK; nothing was run "
+                "[distributed_rpc_required]",
+            )
+
+    def _execute(self, request, context, rpc: str):
+        """`Execute` and `ExecuteDistributed`; `rpc` names the one called."""
+        principal = self._authenticate(context, rpc)
         self._validate_execute(request, context)
+        self._check_distributed_rpc(request, context, rpc)
 
         mode = self.executor or load_executor()
         logger.info(
-            "Execution received executor=%s gpu=%s cpu=%s nodes=%s time=%s payload_bytes=%s",
+            "Execution received rpc=%s executor=%s gpu=%s cpu=%s nodes=%s time=%s payload_bytes=%s",
+            rpc,
             mode,
             request.gpu,
             request.cpu,
@@ -1164,7 +1219,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             )
         registry = mode == "slurm" and self.admission is not None
         if not registry:
-            self._refuse_unsupported_authority(context, principal, "Execute")
+            self._refuse_unsupported_authority(context, principal, rpc)
         # The Execution ID is fixed, authorized and recorded before any side
         # effect; the backend then uses it for the remote directory and worker.
         execution_id = new_execution_id()
@@ -1173,7 +1228,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             principal,
             execution_id,
             {
-                "rpc": "Execute",
+                "rpc": rpc,
                 "executor": mode,
                 "gpu": request.gpu,
                 "cpu": request.cpu,
@@ -1654,11 +1709,30 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         (`idempotency_conflict`). `FAILED_PRECONDITION` (`detached_unavailable`)
         without the Execution Registry; `RESOURCE_EXHAUSTED`
         (`limit_detached_preparations`) when every preparation slot is busy, with
-        nothing registered.
+        nothing registered. A distributed call (`nodes` above 0) is refused with
+        `FAILED_PRECONDITION` (`distributed_rpc_required`): it arrives only through
+        `SubmitDistributed`.
         """
-        principal = self._authenticate(context, "SubmitExecution")
+        return self._submit_execution(request, context, "SubmitExecution")
+
+    @_logged_rpc
+    def SubmitDistributed(self, request, context):
+        """
+        `SubmitExecution` for a distributed call: authorized, admitted,
+        shape-checked and audited exactly as `SubmitExecution`, with the same
+        idempotency, and needs `nodes` of at least 1 (`INVALID_ARGUMENT` otherwise).
+
+        A separate RPC, so a Controller that predates distributed calls answers
+        `UNIMPLEMENTED` instead of silently dropping `nodes` and running one process.
+        """
+        return self._submit_execution(request, context, "SubmitDistributed")
+
+    def _submit_execution(self, request, context, rpc: str):
+        """`SubmitExecution` and `SubmitDistributed`; `rpc` names the one called."""
+        principal = self._authenticate(context, rpc)
         self._validate_execute(request, context)
-        admission_service = self._require_registry(context, "SubmitExecution")
+        self._check_distributed_rpc(request, context, rpc)
+        admission_service = self._require_registry(context, rpc)
         self._require_slurm_backend(context)
         self._check_shape(request, context, "slurm")
         runner = self.detached
@@ -1673,8 +1747,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         if submission.idempotency_key is None:
             context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT,
-                f"SubmitExecution needs {IDEMPOTENCY_METADATA}, so a retried call never "
-                "submits twice",
+                f"{rpc} needs {IDEMPOTENCY_METADATA}, so a retried call never submits twice",
             )
         execution_id = new_execution_id()
         attribution = self._authorize_submit(
@@ -1682,7 +1755,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             principal,
             execution_id,
             {
-                "rpc": "SubmitExecution",
+                "rpc": rpc,
                 "executor": "slurm",
                 "gpu": request.gpu,
                 "cpu": request.cpu,
@@ -1754,6 +1827,22 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 if slot is not None:
                     slot.release()
                 runner.release()
+
+    @_logged_rpc
+    def GetCapabilities(self, request, context):
+        """
+        Lists the request features this Controller honors
+        ([`errors.REQUEST_FEATURES`]), so the SDK never sends a field such as
+        `time` or `nodes` to a Controller that would silently drop it. A Controller
+        older than this RPC answers `UNIMPLEMENTED`.
+
+        Reveals nothing about the caller, a Project or the Platform, but with
+        session authentication it still needs a Nest CLI session
+        (`UNAUTHENTICATED` otherwise) and counts against the caller's rate limit;
+        a service principal is refused as on every RPC.
+        """
+        self._authenticate(context, "GetCapabilities")
+        return execution_pb2.Capabilities(features=sorted(REQUEST_FEATURES))
 
     @_logged_rpc
     def GetExecution(self, request, context):
