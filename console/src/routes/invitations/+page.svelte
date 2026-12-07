@@ -95,11 +95,11 @@
 	}
 
 	const COLUMNS: DataTableColumn<MyInvitation>[] = [
-		{ id: 'project', label: 'Project', cell: projectCell },
+		{ id: 'project', label: 'Project', minWidth: 160, cell: projectCell },
 		{ id: 'role', label: 'Role', width: 110, format: (i) => title(i.role) },
 		{ id: 'by', label: 'Invited by', format: (i) => i.invited_by_name || '' },
 		{ id: 'expires', label: 'Expires', align: 'end', format: (i) => day(i.expires_at) },
-		{ id: 'actions', label: '', align: 'end', cell: actionsCell }
+		{ id: 'actions', label: '', align: 'end', minWidth: 150, cell: actionsCell }
 	];
 </script>
 

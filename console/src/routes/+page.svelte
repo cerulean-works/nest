@@ -80,7 +80,7 @@
 	});
 
 	const columns: DataTableColumn<Project>[] = [
-		{ id: 'name', label: 'Project', cell: nameCell },
+		{ id: 'name', label: 'Project', minWidth: 160, cell: nameCell },
 		{ id: 'role', label: 'Your role', width: 110, format: (p) => title(p.role) },
 		{ id: 'status', label: 'On this Controller', cell: statusCell },
 		{ id: 'created', label: 'Created', align: 'end', format: (p) => day(p.created_at) }

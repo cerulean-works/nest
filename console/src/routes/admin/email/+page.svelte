@@ -148,7 +148,7 @@
 	}
 
 	const columns: DataTableColumn<TestEmail>[] = [
-		{ id: 'when', label: 'Requested', cell: whenCell },
+		{ id: 'when', label: 'Requested', minWidth: 160, cell: whenCell },
 		{ id: 'to', label: 'To', format: (t) => t.recipient_hint },
 		{ id: 'status', label: 'Status', cell: statusCell },
 		{

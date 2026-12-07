@@ -140,10 +140,12 @@
 
 	// Managers get the row's actions, in a last column with nothing in its header.
 	const columns = $derived<DataTableColumn<Member>[]>([
-		{ id: 'name', label: 'Member', cell: nameCell },
+		{ id: 'name', label: 'Member', minWidth: 160, cell: nameCell },
 		{ id: 'role', label: 'Role', width: 110, format: (m) => title(m.role) },
 		{ id: 'added', label: 'Added', align: 'end', format: (m) => day(m.created_at) },
-		...(manager ? [{ id: 'actions', label: '', align: 'end' as const, cell: actionsCell }] : [])
+		...(manager
+			? [{ id: 'actions', label: '', align: 'end' as const, minWidth: 170, cell: actionsCell }]
+			: [])
 	]);
 </script>
 

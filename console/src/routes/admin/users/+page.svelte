@@ -87,7 +87,7 @@
 	}
 
 	const columns: DataTableColumn<DirectoryUser>[] = [
-		{ id: 'name', label: 'Name', cell: nameCell },
+		{ id: 'name', label: 'Name', minWidth: 160, cell: nameCell },
 		{ id: 'email', label: 'Email', format: (u) => u.email ?? '' },
 		{ id: 'status', label: 'Status', width: 110, cell: statusCell },
 		{ id: 'roles', label: 'Service role', width: 140, cell: rolesCell },

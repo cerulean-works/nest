@@ -136,7 +136,7 @@
 	let closeOpen = $state(false);
 
 	const INVITES: DataTableColumn<ProjectInvitation>[] = [
-		{ id: 'email', label: 'Email', format: (i) => i.email },
+		{ id: 'email', label: 'Email', minWidth: 160, format: (i) => i.email },
 		{ id: 'role', label: 'Role', width: 110, format: (i) => title(i.role) },
 		{
 			id: 'status',
@@ -145,14 +145,14 @@
 				i.delivery ? `${title(i.status)} (email ${i.delivery.status})` : title(i.status)
 		},
 		{ id: 'expires', label: 'Expires', align: 'end', format: (i) => day(i.expires_at) },
-		{ id: 'actions', label: '', align: 'end', cell: inviteActions }
+		{ id: 'actions', label: '', align: 'end', minWidth: 140, cell: inviteActions }
 	];
 	const LINKS: DataTableColumn<InviteLink>[] = [
 		{ id: 'role', label: 'Role', format: (l) => title(l.role) },
 		{ id: 'used', label: 'Used', align: 'end', format: (l) => `${l.use_count} / ${l.max_uses}` },
 		{ id: 'status', label: 'Status', width: 110, format: (l) => title(l.status) },
 		{ id: 'expires', label: 'Expires', align: 'end', format: (l) => day(l.expires_at) },
-		{ id: 'actions', label: '', align: 'end', cell: linkActions }
+		{ id: 'actions', label: '', align: 'end', minWidth: 80, cell: linkActions }
 	];
 </script>
 

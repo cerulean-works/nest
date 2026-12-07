@@ -59,7 +59,7 @@
 	];
 
 	const columns: DataTableColumn<Membership>[] = [
-		{ id: 'name', label: 'Project', cell: nameCell },
+		{ id: 'name', label: 'Project', minWidth: 160, cell: nameCell },
 		{ id: 'role', label: 'Role', width: 110, format: (m) => title(m.role) },
 		{ id: 'status', label: 'Status', cell: statusCell },
 		{ id: 'since', label: 'Member since', align: 'end', format: (m) => day(m.created_at) }

@@ -91,7 +91,7 @@
 	};
 
 	const MEMBER_COLUMNS: DataTableColumn<AdminMember>[] = [
-		{ id: 'name', label: 'Name', cell: memberCell },
+		{ id: 'name', label: 'Name', minWidth: 160, cell: memberCell },
 		{ id: 'email', label: 'Email', cell: emailCell },
 		{ id: 'role', label: 'Role', width: 110, format: (m) => title(m.role) },
 		{ id: 'added', label: 'Added', align: 'end', format: (m) => day(m.created_at) }
@@ -101,7 +101,7 @@
 		{ id: 'status', label: 'Record', width: 120, cell: recordCell },
 		{ id: 'effect', label: 'Effect here', cell: effectCell },
 		{ id: 'updated', label: 'Updated', align: 'end', format: (a) => day(a.updated_at) },
-		{ id: 'actions', label: '', align: 'end', cell: approvalActionsCell }
+		{ id: 'actions', label: '', align: 'end', minWidth: 80, cell: approvalActionsCell }
 	];
 	const BUTTON_ROW = 'flex items-center gap-3 border-b border-divider py-2 last:border-b-0';
 </script>

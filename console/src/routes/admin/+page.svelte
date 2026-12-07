@@ -85,7 +85,7 @@
 	);
 
 	const columns: DataTableColumn<AdminProject>[] = [
-		{ id: 'name', label: 'Project', cell: nameCell },
+		{ id: 'name', label: 'Project', minWidth: 160, cell: nameCell },
 		{ id: 'owner', label: 'Owner', format: (p) => (p.owner ? nameOf(p.owner) : '') },
 		{
 			id: 'members',
