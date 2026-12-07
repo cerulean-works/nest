@@ -114,6 +114,7 @@ from .service import (
 )
 from .workload import (
     HPC_AUTHORITY_REASON,
+    SERVICE_EXECUTION_RPCS,
     SERVICE_TOKEN_PREFIX,
     ServiceAccess,
     ServiceCaller,
@@ -136,6 +137,7 @@ __all__ = [
     "PROVIDER_ACTIONS",
     "READ_ACTIONS",
     "SELECTION_ORIGINS",
+    "SERVICE_EXECUTION_RPCS",
     "SERVICE_TOKEN_PREFIX",
     "TEST_EMAIL_LIMITS",
     "AccessDeniedError",
