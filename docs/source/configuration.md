@@ -82,6 +82,9 @@ environment. Prefer the file form where a secret-file mount is available; see
 | `NEST_PROFILE` | Unset (`local` until H09) | `hosted` uses the [hosted connection profile](hosted-connection): verified TLS to `grpc.nest.cerulean.works:443` with the hosted session. It cannot be combined with `NEST_CONTROLLER_ADDRESS`, `NEST_CONTROLLER_TLS`, `NEST_CONTROLLER_TLS_CA_FILE` or another `NEST_AUTH_URL`. `local` keeps the local default. Not a default until the H09 sign-off. |
 | `NEST_CONTROLLER_KEEPALIVE` | `30` with the hosted profile, else `0` | Seconds between HTTP/2 keepalive PINGs during a call, `0` (off) or 20 to 300. The Controller refuses PINGs more often than every 20 seconds, and a Controller older than H07 refuses them more often than every 5 minutes, so leave it off for those. |
 | `NEST_PREFERENCES_FILE` | `$XDG_CONFIG_HOME/nest/preferences.json`, or `~/.config/nest/preferences.json` | Absolute path where saved Project choices are kept, mode `0600`, one per sign-in origin, Controller and Nest User. Holds no secret. |
+| `NEST_SERVICE_TOKEN` | Unset | A CI service session token (`nest_svc_...`) from the [workload exchange](workload-identity). Calls authenticate as that service principal instead of a User, with no browser. Needs `NEST_AUTH_URL` (or the hosted profile), and is sent only to the Controller that origin pairs with. Never written to disk or logged. Can't be combined with `NEST_SERVICE_PRINCIPAL_ID`. |
+| `NEST_SERVICE_PRINCIPAL_ID` | Unset | With `NEST_WORKLOAD_AUDIENCE`, the SDK requests the GitHub Actions job's OIDC token (the job needs `permissions: id-token: write`) and exchanges it at `NEST_AUTH_URL` for a service session, held in memory only. A UUID; not a secret. |
+| `NEST_WORKLOAD_AUDIENCE` | Unset | The audience of that OIDC token: the Controller's `NEST_WORKLOAD_OIDC_AUDIENCE`. |
 
 Set these in the process running your Nest application. They do not configure
 where the Controller listens. Invalid client settings raise `nest.config.ConfigError`
@@ -522,13 +525,15 @@ opt-in and enabled by `NEST_WORKLOAD_OIDC_AUDIENCE`. It's served by the auth
 listener, so it needs Google sign-in, plus `NEST_DATABASE_URL` and
 `NEST_CONTROLLER_AUTH=session`. Which repositories, refs, workflows and
 environments are trusted is set per service principal in the database, never here.
-Service principals get no Controller HPC authority. See
+Service principals get no Controller HPC authority unless the operator sets
+`NEST_SERVICE_EXECUTION=enabled`, and then only what their `run.*` grants allow. See
 [Authenticate CI workloads with GitHub Actions OIDC](workload-identity).
 
 | Variable | Default | Behavior |
 | --- | --- | --- |
 | `NEST_WORKLOAD_OIDC_AUDIENCE` | Unset (disabled) | The exact `aud` a workload token must carry, and every trust policy must name, such as `https://auth.nest.example.org/workload`. 1 to 255 printable ASCII characters. Choose one unique to this deployment. |
 | `NEST_WORKLOAD_TOKEN_TTL` | `600` | Seconds a service session is accepted. 60 to 3600. Never refreshed: the job exchanges a new OIDC token instead. |
+| `NEST_SERVICE_EXECUTION` | `disabled` | `enabled` lets granted service principals run CI Executions on this Controller (D10): `Execute`, `SubmitExecution`, `GetExecution`, `GetExecutionResult`, `GetExecutionLog`, `CancelExecution` and `ListEligibleProjects`, each still checked against the principal's `run.*` grants, and `GetCapabilities`, which needs no grant. `disabled` refuses them all with `noninteractive_auth_unavailable`, whatever is granted. Needs `NEST_WORKLOAD_OIDC_AUDIENCE`. Review existing `run.*` grants before enabling it (see [Upgrade and rollback](workload-identity#upgrade-and-rollback)). The Compose files don't forward it. |
 
 ### Console connection profiles
 
