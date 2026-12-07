@@ -18,6 +18,22 @@ interpreter selects the prepared project environment.
 
 [[autodoc]] worker.main
 
+## Source archive
+
+The Controller verifies a call's source archive before it records or stages
+anything, and the worker script verifies and extracts it once per job (worker
+protocol 4). See [Send your local source code](../source-packaging).
+
+[[autodoc]] source.verify
+
+[[autodoc]] source.extract
+
+[[autodoc]] source.python_paths
+
+[[autodoc]] source.InvalidSourceError
+
+[[autodoc]] worker.extract_source
+
 ## Outcome record
 
 Next to the result, the worker writes a plain-JSON record of whether the call

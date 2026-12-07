@@ -57,8 +57,9 @@ message CapabilitiesRequest {}
 
 message Capabilities {
     // Request features honored, such as "distributed" (ExecuteRequest.nodes,
-    // through ExecuteDistributed and SubmitDistributed) and "walltime"
-    // (ExecuteRequest.time). A feature added later gets a new name; the SDK
+    // through ExecuteDistributed and SubmitDistributed), "walltime"
+    // (ExecuteRequest.time) and "source" (ExecuteRequest.source). A feature
+    // added later gets a new name; the SDK
     // refuses to send a field whose feature is missing.
     repeated string features = 1;
 }
@@ -76,6 +77,11 @@ message ExecuteRequest {
     // SubmitExecution refuse nodes > 0 with FAILED_PRECONDITION.
     int32 nodes = 5;
 
+    // The caller's local source project (E02), extracted on the worker and put on
+    // sys.path before the call is unpickled. Unset sends no source, as before this
+    // field existed. Needs worker script protocol 4.
+    SourceArchive source = 6;
+
     // Slurm time limit (`sbatch --time`) of the call's worker job, such as
     // "2:00:00", "120" (minutes) or "1-00:00:00". Empty (unset) uses the
     // Platform's NEST_SLURM_TIME, as before this field existed. 0 and UNLIMITED
@@ -92,6 +98,16 @@ message ExecuteRequest {
 message EnvironmentFiles {
     bytes pyproject_toml = 1;
     bytes uv_lock = 2;
+}
+
+// A deterministic source snapshot; see nest.source.
+message SourceArchive {
+    // gzip-compressed tar of regular files and in-archive symlinks.
+    bytes archive = 1;
+    // "sha256:" and the hexadecimal SHA-256 of the uncompressed tar.
+    string digest = 2;
+    // Archive directories to put on sys.path, relative ("." is the archive root).
+    repeated string python_paths = 3;
 }
 
 message ExecuteResponse {

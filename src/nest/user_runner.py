@@ -9,7 +9,9 @@ def main() -> int:
     Runs a serialized call inside the user's Python environment.
 
     Reads input and output paths from `sys.argv`. Loads cloudpickle from the
-    `.nest-bootstrap` directory beside the output file. Writes the return value
+    `.nest-bootstrap` directory beside the output file, and puts the directories
+    in `NEST_SOURCE_PATH` (the caller's extracted source) on `sys.path` after it.
+    Writes the return value
     or a remote error record to the output file, then the outcome sidecar
     (`nest_outcome`, a copy of `nest.outcome`) saying which. Returns the exit
     status: non-zero (`RANK_RAISED_EXIT`) only for a distributed rank that raised.
@@ -29,6 +31,10 @@ def main() -> int:
     # this process's output.
     bootstrap_dir = output_path.parent / ".nest-bootstrap"
     sys.path.insert(0, str(bootstrap_dir))
+    # The caller's extracted source (`NEST_SOURCE_PATH`, set by the worker), importable
+    # before the call is unpickled; `-I` ignores PYTHONPATH.
+    source_paths = [p for p in os.environ.get("NEST_SOURCE_PATH", "").split(os.pathsep) if p]
+    sys.path[1:1] = source_paths
 
     import cloudpickle
     import nest_outcome  # ty: ignore[import-not-found]

@@ -42,7 +42,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-import cloudpickle
 import grpc
 
 from ._logging import get_logger, operation, request_context
@@ -52,6 +51,7 @@ from .client import (
     _controller_error,
     _decode_remote_result,
     _session,
+    build_request,
     call_metadata,
     required_features,
 )
@@ -353,33 +353,21 @@ def submit_call(
 
     Raises:
         `OSError`: If project environment files cannot be read.
+        [`source.SourcePackagingError`]: If the source project cannot be packaged.
         `ConnectionError`: If the Controller stays unreachable.
         [`errors.AuthenticationRequiredError`], [`errors.RemoteAccessDeniedError`],
             [`errors.ProjectSelectionError`]: As for `.remote()`.
-        [`errors.UnsupportedFeatureError`]: If the call sets `nodes` or `time` and
-            the Controller does not honor it (see [`client.ControllerFeatures`]); a
-            [`errors.DistributedUnsupportedError`] for `nodes`. Nothing was
-            submitted, and the call is never sent without that argument.
+        [`errors.UnsupportedFeatureError`]: If the call sets `nodes` or `time`, or
+            carries source, and the Controller does not honor it (see
+            [`client.ControllerFeatures`]); a [`errors.DistributedUnsupportedError`]
+            for `nodes`. Nothing was submitted, and the call is never sent without
+            that argument.
         `grpc.RpcError`: If the Controller refused the submission otherwise, such
             as an admission limit (`RESOURCE_EXHAUSTED`).
     """
     with request_context(), operation(logger, "Detached submission"):
-        payload = cloudpickle.dumps((func, args, kwargs))
-        request = execution_pb2.ExecuteRequest(
-            payload=payload,
-            gpu=resources.gpu,
-            cpu=resources.cpu,
-            nodes=resources.nodes or 0,
-            # Unset (empty) keeps the Platform's default time limit.
-            time=getattr(resources, "time", None) or "",
-        )
-        if project is not None:
-            request.environment.CopyFrom(
-                execution_pb2.EnvironmentFiles(
-                    pyproject_toml=(project / "pyproject.toml").read_bytes(),
-                    uv_lock=(project / "uv.lock").read_bytes(),
-                )
-            )
+        request = build_request(func, resources, project, args, kwargs)
+        payload = request.payload
         config = load_client_config()
         key = (
             check_idempotency_key(idempotency_key)
