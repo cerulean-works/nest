@@ -47,6 +47,8 @@ failures, `grpc.RpcError` for other RPC failures, or
 
 [[autodoc]] execution.ExecutionStatus
 
+[[autodoc]] execution.ExecutionLog
+
 [[autodoc]] execution.CancelOutcome
 
 ## Resource requests

@@ -8,7 +8,9 @@ then run unmodified:
 - `ssh -o BatchMode=yes <host> <command>` runs `<command>` with local bash.
 - `sbatch` runs the batch script synchronously and records its final state, and
   copies its output where the script's `#SBATCH --output` names.
-- `sacct` honors `--format` for the fields the accounting query reads.
+- `sacct` honors `--format` for the fields the accounting query reads. `ExitCode`
+  is the batch script's exit status (or killing signal), unless
+  `FakeHpc.set_exit_code` set it.
 - `sbatch` emulates the node's GPU allocation: `--gpus-per-node`, or the script's
   `#SBATCH --gpus-per-node` default, sets `SLURM_GPUS_ON_NODE`, `SLURM_JOB_GPUS`,
   and `CUDA_VISIBLE_DEVICES` as Slurm does. `FakeHpc.gpu_environment` overrides them.
@@ -181,6 +183,8 @@ else:
             stderr=subprocess.STDOUT,
         ).returncode
     state_file(job_id).write_text("COMPLETED" if code == 0 else f"FAILED")
+    # Slurm's ExitCode: the batch script's status, or the signal that killed it.
+    (STATE / f"job-{job_id}.exit").write_text(f"{code}:0" if code >= 0 else f"0:{-code}")
     # Slurm writes the job's output where the script's #SBATCH --output names, from
     # the submission directory.
     for line in Path(script).read_text().splitlines():
@@ -217,10 +221,14 @@ fmt = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--format="
 if path.exists():
     info = meta(job_id)
     state = path.read_text()
+    exit_file = STATE / f"job-{job_id}.exit"
     fields = {
         "JobID": job_id,
         "State": state,
-        "ExitCode": "0:0" if state == "COMPLETED" else "1:0",
+        "ExitCode": (
+            exit_file.read_text() if exit_file.exists()
+            else "0:0" if state == "COMPLETED" else "1:0"
+        ),
         "Elapsed": "00:00:01",
         "Account": info.get("account", ""),
         "User": os.environ.get("USER", "nest"),
@@ -706,6 +714,16 @@ class FakeHpc:
     def set_job_state(self, job_id: int, state: str) -> None:
         """Records a job's state, as if Slurm had moved it (for example to `COMPLETED`)."""
         (self.state / f"job-{job_id}.state").write_text(state)
+
+    def set_exit_code(self, job_id: int, exit_code: str) -> None:
+        """Records the `ExitCode` `sacct` reports for a job, such as `"0:15"`."""
+        (self.state / f"job-{job_id}.exit").write_text(exit_code)
+
+    def write_log(self, job_id: int, data: bytes) -> Path:
+        """Writes a worker job's Slurm output file, as Slurm would; returns its path."""
+        path = self.base / f"worker-{job_id}.out"
+        path.write_bytes(data)
+        return path
 
     def job_state(self, job_id: int) -> str | None:
         """Returns the recorded state of a job, or `None` if it was never submitted."""
