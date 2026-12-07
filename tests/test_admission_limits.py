@@ -896,7 +896,7 @@ class EffectiveAllocationTests(_LimitsBase):
         ):
             self.assertIn(flag, worker["flags"])
         self.assertNotIn("--ntasks=1", worker["flags"])
-        self.assertEqual(worker["args"][-1], "distributed")
+        self.assertEqual(worker["args"][7:], ["distributed", "warn", "60", ""])
         reservation = self.reservation_of_latest()
         # Every GPU and CPU of every node: 2 nodes x 2 GPUs, 2 x 2 ranks x 3 CPUs.
         self.assertEqual((reservation["gpu"], reservation["cpu"]), (4, 12))

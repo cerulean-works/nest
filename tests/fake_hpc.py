@@ -21,7 +21,9 @@ then run unmodified:
   reporting. `scontrol show hostnames` expands `fake-node[1-N]`, one per line.
 - `apptainer exec --bind SRC:DST` rewrites `DST` to `SRC` in the command. `--nv`
   puts a fake NVIDIA driver (`libcuda.so.1`, built with `cc`) on `LD_LIBRARY_PATH`;
-  `FakeHpc.nvidia_driver` makes it fail or removes it.
+  `FakeHpc.nvidia_driver` makes it fail or removes it. Every container inspects a
+  fake root for the interconnect preflight (`NEST_INTERCONNECT_ROOT`), with no RDMA
+  device until `FakeHpc.fabric` adds HCAs and, optionally, a fake `libibverbs.so.1`.
 - `uv run ... python` uses the test interpreter, which has Nest installed;
   `uv sync` creates a real virtual environment at `UV_PROJECT_ENVIRONMENT`. Each
   call logs its HOME, uv cache, and Git and SSH environment variables.
@@ -255,6 +257,9 @@ while args and args[0].startswith("--"):
 log("srun", flags=flags, argv=args)
 nodes = int(os.environ["SLURM_NNODES"])
 per_node = int(os.environ["SLURM_NTASKS_PER_NODE"])
+for flag in flags:
+    if flag.startswith("--ntasks-per-node="):
+        per_node = int(flag.split("=", 1)[1])
 kill = STATE / "srun-kill-rank"
 fail_rank = kill.read_text() if kill.exists() else None
 world = nodes * per_node
@@ -275,6 +280,20 @@ def start(rank, command):
     running[processes[rank].pid] = rank
 
 
+def terminate(signum, frame):
+    # Like srun, which ends the step's tasks when it is signalled (for example by
+    # `timeout`): each task runs in its own process group, so signal each group.
+    for rank in list(running.values()):
+        try:
+            os.killpg(processes[rank].pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    log("srun-terminated", signal=signum)
+    os._exit(128 + signum)
+
+
+import signal
+signal.signal(signal.SIGTERM, terminate)
 for rank in range(world):
     if str(rank) != fail_rank:
         start(rank, args)
@@ -369,6 +388,19 @@ if nv and driver.get("present", True):
     for key in ("init_error", "device_count"):
         if key in driver:
             env[f"FAKE_CUDA_{key.upper()}"] = str(driver[key])
+# The node's network as the container sees it: a fake root for the interconnect
+# preflight, and the fake verbs library when the image has one.
+env["NEST_INTERCONNECT_ROOT"] = str(STATE / "fabric")
+verbs = STATE / "fabric-verbs.json"
+if verbs.exists():
+    verbs = json.loads(verbs.read_text())
+    libs = os.environ["FAKE_HPC_RDMA_LIBS"]
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, [libs, env.get("LD_LIBRARY_PATH")]))
+    env["FAKE_IBV_DEVICES"] = ",".join(verbs["devices"])
+    if verbs.get("hang"):
+        env["FAKE_IBV_HANG"] = "1"
+if (STATE / "fabric-summary-fails").exists() and "nest.interconnect summarize" in " ".join(command):
+    sys.exit("fake apptainer: interconnect summary failed")
 os.execvpe(command[0], command, env)
 """,
     "uv": """
@@ -436,19 +468,62 @@ int cuGetErrorName(int code, const char **name) {
 """
 
 
-def build_fake_libcuda(directory: Path) -> Path:
-    """Compiles the fake NVIDIA driver library into `directory`/`libcuda.so.1`."""
+_FAKE_LIBIBVERBS = r"""
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+struct device { char name[64]; };
+static struct device devices[16];
+static struct device *list[17];
+
+struct device **ibv_get_device_list(int *count) {
+    const char *names = getenv("FAKE_IBV_DEVICES");
+    char buffer[1024];
+    int n = 0;
+    if (getenv("FAKE_IBV_HANG")) sleep(3600);
+    if (names && *names) {
+        strncpy(buffer, names, sizeof buffer - 1);
+        buffer[sizeof buffer - 1] = 0;
+        for (char *name = strtok(buffer, ","); name && n < 16; name = strtok(NULL, ",")) {
+            strncpy(devices[n].name, name, sizeof devices[n].name - 1);
+            list[n] = &devices[n];
+            n++;
+        }
+    }
+    list[n] = NULL;
+    *count = n;
+    return list;
+}
+
+const char *ibv_get_device_name(struct device *device) { return device->name; }
+
+void ibv_free_device_list(struct device **devices) { (void)devices; }
+"""
+
+
+def _compile(directory: Path, name: str, source_text: str, purpose: str) -> Path:
     import subprocess
 
     directory.mkdir(parents=True, exist_ok=True)
-    source = directory / "libcuda.c"
-    source.write_text(_FAKE_LIBCUDA)
+    source = directory / f"{name}.c"
+    source.write_text(source_text)
     compiler = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
     if compiler is None:
-        raise RuntimeError("FakeHpc needs a C compiler (cc) to build its fake NVIDIA driver")
-    library = directory / "libcuda.so.1"
+        raise RuntimeError(f"FakeHpc needs a C compiler (cc) to build its {purpose}")
+    library = directory / f"{name}.so.1"
     subprocess.run([compiler, "-shared", "-fPIC", "-o", str(library), str(source)], check=True)
     return library
+
+
+def build_fake_libcuda(directory: Path) -> Path:
+    """Compiles the fake NVIDIA driver library into `directory`/`libcuda.so.1`."""
+    return _compile(directory, "libcuda", _FAKE_LIBCUDA, "fake NVIDIA driver")
+
+
+def build_fake_libibverbs(directory: Path) -> Path:
+    """Compiles a fake `libibverbs.so.1` listing `FAKE_IBV_DEVICES` into `directory`."""
+    return _compile(directory, "libibverbs", _FAKE_LIBIBVERBS, "fake verbs library")
 
 
 class FakeHpc:
@@ -485,8 +560,12 @@ class FakeHpc:
         shutil.copytree(REPOSITORY / "scripts", self.base / "project" / "scripts")
 
         self.nvidia_libs = root / "nvidia"
+        self.rdma_libs = root / "rdma"
         if nvidia_driver:
             build_fake_libcuda(self.nvidia_libs)
+            build_fake_libibverbs(self.rdma_libs)
+        # No high-speed network until `fabric` describes one.
+        (self.state / "fabric").mkdir()
 
         for name, body in _SHIMS.items():
             path = self.bin / name
@@ -508,7 +587,52 @@ class FakeHpc:
             "FAKE_HPC_STATE": str(self.state),
             "FAKE_HPC_PYTHON": sys.executable,
             "FAKE_HPC_NVIDIA_LIBS": str(self.nvidia_libs),
+            "FAKE_HPC_RDMA_LIBS": str(self.rdma_libs),
         }
+
+    def fabric(
+        self,
+        hcas: dict[str, tuple[str, str]],
+        *,
+        verbs: list[str] | None = None,
+        verbs_hang: bool = False,
+        uverbs: bool = True,
+    ) -> None:
+        """Describes the high-speed network every node's container sees.
+
+        Args:
+            hcas (`dict[str, tuple[str, str]]`): HCA name to its port 1 state and link
+                layer, such as `{"mlx5_0": ("4: ACTIVE", "InfiniBand")}`. Each gets a
+                `/dev/infiniband/uverbsN` device and an IPoIB interface.
+            verbs (`list[str]`, *optional*): Devices the image's `libibverbs.so.1`
+                lists. `None`: the image has no verbs library (none is added, though a
+                host library outside the fake root may still load).
+            verbs_hang (`bool`, *optional*): Make `ibv_get_device_list` hang.
+            uverbs (`bool`, *optional*, defaults to `True`): Create the `uverbs` devices.
+        """
+        root = self.state / "fabric"
+        (root / "dev" / "infiniband").mkdir(parents=True, exist_ok=True)
+        (root / "dev" / "infiniband" / "rdma_cm").write_text("")
+        for index, (name, (state, link_layer)) in enumerate(hcas.items()):
+            if uverbs:
+                (root / "dev" / "infiniband" / f"uverbs{index}").write_text("")
+            port = root / "sys" / "class" / "infiniband" / name / "ports" / "1"
+            port.mkdir(parents=True)
+            (port / "state").write_text(state + "\n")
+            (port / "link_layer").write_text(link_layer + "\n")
+            (port / "rate").write_text("400 Gb/sec (4X NDR)\n")
+            net = root / "sys" / "class" / "net" / f"ib{index}"
+            net.mkdir(parents=True)
+            (net / "type").write_text("32\n")
+            (net / "operstate").write_text("up\n")
+        if verbs is not None:
+            (self.state / "fabric-verbs.json").write_text(
+                json.dumps({"devices": verbs, "hang": verbs_hang})
+            )
+
+    def fail_interconnect_summary(self) -> None:
+        """Makes the worker script's interconnect `summarize` step exit with an error."""
+        (self.state / "fabric-summary-fails").write_text("")
 
     def gpu_environment(self, **variables: str | None) -> None:
         """Overrides the GPU allocation variables later batch jobs start with.
