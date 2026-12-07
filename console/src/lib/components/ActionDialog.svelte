@@ -1,10 +1,6 @@
 <script lang="ts">
+	import { Button, Dialog, FormError, Input, Label } from '@cerulean-works/ui';
 	import type { Snippet } from 'svelte';
-	import { Button } from '#lib/components/ui/button/index.js';
-	import * as Dialog from '#lib/components/ui/dialog/index.js';
-	import { Input } from '#lib/components/ui/input/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
-	import FormError from './FormError.svelte';
 
 	interface Props {
 		open: boolean;
@@ -42,7 +38,6 @@
 	let pending = $state(false);
 	let error = $state<string | null>(null);
 
-	// Each opening starts from the suggested reason.
 	// Each opening starts again from the suggestion, which follows the dialog's fields until the
 	// admin edits the reason themselves: then it stays as they left it.
 	let edited = $state(false);
@@ -77,9 +72,10 @@
 	}
 </script>
 
-<!-- One change, its fields and its reason together: the reason is asked where it's needed. -->
+<!-- One change, its fields and its reason together: the reason is asked where it's needed. The
+     shared library's ConfirmDialog takes no fields, so this form stays here, on its Dialog. -->
 <Dialog.Root bind:open>
-	<Dialog.Content class="sm:max-w-lg">
+	<Dialog.Content class="max-w-lg">
 		<Dialog.Header>
 			<Dialog.Title>{title}</Dialog.Title>
 			<Dialog.Description>{description}</Dialog.Description>
@@ -96,21 +92,17 @@
 						maxlength={1000}
 						autocomplete="off"
 					/>
-					<p class="text-xs text-muted-foreground">
+					<p class="text-small text-muted-foreground">
 						Saved in the security audit log with your name. Edit it if there's more to say.
 					</p>
 				</div>
 			{/if}
 			<FormError {error} />
 			<Dialog.Footer>
-				<Dialog.Close>
-					{#snippet child({ props })}
-						<Button {...props} variant="outline">Cancel</Button>
-					{/snippet}
-				</Dialog.Close>
+				<Dialog.Close>Cancel</Dialog.Close>
 				<Button
 					type="submit"
-					variant={danger ? 'destructive' : 'default'}
+					variant={danger ? 'destructive' : 'primary'}
 					{pending}
 					disabled={!ready}>{submit}</Button
 				>

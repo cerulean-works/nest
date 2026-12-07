@@ -1,6 +1,5 @@
 <script lang="ts">
-	import CopyButton from '#lib/components/CopyButton.svelte';
-	import Callout from './Callout.svelte';
+	import { CopyButton, Input } from '@cerulean-works/ui';
 
 	interface Props {
 		/** What the link is: "Invitation link", "Invite Link". */
@@ -14,22 +13,20 @@
 </script>
 
 <!-- A secret link the server shows once: copy it now. -->
-<Callout tone="warn">
-	{#if lead}<p class="mb-1">{lead}</p>{/if}
+<div class="grid gap-2 text-body" role="status">
+	{#if lead}<p>{lead}</p>{/if}
 	<p>
 		<strong class="font-medium">{label}.</strong> It’s shown only once: copy it now and share it only
 		with the people it’s for.
 	</p>
-	<div
-		class="mt-2 flex items-center gap-1 rounded-md border border-divider bg-background px-2 py-1"
-	>
-		<input
+	<div class="flex items-center gap-1">
+		<Input
 			readonly
 			value={link}
 			aria-label={label}
-			class="min-w-0 flex-1 bg-transparent font-mono text-[12.5px] outline-none"
+			class="font-mono text-small"
 			onfocus={(e) => e.currentTarget.select()}
 		/>
 		<CopyButton text={link} label="Copy {label.toLowerCase()}" />
 	</div>
-</Callout>
+</div>

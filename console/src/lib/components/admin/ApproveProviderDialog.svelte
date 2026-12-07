@@ -1,7 +1,6 @@
 <script lang="ts">
+	import { Input, Label, StateMark } from '@cerulean-works/ui';
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
-	import { Input } from '#lib/components/ui/input/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
 	import type { ProviderPolicy } from '#lib/types.ts';
 	import { adminChange } from './admin.ts';
 	import { policyWhy } from './provider.ts';
@@ -47,19 +46,16 @@
 			spellcheck="false"
 			placeholder="e.g. nchc"
 		/>
-		<p class="text-xs text-muted-foreground">
+		<p class="text-small text-muted-foreground">
 			{policy.provider
 				? `This Controller checks “${policy.provider}”.`
 				: 'This Controller didn’t say which Provider it checks.'}
 		</p>
 	</div>
 	{#if why}
-		<div
-			class="rounded-md border border-state-preempting/40 bg-state-preempting/10 px-3 py-2 text-[13px]"
-			role="note"
-		>
-			<p class="font-medium">This won’t let the Project run work here yet.</p>
-			<p class="mt-0.5 text-muted-foreground">{why}</p>
+		<div class="grid gap-1 text-body" role="note">
+			<StateMark state="preempting" label="This won’t let the Project run work here yet." />
+			<p class="text-muted-foreground">{why}</p>
 		</div>
 	{/if}
 </ActionDialog>

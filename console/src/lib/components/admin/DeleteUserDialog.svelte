@@ -1,8 +1,7 @@
 <script lang="ts">
+	import { Input, Label } from '@cerulean-works/ui';
 	import { get } from '#lib/api.ts';
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
-	import { Input } from '#lib/components/ui/input/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
 	import { describe, REASONS } from '#lib/messages.ts';
 	import type { DeletionBlocker, DeletionImpact, DirectoryUser } from '#lib/types.ts';
 	import { adminChange, nameOf, revoked } from './admin.ts';
@@ -71,13 +70,13 @@
 		)}
 >
 	{#if loadError}
-		<p class="text-[13px] text-destructive" role="alert">{loadError}</p>
+		<p class="text-body text-destructive" role="alert">{loadError}</p>
 	{:else if !impact}
-		<p class="text-[13px] text-muted-foreground" aria-live="polite">Checking what this affects…</p>
+		<p class="text-body text-muted-foreground" aria-live="polite">Checking what this affects…</p>
 	{:else}
 		{#if blocked}
 			<div
-				class="grid gap-1 rounded-md border border-destructive/40 p-3 text-[13px]"
+				class="grid gap-1 rounded-md border border-destructive/40 p-3 text-body"
 				role="alert"
 				data-testid="delete-blockers"
 			>
@@ -95,7 +94,7 @@
 			</div>
 		{/if}
 		<div
-			class="grid gap-2 rounded-md border border-divider p-3 text-[13px]"
+			class="grid gap-2 rounded-md border border-divider p-3 text-body"
 			data-testid="delete-impact"
 		>
 			<p class="font-medium">What this changes now</p>

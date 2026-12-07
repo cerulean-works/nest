@@ -1,8 +1,7 @@
 <script lang="ts">
+	import { Checkbox, FormError, Input, Label, Select } from '@cerulean-works/ui';
 	import { get } from '#lib/api.ts';
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
-	import { Input } from '#lib/components/ui/input/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
 	import type { AccountLink, Platform, SlurmAccount } from '#lib/types.ts';
 	import { adminChange } from './admin.ts';
 
@@ -21,9 +20,6 @@
 	}
 
 	let { open = $bindable(), projectId, projectName, platforms, defaults, linked }: Props = $props();
-
-	const SELECT =
-		'h-8 rounded-md border border-input bg-transparent px-2 text-[13px] outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50';
 
 	let platform = $state('');
 	let account = $state('');
@@ -68,6 +64,12 @@
 	});
 
 	const where = $derived(chosen?.display_name ?? platform);
+	const platformOptions = $derived(
+		platforms.map((p) => ({ value: p.slug, label: `${p.display_name} (${p.slug})` }))
+	);
+	const accountOptions = $derived(
+		(accounts ?? []).map((a) => ({ value: a.account_name, label: a.account_name }))
+	);
 
 	function isLinked(platformId: string | undefined, name: string) {
 		return linked.some((l) => l.platform_id === platformId && l.account.account_name === name);
@@ -91,26 +93,32 @@
 		)}
 >
 	{#if !platforms.length}
-		<p class="text-[13px] text-muted-foreground">
+		<p class="text-body text-muted-foreground">
 			Grant the Project a Platform first: an account can be linked only on a Platform it may use.
 		</p>
 	{:else}
 		<div class="grid gap-1.5">
 			<Label for="link-platform">Platform</Label>
-			<select id="link-platform" bind:value={platform} class={SELECT}>
-				{#each platforms as p (p.id)}
-					<option value={p.slug}>{p.display_name} ({p.slug})</option>
-				{/each}
-			</select>
+			<Select.Root type="single" bind:value={platform} items={platformOptions}>
+				<Select.Trigger id="link-platform" class="w-full" />
+				<Select.Content>
+					{#each platformOptions as o (o.value)}
+						<Select.Item value={o.value} label={o.label} />
+					{/each}
+				</Select.Content>
+			</Select.Root>
 		</div>
 		<div class="grid gap-1.5">
 			<Label for="link-account">Slurm account</Label>
-			{#if accounts?.length}
-				<select id="link-account" bind:value={account} class={SELECT}>
-					{#each accounts as a (a.id)}
-						<option value={a.account_name}>{a.account_name}</option>
-					{/each}
-				</select>
+			{#if accountOptions.length}
+				<Select.Root type="single" bind:value={account} items={accountOptions}>
+					<Select.Trigger id="link-account" class="w-full" />
+					<Select.Content>
+						{#each accountOptions as o (o.value)}
+							<Select.Item value={o.value} label={o.label} />
+						{/each}
+					</Select.Content>
+				</Select.Root>
 			{:else}
 				<Input
 					id="link-account"
@@ -121,28 +129,28 @@
 					placeholder="e.g. MST113264"
 					disabled={loading}
 				/>
-				<p class="text-xs text-muted-foreground">
+				<p class="text-small text-muted-foreground">
 					{loading
 						? 'Looking up the accounts registered on this Platform…'
 						: 'No unlinked accounts are registered on this Platform in Nest. Type the account name as Slurm knows it (sacctmgr).'}
 				</p>
-				{#if again}
-					<p class="text-[13px] text-destructive" role="alert">
-						{account.trim()} is already linked on {where}. To change it, unlink it first.
-					</p>
-				{/if}
+				<FormError
+					error={again
+						? `${account.trim()} is already linked on ${where}. To change it, unlink it first.`
+						: null}
+				/>
 			{/if}
 		</div>
-		<label class="flex items-start gap-2 text-[13px]">
-			<input type="checkbox" bind:checked={makeDefault} class="mt-0.5 size-4 accent-primary" />
+		<Label class="items-start">
+			<Checkbox bind:checked={makeDefault} class="mt-0.5" />
 			<span>
 				Make it the default account
-				<span class="block text-xs text-muted-foreground">
+				<span class="block text-small text-muted-foreground">
 					{needsDefault
 						? 'The Project has no default yet, and needs one to run work.'
 						: 'Replaces the current default.'}
 				</span>
 			</span>
-		</label>
+		</Label>
 	{/if}
 </ActionDialog>

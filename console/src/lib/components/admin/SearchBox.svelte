@@ -1,5 +1,5 @@
 <script lang="ts">
-	import SearchIcon from '@lucide/svelte/icons/search';
+	import { Icon, Input, Label } from '@cerulean-works/ui';
 
 	interface Props {
 		/** The field's visible label. */
@@ -22,19 +22,20 @@
 </script>
 
 <div class="grid max-w-sm gap-1.5">
-	<label for={id} class="text-[13px] font-medium">{label}</label>
+	<Label for={id}>{label}</Label>
 	<div class="relative">
-		<SearchIcon
-			class="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
-			aria-hidden="true"
+		<Icon
+			name="search"
+			size="sm"
+			class="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted-foreground"
 		/>
-		<input
+		<Input
 			{id}
 			type="search"
 			autocomplete="off"
 			spellcheck="false"
 			{placeholder}
-			class="h-8 w-full rounded-md border border-input bg-transparent pr-2.5 pl-8 text-[13px] outline-none placeholder:text-faint focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
+			class="pl-8"
 			bind:value={text}
 			{oninput}
 			onkeydown={(e) => {
