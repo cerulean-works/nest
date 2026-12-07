@@ -574,6 +574,9 @@ class OutboxTests(PostgresTestCase):
         self.assertTrue(status.retriable)
 
     def test_transient_failures_retry_with_backoff_then_fail(self):
+        # Long enough that a slow runner cannot reach the next attempt before the
+        # "not due" check; make_due() advances past each wait instead.
+        self.outbox.retry_delay, self.outbox.retry_max_delay = 60.0, 240.0
         invitation = self.invite()
         self.server.fail("RCPT", 450, 450, 450)
         self.assertEqual(self.worker.deliver_once()["retrying"], 1)
@@ -584,7 +587,7 @@ class OutboxTests(PostgresTestCase):
         self.assertGreater(status.next_attempt_at, status.updated_at)
         self.assertEqual(self.outbox.claim(), [], "not due until the backoff passes")
         # Backoff doubles per attempt, bounded by retry_max_delay.
-        self.assertEqual([self.outbox.retry_wait(n) for n in (1, 2, 3, 9)], [0.05, 0.1, 0.2, 0.2])
+        self.assertEqual([self.outbox.retry_wait(n) for n in (1, 2, 3, 9)], [60, 120, 240, 240])
 
         self.make_due()
         self.worker.deliver_once()
