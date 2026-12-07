@@ -1,11 +1,16 @@
 <script lang="ts">
-	import ArrowRightIcon from '@lucide/svelte/icons/arrow-right';
+	import {
+		Button,
+		DataTable,
+		Icon,
+		listKeys,
+		Section,
+		StateMark,
+		type DataTableColumn
+	} from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import type { Project, Shell } from '#lib/api.ts';
-	import DataTable, { ROW_LINK, type Column } from '#lib/components/DataTable.svelte';
 	import Page from '#lib/components/Page.svelte';
-	import Section from '#lib/components/Section.svelte';
-	import Status from '#lib/components/Status.svelte';
 	import { eligibility, NEED, status } from '#lib/components/project/eligibility.ts';
 	import SignedOutGate from '#lib/components/project/SignedOutGate.svelte';
 	import { day, title } from '#lib/messages.ts';
@@ -74,40 +79,43 @@
 		return list;
 	});
 
-	const COLUMNS: Column[] = [
-		{ id: 'name', label: 'Project', fill: true },
-		{ id: 'role', label: 'Your role' },
-		{ id: 'status', label: 'On this Controller', from: 'sm' },
-		{ id: 'created', label: 'Created', align: 'end', from: 'md' }
+	const columns: DataTableColumn<Project>[] = [
+		{ id: 'name', label: 'Project', cell: nameCell },
+		{ id: 'role', label: 'Your role', width: 110, format: (p) => title(p.role) },
+		{ id: 'status', label: 'On this Controller', cell: statusCell },
+		{ id: 'created', label: 'Created', align: 'end', format: (p) => day(p.created_at) }
 	];
 </script>
+
+{#snippet nameCell(p: Project)}
+	<span class="min-w-0 truncate font-medium" data-cell-hint>{labelOf(p, projects)}</span>
+{/snippet}
+
+{#snippet statusCell(p: Project)}
+	{@const s = status(eligibility(data.connect, p.id))}
+	<StateMark state={s.state} label={s.text} />
+{/snippet}
 
 {#if data.signedOut}
 	<SignedOutGate />
 {:else}
-	<Page title="Home" width="narrow">
-		<p class="text-[20px] leading-[1.2] font-medium tracking-[-0.01em]">{greeting}</p>
-
+	<!-- The greeting is the page's name: the sidebar already says this is Home. -->
+	<Page title={greeting} width="narrow">
 		<Section title="Next steps" id="next-h">
-			<ul class="grid gap-px">
+			<ul class="grid">
 				{#each steps as step (step.head)}
 					<li class="flex items-start gap-3 border-b border-divider py-3 last:border-b-0">
-						<span class="mt-1.5 size-1.5 flex-none rounded-full bg-nest" aria-hidden="true"></span>
-						<div class="min-w-0 flex-1">
-							<p class="text-[13px] font-medium">{step.head}</p>
-							<p class="mt-0.5 text-[13px] text-muted-foreground">{step.text}</p>
+						<span class="mt-2 size-1.5 flex-none rounded-full bg-primary" aria-hidden="true"></span>
+						<div class="min-w-0 flex-1 text-body">
+							<p class="font-medium">{step.head}</p>
+							<p class="text-muted-foreground">{step.text}</p>
 						</div>
 						{#if step.href && step.action}
 							<!-- Each step's href is built with resolve() above. -->
-							<!-- eslint-disable svelte/no-navigation-without-resolve -->
-							<a
-								href={step.href}
-								class="inline-flex flex-none items-center gap-1 self-center rounded-sm text-[13px] text-link underline-offset-3 outline-none hover:underline focus-visible:ring-3 focus-visible:ring-ring/50"
-							>
+							<Button variant="link" class="flex-none self-center" href={step.href}>
 								{step.action}
-								<ArrowRightIcon class="size-3.5" aria-hidden="true" />
-							</a>
-							<!-- eslint-enable svelte/no-navigation-without-resolve -->
+								<Icon name="arrow-right" size="sm" />
+							</Button>
 						{/if}
 					</li>
 				{/each}
@@ -116,34 +124,20 @@
 
 		{#if projects.length}
 			<Section title="Your projects" id="yours-h">
-				{#snippet action()}
-					<a
-						href={resolve('/projects')}
-						class="rounded-sm text-[13px] text-link underline-offset-3 outline-none hover:underline focus-visible:ring-3 focus-visible:ring-ring/50"
-						>All projects ({projects.length})</a
-					>
+				{#snippet actions()}
+					<Button variant="link" href={resolve('/projects')}>
+						All projects ({projects.length})
+					</Button>
 				{/snippet}
 				<DataTable
 					label="Your projects"
-					columns={COLUMNS}
+					{columns}
 					rows={projects.slice(0, 8)}
-					key={(p: Project) => p.id}
-				>
-					{#snippet cell(p: Project, col: string)}
-						{#if col === 'name'}
-							<a href={resolve('/projects/[id]', { id: p.id })} class={[ROW_LINK, 'font-medium']}
-								>{labelOf(p, projects)}</a
-							>
-						{:else if col === 'role'}
-							{title(p.role)}
-						{:else if col === 'status'}
-							{@const s = status(eligibility(data.connect, p.id))}
-							<Status tone={s.tone}>{s.text}</Status>
-						{:else}
-							{day(p.created_at)}
-						{/if}
-					{/snippet}
-				</DataTable>
+					key={(p) => p.id}
+					href={(p) => resolve('/projects/[id]', { id: p.id })}
+					rowLabel={(p) => labelOf(p, projects)}
+					{@attach listKeys()}
+				/>
 			</Section>
 		{/if}
 	</Page>

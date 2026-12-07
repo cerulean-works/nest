@@ -1,14 +1,18 @@
 <script lang="ts">
-	import PlusIcon from '@lucide/svelte/icons/plus';
+	import {
+		Button,
+		DataTable,
+		EmptyState,
+		FormError,
+		listKeys,
+		StateMark,
+		type DataTableColumn
+	} from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { get, q } from '#lib/api.ts';
 	import { revoked, statusOf, nameOf } from '#lib/components/admin/admin.ts';
 	import SearchBox from '#lib/components/admin/SearchBox.svelte';
-	import DataTable, { ROW_LINK, type Column } from '#lib/components/DataTable.svelte';
-	import FormError from '#lib/components/FormError.svelte';
 	import Page from '#lib/components/Page.svelte';
-	import Status from '#lib/components/Status.svelte';
-	import { Button } from '#lib/components/ui/button/index.js';
 	import { day, describe } from '#lib/messages.ts';
 	import type { AdminProject } from '#lib/types.ts';
 	import type { PageProps } from './$types';
@@ -80,25 +84,43 @@
 		})()
 	);
 
-	const COLUMNS: Column[] = [
-		{ id: 'name', label: 'Project', fill: true },
-		{ id: 'owner', label: 'Owner', from: 'sm' },
-		{ id: 'members', label: 'Members', align: 'end', from: 'md' },
-		{ id: 'status', label: 'Status' },
-		{ id: 'created', label: 'Created', align: 'end', from: 'lg' }
+	const columns: DataTableColumn<AdminProject>[] = [
+		{ id: 'name', label: 'Project', cell: nameCell },
+		{ id: 'owner', label: 'Owner', format: (p) => (p.owner ? nameOf(p.owner) : '') },
+		{
+			id: 'members',
+			label: 'Members',
+			align: 'end',
+			format: (p) => String(p.member_count ?? '')
+		},
+		{ id: 'status', label: 'Status', cell: statusCell },
+		{ id: 'created', label: 'Created', align: 'end', format: (p) => day(p.created_at) }
 	];
 </script>
 
-<Page title="All projects" trail={[{ label: 'Platform', href: resolve('/admin') }]}>
+{#snippet nameCell(p: AdminProject)}
+	<span class="min-w-0 truncate" data-cell-hint>
+		<span class="font-medium">{p.name}</span>
+		{#if twins.includes(p.name.toLowerCase())}
+			<!-- Names aren't unique: the start of the ID tells these apart. -->
+			<span class="ml-1.5 font-mono text-small text-muted-foreground">{p.id.slice(0, 8)}</span>
+		{/if}
+	</span>
+{/snippet}
+
+{#snippet statusCell(p: AdminProject)}
+	{@const s = statusOf(p)}
+	<StateMark state={s.state} label={s.text} />
+{/snippet}
+
+<Page title="All projects" breadcrumbs={[{ label: 'Platform', href: resolve('/admin') }]}>
 	{#snippet actions()}
-		<Button size="sm" href={resolve('/projects/new')}><PlusIcon /> New project</Button>
+		<Button variant="primary" size="bar" icon="plus" href={resolve('/projects/new')}>
+			New project
+		</Button>
 	{/snippet}
 	{#if listing}
-		<p class="mb-4 max-w-[40rem] text-[13px] text-muted-foreground">
-			Every Project on this Nest. Open one to see what it still needs before its members can run
-			work, and to set that up.
-		</p>
-		<div class="mb-5">
+		<div class="mb-2">
 			<SearchBox
 				id="project-search"
 				label="Find a project"
@@ -107,46 +129,31 @@
 			/>
 		</div>
 		<DataTable
-			columns={COLUMNS}
+			label={applied ? `Projects matching ${applied}` : 'All projects'}
+			{columns}
 			rows={listing.projects}
 			key={(p) => p.id}
-			label={applied ? `Projects matching ${applied}` : 'All projects'}
+			href={(p) => resolve('/admin/projects/[id]', { id: p.id })}
+			rowLabel={(p) => p.name}
+			{@attach listKeys()}
 		>
-			{#snippet cell(p, id)}
-				{#if id === 'name'}
-					<a href={resolve('/admin/projects/[id]', { id: p.id })} class={[ROW_LINK, 'font-medium']}
-						>{p.name}</a
-					>
-					{#if twins.includes(p.name.toLowerCase())}
-						<!-- Names aren't unique: the start of the ID tells these apart. -->
-						<span class="ml-1.5 font-mono text-xs text-muted-foreground">{p.id.slice(0, 8)}</span>
-					{/if}
-				{:else if id === 'owner'}
-					{p.owner ? nameOf(p.owner) : '—'}
-				{:else if id === 'members'}
-					{p.member_count ?? '—'}
-				{:else if id === 'status'}
-					{@const s = statusOf(p)}
-					<Status tone={s.tone}>{s.text}</Status>
-				{:else}
-					<span class="text-muted-foreground">{day(p.created_at)}</span>
-				{/if}
-			{/snippet}
 			{#snippet empty()}
 				{#if applied}
-					No project matches “{applied}”.
+					<EmptyState title={`No project matches “${applied}”`} class="py-4" />
 				{:else}
-					No projects yet. <a class="text-link hover:underline" href={resolve('/projects/new')}
-						>Create the first one</a
-					>.
+					<EmptyState title="No projects yet" class="py-4">
+						{#snippet actions()}
+							<Button variant="link" href={resolve('/projects/new')}>Create the first one</Button>
+						{/snippet}
+					</EmptyState>
 				{/if}
-			{/snippet}
-			{#snippet footer()}
-				{#if listing.next_after}
-					<Button variant="outline" size="sm" {pending} onclick={more}>Load more</Button>
-				{/if}
-				<FormError {error} />
 			{/snippet}
 		</DataTable>
+		<div class="flex items-center gap-3 pt-3">
+			{#if listing.next_after}
+				<Button size="sm" {pending} onclick={more}>Load more</Button>
+			{/if}
+			<FormError {error} />
+		</div>
 	{/if}
 </Page>

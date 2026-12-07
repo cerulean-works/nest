@@ -1,19 +1,24 @@
 <script lang="ts">
+	import {
+		Button,
+		DataTable,
+		EmptyState,
+		FormError,
+		Input,
+		Label,
+		listKeys,
+		Section,
+		StateMark,
+		toast,
+		type DataTableColumn,
+		type StateTone
+	} from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import { ApiError, get, post, type Shell } from '#lib/api.ts';
 	import { revoked } from '#lib/components/admin/admin.ts';
-	import DataTable, { type Column } from '#lib/components/DataTable.svelte';
-	import FormError from '#lib/components/FormError.svelte';
 	import Page from '#lib/components/Page.svelte';
-	import Callout from '#lib/components/project/Callout.svelte';
-	import Section from '#lib/components/Section.svelte';
-	import Status from '#lib/components/Status.svelte';
-	import { Button } from '#lib/components/ui/button/index.js';
-	import { Input } from '#lib/components/ui/input/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
 	import { describe, when } from '#lib/messages.ts';
-	import { notify } from '#lib/notify.svelte.ts';
 	import type { TestEmail } from '#lib/types.ts';
 	import type { PageProps } from './$types';
 
@@ -84,7 +89,7 @@
 			requestId = null;
 			fresh = [queued, ...tests.filter((t) => t.id !== queued.id)];
 			watchUntil = Date.now() + WATCH_MS;
-			notify(`Test email queued for ${address}.`);
+			toast.success(`Test email queued for ${address}.`);
 		} catch (failure) {
 			if (failure instanceof ApiError) requestId = null;
 			if (revoked(failure)) return;
@@ -123,11 +128,13 @@
 		return () => clearTimeout(timer);
 	});
 
-	function stateOf(t: TestEmail): { tone: 'ok' | 'warn' | 'bad' | 'plain' | 'info'; text: string } {
-		if (t.status === 'sent') return { tone: 'ok', text: 'Accepted by SMTP' };
-		if (t.status === 'failed') return { tone: 'bad', text: 'Failed' };
-		if (t.status === 'sending') return { tone: 'info', text: 'Sending' };
-		return t.attempts > 0 ? { tone: 'warn', text: 'Retrying' } : { tone: 'plain', text: 'Queued' };
+	function stateOf(t: TestEmail): { state: StateTone; text: string } {
+		if (t.status === 'sent') return { state: 'finished', text: 'Accepted by SMTP' };
+		if (t.status === 'failed') return { state: 'failed', text: 'Failed' };
+		if (t.status === 'sending') return { state: 'running', text: 'Sending' };
+		return t.attempts > 0
+			? { state: 'preempting', text: 'Retrying' }
+			: { state: 'idle', text: 'Queued' };
 	}
 
 	function detailOf(t: TestEmail): string {
@@ -140,12 +147,17 @@
 		return 'Waiting for the delivery worker.';
 	}
 
-	const COLUMNS: Column[] = [
-		{ id: 'when', label: 'Requested', fill: true },
-		{ id: 'to', label: 'To', from: 'sm' },
-		{ id: 'status', label: 'Status' },
-		{ id: 'attempts', label: 'Attempts', from: 'md' },
-		{ id: 'detail', label: 'Details', from: 'lg' }
+	const columns: DataTableColumn<TestEmail>[] = [
+		{ id: 'when', label: 'Requested', cell: whenCell },
+		{ id: 'to', label: 'To', format: (t) => t.recipient_hint },
+		{ id: 'status', label: 'Status', cell: statusCell },
+		{
+			id: 'attempts',
+			label: 'Attempts',
+			width: 90,
+			format: (t) => `${t.attempts} of ${t.max_attempts}`
+		},
+		{ id: 'detail', label: 'Details', format: detailOf }
 	];
 
 	const TLS: Record<string, string> = {
@@ -154,19 +166,34 @@
 	};
 </script>
 
-<Page title="Email" trail={[{ label: 'Platform', href: resolve('/admin') }]}>
+{#snippet whenCell(t: TestEmail)}
+	<span class="min-w-0 truncate" data-cell-hint>
+		{when(t.created_at)}
+		<span class="text-muted-foreground">· by {t.requested_by.name ?? 'an administrator'}</span>
+	</span>
+{/snippet}
+
+{#snippet statusCell(t: TestEmail)}
+	{@const s = stateOf(t)}
+	<StateMark state={s.state} label={s.text} class="flex-none" />
+	{#if t.last_error}
+		<span class="ml-1.5 min-w-0 truncate font-mono text-small text-muted-foreground" data-cell-hint>
+			{t.last_error}
+		</span>
+	{/if}
+{/snippet}
+
+<Page title="Email" breadcrumbs={[{ label: 'Platform', href: resolve('/admin') }]}>
 	{#if settings}
-		<p class="mb-6 max-w-[40rem] text-[13px] text-muted-foreground">
+		<p class="mb-6 max-w-2xl text-body text-muted-foreground">
 			Check that this Nest can send email, without creating a Project or an invitation. A test
 			message goes through the same queue, sender and mail server as invitations.
 		</p>
 
 		<Section title="Delivery" id="email-delivery">
 			{#if settings.enabled}
-				<Callout tone="ok"
-					><strong>Email delivery is on.</strong> Invitations can be emailed.</Callout
-				>
-				<dl class="mt-4 grid max-w-[36rem] grid-cols-[auto_1fr] gap-x-6 gap-y-2 text-[13px]">
+				<StateMark state="finished" label="Email delivery is on. Invitations can be emailed." />
+				<dl class="mt-4 grid max-w-xl grid-cols-[auto_1fr] gap-x-6 gap-y-2 text-body">
 					<dt class="text-muted-foreground">Sender</dt>
 					<dd>{settings.sender}</dd>
 					<dt class="text-muted-foreground">Provider</dt>
@@ -183,28 +210,26 @@
 					<dd class="break-all">{settings.public_url}</dd>
 				</dl>
 			{:else}
-				<Callout tone="warn">
-					<p>
-						<strong>Email delivery is off.</strong> Nest sends no email; invitation links are shared by
-						hand.
+				<div class="grid max-w-2xl gap-1 text-body">
+					<StateMark state="preempting" label="Email delivery is off." />
+					<p class="text-muted-foreground">
+						Nest sends no email; invitation links are shared by hand.
 					</p>
-					<p class="mt-1.5">
-						To turn it on, the operator sets <code>NEST_EMAIL_ENABLED=true</code> with the sender (<code
-							>NEST_EMAIL_FROM</code
-						>), <code>NEST_PUBLIC_URL</code> and the SMTP settings (<code>NEST_SMTP_*</code>), then
+					<p class="text-muted-foreground">
+						To turn it on, the operator sets
+						<code class="font-mono text-small">NEST_EMAIL_ENABLED=true</code>
+						with the sender (<code class="font-mono text-small">NEST_EMAIL_FROM</code>),
+						<code class="font-mono text-small">NEST_PUBLIC_URL</code>
+						and the SMTP settings (<code class="font-mono text-small">NEST_SMTP_*</code>), then
 						recreates the Controller. See <em>Email delivery</em> in the Nest documentation.
 					</p>
-				</Callout>
+				</div>
 			{/if}
 		</Section>
 
 		{#if settings.enabled}
-			<Section
-				title="Send a test email"
-				id="email-send"
-				lead="A fixed message naming this deployment. The address needn’t belong to anyone on Nest."
-			>
-				<form class="grid max-w-[32rem] gap-3" {onsubmit} novalidate>
+			<Section title="Send a test email" id="email-send">
+				<form class="grid max-w-lg gap-3" {onsubmit} novalidate>
 					<div class="grid gap-1.5">
 						<Label for="email-recipient">Recipient</Label>
 						<Input
@@ -216,60 +241,37 @@
 							autocomplete="email"
 							placeholder="ada@example.org"
 						/>
-						<p class="text-xs text-muted-foreground">
+						<p class="text-small text-muted-foreground">
 							One address. Each click sends one more message. Up to {settings.limits
 								.per_admin_per_hour} an hour each, {settings.limits.per_deployment_per_hour} for the whole
 							Nest.
 						</p>
 					</div>
 					<FormError {error} />
-					<div><Button type="submit" {pending}>Send test email</Button></div>
+					<div><Button type="submit" variant="primary" {pending}>Send test email</Button></div>
 				</form>
 			</Section>
 		{/if}
 
-		<Section
-			title="Recent test emails"
-			id="email-history"
-			lead={`The last ${settings.limits.history_size} from the past ${settings.limits.history_days} days, from every administrator.`}
-		>
-			{#snippet action()}
-				<Button variant="outline" size="sm" pending={refreshing} onclick={refresh}>Refresh</Button>
+		<Section title="Recent test emails" id="email-history">
+			{#snippet actions()}
+				<Button size="sm" pending={refreshing} onclick={refresh}>Refresh</Button>
 			{/snippet}
-			<p class="mb-3 max-w-[40rem] text-[13px] text-muted-foreground">
+			<p class="mb-3 max-w-2xl text-body text-muted-foreground">
 				<strong class="font-medium text-foreground">Accepted by SMTP</strong> means the mail server took
 				the message. It does not prove it reached the inbox: check the inbox and spam folder, and the
 				sender domain’s SPF, DKIM and DMARC.
 			</p>
 			<DataTable
-				columns={COLUMNS}
+				label="Recent test emails"
+				{columns}
 				rows={tests}
 				key={(t) => String(t.id)}
-				label="Recent test emails"
+				{@attach listKeys()}
 			>
-				{#snippet cell(t, id)}
-					{#if id === 'when'}
-						<span>{when(t.created_at)}</span>
-						<span class="block text-xs text-muted-foreground"
-							>by {t.requested_by.name ?? 'an administrator'}</span
-						>
-					{:else if id === 'to'}
-						<span class="text-muted-foreground">{t.recipient_hint}</span>
-					{:else if id === 'status'}
-						{@const s = stateOf(t)}
-						<Status tone={s.tone}>{s.text}</Status>
-						{#if t.last_error}
-							<span class="block font-mono text-xs text-muted-foreground">{t.last_error}</span>
-						{/if}
-					{:else if id === 'attempts'}
-						<span class="text-muted-foreground">{t.attempts} of {t.max_attempts}</span>
-					{:else}
-						<span class="text-muted-foreground">{detailOf(t)}</span>
-					{/if}
-				{/snippet}
-				{#snippet empty()}No test emails yet.{/snippet}
-				{#snippet footer()}<FormError error={refreshError} />{/snippet}
+				{#snippet empty()}<EmptyState title="No test emails yet" class="py-4" />{/snippet}
 			</DataTable>
+			<div class="flex items-center gap-3 pt-3"><FormError error={refreshError} /></div>
 		</Section>
 	{/if}
 </Page>

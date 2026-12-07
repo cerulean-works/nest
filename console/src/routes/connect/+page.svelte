@@ -1,13 +1,10 @@
 <script lang="ts">
+	import { CopyBlock, EmptyState, Label, Section, Select, StateMark } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import type { Shell } from '#lib/api.ts';
-	import CopyBlock from '#lib/components/CopyBlock.svelte';
 	import Page from '#lib/components/Page.svelte';
-	import Section from '#lib/components/Section.svelte';
-	import Callout from '#lib/components/project/Callout.svelte';
 	import { eligibility } from '#lib/components/project/eligibility.ts';
 	import { lastProject, rememberProject } from '#lib/components/project/load.ts';
-	import NativeSelect from '#lib/components/project/NativeSelect.svelte';
 	import SignedOutGate from '#lib/components/project/SignedOutGate.svelte';
 	import { INELIGIBLE } from '#lib/messages.ts';
 	import { labelOf, UUID } from '#lib/projects.ts';
@@ -59,58 +56,74 @@
 			return { value: p.id, label: `${labelOf(p, list)} · ${suffix}` };
 		})
 	);
+
+	// A StateMark is one line and cuts what doesn't fit; these sentences are read whole.
+	const WHOLE = 'whitespace-normal [&>span:last-child]:whitespace-normal';
 </script>
 
 {#if data.signedOut}
 	<SignedOutGate />
 {:else}
 	<Page title="Connect" width="narrow">
-		<p class="text-[14px] text-muted-foreground">
-			Set up your computer once, then connect and choose the Project your remote functions run in.
-		</p>
-
 		{#if !info}
-			<div class="mt-6">
-				<Callout tone="bad"
-					>Nest couldn’t load the connection settings. Reload the page to try again.</Callout
-				>
-			</div>
+			<EmptyState
+				tone="error"
+				icon="cloud-off"
+				title="Nest couldn’t load the connection settings"
+				description="Reload the page to try again."
+			/>
 		{:else}
 			<Section title="Your Project" id="connect-project-h">
 				<div class="grid gap-4">
 					{#if list.length}
 						<div class="grid gap-1.5">
-							<label for="connect-project" class="text-[13px] font-medium">Project</label>
-							<NativeSelect id="connect-project" bind:value={chosen} {options} />
-							<p class="text-xs text-muted-foreground">
+							<Label for="connect-project">Project</Label>
+							<Select.Root type="single" bind:value={chosen} items={options}>
+								<Select.Trigger id="connect-project" class="w-full" />
+								<Select.Content>
+									{#each options as o (o.value)}<Select.Item
+											value={o.value}
+											label={o.label}
+										/>{/each}
+								</Select.Content>
+							</Select.Root>
+							<p class="text-small text-muted-foreground">
 								Projects that can’t run on this Controller yet say what’s missing.
 							</p>
 						</div>
 					{:else}
-						<Callout>
-							You aren’t in any Project yet. You can still install Nest and sign in;
-							<a href={resolve('/invitations')} class="text-link underline-offset-3 hover:underline"
-								>accept an invitation</a
-							> to run work.
-						</Callout>
+						<div class="grid gap-2 text-body" role="status">
+							<p>
+								You aren’t in any Project yet.
+								<span class="text-muted-foreground">
+									You can still install Nest and sign in;
+									<a
+										href={resolve('/invitations')}
+										class="text-link underline-offset-4 hover:underline">accept an invitation</a
+									> to run work.
+								</span>
+							</p>
+						</div>
 					{/if}
 
 					{#if project && e?.known && !e.eligible}
-						<Callout tone="warn">
-							<p class="font-medium">{name} can’t run on this Controller yet.</p>
-							<ul class="mt-1 list-disc pl-5">
+						<div class="grid gap-1 text-body">
+							<StateMark state="preempting" label="{name} can’t run on this Controller yet." />
+							<ul class="list-disc pl-8 text-muted-foreground">
 								{#each e.reasons as r (r)}<li>
 										{INELIGIBLE[r] ?? 'A requirement is missing.'}
 									</li>{/each}
 							</ul>
-						</Callout>
+						</div>
 					{:else if project && e?.eligible}
-						<Callout tone="ok">{name} can run on this Controller.</Callout>
+						<StateMark state="finished" label="{name} can run on this Controller." />
 					{/if}
 
 					{#if profiles.length > 1}
 						<fieldset class="grid gap-2">
-							<legend class="mb-1.5 text-[13px] font-medium">How do you connect?</legend>
+							<legend class="mb-1.5 text-small font-medium text-muted-foreground"
+								>How do you connect?</legend
+							>
 							{#each profiles as p (p.id)}
 								<label
 									class="flex cursor-pointer items-start gap-2.5 rounded-md border border-divider px-3 py-2.5 has-checked:border-ring"
@@ -122,9 +135,9 @@
 										bind:group={profileId}
 										class="mt-1"
 									/>
-									<span class="text-[13px]">
+									<span class="text-body">
 										<span class="font-medium">{p.label}</span>
-										{#if p.status === 'pilot'}<span class="ml-1 text-xs text-state-preempting"
+										{#if p.status === 'pilot'}<span class="ml-1 text-small text-state-preempting"
 												>Pilot</span
 											>{/if}
 										<span class="block text-muted-foreground">{p.summary}</span>
@@ -133,18 +146,24 @@
 							{/each}
 						</fieldset>
 					{:else if profiles.length === 1}
-						<p class="text-[13px] text-muted-foreground">
+						<p class="text-body text-muted-foreground">
 							<span class="font-medium text-foreground">{profiles[0].label}:</span>
 							{#if profiles[0].status === 'pilot'}<span class="text-state-preempting">Pilot.</span
 								>{/if}
 							{profiles[0].summary}
 						</p>
 					{:else}
-						<Callout tone="warn">
-							The operator hasn’t published connection settings for this Nest in the Console yet.
-							You can install Nest and sign in below; to choose a Project and run work, ask them for
-							the Controller address and transport.
-						</Callout>
+						<div class="grid gap-1 text-body">
+							<StateMark
+								state="preempting"
+								label="The operator hasn’t published connection settings for this Nest in the Console yet."
+								class={WHOLE}
+							/>
+							<p class="pl-3 text-muted-foreground">
+								You can install Nest and sign in below; to choose a Project and run work, ask them
+								for the Controller address and transport.
+							</p>
+						</div>
 					{/if}
 				</div>
 			</Section>
@@ -152,19 +171,19 @@
 			<Section title="Set up your computer" id="steps-h">
 				<ol class="grid gap-6">
 					<li class="grid gap-2">
-						<h3 class="text-[13px] font-medium">1. Install Nest (once per uv project)</h3>
-						<p class="text-[13px] text-muted-foreground">
+						<h3 class="text-body font-medium">1. Install Nest (once per uv project)</h3>
+						<p class="text-body text-muted-foreground">
 							In your uv project directory. Nest needs Python 3.14 or later.
 						</p>
-						<CopyBlock label="Install Nest" lines={[info.install]} />
+						<CopyBlock label="Copy: Install Nest" text={info.install} />
 					</li>
 					<li class="grid gap-2">
-						<h3 class="text-[13px] font-medium">
+						<h3 class="text-body font-medium">
 							2. {profile
 								? 'Connect and sign in (each new terminal)'
 								: 'Sign in (each new terminal)'}
 						</h3>
-						<p class="text-[13px] text-muted-foreground">
+						<p class="text-body text-muted-foreground">
 							{#if !profile}
 								This names the Nest you sign in to. Sign-in opens a browser approval page; no
 								password is typed in the terminal.
@@ -177,62 +196,85 @@
 							{/if}
 						</p>
 						<CopyBlock
-							label="Connection settings and sign-in"
-							lines={[...exports, ...info.setup.map((s) => s.command)]}
+							label="Copy: Connection settings and sign-in"
+							text={[...exports, ...info.setup.map((s) => s.command)].join('\n')}
 						/>
 					</li>
 					{#if !profile}
 						<li class="grid gap-2" id="connect-needs-controller">
-							<h3 class="text-[13px] font-medium">3. Choose the Project and run</h3>
-							<Callout tone="warn">
-								Choosing a Project and running functions need the Controller’s connection settings,
-								which the operator hasn’t published here. Ask them for the Controller address and
-								transport, then use: <code class="font-mono">uv run nest projects select</code>
-							</Callout>
+							<h3 class="text-body font-medium">3. Choose the Project and run</h3>
+							<div class="grid gap-1 text-body">
+								<StateMark
+									state="preempting"
+									label="Choosing a Project and running functions need the Controller’s connection settings, which the operator hasn’t published here."
+									class={WHOLE}
+								/>
+								<p class="pl-3 text-muted-foreground">
+									Ask them for the Controller address and transport, then use:
+									<code class="font-mono">uv run nest projects select</code>
+								</p>
+							</div>
 						</li>
 					{:else if !runnable}
 						<li class="grid gap-2" id="connect-not-runnable">
-							<h3 class="text-[13px] font-medium">3. Choose the Project and run</h3>
-							<Callout tone="warn">
+							<h3 class="text-body font-medium">3. Choose the Project and run</h3>
+							<div class="grid gap-1 text-body">
 								{#if !project}
-									Join a Project to run work: accept an invitation, then come back to this page for
-									the commands.
+									<StateMark
+										state="preempting"
+										label="Join a Project to run work: accept an invitation, then come back to this page for the commands."
+										class={WHOLE}
+									/>
 								{:else if !pid}
-									{name} has no valid Project ID, so no commands are offered for it.
+									<StateMark
+										state="preempting"
+										label="{name} has no valid Project ID, so no commands are offered for it."
+										class={WHOLE}
+									/>
 								{:else if !e?.known}
-									Nest couldn’t confirm that {name} can run on this Controller, so no commands that would
-									run work are offered. Reload this page to check again.
+									<StateMark
+										state="preempting"
+										label="Nest couldn’t confirm that {name} can run on this Controller, so no commands that would run work are offered."
+										class={WHOLE}
+									/>
+									<p class="pl-3 text-muted-foreground">Reload this page to check again.</p>
 								{:else}
-									The commands to choose and run appear here once {name} can run on this Controller (see
-									what’s missing above). Running now could use another of your Projects instead.
+									<StateMark
+										state="preempting"
+										label="The commands to choose and run appear here once {name} can run on this Controller (see what’s missing above)."
+										class={WHOLE}
+									/>
+									<p class="pl-3 text-muted-foreground">
+										Running now could use another of your Projects instead.
+									</p>
 								{/if}
-							</Callout>
+							</div>
 						</li>
 					{:else}
 						<li class="grid gap-2">
-							<h3 class="text-[13px] font-medium">3. Choose the Project</h3>
-							<p class="text-[13px] text-muted-foreground">
+							<h3 class="text-body font-medium">3. Choose the Project</h3>
+							<p class="text-body text-muted-foreground">
 								{several
 									? 'Saves this Project for this Controller and account. To pick from a list instead, run: uv run nest projects select'
 									: 'Optional: with exactly one Project that can run here, the SDK uses it automatically. Saving it keeps that choice if you join more Projects.'}
 							</p>
 							<CopyBlock
-								label="Choose the Project"
-								lines={[`uv run nest projects use ${pid}`, 'uv run nest projects current']}
+								label="Copy: Choose the Project"
+								text={`uv run nest projects use ${pid}\nuv run nest projects current`}
 							/>
-							<p class="text-xs text-muted-foreground">
+							<p class="text-small text-muted-foreground">
 								An exported NEST_PROJECT_ID always takes precedence over the saved choice.
 							</p>
 						</li>
 						<li class="grid gap-2">
-							<h3 class="text-[13px] font-medium">4. Run a remote function</h3>
-							<p class="text-[13px] text-muted-foreground">
+							<h3 class="text-body font-medium">4. Run a remote function</h3>
+							<p class="text-body text-muted-foreground">
 								Save this as main.py, then run it. The Controller checks your access again on every
 								call.
 							</p>
 							<CopyBlock
-								label="Example main.py"
-								lines={[
+								label="Copy: Example main.py"
+								text={[
 									'import nest',
 									'',
 									'',
@@ -242,13 +284,13 @@
 									'',
 									'',
 									'print(add.remote(40, 2))  # 42'
-								]}
+								].join('\n')}
 							/>
 							<CopyBlock
-								label="Run the example"
-								lines={[`NEST_PROJECT_ID=${pid} uv run python main.py`]}
+								label="Copy: Run the example"
+								text={`NEST_PROJECT_ID=${pid} uv run python main.py`}
 							/>
-							<p class="text-xs text-muted-foreground">
+							<p class="text-small text-muted-foreground">
 								NEST_PROJECT_ID on this one command runs the example in {name}, even if another
 								Project is saved or NEST_PROJECT_ID is exported. It changes no saved or shell
 								setting.

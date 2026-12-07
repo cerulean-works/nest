@@ -1,25 +1,30 @@
 <script lang="ts">
 	import './layout.css';
-	import HouseIcon from '@lucide/svelte/icons/house';
-	import InboxIcon from '@lucide/svelte/icons/inbox';
-	import MenuIcon from '@lucide/svelte/icons/menu';
-	import PlugIcon from '@lucide/svelte/icons/plug';
+	import {
+		Button,
+		HintLayer,
+		hint,
+		KeyboardLayer,
+		Keymap,
+		PaletteController,
+		setKeymap,
+		setPalette,
+		Sheet,
+		ShortcutSheet,
+		Toaster,
+		type IconName
+	} from '@cerulean-works/ui';
 	import { tick } from 'svelte';
 	import { afterNavigate, goto, invalidate } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import { RETURN_KEY, SHELL, signOut } from '#lib/api.ts';
-	import HintLayer from '#lib/components/HintLayer.svelte';
 	import Mark from '#lib/components/Mark.svelte';
-	import Notes from '#lib/components/Notes.svelte';
 	import CommandMenu from '#lib/components/shell/CommandMenu.svelte';
 	import ResizeHandle from '#lib/components/ResizeHandle.svelte';
 	import SignIn from '#lib/components/SignIn.svelte';
 	import Sidebar from '#lib/components/shell/Sidebar.svelte';
 	import SidebarToggleIcon from '#lib/components/shell/SidebarToggleIcon.svelte';
-	import { Button } from '#lib/components/ui/button/index.js';
-	import * as Sheet from '#lib/components/ui/sheet/index.js';
-	import { hint } from '#lib/hint.svelte.ts';
 	import { readCookie, readWidth, saveCookie, SIDEBAR_COOKIE, SIDEBAR_W } from '#lib/widths.ts';
 	import type { LayoutProps } from './$types';
 
@@ -30,10 +35,16 @@
 	let collapsed = $state(readCookie(document.cookie, SIDEBAR_COOKIE) === 'collapsed');
 	let sidebarW = $state(readWidth(SIDEBAR_W, readCookie(document.cookie, SIDEBAR_W.cookie)));
 	let drawer = $state(false);
-	/** The command menu (Cmd+K or Ctrl+K). */
-	let palette = $state(false);
+	/** The `?` sheet of keyboard shortcuts. */
+	let sheet = $state(false);
 	/** Why the sign-in page shows, when it isn't a first visit. */
 	let notice = $state<string | null>(null);
+
+	// One keymap and one palette for the app. Their places, shortcuts and rows are added while
+	// someone is signed in (CommandMenu, and the sidebar's key below).
+	// eslint-disable-next-line svelte/no-navigation-without-resolve -- places are built with resolve()
+	const keymap = setKeymap(new Keymap({ navigate: (href) => void goto(href) }));
+	const palette = setPalette(new PaletteController({ keymap }));
 
 	async function setCollapsed(value: boolean) {
 		collapsed = value;
@@ -46,19 +57,33 @@
 				?.focus();
 	}
 
+	$effect(() => {
+		if (!data.shell) return;
+		return keymap.register({
+			shortcuts: [
+				{
+					id: 'sidebar',
+					label: 'Hide or show the sidebar',
+					keys: '[',
+					run: () => void setCollapsed(!collapsed)
+				}
+			]
+		});
+	});
+
 	// The hidden sidebar's rail: its top-level places, as icons.
-	const RAIL = $derived([
-		{ label: 'Home', href: resolve('/'), icon: HouseIcon, here: page.route.id === '/' },
+	const RAIL = $derived<{ label: string; href: string; icon: IconName; here: boolean }[]>([
+		{ label: 'Home', href: resolve('/'), icon: 'house', here: page.route.id === '/' },
 		{
 			label: 'Invitations',
 			href: resolve('/invitations'),
-			icon: InboxIcon,
+			icon: 'inbox',
 			here: page.route.id === '/invitations'
 		},
 		{
 			label: 'Connect',
 			href: resolve('/connect'),
-			icon: PlugIcon,
+			icon: 'plug',
 			here: page.route.id === '/connect'
 		}
 	]);
@@ -97,30 +122,12 @@
 		await invalidate(SHELL);
 	}
 
-	/** `[` hides or shows the sidebar, as in Flock, unless someone is typing. */
-	function onkeydown(e: KeyboardEvent) {
-		// Cmd+K (Ctrl+K elsewhere) opens the command menu from anywhere, a field included.
-		if (e.key.toLowerCase() === 'k' && (e.metaKey || e.ctrlKey) && !e.altKey && data.shell) {
-			e.preventDefault();
-			palette = !palette;
-			return;
-		}
-		if (e.key !== '[' || e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented) return;
-		const t = e.target as HTMLElement | null;
-		if (t?.closest('input, textarea, select, [contenteditable]:not([contenteditable=false])'))
-			return;
-		e.preventDefault();
-		void setCollapsed(!collapsed);
-	}
-
 	/** Past the sidebar to the page. A link to `#main` would be a route in the hash router. */
 	function skip(e: MouseEvent) {
 		e.preventDefault();
 		document.querySelector<HTMLElement>('#main')?.focus();
 	}
 </script>
-
-<svelte:window {onkeydown} />
 
 {#if stuck}
 	<SignIn
@@ -140,7 +147,7 @@
 	<a
 		href="#main"
 		onclick={skip}
-		class="fixed top-2 left-2 z-50 -translate-y-16 rounded-md bg-background px-3 py-1.5 text-[13px] font-medium shadow-md outline-none focus-visible:translate-y-0 focus-visible:ring-3 focus-visible:ring-ring/50"
+		class="fixed top-2 left-2 z-50 -translate-y-16 rounded-md bg-background px-3 py-1.5 text-body font-medium shadow-popover focus-visible:translate-y-0"
 		>Skip to content</a
 	>
 	<div class="flex h-full">
@@ -153,7 +160,7 @@
 					shell={data.shell}
 					oncollapse={() => setCollapsed(true)}
 					onsignout={leave}
-					onsearch={() => (palette = true)}
+					onsearch={() => palette.show()}
 				/>
 				<ResizeHandle
 					value={sidebarW}
@@ -171,19 +178,18 @@
 			>
 				<!-- The edge opens it again, as a click on the open sidebar's edge closes it: the same
 				     7px target and hover line. The Show sidebar button is its keyboard way. -->
-				<button
-					type="button"
-					tabindex="-1"
+				<Button
+					variant="ghost"
+					tabindex={-1}
 					aria-hidden="true"
-					class="group/edge absolute inset-y-0 -right-[4px] z-10 w-[7px] cursor-e-resize outline-none"
+					class="group/edge absolute inset-y-0 -right-1 z-10 h-auto w-[7px] cursor-e-resize rounded-none border-0 p-0 hover:bg-transparent"
 					{@attach hint('Click to open  [')}
 					onclick={() => setCollapsed(false)}
 				>
-					<span
-						class="absolute inset-y-0 left-[3px] w-px bg-transparent transition-colors group-hover/edge:bg-border"
+					<span class="absolute inset-y-0 left-[3px] w-px bg-transparent group-hover/edge:bg-border"
 					></span>
-				</button>
-				<div class="flex h-10 flex-none items-center">
+				</Button>
+				<div class="flex h-11 flex-none items-center">
 					<Button
 						variant="ghost"
 						size="icon-sm"
@@ -199,14 +205,13 @@
 					<Button
 						variant="ghost"
 						size="icon-sm"
-						class={['mt-1 text-muted-foreground', item.here && 'bg-nest-wash text-foreground']}
+						icon={item.icon}
+						class={['mt-1 text-muted-foreground', item.here && 'bg-selection text-foreground']}
 						href={item.href}
 						aria-current={item.here ? 'page' : undefined}
 						aria-label={item.label}
 						{@attach hint(item.label)}
-					>
-						<item.icon />
-					</Button>
+					/>
 				{/each}
 			</aside>
 		{/if}
@@ -217,22 +222,21 @@
 				<Button
 					variant="ghost"
 					size="icon-sm"
+					icon="menu"
 					class="text-muted-foreground"
 					aria-label="Show sidebar"
 					{@attach hint('Show sidebar')}
 					onclick={() => (drawer = true)}
-				>
-					<MenuIcon />
-				</Button>
-				<a
-					href={resolve('/')}
-					class="flex items-center gap-2 rounded-md outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
-				>
+				/>
+				<a href={resolve('/')} class="flex items-center gap-2 rounded-md">
 					<Mark class="size-4" />
-					<span class="text-[16px] font-semibold tracking-[-0.015em]">Nest</span>
+					<span class="text-large font-semibold">Nest</span>
 				</a>
 			</header>
-			{@render children()}
+			<!-- The app's one landmark: each page's header and scrolling content sit inside it. -->
+			<main id="main" class="flex min-h-0 flex-1 flex-col focus-visible:outline-none" tabindex="-1">
+				{@render children()}
+			</main>
 		</div>
 	</div>
 
@@ -246,13 +250,15 @@
 				onsignout={leave}
 				onsearch={() => {
 					drawer = false;
-					palette = true;
+					palette.show();
 				}}
 			/>
 		</Sheet.Content>
 	</Sheet.Root>
-	<CommandMenu bind:open={palette} shell={data.shell} onsignout={leave} />
+	<KeyboardLayer onpalette={() => palette.toggle()} onsheet={() => (sheet = true)} />
+	<CommandMenu shell={data.shell} onsignout={leave} />
+	<ShortcutSheet bind:open={sheet} />
 {/if}
 
 <HintLayer />
-<Notes />
+<Toaster />

@@ -1,25 +1,32 @@
 <script lang="ts">
+	import {
+		Button,
+		ConfirmDialog,
+		CopyButton,
+		DataTable,
+		FormError,
+		Input,
+		Label,
+		listKeys,
+		Properties,
+		Property,
+		Section,
+		Select,
+		StateMark,
+		toast,
+		type DataTableColumn
+	} from '@cerulean-works/ui';
 	import { goto, invalidate } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { ApiError, post, q, SHELL, type Shell } from '#lib/api.ts';
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
-	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
-	import CopyButton from '#lib/components/CopyButton.svelte';
-	import DataTable, { type Column } from '#lib/components/DataTable.svelte';
-	import FormError from '#lib/components/FormError.svelte';
 	import Page from '#lib/components/Page.svelte';
-	import Section from '#lib/components/Section.svelte';
-	import { Button } from '#lib/components/ui/button/index.js';
-	import { Input } from '#lib/components/ui/input/index.js';
-	import Callout from '#lib/components/project/Callout.svelte';
 	import { eligibility } from '#lib/components/project/eligibility.ts';
-	import NativeSelect from '#lib/components/project/NativeSelect.svelte';
 	import { ROLE_HINT, ROLE_OPTIONS } from '#lib/components/project/roles.ts';
 	import ShownOnce from '#lib/components/project/ShownOnce.svelte';
 	import Unavailable from '#lib/components/project/Unavailable.svelte';
 	import { change } from '#lib/change.ts';
 	import { describe, INELIGIBLE, title, when, day } from '#lib/messages.ts';
-	import { notify } from '#lib/notify.svelte.ts';
 	import { labelOf, MANAGERS } from '#lib/projects.ts';
 	import type { Member } from '#lib/types.ts';
 	import type { PageProps } from './$types';
@@ -126,94 +133,97 @@
 		} catch (failure) {
 			throw new Error(describe(failure), { cause: failure });
 		}
-		notify('You left the Project.');
+		toast.success('You left the Project.');
 		await invalidate(SHELL);
 		await goto(resolve('/projects'));
 	}
 
-	const COLUMNS = $derived<Column[]>([
-		{ id: 'name', label: 'Member', fill: true },
-		{ id: 'role', label: 'Role' },
-		{ id: 'added', label: 'Added', align: 'end', from: 'sm' },
-		...(manager ? [{ id: 'actions', label: 'Actions', quiet: true, align: 'end' as const }] : [])
+	// Managers get the row's actions, in a last column with nothing in its header.
+	const columns = $derived<DataTableColumn<Member>[]>([
+		{ id: 'name', label: 'Member', cell: nameCell },
+		{ id: 'role', label: 'Role', width: 110, format: (m) => title(m.role) },
+		{ id: 'added', label: 'Added', align: 'end', format: (m) => day(m.created_at) },
+		...(manager ? [{ id: 'actions', label: '', align: 'end' as const, cell: actionsCell }] : [])
 	]);
 </script>
+
+{#snippet nameCell(m: Member)}
+	<span class="min-w-0 truncate" data-cell-hint>
+		<span class="font-medium">{nameOf(m)}</span>
+		{#if m.user_id === me}<span class="text-muted-foreground"> (you)</span>{/if}
+	</span>
+{/snippet}
+
+{#snippet actionsCell(m: Member)}
+	{#if m.role !== 'owner' && m.user_id !== me}
+		<Button
+			size="xs"
+			variant="ghost"
+			aria-label="Change role of {nameOf(m)}"
+			onclick={() => changeRole(m)}>Change role</Button
+		>
+		<Button
+			size="xs"
+			variant="ghost"
+			class="text-destructive"
+			aria-label="Remove {nameOf(m)}"
+			onclick={() => remove(m)}>Remove</Button
+		>
+	{/if}
+{/snippet}
+
+{#snippet roles(id: string, value: string, set: (role: string) => void)}
+	<Select.Root type="single" bind:value={() => value, set} items={ROLE_OPTIONS}>
+		<Select.Trigger {id} class="w-full" />
+		<Select.Content>
+			{#each ROLE_OPTIONS as r (r.value)}<Select.Item value={r.value} label={r.label} />{/each}
+		</Select.Content>
+	</Select.Root>
+{/snippet}
 
 {#if !read.ok}
 	<Unavailable why={read.why} />
 {:else if project}
-	<Page title="Members" trail={[{ label, href: resolve('/projects/[id]', { id: data.id }) }]}>
-		<dl class="grid grid-cols-[max-content_1fr] gap-x-6 gap-y-1.5 text-[13px]">
-			<dt class="text-muted-foreground">Owner</dt>
-			<dd>{owner ? nameOf(owner) : '—'}</dd>
-			<dt class="text-muted-foreground">Your role</dt>
-			<dd>{title(project.role ?? '')}</dd>
-			<dt class="text-muted-foreground">Created</dt>
-			<dd>{when(project.created_at)}</dd>
-			<dt class="text-muted-foreground">Project ID</dt>
-			<dd class="flex items-center gap-1">
-				<span class="font-mono text-[12px] text-muted-foreground">{project.id}</span>
-				<CopyButton text={project.id} label="Copy Project ID" />
-			</dd>
-		</dl>
+	<Page title="Members" breadcrumbs={[{ label, href: resolve('/projects/[id]', { id: data.id }) }]}>
+		{#snippet badges()}
+			<span class="text-muted-foreground tabular-nums" aria-label="{members.length} members">
+				{members.length}
+			</span>
+		{/snippet}
+		<Properties label="Project">
+			<Property label="Owner" value={owner ? nameOf(owner) : null} />
+			<Property label="Your role" value={title(project.role ?? '')} />
+			<Property label="Created" value={when(project.created_at)} />
+			<Property label="Project ID" mono>
+				{project.id}
+				<CopyButton text={project.id} label="Copy Project ID" size="icon-xs" />
+			</Property>
+		</Properties>
 
 		{#if e.known && !e.eligible}
-			<div class="mt-5">
-				<Callout tone="warn">
-					<p class="font-medium">Running work here still needs:</p>
-					<ul class="mt-1 list-disc pl-5">
-						{#each e.reasons as r (r)}<li>{INELIGIBLE[r] ?? 'A requirement is missing.'}</li>{/each}
-					</ul>
-				</Callout>
+			<div class="mt-4 grid gap-1 text-body">
+				<StateMark state="preempting" label="Running work here still needs:" />
+				<ul class="list-disc pl-8 text-muted-foreground">
+					{#each e.reasons as r (r)}<li>{INELIGIBLE[r] ?? 'A requirement is missing.'}</li>{/each}
+				</ul>
 			</div>
 		{/if}
 
-		<Section title="Members ({members.length})" id="members-h">
-			<DataTable
-				label="Project members"
-				columns={COLUMNS}
-				rows={members}
-				key={(m: Member) => m.user_id}
-			>
-				{#snippet cell(m: Member, col: string)}
-					{#if col === 'name'}
-						<span class="font-medium">{nameOf(m)}</span>
-						{#if m.user_id === me}<span class="text-muted-foreground"> (you)</span>{/if}
-					{:else if col === 'role'}
-						{title(m.role)}
-					{:else if col === 'added'}
-						{day(m.created_at)}
-					{:else if m.role !== 'owner' && m.user_id !== me}
-						<span class="inline-flex gap-1">
-							<Button
-								size="xs"
-								variant="ghost"
-								aria-label="Change role of {nameOf(m)}"
-								onclick={() => changeRole(m)}>Change role</Button
-							>
-							<Button
-								size="xs"
-								variant="ghost"
-								class="text-destructive"
-								aria-label="Remove {nameOf(m)}"
-								onclick={() => remove(m)}>Remove</Button
-							>
-						</span>
-					{/if}
-				{/snippet}
-			</DataTable>
-		</Section>
+		<DataTable
+			class="mt-6"
+			label="Project members"
+			{columns}
+			rows={members}
+			key={(m) => m.user_id}
+			{@attach listKeys()}
+		/>
 
 		{#if manager}
-			<Section
-				title="Add a member"
-				lead="Add someone who has signed in to Nest by their email. Anyone else gets an invitation."
-				id="add-h"
-			>
+			<Section title="Add a member" id="add-h">
 				<form class="grid gap-3" onsubmit={add}>
 					<div class="grid gap-3 sm:grid-cols-[1fr_10rem]">
 						<div class="grid gap-1.5">
-							<label for="add-email" class="text-[13px] font-medium">Email</label>
+							<Label for="add-email">Email</Label>
 							<Input
 								id="add-email"
 								type="email"
@@ -226,25 +236,27 @@
 							/>
 						</div>
 						<div class="grid gap-1.5">
-							<label for="add-role" class="text-[13px] font-medium">Role</label>
-							<NativeSelect id="add-role" bind:value={role} options={ROLE_OPTIONS} />
+							<Label for="add-role">Role</Label>
+							{@render roles('add-role', role, (r) => (role = r))}
 						</div>
 					</div>
-					<p class="text-xs text-muted-foreground">{ROLE_HINT}</p>
+					<p class="text-small text-muted-foreground">{ROLE_HINT}</p>
 					<FormError error={addError} />
 					{#if unknown}
-						<Callout>
-							<p>Nobody with that email has signed in to Nest yet.</p>
-							<p class="mt-1 text-muted-foreground">
-								Send {unknown} an invitation instead: they join as {title(role)} when they sign in with
-								that address.
+						<div class="grid gap-2 text-body" role="status">
+							<p>
+								Nobody with that email has signed in to Nest yet.
+								<span class="text-muted-foreground">
+									Send {unknown} an invitation instead: they join as {title(role)} when they sign in with
+									that address.
+								</span>
 							</p>
-							<div class="mt-2">
-								<Button size="sm" type="button" pending={adding} onclick={inviteInstead}
-									>Send an invitation instead</Button
-								>
+							<div>
+								<Button size="sm" pending={adding} onclick={inviteInstead}>
+									Send an invitation instead
+								</Button>
 							</div>
-						</Callout>
+						</div>
 					{/if}
 					{#if issued}
 						<ShownOnce
@@ -256,29 +268,25 @@
 						/>
 					{/if}
 					<div>
-						<Button type="submit" pending={adding && !unknown}>Add member</Button>
+						<Button type="submit" variant="primary" pending={adding && !unknown}>Add member</Button>
 					</div>
 				</form>
-				<p class="mt-3 text-[13px] text-muted-foreground">
+				<p class="mt-3 text-body text-muted-foreground">
 					To invite several people or share a link, use
 					<a
 						href={resolve('/projects/[id]/invitations', { id: data.id })}
-						class="text-link underline-offset-3 hover:underline">Invitations</a
+						class="text-link underline-offset-4 hover:underline">Invitations</a
 					>.
 				</p>
 			</Section>
 		{:else}
-			<p class="mt-6 text-[13px] text-muted-foreground">
+			<p class="mt-6 text-body text-muted-foreground">
 				Only the Project’s Owner and Admins can manage its members and invitations.
 			</p>
 		{/if}
 
 		{#if project.role && project.role !== 'owner'}
-			<Section
-				title="Leave this Project"
-				lead="You lose access to the Project and can rejoin only with a new invitation."
-				id="leave-h"
-			>
+			<Section title="Leave this Project" id="leave-h">
 				<Button variant="destructive" onclick={() => (leaveOpen = true)}>Leave Project</Button>
 			</Section>
 		{/if}
@@ -297,9 +305,9 @@
 			)}
 	>
 		<div class="grid gap-1.5">
-			<label for="new-role" class="text-[13px] font-medium">Role</label>
-			<NativeSelect id="new-role" bind:value={newRole} options={ROLE_OPTIONS} />
-			<p class="text-xs text-muted-foreground">{ROLE_HINT}</p>
+			<Label for="new-role">Role</Label>
+			{@render roles('new-role', newRole, (r) => (newRole = r))}
+			<p class="text-small text-muted-foreground">{ROLE_HINT}</p>
 		</div>
 	</ActionDialog>
 
@@ -309,8 +317,9 @@
 		description="{target
 			? nameOf(target)
 			: 'They'} lose access to {project.name} at once, including running work in it. You can invite them again later."
-		confirm="Remove member"
-		run={() =>
+		confirmLabel="Remove member"
+		danger
+		onconfirm={() =>
 			change(() => post(`${path}/members/${q(target!.user_id)}/remove`), 'Member removed.')}
 	/>
 
@@ -318,7 +327,8 @@
 		bind:open={leaveOpen}
 		title="Leave {project.name}?"
 		description="You’ll lose access to it, including running work in it."
-		confirm="Leave Project"
-		run={leave}
+		confirmLabel="Leave Project"
+		danger
+		onconfirm={leave}
 	/>
 {/if}
