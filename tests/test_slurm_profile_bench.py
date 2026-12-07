@@ -273,10 +273,11 @@ def test_baseline_srun_matches_worker_script():
     plan = plan_for()
     baseline = bench.srun_argv(plan, plan["variants"][0])
     worker = (ROOT / "scripts" / "worker.sbatch").read_text()
-    # The rank launch, not the optional F05 interconnect preflight that may run first.
-    call = re.search(r"^\s*srun (--kill-on-bad-exit.*?)\bbash -c", worker, re.DOTALL | re.MULTILINE)
-    assert call is not None
-    worker_flags = sorted(re.findall(r"(--[a-z-]+)", call.group(1)))
+    # The rank launch, not another srun (such as the per-node interconnect preflight).
+    calls = re.findall(r"^\s*srun (.*?)\bbash -c (.*?)$", worker, re.DOTALL | re.MULTILINE)
+    launches = [flags for flags, command in calls if "run_rank" in command]
+    assert len(launches) == 1
+    worker_flags = sorted(re.findall(r"(--[a-z-]+)", launches[0]))
     assert sorted(word.split("=")[0] for word in baseline[1:]) == worker_flags
 
 
