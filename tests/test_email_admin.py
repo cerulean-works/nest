@@ -16,7 +16,7 @@ from typing import Any, ClassVar
 
 from admin_fixture import owned_project
 from fake_smtp import FakeSMTPServer
-from test_console import OPS, _BrowserBase, _ConsoleBase
+from test_console import HOME, OPS, _BrowserBase, _ConsoleBase
 from test_email import CERTS, PASSWORD, email_config
 
 from nest.authz.email_test import TEST_EMAIL_LIMITS, TestEmailLimits
@@ -660,7 +660,7 @@ class _EmailBrowserBase(_EmailBase, _BrowserBase):
         me = self.sign_in()
         self.identities.grant_platform_role(me, **OPS)
         self.page.reload()
-        self.page.get_by_role("heading", name="Home", level=1).wait_for()
+        self.page.get_by_role("heading", name=HOME, level=1).wait_for()
         self.nav.get_by_role("link", name="Email").click()
         self.page.get_by_role("heading", name="Email", level=1).wait_for()
         return me
@@ -686,11 +686,13 @@ class EmailTestBrowserTests(_EmailBrowserBase):
         # The same address again, on purpose: a second message.
         page.get_by_role("button", name="Send test email").click()
         # The first notice can still be showing: wait for the second message itself.
-        page.wait_for_function("() => document.querySelectorAll('table tbody tr').length === 2")
+        page.wait_for_function(
+            "() => document.querySelectorAll('[role=table] [data-keyrow]').length === 2"
+        )
         self.deliver()
         page.wait_for_function(
-            "() => document.querySelectorAll('table tbody tr').length === 2"
-            " && [...document.querySelectorAll('table tbody tr')]"
+            "() => document.querySelectorAll('[role=table] [data-keyrow]').length === 2"
+            " && [...document.querySelectorAll('[role=table] [data-keyrow]')]"
             ".every(r => r.textContent.includes('Accepted by SMTP'))",
             timeout=15_000,
         )

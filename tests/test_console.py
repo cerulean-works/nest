@@ -188,17 +188,15 @@ class ConsoleHTTPTests(_ConsoleBase):
         self.assertNotIn("unsafe-inline", CONSOLE_CSP)
         self.assertNotIn("unsafe-eval", CONSOLE_CSP)
         # The fixed style attributes in the app's templates, each allowed by its hash:
-        # SvelteKit's visually hidden route announcer, and the `display: contents` wrapper of
-        # the command menu's items (bits-ui). The app's other styles use the CSSOM.
+        # SvelteKit's visually hidden route announcer. The app's other styles use the CSSOM.
         script = "".join(
             f.read_text()
             for f in ASSETS.joinpath("app", "_app", "immutable").iterdir()
             if f.name.endswith(".js")
         )
         styles = sorted(set(re.findall(r'style="([^"]*)"', script)))
-        self.assertEqual(len(styles), 2, styles)
-        self.assertEqual(styles[0], "display: contents;")
-        self.assertTrue(styles[1].startswith("position: absolute;"), styles)
+        self.assertEqual(len(styles), 1, styles)
+        self.assertTrue(styles[0].startswith("position: absolute;"), styles)
         for style in styles:
             attr = base64.b64encode(hashlib.sha256(style.encode()).digest()).decode()
             self.assertIn(f"'sha256-{attr}'", CONSOLE_CSP)
@@ -574,6 +572,9 @@ class ConsoleHTTPTests(_ConsoleBase):
 
 
 OPS: dict[str, Any] = {"operator": "console-tests", "reason": "Console admin tests"}
+
+HOME = re.compile("^Welcome")
+"""Home's title: its greeting (the sidebar already says which page this is)."""
 WHO = Principal(uuid.uuid4(), "browser")
 """Any caller: the Provider authority decides per Project, not per User."""
 
@@ -643,7 +644,20 @@ class _BrowserBase(_ConsoleBase):
 
     def note(self, text: str):
         """Waits for the message the Console shows after a change."""
-        self.page.get_by_role("status").get_by_text(text).first.wait_for()
+        self.page.locator("[data-sonner-toast]").get_by_text(text).first.wait_for()
+
+    def pick(self, select, value: str):
+        """Chooses the option with `value` in one of the Console's select menus."""
+        select.click()
+        self.page.locator(f'[role="option"][data-value="{value}"]').click()
+
+    def picked(self, select) -> str | None:
+        """The value chosen in a select menu, read from its open list."""
+        select.click()
+        chosen = self.page.locator('[role="option"][aria-selected="true"]')
+        value = chosen.get_attribute("data-value") if chosen.count() else None
+        self.page.keyboard.press("Escape")
+        return value
 
     def dialog(self):
         dialog = self.page.get_by_role("alertdialog").or_(self.page.get_by_role("dialog"))
@@ -674,7 +688,7 @@ class _BrowserBase(_ConsoleBase):
         self.page.get_by_role("heading", name="Sign in to Nest").wait_for()
         self.page.get_by_role("link", name="Continue with Google").click()
         self.page.wait_for_url(self.base + "/console")
-        self.page.get_by_role("heading", name="Home", level=1).wait_for()
+        self.page.get_by_role("heading", name=HOME, level=1).wait_for()
         email = (account or self.fake.account).email
         row = self.conn.execute(
             "SELECT user_id FROM user_identities WHERE email = %s", (email,)
@@ -773,7 +787,7 @@ class ShellBrowserTests(_BrowserBase):
         self.page.get_by_role("menuitemradio", name="Dark").click()
         self.assertIn("dark", root.get_attribute("class") or "")
         self.page.reload()
-        self.page.get_by_role("heading", name="Home", level=1).wait_for()
+        self.page.get_by_role("heading", name=HOME, level=1).wait_for()
         self.assertEqual(root.get_attribute("data-theme"), "dark")
         self.assertIn("dark", root.get_attribute("class") or "")
         # `[` hides the sidebar, and focus lands on the button that shows it again.
@@ -781,7 +795,7 @@ class ShellBrowserTests(_BrowserBase):
         self.page.get_by_role("button", name="Show sidebar").first.wait_for()
         self.assertEqual(self.nav.count(), 0)
         self.page.reload()
-        self.page.get_by_role("heading", name="Home", level=1).wait_for()
+        self.page.get_by_role("heading", name=HOME, level=1).wait_for()
         self.assertEqual(self.nav.count(), 0)
         self.page.get_by_role("button", name="Show sidebar").first.click()
         self.nav.wait_for()
@@ -796,10 +810,10 @@ class ShellBrowserTests(_BrowserBase):
         self.page.get_by_role("heading", name="Project not available", level=1).wait_for()
         # Only once: a later visit to /console is Home.
         self.page.goto(f"{self.base}/console")
-        self.page.get_by_role("heading", name="Home", level=1).wait_for()
+        self.page.get_by_role("heading", name=HOME, level=1).wait_for()
         # The old Console's address lands on the Console.
         self.page.goto(f"{self.base}/console/legacy#/overview")
-        self.page.get_by_role("heading", name="Home", level=1).wait_for()
+        self.page.get_by_role("heading", name=HOME, level=1).wait_for()
         self.assert_clean()
 
     def test_a_failing_refresh_is_not_a_sign_out(self):
@@ -813,7 +827,7 @@ class ShellBrowserTests(_BrowserBase):
         self.page.unroute("**/auth/session")
         self.page.unroute("**/auth/session/refresh")
         self.page.get_by_role("button", name="Try again").click()
-        self.page.get_by_role("heading", name="Home", level=1).wait_for()
+        self.page.get_by_role("heading", name=HOME, level=1).wait_for()
 
     def test_a_failed_sign_out_says_so(self):
         self.sign_in()
@@ -840,11 +854,11 @@ class ShellBrowserTests(_BrowserBase):
             p = owned_project(self.service, owner, name)
             self.service.add_member(browser(owner), p.id, me, "member")
         self.page.reload()
-        self.page.get_by_role("heading", name="Home", level=1).wait_for()
+        self.page.get_by_role("heading", name=HOME, level=1).wait_for()
         # Cmd+K (Ctrl+K here) opens the command menu from anywhere; Enter opens the match.
-        self.page.keyboard.press("Control+k")
+        self.page.keyboard.press("ControlOrMeta+k")
         menu = self.page.get_by_role("dialog")
-        menu.get_by_role("heading", name="Command menu").wait_for()
+        menu.get_by_role("heading", name="Command palette").wait_for()
         menu.get_by_role("combobox").fill("invitations")
         self.page.keyboard.press("Enter")
         self.page.get_by_role("heading", name="Invitations", level=1).wait_for()
@@ -859,7 +873,7 @@ class ShellBrowserTests(_BrowserBase):
         table = self.page.get_by_role("table", name="Projects you’re a member of")
         self.page.keyboard.press("j")
         self.page.keyboard.press("j")
-        self.assertEqual(table.locator("[data-cursor]").inner_text().split("\t")[0], "beta")
+        self.assertEqual(table.locator("[data-cursor]").inner_text().split("\n")[0], "beta")
         self.page.keyboard.press("k")
         self.page.keyboard.press("Enter")
         self.page.get_by_role("heading", name="Members", level=1).wait_for()
@@ -939,7 +953,7 @@ class ConsoleBrowserTests(_BrowserBase):
         self.page.reload()
         self.nav.get_by_role("link", name="shared", exact=True).click()
         self.page.get_by_role("heading", name="Members", level=1).wait_for()
-        self.page.get_by_role("heading", name="Members (5)").wait_for()
+        self.page.get_by_label("5 members").wait_for()
         # Members are shown by name, never by ID.
         main = self.page.locator("#main")
         main.get_by_text("Test Researcher").wait_for()
@@ -953,10 +967,10 @@ class ConsoleBrowserTests(_BrowserBase):
         email = self.page.get_by_label("Email", exact=True)
         self.assertEqual(email.get_attribute("placeholder"), "ada@example.org")
         email.fill("Newcomer@Example.org")
-        self.page.get_by_label("Role", exact=True).select_option("member")
+        self.pick(self.page.get_by_label("Role", exact=True), "member")
         self.page.get_by_role("button", name="Add member").click()
         self.note("Newcomer@Example.org added.")
-        self.page.get_by_role("heading", name="Members (6)").wait_for()
+        self.page.get_by_label("6 members").wait_for()
         self.assertEqual(self.role(pid, newcomer), "member")
         # Adding them again reports the server's refusal and keeps the address.
         email.fill("newcomer@example.org")
@@ -981,12 +995,12 @@ class ConsoleBrowserTests(_BrowserBase):
         # Change their role in a dialog, then remove them after confirming.
         self.page.get_by_role("button", name="Change role of newcomer").click()
         dialog = self.dialog()
-        dialog.get_by_label("Role", exact=True).select_option("viewer")
+        self.pick(dialog.get_by_label("Role", exact=True), "viewer")
         dialog.get_by_role("button", name="Change role").click()
         self.note("newcomer is now Viewer.")
         self.assertEqual(self.role(pid, newcomer), "viewer")
         # The Owner's row has no controls, for an Admin.
-        owner_row = main.locator("tr", has=self.page.get_by_text("owner", exact=True))
+        owner_row = main.get_by_role("row").filter(has=self.page.get_by_text("owner", exact=True))
         self.assertEqual(owner_row.get_by_role("button").count(), 0)
         # Cancelling the confirmation changes nothing.
         self.page.get_by_role("button", name="Remove newcomer").click()
@@ -1079,7 +1093,7 @@ class ConsoleBrowserTests(_BrowserBase):
         self.page.get_by_role("button", name="Decline invitation to beta").click()
         self.assertIn("won’t join beta", self.confirm("Decline"))
         self.note("Invitation declined.")
-        self.page.get_by_text("No pending invitations for your verified email address.").wait_for()
+        self.page.get_by_text("No pending invitations for your verified email address").wait_for()
         self.assertEqual(self.nav.get_by_role("link", name="beta", exact=True).count(), 0)
         self.assert_clean()
 
@@ -1171,18 +1185,18 @@ class ConsoleBrowserTests(_BrowserBase):
             self.service.add_member(browser(owner), p.id, me, "viewer" if n % 2 else "member")
         self.go("/projects", "Projects")
         table = self.page.get_by_role("table", name="Projects you’re a member of")
-        rows = table.locator("tbody tr")
+        rows = table.locator("[data-keyrow]")
         self.assertEqual(rows.count(), 20)
         self.page.get_by_text("20 of 20 shown").wait_for()
         search = self.page.get_by_label("Search projects")
         search.fill("course 1")
         self.assertEqual(rows.count(), 10)
         self.assertTrue(search.evaluate("e => e === document.activeElement"))
-        self.page.get_by_label("Role", exact=True).select_option("member")
+        self.pick(self.page.get_by_label("Role", exact=True), "member")
         self.assertEqual(rows.count(), 5)
         self.page.get_by_text("5 of 20 shown").wait_for()
         search.fill("nothing like it")
-        self.page.get_by_text("No Project matches.").wait_for()
+        self.page.get_by_text("No Project matches").wait_for()
         self.assert_clean()
 
     def test_layout_fits_a_phone_and_works_from_the_keyboard(self):
@@ -1291,10 +1305,10 @@ class _AdminBrowserBase(_EligibilityBrowserBase):
         return self.page.locator("section", has=self.page.get_by_role("heading", name=title))
 
     def effect(self, provider: str) -> str:
-        row = self.page.get_by_role("table", name="Provider approvals").locator(
-            "tr", has=self.page.get_by_text(provider, exact=True)
+        row = self.page.get_by_role("table", name="Provider approvals").get_by_role(
+            "row", name=re.compile(f"^{provider} ")
         )
-        return row.locator("td").nth(2).inner_text()
+        return row.get_by_role("cell").nth(2).inner_text()
 
     def act(self, button, *, reason: str, submit: str):
         """Opens a change's dialog, gives its reason and submits it."""
@@ -1331,7 +1345,7 @@ class ConsoleAdminDatabaseModeTests(_AdminBrowserBase):
         # Every change asks for its reason, prefilled and editable; an empty one is refused.
         self.page.get_by_role("button", name="Grant a Platform").click()
         dialog = self.dialog()
-        self.assertEqual(dialog.get_by_label("Platform").input_value(), "nano")
+        self.assertEqual(self.picked(dialog.get_by_label("Platform")), "nano")
         self.assertEqual(
             dialog.get_by_label("Reason", exact=True).input_value(), "Grant Nano to lab"
         )
@@ -1347,8 +1361,7 @@ class ConsoleAdminDatabaseModeTests(_AdminBrowserBase):
         self.page.get_by_role("button", name="Link an account").click()
         dialog = self.dialog()
         account = dialog.get_by_label("Slurm account")
-        self.page.wait_for_function("() => document.querySelector('#link-account option') !== null")
-        self.assertEqual(account.input_value(), "lab-acct")
+        self.assertEqual(self.picked(account), "lab-acct")
         self.assertTrue(dialog.get_by_role("checkbox").is_checked())
         dialog.get_by_label("Reason", exact=True).fill("account for lab")
         dialog.get_by_role("button", name="Link account").click()
@@ -1368,14 +1381,14 @@ class ConsoleAdminDatabaseModeTests(_AdminBrowserBase):
         self.assertEqual(self.effect("nano"), "In effect")
         self.assertTrue(authority.permits(WHO, pid, Action.RUN_SUBMIT, "nano"))
         # Members and recent changes, by name.
-        self.section("Members (1)").get_by_role("link", name="future owner").wait_for()
+        self.section("Members").get_by_role("link", name="future owner").wait_for()
         self.section("Recent changes").get_by_text("platform for lab").wait_for()
 
         # The list says the same: ready to run, found by part of its name.
         self.nav.get_by_role("link", name="All projects").click()
         self.page.get_by_label("Find a project").fill("la")
         listed = self.page.get_by_role("table", name="Projects matching la")
-        listed.locator("tr", has=self.page.get_by_role("link", name="lab")).get_by_text(
+        listed.get_by_role("row").filter(has=self.page.get_by_role("link", name="lab")).get_by_text(
             "Ready to run"
         ).wait_for()
         listed.get_by_role("link", name="lab").click()
@@ -1433,9 +1446,9 @@ class ConsoleAdminDatabaseModeTests(_AdminBrowserBase):
         )
         self.page.get_by_text("ada@example.org").wait_for()
         theirs = self.page.get_by_role("table", name="Their Projects")
-        theirs.locator("tr", has=self.page.get_by_role("link", name="engines")).get_by_text(
-            "Admin"
-        ).wait_for()
+        theirs.get_by_role("row").filter(
+            has=self.page.get_by_role("link", name="engines")
+        ).get_by_text("Admin").wait_for()
         self.assert_clean()
 
     def test_revocation_seen_while_paging_the_directory_drops_administration(self):
@@ -1742,10 +1755,17 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
 
     def offered(self) -> list[str | None]:
         """The names of the copyable command blocks the Connect page shows now."""
-        return [c.get_attribute("aria-label") for c in self.page.locator("#main pre").all()]
+        blocks = self.page.locator("#main [data-slot=copy-block] button").all()
+        return [(b.get_attribute("aria-label") or "").removeprefix("Copy: ") for b in blocks]
+
+    def block(self, name: str):
+        """A command block, found by its copy button's name."""
+        return self.page.locator(
+            f'#main [data-slot=copy-block]:has(button[aria-label="Copy: {name}"]) pre'
+        )
 
     def command(self, name: str) -> str:
-        return self.page.locator(f'#main pre[aria-label="{name}"]').inner_text()
+        return self.block(name).inner_text()
 
     def copy(self, name: str) -> str:
         """Copies a command block with its button; returns what reached the clipboard."""
@@ -1763,7 +1783,7 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         return self.page.get_by_label("Project", exact=True)
 
     def choose(self, pid):
-        self.picker.select_option(str(pid))
+        self.pick(self.picker, str(pid))
 
     def assert_runnable_for(self, pid):
         self.page.get_by_text("can run on this Controller.").wait_for()
@@ -1796,8 +1816,10 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         self.make_ready(ready.id)
         self.open_connect()
         # The only Project that can run is chosen first; duplicates are told apart.
-        self.assertEqual(self.picker.input_value(), str(ready.id))
-        labels = self.picker.locator("option").all_inner_texts()
+        self.assertEqual(self.picked(self.picker), str(ready.id))
+        self.picker.click()
+        labels = self.page.get_by_role("option").all_inner_texts()
+        self.page.keyboard.press("Escape")
         self.assertIn(f"Shared lab ({str(ready.id)[:8]}) · can run here", labels)
         self.assertIn(f"Shared lab ({str(twin.id)[:8]}) · can’t run yet", labels)
         # Names are text, never markup.
@@ -1822,7 +1844,7 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         self.choose(hostile.id)
         self.page.get_by_text("Your role can’t run work").wait_for()
         self.page.get_by_text("isn’t approved for this Controller’s Provider").wait_for()
-        self.assertEqual(self.page.locator('#main pre[aria-label="Choose the Project"]').count(), 0)
+        self.assertEqual(self.block("Choose the Project").count(), 0)
         commands = self.page.locator("#main pre").all_inner_texts()
         self.assertFalse(any("rm -rf" in c or "onerror" in c for c in commands))
         self.page.screenshot(path=os.path.join(_evidence(), "console-connect.png"), full_page=True)
@@ -1839,7 +1861,7 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         # Opening a Project makes it Connect's first choice, in this browser only, by ID.
         self.go(f"/projects/{second.id}", "Members")
         self.open_connect()
-        self.assertEqual(self.picker.input_value(), str(second.id))
+        self.assertEqual(self.picked(self.picker), str(second.id))
         stored = dict(self.page.evaluate("Object.entries(localStorage)"))
         self.assertEqual(stored[f"nest.console.project.{me}"], str(second.id))
         self.assertEqual(set(stored), {f"nest.console.project.{me}", f"nest.console.recent.{me}"})
@@ -1851,7 +1873,7 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         # Removed from the remembered Project: the first that can run is chosen instead.
         self.service.remove_member(browser(owner), second.id, me)
         self.open_connect()
-        self.assertEqual(self.picker.input_value(), str(first.id))
+        self.assertEqual(self.picked(self.picker), str(first.id))
         self.assert_runnable_for(first.id)
         self.assert_clean()
 
@@ -1954,7 +1976,7 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         self.page.get_by_text("beta can’t run on this Controller yet.").wait_for()
         self.assert_not_runnable("The commands to choose and run appear here once")
         # The page keeps the Project the user chose; it never switches to A by itself.
-        self.assertEqual(self.picker.input_value(), str(b.id))
+        self.assertEqual(self.picked(self.picker), str(b.id))
         self.choose(a.id)
         self.assert_runnable_for(a.id)
         self.assert_clean()
@@ -2108,7 +2130,7 @@ class ConsoleProjectCreationTests(_AdminBrowserBase):
         self.page.get_by_role("heading", name="Projects", level=1).wait_for()
 
         # The command menu opens the same page.
-        self.page.keyboard.press("Control+k")
+        self.page.keyboard.press("ControlOrMeta+k")
         menu = self.page.get_by_role("dialog")
         menu.get_by_role("combobox").fill("new project")
         self.page.keyboard.press("Enter")
@@ -2197,7 +2219,7 @@ class ConsoleProjectCreationTests(_AdminBrowserBase):
         self.go("/projects", "Projects")
         self.page.get_by_text("Ask a platform administrator to create one for you").wait_for()
         self.assertEqual(self.page.get_by_role("link", name="New project").count(), 0)
-        self.page.keyboard.press("Control+k")
+        self.page.keyboard.press("ControlOrMeta+k")
         menu = self.page.get_by_role("dialog")
         menu.get_by_role("combobox").fill("project")
         menu.get_by_role("option", name=re.compile("Your projects")).wait_for()
