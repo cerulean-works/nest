@@ -244,7 +244,8 @@ class LogTests(_LogBase):
                 self.db, self.backend, self.profile, self.platform_id, audit=self.audit
             )
         )
-        status = self.stub.SubmitExecution(
+        # A distributed call goes only through SubmitDistributed (#171).
+        status = self.stub.SubmitDistributed(
             execution_pb2.ExecuteRequest(payload=payload(rank), gpu=1, nodes=2),
             timeout=30,
             metadata=self.metadata(x_nest_idempotency_key=uuid.uuid4().hex),
