@@ -35,7 +35,9 @@ from concurrent import futures
 from datetime import datetime
 
 from ._logging import get_logger
+from .admission import REMOTE_APPLICATION_ERROR
 from .db.executions import FINAL_ATTEMPT_STATUSES, Attempt, Execution
+from .outcome import RAISED, RETURNED, WORKER_PROTOCOL
 from .proto import execution_pb2
 
 logger = get_logger("nest.detached")
@@ -46,6 +48,7 @@ __all__ = [
     "STATES",
     "DetachedRunner",
     "execution_status",
+    "remote_outcome",
 ]
 
 STATES = ("PREPARING", "QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED", "UNKNOWN")
@@ -74,8 +77,30 @@ def _timestamp(value: datetime | None) -> str:
     return value.isoformat() if value is not None else ""
 
 
+def remote_outcome(attempt: Attempt | None) -> str:
+    """
+    `returned` or `raised` as the attempt's records show the worker's outcome
+    record, or `""` when they do not: not final yet, failed outside the function,
+    or a success of a legacy worker (protocol 1 or unpinned), which wrote no record.
+    """
+    if attempt is None:
+        return ""
+    if attempt.status == "failed" and attempt.error_kind == REMOTE_APPLICATION_ERROR:
+        return RAISED
+    if (
+        attempt.status == "succeeded"
+        and attempt.worker_protocol is not None
+        and attempt.worker_protocol >= WORKER_PROTOCOL
+    ):
+        return RETURNED
+    return ""
+
+
 def execution_status(
-    execution: Execution, attempt: Attempt | None, evidence: str
+    execution: Execution,
+    attempt: Attempt | None,
+    evidence: str,
+    exit_code: tuple[int, int] | None = None,
 ) -> execution_pb2.ExecutionStatus:
     """
     The client's view of an execution and its latest attempt. See the module table.
@@ -84,6 +109,9 @@ def execution_status(
         execution ([`db.executions.Execution`]): The execution.
         attempt ([`db.executions.Attempt`] or `None`): Its latest attempt.
         evidence (`str`): One of [`detached.EVIDENCE`].
+        exit_code (`tuple[int, int]`, *optional*): The job's `(exit status,
+            signal)` as Slurm accounting reported it for the final attempt (see
+            [`backends.slurm.parse_exit_code`]); `None` leaves it unknown.
     """
     if evidence not in EVIDENCE:
         raise ValueError(f"Unknown evidence {evidence!r}")
@@ -120,6 +148,10 @@ def execution_status(
         terminal=attempt.status in FINAL_ATTEMPT_STATUSES,
         created_at=_timestamp(execution.created_at),
         updated_at=_timestamp(attempt.updated_at),
+        exit_code_known=exit_code is not None,
+        exit_code=exit_code[0] if exit_code is not None else 0,
+        exit_signal=exit_code[1] if exit_code is not None else 0,
+        outcome=remote_outcome(attempt),
     )
 
 

@@ -852,6 +852,30 @@ class EnvoyGatewayTests(_Base):
         ]
         self.assertEqual(admit.details.get("client_address"), CLIENT)
 
+    def test_the_distributed_rpcs_are_routed_to_the_controller(self):
+        """Not 404/UNIMPLEMENTED at the gateway: the Controller itself answers them."""
+        stub = self.gateway_stub()
+        request = execution_pb2.ExecuteRequest(payload=b"x", nodes=2)
+        for name, call in (
+            ("ExecuteDistributed", stub.ExecuteDistributed),
+            ("SubmitDistributed", stub.SubmitDistributed),
+        ):
+            with self.subTest(name), self.assertRaises(grpc.RpcError) as caught:
+                call(request, timeout=30)
+            error = cast(grpc.Call, caught.exception)
+            self.assertEqual(error.code(), grpc.StatusCode.UNAUTHENTICATED)
+            self.assertIn("nest login", error.details() or "")
+        # The capability check needs a session through the gateway too.
+        with self.assertRaises(grpc.RpcError) as caught:
+            stub.GetCapabilities(execution_pb2.CapabilitiesRequest(), timeout=30)
+        self.assertEqual(cast(grpc.Call, caught.exception).code(), grpc.StatusCode.UNAUTHENTICATED)
+        self.access_log(
+            "/nest.ExecutionService/ExecuteDistributed",
+            "/nest.ExecutionService/SubmitDistributed",
+            "/nest.ExecutionService/GetCapabilities",
+        )
+        self.assertEqual(self.sbatch_calls(), [])
+
     def test_unauthenticated_and_unknown_paths_are_refused_before_anything_runs(self):
         with self.assertRaises(grpc.RpcError) as caught:
             self.gateway_stub().ListEligibleProjects(
