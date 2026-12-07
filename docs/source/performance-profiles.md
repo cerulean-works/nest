@@ -16,7 +16,10 @@ profile data, and the operator runbook for an approved benchmark run.
 
 ## What Nest launches today
 
-Audited on `dev` at `d12654e` (multinode, #157, merged).
+Audited on `dev` at `d12654e` (multinode, #157, merged) and rechecked after merging
+`dev` with the F05 interconnect preflight (#159): when enabled, the preflight runs one
+probe task per node with its own `srun` before the ranks start; the rank launch below is
+unchanged, and the benchmark does not include the preflight step.
 
 | Setting | Single-process call | Distributed call (`nodes=`) | Source |
 | --- | --- | --- | --- |
@@ -247,9 +250,14 @@ Main or Release capacity without that approval.
 4. **Submit, only after approval**, from the plan directory, one `sbatch job-N.sbatch`
    per approved job. Record every job ID. Poll with bounded intervals (`squeue`,
    `sacct`); do not resubmit a job whose submission status is unknown.
-5. **Verify the allocation** from `results/<job>/job.txt` (`AllocTRES`, nodes) and
-   the probe records: CPU masks, GPU visibility (all node GPUs per rank), rank
-   layout and memory locality.
+5. **Verify the allocation.** The report's `allocations` copies each job's
+   `AllocTRES`, node list and state from `results/<job>/job.txt` as captured when
+   the job started; reconcile every job's terminal state separately with `sacct`.
+   The layout checks refuse a step whose ranks ran on the wrong number of hosts,
+   whose global ranks are not `node_rank × tasks_per_node + local_rank`, or whose
+   ranks on one host see different or repeated GPU lists. Review CPU masks and
+   memory locality in the probe records. NCCL transport from a single-node plan is
+   labelled as no evidence of inter-node transport.
 6. **Report.**
 
    ```bash

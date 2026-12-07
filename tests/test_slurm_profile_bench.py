@@ -273,7 +273,8 @@ def test_baseline_srun_matches_worker_script():
     plan = plan_for()
     baseline = bench.srun_argv(plan, plan["variants"][0])
     worker = (ROOT / "scripts" / "worker.sbatch").read_text()
-    call = re.search(r"^\s*srun (.*?)\bbash -c", worker, re.DOTALL | re.MULTILINE)
+    # The rank launch, not the optional F05 interconnect preflight that may run first.
+    call = re.search(r"^\s*srun (--kill-on-bad-exit.*?)\bbash -c", worker, re.DOTALL | re.MULTILINE)
     assert call is not None
     worker_flags = sorted(re.findall(r"(--[a-z-]+)", call.group(1)))
     assert sorted(word.split("=")[0] for word in baseline[1:]) == worker_flags
@@ -814,3 +815,97 @@ def test_profiles_default_only_options_of_the_166_namespace():
     with pytest.raises(bench.BenchError, match="unknown field"):
         bench.validate_profile(profile)
     assert set(bench.PROFILE_STEP_OPTIONS) < set(bench.STEP_OPTIONS)
+
+
+def layout_records(*layouts):
+    return [{"layout": dict(layout)} for layout in layouts]
+
+
+def two_node_plan():
+    value = matrix(
+        variants=[{"name": "native", "srun": {}}], workloads=[{"name": "probe"}], jobs=1, rounds=1
+    )
+    value["allocation"].update(nodes=2, gpus_per_node=2, memory="400G", time="00:30:00")
+    value["budget"] = {"max_jobs": 1, "max_gpu_hours": 2}
+    return plan_for(value)
+
+
+def rank(host, node, local, global_rank, gpus=("0", "1")):
+    return {
+        "hostname": host,
+        "node_rank": node,
+        "local_rank": local,
+        "rank": global_rank,
+        "visible_gpus": list(gpus),
+        "cpus": [global_rank],
+    }
+
+
+def test_layout_checks_rank_to_node_mapping():
+    plan = two_node_plan()
+    variant = plan["variants"][0]
+    block = layout_records(
+        rank("a", 0, 0, 0), rank("a", 0, 1, 1), rank("b", 1, 0, 2), rank("b", 1, 1, 3)
+    )
+    assert bench.check_layout(plan, variant, block) == ([], [])
+    # Node-level cyclic: rank 1 on the second node breaks contiguity.
+    cyclic = layout_records(
+        rank("a", 0, 0, 0), rank("b", 1, 0, 1), rank("a", 0, 1, 2), rank("b", 1, 1, 3)
+    )
+    violations, _ = bench.check_layout(plan, variant, cyclic)
+    assert any("not node_rank x tasks_per_node" in v for v in violations)
+    shared = layout_records(
+        rank("a", 0, 0, 0), rank("a", 0, 1, 1), rank("b", 0, 0, 2), rank("b", 0, 1, 3)
+    )
+    violations, _ = bench.check_layout(plan, variant, shared)
+    assert any("share node rank 0" in v for v in violations)
+    one_host = layout_records(
+        rank("a", 0, 0, 0), rank("a", 0, 1, 1), rank("a", 1, 0, 2), rank("a", 1, 1, 3)
+    )
+    violations, _ = bench.check_layout(plan, variant, one_host)
+    assert any("1 host(s), expected 2" in v for v in violations)
+
+
+def test_layout_checks_gpu_lists_per_host():
+    plan = two_node_plan()
+    variant = plan["variants"][0]
+    differ = layout_records(
+        rank("a", 0, 0, 0),
+        rank("a", 0, 1, 1, gpus=("1", "0")),
+        rank("b", 1, 0, 2),
+        rank("b", 1, 1, 3),
+    )
+    violations, _ = bench.check_layout(plan, variant, differ)
+    assert any("different GPU lists" in v for v in violations)
+    repeated = layout_records(
+        rank("a", 0, 0, 0, gpus=("0", "0")),
+        rank("a", 0, 1, 1, gpus=("0", "0")),
+        rank("b", 1, 0, 2),
+        rank("b", 1, 1, 3),
+    )
+    violations, _ = bench.check_layout(plan, variant, repeated)
+    assert any("repeats a device" in v for v in violations)
+
+
+def test_report_labels_single_node_transport_and_records_allocations(tmp_path):
+    plan = two_rank_plan()
+    for variant in ("native", "faster", "slower", "noisy", "broken"):
+        write_records(plan, tmp_path, variant, 100.0)
+    (tmp_path / "nccl").mkdir()
+    (tmp_path / "nccl" / "native.nccl-allreduce.0.h.1.log").write_text(
+        "NCCL INFO Channel 00/0 : 0[0] -> 1[1] via P2P/CUMEM/read\n"
+    )
+    (tmp_path / "7").mkdir()
+    (tmp_path / "7" / "job.txt").write_text(
+        "JobId=7 JobState=RUNNING NodeList=hgpn01 AllocTRES=cpu=24,mem=400G,gres/gpu=2\n"
+    )
+    report = bench.build_report(plan, tmp_path)
+    assert "single-node" in report["variants"]["native"]["nccl_transport"]["scope"]
+    assert report["allocations"] == {
+        "7": {
+            "state_at_start": "RUNNING",
+            "alloc_tres": "cpu=24,mem=400G,gres/gpu=2",
+            "nodes": "hgpn01",
+        }
+    }
+    assert "sacct" in report["caveat"]

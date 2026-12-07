@@ -1207,11 +1207,38 @@ def check_layout(plan: dict, variant: dict, records: list) -> tuple[list, list]:
     by_host: dict[str, list] = {}
     for record in records:
         by_host.setdefault(record["layout"]["hostname"], []).append(record["layout"])
+    if len(by_host) != allocation["nodes"]:
+        findings.append(f"ranks ran on {len(by_host)} host(s), expected {allocation['nodes']}")
+    node_ranks: dict[Any, str] = {}
     for host, layouts in sorted(by_host.items()):
         local = sorted(layout["local_rank"] for layout in layouts)
         if local != list(range(allocation["tasks_per_node"])):
             findings.append(f"{host}: local ranks {local}")
+        # Node-level block distribution: one node rank per host, global ranks contiguous.
+        hosts_node = {layout.get("node_rank") for layout in layouts}
+        if len(hosts_node) != 1:
+            findings.append(f"{host}: node ranks {sorted(hosts_node, key=str)}")
+        else:
+            node = hosts_node.pop()
+            if node in node_ranks:
+                findings.append(f"{host} and {node_ranks[node]} share node rank {node}")
+            node_ranks[node] = host
+        for layout in layouts:
+            node, local_rank, rank = (layout.get(k) for k in ("node_rank", "local_rank", "rank"))
+            if None not in (node, local_rank, rank) and (
+                rank != node * allocation["tasks_per_node"] + local_rank
+            ):
+                findings.append(
+                    f"{host} rank {rank}: not node_rank x tasks_per_node + local_rank "
+                    f"({node} x {allocation['tasks_per_node']} + {local_rank})"
+                )
         if allocation["gpus_per_node"]:
+            lists = {tuple(layout.get("visible_gpus") or ()) for layout in layouts}
+            if len(lists) > 1:
+                findings.append(f"{host}: ranks see different GPU lists {sorted(lists)}")
+            for devices in lists:
+                if len(set(devices)) != len(devices):
+                    findings.append(f"{host}: GPU list {list(devices)} repeats a device")
             for layout in layouts:
                 visible = layout.get("visible_gpus")
                 if visible is None or len(visible) != allocation["gpus_per_node"]:
@@ -1233,6 +1260,27 @@ def check_layout(plan: dict, variant: dict, records: list) -> tuple[list, list]:
                     break
                 seen.update(layout["cpus"])
     return findings, warnings
+
+
+_JOB_FIELD = re.compile(r"(?:^|\s)(JobState|AllocTRES|NodeList)=(\S*)")
+
+
+def observed_allocations(results: Path) -> dict:
+    """
+    Each job's `scontrol show job` fields as captured when its batch step started
+    (`results/<job>/job.txt`): the allocation actually granted. The job's terminal
+    state is not known here; reconcile it separately with `sacct`.
+    """
+    allocations = {}
+    for path in sorted(results.rglob("job.txt")):
+        if path.parent.name.isdigit():
+            fields = dict(_JOB_FIELD.findall(_read(path) or ""))
+            allocations[path.parent.name] = {
+                "state_at_start": fields.get("JobState"),
+                "alloc_tres": fields.get("AllocTRES"),
+                "nodes": fields.get("NodeList"),
+            }
+    return allocations
 
 
 def reconcile_jobs(plan: dict, results: Path, records: list) -> dict:
@@ -1444,6 +1492,10 @@ def build_report(plan: dict, results: Path) -> dict:
             entries[name]["nccl_transport"]["socket_fallback"] = bool(inter) and all(
                 t == "NET/Socket" for t in inter
             )
+            if plan["allocation"]["nodes"] < 2:
+                entries[name]["nccl_transport"]["scope"] = (
+                    "single-node: not evidence of inter-node transport"
+                )
 
     environments = sorted({canonical_json(r["versions"]) for r in records})
     hosts = sorted({r["layout"]["hostname"] for r in records})
@@ -1458,6 +1510,7 @@ def build_report(plan: dict, results: Path) -> dict:
         "threshold": plan["threshold"],
         "jobs": [j for j in jobs if j is not None],
         "reconciliation": reconciliation,
+        "allocations": observed_allocations(results),
         "order": plan["order"],
         "hosts": hosts,
         "environments": [json.loads(e) for e in environments],
@@ -1465,7 +1518,8 @@ def build_report(plan: dict, results: Path) -> dict:
         "variants": entries,
         "caveat": "Measurements apply only to this plan's Platform, allocation, runtime and "
         "workloads. RDMA devices being visible does not show NCCL used them; see "
-        "each variant's nccl_transport.",
+        "each variant's nccl_transport. Terminal job states are not in this report: "
+        "reconcile every job ID with sacct.",
     }
     report["digest"] = digest(report)
     return report
