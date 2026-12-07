@@ -108,7 +108,11 @@
 
 					{#if project && e?.known && !e.eligible}
 						<div class="grid gap-1 text-body">
-							<StateMark state="preempting" label="{name} can’t run on this Controller yet." />
+							<StateMark
+								state="preempting"
+								label="{name} can’t run on this Controller yet."
+								class={WHOLE}
+							/>
 							<ul class="list-disc pl-8 text-muted-foreground">
 								{#each e.reasons as r (r)}<li>
 										{INELIGIBLE[r] ?? 'A requirement is missing.'}
@@ -116,7 +120,7 @@
 							</ul>
 						</div>
 					{:else if project && e?.eligible}
-						<StateMark state="finished" label="{name} can run on this Controller." />
+						<StateMark state="finished" label="{name} can run on this Controller." class={WHOLE} />
 					{/if}
 
 					{#if profiles.length > 1}

@@ -188,8 +188,8 @@
 {:else if project}
 	<Page title="Members" breadcrumbs={[{ label, href: resolve('/projects/[id]', { id: data.id }) }]}>
 		{#snippet badges()}
-			<span class="text-muted-foreground tabular-nums" aria-label="{members.length} members">
-				{members.length}
+			<span class="text-muted-foreground tabular-nums">
+				{members.length}<span class="sr-only">&nbsp;members</span>
 			</span>
 		{/snippet}
 		<Properties label="Project">
@@ -254,7 +254,7 @@
 								</span>
 							</p>
 							<div>
-								<Button size="sm" pending={adding} onclick={inviteInstead}>
+								<Button size="sm" variant="primary" pending={adding} onclick={inviteInstead}>
 									Send an invitation instead
 								</Button>
 							</div>

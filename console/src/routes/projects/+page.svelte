@@ -111,7 +111,8 @@
 				<div class="grid w-40 gap-1.5">
 					<Label for="project-role">Role</Label>
 					<Select.Root type="single" bind:value={role} items={ROLES}>
-						<Select.Trigger id="project-role" class="w-full" />
+						<!-- "All roles" has no value, which the Select shows as its placeholder. -->
+						<Select.Trigger id="project-role" class="w-full" placeholder="All roles" />
 						<Select.Content>
 							{#each ROLES as r (r.value)}<Select.Item value={r.value} label={r.label} />{/each}
 						</Select.Content>

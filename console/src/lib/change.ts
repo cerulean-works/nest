@@ -30,7 +30,8 @@ export async function change<T>(run: () => Promise<T>, done?: string | ((r: T) =
 		const message = describe(error);
 		if (error instanceof SignedOut) await invalidate(SHELL);
 		else if (accessChanged(error)) {
-			toast.error(message);
+			// Long enough to read: the form it was about may be gone.
+			toast.error(message, { duration: 8000 });
 			await invalidateAll();
 		}
 		throw new Error(message, { cause: error });

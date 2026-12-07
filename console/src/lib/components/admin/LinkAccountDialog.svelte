@@ -136,7 +136,7 @@
 				</p>
 				<FormError
 					error={again
-						? `${account.trim()} is already linked on ${where}. To change it, unlink it first.`
+						? `The account ${account.trim()} is already linked on ${where}. To change it, unlink it first.`
 						: null}
 				/>
 			{/if}

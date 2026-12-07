@@ -644,7 +644,8 @@ class _BrowserBase(_ConsoleBase):
 
     def note(self, text: str):
         """Waits for the message the Console shows after a change."""
-        self.page.locator("[data-sonner-toast]").get_by_text(text).first.wait_for()
+        live = self.page.locator('[aria-live="polite"] [data-sonner-toast]')
+        live.get_by_text(text).first.wait_for()
 
     def pick(self, select, value: str):
         """Chooses the option with `value` in one of the Console's select menus."""
@@ -953,7 +954,7 @@ class ConsoleBrowserTests(_BrowserBase):
         self.page.reload()
         self.nav.get_by_role("link", name="shared", exact=True).click()
         self.page.get_by_role("heading", name="Members", level=1).wait_for()
-        self.page.get_by_label("5 members").wait_for()
+        self.page.get_by_role("banner").get_by_text("5\xa0members").wait_for()
         # Members are shown by name, never by ID.
         main = self.page.locator("#main")
         main.get_by_text("Test Researcher").wait_for()
@@ -970,7 +971,7 @@ class ConsoleBrowserTests(_BrowserBase):
         self.pick(self.page.get_by_label("Role", exact=True), "member")
         self.page.get_by_role("button", name="Add member").click()
         self.note("Newcomer@Example.org added.")
-        self.page.get_by_label("6 members").wait_for()
+        self.page.get_by_role("banner").get_by_text("6\xa0members").wait_for()
         self.assertEqual(self.role(pid, newcomer), "member")
         # Adding them again reports the server's refusal and keeps the address.
         email.fill("newcomer@example.org")
@@ -1381,6 +1382,7 @@ class ConsoleAdminDatabaseModeTests(_AdminBrowserBase):
         self.assertEqual(self.effect("nano"), "In effect")
         self.assertTrue(authority.permits(WHO, pid, Action.RUN_SUBMIT, "nano"))
         # Members and recent changes, by name.
+        self.section("Members").get_by_role("heading", name="Members 1").wait_for()
         self.section("Members").get_by_role("link", name="future owner").wait_for()
         self.section("Recent changes").get_by_text("platform for lab").wait_for()
 
