@@ -13,7 +13,14 @@ are set, bounded and guarded as described in
 
 | RPC | Request fields | Response fields |
 | --- | --- | --- |
-| `Execute` | `payload` (bytes), `gpu`, `cpu` and `nodes` (int32), optional `environment` | `result` (bytes) |
+| `Execute` | `payload` (bytes), `gpu`, `cpu` and `nodes` (int32, must be `0`), optional `environment` | `result` (bytes) |
+| `SubmitExecution` | As `Execute`, with `x-nest-idempotency-key` metadata | `ExecutionStatus`: `execution_id`, `state`, `acknowledgement`, `attempt`, `slurm_job_id`, `slurm_state`, `platform`, `error_kind`, `error_message`, `cancel_requested`, `evidence`, `terminal`, `created_at`, `updated_at` |
+| `GetExecution` | `ExecutionRef`: `execution_id`, or `idempotency_key` in the `x-nest-project-id` Project | `ExecutionStatus` |
+| `GetExecutionResult` | `ExecutionRef` | `result` (bytes) |
+| `CancelExecution` | `ExecutionRef` | `outcome`, `signalled` (bool), `execution` (`ExecutionStatus`) |
+| `ExecuteDistributed` | As `Execute`, with `nodes` of at least 1 | `result` (bytes) |
+| `SubmitDistributed` | As `SubmitExecution`, with `nodes` of at least 1 | `ExecutionStatus` |
+| `GetCapabilities` | Empty | `features` (repeated string): the request features honored, `distributed` and `walltime` |
 | `GetJobStatus` | `job_id` (int64) | `state` (string) |
 | `SubmitJob` | `workdir`, `script`, `account`, `partition`, `time` (strings), `gpu` and `cpu` (int32), `script_args` (repeated string) | `job_id` (int64) |
 | `CancelJob` | `job_id` (int64) | Empty response |
@@ -21,9 +28,27 @@ are set, bounded and guarded as described in
 
 `environment` contains `pyproject_toml` and `uv_lock` bytes. When supplied, both
 must be nonempty. `gpu` and `cpu` must not be negative; `0` omits the Slurm flag.
-`nodes` (field 5, also on `SubmitExecution`) must not be negative; `0`, the value an
-older client sends, is a single-process call, and a positive count is a
-distributed call (see [Run distributed functions on several nodes](../multinode)).
+`nodes` (field 5) must not be negative; `0`, the value an older client sends, is a
+single-process call, and a positive count is a distributed call (see
+[Run distributed functions on several nodes](../multinode)). A distributed call
+goes only through `ExecuteDistributed` or `SubmitDistributed`, which are
+authorized (`run.submit`), admitted, shape-checked and audited exactly as
+`Execute` and `SubmitExecution` and need `nodes` of at least 1
+(`INVALID_ARGUMENT` otherwise). `Execute` and `SubmitExecution` refuse `nodes`
+above 0 with `FAILED_PRECONDITION` (`distributed_rpc_required`) before anything
+is authorized or recorded. They are separate RPCs so that a Controller that
+predates distributed calls answers `UNIMPLEMENTED`, which the SDK reports as
+`DistributedUnsupportedError`, instead of dropping the unknown field and running
+the call as one process.
+
+`GetCapabilities` lists the request features this Controller honors: fields an
+older Controller would drop without an error (`distributed` for `nodes`,
+`walltime` for `time`). The SDK asks it once per connection, only before a call
+that sets one of them, and raises `UnsupportedFeatureError` before submitting
+when the feature is missing or the RPC is `UNIMPLEMENTED`. It needs a session
+with session authentication, like every execution RPC, and counts against the
+caller's rate limit, but reveals nothing about a Project or Platform. A new
+optional request field adds its own feature name.
 `SubmitJob` passes each `script_args` element to the script, after its path,
 verbatim as one argument, so an element is never an `sbatch` option. Slurm job
 operations require a configured backend, even when `Execute` uses local mode.
@@ -40,7 +65,7 @@ again. Without session authentication it answers `projects_required: false`.
 | Key | Value |
 | --- | --- |
 | `authorization` | `Bearer <access token>` of a Nest CLI session. Required with `NEST_CONTROLLER_AUTH=session`. |
-| `x-nest-project-id` | The Project a submission (`Execute`, `SubmitJob`) runs in. Required with session authentication. The SDK sends `NEST_PROJECT_ID`, or the Project it [selected](../project-selection). |
+| `x-nest-project-id` | The Project a submission (`Execute`, `ExecuteDistributed`, `SubmitExecution`, `SubmitDistributed`, `SubmitJob`) runs in. Required with session authentication. The SDK sends `NEST_PROJECT_ID`, or the Project it [selected](../project-selection). |
 | `x-forwarded-for` | Read only from a peer in `NEST_GRPC_TRUSTED_PROXIES` (the public gateway), for rate limits, logs and the `client_address` of audit records. |
 | `x-nest-request-id` | Optional 32-character hex correlation ID, used in logs and audit records. |
 | `x-nest-platform` | Optional HPC Platform slug or ID for a registry-backed submission. It must be eligible for the Project; it is refused, never replaced. |
@@ -75,6 +100,7 @@ parsing messages:
 | `limit_environment_builds` | `RESOURCE_EXHAUSTED` |
 | `client_gone` | `CANCELLED` |
 | `result_too_large` | `RESOURCE_EXHAUSTED` |
+| `distributed_rpc_required` | `FAILED_PRECONDITION` (`nodes` sent through `Execute` or `SubmitExecution`) |
 
 Admission limits ([Admission limits](../admission-limits)) answer
 `RESOURCE_EXHAUSTED` or `FAILED_PRECONDITION` with the limit's reason in the

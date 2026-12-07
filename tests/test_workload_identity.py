@@ -1181,6 +1181,19 @@ class GrpcTests(_Base):
             "ListEligibleProjects": lambda: stub.ListEligibleProjects(
                 execution_pb2.ListEligibleProjectsRequest(), timeout=10, metadata=metadata
             ),
+            "ExecuteDistributed": lambda: stub.ExecuteDistributed(
+                execution_pb2.ExecuteRequest(payload=payload, nodes=2),
+                timeout=10,
+                metadata=metadata,
+            ),
+            "SubmitDistributed": lambda: stub.SubmitDistributed(
+                execution_pb2.ExecuteRequest(payload=payload, nodes=2),
+                timeout=10,
+                metadata=[*metadata, ("x-nest-idempotency-key", "svc")],
+            ),
+            "GetCapabilities": lambda: stub.GetCapabilities(
+                execution_pb2.CapabilitiesRequest(), timeout=10, metadata=metadata
+            ),
         }
 
     def test_raw_job_rpcs_and_off_registry_execute_refuse_a_service_principal(self):
@@ -1206,7 +1219,16 @@ class GrpcTests(_Base):
             for e in self.events(name)
             if e.reason == HPC_AUTHORITY_REASON
         ]
-        self.assertEqual(len(denied), 4)
+        self.assertEqual(len(denied), 7)
+        # The distributed RPCs are submissions, recorded as such (never `run.read`).
+        self.assertEqual(
+            sorted(
+                e.details["rpc"]
+                for e in self.events("run.submit")
+                if e.reason == HPC_AUTHORITY_REASON and "Distributed" in e.details["rpc"]
+            ),
+            ["ExecuteDistributed", "SubmitDistributed"],
+        )
         for event in denied:
             self.assertIsNone(event.actor_user_id)
             self.assertEqual(event.project_id, self.project)
@@ -1234,8 +1256,16 @@ class GrpcTests(_Base):
             for e in self.events(name)
             if e.reason == HPC_AUTHORITY_REASON
         ]
-        self.assertEqual(len(denied), 5)
+        self.assertEqual(len(denied), 8)
         self.assertNotIn(token, self.audit_text())
+
+    def test_capabilities_need_a_session(self):
+        with self.assertRaises(grpc.RpcError) as caught:
+            self.stub.GetCapabilities(execution_pb2.CapabilitiesRequest(), timeout=10)
+        self.assertEqual(
+            caught.exception.code(),  # ty: ignore[missing-attribute]
+            grpc.StatusCode.UNAUTHENTICATED,
+        )
 
     def test_unknown_or_revoked_service_tokens_are_unauthenticated(self):
         issued = self.exchange()

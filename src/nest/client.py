@@ -26,6 +26,7 @@ from .errors import (
     RemoteAccessDeniedError,
     RemoteExecutionError,
     RpcTimeoutError,
+    unsupported_features,
 )
 from .project_selection import ProjectChoice, forget_refused, is_interactive, select_project
 from .proto import execution_pb2, execution_pb2_grpc
@@ -263,6 +264,73 @@ def session_metadata(
     return call_metadata(config, token, choice.project_id if choice else None)
 
 
+CAPABILITIES_TIMEOUT = 30.0
+"""Most seconds a `GetCapabilities` call may take."""
+
+
+def required_features(request: execution_pb2.ExecuteRequest) -> tuple[str, ...]:
+    """
+    The request features (see [`errors.REQUEST_FEATURES`]) a call uses: `distributed`
+    for `nodes`, `walltime` for `time`. None for a call with default values.
+    """
+    features = []
+    if request.nodes > 0:
+        features.append("distributed")
+    if request.time:
+        features.append("walltime")
+    return tuple(features)
+
+
+class ControllerFeatures:
+    """
+    The request features one Controller connection honors, asked with
+    `GetCapabilities` at most once, and only by a call that uses one: a call with
+    default values makes no extra RPC.
+
+    Args:
+        address (`str`): The Controller's address, used in messages.
+    """
+
+    def __init__(self, address: str):
+        self.address = address
+        self._honored: frozenset[str] | None = None
+
+    def require(self, stub: Any, features: tuple[str, ...], *, metadata: Any) -> None:
+        """
+        Returns when the Controller honors every one of `features`.
+
+        Raises:
+            [`errors.UnsupportedFeatureError`]: If it does not list one, or answers
+                `GetCapabilities` with `UNIMPLEMENTED` (it predates them). Nothing
+                was submitted. A [`errors.DistributedUnsupportedError`] when
+                `distributed` is missing.
+            `grpc.RpcError`: If `GetCapabilities` fails otherwise.
+        """
+        if not features:
+            return
+        if self._honored is None:
+            try:
+                reply = stub.GetCapabilities(
+                    execution_pb2.CapabilitiesRequest(),
+                    timeout=CAPABILITIES_TIMEOUT,
+                    metadata=metadata,
+                )
+            except grpc.RpcError as exc:
+                if cast(grpc.Call, exc).code() != grpc.StatusCode.UNIMPLEMENTED:
+                    raise
+                raise unsupported_features(
+                    self.address,
+                    features,
+                    "it answered GetCapabilities with UNIMPLEMENTED, so it predates them",
+                ) from exc
+            self._honored = frozenset(reply.features)
+        missing = tuple(f for f in features if f not in self._honored)
+        if missing:
+            raise unsupported_features(
+                self.address, missing, f"its GetCapabilities does not list {', '.join(missing)}"
+            )
+
+
 def _logged_execution(method):
     @wraps(method)
     def wrapper(*args, **kwargs):
@@ -302,7 +370,9 @@ def execute_remote(
 
     Args:
         func (`Callable`): Function to serialize with cloudpickle.
-        resources (`Any`): Object with `gpu` and `cpu` resource counts.
+        resources (`Any`): Object with `gpu` and `cpu` resource counts, and
+            `nodes` (`None` or at least 1); a call with `nodes` is sent through
+            `ExecuteDistributed`, any other through `Execute`.
         project (`Path | None`): Directory whose `pyproject.toml` and `uv.lock`
             are sent with the request. `None` omits environment files.
         *args (`Any`): Positional arguments for the function.
@@ -321,6 +391,10 @@ def execute_remote(
             Provider refused the call. A refused saved Project choice is forgotten.
         [`errors.ProjectSelectionError`]: If `NEST_PROJECT_ID` is unset and no
             Project can be chosen.
+        [`errors.UnsupportedFeatureError`]: If the call sets `nodes` or `time` and
+            the Controller does not honor it (see [`client.ControllerFeatures`]); a
+            [`errors.DistributedUnsupportedError`] for `nodes`. Nothing was
+            submitted, and the call is never sent without that argument.
         [`login.AuthError`]: If signing in fails.
         [`errors.RpcTimeoutError`]: If the RPC deadline expires.
         [`errors.InfrastructureError`]: If the Controller reports a classified SSH or
@@ -341,6 +415,7 @@ def execute_remote(
         # Unset (empty) keeps the Platform's default time limit.
         time=getattr(resources, "time", None) or "",
     )
+    distributed = request.nodes > 0
 
     if project is not None:
         pyproject_path = project / "pyproject.toml"
@@ -381,10 +456,16 @@ def execute_remote(
         project = choice.project_id if choice is not None else None
         if choice is not None and choice.source != "NEST_PROJECT_ID":
             logger.info("Running in Project project_id=%s source=%s", project, choice.source)
-        return stub.Execute(
-            request, timeout=timeout, metadata=call_metadata(config, token, project)
-        )
+        metadata = call_metadata(config, token, project)
+        # Never send a field an older Controller would drop: check it honors them.
+        features.require(stub, needed, metadata=metadata)
+        # A distributed call goes only through ExecuteDistributed: a Controller
+        # that predates it answers UNIMPLEMENTED, where Execute would drop `nodes`.
+        send = stub.ExecuteDistributed if distributed else stub.Execute
+        return send(request, timeout=timeout, metadata=metadata)
 
+    needed = required_features(request)
+    features = ControllerFeatures(address)
     # Connect to Controller
     try:
         with _channel(config) as channel:
@@ -407,6 +488,10 @@ def execute_remote(
         # Errors raised by stub calls are also `grpc.Call`s, which carry the status.
         status = cast(grpc.Call, exc).code()
         logger.error("Controller RPC failed address=%s status=%s", address, status.name)
+        if distributed and status == grpc.StatusCode.UNIMPLEMENTED:
+            raise unsupported_features(
+                address, ("distributed",), "it answered ExecuteDistributed with UNIMPLEMENTED"
+            ) from exc
         error = _controller_error(
             exc, address, timeout, auth_url=config.auth_url, hosted=config.profile == "hosted"
         )
