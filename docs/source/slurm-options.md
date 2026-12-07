@@ -86,8 +86,10 @@ Each option is resolved on its own, from the first layer that sets it:
 
 The default profile, `native` version 0, sets nothing and permits every step
 option, so jobs keep today's command line until a reviewed tuned profile exists.
-`sbatch.qos` must also be both overridable in the profile and granted to the
-Project on that Platform (`not_permitted`, `not_entitled`).
+A request or Project value for `sbatch.qos` must also be overridable in the
+profile (`not_permitted`). Whatever layer it comes from, including the profile's
+own default, the QoS that would be submitted must be granted to the Project on
+that Platform (`not_entitled`).
 
 Slurm refuses `--hint` together with `--cpu-bind`. One layer that sets both is
 refused (`conflict`); otherwise the highest layer that sets either decides, so a

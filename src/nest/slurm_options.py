@@ -585,6 +585,19 @@ def resolve(
                 if value is not None:
                     kept.append(ResolvedSlurmOption(section, name, value, origin))
                     break
+
+    # The effective value of an entitled option must be granted whatever its origin: a
+    # Platform default does not mean every Project on the Platform may use it.
+    for option in kept:
+        spec = SPECS[option.section][option.name]
+        if spec.entitled and not entitlement.allows(option.section, option.name, option.value):
+            qualified = _qualified(option.section, option.name)
+            raise SlurmOptionError(
+                "not_entitled",
+                f"{qualified}={option.value!r} (from the {option.origin} options) is not "
+                "granted to this Project on this Platform",
+                qualified,
+            )
     return ResolvedSlurmOptions(
         requested=requested,
         options=tuple(kept),

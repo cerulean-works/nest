@@ -389,6 +389,40 @@ def test_project_default_qos_also_requires_an_entitlement():
     refused("not_entitled", None, distributed=False, profile=GPU_SITE, project=project)
 
 
+QOS_DEFAULT_SITE = SlurmProfile(
+    "qos-site", 1, defaults=SlurmOptions.parse({"sbatch": {"qos": "high"}})
+)
+
+
+@pytest.mark.parametrize("distributed", [False, True])
+def test_profile_default_qos_requires_an_entitlement(distributed):
+    # A Platform default does not grant the QoS to every Project on the Platform.
+    error = refused("not_entitled", None, distributed=distributed, profile=QOS_DEFAULT_SITE)
+
+    assert "from the profile options" in str(error)
+    refused(
+        "not_entitled",
+        None,
+        distributed=distributed,
+        profile=QOS_DEFAULT_SITE,
+        entitlement=SlurmEntitlement(qos=frozenset({"normal"})),
+    )
+
+
+def test_entitled_profile_default_qos_lowers_to_sbatch():
+    # The profile default need not be overridable, only granted.
+    assert "sbatch.qos" not in QOS_DEFAULT_SITE.overridable
+    resolved = resolve(
+        None,
+        distributed=False,
+        profile=QOS_DEFAULT_SITE,
+        entitlement=SlurmEntitlement(qos=frozenset({"high"})),
+    )
+
+    assert resolved.sbatch_args() == ("--qos=high",)
+    assert option(resolved, "sbatch", "qos").origin == "profile"
+
+
 # Profile validation ---------------------------------------------------------------
 
 
