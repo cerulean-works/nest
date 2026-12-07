@@ -63,6 +63,7 @@ from .config import (
     ControllerConfig,
     JobShapePolicy,
     _is_loopback_address,
+    check_call_time,
     load_controller_config,
     load_executor,
     materialize_ssh_credentials,
@@ -624,6 +625,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             gpu=request.gpu,
             cpu=request.cpu,
             nodes=request.nodes,
+            # Only when set, so the request digest of a call without it is unchanged.
+            time=request.time or None,
             source_digest=digest(request.payload),
             environment_digest=environment_digest,
             detached=detached,
@@ -1027,7 +1030,20 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
 
     @staticmethod
     def _validate_execute(request, context) -> None:
-        """Refuses empty environment files and negative resource counts."""
+        """
+        Refuses empty environment files, negative resource counts and a time limit
+        that is not a bounded, positive Slurm time (`invalid_time`: unparsable, `0`
+        or `UNLIMITED`), before anything is authorized or recorded.
+        """
+        if request.time:
+            try:
+                check_call_time(request.time)
+            except ValueError as exc:
+                context.set_trailing_metadata(((ERROR_KIND_METADATA, "invalid_time"),))
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    _status_details(f"{exc}; nothing was submitted [invalid_time]"),
+                )
         if request.HasField("environment"):
             env = request.environment
 
@@ -1096,6 +1112,11 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         submitting the worker once and waits for its result (600 seconds by default).
         The request's `gpu` and `cpu` counts are forwarded to both the environment
         build and the worker job; a count of `0` omits the corresponding `sbatch` flag.
+        A request `time` is the worker job's `sbatch --time` (bounded by
+        `NEST_LIMIT_WALLTIME` under admission limits); unset uses the Platform's
+        `NEST_SLURM_TIME`. The environment build keeps its own limit, and the wait
+        for the result stays bounded by `NEST_RESULT_TIMEOUT` whatever the job's
+        time: a longer job keeps running after this call times out.
 
         Args:
             request (`execution_pb2.ExecuteRequest`): Serialized call, resource counts,
@@ -1122,11 +1143,12 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
 
         mode = self.executor or load_executor()
         logger.info(
-            "Execution received executor=%s gpu=%s cpu=%s nodes=%s payload_bytes=%s",
+            "Execution received executor=%s gpu=%s cpu=%s nodes=%s time=%s payload_bytes=%s",
             mode,
             request.gpu,
             request.cpu,
             request.nodes,
+            request.time or None,
             len(request.payload),
         )
         self._check_shape(request, context, mode)
@@ -1157,6 +1179,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 "cpu": request.cpu,
                 "nodes": request.nodes,
                 "environment": request.HasField("environment"),
+                **({"time": request.time} if request.time else {}),
             },
             # The registry's admission selects and authorizes the Platform itself.
             platform_bound=mode == "slurm" and self.admission is None,
@@ -1216,6 +1239,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     cpu=request.cpu,
                     environment_id=environment_id,
                     execution_id=execution_id,
+                    time=request.time or None,
                     nodes=request.nodes,
                     worker_protocol=protocol,
                 )
@@ -1664,6 +1688,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 "cpu": request.cpu,
                 "nodes": request.nodes,
                 "environment": request.HasField("environment"),
+                **({"time": request.time} if request.time else {}),
             },
         )
         # A repeat of an accepted submission is answered before any capacity check:
@@ -1926,6 +1951,7 @@ def build_backend(config: ControllerConfig) -> SlurmBackend | None:
             partition=profile.partition,
             time=profile.time,
             shape=profile.shape,
+            platform_id=profile.id,
             work_root=f"{workdir.rstrip('/')}/jobs" if workdir else None,
             worker_workdir=workdir,
             ssh_timeout=config.ssh_timeout,
@@ -2117,11 +2143,12 @@ def build_admission(
     )
     if not config.limits.compute_quotas:
         logger.warning(
-            "NEST_ADMISSION_POLICY=slurm: Nest enforces no compute quotas (active Runs, "
-            "per-request or per-Project CPUs, GPUs and walltime); Slurm associations, QoS "
-            "and partition limits of account(s) on %r decide. Submission rate, build slots, "
-            "batch-script policy, authorization and reservations still apply. Trusted "
-            "deployments only",
+            "NEST_ADMISSION_POLICY=slurm: Nest enforces none of its NEST_LIMIT_* compute "
+            "quotas (active Runs, per-request or per-Project CPUs, GPUs and walltime); Slurm "
+            "associations, QoS and partition limits of account(s) on %r decide. Submission "
+            "rate, build slots, batch-script policy, authorization, reservations, and the "
+            "usage limits Projects and platform administrators set in the Console still "
+            "apply. Trusted deployments only",
             config.platform.id,
         )
     if config.platform.ssh_mode == "B":
@@ -2350,6 +2377,8 @@ def main():
             ),
             # The Console reports the same eligibility the SDK's Project selection gets.
             eligibility=access,
+            # Shown beside the Project usage limits only where admission applies them.
+            admission_limits=config.limits if config.execution_registry == "required" else None,
             workload=(
                 WorkloadExchange(config.workload, database)
                 if config.workload is not None and database is not None
