@@ -15,6 +15,8 @@ guide:
         title: Get access to a Project
   - title: User guide
     sections:
+      - local: source-packaging
+        title: Send your local source code
       - local: project-dependencies
         title: Use project dependencies
       - local: gpus

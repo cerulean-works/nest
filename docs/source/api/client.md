@@ -19,6 +19,23 @@ from nest.client import session_metadata
 stub.SubmitJob(request, timeout=30, metadata=session_metadata())
 ```
 
+[[autodoc]] client.build_request
+
+## Source packaging
+
+Remote calls send the caller's local source project; see
+[Send your local source code](../source-packaging).
+
+[[autodoc]] source.discover
+
+[[autodoc]] source.package
+
+[[autodoc]] source.SourceRoot
+
+[[autodoc]] source.SourcePackage
+
+[[autodoc]] source.SourcePackagingError
+
 [[autodoc]] client.session_metadata
 
 [[autodoc]] client.call_metadata
