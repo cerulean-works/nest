@@ -395,6 +395,30 @@ def test_a_git_work_tree_follows_gitignore(tmp_path):
     assert names == [".gitignore", "pyproject.toml", "tracked.py", "untracked.py"]
 
 
+def test_a_git_work_tree_without_git_is_refused_not_walked(tmp_path, monkeypatch):
+    # Walking the tree would send what .gitignore hides, such as private notes.
+    root = _project(tmp_path / "repo" / "proj", {"private.txt": "token\n"})
+    _write(tmp_path / "repo" / ".gitignore", "private.txt\n")
+    (tmp_path / "repo" / ".git").mkdir()
+    monkeypatch.setattr(source.shutil, "which", lambda name: None)
+    with pytest.raises(SourcePackagingError, match="git is not on PATH"):
+        package(SourceRoot(root, (".",)))
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_a_failing_git_is_refused_not_walked(tmp_path):
+    root = _project(tmp_path / "proj", {"private.txt": "token\n"})
+    # A worktree pointer to a repository that no longer exists: git ls-files fails.
+    _write(root / ".git", f"gitdir: {tmp_path / 'gone'}\n")
+    with pytest.raises(SourcePackagingError, match="git ls-files failed"):
+        package(SourceRoot(root, (".",)))
+
+
+def test_outside_a_git_work_tree_every_file_is_considered(tmp_path):
+    root = _project(tmp_path / "proj", {"notes.txt": "x\n"})
+    assert "notes.txt" in _members(package(SourceRoot(root, (".",))).archive)
+
+
 def test_a_symlink_that_leaves_the_root_is_refused(tmp_path):
     root = _project(tmp_path / "proj")
     outside = _write(tmp_path / "outside" / "shared.py", "X = 1\n")

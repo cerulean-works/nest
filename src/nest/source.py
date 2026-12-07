@@ -17,9 +17,11 @@ package itself (Nest's own repository) is never packaged either: the worker
 brings its own Nest.
 
 Packaging ([`source.package`]) takes the files Git would track (`git ls-files
---cached --others --exclude-standard`, so `.gitignore` applies) or, outside a Git
-work tree, every file under the root, then always drops version-control and
-virtual-environment directories, caches and credentials (`EXCLUDED_DIRS`,
+--cached --others --exclude-standard`, so `.gitignore` applies; inside a Git work
+tree a missing or failing Git is an error) or, outside a Git work tree, every file
+under the root, then always drops version-control and
+virtual-environment directories, caches and files with common credential names
+(by name only, not content: `EXCLUDED_DIRS`,
 `EXCLUDED_FILES`, and non-Python files named like secrets, `SECRET_WORDS`), any
 pattern listed in the project's `[tool.nest.source] exclude`, and by default data:
 dataset and output directories (`DATA_DIRS`) and data, media, archive and model
@@ -561,11 +563,27 @@ def _data_dir(directory: Path) -> bool:
     return directory.name.lower() in DATA_DIRS and not (directory / "__init__.py").exists()
 
 
+def _in_git_work_tree(root: Path) -> bool:
+    """Whether `root` or an ancestor holds `.git` (a directory, or a worktree's file)."""
+    return any((directory / ".git").exists() for directory in (root, *root.parents))
+
+
 def _git_files(root: Path) -> list[str] | None:
-    """Files Git would track under `root`, or `None` outside a Git work tree."""
+    """Files Git would track under `root`, or `None` outside a Git work tree.
+
+    Inside a Git work tree, a Git that is missing or fails is an error rather than
+    a reason to fall back to every file under the root: the fallback would ignore
+    `.gitignore`, which is where most projects keep their private files.
+    """
+    if not _in_git_work_tree(root):
+        return None
+    hint = "Fix Git, or pass source=False to send no source."
     git = shutil.which("git")
     if git is None:
-        return None
+        raise SourcePackagingError(
+            f"{root} is in a Git work tree but git is not on PATH, so .gitignore cannot "
+            f"be applied. {hint}"
+        )
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
         result = subprocess.run(
@@ -576,10 +594,11 @@ def _git_files(root: Path) -> list[str] | None:
             timeout=60,
             check=False,
         )
-    except OSError, subprocess.TimeoutExpired:
-        return None
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SourcePackagingError(f"git ls-files failed in {root}: {exc}. {hint}") from exc
     if result.returncode != 0:
-        return None
+        detail = os.fsdecode(result.stderr).strip() or f"exit status {result.returncode}"
+        raise SourcePackagingError(f"git ls-files failed in {root}: {detail}. {hint}")
     return sorted({os.fsdecode(p) for p in result.stdout.split(b"\0") if p})
 
 

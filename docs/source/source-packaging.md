@@ -64,8 +64,12 @@ the project work.
 ## What is sent
 
 In a Git work tree Nest takes the files Git would track (tracked and untracked
-files that `.gitignore` does not ignore); elsewhere it takes every file under the
-root. Names are matched without regard to case. It always leaves out:
+files that `.gitignore` does not ignore). If the project is in a Git work tree but
+`git` is missing or fails, packaging stops with `SourcePackagingError` rather than
+send files `.gitignore` would have left out. Outside a Git work tree it takes every
+file under the root. Names are matched without regard to case. It always leaves
+out these common credential and environment files (a list of known names, not a
+check of what a file contains):
 
 | Category | Examples |
 | --- | --- |
@@ -83,8 +87,9 @@ It also leaves out data by default:
 | Media and archives | `*.png`, `*.jpg`, `*.wav`, `*.mp3`, `*.mp4`, `*.zip`, `*.tar`, `*.gz` |
 
 Keep datasets and checkpoints on the HPC filesystem and read them by path. The
-lists are a safety net, not a guarantee: list anything else private in
-`.gitignore`, or in `pyproject.toml`. The SDK follows your application's Python
+lists are a safety net, not a guarantee: a credential under any other name, or a
+secret inside a source or config file, is sent. Keep private files out of the
+project directory, or list them in `.gitignore` or in `pyproject.toml`. The SDK follows your application's Python
 logging configuration; to see which files were left out (to spot one the code
 needs), enable debug logging for `nest.source`, for example with
 `logging.basicConfig(level=logging.DEBUG)`.
@@ -97,8 +102,8 @@ include = ["assets/*.png", "config/labels.csv"]
 ```
 
 Each pattern matches a relative path or any path component. `include` only brings
-back files that the data rules leave out; credentials, environments and caches
-are never sent, and `exclude` wins over `include`.
+back files that the data rules leave out, never files the credential,
+environment or cache rules leave out; `exclude` wins over `include`.
 
 ## Limits and errors
 
@@ -141,8 +146,12 @@ submission's audit details.
 4. The worker puts the project on `sys.path` before it unpickles the call, in
    the Nest runtime and in a [project environment](project-dependencies) alike.
 
-A local Controller (`NEST_EXECUTOR=local`) runs calls in its own Python
-environment and ignores the archive, as it ignores dependency files.
+A local Controller (`NEST_EXECUTOR=local`, loopback only) does not use the
+archive: it verifies it, logs a warning, and runs the call with the modules its
+own Python environment imports, as it ignores dependency files. Start it from the
+same checkout as the caller, or pass `source=False` to make that explicit.
+Extracting the caller's code into the Controller's process would run it next to
+the Controller's own state, so the local executor never does.
 
 ## Compatibility
 

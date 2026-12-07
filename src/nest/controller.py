@@ -1317,10 +1317,15 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 )
 
         # Original local executor. Like dependency files, a source archive is not
-        # installed into the Controller's own process: the call imports what the
-        # Controller's environment already has.
+        # installed into the Controller's own process (that would run the caller's
+        # code next to the Controller's state): the call imports what the
+        # Controller's environment already has. Documented in source-packaging.md.
         if request.HasField("source"):
-            logger.info("Local executor: the call's source archive is not used")
+            logger.warning(
+                "Local executor: the call's source archive (%s) is not used; the call "
+                "imports the Controller's own environment",
+                request.source.digest,
+            )
         func, args, kwargs = cloudpickle.loads(request.payload)
         result = execute(func, *args, **kwargs)
         return execution_pb2.ExecuteResponse(result=cloudpickle.dumps(result))
