@@ -243,7 +243,10 @@ def test_an_explicit_root_replaces_discovery(tmp_path, load):
 def test_packaging_excludes_vcs_environments_caches_secrets_and_data(tmp_path):
     root = _project(tmp_path / "proj", {"train.py": "print(1)\n", "conf/model.yaml": "a: 1\n"})
     excluded = [
-        ".git/config",
+        # A nested repository's metadata (a `.git` at the root means a Git work
+        # tree, which never falls back to this walk).
+        "vendor/lib/.git/config",
+        ".hg/store",
         ".venv/lib/x.py",
         "myenv/pyvenv.cfg",
         "myenv/lib/y.py",
