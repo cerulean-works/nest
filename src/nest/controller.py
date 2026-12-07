@@ -1661,9 +1661,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     principal, action, record, execution_id, audited=audited
                 )
             else:
-                access.authorize_execution(
-                    principal, action, record, execution_id, audited=audited
-                )
+                access.authorize_execution(principal, action, record, execution_id, audited=audited)
 
         try:
             self._guarded(context, check)
