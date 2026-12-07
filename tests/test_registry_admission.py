@@ -487,9 +487,13 @@ class ApplicationOutcomeTests(_Base):
             json.loads(self.outcome_file(attempt["execution_id"]).read_text()),
             {"nest_outcome": 1, "status": "returned"},
         )
-        # Published atomically: no partial file is left beside the result.
+        # Published atomically: no partial file is left beside the result. A
+        # single-process call records its skipped interconnect preflight.
         names = {p.name for p in self.attempt_dir(attempt["execution_id"]).iterdir()}
-        self.assertEqual(names - {".nest-bootstrap"}, {"input.pkl", "outcome.json", "output.pkl"})
+        self.assertEqual(
+            names - {".nest-bootstrap"},
+            {"input.pkl", "outcome.json", "output.pkl", "interconnect.json"},
+        )
 
     def test_application_failure_may_be_retried_under_the_same_key(self):
         first = self.execute(self.flaky(), x_nest_idempotency_key="train-1")

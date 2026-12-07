@@ -268,6 +268,7 @@ These are kept apart on purpose:
 | `NEST_PLATFORM_<ID>_PARTITION` | `h200_256gpu` | Default Slurm partition. |
 | `NEST_PLATFORM_<ID>_TIME` | `00:05:00` | Default `sbatch --time`. |
 | `NEST_PLATFORM_<ID>_CPUS_PER_NODE`, `_MEMORY_PER_GPU`, `_DISTRIBUTED_CPUS`, `_MAX_GPUS`, `_MAX_NODES` | Unset | The Platform's job shape; see [Job shape](#job-shape). |
+| `NEST_PLATFORM_<ID>_INTERCONNECT_PREFLIGHT`, `_INTERCONNECT_PREFLIGHT_TIMEOUT` | `warn`, `60` | See [Interconnect preflight](#interconnect-preflight). |
 | `NEST_PLATFORM_<ID>_OPERATOR` | Unset | Operator label: lowercase letters, digits, `.`, `-` and `_`, at most 64. Input is lowercased. |
 | `NEST_PLATFORM_<ID>_NAME` | Unset | Display name, 1 to 100 printable characters. |
 
@@ -350,6 +351,28 @@ values from `scontrol show partition`, `scontrol show node` and
 `sacctmgr show qos`, and update them when the site changes. A refused request
 fails with `INVALID_ARGUMENT` (`FAILED_PRECONDITION` for `shape_memory_unset`) and
 the reason in `nest-error-kind`, before anything is registered or submitted.
+
+#### Interconnect preflight
+
+Before the ranks of a multi-node GPU call start, the worker checks each node's
+high-speed network stack as the ranks' container sees it, and records the result;
+see [Interconnect preflight](multinode#interconnect-preflight). Like the job shape,
+these are Platform fields (`NEST_PLATFORM_<ID>_INTERCONNECT_PREFLIGHT`, ...).
+
+| Variable | Default | Behavior |
+| --- | --- | --- |
+| `NEST_SLURM_INTERCONNECT_PREFLIGHT` | `warn` | `warn` checks and records `PASS`, `WARN`, `UNSUPPORTED` or `INCONCLUSIVE`, then starts the ranks whatever the result. `fail` starts them only on `PASS`; otherwise the call fails with `nest.interconnect.InterconnectPreflightError` and no rank starts. `off` skips the check (recorded as `SKIPPED`). Case-insensitive. |
+| `NEST_SLURM_INTERCONNECT_PREFLIGHT_TIMEOUT` | `60` | Seconds, 1 to 600, the per-node checks may take together, container start included. A node that has not reported by then makes the result `INCONCLUSIVE`. |
+
+The check reads devices, sysfs and the image's verbs library only; it sends no
+traffic and does not prove that NCCL will use RDMA. It adds one short `srun` step
+with one task per node to each multi-node GPU call; single-node calls are recorded
+as `SKIPPED` and never refused. Use `fail` only on a Platform whose nodes are
+expected to pass: on a site without RDMA every multi-node GPU call would fail.
+`fail` also requires a deployed worker script that runs the preflight; with an
+older script, a multi-node GPU call is refused with `WorkerProtocolError` before
+anything is staged. In `warn` mode a failure of the check itself never stops the
+call.
 
 #### Migrating from Compute Provider settings
 
