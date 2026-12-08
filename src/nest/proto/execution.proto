@@ -255,14 +255,16 @@ message ListExecutionsRequest {
     // every state.
     repeated string states = 1;
     // Most executions to return, the newest that match: 0 (unset) means 50; at
-    // most 200. truncated says when more matched; see created_before.
+    // most 200. next_page_token says when more matched.
     int32 limit = 2;
     // Only executions created after this RFC 3339 time with an offset, such as
     // "2026-12-08T12:00:00+00:00"; empty (unset) means no bound.
     string created_after = 3;
-    // Only executions created before this time, in the same form: pass the
-    // oldest created_at of a truncated answer to list the rows it left out.
+    // Only executions created before this time, in the same form.
     string created_before = 4;
+    // A next_page_token this call returned, to list the rows after that
+    // answer's last, with the same filters; empty (unset) starts from the newest.
+    string page_token = 5;
 }
 
 // One listed execution.
@@ -296,7 +298,9 @@ message ExecutionSummary {
 }
 
 message ListExecutionsResponse {
+    // Newest first, ordered by created_at and then execution_id.
     repeated ExecutionSummary executions = 1;
-    // More executions matched than limit: narrow with states or created_after.
-    bool truncated = 2;
+    // Set when more executions matched than limit: pass it back as page_token
+    // for the next rows. Empty when this answer holds the last of them.
+    string next_page_token = 2;
 }

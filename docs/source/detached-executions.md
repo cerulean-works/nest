@@ -294,8 +294,10 @@ most 200) and `created_after` and `created_before` (RFC 3339 times with an offse
 `ExecutionStatus` that `GetExecution` returns, as recorded (no exit code), whether a
 User or a service principal owns it and which User, with their display name (only
 when your session may list the Project's members, and only for a current member),
-the kind and the requested GPUs and nodes. `truncated` says more executions matched
-than `limit`. The listing asks Slurm nothing, so a job that started or ended since its last
+the kind and the requested GPUs and nodes. When more executions matched than `limit`,
+`next_page_token` is set: pass it back as `page_token`, with the same filters, for the
+next rows. Pages follow creation time and then execution ID, so executions created at
+the same instant are neither skipped nor repeated. The listing asks Slurm nothing, so a job that started or ended since its last
 status read shows its earlier state until the Controller's settle sweep reaches it;
 `GetExecution` on a live row reads its current state.
 
@@ -311,7 +313,11 @@ durably recorded for the attempt; nothing is guessed:
 
 Any member of the Project, a viewer included, may list it and sees every member's
 executions, as each could be read with `GetExecution`. A service principal with
-`run.read` sees only the executions it submitted. See
+`run.read` sees only the executions it submitted. A listing therefore reveals no
+execution its caller could not already read by ID. That includes each one's result
+and log: `GetExecutionResult` and `GetExecutionLog` are authorized with `run.read`
+like `GetExecution`, so a viewer reads them for every member's executions. Nest marks
+no execution output sensitive. See
 [`ListExecutions`](api/controller#rpc-messages) for the fields and errors.
 
 ## Cancelling

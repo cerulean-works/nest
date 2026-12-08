@@ -238,6 +238,8 @@ See [Authorize execution authority and HPC account bindings](../hpc-access).
 
 [[autodoc]] db.AdmissionLimitError
 
+[[autodoc]] db.ListingTimeoutError
+
 [[autodoc]] db.SubmitterNotAuthorizedError
 
 [[autodoc]] db.InvalidTransitionError

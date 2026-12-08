@@ -86,13 +86,15 @@ from .db import (
     sync_platforms,
     verify,
 )
-from .db.executions import request_digest
+from .db.executions import ListingTimeoutError, request_digest
 from .detached import (
     STATES,
     DetachedRunner,
     attempt_statuses,
     execution_status,
     execution_summary,
+    page_position,
+    page_token,
 )
 from .errors import (
     ERROR_KIND_METADATA,
@@ -2364,11 +2366,15 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         sees only the executions it submitted. An execution registered without an
         attempt (admission refused it) is never listed.
 
-        `states` filters by state, `limit` (0 for 50, at most 200) bounds the
-        answer (`truncated` says more matched), and `created_after` and
-        `created_before` (RFC 3339 with an offset) bound the creation time, so the
-        rows a cut answer left out are reached by passing its oldest `created_at`
-        as `created_before`; any other value is `INVALID_ARGUMENT`.
+        `states` filters by state, `created_after` and `created_before` (RFC 3339
+        with an offset) bound the creation time, and `limit` (0 for 50, at most 200)
+        bounds the answer. When more matched, `next_page_token` is set: passed back
+        as `page_token` with the same filters, it lists the rows after the last one
+        returned, ordered by creation time and then execution ID so rows created at
+        the same instant are neither skipped nor repeated. Any other value is
+        `INVALID_ARGUMENT`. A listing whose query runs past 10 seconds (a rare
+        filter over a long history) is `DEADLINE_EXCEEDED`: narrow it with
+        `created_after`.
         """
         principal = self._authenticate(context, "ListExecutions")
         admission = self._require_registry(context, "ListExecutions")
@@ -2401,6 +2407,14 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             if bound is not None and bound.tzinfo is None:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"{name} must carry a UTC offset")
         try:
+            older_than = page_position(request.page_token) if request.page_token else None
+        except ValueError:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "page_token must be a next_page_token that ListExecutions returned",
+            )
+            raise AssertionError("context.abort raises") from None
+        try:
             project_id = access.project_of(context.invocation_metadata())
         except ProjectRequiredError as exc:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
@@ -2417,21 +2431,29 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             _abort_denied(context, exc, "Project")
         assert access.platform_id is not None
         platform_id = access.platform_id
-        listed = self._guarded(
-            context,
-            lambda: admission.registry.list_latest(
-                project_id,
-                platform_id=platform_id,
-                # One more than asked tells whether the answer was cut.
-                limit=limit + 1,
-                statuses=statuses,
-                created_after=bounds["created_after"],
-                created_before=bounds["created_before"],
-                owner_service_principal_id=(
-                    service.service_principal_id if service is not None else None
+        try:
+            listed = self._guarded(
+                context,
+                lambda: admission.registry.list_latest(
+                    project_id,
+                    platform_id=platform_id,
+                    # One more than asked tells whether the answer was cut.
+                    limit=limit + 1,
+                    statuses=statuses,
+                    created_after=bounds["created_after"],
+                    created_before=bounds["created_before"],
+                    older_than=older_than,
+                    owner_service_principal_id=(
+                        service.service_principal_id if service is not None else None
+                    ),
                 ),
-            ),
-        )
+            )
+        except ListingTimeoutError:
+            context.abort(
+                grpc.StatusCode.DEADLINE_EXCEEDED,
+                "The listing read too much history; narrow it with created_after",
+            )
+            raise AssertionError("context.abort raises") from None
         truncated = len(listed) > limit
         logger.info(
             "Executions listed project_id=%s count=%s truncated=%s",
@@ -2447,7 +2469,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             executions=[
                 execution_summary(row, owners_visible=owners_visible) for row in listed[:limit]
             ],
-            truncated=truncated,
+            next_page_token=page_token(listed[limit - 1].execution) if truncated else "",
         )
 
 

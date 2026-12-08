@@ -11,7 +11,9 @@ import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
+import cloudpickle
 import grpc
+from psycopg import connect
 from test_detached import _DetachedBase
 from test_registry_admission import browser
 from test_service_execution import OPS, _ServiceBase
@@ -23,12 +25,15 @@ from nest.proto import execution_pb2
 
 
 class _ListBase(_DetachedBase):
-    def listing(self, token=None, project=None, **fields):
+    def answer(self, token=None, project=None, **fields):
         return self.stub.ListExecutions(
             execution_pb2.ListExecutionsRequest(**fields),
             timeout=30,
             metadata=self.metadata(token, project),
-        ).executions
+        )
+
+    def listing(self, token=None, project=None, **fields):
+        return self.answer(token, project, **fields).executions
 
     def ids(self, rows) -> list[str]:
         return [row.status.execution_id for row in rows]
@@ -124,17 +129,9 @@ class ListingTests(_ListBase):
         )
         self.assertEqual(list(self.listing(states=["SUCCEEDED"])), [])
         self.assertEqual(self.ids(self.listing(limit=1)), [newer.execution_id])
-        cut = self.stub.ListExecutions(
-            execution_pb2.ListExecutionsRequest(limit=1), timeout=30, metadata=self.metadata()
-        )
-        self.assertTrue(cut.truncated)
-        whole = self.stub.ListExecutions(
-            execution_pb2.ListExecutionsRequest(limit=2), timeout=30, metadata=self.metadata()
-        )
-        self.assertFalse(whole.truncated)
-        # The rows a cut answer left out: before its oldest creation time.
-        rest = self.listing(created_before=cut.executions[-1].status.created_at)
-        self.assertEqual(self.ids(rest), [older.execution_id])
+        self.assertEqual(self.answer(limit=2).next_page_token, "")
+        before = self.listing(created_before=self.listing()[0].status.created_at)
+        self.assertEqual(self.ids(before), [older.execution_id])
         later = self.listing(created_after=between.isoformat())
         self.assertEqual(self.ids(later), [newer.execution_id])
         future = (between + timedelta(days=1)).isoformat()
@@ -148,6 +145,8 @@ class ListingTests(_ListBase):
             "not a time": {"created_after": "yesterday"},
             "no offset": {"created_after": "2026-12-08T12:00:00"},
             "upper bound not a time": {"created_before": "tomorrow"},
+            "page token not base64": {"page_token": "yesterday"},
+            "page token of something else": {"page_token": "eWVzdGVyZGF5IGFiYw=="},
         }
         for name, fields in cases.items():
             with self.subTest(name):
@@ -164,6 +163,61 @@ class ListingTests(_ListBase):
             )
         )
         self.assertEqual(no_project.code(), grpc.StatusCode.INVALID_ARGUMENT)
+
+    def test_pages_neither_skip_nor_repeat_executions_created_at_one_instant(self):
+        submitted = []
+        for _ in range(5):
+            submitted.append(self.submit_detached().execution_id)
+            self.idle()
+        # Creation times are not unique: three executions share one, across a page.
+        self.sql("ALTER TABLE executions DISABLE TRIGGER executions_identity_immutable")
+        self.sql(
+            "UPDATE executions SET created_at = %s WHERE execution_id = ANY(%s)",
+            datetime.now(UTC),
+            submitted[1:4],
+        )
+        self.sql("ALTER TABLE executions ENABLE TRIGGER executions_identity_immutable")
+        paged, token = [], ""
+        for _ in range(len(submitted)):
+            answer = self.answer(limit=2, page_token=token)
+            paged += self.ids(answer.executions)
+            token = answer.next_page_token
+            if not token:
+                break
+        self.assertEqual(token, "")
+        self.assertEqual(paged, self.ids(self.listing()))
+        self.assertEqual(sorted(paged), sorted(submitted))
+
+    def test_a_listing_that_reads_too_long_is_cut_off(self):
+        self.submit_detached()
+        self.idle()
+        # A lock held elsewhere stalls the read past its 10 seconds.
+        with connect(self.url) as holder:
+            holder.execute("LOCK TABLE executions IN ACCESS EXCLUSIVE MODE")
+            refused = self.refused(lambda: self.listing())
+        self.assertEqual(refused.code(), grpc.StatusCode.DEADLINE_EXCEEDED)
+        self.assertIn("created_after", refused.details())
+        self.assertEqual(len(self.listing()), 1)
+
+    def test_a_viewer_reads_the_result_and_log_of_any_listed_execution(self):
+        # Results and logs are ordinary artifacts, read with run.read like the
+        # execution itself (nest marks none sensitive), so a listing reveals no
+        # execution a viewer could not already read by its ID.
+        self.submit_detached()
+        self.idle()
+        viewer = self.identities.create_user(display_name="viewer").id
+        self.projects.add_member(browser(self.owner), self.project, viewer, "viewer")
+        token = self.token(viewer, scope="projects:read")
+        [row] = self.listing(token=token)
+        self.assertEqual(row.owner_user_id, str(self.member))
+        execution_id = row.status.execution_id
+        self.assertEqual(cloudpickle.loads(self.result(execution_id, token=token).result), 42)
+        log = self.stub.GetExecutionLog(
+            execution_pb2.ExecutionLogRequest(execution_id=execution_id),
+            timeout=30,
+            metadata=self.metadata(token),
+        )
+        self.assertTrue(log.exists)
 
     def test_unadmitted_and_other_platform_executions_are_not_listed(self):
         # Registered, but admission never recorded an attempt: nothing was reserved.
@@ -246,6 +300,11 @@ class ServiceListingTests(_ServiceBase):
         # A member sees both.
         listed = {r.status.execution_id for r in self.listing()}
         self.assertEqual(listed, {own.execution_id, members.execution_id})
+        # Nor may it read the member's by ID.
+        for call in (self.get, self.result):
+            with self.subTest(rpc=call.__name__):
+                refused = self.refused(lambda call=call: call(members.execution_id, token=self.svc))
+                self.assertEqual(refused.code(), grpc.StatusCode.NOT_FOUND)
 
     def test_without_run_read_the_project_is_not_found(self):
         self.submit_ci()

@@ -27,7 +27,7 @@ are set, bounded and guarded as described in
 | `ListEligibleProjects` | Empty | `projects` (repeated `id`, `name`, `role`), `projects_required` (bool) |
 | `GetExecution` | `execution_id` or `idempotency_key` | `ExecutionStatus`, including `exit_code_known`, `exit_code`, `exit_signal` (fields 15 to 17) and `outcome` (18) |
 | `GetExecutionLog` | `execution_id`, optional `offset` (int64), `limit` (int64, 0 for 64 KiB, at most 1 MiB) | `exists`, `data` (bytes), `offset`, `next_offset`, `size`, `slurm_job_id`, `state`, `terminal` |
-| `ListExecutions` | `states` (repeated string), `limit` (int32, 0 for 50, at most 200), `created_after` and `created_before` (RFC 3339 strings), in the `x-nest-project-id` Project | `executions` (repeated `ExecutionSummary`: `status` (`ExecutionStatus`), `stage`, `owner_kind`, `owner_user_id`, `owner_name`, `kind`, `gpu`, `nodes`), `truncated` (bool) |
+| `ListExecutions` | `states` (repeated string), `limit` (int32, 0 for 50, at most 200), `created_after` and `created_before` (RFC 3339 strings), `page_token`, in the `x-nest-project-id` Project | `executions` (repeated `ExecutionSummary`: `status` (`ExecutionStatus`), `stage`, `owner_kind`, `owner_user_id`, `owner_name`, `kind`, `gpu`, `nodes`), `next_page_token` |
 
 `environment` contains `pyproject_toml` and `uv_lock` bytes. When supplied, both
 must be nonempty. `gpu` and `cpu` must not be negative; `0` omits the Slurm flag.
@@ -90,12 +90,14 @@ members (a CLI session with `projects:read`, which `nest login` asks for by defa
 `owner_kind` is `user` or `service`, and `owner_user_id` and `owner_name` name a User
 owner only while they are still a member of the Project and not deleted. A service
 principal sees only its own executions. The answer is the newest `limit` rows that
-match, with `truncated` set when more matched: pass the oldest `created_at` returned
-as `created_before` for the next rows. `created_after` also bounds how much history
-is read, so a dashboard should pass it. An execution whose admission
+match, ordered by `created_at` and then `execution_id`, with `next_page_token` set
+when more matched: pass it back as `page_token`, with the same filters, for the next
+rows, none skipped or repeated when several share a creation time. `created_after`
+also bounds how much history is read, so a dashboard should pass it: a listing whose
+query runs past 10 seconds is `DEADLINE_EXCEEDED`. An execution whose admission
 was refused, and so has no attempt, is not listed. An unknown state, a `limit`
-outside 0 to 200, or a `created_after` or `created_before` that is not RFC 3339 with a
-UTC offset is
+outside 0 to 200, a `created_after` or `created_before` that is not RFC 3339 with a
+UTC offset, or a `page_token` this call did not return is
 `INVALID_ARGUMENT`.
 See [List executions](../detached-executions#list-executions).
 
