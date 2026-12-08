@@ -458,6 +458,38 @@ class PilotCohortAPITests(_ConsoleBase):
         asked.assert_not_called()
 
 
+class PilotOnlyAPITests(PilotCohortAPITests):
+    """`/api/connect` with the hosted pilot as the only profile: why none is offered."""
+
+    console_env: ClassVar[dict[str, str]] = {"NEST_CONSOLE_HOSTED_PROFILE": "pilot"}
+
+    def missing(self, user) -> object:
+        status, body = self.call("GET", "/api/connect", self.token(user))
+        self.assertEqual(status, 200, body)
+        return body["missing_profile"]
+
+    # The cohort tests above assume a private profile too; they run there.
+    def test_only_approved_active_users_see_the_pilot_and_revocation_applies_now(self):
+        self.skipTest("covered by PilotCohortAPITests")
+
+    def test_profile_off_hides_it_from_approved_users(self):
+        self.skipTest("covered by PilotCohortAPITests")
+
+    def test_a_failed_pilot_check_is_not_reported_as_a_refusal(self):
+        user = self.user("approved")
+        self.assertEqual(
+            self.missing(user), {"reason": "pilot_not_approved", "operator_settings": []}
+        )
+        self.pilot.approve(user, **OPS)
+        self.assertEqual(self.profiles(user), ["hosted"])
+        self.assertIsNone(self.missing(user))
+        with mock.patch.object(HostedPilotStore, "is_approved", side_effect=DatabaseError("down")):
+            self.assertEqual(self.profiles(user), [])  # still fails closed
+            self.assertEqual(
+                self.missing(user), {"reason": "pilot_unavailable", "operator_settings": []}
+            )
+
+
 class HostedPilotStoreTests(_Base):
     """C. The cohort table: operator managed, audited, revocable, never deleted."""
 

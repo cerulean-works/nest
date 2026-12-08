@@ -29,6 +29,12 @@ preflight
     passthrough file matches the installed Traefik. It never creates, changes or
     deletes anything.
 
+    CI Executions (D10): `service_execution` fails on any workload setting the
+    Controller would refuse to start with: `NEST_SERVICE_EXECUTION` neither `enabled`
+    nor `disabled`, `enabled` without `NEST_WORKLOAD_OIDC_AUDIENCE`, or an audience
+    that is malformed, has a TTL outside 60 to 3600 seconds, or lacks
+    `NEST_DATABASE_URL`, `NEST_GOOGLE_CLIENT_ID` or session authentication.
+
     Several deployments on one host (#118): it also compares this deployment with
     every other Nest deployment there, running or stopped. One Compose project name
     must not come from two checkouts. With `public-grpc`, `NEST_GRPC_EDGE_ALIAS`
@@ -210,6 +216,12 @@ SETTINGS = (
     *HPC_SETTINGS,
     # Database TLS (#127): only whether each is set is used, never a value.
     *DATABASE_TLS_SETTINGS,
+    # CI Executions (D10) and the workload exchange (B09): validated, never printed.
+    "NEST_SERVICE_EXECUTION",
+    "NEST_WORKLOAD_OIDC_AUDIENCE",
+    "NEST_WORKLOAD_TOKEN_TTL",
+    "NEST_GOOGLE_CLIENT_ID",
+    "NEST_CONTROLLER_AUTH",
 )
 
 Runner = Callable[[Sequence[str]], "Result"]
@@ -1222,6 +1234,68 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
     return Check("database_tls", "PASS", f"verify-full with a configured CA to the {where}")
 
 
+def service_execution_check(values: dict[str, str]) -> Check:
+    """CI Executions by granted service principals (D10, docs/source/github-actions.md).
+    Mirrors the start-up checks of the workload settings (`_workload` in
+    `nest.config`): `NEST_SERVICE_EXECUTION=enabled` needs `NEST_WORKLOAD_OIDC_AUDIENCE`,
+    and a set audience needs a well-formed value, a TTL of 60 to 3600 seconds,
+    `NEST_DATABASE_URL`, `NEST_GOOGLE_CLIENT_ID` and session authentication. Any
+    failure would stop the Controller, so it fails here. Never prints a value.
+
+    It does not check what the Controller verifies only at run time: the database
+    schema, the Execution Registry, Mode A access or any grant."""
+    mode = values.get("NEST_SERVICE_EXECUTION", "").strip()
+    audience = values.get("NEST_WORKLOAD_OIDC_AUDIENCE", "").strip()
+    problems = []
+    if mode not in ("", "disabled", "enabled"):
+        problems.append(f"NEST_SERVICE_EXECUTION must be enabled or disabled, got {mode!r}")
+    if not audience:
+        if mode == "enabled":
+            problems.append(
+                "NEST_SERVICE_EXECUTION=enabled needs NEST_WORKLOAD_OIDC_AUDIENCE (or set "
+                "NEST_SERVICE_EXECUTION=disabled)"
+            )
+        if values.get("NEST_WORKLOAD_TOKEN_TTL", "").strip():
+            problems.append("NEST_WORKLOAD_TOKEN_TTL needs NEST_WORKLOAD_OIDC_AUDIENCE")
+    else:
+        if not re.fullmatch(r"[\x21-\x7e]{1,255}", audience):
+            problems.append(
+                "NEST_WORKLOAD_OIDC_AUDIENCE must be 1 to 255 printable ASCII characters"
+            )
+        ttl_text = values.get("NEST_WORKLOAD_TOKEN_TTL", "").strip()
+        if ttl_text:
+            try:
+                ttl = float(ttl_text)
+            except ValueError:
+                ttl = float("nan")
+            if not 60 <= ttl <= 3600:
+                problems.append("NEST_WORKLOAD_TOKEN_TTL must be between 60 and 3600 seconds")
+        database = bool(values.get("NEST_DATABASE_URL", "").strip())
+        if not database:
+            problems.append("the workload exchange needs NEST_DATABASE_URL")
+        if not values.get("NEST_GOOGLE_CLIENT_ID", "").strip():
+            problems.append("the workload exchange needs NEST_GOOGLE_CLIENT_ID (the auth listener)")
+        # The Controller's own default: session with a database, none without.
+        auth = values.get("NEST_CONTROLLER_AUTH", "").strip() or ("session" if database else "none")
+        if auth != "session":
+            problems.append("the workload exchange needs NEST_CONTROLLER_AUTH=session")
+    if problems:
+        return Check(
+            "service_execution",
+            "FAIL",
+            "; ".join(problems) + "; the Controller would refuse to start",
+        )
+    if mode != "enabled":
+        exchange = "workload exchange settings valid" if audience else "exchange off"
+        return Check("service_execution", "SKIP", f"disabled; {exchange}")
+    return Check(
+        "service_execution",
+        "PASS",
+        "enabled; the workload settings the Controller checks at start-up are valid. Not "
+        "checked here: the schema, the Execution Registry, Mode A access and grants",
+    )
+
+
 def controller_image_checks(values, project, docker, others, verdict, projects) -> list[Check]:
     """The Controller and migrate image of this deployment is its revision. Both
     services build `NEST_CONTROLLER_IMAGE` from the deployment's own checkout, but an
@@ -1811,6 +1885,7 @@ def preflight(args, docker: Docker, environ: dict[str, str]) -> int:
         )
     checks += check_isolation(values, args.project, docker, networks, public_grpc, args.env_file)
     checks.append(database_tls_check(values, profiles))
+    checks.append(service_execution_check(values))
     checks += check_routes(values, args.traefik_dynamic_dir, public_grpc)
     if public_grpc:
         change = check_route_change(

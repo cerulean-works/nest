@@ -296,6 +296,7 @@ def _connected[T](
             STATUS_TIMEOUT,
             auth_url=config.auth_url,
             hosted=config.profile == "hosted",
+            tls=config.tls,
         )
         if error is None:
             raise

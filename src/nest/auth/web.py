@@ -1891,11 +1891,12 @@ class _Handler(BaseHTTPRequestHandler):
             ),
         )
 
-    def _pilot_approved(self, who: Principal) -> bool:
+    def _pilot_approved(self, who: Principal) -> bool | None:
         """
         Whether the caller may be shown the hosted pilot profile: asked only while
-        it is offered, and denied when the database cannot say (fail closed).
-        Visibility only; the Controller authorizes every call as before.
+        it is offered. `None` when the database cannot say, which offers nothing
+        (fail closed) but tells the caller the check failed rather than that they
+        are not approved. Visibility only; the Controller authorizes every call.
         """
         if self.app.connect.hosted_profile != "pilot":
             return False
@@ -1903,7 +1904,7 @@ class _Handler(BaseHTTPRequestHandler):
             approved = self.app.pilot.is_approved(who.user_id)
         except DatabaseError:
             logger.warning("Hosted pilot check failed: not offering it")
-            return False
+            return None
         if approved:
             logger.info("Hosted pilot profile offered user_id=%s", who.user_id)
         return approved

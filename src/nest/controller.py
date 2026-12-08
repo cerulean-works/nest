@@ -682,6 +682,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 )
                 context.abort(grpc.StatusCode.ALREADY_EXISTS, str(exc))
                 raise AssertionError("context.abort raises") from None
+            self._acknowledge_admission(context, admission_service, admission)
             with admission_service.waiting(admission):
                 return self._run_registry_execution(
                     request, context, admission_service, admission, slot
@@ -894,6 +895,33 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             admission_service.failed(admission, exc, submitted=submitted)
             context.abort(grpc.StatusCode.INTERNAL, _status_details(str(exc)))
         raise AssertionError("context.abort raises")
+
+    def _acknowledge_admission(self, context, admission_service, admission) -> None:
+        """
+        Sends an admitted blocking call's execution ID in the initial metadata,
+        before the wait, so the client can follow it with `nest execution
+        status|logs` even if its own deadline passes first. The trailing metadata
+        repeats it; a client that predates this ignores the header.
+
+        A client that went away during admission cannot receive it: the attempt
+        is then settled as a known failure before any side effect (its
+        reservation released), never left `submitting` for recovery.
+        """
+        step = "the execution ID was sent"
+        self._abandon_if_gone(context, admission_service, admission, step)
+        try:
+            context.send_initial_metadata(((EXECUTION_ID_METADATA, admission.execution_id),))
+        except grpc.RpcError:
+            # The client went away between the check and the send.
+            error = ClientGoneError(
+                f"The call was cancelled or its deadline passed before {step}; "
+                "nothing was submitted"
+            )
+            logger.warning(
+                "Execution abandoned before %s execution_id=%s", step, admission.execution_id
+            )
+            admission_service.failed(admission, error, submitted=False)
+            _abort_infrastructure(context, error, execution_id=admission.execution_id)
 
     def _abandon_if_gone(self, context, admission_service, admission, step: str) -> None:
         """
@@ -2667,7 +2695,9 @@ def main():
     `NEST_AUTH_HTTP_BIND` only when `NEST_GOOGLE_CLIENT_ID` is set, and never
     contacts Google at startup (see [`auth.start_auth_service`]). Serves RPCs on the
     bounded server of [`controller.build_server`] (`NEST_GRPC_*`, four worker threads
-    by default) with port reuse disabled, and TLS when
+    by default) with port reuse disabled; with port 0 in `NEST_CONTROLLER_BIND` the
+    system picks a free port, and the `Controller listening` log line reports the
+    address actually bound. Uses TLS when
     `NEST_TLS_CERT_FILE` and `NEST_TLS_KEY_FILE` are set. Handles SIGTERM and SIGINT
     by allowing active RPCs up to ten seconds to finish.
 
@@ -2748,8 +2778,11 @@ def main():
     auth = None
     try:
         logger.info("Controller configuration %s", json.dumps(config.summary(), sort_keys=True))
-        if not _add_port(server, config):
+        port = _add_port(server, config)
+        if not port:
             raise RuntimeError(f"Cannot bind Controller to {config.bind}")
+        # The port actually bound: `NEST_CONTROLLER_BIND` may name port 0.
+        listening = f"{config.bind.rpartition(':')[0]}:{port}"
         if sweeper is not None:
             # Attempts a stopped Controller left without a Slurm job ID become
             # unknown before any new submission is admitted.
@@ -2788,7 +2821,7 @@ def main():
         logger.info(
             "Controller listening address=%s executor=%s slurm_configured=%s tls=%s auth=%s "
             "database=%s email=%s google_sign_in=%s",
-            config.bind,
+            listening,
             config.executor,
             slurm_backend is not None,
             config.tls is not None,

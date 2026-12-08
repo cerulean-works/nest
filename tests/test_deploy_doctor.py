@@ -879,6 +879,84 @@ class DatabaseTLSCheckTests(unittest.TestCase):
         self.assertNotIn("MIIBbase64line", out)
 
 
+class ServiceExecutionCheckTests(unittest.TestCase):
+    """`service_execution` (D10): enabled without an audience would stop the Controller."""
+
+    AUDIENCE = "https://auth.nest.example.org/workload"
+    # The rest of what the Controller needs to start with the exchange on.
+    EXCHANGE: ClassVar[dict[str, str]] = {
+        "NEST_WORKLOAD_OIDC_AUDIENCE": AUDIENCE,
+        "NEST_DATABASE_URL": "postgresql://nest@postgres:5432/nest",
+        "NEST_GOOGLE_CLIENT_ID": "client-id.example",
+    }
+
+    def test_states(self):
+        enabled = {**self.EXCHANGE, "NEST_SERVICE_EXECUTION": "enabled"}
+        cases = {
+            "unset": ({}, "SKIP"),
+            "disabled": ({"NEST_SERVICE_EXECUTION": "disabled"}, "SKIP"),
+            "exchange only": (self.EXCHANGE, "SKIP"),
+            "enabled": (enabled, "PASS"),
+            "enabled, explicit session auth and ttl": (
+                {**enabled, "NEST_CONTROLLER_AUTH": "session", "NEST_WORKLOAD_TOKEN_TTL": "300"},
+                "PASS",
+            ),
+            "enabled without audience": ({"NEST_SERVICE_EXECUTION": "enabled"}, "FAIL"),
+            "misspelt": ({"NEST_SERVICE_EXECUTION": "on"}, "FAIL"),
+            "ttl without audience": ({"NEST_WORKLOAD_TOKEN_TTL": "300"}, "FAIL"),
+        }
+        for name, (values, status) in cases.items():
+            with self.subTest(name):
+                result = doctor.service_execution_check(values)
+                self.assertEqual(result.status, status, result.detail)
+                self.assertNotIn(self.AUDIENCE, result.detail)
+
+    def test_settings_the_controller_refuses_to_start_with_fail(self):
+        """Review of #180: PASS must mean the workload settings would start."""
+        enabled = {**self.EXCHANGE, "NEST_SERVICE_EXECUTION": "enabled"}
+        cases = {
+            "audience with a space": (
+                {"NEST_WORKLOAD_OIDC_AUDIENCE": "aud with space"},
+                "1 to 255 printable ASCII",
+            ),
+            "audience too long": ({"NEST_WORKLOAD_OIDC_AUDIENCE": "a" * 256}, "1 to 255"),
+            "ttl too long": ({"NEST_WORKLOAD_TOKEN_TTL": "7200"}, "60 and 3600"),
+            "ttl too short": ({"NEST_WORKLOAD_TOKEN_TTL": "10"}, "60 and 3600"),
+            "ttl not a number": ({"NEST_WORKLOAD_TOKEN_TTL": "ten"}, "60 and 3600"),
+            "no database": ({"NEST_DATABASE_URL": ""}, "NEST_DATABASE_URL"),
+            "no google": ({"NEST_GOOGLE_CLIENT_ID": ""}, "NEST_GOOGLE_CLIENT_ID"),
+            "auth none": ({"NEST_CONTROLLER_AUTH": "none"}, "NEST_CONTROLLER_AUTH=session"),
+        }
+        for mode in ("enabled", "disabled"):
+            for name, (override, message) in cases.items():
+                with self.subTest(mode=mode, case=name):
+                    values = {**enabled, "NEST_SERVICE_EXECUTION": mode, **override}
+                    result = doctor.service_execution_check(values)
+                    self.assertEqual(result.status, "FAIL", result.detail)
+                    self.assertIn(message, result.detail)
+                    self.assertIn("refuse to start", result.detail)
+                    self.assertNotIn("aud with space", result.detail)
+
+    def test_preflight_reads_it_from_the_env_file_and_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = Path(directory) / ".env"
+            env.write_text("NEST_SERVICE_EXECUTION='enabled'\n")
+            code, out = run(
+                ["preflight", "--project", "nest-main", "--env-file", str(env)], FakeDocker(), {}
+            )
+        line = next(line for line in out.splitlines() if "service_execution" in line)
+        self.assertTrue(line.startswith("FAIL"), out)
+        self.assertIn("NEST_WORKLOAD_OIDC_AUDIENCE", line)
+        self.assertEqual(code, 1)
+
+    @unittest.skipUnless(CHECKOUT, "requires the repository checkout")
+    def test_the_templates_ship_disabled(self):
+        for name in ("main.env.example", "release.env.example"):
+            with self.subTest(name):
+                text = (ROOT / "deploy" / "environments" / name).read_text()
+                self.assertIn("\nNEST_SERVICE_EXECUTION='disabled'\n", text)
+
+
 class SettingsPrecedenceTests(unittest.TestCase):
     """Preflight checks what `docker compose --env-file .env` would use."""
 
