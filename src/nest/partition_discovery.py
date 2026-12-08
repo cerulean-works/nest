@@ -10,9 +10,11 @@ module is the read-only, pure part of that flow:
    `scontrol show partition`) through a caller-supplied runner and parses them into a
    timestamped [`partition_discovery.PartitionObservation`]. No caller text reaches the
    command line.
-2. [`partition_discovery.select_placement`] filters the observed partitions against an
-   operator-owned [`partition_discovery.PlatformInventory`] and the caller's Project ×
-   Platform entitlements, records why every other partition was excluded, and returns a
+2. [`partition_discovery.select_placement`] filters the observed partitions against the
+   Platform's operator-owned capability inventory ([`gpu_types.PlatformCapabilities`],
+   the same inventory fixed GPU type selection uses) and the caller's Project ×
+   Platform and GPU type entitlements, records why every other partition was excluded,
+   and returns a
    [`partition_discovery.PlacementDecision`]: one native `--partition=p1,p2` list when the
    site supports it and every candidate shares one contract, otherwise exactly one
    candidate chosen deterministically. With no eligible candidate, or evidence that is
@@ -36,14 +38,27 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from nest.config import slurm_time_seconds
+from nest.gpu_types import (
+    GpuTypeCapability,
+    GpuTypeEntitlement,
+    GpuTypeError,
+    PartitionCapability,
+    PlatformCapabilities,
+    ResolvedGpuType,
+    parse_gpu_type,
+)
 
 AUTO = "auto"
 """The `partition` value that opts a call into automatic placement."""
+
+OBSERVATION_MAX_AGE = timedelta(minutes=2)
+"""Oldest `sinfo`/`scontrol` evidence a decision may use by default. Separate from the
+inventory's own `max_age`, which bounds how long the operator's verification is trusted."""
 
 SINFO_FORMAT = "%R|%a|%D|%c|%m|%l|%G|%f|%T"
 """`sinfo` fields, one row per partition and node configuration: partition, availability,
@@ -205,95 +220,6 @@ class PartitionObservation:
 
 
 @dataclass(frozen=True)
-class GpuTypeCapability:
-    """
-    How the operator verified that Slurm enforces one stable GPU type on a partition.
-
-    Attributes:
-        gres_type (`str`): The Slurm GRES type, such as `h200` in `gpu:h200:8`.
-        constraint (`str | None`): A node feature that selects only this type, for a
-            partition whose nodes carry untyped GRES. `None` relies on typed GRES.
-    """
-
-    gres_type: str
-    constraint: str | None = None
-
-    def __post_init__(self) -> None:
-        if not _NAME.fullmatch(self.gres_type):
-            raise ValueError(f"Invalid GRES type {self.gres_type!r}")
-        if self.constraint is not None and not _NAME.fullmatch(self.constraint):
-            raise ValueError(f"Invalid node feature {self.constraint!r}")
-
-
-@dataclass(frozen=True)
-class PartitionCapability:
-    """
-    Operator-approved facts about one partition. Only listed partitions can be candidates.
-
-    Attributes:
-        name (`str`): Partition name.
-        gpu_types (`dict[str, GpuTypeCapability]`): Stable GPU type names the operator
-            verified on this partition. A partition with GPUs whose type is not listed
-            never matches an explicit GPU type.
-        architecture (`str`): Verified CPU architecture of its nodes, such as `x86_64`
-            or `aarch64`. Never inferred from a GPU name.
-        runtime_digests (`frozenset[str]`): Worker runtime image digests verified on
-            this partition's nodes, drivers and architecture.
-        workdir (`str | None`): Shared work directory group; candidates of one native
-            multi-partition submission must share it.
-        priority (`int`): Operator preference; lower is tried first, ties by name.
-    """
-
-    name: str
-    architecture: str
-    runtime_digests: frozenset[str]
-    gpu_types: Mapping[str, GpuTypeCapability] = field(default_factory=dict)
-    workdir: str | None = None
-    priority: int = 100
-
-    def __post_init__(self) -> None:
-        if not _NAME.fullmatch(self.name):
-            raise ValueError(f"Invalid partition name {self.name!r}")
-        for gpu_type, verified in self.gpu_types.items():
-            if not _NAME.fullmatch(gpu_type) or not isinstance(verified, GpuTypeCapability):
-                raise ValueError(f"Invalid GPU type entry {gpu_type!r} on {self.name}")
-
-
-@dataclass(frozen=True)
-class PlatformInventory:
-    """
-    Operator-owned placement policy for one Platform.
-
-    Attributes:
-        platform (`str`): Logical HPC Platform.
-        policy_version (`str`): Version recorded with every decision.
-        partitions (`dict[str, PartitionCapability]`): Allowlisted partitions.
-        default_gpu_type (`str | None`): Validated type used when a GPU request omits
-            one. `None` requires an explicit type for automatic GPU placement.
-        native_multi_partition (`bool`): Whether the operator verified that this site's
-            `sbatch --partition=p1,p2` places one job in one of the listed partitions.
-        max_age (`timedelta`): Oldest observation a decision may use.
-    """
-
-    platform: str
-    policy_version: str
-    partitions: Mapping[str, PartitionCapability]
-    default_gpu_type: str | None = None
-    native_multi_partition: bool = False
-    max_age: timedelta = timedelta(minutes=2)
-
-    def __post_init__(self) -> None:
-        if not _NAME.fullmatch(self.platform):
-            raise ValueError(f"Invalid Platform {self.platform!r}")
-        if self.default_gpu_type is not None and not _NAME.fullmatch(self.default_gpu_type):
-            raise ValueError(f"Invalid default GPU type {self.default_gpu_type!r}")
-        for key, capability in self.partitions.items():
-            # Allowlist and entitlement checks use the key; argv uses the name.
-            if not isinstance(capability, PartitionCapability) or key != capability.name:
-                raise ValueError(f"Inventory key {key!r} must equal its partition's name")
-
-
-@dataclass(frozen=True)
 class PlacementRequest:
     """
     The resource shape and contract of one call that opted into `partition="auto"`.
@@ -303,8 +229,8 @@ class PlacementRequest:
     Attributes:
         nodes (`int`): Nodes.
         gpus_per_node (`int`): GPUs per node; `0` for a CPU-only call.
-        gpu_type (`str | None`): Stable GPU type, such as `h200`. `None` follows the
-            inventory's validated default.
+        gpu_type (`str | None`): Logical GPU type, such as `h200`. `None` follows the
+            inventory's validated `default_gpu_type`.
         cpus (`int`): CPUs per node the call needs; `0` for no requirement.
         memory_mb (`int`): Memory per node in megabytes; `0` for no requirement.
         time_seconds (`int | None`): Walltime; `None` uses the partition default.
@@ -340,12 +266,14 @@ class PlacementRequest:
         ):
             raise PlacementRefusedError("invalid", "time must be a positive integer of seconds")
         if self.gpu_type is not None:
+            try:
+                parse_gpu_type(self.gpu_type)
+            except GpuTypeError as exc:
+                raise PlacementRefusedError("invalid", str(exc)) from None
             if self.gpus_per_node == 0:
                 raise PlacementRefusedError(
                     "invalid", f"gpu_type={self.gpu_type!r} needs gpu of at least 1"
                 )
-            if not _NAME.fullmatch(self.gpu_type):
-                raise PlacementRefusedError("invalid", f"Invalid gpu_type {self.gpu_type!r}")
         if not _NAME.fullmatch(self.account):
             raise PlacementRefusedError("invalid", f"Invalid Slurm account {self.account!r}")
         if self.qos is not None and not _NAME.fullmatch(self.qos):
@@ -359,23 +287,25 @@ class Candidate:
 
     Attributes:
         partition (`str`): Partition name.
-        gres_type (`str | None`): Slurm GRES type the job must request, or `None` for
-            CPU-only.
-        constraint (`str | None`): Node feature the job must request to enforce the
-            GPU type, or `None`.
-        workdir (`str | None`): Shared work directory group.
+        capability ([`gpu_types.GpuTypeCapability`] or `None`): How Slurm enforces the
+            GPU type on this partition, or `None` for CPU-only.
+        workdir (`str`): Verified shared work directory identity; empty is unverified.
         priority (`int`): Operator preference.
     """
 
     partition: str
-    gres_type: str | None
-    constraint: str | None
-    workdir: str | None
+    capability: GpuTypeCapability | None
+    workdir: str
     priority: int
 
-    def contract(self) -> tuple[str | None, str | None, str | None]:
+    def contract(self) -> tuple[str | None, str | None, str]:
         """What must match for candidates to share one native submission."""
-        return (self.gres_type, self.constraint, self.workdir)
+        rule = self.capability
+        return (
+            rule.gres_type if rule else None,
+            rule.constraint if rule else None,
+            self.workdir,
+        )
 
 
 @dataclass(frozen=True)
@@ -386,8 +316,8 @@ class Exclusion:
     Attributes:
         partition (`str`): Partition name.
         reason (`str`): Stable code: `not_allowlisted`, `not_entitled`, `unavailable`,
-            `limits_unknown`, `account`, `qos`, `gpu_type`, `architecture`, `runtime`,
-            `time`, `max_nodes`, `nodes`.
+            `limits_unknown`, `account`, `qos`, `architecture`, `runtime`, `gpu_type`,
+            `unenforced`, `limit`, `time`, `max_nodes`, `nodes`.
         detail (`str`): Human-readable explanation.
     """
 
@@ -412,7 +342,7 @@ class PlacementDecision:
         mode (`str`): `native` or `single`.
         observation (`PartitionObservation`): The evidence used.
         evaluated_at (`datetime`): When the decision was made.
-        policy_version (`str`): Inventory policy version.
+        inventory ([`gpu_types.PlatformCapabilities`]): The inventory version used.
     """
 
     request: PlacementRequest
@@ -423,7 +353,7 @@ class PlacementDecision:
     mode: str
     observation: PartitionObservation
     evaluated_at: datetime
-    policy_version: str
+    inventory: PlatformCapabilities
 
     @property
     def partition_list(self) -> str:
@@ -432,17 +362,23 @@ class PlacementDecision:
 
     def sbatch_args(self) -> tuple[str, ...]:
         """
-        The placement flags of the one submission.
-
-        GPU count and type flags belong to the canonical E04 GPU lowering; this adds the
-        partition list and, when the GPU type is enforced by a node feature, its
-        constraint.
+        The placement flags of the one submission: the partition list, then the GPU
+        flags lowered exactly as fixed GPU type selection lowers them
+        ([`gpu_types.ResolvedGpuType.sbatch_args`]). Every submitted partition shares
+        the same enforcement, so one set of GPU flags is valid for all of them.
         """
-        args = [f"--partition={self.partition_list}"]
-        constraint = self.submitted[0].constraint
-        if constraint is not None:
-            args.append(f"--constraint={constraint}")
-        return tuple(args)
+        first = self.submitted[0]
+        gpu: tuple[str, ...] = ()
+        if self.request.gpus_per_node and first.capability is not None:
+            gpu = ResolvedGpuType(
+                requested=self.request.gpu_type,
+                gpu_type=self.gpu_type,
+                origin="request",
+                partition=first.partition,
+                gpus_per_node=self.request.gpus_per_node,
+                capability=first.capability,
+            ).sbatch_args()
+        return (f"--partition={self.partition_list}", *gpu)
 
     def record(self) -> dict[str, Any]:
         """Provenance for the attempt: request, evidence, candidates and exclusions."""
@@ -462,7 +398,19 @@ class PlacementDecision:
                 "architecture": request.architecture,
             },
             "gpu_type": self.gpu_type,
-            "policy_version": self.policy_version,
+            "gpu_type_origin": (
+                None
+                if self.gpu_type is None
+                else "request"
+                if self.request.gpu_type is not None
+                else "default"
+            ),
+            "inventory": {
+                "platform_id": self.inventory.platform_id,
+                "version": self.inventory.version,
+                "source": self.inventory.source,
+                "verified_at": self.inventory.verified_at.isoformat(),
+            },
             "observation": {
                 "platform": self.observation.platform,
                 "source": self.observation.source,
@@ -776,16 +724,22 @@ def _evaluate(
             "architecture",
             f"nodes are {capability.architecture}; the runtime is {request.architecture}",
         )
-    if request.runtime_digest not in capability.runtime_digests:
+    if request.runtime_digest not in {r.image_digest for r in capability.compatible_runtimes()}:
         return exclude("runtime", "the runtime image is not verified on this partition")
 
-    gres_type: str | None = None
-    constraint: str | None = None
+    rule: GpuTypeCapability | None = None
     if request.gpus_per_node:
-        verified = capability.gpu_types.get(gpu_type) if gpu_type else None
-        if verified is None:
+        rule = capability.capability(gpu_type) if gpu_type else None
+        if rule is None:
             return exclude("gpu_type", f"GPU type {gpu_type!r} is not verified on this partition")
-        gres_type, constraint = verified.gres_type, verified.constraint
+        if not rule.enforced:
+            return exclude(
+                "unenforced", f"GPU type {gpu_type!r} is not verified as scheduler-enforced here"
+            )
+        if request.gpus_per_node > rule.max_gpus_per_node:
+            return exclude(
+                "limit", f"{rule.max_gpus_per_node} {gpu_type!r} GPUs per node on this partition"
+            )
     if request.time_seconds is not None and (
         state.max_time_seconds is not None and request.time_seconds > state.max_time_seconds
     ):
@@ -796,12 +750,12 @@ def _evaluate(
     def fits(group: NodeGroup) -> bool:
         if not group.usable or group.cpus < request.cpus or group.memory_mb < request.memory_mb:
             return False
-        if not request.gpus_per_node:
+        if rule is None:
             return True
-        if constraint is not None:
-            return constraint in group.features and group.gpus(None) >= request.gpus_per_node
-        # A typed request only counts GPUs Slurm itself labels with that type.
-        return group.gpus(gres_type) >= request.gpus_per_node
+        if rule.constraint is not None:
+            return rule.constraint in group.features and group.gpus(None) >= request.gpus_per_node
+        # A typed request only counts GPUs Slurm itself labels with that GRES type.
+        return group.gpus(rule.gres_type) >= request.gpus_per_node
 
     capacity = sum(group.count for group in state.node_groups if fits(group))
     if capacity < request.nodes:
@@ -809,17 +763,19 @@ def _evaluate(
             "nodes",
             f"{capacity} usable node(s) match the per-node shape; {request.nodes} needed",
         )
-    return Candidate(name, gres_type, constraint, capability.workdir, capability.priority)
+    return Candidate(name, rule, capability.workdir, capability.priority)
 
 
 def select_placement(
     request: PlacementRequest,
     observation: PartitionObservation,
-    inventory: PlatformInventory,
+    inventory: PlatformCapabilities,
     *,
     enabled: bool,
     entitled_partitions: Iterable[str],
+    gpu_entitlement: GpuTypeEntitlement | None = None,
     now: datetime | None = None,
+    max_observation_age: timedelta = OBSERVATION_MAX_AGE,
 ) -> PlacementDecision:
     """
     Chooses the partitions of the one submission for a `partition="auto"` call.
@@ -828,12 +784,18 @@ def select_placement(
         request (`PlacementRequest`): The call's immutable resource shape and contract.
         observation (`PartitionObservation`): Fresh evidence from
             [`partition_discovery.discover`].
-        inventory (`PlatformInventory`): The operator's policy for this Platform.
+        inventory ([`gpu_types.PlatformCapabilities`]): The Platform's verified
+            capability inventory. Only its partitions can be candidates.
         enabled (`bool`): Whether operator policy enables automatic placement for the
             selected Project × Platform.
         entitled_partitions (`Iterable[str]`): Partitions the Project's current grants
             permit on this Platform, as authorization resolved them server-side.
+        gpu_entitlement ([`gpu_types.GpuTypeEntitlement`] or `None`, *optional*): The
+            Project's current `(partition, gpu_type)` grants. A GPU request considers
+            only partitions granted for its effective type; `None` grants none.
         now (`datetime`, *optional*): Evaluation time. Defaults to the current time.
+        max_observation_age (`timedelta`, *optional*): Oldest partition evidence to
+            use. Defaults to `OBSERVATION_MAX_AGE`.
 
     Returns:
         [`partition_discovery.PlacementDecision`]: A native multi-partition list when the
@@ -842,8 +804,9 @@ def select_placement(
 
     Raises:
         [`partition_discovery.PlacementRefusedError`]: If automatic placement is not
-            enabled, the observation is for another Platform or too old, or no partition
-            is eligible. The error carries the decision when candidates were evaluated.
+            enabled, the observation is for another Platform, the observation or the
+            inventory is out of date, or no partition is eligible. The error carries the
+            decision when candidates were evaluated.
     """
     now = now or datetime.now(UTC)
     if now.tzinfo is None:
@@ -852,19 +815,25 @@ def select_placement(
         raise PlacementRefusedError(
             "disabled",
             f'partition="auto" is not enabled for this Project on Platform '
-            f"{inventory.platform!r}; ask a Platform admin, or choose a fixed partition",
+            f"{inventory.platform_id!r}; ask a Platform admin, or choose a fixed partition",
         )
-    if observation.platform != inventory.platform:
+    if observation.platform != inventory.platform_id:
         raise PlacementRefusedError(
             "invalid",
-            f"Observation is for Platform {observation.platform!r}, not {inventory.platform!r}",
+            f"Observation is for Platform {observation.platform!r}, not {inventory.platform_id!r}",
+        )
+    if inventory.stale(now):
+        raise PlacementRefusedError(
+            "stale",
+            f"The Platform's capability inventory (v{inventory.version}) is out of date and "
+            "must be re-verified by the operator; nothing was submitted.",
         )
     age = observation.age(now)
-    if age > inventory.max_age or age < -timedelta(seconds=5):
+    if age > max_observation_age or age < -timedelta(seconds=5):
         raise PlacementRefusedError(
             "stale",
             f"Partition evidence is {int(age.total_seconds())}s old (limit "
-            f"{int(inventory.max_age.total_seconds())}s); nothing was submitted. Retry.",
+            f"{int(max_observation_age.total_seconds())}s); nothing was submitted. Retry.",
         )
 
     gpu_type = request.gpu_type
@@ -873,8 +842,9 @@ def select_placement(
     entitled = frozenset(entitled_partitions)
     candidates: list[Candidate] = []
     exclusions: list[Exclusion] = []
-    for name in sorted(set(observation.partitions) | set(inventory.partitions)):
-        capability = inventory.partitions.get(name)
+    inventoried = {partition.name for partition in inventory.partitions}
+    for name in sorted(set(observation.partitions) | inventoried):
+        capability = inventory.partition(name)
         if capability is None:
             exclusions.append(
                 Exclusion(name, "not_allowlisted", "the operator has not approved this partition")
@@ -883,6 +853,15 @@ def select_placement(
         if name not in entitled:
             exclusions.append(
                 Exclusion(name, "not_entitled", "the Project has no grant for this partition")
+            )
+            continue
+        if request.gpus_per_node and (
+            gpu_type is None
+            or gpu_entitlement is None
+            or not gpu_entitlement.allows(name, gpu_type)
+        ):
+            exclusions.append(
+                Exclusion(name, "not_entitled", "the Project has no grant for this GPU type here")
             )
             continue
         result = _evaluate(observation.partitions.get(name), capability, request, gpu_type)
@@ -902,7 +881,7 @@ def select_placement(
             "none",
             observation,
             now,
-            inventory.policy_version,
+            inventory,
         )
         # Name only partitions the Project may use; the full list stays in the decision.
         relevant = [e for e in exclusions if e.reason not in ("not_allowlisted", "not_entitled")]
@@ -915,7 +894,7 @@ def select_placement(
             wanted += f" ({gpu_type})"
         raise PlacementRefusedError(
             "no_candidates",
-            f"No partition on Platform {inventory.platform!r} can run {wanted}; nothing was "
+            f"No partition on Platform {inventory.platform_id!r} can run {wanted}; nothing was "
             f"submitted. Excluded: {summary}",
             decision,
         )
@@ -924,6 +903,8 @@ def select_placement(
         inventory.native_multi_partition
         and len(candidates) > 1
         and len({c.contract() for c in candidates}) == 1
+        # An unverified work directory never shares a submission with another partition.
+        and all(c.workdir for c in candidates)
     ):
         submitted, mode = tuple(candidates), "native"
     else:
@@ -937,7 +918,7 @@ def select_placement(
         mode=mode,
         observation=observation,
         evaluated_at=now,
-        policy_version=inventory.policy_version,
+        inventory=inventory,
     )
 
 
@@ -956,11 +937,13 @@ def confirm_placement(
 
     Returns:
         `dict`: The actual placement record: `partition`, `placed` (`False` while a
-        pending job still shows the submitted list), `gpu_type` (the observed GPU
-        type, or `None` when unreported or untyped) and `consistent`. `consistent` is
-        `False` when a partition was not submitted, a GPU-type decision sees no GPUs,
-        or the observed type differs from the decision's; the caller must surface
-        that rather than accept it.
+        pending job still shows the submitted list), `gres_type` (the single GRES type
+        Slurm reported, or `None` when unreported or untyped), `gpu_type` (the
+        decision's logical type once the allocation is consistent with it, otherwise
+        `None`) and `consistent`. `consistent` is `False` when a partition was not
+        submitted, a GPU-type decision sees no GPUs, or the observed GRES type
+        differs from the enforced one; the caller must surface that rather than
+        accept it.
 
     Raises:
         [`partition_discovery.DiscoveryUnavailableError`]: If `gres` is unparseable.
@@ -977,19 +960,23 @@ def confirm_placement(
         # A pending native job still shows the submitted list; nothing is placed yet.
         consistent = True
     else:
-        candidate = submitted[partition]
-        if candidate.gres_type is None:
+        rule = submitted[partition].capability
+        if rule is None:
             consistent = True
         elif not gpus:
             # A typed decision must see GPUs; no report is unknown, never confirmation.
             consistent = False
+        elif rule.gres_type is not None:
+            consistent = types <= {rule.gres_type}
         else:
-            # A constraint-enforced type runs on untyped GRES; a typed one must match.
-            allowed = {candidate.gres_type} | ({None} if candidate.constraint else set())
-            consistent = types <= allowed
+            # A constraint-enforced type runs on untyped GRES; any typed GRES Slurm
+            # reports must not contradict it, but it cannot be checked by name.
+            consistent = types <= {None}
+    confirmed = consistent and placed and decision.gpu_type is not None and gpus
     return {
         "partition": partition,
         "placed": placed,
-        "gpu_type": observed_type,
+        "gres_type": observed_type,
+        "gpu_type": decision.gpu_type if confirmed else None,
         "consistent": consistent,
     }

@@ -3,8 +3,10 @@
 Read-only Slurm partition discovery and GPU-type-aware candidate selection for
 opt-in automatic placement (E09). This is the first, library-only slice:
 `@nest.remote(partition="auto")` is not accepted yet, and nothing here submits a
-job. Integration into the SDK, protocol, admission and submission follows the
-canonical per-call partition and GPU type contract (#191, #192, #166). Automatic
+job. Candidates come only from the Platform's verified capability inventory,
+[`gpu_types.PlatformCapabilities`](gpu-types), the same inventory fixed GPU type
+selection uses. Integration into the SDK, protocol, admission and submission
+follows the canonical per-call partition contract (#191, #166). Automatic
 placement on a real site needs separately approved site acceptance.
 
 [[autodoc]] partition_discovery.discover
@@ -14,12 +16,6 @@ placement on a real site needs separately approved site acceptance.
 [[autodoc]] partition_discovery.confirm_placement
 
 [[autodoc]] partition_discovery.PlacementRequest
-
-[[autodoc]] partition_discovery.PlatformInventory
-
-[[autodoc]] partition_discovery.PartitionCapability
-
-[[autodoc]] partition_discovery.GpuTypeCapability
 
 [[autodoc]] partition_discovery.PartitionObservation
 
