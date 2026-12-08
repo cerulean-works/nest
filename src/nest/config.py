@@ -1512,6 +1512,64 @@ def check_call_memory(value: str) -> str:
     return value
 
 
+JOB_NAME_PREFIX = "nest-"
+"""Prefix of every worker job's Slurm name, so operators can tell Nest jobs apart in
+`squeue`. A call's own `job_name` cannot remove it."""
+
+WORKER_JOB_NAME = "nest-worker"
+"""Slurm name of a worker job whose call sets no `job_name` (the worker script's own
+`#SBATCH --job-name`)."""
+
+CALL_JOB_NAME_MAX_LENGTH = 64
+"""Most characters of a call's own `job_name`, not counting [`config.JOB_NAME_PREFIX`]."""
+
+_CALL_JOB_NAME = re.compile(rf"[A-Za-z0-9._-]{{1,{CALL_JOB_NAME_MAX_LENGTH}}}")
+
+
+def slurm_job_name(value: str, name: str = "job_name") -> str:
+    """
+    The Slurm job name (`sbatch --job-name`) of a worker job whose call asks for
+    `value` (`@nest.remote(job_name=...)`, `ExecuteRequest.job_name`).
+
+    The name is always [`config.JOB_NAME_PREFIX`] followed by the caller's part.
+    A `value` that already starts with `nest-` is that name as written, so
+    `"train"` and `"nest-train"` both name the job `nest-train`; the prefix is
+    never doubled and never removed. The caller's part (`value` without a leading
+    `nest-`) must be 1 to [`config.CALL_JOB_NAME_MAX_LENGTH`] ASCII letters,
+    digits, `.`, `_` or `-`, so the name is safe on the `sbatch` command line and in
+    `squeue` output.
+
+    Args:
+        value (`str`): The name the call asks for.
+        name (`str`, *optional*, defaults to `"job_name"`): What it is, for the error.
+
+    Returns:
+        `str`: The Slurm job name, starting with `nest-`.
+
+    Raises:
+        `ValueError`: If the caller's part is empty, too long or has another character.
+    """
+    part = value.removeprefix(JOB_NAME_PREFIX) if isinstance(value, str) else value
+    if not isinstance(part, str) or _CALL_JOB_NAME.fullmatch(part) is None:
+        raise ValueError(
+            f"{name} must be 1-{CALL_JOB_NAME_MAX_LENGTH} ASCII letters, digits, '.', '_' "
+            f"or '-' (Nest adds the {JOB_NAME_PREFIX!r} prefix), got {value!r}"
+        )
+    return JOB_NAME_PREFIX + part
+
+
+def check_call_job_name(value: str) -> str:
+    """
+    Validates the Slurm job name asked for one function call (see
+    [`config.slurm_job_name`]) and returns it unchanged.
+
+    Raises:
+        `ValueError`: If it is not a valid job name.
+    """
+    slurm_job_name(value)
+    return value
+
+
 CALL_PARTITION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 """A Slurm partition name a call may select (`ExecuteRequest.partition`): up to 64
 ASCII letters, digits, `_`, `.` and `-`, starting with a letter or digit. A list

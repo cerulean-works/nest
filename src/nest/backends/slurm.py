@@ -11,7 +11,7 @@ from typing import ClassVar
 from .. import outcome
 from .. import source as nest_source
 from .._logging import current_request_id, get_logger, operation
-from ..config import DEFAULT_PARTITION, JobShapePolicy, load_log_level
+from ..config import DEFAULT_PARTITION, JobShapePolicy, load_log_level, slurm_job_name
 from ..config import ENVIRONMENT_BUILD_TIME as _ENVIRONMENT_BUILD_TIME
 from ..errors import (
     ExecutionTimeoutError,
@@ -864,6 +864,7 @@ class SlurmBackend:
         nodes: int | None = None,
         tasks_per_node: int | None = None,
         memory_mb: int | None = None,
+        job_name: str | None = None,
     ) -> int:
         """
         Submits a batch script from a remote working directory exactly once.
@@ -899,13 +900,18 @@ class SlurmBackend:
                 with `ConstrainDevices` a per-task binding hides the other GPUs of the
                 node from each rank and breaks NCCL peer-to-peer transfers.
             memory_mb (`int`, *optional*): Memory per node, passed as `--mem`.
+            job_name (`str`, *optional*): Job name, passed as `--job-name`, which
+                overrides the script's `#SBATCH --job-name`. It always carries the
+                `nest-` prefix (see [`config.slurm_job_name`]). Omits the flag when
+                unset, so the script's name applies.
 
         Returns:
             `int`: Job ID parsed from the last line of `sbatch --parsable` output.
 
         Raises:
             `TypeError`: If `script_args` is a string.
-            `ValueError`: If the GPU or CPU count is negative.
+            `ValueError`: If the GPU or CPU count is negative, or `job_name` is not a
+                valid job name.
             [`errors.SubmissionUnknownError`]: If SSH times out during submission,
                 disconnects after `sbatch` started, or `sbatch` succeeds without a
                 decimal job ID. A job may exist.
@@ -928,6 +934,10 @@ class SlurmBackend:
             f"--account={account or self.config.account}",
             f"--partition={partition or self.config.partition}",
         ]
+
+        if job_name is not None:
+            # Always nest-prefixed, so operators can tell Nest jobs apart in squeue.
+            args.append(f"--job-name={slurm_job_name(job_name)}")
 
         if nodes is not None:
             if nodes < 1 or (tasks_per_node is not None and tasks_per_node < 1):
@@ -1512,6 +1522,7 @@ class SlurmBackend:
         source: StagedSource | None = None,
         partition_shape: JobShapePolicy | None = None,
         memory_mb: int | None = None,
+        job_name: str | None = None,
     ) -> tuple[int, str]:
         """
         Stages a serialized call and submits the deployed worker batch script once.
@@ -1569,6 +1580,10 @@ class SlurmBackend:
                 passes explicitly), passed as `--mem`. It takes precedence over the
                 `MEMORY_PER_GPU` of the Platform or the selected partition; see
                 [`backends.slurm.worker_shape`].
+            job_name (`str`, *optional*): The call's job name
+                (`@nest.remote(job_name=...)`), passed as `--job-name` with the
+                `nest-` prefix (see [`config.slurm_job_name`]). Unset keeps the worker
+                script's `nest-worker`.
 
         Every worker job also requests `--mem` per node when the call sets
         `memory_mb` or the Platform (or the selected partition) sets
@@ -1579,7 +1594,8 @@ class SlurmBackend:
 
         Raises:
             `ValueError`: If required working paths are missing or invalid, the
-                environment ID is invalid, or a resource count is negative.
+                environment ID is invalid, a resource count is negative, or the job
+                name is invalid.
             [`errors.WorkerProtocolError`]: If the call is distributed, or carries
                 source, and the deployed worker predates it; nothing was staged.
             [`errors.SubmissionUnknownError`]: If a worker job may have been
@@ -1596,6 +1612,8 @@ class SlurmBackend:
             raise ValueError("Resource counts cannot be negative")
 
         # Validate before any SSH command.
+        if job_name is not None:
+            job_name = slurm_job_name(job_name)
         execution_id = execution_id or new_execution_id()
         self.attempt_dir(execution_id, attempt)
         shape = worker_shape(gpu, cpu, nodes, partition_shape or self.config.shape, memory_mb)
@@ -1663,6 +1681,7 @@ class SlurmBackend:
                     nodes=shape.nodes,
                     tasks_per_node=shape.tasks_per_node,
                     memory_mb=shape.memory_mb,
+                    job_name=job_name,
                 )
             else:
                 job_id = self.submit(
@@ -1676,6 +1695,7 @@ class SlurmBackend:
                     script_args=script_args,
                     single_task=bounded,
                     memory_mb=shape.memory_mb,
+                    job_name=job_name,
                 )
         except SubmissionUnknownError as exc:
             logger.error(
