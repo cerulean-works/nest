@@ -104,12 +104,26 @@ def _person(user_id: UUID | None, names: dict[UUID, str]) -> dict[str, object] |
 def request_json(
     request: CIAccessRequest,
     *,
-    principal_status: str | None,
+    access: str | None,
+    enabled: bool,
     names: dict[UUID, str],
     project_name: str | None = None,
     platform_name: str | None = None,
 ) -> dict[str, object]:
-    """One request. `effective` is whether its principal is active now."""
+    """
+    One request. `effective` is whether GitHub Actions can use it now: it is
+    approved, its principal, trust policy and grant are all active (`access`, see
+    `CIAccessService._access`), and this deployment has CI access enabled. For an
+    approved request that isn't, `inactive_reason` says why: `principal_revoked`,
+    `policy_revoked`, `grant_revoked` or `not_enabled`.
+    """
+    approved = request.status == "approved"
+    effective = approved and access == "active" and enabled
+    inactive = None
+    if approved and access == "active" and not enabled:
+        inactive = "not_enabled"
+    elif approved and access is not None and access != "active":
+        inactive = access
     answer: dict[str, object] = {
         "id": str(request.id),
         "project_id": str(request.project_id),
@@ -123,8 +137,8 @@ def request_json(
         "platform_id": _id(request.platform_id),
         "note": request.note,
         "status": request.status,
-        "effective": request.status == "approved" and principal_status == "active",
-        "principal_status": principal_status,
+        "effective": effective,
+        "inactive_reason": inactive,
         "requested_by": _person(request.requested_by_user_id, names),
         "created_at": _iso(request.created_at),
         "expires_at": _iso(request.expires_at),
@@ -201,7 +215,7 @@ def _refused(handler: _Handler, run) -> None:
 def _reason(body: dict) -> str | None:
     value = body.get("reason")
     if value is not None and not isinstance(value, str):
-        raise TypeError("reason must be a string")
+        raise ValueError("reason must be a string")
     return value or None
 
 
@@ -244,9 +258,8 @@ def project_ci_access_api(
                     "requests": [
                         request_json(
                             r,
-                            principal_status=view.principal_status.get(r.service_principal_id)
-                            if r.service_principal_id
-                            else None,
+                            access=view.access.get(r.id),
+                            enabled=settings.enabled,
                             names=view.names,
                         )
                         for r in view.requests
@@ -268,12 +281,14 @@ def project_ci_access_api(
         elif shape == ("ci-access", "requests"):
             created = service.request(who, pid, body)
             handler._json(
-                HTTPStatus.CREATED, request_json(created, principal_status=None, names={})
+                HTTPStatus.CREATED, request_json(created, access=None, enabled=service.settings.enabled, names={})
             )
         elif shape == ("ci-access", "requests", "{rid}"):
             assert rid is not None
             found, status, exchanges, executions = service.detail(who, pid, rid)
-            answer = request_json(found, principal_status=status, names={})
+            answer = request_json(
+                found, access=status, enabled=service.settings.enabled, names={}
+            )
             workflow = None
             audience = service.settings.audience
             if answer["effective"] and audience and found.service_principal_id:
@@ -302,12 +317,12 @@ def project_ci_access_api(
         elif shape[-1] == "withdraw":
             assert rid is not None
             changed = service.withdraw(who, pid, rid)
-            handler._json(HTTPStatus.OK, request_json(changed, principal_status=None, names={}))
+            handler._json(HTTPStatus.OK, request_json(changed, access=None, enabled=service.settings.enabled, names={}))
         else:
             assert rid is not None
             changed = service.revoke(who, pid, rid, _reason(body))
             handler._json(
-                HTTPStatus.OK, request_json(changed, principal_status="revoked", names={})
+                HTTPStatus.OK, request_json(changed, access="principal_revoked", enabled=service.settings.enabled, names={})
             )
 
     _refused(handler, run)
@@ -336,9 +351,8 @@ def admin_ci_access_api(
                     "requests": [
                         request_json(
                             r,
-                            principal_status=principals.get(r.service_principal_id)
-                            if r.service_principal_id
-                            else None,
+                            access=principals.get(r.id),
+                            enabled=service.settings.enabled,
                             names=names,
                             project_name=projects.get(r.project_id, ""),
                             platform_name=platforms.get(r.platform_id) if r.platform_id else None,
@@ -351,23 +365,23 @@ def admin_ci_access_api(
         rid = parts[1]
         if route == ("ci-access", "{id}"):
             found = service.admin_get(who, rid)
-            handler._json(HTTPStatus.OK, request_json(found, principal_status=None, names={}))
+            handler._json(HTTPStatus.OK, request_json(found, access=None, enabled=service.settings.enabled, names={}))
         elif route[2] == "approve":
             approval = service.approve(who, rid, body.get("reason"))
             handler._json(
                 HTTPStatus.OK,
                 {
-                    **request_json(approval.request, principal_status="active", names={}),
+                    **request_json(approval.request, access="active", enabled=service.settings.enabled, names={}),
                     "service_principal": {"id": str(approval.principal.id)},
                 },
             )
         elif route[2] == "reject":
             changed = service.reject(who, rid, body.get("reason"))
-            handler._json(HTTPStatus.OK, request_json(changed, principal_status=None, names={}))
+            handler._json(HTTPStatus.OK, request_json(changed, access=None, enabled=service.settings.enabled, names={}))
         else:
             changed = service.admin_revoke(who, rid, body.get("reason"))
             handler._json(
-                HTTPStatus.OK, request_json(changed, principal_status="revoked", names={})
+                HTTPStatus.OK, request_json(changed, access="principal_revoked", enabled=service.settings.enabled, names={})
             )
 
     _refused(handler, run)

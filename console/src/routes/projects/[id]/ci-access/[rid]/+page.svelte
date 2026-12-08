@@ -4,6 +4,7 @@
 	import {
 		CAPABILITIES,
 		EVENTS,
+		INACTIVE,
 		MISSING,
 		statusOf,
 		type CIExchange,
@@ -132,11 +133,13 @@
 		{#if request.status === 'pending'}
 			<Callout>Waiting for a platform administrator. Until it’s approved it grants nothing.</Callout
 			>
-		{:else if request.status === 'approved' && !request.effective}
-			<Callout tone="warn"
-				>Its service principal was revoked outside the Console, so GitHub Actions can no longer sign
-				in with it.</Callout
-			>
+		{:else if request.status === 'approved' && request.inactive_reason === 'not_enabled'}
+			<Callout tone="warn">
+				{detail.missing.map((m) => MISSING[m]).join(' and ')}
+				{detail.missing.length > 1 ? 'are' : 'is'} off on this Nest now, so this access can’t be used.
+			</Callout>
+		{:else if request.status === 'approved' && request.inactive_reason}
+			<Callout tone="warn">{INACTIVE[request.inactive_reason]}</Callout>
 		{/if}
 
 		{#if detail.workflow}
@@ -158,13 +161,6 @@
 					More in the “Run Nest from GitHub Actions” guide.
 				</p>
 			</Section>
-		{:else if request.effective && !detail.enabled}
-			<div class="mt-6">
-				<Callout tone="warn">
-					{detail.missing.map((m) => MISSING[m]).join(' and ')}
-					{detail.missing.length > 1 ? 'are' : 'is'} off on this Nest now, so this access can’t be used.
-				</Callout>
-			</div>
 		{/if}
 
 		{#if request.service_principal_id}
@@ -231,7 +227,7 @@
 	<ActionDialog
 		bind:open={revokeOpen}
 		title="Revoke CI access for {request.repository}?"
-		description="Its service principal stops working at its next request, and its open sessions end. This can’t be undone: make a new request to allow it again."
+		description="Its access to this Project ends at the workflow’s next request. This can’t be undone: make a new request to allow it again."
 		submit="Revoke access"
 		danger
 		reason=""

@@ -125,7 +125,7 @@ class CIProjectView:
     settings: CIAccessSettings
     requests: list[CIAccessRequest]
     platforms: list[dict[str, Any]]
-    principal_status: dict[UUID, str] = field(default_factory=dict)
+    access: dict[UUID, str] = field(default_factory=dict)
     names: dict[UUID, str] = field(default_factory=dict)
 
 
@@ -227,14 +227,36 @@ class CIAccessService:
     # The Project's tab ---------------------------------------------------------
 
     @staticmethod
-    def _principal_status(cursor: Any, requests: Iterable[CIAccessRequest]) -> dict[UUID, str]:
-        ids = [r.service_principal_id for r in requests if r.service_principal_id]
+    def _access(cursor: Any, requests: Iterable[CIAccessRequest]) -> dict[UUID, str]:
+        """
+        Each approved request's access by request ID: `active` when its principal,
+        trust policy and grant all are, else the first that isn't
+        (`principal_revoked`, `policy_revoked`, `grant_revoked`). Any of them may
+        have been revoked outside the Console, with `nest-db service-principal`.
+        """
+        ids = [r.id for r in requests if r.service_principal_id]
         if not ids:
             return {}
         rows = cursor.execute(
-            "SELECT id, status FROM service_principals WHERE id = ANY(%s)", (ids,)
+            "SELECT r.id, p.status AS principal, t.status AS policy, g.status AS grant_status "
+            "FROM ci_access_requests r "
+            "JOIN service_principals p ON p.id = r.service_principal_id "
+            "LEFT JOIN workload_trust_policies t ON t.id = r.trust_policy_id "
+            "LEFT JOIN service_principal_grants g ON g.id = r.grant_id "
+            "WHERE r.id = ANY(%s)",
+            (ids,),
         ).fetchall()
-        return {row["id"]: row["status"] for row in rows}
+        access: dict[UUID, str] = {}
+        for row in rows:
+            if row["principal"] != "active":
+                access[row["id"]] = "principal_revoked"
+            elif row["policy"] != "active":
+                access[row["id"]] = "policy_revoked"
+            elif row["grant_status"] != "active":
+                access[row["id"]] = "grant_revoked"
+            else:
+                access[row["id"]] = "active"
+        return access
 
     @staticmethod
     def _names(
@@ -277,7 +299,7 @@ class CIAccessService:
                 self.settings,
                 requests,
                 platforms,
-                self._principal_status(cursor, requests),
+                self._access(cursor, requests),
                 self._names(
                     cursor,
                     [u for r in requests for u in (r.requested_by_user_id, r.decided_by_user_id)],
@@ -378,8 +400,9 @@ class CIAccessService:
         self, principal: Principal, project_id: UUID | str, request_id: UUID | str
     ) -> tuple[CIAccessRequest, str | None, list[dict[str, Any]], list[dict[str, Any]]]:
         """
-        One of the Project's requests, its principal's status, and once approved
-        the principal's latest token exchanges and its Executions in this Project.
+        One of the Project's requests, its access state once approved (see
+        `_access`), and the principal's latest token exchanges and its
+        Executions in this Project.
         """
         pid = as_uuid(project_id, "project_id")
         rid = as_uuid(request_id, "request_id")
@@ -388,7 +411,7 @@ class CIAccessService:
             found = self.store.get(cursor, rid, project_id=pid)
             if found.service_principal_id is None:
                 return found, None, [], []
-            status = self._principal_status(cursor, [found]).get(found.service_principal_id)
+            status = self._access(cursor, [found]).get(found.id)
             return (
                 found,
                 status,
@@ -415,15 +438,20 @@ class CIAccessService:
         reason: str | None = None,
     ) -> CIAccessRequest:
         """
-        Revokes one of the Project's approved requests and its service principal.
-        Taking access away needs no platform administrator.
+        Revokes one of the Project's approved requests: its grant on this
+        Project, and its service principal only when that holds no other active
+        grant. A Project's manager never takes away authority an operator gave
+        the same principal in another Project; revoking it everywhere is
+        `admin_revoke`'s. Taking access away needs no platform administrator.
         """
         pid = as_uuid(project_id, "project_id")
         rid = as_uuid(request_id, "request_id")
         why = require_reason(reason) if reason else None
         with self._manager(principal, pid, "ci_access.revoke") as (cursor, _):
             found = self.store.get(cursor, rid, project_id=pid, lock=True)
-            revoked = self.store.revoke(cursor, found, principal.user_id, why)
+            revoked = self.store.revoke(
+                cursor, found, principal.user_id, why, whole_principal=False
+            )
         logger.info("CI access revoked request_id=%s project_id=%s", rid, pid)
         return revoked
 
@@ -435,8 +463,8 @@ class CIAccessService:
         list[CIAccessRequest], dict[UUID, str], dict[UUID, str], dict[UUID, str], dict[UUID, str]
     ]:
         """
-        Requests across Projects, with Project names, people's names, principals'
-        status and Platform names.
+        Requests across Projects, with Project names, people's names, each
+        request's access state (see `_access`) and Platform names.
         """
         with self._platform_admin(principal, "admin.ci_access.read") as cursor:
             self.store.expire(cursor)
@@ -467,7 +495,7 @@ class CIAccessService:
                 requests,
                 projects,
                 names,
-                self._principal_status(cursor, requests),
+                self._access(cursor, requests),
                 platforms,
             )
 
@@ -528,13 +556,18 @@ class CIAccessService:
     def admin_revoke(
         self, principal: Principal, request_id: UUID | str, reason: object
     ) -> CIAccessRequest:
-        """Revokes an approved request and its service principal, naming a reason."""
+        """
+        Revokes an approved request and its whole service principal, with every
+        policy, grant and session it holds, naming a reason.
+        """
         rid = as_uuid(request_id, "request_id")
         why = require_reason(reason if isinstance(reason, str) else None)
         with self._platform_admin(
             principal, "ci_access.revoke", {"request_id": str(rid)}
         ) as cursor:
             found = self.store.get(cursor, rid, lock=True)
-            revoked = self.store.revoke(cursor, found, principal.user_id, why)
+            revoked = self.store.revoke(
+                cursor, found, principal.user_id, why, whole_principal=True
+            )
         logger.info("CI access revoked request_id=%s", rid)
         return revoked

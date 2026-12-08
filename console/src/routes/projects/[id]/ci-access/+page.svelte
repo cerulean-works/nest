@@ -11,6 +11,7 @@
 		REF,
 		REPOSITORY,
 		statusOf,
+		eventRefWarning,
 		WORKFLOW,
 		type CILookup,
 		type CIRequest
@@ -297,6 +298,11 @@
 						<p class="text-xs text-muted-foreground">
 							Pull requests never can: code from a fork must not run with this Project’s access.
 						</p>
+						{#if eventRefWarning(events, ref.trim())}
+							<p class="text-xs text-state-preempting">
+								{eventRefWarning(events, ref.trim())}
+							</p>
+						{/if}
 					</fieldset>
 
 					<fieldset class="grid gap-1.5">
@@ -398,7 +404,7 @@
 	<ActionDialog
 		bind:open={revokeOpen}
 		title="Revoke CI access for {acting?.repository ?? 'this repository'}?"
-		description="Its service principal stops working at its next request, and its open sessions end. This can’t be undone: make a new request to allow it again."
+		description="Its access to this Project ends at the workflow’s next request. This can’t be undone: make a new request to allow it again."
 		submit="Revoke access"
 		danger
 		reason=""

@@ -502,18 +502,39 @@ class CIAccessStore:
         request: CIAccessRequest,
         user_id: UUID,
         reason: str | None,
+        *,
+        whole_principal: bool,
     ) -> CIAccessRequest:
         """
-        Revokes an approved request locked by this transaction, and its service
-        principal with its trust policy, grant and live sessions (0020 cascade),
-        as `nest-db service-principal revoke` does. Applies from the next request.
+        Revokes an approved request locked by this transaction. Applies from the
+        next request.
+
+        With `whole_principal` (a platform administrator), its service principal
+        is revoked, with every trust policy, grant and live session it holds
+        (0020 cascade), as `nest-db service-principal revoke` does.
+
+        Without it (the Project's own Owner or Admin), only the request's grant
+        on this Project is revoked, so an operator's grants to the same principal
+        for other Projects keep working. The principal is revoked too only if it
+        then holds no active grant. The principal row is locked first, as every
+        grant insert locks it, so a grant added concurrently is either seen here
+        or added after the principal is revoked (and then refused).
         """
-        if request.status != "approved" or request.service_principal_id is None:
+        if (
+            request.status != "approved"
+            or request.service_principal_id is None
+            or request.grant_id is None
+        ):
             raise CIAccessStateError(request.status, f"The request is {request.status}")
         with audit_context(
             cursor, actor_user_id=user_id, operator=f"console:{user_id}", reason=reason
         ):
-            self.principals.revoke_principal_in(cursor, request.service_principal_id)
+            if whole_principal:
+                self.principals.revoke_principal_in(cursor, request.service_principal_id)
+            else:
+                self.principals.revoke_project_grant_in(
+                    cursor, request.service_principal_id, request.grant_id, request.project_id
+                )
             row = cursor.execute(
                 "UPDATE ci_access_requests SET status = 'revoked', revoked_at = now(), "
                 f"revoked_by_user_id = %s, revoke_reason = %s WHERE id = %s RETURNING {_COLUMNS}",

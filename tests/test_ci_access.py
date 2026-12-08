@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import secrets
+import threading
 import unittest
 import urllib.error
 import uuid
@@ -39,6 +40,7 @@ from nest.db.ci_access import (
     principal_name,
     validate_request,
 )
+from nest.db._transaction import audit_context, transaction
 from nest.db.service_principals import validate_trust_policy
 
 AUDIENCE = "https://nest.example/workload"
@@ -502,6 +504,146 @@ class CIAccessServiceTests(_Base):
         )
         with self.assertRaises(CIAccessStateError):
             self.ci.admin_revoke(browser(self.root), pending.id, "x")
+
+    def other_project_grant(self, principal_id) -> tuple[uuid.UUID, int]:
+        """A second Project, and a grant on it to the same principal, as an operator adds one."""
+        other, _ = self.team()
+        added = self.principals.grant(
+            principal_id, other, ["project.read"], operator="ops", reason="shared pipeline"
+        )
+        return other, added.id
+
+    def grant_status(self, grant_id) -> str:
+        row = self.conn.execute(
+            "SELECT status FROM service_principal_grants WHERE id = %s", (grant_id,)
+        ).fetchone()
+        assert row is not None
+        return row[0]
+
+    def test_a_project_manager_revokes_only_its_own_projects_access(self):
+        request = self.ask()
+        approval = self.ci.approve(browser(self.root), request.id, "ok")
+        principal = approval.principal.id
+        other, other_grant = self.other_project_grant(principal)
+        token = self.exchange(principal)
+        self.ci.revoke(browser(self.users["owner"]), self.pid, request.id, "rotating")
+        # This Project's grant ends; the principal, its session and the other grant stay.
+        self.assertEqual(self.grant_status(approval.grant.id), "revoked")
+        self.assertEqual(self.grant_status(other_grant), "active")
+        found = self.principals.get_principal(principal)
+        self.assertEqual(found.status if found else None, "active")
+        self.assertIsNotNone(self.principals.authenticate(token))
+        self.assertFalse(self.principals.has_capability(principal, self.pid, "project.read"))
+        self.assertTrue(self.principals.has_capability(principal, other, "project.read"))
+        _, access, _, _ = self.ci.detail(browser(self.users["owner"]), self.pid, request.id)
+        self.assertEqual(access, "grant_revoked")
+        # A platform administrator's revocation is global: another request's principal,
+        # with a grant elsewhere too, ends everywhere.
+        second = self.ask(ref="refs/heads/release")
+        approved = self.ci.approve(browser(self.root), second.id, "ok")
+        _, elsewhere = self.other_project_grant(approved.principal.id)
+        self.ci.admin_revoke(browser(self.root), second.id, "compromised")
+        self.assertEqual(self.grant_status(elsewhere), "revoked")
+        found = self.principals.get_principal(approved.principal.id)
+        self.assertEqual(found.status if found else None, "revoked")
+
+    def test_a_grant_added_during_a_project_revocation_is_kept(self):
+        request = self.ask()
+        approval = self.ci.approve(browser(self.root), request.id, "ok")
+        principal = approval.principal.id
+        other, _ = self.team()
+        locked, release = threading.Event(), threading.Event()
+        added: dict[str, object] = {}
+
+        def operator_grant():
+            # The CLI's grant: lock the principal, insert, and hold the transaction open.
+            with transaction(self.db, None, "grant in a test") as cursor:
+                found = self.principals._lock_principal(cursor, principal)
+                with audit_context(cursor, operator="ops", reason="racing grant"):
+                    added["grant"] = self.principals.insert_grant(
+                        cursor, found, other, None, ("project.read",)
+                    )
+                locked.set()
+                release.wait(10)
+
+        writer = threading.Thread(target=operator_grant)
+        writer.start()
+        self.assertTrue(locked.wait(10))
+        outcome: dict[str, object] = {}
+
+        def revoke():
+            outcome["request"] = self.ci.revoke(
+                browser(self.users["owner"]), self.pid, request.id, "rotating"
+            )
+
+        revoker = threading.Thread(target=revoke)
+        revoker.start()
+        revoker.join(0.5)
+        # The revocation waits on the principal's lock rather than reading past the grant.
+        self.assertTrue(revoker.is_alive())
+        release.set()
+        writer.join(10)
+        revoker.join(10)
+        self.assertFalse(revoker.is_alive())
+        self.assertEqual(getattr(outcome["request"], "status", None), "revoked")
+        # It saw the new grant, so the principal and that grant are kept.
+        found = self.principals.get_principal(principal)
+        self.assertEqual(found.status if found else None, "active")
+        self.assertEqual(self.grant_status(getattr(added["grant"], "id", 0)), "active")
+        self.assertEqual(self.grant_status(approval.grant.id), "revoked")
+
+    def test_racing_decisions_serialize(self):
+        def race(*calls) -> list[object]:
+            barrier = threading.Barrier(len(calls))
+            results: list[object] = [None] * len(calls)
+
+            def run(i, call):
+                barrier.wait(10)
+                try:
+                    results[i] = call()
+                except Exception as exc:  # noqa: BLE001 - the loser's refusal is the result
+                    results[i] = exc
+
+            threads = [threading.Thread(target=run, args=(i, c)) for i, c in enumerate(calls)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(20)
+            return results
+
+        root = browser(self.root)
+        request = self.ask()
+        results = race(
+            lambda: self.ci.approve(root, request.id, "first"),
+            lambda: self.ci.approve(root, request.id, "second"),
+        )
+        self.assertEqual(sum(isinstance(r, CIAccessStateError) for r in results), 1, results)
+        self.assertEqual(self.count("service_principals"), 1)
+        # Approving while the Project withdraws: one wins, and nothing half-done is left.
+        request = self.ask(ref="refs/heads/release")
+        results = race(
+            lambda: self.ci.approve(root, request.id, "ok"),
+            lambda: self.ci.withdraw(browser(self.users["owner"]), self.pid, request.id),
+        )
+        self.assertEqual(sum(isinstance(r, CIAccessStateError) for r in results), 1, results)
+        status = self.ci.admin_get(root, request.id).status
+        self.assertIn(status, ("approved", "withdrawn"))
+        self.assertEqual(self.count("service_principals"), 2 if status == "approved" else 1)
+
+    def test_access_follows_the_policy_and_grant(self):
+        owner = browser(self.users["owner"])
+        for revoke, state in (("policy", "policy_revoked"), ("grant", "grant_revoked")):
+            with self.subTest(revoke=revoke):
+                request = self.ask(ref=f"refs/heads/{revoke}")
+                approval = self.ci.approve(browser(self.root), request.id, "ok")
+                self.assertEqual(self.ci.detail(owner, self.pid, request.id)[1], "active")
+                if revoke == "policy":
+                    self.principals.revoke_policy(approval.policy.id, operator="ops", reason="x")
+                else:
+                    self.principals.revoke_grant(approval.grant.id, operator="ops", reason="x")
+                self.assertEqual(self.ci.detail(owner, self.pid, request.id)[1], state)
+                view = self.ci.project_view(owner, self.pid)
+                self.assertEqual(view.access[request.id], state)
 
     def test_a_forged_project_id_finds_nothing(self):
         request = self.ask()

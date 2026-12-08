@@ -166,6 +166,19 @@ class CIAccessHTTPTests(_CIBase):
         self.assertEqual([e["run_id"] for e in after["exchanges"]], ["42"])
         self.assertNotIn(token.hex(), json.dumps(after))
 
+        # Turned off on this deployment: still approved, but not presented as active.
+        self.ci.settings = CIAccessSettings(None, False)
+        status, off = self.call("GET", detail, self.tokens["owner"])
+        self.assertEqual(
+            (off["request"]["effective"], off["request"]["inactive_reason"], off["workflow"]),
+            (False, "not_enabled", None),
+        )
+        self.ci.settings = CIAccessSettings(AUDIENCE, True)
+        # A reason that isn't text is a bad request, not a server error.
+        self.assertEqual(
+            self.call("POST", f"{detail}/revoke", self.tokens["admin"], {"reason": 1}),
+            (400, {"error": "invalid_ci_request", "message": "reason must be a string"}),
+        )
         status, revoked = self.call(
             "POST", f"{detail}/revoke", self.tokens["admin"], {"reason": "rotating"}
         )

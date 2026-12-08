@@ -73,10 +73,13 @@ which commit) and the Executions they started in this Project.
 
 ## Stop access
 
-Choose **Revoke** on an active request, with a reason. Its service principal,
-trust policy and grant end at once, along with any session a run holds. The next
-request the workflow makes is refused. Runs already queued or running on the
-cluster keep running.
+Choose **Revoke** on an active request, with a reason. Its grant on this Project
+ends at once: the next request the workflow makes in this Project is refused, even
+with a session it already holds. Its service principal, trust policy and sessions
+end too, unless an operator also gave that principal access to another Project:
+revoking from one Project never takes away access in another, which only a
+platform administrator or the operator can do. Runs already queued or running on
+the cluster keep running.
 
 Revoking is final. To allow the workflow again, make a new request. To change
 anything about an approved request (another branch, another capability), make a
@@ -84,6 +87,15 @@ new request and revoke the old one once the new one is approved.
 
 A platform administrator can also reject your request, or revoke it later. Each
 request's page shows who decided and why.
+
+An approved request shows *Approved, not active* when it can't be used now, and
+its page says why: its service principal, trust policy or grant was revoked with
+`nest-db service-principal`, or CI access was turned off on this Nest.
+
+The form warns about a combination GitHub never signs: `schedule` runs only on
+the repository's default branch, and `release` runs on the release's tag, so a
+scheduled workflow pinned to a tag, or a release workflow pinned to a branch, is
+accepted but never signs in.
 
 ## What is recorded
 

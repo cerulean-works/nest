@@ -27,9 +27,13 @@ export interface CIRequest {
 	platform_id: string | null;
 	note: string | null;
 	status: CIStatus;
-	/** Approved, and its service principal still active: GitHub Actions can sign in with it. */
+	/**
+	 * GitHub Actions can use it now: approved, its principal, trust policy and grant all active,
+	 * and CI access enabled on this Nest.
+	 */
 	effective: boolean;
-	principal_status: string | null;
+	/** Why an approved request isn't effective; null otherwise. */
+	inactive_reason: CIInactive | null;
 	requested_by: CIPerson | null;
 	created_at: string | null;
 	expires_at: string | null;
@@ -43,6 +47,9 @@ export interface CIRequest {
 	revoked_at: string | null;
 	revoke_reason: string | null;
 }
+
+/** Why an approved request can't be used now. */
+export type CIInactive = 'principal_revoked' | 'policy_revoked' | 'grant_revoked' | 'not_enabled';
 
 /** What is off on this deployment, by name. */
 export type CIMissing = 'workload_exchange' | 'service_execution';
@@ -86,7 +93,8 @@ export interface CIExecution {
 export interface CIWorkflow {
 	gateway: 'published' | 'private' | 'hosted' | 'unpublished';
 	path: string;
-	settings: Record<string, string>;
+	/** The workflow's environment, in order: name, value. */
+	settings: [string, string][];
 	yaml: string;
 }
 
@@ -137,7 +145,32 @@ export const MISSING: Record<CIMissing, string> = {
 	service_execution: 'service executions (NEST_SERVICE_EXECUTION)'
 };
 
-/** "Approved", "Revoked", ...; an approved request whose principal was revoked elsewhere says so. */
+/** Why an approved request isn't working, for its page. */
+export const INACTIVE: Record<CIInactive, string> = {
+	principal_revoked:
+		'Its service principal was revoked outside the Console, so GitHub Actions can no longer sign in with it.',
+	policy_revoked:
+		'Its trust policy was revoked outside the Console, so GitHub Actions can no longer sign in with it.',
+	grant_revoked:
+		'Its grant on this Project was revoked outside the Console, so it can no longer act in this Project.',
+	not_enabled: 'CI access is off on this Nest now, so this access can’t be used.'
+};
+
+/**
+ * A request GitHub would never sign: `schedule` runs only on the default branch and `release`
+ * only on a tag, so pinning either to the other kind of ref makes its token never match. A
+ * hint while filling in the form; the server accepts what `nest-db service-principal` accepts.
+ */
+export function eventRefWarning(events: readonly string[], ref: string): string | null {
+	const tag = ref.startsWith('refs/tags/');
+	if (tag && events.includes('schedule'))
+		return 'Scheduled runs use the default branch, never a tag: they won’t sign in with this ref.';
+	if (!tag && ref.startsWith('refs/heads/') && events.includes('release'))
+		return 'Release runs use the release’s tag, never a branch: they won’t sign in with this ref.';
+	return null;
+}
+
+/** "Waiting for approval", "Active", ...; an approved request that can't be used says so. */
 export function statusOf(r: Pick<CIRequest, 'status' | 'effective'>): {
 	tone: 'ok' | 'warn' | 'bad' | 'plain' | 'info';
 	text: string;

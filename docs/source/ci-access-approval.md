@@ -45,6 +45,13 @@ waiting for a decision across every Project; **All** shows every request. Choose
   Mode A HPC account on that Platform. Approve no more than the pipeline needs.
 
 Approving needs a reason, which goes into the security audit log with your name.
+Approval doesn't check that the requester is still an Owner or Admin: the
+request is the Project's, and you decide it. If the person who asked has left
+the Project, reject it, or ask the Project's managers first.
+
+**All** shows the latest 200 requests. An older approved request can still be
+revoked from its Project's *CI access* page, or with
+`nest-db service-principal revoke`.
 
 ## What approval does
 
@@ -73,13 +80,22 @@ name or ID, and manage it with the same commands as any principal.
 **Reject** a waiting request, with a reason. Nothing is created, and the Project
 can make a new request.
 
-**Revoke** an approved one, with a reason. It revokes the service principal, and
-with it its trust policy, grant and sessions, in one transaction. The workflow's
-next request is refused. Runs already on the cluster keep running; stop them
-with `scancel` if needed. The Project's Owners and Admins can revoke their own
-Project's access too. Revoking the principal with
-`nest-db service-principal revoke` has the same effect, and the Console then shows
-the request as *Approved, not active*.
+**Revoke** an approved one, with a reason. Here it revokes the whole service
+principal, and with it every trust policy, grant and session it holds, in one
+transaction, including any grant an operator added for another Project. The
+workflow's next request is refused. Runs already on the cluster keep running;
+stop them with `scancel` if needed.
+
+The Project's Owners and Admins can revoke their own Project's access too, but
+only that: their revocation ends the request's grant on their Project, and the
+principal as a whole only when it holds no other active grant. The principal is
+locked while this is checked, so a grant an operator adds at the same moment is
+never lost or revoked by it.
+
+Revoking the principal, its trust policy or its grant with
+`nest-db service-principal` has the same effect on access, and the Console then
+shows the request as *Approved, not active* and says which. A request also shows
+*not active* while CI access is off on this Nest.
 
 Rejection, revocation and expiry are final: to allow the workflow again, the
 Project makes a new request.

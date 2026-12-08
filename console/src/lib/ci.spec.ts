@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ghCommand, needsPlatform, NUMERIC_ID, REF, REPOSITORY, statusOf, WORKFLOW } from './ci.ts';
+import { eventRefWarning, ghCommand, needsPlatform, NUMERIC_ID, REF, REPOSITORY, statusOf, WORKFLOW } from './ci.ts';
 
 const TEMPLATE = "gh api repos/{repository} --jq '.id, .owner.id'";
 
@@ -37,6 +37,18 @@ describe('needsPlatform', () => {
 	it('is true for run capabilities only', () => {
 		expect(needsPlatform(['project.read'])).toBe(false);
 		expect(needsPlatform(['project.read', 'run.read'])).toBe(true);
+	});
+});
+
+describe('eventRefWarning', () => {
+	it('warns when the event can never run on that kind of ref', () => {
+		expect(eventRefWarning(['schedule'], 'refs/tags/v1')).toContain('default branch');
+		expect(eventRefWarning(['release'], 'refs/heads/main')).toContain('tag');
+	});
+
+	it('is quiet when they fit', () => {
+		expect(eventRefWarning(['push', 'schedule'], 'refs/heads/main')).toBeNull();
+		expect(eventRefWarning(['release'], 'refs/tags/v1')).toBeNull();
 	});
 });
 

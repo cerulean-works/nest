@@ -698,6 +698,43 @@ class ServicePrincipalStore:
         logger.info("Service principal revoked id=%s", found.id)
         return _principal(row)
 
+    def revoke_project_grant_in(
+        self,
+        cursor: psycopg.Cursor[dict[str, Any]],
+        principal_id: UUID,
+        grant_id: int,
+        project_id: UUID,
+    ) -> ServicePrincipal:
+        """
+        Revokes one grant of a principal on one Project in the caller's
+        transaction, and the principal itself only if it then holds no active
+        grant anywhere. Authority the principal holds in other Projects is never
+        touched. The principal row is locked first, as every grant insert locks
+        it, so the check can't miss a grant being added at the same time.
+        """
+        found = self._lock_principal(cursor, principal_id)
+        cursor.execute(
+            "UPDATE service_principal_grants SET status = 'revoked', "
+            "revoked_at = COALESCE(revoked_at, now()) "
+            "WHERE id = %s AND service_principal_id = %s AND project_id = %s "
+            "AND status = 'active'",
+            (grant_id, found.id, project_id),
+        )
+        others = cursor.execute(
+            "SELECT count(*) AS n FROM service_principal_grants "
+            "WHERE service_principal_id = %s AND status = 'active'",
+            (found.id,),
+        ).fetchone()
+        assert others is not None
+        if others["n"] == 0:
+            return self.revoke_principal_in(cursor, found.id)
+        logger.info(
+            "Service principal grant revoked id=%s; the principal keeps %d other grants",
+            grant_id,
+            others["n"],
+        )
+        return found
+
     def revoke_principal(
         self, principal: UUID | str, *, operator: str, reason: str
     ) -> ServicePrincipal:
