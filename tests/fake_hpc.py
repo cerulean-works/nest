@@ -570,7 +570,7 @@ def _kill_hung_commands(state: Path) -> None:
     for marker in state.glob("after-*.running"):
         try:
             os.killpg(int(marker.name.split("-")[1].split(".")[0]), signal.SIGKILL)
-        except (ValueError, ProcessLookupError, PermissionError):
+        except ValueError, ProcessLookupError, PermissionError:
             pass
 
 
