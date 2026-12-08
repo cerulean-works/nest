@@ -52,6 +52,12 @@
 #                          lies inside it (checked with getent; not with --render)
 #   NEST_GRPC_LISTEN_PORT  TLS listener port (8443); never published on the host
 #   NEST_GRPC_ADMIN_PORT   admin port on 127.0.0.1 only (9901)
+#                          Port 0 in either picks a free port, for tests only: Envoy
+#                          binds it itself, so no other process can take it first.
+#                          admin.address reports the admin port bound, and the admin
+#                          /listeners output the listener's. Deployments need fixed
+#                          ports: Traefik dials the listener and
+#                          `nest-deploy-doctor.py` the admin port.
 #   NEST_GRPC_CERT_DIR     directory holding fullchain.pem and privkey.pem (/certs),
 #                          published by publish-certificate.sh
 #   NEST_GRPC_TEMPLATE     template path (envoy.yaml.template next to this script)
@@ -63,6 +69,8 @@
 #                          alone in the directory Envoy watches
 #   gate/edge-gate.yaml    the per-request edge gate: pass, or refused once the edge
 #                          name was ambiguous (also for connections already open)
+#   admin.address          127.0.0.1:<port> the admin server bound (Envoy's
+#                          --admin-address-path), written once it listens
 #   edge-proxy.state       status=pinned|starting|ok|stale|refused, peer= (none when
 #                          Envoy admits no edge proxy), checked=, reason=: what
 #                          --health and `nest-deploy-doctor.py gateway-runtime` read
@@ -302,9 +310,13 @@ upstream_host=${upstream%:*}
 upstream_port=${upstream##*:}
 echo "$upstream_host" | grep -Eqx '[A-Za-z0-9]([A-Za-z0-9._-]{0,251}[A-Za-z0-9])?' \
     || fail "NEST_GRPC_UPSTREAM must be host:port, got '$upstream'"
-for port in "$upstream_port" "$listen" "$admin"; do
-    if ! echo "$port" | grep -Eqx '[0-9]{1,5}' || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
-        fail "ports must be 1 to 65535, got '$port'"
+if ! echo "$upstream_port" | grep -Eqx '[0-9]{1,5}' || [ "$upstream_port" -lt 1 ] \
+    || [ "$upstream_port" -gt 65535 ]; then
+    fail "ports must be 1 to 65535, got '$upstream_port'"
+fi
+for port in "$listen" "$admin"; do
+    if ! echo "$port" | grep -Eqx '[0-9]{1,5}' || [ "$port" -gt 65535 ]; then
+        fail "listener and admin ports must be 0 (tests only) to 65535, got '$port'"
     fi
 done
 case "$certs" in
@@ -420,11 +432,17 @@ write_state() {
 # Each request is bounded (2 s, then killed), connect and read alike, so an admin
 # port that accepts and then stalls never holds up the watcher; `cat` replaces bash,
 # so nothing outlives the kill and keeps the pipe open.
+# With NEST_GRPC_ADMIN_PORT=0 the port is the one Envoy reports in admin.address.
 admin_get() {
     command -v bash >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1 || return 1
+    bound=$admin
+    if [ "$bound" = 0 ]; then
+        bound=$(sed -n 's/^127\.0\.0\.1:\([0-9]\{1,5\}\)$/\1/p' "$admin_address" 2>/dev/null)
+        [ -n "$bound" ] || return 1
+    fi
     timeout -k 1 2 bash -c 'exec 3<>"/dev/tcp/127.0.0.1/$1" || exit 1
 printf "GET %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" "$2" >&3
-exec cat <&3' admin "$admin" "$1" 2>/dev/null | tr -d '\r'
+exec cat <&3' admin "$bound" "$1" 2>/dev/null | tr -d '\r'
 }
 
 # Waits for Envoy to report that it accepted the RBAC filter for $1 (the network
@@ -593,8 +611,12 @@ echo "nest-grpc-gateway: rendered for $host, edge proxy $edge_shown, edge alias 
 
 [ -z "$render_only" ] || exit 0
 [ -z "$origin_subnet" ] || check_upstream_resolution
+# An earlier run's address must never stand in for this Envoy's.
+admin_address="$out/admin.address"
+rm -f "$admin_address"
 if [ "$edge_mode" = follow ]; then
     parent=$$
     watch_edge </dev/null >/dev/null &
 fi
-exec "${NEST_ENVOY_BINARY:-envoy}" -c "$out/envoy.yaml" --log-level "${NEST_ENVOY_LOG_LEVEL:-info}"
+exec "${NEST_ENVOY_BINARY:-envoy}" -c "$out/envoy.yaml" --log-level "${NEST_ENVOY_LOG_LEVEL:-info}" \
+    --admin-address-path "$admin_address"
