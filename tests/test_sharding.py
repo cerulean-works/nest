@@ -125,3 +125,12 @@ class DurationTests(unittest.TestCase):
             self.assertEqual(load_durations(path), {})
             path.write_text(json.dumps({"tests/test_b.py": 2}), encoding="utf-8")
             self.assertEqual(load_durations(path), {"tests/test_b.py": 2.0})
+
+    def test_the_committed_durations_name_groups(self):
+        durations = load_durations()
+        self.assertTrue(durations)
+        for key, seconds in durations.items():
+            with self.subTest(key=key):
+                self.assertEqual(group_key(f"{key}::test"), key)
+                self.assertRegex(key, r"^tests/[\w/]+\.py(::\w+)?$")
+                self.assertGreaterEqual(seconds, 0)
