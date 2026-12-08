@@ -20,7 +20,8 @@ are set, bounded and guarded as described in
 | `CancelExecution` | `ExecutionRef` | `outcome`, `signalled` (bool), `execution` (`ExecutionStatus`) |
 | `ExecuteDistributed` | As `Execute`, with `nodes` of at least 1 | `result` (bytes) |
 | `SubmitDistributed` | As `SubmitExecution`, with `nodes` of at least 1 | `ExecutionStatus` |
-| `GetCapabilities` | Empty | `features` (repeated string): the request features honored, `distributed`, `job_name`, `memory`, `source` and `walltime` |
+| `GetCapabilities` | Empty | `features` (repeated string): the request features honored, `distributed`, `job_name`, `memory`, `partition`, `source` and `walltime`; `platform` (field 2): the slug of the Platform calls run on through the Execution Registry, empty otherwise |
+| `ListPartitions` | Empty, in the `x-nest-project-id` Project | `platform`, `partitions` (repeated `PartitionInfo`: `name`, `is_default`, `entitled`, `cpus_per_node`, `max_gpus`, `max_nodes` (int32, 0 when unset), `max_time` (empty when unset)) |
 | `GetJobStatus` | `job_id` (int64) | `state` (string) |
 | `SubmitJob` | `workdir`, `script`, `account`, `partition`, `time` (strings), `gpu` and `cpu` (int32), `script_args` (repeated string) | `job_id` (int64) |
 | `CancelJob` | `job_id` (int64) | Empty response |
@@ -51,8 +52,23 @@ for a source archive). The SDK asks it once per connection, only before a call
 that sets one of them, and raises `UnsupportedFeatureError` before submitting
 when the feature is missing or the RPC is `UNIMPLEMENTED`. It needs a session
 with session authentication, like every execution RPC, and counts against the
-caller's rate limit, but reveals nothing about a Project or Platform. A new
-optional request field adds its own feature name.
+caller's rate limit, but reveals nothing about a Project. Its `platform` names the
+Platform the Controller admits calls on through the Execution Registry (empty
+without the registry, where no call can select a partition); the SDK keys a saved
+partition choice by it. A new optional request field adds its own feature name.
+`partition_auto` (`partition: "auto"`, automatic placement) is reserved: no
+Controller lists it yet, so the SDK refuses such a call before sending it.
+
+`ListPartitions` answers `nest partitions list`: the Platform's default partition,
+then those the operator lists in `<prefix>PARTITIONS` in order, each with its
+job-shape ceilings and `entitled`, whether the `x-nest-project-id` Project may
+select it (always for the default; for a listed one, when one of the Project's
+active Slurm accounts on the Platform, usable in its SSH mode, is entitled to it).
+It is advice only: a call is admitted again against the account it resolves to. A
+User needs `run.read` in the Project and its grant of the Platform, as for
+`ListExecutions` (`NOT_FOUND` otherwise); a service principal is refused
+(`noninteractive_auth_unavailable`), and a Controller without the Execution
+Registry answers `FAILED_PRECONDITION` (`detached_unavailable`).
 `SubmitJob` passes each `script_args` element to the script, after its path,
 verbatim as one argument, so an element is never an `sbatch` option. Slurm job
 operations require a configured backend, even when `Execute` uses local mode.
@@ -117,7 +133,7 @@ again. Without session authentication it answers `projects_required: false`.
 | Key | Value |
 | --- | --- |
 | `authorization` | `Bearer <access token>` of a Nest CLI session. Required with `NEST_CONTROLLER_AUTH=session`. |
-| `x-nest-project-id` | The Project a submission (`Execute`, `ExecuteDistributed`, `SubmitExecution`, `SubmitDistributed`, `SubmitJob`) runs in, or `ListExecutions` lists. Required with session authentication. The SDK sends `NEST_PROJECT_ID`, or the Project it [selected](../project-selection). |
+| `x-nest-project-id` | The Project a submission (`Execute`, `ExecuteDistributed`, `SubmitExecution`, `SubmitDistributed`, `SubmitJob`) runs in, or `ListExecutions` or `ListPartitions` lists for. Required with session authentication. The SDK sends `NEST_PROJECT_ID`, or the Project it [selected](../project-selection). |
 | `x-forwarded-for` | Read only from a peer in `NEST_GRPC_TRUSTED_PROXIES` (the public gateway), for rate limits, logs and the `client_address` of audit records. |
 | `x-nest-request-id` | Optional 32-character hex correlation ID, used in logs and audit records. |
 | `x-nest-platform` | Optional HPC Platform slug or ID for a registry-backed submission. It must be eligible for the Project; it is refused, never replaced. |

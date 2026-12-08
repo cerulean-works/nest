@@ -36,9 +36,11 @@ class Resources:
             uses the Platform's memory per GPU times the GPUs per node, or the worker
             script's default.
         partition (`str | None`, *optional*): The one Slurm partition
-            (`sbatch --partition`) the call's worker job runs on. `None` uses the
-            Platform's default partition. The Controller decides whether the call
-            may use it.
+            (`sbatch --partition`) the call's worker job runs on, overriding
+            `NEST_PARTITION` and the saved choice (`nest partitions use`). `None`
+            uses those, else the Platform's default partition (see
+            [`partition_selection`]). The Controller decides whether the call may
+            use it.
         job_name (`str | None`, *optional*): Slurm job name (`sbatch --job-name`)
             of the call's worker job. Nest names it `nest-` plus this value, or this
             value as written when it already starts with `nest-`. `None` keeps
@@ -341,8 +343,13 @@ def remote(
             on a Platform without `MEMORY_PER_GPU`. Omit it to keep the Platform's
             memory, or the worker script's default where it sets none.
         partition (`str`, *optional*): The Slurm partition each call's worker job
-            runs on, such as `"16gpus"`. Omit it to use the Platform's default
-            partition, as before. The Controller runs the call there only if the
+            runs on, such as `"16gpus"`: an override for a function that needs
+            specific hardware. Partition names differ by Platform, so usually leave
+            it out and choose one per Platform from the command line instead
+            (`nest partitions use`, or `NEST_PARTITION`); with neither, calls use
+            the Platform's default partition, as before. `"auto"` asks the
+            Controller to place the call, and is refused before anything is sent
+            until the Controller can. The Controller runs the call there only if the
             operator lists the partition for the Platform and your Project's Slurm
             account is entitled to it, and only if the call's `gpu`, `cpu`, `nodes`
             and `time` fit it. Otherwise the call is refused and nothing runs. Nest

@@ -58,6 +58,13 @@ service ExecutionService {
     // GetExecution: a User needs run.read in the Project, and a service principal
     // sees only the executions it submitted.
     rpc ListExecutions(ListExecutionsRequest) returns (ListExecutionsResponse);
+
+    // Lists the Slurm partitions a call may select on this Controller's Platform
+    // (its default and the operator's <prefix>PARTITIONS), and which of them the
+    // x-nest-project-id Project's Slurm accounts are entitled to. Read-only and
+    // advisory: every call is admitted again. Needs run.read in the Project and
+    // the Execution Registry; a service principal is refused.
+    rpc ListPartitions(ListPartitionsRequest) returns (ListPartitionsResponse);
 }
 
 message CapabilitiesRequest {}
@@ -69,8 +76,16 @@ message Capabilities {
     // (ExecuteRequest.partition), "memory" (ExecuteRequest.memory) and
     // "job_name" (ExecuteRequest.job_name). A feature
     // added later gets a new name; the SDK
-    // refuses to send a field whose feature is missing.
+    // refuses to send a field whose feature is missing. "partition_auto"
+    // (ExecuteRequest.partition "auto": the Controller places the call) is
+    // reserved: no Controller lists it yet.
     repeated string features = 1;
+
+    // The slug of the HPC Platform this Controller runs calls on, when it admits
+    // them through the Execution Registry (the only path that selects a
+    // partition); empty otherwise and on a Controller older than this field. The
+    // SDK keys a saved partition choice (`nest partitions use`) by it.
+    string platform = 2;
 }
 
 message ExecuteRequest {
@@ -347,4 +362,33 @@ message ListExecutionsResponse {
     // Set when more executions matched than limit: pass it back as page_token
     // for the next rows. Empty when this answer holds the last of them.
     string next_page_token = 2;
+}
+
+message ListPartitionsRequest {}
+
+// One partition a call may select.
+message PartitionInfo {
+    // The Slurm partition name, as ExecuteRequest.partition takes it.
+    string name = 1;
+    // The Platform's default partition: a call that names none runs here, and
+    // every Project may name it.
+    bool is_default = 2;
+    // Whether the x-nest-project-id Project may select it: the default, or a
+    // listed partition one of the Project's active Slurm accounts on this
+    // Platform is entitled to. A call is admitted only when the account it
+    // resolves to is the entitled one.
+    bool entitled = 3;
+    // The partition's job-shape ceilings as the operator set them; 0 or empty
+    // when unset (Slurm's own limits apply).
+    int32 cpus_per_node = 4;
+    int32 max_gpus = 5;
+    int32 max_nodes = 6;
+    string max_time = 7;
+}
+
+message ListPartitionsResponse {
+    // The Platform's slug, as Capabilities.platform.
+    string platform = 1;
+    // The default first, then the listed partitions in the operator's order.
+    repeated PartitionInfo partitions = 2;
 }

@@ -2162,15 +2162,95 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         `time` or `nodes` to a Controller that would silently drop it. A Controller
         older than this RPC answers `UNIMPLEMENTED`.
 
-        Reveals nothing about the caller, a Project or the Platform, but with
-        session authentication it still needs a Nest CLI session
+        `platform` names the Platform calls run on when they are admitted through
+        the Execution Registry (the SDK keys a saved partition choice by it), and
+        is empty otherwise. Nothing about the caller or a Project is revealed, but
+        with session authentication it still needs a Nest CLI session
         (`UNAUTHENTICATED` otherwise) and counts against the caller's rate limit.
         A service principal may call it, without a grant, where the operator
         enabled service execution (D10), so its SDK can send `time`; elsewhere it
         is refused as on every other RPC.
         """
         self._authenticate(context, "GetCapabilities")
-        return execution_pb2.Capabilities(features=sorted(REQUEST_FEATURES))
+        return execution_pb2.Capabilities(
+            features=sorted(REQUEST_FEATURES), platform=self._registry_platform()
+        )
+
+    def _registry_platform(self) -> str:
+        """The served Platform's slug when calls are admitted through the registry, else ``""``."""
+        if self.admission is None or (self.executor or load_executor()) != "slurm":
+            return ""
+        return self.admission.profile.id
+
+    @_logged_rpc
+    def ListPartitions(self, request, context):
+        """
+        Lists the Slurm partitions a call may select on this Controller's Platform:
+        its default partition, then those the operator lists in `<prefix>PARTITIONS`,
+        each with its job-shape ceilings and whether the `x-nest-project-id`
+        Project may select it (the default always; a listed one when one of the
+        Project's active Slurm accounts on the Platform, usable in its SSH mode, is
+        entitled to it, see `nest-db account allow-partition`). For `nest
+        partitions list`.
+
+        Read-only and advisory: a call is admitted again from scratch, against the
+        account it resolves to. A User needs `run.read` in the Project and the
+        Platform's grant, exactly as `ListExecutions`; a service principal, which
+        never selects a partition, is refused. It needs the Execution Registry
+        (`FAILED_PRECONDITION`, `detached_unavailable`, otherwise), the only path
+        that selects a partition.
+        """
+        principal = self._authenticate_user(context, "ListPartitions")
+        admission = self._require_registry(context, "ListPartitions")
+        access = self.access
+        assert access is not None and principal is not None
+        try:
+            project_id = access.project_of(context.invocation_metadata())
+        except ProjectRequiredError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+            raise AssertionError("context.abort raises") from None
+        try:
+            self._guarded(
+                context, lambda: access.authorize_list(principal, project_id, read="partitions")
+            )
+        except AccessDeniedError as exc:
+            _abort_denied(context, exc, "Project")
+        assert access.platform_id is not None
+        platform_id = access.platform_id
+        profile = admission.profile
+        mapping = self._guarded(
+            context, lambda: admission.accounts.store.mapping(project_id, platform_id)
+        )
+        entitled = {
+            name
+            for link in mapping.links
+            if link.account.active and profile.ssh_mode in link.modes
+            for name in link.partitions
+        }
+        policies = [profile.partition_policy(profile.partition), *profile.partitions]
+        partitions = []
+        for policy in policies:
+            assert policy is not None
+            shape = policy.shape
+            default = policy.name == profile.partition
+            partitions.append(
+                execution_pb2.PartitionInfo(
+                    name=policy.name,
+                    is_default=default,
+                    entitled=default or policy.name in entitled,
+                    cpus_per_node=shape.cpus_per_node or 0,
+                    max_gpus=shape.max_gpus or 0,
+                    max_nodes=shape.max_nodes or 0,
+                    max_time=policy.max_time or "",
+                )
+            )
+        logger.info(
+            "Partitions listed project_id=%s count=%s entitled=%s",
+            project_id,
+            len(partitions),
+            sum(p.entitled for p in partitions),
+        )
+        return execution_pb2.ListPartitionsResponse(platform=profile.id, partitions=partitions)
 
     @_logged_rpc
     def GetExecution(self, request, context):

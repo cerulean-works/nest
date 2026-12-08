@@ -14,6 +14,10 @@ Usage:
     nest projects select                     # choose it by name, on a terminal
     nest projects use ID|NAME                # save the Project the SDK uses here
     nest projects forget                     # forget the saved Project
+    nest partitions list [--platform SLUG] [--json]   # partitions you may select there
+    nest partitions current [--platform SLUG] [--json]
+    nest partitions use NAME|auto [--platform SLUG]   # save the partition calls run on
+    nest partitions forget [--platform SLUG]          # back to the Platform's default
     nest execution status ID [--wait [--timeout S]] [--json]
     nest execution logs ID [--tail BYTES] [--offset N] [--follow [--timeout S]] [--json]
 
@@ -39,6 +43,14 @@ account in `NEST_PREFERENCES_FILE`. `NEST_PROJECT_ID` always overrides it.
 a terminal. `nest projects use` takes a Project's ID or a name only one of them
 has, and needs none. `nest project` is the same command.
 
+`nest partitions` chooses the Slurm partition a call that names none in
+`@nest.remote(partition=...)` runs on, saved per HPC Platform (the one the SDK's
+Controller runs calls on, or `--platform`) and account beside the Project choice,
+so a name meant for one cluster never reaches another. `NEST_PARTITION` overrides
+it, and the decorator's `partition=` overrides both. `use auto` saves automatic
+placement, which calls get only from a Controller that offers it; until then they
+are refused. `nest partition` is the same command.
+
 `nest execution` reads a detached execution by its ID from the same Controller, for
 example in a CI step: `status` prints its state, the Slurm job's exit code and the
 function's outcome, and `--wait` polls until it is final; `logs` prints its worker
@@ -59,6 +71,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from uuid import UUID
 
@@ -170,6 +183,41 @@ def _parser() -> argparse.ArgumentParser:
         help="an eligible Project's ID, or a name only one eligible Project has",
     )
     project_actions.add_parser("forget", help="forget the saved Project")
+    partitions = commands.add_parser(
+        "partitions",
+        aliases=["partition"],
+        help="choose the Slurm partition calls run on, per HPC Platform",
+    )
+    partition_actions = partitions.add_subparsers(dest="action", required=True)
+    on_platform = argparse.ArgumentParser(add_help=False)
+    on_platform.add_argument(
+        "--platform",
+        metavar="SLUG",
+        help="the HPC Platform (default: the one the SDK's Controller runs calls on)",
+    )
+    partition_actions.add_parser(
+        "list",
+        parents=[on_platform, as_json],
+        help="list the partitions your Project may select on the Platform",
+    )
+    partition_actions.add_parser(
+        "current",
+        parents=[on_platform, as_json],
+        help="show the partition a call that names none runs on, and why",
+    )
+    use_partition = partition_actions.add_parser(
+        "use", parents=[on_platform], help="save the partition calls run on, for this Platform"
+    )
+    use_partition.add_argument(
+        "partition",
+        metavar="NAME",
+        help="a partition name, or `auto` to let the Controller place calls (when it can)",
+    )
+    partition_actions.add_parser(
+        "forget",
+        parents=[on_platform],
+        help="forget the saved partition: calls use the Platform's default again",
+    )
     execution = commands.add_parser(
         "execution", help="read a detached execution's status or log by its ID"
     )
@@ -550,6 +598,229 @@ def _select(client, channel, token, eligible, store, key) -> int:
     return 0
 
 
+_PLATFORM_SLUG = re.compile(r"[a-z][a-z0-9_]{0,31}")
+"""What `--platform` must look like: a Platform slug, as `nest platforms list` shows it."""
+
+
+def _partitions(args) -> int:
+    """
+    `nest partitions`: the Slurm partition a call that names none in `@nest.remote`
+    runs on, saved per HPC Platform (see [`partition_selection`]).
+
+    The Platform is `--platform`, else the one the SDK's Controller reports in
+    `GetCapabilities`, so a name saved for one Platform never applies on another.
+    `list` asks the Controller (`ListPartitions`) in the Project the SDK would use.
+    """
+    from . import partition_selection as partitions
+    from .client import _channel, _controller_error
+    from .config import AUTO_PARTITION, check_call_partition
+
+    client = load_client_config()
+    name = None
+    if args.action == "use":
+        try:
+            name = check_call_partition(args.partition.strip())
+        except ValueError as exc:
+            print(f"nest: {exc}", file=sys.stderr)
+            return 2
+    platform = args.platform.strip().lower() if args.platform else None
+    if platform is not None and not _PLATFORM_SLUG.fullmatch(platform):
+        print(
+            "nest: --platform must be a Platform slug, such as nano4 (see `nest platforms list`)",
+            file=sys.stderr,
+        )
+        return 2
+    token = user_id = None
+    if client.auth_url is not None:
+        from .login import ensure_session
+
+        session = ensure_session(load_cli_auth_config(url=client.auth_url))
+        token, user_id = session.access_token, session.user_id
+    listing: tuple[str, list[partitions.ListedPartition]] | None = None
+    unchecked = ""
+    try:
+        with _channel(client) as channel:
+            if platform is None or args.action == "list":
+                served = partitions.controller_platform(channel, _cli_metadata(client, token))
+                if platform is None and not served:
+                    print(
+                        f"nest: the Controller at {client.address} does not say which HPC "
+                        "Platform it runs calls on (it predates partition selection, or has no "
+                        "Execution Registry, so calls there cannot select a partition). Name "
+                        "the Platform with --platform.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if platform is not None and platform != served:
+                    print(
+                        f"nest: the Controller at {client.address} runs calls on "
+                        f"{served or 'an unnamed Platform'}, not {platform}; point "
+                        "NEST_CONTROLLER_ADDRESS at a Controller of that Platform to list "
+                        "its partitions.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                platform = platform or served
+            if args.action == "list" or (
+                args.action == "use" and args.platform is None and name != AUTO_PARTITION
+            ):
+                try:
+                    listing = _listing(client, channel, token, user_id)
+                except (ProjectSelectionError, grpc.RpcError) as exc:
+                    if args.action == "list":
+                        raise
+                    unchecked = str(exc.details() if isinstance(exc, grpc.Call) else exc)
+    except ProjectSelectionError as exc:
+        print(f"nest: {exc}", file=sys.stderr)
+        return 1
+    except grpc.RpcError as exc:
+        error = _controller_error(
+            exc,
+            client.address,
+            partitions.LIST_TIMEOUT,
+            auth_url=client.auth_url,
+            hosted=client.profile == "hosted",
+            tls=client.tls,
+            submits=False,  # listing partitions submits nothing
+        )
+        print(f"nest: {error or exc}", file=sys.stderr)
+        return 3 if isinstance(error, ConnectionError) else 1
+    assert platform is not None
+    store = partitions.store_for(client)
+    key = partitions.partition_key(client, user_id, platform)
+    saved = store.get(key) if store is not None else None
+    if args.action == "list":
+        return _print_partitions(client, platform, listing, saved, args.json)
+    if args.action == "current":
+        return _current_partition(client, platform, saved, args.json)
+    if store is None:
+        return 2
+    if args.action == "forget":
+        removed = store.remove(key)
+        print(
+            f"Forgot the saved partition for {platform}; calls there use its default partition."
+            if removed
+            else f"No partition was saved for {platform}."
+        )
+        return 0
+    assert name is not None
+    if listing is not None:
+        known = {p.name: p for p in listing[1]}
+        if name not in known:
+            print(
+                f"nest: {platform} has no partition {name!r} that calls may select; nothing "
+                f"was saved. It lists: {', '.join(known) or 'none'} (see `nest partitions "
+                "list`).",
+                file=sys.stderr,
+            )
+            return 1
+        if not known[name].entitled:
+            print(
+                f"nest: your Project's Slurm accounts are not entitled to {name!r} on "
+                f"{platform}, so calls there are refused until an operator allows it.",
+                file=sys.stderr,
+            )
+    elif name != AUTO_PARTITION:
+        why = f" ({unchecked})" if unchecked else ""
+        print(
+            f"nest: {name!r} was not checked against {platform}'s partitions{why}; the "
+            "Controller checks it on every call.",
+            file=sys.stderr,
+        )
+    store.set(key, name)
+    print(
+        f"Calls on {platform} now run on partition {name} unless @nest.remote(partition=...) "
+        "or NEST_PARTITION names another."
+    )
+    if name == AUTO_PARTITION:
+        print(
+            "nest: no Nest Controller places calls automatically yet, so calls are refused "
+            "(nothing is run on another partition) until yours can; `nest partitions "
+            "forget` goes back to the Platform's default.",
+            file=sys.stderr,
+        )
+    if client.partition is not None:
+        print(
+            f"nest: NEST_PARTITION is set to {client.partition}, so calls run there until "
+            "you unset it.",
+            file=sys.stderr,
+        )
+    return 0
+
+
+def _cli_metadata(client, token, project_id: str | None = None):
+    from .client import call_metadata
+
+    return call_metadata(client, token, project_id)
+
+
+def _listing(client, channel, token, user_id):
+    """`ListPartitions` in the Project the SDK would use, or `None` where it is unavailable."""
+    from . import partition_selection as partitions
+    from . import project_selection as selection
+
+    choice = selection.select_project(client, channel, token, user_id, interactive=False)
+    project = choice.project_id if choice is not None else None
+    return partitions.list_partitions(channel, _cli_metadata(client, token, project))
+
+
+def _print_partitions(client, platform: str, listing, saved: str | None, as_json: bool) -> int:
+    if listing is None:
+        print(
+            f"nest: the Controller at {client.address} cannot list partitions (it predates "
+            "ListPartitions, or has no Execution Registry, so calls there run on the "
+            "Platform's default partition).",
+            file=sys.stderr,
+        )
+        return 1
+    _, listed = listing
+    if as_json:
+        payload = {
+            "platform": platform,
+            "saved_partition": saved,
+            "env_partition": client.partition,
+            "partitions": [p.as_dict() for p in listed],
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+    for p in listed:
+        marker = "*" if p.name == (saved or "") else " "
+        notes = []
+        if p.is_default:
+            notes.append("default")
+        if not p.entitled:
+            notes.append("not entitled")
+        shape = ", ".join(
+            f"{label} {value}"
+            for label, value in (
+                ("gpus", p.max_gpus),
+                ("cpus/node", p.cpus_per_node),
+                ("nodes", p.max_nodes),
+                ("max time", p.max_time),
+            )
+            if value
+        )
+        line = f"{marker} {p.name:<20} {shape}".rstrip()
+        print(line + (f"  ({', '.join(notes)})" if notes else ""))
+    return 0
+
+
+def _current_partition(client, platform: str, saved: str | None, as_json: bool) -> int:
+    if client.partition is not None:
+        partition, source = client.partition, "NEST_PARTITION"
+    elif saved is not None:
+        partition, source = saved, "saved"
+    else:
+        partition, source = None, "platform default"
+    if as_json:
+        print(json.dumps({"platform": platform, "partition": partition, "source": source}))
+    elif partition is None:
+        print(f"{platform}: the Platform's default partition (nothing saved)")
+    else:
+        print(f"{platform}: {partition} ({source})")
+    return 0
+
+
 EXIT_NOT_SUCCEEDED = 4
 """`nest execution` exit status: the execution ended without succeeding."""
 
@@ -674,9 +945,9 @@ def main(argv: list[str] | None = None) -> int:
             # Refused, not found, not signed in, or a Controller error: never a pass.
             print(f"nest: {exc}", file=sys.stderr)
             return 1
-    if args.command in ("projects", "project"):
+    if args.command in ("projects", "project", "partitions", "partition"):
         try:
-            return _projects(args)
+            return _projects(args) if args.command.startswith("project") else _partitions(args)
         except ConfigError as exc:
             print(f"nest: {exc}", file=sys.stderr)
             return 2

@@ -53,7 +53,8 @@ from .client import (
     _session,
     build_request,
     call_metadata,
-    required_features,
+    choose_partition,
+    require_request_features,
 )
 from .config import ClientConfig, load_client_config
 from .errors import (
@@ -65,6 +66,7 @@ from .errors import (
     SubmissionNotAcknowledgedError,
     unsupported_features,
 )
+from .partition_selection import PartitionChoice
 from .project_selection import ProjectChoice, forget_refused, select_project
 from .proto import execution_pb2, execution_pb2_grpc
 
@@ -432,11 +434,15 @@ def _send_submission(
     pinned = owner
     timeout = min(config.rpc_timeout, SUBMIT_TIMEOUT)
     choice: ProjectChoice | None = None
-    needed = required_features(request)
+    partition: PartitionChoice | None = None
+    # The call's own partition. A resend after a send that may have been accepted
+    # (`ambiguous`, as `recover()` sends) keeps the request exactly as it went out,
+    # partition included, so its digest never changes under the same key.
+    explicit_partition = request.partition
     features = ControllerFeatures(config.address)  # this send's one channel
 
     def submit(stub, session) -> execution_pb2.ExecutionStatus:
-        nonlocal choice, unacknowledged, pinned
+        nonlocal choice, unacknowledged, pinned, partition
         token = session.access_token if session is not None else None
         user_id = session.user_id if session is not None else None
         if pinned is not _UNPINNED and user_id != pinned:
@@ -450,9 +456,16 @@ def _send_submission(
                 with _channel(config) as channel:
                     choice = select_project(config, channel, token, user_id)
             project = choice.project_id if choice is not None else None
+        plain = call_metadata(config, token, project)
+        if not unacknowledged:
+            # Nothing may have been accepted yet, so the partition can still be
+            # chosen (again, after signing in); afterwards it is fixed.
+            partition = choose_partition(
+                config, request, explicit_partition, user_id, features, stub, plain
+            )
         # Never send a field an older Controller would drop: check it honors them,
         # before anything is sent.
-        features.require(stub, needed, metadata=call_metadata(config, token, project))
+        require_request_features(features, stub, request, partition, metadata=plain)
         metadata = (*call_metadata(config, token, project), (IDEMPOTENCY_METADATA, key))
         # A distributed call goes only through SubmitDistributed: a
         # Controller that predates it answers UNIMPLEMENTED, where SubmitExecution

@@ -59,6 +59,25 @@ them with `GetCapabilities`. A call with default values makes no extra request.
 
 [[autodoc]] client.required_features
 
+## Partition selection
+
+When `@nest.remote` names no partition, each call chooses one as described in
+[Select a Slurm partition](../partitions#where-the-partition-comes-from):
+`NEST_PARTITION`, else the choice `nest partitions use` saved for the Controller's
+Platform, else the Platform's default (nothing sent).
+
+[[autodoc]] partition_selection.resolve_partition
+
+[[autodoc]] partition_selection.PartitionChoice
+
+[[autodoc]] partition_selection.PartitionStore
+
+[[autodoc]] partition_selection.PartitionKey
+
+[[autodoc]] partition_selection.partition_key
+
+[[autodoc]] client.choose_partition
+
 ## Project selection
 
 When `NEST_PROJECT_ID` is unset, each call chooses its Project as described in

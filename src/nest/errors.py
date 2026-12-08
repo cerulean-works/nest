@@ -359,6 +359,20 @@ argument only to a Controller that lists the feature; the Controller lists every
 name here. A new optional request field adds its own name.
 """
 
+RESERVED_FEATURES = {
+    "partition_auto": (
+        "partition='auto'",
+        "a Nest Controller that places calls on a partition itself (no release yet)",
+    ),
+}
+"""
+Request features the SDK knows but no Controller honors yet, so no Controller lists
+them: `partition_auto` is `partition="auto"` (from `@nest.remote`, `NEST_PARTITION` or
+`nest partitions use auto`). The SDK refuses such a call before anything is sent; an
+older Controller would treat `auto` as a partition name and refuse it, never run it
+on its default partition.
+"""
+
 
 class UnsupportedFeatureError(RuntimeError):
     """
@@ -390,13 +404,13 @@ def unsupported_features(
     The error for a Controller at `address` that does not honor `features`
     (names in [`errors.REQUEST_FEATURES`]), for `reason`.
     """
-    arguments = " and ".join(REQUEST_FEATURES[f][0] for f in features)
-    needs = "; ".join(f"{REQUEST_FEATURES[f][0]} needs {REQUEST_FEATURES[f][1]}" for f in features)
+    known = {**REQUEST_FEATURES, **RESERVED_FEATURES}
+    arguments = " and ".join(known[f][0] for f in features)
+    needs = "; ".join(f"{known[f][0]} needs {known[f][1]}" for f in features)
     error = DistributedUnsupportedError if "distributed" in features else UnsupportedFeatureError
     # Source is sent by default, so "without" it means saying so explicitly.
     without = " and ".join(
-        "source (@nest.remote(source=False))" if f == "source" else REQUEST_FEATURES[f][0]
-        for f in features
+        "source (@nest.remote(source=False))" if f == "source" else known[f][0] for f in features
     )
     message = (
         f"Nest Controller at {address} does not support {arguments}: {reason}. {needs}. "

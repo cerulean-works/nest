@@ -17,7 +17,8 @@ cancelled only by someone the Project policy and the Provider allow:
 | `GetExecutionLog` | `run.read`, each allowed read recorded | the execution's recorded Project |
 | `CancelExecution` | `run.cancel` (own Runs only) | the execution's recorded Project |
 | `ListExecutions` | `run.read` | `x-nest-project-id` metadata |
-| `GetCapabilities` | A session only: it lists the Controller's request features | None |
+| `ListPartitions` | `run.read` | `x-nest-project-id` metadata |
+| `GetCapabilities` | A session only: it lists the Controller's request features and served Platform | None |
 
 Every operation that reaches the HPC Platform (a Slurm submission on the
 Controller's legacy path, a status query, a cancellation) also needs the
@@ -44,7 +45,7 @@ authorized by its grants instead of a role (D10):
 | `GetCapabilities` | None: the session alone | None |
 
 Every other RPC (`SubmitJob`, `GetJobStatus`, `CancelJob`, `ExecuteDistributed`,
-`SubmitDistributed`, and `Execute` off the Execution Registry) refuses a service session with `PERMISSION_DENIED` and
+`SubmitDistributed`, `ListPartitions`, and `Execute` off the Execution Registry) refuses a service session with `PERMISSION_DENIED` and
 `nest-error-kind: noninteractive_auth_unavailable`, recorded in the audit log,
 whatever it was granted.
 
@@ -137,6 +138,7 @@ SERVICE_RPC_ACTIONS = {
     "SubmitDistributed": "run.submit",
     "GetCapabilities": "run.read",
     "ListExecutions": "run.read",
+    "ListPartitions": "run.read",
 }
 """The audit event recorded when a service principal calls each RPC."""
 
@@ -947,13 +949,14 @@ class ExecutionAccess:
             output=output,
         )
 
-    def authorize_list(self, principal: Principal, project_id: UUID) -> None:
+    def authorize_list(self, principal: Principal, project_id: UUID, *, read: str = "list") -> None:
         """
         Checks `run.read` on a Project for listing its executions on the served
         Platform (`ListExecutions`): the same role, scope and Platform eligibility
         as reading any one of them with [`authz.ExecutionAccess.authorize_execution`],
         so the list holds exactly the executions the caller could read one by one.
-        Refusals are recorded; an allowed listing is not, as a single read is not.
+        `ListPartitions` uses the same check with `read` `partitions`. Refusals are
+        recorded, with `read`; an allowed listing is not, as a single read is not.
 
         Raises:
             [`authz.AccessDeniedError`]: If refused.
@@ -963,12 +966,12 @@ class ExecutionAccess:
             Action.RUN_READ,
             project_id,
             Target(provider=self.provider_id),
-            details={"provider": self.provider_id, "read": "list"},
+            details={"provider": self.provider_id, "read": read},
         )
         if not decision:
             raise AccessDeniedError(Action.RUN_READ, decision)
         self._require_platform(
-            principal, Action.RUN_READ, project_id, {"read": "list"}, self.platform_id
+            principal, Action.RUN_READ, project_id, {"read": read}, self.platform_id
         )
 
     def authorize_service_list(self, caller: ServiceCaller, project_id: UUID) -> None:

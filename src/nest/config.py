@@ -1575,6 +1575,12 @@ CALL_PARTITION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 ASCII letters, digits, `_`, `.` and `-`, starting with a letter or digit. A list
 (`a,b`) is not a name: one call selects one partition."""
 
+AUTO_PARTITION = "auto"
+"""The partition value that asks the Controller to place a call itself. The SDK sends
+it only to a Controller whose `GetCapabilities` lists `partition_auto`, which none
+does yet; anywhere else the call is refused before anything is sent, never run on
+the default partition instead."""
+
 
 def check_call_partition(value: str) -> str:
     """
@@ -1970,7 +1976,12 @@ class ClientConfig:
             (see [`config.HostedProfile`]); `None` everywhere else.
         preferences_file (`str | None`): `NEST_PREFERENCES_FILE`, where the SDK
             keeps each account's chosen Project (no secrets), by default
-            `$XDG_CONFIG_HOME/nest/preferences.json`.
+            `$XDG_CONFIG_HOME/nest/preferences.json`. Saved partition choices
+            (`nest partitions use`) live beside it in `partitions.json`.
+        partition (`str | None`): `NEST_PARTITION`, the Slurm partition (or
+            [`config.AUTO_PARTITION`]) a call that names none in `@nest.remote`
+            runs on; it overrides the saved choice. See
+            [`partition_selection.resolve_partition`].
         service_token (`str | None`): `NEST_SERVICE_TOKEN`, a CI service session
             token (`nest_svc_...`) issued by `auth_url`'s Nest (D10). Sent instead of
             any stored User session, never written anywhere, never refreshed.
@@ -1995,6 +2006,7 @@ class ClientConfig:
     keepalive: float = 0.0
     tls_root_certificates: bytes | None = field(default=None, repr=False)
     preferences_file: str | None = None
+    partition: str | None = None
     service_token: str | None = field(default=None, repr=False)
     service_principal_id: str | None = None
     workload_audience: str | None = None
@@ -4190,6 +4202,13 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
     preferences = reader.get("NEST_PREFERENCES_FILE") or default_preferences_file(reader.environ)
     if not os.path.isabs(preferences):
         reader.fail(f"NEST_PREFERENCES_FILE must be an absolute path, got {preferences!r}")
+    partition = reader.get("NEST_PARTITION")
+    if partition is not None:
+        try:
+            check_call_partition(partition)
+        except ValueError as exc:
+            reader.fail(f"NEST_PARTITION: {exc}")
+            partition = None
 
     use_hosted = profile_choice == "hosted" or (
         HOSTED_PROFILE_DEFAULT and profile_choice is None and not endpoint_settings
@@ -4302,6 +4321,7 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
         keepalive=keepalive,
         tls_root_certificates=roots,
         preferences_file=preferences,
+        partition=partition,
         service_token=service_token,
         service_principal_id=service_principal,
         workload_audience=audience,

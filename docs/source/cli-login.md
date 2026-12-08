@@ -17,6 +17,8 @@ an interactive terminal; in a batch job or without a terminal it raises
 Remote calls run in `NEST_PROJECT_ID` when it is set; otherwise the SDK chooses
 among the Projects you may run in, and `nest projects list|current|use|forget`
 manages that choice (see [Choose the Project your calls run in](project-selection)).
+Likewise, `nest partitions list|current|use|forget` chooses the Slurm partition
+calls run on, per HPC Platform (see [Select a Slurm partition](partitions)).
 
 A Nest session identifies you to Nest only. It is **not** an NCHC SSH password,
 one-time code (MFA) or key, Nest never sends it to an HPC login node, and the

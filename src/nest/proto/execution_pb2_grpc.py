@@ -105,6 +105,11 @@ class ExecutionServiceStub:
                 request_serializer=nest_dot_proto_dot_execution__pb2.ListExecutionsRequest.SerializeToString,
                 response_deserializer=nest_dot_proto_dot_execution__pb2.ListExecutionsResponse.FromString,
                 _registered_method=True)
+        self.ListPartitions = channel.unary_unary(
+                '/nest.ExecutionService/ListPartitions',
+                request_serializer=nest_dot_proto_dot_execution__pb2.ListPartitionsRequest.SerializeToString,
+                response_deserializer=nest_dot_proto_dot_execution__pb2.ListPartitionsResponse.FromString,
+                _registered_method=True)
 
 
 class ExecutionServiceServicer:
@@ -222,6 +227,17 @@ class ExecutionServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def ListPartitions(self, request, context):
+        """Lists the Slurm partitions a call may select on this Controller's Platform
+        (its default and the operator's <prefix>PARTITIONS), and which of them the
+        x-nest-project-id Project's Slurm accounts are entitled to. Read-only and
+        advisory: every call is admitted again. Needs run.read in the Project and
+        the Execution Registry; a service principal is refused.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_ExecutionServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -294,6 +310,11 @@ def add_ExecutionServiceServicer_to_server(servicer, server):
                     servicer.ListExecutions,
                     request_deserializer=nest_dot_proto_dot_execution__pb2.ListExecutionsRequest.FromString,
                     response_serializer=nest_dot_proto_dot_execution__pb2.ListExecutionsResponse.SerializeToString,
+            ),
+            'ListPartitions': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListPartitions,
+                    request_deserializer=nest_dot_proto_dot_execution__pb2.ListPartitionsRequest.FromString,
+                    response_serializer=nest_dot_proto_dot_execution__pb2.ListPartitionsResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -675,6 +696,33 @@ class ExecutionService:
             '/nest.ExecutionService/ListExecutions',
             nest_dot_proto_dot_execution__pb2.ListExecutionsRequest.SerializeToString,
             nest_dot_proto_dot_execution__pb2.ListExecutionsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListPartitions(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/nest.ExecutionService/ListPartitions',
+            nest_dot_proto_dot_execution__pb2.ListPartitionsRequest.SerializeToString,
+            nest_dot_proto_dot_execution__pb2.ListPartitionsResponse.FromString,
             options,
             channel_credentials,
             insecure,
