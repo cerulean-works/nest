@@ -24,12 +24,14 @@ use, but hiding a control changes nothing on the server.
 | Project: invitations | `/console#/projects/<id>/invitations` | Owner, Admin | Email invitations (invite, resend, revoke) and Invite Links (create, revoke) |
 | Project: activity | `/console#/projects/<id>/activity` | Owner, Admin | Recent membership changes (Project audit) |
 | Project: usage limits | `/console#/projects/<id>/limits` | Every role reads; Owner, Admin change | The Project's own limits, on every Platform and per Platform, beside the limit that applies and where it comes from, and what the Project's live work holds now; set, change and clear (see [Usage limits](#usage-limits)) |
+| Project: CI access | `/console#/projects/<id>/ci-access`, `…/ci-access/<request>` | Owner, Admin | Request CI access for a GitHub Actions workflow, withdraw or revoke it; once approved, the workflow file to copy, the runs that signed in and their Executions (see [Request CI access for a Project](ci-access)) |
 | Invitations | `/console#/invitations` | Any signed-in User | Accept or decline; join with an invitation link or Invite Link |
 | Platform: All projects | `/console#/admin` | `platform_admin` | Every Project, searched on the server by name, with its Owner, member count and whether it is ready to run |
 | Platform: a Project's setup | `/console#/admin/projects/<id>` | `platform_admin` | The *Ready to run* checklist, members, Platform grants, Slurm account links, Provider approvals and recent changes |
 | Platform: Users | `/console#/admin/users`, `#/admin/users/<id>` | `platform_admin` | The user directory, searched by name or email, with each person's service role; a user's details, Projects and recent activity, and making another active user a platform administrator or removing the role, with its history |
 | Platform: Email | `/console#/admin/email` | `platform_admin` | Whether email delivery is on and its non-secret settings; send a test email to one address and watch its delivery state ([Send a test email from the Console](email#send-a-test-email-from-the-console)) |
 | Platform: Usage limits | `/console#/admin/limits` | `platform_admin` | Each Platform's ceilings, set, changed and cleared with a reason, beside this Nest's own limits; the Projects that set limits of their own |
+| Platform: CI access | `/console#/admin/ci-access` | `platform_admin` | Requests for CI access across Projects; approve, reject or revoke with a reason (see [Approve CI access requests](ci-access-approval)) |
 
 The sidebar lists Home, Invitations (with the number pending) and Connect, then
 your Projects. The Project you are viewing opens in place with its pages. Platform
@@ -152,18 +154,39 @@ run in. Like the SDK's listing, the answer is advice; every call is authorized a
 
 | Profile | Shown when | Settings |
 | --- | --- | --- |
-| Private network (or *Direct (TLS)*) | `NEST_CONSOLE_CONTROLLER_ADDRESS` is set; always first | `NEST_AUTH_URL` (this Nest's origin), `NEST_CONTROLLER_ADDRESS`, `NEST_CONTROLLER_TLS`, and `NEST_HOSTED_SESSION_ADDRESS` where the SDK requires it |
-| Hosted gateway, *Pilot* | `NEST_CONSOLE_HOSTED_PROFILE=pilot` on the hosted sign-in origin | `NEST_PROFILE=hosted` |
+| Private network, *Public gateway* or *Direct (TLS)* | `NEST_CONSOLE_CONTROLLER_ADDRESS` is set; always first. *Public gateway* when it is this deployment's own gateway over TLS, such as Main's `grpc.main.nest.cerulean.works:443` | `NEST_AUTH_URL` (this Nest's origin), `NEST_CONTROLLER_ADDRESS`, `NEST_CONTROLLER_TLS`, and `NEST_HOSTED_SESSION_ADDRESS` where the SDK requires it |
+| Hosted gateway, *Pilot* | `NEST_CONSOLE_HOSTED_PROFILE=pilot` on the hosted sign-in origin (`https://nest.cerulean.works`, Release) only | `NEST_PROFILE=hosted` |
 | Hosted gateway, default | Only after H09 switches `HOSTED_PROFILE_DEFAULT` on | None |
 
 The private profile is listed first, but when the server offers the hosted gateway the
 page starts on it; the user can still choose the private network.
 
-With no setting, the page shows only how to install and sign in, says that the
-operator has not published connection settings, and offers no Project selection or
-run commands, which could not reach the Controller. A deployment whose users should
-get working commands from the page sets `NEST_CONSOLE_CONTROLLER_ADDRESS` and
-`NEST_CONSOLE_CONTROLLER_TLS`. The server builds every command,
+With no profile for the caller, the page shows only how to install and sign in, and
+offers no Project selection or run commands, which could not reach the Controller.
+`GET /api/connect` then says why in `missing_profile`, and the page shows it:
+
+| `reason` | When | The page says |
+| --- | --- | --- |
+| `unpublished` | No `NEST_CONSOLE_CONTROLLER_ADDRESS`, and no hosted pilot here | This Nest doesn't offer its connection settings yet, with a *For the operator* box naming the settings to set |
+| `pilot_elsewhere` | `NEST_CONSOLE_HOSTED_PROFILE=pilot` on a sign-in origin other than Release's, such as Main, where the hosted profile never applies | The same, plus that the pilot setting has no effect on this Nest |
+| `pilot_not_approved` | The hosted pilot is offered here, but the operator has not approved this User | Ask the operator to add you to the pilot (no operator box) |
+| `pilot_unavailable` | The hosted pilot is offered here, but the database could not say whether this User is approved (nothing is offered: fail closed) | Nest couldn't check your access just now; reload in a moment (no operator box) |
+
+The *For the operator* box fills in values only for the deployment's own public
+gateway: on Main, `NEST_CONSOLE_CONTROLLER_ADDRESS=grpc.main.nest.cerulean.works:443`
+and `NEST_CONSOLE_CONTROLLER_TLS=true`. Elsewhere, Release included, it names the
+settings with placeholders, so Main is never shown Release's names, nor the reverse.
+
+**Main must set its gateway.** Main signs in at `https://main.nest.cerulean.works`, so
+the hosted pilot profile, which sends only Release's session, is never offered there
+whatever `NEST_CONSOLE_HOSTED_PROFILE` says. Until Main's operator sets
+`NEST_CONSOLE_CONTROLLER_ADDRESS=grpc.main.nest.cerulean.works:443` and
+`NEST_CONSOLE_CONTROLLER_TLS=true` and redeploys, Main's Connect page offers no step 3
+even though the gateway works. The copied settings are
+the ones in [Move the sign-in origin](origin-migration) for Main's public gateway.
+
+A deployment whose users should get working commands from the page sets
+`NEST_CONSOLE_CONTROLLER_ADDRESS` and `NEST_CONSOLE_CONTROLLER_TLS`. The server builds every command,
 quoting each value for a POSIX shell, from settings that were validated at startup
 (a plain `host:port`, nothing else free-form); the browser adds only a Project ID it
 checked is a UUID. No Project name, token, key or password is ever part of a

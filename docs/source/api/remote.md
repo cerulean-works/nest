@@ -34,6 +34,13 @@ Remote calls can raise `OSError` while reading dependency files,
 failures, `grpc.RpcError` for other RPC failures, or
 [`errors.RemoteExecutionError`] for a remote Python exception.
 
+Once the Controller admits a `.remote()` call, the SDK logs its execution ID
+(`Execution accepted execution_id=...`). Any exception raised after that has it
+as `execution_id`, timeouts included. After a successful call,
+`nest.client.last_execution_id()` returns it. Use it with `nest execution status`
+and `nest execution logs`; see
+[Follow a blocking call by its execution ID](../remote-errors#follow-a-blocking-call-by-its-execution-id).
+
 <!-- nest.remote exports the decorator and shadows the module in attribute
      traversal. Keep the wrapper and resources explicit until doc-builder can
      resolve classes through that shadowed module. -->
@@ -58,7 +65,9 @@ The Slurm Controller requests `gpu` with `sbatch --gpus-per-node` and `cpu` with
 default: one CPU, or `NEST_SLURM_DISTRIBUTED_CPUS` per rank for a distributed
 call. `nodes=N` runs a distributed call with one rank per GPU on each of `N`
 nodes; see [Run distributed functions on several nodes](../multinode).
-Environment builds use the resources in the deployed build script. The local
+Environment builds do not use `gpu` or `cpu`: they ask for the Platform's
+build allocation (by default no GPU and 4 CPUs; see
+[Environment build](../configuration#environment-build)). The local
 Controller does not allocate Slurm resources and refuses `nodes`.
 
 `time` sets the worker job's `sbatch --time`: a Slurm time string such as

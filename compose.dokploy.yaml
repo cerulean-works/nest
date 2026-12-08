@@ -49,6 +49,9 @@ services:
       NEST_SLURM_MAX_NODES: ${NEST_SLURM_MAX_NODES:-}
       NEST_SLURM_INTERCONNECT_PREFLIGHT: ${NEST_SLURM_INTERCONNECT_PREFLIGHT:-}
       NEST_SLURM_INTERCONNECT_PREFLIGHT_TIMEOUT: ${NEST_SLURM_INTERCONNECT_PREFLIGHT_TIMEOUT:-}
+      NEST_SLURM_ENV_BUILD_GPUS: ${NEST_SLURM_ENV_BUILD_GPUS:-}
+      NEST_SLURM_ENV_BUILD_CPUS: ${NEST_SLURM_ENV_BUILD_CPUS:-}
+      NEST_SLURM_ENV_BUILD_PARTITION: ${NEST_SLURM_ENV_BUILD_PARTITION:-}
       NEST_SSH_MODES_ALLOWED: ${NEST_SSH_MODES_ALLOWED:-}
       NEST_SSH_KNOWN_HOSTS: ${NEST_SSH_KNOWN_HOSTS:-}
       NEST_SSH_KNOWN_HOSTS_DATA: ${NEST_SSH_KNOWN_HOSTS_DATA:-}
@@ -137,6 +140,8 @@ services:
       # CI workload identity (B09): off unless the audience is set.
       NEST_WORKLOAD_OIDC_AUDIENCE: ${NEST_WORKLOAD_OIDC_AUDIENCE:-}
       NEST_WORKLOAD_TOKEN_TTL: ${NEST_WORKLOAD_TOKEN_TTL:-}
+      # CI Executions by granted service principals (D10): needs the audience above.
+      NEST_SERVICE_EXECUTION: ${NEST_SERVICE_EXECUTION:-disabled}
       NEST_BOOTSTRAP_ADMIN_GOOGLE_EMAIL: ${NEST_BOOTSTRAP_ADMIN_GOOGLE_EMAIL:-}
       # The Console's Connect to Project profiles (G02c); none by default.
       NEST_CONSOLE_CONTROLLER_ADDRESS: ${NEST_CONSOLE_CONTROLLER_ADDRESS:-}
@@ -417,9 +422,15 @@ services:
     entrypoint: ["/bin/sh", "/opt/nest-grpc/gateway-entrypoint.sh"]
     environment:
       NEST_GRPC_PUBLIC_HOST: ${NEST_GRPC_PUBLIC_HOST:-grpc.nest.cerulean.works}
-      # Required (the entrypoint refuses to start without it): Traefik's address
-      # on the edge network as a CIDR, such as 10.0.1.7/32.
+      # The edge proxy Envoy admits (RBAC on the TCP peer, always one host). Unset
+      # (the default), the gateway resolves NEST_GRPC_EDGE_PROXY_NAME on the edge
+      # network at start, requires exactly one address, and re-resolves it every
+      # NEST_GRPC_EDGE_PROXY_REFRESH seconds, so a recreated Traefik with a new
+      # address is followed without a redeploy. Set to Traefik's address as a /32,
+      # such as 10.0.1.7/32, to pin it instead (the rollback).
       NEST_GRPC_EDGE_PROXY: ${NEST_GRPC_EDGE_PROXY:-}
+      NEST_GRPC_EDGE_PROXY_NAME: ${NEST_GRPC_EDGE_PROXY_NAME:-dokploy-traefik}
+      NEST_GRPC_EDGE_PROXY_REFRESH: ${NEST_GRPC_EDGE_PROXY_REFRESH:-10}
       # This gateway's alias on the edge network (see `networks.edge` below), checked
       # by the entrypoint and by `nest-deploy-doctor.py`; it must be unique there.
       NEST_GRPC_EDGE_ALIAS: ${NEST_GRPC_EDGE_ALIAS:-nest-grpc-gateway}
@@ -432,6 +443,16 @@ services:
     depends_on:
       controller:
         condition: service_started
+    # Unhealthy while the edge proxy name does not resolve to exactly one address, or
+    # Envoy has not confirmed the peer it resolved to; Envoy keeps the last good
+    # peer meanwhile and never admits anything wider. Informational: nothing waits
+    # on it and Docker does not restart an unhealthy container.
+    healthcheck:
+      test: ["CMD", "/bin/sh", "/opt/nest-grpc/gateway-entrypoint.sh", "--health"]
+      interval: 30s
+      timeout: 10s
+      retries: 2
+      start_period: 30s
     read_only: true
     tmpfs:
       - /tmp

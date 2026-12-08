@@ -1,9 +1,31 @@
+import json
 import os
+from pathlib import Path
 
 import pytest
-from sharding import parse_shard, select
+from sharding import group_durations, load_durations, parse_shard, select
 
 SHARD = pytest.StashKey[tuple[int, int] | None]()
+
+
+class DurationRecorder:
+    """Writes each group's seconds to `path`, for `test_durations.json` (tests/sharding.py).
+
+    A test's seconds are its setup, call and teardown, so a class's `setUpClass` counts in
+    its first test. Under pytest-xdist the controller receives every worker's reports, so
+    only the controller registers this plugin.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.durations: dict[str, float] = {}
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        self.durations[report.nodeid] = self.durations.get(report.nodeid, 0.0) + report.duration
+
+    def pytest_sessionfinish(self) -> None:
+        grouped = group_durations(self.durations)
+        self.path.write_text(json.dumps(grouped, indent=1) + "\n", encoding="utf-8")
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -11,13 +33,16 @@ def pytest_configure(config: pytest.Config) -> None:
         config.stash[SHARD] = parse_shard(os.environ.get("NEST_TEST_SHARD", ""))
     except ValueError as error:
         raise pytest.UsageError(str(error)) from None
+    output = os.environ.get("NEST_TEST_DURATIONS_OUT")
+    if output and not hasattr(config, "workerinput"):
+        config.pluginmanager.register(DurationRecorder(Path(output)), "nest-durations")
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     shard = config.stash[SHARD]
     if shard is None:
         return
-    keep = select([item.nodeid for item in items], *shard)
+    keep = select([item.nodeid for item in items], *shard, load_durations())
     selected = [item for item, kept in zip(items, keep, strict=True) if kept]
     deselected = [item for item, kept in zip(items, keep, strict=True) if not kept]
     if deselected:

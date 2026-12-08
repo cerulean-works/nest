@@ -24,7 +24,7 @@ initiative.
 | Newest published release tag | `v0.1.0a4`, a pre-release published 2026-11-12, at commit `492055e` (pull request #11) |
 | Source package version in every tag `v0.1.0a1` to `v0.1.0a4` | `0.1.0a1`: the tags were created without a version bump |
 | `main` relative to `v0.1.0a4` | Every change from pull request #12 on is unreleased, including the `nest` command, sign-in and sessions, Projects and Project selection, PostgreSQL, the Console, the Execution Registry and the public gateway pilot |
-| Documentation | `main` is published at [docs.cerulean.works/nest/main/guide/](https://docs.cerulean.works/nest/main/guide/). A `v*` tag publishes its own version of the docs |
+| Documentation | `main` is published at [docs.cerulean.works/nest/main/guide/](https://docs.cerulean.works/nest/main/guide/). The `release` branch is published at [docs.cerulean.works/nest/release/guide/](https://docs.cerulean.works/nest/release/guide/) (see [Release branch docs](#release-branch-docs)). A `v*` tag publishes its own version of the docs |
 
 **Consequence for users:** the [Quickstart](quickstart) and
 [Install Nest](installation) install the release `v0.1.0a5`, once it is listed on
@@ -42,7 +42,16 @@ version (`main` or `v0.1.0a5`) changes only the URL base and, when the build is
 given one (`--source_ref`), the Git ref that API source links point at. Links
 written into a page, such as `blob/main/examples/...`, are not rewritten.
 doc-builder has no conditional content, so a tag's docs
-and the `main` docs at the same commit have the same text. The release-prep pull
+and the `main` docs at the same commit have the same text, with one exception: once
+the Main docs channel is turned on (see
+[Turn on the Main docs channel](#turn-on-the-main-docs-channel)), the `main` build
+alone runs `scripts/render_docs_channel.py`, which replaces the
+Quickstart's marked `channel:` blocks with the Main deployment's values from
+`docs/channels/main/` and adds the Main-only page *Main development deployment*.
+The committed text is Release's, so the `release` branch and every tag build it
+unchanged, and promoting a commit can never carry Main settings into them.
+`tests/test_docs_channel.py` fails if a Main address appears in the committed
+Quickstart. Edit a block's Release text and its Main file together. The release-prep pull
 request therefore writes the release install so that it is true both before and
 after the tag:
 
@@ -77,6 +86,48 @@ and only the `/nest/<version>/` link base differs:
 After the tag, a follow-up pull request to `main` updates the *Current state*
 table above (the newest published tag). The tag's own docs keep the conditional
 wording, which stays true.
+
+## Release branch docs
+
+The Release deployment can run a commit of the `release` branch that has no tag,
+so no tag's docs describe it. Every push to `release` therefore publishes that
+branch's own `docs/source` **publicly** at
+[docs.cerulean.works/nest/release/guide/](https://docs.cerulean.works/nest/release/guide/).
+This channel moves: each push replaces it, and it shows the branch head, which may
+be ahead of what the Release deployment currently runs until the operator deploys
+it. Treat a push to `release` as publishing docs.
+
+GitHub runs the `Docs` workflow file of the pushed commit, so the channel starts
+only once a push to `release` contains the workflow change that adds the `release`
+trigger. Until then `/nest/release/` does not exist.
+
+Tags remain the stable record. Later pushes to `main` or `release` never touch
+`/nest/<tag>/`, and its source is always the tagged commit, so link to a tag's docs
+from release notes and anywhere a reader needs the text that shipped with a
+version. That stability is a convention, not enforced: a manual run or re-run of
+the `Docs` workflow on a tag rebuilds the tag's docs with the current
+`doc-builder@main` and republishes them (see
+[Publishing](developing#publishing)). `/nest/main/` follows `main` and the Main
+deployment.
+
+### Turn on the Main docs channel
+
+The `main` build renders the Main deployment's Quickstart and the Main-only page
+only when the repository variable `NEST_DOCS_MAIN_CHANNEL` is `true`. It is off by
+default, so `/nest/main/` keeps the Release text, which the README and earlier
+links send hosted pilot users to. Turn it on only in this order; each step is a
+maintainer or operator action:
+
+1. Push a `release` commit that contains the `release` docs trigger, and check
+   that [docs.cerulean.works/nest/release/guide/quickstart](https://docs.cerulean.works/nest/release/guide/quickstart)
+   serves the hosted pilot Quickstart. The Main pages link there.
+2. Merge a pull request that moves the README's Quickstart and guide links to
+   `/nest/release/`, so pilot users are not sent to Main's instructions.
+3. Set `NEST_DOCS_MAIN_CHANNEL=true` under the repository's Actions variables, and
+   push to `main` (or run `Docs` on `main`). Check that `/nest/main/guide/quickstart`
+   now shows the Main warning and `main.nest.cerulean.works`.
+
+To turn it off again, delete the variable and rebuild `main`.
 
 ## What a `v*` tag triggers
 

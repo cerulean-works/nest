@@ -544,3 +544,26 @@ class RestartTests(_ChainBase):
             verify(conn)
             self.assertEqual(conn.execute("SELECT id, slug FROM hpc_platforms").fetchall(), before)
         self.assertIsInstance(before[0][0], uuid.UUID)
+
+    def test_older_code_refuses_a_database_one_migration_ahead(self):
+        # Rolling back code while keeping an upgraded database is not supported: the
+        # older Nest refuses the newer schema (docs/source/database.md, "Rollback").
+        url = self.database()
+        chain = load_migrations()
+        newest = chain[-1]
+        with connect(url) as conn:
+            upgrade(conn, chain)
+            status = schema_status(conn, chain[:-1])
+            self.assertEqual([a.version for a in status.unknown], [newest.version])
+            with self.assertRaises(MigrationError) as raised:
+                verify(conn, chain[:-1])
+            self.assertIn(
+                f"The database has migration {newest.label}, which this Nest version "
+                "does not have; upgrade Nest or restore a matching backup",
+                str(raised.exception),
+            )
+            with self.assertRaises(MigrationError):
+                upgrade(conn, chain[:-1])
+            # Nothing was rolled back or rewritten by the refusals.
+            self.assertEqual(schema_status(conn, chain).current_version, newest.version)
+            verify(conn, chain)

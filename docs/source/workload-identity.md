@@ -70,6 +70,12 @@ session, its trust policy or its principal takes effect on the next request.
 The steps below create the principal, trust a workflow and grant capabilities,
 then enable the exchange and use it from GitHub Actions.
 
+A Project's Owner or Admin can instead ask for this in the Console, and a
+platform administrator approves it there. Approval creates the same principal,
+trust policy and grant, through the same code, in one transaction. See
+[Request CI access for a Project](ci-access) and
+[Approve CI access requests](ci-access-approval).
+
 1. As an operator, create the principal, trust one workflow, and grant it
    capabilities. Every change needs `--operator` and `--reason` and is recorded in
    the [security audit log](audit-log). Get the numeric IDs from
@@ -105,9 +111,11 @@ then enable the exchange and use it from GitHub Actions.
    Every supported Compose file (`compose.yaml`, `compose-nop.yaml`,
    `compose.tailscale-shared.yaml` and `compose.dokploy.yaml`) forwards
    `NEST_WORKLOAD_OIDC_AUDIENCE` and `NEST_WORKLOAD_TOKEN_TTL` to the Controller,
-   empty by default. With Dokploy or Compose, set them in the deployment's
-   environment and redeploy. Leaving them unset keeps the exchange off, and
-   nothing else enables it.
+   empty by default, and `NEST_SERVICE_EXECUTION`, `disabled` by default. With
+   Dokploy or Compose, set them in the deployment's environment and redeploy.
+   Leaving the audience unset keeps the exchange off, and nothing else enables
+   it. [Run Nest from GitHub Actions](github-actions#for-operators-enable-ci-executions)
+   has the operator checklist.
 
    Pick an audience unique to this deployment. GitHub lets any workflow request a
    token for any audience, so the audience together with the trust policy is what
@@ -182,9 +190,10 @@ these differences (D10):
   `SubmitExecution`, `GetExecution`, `GetExecutionResult`, `GetExecutionLog`, `CancelExecution`,
   `ListEligibleProjects` and `GetCapabilities` all refuse a service session with `PERMISSION_DENIED`
   and `noninteractive_auth_unavailable`, recorded in the audit log, and
-  `hpc_authority` in `/api/workload/projects` is `false`. The Compose files don't
-  forward this setting, so turning it on takes an explicit change to the
-  Controller's environment.
+  `hpc_authority` in `/api/workload/projects` is `false`. Every supported Compose
+  file forwards it as `disabled` unless the deployment's environment sets it, and
+  `nest-deploy-doctor.py preflight` fails (`service_execution`) when it is
+  `enabled` without `NEST_WORKLOAD_OIDC_AUDIENCE`.
 - **Grants decide, on every request.** `run.submit` is checked when the call
   arrives and again in the database transaction that records the attempt, which
   also locks the principal, its trust policy, its session and the grant. Revoking
@@ -224,7 +233,8 @@ these differences (D10):
 
 ### From GitHub Actions
 
-The SDK authenticates as the principal when the job sets either
+[Run Nest from GitHub Actions](github-actions) is the step-by-step guide for
+users and operators. In short, the SDK authenticates as the principal when the job sets either
 `NEST_SERVICE_TOKEN` (a service session an earlier step exchanged) or
 `NEST_SERVICE_PRINCIPAL_ID` with `NEST_WORKLOAD_AUDIENCE`. With the second, the SDK
 requests the job's GitHub OIDC token itself and exchanges it in memory. Either way

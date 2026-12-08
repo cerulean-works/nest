@@ -22,6 +22,7 @@
 	import UserPlusIcon from '@lucide/svelte/icons/user-plus';
 	import UsersIcon from '@lucide/svelte/icons/users';
 	import UsersRoundIcon from '@lucide/svelte/icons/users-round';
+	import WorkflowIcon from '@lucide/svelte/icons/workflow';
 	import { Command } from 'bits-ui';
 	import type { Component } from 'svelte';
 	import { cubicOut } from 'svelte/easing';
@@ -106,6 +107,12 @@
 							keywords: ['audit', 'history'],
 							icon: ActivityIcon,
 							href: resolve('/projects/[id]/activity', { id })
+						},
+						{
+							label: 'CI access',
+							keywords: ['github', 'actions', 'workflow', 'oidc', 'service principal'],
+							icon: WorkflowIcon,
+							href: resolve('/projects/[id]/ci-access', { id })
 						}
 					);
 				if (shell.admin)
@@ -226,6 +233,13 @@
 						keywords: ['ceiling', 'quota', 'gpu', 'cpu', 'limit', 'platform', 'admin'],
 						icon: GaugeIcon,
 						href: resolve('/admin/limits')
+					},
+					{
+						label: 'CI access',
+						detail: 'Platform',
+						keywords: ['github', 'actions', 'approve', 'service principal', 'admin'],
+						icon: WorkflowIcon,
+						href: resolve('/admin/ci-access')
 					}
 				]
 			]);

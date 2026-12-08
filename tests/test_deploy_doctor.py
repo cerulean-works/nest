@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from contextlib import redirect_stdout
@@ -589,7 +590,14 @@ class PreflightTests(unittest.TestCase):
                 "allowed_peers",
             ),
             "edge moved": ({"NEST_GRPC_EDGE_PROXY": "10.0.1.9/32"}, "edge_proxy"),
-            "edge unset": ({"NEST_GRPC_EDGE_PROXY": ""}, "edge_proxy"),
+            "edge unset, name not Traefik": (
+                {"NEST_GRPC_EDGE_PROXY": "", "NEST_GRPC_EDGE_PROXY_NAME": "traefik-old"},
+                "edge_proxy",
+            ),
+            "edge unset, bad name": (
+                {"NEST_GRPC_EDGE_PROXY": "", "NEST_GRPC_EDGE_PROXY_NAME": "a b"},
+                "edge_proxy",
+            ),
             "edge too wide": ({"NEST_GRPC_EDGE_PROXY": "10.0.1.0/24"}, "edge_proxy"),
             "pilot off": ({"NEST_PUBLIC_PILOT": ""}, "public_pilot"),
             # #109 review: a mapped-form IPv4 range is refused, not passed over as IPv6.
@@ -611,6 +619,42 @@ class PreflightTests(unittest.TestCase):
                 )
                 self.assertEqual(code, 1)
                 self.assertTrue(checks[check].startswith("FAIL"), checks[check])
+
+    def test_unset_edge_proxy_follows_the_traefik_name(self):
+        code, checks = self.preflight(
+            self.gateway_env(NEST_GRPC_EDGE_PROXY=""),
+            networks=self.gateway_networks(),
+            traefik=self.traefik(address="10.0.1.19"),
+        )
+        self.assertEqual(code, 0, checks)
+        self.assertIn(
+            "PASS edge_proxy: NEST_GRPC_EDGE_PROXY unset: the gateway follows dokploy-traefik, "
+            "now 10.0.1.19/32 (dokploy-traefik on dokploy-network)",
+            checks["edge_proxy"],
+        )
+        # The pinned form still fails when the edge proxy moved (the 2026-12-06 outage).
+        code, checks = self.preflight(
+            self.gateway_env(NEST_GRPC_EDGE_PROXY="10.0.1.54/32"),
+            networks=self.gateway_networks(),
+            traefik=self.traefik(address="10.0.1.19"),
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("NEST_GRPC_EDGE_PROXY is 10.0.1.54/32", checks["edge_proxy"])
+        # Review of #182: a dual-stack Traefik resolves to two addresses, which the
+        # following gateway refuses at start, so preflight fails it too.
+        dual = self.traefik(address="10.0.1.19")
+        dual["NetworkSettings"]["Networks"]["dokploy-network"]["GlobalIPv6Address"] = "fd00:1::19"
+        code, checks = self.preflight(
+            self.gateway_env(NEST_GRPC_EDGE_PROXY=""),
+            networks=self.gateway_networks(),
+            traefik=dual,
+        )
+        self.assertEqual(code, 1, checks)
+        self.assertIn(
+            "dokploy-traefik has two addresses on dokploy-network (10.0.1.19 and fd00:1::19)",
+            checks["edge_proxy"],
+        )
+        self.assertIn("pin NEST_GRPC_EDGE_PROXY=10.0.1.19/32", checks["edge_proxy"])
 
     def test_missing_traefik_fails(self):
         code, checks = self.preflight(self.gateway_env(), networks=self.gateway_networks())
@@ -833,6 +877,84 @@ class DatabaseTLSCheckTests(unittest.TestCase):
         self.assertTrue(line.startswith("PASS"), out)
         self.assertNotIn("secret-key-marker", out)
         self.assertNotIn("MIIBbase64line", out)
+
+
+class ServiceExecutionCheckTests(unittest.TestCase):
+    """`service_execution` (D10): enabled without an audience would stop the Controller."""
+
+    AUDIENCE = "https://auth.nest.example.org/workload"
+    # The rest of what the Controller needs to start with the exchange on.
+    EXCHANGE: ClassVar[dict[str, str]] = {
+        "NEST_WORKLOAD_OIDC_AUDIENCE": AUDIENCE,
+        "NEST_DATABASE_URL": "postgresql://nest@postgres:5432/nest",
+        "NEST_GOOGLE_CLIENT_ID": "client-id.example",
+    }
+
+    def test_states(self):
+        enabled = {**self.EXCHANGE, "NEST_SERVICE_EXECUTION": "enabled"}
+        cases = {
+            "unset": ({}, "SKIP"),
+            "disabled": ({"NEST_SERVICE_EXECUTION": "disabled"}, "SKIP"),
+            "exchange only": (self.EXCHANGE, "SKIP"),
+            "enabled": (enabled, "PASS"),
+            "enabled, explicit session auth and ttl": (
+                {**enabled, "NEST_CONTROLLER_AUTH": "session", "NEST_WORKLOAD_TOKEN_TTL": "300"},
+                "PASS",
+            ),
+            "enabled without audience": ({"NEST_SERVICE_EXECUTION": "enabled"}, "FAIL"),
+            "misspelt": ({"NEST_SERVICE_EXECUTION": "on"}, "FAIL"),
+            "ttl without audience": ({"NEST_WORKLOAD_TOKEN_TTL": "300"}, "FAIL"),
+        }
+        for name, (values, status) in cases.items():
+            with self.subTest(name):
+                result = doctor.service_execution_check(values)
+                self.assertEqual(result.status, status, result.detail)
+                self.assertNotIn(self.AUDIENCE, result.detail)
+
+    def test_settings_the_controller_refuses_to_start_with_fail(self):
+        """Review of #180: PASS must mean the workload settings would start."""
+        enabled = {**self.EXCHANGE, "NEST_SERVICE_EXECUTION": "enabled"}
+        cases = {
+            "audience with a space": (
+                {"NEST_WORKLOAD_OIDC_AUDIENCE": "aud with space"},
+                "1 to 255 printable ASCII",
+            ),
+            "audience too long": ({"NEST_WORKLOAD_OIDC_AUDIENCE": "a" * 256}, "1 to 255"),
+            "ttl too long": ({"NEST_WORKLOAD_TOKEN_TTL": "7200"}, "60 and 3600"),
+            "ttl too short": ({"NEST_WORKLOAD_TOKEN_TTL": "10"}, "60 and 3600"),
+            "ttl not a number": ({"NEST_WORKLOAD_TOKEN_TTL": "ten"}, "60 and 3600"),
+            "no database": ({"NEST_DATABASE_URL": ""}, "NEST_DATABASE_URL"),
+            "no google": ({"NEST_GOOGLE_CLIENT_ID": ""}, "NEST_GOOGLE_CLIENT_ID"),
+            "auth none": ({"NEST_CONTROLLER_AUTH": "none"}, "NEST_CONTROLLER_AUTH=session"),
+        }
+        for mode in ("enabled", "disabled"):
+            for name, (override, message) in cases.items():
+                with self.subTest(mode=mode, case=name):
+                    values = {**enabled, "NEST_SERVICE_EXECUTION": mode, **override}
+                    result = doctor.service_execution_check(values)
+                    self.assertEqual(result.status, "FAIL", result.detail)
+                    self.assertIn(message, result.detail)
+                    self.assertIn("refuse to start", result.detail)
+                    self.assertNotIn("aud with space", result.detail)
+
+    def test_preflight_reads_it_from_the_env_file_and_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = Path(directory) / ".env"
+            env.write_text("NEST_SERVICE_EXECUTION='enabled'\n")
+            code, out = run(
+                ["preflight", "--project", "nest-main", "--env-file", str(env)], FakeDocker(), {}
+            )
+        line = next(line for line in out.splitlines() if "service_execution" in line)
+        self.assertTrue(line.startswith("FAIL"), out)
+        self.assertIn("NEST_WORKLOAD_OIDC_AUDIENCE", line)
+        self.assertEqual(code, 1)
+
+    @unittest.skipUnless(CHECKOUT, "requires the repository checkout")
+    def test_the_templates_ship_disabled(self):
+        for name in ("main.env.example", "release.env.example"):
+            with self.subTest(name):
+                text = (ROOT / "deploy" / "environments" / name).read_text()
+                self.assertIn("\nNEST_SERVICE_EXECUTION='disabled'\n", text)
 
 
 class SettingsPrecedenceTests(unittest.TestCase):
@@ -1105,6 +1227,104 @@ PROBE = ("10.253.250.3", 41000, "10.253.250.2", 50051, PROBE_INODE)
 MIRROR = ("10.253.250.2", 50051, "10.253.250.3", 41000, 7777)
 
 
+def rbac_file(address, prefix):
+    """edge-rbac.yaml as gateway-entrypoint.sh writes it (the principal line)."""
+    return (
+        f'version_info: "{address}/{prefix}"\nresources:\n  - name: edge_rbac\n'
+        f'              - direct_remote_ip: {{ address_prefix: "{address}", prefix_len: {prefix} }}\n'
+    )
+
+
+def admin_response(peers, chunk=40):
+    """Envoy's whole `/config_dump` answer, as far as the doctor reads it: one ECDS
+    dump per filter type, the HTTP edge gate's first; HTTP/1.1, chunked."""
+    principals = [
+        {
+            "direct_remote_ip": {
+                "address_prefix": p.split("/")[0],
+                "prefix_len": int(p.split("/")[1]),
+            }
+        }
+        for p in peers
+    ]
+    ecds = "type.googleapis.com/envoy.admin.v3.EcdsConfigDump"
+    body = json.dumps(
+        {
+            "configs": [
+                {"@type": "type.googleapis.com/envoy.admin.v3.BootstrapConfigDump"},
+                {
+                    "@type": ecds,
+                    "ecds_filters": [
+                        {
+                            "version_info": "pass",
+                            "ecds_filter": {
+                                "name": "edge_gate",
+                                "typed_config": {"rules": {"action": "DENY"}},
+                            },
+                        }
+                    ],
+                },
+                {
+                    "@type": ecds,
+                    "ecds_filters": [
+                        {
+                            "version_info": ",".join(peers),
+                            "ecds_filter": {
+                                "name": "edge_rbac",
+                                "typed_config": {
+                                    # No peer (admitting nobody): ALLOW without policies.
+                                    "rules": {
+                                        "policies": {
+                                            "edge_proxy": {
+                                                "permissions": [{"any": True}],
+                                                "principals": principals,
+                                            }
+                                        }
+                                    }
+                                    if peers
+                                    else {},
+                                    "stat_prefix": "edge_only",
+                                },
+                            },
+                        }
+                    ],
+                },
+            ]
+        },
+        indent=1,
+    )
+    chunks = "".join(
+        f"{len(body[i : i + chunk]):x}\r\n{body[i : i + chunk]}\r\n"
+        for i in range(0, len(body), chunk)
+    )
+    return (
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n"
+        f"transfer-encoding: chunked\r\n\r\n{chunks}0\r\n\r\n"
+    )
+
+
+def edge_proxy(address="10.0.1.7", *, name="dokploy-traefik", aliases=()):
+    """Dokploy's Traefik (another project) on the edge network, answering to its name."""
+    found = container(name, "running", project="dokploy", service="traefik", pid=7)
+    found["NetworkSettings"] = {
+        "Networks": {
+            EDGE: {
+                "IPAddress": address,
+                "DNSNames": [name, found["Id"][:12], *aliases],
+                "Aliases": list(aliases),
+            }
+        }
+    }
+    return found
+
+
+def edge_network(*members):
+    """dokploy-network with the given containers attached."""
+    found = network(EDGE, "10.0.1.0/24")
+    found["Containers"] = {c["Id"]: {"Name": c["Name"].lstrip("/")} for c in members}
+    return found
+
+
 def runtime_container(service, networks, env, *, started="2026-11-26T15:00:00Z"):
     found = container(f"nest-{service}-1", "running", service=service, pid=42, started=started)
     found["Config"]["Env"] = [f"{k}={v}" for k, v in env.items()]
@@ -1122,13 +1342,35 @@ class RuntimeDocker(FakeDocker):
     container's socket tables. The gateway's table read names the probe's socket
     inode (`probe_inode`) only when it is given the probe's token."""
 
-    def __init__(self, containers, *, resolves, sockets, probe=0, probe_inode=PROBE_INODE):
-        super().__init__(containers=containers)
+    def __init__(
+        self,
+        containers,
+        *,
+        resolves,
+        sockets,
+        probe=0,
+        probe_inode=PROBE_INODE,
+        networks=(),
+        edge=None,
+    ):
+        super().__init__(containers=containers, networks=networks)
         self.resolves = resolves  # gateway getent answer, or None when it fails
         self.sockets = sockets  # container ID -> socket table text, or None (read fails)
         self.probe = probe  # exit status of `docker exec --detach`
         self.probe_inode = probe_inode  # None: the probe never connected
         self.token = None
+        # The edge proxy as the gateway sees it: what the edge name resolves to, the
+        # peers in edge-rbac.yaml and in Envoy's admin dump, and the watcher's state
+        # (None: that read fails).
+        self.edge = {
+            "name": "dokploy-traefik",
+            "resolves": ["10.0.1.7"],
+            "rendered": ["10.0.1.7/32"],
+            "enforced": ["10.0.1.7/32"],
+            # Confirmed just now by a running watcher.
+            "state": f"status=ok\npeer=10.0.1.7/32\nchecked={int(time.time())}\nreason=\n",
+            **(edge or {}),
+        }
 
     def __call__(self, argv):
         argv = list(argv)
@@ -1144,9 +1386,25 @@ class RuntimeDocker(FakeDocker):
             return R(self.probe, "")
         target, command = rest[0], rest[1:]
         if command[0] == "getent":
-            if self.resolves is None:
+            answer = self.edge["resolves"] if command[2] == self.edge["name"] else self.resolves
+            if answer is None:
                 return R(2, "")
-            return R(0, "".join(f"{a} STREAM {command[2]}\n{a} DGRAM\n" for a in self.resolves))
+            return R(0, "".join(f"{a} STREAM {command[2]}\n{a} DGRAM\n" for a in answer))
+        if command[0] == "cat" and command[1].endswith("/edge-rbac.yaml"):
+            if self.edge["rendered"] is None:
+                return R(1, "", "cat: No such file or directory")
+            return R(0, "".join(rbac_file(*p.split("/")) for p in self.edge["rendered"]))
+        if command[0] == "cat" and command[1].endswith("/edge-proxy.state"):
+            if self.edge["state"] is None:
+                return R(1, "", "cat: No such file or directory")
+            return R(0, self.edge["state"])
+        if command[:2] == ["bash", "-c"] and command[2] == doctor.ADMIN_GET:
+            assert command[5] == "/config_dump", command
+            if self.edge["enforced"] is None:
+                return R(1, "", "bash: connect: Connection refused")
+            if self.edge["enforced"] == "absent":  # an Envoy without the ECDS filter
+                return R(0, 'HTTP/1.1 200 OK\r\ncontent-length: 16\r\n\r\n{"configs": []}\n')
+            return R(0, admin_response(self.edge["enforced"]))
         if command[:2] == ["sh", "-c"]:
             text = self.sockets.get(target)
             if text is None:
@@ -1207,13 +1465,187 @@ class GatewayRuntimeTests(unittest.TestCase):
     def run_runtime(self, fake):
         return run(["gateway-runtime", "--project", "nest"], fake)
 
-    def healthy(self, controller, gateway, **overrides):
+    def healthy(self, controller, gateway, edge_proxies=None, **overrides):
+        proxies = [edge_proxy()] if edge_proxies is None else edge_proxies
         options = {
             "resolves": ["10.253.250.2"],
             "sockets": {gateway["Id"]: proc_tcp(PROBE), controller["Id"]: proc_tcp(MIRROR)},
+            "networks": [edge_network(*proxies, gateway)],
         }
         options.update(overrides)
-        return RuntimeDocker([controller, gateway], **options)
+        return RuntimeDocker([controller, gateway, *proxies], **options)
+
+    def following(self):
+        """A deployment whose gateway follows dokploy-traefik (NEST_GRPC_EDGE_PROXY unset)."""
+        controller, gateway = self.deployment()
+        gateway["Config"]["Env"] = [
+            e for e in gateway["Config"]["Env"] if not e.startswith("NEST_GRPC_EDGE_PROXY=")
+        ]
+        return controller, gateway
+
+    def edge_line(self, out):
+        return next(line for line in out.splitlines() if " edge_proxy_runtime: " in line)
+
+    def test_a_followed_edge_proxy_passes(self):
+        controller, gateway = self.following()
+        code, out = self.run_runtime(self.healthy(controller, gateway))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            self.edge_line(out),
+            "PASS edge_proxy_runtime: Envoy admits only 10.0.1.7/32, which is dokploy-traefik "
+            f"on {EDGE} (following dokploy-traefik)",
+        )
+        # A longer refresh widens the watcher's window as --health does (3 x 60 s).
+        controller, gateway = self.following()
+        gateway["Config"]["Env"].append("NEST_GRPC_EDGE_PROXY_REFRESH=60")
+        state = f"status=ok\npeer=10.0.1.7/32\nchecked={int(time.time()) - 100}\n"
+        code, out = self.run_runtime(self.healthy(controller, gateway, edge={"state": state}))
+        self.assertEqual(code, 0, out)
+
+    def test_the_2026_12_06_outage_fails(self):
+        """Traefik was recreated and moved from .54 to .19; the pinned gateway kept .54."""
+        controller, gateway = self.deployment()
+        gateway["Config"]["Env"] = [
+            "NEST_GRPC_UPSTREAM=controller-grpc-origin:50051",
+            "NEST_GRPC_EDGE_PROXY=10.0.1.54/32",
+        ]
+        edge = {"rendered": ["10.0.1.54/32"], "enforced": ["10.0.1.54/32"]}
+        fake = self.healthy(controller, gateway, [edge_proxy("10.0.1.19")], edge=edge)
+        code, out = self.run_runtime(fake)
+        self.assertEqual(code, 1, out)
+        line = self.edge_line(out)
+        self.assertTrue(line.startswith("FAIL"), line)
+        self.assertIn("pinned by NEST_GRPC_EDGE_PROXY=10.0.1.54/32", line)
+        self.assertIn(
+            f"Envoy admits 10.0.1.54/32 but dokploy-traefik is 10.0.1.19/32 on {EDGE}", line
+        )
+        self.assertIn("unset NEST_GRPC_EDGE_PROXY so the gateway follows dokploy-traefik", line)
+        # A setting that matches the edge proxy but an Envoy that still enforces the old
+        # peer (not recreated since): the RBAC peer in effect is what counts.
+        gateway["Config"]["Env"][1] = "NEST_GRPC_EDGE_PROXY=10.0.1.19/32"
+        code, out = self.run_runtime(
+            self.healthy(controller, gateway, [edge_proxy("10.0.1.19")], edge=edge)
+        )
+        self.assertEqual(code, 1, out)
+        self.assertIn("Envoy admits 10.0.1.54/32 but dokploy-traefik is 10.0.1.19/32", out)
+
+    def test_followed_edge_proxy_mismatches_fail(self):
+        moved = {
+            "rendered": ["10.0.1.7/32"],
+            "enforced": ["10.0.1.7/32"],
+            "resolves": ["10.0.1.19"],
+        }
+        cases = {
+            "Envoy still on the old peer": (
+                [edge_proxy("10.0.1.19")],
+                {
+                    **moved,
+                    "state": "status=stale\npeer=10.0.1.7/32\nreason=Envoy has not confirmed\n",
+                },
+                [
+                    f"Envoy admits 10.0.1.7/32 but dokploy-traefik is 10.0.1.19/32 on {EDGE}",
+                    "edge watcher reports stale: Envoy has not confirmed",
+                ],
+            ),
+            "file not loaded": (
+                None,
+                {"rendered": ["10.0.1.9/32"]},
+                ["edge-rbac.yaml has 10.0.1.9/32 but Envoy enforces 10.0.1.7/32"],
+            ),
+            "ambiguous name": (
+                None,
+                {"resolves": ["10.0.1.7", "10.0.1.66"]},
+                ["dokploy-traefik resolves inside the gateway to 10.0.1.66, 10.0.1.7"],
+            ),
+            "watcher stopped": (None, {"state": None}, ["edge watcher reports no state"]),
+            # Review of #182: a watcher that stopped leaves its last ok behind; the
+            # same window as --health (three intervals, at least 30 s) applies.
+            "watcher stopped after ok": (
+                None,
+                {"state": "status=ok\npeer=10.0.1.7/32\nchecked=1\nreason=\n"},
+                ["edge watcher last confirmed the peer", "it has stopped"],
+            ),
+            "ok just past the window": (
+                None,
+                {"state": f"status=ok\npeer=10.0.1.7/32\nchecked={int(time.time()) - 45}\n"},
+                ["more than 30 s"],
+            ),
+            "ok without a time": (
+                None,
+                {"state": "status=ok\npeer=10.0.1.7/32\nchecked=soon\n"},
+                ["edge watcher state has no valid time (soon)"],
+            ),
+            "rbac file unreadable": (
+                None,
+                {"rendered": None},
+                ["could not read /tmp/nest-grpc/edge/edge-rbac.yaml"],
+            ),
+            # The name was ambiguous, so the watcher made Envoy admit no one.
+            "refused after a second claimant": (
+                None,
+                {
+                    "enforced": [],
+                    "rendered": [],
+                    "state": "status=refused\npeer=none\nreason=dokploy-traefik resolves to 2 addresses\n",
+                },
+                [
+                    f"Envoy admits no peer but dokploy-traefik is 10.0.1.7/32 on {EDGE}",
+                    "edge watcher reports refused: dokploy-traefik resolves to 2 addresses",
+                ],
+            ),
+            "admin unreadable": (
+                None,
+                {"enforced": None},
+                ["could not read the RBAC peer in effect"],
+            ),
+            "gateway from before this change": (
+                None,
+                {"enforced": "absent", "rendered": None, "state": None},
+                ["could not read the RBAC peer in effect", "loaded from edge-rbac.yaml"],
+            ),
+            "wide peer in effect": (
+                None,
+                {"enforced": ["10.0.1.0/24"], "rendered": ["10.0.1.0/24"]},
+                ["Envoy admits 10.0.1.0/24 but dokploy-traefik is 10.0.1.7/32"],
+            ),
+            "two containers claim the name": (
+                [
+                    edge_proxy(),
+                    edge_proxy("10.0.1.66", name="impostor", aliases=["dokploy-traefik"]),
+                ],
+                {},
+                [
+                    "dokploy-traefik names 2 containers on dokploy-network (dokploy-traefik, impostor)"
+                ],
+            ),
+            "no edge proxy": ([], {}, ["dokploy-traefik names 0 containers on dokploy-network"]),
+        }
+        for label, (proxies, edge, messages) in cases.items():
+            with self.subTest(label):
+                controller, gateway = self.following()
+                fake = self.healthy(controller, gateway, proxies, edge=edge)
+                code, out = self.run_runtime(fake)
+                self.assertEqual(code, 1, out)
+                line = self.edge_line(out)
+                self.assertTrue(line.startswith("FAIL edge_proxy_runtime"), line)
+                for message in messages:
+                    self.assertIn(message, line)
+
+    def test_http_body_dechunks_only_a_complete_200(self):
+        response = admin_response(["10.0.1.7/32"], chunk=7)
+        body = doctor.http_body(response)
+        assert body is not None
+        self.assertEqual(
+            json.loads(body)["configs"][2]["ecds_filters"][0]["version_info"], "10.0.1.7/32"
+        )
+        self.assertEqual(doctor.http_body("HTTP/1.1 200 OK\r\nx: y\r\n\r\nplain"), "plain")
+        for broken in (
+            "HTTP/1.1 426 Upgrade Required\r\n\r\nUpgrade Required",
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nzz\r\nx\r\n",
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nab",
+            "garbage",
+        ):
+            self.assertIsNone(doctor.http_body(broken), broken)
 
     def test_current_configuration_passes_with_socket_evidence(self):
         controller, gateway = self.deployment()

@@ -1,3 +1,4 @@
+import re
 from collections.abc import Callable
 from typing import Any, ClassVar
 
@@ -509,6 +510,204 @@ class SubmissionNotAcknowledgedError(ConnectionError):
                 not reply; call `recover()` on that new error later.
         """
         return self._recover()
+
+
+CONNECTION_DOCS = "https://docs.cerulean.works/nest/main/guide/remote-errors#connection-failures"
+"""Where a connection failure's message points for the full checklist."""
+
+_SECRET_PATTERNS = (
+    re.compile(r"(?i)\b(?:bearer|basic)\s+[^\s,;\"'}]+"),
+    re.compile(r"(?i)\b(?:authorization|cookie|x-nest-[a-z-]+)\s*[:=]\s*[^\s,;\"'}]+"),
+    re.compile(r"\beyJ[\w-]*\.[\w-]*\.[\w-]*"),
+    re.compile(r"\bnest_[a-z]+_[A-Za-z0-9_-]{8,}"),
+)
+
+_CAUSE_LIMIT = 240
+
+
+def _one_line_cause(details: str | None) -> str:
+    """
+    gRPC's `details()` as one short line for a message: whitespace collapsed,
+    anything shaped like a credential or header value redacted, and cut to
+    `_CAUSE_LIMIT` characters. The full error stays available as `__cause__`.
+    """
+    text = " ".join((details or "").split())
+    for pattern in _SECRET_PATTERNS:
+        text = pattern.sub("[redacted]", text)
+    if len(text) > _CAUSE_LIMIT:
+        text = text[: _CAUSE_LIMIT - 3].rstrip() + "..."
+    return text or "no details"
+
+
+def _connection_phase(details: str | None) -> tuple[str | None, bool]:
+    """
+    What gRPC's transport details tell about where a connection failed: a short
+    description (or `None` when they say nothing reliable), and whether gRPC
+    reports that no connection was established, so the call was never sent.
+
+    Only gRPC's own pre-connection marker (`failed to connect to all addresses`)
+    counts as evidence that nothing was sent. The same TLS, reset or timeout
+    words also end calls on an open connection (such as a `keepalive watchdog
+    timeout` during a long call), so without the marker the call may have been
+    sent and the description stays neutral.
+    """
+    text = (details or "").lower()
+    never_connected = "failed to connect to all addresses" in text
+    tls = any(word in text for word in ("ssl", "tls", "handshake", "certificate", "x509", "alpn"))
+    closed = any(
+        word in text
+        for word in ("socket closed", "connection reset", "end of tcp stream", "broken pipe")
+    )
+    timed_out = any(word in text for word in ("timed out", "timeout"))
+    not_opened = any(
+        word in text for word in ("connection refused", "dns", "resolve", "no route", "unreachable")
+    )
+    if never_connected:
+        if tls:
+            return "the TLS handshake failed", True
+        if closed:
+            return (
+                "the server accepted the connection, then closed it before the call was sent",
+                True,
+            )
+        if not_opened or timed_out:
+            return "no connection could be opened", True
+        return "no connection could be established", True
+    if tls:
+        return "a TLS error ended the connection", False
+    if closed:
+        return "the connection was closed", False
+    if timed_out:
+        return "the connection timed out", False
+    if not_opened:
+        return "the connection was lost", False
+    return None, False
+
+
+def connection_error(
+    address: str,
+    details: str | None,
+    *,
+    hosted_profile: bool,
+    tls: bool,
+    submits: bool = True,
+) -> ConnectionError:
+    """
+    The `ConnectionError` for a Controller call that ended `UNAVAILABLE` without a
+    Nest error kind, worded for the kind of connection.
+
+    - The hosted path (the hosted profile, or a hosted deployment's public
+      gateway reached over TLS) names the endpoint and the gateway checks, never
+      VPN or Tailnet advice. A gateway named without TLS says to turn TLS on,
+      since it serves only verified TLS.
+    - A Tailnet, private or self-hosted address keeps the network hint, and names
+      `NEST_CONTROLLER_ADDRESS`, where any address other than the default comes from.
+    - The default local Controller says to start it.
+
+    The first line is the whole story in one line, ending with gRPC's details
+    (redacted, see [`errors._one_line_cause`]); raise it `from` the gRPC error so
+    the original stays available as `__cause__`. No token, header or payload is
+    ever included. The type stays a plain `ConnectionError`.
+
+    Args:
+        address (`str`): The Controller address the call used.
+        details (`str`, *optional*): The gRPC error's `details()`.
+        hosted_profile (`bool`): Whether the call used `NEST_PROFILE=hosted`.
+        tls (`bool`): Whether the channel used TLS.
+        submits (`bool`): Whether the RPC can submit a Slurm job. A read-only call
+            (listing Projects, a status query) says it is safe to try again
+            instead of warning about a job that may still be running.
+    """
+    from .config import DEFAULT_CONTROLLER_ADDRESS, _same_address, hosted_deployment
+
+    cause = _one_line_cause(details)
+    phase, never_sent = _connection_phase(details)
+    deployment = hosted_deployment(address=address)
+    gateway = deployment is not None and any(
+        _same_address(address, known) for known in deployment.tls_addresses
+    )
+    custom = not hosted_profile and not _same_address(address, DEFAULT_CONTROLLER_ADDRESS)
+    how = f": {phase}" if phase else ""
+
+    if never_sent:
+        job = (
+            "gRPC reports no connection was established, so this call did not reach the Controller."
+        )
+    elif not submits:
+        job = "This call only reads from the Controller, so it is safe to try again."
+    else:
+        job = (
+            "If the call had already been sent, the Controller may have submitted a Slurm job "
+            "that is still running: a lost connection does not cancel it, and Nest never "
+            "resends a call. Note the time and check with your operator before calling again."
+        )
+
+    if gateway and not tls and not hosted_profile:
+        # A hosted gateway named without TLS: never claim verified TLS for it.
+        assert deployment is not None
+        network = (
+            f"  - NEST_CONTROLLER_TLS=true: {address} is the {deployment.name} deployment's "
+            "public gateway, which serves only verified TLS."
+        )
+    elif deployment is not None:
+        network = (
+            f"  - Your machine is on the {deployment.name} deployment's Tailnet: "
+            f"{address} is its private name."
+        )
+    else:
+        network = "  - Your network can reach it, for example through a VPN or Tailnet."
+
+    if hosted_profile or (gateway and tls):
+        name = f"Cerulean-hosted Nest ({deployment.name})" if deployment else "Cerulean-hosted Nest"
+        lines = [
+            f"Cannot connect to {name} at {address} over verified TLS{how} (UNAVAILABLE: {cause}).",
+            job,
+            "Check:",
+            "  - `nest auth status --check`: whether Nest itself is up and accepts your session.",
+            (
+                f"  - `uv run python scripts/verify-public-grpc.py {address}` (from a Nest "
+                "checkout): TLS and the gateway, without sending a session."
+            ),
+            (
+                "  - That your network allows outgoing HTTPS (port 443). If it does and the "
+                "checks above pass, the gateway may be refusing connections for a while: try "
+                "again later, or tell your operator."
+            ),
+            "Nest never falls back to an unencrypted connection.",
+        ]
+        if custom:
+            lines.append("This address comes from NEST_CONTROLLER_ADDRESS.")
+        else:
+            lines.append(
+                "To use another Controller, set NEST_CONTROLLER_ADDRESS (and NEST_CONTROLLER_TLS)."
+            )
+    elif custom:
+        lines = [
+            (
+                f"Cannot connect to the Nest Controller at {address} (NEST_CONTROLLER_ADDRESS)"
+                f"{how} (UNAVAILABLE: {cause})."
+            ),
+            job,
+            "Check:",
+            "  - NEST_CONTROLLER_ADDRESS names the Controller you mean.",
+            network,
+        ]
+        if not gateway:  # the gateway's own line already names the TLS setting
+            lines.append("  - NEST_CONTROLLER_TLS matches the Controller's TLS setting.")
+        lines.append("  - The Controller is running.")
+    else:
+        lines = [
+            f"Cannot connect to the local Nest Controller at {address}{how} (UNAVAILABLE: {cause}).",
+            job,
+            "Check:",
+            (
+                "  - The Controller is running here, or set NEST_PROFILE=hosted, or "
+                "NEST_CONTROLLER_ADDRESS to name another Controller."
+            ),
+            "  - NEST_CONTROLLER_TLS matches the Controller's TLS setting.",
+        ]
+    lines.append(f"See {CONNECTION_DOCS}")
+    return ConnectionError("\n".join(lines))
 
 
 INFRASTRUCTURE_ERRORS: dict[str, type[InfrastructureError]] = {

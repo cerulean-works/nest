@@ -71,7 +71,7 @@ suite serially; `--numprocesses` (`-n`) spreads tests over worker processes:
 
 ```bash
 uv run pytest                          # serial
-uv run pytest --numprocesses 8         # 8 workers, as in CI
+uv run pytest --numprocesses 4         # 4 workers, as each CI shard
 uv run pytest --numprocesses 8 --cov=src/nest --durations 20
 ```
 
@@ -96,15 +96,24 @@ set (852 tests) with coverage:
 | 8       | 88 s      |
 | 12      | 84 s      |
 
-CI uses eight workers: beyond that, wall time stops improving. To go faster, CI splits
-the suite into disjoint shards that run on separate runners. `NEST_TEST_SHARD` selects
-one shard locally the same way (`tests/sharding.py`): tests are grouped by unittest
-class, or by module for plain test functions, and the groups are balanced by test
-count. Unset, every test runs.
+More workers than cores also leave timing-sensitive tests short of CPU, so CI runs one
+worker per vCPU and buys its speed with shards instead: it splits the suite into four
+disjoint shards that run on separate 4-vCPU runners. `NEST_TEST_SHARD` selects one
+shard locally the same way (`tests/sharding.py`): tests are grouped by unittest class,
+or by module for plain test functions, and the groups are balanced by the durations
+recorded in `tests/test_durations.json`. A group the file does not list yet counts as
+its number of tests times the median measured per-test duration. Unset, every test
+runs.
 
 ```bash
-NEST_TEST_SHARD=2/3 uv run pytest --numprocesses 8   # the second of three shards
+NEST_TEST_SHARD=2/4 uv run pytest --numprocesses 4   # the second of four shards
 ```
+
+When `NEST_TEST_DURATIONS_OUT` names a file, pytest writes each group's measured
+seconds (setup, call and teardown) to it. Every CI run merges its shards' files into
+the `test-durations` artifact of the `coverage` job. When the shards' test step times
+drift apart, replace `tests/test_durations.json` with that artifact from a recent `dev`
+run. A stale file only unbalances the shards; it never changes which tests run.
 
 ### CI topology
 
@@ -112,17 +121,19 @@ Each pull request runs four workflows concurrently. A new commit cancels the pul
 request's superseded runs; runs for pushes to `main`, tags and manual dispatches are
 never cancelled.
 
-- **Tests** (`test (3.14, shard N/3)` and `coverage`): three parallel shard jobs,
+- **Tests** (`test (3.14, shard N/4)` and `coverage`): four parallel shard jobs,
   each with PostgreSQL 17, a TLS PostgreSQL, the PostgreSQL 17 client tools, Envoy,
-  promtool and Chromium, running its third of the suite with coverage on eight
+  promtool and Chromium, running its quarter of the suite with coverage on four
   workers. Every shard provisions every fixture, since any test can land in any
-  shard. The `coverage` job combines the shards' coverage data and reports it.
+  shard. The `coverage` job combines the shards' coverage data and reports it, and
+  merges their measured durations into the `test-durations` artifact.
 - **Code Quality**: ruff lint, ruff format and ty.
-- **Controller container**: five parallel `smoke (...)` jobs, each on its own
+- **Controller container**: eight parallel `smoke (...)` jobs, each on its own
   runner with its own Controller image build: `controller` (Compose file validation,
   the in-image unittest suite, `smoke_compose.sh`), `postgres`, `env-only`,
-  `postgres-upgrade` and `tailnet-ssh`. The `test` job keeps the workflow's single
-  check and fails unless every smoke job succeeded.
+  `postgres-upgrade`, `postgres-tls`, `tailnet-ssh`, `public-grpc-networks` and
+  `two-environments`. The `test` job keeps the workflow's single check and fails
+  unless every smoke job succeeded.
 - **HPC runtime image**: builds the `hpc-runtime` target once as an OCI archive,
   runs `smoke_hpc_runtime.sh` against that exact image and records its manifest.
   Only pushes to `main` and release tags publish to GHCR, from separate jobs; see
@@ -201,19 +212,44 @@ Check links and build the full HTML site:
 .venv/bin/doc-builder build nest docs/source --version main --build_dir build --html
 ```
 
+That builds the committed Release text. To see the `main` channel as published,
+render a copy first; the script edits the directory it is given in place:
+
+```bash
+mkdir -p build && rm -rf build/main-source && cp -r docs/source build/main-source
+.venv/bin/python scripts/render_docs_channel.py main build/main-source
+.venv/bin/doc-builder build nest build/main-source --version main --build_dir build --html
+```
+
 Do not use `--not_python_module`: Reference pages import Nest to read its
 docstrings. A later `uv sync` can remove doc-builder because it is installed as
 an extra development tool; reinstall it before previewing again.
 
 ## Publishing
 
-The `Docs` workflow builds and publishes on pushes to `main` or a `v*` tag.
-It can also be run manually from GitHub Actions. The repository needs access to
+The `Docs` workflow builds and publishes on pushes to `main`, `release` or a `v*`
+tag. It can also be run manually from GitHub Actions. The repository needs access to
 `DOC_BUILDER_R2_ACCESS_KEY_ID`, `DOC_BUILDER_R2_SECRET_ACCESS_KEY`, and
 `CLOUDFLARE_ACCOUNT_ID`.
 
-The `main` site is served at
-[docs.cerulean.works/nest/main/guide/](https://docs.cerulean.works/nest/main/guide/).
-A tag publishes a separate version. See the
+Every push publishes publicly, to one of three channels:
+
+| Trigger | Published at | Matches |
+| --- | --- | --- |
+| Push to `main` | [docs.cerulean.works/nest/main/guide/](https://docs.cerulean.works/nest/main/guide/) | The Main (staging) deployment. Moves with every merge. Once `NEST_DOCS_MAIN_CHANNEL` is `true`, its Quickstart has Main's settings and it has a Main-only connection page, rendered at build time (see [Turn on the Main docs channel](releasing#turn-on-the-main-docs-channel)) |
+| Push to `release` | [docs.cerulean.works/nest/release/guide/](https://docs.cerulean.works/nest/release/guide/) | The `release` branch, which the Release deployment runs. Moves with every push to `release` |
+| Push of a `v*` tag | `docs.cerulean.works/nest/<tag>/guide/` | The tagged commit. Not moved by later pushes; see below for how it can still be republished |
+
+The workflow passes `version: release` to both the build and the publish job for
+the `release` branch. Without it, doc-builder's default would publish that branch
+over `/nest/main/`.
+
+A manual run (or a re-run) publishes by the ref it runs on: on `main`, `/nest/main/`
+with Main's values once the Main channel is on; on `release`, `/nest/release/`; on a tag, it **republishes**
+`/nest/<tag>/`; on any other branch, `/nest/main/`, with the committed Release
+text and without Main's values. A tag's docs are therefore stable by convention, not
+enforced: a manual run or re-run on a tag rebuilds them from the tagged commit's own
+sources, but with the current `doc-builder@main`, and replaces what was published.
+Do not dispatch on a tag to refresh `/nest/main/`. See the
 [doc-builder publishing guide](https://github.com/cerulean-works/doc-builder/blob/main/docs/source/publishing.md)
 for reusable workflow details.

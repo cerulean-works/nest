@@ -124,10 +124,9 @@ from .authz.platforms import (
 from .authz.policy import Principal
 from .authz.workload import ServiceCaller, actor_fields
 from .backends.slurm import (
-    ENVIRONMENT_BUILD_CPUS,
-    ENVIRONMENT_BUILD_GPUS,
     ENVIRONMENT_BUILD_TIME,
     SlurmBackend,
+    environment_build_allocation,
     worker_shape,
 )
 from .config import AdmissionLimits, PlatformProfile, slurm_time_seconds
@@ -1086,8 +1085,10 @@ class RegistryAdmission:
         lays it out: one task on one node, or for a distributed call one rank per
         GPU on each of its nodes, with the request's GPUs and CPUs or the defaults
         where it asks for `0` (the default GPU is allocated even for a CPU-only
-        call). With an environment, a build may run first with its own allocation,
-        so the larger of the two is reserved. `SubmitJob`: only what was requested,
+        call). With an environment, a build may run first with its own allocation
+        (the Platform's `ENV_BUILD_GPUS` and `ENV_BUILD_CPUS`, as
+        [`backends.slurm.environment_build_allocation`] submits it), so the larger of
+        the two is reserved. `SubmitJob`: only what was requested,
         marked not bounded.
 
         A time of `0` is Slurm's "no time limit", so it is no walltime (`None`),
@@ -1102,7 +1103,8 @@ class RegistryAdmission:
         gpu, cpu = shape.gpus, shape.cpus
         if request.environment_digest is not None:
             build = slurm_time_seconds(ENVIRONMENT_BUILD_TIME)
-            gpu, cpu = max(gpu, ENVIRONMENT_BUILD_GPUS), max(cpu, ENVIRONMENT_BUILD_CPUS)
+            build_gpus, build_cpus, _ = environment_build_allocation(self.profile.shape)
+            gpu, cpu = max(gpu, build_gpus), max(cpu, build_cpus)
             walltime = max(walltime, build) if walltime and build else walltime
         return Reservation(cpu=cpu, gpu=gpu, walltime_seconds=walltime, nodes=shape.nodes)
 

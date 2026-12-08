@@ -27,6 +27,10 @@ It serves these routes and nothing else:
   Platforms' ceilings and its current use to any member, and `POST
   /api/projects/<id>/limits` and `/limits/clear` let its Owners and Admins set and
   clear them (see [`authz.LimitService`]).
+- `/api/projects/<id>/ci-access` and below let a Project's Owners and Admins
+  request, withdraw and revoke CI access, and `/api/admin/ci-access` lets platform
+  administrators approve, reject or revoke it (G02e, see [`authz.CIAccessService`]
+  and [`auth.ci_access_api`]).
 - `/api/organizations` and below serve Organization CRUD and membership (see
   [`authz.OrganizationService`]).
 - `GET /api/platforms` lists the HPC Platforms the signed-in User may use, with the
@@ -105,6 +109,7 @@ from ..authz import (
     ProviderPolicy,
     UserDeletionBlockedError,
 )
+from ..authz.ci_access import CIAccessService, CIAccessSettings
 from ..authz.email_test import EmailTestService
 from ..authz.limits import LimitService, ProjectLimitsView
 from ..authz.workload import (
@@ -170,6 +175,8 @@ from ..db.limits import (
     LimitVersionConflictError,
 )
 from .admin_api import admin_api, limits_view_json
+from .ci_access import GitHubRepositoryLookup
+from .ci_access_api import project_ci_access_api
 from .cli import (
     CLI_LOGIN_TTL,
     CLISignIn,
@@ -1776,6 +1783,9 @@ class _Handler(BaseHTTPRequestHandler):
         if len(parts) >= 2 and parts[1] == "limits":
             self._project_limits_api(method, parts, who, body)
             return
+        if len(parts) >= 2 and parts[1] == "ci-access":
+            project_ci_access_api(self, method, parts, who, body)
+            return
         ids = [_parse_uuid(part) for part in parts[0:1] + parts[2:3]]
         pid, uid = (ids + [None, None])[:2]
         if None in ids:
@@ -1891,11 +1901,12 @@ class _Handler(BaseHTTPRequestHandler):
             ),
         )
 
-    def _pilot_approved(self, who: Principal) -> bool:
+    def _pilot_approved(self, who: Principal) -> bool | None:
         """
         Whether the caller may be shown the hosted pilot profile: asked only while
-        it is offered, and denied when the database cannot say (fail closed).
-        Visibility only; the Controller authorizes every call as before.
+        it is offered. `None` when the database cannot say, which offers nothing
+        (fail closed) but tells the caller the check failed rather than that they
+        are not approved. Visibility only; the Controller authorizes every call.
         """
         if self.app.connect.hosted_profile != "pilot":
             return False
@@ -1903,7 +1914,7 @@ class _Handler(BaseHTTPRequestHandler):
             approved = self.app.pilot.is_approved(who.user_id)
         except DatabaseError:
             logger.warning("Hosted pilot check failed: not offering it")
-            return False
+            return None
         if approved:
             logger.info("Hosted pilot profile offered user_id=%s", who.user_id)
         return approved
@@ -2543,6 +2554,9 @@ class AuthHTTPServer(ThreadingHTTPServer):
             Platform ceilings (F02c). Defaults to one on the Projects service.
         admission_limits ([`config.AdmissionLimits`], *optional*): The deployment's
             limits the default `limits` service shows as context.
+        ci_access ([`authz.CIAccessService`], *optional*): The Console's CI access
+            requests (G02e). Defaults to one enabled only while `workload` is given
+            with service Executions on, with GitHub ID lookups.
     """
 
     daemon_threads = True
@@ -2566,6 +2580,7 @@ class AuthHTTPServer(ThreadingHTTPServer):
         pilot: HostedPilotStore | None = None,
         limits: LimitService | None = None,
         admission_limits: AdmissionLimits | None = None,
+        ci_access: CIAccessService | None = None,
     ):
         self.sign_in = sign_in
         self.eligibility = eligibility
@@ -2598,6 +2613,15 @@ class AuthHTTPServer(ThreadingHTTPServer):
         self.email_tests = EmailTestService(self.admin, email)
         self.limits = limits or LimitService(
             sign_in.database, self.projects, deployment=admission_limits
+        )
+        self.ci_access = ci_access or CIAccessService(
+            sign_in.database,
+            self.projects,
+            settings=CIAccessSettings(
+                workload.config.audience if workload is not None else None,
+                workload is not None and workload.config.service_execution,
+            ),
+            lookup=GitHubRepositoryLookup(),
         )
         super().__init__(address, _Handler)
 
