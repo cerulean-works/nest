@@ -190,20 +190,27 @@ class PartitionCapability:
             on the partition. On a partition with more than one type, a request for a
             type is accepted only when that type is enforced, so Slurm cannot place it
             on another type's nodes.
-        runtime ([`gpu_types.RuntimeArtifact`] or `None`): The runtime verified on
-            these nodes. `None` refuses explicit types.
+        runtimes (`tuple[RuntimeArtifact, ...]`): Runtime images verified on these
+            nodes. Only those of the partition's own architecture are ever used; none
+            refuses explicit types.
         workdir (`str`): Identity of the shared work directory the nodes mount. Empty
-            means unverified: such a partition never shares a build with another.
+            means unverified: such a partition never shares a build or a
+            multi-partition submission with another.
+        priority (`int`): Operator preference for automatic placement; lower first.
+            Fixed placement ignores it.
     """
 
     name: str
     architecture: str
     gpu_types: tuple[tuple[str, GpuTypeCapability], ...] = ()
-    runtime: RuntimeArtifact | None = None
+    runtimes: tuple[RuntimeArtifact, ...] = ()
     workdir: str = ""
+    priority: int = 100
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "gpu_types", tuple(tuple(pair) for pair in self.gpu_types))
+        object.__setattr__(self, "runtimes", tuple(self.runtimes))
+        _count(self.priority, "priority")
         _check(_IDENTIFIER, self.name, "partition name")
         if self.architecture not in ARCHITECTURES:
             raise ValueError(f"Unknown CPU architecture {self.architecture!r}")
@@ -214,8 +221,10 @@ class PartitionCapability:
             raise ValueError(f"Partition {self.name} lists a GPU type twice")
         if any(not isinstance(rule, GpuTypeCapability) for _, rule in self.gpu_types):
             raise ValueError("GPU types must map to GpuTypeCapability")
-        if self.runtime is not None and not isinstance(self.runtime, RuntimeArtifact):
-            raise ValueError("runtime must be a RuntimeArtifact")
+        if any(not isinstance(runtime, RuntimeArtifact) for runtime in self.runtimes):
+            raise ValueError("runtimes must be RuntimeArtifact")
+        if len(set(self.runtimes)) != len(self.runtimes):
+            raise ValueError(f"Partition {self.name} lists a runtime twice")
         if not isinstance(self.workdir, str):
             raise ValueError("workdir must be a string")  # noqa: TRY004
 
@@ -224,6 +233,10 @@ class PartitionCapability:
             if name == gpu_type:
                 return rule
         return None
+
+    def compatible_runtimes(self) -> tuple[RuntimeArtifact, ...]:
+        """The verified runtimes built for this partition's architecture."""
+        return tuple(r for r in self.runtimes if r.architecture == self.architecture)
 
 
 @dataclass(frozen=True)
@@ -240,6 +253,14 @@ class PlatformCapabilities:
         partitions (`tuple[PartitionCapability, ...]`): Verified partitions.
         max_age (`timedelta`, *optional*): How long it stays trusted. Defaults to
             `gpu_types.DEFAULT_MAX_AGE`.
+        source (`str`, *optional*): Where the operator verified it, such as
+            `operator` or a change ticket ID. Recorded, never trusted as evidence.
+        default_gpu_type (`str | None`, *optional*): The validated type automatic
+            placement uses when a call omits one. It must be offered on some
+            partition. Fixed placement ignores it, so omitting `gpu_type` keeps the
+            untyped request.
+        native_multi_partition (`bool`, *optional*): Whether the operator verified
+            that `sbatch --partition=p1,p2` places one job in one listed partition.
     """
 
     platform_id: str
@@ -247,6 +268,9 @@ class PlatformCapabilities:
     verified_at: datetime
     partitions: tuple[PartitionCapability, ...] = ()
     max_age: timedelta = DEFAULT_MAX_AGE
+    source: str = "operator"
+    default_gpu_type: str | None = None
+    native_multi_partition: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "partitions", tuple(self.partitions))
@@ -262,6 +286,13 @@ class PlatformCapabilities:
         names = [partition.name for partition in self.partitions]
         if len(set(names)) != len(names):
             raise ValueError("The inventory lists a partition twice")
+        _check(_IDENTIFIER, self.source, "inventory source")
+        if not isinstance(self.native_multi_partition, bool):
+            raise ValueError("native_multi_partition must be a bool")  # noqa: TRY004
+        if self.default_gpu_type is not None and not self.known_type(
+            _check(_GPU_TYPE, self.default_gpu_type, "default GPU type")
+        ):
+            raise ValueError(f"default_gpu_type {self.default_gpu_type!r} is not offered")
 
     def partition(self, name: str) -> PartitionCapability | None:
         for partition in self.partitions:
@@ -401,6 +432,7 @@ def resolve_gpu_type(
     entitlement: GpuTypeEntitlement | None,
     now: datetime,
     build_partition: str | None = None,
+    runtime_digest: str | None = None,
 ) -> ResolvedGpuType:
     """
     Validates a job's GPU type against the Platform inventory and the Project's
@@ -420,6 +452,9 @@ def resolve_gpu_type(
         now (`datetime`): Current time, timezone-aware.
         build_partition (`str | None`, *optional*): A separate environment build
             partition, which must be compatible with `partition`.
+        runtime_digest (`str | None`, *optional*): The runtime image the Controller
+            selected. Needed only when the partition verifies more than one image for
+            its architecture.
 
     Raises:
         [`gpu_types.GpuTypeError`]: If the type is invalid, given with zero GPUs, not
@@ -489,20 +524,23 @@ def resolve_gpu_type(
             f"gpu={gpus_per_node} exceeds the {rule.max_gpus_per_node} {gpu_type!r} GPUs "
             f"per node of partition {partition!r}",
         )
-    runtime = capability.runtime
-    if runtime is None or runtime.architecture != capability.architecture:
+    runtimes = capability.compatible_runtimes()
+    if runtime_digest is not None:
+        runtimes = tuple(r for r in runtimes if r.image_digest == runtime_digest)
+    if len(runtimes) != 1:
         raise GpuTypeError(
             "incompatible_runtime",
-            f"No runtime image is verified for partition {partition!r} "
+            f"No single runtime image is verified for partition {partition!r} "
             f"({capability.architecture}); Nest does not run an image built for another "
             "architecture",
         )
+    (runtime,) = runtimes
     if build_partition is not None and build_partition != partition:
         build = inventory.partition(build_partition)
         if (
             build is None
             or build.architecture != capability.architecture
-            or build.runtime != runtime
+            or runtime not in build.runtimes
             or not capability.workdir
             or build.workdir != capability.workdir
         ):

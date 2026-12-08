@@ -31,10 +31,15 @@ verified, versioned capability inventory. For each partition it records:
 | GPU types | Logical names, such as `h200`, each with how Slurm enforces it |
 | Enforcement | Per GPU type: a typed GRES from the site's `gres.conf` (which may differ from the logical name, such as `nvidia_h200_141gb`), or a node feature the operator verified the scheduler enforces |
 | GPUs per node | Per GPU type: the count on each node of that type |
-| Runtime | Digest and architecture of the runtime image verified on those nodes |
+| Runtimes | Digest and architecture of each runtime image verified on those nodes; only images of the partition's own architecture are used, and when there are several the Controller names one |
 | Work directory | The shared work directory the nodes mount; empty means unverified |
+| Priority | Operator preference for automatic placement; fixed placement ignores it |
 
-The inventory also records its Platform, version and verification time. Nest never
+The inventory also records its Platform, version, verification time, maximum age
+and source. For automatic placement it can name a validated default GPU type and
+whether native multi-partition submission is verified; fixed placement ignores
+both, so an omitted `gpu_type` stays untyped. Automatic partition placement (E09)
+reads this same inventory rather than keeping its own. Nest never
 infers a GPU type, a CPU architecture or a permission from a partition name, a GPU
 name or free resource counts. On a partition that holds more than one GPU type, a
 request for a type is accepted only when that type is enforced by a typed GRES or a

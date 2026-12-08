@@ -36,7 +36,7 @@ SITE_A = PlatformCapabilities(
             "batch_big",
             "x86_64",
             (("h200", GpuTypeCapability(gres_type="nvidia_h200_141gb", max_gpus_per_node=8)),),
-            runtime=X86,
+            runtimes=(X86,),
             workdir="/work/nest-a",
         ),
         PartitionCapability(
@@ -46,10 +46,10 @@ SITE_A = PlatformCapabilities(
                 ("h200", GpuTypeCapability(gres_type="nvidia_h200_141gb", max_gpus_per_node=8)),
                 ("l40s", GpuTypeCapability(gres_type="l40s", max_gpus_per_node=4)),
             ),
-            runtime=X86,
+            runtimes=(X86,),
             workdir="/work/nest-a",
         ),
-        PartitionCapability("cpu_build", "x86_64", runtime=X86, workdir="/work/nest-a"),
+        PartitionCapability("cpu_build", "x86_64", runtimes=(X86,), workdir="/work/nest-a"),
     ),
 )
 
@@ -65,14 +65,14 @@ SITE_B = PlatformCapabilities(
             "h200_32gpu",
             "aarch64",
             (("gb200", GpuTypeCapability(constraint="gb200", max_gpus_per_node=4)),),
-            runtime=ARM,
+            runtimes=(ARM,),
             workdir="/scratch/nest-b",
         ),
         PartitionCapability(
             "gpu_x86",
             "x86_64",
             (("h200", GpuTypeCapability(gres_type="h200", max_gpus_per_node=8)),),
-            runtime=X86,
+            runtimes=(X86,),
             workdir="/scratch/nest-b",
         ),
         PartitionCapability(
@@ -87,20 +87,20 @@ SITE_B = PlatformCapabilities(
                 ),
                 ("gh200", GpuTypeCapability(gres_type="gh200", max_gpus_per_node=4)),
             ),
-            runtime=ARM,
+            runtimes=(ARM,),
             workdir="/scratch/nest-b",
         ),
         PartitionCapability(
             "gb200_new",
             "aarch64",
             (("gb200", GpuTypeCapability(gres_type="gb200", max_gpus_per_node=4)),),
-            runtime=X86,
+            runtimes=(X86,),
             workdir="/scratch/nest-b",
         ),
-        PartitionCapability("arm_build", "aarch64", runtime=ARM, workdir="/scratch/nest-b"),
-        PartitionCapability("x86_build", "x86_64", runtime=X86, workdir="/scratch/nest-b"),
-        PartitionCapability("arm_other_fs", "aarch64", runtime=ARM, workdir="/home/nest-b"),
-        PartitionCapability("arm_unverified_fs", "aarch64", runtime=ARM),
+        PartitionCapability("arm_build", "aarch64", runtimes=(ARM,), workdir="/scratch/nest-b"),
+        PartitionCapability("x86_build", "x86_64", runtimes=(X86,), workdir="/scratch/nest-b"),
+        PartitionCapability("arm_other_fs", "aarch64", runtimes=(ARM,), workdir="/home/nest-b"),
+        PartitionCapability("arm_unverified_fs", "aarch64", runtimes=(ARM,)),
     ),
 )
 
@@ -443,9 +443,9 @@ def test_unverified_workdirs_never_match():
                 "gpu",
                 "x86_64",
                 (("h200", GpuTypeCapability(gres_type="h200", max_gpus_per_node=8)),),
-                runtime=X86,
+                runtimes=(X86,),
             ),
-            PartitionCapability("build", "x86_64", runtime=X86),
+            PartitionCapability("build", "x86_64", runtimes=(X86,)),
         ),
     )
     grants = GpuTypeEntitlement.of({("gpu", "h200")})
@@ -500,3 +500,92 @@ def test_parse_gpu_type_accepts_canonical_names():
     assert parse_gpu_type(None) is None
     assert parse_gpu_type("gb200") == "gb200"
     assert parse_gpu_type("h200-nvl") == "h200-nvl"
+
+
+# Shared inventory for automatic placement --------------------------------------
+
+ARM_NEXT = RuntimeArtifact("sha256:" + "c" * 64, "aarch64")
+
+
+def multi_runtime_site(**kwargs):
+    return PlatformCapabilities(
+        "site-d",
+        2,
+        NOW,
+        (
+            PartitionCapability(
+                "grace",
+                "aarch64",
+                (("gb200", GpuTypeCapability(gres_type="gb200", max_gpus_per_node=4)),),
+                runtimes=(X86, ARM, ARM_NEXT),
+                workdir="/w",
+            ),
+            PartitionCapability("grace_build", "aarch64", runtimes=(ARM,), workdir="/w"),
+        ),
+        **kwargs,
+    )
+
+
+GRANTS_D = GpuTypeEntitlement.of({("grace", "gb200")})
+
+
+def test_several_runtimes_need_a_selected_digest():
+    site = multi_runtime_site()
+
+    refused("incompatible_runtime", "gb200", "grace", gpu=1, site=site, grants=GRANTS_D)
+    chosen = resolve(
+        "gb200", "grace", gpu=1, site=site, grants=GRANTS_D, runtime_digest=ARM_NEXT.image_digest
+    )
+    assert chosen.runtime == ARM_NEXT
+
+
+def test_selected_digest_must_match_the_partition_architecture():
+    refused(
+        "incompatible_runtime",
+        "gb200",
+        "grace",
+        gpu=1,
+        site=multi_runtime_site(),
+        grants=GRANTS_D,
+        runtime_digest=X86.image_digest,
+    )
+
+
+def test_build_partition_must_verify_the_selected_runtime():
+    site = multi_runtime_site()
+    kwargs = {"gpu": 1, "site": site, "grants": GRANTS_D, "build_partition": "grace_build"}
+
+    assert resolve("gb200", "grace", runtime_digest=ARM.image_digest, **kwargs).runtime == ARM
+    refused("incompatible_build", "gb200", "grace", runtime_digest=ARM_NEXT.image_digest, **kwargs)
+
+
+def test_partition_defaults_for_placement():
+    partition = multi_runtime_site().partitions[0]
+
+    assert partition.gpu_types == (
+        ("gb200", GpuTypeCapability(gres_type="gb200", max_gpus_per_node=4)),
+    )
+    assert partition.compatible_runtimes() == (ARM, ARM_NEXT)
+    assert partition.priority == 100
+
+
+def test_placement_policy_fields_are_validated():
+    site = multi_runtime_site(default_gpu_type="gb200", native_multi_partition=True)
+    assert site.default_gpu_type == "gb200"
+    assert site.source == "operator"
+    # Fixed placement ignores the default: an omitted type stays untyped.
+    assert resolve(None, "grace", gpu=1, site=site, grants=None).sbatch_args() == (
+        "--gpus-per-node=1",
+    )
+    for bad in (
+        {"default_gpu_type": "h200"},
+        {"default_gpu_type": "GB200"},
+        {"native_multi_partition": "yes"},
+        {"source": "bad source"},
+    ):
+        with pytest.raises(ValueError):
+            multi_runtime_site(**bad)
+    with pytest.raises(ValueError):
+        PartitionCapability("p", "x86_64", priority=-1)
+    with pytest.raises(ValueError):
+        PartitionCapability("p", "x86_64", runtimes=(X86, X86))
