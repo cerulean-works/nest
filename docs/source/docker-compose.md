@@ -1,5 +1,9 @@
 # Deploy with Docker Compose
 
+This page is for operators who run a Nest Controller on their own Docker host. It
+covers configuration, SSH access, starting and verifying the Controller, optional
+PostgreSQL, and an optional Tailscale sidecar for reaching a login node.
+
 Clone Nest and run the Controller with Docker Engine and Docker Compose v2.20
 or newer. The Controller needs network access to the HPC login node and a working
 noninteractive SSH identity. For a Login Node on your personal Tailscale Tailnet,
@@ -484,5 +488,5 @@ a disposable OpenSSH Login Node that only a SOCKS5 stand-in for the sidecar can
 reach. It proves the SSH path and that unknown or changed host keys are refused,
 without an Auth Key or Slurm. The repository hygiene test fails if a private key,
 Tailscale key, or token is committed, or if any tracked file disables host-key
-verification. See [Deployment validation and roadmap](deployment-architecture)
+verification. See [How deployments are validated](deployment-architecture)
 for the full list of checks and what still needs a real deployment.

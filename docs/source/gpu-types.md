@@ -1,10 +1,14 @@
-# Explicit GPU types and runtime-compatible placement (E04)
+# Explicit GPU types and runtime-compatible placement
 
-> **Status: contract and resolver only.** This page records the model that
-> [`gpu_types`](./api/gpu-types) implements. `nest.remote` does not accept
-> `gpu_type=` yet: the SDK parameter, request digest, protocol field and capability
-> negotiation, admission, `sbatch` lowering and per-attempt records land after
-> per-call partition selection and the structured Slurm options integration. Until then no job's command line changes.
+Background for operators and experienced users: how Nest validates an explicit GPU
+type against the Platform's capability inventory, and how it keeps H200 and GB200
+runtimes and caches apart.
+
+> [!NOTE]
+> Explicit GPU types are not available in calls yet. The validator and resolver,
+> [`gpu_types`](./api/gpu-types), exist, but `nest.remote` does not accept
+> `gpu_type=`, and no job's command line changes. The example below shows the
+> intended form.
 
 GPU count, GPU type and partition are independent:
 
@@ -39,7 +43,7 @@ verified, versioned capability inventory. For each partition it records:
 The inventory also records its Platform, version, verification time, maximum age
 and source. For automatic placement it can name a validated default GPU type and
 whether native multi-partition submission is verified; fixed placement ignores
-both, so an omitted `gpu_type` stays untyped. Automatic partition placement (E09)
+both, so an omitted `gpu_type` stays untyped. Automatic partition placement
 reads this same inventory rather than keeping its own. Nest never
 infers a GPU type, a CPU architecture or a permission from a partition name, a GPU
 name or free resource counts. On a partition that holds more than one GPU type, a
@@ -116,7 +120,7 @@ without `gpu_type` work with every Controller version. The same rules apply to
 `.remote()` and `.submit()`, to distributed calls (`gpu` per node on every node),
 and to service principals within their existing restrictions.
 
-This contract is the eligibility input for automatic placement (E09); it does not
+This contract is the eligibility input for automatic placement; it does not
 switch partitions or types itself.
 
 ## Operator acceptance

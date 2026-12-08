@@ -42,7 +42,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
-from hosted_fixture import CertificateAuthority
+from hosted_fixture import CertificateAuthority, envoy_ports
 
 ROOT = Path(__file__).resolve().parents[1]
 GATEWAY = ROOT / "deploy" / "public-grpc"
@@ -928,7 +928,6 @@ class EnvoyPublicationTests(unittest.TestCase):
         self.ca = CertificateAuthority()
         self.n = 0
         self.edge_address = _edge_bind_address()
-        self.listen, self.admin = _free_port(), _free_port()
         result = subprocess.run(
             ["/bin/sh", str(GATEWAY / "gateway-entrypoint.sh"), "--render", str(self.work / "run")],
             env={
@@ -937,8 +936,10 @@ class EnvoyPublicationTests(unittest.TestCase):
                 "NEST_GRPC_EDGE_PROXY": f"{self.edge_address}/32",
                 # TLS and HTTP/2 end at Envoy; no request reaches an upstream here.
                 "NEST_GRPC_UPSTREAM": f"127.0.0.1:{_free_port()}",
-                "NEST_GRPC_LISTEN_PORT": str(self.listen),
-                "NEST_GRPC_ADMIN_PORT": str(self.admin),
+                # Envoy binds both itself (envoy_ports reads them back), so no
+                # other test can take either first.
+                "NEST_GRPC_LISTEN_PORT": "0",
+                "NEST_GRPC_ADMIN_PORT": "0",
                 "NEST_GRPC_CERT_DIR": str(self.certs),
             },
             capture_output=True,
@@ -948,7 +949,8 @@ class EnvoyPublicationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.log = self.work / "envoy.log"
         self.envoy: subprocess.Popen | None = None
-        self.edge = EdgeProxy(self.listen, self.edge_address)
+        # Relays to Envoy's listener, whose port is known once Envoy has started.
+        self.edge = EdgeProxy(0, self.edge_address)
         self.addCleanup(self.edge.close)
 
     def start_envoy(self):
@@ -962,24 +964,17 @@ class EnvoyPublicationTests(unittest.TestCase):
                 "--use-dynamic-base-id",
                 "--log-level",
                 "info",
+                "--admin-address-path",
+                str(self.work / "run" / "admin.address"),
             ],
             stdout=handle,
             stderr=subprocess.STDOUT,
         )
         self.envoy = envoy
         self.addCleanup(self.stop_envoy, envoy)
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            if envoy.poll() is not None:
-                self.fail(f"Envoy exited: {self.log.read_text()[-4000:]}")
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{self.admin}/ready", timeout=2) as r:
-                    if r.read().strip() == b"LIVE":
-                        return
-            except OSError:
-                pass
-            time.sleep(0.2)
-        self.fail(f"Envoy did not become ready: {self.log.read_text()[-4000:]}")
+        self.admin, self.edge.upstream_port = envoy_ports(
+            self, envoy, self.work / "run" / "admin.address", self.log, "Envoy"
+        )
 
     @staticmethod
     def stop_envoy(envoy: subprocess.Popen):

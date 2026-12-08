@@ -1,6 +1,10 @@
 # Deploy on Dokploy from environment variables
 
-`compose.dokploy.yaml` runs a complete M1 Controller (PostgreSQL persistence and
+This page is for operators deploying a Nest Controller on Dokploy. It covers
+configuring the application, delivering credentials, persistent storage and
+verification.
+
+`compose.dokploy.yaml` runs a complete Controller (PostgreSQL persistence and
 migrations, Google sign-in with Nest sessions, Project and Platform authorization,
 the Execution Registry, Tailscale, and Mode A or Mode B SSH) with every setting
 and credential entered in Dokploy's **Environment** panel. You do not mount a
@@ -236,11 +240,11 @@ These rules apply to every pair of direct and file settings:
 
 | Data | Where | Why it must persist |
 | --- | --- | --- |
-| PostgreSQL data: Users, Projects, Platforms, Slurm accounts, the Execution Registry, sessions, audit log | `postgres-data` volume, or your external database | All M1 state, including executions that are still running and their recovery records. |
+| PostgreSQL data: Users, Projects, Platforms, Slurm accounts, the Execution Registry, sessions, audit log | `postgres-data` volume, or your external database | All Controller state, including executions that are still running and their recovery records. |
 | Tailscale node identity and preferences | `tailscale-state` volume | Losing it enrolls a new node with a new address and drops existing shares. Never copy it to a second running instance. |
 | Operator-supplied credentials (database password, keys, certificates, client secret) | Dokploy Environment (`.env` on the Dokploy host) | Static: re-read at every start. Generated copies live in tmpfs and disappear with the container. |
 
-M1 has no dynamically managed SSH keys. The Mode B key is a static operator
+Nest has no dynamically managed SSH keys. The Mode B key is a static operator
 credential, so no key rotation state needs a volume. Execution and recovery state
 is in PostgreSQL. Keep the Dokploy application name and volume settings unchanged:
 a new project name selects new, empty volumes. Do not delete the application's

@@ -208,6 +208,6 @@ Email invitations and Invite Links have their own routes under
 [Invite people to a Project](invitations).
 
 The gRPC execution service authorizes Project access with
-[`authz.ExecutionAccess`] (see [Security](security)). When it chooses a Platform per
-request (C01 Part 2), it must call [`authz.PlatformCatalog.select_platform`] like
+[`authz.ExecutionAccess`] (see [Security](security)). If it chooses a Platform per
+request, it must call [`authz.PlatformCatalog.select_platform`] like
 every other interface.

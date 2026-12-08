@@ -1,5 +1,7 @@
 # Admit submissions through the Execution Registry
 
+This page is for operators running a Controller with session sign-in.
+
 With session authentication (`NEST_CONTROLLER_AUTH=session`), the Controller admits
 every Slurm submission, from both `Execute` and `SubmitJob`, through the durable
 Execution Registry (`NEST_EXECUTION_REGISTRY=required`, the default). The registry,
@@ -57,10 +59,10 @@ Platform and link an account explicitly, with an operator name and reason that t
 audit log keeps:
 
 ```bash
-nest-db platform grant default --project-id "$PROJECT" --operator ops --reason "C01 rollout"
-nest-db account register default proj --operator ops --reason "C01 rollout"
+nest-db platform grant default --project-id "$PROJECT" --operator ops --reason "onboard Project"
+nest-db account register default proj --operator ops --reason "onboard Project"
 nest-db account link default proj --project-id "$PROJECT" --modes A --default \
-  --operator ops --reason "C01 rollout"
+  --operator ops --reason "onboard Project"
 ```
 
 and set the operator's UNIX user, which every attempt records as its HPC identity:
@@ -249,10 +251,10 @@ reconciled, and the operator and evidence are recorded as an
 `GetJobStatus` and `CancelJob` find a job by its Slurm job ID on the served
 Platform only, and authorize against the newest record with that ID, a registry
 attempt or a legacy `jobs` row, so a job ID that Slurm reused never authorizes
-against an older record, and a job of another Project is `NOT_FOUND`. The B07
-rules are unchanged: any member may read, only the submitter cancels.
+against an older record, and a job of another Project is `NOT_FOUND`. Any
+member may read, and only the submitter cancels.
 
-`GetExecution`, `GetExecutionResult` and `CancelExecution` (C03/C04) address an
+`GetExecution`, `GetExecutionResult` and `CancelExecution` address an
 execution by its Nest execution ID instead, with the same rules; see
 [Detached executions](detached-executions).
 

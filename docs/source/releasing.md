@@ -1,10 +1,10 @@
-# Release status and checklist
+# Release checklist
 
-This page records what is true for `main` versus a tagged Early Access release, and
-what a maintainer checks before creating the next pre-release tag. Creating a tag,
-changing the package version, publishing a release and deploying are explicit
-maintainer and operator actions; nothing in this repository does them on its own
-initiative.
+This page is for maintainers. It explains how a tagged Early Access release differs
+from `main` and lists what to check before creating the next pre-release tag.
+Creating a tag, changing the package version, publishing a release and deploying
+are explicit maintainer and operator actions; nothing in this repository does them
+on its own initiative.
 
 ## Four kinds of version
 
@@ -15,25 +15,27 @@ initiative.
 | **Commit** | The SHA pinned in a user's `uv.lock`, or the Controller's checkout | What is actually installed or running. Compare commits, not version strings |
 | **Deployed revision** | The commit, schema and HPC runtime digest of a running Controller | Ask the operator; `nest-db status` shows the schema and [the runtime image page](runtime-image) shows the digest |
 
-## Current state (checked on 2026-11-27)
+## Check what is released
 
-| Item | Value |
-| --- | --- |
-| Source package version on `main` | `0.1.0a5`, set by the release-prep pull request for the planned tag `v0.1.0a5` |
-| Planned next tag | `v0.1.0a5`. It is published only once it appears on the [Releases page](https://github.com/cerulean-works/nest/releases); creating it is the maintainer's decision (checklist step 6), and it is **blocked** until its [release-specific gates](#release-prep-checklist) have evidence |
-| Newest published release tag | `v0.1.0a4`, a pre-release published 2026-11-12, at commit `492055e` (pull request #11) |
-| Source package version in every tag `v0.1.0a1` to `v0.1.0a4` | `0.1.0a1`: the tags were created without a version bump |
-| `main` relative to `v0.1.0a4` | Every change from pull request #12 on is unreleased, including the `nest` command, sign-in and sessions, Projects and Project selection, PostgreSQL, the Console, the Execution Registry and the public gateway pilot |
-| Documentation | `main` is published at [docs.cerulean.works/nest/main/guide/](https://docs.cerulean.works/nest/main/guide/). The `release` branch is published at [docs.cerulean.works/nest/release/guide/](https://docs.cerulean.works/nest/release/guide/) (see [Release branch docs](#release-branch-docs)). A `v*` tag publishes its own version of the docs |
+The newest published tag is the newest entry on the
+[Releases page](https://github.com/cerulean-works/nest/releases); a tag that is not
+listed there is only planned. The source package version on `main` is `version` in
+`pyproject.toml`. The tags `v0.1.0a1` to `v0.1.0a4` were created without a version
+bump, so they all report `0.1.0a1`. `main` is published at
+[docs.cerulean.works/nest/main/guide/](https://docs.cerulean.works/nest/main/guide/),
+the `release` branch at
+[docs.cerulean.works/nest/release/guide/](https://docs.cerulean.works/nest/release/guide/)
+(see [Release branch docs](#release-branch-docs)), and each `v*` tag publishes its
+own version of the docs.
 
-**Consequence for users:** the [Quickstart](quickstart) and
-[Install Nest](installation) install the release `v0.1.0a5`, once it is listed on
+**What users install:** the [Quickstart](quickstart) and
+[Install Nest](installation) install the release `v0.1.0a5` once it is listed on
 the Releases page. Until then, members of the hosted Early Access pilot install
-the historical Early Access commit `5aeb74a` (no `.submit()`), and developers the
-development build from `main`, labeled as such. Rechecked on 2026-12-05: the
-newest tag is still `v0.1.0a4`. The existing tags predate session authentication: an SDK
-installed from `v0.1.0a4` has no `nest` command and sends no session, so an
-authenticated Controller refuses its calls with `UNAUTHENTICATED`.
+the Early Access commit `5aeb74a` (no `.submit()`), and developers the development
+build from `main`, labeled as such. The tags `v0.1.0a1` to `v0.1.0a4` predate
+session authentication: an SDK installed from them has no `nest` command and sends
+no session, so an authenticated Controller refuses its calls with
+`UNAUTHENTICATED`.
 
 ## How `main` and tagged docs differ
 
@@ -83,9 +85,7 @@ and only the `/nest/<version>/` link base differs:
 .venv/bin/doc-builder build nest docs/source --version v0.1.0a5 --build_dir build/tag --html
 ```
 
-After the tag, a follow-up pull request to `main` updates the *Current state*
-table above (the newest published tag). The tag's own docs keep the conditional
-wording, which stays true.
+The tag's own docs keep the conditional wording, which stays true after the tag.
 
 ## Release branch docs
 
@@ -135,7 +135,7 @@ To turn it off again, delete the variable and rebuild `main`.
 | --- | --- |
 | `Docs` (`.github/workflows/docs.yml`) | Builds and publishes a separate docs version for the tag |
 | `HPC runtime image` (`.github/workflows/hpc-runtime-image.yml`) | Adds the tag to the digest `main` already published for that commit; fails if the commit is not on `main` or its `sha-` image is missing (see [Published images](runtime-image#published-images)) |
-| Dokploy (configured outside this repository) | The Release application, if the operator configured it to follow tags. Under #118 it is a separate Compose application from the Main deployment, which follows `main`. Verify the actual trigger behavior; treat the tag as a production rollout decision |
+| Dokploy (configured outside this repository) | The Release application, if the operator configured it to follow tags. It is a separate Compose application from the Main deployment, which follows `main`. Verify the actual trigger behavior; treat the tag as a production rollout decision |
 | `Tests` (`.github/workflows/tests.yml`) | Runs the test suite again on the tagged commit |
 | `Controller container`, `Code Quality` | Not triggered by tags; they run on `main` and pull requests |
 
@@ -175,26 +175,22 @@ order below follows from that.
      README, landing page, [Hosted Early Access pilot](early-access) and
      `examples/hosted_remote.py` install until a tag is published), replaced by
      the release pin once the Release deployment runs the tag, keeping the
-     `NEST_PROFILE=hosted` opt-in until H09 makes the profile the default. That
-     pin is historical (operator-confirmed on 2026-11-29) and has no `.submit()`.
+     `NEST_PROFILE=hosted` opt-in until the hosted profile is the default. That
+     pin has no `.submit()`.
      A replacement commit pin before the tag needs recorded evidence of the
      Release deployment's actual Controller revision and image, applied
      migrations and HPC runtime, and a check that the new SDK commit works with
      them, including `.submit()` if the docs offer it. The Console bundle, the
-     `release` branch head and `main` are not that evidence. The R0 record of
-     2026-12-05 (#152) gives the deployed side (Release Controller `ad64942` =
-     `ce6d195` tree, schema `0024`, HPC runtime from `454fe71`); the compatibility
-     run and the maintainer's approval of a pin are still open;
+     `release` branch head and `main` are not that evidence;
    - the Console's install command (`nest.auth.console.INSTALL_COMMAND`), which a
-     Release deployment must serve as the release pin (see the gates below);
-   - this page's *Current state* table.
+     Release deployment must serve as the release pin (see the gates below).
 3. **Checks `main` at the commit to tag:** all `main` push workflows succeeded on
    that exact commit (Tests, Code Quality, Controller container, HPC runtime
    image, Docs), and the HPC runtime image's `sha-<commit>` tag is published.
 4. **Writes the release notes:** the changes since the last tag, the minimum
    Controller schema, the HPC runtime image digest, and the compatibility rule
    *SDK at or after the Controller's commit*. Mark Early Access, and state which
-   live acceptance (for example H09) is still pending.
+   live validations are still outstanding, such as the hosted profile default.
 5. **Runs the deployment preflight** in
    [Preflight and recover a Dokploy deployment](deployment-recovery) and records
    the operator's explicit approval of the rollout. Pushing the tag **is** the
@@ -205,8 +201,7 @@ release. They are listed in that release's draft notes in `docs/release-notes/`,
 and each one needs evidence before step 6. While any of them lacks evidence, the
 release is **blocked**, not ready, whatever CI says.
 
-For `v0.1.0a5` (maintainer decision, 2026-11-28, #116 and #96), the tag waits for
-all of these:
+For `v0.1.0a5`, the tag waits for all of these:
 
 - the canonical Console and sign-in origin `https://nest.cerulean.works` (#96) is
   merged, and the candidate to tag contains it, including its docs;
@@ -222,10 +217,11 @@ all of these:
   Release Console's *Connect* command is checked as text: it names the `v0.1.0a5`
   tag (`NEST_CONSOLE_INSTALL_REF=v0.1.0a5`). Installing from the tag itself is
   verified **after** the tag, in step 7; no tag is pushed merely to run this check;
-- H09 is explicitly approved (#90), including the reviewed switch of
+- the production rollout and security review of the hosted profile (H09) is
+  explicitly approved, including the reviewed switch of
   `nest.config.HOSTED_PROFILE_DEFAULT`;
-- the release docs are re-checked after #96, so that the tagged Quickstart,
-  Install, [Connect to Cerulean-hosted Nest](hosted-connection) and landing pages
+- the release docs are re-checked after the origin change (#96), so that the
+  tagged Quickstart, Install, [Connect to Cerulean-hosted Nest](hosted-connection) and landing pages
   describe the zero-env hosted path as the canonical path; the Tailnet connection
   block (`nest-controller.tail8e5ba1.ts.net`, today the Main/staging application)
   is paired with the release pin only if it reaches a Release Controller; and
@@ -233,7 +229,7 @@ all of these:
 - the Console's install command (`nest.auth.console.INSTALL_COMMAND`, served by
   `GET /api/connect`) pins the `v0.1.0a5` tag on the Release deployment and
   `@main` on the Main deployment. The deployment setting `NEST_CONSOLE_INSTALL_REF`
-  (default `main`, #96) provides this; the operator records the running value of
+  (default `main`) provides this; the operator records the running value of
   each deployment read-only. It accepts only `main` or a tag, so before the tag
   the Release Console cannot show the Early Access commit, and users follow the
   Quickstart;
@@ -268,6 +264,6 @@ all of these:
 
 Pushing a tag does not switch on the hosted profile default
 (`nest.config.HOSTED_PROFILE_DEFAULT`), change DNS or open the public gateway:
-those are separate, reviewed H09 actions in the [rollout runbook](hosted-rollout).
+those are separate, reviewed actions in the [rollout runbook](hosted-rollout).
 When a release depends on them, as `v0.1.0a5` does, they are completed and
 verified **before** the tag, as release-specific gates.

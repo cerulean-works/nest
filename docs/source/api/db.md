@@ -200,7 +200,7 @@ registry.record_submission(attempt.id, slurm_job_id)
 
 [[autodoc]] db.ExecutionClosedError
 
-### Execution authority and HPC account bindings (D01, D02)
+### Execution authority and HPC account bindings
 
 See [Authorize execution authority and HPC account bindings](../hpc-access).
 
@@ -228,7 +228,7 @@ See [Authorize execution authority and HPC account bindings](../hpc-access).
 
 [[autodoc]] db.BindingNotVerifiedError
 
-### Admission reservations (F02a)
+### Admission reservations
 
 [[autodoc]] db.Reservation
 

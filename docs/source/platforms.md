@@ -1,5 +1,8 @@
 # Register HPC Platforms and login nodes
 
+This page is for operators who register HPC Platforms, and for anyone who wants
+to know how Nest picks a Platform and login node.
+
 Nest keeps a server-side catalog of the HPC Platforms it can run on and the login
 nodes it may use to reach them. Operators manage the catalog; users only discover
 the Platforms their Projects were granted, and the Controller, never the client,
@@ -228,7 +231,7 @@ view.default_platform_id, view.default_origin
 
 ### Contract for the Controller and other interfaces
 
-The Controller's execution path (C01 Part 2) and every later interface, including
+The Controller's execution path and every other interface, including
 a Web UI, must resolve the Platform on the server with
 [`authz.PlatformCatalog.select_platform`] (or [`authz.AccountResolver.resolve`],
 which calls it) from the **authenticated** principal and Project, passing the
@@ -253,7 +256,7 @@ Verified bindings are future Mode B work.
 - The Controller still submits each job through its default Provider Profile's
   backend. Choosing the Platform per request with
   [`authz.PlatformCatalog.select_platform`], and running each Platform's
-  connection through [`authz.PlatformCatalog`], is follow-up work (C01 Part 2).
+  connection through [`authz.PlatformCatalog`], is not available yet.
 - Health is recorded when a caller fails over. There is no background probe.
 - A Platform's Slurm accounts and their Project links are in the
   [Slurm Account Registry](slurm-accounts).

@@ -2,11 +2,12 @@
 
 A registry-backed Controller (`NEST_EXECUTION_REGISTRY=required`) decides on the
 server, for every submission, **whose HPC identity runs it**, before it selects a
-login node, opens any SSH connection or stages anything. This page covers that
-decision (D01) and the per-User HPC account bindings it relies on (D02).
+login node, opens any SSH connection or stages anything. This page is for
+operators: it covers that decision and the per-User HPC account bindings it relies
+on.
 
 > **Status.** The policy and binding records are enforced and audited. The
-> user-owned SSH session itself (the relay and local OpenSSH, D03 to D05) does not
+> user-owned SSH session itself (the relay and local OpenSSH) does not
 > exist yet. A `user_owned` submission that passes every check is therefore still
 > refused with `user_owned_transport_unavailable`: no Mode B job runs, and none
 > ever runs with the Controller's credentials.
@@ -24,7 +25,8 @@ Execution authority is a separate dimension from the **transport modes** `A` and
 transport `B` is still the Controller's own managed-key SSH and is **not**
 reinterpreted as a User's session. A registry-backed Controller still refuses to
 submit over legacy transport `B` (`hpc_binding_unavailable` or
-`mode_b_transport_unavailable`); routing it is D09's versioned migration.
+`mode_b_transport_unavailable`); routing it through an execution authority is not
+available yet.
 
 ### Three layers, all must permit
 
@@ -61,7 +63,8 @@ always take the unrequested path below. The header is only a request:
 - `user_owned` needs a human Nest User (browser or CLI session) with a
   **verified** binding on the Platform: otherwise `hpc_binding_missing`,
   `hpc_binding_unverified`, or `hpc_binding_not_allowed` for a non-human caller.
-  Service principals (B09) never have a user-owned binding.
+  Service principals ([CI workload identity](workload-identity)) never have a
+  user-owned binding.
 - A verified `user_owned` submission is refused with
   `user_owned_transport_unavailable` until the user-owned transport ships.
 
@@ -183,7 +186,7 @@ each change is the next version.
 | HPC UNIX account | `hpc_account_bindings` (`user_id`, `platform_id`, `unix_user`) | A Slurm account: a binding grants no Slurm account and no charge permission |
 | Slurm account | `slurm_accounts` (see [Map Slurm accounts to Projects](slurm-accounts)) | A UNIX identity |
 | Controller identity | The Platform Profile's `SSH_USER` | Any User's binding; it is never used for `user_owned` |
-| Service principal | B09 | A human User; it has no user-owned binding |
+| Service principal | See [CI workload identity](workload-identity) | A human User; it has no user-owned binding |
 
 ## Off the Execution Registry
 
