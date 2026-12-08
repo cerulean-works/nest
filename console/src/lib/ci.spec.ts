@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { eventRefWarning, ghCommand, needsPlatform, NUMERIC_ID, REF, REPOSITORY, statusOf, WORKFLOW } from './ci.ts';
+import {
+	eventRefWarning,
+	ghCommand,
+	needsPlatform,
+	NUMERIC_ID,
+	REF,
+	REPOSITORY,
+	statusOf,
+	WORKFLOW
+} from './ci.ts';
 
 const TEMPLATE = "gh api repos/{repository} --jq '.id, .owner.id'";
 
