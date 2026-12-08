@@ -115,6 +115,8 @@ guide:
         title: Structured Slurm options and process binding (E04)
       - local: performance-profiles
         title: Benchmark Slurm launch settings for performance profiles (E04)
+      - local: partition-placement
+        title: Automatic partition placement (E09)
   - title: Contributing
     sections:
       - local: developing
@@ -140,6 +142,8 @@ reference:
         title: Slurm backend
       - local: api/slurm-options
         title: Structured Slurm options
+      - local: api/partition-placement
+        title: Automatic partition placement
       - local: api/db
         title: Database and migrations
       - local: api/mail
