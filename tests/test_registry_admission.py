@@ -196,6 +196,7 @@ class _Base(PostgresTestCase):
         self.addCleanup(server.stop, None)
         channel = grpc.insecure_channel(f"127.0.0.1:{port}")
         self.addCleanup(channel.close)
+        self.channel = channel
         return execution_pb2_grpc.ExecutionServiceStub(channel)
 
     def token(self, user_id, scope="jobs:run"):
@@ -289,6 +290,38 @@ class _Base(PostgresTestCase):
 
 
 class SubmissionPathTests(_Base):
+    def test_execute_sends_its_execution_id_before_it_waits(self):
+        release = threading.Event()
+        original = SlurmBackend.wait_result
+
+        def held(backend, *args, **kwargs):
+            release.wait(30)
+            return original(backend, *args, **kwargs)
+
+        # Read as the SDK reads it: unary-stream receives the initial metadata on
+        # its own, where a unary-unary client gets it only with the reply.
+        execute = self.channel.unary_stream(
+            "/nest.ExecutionService/Execute",
+            request_serializer=execution_pb2.ExecuteRequest.SerializeToString,
+            response_deserializer=execution_pb2.ExecuteResponse.FromString,
+        )
+        with mock.patch.object(SlurmBackend, "wait_result", autospec=True, side_effect=held):
+            call = execute(
+                execution_pb2.ExecuteRequest(payload=cloudpickle.dumps((lambda: 42, (), {}))),
+                timeout=60,
+                metadata=self.metadata(),
+            )
+            header = dict(call.initial_metadata() or ())
+            # The ID arrived while the Controller still waits for the job.
+            self.assertFalse(call.done())
+            release.set()
+            [response] = list(call)
+        self.assertEqual(cloudpickle.loads(response.result), 42)
+        [execution] = self.sql("SELECT execution_id FROM executions")
+        self.assertEqual(header["nest-execution-id"], str(execution["execution_id"]))
+        trailer = dict(call.trailing_metadata() or ())
+        self.assertEqual(trailer["nest-execution-id"], header["nest-execution-id"])
+
     def test_execute_commits_its_attempt_before_sbatch(self):
         seen = self.spy_on_sbatch()
         self.assertEqual(self.execute(), 42)

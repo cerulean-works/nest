@@ -682,6 +682,11 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 )
                 context.abort(grpc.StatusCode.ALREADY_EXISTS, str(exc))
                 raise AssertionError("context.abort raises") from None
+            # Admitted: send the ID now, before the wait, so a blocking client can
+            # follow the call with `nest execution status|logs` even if its own
+            # deadline passes first. The trailing metadata repeats it; a client
+            # that predates this ignores the header.
+            context.send_initial_metadata(((EXECUTION_ID_METADATA, admission.execution_id),))
             with admission_service.waiting(admission):
                 return self._run_registry_execution(
                     request, context, admission_service, admission, slot

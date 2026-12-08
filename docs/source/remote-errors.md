@@ -113,6 +113,48 @@ arrive as plain `grpc.RpcError`s with `INTERNAL` status.
 
 Timeouts never cancel Slurm jobs. Nest never retries an RPC or a submission.
 
+### Follow a blocking call by its execution ID
+
+The Controller gives each `.remote()` call an execution ID. It sends the ID as
+soon as it has admitted the call, before it waits for the job. The SDK logs it
+once at INFO:
+
+```text
+... INFO nest.client request_id=... Execution accepted execution_id=4795d3a88c544e069e0be05db9626b03
+```
+
+An exception raised after admission has the ID as `exc.execution_id`, and its
+traceback ends with a note naming it. That includes `RpcTimeoutError`,
+`ConnectionError` and the other classes above. After a successful call,
+`nest.client.last_execution_id()` returns it. `.remote()` itself still returns
+only the function's value. Use the ID with the
+[execution commands](detached-executions):
+
+```bash
+nest execution status 4795d3a88c544e069e0be05db9626b03         # state, Slurm job, exit code
+nest execution status 4795d3a88c544e069e0be05db9626b03 --wait  # until it is final
+nest execution logs 4795d3a88c544e069e0be05db9626b03 --follow  # the worker job's log
+```
+
+```python
+from nest.client import last_execution_id
+from nest.errors import RpcTimeoutError
+
+try:
+    train.remote()
+except RpcTimeoutError as exc:
+    # The job keeps running; nothing was cancelled or retried.
+    print(f"Follow it with: nest execution status {getattr(exc, 'execution_id', '?')}")
+else:
+    print(f"Finished as execution {last_execution_id()}")
+```
+
+There is no ID when the Controller refused the call before admission, such as an
+access error, or when it runs calls on the legacy path
+(`NEST_EXECUTION_REGISTRY=legacy`) or the local executor. A Controller up to
+Nest v0.1.0a5 sends the ID only when the call ends, so a client timeout against
+one carries no ID. Such calls otherwise behave exactly as before.
+
 ```python
 import nest
 from nest.errors import (

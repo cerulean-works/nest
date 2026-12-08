@@ -34,6 +34,13 @@ Remote calls can raise `OSError` while reading dependency files,
 failures, `grpc.RpcError` for other RPC failures, or
 [`errors.RemoteExecutionError`] for a remote Python exception.
 
+Once the Controller admits a `.remote()` call, the SDK logs its execution ID
+(`Execution accepted execution_id=...`). Any exception raised after that has it
+as `execution_id`, timeouts included. After a successful call,
+`nest.client.last_execution_id()` returns it. Use it with `nest execution status`
+and `nest execution logs`; see
+[Follow a blocking call by its execution ID](../remote-errors#follow-a-blocking-call-by-its-execution-id).
+
 <!-- nest.remote exports the decorator and shadows the module in attribute
      traversal. Keep the wrapper and resources explicit until doc-builder can
      resolve classes through that shadowed module. -->
