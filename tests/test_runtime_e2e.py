@@ -916,11 +916,15 @@ def test_a_hung_ssh_command_runs_to_its_end_after_the_client_is_killed(hpc, tmp_
     started, gate, marker = tmp_path / "started", tmp_path / "gate", tmp_path / "marker"
     os.mkfifo(started)
     os.mkfifo(gate)
-    # Read-write: `select` waits for the line instead of seeing end of file.
+    # Read-write: `select` waits for the line instead of seeing end of file. The test
+    # holds both FIFOs open throughout, so neither side's open waits and a line
+    # written before the other side opens is kept, not discarded.
     started_fd = os.open(started, os.O_RDWR | os.O_NONBLOCK)
+    gate_fd = os.open(gate, os.O_RDWR)
     hpc.hang_ssh("from-the-gate", after=True)
     command = (
-        f"echo up > {started}; cat {gate} > /dev/null; touch {marker}; echo after-kill; "
+        f"echo up > {started}; head -n 1 {gate} > /dev/null; touch {marker}; "
+        "echo after-kill; "
         f"{sys.executable} -c 'import sys; print(1); print(2, file=sys.stderr)'"
         "  # from-the-gate"
     )
@@ -933,18 +937,16 @@ def test_a_hung_ssh_command_runs_to_its_end_after_the_client_is_killed(hpc, tmp_
     )
     try:
         assert select.select([started_fd], [], [], 60)[0], "the remote command never started"
+        client.kill()
+        client.wait()
+        assert client.stdout is not None and client.stderr is not None
+        client.stdout.close()
+        client.stderr.close()
+        os.write(gate_fd, b"go\n")
+        assert hpc.wait_for_hung_command() == 0
     finally:
         os.close(started_fd)
-    client.kill()
-    client.wait()
-    assert client.stdout is not None and client.stderr is not None
-    client.stdout.close()
-    client.stderr.close()
-    # Read-write never waits, and `cat` sees end of file when this last writer closes.
-    gate_fd = os.open(gate, os.O_RDWR)
-    os.write(gate_fd, b"go\n")
-    os.close(gate_fd)
-    assert hpc.wait_for_hung_command() == 0
+        os.close(gate_fd)
     assert marker.exists()
 
 
