@@ -155,6 +155,13 @@
 								>{/if}
 							{profiles[0].summary}
 						</p>
+					{:else if missing.reason === 'pilot_unavailable'}
+						<Callout tone="warn">
+							<span id="connect-no-profile" data-reason={missing.reason}>
+								Nest couldn’t check your access to the hosted gateway just now. You can install Nest
+								and sign in below; reload this page in a moment to see the connection settings.
+							</span>
+						</Callout>
 					{:else if missing.reason === 'pilot_not_approved'}
 						<Callout tone="warn">
 							<span id="connect-no-profile" data-reason={missing.reason}>
@@ -225,7 +232,10 @@
 						<li class="grid gap-2" id="connect-needs-controller">
 							<h3 class="text-[13px] font-medium">3. Choose the Project and run</h3>
 							<Callout tone="warn">
-								{#if missing.reason === 'pilot_not_approved'}
+								{#if missing.reason === 'pilot_unavailable'}
+									The commands to choose a Project and run appear here once Nest can check your
+									access; reload this page to try again.
+								{:else if missing.reason === 'pilot_not_approved'}
 									The commands to choose a Project and run appear here once the operator adds you to
 									the hosted pilot.
 								{:else}

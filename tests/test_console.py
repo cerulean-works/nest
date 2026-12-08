@@ -1789,6 +1789,14 @@ class ConnectProfileTests(unittest.TestCase):
             {"reason": "pilot_not_approved", "operator_settings": []},
         )
         self.assertIsNone(missing_profile(pilot, HOSTED_AUTH_URL, pilot_approved=True))
+        # An approval that could not be checked offers nothing, and says so, not "denied".
+        self.assertEqual(
+            missing_profile(pilot, HOSTED_AUTH_URL, pilot_approved=None),
+            {"reason": "pilot_unavailable", "operator_settings": []},
+        )
+        self.assertEqual(
+            connect_payload(pilot, HOSTED_AUTH_URL, None, pilot_approved=None)["profiles"], []
+        )
 
 
 class ConnectBrowserTests(_EligibilityBrowserBase):

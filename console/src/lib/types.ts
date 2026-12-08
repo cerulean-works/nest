@@ -83,7 +83,7 @@ export interface Connect {
 	 * Optional so an older server's answer still reads as "unpublished".
 	 */
 	missing_profile?: {
-		reason: 'unpublished' | 'pilot_not_approved' | 'pilot_elsewhere' | string;
+		reason: 'unpublished' | 'pilot_unavailable' | 'pilot_not_approved' | 'pilot_elsewhere' | string;
 		operator_settings: [string, string | null][];
 	} | null;
 	eligibility: {

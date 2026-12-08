@@ -331,13 +331,18 @@ def connection_profiles(
 
 
 def missing_profile(
-    connect: ConsoleConnectConfig, origin: str, *, pilot_approved: bool = False
+    connect: ConsoleConnectConfig, origin: str, *, pilot_approved: bool | None = False
 ) -> dict[str, object] | None:
     """
     Why the caller is offered no connection profile, or `None` when they are offered one.
 
+    `pilot_approved` is the caller's hosted pilot approval, or `None` when it could not
+    be checked (the database did not answer): no pilot profile is offered then either.
+
     `reason` is one of:
 
+    - `pilot_unavailable`: the hosted pilot is offered here, but the caller's approval
+      could not be checked just now, and nothing else is set. Not a refusal: try again.
     - `pilot_not_approved`: the hosted pilot is offered here, but not to this caller
       (the operator approves Users with `nest-db pilot`), and nothing else is set.
     - `pilot_elsewhere`: `NEST_CONSOLE_HOSTED_PROFILE=pilot` is set on a sign-in origin
@@ -350,10 +355,11 @@ def missing_profile(
     value is filled in only for this deployment's own public gateway, so Main is
     never told Release's names, nor the reverse.
     """
-    if connection_profiles(connect, origin, pilot_approved=pilot_approved):
+    if connection_profiles(connect, origin, pilot_approved=pilot_approved is True):
         return None
     if connect.hosted_profile == "pilot" and origin == HOSTED_AUTH_URL:
-        return {"reason": "pilot_not_approved", "operator_settings": []}
+        reason = "pilot_unavailable" if pilot_approved is None else "pilot_not_approved"
+        return {"reason": reason, "operator_settings": []}
     if origin == MAIN_AUTH_URL:
         settings: list[list[str | None]] = [
             ["NEST_CONSOLE_CONTROLLER_ADDRESS", MAIN_GRPC_ADDRESS],
@@ -375,7 +381,7 @@ def connect_payload(
     origin: str,
     eligibility: list[dict[str, object]] | None,
     *,
-    pilot_approved: bool = False,
+    pilot_approved: bool | None = False,
 ) -> dict[str, object]:
     """
     The `GET /api/connect` answer: install and sign-in steps, connection profiles,
@@ -384,8 +390,9 @@ def connect_payload(
 
     `auth_export` is the `NEST_AUTH_URL` line that names this Nest for sign-in, or
     `None` on Cerulean-hosted Nest, whose origin the CLI already defaults to.
-    `pilot_approved` is the caller's hosted pilot approval (see
-    [`auth.connection_profiles`]). `missing_profile` says why no profile is offered
+    `pilot_approved` is the caller's hosted pilot approval, `None` when it could not
+    be checked, which offers no pilot profile (see [`auth.connection_profiles`]).
+    `missing_profile` says why no profile is offered
     (see [`auth.missing_profile`]), or is `None`.
     """
     return {
@@ -395,7 +402,7 @@ def connect_payload(
         ),
         "install": install_command(connect.install_ref),
         "setup": [{"label": label, "command": command} for label, command in _SETUP_COMMANDS],
-        "profiles": connection_profiles(connect, origin, pilot_approved=pilot_approved),
+        "profiles": connection_profiles(connect, origin, pilot_approved=pilot_approved is True),
         "missing_profile": missing_profile(connect, origin, pilot_approved=pilot_approved),
         "eligibility": {
             "evaluated": eligibility is not None,

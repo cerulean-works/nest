@@ -168,6 +168,7 @@ offers no Project selection or run commands, which could not reach the Controlle
 | `unpublished` | No `NEST_CONSOLE_CONTROLLER_ADDRESS`, and no hosted pilot here | This Nest doesn't offer its connection settings yet, with a *For the operator* box naming the settings to set |
 | `pilot_elsewhere` | `NEST_CONSOLE_HOSTED_PROFILE=pilot` on a sign-in origin other than Release's, such as Main, where the hosted profile never applies | The same, plus that the pilot setting has no effect on this Nest |
 | `pilot_not_approved` | The hosted pilot is offered here, but the operator has not approved this User | Ask the operator to add you to the pilot (no operator box) |
+| `pilot_unavailable` | The hosted pilot is offered here, but the database could not say whether this User is approved (nothing is offered: fail closed) | Nest couldn't check your access just now; reload in a moment (no operator box) |
 
 The *For the operator* box fills in values only for the deployment's own public
 gateway: on Main, `NEST_CONSOLE_CONTROLLER_ADDRESS=grpc.main.nest.cerulean.works:443`
@@ -179,7 +180,7 @@ the hosted pilot profile, which sends only Release's session, is never offered t
 whatever `NEST_CONSOLE_HOSTED_PROFILE` says. Until Main's operator sets
 `NEST_CONSOLE_CONTROLLER_ADDRESS=grpc.main.nest.cerulean.works:443` and
 `NEST_CONSOLE_CONTROLLER_TLS=true` and redeploys, Main's Connect page offers no step 3
-even though the gateway works (P2 first recorded 2026-12-06). The copied settings are
+even though the gateway works. The copied settings are
 the ones in [Move the sign-in origin](origin-migration) for Main's public gateway.
 
 A deployment whose users should get working commands from the page sets
