@@ -345,6 +345,7 @@ REQUEST_FEATURES = {
         "source=",
         "a Nest Controller from v0.1.0a5 or later, whose Platform runs worker protocol 4",
     ),
+    "partition": ("partition=", "a Nest Controller that supports per-call partition selection"),
 }
 """
 Each request feature an older Controller would silently drop, as `GetCapabilities`

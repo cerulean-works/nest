@@ -266,6 +266,8 @@ These are kept apart on purpose:
 | `NEST_PLATFORM_<ID>_SSH_MODE` | `A` | `A` (trusted operator SSH) or `B` (managed SSH); see below. |
 | `NEST_PLATFORM_<ID>_SSH_USER` | Unset | Remote user. Required in Mode B. |
 | `NEST_PLATFORM_<ID>_PARTITION` | `h200_256gpu` | Default Slurm partition. |
+| `NEST_PLATFORM_<ID>_PARTITIONS` | Unset | Other partitions a call may select with `@nest.remote(partition=...)`, comma-separated; see [Selectable partitions](#selectable-partitions). |
+| `NEST_PLATFORM_<ID>_PARTITION_<KEY>_CPUS_PER_NODE`, `_MEMORY_PER_GPU`, `_MAX_GPUS`, `_MAX_NODES`, `_ACCOUNTS` | Unset | One selectable partition's job shape and permitted accounts; see [Selectable partitions](#selectable-partitions). |
 | `NEST_PLATFORM_<ID>_TIME` | `00:05:00` | Default `sbatch --time`. |
 | `NEST_PLATFORM_<ID>_CPUS_PER_NODE`, `_MEMORY_PER_GPU`, `_DISTRIBUTED_CPUS`, `_MAX_GPUS`, `_MAX_NODES` | Unset | The Platform's job shape; see [Job shape](#job-shape). |
 | `NEST_PLATFORM_<ID>_INTERCONNECT_PREFLIGHT`, `_INTERCONNECT_PREFLIGHT_TIMEOUT` | `warn`, `60` | See [Interconnect preflight](#interconnect-preflight). |
@@ -322,6 +324,7 @@ Platform `default`. This is the form Compose passes through from `.env`:
 | `NEST_SLURM_SSH_USER` | Unset | Remote user. Required in Mode B; in Mode A it overrides the SSH config. |
 | `NEST_SLURM_ACCOUNT` | Unset | Default Slurm account. |
 | `NEST_SLURM_PARTITION` | `h200_256gpu` | Slurm partition for the team allocation. Set this to a partition available to the configured account for other deployments. |
+| `NEST_SLURM_PARTITIONS` | Unset | Other partitions a call may select; see [Selectable partitions](#selectable-partitions). |
 | `NEST_SLURM_TIME` | `00:05:00` | Default `sbatch --time`, in a Slurm format such as `30`, `00:05:00` or `1-00:00:00`, for a call without `@nest.remote(time=...)`. Environment builds keep their script's limit. |
 | `NEST_SLURM_WORKDIR` | Unset | Absolute shared HPC directory containing `project/`, `images/`, `environments/` and `jobs/`. |
 
@@ -382,6 +385,64 @@ audit records still show the call's partition: with `ENV_BUILD_PARTITION` set,
 the partition a build actually ran on appears only in the Controller log
 (`Environment build submitted ... partition=`) and in Slurm's accounting for the
 build job. Recording each build's own allocation is tracked separately.
+
+#### Selectable partitions
+
+A call runs on the Platform's `PARTITION` unless it names another with
+`@nest.remote(partition=...)` ([Select a Slurm partition per call](partitions)).
+The Controller accepts only the partitions listed here. It refuses any other
+with `PERMISSION_DENIED` (`partition_not_permitted`) before anything is
+registered or submitted, and never runs the call on another partition instead.
+Unset, a call may name only the default partition, and nothing changes for
+calls that name none.
+
+| Variable | Behavior |
+| --- | --- |
+| `NEST_SLURM_PARTITIONS` | Partition names, comma-separated, besides `PARTITION`. Each is one Slurm name (letters, digits, `_`, `.`, `-`, at most 64, not starting with `-`), listed once. Listing `PARTITION` again is refused. |
+| `NEST_SLURM_PARTITION_<KEY>_CPUS_PER_NODE`, `_MEMORY_PER_GPU`, `_MAX_GPUS`, `_MAX_NODES` | That partition's [job shape](#job-shape). They are **not** inherited from the default partition, so one partition's hardware is never assumed for another. Unset values check nothing, and distributed calls on the partition need its own `MEMORY_PER_GPU`. `DISTRIBUTED_CPUS`, the interconnect preflight and the environment build settings stay Platform-wide. |
+| `NEST_SLURM_PARTITION_<KEY>_ACCOUNTS` | The Platform's Slurm accounts that may use it, comma-separated. A call charged to another account is refused (`partition_not_permitted`); its account is not changed. Unset, any account the call is otherwise authorized for may use it. Slurm's own `AllowAccounts`, QoS and association limits still decide afterwards. |
+
+`<KEY>` is the partition name in upper case, with each character other than a
+letter or digit replaced by `_`: the settings of `gpu-16.long` are
+`..._PARTITION_GPU_16_LONG_*`. Two names with the same key are refused at
+startup. On a `NEST_PLATFORMS` deployment the names are
+`NEST_PLATFORM_<ID>_PARTITIONS` and `NEST_PLATFORM_<ID>_PARTITION_<KEY>_*`, and
+the strict name check accepts the partition settings only for a listed partition.
+
+```bash
+NEST_SLURM_PARTITION=h200_256gpu
+NEST_SLURM_PARTITIONS=16gpus,cpu-short
+NEST_SLURM_PARTITION_16GPUS_CPUS_PER_NODE=104
+NEST_SLURM_PARTITION_16GPUS_MEMORY_PER_GPU=200G
+NEST_SLURM_PARTITION_16GPUS_MAX_GPUS=16
+NEST_SLURM_PARTITION_16GPUS_MAX_NODES=2
+NEST_SLURM_PARTITION_16GPUS_ACCOUNTS=proj
+NEST_SLURM_PARTITION_CPU_SHORT_CPUS_PER_NODE=64
+```
+
+The partition names above are examples, not an assertion of what any site
+offers. Take the values from `scontrol show partition` and `scontrol show node`.
+Listing a partition is a policy decision: it lets every Project that can charge a
+permitted account ask for that partition's nodes.
+
+Where no `ENV_BUILD_PARTITION` is set, a call's environment build runs on the
+call's partition. Startup then refuses a partition whose `CPUS_PER_NODE` is below
+`ENV_BUILD_CPUS`, or whose `MAX_GPUS` is below `ENV_BUILD_GPUS`. A selectable
+partition must have the same CPU architecture, work directory and runtime image as
+the Platform's login and worker nodes, as for `ENV_BUILD_PARTITION`.
+
+Service principals (GitHub Actions) always run on the Platform's `PARTITION`. A
+service principal that names another is refused (`service_partition_not_permitted`).
+`SubmitJob` batch scripts are not checked against this list. They are refused
+outright under `NEST_LIMIT_BATCH_SCRIPTS=refuse`.
+
+**Upgrading and rollback.** The new settings are read only by a Controller that
+supports `partition`. A rollback to an older Controller fails its strict name
+check while `NEST_PLATFORM_<ID>_PARTITIONS` or `NEST_PLATFORM_<ID>_PARTITION_*` is
+set, so remove them first. An older Controller does not list `partition` in
+`GetCapabilities`, so SDK calls with `partition=` fail with
+`UnsupportedFeatureError` and nothing is submitted. Calls without it are
+unaffected.
 
 **Upgrading.** Earlier releases built every environment with 1 GPU and 12 CPUs
 from the script's own directives, on the call's partition. After the upgrade a

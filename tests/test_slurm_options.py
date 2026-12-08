@@ -549,9 +549,17 @@ def test_malformed_distributions_are_invalid(value):
     refused("invalid", {"srun": {"distribution": value}}, distributed=True)
 
 
-@pytest.mark.parametrize("name", ["account", "partition"])
-def test_account_and_partition_refusals_name_no_nonexistent_parameter(name):
-    error = refused("unsupported", {"sbatch": {name: "x"}}, distributed=False)
+def test_account_refusal_names_no_nonexistent_parameter():
+    error = refused("unsupported", {"sbatch": {"account": "x"}}, distributed=False)
 
     assert "not selectable per call" in str(error)
-    assert f"{name}=" not in str(error)
+    assert "account=" not in str(error)
+
+
+def test_partition_refusal_points_to_its_one_spelling():
+    # #191: `partition=` on the decorator is the only public spelling of
+    # sbatch.partition, so there is never a second resolution path.
+    error = refused("unsupported", {"sbatch": {"partition": "x"}}, distributed=False)
+
+    assert "@nest.remote(partition=...)" in str(error)
+    assert "nest.remote" in str(error)

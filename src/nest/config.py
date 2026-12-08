@@ -49,6 +49,7 @@ Profiles and job records in an externally managed PostgreSQL database (see
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import os
 import re
@@ -285,12 +286,17 @@ SHAPE_FIELDS = (
 )
 """Suffixes of a Platform's optional site values for job shapes; see `PlatformProfile`."""
 
+PARTITION_FIELDS = ("CPUS_PER_NODE", "MEMORY_PER_GPU", "MAX_GPUS", "MAX_NODES", "ACCOUNTS")
+"""Suffixes of the `<prefix>PARTITION_<KEY>_*` settings of one selectable partition; see
+[`config.PartitionProfile`]."""
+
 PLATFORM_FIELDS = (
     "SSH_MODE",
     "LOGIN_NODES",
     "SSH_USER",
     "ACCOUNT",
     "PARTITION",
+    "PARTITIONS",
     "TIME",
     "WORKDIR",
     "OPERATOR",
@@ -733,6 +739,42 @@ class JobShapePolicy:
 
 
 @dataclass(frozen=True)
+class PartitionProfile:
+    """
+    A partition a call may select with `@nest.remote(partition=...)` besides its
+    Platform's default partition: operator configuration, never a client's.
+
+    Listing a partition in `<prefix>PARTITIONS` is what permits it. Its node values
+    come only from its own `<prefix>PARTITION_<KEY>_*` settings, never from the
+    default partition's, so the hardware of one partition is never assumed for
+    another; the Platform-wide values (`DISTRIBUTED_CPUS`, the interconnect preflight
+    and the environment build) are kept. `<KEY>` is the name in upper case with every
+    other character than a letter or digit replaced by `_` (`gpu-16` → `GPU_16`).
+
+    Attributes:
+        name (`str`): The Slurm partition, passed as `--partition`.
+        shape ([`config.JobShapePolicy`]): The job-shape values of a call on it.
+        accounts (`tuple[str, ...]`): `<prefix>PARTITION_<KEY>_ACCOUNTS`: the
+            Platform's Slurm accounts that may use it. Empty: any account the call
+            is otherwise authorized to use (Slurm's own `AllowAccounts` still
+            decides).
+    """
+
+    name: str
+    shape: JobShapePolicy = field(default_factory=JobShapePolicy)
+    accounts: tuple[str, ...] = ()
+
+    def permits_account(self, account: str) -> bool:
+        """Whether a call charged to `account` may select this partition."""
+        return not self.accounts or account in self.accounts
+
+
+def partition_key(name: str) -> str:
+    """The `<KEY>` of a selectable partition's settings; see [`config.PartitionProfile`]."""
+    return re.sub(r"[^A-Z0-9]", "_", name.upper())
+
+
+@dataclass(frozen=True)
 class PlatformProfile:
     """
     Operator-controlled settings for one HPC Platform (a Slurm cluster).
@@ -759,6 +801,8 @@ class PlatformProfile:
         shape ([`config.JobShapePolicy`]): The site's node size and job-size ceilings
             for the default partition, from the `<prefix>CPUS_PER_NODE`,
             `MEMORY_PER_GPU`, `DISTRIBUTED_CPUS`, `MAX_GPUS` and `MAX_NODES` settings.
+        partitions (`tuple[config.PartitionProfile, ...]`): `<prefix>PARTITIONS`: the
+            other partitions a call may select. Empty: only the default partition.
     """
 
     id: str
@@ -772,6 +816,16 @@ class PlatformProfile:
     operator: str | None = None
     display_name: str | None = None
     shape: JobShapePolicy = field(default_factory=JobShapePolicy)
+    partitions: tuple[PartitionProfile, ...] = ()
+
+    def selectable_partition(self, name: str) -> PartitionProfile | None:
+        """
+        The partition `name` as a call may select it: the default partition with the
+        Platform's own shape, a listed one, or `None` when it is not permitted here.
+        """
+        if name == self.partition:
+            return PartitionProfile(self.partition, self.shape)
+        return next((p for p in self.partitions if p.name == name), None)
 
     @property
     def slurm_account(self) -> tuple[str, str]:
@@ -1293,6 +1347,38 @@ CALL_TIME_MAX_LENGTH = 32
 """Longest per-call time string a Controller accepts (`ExecuteRequest.time`)."""
 
 
+PARTITION_MAX_LENGTH = 64
+"""Longest partition name a call may select or a Platform may list."""
+
+
+def check_call_partition(value: str) -> str:
+    """
+    Validates the Slurm partition asked for one function call
+    (`@nest.remote(partition=...)`, `ExecuteRequest.partition`) and returns it
+    unchanged.
+
+    One partition name of ASCII letters, digits, `_`, `.` and `-`, at most
+    [`config.PARTITION_MAX_LENGTH`] characters. A comma-separated list (Slurm's
+    multi-partition form), whitespace, a leading `-` and any other character are
+    refused, so the value can only ever be the argument of one `--partition=`.
+    Whether the partition is permitted is the Controller's decision, not this one.
+
+    Raises:
+        `ValueError`: If it is not such a name.
+    """
+    if (
+        not value
+        or len(value) > PARTITION_MAX_LENGTH
+        or value.startswith("-")
+        or not _SLURM_NAME.fullmatch(value)
+    ):
+        raise ValueError(
+            "partition must be one Slurm partition name of letters, digits, '_', '.' and "
+            f"'-' (at most {PARTITION_MAX_LENGTH}), got {value[:70]!r}"
+        )
+    return value
+
+
 def check_call_time(value: str) -> str:
     """
     Validates the Slurm time limit asked for one function call (`@nest.remote(time=...)`,
@@ -1640,6 +1726,10 @@ class ControllerConfig:
                     "workdir": p.workdir,
                     "ssh_user": p.ssh_user,
                     "shape": p.shape.summary(),
+                    "partitions": {
+                        q.name: {**q.shape.summary(), "accounts": list(q.accounts)}
+                        for q in p.partitions
+                    },
                 }
                 for p in self.platforms.values()
             },
@@ -2036,6 +2126,7 @@ def _profile(
     )
     user = reader.get(prefix + "SSH_USER")
     shape = _shape_policy(reader, prefix)
+    partitions = _partitions(reader, prefix, partition, shape)
 
     if legacy and executor != "slurm" and (nodes_raw is None or account is None):
         # Without both a host and an account there is no backend, as before.
@@ -2098,7 +2189,107 @@ def _profile(
         operator=operator,
         display_name=display_name,
         shape=shape,
+        partitions=partitions,
     )
+
+
+def _partitions(
+    reader: _Reader, prefix: str, default: str, shape: JobShapePolicy
+) -> tuple[PartitionProfile, ...]:
+    """Reads `<prefix>PARTITIONS` and each listed partition's `PARTITION_<KEY>_*` values."""
+    name = prefix + "PARTITIONS"
+    raw = reader.get(name)
+    if raw is None:
+        return ()
+    names = [entry.strip() for entry in raw.split(",") if entry.strip()]
+    if not names:
+        reader.fail(f"{name} must list partition names separated by commas, or be unset")
+        return ()
+    partitions: list[PartitionProfile] = []
+    keys: dict[str, str] = {}
+    for partition in names:
+        try:
+            check_call_partition(partition)
+        except ValueError:
+            reader.fail(f"{name} lists unsupported partition name {partition[:70]!r}")
+            continue
+        if partition == default:
+            reader.fail(f"{name} lists {partition!r}, which is already {prefix}PARTITION")
+            continue
+        key = partition_key(partition)
+        if key in keys:
+            reader.fail(
+                f"{name} lists {keys[key]!r} and {partition!r}, whose settings would share "
+                f"{prefix}PARTITION_{key}_*"
+            )
+            continue
+        keys[key] = partition
+        partitions.append(_partition(reader, f"{prefix}PARTITION_{key}_", partition, shape))
+    return tuple(partitions)
+
+
+def _partition(
+    reader: _Reader, prefix: str, partition: str, platform: JobShapePolicy
+) -> PartitionProfile:
+    """One selectable partition; its node values are its own, never the default's."""
+
+    def optional(name: str) -> int | None:
+        if reader.get(prefix + name) is None:
+            return None
+        return _bounded(reader, prefix + name, 1)
+
+    cpus_per_node = optional("CPUS_PER_NODE")
+    max_gpus = optional("MAX_GPUS")
+    shape = dataclasses.replace(
+        platform,
+        cpus_per_node=cpus_per_node,
+        memory_per_gpu_mb=_memory_mib(reader, prefix + "MEMORY_PER_GPU"),
+        max_gpus=max_gpus,
+        max_nodes=optional("MAX_NODES"),
+    )
+    if cpus_per_node is not None and platform.distributed_cpus > cpus_per_node:
+        reader.fail(
+            f"{prefix}CPUS_PER_NODE ({cpus_per_node}) is below the Platform's "
+            f"DISTRIBUTED_CPUS ({platform.distributed_cpus})"
+        )
+    if platform.env_build_partition is None:
+        # The environment build of a call on this partition runs here too.
+        if cpus_per_node is not None and platform.env_build_cpus > cpus_per_node:
+            reader.fail(
+                f"{prefix}CPUS_PER_NODE ({cpus_per_node}) is below the Platform's "
+                f"ENV_BUILD_CPUS ({platform.env_build_cpus}); set ENV_BUILD_PARTITION or "
+                "a smaller ENV_BUILD_CPUS"
+            )
+        if max_gpus is not None and platform.env_build_gpus > max_gpus:
+            reader.fail(
+                f"{prefix}MAX_GPUS ({max_gpus}) is below the Platform's ENV_BUILD_GPUS "
+                f"({platform.env_build_gpus}); set ENV_BUILD_PARTITION"
+            )
+    accounts: tuple[str, ...] = ()
+    raw = reader.get(prefix + "ACCOUNTS")
+    if raw is not None:
+        accounts = tuple(dict.fromkeys(a.strip() for a in raw.split(",") if a.strip()))
+        bad = [a for a in accounts if not _SLURM_NAME.fullmatch(a)]
+        if bad or not accounts:
+            reader.fail(
+                f"{prefix}ACCOUNTS must list Slurm account names separated by commas, "
+                f"got {raw[:70]!r}"
+            )
+            accounts = ()
+    return PartitionProfile(partition, shape, accounts)
+
+
+def _memory_mib(reader: _Reader, name: str) -> int | None:
+    """A Slurm memory size setting (`200G`, `204800M`) in MiB, or `None` when unset."""
+    raw = reader.get(name)
+    if raw is None:
+        return None
+    match = _SLURM_SIZE.fullmatch(raw.strip())
+    mib = int(int(match.group(1)) * _SIZE_MIB[match.group(2).upper()]) if match else 0
+    if mib < 1:
+        reader.fail(f"{name} must be a Slurm memory size such as 204800M or 200G, got {raw!r}")
+        return None
+    return mib
 
 
 _SLURM_SIZE = re.compile(r"([1-9][0-9]{0,9})([KMGT]?)", re.IGNORECASE)
@@ -2114,18 +2305,7 @@ def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
             return None
         return _bounded(reader, prefix + name, 1)
 
-    memory_raw = reader.get(prefix + "MEMORY_PER_GPU")
-    memory_mb = None
-    if memory_raw is not None:
-        match = _SLURM_SIZE.fullmatch(memory_raw.strip())
-        mib = int(int(match.group(1)) * _SIZE_MIB[match.group(2).upper()]) if match else 0
-        if mib < 1:
-            reader.fail(
-                f"{prefix}MEMORY_PER_GPU must be a Slurm memory size such as 204800M or "
-                f"200G, got {memory_raw!r}"
-            )
-        else:
-            memory_mb = mib
+    memory_mb = _memory_mib(reader, prefix + "MEMORY_PER_GPU")
     cpus_per_node = optional("CPUS_PER_NODE")
     distributed = optional("DISTRIBUTED_CPUS") or DEFAULT_DISTRIBUTED_CPUS
     if cpus_per_node is not None and distributed > cpus_per_node:
@@ -3179,7 +3359,7 @@ def _platforms(
             )
             if profile is not None:
                 platforms[platform_id] = profile
-        _check_platform_names(reader, platform_fields, ids)
+        _check_platform_names(reader, platform_fields, ids, platforms)
         _check_distinct_login_nodes(reader, platforms)
         default = _default_platform(reader, "NEST_DEFAULT_PLATFORM", "NEST_PLATFORMS", ids)
         return platforms, default, notes
@@ -3241,9 +3421,20 @@ def _default_platform(reader: _Reader, name: str, list_name: str, ids: list[str]
     return default
 
 
-def _check_platform_names(reader: _Reader, names: list[str], ids: list[str]) -> None:
+def _check_platform_names(
+    reader: _Reader,
+    names: list[str],
+    ids: list[str],
+    platforms: Mapping[str, PlatformProfile],
+) -> None:
     """Reports `NEST_PLATFORM_*` settings that belong to no listed Platform or field."""
     known = {f"NEST_PLATFORM_{i.upper()}_{f}" for i in ids for f in PLATFORM_FIELDS}
+    known |= {
+        f"NEST_PLATFORM_{p.id.upper()}_PARTITION_{partition_key(q.name)}_{f}"
+        for p in platforms.values()
+        for q in p.partitions
+        for f in PARTITION_FIELDS
+    }
     unknown = [name for name in names if name not in known]
     if unknown:
         reader.fail(

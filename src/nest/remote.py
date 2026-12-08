@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .client import SourceSetting, execute_remote, source_setting
-from .config import check_call_time
+from .config import check_call_partition, check_call_time
 from .execution import Execution, submit_call
 
 
@@ -31,21 +31,27 @@ class Resources:
             call's worker job, as a Slurm time string. A `datetime.timedelta` given
             to [`remote.remote`] is converted to one. `None` uses the Platform's
             default (`NEST_SLURM_TIME`).
+        partition (`str | None`, *optional*): Slurm partition (`sbatch
+            --partition`) of the call's worker job. `None` uses the Platform's
+            default partition.
     """
 
     gpu: int = 0
     cpu: int = 0
     nodes: int | None = None
     time: str | None = None
+    partition: str | None = None
 
     def __post_init__(self):
         """
-        Validates the resource counts and the time limit.
+        Validates the resource counts, the time limit and the partition name.
 
         Raises:
-            `TypeError`: If a count is not an integer, or `time` is not a string.
-            `ValueError`: If a count is negative, `nodes` is less than one, or
-                `time` is not a bounded, positive Slurm time.
+            `TypeError`: If a count is not an integer, or `time` or `partition` is
+                not a string.
+            `ValueError`: If a count is negative, `nodes` is less than one, `time`
+                is not a bounded, positive Slurm time, or `partition` is not one
+                Slurm partition name.
         """
         for name in ("gpu", "cpu", "nodes"):
             value = getattr(self, name)
@@ -61,6 +67,10 @@ class Resources:
             if not isinstance(self.time, str):
                 raise TypeError("time must be a Slurm time string or a datetime.timedelta")
             check_call_time(self.time)
+        if self.partition is not None:
+            if not isinstance(self.partition, str):
+                raise TypeError("partition must be a Slurm partition name (a string)")
+            check_call_partition(self.partition)
 
 
 def slurm_time(value: str | timedelta) -> str:
@@ -274,6 +284,7 @@ def remote(
     cpu: int = 0,
     nodes: int | None = None,
     time: str | timedelta | None = None,
+    partition: str | None = None,
     project: str | Path | None = None,
     source: SourceSetting = None,
 ):
@@ -295,6 +306,14 @@ def remote(
             the Platform's default (`NEST_SLURM_TIME`). For long work, use
             `.submit()`: a blocking `.remote()` still stops waiting after the
             Controller's result timeout while the job keeps running.
+        partition (`str`, *optional*): Slurm partition (queue) of each call's
+            worker job (`sbatch --partition`), such as `"16gpus"`. It must be one
+            partition the Controller's operator permits for the call's Platform
+            and Slurm account (`NEST_PLATFORM_<ID>_PARTITIONS`); the Controller
+            refuses any other, and never runs the call on another partition
+            instead. Omit it to use the Platform's default partition. Selecting a
+            partition changes neither the account, nor the Platform, nor the
+            resources asked for.
         project (`str | Path`, *optional*): Directory containing `pyproject.toml`
             and `uv.lock`. Remote calls send these dependency files to the
             Controller, which prepares the remote environment from them. It does
@@ -313,9 +332,10 @@ def remote(
         `Callable`: A decorator that wraps a function in [`remote.RemoteFunction`].
 
     Raises:
-        `TypeError`: If a count is not an integer or `time` has another type.
-        `ValueError`: If a count is out of range or `time` is not a bounded,
-            positive Slurm time.
+        `TypeError`: If a count is not an integer, or `time` or `partition` has
+            another type.
+        `ValueError`: If a count is out of range, `time` is not a bounded,
+            positive Slurm time, or `partition` is not one Slurm partition name.
 
     Example:
 
@@ -329,7 +349,11 @@ def remote(
     ```
     """
     resources = Resources(
-        gpu=gpu, cpu=cpu, nodes=nodes, time=slurm_time(time) if time is not None else None
+        gpu=gpu,
+        cpu=cpu,
+        nodes=nodes,
+        time=slurm_time(time) if time is not None else None,
+        partition=partition,
     )
 
     def decorator(func: Callable) -> RemoteFunction:

@@ -130,7 +130,9 @@ _UNSUPPORTED: dict[str, dict[str, str]] = {
             "accounts to Projects')"
         ),
         "partition": (
-            "is not selectable per call: managed calls run on the Platform's configured partition"
+            "is selected with `@nest.remote(partition=...)`, its one spelling, which the "
+            "Controller checks against the Platform's permitted partitions; it is not "
+            "accepted here"
         ),
         "constraint": "is not supported yet",
         "gres": "is not supported yet; GPUs are requested with the portable `gpu` field",

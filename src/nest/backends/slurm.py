@@ -1491,6 +1491,7 @@ class SlurmBackend:
         nodes: int = 0,
         worker_protocol: int | None = None,
         source: StagedSource | None = None,
+        partition_shape: JobShapePolicy | None = None,
     ) -> tuple[int, str]:
         """
         Stages a serialized call and submits the deployed worker batch script once.
@@ -1539,6 +1540,10 @@ class SlurmBackend:
                 verified source archive, staged beside the payload (see
                 [`backends.slurm.SlurmBackend.stage_source`]). Needs a worker of
                 [`outcome.SOURCE_PROTOCOL`].
+            partition_shape ([`config.JobShapePolicy`], *optional*): The site values of the
+                partition the job is submitted to, when it is not the configured
+                default one (a call that selected a partition). Unset uses the
+                configured `shape`.
 
         Every worker job also requests `--mem` per node when the Platform sets
         `MEMORY_PER_GPU`.
@@ -1567,14 +1572,15 @@ class SlurmBackend:
         # Validate before any SSH command.
         execution_id = execution_id or new_execution_id()
         self.attempt_dir(execution_id, attempt)
-        shape = worker_shape(gpu, cpu, nodes, self.config.shape)
+        policy = partition_shape if partition_shape is not None else self.config.shape
+        shape = worker_shape(gpu, cpu, nodes, policy)
         # Distributed calls need protocol 3 and calls with source protocol 4.
         self.require_worker_features(
             distributed=shape.distributed,
             source=source is not None,
             worker_protocol=worker_protocol,
         )
-        preflight = self.config.shape.interconnect_preflight
+        preflight = policy.interconnect_preflight
         if shape.distributed:
             # Only a multi-node GPU call is checked; see scripts/worker.sbatch.
             checked = preflight == "fail" and gpu > 0 and nodes > 1
@@ -1610,7 +1616,7 @@ class SlurmBackend:
             script_args += (
                 "distributed",
                 preflight,
-                str(self.config.shape.interconnect_preflight_timeout),
+                str(policy.interconnect_preflight_timeout),
                 self.config.platform_id,
             )
 

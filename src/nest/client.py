@@ -390,6 +390,8 @@ def build_request(
         nodes=resources.nodes or 0,
         # Unset (empty) keeps the Platform's default time limit.
         time=getattr(resources, "time", None) or "",
+        # Unset (empty) keeps the Platform's default partition.
+        partition=getattr(resources, "partition", None) or "",
     )
     if project is not None:
         request.environment.CopyFrom(
@@ -422,14 +424,16 @@ CAPABILITIES_TIMEOUT = 30.0
 def required_features(request: execution_pb2.ExecuteRequest) -> tuple[str, ...]:
     """
     The request features (see [`errors.REQUEST_FEATURES`]) a call uses: `distributed`
-    for `nodes`, `walltime` for `time`, `source` for a source archive. None for a
-    call with default values and no source.
+    for `nodes`, `walltime` for `time`, `partition` for `partition`, `source` for a
+    source archive. None for a call with default values and no source.
     """
     features = []
     if request.nodes > 0:
         features.append("distributed")
     if request.time:
         features.append("walltime")
+    if request.partition:
+        features.append("partition")
     if request.HasField("source"):
         features.append("source")
     return tuple(features)
@@ -575,7 +579,7 @@ def execute_remote(
 
     logger.info(
         "Calling controller address=%s profile=%s tls=%s gpu=%s cpu=%s nodes=%s time=%s "
-        "payload_bytes=%s",
+        "partition=%s payload_bytes=%s",
         address,
         config.profile,
         config.tls,
@@ -583,6 +587,7 @@ def execute_remote(
         resources.cpu,
         resources.nodes,
         request.time or None,
+        request.partition or None,
         len(payload),
     )
 

@@ -50,13 +50,14 @@ Everything else is refused before anything is staged, with a stable reason code:
   environment (`export`), the task layout (`ntasks`, `ntasks_per_node`) and
   `kill_on_bad_exit`.
 - `unsupported`: `sbatch.exclusive` changes the allocation beyond what admission
-  reserves and accounts for, so it is refused until it is. `sbatch.account` and
-  `sbatch.partition` are not selectable per call today: the Controller chooses the
-  account from the Project's grants and default on the Platform (see
-  [Map Slurm accounts to Projects](./slurm-accounts)) and runs managed calls on the
-  Platform's configured partition. Whether per-call account and partition selection
-  joins this contract is a pending maintainer decision. `srun.gpus_per_task` would
-  hide a node's other GPUs from each rank.
+  reserves and accounts for, so it is refused until it is. `sbatch.account` is not
+  selectable per call: the Controller chooses the account from the Project's grants
+  and default on the Platform (see [Map Slurm accounts to Projects](./slurm-accounts)).
+  `sbatch.partition` has one spelling, `@nest.remote(partition=...)`, which the
+  Controller checks against the Platform's permitted partitions
+  ([Select a Slurm partition per call](./partitions)), so it is refused here rather
+  than resolved twice. `srun.gpus_per_task` would hide a node's other GPUs from each
+  rank.
 - `unknown`, `duplicate` (the same option twice, in either spelling) and `invalid`
   (a raw flag such as `--cpu-bind`, a non-string or an out-of-vocabulary value).
 
@@ -110,8 +111,8 @@ These steps remain, each on an updated `dev`:
 
 1. SDK: a `slurm=` argument on `nest.remote`, shared by `.remote()` and
    `.submit()`, parsed locally without network access.
-2. Protocol: a new `ExecuteRequest` field allocated after the open walltime and
-   source fields. A Controller that predates it would ignore an unknown field, so
+2. Protocol: a new `ExecuteRequest` field, the next free number (6 is source, 7
+   time and 8 the per-call partition). A Controller that predates it would ignore an unknown field, so
    the client must refuse to send explicit options unless the Controller
    advertises support, rather than have them silently discarded. Rolling back the
    Controller then fails such calls safely; calls without options are unaffected.

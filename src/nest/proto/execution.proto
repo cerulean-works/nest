@@ -58,7 +58,8 @@ message CapabilitiesRequest {}
 message Capabilities {
     // Request features honored, such as "distributed" (ExecuteRequest.nodes,
     // through ExecuteDistributed and SubmitDistributed), "walltime"
-    // (ExecuteRequest.time) and "source" (ExecuteRequest.source). A feature
+    // (ExecuteRequest.time), "source" (ExecuteRequest.source) and "partition"
+    // (ExecuteRequest.partition). A feature
     // added later gets a new name; the SDK
     // refuses to send a field whose feature is missing.
     repeated string features = 1;
@@ -93,6 +94,15 @@ message ExecuteRequest {
     // applies its default, so the SDK sends it only to a Controller whose
     // GetCapabilities lists "walltime".
     string time = 7;
+
+    // Slurm partition (`sbatch --partition`) of the call's worker job: one name
+    // the Controller permits for the call's Platform and account (operator
+    // configuration, NEST_PLATFORM_<ID>_PARTITIONS); anything else is refused,
+    // never replaced by another partition. Empty (unset) uses the Platform's
+    // NEST_SLURM_PARTITION, as before this field existed. A Controller older than
+    // this field ignores it and submits to its default partition, so the SDK
+    // sends it only to a Controller whose GetCapabilities lists "partition".
+    string partition = 8;
 }
 
 message EnvironmentFiles {
