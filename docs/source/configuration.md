@@ -270,6 +270,8 @@ These are kept apart on purpose:
 | `NEST_PLATFORM_<ID>_SSH_MODE` | `A` | `A` (trusted operator SSH) or `B` (managed SSH); see below. |
 | `NEST_PLATFORM_<ID>_SSH_USER` | Unset | Remote user. Required in Mode B. |
 | `NEST_PLATFORM_<ID>_PARTITION` | `h200_256gpu` | Default Slurm partition. |
+| `NEST_PLATFORM_<ID>_PARTITIONS` | Unset | Other partitions calls may select with `partition=`; see [Selectable partitions](#selectable-partitions). |
+| `NEST_PLATFORM_<ID>_PARTITION_<KEY>_*` | Unset | A listed partition's own job shape and maximum time; see [Selectable partitions](#selectable-partitions). |
 | `NEST_PLATFORM_<ID>_TIME` | `00:05:00` | Default `sbatch --time`. |
 | `NEST_PLATFORM_<ID>_CPUS_PER_NODE`, `_MEMORY_PER_GPU`, `_DISTRIBUTED_CPUS`, `_MAX_GPUS`, `_MAX_NODES` | Unset | The Platform's job shape; see [Job shape](#job-shape). |
 | `NEST_PLATFORM_<ID>_INTERCONNECT_PREFLIGHT`, `_INTERCONNECT_PREFLIGHT_TIMEOUT` | `warn`, `60` | See [Interconnect preflight](#interconnect-preflight). |
@@ -357,6 +359,31 @@ values from `scontrol show partition`, `scontrol show node` and
 fails with `INVALID_ARGUMENT` (`FAILED_PRECONDITION` for `shape_memory_unset`) and
 the reason in `nest-error-kind`, before anything is registered or submitted.
 
+#### Selectable partitions
+
+By default a call can only run on the Platform's default partition (`PARTITION`).
+`PARTITIONS` lists the other partitions a call may select with
+`@nest.remote(partition=...)`. Listing one is necessary but not sufficient: the
+Project's Slurm account must also be entitled to it (`nest-db account
+allow-partition`). See [Select a Slurm partition](partitions).
+
+| Variable | Default | Behavior |
+| --- | --- | --- |
+| `NEST_SLURM_PARTITIONS` | Unset | Comma-separated partition names, each 1 to 64 ASCII letters, digits, `_`, `.` or `-`, starting with a letter or digit. The default partition is always selectable and must not be listed. Unset, no other partition is selectable. |
+| `NEST_SLURM_PARTITION_<KEY>_CPUS_PER_NODE`, `_MEMORY_PER_GPU`, `_DISTRIBUTED_CPUS`, `_MAX_GPUS`, `_MAX_NODES` | The Platform's | The listed partition's [job shape](#job-shape), used for shape checks, reservations and the worker's `--mem`. Each setting left unset is the Platform's. |
+| `NEST_SLURM_PARTITION_<KEY>_MAX_TIME` | Unset | The longest time limit a call may have on the partition, as a bounded Slurm time. A longer one, including the Platform's `TIME` when the call sets none, is refused (`partition_walltime`), never shortened. The environment build (limit `00:10:00`) runs on `ENV_BUILD_PARTITION`, or on the call's partition without it; when that partition is the default or a listed one, a `MAX_TIME` shorter than the build is refused at startup. Unset checks nothing, and Slurm's own limit still applies. |
+
+`<KEY>` is the partition name in upper case with `-` and `.` written as `_`: the
+settings of `gpu-h100.long` are `<prefix>PARTITION_GPU_H100_LONG_*`. Startup
+refuses two listed names that share a key, a `PARTITION_<KEY>_*` setting of a
+partition that isn't listed, and a partition whose nodes couldn't hold the
+environment build when `ENV_BUILD_PARTITION` is unset. Environment build settings
+and the interconnect preflight are always the Platform's.
+
+Only list partitions whose nodes share the Platform's CPU architecture, shared
+work directory and runtime image: every partition uses the Platform's worker
+runtime and environment cache.
+
 #### Environment build
 
 On a cache miss, the environment build job (`scripts/environment-smoke.sbatch`)
@@ -370,7 +397,7 @@ other job; a call's `gpu` and `cpu` never change them.
 | --- | --- | --- |
 | `NEST_SLURM_ENV_BUILD_GPUS` | `0` | GPUs per node, a whole number from `0`. `0` passes no GPU flag and the script has no GPU directive, so the job holds no GPU. Set `1` on a site whose GPU partition refuses a job without a GPU. At most `MAX_GPUS` when that is set. |
 | `NEST_SLURM_ENV_BUILD_CPUS` | `4` | CPUs per task, passed as `--cpus-per-task`. At least `1`; an explicit value above `CPUS_PER_NODE` is refused at startup. Unset on a Platform whose `CPUS_PER_NODE` is below 4, the default is `CPUS_PER_NODE`. |
-| `NEST_SLURM_ENV_BUILD_PARTITION` | Unset | Partition for the build, such as a CPU partition. Unset, the build runs on the call's partition (the request's, or the Platform's `PARTITION`). Set, it replaces that partition for the build only; the account stays the one admission authorized, and the worker keeps the call's partition. Its nodes must have the same CPU architecture (`uname -m`) as the login and worker nodes and see the same work directory and image: the runtime cache is keyed on the architecture, so a mismatch fails every cache miss with `Environment build completed but cache is not ready`. Same characters as `PARTITION`. |
+| `NEST_SLURM_ENV_BUILD_PARTITION` | Unset | Partition for the build, such as a CPU partition. Unset, the build runs on the call's partition (the one it selected with `partition=`, or the Platform's `PARTITION`). Set, it replaces that partition for the build only; the account stays the one admission authorized, and the worker keeps the call's partition. Its nodes must have the same CPU architecture (`uname -m`) as the login and worker nodes and see the same work directory and image: the runtime cache is keyed on the architecture, so a mismatch fails every cache miss with `Environment build completed but cache is not ready`. Same characters as `PARTITION`. |
 
 Nest never changes a partition, account or resource count on its own: the build
 runs exactly where and with what these settings say, and a site that refuses it

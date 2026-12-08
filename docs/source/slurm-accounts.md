@@ -61,13 +61,16 @@ nest-db account native-default nano4 --project-id "$PROJECT" --allow "${ops[@]}"
 
 nest-db account show nano4 --project-id "$PROJECT"
 # project=... platform=nano4 granted=yes native_default=allowed
-#   link chem id=1 modes=A,B default=yes status=active kind=standard
-#   link nchc-ops id=3 modes=A default=no status=active kind=chargeback
+#   link chem id=1 modes=A,B default=yes status=active kind=standard partitions=-
+#   link nchc-ops id=3 modes=A default=no status=active kind=chargeback partitions=-
 ```
 
 `nest-db account list PLATFORM` lists a Platform's accounts. `disable` and `enable`
 change an account's status; `unlink` and `clear-default` undo a link or a Project
 default; `native-default --forbid` withdraws the native-default permission.
+`allow-partition` and `forbid-partition` decide which partitions, besides the
+Platform's default, calls charging a linked account may select (see
+[Select a Slurm partition](partitions)).
 
 ## How the account is chosen
 

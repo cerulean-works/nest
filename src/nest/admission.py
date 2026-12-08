@@ -125,11 +125,20 @@ from .authz.policy import Principal
 from .authz.workload import ServiceCaller, actor_fields
 from .backends.slurm import (
     ENVIRONMENT_BUILD_TIME,
+    InvalidShapeError,
     SlurmBackend,
+    check_worker_shape,
     environment_build_allocation,
     worker_shape,
 )
-from .config import AdmissionLimits, PlatformProfile, slurm_time_seconds
+from .config import (
+    AdmissionLimits,
+    JobShapePolicy,
+    PartitionPolicy,
+    PlatformProfile,
+    environment_build_problem,
+    slurm_time_seconds,
+)
 from .db.connection import Database, DatabaseError
 from .db.executions import (
     FINAL_ATTEMPT_STATUSES,
@@ -147,6 +156,7 @@ from .db.executions import (
     HPCPrincipal,
     IdempotencyConflictError,
     InvalidTransitionError,
+    PartitionNotPermittedError,
     PlatformUnavailableError,
     ProviderNotApprovedError,
     Reservation,
@@ -581,6 +591,9 @@ class Admission:
     bounded: bool = False
     """Whether the job must be submitted pinned to its reservation (its nodes and tasks,
     explicit CPUs); see [`backends.slurm.SlurmBackend.submit_payload`]."""
+    shape: JobShapePolicy | None = None
+    """The job shape of the resolved partition when the call selected a partition
+    other than the Platform's default; `None` keeps the Platform's own shape."""
 
     @property
     def execution_id(self) -> str:
@@ -929,9 +942,19 @@ class RegistryAdmission:
             raise AdmissionRefusedError(
                 "native_default_unsupported", "The native Slurm default cannot be used here"
             )
-        partition = request.partition or self.profile.partition
         time_limit = request.time or self.profile.time
-        reservation = self._reservation(request, time_limit)
+        selected = self._partition(service, project_id, platform, request, resolution, time_limit)
+        partition = (
+            selected.name if selected is not None else (request.partition or self.profile.partition)
+        )
+        # Only a selected non-default partition needs its entitlement held at the attempt.
+        entitlement = (
+            selected.name
+            if selected is not None and selected.name != self.profile.partition
+            else None
+        )
+        shape = selected.shape if selected is not None else self.profile.shape
+        reservation = self._reservation(request, time_limit, shape)
         if (
             self.limits is not None
             and request.kind == "batch"
@@ -986,6 +1009,7 @@ class RegistryAdmission:
                 reservation=reservation if self.limits is not None else None,
                 limits=self.limits,
                 authority=decision.pin(),
+                partition_entitlement=entitlement,
             )
         except AuthorityNotPermittedError as exc:
             raise AdmissionRefusedError(
@@ -1022,6 +1046,13 @@ class RegistryAdmission:
             raise AdmissionRefusedError(
                 "account_not_permitted", str(exc), grpc.StatusCode.PERMISSION_DENIED
             ) from None
+        except PartitionNotPermittedError as exc:
+            raise AdmissionRefusedError(
+                "partition_not_permitted",
+                str(exc),
+                grpc.StatusCode.PERMISSION_DENIED,
+                {"partition": partition},
+            ) from None
         details = {
             "execution_id": execution.execution_id,
             "attempt": attempt.attempt_number,
@@ -1032,6 +1063,8 @@ class RegistryAdmission:
             **decision.details(),
             "account": resolution.account_name,
             "account_origin": resolution.origin,
+            "partition": partition,
+            "partition_origin": "explicit" if request.partition else "platform",
             "cpu": reservation.cpu,
             "gpu": reservation.gpu,
             "nodes": reservation.nodes,
@@ -1075,9 +1108,120 @@ class RegistryAdmission:
             resolution,
             details,
             bounded=self.limits is not None and reservation.bounded,
+            shape=selected.shape if selected is not None and entitlement is not None else None,
         )
 
-    def _reservation(self, request: SubmissionRequest, time_limit: str | None) -> Reservation:
+    def _partition(
+        self,
+        service: ServiceCaller | None,
+        project_id: UUID,
+        platform: Platform,
+        request: SubmissionRequest,
+        resolution: AccountResolution,
+        time_limit: str | None,
+    ) -> PartitionPolicy | None:
+        """
+        The partition a call (`kind` `execution`) selected, checked against the
+        server's own policy. Returns `None` when it selected none, and for a batch
+        script, whose partition is passed as before.
+
+        A selected partition must be the Platform's default or one the operator
+        lists in `<prefix>PARTITIONS`, and a listed one must also be entitled to
+        the resolved Slurm account (0028; re-checked with the attempt). The call's
+        shape must fit the partition, and its time limit, the Platform default when
+        it sets none, must not exceed the partition's `MAX_TIME`. Nothing is
+        changed to make the call fit: it is refused, and no other partition, account
+        or resource is chosen instead. A service principal can't select one: it runs
+        with the Project's mapped account on the Platform's own partition.
+
+        Raises:
+            [`admission.AdmissionRefusedError`]: `partition_not_permitted`
+                (`PERMISSION_DENIED`) for a service principal or an account that
+                isn't entitled; `partition_unknown` (`INVALID_ARGUMENT`) for a
+                partition the Platform doesn't list; a shape reason or
+                `partition_walltime` (`INVALID_ARGUMENT`) for a call that doesn't fit.
+        """
+        if request.kind != "execution" or request.partition is None:
+            return None
+        name = request.partition
+        if service is not None:
+            raise AdmissionRefusedError(
+                "partition_not_permitted",
+                "A service principal's job runs on the Platform's default partition with "
+                "the Project's mapped Slurm account; it cannot select a partition. Nothing "
+                "was submitted",
+                grpc.StatusCode.PERMISSION_DENIED,
+                {"partition": name},
+            )
+        policy = self.profile.partition_policy(name)
+        if policy is None:
+            raise AdmissionRefusedError(
+                "partition_unknown",
+                f"Partition {name!r} is not one that calls may select on {platform.slug!r}; "
+                "nothing was submitted, and no other partition is used instead",
+                grpc.StatusCode.INVALID_ARGUMENT,
+                {"partition": name},
+            )
+        if name != self.profile.partition:
+            link = (
+                self.accounts.store.mapping(project_id, platform.id).link(resolution.account_name)
+                if resolution.account_name is not None
+                else None
+            )
+            if link is None or name not in link.partitions:
+                raise AdmissionRefusedError(
+                    "partition_not_permitted",
+                    f"The Project's Slurm account {resolution.account_name!r} is not entitled "
+                    f"to partition {name!r} on {platform.slug!r}; nothing was submitted",
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    {"partition": name, "account": resolution.account_name},
+                )
+        try:
+            check_worker_shape(
+                worker_shape(request.gpu, request.cpu, request.nodes, policy.shape), policy.shape
+            )
+        except InvalidShapeError as exc:
+            raise AdmissionRefusedError(
+                exc.reason,
+                f"{exc} (partition {name!r}); nothing was submitted",
+                grpc.StatusCode.INVALID_ARGUMENT,
+                {"partition": name},
+            ) from None
+        ceiling = policy.max_time_seconds
+        build_problem = (
+            environment_build_problem(policy, self.profile.partition_policy)
+            if request.environment_digest is not None
+            else None
+        )
+        if build_problem is not None:
+            # A cold cache builds on the effective build partition (ENV_BUILD_PARTITION,
+            # or this one). Configuration refuses such a profile; this only guards a
+            # profile built another way. Refused whether or not the cache is warm, so
+            # the outcome never depends on cache state.
+            raise AdmissionRefusedError(
+                "partition_build_incompatible",
+                f"{build_problem[0].upper()}{build_problem[1:]}. Nothing was submitted",
+                grpc.StatusCode.INVALID_ARGUMENT,
+                {"partition": name},
+            )
+        if ceiling is not None:
+            seconds = (slurm_time_seconds(time_limit) or None) if time_limit else None
+            if seconds is None or seconds > ceiling:
+                raise AdmissionRefusedError(
+                    "partition_walltime",
+                    f"The job's time limit {time_limit!r} exceeds partition {name!r}'s maximum "
+                    f"{policy.max_time!r}; set a shorter time=. Nothing was submitted",
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    {"partition": name, "limit": ceiling, "requested": seconds},
+                )
+        return policy
+
+    def _reservation(
+        self,
+        request: SubmissionRequest,
+        time_limit: str | None,
+        policy: JobShapePolicy | None = None,
+    ) -> Reservation:
         """
         What the job is allocated, not just what was asked for.
 
@@ -1092,14 +1236,15 @@ class RegistryAdmission:
         marked not bounded.
 
         A time of `0` is Slurm's "no time limit", so it is no walltime (`None`),
-        like `UNLIMITED`.
+        like `UNLIMITED`. `policy` is the selected partition's shape (see
+        [`config.PartitionPolicy`]); unset, the Platform's.
         """
         walltime = (slurm_time_seconds(time_limit) or None) if time_limit else None
         if request.kind == "batch":
             return Reservation(
                 cpu=request.cpu, gpu=request.gpu, walltime_seconds=walltime, bounded=False
             )
-        shape = worker_shape(request.gpu, request.cpu, request.nodes, self.profile.shape)
+        shape = worker_shape(request.gpu, request.cpu, request.nodes, policy or self.profile.shape)
         gpu, cpu = shape.gpus, shape.cpus
         if request.environment_digest is not None:
             build = slurm_time_seconds(ENVIRONMENT_BUILD_TIME)

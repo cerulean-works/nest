@@ -71,6 +71,7 @@ from .config import (
     ControllerConfig,
     JobShapePolicy,
     _is_loopback_address,
+    check_call_partition,
     check_call_time,
     load_controller_config,
     load_executor,
@@ -703,6 +704,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             nodes=request.nodes,
             # Only when set, so the request digest of a call without it is unchanged.
             time=request.time or None,
+            partition=request.partition or None,
             source_digest=digest(request.payload),
             environment_digest=environment_digest,
             # The source changes what runs, so a retry under the same key with
@@ -813,6 +815,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             partition=admission.partition,
             time=admission.time,
             bounded=admission.bounded,
+            # The selected partition's shape; None keeps the Platform's.
+            partition_shape=admission.shape,
             # Staging takes time: check again right before the worker's sbatch.
             before_submit=before("the worker's sbatch"),
             # Its own directory: a retry under the same key never touches it.
@@ -1148,9 +1152,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
     @staticmethod
     def _validate_execute(request, context) -> None:
         """
-        Refuses empty environment files, negative resource counts and a time limit
+        Refuses empty environment files, negative resource counts, a time limit
         that is not a bounded, positive Slurm time (`invalid_time`: unparsable, `0`
-        or `UNLIMITED`), before anything is authorized or recorded.
+        or `UNLIMITED`) and a partition that is not one Slurm partition name
+        (`invalid_partition`), before anything is authorized or recorded.
         """
         if request.time:
             try:
@@ -1160,6 +1165,15 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 context.abort(
                     grpc.StatusCode.INVALID_ARGUMENT,
                     _status_details(f"{exc}; nothing was submitted [invalid_time]"),
+                )
+        if request.partition:
+            try:
+                check_call_partition(request.partition)
+            except ValueError as exc:
+                context.set_trailing_metadata(((ERROR_KIND_METADATA, "invalid_partition"),))
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    _status_details(f"{exc}; nothing was submitted [invalid_partition]"),
                 )
         if request.HasField("environment"):
             env = request.environment
@@ -1222,6 +1236,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 )
             return
         policy = getattr(getattr(self.slurm_backend, "config", None), "shape", None)
+        if request.partition:
+            # Admission checks a selected partition's shape after authorization, so
+            # an unauthorized caller can't tell listed partitions from others here.
+            return
         if not isinstance(policy, JobShapePolicy):
             return  # No backend (_require_slurm_backend refuses it) or no site values
         try:
@@ -1326,16 +1344,27 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
 
         mode = self.executor or load_executor()
         logger.info(
-            "Execution received rpc=%s executor=%s gpu=%s cpu=%s nodes=%s time=%s payload_bytes=%s",
+            "Execution received rpc=%s executor=%s gpu=%s cpu=%s nodes=%s time=%s partition=%s "
+            "payload_bytes=%s",
             rpc,
             mode,
             request.gpu,
             request.cpu,
             request.nodes,
             request.time or None,
+            request.partition or None,
             len(request.payload),
         )
         registry = mode == "slurm" and self.admission is not None
+        if request.partition and not registry:
+            # Only registry admission can check a partition against the Platform's
+            # policy and the Project's entitlement; it is never silently dropped.
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "partition_unavailable"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "This Controller selects partitions only with the Execution Registry "
+                "(NEST_EXECUTOR=slurm with a database); nothing was run [partition_unavailable]",
+            )
         if isinstance(principal, ServiceCaller) and not registry:
             # D10: a service principal runs only through registry admission, which
             # rechecks its grant with the attempt; never the legacy path or the
@@ -1373,6 +1402,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 "environment": request.HasField("environment"),
                 "source": request.source.digest if request.HasField("source") else None,
                 **({"time": request.time} if request.time else {}),
+                **({"partition": request.partition} if request.partition else {}),
             },
             # The registry's admission selects and authorizes the Platform itself.
             platform_bound=mode == "slurm" and self.admission is None,
@@ -1987,6 +2017,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 "environment": request.HasField("environment"),
                 "source": request.source.digest if request.HasField("source") else None,
                 **({"time": request.time} if request.time else {}),
+                **({"partition": request.partition} if request.partition else {}),
             },
         )
         # A repeat of an accepted submission is answered before any capacity check:

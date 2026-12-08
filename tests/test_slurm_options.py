@@ -200,7 +200,8 @@ def test_step_defaults_do_not_apply_to_a_single_process_call():
         ({"srun": {"gpus_per_task": "1"}}, "unsupported"),
         ({"sbatch": {"exclusive": "true"}}, "unsupported"),
         ({"sbatch": {"account": "chem"}}, "unsupported"),
-        ({"sbatch": {"partition": "gpu"}}, "unsupported"),
+        ({"sbatch": {"partition": "gpu"}}, "portable"),
+        ({"srun": {"partition": "gpu"}}, "portable"),
         ({"sbatch": {"gres": "gpu:8"}}, "unsupported"),
         ({"sbatch": {"gpus": "8"}}, "portable"),
         ({"sbatch": {"mem": "100G"}}, "portable"),
@@ -549,9 +550,16 @@ def test_malformed_distributions_are_invalid(value):
     refused("invalid", {"srun": {"distribution": value}}, distributed=True)
 
 
-@pytest.mark.parametrize("name", ["account", "partition"])
-def test_account_and_partition_refusals_name_no_nonexistent_parameter(name):
-    error = refused("unsupported", {"sbatch": {name: "x"}}, distributed=False)
+def test_account_refusal_names_no_nonexistent_parameter():
+    error = refused("unsupported", {"sbatch": {"account": "x"}}, distributed=False)
 
     assert "not selectable per call" in str(error)
-    assert f"{name}=" not in str(error)
+    assert "account=" not in str(error)
+
+
+def test_partition_has_one_spelling():
+    # #191: the partition is the portable `partition=` argument, never a second
+    # spelling inside slurm=, so there is one resolution path.
+    error = refused("portable", {"sbatch": {"partition": "16gpus"}}, distributed=False)
+
+    assert "partition=" in str(error)

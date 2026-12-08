@@ -27,6 +27,7 @@ import psycopg
 from psycopg import errors as pg_errors
 
 from .._logging import get_logger
+from ..config import check_call_partition
 from ._transaction import as_uuid, audit_context, transaction
 from .connection import Database
 from .platforms import Platform, PlatformError, PlatformStore
@@ -128,6 +129,8 @@ class ProjectAccountLink:
         modes (`tuple[str, ...]`): `A` and/or `B`, the identities it may be
             charged under for this Project.
         is_default (`bool`): The Project x Platform default.
+        partitions (`tuple[str, ...]`): Partitions besides the Platform's default
+            that calls charging this account may select (migration 0028), by name.
     """
 
     project_id: UUID
@@ -135,6 +138,7 @@ class ProjectAccountLink:
     account: SlurmAccount
     modes: tuple[str, ...]
     is_default: bool
+    partitions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -326,14 +330,34 @@ class SlurmAccountStore:
             "ORDER BY l.project_id, a.account_name",
             (project_ids, platform.id),
         ).fetchall()
+        partitions: dict[tuple[UUID, int], list[str]] = {}
+        if _has_partitions(cursor):
+            for r in cursor.execute(
+                "SELECT project_id, slurm_account_id, partition "
+                "FROM project_platform_account_partitions "
+                "WHERE project_id = ANY(%s) AND platform_id = %s "
+                "ORDER BY project_id, slurm_account_id, partition",
+                (project_ids, platform.id),
+            ).fetchall():
+                partitions.setdefault((r["project_id"], r["slurm_account_id"]), []).append(
+                    r["partition"]
+                )
         links: dict[UUID, list[ProjectAccountLink]] = {pid: [] for pid in project_ids}
         for row in rows:
             data = dict(row)
             pid = data.pop("link_project")
             modes = tuple(data.pop("link_modes"))
             is_default = data.pop("link_default")
+            account = _account(data)
             links[pid].append(
-                ProjectAccountLink(pid, platform.id, _account(data), modes, is_default)
+                ProjectAccountLink(
+                    pid,
+                    platform.id,
+                    account,
+                    modes,
+                    is_default,
+                    tuple(partitions.get((pid, account.id), ())),
+                )
             )
         native = {
             r["project_id"]: bool(r["allow_native_default"])
@@ -593,6 +617,94 @@ class SlurmAccountStore:
                     f"{account.account_name!r} is not linked to the Project on {found.slug!r}"
                 )
 
+    def allow_partition(
+        self,
+        project_id: UUID | str,
+        platform: UUID | str,
+        name: str,
+        partition: str,
+        *,
+        operator: str,
+        reason: str,
+    ) -> bool:
+        """
+        Lets calls of a Project that charge one of its linked accounts on a Platform
+        select a partition besides the Platform's default (`@nest.remote(partition=...)`).
+        The Controller also needs the partition listed in the Platform's
+        `<prefix>PARTITIONS`. Without both, the call is refused.
+
+        Returns:
+            `bool`: `False` when the account was already entitled to it.
+
+        Raises:
+            [`db.AccountLinkNotFoundError`]: If the account is not linked to the Project.
+            [`db.SlurmAccountNotFoundError`]: If the Platform has no such account.
+            `ValueError`: If `partition` is not a valid partition name.
+        """
+        pid = as_uuid(project_id, "project_id")
+        partition = check_call_partition(partition)
+        with transaction(self.database, None, "allow a Slurm partition") as cursor:
+            found = PlatformStore._find(cursor, platform, lock=True)
+            account = self._find(cursor, found, name)
+            link = cursor.execute(
+                "SELECT 1 FROM project_platform_accounts WHERE project_id = %s "
+                "AND platform_id = %s AND slurm_account_id = %s FOR KEY SHARE",
+                (pid, found.id, account.id),
+            ).fetchone()
+            if link is None:
+                raise AccountLinkNotFoundError(
+                    f"{account.account_name!r} is not linked to the Project on {found.slug!r}; "
+                    "link it first"
+                )
+            with audit_context(cursor, operator=operator, reason=reason):
+                row = cursor.execute(
+                    "INSERT INTO project_platform_account_partitions (project_id, platform_id, "
+                    "slurm_account_id, partition) VALUES (%s, %s, %s, %s) "
+                    "ON CONFLICT DO NOTHING RETURNING partition",
+                    (pid, found.id, account.id, partition),
+                ).fetchone()
+        logger.info(
+            "Slurm partition allowed project_id=%s platform_id=%s account_id=%s partition=%s "
+            "changed=%s",
+            pid,
+            found.id,
+            account.id,
+            partition,
+            row is not None,
+        )
+        return row is not None
+
+    def forbid_partition(
+        self,
+        project_id: UUID | str,
+        platform: UUID | str,
+        name: str,
+        partition: str,
+        *,
+        operator: str,
+        reason: str,
+    ) -> bool:
+        """
+        Stops calls charging the account from selecting `partition`. Attempts that
+        are already recorded keep it, and Slurm decides what happens to their jobs.
+
+        Returns:
+            `bool`: `False` when the account was not entitled to it.
+        """
+        pid = as_uuid(project_id, "project_id")
+        partition = check_call_partition(partition)
+        with transaction(self.database, None, "forbid a Slurm partition") as cursor:
+            found = PlatformStore._find(cursor, platform, lock=True)
+            account = self._find(cursor, found, name)
+            with audit_context(cursor, operator=operator, reason=reason):
+                row = cursor.execute(
+                    "DELETE FROM project_platform_account_partitions WHERE project_id = %s "
+                    "AND platform_id = %s AND slurm_account_id = %s AND partition = %s "
+                    "RETURNING partition",
+                    (pid, found.id, account.id, partition),
+                ).fetchone()
+        return row is not None
+
     def clear_project_default(
         self, project_id: UUID | str, platform: UUID | str, *, operator: str, reason: str
     ) -> bool:
@@ -655,3 +767,11 @@ class SlurmAccountStore:
             raise PlatformNotGrantedError(
                 f"The Project is not granted Platform {platform.slug!r}; grant it first"
             )
+
+
+def _has_partitions(cursor: psycopg.Cursor[dict[str, Any]]) -> bool:
+    """Whether the database has migration 0028's partition entitlements."""
+    row = cursor.execute(
+        "SELECT to_regclass('project_platform_account_partitions') IS NOT NULL AS present"
+    ).fetchone()
+    return bool(row and row["present"])

@@ -377,13 +377,14 @@ def submit_call(
         )
         logger.info(
             "Submitting detached execution address=%s key=%s gpu=%s cpu=%s nodes=%s time=%s "
-            "payload_bytes=%s",
+            "partition=%s payload_bytes=%s",
             config.address,
             key,
             resources.gpu,
             resources.cpu,
             resources.nodes,
             request.time or None,
+            request.partition or None,
             len(payload),
         )
         return _send_submission(config, request, key)

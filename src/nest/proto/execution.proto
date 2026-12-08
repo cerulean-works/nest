@@ -58,7 +58,8 @@ message CapabilitiesRequest {}
 message Capabilities {
     // Request features honored, such as "distributed" (ExecuteRequest.nodes,
     // through ExecuteDistributed and SubmitDistributed), "walltime"
-    // (ExecuteRequest.time) and "source" (ExecuteRequest.source). A feature
+    // (ExecuteRequest.time), "source" (ExecuteRequest.source) and "partition"
+    // (ExecuteRequest.partition). A feature
     // added later gets a new name; the SDK
     // refuses to send a field whose feature is missing.
     repeated string features = 1;
@@ -93,6 +94,20 @@ message ExecuteRequest {
     // applies its default, so the SDK sends it only to a Controller whose
     // GetCapabilities lists "walltime".
     string time = 7;
+
+    // Field 8 is left for the structured Slurm options of #166.
+
+    // The one Slurm partition (`sbatch --partition`) the call selects, such as
+    // "16gpus". Empty (unset) runs on the Platform's default partition, as before
+    // this field existed. The Controller admits it only through the Execution
+    // Registry, when it is the Platform's default or a partition the operator lists
+    // in <prefix>PARTITIONS that the Project's resolved Slurm account is entitled
+    // to, and when the call's shape and time limit fit it. Anything else is
+    // refused and never replaced with another partition. A service principal
+    // can't select one. A Controller older than this field would ignore it, so
+    // the SDK sends it only to a Controller whose GetCapabilities lists
+    // "partition".
+    string partition = 9;
 }
 
 message EnvironmentFiles {

@@ -47,19 +47,19 @@ can carry an unvetted value to the command line.
 Everything else is refused before anything is staged, with a stable reason code:
 
 - `portable`: options that duplicate a portable field (`gpus`, `mem`, `time`,
-  `nodes`, `cpus_per_task`, ...). Set the portable field instead, so one value has
-  one spelling.
+  `nodes`, `cpus_per_task`, `partition`, ...). Set the portable field instead, so
+  one value has one spelling. A partition is selected with
+  `@nest.remote(partition=...)` (see [Select a Slurm partition](./partitions)).
 - `managed`: options Nest owns: dependencies, requeue, paths (`chdir`, `output`),
   environment (`export`), the task layout (`ntasks`, `ntasks_per_node`) and
   `kill_on_bad_exit`.
 - `unsupported`: `sbatch.exclusive` changes the allocation beyond what admission
-  reserves and accounts for, so it is refused until it is. `sbatch.account` and
-  `sbatch.partition` are not selectable per call today: the Controller chooses the
-  account from the Project's grants and default on the Platform (see
-  [Map Slurm accounts to Projects](./slurm-accounts)) and runs managed calls on the
-  Platform's configured partition. Per-call account and partition selection is not
-  available. `srun.gpus_per_task` would
-  hide a node's other GPUs from each rank.
+  reserves and accounts for, so it is refused until it is. `sbatch.account` is
+  not selectable per call today: the Controller chooses the account from the
+  Project's grants and default on the Platform (see
+  [Map Slurm accounts to Projects](./slurm-accounts)). Per-call account selection
+  is not available. `srun.gpus_per_task` would hide a node's other GPUs from each
+  rank.
 - `unknown`, `duplicate` (the same option twice, in either spelling) and `invalid`
   (a raw flag such as `--cpu-bind`, a non-string or an out-of-vocabulary value).
 

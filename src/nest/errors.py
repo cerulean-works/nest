@@ -341,6 +341,10 @@ REQUEST_FEATURES = {
         "a Nest Controller from v0.1.0a5 or later, whose Platform runs worker protocol 3",
     ),
     "walltime": ("time=", "a Nest Controller from v0.1.0a5 or later"),
+    "partition": (
+        "partition=",
+        "a Nest Controller with per-call partition support and the Execution Registry",
+    ),
     "source": (
         "source=",
         "a Nest Controller from v0.1.0a5 or later, whose Platform runs worker protocol 4",
