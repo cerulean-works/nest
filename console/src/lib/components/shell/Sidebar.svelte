@@ -13,6 +13,7 @@
 	import UserPlusIcon from '@lucide/svelte/icons/user-plus';
 	import UsersIcon from '@lucide/svelte/icons/users';
 	import UsersRoundIcon from '@lucide/svelte/icons/users-round';
+	import WorkflowIcon from '@lucide/svelte/icons/workflow';
 	import XIcon from '@lucide/svelte/icons/x';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
@@ -66,7 +67,7 @@
 </script>
 
 <!-- The Project open in the list: its pages, one step in. Every member reads Usage limits;
-     Invitations and Activity are its managers' only, as the server allows. -->
+     Invitations, Activity and CI access are its managers' only, as the server allows. -->
 {#snippet children(id: string, role: string)}
 	<div class="ml-6 grid gap-px py-px" role="group" aria-label="Project pages">
 		<a
@@ -97,6 +98,13 @@
 				aria-current={current(route === '/projects/[id]/activity')}
 			>
 				<ActivityIcon /> Activity
+			</a>
+			<a
+				class={ITEM}
+				href={resolve('/projects/[id]/ci-access', { id })}
+				aria-current={current(!!route?.startsWith('/projects/[id]/ci-access'))}
+			>
+				<WorkflowIcon /> CI access
 			</a>
 		{/if}
 	</div>
@@ -243,6 +251,13 @@
 					aria-current={current(route === '/admin/limits')}
 				>
 					<GaugeIcon /> Usage limits
+				</a>
+				<a
+					class={ITEM}
+					href={resolve('/admin/ci-access')}
+					aria-current={current(route === '/admin/ci-access')}
+				>
+					<WorkflowIcon /> CI access
 				</a>
 			</div>
 		{/if}

@@ -59,6 +59,9 @@ class Action(StrEnum):
     """See the Project's usage limits, the Platform ceilings and its current use (F02c)."""
     LIMITS_UPDATE = "project.limits.update"
     """Set or clear the Project's own usage limits, up to the Platform ceilings (F02c)."""
+    CI_ACCESS_MANAGE = "project.ci_access.manage"
+    """See, request, withdraw and revoke the Project's CI access (G02e). A request
+    grants nothing: only a platform administrator's approval does."""
 
 
 READ_ACTIONS = frozenset(
@@ -205,6 +208,7 @@ def decide(
     | Choose the default among eligible Platforms | yes | yes | no | no |
     | See the Project's usage limits and current use | yes | yes | yes | yes |
     | Set or clear the Project's usage limits | yes | yes | no | no |
+    | See, request, withdraw and revoke CI access (browser only) | yes | yes | no | no |
     | Invite or add `admin`, `member`, `viewer` | yes | yes | no | no |
     | List, resend, revoke invitations and Invite Links | yes | yes | no | no |
     | Change a non-Owner's role among those | yes | yes | no | no |
@@ -245,6 +249,7 @@ def decide(
         Action.INVITATION_MANAGE,
         Action.PLATFORM_DEFAULT_SET,
         Action.LIMITS_UPDATE,
+        Action.CI_ACCESS_MANAGE,
     ):
         return ALLOW if role in managers else _deny("role")
     if action in (Action.PROJECT_DELETE, Action.PROJECT_TRANSFER):

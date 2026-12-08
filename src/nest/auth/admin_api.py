@@ -35,6 +35,9 @@ session, identity subject, host, port, host key or HPC credential is returned.
 | `GET` | `/api/admin/email/tests` | Recent test messages, newest first |
 | `POST` | `/api/admin/email/tests` | Queue the fixed test message: `{"recipient", "request_id"}` |
 | `GET` | `/api/admin/email/tests/<id>` | One test message's delivery state |
+| `GET` | `/api/admin/ci-access?status&limit` | CI access requests (G02e), pending by default |
+| `GET` | `/api/admin/ci-access/<id>` | One CI access request |
+| `POST` | `/api/admin/ci-access/<id>/approve`, `/reject`, `/revoke` | Decide or revoke it (see [`auth.ci_access_api`]) |
 
 Every Provider approval answer carries `policy`: the serving Controller's
 `source` (`database`, `environment` or `unknown`), its `provider`, and
@@ -108,6 +111,7 @@ from ..db.bootstrap import AuditEvent
 from ..db.limits import LIMIT_NAMES, PlatformCeiling, ProjectLimit, UsageTotals, max_value
 from ..db.platforms import Platform
 from ..db.projects import Project
+from .ci_access_api import ADMIN_CI_ROUTES, admin_ci_access_api
 
 if TYPE_CHECKING:
     from .web import _Handler
@@ -142,6 +146,7 @@ ADMIN_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("email",): ("GET",),
     ("email", "tests"): ("GET", "POST"),
     ("email", "tests", "{n}"): ("GET",),
+    **ADMIN_CI_ROUTES,
 }
 """Routes under `ADMIN_API_PATH` and their methods."""
 
@@ -465,7 +470,7 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
     parts = rest.split("/") if rest else []
     shape: list[str] = []
     for i, part in enumerate(parts):
-        if i == 1 and parts[0] in ("users", "projects"):
+        if i == 1 and parts[0] in ("users", "projects", "ci-access"):
             if _uuid_or_none(part) is None:
                 handler._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
                 return
@@ -486,6 +491,9 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
     route = tuple(shape)
     if route[0] == "email":
         _email_api(handler, method, route, parts, who, body)
+        return
+    if route[0] == "ci-access":
+        admin_ci_access_api(handler, method, route, parts, who, body)
         return
     limit = int(query("limit") or 50)
     if route == ("users",):

@@ -446,6 +446,7 @@ and a database upgraded release by release end with the same schema.
 | 0024 | `user_deletion` | **#139:** a final `deleted` User status with `deleted_at` (a tombstone; nothing is erased), refused from being undone; a deleted User gets no new membership, ownership or `org_admin`; `user.deleted` in the security audit log; additive |
 | 0025 | `project_usage_limits` | **F02c:** `project_usage_limits` (a Project's own limits, Project-wide or per Platform) and `platform_limit_ceilings`, each versioned for optimistic concurrency; a platform administrator's override is `locked` and only another override may change or clear it; with their changes in the security audit log (`project.limits.*`, `platform.limit_ceiling.*`); admission reads them. Additive: no limit is set by the upgrade, so admission is unchanged until someone sets one |
 | 0026 | `service_principal_executions` | **D10:** an Execution, its reservation and a cancellation request may name a service principal (`owner_service_principal_id`, `cancel_requested_by_service_principal_id`) instead of a User, with exactly one owner per Execution, owner-scoped idempotency, and a trigger that refuses a service attempt that is not `controller_owned` or whose `run.submit` grant is not in force. Additive: every existing row names a User and is unchanged, and nothing runs as a principal until `NEST_SERVICE_EXECUTION=enabled` |
+| 0027 | `ci_access_requests` | **G02e:** `ci_access_requests`, a Project's request for CI access (repository and its numeric IDs, one ref, one workflow file, events, capabilities, Platform) and its decision; its request fields can't change and it is never deleted; a trigger allows only `pending` → `approved`, `rejected`, `withdrawn` or `expired`, and `approved` → `revoked`; each change in the security audit log (`ci_access.*`). Additive: no row exists after the upgrade, and the request table grants nothing (see below) |
 
 D07 (0012) owns Platform identity: the Platform UUID and slug, its login nodes and
 its Project grants. D08 (0013) owns Slurm accounts, which reference D07's Platform,
@@ -453,6 +454,39 @@ and the Project×Platform account links, which reference D07's grant. Later
 migrations only reference these tables. Composite foreign keys keep every
 account link, job and execution attempt on its account's own Platform, and
 revoking a Project's grant removes its account links and default Platform.
+
+#### 0027: CI access requests (G02e)
+
+**Upgrade.** `nest-db upgrade` adds the `ci_access_requests` table, its triggers
+and its audit trigger. It changes no existing row, creates no service principal,
+trust policy or grant, and needs no downtime: the previous Controller never reads
+the table. The Console's *CI access* pages work once the new Controller runs, and
+requests can be made and approved only while both `NEST_WORKLOAD_OIDC_AUDIENCE`
+and `NEST_SERVICE_EXECUTION=enabled` are set. See
+[Approve CI access requests](ci-access-approval).
+
+A request never grants anything by itself. Authentication reads only the B09
+tables (`service_principals`, `workload_trust_policies`,
+`service_principal_grants`). Approval writes rows there in the same transaction
+that marks the request approved, as `nest-db service-principal` would.
+
+**Rollback.** As for any release, restore the backup taken before the upgrade
+and deploy the older version. If you keep the database and only run an older
+Controller, the table stays and is ignored: principals already approved through
+the Console keep working, because they are ordinary B09 rows, and can be managed
+and revoked with `nest-db service-principal`. To stop them all first, list them
+and revoke each one by the name the query lists:
+
+```sql
+SELECT r.id, r.project_id, r.repository, p.name AS principal
+FROM ci_access_requests r
+JOIN service_principals p ON p.id = r.service_principal_id
+WHERE r.status = 'approved' AND p.status = 'active';
+```
+
+```bash
+nest-db service-principal revoke PRINCIPAL --operator ops --reason "rollback"
+```
 
 `tests/test_migration_chain.py` pins the SHA-256 of every released migration and
 checks this order. It also upgrades a database populated at each release from
