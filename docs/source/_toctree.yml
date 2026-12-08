@@ -23,6 +23,8 @@ guide:
         title: Run functions on GPUs
       - local: multinode
         title: Run distributed functions on several nodes
+      - local: partitions
+        title: Select a Slurm partition
       - local: remote-errors
         title: Handle remote errors
       - local: detached-executions

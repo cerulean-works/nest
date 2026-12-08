@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .client import SourceSetting, execute_remote, source_setting
-from .config import check_call_memory, check_call_time
+from .config import check_call_memory, check_call_partition, check_call_time
 from .execution import Execution, submit_call
 
 
@@ -35,6 +35,10 @@ class Resources:
             (`sbatch --mem`), as a Slurm size such as `"32G"` or `"4096M"`. `None`
             uses the Platform's memory per GPU times the GPUs per node, or the worker
             script's default.
+        partition (`str | None`, *optional*): The one Slurm partition
+            (`sbatch --partition`) the call's worker job runs on. `None` uses the
+            Platform's default partition. The Controller decides whether the call
+            may use it.
     """
 
     gpu: int = 0
@@ -42,17 +46,20 @@ class Resources:
     nodes: int | None = None
     time: str | None = None
     memory: str | None = None
+    partition: str | None = None
 
     def __post_init__(self):
         """
-        Validates the resource counts, the time limit and the memory size.
+        Validates the resource counts, the time limit, the memory size and the
+        partition name.
 
         Raises:
-            `TypeError`: If a count is not an integer, or `time` or `memory` is not
-                a string.
+            `TypeError`: If a count is not an integer, or `time`, `memory` or
+                `partition` is not a string.
             `ValueError`: If a count is negative, `nodes` is less than one, `time`
-                is not a bounded, positive Slurm time, or `memory` is not a bounded,
-                positive Slurm memory size.
+                is not a bounded, positive Slurm time, `memory` is not a bounded,
+                positive Slurm memory size, or `partition` is not one Slurm
+                partition name.
         """
         for name in ("gpu", "cpu", "nodes"):
             value = getattr(self, name)
@@ -72,6 +79,10 @@ class Resources:
             if isinstance(self.memory, bool) or not isinstance(self.memory, str):
                 raise TypeError("memory must be a Slurm memory size string such as '32G'")
             check_call_memory(self.memory)
+        if self.partition is not None:
+            if not isinstance(self.partition, str):
+                raise TypeError("partition must be a Slurm partition name (a string)")
+            check_call_partition(self.partition)
 
 
 def slurm_time(value: str | timedelta) -> str:
@@ -286,6 +297,7 @@ def remote(
     nodes: int | None = None,
     time: str | timedelta | None = None,
     memory: str | None = None,
+    partition: str | None = None,
     project: str | Path | None = None,
     source: SourceSetting = None,
 ):
@@ -317,6 +329,14 @@ def remote(
             `MEMORY_PER_GPU` times the GPUs per node), and lets a distributed call run
             on a Platform without `MEMORY_PER_GPU`. Omit it to keep the Platform's
             memory, or the worker script's default where it sets none.
+        partition (`str`, *optional*): The Slurm partition each call's worker job
+            runs on, such as `"16gpus"`. Omit it to use the Platform's default
+            partition, as before. The Controller runs the call there only if the
+            operator lists the partition for the Platform and your Project's Slurm
+            account is entitled to it, and only if the call's `gpu`, `cpu`, `nodes`
+            and `time` fit it. Otherwise the call is refused and nothing runs. Nest
+            never picks another partition instead. Works with `.remote()` and
+            `.submit()`, and needs a Controller that supports it.
         project (`str | Path`, *optional*): Directory containing `pyproject.toml`
             and `uv.lock`. Remote calls send these dependency files to the
             Controller, which prepares the remote environment from them. It does
@@ -335,10 +355,11 @@ def remote(
         `Callable`: A decorator that wraps a function in [`remote.RemoteFunction`].
 
     Raises:
-        `TypeError`: If a count is not an integer, or `time` or `memory` has another
-            type.
-        `ValueError`: If a count is out of range, `time` is not a bounded, positive
-            Slurm time, or `memory` is not a bounded, positive Slurm memory size.
+        `TypeError`: If a count is not an integer, or `time`, `memory` or
+            `partition` has another type.
+        `ValueError`: If a count is out of range, `time` is not a bounded,
+            positive Slurm time, `memory` is not a bounded, positive Slurm memory
+            size, or `partition` is not one Slurm partition name.
 
     Example:
 
@@ -357,6 +378,7 @@ def remote(
         nodes=nodes,
         time=slurm_time(time) if time is not None else None,
         memory=memory,
+        partition=partition,
     )
 
     def decorator(func: Callable) -> RemoteFunction:

@@ -23,12 +23,15 @@ import grpc
 import pytest
 from fake_hpc import FakeHpc
 from test_admission_limits import LIMITS, _LimitsBase
+from test_call_partition import PARTITION_LIMITS, PLATFORM_SHAPE, _PartitionMixin
 from test_call_walltime import _captured_submission, _submission
 from test_controller import controller_at_free_port
 from test_detached import _Limited, payload
 from test_multinode import _SEND, stub_controller  # noqa: F401 (fixture)
 
 import nest
+from nest.admission import AdmissionRefusedError, SubmissionRequest
+from nest.authz import Principal
 from nest.backends.slurm import (
     WORKER_DEFAULT_MEMORY_MB,
     JobShapePolicy,
@@ -42,6 +45,7 @@ from nest.config import (
     MAX_CALL_MEMORY_MB,
     AdmissionLimits,
     ConfigError,
+    PartitionPolicy,
     call_memory_mb,
     check_call_memory,
     load_controller_config,
@@ -147,9 +151,10 @@ def test_submit_and_submit_with_key_carry_the_memory(monkeypatch):
 def test_field_eleven_carries_the_memory():
     descriptor = execution_pb2.DESCRIPTOR.message_types_by_name["ExecuteRequest"]
     assert descriptor.fields_by_name["memory"].number == 11
-    # 8 (#166 structured options), 9 (#191 partition) and 10 (#192 gpu_type) stay free.
+    # 9 is partition (#191); 8 (#166 structured options) and 10 (#192 gpu_type) stay free.
+    assert descriptor.fields_by_name["partition"].number == 9
     numbers = {f.number for f in descriptor.fields}
-    assert not numbers & {8, 9, 10}
+    assert not numbers & {8, 10}
 
 
 # Shape: precedence and the distributed precondition ----------------------------------
@@ -649,3 +654,95 @@ class DetachedMemoryTests(_Limited):
         self.assertEqual(conflict.code(), grpc.StatusCode.FAILED_PRECONDITION)
         self.assertIn("idempotency_conflict", conflict.details())
         self.assertEqual(len(self.sbatch_calls()), 1)
+
+
+# Memory with a selected partition (#198) -------------------------------------------
+
+MEMORY_PARTITIONS = (
+    # Its own memory per GPU, twice the Platform's 1024M.
+    PartitionPolicy(
+        "16gpus",
+        dataclasses.replace(PLATFORM_SHAPE, max_gpus=16, max_nodes=2, memory_per_gpu_mb=2048),
+        max_time="2:00:00",
+    ),
+    # No memory per GPU, though the Platform has one.
+    PartitionPolicy("nomem", dataclasses.replace(PLATFORM_SHAPE, memory_per_gpu_mb=None)),
+)
+
+
+class PartitionMemoryTests(_PartitionMixin, _LimitsBase):
+    """Memory per node follows the selected partition's shape, not the Platform's."""
+
+    limits = dataclasses.replace(PARTITION_LIMITS, memory_per_node_mb=64 * 1024)
+
+    def setUp(self):
+        super().setUp()
+        self.use_partitions(MEMORY_PARTITIONS)
+        self.entitle("proj", "16gpus")
+        self.entitle("proj", "nomem")
+        self.admission = self.limited_admission()
+        self.stub = self.serve(self.admission)
+
+    def call(self, partition="", memory="", gpu=0):
+        response = self.stub.Execute(
+            execution_pb2.ExecuteRequest(
+                payload=cloudpickle.dumps((lambda: 42, (), {})),
+                gpu=gpu,
+                partition=partition,
+                memory=memory,
+            ),
+            timeout=60,
+            metadata=self.metadata(),
+        )
+        return cloudpickle.loads(response.result)
+
+    def recorded_memory(self):
+        [attempt] = self.attempts()[-1:]
+        recorded = self.registry.get_attempt(attempt["id"])
+        assert recorded is not None
+        return recorded.options.get("memory")
+
+    def admit(self, request):
+        _, session_id = self.session(self.member)
+        user = Principal(self.member, "cli", frozenset({"jobs:run"}), session_id)
+        return self.admission.admit(user, self.project, request, execution_id=uuid.uuid4().hex)
+
+    def test_the_selected_partitions_memory_per_gpu_is_derived_and_recorded(self):
+        self.assertEqual(self.call(partition="16gpus", gpu=2), 42)
+        self.assertEqual(_mem(self.sbatch_calls()[-1]["flags"]), ["--mem=4096M"])  # 2 x 2048M
+        self.assertIsNone(self.recorded_memory())
+        self.assertEqual(self.call(partition="16gpus", gpu=2, memory="8G"), 42)
+        self.assertEqual(_mem(self.sbatch_calls()[-1]["flags"]), ["--mem=8192M"])
+        self.assertEqual(
+            self.recorded_memory(),
+            ResolvedOption.requested("8G", default="4096M", default_source="partition"),
+        )
+        # The Platform's own default partition keeps the Platform's memory per GPU.
+        self.assertEqual(self.call(gpu=2), 42)
+        self.assertEqual(_mem(self.sbatch_calls()[-1]["flags"]), ["--mem=2048M"])
+
+    def test_a_partition_without_memory_per_gpu_gets_the_bounded_worker_default(self):
+        self.assertEqual(self.call(partition="nomem"), 42)
+        self.assertEqual(
+            _mem(self.sbatch_calls()[-1]["flags"]), [f"--mem={WORKER_DEFAULT_MEMORY_MB}M"]
+        )
+        self.assertEqual(
+            self.recorded_memory(),
+            ResolvedOption.defaulted(f"{WORKER_DEFAULT_MEMORY_MB}M", "worker"),
+        )
+        limits = dataclasses.replace(self.limits, memory_per_node_mb=512)
+        self.stub = self.serve(self.limited_admission(limits=limits))
+        error = self.refused(lambda: self.call(partition="nomem"))
+        self.assertIn("limit_memory_per_node", error.details())
+        self.assertEqual(len(self.sbatch_calls()), 1)
+
+    def test_a_distributed_call_with_memory_fits_a_partition_without_memory_per_gpu(self):
+        # Admission is driven directly: no distributed worker protocol is needed.
+        admitted = self.admit(
+            SubmissionRequest("execution", gpu=1, nodes=2, partition="nomem", memory="16G")
+        )
+        self.assertEqual(admitted.partition, "nomem")
+        self.assertEqual(admitted.memory_mb, 16 * 1024)
+        with self.assertRaises(AdmissionRefusedError) as caught:
+            self.admit(SubmissionRequest("execution", gpu=1, nodes=2, partition="nomem"))
+        self.assertEqual(caught.exception.reason, "shape_memory_unset")

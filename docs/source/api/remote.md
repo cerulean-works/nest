@@ -108,15 +108,26 @@ def preprocess(path):
     return path
 ```
 
-`nest.remote.Resources(gpu=0, cpu=0, nodes=None, time=None, memory=None)` is a
-frozen dataclass with integer `gpu` and `cpu` fields, an optional integer `nodes`,
-an optional Slurm time string `time` and an optional Slurm memory size `memory`.
-It raises `TypeError` for non-integer counts or a `time` or `memory` that is not a
-string, and `ValueError` for negative counts, `nodes` below one, a `time` that is
-not a bounded, positive Slurm time (`0` and `UNLIMITED` included), or a `memory`
-that is not a bounded, positive Slurm size, so `@nest.remote(cpu=-1)`,
-`@nest.remote(time="UNLIMITED")` and `@nest.remote(memory="0")` fail when the
-decorator is created.
+`partition` selects the one Slurm partition each call's worker job runs on, such
+as `@nest.remote(gpu=16, partition="16gpus")`. Unset, calls run on the Platform's
+default partition. The Controller decides whether the call may use it: the
+partition must be the default or one the operator lists, and your Project's
+Slurm account must be entitled to it. The call's shape and time limit must also
+fit. Otherwise nothing runs, and no other partition is used instead. The SDK
+sends it only to a Controller whose `GetCapabilities` lists `partition`. See
+[Select a Slurm partition](../partitions).
+
+`nest.remote.Resources(gpu=0, cpu=0, nodes=None, time=None, memory=None,
+partition=None)` is a frozen dataclass with integer `gpu` and `cpu` fields, an
+optional integer `nodes`, an optional Slurm time string `time`, an optional Slurm
+memory size `memory` and an optional partition name `partition`. It raises
+`TypeError` for non-integer counts, or for a `time`, `memory` or `partition` that
+is not a string. It raises `ValueError` for negative counts, `nodes` below one, a
+`time` that is not a bounded, positive Slurm time (`0` and `UNLIMITED` included),
+a `memory` that is not a bounded, positive Slurm size, or a `partition` that is
+not one Slurm partition name. So `@nest.remote(cpu=-1)`,
+`@nest.remote(time="UNLIMITED")`, `@nest.remote(memory="0")` and
+`@nest.remote(partition="a,b")` fail when the decorator is created.
 Nest creates it from the decorator arguments; callers normally do not need to
 construct it directly.
 
