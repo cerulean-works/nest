@@ -393,6 +393,8 @@ def _projects(args) -> int:
             selection.LIST_TIMEOUT,
             auth_url=client.auth_url,
             hosted=client.profile == "hosted",
+            tls=client.tls,
+            submits=False,  # listing Projects submits nothing
         )
         print(f"nest: {error or exc}", file=sys.stderr)
         return 3 if isinstance(error, ConnectionError) else 1

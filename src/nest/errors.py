@@ -584,14 +584,22 @@ def _connection_phase(details: str | None) -> tuple[str | None, bool]:
     return None, False
 
 
-def connection_error(address: str, details: str | None, *, hosted_profile: bool) -> ConnectionError:
+def connection_error(
+    address: str,
+    details: str | None,
+    *,
+    hosted_profile: bool,
+    tls: bool,
+    submits: bool = True,
+) -> ConnectionError:
     """
     The `ConnectionError` for a Controller call that ended `UNAVAILABLE` without a
     Nest error kind, worded for the kind of connection.
 
     - The hosted path (the hosted profile, or a hosted deployment's public
-      gateway, which serves only verified TLS) names the endpoint and the
-      gateway checks, never VPN or Tailnet advice.
+      gateway reached over TLS) names the endpoint and the gateway checks, never
+      VPN or Tailnet advice. A gateway named without TLS says to turn TLS on,
+      since it serves only verified TLS.
     - A Tailnet, private or self-hosted address keeps the network hint, and names
       `NEST_CONTROLLER_ADDRESS`, where any address other than the default comes from.
     - The default local Controller says to start it.
@@ -605,6 +613,10 @@ def connection_error(address: str, details: str | None, *, hosted_profile: bool)
         address (`str`): The Controller address the call used.
         details (`str`, *optional*): The gRPC error's `details()`.
         hosted_profile (`bool`): Whether the call used `NEST_PROFILE=hosted`.
+        tls (`bool`): Whether the channel used TLS.
+        submits (`bool`): Whether the RPC can submit a Slurm job. A read-only call
+            (listing Projects, a status query) says it is safe to try again
+            instead of warning about a job that may still be running.
     """
     from .config import DEFAULT_CONTROLLER_ADDRESS, _same_address, hosted_deployment
 
@@ -621,6 +633,8 @@ def connection_error(address: str, details: str | None, *, hosted_profile: bool)
         job = (
             "gRPC reports no connection was established, so this call did not reach the Controller."
         )
+    elif not submits:
+        job = "This call only reads from the Controller, so it is safe to try again."
     else:
         job = (
             "If the call had already been sent, the Controller may have submitted a Slurm job "
@@ -628,7 +642,22 @@ def connection_error(address: str, details: str | None, *, hosted_profile: bool)
             "resends a call. Note the time and check with your operator before calling again."
         )
 
-    if hosted_profile or gateway:
+    if gateway and not tls and not hosted_profile:
+        # A hosted gateway named without TLS: never claim verified TLS for it.
+        assert deployment is not None
+        network = (
+            f"  - NEST_CONTROLLER_TLS=true: {address} is the {deployment.name} deployment's "
+            "public gateway, which serves only verified TLS."
+        )
+    elif deployment is not None:
+        network = (
+            f"  - Your machine is on the {deployment.name} deployment's Tailnet: "
+            f"{address} is its private name."
+        )
+    else:
+        network = "  - Your network can reach it, for example through a VPN or Tailnet."
+
+    if hosted_profile or (gateway and tls):
         name = f"Cerulean-hosted Nest ({deployment.name})" if deployment else "Cerulean-hosted Nest"
         lines = [
             f"Cannot connect to {name} at {address} over verified TLS{how} (UNAVAILABLE: {cause}).",
@@ -661,12 +690,7 @@ def connection_error(address: str, details: str | None, *, hosted_profile: bool)
             job,
             "Check:",
             "  - NEST_CONTROLLER_ADDRESS names the Controller you mean.",
-            (
-                f"  - Your machine is on the {deployment.name} deployment's Tailnet: "
-                f"{address} is its private name."
-                if deployment is not None
-                else "  - Your network can reach it, for example through a VPN or Tailnet."
-            ),
+            network,
             "  - NEST_CONTROLLER_TLS matches the Controller's TLS setting.",
             "  - The Controller is running.",
         ]

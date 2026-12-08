@@ -55,9 +55,15 @@ class FakeCall(grpc.RpcError):
         return ()
 
 
-def unavailable(address, details=SOCKET_CLOSED, *, hosted=False):
+def unavailable(address, details=SOCKET_CLOSED, *, hosted=False, tls=None, submits=True):
     error = _controller_error(
-        FakeCall(grpc.StatusCode.UNAVAILABLE, details), address, 900, hosted=hosted
+        FakeCall(grpc.StatusCode.UNAVAILABLE, details),
+        address,
+        900,
+        hosted=hosted,
+        # The hosted profile and the hosted gateways are TLS unless a test says otherwise.
+        tls=(hosted or address.endswith(":443")) if tls is None else tls,
+        submits=submits,
     )
     assert type(error) is ConnectionError  # the public type is unchanged
     return str(error)
@@ -107,6 +113,30 @@ def test_tailnet_name_keeps_the_network_hint(address):
     assert "Tailnet" in message
     assert "verify-public-grpc" not in message
     assert "verified TLS" not in message
+
+
+def test_a_hosted_gateway_without_tls_never_claims_verified_tls():
+    # load_client_config accepts Main's gateway in plaintext when no hosted session
+    # is bound (NEST_CONTROLLER_TLS=false), so the message must not claim TLS.
+    message = unavailable(MAIN_GRPC_ADDRESS, MID_CALL, tls=False)
+    first = message.splitlines()[0]
+    assert first.startswith(
+        f"Cannot connect to the Nest Controller at {MAIN_GRPC_ADDRESS} (NEST_CONTROLLER_ADDRESS)"
+    )
+    assert "NEST_CONTROLLER_TLS=true" in message
+    assert "serves only verified TLS" in message
+    for wrong in ("over verified TLS", "never falls back", "VPN", "Tailnet"):
+        assert wrong not in message
+
+
+def test_a_read_only_call_says_it_is_safe_to_try_again():
+    for address, hosted in ((HOSTED_GRPC_ADDRESS, True), ("nest.lab.example.org:50051", False)):
+        message = unavailable(address, MID_CALL, hosted=hosted, submits=False)
+        assert "only reads from the Controller, so it is safe to try again" in message
+        assert "Slurm job" not in message
+    # Never-sent evidence still wins: it is the more specific statement.
+    message = unavailable(HOSTED_GRPC_ADDRESS, SOCKET_CLOSED, hosted=True, submits=False)
+    assert "did not reach the Controller" in message
 
 
 def test_custom_controller_names_the_setting_and_keeps_the_network_hint():
@@ -218,7 +248,9 @@ def test_a_canary_token_never_appears_in_the_message(leak):
         ("nest.lab.example.org:50051", False),
         (DEFAULT_CONTROLLER_ADDRESS, False),
     ):
-        message = str(connection_error(address, f"{SOCKET_CLOSED} {leak}", hosted_profile=hosted))
+        message = str(
+            connection_error(address, f"{SOCKET_CLOSED} {leak}", hosted_profile=hosted, tls=hosted)
+        )
         assert "CANARY" not in message
         assert JWT_CANARY not in message
         assert "[redacted]" in message

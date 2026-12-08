@@ -94,6 +94,8 @@ def _controller_error(
     *,
     auth_url: str | None = None,
     hosted: bool = False,
+    tls: bool = False,
+    submits: bool = True,
 ) -> Exception | None:
     """
     Converts a Controller RPC error into a typed Nest exception when possible.
@@ -105,6 +107,9 @@ def _controller_error(
         auth_url (`str`, *optional*): The sign-in origin whose session was used,
             used in messages.
         hosted (`bool`): Whether `address` is the hosted profile's gateway.
+        tls (`bool`): Whether the channel used TLS, used in messages.
+        submits (`bool`): Whether the RPC can submit a Slurm job; a read-only one
+            says it is safe to try again after a lost connection.
 
     Returns:
         `Exception | None`: The exception to raise, or `None` to re-raise `exc`.
@@ -150,7 +155,9 @@ def _controller_error(
         )
 
     if status == grpc.StatusCode.UNAVAILABLE:
-        return connection_error(address, call.details(), hosted_profile=hosted)
+        return connection_error(
+            address, call.details(), hosted_profile=hosted, tls=tls, submits=submits
+        )
 
     return None
 
@@ -245,6 +252,8 @@ def session_metadata(
                     config.rpc_timeout,
                     auth_url=config.auth_url,
                     hosted=config.profile == "hosted",
+                    tls=config.tls,
+                    submits=False,  # listing Projects submits nothing
                 )
                 if error is None:
                     raise
@@ -564,7 +573,12 @@ def execute_remote(
                 address, ("distributed",), "it answered ExecuteDistributed with UNIMPLEMENTED"
             ) from exc
         error = _controller_error(
-            exc, address, timeout, auth_url=config.auth_url, hosted=config.profile == "hosted"
+            exc,
+            address,
+            timeout,
+            auth_url=config.auth_url,
+            hosted=config.profile == "hosted",
+            tls=config.tls,
         )
         if error is None:
             raise
