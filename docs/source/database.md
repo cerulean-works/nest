@@ -460,7 +460,7 @@ migrations only reference these tables. Composite foreign keys keep every
 account link, job and execution attempt on its account's own Platform, and
 revoking a Project's grant removes its account links and default Platform.
 
-#### 0027: CI access requests (G02e)
+#### 0027: CI access requests
 
 **Upgrade.** `nest-db upgrade` adds the `ci_access_requests` table, its triggers
 and its audit trigger. It changes no existing row, creates no service principal,
@@ -471,7 +471,7 @@ start again, so deploy the new version right after the upgrade. The Console's
 and `NEST_SERVICE_EXECUTION=enabled` are set. See
 [Approve CI access requests](ci-access-approval).
 
-A request never grants anything by itself. Authentication reads only the B09
+A request never grants anything by itself. Authentication reads only the service principal
 tables (`service_principals`, `workload_trust_policies`,
 `service_principal_grants`). Approval writes rows there in the same transaction
 that marks the request approved, as `nest-db service-principal` would.
