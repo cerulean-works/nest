@@ -259,6 +259,28 @@ class GatewayConfigurationTests(unittest.TestCase):
         self.assertIn("getent is missing", result.stderr)
         self.assertNotIn("ENVOY-STARTED", result.stdout)
 
+    def test_env_examples_keep_the_edge_proxy_pinned(self):
+        """Review of #182: following the edge proxy by name changes the trust boundary
+        and is an opt-in after the maintainers' sign-off, so every example a deployment
+        is built from still pins NEST_GRPC_EDGE_PROXY (uncommented) and leaves the name
+        commented out."""
+        examples = (
+            GATEWAY.parent / "environments" / "main.env.example",
+            GATEWAY.parent / "environments" / "release.env.example",
+            GATEWAY / "staging.env.example",
+        )
+        for example in examples:
+            with self.subTest(example.name):
+                lines = example.read_text().splitlines()
+                pins = [line for line in lines if line.startswith("NEST_GRPC_EDGE_PROXY=")]
+                self.assertEqual(len(pins), 1, pins)
+                self.assertRegex(pins[0], r"^NEST_GRPC_EDGE_PROXY='<traefik address[^>]*>/32'$")
+                self.assertFalse(
+                    [line for line in lines if line.startswith("NEST_GRPC_EDGE_PROXY_NAME=")]
+                )
+                self.assertIn("# NEST_GRPC_EDGE_PROXY_NAME='dokploy-traefik'", lines)
+                self.assertIn("Opt-in, only after the maintainers sign off", example.read_text())
+
     def test_localhost_is_accepted_for_local_tests(self):
         text = self.rendered(NEST_GRPC_PUBLIC_HOST="localhost")
         self.assertIn('server_names: ["localhost"]', text)
@@ -354,6 +376,11 @@ class GatewayConfigurationTests(unittest.TestCase):
             with self.subTest(address=address):
                 result = self.follow({"dokploy-traefik": address})
                 self.assertEqual(result.returncode, 0, result.stderr)
+        # An off-link answer beside the on-link one does not make the name ambiguous.
+        result = self.follow({"dokploy-traefik": "203.0.113.5 10.0.1.19"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rbac = (self.out / "run" / "edge" / "edge-rbac.yaml").read_text()
+        self.assertIn('address_prefix: "10.0.1.19", prefix_len: 32', rbac)
         # No routing table to check against: refused, never assumed on-link.
         result = self.follow(
             {"dokploy-traefik": "10.0.1.19"}, NEST_GRPC_PROC_NET=str(self.out / "nothing")
@@ -377,6 +404,9 @@ class GatewayConfigurationTests(unittest.TestCase):
             "off-link IPv6": ("fd00:2::19", "not on any network this gateway joins"),
             "past a /62": ("fd00:3:0:4::1", "not on any network this gateway joins"),
             "IPv6 behind a router": ("fd00:9::5", "not on any network this gateway joins"),
+            # Off-link answers are dropped before counting: never "ambiguous" (which
+            # would latch a refusal at runtime), only unresolved.
+            "two off-link": ("203.0.113.5 203.0.113.6", "not on any network this gateway joins"),
         }
         for label, (addresses, message) in cases.items():
             with self.subTest(label):
@@ -1357,6 +1387,8 @@ class EdgeProxyFollowTests(unittest.TestCase):
             stdout=handle,
             stderr=subprocess.STDOUT,
         )
+        self.gateway = gateway
+        self.stubs = stubs
         self.addCleanup(gateway.wait, 30)
         self.addCleanup(gateway.terminate)
         deadline = time.monotonic() + 30
@@ -1566,6 +1598,43 @@ class EdgeProxyFollowTests(unittest.TestCase):
             "and connections already open carry no new request",
             log,
         )
+
+    def assert_envoy_stopped(self, channel: grpc.Channel) -> None:
+        """The refusal could not be verified, so the watcher stopped Envoy: the gateway
+        process ends, the channel admitted before carries no call, and the state says
+        why without claiming that Envoy admits no one."""
+        try:
+            self.gateway.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            self.fail(f"Envoy was not stopped: {self.log.read_text()[-4000:]}")
+        self.assertNotEqual(self.call(channel), grpc.StatusCode.UNIMPLEMENTED)
+        state = self.state()
+        self.assertEqual(state.get("status"), "refused", state)
+        self.assertEqual(state.get("peer"), f"{self.OLD}/32", state)
+        self.assertIn("Envoy did not confirm the refusal and was stopped", state.get("reason", ""))
+        self.assertIn(f"could not confirm that Envoy refuses {self.OLD}/32", self.log.read_text())
+
+    def test_a_refusal_that_cannot_be_written_stops_envoy(self):
+        """Review of #182: publishing the refusal fails (the gate's directory is gone and
+        a file is in its place, which even root cannot rename into)."""
+        admitted = self.channel(self.OLD)
+        self.assertEqual(self.call(admitted), grpc.StatusCode.UNIMPLEMENTED)
+        gate_dir = self.run_dir / "gate"
+        shutil.rmtree(gate_dir)
+        gate_dir.write_text("not a directory\n")
+        self.answer.write_text(f"{self.OLD} {self.OTHER}")
+        self.assert_envoy_stopped(admitted)
+
+    def test_a_refusal_envoy_does_not_acknowledge_stops_envoy(self):
+        """Review of #182: the files are written but Envoy's acknowledgement cannot be
+        read (the watcher's admin requests fail), so the refusal is unverified."""
+        admitted = self.channel(self.OLD)
+        self.assertEqual(self.call(admitted), grpc.StatusCode.UNIMPLEMENTED)
+        failing = self.stubs / "bash"  # admin_get runs bash from PATH; the stubs come first
+        failing.write_text("#!/bin/sh\nexit 1\n")
+        failing.chmod(0o755)
+        self.answer.write_text(f"{self.OLD} {self.OTHER}")
+        self.assert_envoy_stopped(admitted)
 
     def test_a_second_claimant_beside_traefik_is_never_followed(self):
         """A second holder appears while Traefik runs (the name is ambiguous), then

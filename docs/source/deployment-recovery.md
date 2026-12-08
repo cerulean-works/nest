@@ -119,11 +119,12 @@ the Tailnet path kept working. `gateway-runtime` now reports it as
   address as a /32 (from `docker inspect dokploy-traefik --format '{{(index
   .NetworkSettings.Networks "dokploy-network").IPAddress}}'`) and recreate the
   gateway. Never widen it to the edge network's /24.
-- **Lasting fix**: leave `NEST_GRPC_EDGE_PROXY` unset so the gateway
-  [follows the edge proxy by name](public-grpc-gateway#follow-the-edge-proxy); a
+- **Lasting fix, opt-in**: once the maintainers have signed off on the trust
+  assumption on that page, remove `NEST_GRPC_EDGE_PROXY` so the gateway
+  [follows the edge proxy by name](public-grpc-gateway#follow-the-edge-proxy). A
   recreated Traefik is then followed within `NEST_GRPC_EDGE_PROXY_REFRESH` seconds,
-  without a redeploy. This trusts the name rather than an address. It needs the
-  maintainers' sign-off on that page's trust assumption first.
+  without a redeploy. This trusts the name rather than an address. Until the
+  sign-off, keep the pin, as the env examples do.
 - **A following gateway refuses everyone**: `--health` says `edge proxy refused`,
   and `edge_proxy_runtime` reports `Envoy admits no peer` with the watcher state
   `refused: dokploy-traefik resolves to 2 addresses`. Another container claims the

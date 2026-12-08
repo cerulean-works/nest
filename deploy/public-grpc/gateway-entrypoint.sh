@@ -204,10 +204,25 @@ on_link() {
     ' "$proc/ipv6_route"
 }
 
+# The host prefix length of the address $1 (32, or 128 for IPv6), or fails for
+# anything that is not one IPv4 or IPv6 host address.
+host_prefix() {
+    if ipv4_int "$1" >/dev/null && [ "$1" != 0.0.0.0 ]; then
+        echo 32
+    elif echo "$1" | grep -Eqx '[0-9A-Fa-f:]{2,39}' && echo "$1" | grep -q ':' \
+        && ! echo "$1" | grep -Eqx ':+'; then
+        echo 128
+    else
+        return 1
+    fi
+}
+
 # Sets edge_address and edge_prefix to the one address NEST_GRPC_EDGE_PROXY_NAME
-# resolves to, as a host prefix (/32 or /128), or edge_problem and returns 1. Zero
-# addresses, several (edge_ambiguous is then set), anything but one IPv4 or IPv6
-# host address, or one that is not on a network this container joins is a problem.
+# resolves to, as a host prefix (/32 or /128), or edge_problem and returns 1. An
+# answer that is not a host address is a problem; answers off this container's
+# networks are dropped before counting (only containers on them can hold the name,
+# so they never make it ambiguous). Then zero addresses, or several (edge_ambiguous
+# is then set), is a problem.
 resolve_edge() {
     edge_problem=
     edge_ambiguous=
@@ -216,31 +231,35 @@ resolve_edge() {
         return 1
     fi
     found=$(getent ahosts "$edge_name" 2>/dev/null | awk '{print $1}' | sort -u) || found=
-    count=$(echo "$found" | grep -c . || true)
-    if [ "$count" -eq 0 ]; then
+    if [ -z "$found" ]; then
         edge_problem="$edge_name does not resolve"
         return 1
     fi
-    if [ "$count" -ne 1 ]; then
-        edge_problem="$edge_name resolves to $count addresses ($(echo $found)), so the edge proxy is ambiguous"
+    linked=
+    off_link=
+    for address in $found; do
+        if ! host_prefix "$address" >/dev/null; then
+            edge_problem="$edge_name resolves to '$address', which is not one host address"
+            return 1
+        fi
+        if on_link "$address"; then
+            linked="$linked $address"
+        else
+            off_link="$off_link $address"
+        fi
+    done
+    set -- $linked
+    if [ "$#" -eq 0 ]; then
+        edge_problem="$edge_name resolves to$off_link, which is not on any network this gateway joins"
+        return 1
+    fi
+    if [ "$#" -ne 1 ]; then
+        edge_problem="$edge_name resolves to $# addresses ($*), so the edge proxy is ambiguous"
         edge_ambiguous=1
         return 1
     fi
-    if ipv4_int "$found" >/dev/null && [ "$found" != 0.0.0.0 ]; then
-        prefix=32
-    elif echo "$found" | grep -Eqx '[0-9A-Fa-f:]{2,39}' && echo "$found" | grep -q ':' \
-        && ! echo "$found" | grep -Eqx ':+'; then
-        prefix=128
-    else
-        edge_problem="$edge_name resolves to '$found', which is not one host address"
-        return 1
-    fi
-    if ! on_link "$found"; then
-        edge_problem="$edge_name resolves to $found, which is not on any network this gateway joins"
-        return 1
-    fi
-    edge_address=$found
-    edge_prefix=$prefix
+    edge_address=$1
+    edge_prefix=$(host_prefix "$1")
 }
 
 if [ -n "$edge" ]; then
@@ -437,20 +456,28 @@ report() {
 # admit no edge proxy, and the watcher stops following the name for good (until
 # the gateway is recreated, once an operator has removed the other claimant).
 # The network RBAC refuses new connections; the edge gate refuses every further
-# request on the connections already open. Retried every pass until Envoy confirms
-# both.
+# request on the connections already open. Both files are written and Envoy must
+# confirm both within wait_applied's bound (15 s each). If either write fails or
+# Envoy does not confirm, the refusal cannot be verified, so Envoy is stopped: its
+# connections close and nothing it admitted is served any longer (the container
+# then restarts, and refuses to start while the name is still ambiguous). The state
+# says Envoy admits no edge proxy only once it confirmed that.
 refuse() {
     if [ -z "$refused" ]; then
-        refused="$1; Envoy admits no edge proxy and the gateway no longer follows $edge_name: remove the other holder of the name, then recreate the gateway"
+        refused="$1; the gateway no longer follows $edge_name: remove the other holder of the name, then recreate the gateway"
         log "$1: switching Envoy from $current to admit no edge proxy, and no longer following $edge_name until the gateway is recreated"
     fi
     if [ "$current" != none ]; then
-        [ "$gated" = refused ] || { write_gate refused && gated=refused; }
-        [ "$written" = none ] || { write_rbac none && written=none; }
-        if [ "$gated" = refused ] && [ "$written" = none ] \
+        write_state refused "$current" "$refused"
+        if write_gate refused && write_rbac none \
             && wait_applied refused http_filter.edge_gate && wait_applied none; then
             log "Envoy admits no edge proxy: new connections from $current are refused, and connections already open carry no new request"
             current=none
+        else
+            log "could not confirm that Envoy refuses $current (writing $gate and $rbac, or Envoy's acknowledgement, failed): stopping Envoy so nothing it admitted is served"
+            write_state refused "$current" "$refused; Envoy did not confirm the refusal and was stopped"
+            kill -TERM "$parent" 2>/dev/null
+            exit 1
         fi
     fi
     write_state refused "$current" "$refused"
@@ -468,7 +495,6 @@ watch_edge() {
     current=$written
     reported=
     refused=
-    gated=pass
     if wait_applied "$written"; then
         log "edge proxy $edge_name is $written; Envoy enforces it"
         write_state ok "$current" ""
