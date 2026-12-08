@@ -27,6 +27,10 @@ preflight
     Traefik passthrough file matches the installed Traefik. It never creates, changes
     or deletes anything.
 
+    CI Executions (D10): `service_execution` fails when `NEST_SERVICE_EXECUTION` is
+    `enabled` without `NEST_WORKLOAD_OIDC_AUDIENCE`, or is neither `enabled` nor
+    `disabled`, because the Controller would refuse to start.
+
     Several deployments on one host (#118): it also compares this deployment with
     every other Nest deployment there, running or stopped. One Compose project name
     must not come from two checkouts. With `public-grpc`, `NEST_GRPC_EDGE_ALIAS`
@@ -193,6 +197,9 @@ SETTINGS = (
     *HPC_SETTINGS,
     # Database TLS (#127): only whether each is set is used, never a value.
     *DATABASE_TLS_SETTINGS,
+    # CI Executions (D10): the mode, and only whether the audience is set.
+    "NEST_SERVICE_EXECUTION",
+    "NEST_WORKLOAD_OIDC_AUDIENCE",
 )
 
 Runner = Callable[[Sequence[str]], "Result"]
@@ -1124,6 +1131,36 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
     return Check("database_tls", "PASS", f"verify-full with a configured CA to the {where}")
 
 
+def service_execution_check(values: dict[str, str]) -> Check:
+    """CI Executions by granted service principals (D10, docs/source/github-actions.md).
+    `NEST_SERVICE_EXECUTION=enabled` needs `NEST_WORKLOAD_OIDC_AUDIENCE`: without it
+    the Controller refuses to start. Reports only whether the audience is set."""
+    mode = values.get("NEST_SERVICE_EXECUTION", "").strip()
+    audience = values.get("NEST_WORKLOAD_OIDC_AUDIENCE", "").strip()
+    if mode not in ("", "disabled", "enabled"):
+        return Check(
+            "service_execution",
+            "FAIL",
+            f"NEST_SERVICE_EXECUTION must be enabled or disabled, got {mode!r}; the Controller "
+            "would refuse to start",
+        )
+    if mode != "enabled":
+        exchange = "workload exchange on (audience set)" if audience else "exchange off"
+        return Check("service_execution", "SKIP", f"disabled; {exchange}")
+    if not audience:
+        return Check(
+            "service_execution",
+            "FAIL",
+            "NEST_SERVICE_EXECUTION=enabled needs NEST_WORKLOAD_OIDC_AUDIENCE; the Controller "
+            "would refuse to start. Set the audience, or set NEST_SERVICE_EXECUTION=disabled",
+        )
+    return Check(
+        "service_execution",
+        "PASS",
+        "enabled with an audience: granted service principals may run Executions",
+    )
+
+
 def controller_image_checks(values, project, docker, others, verdict, projects) -> list[Check]:
     """The Controller and migrate image of this deployment is its revision. Both
     services build `NEST_CONTROLLER_IMAGE` from the deployment's own checkout, but an
@@ -1713,6 +1750,7 @@ def preflight(args, docker: Docker, environ: dict[str, str]) -> int:
         )
     checks += check_isolation(values, args.project, docker, networks, public_grpc, args.env_file)
     checks.append(database_tls_check(values, profiles))
+    checks.append(service_execution_check(values))
     checks += check_routes(values, args.traefik_dynamic_dir, public_grpc)
     if public_grpc:
         change = check_route_change(

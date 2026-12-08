@@ -3287,15 +3287,17 @@ def _workload(
     required rather than silently leaving the exchange off.
     """
     audience = reader.get("NEST_WORKLOAD_OIDC_AUDIENCE")
-    if audience is None:
-        if reader.get("NEST_WORKLOAD_TOKEN_TTL"):
-            reader.fail("NEST_WORKLOAD_TOKEN_TTL needs NEST_WORKLOAD_OIDC_AUDIENCE")
-        if reader.get("NEST_SERVICE_EXECUTION"):
-            reader.fail("NEST_SERVICE_EXECUTION needs NEST_WORKLOAD_OIDC_AUDIENCE")
-        return None
+    # Validated either way: the Compose files forward `disabled` by default, and
+    # that (the rollback value) needs no audience; `enabled` does.
     service_execution = (
         reader.choice("NEST_SERVICE_EXECUTION", SERVICE_EXECUTION_MODES, "disabled") == "enabled"
     )
+    if audience is None:
+        if reader.get("NEST_WORKLOAD_TOKEN_TTL"):
+            reader.fail("NEST_WORKLOAD_TOKEN_TTL needs NEST_WORKLOAD_OIDC_AUDIENCE")
+        if service_execution:
+            reader.fail("NEST_SERVICE_EXECUTION=enabled needs NEST_WORKLOAD_OIDC_AUDIENCE")
+        return None
     before = len(reader.problems)
     if not re.fullmatch(r"[\x21-\x7e]{1,255}", audience):
         reader.fail("NEST_WORKLOAD_OIDC_AUDIENCE must be 1 to 255 printable ASCII characters")
