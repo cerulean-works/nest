@@ -100,10 +100,6 @@ WORKER_DEFAULT_GPUS = 1
 """GPUs per node `scripts/worker.sbatch` requests when the Controller passes none."""
 WORKER_DEFAULT_CPUS = 1
 """CPUs per task `scripts/worker.sbatch` requests when the Controller passes none."""
-ENVIRONMENT_BUILD_GPUS = 1
-"""GPUs per node `scripts/environment-smoke.sbatch` (the environment build) requests."""
-ENVIRONMENT_BUILD_CPUS = 12
-"""CPUs per task the environment build requests."""
 ENVIRONMENT_BUILD_TIME = "00:10:00"
 """Time limit of the environment build."""
 
@@ -498,6 +494,25 @@ def environment_id(pyproject_toml: bytes, uv_lock: bytes) -> str:
         hasher.update(len(content).to_bytes(8, "big"))
         hasher.update(content)
     return hasher.hexdigest()
+
+
+def environment_build_allocation(
+    policy: JobShapePolicy, gpu: int = 0, cpu: int = 0, partition: str | None = None
+) -> tuple[int, int, str | None]:
+    """
+    The GPUs per node, CPUs per task and partition of an environment build job.
+
+    `gpu` and `cpu` are explicit overrides; `0` takes the Platform's
+    `ENV_BUILD_GPUS` (default `0`: no GPU flag, so the job holds no GPU) and
+    `ENV_BUILD_CPUS` (default 4). The Platform's `ENV_BUILD_PARTITION`, when set,
+    replaces `partition` (the call's); otherwise `partition` is kept. Admission
+    reserves exactly this allocation.
+    """
+    return (
+        gpu or policy.env_build_gpus,
+        cpu or policy.env_build_cpus,
+        policy.env_build_partition or partition,
+    )
 
 
 def worker_allocation(gpu: int, cpu: int) -> tuple[int, int]:
@@ -2086,20 +2101,26 @@ class SlurmBackend:
         """
         Submits the environment build script for a staged environment directory.
 
-        By default, the build uses the resource counts and time limit in
+        The build asks for the Platform's environment-build allocation
+        ([`config.JobShapePolicy`] `env_build_*`): by default no GPU flag and
+        `--cpus-per-task=4`, on the call's partition. The time limit stays the one in
         `scripts/environment-smoke.sbatch`.
 
         Args:
             env_dir (`str`): Directory under `worker_workdir/environments` whose name
                 is a 64-character lowercase hexadecimal environment ID.
             gpu (`int`, *optional*, defaults to `0`): GPUs per node for the build.
-                `0` keeps the script's value.
+                `0` uses the Platform's `ENV_BUILD_GPUS`; with that also `0`, no GPU
+                flag is passed and the job holds no GPU.
             cpu (`int`, *optional*, defaults to `0`): CPUs per task passed to
-                [`backends.slurm.SlurmBackend.submit`]; `0` keeps the script's value.
+                [`backends.slurm.SlurmBackend.submit`]; `0` uses the Platform's
+                `ENV_BUILD_CPUS`.
             account, partition (`str`, *optional*): The Slurm account and partition
                 to charge. The registry-backed Controller passes the ones it
                 authorized for the execution, so the build is never charged to the
                 Platform Profile's default account instead. Unset uses the defaults.
+                The Platform's `ENV_BUILD_PARTITION`, when the operator sets it,
+                takes the place of `partition`; the account is never changed.
 
         Returns:
             `int`: Environment build job ID. Does not wait for completion.
@@ -2123,6 +2144,10 @@ class SlurmBackend:
         if Path(env_dir) != expected_dir:
             raise ValueError("Invalid environment directory")
 
+        if gpu < 0 or cpu < 0:
+            raise ValueError("Resource counts cannot be negative")
+
+        gpu, cpu, partition = environment_build_allocation(self.config.shape, gpu, cpu, partition)
         return self.submit(
             workdir=self.config.worker_workdir,
             script="project/scripts/environment-smoke.sbatch",
@@ -2256,9 +2281,9 @@ class SlurmBackend:
         Args:
             project_dir (`str`): Local directory containing `pyproject.toml` and `uv.lock`.
             gpu (`int`, *optional*, defaults to `0`): GPUs per node for a required
-                build job. `0` keeps the script's value.
+                build job. `0` uses the Platform's `ENV_BUILD_GPUS`.
             cpu (`int`, *optional*, defaults to `0`): CPUs per task for a required
-                build job; `0` keeps the script's value.
+                build job; `0` uses the Platform's `ENV_BUILD_CPUS`.
 
         Returns:
             `str`: Remote environment directory after its runtime is ready.
@@ -2302,9 +2327,9 @@ class SlurmBackend:
             pyproject_toml (`bytes`): Contents of the project's `pyproject.toml`.
             uv_lock (`bytes`): Contents of the project's `uv.lock`.
             gpu (`int`, *optional*, defaults to `0`): GPUs per node for a required
-                build job. `0` keeps the script's value.
+                build job. `0` uses the Platform's `ENV_BUILD_GPUS`.
             cpu (`int`, *optional*, defaults to `0`): CPUs per task for a required
-                build job; `0` keeps the script's value.
+                build job; `0` uses the Platform's `ENV_BUILD_CPUS`.
             account, partition (`str`, *optional*): Passed to
                 [`backends.slurm.SlurmBackend.build_environment`].
             progress ([`backends.slurm.BuildProgress`], *optional*): Told when a

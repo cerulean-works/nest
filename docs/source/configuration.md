@@ -269,6 +269,7 @@ These are kept apart on purpose:
 | `NEST_PLATFORM_<ID>_TIME` | `00:05:00` | Default `sbatch --time`. |
 | `NEST_PLATFORM_<ID>_CPUS_PER_NODE`, `_MEMORY_PER_GPU`, `_DISTRIBUTED_CPUS`, `_MAX_GPUS`, `_MAX_NODES` | Unset | The Platform's job shape; see [Job shape](#job-shape). |
 | `NEST_PLATFORM_<ID>_INTERCONNECT_PREFLIGHT`, `_INTERCONNECT_PREFLIGHT_TIMEOUT` | `warn`, `60` | See [Interconnect preflight](#interconnect-preflight). |
+| `NEST_PLATFORM_<ID>_ENV_BUILD_GPUS`, `_ENV_BUILD_CPUS`, `_ENV_BUILD_PARTITION` | `0`, `4`, unset | The environment build job's allocation; see [Environment build](#environment-build). |
 | `NEST_PLATFORM_<ID>_OPERATOR` | Unset | Operator label: lowercase letters, digits, `.`, `-` and `_`, at most 64. Input is lowercased. |
 | `NEST_PLATFORM_<ID>_NAME` | Unset | Display name, 1 to 100 printable characters. |
 
@@ -351,6 +352,40 @@ values from `scontrol show partition`, `scontrol show node` and
 `sacctmgr show qos`, and update them when the site changes. A refused request
 fails with `INVALID_ARGUMENT` (`FAILED_PRECONDITION` for `shape_memory_unset`) and
 the reason in `nest-error-kind`, before anything is registered or submitted.
+
+#### Environment build
+
+On a cache miss, the environment build job (`scripts/environment-smoke.sbatch`)
+runs `uv sync` in the runtime image before the worker. It needs no GPU, so by
+default it asks for none. These Platform fields
+(`NEST_PLATFORM_<ID>_ENV_BUILD_GPUS`, ...; `NEST_PROVIDER_<ID>_*` for the legacy
+form) set its allocation. They apply to every build on that Platform and to no
+other job; a call's `gpu` and `cpu` never change them.
+
+| Variable | Default | Behavior |
+| --- | --- | --- |
+| `NEST_SLURM_ENV_BUILD_GPUS` | `0` | GPUs per node, a whole number from `0`. `0` passes no GPU flag and the script has no GPU directive, so the job holds no GPU. Set `1` on a site whose GPU partition refuses a job without a GPU. At most `MAX_GPUS` when that is set. |
+| `NEST_SLURM_ENV_BUILD_CPUS` | `4` | CPUs per task, passed as `--cpus-per-task`. At least `1`; at most `CPUS_PER_NODE` when that is set. |
+| `NEST_SLURM_ENV_BUILD_PARTITION` | Unset | Partition for the build, such as a CPU partition. Unset, the build runs on the call's partition (the request's, or the Platform's `PARTITION`). Set, it replaces that partition for the build only; the account stays the one admission authorized, and the worker keeps the call's partition. Same characters as `PARTITION`. |
+
+Nest never changes a partition, account or resource count on its own: the build
+runs exactly where and with what these settings say, and a site that refuses it
+fails the build with Slurm's own error (for example `JobBlockedError` with
+`PartitionConfig`, or the `sbatch` message). Admission reserves the larger of the
+build's and the worker's GPUs and CPUs; see
+[What is reserved](admission-limits#what-is-reserved). The memory (`2G`) and
+time limit (`00:10:00`) stay in the script.
+
+**Upgrading.** Earlier releases built every environment with 1 GPU and 12 CPUs
+from the script's own directives, on the call's partition. After the upgrade a
+build asks for no GPU and 4 CPUs, without any setting. To keep the old
+allocation, set `ENV_BUILD_GPUS=1` and `ENV_BUILD_CPUS=12`. A rollback restores
+the old script and the old flags; the new settings are then not read, and a
+`NEST_PLATFORM_<ID>_ENV_BUILD_*` setting left in place fails the older
+Controller's strict name check, so remove it before rolling back. The script and
+the Controller change together: deploy the `scripts/` of the same commit (see
+[Deploy a Slurm Controller](deploy)). The script's runtime-image requirements
+are unchanged, so the published image stays compatible.
 
 #### Interconnect preflight
 
@@ -690,9 +725,10 @@ for `NEST_SLURM_DISTRIBUTED_CPUS` per rank); `gpu=0` uses the worker script's
 `#SBATCH` GPU directive. `nodes` makes the call distributed; see
 [Run distributed functions on several nodes](multinode) and
 [Job shape](#job-shape). The worker exposes GPUs to the function only
-when `gpu` is positive; see [Run functions on GPUs](gpus). Environment builds use the resource
-counts and time limit in the deployed `scripts/environment-smoke.sbatch`, whatever
-the call's `time`.
+when `gpu` is positive; see [Run functions on GPUs](gpus). Environment builds use
+the Platform's build allocation (by default no GPU and 4 CPUs; see
+[Environment build](#environment-build)) and the time limit in the deployed
+`scripts/environment-smoke.sbatch`, whatever the call's `gpu`, `cpu` and `time`.
 Use `gpu=1` for a smoke test on the team's Nano4 partition.
 Negative counts are rejected before anything is submitted. The local Controller
 does not allocate resources.

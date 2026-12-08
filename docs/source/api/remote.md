@@ -58,7 +58,9 @@ The Slurm Controller requests `gpu` with `sbatch --gpus-per-node` and `cpu` with
 default: one CPU, or `NEST_SLURM_DISTRIBUTED_CPUS` per rank for a distributed
 call. `nodes=N` runs a distributed call with one rank per GPU on each of `N`
 nodes; see [Run distributed functions on several nodes](../multinode).
-Environment builds use the resources in the deployed build script. The local
+Environment builds do not use `gpu` or `cpu`: they ask for the Platform's
+build allocation (by default no GPU and 4 CPUs; see
+[Environment build](../configuration#environment-build)). The local
 Controller does not allocate Slurm resources and refuses `nodes`.
 
 `time` sets the worker job's `sbatch --time`: a Slurm time string such as
