@@ -25,11 +25,19 @@ assert spec is not None and spec.loader is not None
 channel = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(channel)
 
+# The Controller image smoke test mounts only `tests/`, `scripts/` and a few others,
+# not `docs/` or `.github/`; the Tests workflow, which has the checkout, runs these.
+requires_checkout = unittest.skipUnless(
+    DOCS.is_dir() and (ROOT / "docs" / "channels" / "main").is_dir() and WORKFLOW.is_file(),
+    "requires the repository's docs/source, docs/channels and .github/workflows",
+)
+
 MAIN_ONLY = re.compile(r"main\.nest\.cerulean\.works|grpc\.main\.nest")
 EARLY_ACCESS_PIN = "5aeb74acf464f80ad6da9433dfad79c9b64af486"
 HOSTED_LOGIN = "\nexport NEST_PROFILE=hosted\nuv run nest login\n"
 
 
+@requires_checkout
 class ReleaseTextTest(unittest.TestCase):
     def test_committed_docs_are_the_release_text(self):
         channel.check_release(DOCS)
@@ -48,6 +56,7 @@ class ReleaseTextTest(unittest.TestCase):
         self.assertNotIn("main-deployment", (DOCS / "_toctree.yml").read_text())
 
 
+@requires_checkout
 class MainRenderTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -95,6 +104,7 @@ class MainRenderTest(unittest.TestCase):
             channel.render_main(self.docs)
 
 
+@requires_checkout
 class WorkflowTest(unittest.TestCase):
     def test_only_main_builds_publish_the_main_render(self):
         text = WORKFLOW.read_text()
