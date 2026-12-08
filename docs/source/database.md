@@ -461,8 +461,8 @@ revoking a Project's grant removes its account links and default Platform.
 and its audit trigger. It changes no existing row, creates no service principal,
 trust policy or grant. A Controller that is already running the previous version
 never reads the table, but once 0027 is applied the previous version refuses to
-start again, so deploy the new version right after the upgrade. The Console's *CI access* pages work once the new Controller runs, and
-requests can be made and approved only while both `NEST_WORKLOAD_OIDC_AUDIENCE`
+start again, so deploy the new version right after the upgrade. The Console's
+*CI access* pages work once the new Controller runs, and requests can be made and approved only while both `NEST_WORKLOAD_OIDC_AUDIENCE`
 and `NEST_SERVICE_EXECUTION=enabled` are set. See
 [Approve CI access requests](ci-access-approval).
 
@@ -482,10 +482,17 @@ have`), and its `nest-db` refuses to upgrade or manage it. Never delete rows fro
 1. Before the upgrade, take a backup and check that it restores (see
    [Back up and restore](#back-up-and-restore)).
 2. To roll back, stop the Controller and anything else that writes to the
-   database. Reconcile any Executions still running on the HPC platform first.
-3. Restore that backup, deploy the older image and configuration, and check that
-   `nest-db status` reports a usable schema and the Controller is healthy before
-   you reopen access.
+   database. Save the output of the *new* version's `nest-db execution list`: it
+   names every attempt still in flight and its Slurm job ID.
+3. Restore that backup and deploy the older image and configuration, but do not
+   start the Controller yet. Run the older `nest-db execution list` on the
+   restored database. A Slurm job ID in the saved list but not in this one was
+   submitted after the backup: the restored database has no record of it, so
+   Nest cannot track or cancel it, and admission limits do not count it. Cancel
+   it with `scancel`, or let it finish and tell its owner that Nest will not
+   report its result.
+4. Check that `nest-db status` reports a usable schema, then start the
+   Controller and check that it is healthy before you reopen access.
 
 The restore drops every change made after the backup, including CI access
 requests and the service principals approved through the Console. To revoke
