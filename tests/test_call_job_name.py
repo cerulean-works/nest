@@ -170,12 +170,18 @@ def test_field_twelve_carries_the_job_name():
 def test_the_job_name_is_part_of_the_digest_only_when_set():
     named = _submission(execution_pb2.ExecuteRequest(payload=b"p", job_name="train"))
     unnamed = _submission(execution_pb2.ExecuteRequest(payload=b"p"))
+    prefixed = _submission(execution_pb2.ExecuteRequest(payload=b"p", job_name="nest-train"))
+    other = _submission(execution_pb2.ExecuteRequest(payload=b"p", job_name="eval"))
     assert named.job_name == "train" and unnamed.job_name is None
-    assert named.requested_options()["job_name"] == "train"
+    # The digest holds the name as submitted, so both spellings are one request.
+    assert named.requested_options()["job_name"] == "nest-train"
     assert "job_name" not in unnamed.requested_options()
-    assert request_digest("execution", named.requested_options()) != request_digest(
-        "execution", unnamed.requested_options()
-    )
+
+    def digest(submission):
+        return request_digest("execution", submission.requested_options())
+
+    assert digest(named) == digest(prefixed)
+    assert len({digest(named), digest(unnamed), digest(other)}) == 3
     # Unchanged from before the field existed (pinned in test_call_walltime).
     assert (
         request_digest(
@@ -412,7 +418,7 @@ class RegistryJobNameTests(_LimitsBase):
         [worker] = self.sbatch_calls()
         self.assertEqual(_names(worker["flags"]), ["--job-name=nest-train"])
         [execution] = self.sql("SELECT requested_options FROM executions")
-        self.assertEqual(execution["requested_options"]["job_name"], "train")
+        self.assertEqual(execution["requested_options"]["job_name"], "nest-train")
         self.assertEqual(
             self.recorded_options()["job_name"],
             ResolvedOption.requested(
@@ -463,6 +469,9 @@ class DetachedJobNameTests(_Limited):
         self.idle()
         again = self.submit_named("eval")
         self.assertEqual(again.execution_id, first.execution_id)
+        # The other spelling of the same Slurm name is the same request, not a conflict.
+        spelled = self.submit_named("eval", job_name="nest-eval")
+        self.assertEqual(spelled.execution_id, first.execution_id)
         conflict = self.refused(lambda: self.submit_named("eval", job_name="other"))
         self.assertEqual(conflict.code(), grpc.StatusCode.FAILED_PRECONDITION)
         self.assertIn("idempotency_conflict", conflict.details())

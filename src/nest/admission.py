@@ -469,7 +469,9 @@ class SubmissionRequest:
             a Slurm size such as `32G`; it overrides the Platform's
             `MEMORY_PER_GPU`.
         job_name (`str | None`): Slurm job name asked for
-            (`ExecuteRequest.job_name`), before the `nest-` prefix is applied.
+            (`ExecuteRequest.job_name`), before the `nest-` prefix is applied. The
+            request digest holds the prefixed name, so the two spellings of one name
+            are the same request.
         workdir, script (`str | None`): The batch script (`SubmitJob`).
         script_args (`tuple[str, ...]`): Its arguments.
         source_digest (`str | None`): Digest of the serialized call (`Execute`).
@@ -526,7 +528,9 @@ class SubmissionRequest:
         ):
             value = getattr(self, name)
             if value is not None:
-                options[name] = value
+                # The job name as submitted, so "train" and "nest-train" (the same
+                # Slurm name) are one request under one idempotency key.
+                options[name] = slurm_job_name(value) if name == "job_name" else value
         if self.kind == "batch":
             options["script_args"] = list(self.script_args)
         if self.source_digest is not None:
