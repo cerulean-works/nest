@@ -48,6 +48,9 @@ ARCHITECTURES = frozenset({"x86_64", "aarch64"})
 DEFAULT_MAX_AGE = timedelta(days=30)
 """How long a verified inventory is trusted before explicit types are refused."""
 
+MAX_MAX_AGE = timedelta(days=366)
+"""The longest `max_age` an inventory may declare."""
+
 _GPU_TYPE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,31}")
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
@@ -74,6 +77,18 @@ def _check(pattern: re.Pattern[str], value: object, what: str) -> str:
     return value
 
 
+def _count(value: object, what: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{what} must be a nonnegative integer, not {value!r}")
+    return value
+
+
+def _aware(value: object, what: str) -> datetime:
+    if not isinstance(value, datetime) or value.tzinfo is None:
+        raise ValueError(f"{what} must be a timezone-aware datetime")
+    return value
+
+
 def parse_gpu_type(value: object) -> str | None:
     """
     Validates a caller's `gpu_type`.
@@ -96,10 +111,10 @@ def parse_gpu_type(value: object) -> str | None:
 
 
 @dataclass(frozen=True)
-class GpuTypeEnforcement:
+class GpuTypeCapability:
     """
-    How Slurm enforces one GPU type on one partition. Exactly one of `gres_type` and
-    `constraint` is set.
+    One GPU type on one partition: how Slurm enforces it and how many fit on a node.
+    Exactly one of `gres_type` and `constraint` is set.
 
     Attributes:
         gres_type (`str | None`): The GRES type in the site's `gres.conf`, such as
@@ -108,13 +123,20 @@ class GpuTypeEnforcement:
         scheduler_enforced (`bool`): The operator verified that Slurm refuses to place
             the job elsewhere when the feature is requested. A constraint that is not
             verified is refused; a typed GRES is always scheduler-enforced.
+        max_gpus_per_node (`int`): GPUs of this type on each of its nodes. A request
+            for more is refused, so a mixed partition's larger nodes never admit a
+            request for its smaller type.
     """
 
     gres_type: str | None = None
     constraint: str | None = None
     scheduler_enforced: bool = True
+    max_gpus_per_node: int = 0
 
     def __post_init__(self) -> None:
+        _count(self.max_gpus_per_node, "max_gpus_per_node")
+        if not isinstance(self.scheduler_enforced, bool):
+            raise ValueError("scheduler_enforced must be a bool")  # noqa: TRY004
         if (self.gres_type is None) == (self.constraint is None):
             raise ValueError("Set exactly one of gres_type and constraint")
         if self.gres_type is not None:
@@ -164,23 +186,24 @@ class PartitionCapability:
     Attributes:
         name (`str`): Slurm partition name.
         architecture (`str`): Compute nodes' CPU architecture.
-        gpu_types (`tuple[tuple[str, GpuTypeEnforcement], ...]`): Logical GPU types
-            on the partition and how each is enforced. A partition with more than one
-            type is mixed; every type on it must be enforced or it is refused.
-        max_gpus_per_node (`int`): Largest GPU count per node of any type.
+        gpu_types (`tuple[tuple[str, GpuTypeCapability], ...]`): Logical GPU types
+            on the partition. On a partition with more than one type, a request for a
+            type is accepted only when that type is enforced, so Slurm cannot place it
+            on another type's nodes.
         runtime ([`gpu_types.RuntimeArtifact`] or `None`): The runtime verified on
             these nodes. `None` refuses explicit types.
-        workdir (`str`): Identity of the shared work directory the nodes mount.
+        workdir (`str`): Identity of the shared work directory the nodes mount. Empty
+            means unverified: such a partition never shares a build with another.
     """
 
     name: str
     architecture: str
-    gpu_types: tuple[tuple[str, GpuTypeEnforcement], ...] = ()
-    max_gpus_per_node: int = 0
+    gpu_types: tuple[tuple[str, GpuTypeCapability], ...] = ()
     runtime: RuntimeArtifact | None = None
     workdir: str = ""
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "gpu_types", tuple(tuple(pair) for pair in self.gpu_types))
         _check(_IDENTIFIER, self.name, "partition name")
         if self.architecture not in ARCHITECTURES:
             raise ValueError(f"Unknown CPU architecture {self.architecture!r}")
@@ -189,20 +212,18 @@ class PartitionCapability:
             _check(_GPU_TYPE, name, "GPU type")
         if len(set(names)) != len(names):
             raise ValueError(f"Partition {self.name} lists a GPU type twice")
-        if any(not isinstance(rule, GpuTypeEnforcement) for _, rule in self.gpu_types):
-            raise ValueError("GPU type enforcement must be GpuTypeEnforcement")
-        if self.max_gpus_per_node < 0:
-            raise ValueError("max_gpus_per_node cannot be negative")
+        if any(not isinstance(rule, GpuTypeCapability) for _, rule in self.gpu_types):
+            raise ValueError("GPU types must map to GpuTypeCapability")
+        if self.runtime is not None and not isinstance(self.runtime, RuntimeArtifact):
+            raise ValueError("runtime must be a RuntimeArtifact")
+        if not isinstance(self.workdir, str):
+            raise ValueError("workdir must be a string")  # noqa: TRY004
 
-    def enforcement(self, gpu_type: str) -> GpuTypeEnforcement | None:
+    def capability(self, gpu_type: str) -> GpuTypeCapability | None:
         for name, rule in self.gpu_types:
             if name == gpu_type:
                 return rule
         return None
-
-    @property
-    def mixed(self) -> bool:
-        return len(self.gpu_types) > 1
 
 
 @dataclass(frozen=True)
@@ -228,11 +249,16 @@ class PlatformCapabilities:
     max_age: timedelta = DEFAULT_MAX_AGE
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "partitions", tuple(self.partitions))
         _check(_IDENTIFIER, self.platform_id, "Platform ID")
-        if self.version < 0:
-            raise ValueError("Inventory version cannot be negative")
-        if self.verified_at.tzinfo is None:
-            raise ValueError("verified_at must be timezone-aware")
+        _count(self.version, "Inventory version")
+        _aware(self.verified_at, "verified_at")
+        if not isinstance(self.max_age, timedelta) or not (
+            timedelta(0) < self.max_age <= MAX_MAX_AGE
+        ):
+            raise ValueError(f"max_age must be a timedelta in (0, {MAX_MAX_AGE.days} days]")
+        if any(not isinstance(p, PartitionCapability) for p in self.partitions):
+            raise ValueError("partitions must be PartitionCapability")
         names = [partition.name for partition in self.partitions]
         if len(set(names)) != len(names):
             raise ValueError("The inventory lists a partition twice")
@@ -244,10 +270,11 @@ class PlatformCapabilities:
         return None
 
     def known_type(self, gpu_type: str) -> bool:
-        return any(partition.enforcement(gpu_type) for partition in self.partitions)
+        return any(partition.capability(gpu_type) for partition in self.partitions)
 
     def stale(self, now: datetime) -> bool:
-        return not (self.verified_at <= now <= self.verified_at + self.max_age)
+        age = _aware(now, "now") - self.verified_at
+        return not (timedelta(0) <= age <= self.max_age)
 
 
 @dataclass(frozen=True)
@@ -258,6 +285,9 @@ class GpuTypeEntitlement:
     """
 
     grants: frozenset[tuple[str, str]] = frozenset()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "grants", frozenset(tuple(pair) for pair in self.grants))
 
     @classmethod
     def of(cls, pairs: Iterable[tuple[str, str]]) -> GpuTypeEntitlement:
@@ -278,7 +308,7 @@ class ResolvedGpuType:
         origin (`str`): `request` for an explicit type, `native` otherwise.
         partition (`str`): The partition it was validated against.
         gpus_per_node (`int`): GPUs per node.
-        enforcement ([`gpu_types.GpuTypeEnforcement`] or `None`): How Slurm enforces it.
+        capability ([`gpu_types.GpuTypeCapability`] or `None`): How Slurm enforces it.
         architecture (`str | None`): The partition's CPU architecture, when known.
         runtime ([`gpu_types.RuntimeArtifact`] or `None`): The worker runtime.
         inventory (`tuple[str, int] | None`): Platform ID and inventory version.
@@ -289,10 +319,23 @@ class ResolvedGpuType:
     origin: str
     partition: str
     gpus_per_node: int
-    enforcement: GpuTypeEnforcement | None = None
+    capability: GpuTypeCapability | None = None
     architecture: str | None = None
     runtime: RuntimeArtifact | None = None
     inventory: tuple[str, int] | None = None
+
+    def __post_init__(self) -> None:
+        _count(self.gpus_per_node, "gpus_per_node")
+        _check(_IDENTIFIER, self.partition, "partition name")
+        if self.origin == "native":
+            if self.gpu_type is not None or self.capability is not None:
+                raise ValueError("A native GPU request has no type")
+        elif self.origin == "request":
+            _check(_GPU_TYPE, self.gpu_type, "GPU type")
+            if self.gpus_per_node == 0 or not isinstance(self.capability, GpuTypeCapability):
+                raise ValueError("A typed GPU request needs GPUs and a GpuTypeCapability")
+        else:
+            raise ValueError(f"Unknown origin {self.origin!r}")
 
     def sbatch_args(self) -> tuple[str, ...]:
         """
@@ -303,7 +346,7 @@ class ResolvedGpuType:
         """
         if self.gpus_per_node == 0:
             return ()
-        rule = self.enforcement
+        rule = self.capability
         if rule is None:
             return (f"--gpus-per-node={self.gpus_per_node}",)
         if rule.gres_type is not None:
@@ -316,7 +359,7 @@ class ResolvedGpuType:
         observed GPU type, with origin, enforcement, architecture, runtime digest and
         inventory version.
         """
-        rule = self.enforcement
+        rule = self.capability
         return {
             "requested": self.requested,
             "resolved": self.gpu_type,
@@ -385,6 +428,7 @@ def resolve_gpu_type(
             incompatible.
     """
     gpu_type = parse_gpu_type(requested)
+    _aware(now, "now")
     if isinstance(gpus_per_node, bool) or not isinstance(gpus_per_node, int):
         raise GpuTypeError("invalid", "gpu must be an integer")
     if gpus_per_node < 0:
@@ -408,6 +452,15 @@ def resolve_gpu_type(
             f"gpu_type={gpu_type!r} cannot be honored: the Platform's GPU capability "
             f"inventory (v{inventory.version}) is out of date and must be re-verified",
         )
+    # Deny by default before anything about the inventory is revealed: a Project
+    # without the grant learns only that it lacks it, never which types or
+    # partitions exist.
+    if entitlement is None or not entitlement.allows(partition, gpu_type):
+        raise GpuTypeError(
+            "not_entitled",
+            f"gpu_type={gpu_type!r} on partition {partition!r} is not granted to this "
+            "Project on this Platform",
+        )
     capability = inventory.partition(partition)
     if capability is None:
         raise GpuTypeError(
@@ -417,7 +470,7 @@ def resolve_gpu_type(
         )
     if not inventory.known_type(gpu_type):
         raise GpuTypeError("unknown_type", f"gpu_type={gpu_type!r} is not offered on this Platform")
-    rule = capability.enforcement(gpu_type)
+    rule = capability.capability(gpu_type)
     if rule is None:
         raise GpuTypeError(
             "mismatch",
@@ -430,17 +483,11 @@ def resolve_gpu_type(
             f"Slurm cannot be relied on to place gpu_type={gpu_type!r} on partition "
             f"{partition!r}: its node feature is not verified as scheduler-enforced",
         )
-    if entitlement is None or not entitlement.allows(partition, gpu_type):
-        raise GpuTypeError(
-            "not_entitled",
-            f"gpu_type={gpu_type!r} on partition {partition!r} is not granted to this "
-            "Project on this Platform",
-        )
-    if gpus_per_node > capability.max_gpus_per_node:
+    if gpus_per_node > rule.max_gpus_per_node:
         raise GpuTypeError(
             "limit",
-            f"gpu={gpus_per_node} exceeds the {capability.max_gpus_per_node} GPUs per node "
-            f"of partition {partition!r}",
+            f"gpu={gpus_per_node} exceeds the {rule.max_gpus_per_node} {gpu_type!r} GPUs "
+            f"per node of partition {partition!r}",
         )
     runtime = capability.runtime
     if runtime is None or runtime.architecture != capability.architecture:
@@ -456,6 +503,7 @@ def resolve_gpu_type(
             build is None
             or build.architecture != capability.architecture
             or build.runtime != runtime
+            or not capability.workdir
             or build.workdir != capability.workdir
         ):
             raise GpuTypeError(
@@ -469,7 +517,7 @@ def resolve_gpu_type(
         origin="request",
         partition=partition,
         gpus_per_node=gpus_per_node,
-        enforcement=rule,
+        capability=rule,
         architecture=capability.architecture,
         runtime=runtime,
         inventory=(inventory.platform_id, inventory.version),

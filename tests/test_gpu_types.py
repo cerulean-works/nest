@@ -5,11 +5,12 @@ import pytest
 
 from nest.gpu_types import (
     DEFAULT_MAX_AGE,
-    GpuTypeEnforcement,
+    GpuTypeCapability,
     GpuTypeEntitlement,
     GpuTypeError,
     PartitionCapability,
     PlatformCapabilities,
+    ResolvedGpuType,
     RuntimeArtifact,
     observed_gpu_type,
     parse_gpu_type,
@@ -34,8 +35,7 @@ SITE_A = PlatformCapabilities(
         PartitionCapability(
             "batch_big",
             "x86_64",
-            (("h200", GpuTypeEnforcement(gres_type="nvidia_h200_141gb")),),
-            max_gpus_per_node=8,
+            (("h200", GpuTypeCapability(gres_type="nvidia_h200_141gb", max_gpus_per_node=8)),),
             runtime=X86,
             workdir="/work/nest-a",
         ),
@@ -43,10 +43,9 @@ SITE_A = PlatformCapabilities(
             "mixed",
             "x86_64",
             (
-                ("h200", GpuTypeEnforcement(gres_type="nvidia_h200_141gb")),
-                ("l40s", GpuTypeEnforcement(gres_type="l40s")),
+                ("h200", GpuTypeCapability(gres_type="nvidia_h200_141gb", max_gpus_per_node=8)),
+                ("l40s", GpuTypeCapability(gres_type="l40s", max_gpus_per_node=4)),
             ),
-            max_gpus_per_node=4,
             runtime=X86,
             workdir="/work/nest-a",
         ),
@@ -65,16 +64,14 @@ SITE_B = PlatformCapabilities(
         PartitionCapability(
             "h200_32gpu",
             "aarch64",
-            (("gb200", GpuTypeEnforcement(constraint="gb200")),),
-            max_gpus_per_node=4,
+            (("gb200", GpuTypeCapability(constraint="gb200", max_gpus_per_node=4)),),
             runtime=ARM,
             workdir="/scratch/nest-b",
         ),
         PartitionCapability(
             "gpu_x86",
             "x86_64",
-            (("h200", GpuTypeEnforcement(gres_type="h200")),),
-            max_gpus_per_node=8,
+            (("h200", GpuTypeCapability(gres_type="h200", max_gpus_per_node=8)),),
             runtime=X86,
             workdir="/scratch/nest-b",
         ),
@@ -82,24 +79,28 @@ SITE_B = PlatformCapabilities(
             "mixed_unverified",
             "aarch64",
             (
-                ("gb200", GpuTypeEnforcement(constraint="grace", scheduler_enforced=False)),
-                ("gh200", GpuTypeEnforcement(gres_type="gh200")),
+                (
+                    "gb200",
+                    GpuTypeCapability(
+                        constraint="grace", scheduler_enforced=False, max_gpus_per_node=4
+                    ),
+                ),
+                ("gh200", GpuTypeCapability(gres_type="gh200", max_gpus_per_node=4)),
             ),
-            max_gpus_per_node=4,
             runtime=ARM,
             workdir="/scratch/nest-b",
         ),
         PartitionCapability(
             "gb200_new",
             "aarch64",
-            (("gb200", GpuTypeEnforcement(gres_type="gb200")),),
-            max_gpus_per_node=4,
+            (("gb200", GpuTypeCapability(gres_type="gb200", max_gpus_per_node=4)),),
             runtime=X86,
             workdir="/scratch/nest-b",
         ),
         PartitionCapability("arm_build", "aarch64", runtime=ARM, workdir="/scratch/nest-b"),
         PartitionCapability("x86_build", "x86_64", runtime=X86, workdir="/scratch/nest-b"),
         PartitionCapability("arm_other_fs", "aarch64", runtime=ARM, workdir="/home/nest-b"),
+        PartitionCapability("arm_unverified_fs", "aarch64", runtime=ARM),
     ),
 )
 
@@ -185,7 +186,16 @@ def test_unverified_constraint_on_mixed_partition_is_refused():
 
 def test_partition_name_never_implies_type():
     # `h200_32gpu` holds GB200 nodes on site B: an h200 request is a mismatch there.
-    refused("mismatch", "h200", "h200_32gpu", gpu=1, site=SITE_B, grants=GRANTS_B)
+    refused("mismatch", "h200", "h200_32gpu", gpu=1, site=SITE_B, grants=LEFTOVER_B)
+
+
+def test_mixed_partition_needs_only_the_requested_type_enforced():
+    # gh200 is a typed GRES, so it is placed safely even though gb200 on the same
+    # partition has only an unverified feature.
+    grants = GpuTypeEntitlement.of({("mixed_unverified", "gh200")})
+    resolved = resolve("gh200", "mixed_unverified", gpu=2, site=SITE_B, grants=grants)
+
+    assert resolved.sbatch_args() == ("--gpus-per-node=gh200:2",)
 
 
 def test_record_has_provenance_and_observed_type():
@@ -212,14 +222,39 @@ def test_type_without_gpus_is_refused():
     refused("no_gpus", "h200", "batch_big", gpu=0)
 
 
+# A grant left over after the operator changed the inventory: the only way an
+# entitled Project reaches the inventory checks with a type or partition that is gone.
+LEFTOVER_A = GpuTypeEntitlement.of(
+    GRANTS_A.grants | {("batch_big", "b300"), ("batch_big", "l40s"), ("gone", "h200")}
+)
+LEFTOVER_B = GpuTypeEntitlement.of(GRANTS_B.grants | {("gpu_x86", "gb200"), ("h200_32gpu", "h200")})
+
+
 def test_unknown_type_is_refused():
-    refused("unknown_type", "b300", "batch_big")
+    refused("unknown_type", "b300", "batch_big", grants=LEFTOVER_A)
 
 
 def test_type_on_another_partition_is_a_mismatch_not_a_substitution():
-    refused("mismatch", "l40s", "batch_big")
-    refused("mismatch", "gb200", "gpu_x86", site=SITE_B, grants=GRANTS_B)
-    refused("mismatch", "h200", "h200_32gpu", site=SITE_B, grants=GRANTS_B)
+    refused("mismatch", "l40s", "batch_big", grants=LEFTOVER_A)
+    refused("mismatch", "gb200", "gpu_x86", site=SITE_B, grants=LEFTOVER_B)
+    refused("mismatch", "h200", "h200_32gpu", site=SITE_B, grants=LEFTOVER_B)
+
+
+@pytest.mark.parametrize(
+    ("gpu_type", "partition"),
+    [
+        ("b300", "batch_big"),
+        ("l40s", "batch_big"),
+        ("h200", "gone"),
+        ("h200", "batch_big"),
+        ("gb200", "mixed_unverified"),
+        ("gb200", "gb200_new"),
+    ],
+)
+@pytest.mark.parametrize("site", [SITE_A, SITE_B])
+def test_project_without_grant_learns_nothing_about_the_inventory(gpu_type, partition, site):
+    for grants in (None, GpuTypeEntitlement()):
+        refused("not_entitled", gpu_type, partition, site=site, grants=grants)
 
 
 def test_explicit_type_without_inventory_is_unsupported():
@@ -227,7 +262,7 @@ def test_explicit_type_without_inventory_is_unsupported():
 
 
 def test_unlisted_partition_fails_closed():
-    refused("unknown_partition", "h200", "not_in_inventory")
+    refused("unknown_partition", "h200", "gone", grants=LEFTOVER_A)
 
 
 @pytest.mark.parametrize(
@@ -254,8 +289,12 @@ def test_grant_is_per_partition():
     refused("not_entitled", "h200", "batch_big", grants=only_mixed)
 
 
-def test_per_node_limit_is_enforced():
-    refused("limit", "h200", "mixed", gpu=5)
+def test_per_node_limit_is_per_type():
+    # mixed holds 8-GPU h200 nodes and 4-GPU l40s nodes.
+    assert resolve("h200", "mixed", gpu=8).gpus_per_node == 8
+    assert resolve("l40s", "mixed", gpu=4).gpus_per_node == 4
+    refused("limit", "l40s", "mixed", gpu=8)
+    refused("limit", "h200", "mixed", gpu=9)
 
 
 @pytest.mark.parametrize(
@@ -286,10 +325,10 @@ def test_every_flag_is_a_single_shell_word():
 @pytest.mark.parametrize(
     "build",
     [
-        lambda: GpuTypeEnforcement(gres_type="bad type"),
-        lambda: GpuTypeEnforcement(constraint="a&b"),
-        lambda: GpuTypeEnforcement(),
-        lambda: GpuTypeEnforcement(gres_type="h200", constraint="h200"),
+        lambda: GpuTypeCapability(gres_type="bad type"),
+        lambda: GpuTypeCapability(constraint="a&b"),
+        lambda: GpuTypeCapability(),
+        lambda: GpuTypeCapability(gres_type="h200", constraint="h200"),
         lambda: RuntimeArtifact("sha256:short", "x86_64"),
         lambda: RuntimeArtifact("sha256:" + "a" * 64, "arm64"),
         lambda: PartitionCapability("p;q", "x86_64"),
@@ -298,11 +337,23 @@ def test_every_flag_is_a_single_shell_word():
             "p",
             "x86_64",
             (
-                ("h200", GpuTypeEnforcement(gres_type="h200")),
-                ("h200", GpuTypeEnforcement(gres_type="other")),
+                ("h200", GpuTypeCapability(gres_type="h200")),
+                ("h200", GpuTypeCapability(gres_type="other")),
             ),
         ),
         lambda: PlatformCapabilities("site", 1, datetime(2026, 12, 8)),
+        lambda: PlatformCapabilities("site", 1, "2026-12-08T00:00:00Z"),  # ty: ignore[invalid-argument-type]
+        lambda: PlatformCapabilities("site", "1", NOW),  # ty: ignore[invalid-argument-type]
+        lambda: PlatformCapabilities("site", True, NOW),
+        lambda: PlatformCapabilities("site", 1, NOW, max_age=timedelta.max),
+        lambda: PlatformCapabilities("site", 1, NOW, max_age=timedelta(days=-1)),
+        lambda: PlatformCapabilities("site", 1, NOW, max_age=timedelta(0)),
+        lambda: GpuTypeCapability(gres_type="h200", max_gpus_per_node=8.5),  # ty: ignore[invalid-argument-type]
+        lambda: GpuTypeCapability(gres_type="h200", max_gpus_per_node=-1),
+        lambda: ResolvedGpuType(None, None, "native", "p", -3),
+        lambda: ResolvedGpuType("x", "x", "request", "p", 2),
+        lambda: ResolvedGpuType(None, None, "default", "p", 2),
+        lambda: ResolvedGpuType(None, None, "native", "p", 2, GpuTypeCapability(gres_type="h200")),
         lambda: PlatformCapabilities(
             "site",
             1,
@@ -333,8 +384,7 @@ def test_missing_runtime_is_refused():
             PartitionCapability(
                 "batch_big",
                 "x86_64",
-                (("h200", GpuTypeEnforcement(gres_type="h200")),),
-                max_gpus_per_node=8,
+                (("h200", GpuTypeCapability(gres_type="h200", max_gpus_per_node=8)),),
             ),
         ),
     )
@@ -368,7 +418,9 @@ def test_compatible_build_partition_is_accepted():
     assert resolve("h200", "batch_big", build_partition="batch_big").gpu_type == "h200"
 
 
-@pytest.mark.parametrize("build_partition", ["x86_build", "arm_other_fs", "not_listed"])
+@pytest.mark.parametrize(
+    "build_partition", ["x86_build", "arm_other_fs", "arm_unverified_fs", "not_listed"]
+)
 def test_incompatible_build_partition_is_refused(build_partition):
     refused(
         "incompatible_build",
@@ -379,6 +431,27 @@ def test_incompatible_build_partition_is_refused(build_partition):
         grants=GRANTS_B,
         build_partition=build_partition,
     )
+
+
+def test_unverified_workdirs_never_match():
+    site = PlatformCapabilities(
+        "site-c",
+        1,
+        NOW,
+        (
+            PartitionCapability(
+                "gpu",
+                "x86_64",
+                (("h200", GpuTypeCapability(gres_type="h200", max_gpus_per_node=8)),),
+                runtime=X86,
+            ),
+            PartitionCapability("build", "x86_64", runtime=X86),
+        ),
+    )
+    grants = GpuTypeEntitlement.of({("gpu", "h200")})
+
+    assert resolve("h200", "gpu", site=site, grants=grants).gpu_type == "h200"
+    refused("incompatible_build", "h200", "gpu", site=site, grants=grants, build_partition="build")
 
 
 # Observed type ------------------------------------------------------------------
@@ -401,6 +474,26 @@ def test_observed_type_maps_site_gres_back_to_logical_name():
 )
 def test_observed_type_is_unknown_rather_than_guessed(alloc_tres):
     assert observed_gpu_type(alloc_tres, SITE_A.partitions[1]) is None
+
+
+def test_naive_now_is_rejected():
+    with pytest.raises(ValueError):
+        resolve("h200", "batch_big", now=datetime(2026, 12, 8))
+    with pytest.raises(ValueError):
+        resolve(None, "batch_big", now=datetime(2026, 12, 8))
+
+
+def test_inventory_containers_are_immutable_after_validation():
+    partitions = [SITE_A.partitions[0]]
+    site = PlatformCapabilities("site-a", 1, NOW, partitions)  # ty: ignore[invalid-argument-type]
+    partitions.append(SITE_A.partitions[1])
+    gpu_types = [("h200", GpuTypeCapability(gres_type="h200", max_gpus_per_node=1))]
+    partition = PartitionCapability("p", "x86_64", gpu_types)  # ty: ignore[invalid-argument-type]
+
+    assert site.partitions == (SITE_A.partitions[0],)
+    assert isinstance(partition.gpu_types, tuple)
+    hash(site)
+    hash(partition)
 
 
 def test_parse_gpu_type_accepts_canonical_names():

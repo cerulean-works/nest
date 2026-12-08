@@ -12,7 +12,7 @@ GPU type validation against a Platform's capability inventory, and its lowering 
 
 [[autodoc]] gpu_types.PartitionCapability
 
-[[autodoc]] gpu_types.GpuTypeEnforcement
+[[autodoc]] gpu_types.GpuTypeCapability
 
 [[autodoc]] gpu_types.RuntimeArtifact
 

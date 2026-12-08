@@ -29,21 +29,24 @@ verified, versioned capability inventory. For each partition it records:
 |---|---|
 | CPU architecture | `x86_64` or `aarch64`, as `uname -m` reports it on the compute nodes |
 | GPU types | Logical names, such as `h200`, each with how Slurm enforces it |
-| Enforcement | A typed GRES from the site's `gres.conf` (which may differ from the logical name, such as `nvidia_h200_141gb`), or a node feature the operator verified the scheduler enforces |
-| GPUs per node | The largest per-node count of any type |
+| Enforcement | Per GPU type: a typed GRES from the site's `gres.conf` (which may differ from the logical name, such as `nvidia_h200_141gb`), or a node feature the operator verified the scheduler enforces |
+| GPUs per node | Per GPU type: the count on each node of that type |
 | Runtime | Digest and architecture of the runtime image verified on those nodes |
-| Work directory | The shared work directory the nodes mount |
+| Work directory | The shared work directory the nodes mount; empty means unverified |
 
 The inventory also records its Platform, version and verification time. Nest never
 infers a GPU type, a CPU architecture or a permission from a partition name, a GPU
-name or free resource counts. A partition that holds more than one GPU type must
-enforce every type with a typed GRES or a verified node feature; a type with only
-an unverified feature is refused.
+name or free resource counts. On a partition that holds more than one GPU type, a
+request for a type is accepted only when that type is enforced by a typed GRES or a
+verified node feature; a type with only an unverified feature is refused, while the
+partition's enforced types stay usable.
 
 ## Resolution
 
-With an explicit type, the Controller refuses the call before anything is staged
-when:
+With an explicit type, the Controller refuses the call before anything is staged,
+checking in this order. The grant is checked before the inventory, so a Project
+without one only ever sees `not_entitled` and learns nothing about which types or
+partitions exist.
 
 | Code | Reason |
 |---|---|
@@ -51,14 +54,14 @@ when:
 | `no_gpus` | `gpu=0`: a CPU-only call has no GPU type |
 | `unsupported` | The Platform has no inventory |
 | `stale` | The inventory is older than its maximum age (30 days by default) or dated in the future |
+| `not_entitled` | The Project holds no current grant for that type on that partition |
 | `unknown_partition` | The selected partition is not in the inventory |
 | `unknown_type` | No partition on the Platform offers the type |
 | `mismatch` | The selected partition does not offer the type |
 | `unenforced` | The type's node feature is not verified as scheduler-enforced |
-| `not_entitled` | The Project holds no current grant for that type on that partition |
-| `limit` | `gpu` exceeds the partition's GPUs per node |
+| `limit` | `gpu` exceeds that type's GPUs per node on the partition |
 | `incompatible_runtime` | No runtime image is verified for the partition's architecture |
-| `incompatible_build` | A separate environment build partition does not share the worker partition's architecture, runtime image and work directory |
+| `incompatible_build` | A separate environment build partition does not share the worker partition's architecture, runtime image and verified work directory |
 
 Grants are per `(partition, gpu_type)` pair and read from current server-side
 state, so a revoked grant refuses the next call. Admission limits, quotas and
@@ -73,7 +76,9 @@ The accepted request lowers to exactly one of:
 ```
 
 Every value comes from the validated inventory, so caller text never reaches the
-command line.
+command line. Structured Slurm options refuse `sbatch.constraint`; if that ever
+changes, a caller constraint must be refused together with an explicit type,
+because `sbatch` keeps only the last `--constraint` and would drop the type's.
 
 ## Architecture and caches
 
