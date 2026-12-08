@@ -42,12 +42,13 @@ from nest.config import (
     ConfigError,
     JobShapePolicy,
     PartitionPolicy,
+    PlatformProfile,
     check_call_partition,
     load_controller_config,
     partition_setting_key,
 )
 from nest.controller import ExecutionService
-from nest.db import ExecutionRegistry
+from nest.db import ExecutionRegistry, SlurmAccountStore
 from nest.db.executions import ResolvedOption, request_digest
 from nest.errors import ERROR_KIND_METADATA, REQUEST_FEATURES, UnsupportedFeatureError
 from nest.proto import execution_pb2
@@ -269,7 +270,8 @@ def test_two_contrasting_platforms():
     assert small.partitions == ()
     assert small.partition_policy("gpu") == PartitionPolicy("gpu", small.shape)
     assert small.partition_policy("16gpus") is None
-    summary = config.summary()["platforms"]["big"]["partitions"]
+    platforms = cast(dict, config.summary()["platforms"])
+    summary = platforms["big"]["partitions"]
     assert [p["name"] for p in summary] == ["16gpus", "cpu-long"]
 
 
@@ -436,6 +438,12 @@ class _PartitionMixin:
     """Platform `nano` (default partition `dev`, at most 8 GPUs) lists `16gpus` (16
     GPUs, at most two hours) and `cpu`. Project `alpha`'s default account `proj` is
     entitled to `16gpus`; its second account `spare` to `cpu` only."""
+
+    accounts: SlurmAccountStore
+    project: uuid.UUID
+    platform_id: uuid.UUID
+    profile: PlatformProfile
+    backend: SlurmBackend
 
     def use_partitions(self, partitions=PARTITIONS, shape=PLATFORM_SHAPE):
         self.profile = dataclasses.replace(self.profile, shape=shape, partitions=partitions)

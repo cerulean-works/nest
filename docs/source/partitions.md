@@ -6,12 +6,14 @@ allows it, a call can ask for another partition, such as one with larger nodes:
 ```python
 import nest
 
+
 @nest.remote(gpu=16, partition="16gpus")
 def train():
-    ...
+    return "trained"
 
-train.remote()   # blocking
-train.submit()   # detached; see "Submit detached executions and cancel them"
+
+train.remote()  # blocking
+train.submit()  # detached; see "Submit detached executions and cancel them"
 ```
 
 `16gpus` is only an example. Your Platform's operator tells you which partitions
