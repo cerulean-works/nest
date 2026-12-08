@@ -10,7 +10,8 @@
 #
 # Admission at the gateway, before the Controller sees anything:
 #   - only connections from the edge proxy (RBAC on the TCP peer, before PROXY
-#     protocol is trusted), so no other container can claim a client address;
+#     protocol is trusted, always one host prefix), so no other container can
+#     claim a client address;
 #   - only the configured SNI name, TLS 1.2+, ALPN h2;
 #   - a cap on connections, a new-connection rate, a request rate, 16 concurrent
 #     streams per connection, 16 KiB of headers, 10 s to send them;
@@ -72,18 +73,23 @@ static_resources:
                       resource_api_version: V3
           filters:
             # Origin protection for the gateway itself: only the edge proxy may
-            # connect. `direct_remote_ip` is the TCP peer, not the PROXY header.
-            - name: envoy.filters.network.rbac
-              typed_config:
-                "@type": type.googleapis.com/envoy.extensions.filters.network.rbac.v3.RBAC
-                stat_prefix: edge_only
-                rules:
-                  action: ALLOW
-                  policies:
-                    edge_proxy:
-                      permissions: [{ any: true }]
-                      principals:
-                        - direct_remote_ip: { address_prefix: "@EDGE_ADDRESS@", prefix_len: @EDGE_PREFIX@ }
+            # connect. The RBAC filter (`direct_remote_ip`, the TCP peer, not the
+            # PROXY header) is the one resource of the file below, which the
+            # entrypoint writes with the edge proxy's host prefix before Envoy
+            # starts. When the gateway follows the edge proxy by name, it rewrites
+            # the file when that name moves to another address; Envoy applies the
+            # new peer to new connections without touching the listener or the
+            # connections already open, and keeps the last good filter if a file
+            # is ever refused. Without the file the filter has no configuration and
+            # every connection is closed.
+            - name: edge_rbac
+              config_discovery:
+                config_source:
+                  path_config_source:
+                    path: @RBAC_PATH@
+                    watched_directory: { path: @RUN_DIR@ }
+                  resource_api_version: V3
+                type_urls: ["type.googleapis.com/envoy.extensions.filters.network.rbac.v3.RBAC"]
             - name: envoy.filters.network.connection_limit
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.connection_limit.v3.ConnectionLimit

@@ -23,9 +23,11 @@ preflight
     no host route overlaps, that `NEST_GRPC_GATEWAY_ADDRESS` is a usable host address
     in it, and, with the `public-grpc` profile, that `NEST_GRPC_TRUSTED_PROXIES` is
     exactly the gateway's /32, `NEST_GRPC_ALLOWED_PEERS` admits the gateway and the
-    Tailnet bridge, `NEST_GRPC_EDGE_PROXY` is the running edge proxy's /32, and which
-    Traefik passthrough file matches the installed Traefik. It never creates, changes
-    or deletes anything.
+    Tailnet bridge, `NEST_GRPC_EDGE_PROXY` is the running edge proxy's /32 or, when it
+    is unset, that `NEST_GRPC_EDGE_PROXY_NAME` (default dokploy-traefik) names that
+    edge proxy and no other container on the edge network, and which Traefik
+    passthrough file matches the installed Traefik. It never creates, changes or
+    deletes anything.
 
     Several deployments on one host (#118): it also compares this deployment with
     every other Nest deployment there, running or stopped. One Compose project name
@@ -90,7 +92,14 @@ gateway-runtime
     exactly one running gateway and one running Controller, and checks:
     `NEST_GRPC_UPSTREAM` names the grpc-origin-only alias, not the generic
     `controller` name. The gateway answers to its `NEST_GRPC_EDGE_ALIAS` on the
-    edge network, and no other container there does (#118). That name is a DNS name of the Controller on grpc-origin and on
+    edge network, and no other container there does (#118). The RBAC peer Envoy
+    enforces (read from its admin config dump on loopback) is exactly the /32 of the
+    one container that answers to the edge name on the edge network
+    (`NEST_GRPC_EDGE_PROXY_NAME`, default dokploy-traefik), and edge-rbac.yaml says the
+    same; when the gateway follows that name, it also resolves inside the gateway to
+    that address alone and the gateway's watcher reports `ok`. A pinned
+    `NEST_GRPC_EDGE_PROXY` that no longer matches the edge proxy fails (the
+    2026-12-06 outage). The upstream name is a DNS name of the Controller on grpc-origin and on
     no other network. Inside the gateway it resolves (getent) to exactly the
     Controller's grpc-origin address. The Controller's `NEST_GRPC_TRUSTED_PROXIES` is
     the gateway's grpc-origin /32, and neither it nor `NEST_GRPC_ALLOWED_PEERS` admits
@@ -125,6 +134,13 @@ DEFAULT_ORIGIN_SUBNET = "172.31.250.0/28"
 DEFAULT_GATEWAY_ADDRESS = "172.31.250.2"
 DEFAULT_EDGE_NETWORK = "dokploy-network"
 DEFAULT_TRAEFIK_CONTAINER = "dokploy-traefik"
+# The name the gateway follows when NEST_GRPC_EDGE_PROXY is unset (gateway-entrypoint.sh).
+DEFAULT_EDGE_PROXY_NAME = "dokploy-traefik"
+DEFAULT_GATEWAY_RUN_DIR = "/tmp/nest-grpc"
+DEFAULT_GATEWAY_ADMIN_PORT = "9901"
+EDGE_PROXY_NAME_PATTERN = re.compile(
+    r"[A-Za-z0-9]([A-Za-z0-9_-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9_-]{0,61}[A-Za-z0-9])?)*"
+)
 NEVER_STARTED = "0001-01-01T00:00:00Z"
 MAX_LOG_LINES = 200
 # Longer than compose.dokploy.yaml's PostgreSQL health window (start_period 30 s,
@@ -183,6 +199,7 @@ SETTINGS = (
     "NEST_GRPC_TRUSTED_PROXIES",
     "NEST_GRPC_ALLOWED_PEERS",
     "NEST_GRPC_EDGE_PROXY",
+    "NEST_GRPC_EDGE_PROXY_NAME",
     "NEST_GRPC_EDGE_NETWORK",
     "NEST_GRPC_EDGE_ALIAS",
     "NEST_GRPC_PUBLIC_HOST",
@@ -690,6 +707,12 @@ def check_gateway(
             checks.append(
                 Check("edge_proxy", "FAIL", f"{traefik_container} is not on {edge_network}")
             )
+        elif not edge_text:
+            checks.append(
+                follow_edge_check(
+                    values, traefik, traefik_container, actual, edge_network, networks, docker
+                )
+            )
         else:
             expected = ipaddress.ip_network(f"{actual}/32")
             try:
@@ -714,6 +737,71 @@ def check_gateway(
         image = (traefik.get("Config") or {}).get("Image", "")
         checks.append(traefik_file_check(image))
     return checks
+
+
+def edge_name_holders(
+    containers: list[dict], edge_network: str, name: str, skip: str = ""
+) -> list[dict]:
+    """The containers on `edge_network` that Docker DNS answers `name` with there:
+    by container name or by a DNS name or alias on that network."""
+    holders = []
+    for found in containers:
+        if skip and found.get("Id") == skip:
+            continue
+        attachment = _attachments(found).get(edge_network)
+        if attachment is None:
+            continue
+        if (found.get("Name") or "").lstrip("/") == name or name in _dns_names(attachment):
+            holders.append(found)
+    return holders
+
+
+def follow_edge_check(
+    values: dict[str, str],
+    traefik: dict,
+    traefik_container: str,
+    actual: str,
+    edge_network: str,
+    networks: list[dict],
+    docker: Docker,
+) -> Check:
+    """NEST_GRPC_EDGE_PROXY unset: the gateway resolves NEST_GRPC_EDGE_PROXY_NAME, so
+    that name must answer with Traefik on the edge network and nothing else."""
+    name = values.get("NEST_GRPC_EDGE_PROXY_NAME") or DEFAULT_EDGE_PROXY_NAME
+    if not EDGE_PROXY_NAME_PATTERN.fullmatch(name) or len(name) > 253:
+        return Check("edge_proxy", "FAIL", f"NEST_GRPC_EDGE_PROXY_NAME {name!r} is not a DNS name")
+    attachment = _attachments(traefik).get(edge_network) or {}
+    own_names = {traefik_container, (traefik.get("Name") or "").lstrip("/")}
+    names_traefik = name in own_names or name in _dns_names(attachment)
+    network = next((n for n in networks if n.get("Name") == edge_network), None)
+    attached, problems = network_attachments(docker, network)
+    others = [
+        (c.get("Name") or "?").lstrip("/")
+        for c in edge_name_holders(attached, edge_network, name, traefik.get("Id") or "")
+        if (c.get("Name") or "").lstrip("/") != traefik_container
+    ]
+    if not names_traefik:
+        return Check(
+            "edge_proxy",
+            "FAIL",
+            f"NEST_GRPC_EDGE_PROXY is unset and NEST_GRPC_EDGE_PROXY_NAME {name} does not "
+            f"name {traefik_container} on {edge_network}; the gateway would not start",
+        )
+    if others:
+        return Check(
+            "edge_proxy",
+            "FAIL",
+            f"NEST_GRPC_EDGE_PROXY_NAME {name} also names {', '.join(sorted(others))} on "
+            f"{edge_network}; the gateway refuses an ambiguous edge proxy",
+        )
+    if problems:
+        return Check("edge_proxy", "FAIL", unchecked_detail(edge_network, problems))
+    return Check(
+        "edge_proxy",
+        "PASS",
+        f"NEST_GRPC_EDGE_PROXY unset: the gateway follows {name}, now {actual}/32 "
+        f"({traefik_container} on {edge_network})",
+    )
 
 
 def traefik_file_check(image: str) -> Check:
@@ -2332,6 +2420,202 @@ def edge_alias_runtime(docker: Docker, gateway: dict, origin_name: str) -> Check
     return Check("edge_alias", "PASS", f"{alias} names only this gateway on {edge}")
 
 
+EDGE_ENV = (
+    "NEST_GRPC_EDGE_PROXY",
+    "NEST_GRPC_EDGE_PROXY_NAME",
+    "NEST_GRPC_ADMIN_PORT",
+    "NEST_GRPC_RUN_DIR",
+)
+# One HTTP/1.1 GET to Envoy's admin port on the gateway's loopback, with bash's
+# /dev/tcp: the Envoy image has no curl, and the admin server refuses HTTP/1.0.
+ADMIN_GET = (
+    'exec 3<>"/dev/tcp/127.0.0.1/$1" || exit 3; '
+    'printf "GET %s HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n" "$2" >&3; '
+    "cat <&3"
+)
+RBAC_PRINCIPAL = re.compile(
+    r'direct_remote_ip:\s*\{\s*address_prefix:\s*"([^"]+)",\s*prefix_len:\s*(\d+)'
+)
+
+
+def http_body(response: str) -> str | None:
+    """The body of a 200 HTTP/1.1 response, de-chunked; None for anything else. Line
+    ends are normalised to LF first (the runner reads output as text, which already
+    turns CRLF into LF), so chunk sizes count an ASCII body such as Envoy's JSON."""
+    text = response.replace("\r\n", "\n")
+    head, separator, body = text.partition("\n\n")
+    lines = head.split("\n")
+    if not separator or len(lines[0].split()) < 2 or lines[0].split()[1] != "200":
+        return None
+    if not any(line.lower().replace(" ", "") == "transfer-encoding:chunked" for line in lines[1:]):
+        return body
+    out, rest = [], body
+    while True:
+        size_text, separator, rest = rest.partition("\n")
+        try:
+            size = int(size_text.split(";")[0].strip(), 16)
+        except ValueError:
+            return None
+        if not separator:
+            return None
+        if size == 0:
+            return "".join(out)
+        if len(rest) < size + 1 or rest[size] != "\n":
+            return None
+        out.append(rest[:size])
+        rest = rest[size + 1 :]
+
+
+def _host_network(text: str):
+    """`address/prefix` as a network, only if it is one host (/32 or /128)."""
+    network = ipaddress.ip_network(text, strict=True)
+    if network.prefixlen != network.max_prefixlen:
+        raise ValueError(f"{text} is not a single host")
+    return network
+
+
+def enforced_edge_peers(docker: Docker, gateway_id: str, admin: str) -> list[str] | None:
+    """The `direct_remote_ip` principals of the edge RBAC filter Envoy has in effect,
+    from its admin config dump; None when it cannot be read or Envoy has no such
+    filter (a gateway from before the filter moved to edge-rbac.yaml)."""
+    result = docker.exec(
+        gateway_id, ["bash", "-c", ADMIN_GET, "admin", admin, "/config_dump?resource=ecds_filters"]
+    )
+    body = http_body(result.stdout) if result.returncode == 0 else None
+    if body is None:
+        return None
+    try:
+        dump = json.loads(body)
+    except ValueError:
+        return None
+    peers = []
+    found = False
+    for config in dump.get("configs") or []:
+        ecds = config.get("ecds_filter") or {}
+        if ecds.get("name") != "edge_rbac":
+            continue
+        found = True
+        policies = (((ecds.get("typed_config") or {}).get("rules") or {}).get("policies")) or {}
+        for policy in policies.values():
+            for principal in policy.get("principals") or [{}]:
+                ip = principal.get("direct_remote_ip")
+                if ip is None:
+                    peers.append(f"non-address principal {json.dumps(principal)[:80]}")
+                    continue
+                peers.append(f"{ip.get('address_prefix')}/{ip.get('prefix_len', 0)}")
+    return peers if found else None
+
+
+def edge_proxy_runtime(docker: Docker, gateway: dict, origin_name: str) -> Check:
+    """
+    The RBAC peer Envoy actually enforces is the edge proxy's current address (the
+    2026-12-06 outage: Traefik was recreated, its address moved, and the gateway kept
+    admitting the old one). Compares, on the gateway's edge network: the one container
+    that answers to the edge name (NEST_GRPC_EDGE_PROXY_NAME, or dokploy-traefik),
+    what that name resolves to inside the gateway, the peer rendered into
+    edge-rbac.yaml, the peer in Envoy's admin config dump, and, when the gateway
+    follows the name, its watcher's state.
+    """
+    env = container_env(gateway, EDGE_ENV)
+    pinned = env.get("NEST_GRPC_EDGE_PROXY", "")
+    name = env.get("NEST_GRPC_EDGE_PROXY_NAME") or DEFAULT_EDGE_PROXY_NAME
+    run_dir = env.get("NEST_GRPC_RUN_DIR") or DEFAULT_GATEWAY_RUN_DIR
+    admin = env.get("NEST_GRPC_ADMIN_PORT") or DEFAULT_GATEWAY_ADMIN_PORT
+    mode = f"pinned by NEST_GRPC_EDGE_PROXY={pinned}" if pinned else f"following {name}"
+    edges = [n for n in _attachments(gateway) if n != origin_name]
+    if len(edges) != 1:
+        return Check(
+            "edge_proxy_runtime",
+            "FAIL",
+            f"the gateway joins {', '.join(edges) or 'no network'} besides {origin_name}; "
+            "expected exactly the edge network",
+        )
+    edge = edges[0]
+    network = next((n for n in docker.networks() if n.get("Name") == edge), None)
+    attached, problems = network_attachments(docker, network)
+    if problems:
+        return Check("edge_proxy_runtime", "FAIL", unchecked_detail(edge, problems))
+    holders = edge_name_holders(attached, edge, name, gateway.get("Id") or "")
+    if len(holders) != 1:
+        shown = ", ".join(sorted((c.get("Name") or "?").lstrip("/") for c in holders))
+        return Check(
+            "edge_proxy_runtime",
+            "FAIL",
+            f"{name} names {len(holders)} containers on {edge}"
+            + (f" ({shown})" if shown else "")
+            + "; expected exactly the edge proxy (pass the name as NEST_GRPC_EDGE_PROXY_NAME)",
+        )
+    attachment = _attachments(holders[0])[edge]
+    actual = attachment.get("IPAddress") or attachment.get("GlobalIPv6Address") or ""
+    try:
+        expected = _host_network(f"{actual}/{32 if '.' in actual else 128}")
+    except ValueError:
+        return Check("edge_proxy_runtime", "FAIL", f"{name} has no usable address on {edge}")
+    holder = (holders[0].get("Name") or name).lstrip("/")
+
+    problems = []
+    rendered_text = docker.exec(gateway["Id"], ["cat", f"{run_dir}/edge-rbac.yaml"])
+    rendered = (
+        [f"{a}/{p}" for a, p in RBAC_PRINCIPAL.findall(rendered_text.stdout)]
+        if rendered_text.returncode == 0
+        else None
+    )
+    enforced = enforced_edge_peers(docker, gateway["Id"], admin)
+    if enforced is None:
+        return Check(
+            "edge_proxy_runtime",
+            "FAIL",
+            f"could not read the RBAC peer in effect from Envoy's admin port {admin} in the "
+            "gateway; redeploy it from the current deploy/public-grpc (the RBAC filter is "
+            "loaded from edge-rbac.yaml)",
+        )
+    if enforced != [str(expected)]:
+        problems.append(
+            f"Envoy admits {', '.join(enforced) or 'no peer'} but {holder} is {expected} on "
+            f"{edge}, so every connection from Traefik is refused"
+        )
+    if rendered is None:
+        problems.append(f"could not read {run_dir}/edge-rbac.yaml in the gateway")
+    elif rendered != enforced:
+        problems.append(
+            f"edge-rbac.yaml has {', '.join(rendered) or 'no peer'} but Envoy enforces "
+            f"{', '.join(enforced) or 'none'}: Envoy refused the file or has not reloaded it"
+        )
+    if not pinned:
+        resolved = docker.exec(gateway["Id"], ["getent", "ahosts", name])
+        addresses = sorted(
+            {line.split()[0] for line in resolved.stdout.splitlines() if line.split()}
+        )
+        if addresses != [str(expected.network_address)]:
+            problems.append(
+                f"{name} resolves inside the gateway to {', '.join(addresses) or 'nothing'}, "
+                f"not only {expected.network_address}"
+            )
+        state_text = docker.exec(gateway["Id"], ["cat", f"{run_dir}/edge-proxy.state"])
+        state = (
+            dict(line.split("=", 1) for line in state_text.stdout.splitlines() if "=" in line)
+            if state_text.returncode == 0
+            else {}
+        )
+        if state.get("status") != "ok":
+            problems.append(
+                f"the gateway's edge watcher reports {state.get('status') or 'no state'}"
+                + (f": {state['reason']}" if state.get("reason") else "")
+            )
+    elif enforced != [str(expected)]:
+        problems.append(
+            f"unset NEST_GRPC_EDGE_PROXY so the gateway follows {name}, or set it to {expected}, "
+            "and recreate the gateway"
+        )
+    if problems:
+        return Check("edge_proxy_runtime", "FAIL", f"{mode}: " + "; ".join(problems))
+    return Check(
+        "edge_proxy_runtime",
+        "PASS",
+        f"Envoy admits only {expected}, which is {holder} on {edge} ({mode})",
+    )
+
+
 def gateway_runtime(args, docker: Docker, sleep: Callable[[float], None] | None = None) -> int:
     sleep = sleep or time.sleep
     checks: list[Check] = []
@@ -2434,6 +2718,7 @@ def gateway_runtime(args, docker: Docker, sleep: Callable[[float], None] | None 
         )
 
     checks.append(edge_alias_runtime(docker, gateway, origin_name))
+    checks.append(edge_proxy_runtime(docker, gateway, origin_name))
 
     controller_env = container_env(controller, RUNTIME_ENV)
     gateway_cidr = ipaddress.IPv4Network(f"{gateway_origin}/32")
@@ -2566,7 +2851,7 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser(
         "gateway-runtime",
         parents=[common],
-        help="check the running gateway's upstream DNS, trust and private path (#109)",
+        help="check the running gateway's edge proxy peer, upstream DNS, trust and private path",
     )
     return top
 

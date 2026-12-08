@@ -492,6 +492,16 @@ def check_public_gateway():
     assert config["source"] == str(ROOT / "deploy/public-grpc") and config["read_only"]
     assert certificates["source"] == "grpc-certificates" and certificates["read_only"]
     assert gateway["environment"]["NEST_GRPC_EDGE_PROXY"] == "10.0.1.7/32"
+    # Unpinned, the gateway follows Dokploy's Traefik by name (2026-12-06 outage), and
+    # its health check reports whether Envoy enforces the edge proxy's current peer.
+    assert gateway["environment"]["NEST_GRPC_EDGE_PROXY_NAME"] == "dokploy-traefik"
+    assert gateway["environment"]["NEST_GRPC_EDGE_PROXY_REFRESH"] == "10"
+    assert gateway["healthcheck"]["test"] == [
+        "CMD",
+        "/bin/sh",
+        "/opt/nest-grpc/gateway-entrypoint.sh",
+        "--health",
+    ]
     # #109: the gateway dials a name that exists only on grpc-origin. The generic
     # `controller` name also resolves on the edge network Dokploy attaches.
     assert gateway["environment"]["NEST_GRPC_UPSTREAM"] == "controller-grpc-origin:50051"

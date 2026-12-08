@@ -22,6 +22,11 @@
 #      private Tailnet-bridge path still works. All of this holds again after a
 #      restart and after the Controller and the gateway are recreated. The pair is
 #      served through the layout grpc-certificate-publisher adopts (#126).
+#   4. the edge proxy is recreated on another address (Dokploy's Traefik on
+#      2026-12-06): the gateway, which follows it by name (NEST_GRPC_EDGE_PROXY
+#      unset), admits the new address and refuses the old one without a restart,
+#      and the checks of 3 pass again; a gateway pinned to the old /32 fails
+#      gateway-runtime with the mismatch.
 #
 # Needs Docker, openssl and the image in NEST_CONTROLLER_IMAGE. Contacts no real
 # host, DNS name, certificate authority or Tailnet.
@@ -95,7 +100,10 @@ write_env() {
         printf "NEST_GRPC_TRUSTED_PROXIES='%s/32'\n" "$gateway_origin"
         printf "NEST_GRPC_ALLOWED_PEERS='%s'\n" "$1"
         printf "NEST_GRPC_EDGE_NETWORK='%s'\n" "$edge_network"
-        printf "NEST_GRPC_EDGE_PROXY='%s/32'\n" "$edge_proxy"
+        # NEST_GRPC_EDGE_PROXY unset: the gateway follows the stand-in by its name on
+        # the edge network, as it follows dokploy-traefik on the Dokploy host.
+        printf "NEST_GRPC_EDGE_PROXY_NAME='edge-proxy'\n"
+        printf "NEST_SMOKE_EDGE_PROXY_ADDRESS='%s'\n" "$edge_proxy"
         printf "NEST_GRPC_PUBLIC_HOST='grpc.smoke.test'\n"
     } > "$fixture/.env"
     chmod 600 "$fixture/.env"
@@ -203,7 +211,10 @@ services:
 EOF
 compose=("${base[@]}" -f "$fixture/old-upstream.yaml")
 start_controller
-"${compose[@]}" up -d --no-build --pull never --no-deps grpc-gateway edge-proxy
+# The edge proxy first: the gateway resolves it by name at start and refuses to start
+# while the name does not resolve.
+"${compose[@]}" up -d --no-build --pull never --no-deps edge-proxy
+"${compose[@]}" up -d --no-build --pull never --no-deps grpc-gateway
 sleep 3
 controller_edge=$(container_ip controller "$edge_network")
 if "${doctor[@]}" gateway-runtime --project "$project" > "$fixture/old-doctor.txt"; then
@@ -336,7 +347,80 @@ current=$(container_ip controller "${project}_grpc-origin")
 echo "PASS: recreated Controller moved from $previous to $current on grpc-origin"
 check_current recreate-controller
 docker rm -f "$placeholder" >/dev/null
+
+# --- 4. The edge proxy is recreated on another address (2026-12-06) ----------------
+# Dokploy recreated Traefik and its address on dokploy-network moved; a gateway
+# pinned to the old /32 refused every connection. Following the name, the running
+# gateway re-resolves it, rewrites its RBAC peer and Envoy reloads it, with no
+# restart; the old address is no longer admitted.
+gateway_state() {
+    "${compose[@]}" exec -T grpc-gateway cat /tmp/nest-grpc/edge-proxy.state 2>/dev/null || true
+}
+gateway_started=$(docker inspect --format '{{.State.StartedAt}}' "$("${compose[@]}" ps --quiet grpc-gateway)")
+gateway_state | grep -qx "peer=$edge_proxy/32" || { gateway_state; fail "the gateway does not enforce $edge_proxy/32"; }
+old_edge_proxy=$edge_proxy
+edge_proxy=10.231.0.219 # far above the addresses Docker hands out on this network
+# Only this line changes (write_env would also draw a new database password).
+sed -i "s|^NEST_SMOKE_EDGE_PROXY_ADDRESS=.*|NEST_SMOKE_EDGE_PROXY_ADDRESS='$edge_proxy'|" "$fixture/.env"
+"${compose[@]}" up -d --no-build --pull never --no-deps --force-recreate edge-proxy
+[ "$(container_ip edge-proxy "$edge_network")" = "$edge_proxy" ] || fail "the edge proxy did not move"
+for _ in $(seq 60); do
+    state=$(gateway_state)
+    grep -qx "status=ok" <<<"$state" && grep -qx "peer=$edge_proxy/32" <<<"$state" && break
+    sleep 1
+done
+grep -qx "status=ok" <<<"$state" && grep -qx "peer=$edge_proxy/32" <<<"$state" \
+    || { echo "$state"; "${compose[@]}" logs --no-color --tail 20 grpc-gateway; fail "the gateway did not follow the edge proxy"; }
+[ "$(docker inspect --format '{{.State.StartedAt}}' "$("${compose[@]}" ps --quiet grpc-gateway)")" = "$gateway_started" ] \
+    || fail "the gateway restarted to follow the edge proxy"
+"${compose[@]}" logs --no-color grpc-gateway \
+    | grep -q "moved from $old_edge_proxy/32 to $edge_proxy/32" || fail "no log of the edge proxy move"
+"${compose[@]}" exec -T grpc-gateway /bin/sh /opt/nest-grpc/gateway-entrypoint.sh --health \
+    || fail "the gateway's health check failed after following the edge proxy"
+echo "PASS: the running gateway followed the edge proxy from $old_edge_proxy to $edge_proxy"
+# A container on the old address is refused at the gateway's RBAC, before TLS.
+stray=$(docker run -d --label "nest-smoke=$project" --network "$edge_network" --ip "$old_edge_proxy" \
+    --entrypoint sleep "$NEST_CONTROLLER_IMAGE" 600)
+if docker exec "$stray" python -c "
+import socket, ssl
+ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+with socket.create_connection(('nest-grpc-gateway', 8443), timeout=10) as raw:
+    raw.sendall(b'\r\n\r\n\x00\r\nQUIT\n\x21\x11\x00\x0c' + bytes(12))
+    ctx.wrap_socket(raw, server_hostname='grpc.smoke.test')
+" 2>/dev/null; then
+    fail "the gateway still admits the edge proxy's old address $old_edge_proxy"
+fi
+docker rm -f "$stray" >/dev/null
+echo "PASS: the old edge proxy address $old_edge_proxy is refused"
+check_current edge-moved
+
+# The same move with the address pinned, as before this change: gateway-runtime
+# names the mismatch.
+cat > "$fixture/pinned-edge.yaml" <<EOF
+services:
+  grpc-gateway:
+    environment:
+      NEST_GRPC_EDGE_PROXY: $old_edge_proxy/32
+EOF
+compose=("${base[@]}" -f "$fixture/pinned-edge.yaml")
+"${compose[@]}" up -d --no-build --pull never --no-deps --force-recreate grpc-gateway
+stale="FAIL edge_proxy_runtime: pinned by NEST_GRPC_EDGE_PROXY=$old_edge_proxy/32: Envoy admits $old_edge_proxy/32 but $project-edge-proxy-1 is $edge_proxy/32"
+for _ in $(seq 20); do
+    if "${doctor[@]}" gateway-runtime --project "$project" > "$fixture/pinned-doctor.txt"; then
+        cat "$fixture/pinned-doctor.txt"
+        fail "the doctor passed a gateway pinned to the edge proxy's old address"
+    fi
+    grep -qF "$stale" "$fixture/pinned-doctor.txt" && break # once Envoy's admin port answers
+    sleep 1
+done
+grep -qF "$stale" "$fixture/pinned-doctor.txt" \
+    || { cat "$fixture/pinned-doctor.txt"; fail "the stale pinned peer was not reported"; }
+echo "PASS: gateway-runtime reports a gateway pinned to the edge proxy's old address"
+compose=("${base[@]}")
+
+# A recreated gateway resolves the edge proxy's current address at start.
 "${compose[@]}" up -d --no-build --pull never --no-deps --force-recreate grpc-gateway
 check_current recreate-gateway
+gateway_state | grep -qx "peer=$edge_proxy/32" || fail "the recreated gateway does not enforce $edge_proxy/32"
 
 echo "PASS: public gRPC gateway on a Dokploy-like multi-network host"

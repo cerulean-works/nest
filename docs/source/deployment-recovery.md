@@ -76,7 +76,7 @@ is refused rather than guessed. Run it from a clean shell: Dokploy deploys from
 | `gateway_address` | `NEST_GRPC_GATEWAY_ADDRESS` is outside the subnet, or is its network, broadcast or first host (Docker gives the first host to the bridge) |
 | `origin_subnet_free` | Another Docker network overlaps the subnet; it is named with its subnet. This project's own `grpc-origin` with the same subnet is fine. If the subnet differs, you get a warning: Compose will recreate the network and restart the Controller. |
 | `origin_routes` | A host route overlaps the subnet (from `ip -json -4 route show table all`), for example a VPN or cloud route. Reported as SKIP, never PASS, when `ip` is missing. |
-| `public_pilot`, `trusted_proxies`, `allowed_peers`, `edge_proxy`, `traefik_version` | With `public-grpc` in `COMPOSE_PROFILES` only. `NEST_PUBLIC_PILOT` is off. `NEST_GRPC_TRUSTED_PROXIES` is not exactly the gateway's /32. `NEST_GRPC_ALLOWED_PEERS` misses the gateway or the actual `<appName>_tailnet` bridge subnet (Tailnet users would be refused), or is wider than the origin subnet. `NEST_GRPC_EDGE_PROXY` is not the running Traefik's /32 on the edge network. The last check names the [Traefik route file](public-grpc-gateway#deploy-to-staging) that matches the installed Traefik version. |
+| `public_pilot`, `trusted_proxies`, `allowed_peers`, `edge_proxy`, `traefik_version` | With `public-grpc` in `COMPOSE_PROFILES` only. `NEST_PUBLIC_PILOT` is off. `NEST_GRPC_TRUSTED_PROXIES` is not exactly the gateway's /32. `NEST_GRPC_ALLOWED_PEERS` misses the gateway or the actual `<appName>_tailnet` bridge subnet (Tailnet users would be refused), or is wider than the origin subnet. `NEST_GRPC_EDGE_PROXY` is set but is not the running Traefik's /32 on the edge network; or it is unset (the gateway then [follows the edge proxy by name](public-grpc-gateway#follow-the-edge-proxy)) and `NEST_GRPC_EDGE_PROXY_NAME` (default `dokploy-traefik`) does not name the `--traefik-container`, or also names another container there. The last check names the [Traefik route file](public-grpc-gateway#deploy-to-staging) that matches the installed Traefik version. |
 | `project_identity` | Containers of this Compose project come from more than one checkout: two deployments share one project name, and with it every network, volume and database. A WARN for the default project `nest`. |
 | `edge_alias`, `public_host` | With `public-grpc` only. `NEST_GRPC_EDGE_ALIAS` is malformed or a Compose service name, or another container on the edge network answers to it; or another deployment's gateway serves the same `NEST_GRPC_PUBLIC_HOST`. A conflict with a running deployment fails and one with a stopped deployment warns ([two deployments on one host](multi-environment)). |
 | `database_host` | The short database host name in `NEST_DATABASE_URL` (such as `postgres`) also names another project's container on the edge network, which the Controller joins. The URL is never printed. |
@@ -101,7 +101,28 @@ Run `preflight` again. Never delete a network you did not create to free a subne
 `preflight` checks settings before a deploy. After a deploy with `public-grpc`,
 `nest-deploy-doctor.py gateway-runtime --project <appName>` checks the running
 gateway's upstream resolution and the address the Controller actually sees (see
-[The upstream name and the private path](public-grpc-gateway#the-upstream-name-and-the-private-path)).
+[The upstream name and the private path](public-grpc-gateway#the-upstream-name-and-the-private-path)),
+and that the RBAC peer Envoy enforces is the edge proxy's current address
+(`edge_proxy_runtime`).
+
+### Every public RPC fails after Dokploy recreated Traefik
+
+On 2026-12-06 Docker recreated `dokploy-traefik` and its `dokploy-network` address
+moved from 10.0.1.54 to 10.0.1.19. Both deployments' gateways had
+`NEST_GRPC_EDGE_PROXY` pinned to the old /32, so Envoy's RBAC refused every
+connection from Traefik: TLS through the public name failed for every client while
+the Tailnet path kept working. `gateway-runtime` now reports it as
+`FAIL edge_proxy_runtime: pinned by NEST_GRPC_EDGE_PROXY=<old>/32: Envoy admits
+<old>/32 but dokploy-traefik is <new>/32 on dokploy-network`.
+
+- **Immediate fix**, no code change: set `NEST_GRPC_EDGE_PROXY` to the new
+  address as a /32 (from `docker inspect dokploy-traefik --format '{{(index
+  .NetworkSettings.Networks "dokploy-network").IPAddress}}'`) and recreate the
+  gateway. Never widen it to the edge network's /24.
+- **Lasting fix**: leave `NEST_GRPC_EDGE_PROXY` unset so the gateway
+  [follows the edge proxy by name](public-grpc-gateway#follow-the-edge-proxy); a
+  recreated Traefik is then followed within `NEST_GRPC_EDGE_PROXY_REFRESH` seconds,
+  without a redeploy.
 
 ### Why private deployments still allocate `grpc-origin`
 
