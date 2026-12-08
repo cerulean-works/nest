@@ -310,7 +310,7 @@ def test_legacy_settings_list_partitions_too():
                 "NEST_PLATFORM_BIG_PARTITION_CPU_LONG_CPUS_PER_NODE": "2",
                 "NEST_PLATFORM_BIG_ENV_BUILD_CPUS": "4",
             },
-            "environment build's CPUs (4) exceed its CPUS_PER_NODE (2)",
+            "CPUS_PER_NODE (2) is below the build's ENV_BUILD_CPUS (4)",
         ),
         (
             {
@@ -329,8 +329,9 @@ def test_a_max_time_shorter_than_the_environment_build_fails_at_startup():
     # Review of #198 (P2): a cold-cache build runs on the call's partition with its
     # own 10-minute limit, so a shorter MAX_TIME would submit an incompatible build.
     text = _problems(_two_platforms(NEST_PLATFORM_BIG_PARTITION_16GPUS_MAX_TIME="00:05:00"))
-    assert "shorter than the environment build's time limit (00:10:00)" in text
-    # Exactly the build's limit fits, and ENV_BUILD_PARTITION moves the build away.
+    assert "MAX_TIME (00:05:00) is shorter than the build's time limit (00:10:00)" in text
+    # Exactly the build's limit fits, and an ENV_BUILD_PARTITION without a policy
+    # here (the operator's own verified target) moves the build away.
     for extra in (
         {"NEST_PLATFORM_BIG_PARTITION_16GPUS_MAX_TIME": "00:10:00"},
         {
@@ -344,6 +345,50 @@ def test_a_max_time_shorter_than_the_environment_build_fails_at_startup():
             .partition_policy("16gpus")
         )
         assert policy is not None and policy.max_time is not None
+
+
+@pytest.mark.parametrize(
+    "build_partition",
+    [
+        "16gpus",  # the override is the short selected partition itself
+        "cpu-long",  # a different listed partition with a known short MAX_TIME
+    ],
+)
+def test_the_effective_build_partition_is_checked_when_it_has_a_policy(build_partition):
+    # Second review of #198 (P2): the build runs on `ENV_BUILD_PARTITION or the
+    # call's partition`; whatever that is, its known policy must fit the build.
+    text = _problems(
+        _two_platforms(
+            NEST_PLATFORM_BIG_PARTITION_16GPUS_MAX_TIME="00:05:00",
+            NEST_PLATFORM_BIG_PARTITION_CPU_LONG_MAX_TIME="00:05:00",
+            NEST_PLATFORM_BIG_ENV_BUILD_PARTITION=build_partition,
+        )
+    )
+    assert f"runs on partition {build_partition!r} (ENV_BUILD_PARTITION)" in text
+    assert "MAX_TIME (00:05:00) is shorter than the build's time limit (00:10:00)" in text
+
+
+def test_a_build_partition_override_must_fit_the_known_targets_cpus():
+    text = _problems(
+        _two_platforms(
+            NEST_PLATFORM_BIG_PARTITION_CPU_LONG_CPUS_PER_NODE="2",
+            NEST_PLATFORM_BIG_ENV_BUILD_CPUS="4",
+            NEST_PLATFORM_BIG_ENV_BUILD_PARTITION="cpu-long",
+        )
+    )
+    assert "runs on partition 'cpu-long' (ENV_BUILD_PARTITION)" in text
+
+
+def test_a_compatible_listed_build_partition_is_accepted():
+    # A short 16gpus with builds moved to a listed partition that fits them.
+    config = load_controller_config(
+        _two_platforms(
+            NEST_PLATFORM_BIG_PARTITION_16GPUS_MAX_TIME="00:05:00",
+            NEST_PLATFORM_BIG_ENV_BUILD_PARTITION="cpu-long",
+        )
+    )
+    policy = config.platforms["big"].partition_policy("16gpus")
+    assert policy is not None and policy.shape.env_build_partition == "cpu-long"
 
 
 def test_a_build_partition_override_lifts_the_build_fit_check():
@@ -699,13 +744,38 @@ class RegistryPartitionTests(_PartitionMixin, _LimitsBase):
             lambda: self.call(partition="16gpus", time="00:02:00", environment=True)
         )
         self.assertEqual(error.code(), grpc.StatusCode.INVALID_ARGUMENT)
-        self.assertIn("[partition_walltime]", error.details())
+        self.assertIn("[partition_build_incompatible]", error.details())
         self.assertIn("environment build", error.details())
         self.assert_nothing_sent()
         # Without dependencies there is no build: the short job is admitted.
         self.assertEqual(self.call(partition="16gpus", time="00:02:00"), 42)
         [worker] = self.workers()
         self.assertIn("--time=00:02:00", worker["flags"])
+
+    def test_admission_checks_the_effective_build_partition_too(self):
+        # A profile (not from settings) whose ENV_BUILD_PARTITION is the short
+        # selected partition itself: refused with dependencies, whatever the cache.
+        shape = dataclasses.replace(PLATFORM_SHAPE, env_build_partition="16gpus")
+        short = tuple(
+            dataclasses.replace(
+                p,
+                shape=dataclasses.replace(p.shape, env_build_partition="16gpus"),
+                max_time="00:05:00" if p.name == "16gpus" else p.max_time,
+            )
+            for p in PARTITIONS
+        )
+        self.use_partitions(short, shape)
+        self.stub = self.serve(self.limited_admission())
+        for partition in ("16gpus", "cpu"):
+            with self.subTest(partition=partition):
+                if partition == "cpu":
+                    self.entitle("proj", "cpu")
+                error = self.refused(
+                    lambda p=partition: self.call(partition=p, time="00:02:00", environment=True)
+                )
+                self.assertIn("[partition_build_incompatible]", error.details())
+                self.assertIn("'16gpus' (ENV_BUILD_PARTITION)", error.details())
+        self.assert_nothing_sent()
 
     def test_a_build_partition_lets_a_short_partition_run_a_call_with_dependencies(self):
         shape = dataclasses.replace(PLATFORM_SHAPE, env_build_partition="build")

@@ -41,6 +41,9 @@ submitted:
 - The call's time limit, which is the Platform default when you set no `time=`,
   is within the partition's maximum when the operator sets one
   (`partition_walltime`). Nest never shortens a time limit for you.
+- For a call with dependencies (`project=`), the partition its environment build
+  would run on can hold the build (`partition_build_incompatible`), whether or not
+  the environment is already cached.
 - Admission limits and Project limits apply as they do for every call.
 
 Nest never switches to another partition, account or resource size to make a call
@@ -126,7 +129,10 @@ build runs on the call's resolved partition, with the Platform's build allocatio
 (`ENV_BUILD_GPUS`, `ENV_BUILD_CPUS`). Startup refuses a listed partition that
 couldn't hold that build, including one whose `MAX_TIME` is shorter than the
 build's own `00:10:00` limit. With `ENV_BUILD_PARTITION` set, every build runs
-there, whatever partition the call selected.
+there, whatever partition the call selected. If that build partition is the
+default or a listed partition, startup checks the build against its
+`CPUS_PER_NODE`, `MAX_GPUS` and `MAX_TIME` the same way. Any other build
+partition is one you verify yourself.
 
 **Batch scripts.** `SubmitJob` is unchanged. It is still refused under
 `NEST_LIMIT_BATCH_SCRIPTS=refuse`, as it is in the hosted pilot. Under `trusted`,

@@ -136,6 +136,7 @@ from .config import (
     JobShapePolicy,
     PartitionPolicy,
     PlatformProfile,
+    environment_build_problem,
     slurm_time_seconds,
 )
 from .db.connection import Database, DatabaseError
@@ -1187,25 +1188,21 @@ class RegistryAdmission:
                 {"partition": name},
             ) from None
         ceiling = policy.max_time_seconds
-        build = slurm_time_seconds(ENVIRONMENT_BUILD_TIME)
-        if (
-            ceiling is not None
-            and request.environment_digest is not None
-            and policy.shape.env_build_partition is None
-            and build is not None
-            and build > ceiling
-        ):
-            # A cold cache builds on this partition with the build's own limit.
-            # Configuration refuses such a partition; this only guards a profile
-            # built another way. Refused whether or not the cache is warm, so the
-            # outcome never depends on cache state.
+        build_problem = (
+            environment_build_problem(policy, self.profile.partition_policy)
+            if request.environment_digest is not None
+            else None
+        )
+        if build_problem is not None:
+            # A cold cache builds on the effective build partition (ENV_BUILD_PARTITION,
+            # or this one). Configuration refuses such a profile; this only guards a
+            # profile built another way. Refused whether or not the cache is warm, so
+            # the outcome never depends on cache state.
             raise AdmissionRefusedError(
-                "partition_walltime",
-                f"Partition {name!r}'s maximum {policy.max_time!r} is shorter than the "
-                f"environment build's time limit {ENVIRONMENT_BUILD_TIME!r}, which would run "
-                "there; nothing was submitted",
+                "partition_build_incompatible",
+                f"{build_problem[0].upper()}{build_problem[1:]}. Nothing was submitted",
                 grpc.StatusCode.INVALID_ARGUMENT,
-                {"partition": name, "limit": ceiling, "requested": build},
+                {"partition": name},
             )
         if ceiling is not None:
             seconds = (slurm_time_seconds(time_limit) or None) if time_limit else None

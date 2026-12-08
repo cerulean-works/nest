@@ -53,7 +53,7 @@ import math
 import os
 import re
 import stat
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from email.headerregistry import Address
 from email.utils import parseaddr
@@ -786,6 +786,52 @@ class PartitionPolicy:
 
     def summary(self) -> dict[str, object]:
         return {"name": self.name, "shape": self.shape.summary(), "max_time": self.max_time}
+
+
+def environment_build_problem(
+    selected: PartitionPolicy, lookup: Callable[[str], PartitionPolicy | None]
+) -> str | None:
+    """
+    Why a cold-cache environment build of a call on `selected` could not run, or
+    `None`. The build runs on the Platform's `ENV_BUILD_PARTITION` when it is set,
+    otherwise on the call's partition, with the Platform's `ENV_BUILD_CPUS`,
+    `ENV_BUILD_GPUS` and the build script's own time limit
+    ([`config.ENVIRONMENT_BUILD_TIME`]). When that target partition has a policy
+    here (`lookup`: the Platform's default or a listed partition), the build must
+    fit its CPUs per node, GPUs and maximum time. A build partition with no policy
+    here is the operator's own verified target (`ENV_BUILD_PARTITION`), and nothing
+    more is known to check.
+    """
+    shape = selected.shape
+    target_name = shape.env_build_partition or selected.name
+    target = lookup(target_name)
+    if target is None:
+        return None
+    where = (
+        f"the environment build of calls on {selected.name!r} runs on partition "
+        f"{target_name!r}" + (" (ENV_BUILD_PARTITION)" if shape.env_build_partition else "")
+    )
+    if target.shape.cpus_per_node is not None and shape.env_build_cpus > target.shape.cpus_per_node:
+        return (
+            f"{where}, whose CPUS_PER_NODE ({target.shape.cpus_per_node}) is below the build's "
+            f"ENV_BUILD_CPUS ({shape.env_build_cpus}); lower ENV_BUILD_CPUS or set "
+            "ENV_BUILD_PARTITION to a partition that fits"
+        )
+    if target.shape.max_gpus is not None and shape.env_build_gpus > target.shape.max_gpus:
+        return (
+            f"{where}, whose MAX_GPUS ({target.shape.max_gpus}) is below the build's "
+            f"ENV_BUILD_GPUS ({shape.env_build_gpus}); set ENV_BUILD_PARTITION to a partition "
+            "that fits"
+        )
+    ceiling = target.max_time_seconds
+    build = slurm_time_seconds(ENVIRONMENT_BUILD_TIME) or 0
+    if ceiling is not None and ceiling < build:
+        return (
+            f"{where}, whose MAX_TIME ({target.max_time}) is shorter than the build's time "
+            f"limit ({ENVIRONMENT_BUILD_TIME}); raise that MAX_TIME or set ENV_BUILD_PARTITION "
+            "to a partition that fits"
+        )
+    return None
 
 
 def partition_setting_key(name: str) -> str:
@@ -2337,6 +2383,13 @@ def _partition_policies(
             + "/".join(settings)
             + "; fix the name or unset it"
         )
+    selectable = {default: PartitionPolicy(default, platform), **{p.name: p for p in policies}}
+    reported: set[str] = set()
+    for policy in selectable.values():
+        problem = environment_build_problem(policy, selectable.get)
+        if problem is not None and problem not in reported:
+            reported.add(problem)
+            reader.fail(problem)
     return tuple(policies)
 
 
@@ -2377,19 +2430,6 @@ def _partition_policy(
             f"Partition {name!r}: DISTRIBUTED_CPUS ({shape.distributed_cpus}) exceeds "
             f"CPUS_PER_NODE ({shape.cpus_per_node}); set {prefix}DISTRIBUTED_CPUS"
         )
-    if shape.env_build_partition is None:
-        # Without ENV_BUILD_PARTITION a call's environment build runs on its partition.
-        if shape.cpus_per_node is not None and shape.env_build_cpus > shape.cpus_per_node:
-            reader.fail(
-                f"Partition {name!r}: the environment build's CPUs ({shape.env_build_cpus}) "
-                f"exceed its CPUS_PER_NODE ({shape.cpus_per_node}); lower ENV_BUILD_CPUS or "
-                "set ENV_BUILD_PARTITION"
-            )
-        if shape.max_gpus is not None and shape.env_build_gpus > shape.max_gpus:
-            reader.fail(
-                f"Partition {name!r}: the environment build's GPUs ({shape.env_build_gpus}) "
-                f"exceed its MAX_GPUS ({shape.max_gpus}); set ENV_BUILD_PARTITION"
-            )
     max_time = reader.get(prefix + "MAX_TIME")
     if max_time is not None:
         try:
@@ -2400,18 +2440,6 @@ def _partition_policy(
                 f"'2-00:00:00', got {max_time[:40]!r}"
             )
             max_time = None
-    build_seconds = slurm_time_seconds(ENVIRONMENT_BUILD_TIME) or 0
-    if (
-        max_time is not None
-        and shape.env_build_partition is None
-        and (slurm_time_seconds(max_time) or 0) < build_seconds
-    ):
-        # A cold-cache call would submit its build here with the build's own limit.
-        reader.fail(
-            f"Partition {name!r}: {prefix}MAX_TIME ({max_time}) is shorter than the "
-            f"environment build's time limit ({ENVIRONMENT_BUILD_TIME}), which runs on the "
-            "call's partition; raise MAX_TIME or set ENV_BUILD_PARTITION"
-        )
     return PartitionPolicy(name, shape, max_time)
 
 
