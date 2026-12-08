@@ -23,20 +23,19 @@ approves your Project. See
 limits and troubleshooting.
 
 The Quickstart installs the Early Access commit
-`5aeb74acf464f80ad6da9433dfad79c9b64af486` (package version `0.1.0a5`). On
-2026-11-29 the operator confirmed that the hosted Release deployment ran it; that
-is historical evidence. A read-only record on 2026-12-05 found the Release
-Controller at `ad64942` (the code of `main`'s `ce6d195`), newer than this SDK; a
-newer pin waits for a verified signed-in run and the maintainer's approval. This
-commit has the blocking `.remote()` call but not `.submit()` (detached
-executions), which came later. The planned
+`5aeb74acf464f80ad6da9433dfad79c9b64af486` (package version `0.1.0a5`), the
+commit the operator confirmed on the hosted Release deployment on 2026-11-29. The
+Release Controller has since been updated (to `ad64942`), but no newer SDK has
+been verified against it yet, so the pin stays. This commit has the blocking
+`.remote()` call but not `.submit()` (detached executions), which came later. The
+planned
 pre-release `v0.1.0a5` is not published yet: install it only once it is listed on
 the [Releases page](https://github.com/cerulean-works/nest/releases). Until then
 `@v0.1.0a5` installs nothing, and the development build `@main` can be
 incompatible with the hosted deployment. The older tags (`v0.1.0a1` to
 `v0.1.0a4`) predate sign-in, so the authenticated Controller refuses them. See
 [Install Nest](docs/source/installation.md#releases-and-main) and
-[Release status and checklist](docs/source/releasing.md).
+[Release checklist](docs/source/releasing.md).
 
 ## Quickstart
 
@@ -64,8 +63,8 @@ uv run nest projects current    # "<project-id> (only eligible)": no Project ID 
 ```
 
 `NEST_PROFILE=hosted` connects to `grpc.nest.cerulean.works:443` over verified TLS
-with the session from `https://nest.cerulean.works`. It is needed until the hosted
-profile becomes the SDK's default after the separate H09 sign-off.
+with the session from `https://nest.cerulean.works`. The hosted profile is opt-in,
+not the SDK's default, so set it in every new terminal.
 
 **3. Create `main.py`:**
 
@@ -187,7 +186,7 @@ The [Operator guide](https://docs.cerulean.works/nest/main/guide/#operator-guide
 lists every runbook.
 
 - [Deploy on Dokploy from environment variables](docs/source/dokploy.md) with
-  [compose.dokploy.yaml](compose.dokploy.yaml): the complete M1 Controller
+  [compose.dokploy.yaml](compose.dokploy.yaml): the complete Controller
   (PostgreSQL and migrations, Google sign-in, Project and Platform authorization,
   the Execution Registry, Tailscale, SSH) configured only from Dokploy's
   Environment panel, with a
@@ -205,7 +204,7 @@ lists every runbook.
   Owner, approve it for the Provider, grant an HPC Platform and link a Slurm
   account, with `nest-db`, the privileged API or the Console's administration
   pages.
-- [Release status and checklist](docs/source/releasing.md) before tagging a
+- [Release checklist](docs/source/releasing.md) before tagging a
   pre-release: a `v*` tag publishes docs and runtime image tags and is followed by
   the operator's tag-triggered deployment.
 
@@ -259,8 +258,8 @@ See [Security and limitations](docs/source/security.md).
   approved, trusted Early Access cohort, by explicit `NEST_PROFILE=hosted` opt-in.
   The cohort is operator policy, enforced through Project membership, Provider
   approval and Platform grants; there is no separate per-user allowlist. Making
-  the hosted profile the default, and any broader access, still need the H09
-  production sign-off.
+  the hosted profile the default, and any broader access, need a separate
+  production rollout and security review (H09).
 - Controller and backend deployment are managed by the host.
 
 ## Development

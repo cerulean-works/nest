@@ -1790,8 +1790,9 @@ def check_route_change(
     """Whether deploying these settings would orphan an installed route: this project's
     gateway as it runs now answers to an alias and serves a name, and a route file
     that dials that alias or routes that name stops working when either changes
-    (Phase 2 of docs/source/multi-environment.md). Files named in `retire` are the
-    operator's recorded decision to retire them (#118, decision 5) and only warn."""
+    (Main's own names, "Phase 2" in docs/source/multi-environment.md, "Current Main
+    layout"). Files named in `retire` are the operator's recorded decision to retire
+    them (#118, decision 5) and only warn."""
     import os
 
     running = [c for c in docker.containers(project, "grpc-gateway") if _running(c)]
@@ -1850,8 +1851,9 @@ def check_route_change(
         return Check(
             "route_change",
             "FAIL",
-            detail + ". Keep the current values (Phase 1), or, once retiring that route is "
-            "the recorded decision, pass --retire-route for it (docs/source/multi-environment.md)",
+            detail + ". Keep the deployment's current alias and name, or, once the decision "
+            "to retire that route is recorded on the rollout's tracking issue, pass "
+            '--retire-route for it (docs/source/multi-environment.md, "Current Main layout")',
         )
     return Check("route_change", "WARN", detail + "; retiring it as recorded")
 

@@ -1,4 +1,9 @@
-# Admission limits for the trusted pilot (F02a)
+# Admission limits for the trusted pilot
+
+This page is for operators of a Controller that runs the Execution Registry. It
+lists the limits Nest applies before it submits anything to Slurm, how to choose
+between Nest quotas and Slurm-authoritative admission, and how Project limits and
+Platform ceilings combine.
 
 A registry-backed Controller (`NEST_EXECUTION_REGISTRY=required`, see
 [Admit submissions through the Execution Registry](execution-registry)) bounds
@@ -12,7 +17,7 @@ not Slurm policy: Slurm's own associations, QoS, partition limits and fairshare
 still apply to every job Nest submits, and a job Nest admits can still wait or be
 refused in Slurm. Nest controls only the jobs it submits; it claims no control over
 anything a User runs with their own downstream SSH access (Mode B or otherwise).
-Full GPU-hour accounting and showback are F02b (M3).
+Nest does not provide GPU-hour accounting or showback yet.
 
 ## What is limited
 
@@ -69,7 +74,7 @@ Under `slurm`, Nest does **not** refuse an otherwise authorized submission for
 It sends the request to Slurm as asked: no resource is reduced and no Slurm
 policy is bypassed. Limits a Project's Owners and Admins or a platform
 administrator stored in the database still apply; see
-[Project usage limits and Platform ceilings](#project-usage-limits-and-platform-ceilings-f02c). A request with no bounded time (`UNLIMITED`, `0`, or none and
+[Project usage limits and Platform ceilings](#project-usage-limits-and-platform-ceilings). A request with no bounded time (`UNLIMITED`, `0`, or none and
 no Platform default) is reserved with no walltime, and the partition's
 `DefaultTime` and `MaxTime` decide. So is a time too long for the reservation to
 store (over about 68 years), which Slurm still accepts or refuses. When Slurm refuses a job (for example `sbatch: error: ...
@@ -92,7 +97,7 @@ Each attempt still records its reservation in `execution_reservations` (the
 effective allocation, as in [What is reserved](#what-is-reserved)), held until
 the attempt is final exactly as in [Release](#release). Reservations count
 nothing toward a quota under `slurm`, but they keep showing what Nest has
-in flight and attribute it, and F02b accounting reads them under either policy.
+in flight and attribute it, under either policy.
 If the database cannot verify authorization or record the attempt, admission
 still fails closed with `UNAVAILABLE`.
 
@@ -130,14 +135,14 @@ Controller's account, and where the cluster administrator has set the account's
 may use. Two deployments sharing one account then share Slurm's caps, which is
 what [HPC capacity](multi-environment#hpc-capacity) asks for anyway.
 
-The public pilot (`NEST_PUBLIC_PILOT=true`) and the H09 contract rely on bounded
-admission, so the pilot refuses `slurm` at start. Before hosted Main or Release
-may use it, a reviewed policy needs at least: scheduler-side evidence of the
-account's association/QoS limits (`sacctmgr show assoc`, `sacctmgr show qos`) and
-the approved allocation they enforce; the aggregate policy for accounts shared
-between deployments (#118); and revised H09 negative tests that show a request
-above the approved allocation is refused or held by Slurm, not just by Nest.
-Until that is approved, keep hosted deployments on `bounded`.
+The public pilot (`NEST_PUBLIC_PILOT=true`) and the hosted deployments rely on
+bounded admission, so the pilot refuses `slurm` at start. Keep hosted Main and
+Release on `bounded`. Before they could use `slurm`, a reviewed policy would need
+at least: scheduler-side evidence of the account's association/QoS limits
+(`sacctmgr show assoc`, `sacctmgr show qos`) and the approved allocation they
+enforce; an aggregate policy for accounts shared between deployments; and negative
+tests that show a request above the approved allocation is refused or held by
+Slurm, not just by Nest.
 
 ### Diagnostics
 
@@ -158,7 +163,7 @@ admitted under `slurm` stay counted, so new admissions may be refused until
 enough of them finish. A Controller older than this setting ignores
 `NEST_ADMISSION_POLICY` and enforces its `NEST_LIMIT_*` defaults.
 
-## Project usage limits and Platform ceilings (F02c)
+## Project usage limits and Platform ceilings
 
 The `NEST_LIMIT_*` variables are one deployment-wide setting. On top of them, a
 Project's Owners and Admins may set the Project's **own** limits in the Console
@@ -279,8 +284,8 @@ Limits count what Slurm is asked to allocate, not only the counts in the RPC.
   therefore holds, and is charged, one GPU, because `scripts/worker.sbatch`
   requests one and Nest does not pass `--gpus-per-node=0`, whose meaning varies
   between sites. That GPU is not visible to the function (see
-  [Run functions on GPUs](gpus)). Changing this is E04's site-supported
-  zero-GPU policy.
+  [Run functions on GPUs](gpus)). A site-supported zero-GPU policy is not
+  available yet.
 - **Distributed `Execute` (`nodes=N`).** The whole job: `--nodes=N
   --ntasks-per-node=R --gpus-per-node=G --cpus-per-task=C`, with one rank per GPU
   (`R = G`, or one CPU-only rank per node), reserved as `N × G` GPUs, `N × R × C`
@@ -304,7 +309,7 @@ Limits count what Slurm is asked to allocate, not only the counts in the RPC.
   Under `bounded`, a time above `NEST_LIMIT_WALLTIME` is refused
   (`limit_walltime`) before the execution is registered, so nothing is recorded,
   reserved or sent to Slurm. A Project's *Wall time per job* limit or a Platform
-  ceiling ([F02c](#project-usage-limits-and-platform-ceilings-f02c)) lowers that
+  ceiling ([Project usage limits](#project-usage-limits-and-platform-ceilings)) lowers that
   bound the same way, under either policy. Under `slurm`, `NEST_LIMIT_WALLTIME`
   itself is not enforced; on the legacy path (`NEST_EXECUTION_REGISTRY=legacy`)
   Nest sets no ceiling at all, and the partition's and QoS's limits decide. This
@@ -361,7 +366,7 @@ Admission and reservation are one step. In the transaction that records the
    membership one that may submit, together with the Platform grant, the login
    node, the Slurm account link and the Provider approval, share-locking each,
    and reads the Project's own limits and the Platform's ceilings
-   ([F02c](#project-usage-limits-and-platform-ceilings-f02c)), share-locking the
+   ([Project usage limits](#project-usage-limits-and-platform-ceilings)), share-locking the
    rows read;
 3. takes the exclusive `nest.admission` advisory lock, so admissions on every
    replica sharing the database apply one after another;
@@ -412,8 +417,9 @@ Controller is waiting on, at most 50 per sweep, each sweep resuming after the la
 - An application error in the user's function completes the Slurm job and is
   recorded `failed` (`remote_application_error`); the reservation is released
   either way. See [Application failures](execution-registry#application-failures).
-- Cancelling the Slurm job of an abandoned `Execute`, and short RPCs that do not
-  hold a thread while a job runs, are C04 (detached execution).
+- A blocking `Execute` whose client goes away is not cancelled in Slurm, and it
+  holds a Controller thread while its job runs. A
+  [detached execution](detached-executions) returns at once and can be cancelled.
 - Environment-build slots are per Controller replica and held in memory, and are
   freed once the build call returns. What bounds builds across replicas and
   restarts is the attempt's durable reservation, which covers the build's

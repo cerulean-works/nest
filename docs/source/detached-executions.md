@@ -27,10 +27,10 @@ other Controller refuses `.submit()` with `FAILED_PRECONDITION`
 > [!NOTE]
 > The SDK of the hosted Early Access pilot (commit `5aeb74a`, see
 > [Install Nest](installation#install-for-the-hosted-early-access-pilot)) predates
-> this page and has no `.submit()`. The Release Controller recorded on 2026-12-05
-> (`ad64942`, the code of `ce6d195`) includes detached executions, but they have
-> not been accepted live there (R8) and no newer SDK pin is approved; use
-> `.remote()` there until your operator announces otherwise.
+> this page and has no `.submit()`. The Release Controller (`ad64942`) includes
+> detached executions, but they have not been validated on the live deployment
+> and no newer SDK is pinned for it yet; use `.remote()` there until your operator
+> announces otherwise.
 
 ## What `.submit()` guarantees
 
@@ -280,7 +280,7 @@ found or not yours to read, `2` for an invalid argument, and `3` when the
 Controller is unreachable. A failure to read never exits `0`. `--json` from
 `status` holds every `ExecutionStatus` field plus `succeeded`.
 
-A CI service identity (D10) uses the same commands once its service principal is
+A CI service identity uses the same commands once its service principal is
 granted `run.read` in the Project; until then, service tokens are refused on every
 execution RPC.
 
@@ -332,7 +332,7 @@ locks the same row. As a result:
 The Controller asks Slurm only for attempts it is allowed to operate: attempts
 on the Platform it serves, run under its own Mode A identity. Nothing ever runs,
 queries or cancels a Mode B or `user_owned` execution with the Controller's
-credentials. Such executions are refused at admission today (D03/D05).
+credentials. Such executions are refused at admission today.
 
 ## Operator notes
 
@@ -353,14 +353,14 @@ credentials. Such executions are refused at admission today (D03/D05).
   re-signals pending cancellations at most every two minutes per job, and only
   for the exact recorded job ID on the served Platform.
 
-## R8 live acceptance (operator only)
+## Live cancellation check (operator only)
 
-This is a bounded check of B7 and B8 in the
-[hosted rollout](hosted-rollout#r8-deadlines-and-cancellation-b7-b8) on the exact
-candidate. **It submits at most three short jobs to a real cluster, so do not run
-it without explicit operator authorization** for that scope. It does not replace
-the CI evidence (`tests/test_detached.py`, synthetic), and the CI evidence does
-not replace it.
+This is a bounded check, on a real cluster and the exact candidate commit, that
+deadlines and cancellation after `sbatch` behave as described above (see also the
+[hosted rollout](hosted-rollout)). **It submits at most three short jobs, so do
+not run it without explicit operator authorization** for that scope. It
+complements the synthetic CI tests (`tests/test_detached.py`); neither replaces
+the other.
 
 Record the following before you start:
 
@@ -374,8 +374,8 @@ Record the following before you start:
 Keep tokens, real user IDs and account names out of the record. Use the
 execution IDs and Slurm job IDs only.
 
-1. **Baseline.** Record the held reservation count for the database of the deployment under test (Main for the authorized Main run), and
-   the test account's jobs in `squeue`, with the service account as usual.
+1. **Baseline.** Record the held reservation count for the database of the
+   deployment under test, and the test account's jobs in `squeue`, with the service account as usual.
    Expected: no live test attempts.
 2. **Cancel before `sbatch` (no job).** Submit a call with a project
    environment whose build is not cached, and cancel it within a few seconds,

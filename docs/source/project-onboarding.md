@@ -1,6 +1,6 @@
 # Onboard a Project
 
-**This page is for operators** of an authenticated (M1) Controller: the people
+**This page is for operators** of an authenticated Controller: the people
 who hold its database credentials and deployment settings. Users never run these
 commands; they follow [Run your first remote function](quickstart) and send you
 their Project ID.

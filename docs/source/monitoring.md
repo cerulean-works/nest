@@ -1,14 +1,15 @@
-# Monitor the hosted pilot (R10)
+# Monitor the hosted pilot
 
-This page sets up the R10 gate of the [hosted rollout](hosted-rollout#r10-monitoring):
-alerts for the public gateway, the Controller and each deployment's migration, using
-the existing Prometheus and Grafana. It is opt-in and changes nothing until an
-operator installs it. Nothing here deploys a service, edits the vLLM job or its file
-discovery, changes the default contact point, or turns on H09.
+This page is for operators of the public gRPC gateway. It sets up alerts for the
+gateway, the Controller and each deployment's migration, using the existing
+Prometheus and Grafana, as the [monitoring step of the hosted rollout](hosted-rollout#r10-monitoring)
+requires. It is opt-in and changes nothing until an operator installs it. Nothing
+here deploys a service, edits the vLLM job or its file discovery, changes the
+default contact point, or makes the hosted profile the SDK's default.
 
-**Status: repository implementation only.** The R10 live checks at the
-[end of this page](#live-acceptance-r10) are **PENDING** until the operator records
-evidence. A merged pull request or green CI does not complete R10.
+The repository ships the collectors, rules and examples; CI tests them against
+synthetic series only. Before you rely on the alerts, check each item of the
+[Live acceptance checklist](#live-acceptance-checklist) on the live deployment.
 
 **One deployment per host by default.** As shipped, the collector file names,
 state directories, units, `job="nest"` selector and Grafana rule UIDs identify a
@@ -262,7 +263,8 @@ cat /var/lib/node_exporter/textfile/nest/*.prom
 ```
 
 Expected: `migration: completed` (or the status you know to be true), probe `pass`,
-and `nest_public_tls_certificate_days_left` matching R4. Then enable the timers:
+and `nest_public_tls_certificate_days_left` matching the verifier's output from
+[rollout step R4](hosted-rollout#r4-outside-the-tailnet-no-credential). Then enable the timers:
 
 ```bash
 sudo systemctl enable --now nest-monitor.timer nest-monitor-probe.timer
@@ -313,14 +315,13 @@ checkout.
 4. With the rules paused, open each rule's query and check that it answers 0. Then
    render again without `--paused` and deploy that.
 
-   On a deployment whose `migrate` container is already gone (the staging baseline
-   of #114), the migration status is `absent` and `NestMigrationNotCompleted`'s
+   On a deployment whose `migrate` container is already gone, the migration status is `absent` and `NestMigrationNotCompleted`'s
    query answers 1: that is correct, since no completion was ever observed for the
    running Controller container. Unpause every other rule, and keep only that one
    paused (edit the rendered file's `isPaused` for its UID, `nest-migration-not-completed`)
    until the next approved deploy, after which `migrate-status` and the collector
-   show `completed`; then unpause it and tick the migration item under
-   [Live acceptance](#live-acceptance-r10).
+   show `completed`; then unpause it and check the migration item of the
+   [Live acceptance checklist](#live-acceptance-checklist).
 
 Prometheus can evaluate the same rules instead (`rule_files:` with
 `nest-alerts.rules.yml`), but Prometheus has no Alertmanager here, so Grafana-managed
@@ -372,7 +373,7 @@ None of these generates load, signs in, submits a job or changes a route:
   (14 days does not fire, 13 does; the 15-minute grace), so no real expiry or failed
   migration is needed.
 
-Record the notification received and the time it resolved for each drill.
+For each drill, check that the notification arrives and that the alert resolves.
 
 ## Roll back
 
@@ -450,12 +451,12 @@ install the unnamed units on the same host. Render the alert rules once per
 deployment with the same `--environment` (see
 [Run Main and Release side by side](multi-environment#monitoring)).
 
-## Live acceptance (R10)
+## Live acceptance checklist
 
-**PENDING** until the operator records each item in the rollout issue. Record, for
-each item, which deployment it covers: the `environment="<name>"` label of its
-series and alerts (`main`, `release`), or *unlabeled, single deployment*. Evidence
-for one deployment does not cover the other.
+Check each item on the live deployment before you rely on the alerts. Check it
+per deployment: the `environment="<name>"` label of its series and alerts (`main`,
+`release`), or *unlabeled, single deployment*. A pass on one deployment does not
+cover the other.
 
 - [ ] Collectors installed from a reviewed commit, one set per deployment on a
       shared host, each with its own `--environment`, state directory and units;
@@ -464,10 +465,11 @@ for one deployment does not cover the other.
 - [ ] Monitoring-stack change reviewed by its owner: textfile mount, `nest` job,
       `node_textfile_scrape_error` 0, four collectors reporting 1 per
       `environment` label (eight series for Main and Release on one host).
-- [ ] Probe series match the R4 verifier output (`days_left`, every check passing).
-- [ ] Gateway and Controller counters move with the normal R4/R9 traffic already
-      planned (no extra load).
-- [ ] Migration status `completed` after the next approved deploy, and the recorded
+- [ ] Probe series match the verifier output of rollout step R4 (`days_left`,
+      every check passing).
+- [ ] Gateway and Controller counters move with the normal R4 to R9 rollout
+      traffic (no extra load).
+- [ ] Migration status `completed` after the next deploy, and the recorded
       evidence survives the `migrate` container's removal, if it is removed.
 - [ ] Contact point approved by the operator, its **Test** delivered, rules
       provisioned paused, queries answering 0, then unpaused.

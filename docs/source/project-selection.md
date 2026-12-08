@@ -5,7 +5,7 @@ the server-side group whose membership, Provider approval and Platform grants
 decide who may run what. A Nest Project is unrelated to the local directory whose
 `pyproject.toml` and `uv.lock` a call sends (`remote(project=...)`).
 
-You no longer have to set `NEST_PROJECT_ID`. When it is unset, the SDK asks the
+You do not have to set `NEST_PROJECT_ID`. When it is unset, the SDK asks the
 Controller which of your Projects it would accept a call from now, and chooses:
 
 | Order | Source | When |
@@ -125,33 +125,3 @@ then sends no Project, as before, and that Controller answers as it always did
 (it asks for `NEST_PROJECT_ID` when it needs one). A Controller without session
 authentication needs no Project; nothing is listed or sent. `nest projects`
 reports either case.
-
-## Acceptance checklist (E07a)
-
-- [x] `nest projects select` uses `ListEligibleProjects` and the same preference
-  store as the implicit prompt and `nest projects use`.
-- [x] Choice by name and role; duplicate names disambiguated by ID, never guessed.
-- [x] Cancellation, non-interactive use and no eligible Project change nothing.
-- [x] An active `NEST_PROJECT_ID` is explained and still reported as effective.
-- [x] The choice is re-authorized before it is saved; `list`, `current`, `use`,
-  `forget` and their JSON output are unchanged
-  (`tests/test_project_selection.py::ProjectsCommandTests`).
-- [x] `nest projects use` selects by a name only one eligible Project has, without a
-  terminal; shared, unknown and no-longer-eligible names save nothing; an active
-  `NEST_PROJECT_ID` is explained.
-
-## Acceptance checklist (E07)
-
-- [x] `NEST_PROJECT_ID` keeps the highest precedence and is never second-guessed.
-- [x] A valid saved Project is reused; one no longer eligible is forgotten.
-- [x] The only eligible Project is used automatically.
-- [x] Several eligible Projects prompt on a terminal and fail clearly without one;
-  none eligible fails with onboarding guidance; nothing runs in either case.
-- [x] Saved choices are scoped by account, sign-in origin and Controller, and hold
-  no secret.
-- [x] The Controller revalidates membership, approval and grant on every execution;
-  a refused saved choice is forgotten.
-- [x] Tested against a recording Controller and against the real Controller with
-  PostgreSQL (`tests/test_project_selection.py`), including custom endpoints and
-  noninteractive use. Live pilot validation is part of the
-  [H08 checklist](public-grpc-gateway#evidence).
