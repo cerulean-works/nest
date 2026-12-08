@@ -146,7 +146,7 @@ chosen.origin  # "explicit", "project_default", "mode_b_user_default", ...
 
 [[autodoc]] authz.AccountResolutionError
 
-## Execution authority (D01, D02)
+## Execution authority
 
 See [Authorize execution authority and HPC account bindings](../hpc-access).
 

@@ -17,7 +17,7 @@ class Capabilities(_message.Message):
     def __init__(self, features: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class ExecuteRequest(_message.Message):
-    __slots__ = ("payload", "gpu", "cpu", "environment", "nodes", "source", "time")
+    __slots__ = ("payload", "gpu", "cpu", "environment", "nodes", "source", "time", "partition", "memory")
     PAYLOAD_FIELD_NUMBER: _ClassVar[int]
     GPU_FIELD_NUMBER: _ClassVar[int]
     CPU_FIELD_NUMBER: _ClassVar[int]
@@ -25,6 +25,8 @@ class ExecuteRequest(_message.Message):
     NODES_FIELD_NUMBER: _ClassVar[int]
     SOURCE_FIELD_NUMBER: _ClassVar[int]
     TIME_FIELD_NUMBER: _ClassVar[int]
+    PARTITION_FIELD_NUMBER: _ClassVar[int]
+    MEMORY_FIELD_NUMBER: _ClassVar[int]
     payload: bytes
     gpu: int
     cpu: int
@@ -32,7 +34,9 @@ class ExecuteRequest(_message.Message):
     nodes: int
     source: SourceArchive
     time: str
-    def __init__(self, payload: _Optional[bytes] = ..., gpu: _Optional[int] = ..., cpu: _Optional[int] = ..., environment: _Optional[_Union[EnvironmentFiles, _Mapping]] = ..., nodes: _Optional[int] = ..., source: _Optional[_Union[SourceArchive, _Mapping]] = ..., time: _Optional[str] = ...) -> None: ...
+    partition: str
+    memory: str
+    def __init__(self, payload: _Optional[bytes] = ..., gpu: _Optional[int] = ..., cpu: _Optional[int] = ..., environment: _Optional[_Union[EnvironmentFiles, _Mapping]] = ..., nodes: _Optional[int] = ..., source: _Optional[_Union[SourceArchive, _Mapping]] = ..., time: _Optional[str] = ..., partition: _Optional[str] = ..., memory: _Optional[str] = ...) -> None: ...
 
 class EnvironmentFiles(_message.Message):
     __slots__ = ("pyproject_toml", "uv_lock")
@@ -217,3 +221,45 @@ class CancelExecutionResponse(_message.Message):
     signalled: bool
     execution: ExecutionStatus
     def __init__(self, outcome: _Optional[str] = ..., signalled: _Optional[bool] = ..., execution: _Optional[_Union[ExecutionStatus, _Mapping]] = ...) -> None: ...
+
+class ListExecutionsRequest(_message.Message):
+    __slots__ = ("states", "limit", "created_after", "created_before", "page_token")
+    STATES_FIELD_NUMBER: _ClassVar[int]
+    LIMIT_FIELD_NUMBER: _ClassVar[int]
+    CREATED_AFTER_FIELD_NUMBER: _ClassVar[int]
+    CREATED_BEFORE_FIELD_NUMBER: _ClassVar[int]
+    PAGE_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    states: _containers.RepeatedScalarFieldContainer[str]
+    limit: int
+    created_after: str
+    created_before: str
+    page_token: str
+    def __init__(self, states: _Optional[_Iterable[str]] = ..., limit: _Optional[int] = ..., created_after: _Optional[str] = ..., created_before: _Optional[str] = ..., page_token: _Optional[str] = ...) -> None: ...
+
+class ExecutionSummary(_message.Message):
+    __slots__ = ("status", "stage", "owner_kind", "owner_user_id", "owner_name", "kind", "gpu", "nodes")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    STAGE_FIELD_NUMBER: _ClassVar[int]
+    OWNER_KIND_FIELD_NUMBER: _ClassVar[int]
+    OWNER_USER_ID_FIELD_NUMBER: _ClassVar[int]
+    OWNER_NAME_FIELD_NUMBER: _ClassVar[int]
+    KIND_FIELD_NUMBER: _ClassVar[int]
+    GPU_FIELD_NUMBER: _ClassVar[int]
+    NODES_FIELD_NUMBER: _ClassVar[int]
+    status: ExecutionStatus
+    stage: str
+    owner_kind: str
+    owner_user_id: str
+    owner_name: str
+    kind: str
+    gpu: int
+    nodes: int
+    def __init__(self, status: _Optional[_Union[ExecutionStatus, _Mapping]] = ..., stage: _Optional[str] = ..., owner_kind: _Optional[str] = ..., owner_user_id: _Optional[str] = ..., owner_name: _Optional[str] = ..., kind: _Optional[str] = ..., gpu: _Optional[int] = ..., nodes: _Optional[int] = ...) -> None: ...
+
+class ListExecutionsResponse(_message.Message):
+    __slots__ = ("executions", "next_page_token")
+    EXECUTIONS_FIELD_NUMBER: _ClassVar[int]
+    NEXT_PAGE_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    executions: _containers.RepeatedCompositeFieldContainer[ExecutionSummary]
+    next_page_token: str
+    def __init__(self, executions: _Optional[_Iterable[_Union[ExecutionSummary, _Mapping]]] = ..., next_page_token: _Optional[str] = ...) -> None: ...

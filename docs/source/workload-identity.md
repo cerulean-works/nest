@@ -1,5 +1,8 @@
 # Authenticate CI workloads with GitHub Actions OIDC
 
+This page is for operators who set up CI access to Nest, and for pipeline authors
+who want to know what a CI job may do.
+
 A CI pipeline can call protected Nest APIs without a browser. It doesn't need a
 Nest User, a Google account or a long-lived secret. A **service principal** is a
 non-human Nest caller, such as one pipeline. A GitHub Actions job proves which
@@ -7,12 +10,11 @@ workflow run it is with a short-lived GitHub OIDC token, and the Controller's au
 listener exchanges that token for a **service session**. A service session is an
 opaque bearer token that lasts minutes and can't be refreshed.
 
-B09 sets up the machine identity. D10 lets a granted service principal run
-Executions on Slurm (see [Run CI Executions on Slurm](#run-ci-executions-on-slurm)):
+A granted service principal can also run Executions on Slurm (see [Run CI Executions on Slurm](#run-ci-executions-on-slurm)):
 
 - **Off until the operator turns it on.** A Controller honours `run.*` grants
   only with `NEST_SERVICE_EXECUTION=enabled`. Without it, every execution RPC
-  refuses a service session as in B09, whatever was granted.
+  refuses a service session, whatever was granted.
 - **Only what a grant allows, only in Mode A.** A service principal with
   `run.submit` on a Project and the Controller's Platform may call `Execute` and
   `SubmitExecution` for that Project. With `run.read` it may read its own
@@ -158,6 +160,7 @@ trust policy and grant, through the same code, in one transaction. See
 | `Execute`, `SubmitExecution` | With `run.submit` on the Project and this Controller's Platform, through the Execution Registry only. See [Run CI Executions on Slurm](#run-ci-executions-on-slurm). |
 | `GetExecution`, `GetExecutionResult`, `GetExecutionLog` | Its own Executions, with `run.read`. Each allowed log read is recorded. |
 | `CancelExecution` | Its own Executions, with `run.cancel`. |
+| `ListExecutions` | Its own Executions in the `x-nest-project-id` Project on this Platform, with `run.read`. |
 | `ListEligibleProjects` | Projects where it holds `run.submit` on this Platform, the Provider accepts the Project and a mapped Mode A account resolves. The role is `service`. |
 | `GetCapabilities` | The Controller's request features, with no grant needed. The SDK asks before it sends `time` or `nodes`. It reveals nothing about Projects or Platforms. |
 | `SubmitJob`, `GetJobStatus`, `CancelJob` | `PERMISSION_DENIED`, `noninteractive_auth_unavailable`, whatever is granted. |
@@ -173,22 +176,22 @@ cached.
 | --- | --- | --- |
 | `project.read` | Project | Read the Project's name and the principal's grants. |
 | `platform.read` | Project and Platform | Recorded; shown with the grant. |
-| `run.submit` | Project and Platform | Submit Executions in the Project on that Platform (D10). |
-| `run.read` | Project and Platform | Read the status and result of the principal's own Executions there. |
+| `run.submit` | Project and Platform | Submit Executions in the Project on that Platform. |
+| `run.read` | Project and Platform | Read the status and result of the principal's own Executions there, and list them. |
 | `run.cancel` | Project and Platform | Cancel the principal's own Executions there. |
 
 ## Run CI Executions on Slurm
 
 A service principal runs Executions much as a member does with `jobs:run`, with
-these differences (D10):
+these differences:
 
 - **The operator opts in per Controller.** Set `NEST_SERVICE_EXECUTION=enabled`
   on the Controller that serves the Platform, next to `NEST_WORKLOAD_OIDC_AUDIENCE`.
-  It defaults to `disabled`. B09 accepted `run.*` grants as "recorded only", so a
-  grant may predate this feature. Review the grants first (see
+  It defaults to `disabled`. Earlier releases accepted `run.*` grants as
+  "recorded only", so a grant may predate this feature. Review the grants first (see
   [Upgrade and rollback](#upgrade-and-rollback)). While it is off, `Execute`,
   `SubmitExecution`, `GetExecution`, `GetExecutionResult`, `GetExecutionLog`, `CancelExecution`,
-  `ListEligibleProjects` and `GetCapabilities` all refuse a service session with `PERMISSION_DENIED`
+  `ListEligibleProjects`, `ListExecutions` and `GetCapabilities` all refuse a service session with `PERMISSION_DENIED`
   and `noninteractive_auth_unavailable`, recorded in the audit log, and
   `hpc_authority` in `/api/workload/projects` is `false`. Every supported Compose
   file forwards it as `disabled` unless the deployment's environment sets it, and
@@ -333,14 +336,15 @@ repository of their own, so such tokens must not be able to fill the database.
 no existing row, and creates no principal, so nothing changes until an operator
 creates one and sets `NEST_WORKLOAD_OIDC_AUDIENCE`.
 
-D10 adds `0026_service_principal_executions`. It lets an Execution, its
+`0026_service_principal_executions` lets an Execution, its
 reservation and a cancellation name a service principal instead of a User, with
 exactly one owner per Execution, and adds the database check on service
 attempts. Every existing row names a User and is unchanged.
 
-Upgrading alone runs nothing as a principal. B09 already accepted `run.submit`,
-`run.read` and `run.cancel` grants and documented them as "recorded only", so a
-database may hold such grants from before D10. They give no HPC authority until
+Upgrading alone runs nothing as a principal. Earlier releases already accepted
+`run.submit`, `run.read` and `run.cancel` grants and documented them as
+"recorded only", so a database may hold such grants from before service
+Executions existed. They give no HPC authority until
 an operator sets `NEST_SERVICE_EXECUTION=enabled` on the Controller. Before you
 enable it, list the active grants that carry a `run.*` capability, and revoke any
 that weren't meant as Mode A authority on that Platform:

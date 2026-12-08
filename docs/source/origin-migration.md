@@ -9,7 +9,8 @@ own origin, `https://main.nest.cerulean.works`, and its own database. The earlie
 origin, `https://auth.nest.cerulean.works`, is **retired** (see
 [Retired: `auth.nest.cerulean.works`](#retired-authnestceruleanworks)).
 
-This page covers four things:
+This page is for operators, and for users who need to know where to sign in. It
+covers four things:
 
 - the two deployments and which sessions reach which Controller;
 - the retirement of `auth.nest.cerulean.works`, and what users do about it;
@@ -28,7 +29,7 @@ itself.
 | Sign-in origin | `https://nest.cerulean.works` (`nest.config.HOSTED_AUTH_URL`) | `https://main.nest.cerulean.works` (`nest.config.MAIN_AUTH_URL`). Before that, Main signed in at `https://auth.nest.cerulean.works`, now retired |
 | Database | Its own (fresh) | Its own; holds every session, invitation and Project created at `auth.nest.cerulean.works` |
 | Tailnet (plaintext gRPC inside the Tailnet) | `nest-controller-release.tail8e5ba1.ts.net:50051` | `nest-controller.tail8e5ba1.ts.net:50051` |
-| Public gRPC (verified TLS) | `grpc.nest.cerulean.works:443` (the hosted profile) | `grpc.main.nest.cerulean.works:443`, replacing the earlier `grpc.staging.nest.cerulean.works`. On 2026-12-05 at 20:10 UTC an external probe off the Tailnet verified it with system roots (Let's Encrypt production certificate, ALPN `h2`, the public gRPC verifier 7/7), and `grpc.staging` no longer resolved (#118) |
+| Public gRPC (verified TLS) | `grpc.nest.cerulean.works:443` (the hosted profile) | `grpc.main.nest.cerulean.works:443`, replacing the earlier `grpc.staging.nest.cerulean.works`, which no longer resolves. It serves a Let's Encrypt production certificate that verifies with system roots |
 
 These are the canonical targets the SDK knows, not a live check. Verify the
 current DNS, certificate and route of a name before relying on it.
@@ -53,7 +54,7 @@ The SDK binds each origin's session to its own deployment's Controllers only
 | Client settings | Result |
 | --- | --- |
 | `NEST_AUTH_URL=https://nest.cerulean.works`, `NEST_CONTROLLER_ADDRESS=nest-controller-release.tail8e5ba1.ts.net:50051`, `NEST_CONTROLLER_TLS=false` | Release, private path (verified end to end) |
-| `NEST_PROFILE=hosted`, or nothing once H09 switches the default | Release, public gateway |
+| `NEST_PROFILE=hosted` (opt-in; the hosted profile is not the default) | Release, public gateway |
 | `NEST_AUTH_URL=https://main.nest.cerulean.works`, `NEST_CONTROLLER_ADDRESS=nest-controller.tail8e5ba1.ts.net:50051`, `NEST_CONTROLLER_TLS=false` | Main, private path |
 | `NEST_AUTH_URL=https://main.nest.cerulean.works`, `NEST_CONTROLLER_ADDRESS=grpc.main.nest.cerulean.works:443`, `NEST_CONTROLLER_TLS=true` | Main, public gateway |
 | Release's origin with Main's node or gateway, or Main's origin with Release's | Configuration error, before any credential is read |
@@ -70,8 +71,8 @@ The SDK binds each origin's session to its own deployment's Controllers only
 
 ## Operator checks for Release
 
-Release already signs in at `https://nest.cerulean.works`. Before the a5 tag,
-record evidence that:
+Release signs in at `https://nest.cerulean.works`. Before a release, check and
+record that:
 
 1. The Google OAuth client lists `https://nest.cerulean.works/auth/google/callback`.
 2. Dokploy routes the `nest.cerulean.works` Domain to Release's `controller`
@@ -99,11 +100,9 @@ belong to different accounts.
 ## Retired: `auth.nest.cerulean.works`
 
 `https://auth.nest.cerulean.works` was the first sign-in origin of Cerulean-hosted
-Nest, and later the Main deployment's. On 2026-12-06 the maintainer **retired** it
-instead of keeping it as a legacy origin of Main (#96, #118, #152). It is not
-restored as a redirect, and it is never routed to Release. The earlier plan,
-answering it on Main with `303` redirects and `410` refusals through
-`NEST_AUTH_LEGACY_ORIGINS`, is superseded for this host.
+Nest, and later the Main deployment's. It is **retired**, not kept as a legacy
+origin of Main: it is not restored as a redirect, it is not listed in
+`NEST_AUTH_LEGACY_ORIGINS`, and it is never routed to Release.
 
 What this means:
 
@@ -129,15 +128,13 @@ What this means:
   [same-deployment move](#move-a-deployments-own-origin-same-database) below stay
   supported for any deployment that keeps an earlier origin on purpose.
 
-The operator records evidence that the retired host serves no sign-in and does
-not reach Release. The 2026-12-05 public acceptance probe observed `404` from
-the bare host; that is a historical observation, not a live check (#90).
+Operators should confirm that the retired host serves no sign-in and does not
+reach Release.
 
 ## Shared Google OAuth client
 
-Main and Release currently use **one** Google OAuth client. The maintainer accepted
-this as a temporary choice on 2026-12-06; no OAuth registration or secret changes
-with this documentation. What stays separate:
+Main and Release currently use **one** Google OAuth client. This is an accepted,
+temporary arrangement. What stays separate:
 
 - **Callback URIs.** The client lists each deployment's own exact callback
   (`https://nest.cerulean.works/auth/google/callback` and
@@ -148,7 +145,7 @@ with this documentation. What stays separate:
   and keeps its sessions, CLI tokens and accounts in its own database. Cookies are
   host-only. A Google sign-in at one origin creates no session at the other.
 
-What is shared, and the risk the maintainer accepted:
+What is shared, and the accepted risk:
 
 - **One client secret.** Both deployments hold the same secret. Rotating it, or
   revoking it after a leak from either deployment, affects both at once, so a
@@ -274,10 +271,10 @@ Find a User ID with `nest-db admin find-user --email ADDRESS`.
   `NEST_PROFILE=hosted` by hand gains nothing they were not already authorized
   for.
 - **Not activation.** With `NEST_CONSOLE_HOSTED_PROFILE=off`, no one is shown
-  the profile, approved or not. After the H09 sign-off switches
-  `HOSTED_PROFILE_DEFAULT` on, the hosted profile is the SDK's default and needs
-  no setting. The Console then shows it to every signed-in user, and per-User
-  approval no longer applies.
+  the profile, approved or not. `HOSTED_PROFILE_DEFAULT` is `False`, so the
+  hosted profile stays opt-in. If it is ever switched on, the hosted profile
+  becomes the SDK's default and needs no setting; the Console then shows it to
+  every signed-in user, and per-User approval no longer applies.
 - Private profiles (`NEST_CONSOLE_CONTROLLER_ADDRESS`) are shown as before,
   whatever the approval.
 

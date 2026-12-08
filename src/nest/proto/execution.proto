@@ -51,6 +51,13 @@ service ExecutionService {
     // sends a non-default field that an older Controller would silently drop; a
     // Controller older than this RPC answers UNIMPLEMENTED. Needs a session.
     rpc GetCapabilities(CapabilitiesRequest) returns (Capabilities);
+
+    // Lists the x-nest-project-id Project's executions on this Controller's
+    // Platform, newest first, as the registry records them (a live state can lag
+    // Slurm until GetExecution or the settle sweep refreshes it). Authorized like
+    // GetExecution: a User needs run.read in the Project, and a service principal
+    // sees only the executions it submitted.
+    rpc ListExecutions(ListExecutionsRequest) returns (ListExecutionsResponse);
 }
 
 message CapabilitiesRequest {}
@@ -58,7 +65,8 @@ message CapabilitiesRequest {}
 message Capabilities {
     // Request features honored, such as "distributed" (ExecuteRequest.nodes,
     // through ExecuteDistributed and SubmitDistributed), "walltime"
-    // (ExecuteRequest.time) and "source" (ExecuteRequest.source). A feature
+    // (ExecuteRequest.time), "source" (ExecuteRequest.source) and "partition"
+    // (ExecuteRequest.partition). A feature
     // added later gets a new name; the SDK
     // refuses to send a field whose feature is missing.
     repeated string features = 1;
@@ -93,6 +101,36 @@ message ExecuteRequest {
     // applies its default, so the SDK sends it only to a Controller whose
     // GetCapabilities lists "walltime".
     string time = 7;
+
+    // Field 8 is left for the structured Slurm options of #166.
+
+    // The one Slurm partition (`sbatch --partition`) the call selects, such as
+    // "16gpus". Empty (unset) runs on the Platform's default partition, as before
+    // this field existed. The Controller admits it only through the Execution
+    // Registry, when it is the Platform's default or a partition the operator lists
+    // in <prefix>PARTITIONS that the Project's resolved Slurm account is entitled
+    // to, and when the call's shape and time limit fit it. Anything else is
+    // refused and never replaced with another partition. A service principal
+    // can't select one. A Controller older than this field would ignore it, so
+    // the SDK sends it only to a Controller whose GetCapabilities lists
+    // "partition".
+    string partition = 9;
+
+    // Field 10 is left for gpu_type (#192).
+
+    // Memory per node (`sbatch --mem`) of the call's worker job: a Slurm size in
+    // whole MiB with an optional M, G or T suffix, such as "32G" or "4096M"
+    // (no suffix means MiB). Empty (unset) keeps the Platform's memory: GPUs per
+    // node times the MEMORY_PER_GPU of the Platform (or of the selected
+    // partition) when set, else the worker script's default (passed explicitly
+    // under bounded admission); set, it replaces that value, and it satisfies a distributed call's
+    // need for a deliberate memory request (shape_memory_unset). 0, K sizes and
+    // fractions are refused (invalid_memory). Nest bounds it by
+    // NEST_LIMIT_MEMORY_PER_NODE only under NEST_ADMISSION_POLICY=bounded; on
+    // the legacy path and under slurm only Slurm's limits bound it. A Controller
+    // older than this field would drop it, so the SDK sends it only to a
+    // Controller whose GetCapabilities lists "memory".
+    string memory = 11;
 }
 
 message EnvironmentFiles {
@@ -241,4 +279,59 @@ message CancelExecutionResponse {
     string outcome = 1;
     bool signalled = 2;
     ExecutionStatus execution = 3;
+}
+
+message ListExecutionsRequest {
+    // Only executions in these states (see ExecutionStatus.state); empty lists
+    // every state.
+    repeated string states = 1;
+    // Most executions to return, the newest that match: 0 (unset) means 50; at
+    // most 200. next_page_token says when more matched.
+    int32 limit = 2;
+    // Only executions created after this RFC 3339 time with an offset, such as
+    // "2026-12-08T12:00:00+00:00"; empty (unset) means no bound.
+    string created_after = 3;
+    // Only executions created before this time, in the same form.
+    string created_before = 4;
+    // A next_page_token this call returned, to list the rows after that
+    // answer's last, with the same filters; empty (unset) starts from the newest.
+    string page_token = 5;
+}
+
+// One listed execution.
+message ExecutionSummary {
+    // As GetExecution returns it, from the registry only: evidence is
+    // "recorded" and no exit code is read (exit_code_known is false). A job
+    // that started or ended since the last status read or settle sweep still
+    // shows its earlier state.
+    ExecutionStatus status = 1;
+    // Where a PREPARING execution is, from the attempt's durable records:
+    // "preparing" (nothing sent to Slurm yet), "environment_build" (the
+    // environment build job was submitted), "staging" (the environment is
+    // ready; the call is staged and the worker submitted) or "submitting" (a
+    // batch job's sbatch). Empty in every other state, and when nothing is known.
+    string stage = 2;
+    // Who owns it, only for a caller that may also list the Project's members
+    // (member.list: a CLI session with projects:read, which nest login asks for
+    // by default) and for a service principal listing its own; all three are
+    // empty otherwise. owner_kind is "user" or "service" (a service principal,
+    // such as a CI workload). owner_user_id and owner_name name a User owner
+    // only while they are still a member of the Project and not deleted; both
+    // are empty after that.
+    string owner_kind = 3;
+    string owner_user_id = 4;
+    string owner_name = 5;
+    // "execution" or "batch".
+    string kind = 6;
+    // GPUs per node and nodes as requested; nodes is 0 for a single-process call.
+    int32 gpu = 7;
+    int32 nodes = 8;
+}
+
+message ListExecutionsResponse {
+    // Newest first, ordered by created_at and then execution_id.
+    repeated ExecutionSummary executions = 1;
+    // Set when more executions matched than limit: pass it back as page_token
+    // for the next rows. Empty when this answer holds the last of them.
+    string next_page_token = 2;
 }

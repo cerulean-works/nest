@@ -51,12 +51,13 @@ same function, so write it the way you would write a `torchrun` script.
 
   The SDK never falls back to `Execute` or `SubmitExecution`: an older Controller
   would drop `nodes` and run the function as one process. The same check covers
-  `time=` (feature `walltime`). Calls with neither make no extra request and work
+  `time=` (feature `walltime`) and `memory=` (feature `memory`). Calls with none of them make no extra request and work
   as before on older Controllers.
 - **Worker protocol 3**: the Platform's `scripts/worker.sbatch` must declare
   protocol 3, or the call is refused with `WorkerProtocolError` before staging.
-- **`NEST_SLURM_MEMORY_PER_GPU`** (or `NEST_PLATFORM_<ID>_MEMORY_PER_GPU`) set on
-  the Platform, or the call is refused with `FAILED_PRECONDITION`
+- **A deliberate memory per node**: `@nest.remote(memory=...)` on the call, or
+  `NEST_SLURM_MEMORY_PER_GPU` (or `NEST_PLATFORM_<ID>_MEMORY_PER_GPU`) set on the
+  Platform; with neither, the call is refused with `FAILED_PRECONDITION`
   (`shape_memory_unset`).
 
 See [Limits and refusals](#limits-and-refusals) for every refusal.
@@ -153,11 +154,13 @@ on each node. Things that differ from a single-node call:
 - **Ports.** Rank 0 listens on `MASTER_PORT` on the first node. A site firewall
   between compute nodes must allow it; on a shared node, two jobs whose IDs
   differ by a multiple of 10000 would pick the same port.
-- **Memory.** Nest asks for `--mem=G × MEMORY_PER_GPU` per node (`G` is `gpu`, or
-  the worker script's default of 1 for a CPU-only call). A distributed call needs
-  `NEST_SLURM_MEMORY_PER_GPU` (or `NEST_PLATFORM_<ID>_MEMORY_PER_GPU`): without it,
-  every node would get the worker script's `#SBATCH --mem=1G`, so Nest refuses the
-  call (see below).
+- **Memory.** `memory=` is the memory of **each node**, shared by its ranks:
+  `@nest.remote(gpu=8, nodes=2, memory="1600G")` asks for `--mem=1638400M` on
+  both nodes. Without `memory=`, Nest asks for `--mem=G × MEMORY_PER_GPU` per node
+  (`G` is `gpu`, or the worker script's default of 1 for a CPU-only call). With
+  neither `memory=` nor `NEST_SLURM_MEMORY_PER_GPU` (or
+  `NEST_PLATFORM_<ID>_MEMORY_PER_GPU`), every node would get the worker script's
+  `#SBATCH --mem=1G`, so Nest refuses the call (see below).
 - **Architecture.** Every node must run the image's architecture. The runtime
   image is x86_64; Arm nodes such as NVIDIA GB200 are not supported.
 
@@ -219,8 +222,7 @@ started, and the caller gets a `RemoteExecutionError` whose `remote_type` is
 `nest.interconnect.InterconnectPreflightError`, recorded as a
 `remote_application_error` naming that type.
 
-On the deployed image of 2026-12-05, which lacked `libibverbs`, a Nano4 node would
-report `WARN`: eight InfiniBand HCAs and two RoCE ports visible, verbs library
+On a runtime image without `libibverbs`, a Nano4 node reports `WARN`: eight InfiniBand HCAs and two RoCE ports visible, verbs library
 missing.
 
 ## Limits and refusals
@@ -245,10 +247,11 @@ or is refused by Slurm, and Nest reports Slurm's answer.
 Other refusals:
 
 - `nodes` with the local executor: `FAILED_PRECONDITION` (`distributed_unavailable`).
-- `nodes` on a Platform without `NEST_SLURM_MEMORY_PER_GPU` (or
+- `nodes` without `memory=` on a Platform without `NEST_SLURM_MEMORY_PER_GPU` (or
   `NEST_PLATFORM_<ID>_MEMORY_PER_GPU`): `FAILED_PRECONDITION`
-  (`shape_memory_unset`), before anything is registered or submitted. The operator
-  sets the memory per GPU; single-process calls are not affected.
+  (`shape_memory_unset`), before anything is registered or submitted. Set
+  `memory=` on the call, or the operator sets the memory per GPU; single-process
+  calls are not affected.
 - `nodes` against a deployed worker script older than protocol 3:
   `WorkerProtocolError`, before anything is staged. Update `scripts/worker.sbatch`
   in the Platform's `project/` checkout.

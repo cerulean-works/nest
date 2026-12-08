@@ -100,6 +100,11 @@ class ExecutionServiceStub:
                 request_serializer=nest_dot_proto_dot_execution__pb2.CapabilitiesRequest.SerializeToString,
                 response_deserializer=nest_dot_proto_dot_execution__pb2.Capabilities.FromString,
                 _registered_method=True)
+        self.ListExecutions = channel.unary_unary(
+                '/nest.ExecutionService/ListExecutions',
+                request_serializer=nest_dot_proto_dot_execution__pb2.ListExecutionsRequest.SerializeToString,
+                response_deserializer=nest_dot_proto_dot_execution__pb2.ListExecutionsResponse.FromString,
+                _registered_method=True)
 
 
 class ExecutionServiceServicer:
@@ -206,6 +211,17 @@ class ExecutionServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def ListExecutions(self, request, context):
+        """Lists the x-nest-project-id Project's executions on this Controller's
+        Platform, newest first, as the registry records them (a live state can lag
+        Slurm until GetExecution or the settle sweep refreshes it). Authorized like
+        GetExecution: a User needs run.read in the Project, and a service principal
+        sees only the executions it submitted.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_ExecutionServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -273,6 +289,11 @@ def add_ExecutionServiceServicer_to_server(servicer, server):
                     servicer.GetCapabilities,
                     request_deserializer=nest_dot_proto_dot_execution__pb2.CapabilitiesRequest.FromString,
                     response_serializer=nest_dot_proto_dot_execution__pb2.Capabilities.SerializeToString,
+            ),
+            'ListExecutions': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListExecutions,
+                    request_deserializer=nest_dot_proto_dot_execution__pb2.ListExecutionsRequest.FromString,
+                    response_serializer=nest_dot_proto_dot_execution__pb2.ListExecutionsResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -627,6 +648,33 @@ class ExecutionService:
             '/nest.ExecutionService/GetCapabilities',
             nest_dot_proto_dot_execution__pb2.CapabilitiesRequest.SerializeToString,
             nest_dot_proto_dot_execution__pb2.Capabilities.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListExecutions(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/nest.ExecutionService/ListExecutions',
+            nest_dot_proto_dot_execution__pb2.ListExecutionsRequest.SerializeToString,
+            nest_dot_proto_dot_execution__pb2.ListExecutionsResponse.FromString,
             options,
             channel_credentials,
             insecure,

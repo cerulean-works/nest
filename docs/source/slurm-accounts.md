@@ -1,5 +1,7 @@
 # Map Slurm accounts to Projects
 
+This page is for operators who register Slurm accounts and link them to Projects.
+
 Nest keeps a registry of the Slurm accounts on each HPC Platform and of which
 Projects may charge them. The server, never the client, chooses the account a job
 charges, and every job record keeps which account was chosen and why.
@@ -59,13 +61,16 @@ nest-db account native-default nano4 --project-id "$PROJECT" --allow "${ops[@]}"
 
 nest-db account show nano4 --project-id "$PROJECT"
 # project=... platform=nano4 granted=yes native_default=allowed
-#   link chem id=1 modes=A,B default=yes status=active kind=standard
-#   link nchc-ops id=3 modes=A default=no status=active kind=chargeback
+#   link chem id=1 modes=A,B default=yes status=active kind=standard partitions=-
+#   link nchc-ops id=3 modes=A default=no status=active kind=chargeback partitions=-
 ```
 
 `nest-db account list PLATFORM` lists a Platform's accounts. `disable` and `enable`
 change an account's status; `unlink` and `clear-default` undo a link or a Project
 default; `native-default --forbid` withdraws the native-default permission.
+`allow-partition` and `forbid-partition` decide which partitions, besides the
+Platform's default, calls charging a linked account may select (see
+[Select a Slurm partition](partitions)).
 
 ## How the account is chosen
 
@@ -132,11 +137,13 @@ jobs.begin(
 
 ## Limitations
 
-- The Controller still submits with the account of the request or its Platform
-  Profile. Resolving every submission through [`authz.AccountResolver`] belongs to
-  the durable execution registry (C01); this registry and its job-record columns
-  are the contract it builds on.
-- Per-User HPC identity bindings are not stored yet. [`authz.HPCIdentity`] is how
-  the server describes the identity (its Platform, verified default account and
-  optional entitlements) to the resolver; the binding records are follow-up work
-  (Patch B06).
+- A registry-backed Controller (`NEST_EXECUTION_REGISTRY=required`) resolves
+  every submission's account through this registry (see
+  [Admit submissions through the Execution Registry](execution-registry)). The
+  legacy path (`NEST_EXECUTION_REGISTRY=legacy`) still charges the Platform
+  Profile's account.
+- [`authz.HPCIdentity`] is how the server describes the identity (its Platform,
+  verified default account and optional entitlements) to the resolver. Per-User
+  HPC account bindings are recorded (see
+  [Authorize execution authority and HPC account bindings](hpc-access)), but Mode B
+  submission is not available, so the Mode B rows above are not used yet.

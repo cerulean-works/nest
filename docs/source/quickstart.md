@@ -15,9 +15,9 @@ the [Operator guide](index#operator-guide) instead.
 > [!NOTE]
 > Nest is in **Early Access**: a trusted pilot by invitation, not a public service,
 > and the API may change before 1.0. The hosted profile is an explicit opt-in
-> (`NEST_PROFILE=hosted`) until the separate H09 production sign-off makes it the
-> default. See [Hosted Early Access pilot](early-access) for what is available,
-> current limits and the evidence behind the pinned commit.
+> (`NEST_PROFILE=hosted`); it is not the SDK's default. See
+> [Hosted Early Access pilot](early-access) for what is available, current limits
+> and why the SDK is pinned to one commit.
 
 <!-- /channel:intro -->
 
@@ -83,8 +83,7 @@ Signed in to Nest.
 
 `NEST_PROFILE=hosted` sends your calls to `grpc.nest.cerulean.works:443` over
 verified TLS with the session from `https://nest.cerulean.works`. Set it in every
-new terminal you run Nest from; it is needed until the hosted profile becomes the
-default.
+new terminal you run Nest from: the hosted profile is not the SDK's default.
 
 <!-- /channel:login -->
 

@@ -1,32 +1,33 @@
-# Benchmark Slurm launch settings for performance profiles (E04)
+# Benchmark Slurm launch settings for performance profiles
 
-Nest should give ordinary users HPC-tuned launch settings without asking them to
+Background for operators: how to measure whether tuned Slurm launch settings
+(CPU and memory binding, task distribution) help on a Platform before they become
+its default. This page covers what Nest launches today, what is known about NCHC
+Nano4, the benchmark harness in `benchmarks/slurm-profiles/`, the profile data
+format, and the runbook for an approved benchmark run.
+
+Nest aims to give ordinary users HPC-tuned launch settings without asking them to
 learn Slurm, while experienced users keep explicit overrides. A tuned default is
-only worth shipping if measurements on the target Platform show it helps. This page
-describes the evidence process: what Nest launches today, what is known about
-NCHC Nano4, the benchmark harness in `benchmarks/slurm-profiles/`, the proposed
-profile data, and the operator runbook for an approved benchmark run.
+only worth using if measurements on the target Platform show it helps.
 
-> **Status.** The harness, the profile format and this runbook exist (Stage A of
-> [#167](https://github.com/cerulean-works/nest/issues/167)). **No benchmark has run
-> on real hardware yet, and Nest's defaults have not changed.** Running the
-> benchmark (Stage B) needs separate operator approval. Changing defaults (Stage C)
-> needs reviewed evidence and the typed Slurm option contract of
-> [#166](https://github.com/cerulean-works/nest/issues/166).
+> [!NOTE]
+> No benchmark has run on real hardware yet, and Nest's launch defaults are
+> unchanged. Running the benchmark needs separate operator approval. Profile
+> defaults do not reach real calls yet: the
+> [structured Slurm option model](slurm-options) is not wired into calls.
 
 ## What Nest launches today
 
-Audited on `dev` at `d12654e` (multinode, #157, merged) and rechecked after merging
-`dev` with the F05 interconnect preflight (#159): when enabled, the preflight runs one
-probe task per node with its own `srun` before the ranks start; the rank launch below is
-unchanged, and the benchmark does not include the preflight step.
+When the interconnect preflight is enabled, it runs one probe task per node with
+its own `srun` before the ranks start. The rank launch below is unchanged by it,
+and the benchmark does not include the preflight step.
 
 | Setting | Single-process call | Distributed call (`nodes=`) | Source |
 | --- | --- | --- | --- |
 | Nodes, tasks | `--nodes=1 --ntasks=1` | `--nodes=N --ntasks-per-node=G` (one rank per GPU; one per node for `gpu=0`) | `backends/slurm.py` `worker_shape`, `submit` |
 | GPUs | `--gpus-per-node=gpu`, or the script default of 1 | same, per node | `WORKER_DEFAULT_GPUS`, `#SBATCH --gpus-per-node=1` |
 | CPUs | `--cpus-per-task=cpu`, or the script default of 1 | `cpu`, or the Platform's `DISTRIBUTED_CPUS` (Nano4: 12) | `JobShapePolicy` |
-| Memory | Script default `--mem=1G`, or `G × MEMORY_PER_GPU` when set | `G × MEMORY_PER_GPU` per node (required) | `JobShapePolicy` |
+| Memory | The call's `memory=` per node; else `G × MEMORY_PER_GPU` when set; else the script default `--mem=1G` | The call's `memory=` per node; else `G × MEMORY_PER_GPU` per node (one of them required) | `worker_shape`, `JobShapePolicy` |
 | Time | Platform `TIME` (default `00:05:00`) or the call's `time=` | same | `config.py` |
 | Step launch | none: one process in the batch step | `srun --kill-on-bad-exit=1 --ntasks-per-node=G --cpus-per-task=$SLURM_CPUS_PER_TASK` | `scripts/worker.sbatch` |
 | CPU binding, memory binding, distribution, SMT hint | Slurm's defaults (nothing passed) | Slurm's defaults (nothing passed) | — |
@@ -40,16 +41,16 @@ changes without the harness following.
 
 ## What is known about Nano4 H200
 
-Every fact below is marked with its origin. "Operator-reported" means recorded in
-the Design Doc or docs from operator- or owner-supplied evidence, not independently
-measured by this work. Nothing here is a benchmark result.
+Every fact below is marked with its origin. "Operator-reported" means taken from
+operator- or owner-supplied evidence, not independently measured. Nothing here is
+a benchmark result.
 
 | Fact | Value | Origin |
 | --- | --- | --- |
-| Partition | `h200_256gpu` | operator-reported (E03a checkpoint) |
-| GPU model | NVIDIA H200 | operator-reported (#71 jobs 853815/853821) |
-| CUDA driver API | 13.0 | operator-reported (#71 worker log) |
-| Runtime image | OCI `sha256:10b06cda…2873928`, x86_64 | operator-reported (E03a) |
+| Partition | `h200_256gpu` | operator-reported |
+| GPU model | NVIDIA H200 | operator-reported (worker jobs) |
+| CUDA driver API | 13.0 | operator-reported (worker log) |
+| Runtime image | OCI `sha256:10b06cda…2873928`, x86_64 | operator-reported |
 | Slurm task plugins | `task/cgroup,task/affinity`, cgroup v2, `ConstrainDevices=yes` | operator-reported (site policy evidence) |
 | Usable CPUs per node | 104 (`CPUEfctv`) | operator-reported (configuration table) |
 | Memory per GPU | 200G (configured) | operator-reported (configuration table) |
@@ -103,8 +104,8 @@ node-to-node variation.
 
 Free-form flags, allocation-changing options (such as `--exclusive`) and anything
 that changes GPU visibility or rank mapping are refused, matching the managed rank
-contract of [Run distributed functions on several nodes](multinode) and the option
-model planned in #166. A variant whose prerequisites the Platform profile says are
+contract of [Run distributed functions on several nodes](multinode) and the
+[structured Slurm option model](slurm-options). A variant whose prerequisites the Platform profile says are
 missing (for example CPU binding, or any `hint`, which implies a binding, without
 `task/affinity`) is reported as
 `unsupported` and not planned; one whose prerequisites are unknown is `unverified`
@@ -157,7 +158,7 @@ Records also carry Python, PyTorch, CUDA build, NCCL and NumPy versions, and eac
 job saves `srun --version`, `apptainer --version` and `scontrol show job` (for
 `AllocTRES`).
 
-## Profile data (proposal for #166)
+## Profile data
 
 A profile (`nest.bench.profile/v1`) is versioned Platform data:
 
@@ -168,11 +169,11 @@ A profile (`nest.bench.profile/v1`) is versioned Platform data:
 - `capabilities`: `task_affinity`, `smt`, `numa_nodes_per_node`, `gpus_per_node`,
   `cpus_per_node`, `rdma_devices`, which decide whether a step option is
   supported.
-- `srun`: one entry per step option of #166's `srun` namespace (`cpu_bind`,
-  `mem_bind`, `gpu_bind`, `distribution`, `hint`). `null` means native (omitted).
-  `threads_per_core` and `cpus_per_task` are benchmark variables only: a finding
-  about CPUs per rank informs the portable `cpu` default (the Platform's
-  `DISTRIBUTED_CPUS`), and SMT control would need an extension of #166.
+- `srun`: one entry per step option of the [option model's](slurm-options) `srun`
+  namespace (`cpu_bind`, `mem_bind`, `gpu_bind`, `distribution`, `hint`). `null`
+  means native (omitted). `threads_per_core` and `cpus_per_task` are benchmark
+  variables only: a finding about CPUs per rank informs the portable `cpu` default
+  (the Platform's `DISTRIBUTED_CPUS`), and the option model has no SMT control.
 
 Every field is `{"value", "origin", "evidence"?, "note"?}`, with `origin` one of
 `measured`, `operator-reported`, `design-doc`, `synthetic`, `assumed`, `unknown`
@@ -180,14 +181,15 @@ or `native`. A `measured` value must cite a report digest. A `reviewed` profile 
 set a step value only from measured evidence; a `synthetic` profile describes no
 hardware, cannot be reviewed, and its plans' batch scripts exit before any `srun`.
 
-A profile only fills the Platform-default layer of E04's precedence (an authorized
+A profile only fills the Platform-default layer of the
+[option precedence](slurm-options#how-each-option-is-resolved) (an authorized
 explicit request, then the Project × Platform default, then the Platform profile,
 then native omission). It never grants authority, never changes allocation, and
-policy, entitlement, shape and admission checks still refuse conflicts. These step fields map
-one-to-one onto the `srun` options of #166's `nest.slurm_options` (PR #169), whose
+policy, entitlement, shape and admission checks still refuse conflicts. These step
+fields map one-to-one onto the `srun` options of `nest.slurm_options`, whose
 `SlurmProfile` carries the profile ID and version; the harness accepts a stricter
 subset (node-level `distribution` stays `block`, so global ranks stay contiguous
-per node); the profile ID and version belong in per-attempt provenance (C07/F05).
+per node). The profile ID and version belong in each attempt's provenance.
 
 Two profiles ship:
 
@@ -206,8 +208,8 @@ setting is assumed.
 
 ## Operator runbook
 
-Stage B needs **explicit operator authorization in the relevant HPC session
-before any submission, installation or configuration change**. Do not use shared
+A benchmark run needs **explicit operator authorization in the relevant HPC
+session before any submission, installation or configuration change**. Do not use shared
 Main or Release capacity without that approval.
 
 1. **Prepare the approval request.** Write down the Platform, partition, Slurm
@@ -268,12 +270,12 @@ Main or Release capacity without that approval.
    Publish the report with its digest, every job ID and state from `sacct`,
    failures, variability, and `unsupported`/`unverified` variants. Do not retry
    silently or expand the budget.
-7. **Propose defaults (Stage C).** A profile change cites the report digest for
-   each measured value, states where it applies, keeps override precedence and a
-   rollback to `native`, and is reviewed separately from the harness. #166's typed
-   option model (`nest.slurm_options`, PR #169) is merged; profile defaults reach
-   real calls only once #166's profile layer is wired into the SDK, admission and
-   worker, and the Stage B evidence has been reviewed.
+7. **Propose defaults.** A profile change cites the report digest for each
+   measured value, states where it applies, keeps override precedence and a
+   rollback to `native`, and is reviewed separately from the harness. Profile
+   defaults reach real calls only once the profile layer of
+   [`nest.slurm_options`](slurm-options) is wired into the SDK, admission and
+   worker, and the benchmark evidence has been reviewed.
 
 ## Develop and test
 

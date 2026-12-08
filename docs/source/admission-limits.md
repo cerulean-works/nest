@@ -1,4 +1,9 @@
-# Admission limits for the trusted pilot (F02a)
+# Admission limits for the trusted pilot
+
+This page is for operators of a Controller that runs the Execution Registry. It
+lists the limits Nest applies before it submits anything to Slurm, how to choose
+between Nest quotas and Slurm-authoritative admission, and how Project limits and
+Platform ceilings combine.
 
 A registry-backed Controller (`NEST_EXECUTION_REGISTRY=required`, see
 [Admit submissions through the Execution Registry](execution-registry)) bounds
@@ -12,7 +17,7 @@ not Slurm policy: Slurm's own associations, QoS, partition limits and fairshare
 still apply to every job Nest submits, and a job Nest admits can still wait or be
 refused in Slurm. Nest controls only the jobs it submits; it claims no control over
 anything a User runs with their own downstream SSH access (Mode B or otherwise).
-Full GPU-hour accounting and showback are F02b (M3).
+Nest does not provide GPU-hour accounting or showback yet.
 
 ## What is limited
 
@@ -28,6 +33,7 @@ Full GPU-hour accounting and showback are F02b (M3).
 | `NEST_LIMIT_GPU_PER_REQUEST` | no cap (1,000,000) | GPUs of one request, every node together | `FAILED_PRECONDITION` (`limit_gpu_per_request`) |
 | `NEST_LIMIT_NODES_PER_REQUEST` | no cap (1,000,000) | `nodes` of one request | `FAILED_PRECONDITION` (`limit_nodes_per_request`) |
 | `NEST_LIMIT_WALLTIME` | `1-00:00:00` | the `--time` of one request: a function call's `@nest.remote(time=...)`, or the Platform default | `FAILED_PRECONDITION` (`limit_walltime`; `limit_walltime_unbounded` for `UNLIMITED`, `0` or no time) |
+| `NEST_LIMIT_MEMORY_PER_NODE` | no cap (100,000,000M, about 95 TiB) | the `--mem` of one request on each node: a function call's `@nest.remote(memory=...)`, or the Platform's `MEMORY_PER_GPU` times its GPUs per node | `FAILED_PRECONDITION` (`limit_memory_per_node`) |
 | `NEST_LIMIT_ENVIRONMENT_BUILDS` | 2 | environment builds one Controller runs at once | `RESOURCE_EXHAUSTED` (`limit_environment_builds`) |
 | `NEST_LIMIT_BATCH_SCRIPTS` | `trusted` | how `SubmitJob` batch scripts are admitted; see [Batch scripts](#batch-scripts) | `FAILED_PRECONDITION` (`limit_batch_scripts_unbounded`) with `refuse` |
 
@@ -37,14 +43,15 @@ for that principal on its own, apart from every User's, and against the Project,
 Platform, CPU and GPU limits together with everyone else's.
 
 Every limit is a positive bound of at most 1,000,000 (`NEST_LIMIT_WALLTIME` is a
-bounded Slurm time); none can be switched off one at a time, and an invalid value
+bounded Slurm time, `NEST_LIMIT_MEMORY_PER_NODE` a Slurm memory size such as
+`512G`, in whole MiB); none can be switched off one at a time, and an invalid value
 stops the Controller at start with every problem listed. A live attempt is one
 that is `submitting`, `submitted`, `running` or `unknown`. These are the limits of
 the default policy, `NEST_ADMISSION_POLICY=bounded`; see
 [Slurm-authoritative admission](#slurm-authoritative-admission) for the
 alternative.
 
-The CPU, GPU and node limits have no cap by default: how much compute one request
+The CPU, GPU, node and memory limits have no cap by default: how much compute one request
 or one Project may hold is Slurm's decision (its QoS, association and partition
 limits), not a second, more conservative Nest default. An operator who wants a
 Nest cap sets the variable. Requests that Slurm could never start are refused
@@ -65,11 +72,11 @@ Nest runs work on existing HPC infrastructure; it is not a second scheduler.
 Under `slurm`, Nest does **not** refuse an otherwise authorized submission for
 `NEST_LIMIT_ACTIVE_PER_USER`, `_PER_PROJECT`, `_PER_PLATFORM`,
 `NEST_LIMIT_CPU_PER_REQUEST`, `NEST_LIMIT_GPU_PER_REQUEST`, `NEST_LIMIT_NODES_PER_REQUEST`,
-`NEST_LIMIT_CPU_PER_PROJECT`, `NEST_LIMIT_GPU_PER_PROJECT` or `NEST_LIMIT_WALLTIME`.
-It sends the request to Slurm as asked: no resource is reduced and no Slurm
+`NEST_LIMIT_CPU_PER_PROJECT`, `NEST_LIMIT_GPU_PER_PROJECT`, `NEST_LIMIT_WALLTIME`
+or `NEST_LIMIT_MEMORY_PER_NODE`. It sends the request to Slurm as asked: no resource is reduced and no Slurm
 policy is bypassed. Limits a Project's Owners and Admins or a platform
 administrator stored in the database still apply; see
-[Project usage limits and Platform ceilings](#project-usage-limits-and-platform-ceilings-f02c). A request with no bounded time (`UNLIMITED`, `0`, or none and
+[Project usage limits and Platform ceilings](#project-usage-limits-and-platform-ceilings). A request with no bounded time (`UNLIMITED`, `0`, or none and
 no Platform default) is reserved with no walltime, and the partition's
 `DefaultTime` and `MaxTime` decide. So is a time too long for the reservation to
 store (over about 68 years), which Slurm still accepts or refuses. When Slurm refuses a job (for example `sbatch: error: ...
@@ -92,7 +99,7 @@ Each attempt still records its reservation in `execution_reservations` (the
 effective allocation, as in [What is reserved](#what-is-reserved)), held until
 the attempt is final exactly as in [Release](#release). Reservations count
 nothing toward a quota under `slurm`, but they keep showing what Nest has
-in flight and attribute it, and F02b accounting reads them under either policy.
+in flight and attribute it, under either policy.
 If the database cannot verify authorization or record the attempt, admission
 still fails closed with `UNAVAILABLE`.
 
@@ -130,14 +137,14 @@ Controller's account, and where the cluster administrator has set the account's
 may use. Two deployments sharing one account then share Slurm's caps, which is
 what [HPC capacity](multi-environment#hpc-capacity) asks for anyway.
 
-The public pilot (`NEST_PUBLIC_PILOT=true`) and the H09 contract rely on bounded
-admission, so the pilot refuses `slurm` at start. Before hosted Main or Release
-may use it, a reviewed policy needs at least: scheduler-side evidence of the
-account's association/QoS limits (`sacctmgr show assoc`, `sacctmgr show qos`) and
-the approved allocation they enforce; the aggregate policy for accounts shared
-between deployments (#118); and revised H09 negative tests that show a request
-above the approved allocation is refused or held by Slurm, not just by Nest.
-Until that is approved, keep hosted deployments on `bounded`.
+The public pilot (`NEST_PUBLIC_PILOT=true`) and the hosted deployments rely on
+bounded admission, so the pilot refuses `slurm` at start. Keep hosted Main and
+Release on `bounded`. Before they could use `slurm`, a reviewed policy would need
+at least: scheduler-side evidence of the account's association/QoS limits
+(`sacctmgr show assoc`, `sacctmgr show qos`) and the approved allocation they
+enforce; an aggregate policy for accounts shared between deployments; and negative
+tests that show a request above the approved allocation is refused or held by
+Slurm, not just by Nest.
 
 ### Diagnostics
 
@@ -158,7 +165,7 @@ admitted under `slurm` stay counted, so new admissions may be refused until
 enough of them finish. A Controller older than this setting ignores
 `NEST_ADMISSION_POLICY` and enforces its `NEST_LIMIT_*` defaults.
 
-## Project usage limits and Platform ceilings (F02c)
+## Project usage limits and Platform ceilings
 
 The `NEST_LIMIT_*` variables are one deployment-wide setting. On top of them, a
 Project's Owners and Admins may set the Project's **own** limits in the Console
@@ -279,8 +286,8 @@ Limits count what Slurm is asked to allocate, not only the counts in the RPC.
   therefore holds, and is charged, one GPU, because `scripts/worker.sbatch`
   requests one and Nest does not pass `--gpus-per-node=0`, whose meaning varies
   between sites. That GPU is not visible to the function (see
-  [Run functions on GPUs](gpus)). Changing this is E04's site-supported
-  zero-GPU policy.
+  [Run functions on GPUs](gpus)). A site-supported zero-GPU policy is not
+  available yet.
 - **Distributed `Execute` (`nodes=N`).** The whole job: `--nodes=N
   --ntasks-per-node=R --gpus-per-node=G --cpus-per-task=C`, with one rank per GPU
   (`R = G`, or one CPU-only rank per node), reserved as `N × G` GPUs, `N × R × C`
@@ -304,7 +311,7 @@ Limits count what Slurm is asked to allocate, not only the counts in the RPC.
   Under `bounded`, a time above `NEST_LIMIT_WALLTIME` is refused
   (`limit_walltime`) before the execution is registered, so nothing is recorded,
   reserved or sent to Slurm. A Project's *Wall time per job* limit or a Platform
-  ceiling ([F02c](#project-usage-limits-and-platform-ceilings-f02c)) lowers that
+  ceiling ([Project usage limits](#project-usage-limits-and-platform-ceilings)) lowers that
   bound the same way, under either policy. Under `slurm`, `NEST_LIMIT_WALLTIME`
   itself is not enforced; on the legacy path (`NEST_EXECUTION_REGISTRY=legacy`)
   Nest sets no ceiling at all, and the partition's and QoS's limits decide. This
@@ -315,6 +322,27 @@ Limits count what Slurm is asked to allocate, not only the counts in the RPC.
   only the bound of the operator's own default. Its default is one day. Set it to
   the longest function call you will allow (for example `01:00:00` for a
   35-minute evaluation) before deploying a Controller that accepts `time`.
+- **Memory of a call.** `@nest.remote(memory=...)` (`ExecuteRequest.memory`) is
+  the worker job's `--mem` on each node, in place of the Platform's
+  `MEMORY_PER_GPU` times its GPUs per node. Memory is not a pooled quota: it is
+  not summed per Project and not stored with the reservation, but each attempt's
+  options record the requested size and the Platform value it replaced, and the
+  admission audit record its `memory_mb`. Under `bounded`, a single-process call
+  without `memory=` on a Platform without `MEMORY_PER_GPU` is submitted with the
+  worker script's default passed explicitly (`--mem=1024M`, recorded as a
+  `worker` default), so the limit counts what Slurm is asked for even if a
+  deployed script was edited. Under `bounded`, a memory per node above
+  `NEST_LIMIT_MEMORY_PER_NODE`, whether the call set it, `MEMORY_PER_GPU`
+  derived it or it is that worker default, is refused (`limit_memory_per_node`)
+  before the execution is registered: a limit below 1G therefore needs
+  `memory=` on every call or a `MEMORY_PER_GPU` that fits. Under `slurm` and on
+  the legacy path, no `--mem` is added and Slurm's partition and QoS
+  limits decide (`sbatch` refuses a node size no node has). The SDK and the
+  Controller refuse `0`, `K` sizes and fractions (`INVALID_ARGUMENT`,
+  `invalid_memory`) under either policy. The environment build keeps its own
+  memory. Until an operator sets `NEST_LIMIT_MEMORY_PER_NODE`, any user may ask for
+  as much memory per node as Slurm grants; set it before deploying a Controller
+  that accepts `memory` if Slurm's own limits are not enough.
 - **Account.** The environment build is charged to the same Slurm account and partition that admission authorized and recorded for the attempt, never to the Platform Profile's default account. The one exception is a partition the operator names in the Platform's `ENV_BUILD_PARTITION`: the build then runs there, still under the attempt's account.
 - **`SubmitJob`.** See [Batch scripts](#batch-scripts).
 
@@ -340,10 +368,13 @@ admission limit can bound its allocation. Nest therefore makes no claim to:
 - `NEST_LIMIT_BATCH_SCRIPTS=refuse`: every `SubmitJob` is refused before anything
   is registered. **Set this for a bounded pilot.** `Execute` is unaffected.
 
-Memory is not limited: Nest's API has no memory request. Worker jobs ask for
-`--mem` only when the Platform sets `NEST_SLURM_MEMORY_PER_GPU`; otherwise a
-single-process worker job gets the worker script's `#SBATCH --mem=1G`, and a
-distributed call (`nodes=`) is refused (`shape_memory_unset`). Repeated requests are bounded by the per-minute limit and the
+Worker jobs ask for `--mem` per node when the call sets
+`@nest.remote(memory=...)` or the Platform sets `NEST_SLURM_MEMORY_PER_GPU`;
+otherwise a single-process worker job gets the worker script's
+`#SBATCH --mem=1G` (passed explicitly as `--mem=1024M` under `bounded`), and a
+distributed call (`nodes=`) is refused
+(`shape_memory_unset`). Under `bounded`, `NEST_LIMIT_MEMORY_PER_NODE` bounds the
+memory per node; see [What is reserved](#what-is-reserved). Repeated requests are bounded by the per-minute limit and the
 [per-User RPC rate limit](public-api-security); an idempotent retry of a request
 Slurm already accepted is answered with the existing job and reserves nothing.
 
@@ -361,7 +392,7 @@ Admission and reservation are one step. In the transaction that records the
    membership one that may submit, together with the Platform grant, the login
    node, the Slurm account link and the Provider approval, share-locking each,
    and reads the Project's own limits and the Platform's ceilings
-   ([F02c](#project-usage-limits-and-platform-ceilings-f02c)), share-locking the
+   ([Project usage limits](#project-usage-limits-and-platform-ceilings)), share-locking the
    rows read;
 3. takes the exclusive `nest.admission` advisory lock, so admissions on every
    replica sharing the database apply one after another;
@@ -412,8 +443,9 @@ Controller is waiting on, at most 50 per sweep, each sweep resuming after the la
 - An application error in the user's function completes the Slurm job and is
   recorded `failed` (`remote_application_error`); the reservation is released
   either way. See [Application failures](execution-registry#application-failures).
-- Cancelling the Slurm job of an abandoned `Execute`, and short RPCs that do not
-  hold a thread while a job runs, are C04 (detached execution).
+- A blocking `Execute` whose client goes away is not cancelled in Slurm, and it
+  holds a Controller thread while its job runs. A
+  [detached execution](detached-executions) returns at once and can be cancelled.
 - Environment-build slots are per Controller replica and held in memory, and are
   freed once the build call returns. What bounds builds across replicas and
   restarts is the attempt's durable reservation, which covers the build's

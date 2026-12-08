@@ -390,6 +390,10 @@ def build_request(
         nodes=resources.nodes or 0,
         # Unset (empty) keeps the Platform's default time limit.
         time=getattr(resources, "time", None) or "",
+        # Unset (empty) keeps the Platform's memory per node.
+        memory=getattr(resources, "memory", None) or "",
+        # Unset (empty) keeps the Platform's default partition.
+        partition=getattr(resources, "partition", None) or "",
     )
     if project is not None:
         request.environment.CopyFrom(
@@ -422,14 +426,19 @@ CAPABILITIES_TIMEOUT = 30.0
 def required_features(request: execution_pb2.ExecuteRequest) -> tuple[str, ...]:
     """
     The request features (see [`errors.REQUEST_FEATURES`]) a call uses: `distributed`
-    for `nodes`, `walltime` for `time`, `source` for a source archive. None for a
-    call with default values and no source.
+    for `nodes`, `walltime` for `time`, `memory` for `memory`, `source` for a
+    source archive, `partition` for `partition`. None for a call with default
+    values and no source.
     """
     features = []
     if request.nodes > 0:
         features.append("distributed")
     if request.time:
         features.append("walltime")
+    if request.memory:
+        features.append("memory")
+    if request.partition:
+        features.append("partition")
     if request.HasField("source"):
         features.append("source")
     return tuple(features)
@@ -550,7 +559,7 @@ def execute_remote(
             Provider refused the call. A refused saved Project choice is forgotten.
         [`errors.ProjectSelectionError`]: If `NEST_PROJECT_ID` is unset and no
             Project can be chosen.
-        [`errors.UnsupportedFeatureError`]: If the call sets `nodes` or `time`, or
+        [`errors.UnsupportedFeatureError`]: If the call sets `nodes`, `time` or `memory`, or
             carries source, and the Controller does not honor it (see
             [`client.ControllerFeatures`]); a [`errors.DistributedUnsupportedError`]
             for `nodes`. Nothing was submitted, and the call is never sent without
@@ -575,7 +584,7 @@ def execute_remote(
 
     logger.info(
         "Calling controller address=%s profile=%s tls=%s gpu=%s cpu=%s nodes=%s time=%s "
-        "payload_bytes=%s",
+        "memory=%s partition=%s payload_bytes=%s",
         address,
         config.profile,
         config.tls,
@@ -583,6 +592,8 @@ def execute_remote(
         resources.cpu,
         resources.nodes,
         request.time or None,
+        request.memory or None,
+        request.partition or None,
         len(payload),
     )
 

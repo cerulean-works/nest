@@ -1,6 +1,8 @@
 # Deploy a Slurm Controller
 
-This section is intended for hosts who operate a Nest Controller.
+This page is for hosts who operate a Nest Controller. It covers the requirements,
+a minimal native configuration, the HPC work directory every deployment needs, and
+how to verify the deployment.
 
 For a container deployment, start with [Deploy on Dokploy from environment
 variables](dokploy) or [Deploy with Docker Compose](docker-compose). The HPC work
