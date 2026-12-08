@@ -73,6 +73,7 @@ SERVICE_EXECUTION_RPCS = frozenset(
         "GetExecutionLog",
         "CancelExecution",
         "ListEligibleProjects",
+        "ListExecutions",
         "GetCapabilities",
     }
 )

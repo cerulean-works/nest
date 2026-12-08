@@ -44,12 +44,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Literal, LiteralString
 from uuid import UUID
 
+import psycopg
 from psycopg.types.json import Jsonb
 
 from .._logging import get_logger
@@ -176,6 +177,10 @@ class PartitionNotPermittedError(ExecutionRegistryError):
 
 class ProviderNotApprovedError(ExecutionRegistryError):
     """The Provider no longer accepts Runs from the execution's Project (G03)."""
+
+
+class ListingTimeoutError(ExecutionRegistryError):
+    """A listing read more history than its statement budget allows."""
 
 
 class SubmitterNotAuthorizedError(ExecutionRegistryError):
@@ -890,6 +895,26 @@ class Attempt:
     def no_sbatch_issued(self) -> bool:
         """Whether the durable fence proves no `sbatch` was issued for the attempt."""
         return self.sbatch_fence == "armed"
+
+
+@dataclass(frozen=True)
+class ListedExecution:
+    """
+    One row of [`db.ExecutionRegistry.list_latest`].
+
+    Attributes:
+        execution ([`db.executions.Execution`]): The execution.
+        attempt ([`db.executions.Attempt`]): Its latest attempt.
+        owner_member (`bool`): Whether a User owns it who is still a member of its
+            Project (and not deleted).
+        owner_name (`str | None`): That member's display name; `None` when there
+            is none or the owner is not a member.
+    """
+
+    execution: Execution
+    attempt: Attempt
+    owner_member: bool
+    owner_name: str | None
 
 
 @dataclass(frozen=True)
@@ -2307,6 +2332,143 @@ class ExecutionRegistry:
                 (project, limit),
             ).fetchall()
         return [_execution(row) for row in rows]
+
+    def list_latest(
+        self,
+        project_id: UUID | str,
+        *,
+        platform_id: UUID | str,
+        limit: int,
+        statuses: Collection[str] = (),
+        created_after: datetime | None = None,
+        created_before: datetime | None = None,
+        older_than: tuple[datetime, str] | None = None,
+        owner_service_principal_id: UUID | str | None = None,
+    ) -> list[ListedExecution]:
+        """
+        A Project's executions whose latest attempt is on `platform_id`, newest
+        first (by creation time, then execution ID), each with that attempt and its
+        owner's display name.
+
+        Every row is read from one snapshot, so an attempt is reported in the status
+        it was selected by. An execution registered without any attempt (its
+        admission was refused) is not listed: nothing was reserved or prepared for
+        it. Without `created_after`, a filter that matches few rows reads the
+        Project's whole history to find them, so the query is cancelled after 10
+        seconds.
+
+        Args:
+            limit (`int`): Most executions to return.
+            statuses (`Collection[str]`, *optional*): Only those whose latest attempt
+                has one of these [`db.executions.ATTEMPT_STATUSES`]; empty lists all.
+            created_after (`datetime`, *optional*): Only those created after it.
+            created_before (`datetime`, *optional*): Only those created before it.
+            older_than (`tuple[datetime, str]`, *optional*): Only those after this
+                creation time and execution ID in the listing's order: the last row of
+                the previous page, so rows created at the same instant are neither
+                skipped nor repeated.
+            owner_service_principal_id (`UUID`, *optional*): Only those this service
+                principal owns.
+
+        Raises:
+            ListingTimeoutError: The query ran past its 10 seconds.
+        """
+        params = {
+            "project": as_uuid(project_id, "project_id"),
+            "platform": as_uuid(platform_id, "platform_id"),
+            "statuses": list(statuses) or None,
+            "after": created_after,
+            "before": created_before,
+            "older_at": older_than[0] if older_than is not None else None,
+            "older_id": older_than[1] if older_than is not None else None,
+            "service": (
+                as_uuid(owner_service_principal_id, "owner_service_principal_id")
+                if owner_service_principal_id is not None
+                else None
+            ),
+            "limit": limit,
+        }
+        # Only a service principal's listing names the 0026 column, as find_by_key does.
+        service_filter: LiteralString = (
+            "AND owner_service_principal_id = %(service)s "
+            if owner_service_principal_id is not None
+            else ""
+        )
+        with transaction(self.database, None, "list executions") as cursor:
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            cursor.execute("SET LOCAL statement_timeout = '10s'")
+            try:
+                rows = cursor.execute(
+                    f"SELECT {_EXECUTION_COLUMNS}, latest_attempt_id, owner.member AS owner_member, "
+                    "owner.display_name AS owner_name "
+                    "FROM executions JOIN LATERAL ("
+                    "SELECT id AS latest_attempt_id, status AS latest_status, "
+                    "platform_id AS latest_platform_id FROM execution_attempts "
+                    "WHERE execution_id = executions.execution_id "
+                    "ORDER BY attempt_number DESC LIMIT 1"
+                    ") latest ON true "
+                    # The owner while still a member of the Project and not deleted
+                    # (a deleted User keeps a membership row), or no row.
+                    "LEFT JOIN LATERAL (SELECT true AS member, u.display_name FROM users u "
+                    "JOIN project_memberships m ON m.user_id = u.id "
+                    "WHERE u.id = executions.owner_user_id AND m.project_id = executions.project_id "
+                    "AND u.status <> 'deleted') owner ON true "
+                    "WHERE project_id = %(project)s AND latest_platform_id = %(platform)s "
+                    "AND (%(statuses)s::text[] IS NULL OR latest_status = ANY(%(statuses)s)) "
+                    "AND (%(after)s::timestamptz IS NULL OR created_at > %(after)s) "
+                    "AND (%(before)s::timestamptz IS NULL OR created_at < %(before)s) "
+                    "AND (%(older_at)s::timestamptz IS NULL "
+                    "OR (created_at, execution_id) < (%(older_at)s, %(older_id)s::text)) "
+                    f"{service_filter}"
+                    "ORDER BY created_at DESC, execution_id DESC LIMIT %(limit)s",
+                    params,
+                ).fetchall()
+            except psycopg.errors.QueryCanceled:
+                raise ListingTimeoutError(
+                    "The listing read past its 10 seconds; narrow it with created_after"
+                ) from None
+            if not rows:
+                return []
+            ids = [row["latest_attempt_id"] for row in rows]
+            attempts = {
+                row["id"]: row
+                for row in cursor.execute(
+                    f"SELECT {_ATTEMPT_COLUMNS} FROM {_ATTEMPT_FROM} WHERE a.id = ANY(%s)",
+                    (ids,),
+                ).fetchall()
+            }
+            nodes: dict[int, list[str]] = {}
+            for row in cursor.execute(
+                "SELECT attempt_id, node_name FROM execution_attempt_nodes "
+                "WHERE attempt_id = ANY(%s)",
+                (ids,),
+            ).fetchall():
+                nodes.setdefault(row["attempt_id"], []).append(row["node_name"])
+            options: dict[int, dict[str, ResolvedOption]] = {}
+            for row in cursor.execute(
+                "SELECT attempt_id, name, value, origin, default_value, default_source "
+                "FROM execution_attempt_options WHERE attempt_id = ANY(%s) ORDER BY name",
+                (ids,),
+            ).fetchall():
+                options.setdefault(row["attempt_id"], {})[row["name"]] = ResolvedOption(
+                    value=row["value"],
+                    origin=row["origin"],
+                    default_value=row["default_value"],
+                    default_source=row["default_source"],
+                )
+        return [
+            ListedExecution(
+                _execution(row),
+                _attempt(
+                    attempts[row["latest_attempt_id"]],
+                    nodes.get(row["latest_attempt_id"], ()),
+                    options.get(row["latest_attempt_id"], {}),
+                ),
+                bool(row["owner_member"]),
+                row["owner_name"],
+            )
+            for row in rows
+        ]
 
     def find_by_slurm_job(
         self, platform_id: UUID | str, slurm_job_id: int, *, project_id: UUID | str

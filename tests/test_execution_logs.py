@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import cloudpickle
 import grpc
 from test_detached import _DetachedBase, payload
 from test_registry_admission import OPS, browser
@@ -345,6 +346,38 @@ class LogAuthorizationTests(_LogBase):
         self.assertEqual(reads[1]["details"]["read"], "logs")
         self.assertEqual((reads[1]["details"]["offset"], reads[1]["details"]["limit"]), (0, 10))
         self.assertNotIn("visible to readers", str(reads))
+
+    def test_results_and_logs_are_read_only_by_managers_and_the_owner(self):
+        execution_id, _ = self.finished(say("member-only output"))
+        self.assertEqual(self.get(execution_id).state, "SUCCEEDED")
+        other = self.identities.create_user(display_name="other").id
+        self.projects.add_member(browser(self.owner), self.project, other, "member")
+        viewer = self.identities.create_user(display_name="viewer").id
+        self.projects.add_member(browser(self.owner), self.project, viewer, "viewer")
+        refused_cases = {
+            "another member": self.token(other),
+            "viewer": self.token(viewer),
+            "viewer without jobs:run": self.token(viewer, scope="projects:read"),
+            "the owner without jobs:run": self.token(self.member, scope="projects:read"),
+        }
+        for name, token in refused_cases.items():
+            with self.subTest(name):
+                # The execution itself stays readable: only its output is withheld.
+                self.assertEqual(self.get(execution_id, token=token).state, "SUCCEEDED")
+                for call in (self.result, self.log):
+                    refused = self.refused(lambda c=call, t=token: c(execution_id, token=t))
+                    self.assertEqual(refused.code(), grpc.StatusCode.PERMISSION_DENIED)
+                    self.assertIn("artifact.read_sensitive", refused.details())
+        self.assertEqual([c for c in self.hpc.calls("ssh") if "nest-log" in c["argv"][-1]], [])
+        self.assertEqual(self.audited_reads(), [])
+        denied = self.sql(
+            "SELECT count(*) AS n FROM security_audit_events "
+            "WHERE event = 'artifact.read_sensitive' AND outcome = 'denied'"
+        )
+        self.assertEqual(denied[0]["n"], 2 * len(refused_cases))
+        for token in (self.token_member, self.token(self.owner)):
+            self.assertEqual(cloudpickle.loads(self.result(execution_id, token=token).result), 42)
+            self.assertIn(b"member-only output", self.log(execution_id, token=token).data)
 
     def test_revoked_access_is_refused_from_the_next_read(self):
         execution_id, _ = self.finished()

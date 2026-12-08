@@ -3,7 +3,7 @@ import re
 import signal
 import time
 from concurrent import futures
-from datetime import timedelta
+from datetime import datetime, timedelta
 from functools import wraps
 from typing import NoReturn
 from uuid import UUID
@@ -35,7 +35,7 @@ from .admission import (
 from .audit import AuditLog, audit_interface
 from .auth.web import start_auth_service
 from .auth.workload import WorkloadExchange
-from .authz import Action, AuthorityRefusedError, Principal
+from .authz import Action, AuthorityRefusedError, Principal, session_allows
 from .authz.admin import ProviderPolicy
 from .authz.execution import (
     AllowedProjects,
@@ -88,8 +88,16 @@ from .db import (
     sync_platforms,
     verify,
 )
-from .db.executions import request_digest
-from .detached import DetachedRunner, execution_status
+from .db.executions import ListingTimeoutError, request_digest
+from .detached import (
+    STATES,
+    DetachedRunner,
+    attempt_statuses,
+    execution_status,
+    execution_summary,
+    page_position,
+    page_token,
+)
 from .errors import (
     ERROR_KIND_METADATA,
     EXECUTION_AUTHORITY_METADATA,
@@ -260,6 +268,12 @@ class ClientGoneError(InfrastructureError):
     kind = "client_gone"
     status = grpc.StatusCode.CANCELLED
 
+
+LIST_EXECUTIONS_LIMIT = 50
+"""Executions `ListExecutions` returns when the request sets no `limit`."""
+
+MAX_LIST_EXECUTIONS_LIMIT = 200
+"""Most executions one `ListExecutions` call returns."""
 
 DETACHED_PREPARATIONS = 8
 """Detached executions one Controller stages and submits at once (C03); a further
@@ -453,7 +467,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 f"Service principals cannot call {rpc} on this Controller: only "
                 "registry-backed Execute, SubmitExecution, GetExecution, GetExecutionResult, "
                 "GetExecutionLog, "
-                "CancelExecution, ListEligibleProjects and GetCapabilities are available "
+                "CancelExecution, ListEligibleProjects, ListExecutions and GetCapabilities "
+                "are available "
                 "to CI workloads, "
                 "and only where the operator enabled service execution "
                 f"[{HPC_AUTHORITY_REASON}]",
@@ -1792,14 +1807,17 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         execution_id: str,
         *,
         audited: dict[str, object] | None = None,
+        output: bool = False,
     ) -> dict:
         """
         Checks `run.read` or `run.cancel` on an execution; returns its record. The
         one check of every execution-scoped RPC (see
         [`authz.ExecutionAccess.authorize_execution`], which also records an
-        allowed read when `audited` is given). A service principal is checked by
+        allowed read when `audited` is given and checks `artifact.read_sensitive`
+        when `output` is). A service principal is checked by
         [`authz.ExecutionAccess.authorize_service_run`] (D10), with the same
-        `audited`.
+        `audited`; it reads only the executions it submitted, so its `run.read`
+        grant also covers their output.
         """
         access, admission = self.access, self.admission
         assert access is not None and admission is not None and principal is not None
@@ -1813,7 +1831,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     principal, action, record, execution_id, audited=audited
                 )
             else:
-                access.authorize_execution(principal, action, record, execution_id, audited=audited)
+                access.authorize_execution(
+                    principal, action, record, execution_id, audited=audited, output=output
+                )
 
         try:
             self._guarded(context, check)
@@ -2202,12 +2222,17 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         Answered `FAILED_PRECONDITION` with `nest-error-kind`
         `execution_not_finished` while the execution is live, and
         `execution_failed`, `execution_cancelled` or `execution_unknown` when it
-        ended without a result. Authorized like `GetExecution`.
+        ended without a result. Authorized like `GetExecution`, and the result is a
+        sensitive artifact (`artifact.read_sensitive`): an Owner or Admin reads any
+        execution's, a member only their own, and a viewer none
+        (`PERMISSION_DENIED`).
         """
         principal = self._authenticate(context, "GetExecutionResult")
         admission = self._require_registry(context, "GetExecutionResult")
         execution_id = self._execution_ref(request, context)
-        record = self._authorize_execution(context, principal, Action.RUN_READ, execution_id)
+        record = self._authorize_execution(
+            context, principal, Action.RUN_READ, execution_id, output=True
+        )
         execution, attempt = self._latest(context, record)
         assert execution is not None
         state = execution_status(execution, attempt, "recorded")
@@ -2270,7 +2295,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
 
         Authorized like `GetExecution` (`run.read` in the execution's Project, the
         served Platform eligible; an execution the caller may not see is
-        `NOT_FOUND`), and every allowed read that is not refused below is
+        `NOT_FOUND`) and, as for the result, `artifact.read_sensitive` (an Owner or
+        Admin reads any execution's log, a member only their own, and a viewer none:
+        `PERMISSION_DENIED`), and every allowed read that is not refused below is
         recorded in the audit log (`run.read` with `read: logs`) before anything
         is read. `state` and
         `terminal` are refreshed from Slurm first, as `GetExecution` does, so a
@@ -2294,7 +2321,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         offset = request.offset if request.HasField("offset") else None
         if offset is not None and offset < 0:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "offset must not be negative")
-        record = self._authorize_execution(context, principal, Action.RUN_READ, execution_id)
+        record = self._authorize_execution(
+            context, principal, Action.RUN_READ, execution_id, output=True
+        )
         execution, attempt = self._latest(context, record)
         assert execution is not None
         if execution.kind != "execution":
@@ -2327,6 +2356,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             Action.RUN_READ,
             execution_id,
             audited={"read": "logs", "offset": offset, "limit": limit},
+            output=True,
         )
         # The state is refreshed from Slurm before the log is read, so once it is
         # final, the bytes read include everything the job wrote.
@@ -2392,6 +2422,129 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             outcome=outcome,
             signalled=signalled,
             execution=execution_status(result.execution, result.attempt, evidence),
+        )
+
+    @_logged_rpc
+    def ListExecutions(self, request, context):
+        """
+        Lists the `x-nest-project-id` Project's executions whose latest attempt is
+        on this Controller's Platform, newest first, for dashboards.
+
+        Each row is read from the registry only (`evidence` `recorded`, no exit
+        code): nothing is asked of Slurm, so a live job shows the state last
+        recorded, by a status read or by the settle sweep, which reaches an attempt
+        only after it has been unchanged for [`controller.settle_threshold`]. A
+        `PREPARING` row also names its stage (see [`detached.preparation_stage`]).
+        A User needs `run.read` in the Project, exactly as to read each row with
+        `GetExecution`, and sees the owner's ID and name only when the session may
+        also list the members; a service principal needs its `run.read` grant and
+        sees only the executions it submitted. An execution registered without an
+        attempt (admission refused it) is never listed.
+
+        `states` filters by state, `created_after` and `created_before` (RFC 3339
+        with an offset) bound the creation time, and `limit` (0 for 50, at most 200)
+        bounds the answer. When more matched, `next_page_token` is set: passed back
+        as `page_token` with the same filters, it lists the rows after the last one
+        returned, ordered by creation time and then execution ID so rows created at
+        the same instant are neither skipped nor repeated. Any other value is
+        `INVALID_ARGUMENT`. A listing whose query runs past 10 seconds (a rare
+        filter over a long history) is `DEADLINE_EXCEEDED`: narrow it with
+        `created_after`.
+        """
+        principal = self._authenticate(context, "ListExecutions")
+        admission = self._require_registry(context, "ListExecutions")
+        access = self.access
+        assert access is not None and principal is not None
+        limit = request.limit or LIST_EXECUTIONS_LIMIT
+        if not 1 <= limit <= MAX_LIST_EXECUTIONS_LIMIT:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"limit must be between 1 and {MAX_LIST_EXECUTIONS_LIMIT}, or 0 for "
+                f"{LIST_EXECUTIONS_LIMIT}",
+            )
+        # Fixed messages: a caller's value is never echoed back or logged.
+        try:
+            statuses = attempt_statuses(request.states)
+        except ValueError:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT, f"states must be among {', '.join(STATES)}"
+            )
+            raise AssertionError("context.abort raises") from None
+        bounds: dict[str, datetime | None] = {}
+        for name in ("created_after", "created_before"):
+            text = getattr(request, name)
+            try:
+                bounds[name] = datetime.fromisoformat(text) if text else None
+            except ValueError:
+                bounds[name] = None
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"{name} must be RFC 3339")
+            bound = bounds[name]
+            if bound is not None and bound.tzinfo is None:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"{name} must carry a UTC offset")
+        try:
+            older_than = page_position(request.page_token) if request.page_token else None
+        except ValueError:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "page_token must be a next_page_token that ListExecutions returned",
+            )
+            raise AssertionError("context.abort raises") from None
+        try:
+            project_id = access.project_of(context.invocation_metadata())
+        except ProjectRequiredError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+            raise AssertionError("context.abort raises") from None
+        service = principal if isinstance(principal, ServiceCaller) else None
+        user = principal if isinstance(principal, Principal) else None
+        try:
+            if service is not None:
+                self._guarded(context, lambda: access.authorize_service_list(service, project_id))
+            else:
+                assert user is not None
+                self._guarded(context, lambda: access.authorize_list(user, project_id))
+        except (AccessDeniedError, ServiceDeniedError) as exc:
+            _abort_denied(context, exc, "Project")
+        assert access.platform_id is not None
+        platform_id = access.platform_id
+        try:
+            listed = self._guarded(
+                context,
+                lambda: admission.registry.list_latest(
+                    project_id,
+                    platform_id=platform_id,
+                    # One more than asked tells whether the answer was cut.
+                    limit=limit + 1,
+                    statuses=statuses,
+                    created_after=bounds["created_after"],
+                    created_before=bounds["created_before"],
+                    older_than=older_than,
+                    owner_service_principal_id=(
+                        service.service_principal_id if service is not None else None
+                    ),
+                ),
+            )
+        except ListingTimeoutError:
+            context.abort(
+                grpc.StatusCode.DEADLINE_EXCEEDED,
+                "The listing read too much history; narrow it with created_after",
+            )
+            raise AssertionError("context.abort raises") from None
+        truncated = len(listed) > limit
+        logger.info(
+            "Executions listed project_id=%s count=%s truncated=%s",
+            project_id,
+            min(len(listed), limit),
+            truncated,
+        )
+        # As a member listing would: only a session that may list members sees them.
+        owners_visible = service is not None or bool(
+            user is not None and session_allows(user, Action.MEMBER_LIST)
+        )
+        return execution_pb2.ListExecutionsResponse(
+            executions=[
+                execution_summary(row, owners_visible=owners_visible) for row in listed[:limit]
+            ],
+            next_page_token=page_token(listed[limit - 1].execution) if truncated else "",
         )
 
 

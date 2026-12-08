@@ -186,6 +186,8 @@ registry.record_submission(attempt.id, slurm_job_id)
 
 [[autodoc]] db.Attempt
 
+[[autodoc]] db.ListedExecution
+
 [[autodoc]] db.HPCPrincipal
 
 [[autodoc]] db.ResolvedOption
@@ -235,6 +237,8 @@ See [Authorize execution authority and HPC account bindings](../hpc-access).
 [[autodoc]] db.Submitter
 
 [[autodoc]] db.AdmissionLimitError
+
+[[autodoc]] db.ListingTimeoutError
 
 [[autodoc]] db.SubmitterNotAuthorizedError
 

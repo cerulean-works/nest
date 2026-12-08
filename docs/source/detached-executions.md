@@ -248,8 +248,11 @@ print(part.text, end="")
   the trusted boundary of [Security and limitations](security); do not print
   secrets.
 
-Reading a log needs the same access as reading the execution: `run.read` in its
-Project and the served Platform still granted. Anyone else gets `NOT_FOUND`. Each
+Reading a log or a result needs the access to read the execution (`run.read` in its
+Project and the served Platform still granted; anyone else gets `NOT_FOUND`), and,
+as both are sensitive artifacts, `artifact.read_sensitive`: an Owner or Admin reads
+every execution's, a member only their own, and a viewer none (`PERMISSION_DENIED`,
+recorded as a refused `artifact.read_sensitive`). A CLI session needs `jobs:run`. Each
 allowed read is recorded in the audit log as `run.read` with `read: logs` before
 anything is read; a read whose record cannot be written is refused. A batch job
 submitted with `SubmitJob` has no worker log (`execution_no_log`), and such
@@ -283,6 +286,41 @@ Controller is unreachable. A failure to read never exits `0`. `--json` from
 A CI service identity uses the same commands once its service principal is
 granted `run.read` in the Project; until then, service tokens are refused on every
 execution RPC.
+
+## List executions
+
+`ListExecutions` lists a Project's executions on the Controller's Platform, newest
+first, for a dashboard or a script that watches several at once. It takes the
+Project from `x-nest-project-id`, like a submission, and optionally `states` (such as
+`PREPARING`, `QUEUED` and `RUNNING` for what is live), `limit` (50 unless set, at
+most 200) and `created_after` and `created_before` (RFC 3339 times with an offset). Each row holds the
+`ExecutionStatus` that `GetExecution` returns, as recorded (no exit code), whether a
+User or a service principal owns it and which User, with their display name (only
+when your session may list the Project's members, and only for a current member),
+the kind and the requested GPUs and nodes. When more executions matched than `limit`,
+`next_page_token` is set: pass it back as `page_token`, with the same filters, for the
+next rows. Pages follow creation time and then execution ID, so executions created at
+the same instant are neither skipped nor repeated. The listing asks Slurm nothing, so a job that started or ended since its last
+status read shows its earlier state until the Controller's settle sweep reaches it;
+`GetExecution` on a live row reads its current state.
+
+A `PREPARING` row also tells where the preparation is, from what the Controller has
+durably recorded for the attempt; nothing is guessed:
+
+| Stage | Meaning |
+| --- | --- |
+| `preparing` | Accepted; nothing has been sent to Slurm yet. |
+| `environment_build` | The environment build job was submitted. |
+| `staging` | The environment is ready; the call is being staged and the worker submitted. |
+| `submitting` | A batch job's `sbatch` is in progress. |
+
+Any member of the Project, a viewer included, may list it and sees every member's
+executions, as each could be read with `GetExecution`. A service principal with
+`run.read` sees only the executions it submitted. A listed execution's result and
+log stay sensitive artifacts: only an Owner or Admin, or the member who submitted
+it, reads them (see [Exit codes and logs](#exit-codes-and-logs) and
+[Roles](projects#roles)). See
+[`ListExecutions`](api/controller#rpc-messages) for the fields and errors.
 
 ## Cancelling
 

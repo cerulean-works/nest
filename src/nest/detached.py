@@ -25,18 +25,31 @@ state a client sees, from the per-attempt evidence only:
 
 A state is never inferred from missing evidence: a scheduler that cannot be asked
 leaves the recorded state, reported with `evidence` `unavailable`.
+
+`ListExecutions` adds, for a `PREPARING` execution, the stage its attempt's
+durable records show ([`detached.preparation_stage`]); nothing else is guessed:
+
+| `submitting` attempt | Stage |
+| --- | --- |
+| a call's worker protocol pinned | `staging` |
+| `sbatch` fence armed (no `sbatch` issued) | `preparing` |
+| a call's fence passed, no worker protocol pinned | `environment_build` |
+| a batch job's fence passed | `submitting` |
+| no fence recorded (before migration 0023) | none |
 """
 
 from __future__ import annotations
 
+import base64
+import re
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent import futures
 from datetime import datetime
 
 from ._logging import get_logger
 from .admission import REMOTE_APPLICATION_ERROR
-from .db.executions import FINAL_ATTEMPT_STATUSES, Attempt, Execution
+from .db.executions import FINAL_ATTEMPT_STATUSES, Attempt, Execution, ListedExecution
 from .outcome import RAISED, RETURNED, WORKER_PROTOCOL
 from .proto import execution_pb2
 
@@ -45,9 +58,13 @@ logger = get_logger("nest.detached")
 __all__ = [
     "ACKNOWLEDGEMENTS",
     "EVIDENCE",
+    "STAGES",
     "STATES",
     "DetachedRunner",
+    "attempt_statuses",
     "execution_status",
+    "execution_summary",
+    "preparation_stage",
     "remote_outcome",
 ]
 
@@ -71,6 +88,99 @@ _STATE_OF_ATTEMPT = {
     "cancelled": "CANCELLED",
     "unknown": "UNKNOWN",
 }
+
+
+STAGES = ("preparing", "environment_build", "staging", "submitting")
+"""Where a `PREPARING` execution is (see [`detached.preparation_stage`])."""
+
+
+def attempt_statuses(states: Iterable[str]) -> list[str]:
+    """
+    The attempt statuses an execution's latest attempt has when a client sees it
+    in one of `states`, for filtering a listing in the registry.
+
+    Raises:
+        `ValueError`: If a state is not one of [`detached.STATES`].
+    """
+    wanted = set(states)
+    unknown = wanted - set(STATES)
+    if unknown:
+        raise ValueError(f"Unknown execution states: {', '.join(sorted(unknown))}")
+    return [status for status, state in _STATE_OF_ATTEMPT.items() if state in wanted]
+
+
+def preparation_stage(kind: str, attempt: Attempt) -> str:
+    """
+    Where a `submitting` attempt is, from its durable records only; `""` for an
+    attempt in any other status, or one recorded without an `sbatch` fence, of
+    which nothing is known. The worker protocol is pinned once the environment is
+    ready and before the call is staged, and the fence is passed before the
+    environment build's `sbatch` (only when a build runs) and before the job's own.
+
+    Args:
+        kind (`str`): The execution's kind, `execution` or `batch`.
+        attempt ([`db.executions.Attempt`]): Its latest attempt.
+    """
+    if attempt.status != "submitting":
+        return ""
+    if kind == "execution" and attempt.worker_protocol is not None:
+        return "staging"
+    if attempt.sbatch_fence == "armed":
+        return "preparing"
+    if attempt.sbatch_fence == "passed":
+        return "environment_build" if kind == "execution" else "submitting"
+    return ""
+
+
+def execution_summary(
+    listed: ListedExecution, *, owners_visible: bool
+) -> execution_pb2.ExecutionSummary:
+    """
+    One `ListExecutions` row: the recorded state (no Slurm query and no exit
+    code), its stage, owner, kind and requested shape.
+
+    Args:
+        listed ([`db.ListedExecution`]): The execution and its latest attempt.
+        owners_visible (`bool`): Whether the caller may see who owns it: a User
+            whose session may also list the Project's members (`member.list`), or a
+            service principal, which lists only its own. Otherwise every owner
+            field is empty. A User owner is named only while still a member and not
+            deleted ([`db.ListedExecution`]).
+    """
+    execution, attempt = listed.execution, listed.attempt
+    options = execution.requested_options
+    member = execution.owner_user_id if owners_visible and listed.owner_member else None
+    kind = "user" if execution.owner_user_id is not None else "service"
+    return execution_pb2.ExecutionSummary(
+        status=execution_status(execution, attempt, "recorded"),
+        stage=preparation_stage(execution.kind, attempt),
+        owner_kind=kind if owners_visible else "",
+        owner_user_id=str(member or ""),
+        owner_name=(listed.owner_name or "") if member is not None else "",
+        kind=execution.kind,
+        gpu=options.get("gpu", 0),
+        nodes=options.get("nodes", 0),
+    )
+
+
+def page_token(execution: Execution) -> str:
+    """The `next_page_token` that resumes a listing after `execution`: opaque to callers."""
+    position = f"{execution.created_at.isoformat()} {execution.execution_id}"
+    return base64.urlsafe_b64encode(position.encode()).decode()
+
+
+def page_position(token: str) -> tuple[datetime, str]:
+    """
+    The creation time and execution ID a `page_token` holds.
+
+    Raises:
+        ValueError: `token` is not one `page_token` made.
+    """
+    created_at, _, execution_id = base64.urlsafe_b64decode(token).decode().partition(" ")
+    position = datetime.fromisoformat(created_at)
+    if position.tzinfo is None or not re.fullmatch(r"[0-9a-f]{32}", execution_id):
+        raise ValueError("not a ListExecutions page token")
+    return position, execution_id
 
 
 def _timestamp(value: datetime | None) -> str:

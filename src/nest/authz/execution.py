@@ -16,6 +16,7 @@ cancelled only by someone the Project policy and the Provider allow:
 | `GetExecution`, `GetExecutionResult` | `run.read` | the execution's recorded Project |
 | `GetExecutionLog` | `run.read`, each allowed read recorded | the execution's recorded Project |
 | `CancelExecution` | `run.cancel` (own Runs only) | the execution's recorded Project |
+| `ListExecutions` | `run.read` | `x-nest-project-id` metadata |
 | `GetCapabilities` | A session only: it lists the Controller's request features | None |
 
 Every operation that reaches the HPC Platform (a Slurm submission on the
@@ -38,6 +39,7 @@ authorized by its grants instead of a role (D10):
 | `GetExecution`, `GetExecutionResult` | `run.read` | executions it submitted, on the served Platform |
 | `GetExecutionLog` | `run.read`, each allowed read recorded | executions it submitted, on the served Platform |
 | `CancelExecution` | `run.cancel` | executions it submitted, on the served Platform |
+| `ListExecutions` | `run.read` | executions it submitted in `x-nest-project-id`, on the served Platform |
 | `ListEligibleProjects` | `run.submit` | its granted Projects, evaluated without recording |
 | `GetCapabilities` | None: the session alone | None |
 
@@ -73,7 +75,7 @@ from .hpc_access import AuthorityRefusedError
 from .platforms import PlatformCatalog
 from .policy import Action, Decision, Principal, Target, decide
 from .service import AccessDeniedError, Authorizer, ProviderAuthority
-from .workload import ServiceAccess, ServiceCaller, is_service_token
+from .workload import ServiceAccess, ServiceCaller, ServiceDeniedError, is_service_token
 
 logger = get_logger("nest.authz.execution")
 
@@ -134,6 +136,7 @@ SERVICE_RPC_ACTIONS = {
     "ExecuteDistributed": "run.submit",
     "SubmitDistributed": "run.submit",
     "GetCapabilities": "run.read",
+    "ListExecutions": "run.read",
 }
 """The audit event recorded when a service principal calls each RPC."""
 
@@ -905,6 +908,7 @@ class ExecutionAccess:
         execution_id: str,
         *,
         audited: Mapping[str, object] | None = None,
+        output: bool = False,
     ) -> JobAccess:
         """
         Checks `run.read` or `run.cancel` on an execution by its Nest execution ID
@@ -922,6 +926,11 @@ class ExecutionAccess:
                 read in the audit log (`run.read`, `succeeded`, with these details,
                 such as `{"read": "logs"}`), and refuse it if the record cannot be
                 written. Refusals are always recorded.
+            output (`bool`, *optional*): The read returns the execution's output (its
+                result or log), a sensitive artifact: `artifact.read_sensitive` is
+                also needed, so an Owner or Admin reads every execution's, a member
+                only their own, and a viewer none. A refusal is `PERMISSION_DENIED`,
+                since the caller may still see the execution.
 
         Raises:
             [`authz.AccessDeniedError`]: If refused.
@@ -935,6 +944,57 @@ class ExecutionAccess:
             ("execution", execution_id),
             {"execution_id": execution_id},
             audited=audited,
+            output=output,
+        )
+
+    def authorize_list(self, principal: Principal, project_id: UUID) -> None:
+        """
+        Checks `run.read` on a Project for listing its executions on the served
+        Platform (`ListExecutions`): the same role, scope and Platform eligibility
+        as reading any one of them with [`authz.ExecutionAccess.authorize_execution`],
+        so the list holds exactly the executions the caller could read one by one.
+        Refusals are recorded; an allowed listing is not, as a single read is not.
+
+        Raises:
+            [`authz.AccessDeniedError`]: If refused.
+        """
+        decision = self.authorizer.check(
+            principal,
+            Action.RUN_READ,
+            project_id,
+            Target(provider=self.provider_id),
+            details={"provider": self.provider_id, "read": "list"},
+        )
+        if not decision:
+            raise AccessDeniedError(Action.RUN_READ, decision)
+        self._require_platform(
+            principal, Action.RUN_READ, project_id, {"read": "list"}, self.platform_id
+        )
+
+    def authorize_service_list(self, caller: ServiceCaller, project_id: UUID) -> None:
+        """
+        Checks a service principal's `run.read` grant on a Project and the served
+        Platform for `ListExecutions`, which then lists only the executions it
+        submitted, as [`authz.ExecutionAccess.authorize_service_run`] allows it to
+        read them one by one.
+
+        Raises:
+            [`authz.ServiceDeniedError`]: `not_found` without the grant or a
+                served Platform.
+        """
+        services = self._require_services()
+        if self.platform_id is None:
+            services.record(
+                caller,
+                "run.read",
+                "denied",
+                project_id=project_id,
+                reason="platform_not_authorized",
+                details={"read": "list"},
+            )
+            raise ServiceDeniedError("run.read", "not_found")
+        services.require(
+            caller, "run.read", project_id, platform_id=self.platform_id, details={"read": "list"}
         )
 
     def _authorize_run(
@@ -946,6 +1006,7 @@ class ExecutionAccess:
         ident: Mapping[str, object],
         *,
         audited: Mapping[str, object] | None = None,
+        output: bool = False,
     ) -> JobAccess:
         project_id = record.get("project_id") if record else None
         if record is None or project_id is None:
@@ -970,6 +1031,16 @@ class ExecutionAccess:
         )
         if not decision:
             raise AccessDeniedError(action, decision)
+        if output:
+            decision = self.authorizer.check(
+                principal,
+                Action.ARTIFACT_READ_SENSITIVE,
+                project_id,
+                target,
+                details={"provider": self.provider_id, **ident},
+            )
+            if not decision:
+                raise AccessDeniedError(Action.ARTIFACT_READ_SENSITIVE, decision)
         recorded = record.get("platform_id")
         check: dict[str, object] = dict(ident)
         platform = self.platform_id
