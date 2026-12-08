@@ -322,6 +322,59 @@ class SubmissionPathTests(_Base):
         trailer = dict(call.trailing_metadata() or ())
         self.assertEqual(trailer["nest-execution-id"], header["nest-execution-id"])
 
+    def client_gone_during_admission(self):
+        """
+        Executes with a client whose deadline passes while admission still runs
+        (no patched `_still_wanted`: the context is really cancelled), and returns
+        the attempt once the Controller settled it.
+        """
+        original = self.admission.admit
+
+        def slow_admit(*args, **kwargs):
+            admission = original(*args, **kwargs)
+            time.sleep(1.0)
+            return admission
+
+        with mock.patch.object(self.admission, "admit", side_effect=slow_admit):
+            error = self.refused(
+                lambda: self.stub.Execute(
+                    execution_pb2.ExecuteRequest(payload=cloudpickle.dumps((lambda: 42, (), {}))),
+                    timeout=0.3,
+                    metadata=self.metadata(),
+                )
+            )
+            self.assertEqual(error.code(), grpc.StatusCode.DEADLINE_EXCEEDED)
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                attempts = self.attempts()
+                if attempts and attempts[0]["status"] != "submitting":
+                    break
+                time.sleep(0.1)
+        [attempt] = self.attempts()
+        return attempt
+
+    def assert_settled_client_gone(self, attempt):
+        self.assertEqual((attempt["status"], attempt["error_kind"]), ("failed", "client_gone"))
+        self.assertEqual(
+            self.sql(
+                "SELECT r.attempt_id FROM execution_reservations r JOIN execution_attempts a "
+                "ON a.id = r.attempt_id WHERE a.status IN ('submitting', 'submitted', "
+                "'running', 'unknown')"
+            ),
+            [],
+        )
+        self.assert_nothing_sent()
+
+    def test_client_gone_during_admission_settles_the_attempt(self):
+        self.assert_settled_client_gone(self.client_gone_during_admission())
+
+    def test_client_gone_as_the_execution_id_is_sent_settles_the_attempt(self):
+        # The client goes away after the check and before the header: sending
+        # it raises, and the attempt is settled all the same.
+        with mock.patch("nest.controller._still_wanted", return_value=True):
+            attempt = self.client_gone_during_admission()
+        self.assert_settled_client_gone(attempt)
+
     def test_execute_commits_its_attempt_before_sbatch(self):
         seen = self.spy_on_sbatch()
         self.assertEqual(self.execute(), 42)

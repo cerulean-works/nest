@@ -195,6 +195,16 @@ def test_each_call_clears_the_previous_execution_id(fake):
     assert last_execution_id() is None
 
 
+def test_a_call_that_fails_before_sending_clears_the_previous_id(fake, monkeypatch):
+    assert call() == 42
+    assert last_execution_id() == EXECUTION_ID
+    monkeypatch.setenv("NEST_RPC_TIMEOUT", "-5")
+    with pytest.raises(ValueError):
+        call()
+    assert fake.calls == 1
+    assert last_execution_id() is None
+
+
 def test_an_invalid_execution_id_is_ignored(fake, caplog):
     fake.mode = "invalid"
     caplog.set_level(logging.DEBUG, logger="nest")

@@ -571,6 +571,8 @@ def execute_remote(
         `grpc.RpcError`: If another RPC error occurs.
         [`errors.RemoteExecutionError`]: If the result contains a remote error record.
     """
+    # First, so a call that fails in any step never leaves an earlier call's ID.
+    _last_execution_id.set(None)
     request = build_request(func, resources, project, args, kwargs)
     payload = request.payload
     distributed = request.nodes > 0
@@ -594,7 +596,6 @@ def execute_remote(
     session = _session(config, interactive=False)
     choice: ProjectChoice | None = None
     execution_id: str | None = None
-    _last_execution_id.set(None)
 
     def learn(metadata: Any) -> None:
         """Logs the call's execution ID once, the first time the Controller sends it."""
@@ -640,7 +641,9 @@ def execute_remote(
         responses = list(call)
         learn(call.trailing_metadata())
         if len(responses) != 1:
-            raise RuntimeError(f"Nest Controller at {address} answered {rpc} without one reply")
+            error = RuntimeError(f"Nest Controller at {address} answered {rpc} without one reply")
+            _attach_execution_id(error, execution_id)
+            raise error
         return responses[0]
 
     needed = required_features(request)
