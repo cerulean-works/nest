@@ -339,6 +339,8 @@ class ConsoleHTTPTests(_ConsoleBase):
                 "/api/admin/email",
                 "/api/admin/email/tests",
                 "/api/admin/audit",
+                "/api/admin/ci-access",
+                "/api/admin/ci-access/",
                 "/api/admin/limits",
                 "/api/admin/platforms",
                 "/api/admin/platforms/",
@@ -745,7 +747,7 @@ class ShellBrowserTests(_BrowserBase):
         pages = self.nav.get_by_role("group", name="Project pages")
         self.assertEqual(
             pages.get_by_role("link").all_inner_texts(),
-            ["Members", "Usage limits", "Invitations", "Activity"],
+            ["Members", "Usage limits", "Invitations", "Activity", "CI access"],
         )
         self.assertEqual(
             pages.get_by_role("link", name="Members").get_attribute("aria-current"), "page"

@@ -139,7 +139,13 @@ const EVENTS: Record<string, string> = {
 	'invitation.accept': 'Invitation accepted',
 	'invitation.decline': 'Invitation declined',
 	'invitation.manage': 'Invitation changed',
-	'auth.failed': 'Sign-in failed'
+	'auth.failed': 'Sign-in failed',
+	'ci_access.requested': 'CI access requested',
+	'ci_access.approved': 'CI access approved',
+	'ci_access.rejected': 'CI access rejected',
+	'ci_access.withdrawn': 'CI access request withdrawn',
+	'ci_access.expired': 'CI access request expired',
+	'ci_access.revoked': 'CI access revoked'
 };
 
 export const eventName = (e: AuditEvent) => EVENTS[e.event] ?? e.event;
