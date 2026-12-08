@@ -19,6 +19,7 @@ from nest.config import (
     MAIN_GRPC_ADDRESS,
     MAIN_TAILNET_ADDRESS,
     RELEASE_TAILNET_ADDRESS,
+    load_client_config,
 )
 from nest.errors import CONNECTION_DOCS, connection_error
 
@@ -127,6 +128,27 @@ def test_a_hosted_gateway_without_tls_never_claims_verified_tls():
     assert "serves only verified TLS" in message
     for wrong in ("over verified TLS", "never falls back", "VPN", "Tailnet"):
         assert wrong not in message
+
+
+@pytest.mark.parametrize(("tls_setting", "verified"), [("false", False), ("true", True)])
+def test_main_gateway_wording_follows_the_loaded_tls_setting(tls_setting, verified):
+    # Through the real settings: the mapper gets the effective tls, as every caller passes it.
+    config = load_client_config(
+        {"NEST_CONTROLLER_ADDRESS": MAIN_GRPC_ADDRESS, "NEST_CONTROLLER_TLS": tls_setting}
+    )
+    assert (config.address, config.tls, config.profile) == (MAIN_GRPC_ADDRESS, verified, "custom")
+    error = _controller_error(
+        FakeCall(grpc.StatusCode.UNAVAILABLE, MID_CALL),
+        config.address,
+        config.rpc_timeout,
+        auth_url=config.auth_url,
+        hosted=config.profile == "hosted",
+        tls=config.tls,
+    )
+    message = str(error)
+    assert ("over verified TLS" in message) is verified
+    assert ("never falls back" in message) is verified
+    assert ("NEST_CONTROLLER_TLS=true" in message) is not verified
 
 
 def test_a_read_only_call_says_it_is_safe_to_try_again():
