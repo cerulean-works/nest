@@ -486,16 +486,39 @@ have`), and its `nest-db` refuses to upgrade or manage it. Never delete rows fro
    names every attempt still in flight and its Slurm job ID.
 3. Restore that backup and deploy the older image and configuration, but do not
    start the Controller yet. Run the older `nest-db execution list` on the
-   restored database. A Slurm job ID in the saved list but not in this one was
-   submitted after the backup: the restored database has no record of it, so
-   Nest cannot track or cancel it, and admission limits do not count it. Cancel
-   it with `scancel`, or let it finish and tell its owner that Nest will not
-   report its result. A saved attempt with no Slurm job ID (`slurm_job_id=-`,
-   status `submitting` or `unknown`) that the restored list does not have may
-   still have reached `sbatch`. Look for its job on the cluster, for example
-   with `sacct` for the saved account around the saved `updated_at`, as you
-   would to
-   [reconcile an unknown attempt](execution-registry#reconcile-an-unknown-attempt).
+   restored database and compare the two lists by attempt: the `attempt` ID
+   together with its `execution=` and `platform=`. Never match by
+   `slurm_job_id` alone; each Platform's cluster numbers its own jobs, so two
+   Platforms can have jobs with the same ID. An attempt in the saved list but
+   not in the restored one was created after the backup: the restored database
+   has no record of it, so Nest cannot track or cancel it, and admission limits
+   do not count it. For each one:
+   - Work on the cluster of its `platform=`. With a `slurm_job_id`, check with
+     `sacct` there that the job ran under the saved `account=` and that its
+     submit line (`SubmitLine`) passes the worker script the saved `execution=`
+     ID. With no job ID (`slurm_job_id=-`, status `submitting` or `unknown`),
+     `sbatch` may still have run: look for a job with that account and
+     execution ID, as you would to
+     [reconcile an unknown attempt](execution-registry#reconcile-an-unknown-attempt).
+   - Once the evidence matches, cancel the job with `scancel` on that cluster,
+     or let it finish and tell its owner that Nest will not report its result.
+
+   For example, with two Platforms whose clusters both have a job 4711:
+
+   ```text
+   saved (new version, before the restore):
+   attempt 41 execution=3f2a… number=1 platform=cluster-a status=running slurm_job_id=4711 account=proj-a …
+   attempt 57 execution=9c0d… number=1 platform=cluster-b status=running slurm_job_id=4711 account=proj-b …
+   attempt 58 execution=b71e… number=1 platform=cluster-b status=unknown slurm_job_id=- account=proj-b …
+
+   restored (older version):
+   attempt 41 execution=3f2a… number=1 platform=cluster-a status=running slurm_job_id=4711 account=proj-a …
+   ```
+
+   Attempts 57 and 58 were created after the backup. Job 4711 on `cluster-b`
+   is untracked even though the restored list has a job 4711, because that one
+   is on `cluster-a`. Check and handle job 4711 on `cluster-b` only, and look
+   for attempt 58's job on `cluster-b` under `proj-b`.
 4. Check that `nest-db status` reports a usable schema, then start the
    Controller and check that it is healthy before you reopen access.
 
