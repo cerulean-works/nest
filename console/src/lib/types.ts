@@ -77,6 +77,15 @@ export interface Connect {
 	install: string;
 	setup: { label: string; command: string }[];
 	profiles: ConnectProfile[];
+	/**
+	 * Why no profile is offered, or null when one is. `operator_settings` are the settings that
+	 * would publish one, each `[name, value]`, `value` null where only the operator knows it.
+	 * Optional so an older server's answer still reads as "unpublished".
+	 */
+	missing_profile?: {
+		reason: 'unpublished' | 'pilot_unavailable' | 'pilot_not_approved' | 'pilot_elsewhere' | string;
+		operator_settings: [string, string | null][];
+	} | null;
 	eligibility: {
 		evaluated: boolean;
 		projects: { id: string; eligible: boolean; reasons: string[] }[];

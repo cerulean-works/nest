@@ -19,6 +19,17 @@
 	const list = $derived(shell.projects);
 	const info = $derived(data.connect);
 	const profiles = $derived(info?.profiles ?? []);
+	// Why there is no profile (from the server), and what the operator would set to publish one.
+	const PLACEHOLDER: Record<string, string> = {
+		NEST_CONSOLE_CONTROLLER_ADDRESS: '<host:port>',
+		NEST_CONSOLE_CONTROLLER_TLS: '<true|false>'
+	};
+	const missing = $derived(
+		info?.missing_profile ?? { reason: 'unpublished', operator_settings: [] }
+	);
+	const operatorLines = $derived(
+		missing.operator_settings.map(([n, v]) => `${n}=${v ?? PLACEHOLDER[n] ?? '…'}`)
+	);
 
 	// Connect's own choice of Project: the last one opened here, else the first that can run,
 	// else the first. There is no global "current Project" any more.
@@ -70,10 +81,15 @@
 		</p>
 
 		{#if !info}
-			<div class="mt-6">
-				<Callout tone="bad"
-					>Nest couldn’t load the connection settings. Reload the page to try again.</Callout
-				>
+			<div class="mt-6" id="connect-unavailable">
+				<Callout tone="bad">
+					{#if data.refused}
+						This session isn’t allowed to read the connection settings. Sign out and sign in again
+						in the Console.
+					{:else}
+						Nest couldn’t load the connection settings. Reload the page to try again.
+					{/if}
+				</Callout>
 			</div>
 		{:else}
 			<Section title="Your Project" id="connect-project-h">
@@ -139,11 +155,42 @@
 								>{/if}
 							{profiles[0].summary}
 						</p>
+					{:else if missing.reason === 'pilot_unavailable'}
+						<Callout tone="warn">
+							<span id="connect-no-profile" data-reason={missing.reason}>
+								Nest couldn’t check your access to the hosted gateway just now. You can install Nest
+								and sign in below; reload this page in a moment to see the connection settings.
+							</span>
+						</Callout>
+					{:else if missing.reason === 'pilot_not_approved'}
+						<Callout tone="warn">
+							<span id="connect-no-profile" data-reason={missing.reason}>
+								This Nest offers its hosted gateway as a pilot, and your account isn’t in it yet.
+								You can install Nest and sign in below; ask the operator to add you to the pilot to
+								choose a Project and run work.
+							</span>
+						</Callout>
 					{:else}
 						<Callout tone="warn">
-							The operator hasn’t published connection settings for this Nest in the Console yet.
-							You can install Nest and sign in below; to choose a Project and run work, ask them for
-							the Controller address and transport.
+							<span id="connect-no-profile" data-reason={missing.reason}>
+								This Nest doesn’t offer its connection settings in the Console yet, so commands to
+								choose a Project and run aren’t shown. You can install Nest and sign in below.
+							</span>
+							{#if operatorLines.length}
+								<details class="mt-2" id="connect-operator">
+									<summary class="cursor-pointer font-medium">For the operator</summary>
+									<p class="mt-1">
+										{#if missing.reason === 'pilot_elsewhere'}
+											NEST_CONSOLE_HOSTED_PROFILE=pilot has no effect on this Nest.
+										{/if}
+										Set these in the Controller’s environment and redeploy it:
+									</p>
+									<code
+										class="mt-1 block overflow-x-auto rounded bg-muted px-2 py-1.5 font-mono text-xs whitespace-pre"
+										>{operatorLines.join('\n')}</code
+									>
+								</details>
+							{/if}
 						</Callout>
 					{/if}
 				</div>
@@ -185,9 +232,16 @@
 						<li class="grid gap-2" id="connect-needs-controller">
 							<h3 class="text-[13px] font-medium">3. Choose the Project and run</h3>
 							<Callout tone="warn">
-								Choosing a Project and running functions need the Controller’s connection settings,
-								which the operator hasn’t published here. Ask them for the Controller address and
-								transport, then use: <code class="font-mono">uv run nest projects select</code>
+								{#if missing.reason === 'pilot_unavailable'}
+									The commands to choose a Project and run appear here once Nest can check your
+									access; reload this page to try again.
+								{:else if missing.reason === 'pilot_not_approved'}
+									The commands to choose a Project and run appear here once the operator adds you to
+									the hosted pilot.
+								{:else}
+									The commands to choose a Project and run appear here once this Nest offers its
+									connection settings in the Console (see above).
+								{/if}
 							</Callout>
 						</li>
 					{:else if !runnable}
