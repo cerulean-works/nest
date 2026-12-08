@@ -543,8 +543,8 @@ have`), and its `nest-db` refuses to upgrade or manage it. Never delete rows fro
    ```
 
    Attempt 41 is unchanged. Attempt 52 is in both lists, but it reached
-   `sbatch` after the backup: check job 4790 on `cluster-a` and cancel or
-   drain it. Attempts 57 and 58 were created after the backup. Job 4711 on
+   `sbatch` after the backup: check job 4790 on `cluster-a`, and cancel it or
+   let it finish. Attempts 57 and 58 were created after the backup. Job 4711 on
    `cluster-b` is untracked even though the restored list has a job 4711,
    because that one is on `cluster-a`. Check and handle job 4711 on
    `cluster-b` only, and look for attempt 58's job on `cluster-b` under
