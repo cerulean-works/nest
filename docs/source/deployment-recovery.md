@@ -122,7 +122,16 @@ the Tailnet path kept working. `gateway-runtime` now reports it as
 - **Lasting fix**: leave `NEST_GRPC_EDGE_PROXY` unset so the gateway
   [follows the edge proxy by name](public-grpc-gateway#follow-the-edge-proxy); a
   recreated Traefik is then followed within `NEST_GRPC_EDGE_PROXY_REFRESH` seconds,
-  without a redeploy.
+  without a redeploy. This trusts the name rather than an address. It needs the
+  maintainers' sign-off on that page's trust assumption first.
+- **A following gateway refuses everyone**: `--health` says `edge proxy refused`,
+  and `edge_proxy_runtime` reports `Envoy admits no peer` with the watcher state
+  `refused: dokploy-traefik resolves to 2 addresses`. Another container claims the
+  edge name. Find it with
+  `docker network inspect dokploy-network --format '{{range .Containers}}{{.Name}} {{.IPv4Address}}{{"\n"}}{{end}}'`
+  and look for a container named or aliased `dokploy-traefik` besides Traefik.
+  Have its owner remove that name, then recreate the gateway. Until then,
+  set `NEST_GRPC_EDGE_PROXY` to Traefik's address as a /32 and recreate the gateway.
 
 ### Why private deployments still allocate `grpc-origin`
 

@@ -19,17 +19,24 @@
 #                          the edge proxy's DNS name on the edge network, used only
 #                          when NEST_GRPC_EDGE_PROXY is unset (default dokploy-traefik,
 #                          Dokploy's Traefik container). It must resolve (Docker DNS,
-#                          through getent) to exactly one address, which becomes the
-#                          only peer: a /32, or a /128 for IPv6, never a wider prefix.
-#                          Zero addresses or more than one stop the gateway at start.
+#                          through getent) to exactly one address on a subnet one of
+#                          this container's interfaces is attached to, which becomes
+#                          the only peer: a /32, or a /128 for IPv6, never a wider
+#                          prefix. Anything else stops the gateway at start.
 #   NEST_GRPC_EDGE_PROXY_REFRESH
 #                          seconds between re-resolutions of that name while Envoy
 #                          runs (default 10, 1 to 300). When the one address changes,
 #                          the RBAC peer is rewritten and Envoy reloads it for new
 #                          connections, keeping the listener and open connections.
-#                          When the name stops resolving to exactly one address, the
-#                          last good peer stays, the change is logged, and the health
-#                          check fails until it resolves again. Never falls back open.
+#                          When the name stops resolving, or resolves off-link, the
+#                          last good peer stays and the health check fails until it
+#                          resolves again. When it resolves to more than one address,
+#                          some other container claims the name: Envoy is switched to
+#                          admit no edge proxy at all and the gateway stops following
+#                          the name until it is recreated, so a claimant that held the
+#                          name while Traefik was away is never kept. Never open.
+#   NEST_GRPC_PROC_NET     where the routing tables for the on-link check are read
+#                          (/proc/net; tests only)
 #   NEST_GRPC_EDGE_ALIAS   this gateway's DNS alias on the edge network, which the
 #                          Traefik route dials (default nest-grpc-gateway). Only
 #                          validated here: a lower-case DNS label and never a Compose
@@ -52,9 +59,11 @@
 #   NEST_ENVOY_BINARY      envoy executable (envoy)
 #
 # Files in the run directory besides envoy.yaml and certificate-sds.yaml:
-#   edge-rbac.yaml         the RBAC filter Envoy loads (and reloads) for the edge peer
-#   edge-proxy.state       status=pinned|starting|ok|stale, peer=, checked=, reason=:
-#                          what --health and `nest-deploy-doctor.py gateway-runtime` read
+#   edge/edge-rbac.yaml    the RBAC filter Envoy loads (and reloads) for the edge peer,
+#                          alone in the directory Envoy watches
+#   edge-proxy.state       status=pinned|starting|ok|stale|refused, peer= (none when
+#                          Envoy admits no edge proxy), checked=, reason=: what
+#                          --health and `nest-deploy-doctor.py gateway-runtime` read
 set -eu
 export LC_ALL=C
 
@@ -86,6 +95,11 @@ if [ "${1:-}" = "--health" ]; then
     case $status in
         pinned) echo "edge proxy pinned to $peer"; exit 0 ;;
         ok) ;;
+        refused)
+            [ "$peer" = none ] && admits="no edge proxy" || admits="$peer until it confirms admitting none"
+            echo "edge proxy refused: $reason; Envoy admits $admits"
+            exit 1
+            ;;
         *) echo "edge proxy $status: ${reason:-not confirmed}; Envoy keeps $peer"; exit 1 ;;
     esac
     window=$((refresh * 3))
@@ -133,11 +147,68 @@ ipv4_int() {
     echo $(( ($1 << 24) + ($2 << 16) + ($3 << 8) + $4 ))
 }
 
+# Whether the address $1 lies in a subnet one of this container's interfaces is
+# attached to (a route with no gateway): an address on one of the gateway's own
+# networks, never one Docker's DNS forwarded from the host's upstream resolvers.
+on_link() {
+    proc=${NEST_GRPC_PROC_NET:-/proc/net}
+    if value=$(ipv4_int "$1"); then
+        [ -r "$proc/route" ] || return 1
+        # Destination, Gateway and Mask are hex, in the kernel's (little-endian) order.
+        le=$(( ((value & 255) << 24) | (((value >> 8) & 255) << 16) | (((value >> 16) & 255) << 8) | ((value >> 24) & 255) ))
+        while read -r _iface dest gateway _flags _refs _use _metric mask _rest; do
+            [ "$gateway" = 00000000 ] && [ "$dest" != 00000000 ] || continue
+            echo "$dest$mask" | grep -Eqx '[0-9A-Fa-f]{16}' || continue
+            [ $(( le & 0x$mask )) -eq $(( 0x$dest )) ] && return 0
+        done < "$proc/route"
+        return 1
+    fi
+    [ -r "$proc/ipv6_route" ] || return 1
+    # Columns: destination (32 hex digits), prefix length (hex), source, source length,
+    # next hop. Link-local and multicast routes do not count.
+    awk -v address="$1" '
+        function pad(group) {
+            if (group !~ /^[0-9a-f][0-9a-f]?[0-9a-f]?[0-9a-f]?$/) bad = 1
+            return substr("0000" group, length(group) + 1)
+        }
+        function expand(a,    at, head, tail, h, t, i, hp, tp, missing, out) {
+            a = tolower(a)
+            at = index(a, "::")
+            if (at) { head = substr(a, 1, at - 1); tail = substr(a, at + 2) } else { head = a; tail = "" }
+            h = head == "" ? 0 : split(head, hp, ":")
+            t = tail == "" ? 0 : split(tail, tp, ":")
+            missing = 8 - h - t
+            if ((!at && missing != 0) || (at && missing < 1)) return ""
+            out = ""
+            for (i = 1; i <= h; i++) out = out pad(hp[i])
+            for (i = 1; i <= missing; i++) out = out "0000"
+            for (i = 1; i <= t; i++) out = out pad(tp[i])
+            return bad ? "" : out
+        }
+        function nibble(c) { return index("0123456789abcdef", tolower(c)) - 1 }
+        BEGIN { x = expand(address); if (x == "") exit }
+        {
+            length_bits = nibble(substr($2, 1, 1)) * 16 + nibble(substr($2, 2, 1))
+            if ($5 != "00000000000000000000000000000000" || length_bits < 1 || length_bits > 127) next
+            if (substr($1, 1, 4) == "fe80" || substr($1, 1, 2) == "ff") next
+            whole = int(length_bits / 4)
+            if (substr(x, 1, whole) != substr($1, 1, whole)) next
+            rest = length_bits % 4
+            if (rest == 0) { found = 1; exit }
+            step = 2 ^ (4 - rest)
+            if (int(nibble(substr(x, whole + 1, 1)) / step) == int(nibble(substr($1, whole + 1, 1)) / step)) { found = 1; exit }
+        }
+        END { exit found ? 0 : 1 }
+    ' "$proc/ipv6_route"
+}
+
 # Sets edge_address and edge_prefix to the one address NEST_GRPC_EDGE_PROXY_NAME
 # resolves to, as a host prefix (/32 or /128), or edge_problem and returns 1. Zero
-# addresses, several, or anything but one IPv4 or IPv6 host address is a problem.
+# addresses, several (edge_ambiguous is then set), anything but one IPv4 or IPv6
+# host address, or one that is not on a network this container joins is a problem.
 resolve_edge() {
     edge_problem=
+    edge_ambiguous=
     if ! command -v getent >/dev/null 2>&1; then
         edge_problem="getent is missing, so $edge_name cannot be resolved"
         return 1
@@ -150,19 +221,24 @@ resolve_edge() {
     fi
     if [ "$count" -ne 1 ]; then
         edge_problem="$edge_name resolves to $count addresses ($(echo $found)), so the edge proxy is ambiguous"
+        edge_ambiguous=1
         return 1
     fi
     if ipv4_int "$found" >/dev/null && [ "$found" != 0.0.0.0 ]; then
-        edge_address=$found
-        edge_prefix=32
+        prefix=32
     elif echo "$found" | grep -Eqx '[0-9A-Fa-f:]{2,39}' && echo "$found" | grep -q ':' \
         && ! echo "$found" | grep -Eqx ':+'; then
-        edge_address=$found
-        edge_prefix=128
+        prefix=128
     else
         edge_problem="$edge_name resolves to '$found', which is not one host address"
         return 1
     fi
+    if ! on_link "$found"; then
+        edge_problem="$edge_name resolves to $found, which is not on any network this gateway joins"
+        return 1
+    fi
+    edge_address=$found
+    edge_prefix=$prefix
 }
 
 if [ -n "$edge" ]; then
@@ -250,15 +326,30 @@ check_upstream_resolution() {
     echo "nest-grpc-gateway: upstream $upstream_host resolves only inside $origin_subnet:" $resolved >&2
 }
 
-rbac="$out/edge-rbac.yaml"
+# edge-rbac.yaml sits alone in the directory Envoy watches, so only its own rename
+# makes Envoy reload it (the state file is rewritten every pass, outside).
+rbac_dir="$out/edge"
+rbac="$rbac_dir/edge-rbac.yaml"
 state_file="$out/edge-proxy.state"
 
-# Writes the RBAC filter for one peer and moves it into place in one rename, the
-# event Envoy's file watch reloads on. version_info names the peer, so Envoy's
-# `version_text` statistic says which one it accepted last.
+# Writes the RBAC filter for one peer ($1 address, $2 prefix), or for no peer at all
+# ($1 none: an ALLOW rule with no policy admits nobody), and moves it into place in
+# one rename, the event Envoy's file watch reloads on. version_info names the peer,
+# so Envoy's `version_text` statistic says which one it accepted last.
 write_rbac() {
-    cat > "$rbac.tmp" <<EOF || return 1
-version_info: "$1/$2"
+    if [ "$1" = none ]; then
+        version=none
+        policies="{}"
+    else
+        version="$1/$2"
+        policies="
+          edge_proxy:
+            permissions: [{ any: true }]
+            principals:
+              - direct_remote_ip: { address_prefix: \"$1\", prefix_len: $2 }"
+    fi
+    cat > "$out/edge-rbac.yaml.tmp" <<EOF || return 1
+version_info: "$version"
 resources:
   - "@type": type.googleapis.com/envoy.config.core.v3.TypedExtensionConfig
     name: edge_rbac
@@ -267,13 +358,9 @@ resources:
       stat_prefix: edge_only
       rules:
         action: ALLOW
-        policies:
-          edge_proxy:
-            permissions: [{ any: true }]
-            principals:
-              - direct_remote_ip: { address_prefix: "$1", prefix_len: $2 }
+        policies: $policies
 EOF
-    mv "$rbac.tmp" "$rbac"
+    mv "$out/edge-rbac.yaml.tmp" "$rbac"
 }
 
 # status, peer, reason: one rename, so a reader never sees half a file.
@@ -319,16 +406,41 @@ report() {
     write_state stale "$current" "$1"
 }
 
+# Another container claims the edge name. Nobody can tell which holder is Traefik,
+# and the peer Envoy enforces may itself be a claimant that held the name alone
+# while Traefik was being recreated, so no holder is trusted: Envoy is switched to
+# admit no edge proxy, and the watcher stops following the name for good (until
+# the gateway is recreated, once an operator has removed the other claimant).
+# Retried every pass until Envoy confirms it.
+refuse() {
+    if [ -z "$refused" ]; then
+        refused="$1; Envoy admits no edge proxy and the gateway no longer follows $edge_name: remove the other holder of the name, then recreate the gateway"
+        log "$1: switching Envoy from $current to admit no edge proxy, and no longer following $edge_name until the gateway is recreated"
+    fi
+    if [ "$current" != none ]; then
+        if [ "$written" != none ]; then
+            write_rbac none && written=none
+        fi
+        if [ "$written" = none ] && wait_applied none; then
+            log "Envoy admits no edge proxy; $current is refused for new connections"
+            current=none
+        fi
+    fi
+    write_state refused "$current" "$refused"
+}
+
 # Runs beside Envoy (whose PID is $parent once this script execs it) until Envoy
 # exits. Re-resolves the edge name every $refresh seconds; when the one address
 # changes it rewrites the RBAC filter, and the state says ok only once Envoy reports
-# that it accepted the peer resolved last. Any problem keeps the last peer Envoy
-# accepted ($current), which it goes on enforcing, and marks the state stale.
+# that it accepted the peer resolved last. A name that stops resolving keeps the
+# last peer Envoy accepted ($current), which it goes on enforcing, and marks the
+# state stale; a name that resolves to several addresses is refused (above).
 watch_edge() {
     set +e
     written="$edge_address/$edge_prefix"
     current=$written
     reported=
+    refused=
     if wait_applied "$written"; then
         log "edge proxy $edge_name is $written; Envoy enforces it"
         write_state ok "$current" ""
@@ -338,8 +450,16 @@ watch_edge() {
     while kill -0 "$parent" 2>/dev/null; do
         sleep "$refresh"
         kill -0 "$parent" 2>/dev/null || break
+        if [ -n "$refused" ]; then
+            refuse "$refused"
+            continue
+        fi
         if ! resolve_edge; then
-            report "cannot re-resolve the edge proxy: $edge_problem"
+            if [ -n "$edge_ambiguous" ]; then
+                refuse "$edge_problem"
+            else
+                report "cannot re-resolve the edge proxy: $edge_problem"
+            fi
             continue
         fi
         peer="$edge_address/$edge_prefix"
@@ -369,7 +489,7 @@ watch_edge() {
 }
 
 umask 077
-mkdir -p "$out"
+mkdir -p "$out" "$rbac_dir"
 sds="$out/certificate-sds.yaml"
 cat > "$sds.tmp" <<EOF
 resources:
@@ -392,7 +512,7 @@ else
 fi
 sed -e "s|@PUBLIC_HOST@|$host|g" \
     -e "s|@RBAC_PATH@|$rbac|g" \
-    -e "s|@RUN_DIR@|$out|g" \
+    -e "s|@RBAC_DIR@|$rbac_dir|g" \
     -e "s|@UPSTREAM_HOST@|$upstream_host|g" \
     -e "s|@UPSTREAM_PORT@|$upstream_port|g" \
     -e "s|@LISTEN_PORT@|$listen|g" \

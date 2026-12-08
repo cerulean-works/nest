@@ -60,7 +60,7 @@ Controller :50051 (NEST_PUBLIC_PILOT=true; publishes no port)
 | File | Purpose |
 | --- | --- |
 | `deploy/public-grpc/envoy.yaml.template` | The gateway's Envoy configuration, with placeholders only for deployment values |
-| `deploy/public-grpc/gateway-entrypoint.sh` | Validates those values (refusing a wide or default-route edge address, an edge proxy name that does not resolve to exactly one address, and malformed names), renders the configuration and the edge RBAC filter (`edge-rbac.yaml`), runs Envoy and, when following the edge proxy by name, re-resolves it while Envoy runs. `--render DIR` only renders, for review and `envoy --mode validate`; `--health` is the container's health check |
+| `deploy/public-grpc/gateway-entrypoint.sh` | Validates those values (refusing a wide or default-route edge address, an edge proxy name that does not resolve to exactly one address, and malformed names), renders the configuration and the edge RBAC filter (`edge/edge-rbac.yaml`), runs Envoy and, when following the edge proxy by name, re-resolves it while Envoy runs. `--render DIR` only renders, for review and `envoy --mode validate`; `--health` is the container's health check |
 | `deploy/public-grpc/renew-certificate.sh` | Obtains and renews the certificate with lego (DNS-01 through Cloudflare) and hands a newly issued pair to the publisher's inbox; never writes the live pair |
 | `deploy/public-grpc/publish-certificate.sh` | Validates a candidate pair and makes it live atomically, keeps the previous pair on any failure, adopts a volume from the earlier layout, rolls back ([Certificate publication](#certificate-publication)) |
 | `deploy/public-grpc/traefik/nest-grpc.yml` | The Traefik TCP passthrough router for Traefik v2.x to v3.4 (`proxyProtocol` on the load balancer), for `/etc/dokploy/traefik/dynamic/` |
@@ -315,14 +315,19 @@ from.
 
 - At start, `gateway-entrypoint.sh` resolves `NEST_GRPC_EDGE_PROXY_NAME` (default
   `dokploy-traefik`) with `getent`, that is through Docker's DNS on the networks
-  the gateway joins. Exactly one address is required. It becomes the only peer:
-  a /32, or a /128 for IPv6; resolution never yields a wider prefix. Zero
-  addresses, several (two containers claiming the name, or an IPv4 and an IPv6
-  address), or anything that is not a host address stop the gateway before Envoy
-  starts, with the reason in `dc logs grpc-gateway`.
-- The rule is not in `envoy.yaml` itself. Envoy loads it from `edge-rbac.yaml` in
-  the gateway's run directory, as a file-based extension config (ECDS) for the
-  network filter. `version_info` in the file names the peer, which Envoy reports as
+  the gateway joins. Exactly one address is required, and it must lie in a subnet
+  one of the gateway's own interfaces is attached to (read from the container's
+  routing table). For a name it does not know, Docker's DNS forwards the query to
+  the host's resolvers, and such an answer is refused. The address becomes the
+  only peer: a /32, or a /128 for IPv6; resolution never yields a wider prefix.
+  Zero addresses, several (two containers claiming the name, or an IPv4 and an
+  IPv6 address), an off-link address, or anything that is not a host address stop
+  the gateway before Envoy starts, with the reason in `dc logs grpc-gateway`.
+- The rule is not in `envoy.yaml` itself. Envoy loads it from
+  `edge/edge-rbac.yaml` in the gateway's run directory, as a file-based extension
+  config (ECDS) for the network filter. The file is alone in the directory Envoy
+  watches, so only its own rename makes Envoy reload it. `version_info` in the
+  file names the peer, which Envoy reports as
   `extension_config_discovery.network_filter.edge_rbac.version_text`.
 - While Envoy runs, a watcher in the same container re-resolves the name every
   `NEST_GRPC_EDGE_PROXY_REFRESH` seconds (default 10, 1 to 300). When the one
@@ -330,14 +335,22 @@ from.
   rename. Envoy applies it to new connections. The old address is refused from
   then on. The watcher writes `status=ok` to `edge-proxy.state` only once Envoy's
   admin statistics show it accepted the new peer.
-- If the name stops resolving to exactly one address, or Envoy does not confirm a
-  new rule, nothing is rewritten: Envoy keeps enforcing the last peer it accepted,
+- If the name stops resolving, resolves off-link, or Envoy does not confirm a new
+  rule, nothing is rewritten: Envoy keeps enforcing the last peer it accepted,
   never anything wider and never an open rule. The watcher logs the problem once,
   marks the state `stale` with the reason, and the container's health check
   (`gateway-entrypoint.sh --health`) fails until the name resolves again. An
   `ok` older than three refresh intervals (at least 30 s) also fails it, so a
-  stopped watcher shows up. `gateway-runtime`'s `edge_proxy_runtime` check fails
-  in all these cases.
+  stopped watcher shows up.
+- If the name resolves to more than one address, another container claims it,
+  and nothing tells the watcher which holder is Traefik. The peer Envoy enforces
+  may itself be a claimant that held the name alone while Traefik was being
+  recreated. So no holder is trusted. The watcher rewrites the rule to admit
+  nobody (`version_info: "none"`), marks the state `refused`, and stops following
+  the name for good. Every public RPC then fails until an operator removes the
+  other holder and recreates the gateway. That outage is deliberate: it is
+  visible, and an impostor is never kept as the peer.
+- `gateway-runtime`'s `edge_proxy_runtime` check fails in all these cases.
 
 **What happens to connections.** Only the network filter's configuration changes.
 The listener is neither replaced nor drained, so connections open when the address
@@ -348,16 +361,46 @@ has already stopped, so in practice they have already closed. The real-Envoy
 tests check that the listener counters do not change and that a connection opened
 before the move still carries calls on the same TCP connection.
 
-**Trust assumption.** The gateway trusts whatever container Docker's DNS answers
-for the edge name on the networks it joins. Only a container that can claim that
-name there, by container name or network alias on `dokploy-network` (the
-gateway's other network, `grpc-origin`, is internal to the deployment), becomes
-the edge proxy. Putting a container on `dokploy-network` with a chosen name or
-alias needs Dokploy deploy rights, or Docker access on the host, which already
-allow changing the gateway itself. A second claimant while Traefik runs makes the
-name ambiguous: the gateway refuses to start, or a running one keeps its last peer
-and reports `stale`. Pinning `NEST_GRPC_EDGE_PROXY` removes even that dependency
-on DNS, at the cost of the 2026-12-06 failure mode.
+**Trust assumption.** Following the name moves Envoy's origin protection from an
+IP pin to trust in a DNS name. That is a change to the public-ingress trust
+boundary, and it needs the maintainers' explicit sign-off before the rollout below.
+
+- **What is trusted.** The gateway trusts the one container that Docker's DNS
+  answers for the edge name, at an address on one of its own networks. In
+  practice that means a container with that container name or network alias on
+  `dokploy-network`. The gateway's other network, `grpc-origin`, is internal to
+  the deployment.
+- **Who can claim the name.** Every Dokploy application and Compose project that
+  Traefik routes joins `dokploy-network`. Deploy rights on any project on the
+  host are therefore enough to claim `dokploy-traefik`. A Compose service of
+  that name is enough on its own, because Compose adds the service name as an
+  alias on every network the service joins (the same reason
+  `NEST_GRPC_EDGE_ALIAS` must not be a service name, #118). Those rights do not
+  otherwise include changing this deployment's gateway. Treat other deployments
+  on the host as a separate party, as #118 does.
+- **What the gateway does about it.**
+  - A claimant that appears beside Traefik makes the name ambiguous. The
+    gateway refuses to start, or a running one admits nobody and stops
+    following, as described above. Either way it is an outage, never a takeover.
+  - A claimant that is already present when Traefik is recreated is never
+    followed: the earlier ambiguity stopped following before Traefik went away.
+  - Neither `--health` nor `edge_proxy_runtime` prevents these cases; they
+    report them.
+- **What remains.**
+  - A claimant that first appears while Traefik is absent, and is the name's
+    only holder, is followed. It stays the peer until Traefik comes back, at
+    which point the name is ambiguous and nobody is admitted. So the exposure is
+    limited to the window in which Traefik is missing, typically seconds during
+    a recreation. During that window the claimant can send PROXY headers naming
+    any client address, which affects per-address rate limits and the client
+    address in audit records. It still needs valid credentials for any call.
+  - The same applies at gateway start, for example after a host reboot that
+    starts the claimant before Traefik.
+  - The same applies to anyone with Docker access on the host. Such a person can
+    change the gateway itself anyway.
+- **The stricter option.** Pinning `NEST_GRPC_EDGE_PROXY` removes the dependency
+  on DNS, at the cost of the 2026-12-06 failure mode. It stays fully supported.
+  Choose it on a host where other deployers are not trusted with the edge.
 
 **Pinned, as before.** An explicit `NEST_GRPC_EDGE_PROXY` keeps its exact checks
 (an IPv4 /8 to /32 or IPv6 /32 to /128 CIDR, no default route) and is never
@@ -368,9 +411,10 @@ container it compares the pinned peer with.
 
 The change ships in the gateway's files and `compose.dokploy.yaml` and takes
 effect when each deployment's `grpc-gateway` container is recreated. That is a
-deploy: do it only with the operator's approval, one deployment at a time
-(Release, then Main), and leave Dokploy, Traefik and every other service as they
-are.
+deploy: do it only with the maintainers' sign-off on the trust assumption above
+and the operator's approval, one deployment at a time (Release, then Main), and
+leave Dokploy, Traefik and every other service as they are. Until then a pinned
+`NEST_GRPC_EDGE_PROXY` keeps every deployment exactly as it is.
 
 1. Before: `python3 scripts/nest-deploy-doctor.py gateway-runtime --project <appName>`.
    On a gateway that still runs the previous files, `edge_proxy_runtime` fails
@@ -453,9 +497,11 @@ Traefik's PROXY passthrough. They cover:
   the name moves, Envoy accepts the new peer (`version_text`), admits the new
   address and refuses the old one for new connections, a connection opened before
   the move still carries calls on the same TCP connection, and no listener counter
-  changes; an ambiguous or unresolvable name keeps the last peer, marks the state
-  `stale` and fails the health check; `gateway-runtime` reads the peer from this
-  Envoy's admin port.
+  changes; an unresolvable or off-link name keeps the last peer, marks the state
+  `stale` and fails the health check; an ambiguous name makes Envoy admit nobody
+  and stops following, both when a claimant appears beside Traefik and when one
+  that held the name alone while Traefik was away is joined by the new Traefik;
+  `gateway-runtime` reads the peer, or no peer, from this Envoy's admin port.
 
 The compose check covers no published ports, the internal origin network, the
 gateway's fixed address, the grpc-origin-only upstream alias, and that only the

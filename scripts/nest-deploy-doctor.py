@@ -796,6 +796,16 @@ def follow_edge_check(
         )
     if problems:
         return Check("edge_proxy", "FAIL", unchecked_detail(edge_network, problems))
+    ipv6 = attachment.get("GlobalIPv6Address") or ""
+    if ipv6:
+        # The gateway resolves every address of the name and refuses more than one.
+        return Check(
+            "edge_proxy",
+            "FAIL",
+            f"NEST_GRPC_EDGE_PROXY is unset but {traefik_container} has two addresses on "
+            f"{edge_network} ({actual} and {ipv6}), so {name} is ambiguous and the gateway "
+            f"would not start; pin NEST_GRPC_EDGE_PROXY={actual}/32",
+        )
     return Check(
         "edge_proxy",
         "PASS",
@@ -2554,7 +2564,8 @@ def edge_proxy_runtime(docker: Docker, gateway: dict, origin_name: str) -> Check
     holder = (holders[0].get("Name") or name).lstrip("/")
 
     problems = []
-    rendered_text = docker.exec(gateway["Id"], ["cat", f"{run_dir}/edge-rbac.yaml"])
+    rbac_path = f"{run_dir}/edge/edge-rbac.yaml"
+    rendered_text = docker.exec(gateway["Id"], ["cat", rbac_path])
     rendered = (
         [f"{a}/{p}" for a, p in RBAC_PRINCIPAL.findall(rendered_text.stdout)]
         if rendered_text.returncode == 0
@@ -2575,7 +2586,7 @@ def edge_proxy_runtime(docker: Docker, gateway: dict, origin_name: str) -> Check
             f"{edge}, so every connection from Traefik is refused"
         )
     if rendered is None:
-        problems.append(f"could not read {run_dir}/edge-rbac.yaml in the gateway")
+        problems.append(f"could not read {rbac_path} in the gateway")
     elif rendered != enforced:
         problems.append(
             f"edge-rbac.yaml has {', '.join(rendered) or 'no peer'} but Envoy enforces "

@@ -639,6 +639,21 @@ class PreflightTests(unittest.TestCase):
         )
         self.assertEqual(code, 1)
         self.assertIn("NEST_GRPC_EDGE_PROXY is 10.0.1.54/32", checks["edge_proxy"])
+        # Review of #182: a dual-stack Traefik resolves to two addresses, which the
+        # following gateway refuses at start, so preflight fails it too.
+        dual = self.traefik(address="10.0.1.19")
+        dual["NetworkSettings"]["Networks"]["dokploy-network"]["GlobalIPv6Address"] = "fd00:1::19"
+        code, checks = self.preflight(
+            self.gateway_env(NEST_GRPC_EDGE_PROXY=""),
+            networks=self.gateway_networks(),
+            traefik=dual,
+        )
+        self.assertEqual(code, 1, checks)
+        self.assertIn(
+            "dokploy-traefik has two addresses on dokploy-network (10.0.1.19 and fd00:1::19)",
+            checks["edge_proxy"],
+        )
+        self.assertIn("pin NEST_GRPC_EDGE_PROXY=10.0.1.19/32", checks["edge_proxy"])
 
     def test_missing_traefik_fails(self):
         code, checks = self.preflight(self.gateway_env(), networks=self.gateway_networks())
@@ -1161,6 +1176,7 @@ def admin_response(peers, chunk=40):
                     "ecds_filter": {
                         "name": "edge_rbac",
                         "typed_config": {
+                            # No peer (admitting nobody): an ALLOW rule without policies.
                             "rules": {
                                 "policies": {
                                     "edge_proxy": {
@@ -1168,7 +1184,9 @@ def admin_response(peers, chunk=40):
                                         "principals": principals,
                                     }
                                 }
-                            },
+                            }
+                            if peers
+                            else {},
                             "stat_prefix": "edge_only",
                         },
                     },
@@ -1438,7 +1456,20 @@ class GatewayRuntimeTests(unittest.TestCase):
             "rbac file unreadable": (
                 None,
                 {"rendered": None},
-                ["could not read /tmp/nest-grpc/edge-rbac.yaml"],
+                ["could not read /tmp/nest-grpc/edge/edge-rbac.yaml"],
+            ),
+            # The name was ambiguous, so the watcher made Envoy admit no one.
+            "refused after a second claimant": (
+                None,
+                {
+                    "enforced": [],
+                    "rendered": [],
+                    "state": "status=refused\npeer=none\nreason=dokploy-traefik resolves to 2 addresses\n",
+                },
+                [
+                    f"Envoy admits no peer but dokploy-traefik is 10.0.1.7/32 on {EDGE}",
+                    "edge watcher reports refused: dokploy-traefik resolves to 2 addresses",
+                ],
             ),
             "admin unreadable": (
                 None,

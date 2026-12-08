@@ -80,14 +80,16 @@ static_resources:
             # the file when that name moves to another address; Envoy applies the
             # new peer to new connections without touching the listener or the
             # connections already open, and keeps the last good filter if a file
-            # is ever refused. Without the file the filter has no configuration and
-            # every connection is closed.
+            # is ever refused. When the name becomes ambiguous the file admits no
+            # peer at all. Without the file the filter has no configuration and
+            # every connection is closed. The file is alone in the watched
+            # directory, so nothing else makes Envoy reload it.
             - name: edge_rbac
               config_discovery:
                 config_source:
                   path_config_source:
                     path: @RBAC_PATH@
-                    watched_directory: { path: @RUN_DIR@ }
+                    watched_directory: { path: @RBAC_DIR@ }
                   resource_api_version: V3
                 type_urls: ["type.googleapis.com/envoy.extensions.filters.network.rbac.v3.RBAC"]
             - name: envoy.filters.network.connection_limit
