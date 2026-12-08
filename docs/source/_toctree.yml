@@ -144,6 +144,8 @@ reference:
         title: Structured Slurm options
       - local: api/gpu-types
         title: Explicit GPU types
+      - local: api/partition-discovery
+        title: Partition discovery
       - local: api/db
         title: Database and migrations
       - local: api/mail
