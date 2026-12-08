@@ -7,7 +7,7 @@ from pathlib import Path
 
 import cloudpickle
 
-from . import outcome
+from . import outcome, source
 from ._logging import configure_logging, get_logger, operation, request_context
 from .gpu import GpuUnavailableError, check_gpu_access
 
@@ -52,6 +52,9 @@ def main() -> int:
     if len(sys.argv) == 4 and sys.argv[1] == "--merge-ranks":
         merge_ranks(Path(sys.argv[2]), int(sys.argv[3]))
         return 0
+    if len(sys.argv) == 3 and sys.argv[1] == "--extract-source":
+        extract_source(Path(sys.argv[2]))
+        return 0
     if len(sys.argv) not in (3, 4):
         raise ValueError("Usage: python -m nest.worker <input_path> <output_path> [user_python]")
 
@@ -61,6 +64,18 @@ def main() -> int:
     logger.info("Worker input job_dir=%s user_environment=%s", input_path.parent, bool(user_python))
     # A retry runs in the same directory: never report an earlier attempt's outcome.
     outcome.clear(output_path.parent)
+
+    # The caller's source, extracted once per job by the worker script, is importable
+    # before the call is unpickled, and is the call's working directory.
+    try:
+        paths = source.python_paths(input_path.parent)
+    except source.InvalidSourceError as exc:
+        logger.error("Source unavailable job_dir=%s: %s", input_path.parent, exc)
+        _write_error(output_path, exc)
+        return _raised_status()
+    if paths is not None:
+        logger.info("Source ready job_dir=%s python_paths=%s", input_path.parent, len(paths))
+        os.chdir(input_path.parent / source.SOURCE_DIR)
 
     # A GPU request must see exactly its allocation before user code runs.
     try:
@@ -108,6 +123,10 @@ def main() -> int:
         env.pop("PYTHONPATH", None)
         env.pop("PYTHONHOME", None)
         env["VIRTUAL_ENV"] = str(Path(user_python).parent.parent)
+        # `-I` ignores PYTHONPATH: user_runner.py adds these itself.
+        env.pop(SOURCE_PATH_VARIABLE, None)
+        if paths is not None:
+            env[SOURCE_PATH_VARIABLE] = os.pathsep.join(map(str, paths))
 
         completed = subprocess.run(
             [
@@ -134,6 +153,8 @@ def main() -> int:
         return completed.returncode
 
     # Execute in Nest Runtime when no user environment is specified
+    if paths is not None:
+        sys.path[0:0] = [str(p) for p in paths]
     try:
         # Deserializing function and arguments
         with input_path.open("rb") as f:
@@ -160,6 +181,27 @@ def main() -> int:
 def _raised_status() -> int:
     """Exit status after recording a `raised` outcome; see [`worker.main`]."""
     return outcome.RANK_RAISED_EXIT if outcome.distributed() else 0
+
+
+SOURCE_PATH_VARIABLE = "NEST_SOURCE_PATH"
+"""Passes the extracted source's `sys.path` entries to `user_runner.py`."""
+
+
+def extract_source(job_dir: Path) -> None:
+    """
+    Verifies and extracts the source archive staged in `job_dir` (see
+    [`source.extract`]). The worker script runs it once per job, before the call
+    or any rank of a distributed call starts; a job without source is left as is.
+
+    Raises:
+        [`source.InvalidSourceError`]: If the staged archive fails verification;
+            the job then fails before the call runs.
+    """
+    extracted = source.extract(job_dir)
+    if extracted is None:
+        logger.info("No source staged job_dir=%s", job_dir)
+    else:
+        logger.info("Source extracted job_dir=%s", job_dir)
 
 
 class RankLostError(RuntimeError):

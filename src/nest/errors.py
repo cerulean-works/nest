@@ -340,6 +340,10 @@ REQUEST_FEATURES = {
         "a Nest Controller from v0.1.0a5 or later, whose Platform runs worker protocol 3",
     ),
     "walltime": ("time=", "a Nest Controller from v0.1.0a5 or later"),
+    "source": (
+        "source=",
+        "a Nest Controller from v0.1.0a5 or later, whose Platform runs worker protocol 4",
+    ),
 }
 """
 Each request feature an older Controller would silently drop, as `GetCapabilities`
@@ -382,12 +386,23 @@ def unsupported_features(
     arguments = " and ".join(REQUEST_FEATURES[f][0] for f in features)
     needs = "; ".join(f"{REQUEST_FEATURES[f][0]} needs {REQUEST_FEATURES[f][1]}" for f in features)
     error = DistributedUnsupportedError if "distributed" in features else UnsupportedFeatureError
-    return error(
+    # Source is sent by default, so "without" it means saying so explicitly.
+    without = " and ".join(
+        "source (@nest.remote(source=False))" if f == "source" else REQUEST_FEATURES[f][0]
+        for f in features
+    )
+    message = (
         f"Nest Controller at {address} does not support {arguments}: {reason}. {needs}. "
         f"Nothing was submitted; ask the Controller's operator to upgrade it, or run "
-        f"without {arguments}.",
-        features,
+        f"without {without}."
     )
+    if "source" in features:
+        message += (
+            " Source is sent by default from a project with a pyproject.toml; with a "
+            "Controller from before v0.1.0a5 (a mixed deployment), pass "
+            "@nest.remote(source=False) until it is upgraded."
+        )
+    return error(message, features)
 
 
 class ProjectSelectionError(RuntimeError):

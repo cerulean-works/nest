@@ -15,6 +15,8 @@ guide:
         title: Get access to a Project
   - title: User guide
     sections:
+      - local: source-packaging
+        title: Send your local source code
       - local: project-dependencies
         title: Use project dependencies
       - local: gpus
@@ -103,6 +105,8 @@ guide:
         title: Deployment validation and roadmap
       - local: ssh-relay-feasibility
         title: Public SSH egress feasibility and relay contract (D03)
+      - local: slurm-options
+        title: Structured Slurm options and process binding (E04)
   - title: Contributing
     sections:
       - local: developing
@@ -126,6 +130,8 @@ reference:
         title: Execution service and RPCs
       - local: api/slurm
         title: Slurm backend
+      - local: api/slurm-options
+        title: Structured Slurm options
       - local: api/db
         title: Database and migrations
       - local: api/mail

@@ -434,6 +434,10 @@ class SubmissionRequest:
         script_args (`tuple[str, ...]`): Its arguments.
         source_digest (`str | None`): Digest of the serialized call (`Execute`).
         environment_digest (`str | None`): Digest of the environment files.
+        project_source (`tuple[str, tuple[str, ...]] | None`): The verified digest
+            and the ordered Python paths of the caller's source archive (E02), when
+            the call carries one. It changes what the worker runs, so it is part of
+            the request digest: one idempotency key never names two snapshots.
         idempotency_key (`str | None`): `x-nest-idempotency-key`.
         authority (`str | None`): Execution authority asked for
             (`x-nest-execution-authority`); only a request, never a grant.
@@ -455,6 +459,7 @@ class SubmissionRequest:
     script_args: tuple[str, ...] = ()
     source_digest: str | None = None
     environment_digest: str | None = None
+    project_source: tuple[str, tuple[str, ...]] | None = None
     idempotency_key: str | None = None
     authority: str | None = None
     detached: bool = False
@@ -475,6 +480,13 @@ class SubmissionRequest:
             options["source_digest"] = self.source_digest
         if self.environment_digest is not None:
             options["environment_digest"] = self.environment_digest
+        if self.project_source is not None:
+            # Only when sent, so the digest of a call without source is unchanged.
+            archive_digest, python_paths = self.project_source
+            options["project_source"] = {
+                "digest": archive_digest,
+                "python_paths": list(python_paths),
+            }
         if self.authority is not None:
             options["execution_authority"] = self.authority
         if self.detached:

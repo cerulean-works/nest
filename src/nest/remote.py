@@ -6,7 +6,7 @@ from functools import update_wrapper
 from pathlib import Path
 from typing import Any
 
-from .client import execute_remote
+from .client import SourceSetting, execute_remote, source_setting
 from .config import check_call_time
 from .execution import Execution, submit_call
 
@@ -99,6 +99,8 @@ class RemoteFunction:
         func (`Callable`): Original function.
         resources ([`remote.Resources`]): Resource counts for remote requests.
         project (`Path`, *optional*): Resolved project directory, if provided.
+        source (`bool | str | Path | None`): Which local source project remote
+            calls send; see [`remote.remote`].
     """
 
     def __init__(
@@ -106,6 +108,7 @@ class RemoteFunction:
         func: Callable,
         resources: Resources,
         project: str | Path | None = None,
+        source: SourceSetting = None,
     ):
         """
         Stores a function, its resources, and its resolved project directory.
@@ -115,9 +118,16 @@ class RemoteFunction:
             resources ([`remote.Resources`]): Resource counts for remote requests.
             project (`str | Path`, *optional*): Project directory. Expands `~` and
                 resolves the path without checking for environment files.
+            source (`bool | str | Path`, *optional*): See [`remote.remote`].
+
+        Raises:
+            `TypeError`: If `source` is not `None`, a boolean or a path.
         """
+        if not (source is None or isinstance(source, (bool, str, Path))):
+            raise TypeError("source must be None, True, False or a directory path")
         self.func = func
         self.resources = resources
+        self.source = source
 
         self.project = Path(project).expanduser().resolve() if project is not None else None
 
@@ -159,6 +169,8 @@ class RemoteFunction:
 
         Raises:
             `OSError`: If project environment files cannot be read.
+            [`source.SourcePackagingError`]: If the source project cannot be
+                packaged safely; nothing was sent.
             `ConnectionError`: If the controller is unavailable.
             [`errors.RpcTimeoutError`]: If the 900-second request deadline expires.
             [`errors.InfrastructureError`]: If the Controller reports a classified
@@ -166,7 +178,8 @@ class RemoteFunction:
             `grpc.RpcError`: If another RPC error occurs.
             [`errors.RemoteExecutionError`]: If the worker returns a remote error record.
         """
-        return execute_remote(self.func, self.resources, self.project, *args, **kwargs)
+        with source_setting(self.source):
+            return execute_remote(self.func, self.resources, self.project, *args, **kwargs)
 
     def submit(self, *args: Any, **kwargs: Any) -> Execution:
         """
@@ -199,7 +212,8 @@ class RemoteFunction:
                 every automatic resend; the Controller may have accepted it. Recover
                 it with the error's `recover()`, never by submitting again.
         """
-        return submit_call(self.func, self.resources, self.project, args, kwargs)
+        with source_setting(self.source):
+            return submit_call(self.func, self.resources, self.project, args, kwargs)
 
     def submit_with_key(self, idempotency_key: str, /, *args: Any, **kwargs: Any) -> Execution:
         """
@@ -220,9 +234,15 @@ class RemoteFunction:
             [`errors.SubmissionNotAcknowledgedError`]: If no reply arrived; recover
                 it with its `recover()`.
         """
-        return submit_call(
-            self.func, self.resources, self.project, args, kwargs, idempotency_key=idempotency_key
-        )
+        with source_setting(self.source):
+            return submit_call(
+                self.func,
+                self.resources,
+                self.project,
+                args,
+                kwargs,
+                idempotency_key=idempotency_key,
+            )
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """
@@ -248,6 +268,7 @@ def remote(
     nodes: int | None = None,
     time: str | timedelta | None = None,
     project: str | Path | None = None,
+    source: SourceSetting = None,
 ):
     """
     Creates a decorator that adds local and remote execution to a function.
@@ -268,8 +289,18 @@ def remote(
             `.submit()`: a blocking `.remote()` still stops waiting after the
             Controller's result timeout while the job keeps running.
         project (`str | Path`, *optional*): Directory containing `pyproject.toml`
-            and `uv.lock`. Remote calls send these files to the controller.
-            Project source files and data are not transferred.
+            and `uv.lock`. Remote calls send these dependency files to the
+            Controller, which prepares the remote environment from them. It does
+            not choose the source sent; see `source`.
+        source (`bool | str | Path`, *optional*): The local source project remote
+            calls send. By default (`None`) Nest discovers it from where the
+            function is defined (else the `__main__` script, else the working
+            directory): the nearest directory with a `pyproject.toml`, or the uv
+            workspace that lists it. Its files are packaged without `.git`,
+            virtual environments, caches, credentials or data files, and are
+            importable on the worker. Without a `pyproject.toml` no source is
+            sent. `False` sends none; a directory path packages that root
+            instead. See [`source`].
 
     Returns:
         `Callable`: A decorator that wraps a function in [`remote.RemoteFunction`].
@@ -304,6 +335,6 @@ def remote(
         Returns:
             [`remote.RemoteFunction`]: The wrapped function.
         """
-        return RemoteFunction(func, resources, project=project)
+        return RemoteFunction(func, resources, project=project, source=source)
 
     return decorator

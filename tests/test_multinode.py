@@ -522,7 +522,9 @@ def test_a_platform_without_memory_per_gpu_refuses_distributed_calls(start, hpc)
 def test_a_worker_script_without_distributed_ranks_is_refused_before_staging(start, hpc):
     script = hpc.base / "project" / "scripts" / "worker.sbatch"
     script.write_text(
-        script.read_text().replace("# nest-worker-protocol: 3", "# nest-worker-protocol: 2")
+        script.read_text().replace(
+            f"# nest-worker-protocol: {outcome.SCRIPT_PROTOCOL}", "# nest-worker-protocol: 2"
+        )
     )
     start()
 
@@ -663,10 +665,12 @@ class _StubController:
     def __init__(self, features: tuple[str, ...] | None = None):
         self.features = features
         self.calls: list[tuple[str, int, str]] = []
+        self.sources: list[str] = []  # the digest each submission carried, or ""
 
     def _run(self, rpc):
         def handle(request, context):
             self.calls.append((rpc, request.nodes, request.time))
+            self.sources.append(request.source.digest)
             if rpc.startswith("Execute"):
                 return execution_pb2.ExecuteResponse(result=cloudpickle.dumps("ran"))
             return execution_pb2.ExecutionStatus(
@@ -821,7 +825,7 @@ def test_calls_with_default_values_make_no_extra_rpc(stub_controller, features):
 def test_the_controller_lists_the_features_it_honors(start):
     stub = start()
     reply = stub.GetCapabilities(execution_pb2.CapabilitiesRequest(), timeout=30)
-    assert list(reply.features) == ["distributed", "walltime"] == sorted(REQUEST_FEATURES)
+    assert list(reply.features) == ["distributed", "source", "walltime"] == sorted(REQUEST_FEATURES)
 
 
 def test_rank_zero_is_never_confused_with_a_single_process(start, hpc):
