@@ -147,6 +147,8 @@ def test_a_drop_during_the_call_says_the_job_may_still_run():
         # gRPC's detail for an in-flight call whose keepalive PING went unanswered:
         # the hosted profile's most likely drop during a long call.
         ("keepalive watchdog timeout", "the connection timed out"),
+        # chttp2 closes an established transport with this when a PING goes unanswered.
+        ("ping timeout", "the connection timed out"),
         ("Connection timed out", "the connection timed out"),
         ("SSL_ERROR_SYSCALL: Connection reset by peer", "a TLS error ended the connection"),
         ("Connection reset by peer", "the connection was closed"),
