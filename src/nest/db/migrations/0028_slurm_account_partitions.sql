@@ -12,7 +12,8 @@
 --
 -- A row hangs off its Project x Platform account link (0013): unlinking the account,
 -- or revoking the Project's Platform grant, removes its partitions. Rows are only
--- added or removed, never changed, and only by an operator; every change is
+-- added or removed, never changed, and only by an operator (or removed with the
+-- link or grant by the platform_admin who removes that, see below); every change is
 -- recorded in the security audit log (slurm_account.partition.*). Nothing here
 -- grants a Platform, an account or an execution authority, and Slurm's own
 -- association and partition limits still decide. Additive: no row exists after the
@@ -33,6 +34,47 @@ CREATE TABLE project_platform_account_partitions (
         REFERENCES project_platform_accounts (project_id, platform_id, slurm_account_id)
         ON DELETE CASCADE
 );
+
+-- An active platform_admin acting through Nest may remove an account link or a
+-- Project's Platform grant (0017). Those deletes cascade here, so the same
+-- administrator may delete these rows too. Adding an entitlement, or deleting
+-- one directly, still needs an operator unless it is the cascade of such a
+-- removal: the administrator check is the same as 0017's, in the writing
+-- transaction. Otherwise this is 0017's function unchanged.
+CREATE OR REPLACE FUNCTION nest_require_operator() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    changed text;
+    actor uuid;
+BEGIN
+    IF nest_audit_setting('nest.audit_operator') IS NOT NULL THEN
+        RETURN COALESCE(NEW, OLD);
+    END IF;
+    IF TG_TABLE_NAME IN ('hpc_platform_project_grants', 'project_platform_accounts',
+                         'provider_project_approvals')
+       OR (TG_TABLE_NAME = 'project_platform_account_partitions' AND TG_OP = 'DELETE') THEN
+        actor := nest_audit_setting('nest.audit_actor_user_id')::uuid;
+        IF actor IS NOT NULL AND EXISTS (
+            SELECT 1 FROM platform_role_assignments r JOIN users u ON u.id = r.user_id
+            WHERE r.user_id = actor AND r.role = 'platform_admin' AND u.status = 'active'
+        ) THEN
+            RETURN COALESCE(NEW, OLD);
+        END IF;
+    END IF;
+    IF TG_OP = 'UPDATE' THEN
+        SELECT string_agg(key, ',' ORDER BY key) INTO changed
+        FROM jsonb_each(to_jsonb(NEW)) n
+        WHERE NOT (key = ANY (COALESCE(TG_ARGV, '{}'::text[])))
+          AND n.value IS DISTINCT FROM to_jsonb(OLD) -> key;
+        IF changed IS NULL THEN
+            RETURN NEW;
+        END IF;
+    END IF;
+    RAISE EXCEPTION '% is operator managed: name the operator making the change', TG_TABLE_NAME
+        USING ERRCODE = 'insufficient_privilege',
+              CONSTRAINT = TG_TABLE_NAME || '_operator_managed';
+END;
+$$;
 
 CREATE TRIGGER project_platform_account_partitions_immutable
     BEFORE UPDATE ON project_platform_account_partitions

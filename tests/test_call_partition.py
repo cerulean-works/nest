@@ -34,7 +34,7 @@ from test_service_execution import _ServiceBase
 import nest
 from nest import execution as execution_module
 from nest.admission import AdmissionRefusedError, SubmissionRequest, digest
-from nest.authz import Principal
+from nest.authz import AdminService, Principal
 from nest.backends.slurm import SlurmBackend
 from nest.client import ControllerFeatures, build_request, required_features
 from nest.config import (
@@ -862,6 +862,74 @@ class PartitionCLITests(_PartitionMixin, _LimitsBase):
         )
         self.assertEqual(
             self.sql("SELECT count(*) AS n FROM project_platform_account_partitions"), [{"n": 0}]
+        )
+
+    def admin(self):
+        admin = self.identities.create_user(display_name="platform admin").id
+        self.identities.grant_platform_role(admin, operator="ops-test", reason="partition tests")
+        return AdminService(self.db), Principal(admin, "browser")
+
+    def partition_audit(self):
+        return [
+            r["event"]
+            for r in self.sql(
+                "SELECT event FROM security_audit_events "
+                "WHERE event LIKE 'slurm_account.partition.%%' ORDER BY id"
+            )
+        ]
+
+    def test_a_platform_admin_unlink_removes_the_entitlement(self):
+        # Review of #198 (P1): the cascade must not block the admin API's unlink.
+        self.entitle("spare", "cpu")
+        service, admin = self.admin()
+        service.unlink_account(admin, self.project, self.platform_id, "spare", reason="offboard")
+        self.assertEqual(
+            self.sql("SELECT count(*) AS n FROM project_platform_account_partitions"), [{"n": 0}]
+        )
+        self.assertEqual(
+            self.partition_audit(),
+            ["slurm_account.partition.added", "slurm_account.partition.removed"],
+        )
+
+    def test_a_platform_admin_grant_revocation_removes_the_entitlement(self):
+        self.entitle("proj", "16gpus")
+        service, admin = self.admin()
+        self.assertTrue(
+            service.revoke_platform(admin, self.project, self.platform_id, reason="offboard")
+        )
+        self.assertEqual(
+            self.sql("SELECT count(*) AS n FROM project_platform_account_partitions"), [{"n": 0}]
+        )
+        self.assertEqual(self.partition_audit()[-1], "slurm_account.partition.removed")
+
+    def test_a_platform_admin_still_cannot_write_entitlements_directly(self):
+        self.entitle("proj", "16gpus")
+        _, admin = self.admin()
+        for statement in (
+            (
+                "INSERT INTO project_platform_account_partitions "
+                "(project_id, platform_id, slurm_account_id, partition) "
+                "SELECT project_id, platform_id, slurm_account_id, 'x' "
+                "FROM project_platform_accounts LIMIT 1"
+            ),
+            "UPDATE project_platform_account_partitions SET partition = 'y'",
+        ):
+            with self.subTest(statement[:6]), connect(self.url) as conn:
+                conn.execute(
+                    "SELECT set_config('nest.audit_actor_user_id', %s, true)",
+                    (str(admin.user_id),),
+                )
+                with self.assertRaises(psycopg.Error):
+                    conn.execute(statement)
+        # A direct delete is allowed only to an active platform_admin or operator;
+        # an ordinary User's session is refused.
+        with self.assertRaises(psycopg.errors.InsufficientPrivilege), connect(self.url) as conn:
+            conn.execute(
+                "SELECT set_config('nest.audit_actor_user_id', %s, true)", (str(self.member),)
+            )
+            conn.execute("DELETE FROM project_platform_account_partitions")
+        self.assertEqual(
+            self.sql("SELECT count(*) AS n FROM project_platform_account_partitions"), [{"n": 1}]
         )
 
     def test_rows_are_operator_managed(self):

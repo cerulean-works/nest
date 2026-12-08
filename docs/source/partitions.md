@@ -78,7 +78,11 @@ Two things must be in place, and neither one alone lets a call use a partition.
 
 1. **List the partition for the Platform.** Set `PARTITIONS` in the Platform
    Profile, optionally with the partition's own job shape and maximum time. Any
-   shape setting a partition leaves unset is inherited from the Platform. See
+   shape setting a partition leaves unset is inherited from the Platform, so set
+   `CPUS_PER_NODE`, `MEMORY_PER_GPU` and `MAX_GPUS` for a partition whose nodes
+   differ: an inherited value can give a wrong `--mem` or shape check. The
+   Controller logs each partition's effective shape at startup
+   (`Controller configuration ... "partitions"`); check it after a change. See
    [Selectable partitions](configuration#selectable-partitions).
 
    ```bash
@@ -105,7 +109,9 @@ Two things must be in place, and neither one alone lets a call use a partition.
    ```
 
    An entitlement belongs to one Project's link to one account on one Platform.
-   Unlinking the account, or revoking the Project's Platform grant, removes it.
+   Unlinking the account, or revoking the Project's Platform grant, removes it,
+   whether an operator does it with `nest-db` or a platform administrator does it
+   through the Console or the management API.
    Each change is recorded in the security audit log
    (`slurm_account.partition.added` and `.removed`). It takes effect for the next
    admission: the check runs again in the same transaction that records the
@@ -122,7 +128,9 @@ couldn't hold that build. With `ENV_BUILD_PARTITION` set, every build runs there
 whatever partition the call selected.
 
 **Batch scripts.** `SubmitJob` is unchanged. It is still refused under
-`NEST_LIMIT_BATCH_SCRIPTS=refuse`, as it is in the hosted pilot.
+`NEST_LIMIT_BATCH_SCRIPTS=refuse`, as it is in the hosted pilot. Under `trusted`,
+partition entitlements don't constrain it: its `partition` field and a script's
+own `#SBATCH --partition` are passed to Slurm as before.
 
 ## Upgrade, mixed versions and rollback
 

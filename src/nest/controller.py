@@ -1237,13 +1237,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             return
         policy = getattr(getattr(self.slurm_backend, "config", None), "shape", None)
         if request.partition:
-            # A selected partition has its own shape. One the Platform doesn't list
-            # is refused by admission, after authorization; nothing is checked here.
-            profile = self.admission.profile if self.admission is not None else None
-            selected = profile.partition_policy(request.partition) if profile else None
-            if selected is None:
-                return
-            policy = selected.shape
+            # Admission checks a selected partition's shape after authorization, so
+            # an unauthorized caller can't tell listed partitions from others here.
+            return
         if not isinstance(policy, JobShapePolicy):
             return  # No backend (_require_slurm_backend refuses it) or no site values
         try:
