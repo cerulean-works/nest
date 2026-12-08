@@ -72,6 +72,7 @@ from .config import (
     JobShapePolicy,
     _is_loopback_address,
     call_memory_mb,
+    check_call_job_name,
     check_call_partition,
     check_call_time,
     load_controller_config,
@@ -712,6 +713,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             time=request.time or None,
             memory=request.memory or None,
             partition=request.partition or None,
+            job_name=request.job_name or None,
             source_digest=digest(request.payload),
             environment_digest=environment_digest,
             # The source changes what runs, so a retry under the same key with
@@ -822,6 +824,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             partition=admission.partition,
             time=admission.time,
             memory_mb=admission.memory_mb,
+            # Validated already; the backend adds the nest- prefix.
+            job_name=request.job_name or None,
             bounded=admission.bounded,
             # The selected partition's shape; None keeps the Platform's.
             partition_shape=admission.shape,
@@ -1163,8 +1167,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         Refuses empty environment files, negative resource counts, a time limit
         that is not a bounded, positive Slurm time (`invalid_time`: unparsable, `0`
         or `UNLIMITED`), a memory size that is not a bounded, positive Slurm size
-        (`invalid_memory`) and a partition that is not one Slurm partition name
-        (`invalid_partition`), before anything is authorized or recorded.
+        (`invalid_memory`), a partition that is not one Slurm partition name
+        (`invalid_partition`) and a job name that is not 1-64 letters, digits, `.`,
+        `_` or `-` after the `nest-` prefix (`invalid_job_name`), before anything is
+        authorized or recorded.
         """
         if request.memory:
             try:
@@ -1192,6 +1198,15 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 context.abort(
                     grpc.StatusCode.INVALID_ARGUMENT,
                     _status_details(f"{exc}; nothing was submitted [invalid_partition]"),
+                )
+        if request.job_name:
+            try:
+                check_call_job_name(request.job_name)
+            except ValueError as exc:
+                context.set_trailing_metadata(((ERROR_KIND_METADATA, "invalid_job_name"),))
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    _status_details(f"{exc}; nothing was submitted [invalid_job_name]"),
                 )
         if request.HasField("environment"):
             env = request.environment
@@ -1297,8 +1312,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         time: a longer job keeps running after this call times out. A request
         `memory` is the worker job's `sbatch --mem` per node (bounded by
         `NEST_LIMIT_MEMORY_PER_NODE` under admission limits), in place of the
-        Platform's `MEMORY_PER_GPU`; the environment build keeps its own. The local
-        executor ignores both.
+        Platform's `MEMORY_PER_GPU`; the environment build keeps its own. A request
+        `job_name` is the worker job's `sbatch --job-name`, always with the `nest-`
+        prefix (see [`config.slurm_job_name`]); unset keeps `nest-worker`. The local
+        executor ignores all three.
 
         Args:
             request (`execution_pb2.ExecuteRequest`): Serialized call, resource counts,
@@ -1370,7 +1387,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         mode = self.executor or load_executor()
         logger.info(
             "Execution received rpc=%s executor=%s gpu=%s cpu=%s nodes=%s time=%s memory=%s "
-            "partition=%s payload_bytes=%s",
+            "partition=%s job_name=%s payload_bytes=%s",
             rpc,
             mode,
             request.gpu,
@@ -1379,6 +1396,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             request.time or None,
             request.memory or None,
             request.partition or None,
+            request.job_name or None,
             len(request.payload),
         )
         registry = mode == "slurm" and self.admission is not None
@@ -1430,6 +1448,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 **({"time": request.time} if request.time else {}),
                 **({"memory": request.memory} if request.memory else {}),
                 **({"partition": request.partition} if request.partition else {}),
+                **({"job_name": request.job_name} if request.job_name else {}),
             },
             # The registry's admission selects and authorizes the Platform itself.
             platform_bound=mode == "slurm" and self.admission is None,
@@ -1496,6 +1515,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     execution_id=execution_id,
                     time=request.time or None,
                     memory_mb=_request_memory_mb(request),
+                    job_name=request.job_name or None,
                     nodes=request.nodes,
                     worker_protocol=protocol,
                     source=_staged_source(request),
@@ -2047,6 +2067,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 **({"time": request.time} if request.time else {}),
                 **({"memory": request.memory} if request.memory else {}),
                 **({"partition": request.partition} if request.partition else {}),
+                **({"job_name": request.job_name} if request.job_name else {}),
             },
         )
         # A repeat of an accepted submission is answered before any capacity check:

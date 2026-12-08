@@ -58,8 +58,9 @@ message CapabilitiesRequest {}
 message Capabilities {
     // Request features honored, such as "distributed" (ExecuteRequest.nodes,
     // through ExecuteDistributed and SubmitDistributed), "walltime"
-    // (ExecuteRequest.time), "source" (ExecuteRequest.source) and "partition"
-    // (ExecuteRequest.partition). A feature
+    // (ExecuteRequest.time), "source" (ExecuteRequest.source), "partition"
+    // (ExecuteRequest.partition), "memory" (ExecuteRequest.memory) and
+    // "job_name" (ExecuteRequest.job_name). A feature
     // added later gets a new name; the SDK
     // refuses to send a field whose feature is missing.
     repeated string features = 1;
@@ -124,6 +125,18 @@ message ExecuteRequest {
     // older than this field would drop it, so the SDK sends it only to a
     // Controller whose GetCapabilities lists "memory".
     string memory = 11;
+
+    // Slurm job name (`sbatch --job-name`) of the call's worker job, such as
+    // "train-resnet". Nest always names worker jobs with the "nest-" prefix, so
+    // operators can tell them apart in squeue: the job is named "nest-" plus this
+    // value, and a value that already starts with "nest-" is used as written (the
+    // prefix is never doubled). The part after the prefix must be 1-64 ASCII
+    // letters, digits, '.', '_' or '-'; anything else is refused
+    // (invalid_job_name). Empty (unset) keeps the worker script's "nest-worker".
+    // Nest tracks jobs by ID, never by name. A Controller older than this field
+    // would drop it, so the SDK sends it only to a Controller whose
+    // GetCapabilities lists "job_name".
+    string job_name = 12;
 }
 
 message EnvironmentFiles {

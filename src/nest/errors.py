@@ -342,6 +342,7 @@ REQUEST_FEATURES = {
     ),
     "walltime": ("time=", "a Nest Controller from v0.1.0a5 or later"),
     "memory": ("memory=", "a Nest Controller from v0.1.0a5 or later"),
+    "job_name": ("job_name=", "a Nest Controller from v0.1.0a5 or later"),
     "partition": (
         "partition=",
         "a Nest Controller with per-call partition support and the Execution Registry",

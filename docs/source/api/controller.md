@@ -20,7 +20,7 @@ are set, bounded and guarded as described in
 | `CancelExecution` | `ExecutionRef` | `outcome`, `signalled` (bool), `execution` (`ExecutionStatus`) |
 | `ExecuteDistributed` | As `Execute`, with `nodes` of at least 1 | `result` (bytes) |
 | `SubmitDistributed` | As `SubmitExecution`, with `nodes` of at least 1 | `ExecutionStatus` |
-| `GetCapabilities` | Empty | `features` (repeated string): the request features honored, `distributed`, `memory`, `source` and `walltime` |
+| `GetCapabilities` | Empty | `features` (repeated string): the request features honored, `distributed`, `job_name`, `memory`, `source` and `walltime` |
 | `GetJobStatus` | `job_id` (int64) | `state` (string) |
 | `SubmitJob` | `workdir`, `script`, `account`, `partition`, `time` (strings), `gpu` and `cpu` (int32), `script_args` (repeated string) | `job_id` (int64) |
 | `CancelJob` | `job_id` (int64) | Empty response |
@@ -45,7 +45,8 @@ the call as one process.
 
 `GetCapabilities` lists the request features this Controller honors: fields an
 older Controller would drop without an error (`distributed` for `nodes`,
-`walltime` for `time`, `memory` for `memory`, `source` for a source archive). The SDK asks it once per connection, only before a call
+`walltime` for `time`, `memory` for `memory`, `job_name` for `job_name`, `source`
+for a source archive). The SDK asks it once per connection, only before a call
 that sets one of them, and raises `UnsupportedFeatureError` before submitting
 when the feature is missing or the RPC is `UNIMPLEMENTED`. It needs a session
 with session authentication, like every execution RPC, and counts against the

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .client import SourceSetting, execute_remote, source_setting
-from .config import check_call_memory, check_call_partition, check_call_time
+from .config import check_call_job_name, check_call_memory, check_call_partition, check_call_time
 from .execution import Execution, submit_call
 
 
@@ -39,6 +39,10 @@ class Resources:
             (`sbatch --partition`) the call's worker job runs on. `None` uses the
             Platform's default partition. The Controller decides whether the call
             may use it.
+        job_name (`str | None`, *optional*): Slurm job name (`sbatch --job-name`)
+            of the call's worker job. Nest names it `nest-` plus this value, or this
+            value as written when it already starts with `nest-`. `None` keeps
+            `nest-worker`.
     """
 
     gpu: int = 0
@@ -47,19 +51,21 @@ class Resources:
     time: str | None = None
     memory: str | None = None
     partition: str | None = None
+    job_name: str | None = None
 
     def __post_init__(self):
         """
-        Validates the resource counts, the time limit, the memory size and the
-        partition name.
+        Validates the resource counts, the time limit, the memory size, the
+        partition name and the job name.
 
         Raises:
-            `TypeError`: If a count is not an integer, or `time`, `memory` or
-                `partition` is not a string.
+            `TypeError`: If a count is not an integer, or `time`, `memory`,
+                `partition` or `job_name` is not a string.
             `ValueError`: If a count is negative, `nodes` is less than one, `time`
                 is not a bounded, positive Slurm time, `memory` is not a bounded,
-                positive Slurm memory size, or `partition` is not one Slurm
-                partition name.
+                positive Slurm memory size, `partition` is not one Slurm
+                partition name, or `job_name` is not a valid job name (see
+                [`config.slurm_job_name`]).
         """
         for name in ("gpu", "cpu", "nodes"):
             value = getattr(self, name)
@@ -83,6 +89,10 @@ class Resources:
             if not isinstance(self.partition, str):
                 raise TypeError("partition must be a Slurm partition name (a string)")
             check_call_partition(self.partition)
+        if self.job_name is not None:
+            if not isinstance(self.job_name, str):
+                raise TypeError("job_name must be a Slurm job name (a string)")
+            check_call_job_name(self.job_name)
 
 
 def slurm_time(value: str | timedelta) -> str:
@@ -298,6 +308,7 @@ def remote(
     time: str | timedelta | None = None,
     memory: str | None = None,
     partition: str | None = None,
+    job_name: str | None = None,
     project: str | Path | None = None,
     source: SourceSetting = None,
 ):
@@ -337,6 +348,13 @@ def remote(
             and `time` fit it. Otherwise the call is refused and nothing runs. Nest
             never picks another partition instead. Works with `.remote()` and
             `.submit()`, and needs a Controller that supports it.
+        job_name (`str`, *optional*): Slurm job name (`sbatch --job-name`) of each
+            call's worker job, as `squeue` shows it, such as `"train-resnet"`. Nest
+            always keeps the `nest-` prefix so operators can tell Nest jobs apart:
+            `"train-resnet"` names the job `nest-train-resnet`, and a value that
+            already starts with `nest-` is used as written. The part after the prefix
+            must be 1-64 ASCII letters, digits, `.`, `_` or `-`. Omit it to keep
+            `nest-worker`. Nest tracks jobs by ID, so names need not be unique.
         project (`str | Path`, *optional*): Directory containing `pyproject.toml`
             and `uv.lock`. Remote calls send these dependency files to the
             Controller, which prepares the remote environment from them. It does
@@ -355,11 +373,12 @@ def remote(
         `Callable`: A decorator that wraps a function in [`remote.RemoteFunction`].
 
     Raises:
-        `TypeError`: If a count is not an integer, or `time`, `memory` or
-            `partition` has another type.
+        `TypeError`: If a count is not an integer, or `time`, `memory`,
+            `partition` or `job_name` has another type.
         `ValueError`: If a count is out of range, `time` is not a bounded,
             positive Slurm time, `memory` is not a bounded, positive Slurm memory
-            size, or `partition` is not one Slurm partition name.
+            size, `partition` is not one Slurm partition name, or `job_name` is not
+            a valid job name.
 
     Example:
 
@@ -379,6 +398,7 @@ def remote(
         time=slurm_time(time) if time is not None else None,
         memory=memory,
         partition=partition,
+        job_name=job_name,
     )
 
     def decorator(func: Callable) -> RemoteFunction:

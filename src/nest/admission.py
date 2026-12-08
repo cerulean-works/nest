@@ -133,12 +133,14 @@ from .backends.slurm import (
     worker_shape,
 )
 from .config import (
+    WORKER_JOB_NAME,
     AdmissionLimits,
     JobShapePolicy,
     PartitionPolicy,
     PlatformProfile,
     call_memory_mb,
     environment_build_problem,
+    slurm_job_name,
     slurm_time_seconds,
 )
 from .db.connection import Database, DatabaseError
@@ -466,6 +468,8 @@ class SubmissionRequest:
         memory (`str | None`): Memory per node asked for (`ExecuteRequest.memory`),
             a Slurm size such as `32G`; it overrides the Platform's
             `MEMORY_PER_GPU`.
+        job_name (`str | None`): Slurm job name asked for
+            (`ExecuteRequest.job_name`), before the `nest-` prefix is applied.
         workdir, script (`str | None`): The batch script (`SubmitJob`).
         script_args (`tuple[str, ...]`): Its arguments.
         source_digest (`str | None`): Digest of the serialized call (`Execute`).
@@ -491,6 +495,7 @@ class SubmissionRequest:
     partition: str | None = None
     time: str | None = None
     memory: str | None = None
+    job_name: str | None = None
     workdir: str | None = None
     script: str | None = None
     script_args: tuple[str, ...] = ()
@@ -507,8 +512,18 @@ class SubmissionRequest:
         if self.nodes:
             # Only when set, so the digest of a single-process request is unchanged.
             options["nodes"] = self.nodes
-        # `memory` only when set, so the digest of a call without it is unchanged.
-        for name in ("platform", "account", "partition", "time", "memory", "workdir", "script"):
+        # `memory` and `job_name` only when set, so the digest of a call without them
+        # is unchanged.
+        for name in (
+            "platform",
+            "account",
+            "partition",
+            "time",
+            "memory",
+            "job_name",
+            "workdir",
+            "script",
+        ):
             value = getattr(self, name)
             if value is not None:
                 options[name] = value
@@ -1450,6 +1465,11 @@ class RegistryAdmission:
         elif (memory := self.worker_memory_mb(request, shape)) is not None:
             # Bounded admission passes the worker script's default explicitly.
             options["memory"] = ResolvedOption.defaulted(f"{memory}M", "worker")
+        if request.kind == "execution" and request.job_name:
+            # Recorded as submitted (nest-prefixed); the Controller validated it.
+            options["job_name"] = ResolvedOption.requested(
+                slurm_job_name(request.job_name), default=WORKER_JOB_NAME, default_source="worker"
+            )
         if request.kind == "batch":
             options["workdir"] = ResolvedOption.requested(request.workdir)
             options["script"] = ResolvedOption.requested(request.script)
