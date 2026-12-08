@@ -140,6 +140,8 @@ reference:
         title: Slurm backend
       - local: api/slurm-options
         title: Structured Slurm options
+      - local: api/partition-discovery
+        title: Partition discovery
       - local: api/db
         title: Database and migrations
       - local: api/mail

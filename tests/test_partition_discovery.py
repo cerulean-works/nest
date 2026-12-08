@@ -1,0 +1,424 @@
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+
+from nest.errors import SSHTimeoutError
+from nest.partition_discovery import (
+    SCONTROL_COMMAND,
+    SINFO_COMMAND,
+    DiscoveryUnavailableError,
+    GpuTypeCapability,
+    PartitionCapability,
+    PlacementRefusedError,
+    PlacementRequest,
+    PlatformInventory,
+    build_observation,
+    confirm_placement,
+    discover,
+    parse_gres,
+    select_placement,
+)
+
+NOW = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+X86 = "sha256:" + "a" * 64
+ARM = "sha256:" + "b" * 64
+
+# A heterogeneous synthetic site: two H200 partitions, one Grace (aarch64) GB200
+# partition, a mixed partition with typed GRES, one with untyped GRES whose type is
+# enforced by a node feature, and a CPU partition.
+SINFO_ROWS = (
+    "h200_32gpu|up|4|128|2000000|2-00:00:00|gpu:h200:8(S:0-1)|h200,x86|idle",
+    "h200_32gpu|up|2|128|2000000|2-00:00:00|gpu:h200:8(S:0-1)|h200,x86|drained*",
+    "h200_long|up|8|128|2000000|7-00:00:00|gpu:h200:8|h200,x86|mixed",
+    "gb200|up|8|144|850000|2-00:00:00|gpu:gb200:4(S:0)|gb200,grace|idle",
+    "mixed|up|2|64|500000|1-00:00:00|gpu:h200:8,gpu:a100:4|x86|allocated",
+    "mixed|up|6|64|500000|1-00:00:00|gpu:a100:8|x86|idle",
+    "feature_h200|up|4|128|2000000|2-00:00:00|gpu:8|h200,x86|idle",
+    "cpu|up|20|64|256000|infinite|(null)|x86|idle",
+    "unlisted|up|20|128|2000000|infinite|gpu:h200:8|x86|idle",
+)
+SINFO = "\n".join(SINFO_ROWS)
+SCONTROL = "\n".join(
+    f"PartitionName={name} AllowAccounts={accounts} DenyAccounts= AllowQos=ALL MaxNodes={nodes} "
+    f"MaxTime={time} State=UP"
+    for name, accounts, nodes, time in [
+        ("h200_32gpu", "ALL", "UNLIMITED", "2-00:00:00"),
+        ("h200_long", "proj_a,proj_b", "4", "7-00:00:00"),
+        ("gb200", "ALL", "UNLIMITED", "2-00:00:00"),
+        ("mixed", "ALL", "UNLIMITED", "1-00:00:00"),
+        ("feature_h200", "ALL", "UNLIMITED", "2-00:00:00"),
+        ("cpu", "ALL", "UNLIMITED", "UNLIMITED"),
+        ("unlisted", "ALL", "UNLIMITED", "UNLIMITED"),
+    ]
+)
+
+
+def capability(name, arch="x86_64", digests=(X86,), gpu_types=None, **kwargs):
+    return PartitionCapability(
+        name=name,
+        architecture=arch,
+        runtime_digests=frozenset(digests),
+        gpu_types=gpu_types or {},
+        **kwargs,
+    )
+
+
+H200 = {"h200": GpuTypeCapability("h200")}
+INVENTORY = PlatformInventory(
+    platform="site",
+    policy_version="placement-v1",
+    partitions={
+        "h200_32gpu": capability("h200_32gpu", gpu_types=H200, workdir="scratch", priority=10),
+        "h200_long": capability("h200_long", gpu_types=H200, workdir="scratch", priority=20),
+        "gb200": capability(
+            "gb200", arch="aarch64", digests=(ARM,), gpu_types={"gb200": GpuTypeCapability("gb200")}
+        ),
+        "mixed": capability(
+            "mixed",
+            gpu_types={"h200": GpuTypeCapability("h200"), "a100": GpuTypeCapability("a100")},
+        ),
+        "feature_h200": capability(
+            "feature_h200",
+            gpu_types={"h200": GpuTypeCapability("h200", constraint="h200")},
+            workdir="scratch",
+        ),
+        "cpu": capability("cpu"),
+    },
+    native_multi_partition=True,
+)
+ALL = frozenset(INVENTORY.partitions)
+
+
+def observation(sinfo=SINFO, scontrol=SCONTROL, at=NOW):
+    return build_observation("site", sinfo, scontrol, at)
+
+
+def request(**kwargs: Any) -> PlacementRequest:
+    values: dict[str, Any] = {
+        "nodes": 2,
+        "gpus_per_node": 8,
+        "gpu_type": "h200",
+        "account": "proj_a",
+        "runtime_digest": X86,
+        "architecture": "x86_64",
+        "time_seconds": 2 * 3600,
+    }
+    values.update(kwargs)
+    return PlacementRequest(**values)
+
+
+def place(req=None, obs=None, inventory=INVENTORY, entitled=ALL, enabled=True, now=NOW):
+    return select_placement(
+        req or request(),
+        obs or observation(),
+        inventory,
+        enabled=enabled,
+        entitled_partitions=entitled,
+        now=now,
+    )
+
+
+def reasons(decision):
+    return {e.partition: e.reason for e in decision.exclusions}
+
+
+def test_parse_gres_handles_types_bindings_and_null():
+    assert parse_gres("gpu:h200:8(S:0-1),gpu:4") == (("gpu", "h200", 8), ("gpu", None, 4))
+    assert parse_gres("gpu:a100:4(IDX:0,2-3)") == (("gpu", "a100", 4),)
+    assert parse_gres("(null)") == ()
+    with pytest.raises(DiscoveryUnavailableError):
+        parse_gres("gpu:h200:eight")
+
+
+def test_observation_parses_heterogeneous_partitions():
+    obs = observation()
+    h200 = obs.partitions["h200_32gpu"]
+    assert h200.available and h200.limits_known
+    assert [g.count for g in h200.node_groups] == [4, 2]
+    assert [g.usable for g in h200.node_groups] == [True, False]
+    assert obs.partitions["cpu"].max_time_seconds is None
+    assert obs.partitions["h200_long"].allow_accounts == {"proj_a", "proj_b"}
+    assert obs.partitions["h200_long"].max_nodes == 4
+    assert obs.source == "sinfo+scontrol" and len(obs.digest) == 64
+
+
+def test_identical_contract_candidates_submit_one_native_multi_partition_job():
+    decision = place()
+    # feature_h200 enforces h200 by constraint, a different contract from typed GRES,
+    # so native submission is off and exactly one candidate is chosen.
+    assert [c.partition for c in decision.candidates] == [
+        "h200_32gpu",
+        "h200_long",
+        "feature_h200",
+        "mixed",
+    ]
+    assert decision.mode == "single"
+    assert decision.sbatch_args() == ("--partition=h200_32gpu",)
+
+    same_contract = PlatformInventory(
+        platform="site",
+        policy_version="placement-v1",
+        partitions={k: INVENTORY.partitions[k] for k in ("h200_32gpu", "h200_long")},
+        native_multi_partition=True,
+    )
+    native = place(inventory=same_contract)
+    assert native.mode == "native"
+    assert native.sbatch_args() == ("--partition=h200_32gpu,h200_long",)
+    assert len(native.sbatch_args()) == 1  # one submission, never one per candidate
+
+
+def test_without_native_support_selection_is_deterministic():
+    inventory = PlatformInventory(
+        platform="site",
+        policy_version="placement-v1",
+        partitions={k: INVENTORY.partitions[k] for k in ("h200_long", "h200_32gpu")},
+        native_multi_partition=False,
+    )
+    decisions = {place(inventory=inventory).partition_list for _ in range(5)}
+    assert decisions == {"h200_32gpu"}
+
+
+def test_explicit_gpu_type_is_never_substituted():
+    decision = place(
+        request(gpu_type="gb200", runtime_digest=ARM, architecture="aarch64", gpus_per_node=4)
+    )
+    assert [c.partition for c in decision.candidates] == ["gb200"]
+    assert all(c.gres_type == "gb200" for c in decision.submitted)
+    excluded = reasons(decision)
+    assert excluded["h200_32gpu"] == "architecture"
+    assert excluded["mixed"] == "architecture"
+
+
+def test_architecture_and_runtime_mismatch_refuse():
+    # An x86 runtime never lands on Grace, even though gb200 has free GPUs.
+    with pytest.raises(PlacementRefusedError) as error:
+        place(request(gpu_type="gb200", gpus_per_node=4))
+    assert error.value.code == "no_candidates"
+    assert reasons(error.value.decision)["gb200"] == "architecture"
+
+    unverified = "sha256:" + "c" * 64
+    with pytest.raises(PlacementRefusedError) as error:
+        place(request(runtime_digest=unverified))
+    assert set(reasons(error.value.decision).values()) >= {"runtime"}
+
+
+def test_mixed_gres_counts_only_the_requested_type():
+    # mixed has two nodes with 8 h200 GPUs (allocated, still usable) and six a100-only
+    # nodes. Three h200 nodes cannot fit there.
+    decision = place(request(nodes=3, time_seconds=3600))
+    assert "mixed" not in [c.partition for c in decision.candidates]
+    assert reasons(decision)["mixed"] == "nodes"
+    a100 = place(request(gpu_type="a100", nodes=6, time_seconds=3600))
+    assert [c.partition for c in a100.candidates] == ["mixed"]
+
+
+def test_feature_enforced_type_requires_the_constraint():
+    inventory = PlatformInventory(
+        platform="site",
+        policy_version="placement-v1",
+        partitions={"feature_h200": INVENTORY.partitions["feature_h200"]},
+    )
+    decision = place(inventory=inventory)
+    assert decision.sbatch_args() == ("--partition=feature_h200", "--constraint=h200")
+
+
+def test_mixed_partition_without_enforcement_is_refused():
+    # GPUs reported untyped, and the operator verified no constraint: unknown type.
+    inventory = PlatformInventory(
+        platform="site",
+        policy_version="placement-v1",
+        partitions={"feature_h200": capability("feature_h200", gpu_types=H200)},
+    )
+    with pytest.raises(PlacementRefusedError) as error:
+        place(inventory=inventory)
+    assert reasons(error.value.decision) == {
+        "cpu": "not_allowlisted",
+        "feature_h200": "nodes",
+        "gb200": "not_allowlisted",
+        "h200_32gpu": "not_allowlisted",
+        "h200_long": "not_allowlisted",
+        "mixed": "not_allowlisted",
+        "unlisted": "not_allowlisted",
+    }
+
+
+@pytest.mark.parametrize(
+    ("override", "partition", "reason"),
+    [
+        ({"nodes": 5}, "h200_32gpu", "nodes"),  # only 4 usable, 2 drained
+        ({"nodes": 5}, "h200_long", "max_nodes"),
+        ({"time_seconds": 3 * 86400}, "h200_32gpu", "time"),
+        ({"account": "proj_c"}, "h200_long", "account"),
+        ({"memory_mb": 3_000_000}, "h200_32gpu", "nodes"),
+        ({"cpus": 256}, "h200_32gpu", "nodes"),
+    ],
+)
+def test_insufficient_nodes_and_limits_exclude(override, partition, reason):
+    try:
+        decision = place(request(**override))
+    except PlacementRefusedError as error:
+        decision = error.decision
+    assert reasons(decision)[partition] == reason
+
+
+def test_unlisted_and_unentitled_partitions_never_become_candidates():
+    decision = place()
+    assert reasons(decision)["unlisted"] == "not_allowlisted"
+
+    revoked = place(entitled=ALL - {"h200_32gpu"})
+    assert reasons(revoked)["h200_32gpu"] == "not_entitled"
+    assert "h200_32gpu" not in revoked.partition_list
+
+
+def test_entitlement_revocation_leaves_no_candidates():
+    with pytest.raises(PlacementRefusedError) as error:
+        place(entitled=frozenset())
+    assert error.value.code == "no_candidates"
+    assert "nothing was submitted" in str(error.value)
+
+
+def test_disabled_policy_refuses_before_evaluation():
+    with pytest.raises(PlacementRefusedError) as error:
+        place(enabled=False)
+    assert error.value.code == "disabled" and error.value.decision is None
+
+
+def test_stale_or_future_evidence_refuses():
+    with pytest.raises(PlacementRefusedError) as error:
+        place(now=NOW + timedelta(minutes=3))
+    assert error.value.code == "stale"
+    with pytest.raises(PlacementRefusedError):
+        place(now=NOW - timedelta(minutes=1))
+
+
+def test_observation_for_another_platform_refuses():
+    obs = build_observation("other", SINFO, SCONTROL, NOW)
+    with pytest.raises(PlacementRefusedError) as error:
+        place(obs=obs)
+    assert error.value.code == "invalid"
+
+
+def test_partition_missing_from_scontrol_or_down_is_excluded():
+    scontrol = "\n".join(
+        line.replace("State=UP", "State=DOWN") if "h200_long" in line else line
+        for line in SCONTROL.splitlines()
+        if "PartitionName=h200_32gpu " not in line
+    )
+    decision = place(obs=observation(scontrol=scontrol))
+    assert reasons(decision)["h200_32gpu"] == "limits_unknown"
+    assert reasons(decision)["h200_long"] == "unavailable"
+
+
+def test_omitted_gpu_type_follows_validated_default_only():
+    with pytest.raises(PlacementRefusedError) as error:
+        place(request(gpu_type=None))
+    assert set(reasons(error.value.decision).values()) <= {
+        "gpu_type",
+        "not_allowlisted",
+        "architecture",
+    }
+
+    inventory = PlatformInventory(
+        platform="site",
+        policy_version="placement-v1",
+        partitions=INVENTORY.partitions,
+        default_gpu_type="h200",
+    )
+    decision = place(request(gpu_type=None), inventory=inventory)
+    assert decision.gpu_type == "h200"
+    assert all(c.gres_type == "h200" for c in decision.candidates)
+
+
+def test_cpu_only_request():
+    decision = place(request(gpus_per_node=0, gpu_type=None, nodes=10, time_seconds=None))
+    assert decision.partition_list == "cpu"
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"gpus_per_node": 0},  # gpu_type without GPUs
+        {"gpu_type": "h200;rm"},
+        {"account": "--uid=0"},
+        {"nodes": 0},
+        {"time_seconds": 0},
+    ],
+)
+def test_invalid_requests_refuse(override):
+    with pytest.raises(PlacementRefusedError) as error:
+        request(**override)
+    assert error.value.code == "invalid"
+
+
+def test_record_distinguishes_candidates_from_actual_placement():
+    inventory = PlatformInventory(
+        platform="site",
+        policy_version="placement-v1",
+        partitions={k: INVENTORY.partitions[k] for k in ("h200_32gpu", "h200_long")},
+        native_multi_partition=True,
+    )
+    decision = place(inventory=inventory, now=NOW + timedelta(seconds=30))
+    record = decision.record()
+    assert record["requested"]["partition"] == "auto"
+    assert record["requested"]["gpu_type"] == "h200"
+    assert record["candidates"] == ["h200_32gpu", "h200_long"]
+    assert record["submitted_partitions"] == ["h200_32gpu", "h200_long"]
+    assert record["mode"] == "native"
+    assert record["policy_version"] == "placement-v1"
+    assert record["observation"]["age_seconds"] == 30.0
+    assert {"partition": "unlisted", "reason": "not_allowlisted"}.items() <= next(
+        e for e in record["exclusions"] if e["partition"] == "unlisted"
+    ).items()
+    assert "start" not in decision.record_json()  # no start-time claims
+
+    actual = confirm_placement(decision, "h200_long", "gpu:h200:8(IDX:0-7)")
+    assert actual == {"partition": "h200_long", "gpu_type": "h200", "consistent": True}
+    assert not confirm_placement(decision, "gb200", "gpu:gb200:4")["consistent"]
+    assert not confirm_placement(decision, "h200_long", "gpu:gb200:8")["consistent"]
+
+
+def test_discover_runs_only_fixed_read_only_commands():
+    commands = []
+
+    def run(command):
+        commands.append(command)
+        return SINFO if command == SINFO_COMMAND else SCONTROL
+
+    obs = discover("site", run, clock=lambda: NOW)
+    assert commands == [SINFO_COMMAND, SCONTROL_COMMAND]
+    assert all(c.split()[0] in ("sinfo", "scontrol") for c in commands)
+    assert "sbatch" not in " ".join(commands)
+    assert obs.observed_at == NOW
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [SSHTimeoutError("timed out"), OSError("unreachable")],
+)
+def test_discovery_failure_is_unavailable(failure):
+    def run(command):
+        raise failure
+
+    with pytest.raises(DiscoveryUnavailableError):
+        discover("site", run, clock=lambda: NOW)
+
+
+@pytest.mark.parametrize(
+    "sinfo",
+    [
+        "h200|up|4|128",  # truncated row
+        "h200|up|four|128|1|1:00:00|(null)|x|idle",
+        "h200|up|4|128|1|soon|(null)|x|idle",
+        "x|up|1|1|1|1:00|(null)|x|idle\n" * 5000,  # too many rows
+        "x" * (1024 * 1024 + 1),  # oversized
+    ],
+)
+def test_malformed_or_oversized_output_is_unavailable(sinfo):
+    with pytest.raises(DiscoveryUnavailableError):
+        observation(sinfo=sinfo)
+
+
+def test_naive_timestamp_is_refused():
+    with pytest.raises(DiscoveryUnavailableError):
+        build_observation("site", SINFO, SCONTROL, datetime(2026, 12, 8))
