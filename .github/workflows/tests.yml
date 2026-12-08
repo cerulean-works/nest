@@ -113,14 +113,15 @@ jobs:
       # One pytest-xdist worker per vCPU of the 4-vCPU runner: more workers than cores
       # finish a little sooner but leave timing-sensitive tests short of CPU (#184), so
       # CI buys its speed with more shards instead (see docs/source/developing.md).
-      # Each shard leaves its combined coverage data and its tests' durations in files
-      # of its own for the coverage job.
+      # Idle workers take queued tests from busy ones (worksteal), so a shard does not
+      # wait on one worker's backlog of slow tests. Each shard leaves its combined
+      # coverage data and its tests' durations in files of its own for the coverage job.
       - name: Test with python ${{ matrix.python-version }}
         env:
           NEST_TEST_SHARD: ${{ matrix.shard }}/4
           COVERAGE_FILE: .coverage.shard-${{ matrix.shard }}
           NEST_TEST_DURATIONS_OUT: durations-shard-${{ matrix.shard }}.json
-        run: uv run --frozen pytest --cov=src/nest --cov-report= --numprocesses 4 --durations 20
+        run: uv run --frozen pytest --cov=src/nest --cov-report= --numprocesses 4 --dist worksteal --durations 20
       - name: Upload the coverage data
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
