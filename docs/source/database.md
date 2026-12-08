@@ -3,6 +3,10 @@
 A Controller can keep its control-plane records in PostgreSQL: the HPC Platforms,
 login nodes and Slurm accounts it may use, its Users and Projects, and every Slurm
 job it submits. The records survive Controller restarts, upgrades, and host moves.
+This page is for operators: it covers what is stored, how to
+[configure the connection](#configure-the-connection), run
+[migrations](#migrations), [back up and restore](#back-up-and-restore), and
+[run PostgreSQL with Docker Compose](#run-postgresql-with-docker-compose).
 
 The database is **externally managed** and **opt-in**:
 
@@ -433,29 +437,30 @@ and a database upgraded release by release end with the same schema.
 | 0009 | `security_audit` | `security_audit_events` |
 | 0010 | `invitation_onboarding` | Invitation audit triggers |
 | 0011 | `platform_metadata` | Operator labels and display names on `provider_profiles` |
-| 0012 | `hpc_platform_catalog` | **D07 Platform Catalog:** `hpc_platforms`, `hpc_login_nodes`, `hpc_platform_project_grants`, `jobs.platform_id` |
-| 0013 | `slurm_account_registry` | **D08 Slurm Account Registry:** `slurm_accounts`, `project_platform_accounts`, `project_platform_account_policies`, `jobs.slurm_account_id` |
+| 0012 | `hpc_platform_catalog` | **Platform Catalog:** `hpc_platforms`, `hpc_login_nodes`, `hpc_platform_project_grants`, `jobs.platform_id` |
+| 0013 | `slurm_account_registry` | **Slurm Account Registry:** `slurm_accounts`, `project_platform_accounts`, `project_platform_account_policies`, `jobs.slurm_account_id` |
 | 0014 | `execution_registry` | Execution registry: `executions`, `execution_attempts` and their options and nodes |
 | 0015 | `project_platform_policy` | `project_default_platforms`; immutable Project and Organization IDs |
 | 0016 | `platform_role_boundaries` | Platform roles can only be granted to an active User |
-| 0019 | `hpc_access_policy` | **D01/D02:** `hpc_platform_authority_policies`, `project_platform_authority_policies`, `hpc_account_bindings`; each new attempt pins `execution_authority` and its policy versions |
-| 0020 | `service_principals` | **B09 CI workload identity:** `service_principals`, `workload_trust_policies`, `service_principal_grants`, `workload_token_uses`, `service_sessions` |
-| 0021 | `attempt_worker_protocol` | **#73:** each `Execute` attempt pins `worker_protocol`, set once before `sbatch`, which decides its artifact directory and whether a completion without an outcome record can be a success |
-| 0022 | `hosted_pilot_access` | **#96 C:** per-User hosted pilot visibility in the Console, operator managed with `nest-db pilot`, audited, never deleted; additive |
-| 0023 | `attempt_submission_fence` | **C03/C04 (#125):** each attempt's durable `sbatch` fence (`armed` until an `sbatch` may run, then `passed`), and its cancellation request (`cancel_requested_at`, `cancel_requested_by`, `cancel_signalled_at`), enforced by a trigger; additive, existing attempts stay unfenced and recover as before |
-| 0024 | `user_deletion` | **#139:** a final `deleted` User status with `deleted_at` (a tombstone; nothing is erased), refused from being undone; a deleted User gets no new membership, ownership or `org_admin`; `user.deleted` in the security audit log; additive |
-| 0025 | `project_usage_limits` | **F02c:** `project_usage_limits` (a Project's own limits, Project-wide or per Platform) and `platform_limit_ceilings`, each versioned for optimistic concurrency; a platform administrator's override is `locked` and only another override may change or clear it; with their changes in the security audit log (`project.limits.*`, `platform.limit_ceiling.*`); admission reads them. Additive: no limit is set by the upgrade, so admission is unchanged until someone sets one |
-| 0026 | `service_principal_executions` | **D10:** an Execution, its reservation and a cancellation request may name a service principal (`owner_service_principal_id`, `cancel_requested_by_service_principal_id`) instead of a User, with exactly one owner per Execution, owner-scoped idempotency, and a trigger that refuses a service attempt that is not `controller_owned` or whose `run.submit` grant is not in force. Additive: every existing row names a User and is unchanged, and nothing runs as a principal until `NEST_SERVICE_EXECUTION=enabled` |
-| 0027 | `ci_access_requests` | **G02e:** `ci_access_requests`, a Project's request for CI access (repository and its numeric IDs, one ref, one workflow file, events, capabilities, Platform) and its decision; its request fields can't change and it is never deleted; a trigger allows only `pending` → `approved`, `rejected`, `withdrawn` or `expired`, and `approved` → `revoked`; each change in the security audit log (`ci_access.*`). Additive: no row exists after the upgrade, and the request table grants nothing (see below) |
+| 0019 | `hpc_access_policy` | **Execution authority:** `hpc_platform_authority_policies`, `project_platform_authority_policies`, `hpc_account_bindings`; each new attempt pins `execution_authority` and its policy versions |
+| 0020 | `service_principals` | **CI workload identity:** `service_principals`, `workload_trust_policies`, `service_principal_grants`, `workload_token_uses`, `service_sessions` |
+| 0021 | `attempt_worker_protocol` | Each `Execute` attempt pins `worker_protocol`, set once before `sbatch`, which decides its artifact directory and whether a completion without an outcome record can be a success |
+| 0022 | `hosted_pilot_access` | Per-User hosted pilot visibility in the Console, operator managed with `nest-db pilot`, audited, never deleted; additive |
+| 0023 | `attempt_submission_fence` | **Submission fence and cancellation:** each attempt's durable `sbatch` fence (`armed` until an `sbatch` may run, then `passed`), and its cancellation request (`cancel_requested_at`, `cancel_requested_by`, `cancel_signalled_at`), enforced by a trigger; additive, existing attempts stay unfenced and recover as before |
+| 0024 | `user_deletion` | A final `deleted` User status with `deleted_at` (a tombstone; nothing is erased), refused from being undone; a deleted User gets no new membership, ownership or `org_admin`; `user.deleted` in the security audit log; additive |
+| 0025 | `project_usage_limits` | **Usage limits:** `project_usage_limits` (a Project's own limits, Project-wide or per Platform) and `platform_limit_ceilings`, each versioned for optimistic concurrency; a platform administrator's override is `locked` and only another override may change or clear it; with their changes in the security audit log (`project.limits.*`, `platform.limit_ceiling.*`); admission reads them. Additive: no limit is set by the upgrade, so admission is unchanged until someone sets one |
+| 0026 | `service_principal_executions` | **Service principal executions:** an Execution, its reservation and a cancellation request may name a service principal (`owner_service_principal_id`, `cancel_requested_by_service_principal_id`) instead of a User, with exactly one owner per Execution, owner-scoped idempotency, and a trigger that refuses a service attempt that is not `controller_owned` or whose `run.submit` grant is not in force. Additive: every existing row names a User and is unchanged, and nothing runs as a principal until `NEST_SERVICE_EXECUTION=enabled` |
+| 0027 | `ci_access_requests` | **CI access requests:** `ci_access_requests`, a Project's request for CI access (repository and its numeric IDs, one ref, one workflow file, events, capabilities, Platform) and its decision; its request fields can't change and it is never deleted; a trigger allows only `pending` → `approved`, `rejected`, `withdrawn` or `expired`, and `approved` → `revoked`; each change in the security audit log (`ci_access.*`). Additive: no row exists after the upgrade, and the request table grants nothing (see below) |
 
-D07 (0012) owns Platform identity: the Platform UUID and slug, its login nodes and
-its Project grants. D08 (0013) owns Slurm accounts, which reference D07's Platform,
-and the Project×Platform account links, which reference D07's grant. Later
+The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
+login nodes and its Project grants. The Slurm Account Registry (0013) owns Slurm
+accounts, which reference the catalog's Platform, and the Project×Platform account
+links, which reference the catalog's grant. Later
 migrations only reference these tables. Composite foreign keys keep every
 account link, job and execution attempt on its account's own Platform, and
 revoking a Project's grant removes its account links and default Platform.
 
-#### 0027: CI access requests (G02e)
+#### 0027: CI access requests
 
 **Upgrade.** `nest-db upgrade` adds the `ci_access_requests` table, its triggers
 and its audit trigger. It changes no existing row, creates no service principal,
@@ -465,7 +470,7 @@ requests can be made and approved only while both `NEST_WORKLOAD_OIDC_AUDIENCE`
 and `NEST_SERVICE_EXECUTION=enabled` are set. See
 [Approve CI access requests](ci-access-approval).
 
-A request never grants anything by itself. Authentication reads only the B09
+A request never grants anything by itself. Authentication reads only the service principal
 tables (`service_principals`, `workload_trust_policies`,
 `service_principal_grants`). Approval writes rows there in the same transaction
 that marks the request approved, as `nest-db service-principal` would.
@@ -473,7 +478,7 @@ that marks the request approved, as `nest-db service-principal` would.
 **Rollback.** As for any release, restore the backup taken before the upgrade
 and deploy the older version. If you keep the database and only run an older
 Controller, the table stays and is ignored: principals already approved through
-the Console keep working, because they are ordinary B09 rows, and can be managed
+the Console keep working, because they are ordinary service principal rows, and can be managed
 and revoked with `nest-db service-principal`. To stop them all first, list them
 and revoke each one by the name the query lists:
 

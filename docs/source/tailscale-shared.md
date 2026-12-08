@@ -1,7 +1,10 @@
 # Share a Controller over Tailscale
 
-Use `compose.tailscale-shared.yaml` **alone** for a trusted team whose members
-use separate Tailnets. The existing `compose.tailscale.yaml` remains the
+This page is for operators who share one Controller with a trusted team whose
+members use separate Tailnets. It covers forwarding, sharing and policy, Dokploy
+configuration, verification and rollback.
+
+Use `compose.tailscale-shared.yaml` **alone** for this deployment. The existing `compose.tailscale.yaml` remains the
 outbound-only deployment. Both use the same SSH alias, credential mounts,
 official `tailscale/tailscale:v1.104.4` image, and named state volume.
 
@@ -348,31 +351,11 @@ in the sidecar before selecting the old Compose file. Removing
 `TS_SERVE_CONFIG` alone does not erase stored Serve config, and the old
 `TS_AUTH_ONCE` deployment will not reset shields automatically.
 
-## Verification record (2026-11-03)
+## Not verified here
 
-The Docker build, Compose smoke test, and an offline Controller-to-Login-Node
-SSH test have since been run; see
-[Deployment validation and roadmap](deployment-architecture#validation-record-2026-11-12).
-
-Based on PR #7 HEAD `a14c95f7459b7fa5df406bfda8fc4052efcb3246`. No credentials,
-personal policy, HPC node, or Dokploy deployment were changed. No jobs were
-submitted. There is no Docker executable/daemon or enrolled Tailnet in this
-workspace; standalone Compose v2.39.4 was used only to render configuration.
-
-| Requirement | Evidence here | Still required on deployment |
-| --- | --- | --- |
-| Build/start, services healthy | All three Compose files render; shared isolation assertions pass | Docker build, `up --wait`, runtime health |
-| Tagged sidecar enrollment | Fixed-version startup source reviewed | Actual tag, device approval, authenticated state |
-| SOCKS5 SSH to HPC | Existing offline OpenSSH/SOCKS5 regression passes | Real `hostname && id -un` |
-| Strict host-key checking | OpenSSH template regression passes | Empty/wrong host-key negative check |
-| Cross-Tailnet sharing | Eligibility and recipient restrictions documented | Tagged source share + real recipient TCP/RPC |
-| No-job RPC | Probe tested against real local gRPC server in local and Slurm modes; no backend/unpickle/executor calls | Same probe over real Serve/share |
-| Unauthorized client denied | No host ports or public proxy in rendered YAML | Unshared/excluded clients and other node ports denied |
-| Other private nodes denied | Mergeable grant and negative policy-test examples | Full-policy audit, policy tests, live SOCKS5 denial |
-| Recreate preserves setup | Persistent mounts and identical named state volume verified in rendered Compose | Identity/Serve/SSH comparison after recreate and key revocation |
-| Existing regressions | All 11 unit/integration tests pass, including original 9 | Existing Docker Compose smoke test; not runnable here |
-
-Offline checks (no HPC or Tailnet credentials):
+The repository's offline checks render the Compose files and assert the shared
+isolation settings, run the OpenSSH and SOCKS5 regression tests with strict
+host-key checking, and test the no-job RPC probe against a local gRPC server:
 
 ```bash
 python -m unittest discover -s tests -v
@@ -380,6 +363,17 @@ python tests/check_shared_compose.py
 bash -n scripts/verify-tailnet.sh tests/smoke_compose.sh
 ```
 
-CI validates the shared Compose invariants, builds the existing image, runs the
-tests, and retains the original Compose smoke check. A configured CI workflow
-is not evidence that a new run or live sharing test has passed.
+See also [How deployments are validated](deployment-architecture). These
+checks need no HPC or Tailnet credentials, so the following must still be checked
+on each deployment with the steps above:
+
+- the Docker build, `up --wait` and runtime health;
+- the sidecar's actual tag, device approval and authenticated state;
+- a real `hostname && id -un` over SOCKS5 SSH, and the empty or wrong host-key
+  negative check;
+- sharing the tagged source node, and a real recipient's TCP and RPC probe over
+  Serve;
+- denial of unshared and excluded clients, of other ports on the node, and of
+  other private nodes (full-policy audit, policy tests and live SOCKS5 denial);
+- identity, Serve and SSH unchanged after a recreate and after revoking the
+  bootstrap key.

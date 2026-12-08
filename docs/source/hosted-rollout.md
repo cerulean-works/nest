@@ -1,95 +1,53 @@
-# Hosted gRPC rollout runbook and evidence (H09)
+# Roll out the hosted gRPC endpoint
 
-This page is the operator runbook for taking the public gRPC gateway from staging
-to production. It also records the evidence for each gate, from
-[#90](https://github.com/cerulean-works/nest/issues/90). It follows the H06
-feasibility study ([#78](https://github.com/cerulean-works/nest/issues/78),
-[Public gRPC transport](public-grpc-transport)), H07/F02a
-([#87](https://github.com/cerulean-works/nest/pull/87)), and the H08/E07/E08
-implementation ([#88](https://github.com/cerulean-works/nest/pull/88),
-[Run the public gRPC gateway pilot](public-grpc-gateway)).
+This runbook is for operators who take the public gRPC gateway from staging to
+production. It gives the commands and expected results for each step (R0 to R10),
+how to turn on the hosted default after approval, and how to roll back. For the
+gateway itself, see [Run the public gRPC gateway pilot](public-grpc-gateway); for
+the design, see [Public gRPC transport](public-grpc-transport).
 
 > [!IMPORTANT]
-> **Nothing on this page activates anything.** `nest.config.HOSTED_PROFILE_DEFAULT`
-> stays `False` until every gate below is **live passed** and the operator
-> explicitly approves H09 and the security and workload policy. Two things are
-> separate:
+> **Nothing on this page turns anything on by itself.** Keep these limits in mind:
 >
-> - **Trusted Early Access pilot on the production name.** The Release deployment's
->   gateway already answers on `grpc.nest.cerulean.works:443`, and the maintainer
->   directed onboarding docs for an approved, trusted cohort that opts in with
->   `NEST_PROFILE=hosted` ([#133](https://github.com/cerulean-works/nest/issues/133),
->   [Hosted Early Access pilot](early-access)). The evidence for that name is a
->   historical operator report (rows B4 and C1), not an independent observation.
+> - **The hosted profile is opt-in.** `nest.config.HOSTED_PROFILE_DEFAULT` is
+>   `False`. Clients use the public endpoint only when they set
+>   `NEST_PROFILE=hosted`.
+> - **Trusted Early Access pilot only.** The Release deployment's gateway already
+>   answers on `grpc.nest.cerulean.works:443` for an approved, trusted cohort that
+>   opts in with `NEST_PROFILE=hosted` (see [Hosted Early Access pilot](early-access)).
 >   The cohort is operator policy, enforced through Project membership, Provider
->   approval and Platform grants, not by a per-user allowlist; the negative cases
->   (B5, R6) are still pending live.
-> - **H09 default activation and broader access.** Making the hosted profile the
->   SDK's default, admitting anyone beyond the approved cohort, and any further
->   change to public DNS, routes or firewall wait for every gate below and the
->   operator's explicit H09 approval. The production switch is a separate,
-> small pull request after that approval. It is never merged automatically, and it
-> never weakens TLS or session binding. CI results are synthetic evidence. They
-> never count as live acceptance.
+>   approval and Platform grants, not by a per-user allowlist.
+> - **Not for untrusted users or untrusted code.** Execution is trusted Python run
+>   as one HPC account (see [Security](security)). Broad or long-running public use,
+>   and a Cloudflare-proxied edge, also need cancellation after `sbatch` to be
+>   validated on a live cluster first.
+> - **Default activation and wider access wait for approval.** Making the hosted
+>   profile the SDK's default, admitting anyone beyond the approved cohort, and any
+>   further change to public DNS, routes or firewall happen only after every step
+>   below has passed on the live deployment and the operator has approved the
+>   security and workload policy. The switch is a separate, small pull request,
+>   reviewed and merged by a person. It never weakens TLS or session binding. CI
+>   results do not replace the live runs.
+> - **Rollback is always available.** Deleting the Traefik route stops public
+>   traffic at once and leaves the Tailnet path untouched
+>   ([Roll back](#roll-back)). Keep `NEST_GRPC_EDGE_PROXY` pinned unless following
+>   the edge proxy by name has been approved for the deployment; setting the pin
+>   again is the rollback for following
+>   ([Follow the edge proxy](public-grpc-gateway#follow-the-edge-proxy)).
 
-## Status legend
+## Current status
 
-| Status | Meaning |
+| Item | Status |
 | --- | --- |
-| **Implemented** | In this repository, reviewed |
-| **CI** | Passes in CI or a reproducible local fixture: synthetic, no live system |
-| **Live passed** | Run against the staging or production deployment, with the evidence recorded below |
-| **PENDING** | Needs a live run that has not happened. The exact commands and expected results are given. |
-| **BLOCKED** | Needs a dependency, an access or a decision first; named in the row |
-| **Approved** | The operator signed it off, with name and date in the evidence record |
+| C1. Hosted opt-in without Tailscale from an external client, with verified TLS and no plaintext or insecure fallback | On the production name with `NEST_PROFILE=hosted`: verified TLS against public roots and a signed-in remote result, from a historical operator report, not independently observed. A check from an independent client proven to be off the Tailnet, and the approved-partner [clean-client check](early-access#clean-client-check-for-an-approved-partner): **PENDING** |
+| D2. Approved cohort, HPC workload policy and public ingress | Operator approval: **PENDING** |
+| D3. `HOSTED_PROFILE_DEFAULT=True` (default activation) and access beyond the approved cohort | Not done, on purpose. **BLOCKED** until every step below has passed on the live deployment and the approval above is given |
 
-## Evidence matrix
-
-| Gate | Implemented | CI / synthetic | Live | Approved |
-| --- | --- | --- | --- | --- |
-| A1. Deploy fails at network creation on an overlapping subnet; operator override | Yes | **CI**: `tests/repro_migrate_stall.sh` step 1, `test_deploy_doctor.py` | Seen on 2026-11-26 (override `10.253.250.0/28`); `preflight` not yet run on the host: **PENDING** | n/a |
-| A2. Subnet, gateway, trusted-proxy, allowed-peer and edge consistency preflight | Yes (`nest-deploy-doctor.py preflight`) | **CI** | **PENDING** (run R1) | n/a |
-| A6. Gateway upstream resolves only to grpc-origin; the Controller's actual peer is the gateway's /32 (#109) | Yes (`controller-grpc-origin` alias, entrypoint resolution check, mapped-address handling, `nest-deploy-doctor.py gateway-runtime`) | **CI**: `smoke_public_grpc_networks.sh` (Dokploy-like multi-network topology, old configuration fails, current passes), `test_deploy_doctor.py`, `test_public_api_security.py` | Failure seen on 2026-11-26: preflight passed, but the generic upstream resolved to the edge address and `unauthenticated_refused` got `PERMISSION_DENIED`. Staging at `5ab0c04` (fix deployed): `gateway-runtime` 7/7 passed, correlated gateway-to-origin probe seen at both ends (operator report recorded in [#112](https://github.com/cerulean-works/nest/issues/112)) | n/a |
-| A7. The gateway follows the edge proxy when Dokploy recreates Traefik on another address, without widening the /32 (2026-12-06 outage) | Yes (`NEST_GRPC_EDGE_PROXY` unset: `NEST_GRPC_EDGE_PROXY_NAME` resolved at start and re-resolved, Envoy's RBAC reloaded from `edge/edge-rbac.yaml`, on-link addresses only, an ambiguous name admits nobody; `gateway-runtime` `edge_proxy_runtime`) | **CI**: `test_public_gateway.py` `EdgeProxyFollowTests` (real Envoy, including a squatter across a Traefik recreation), `smoke_public_grpc_networks.sh` phase 4, `test_deploy_doctor.py` | Outage seen on 2026-12-06 on Main and Release (Traefik 10.0.1.54 to 10.0.1.19; fixed by hand with the new /32). Rollout: **PENDING** maintainer sign-off on the DNS-name trust boundary ([Trust assumption](public-grpc-gateway#follow-the-edge-proxy)) and operator approval ([Roll out to Main and Release](public-grpc-gateway#roll-out-to-main-and-release)) | |
-| A3. Stuck `migrate` (interrupted recreate) detected, bounded, recovered without bypassing the migration | Yes (`migrate-status`, `wait-migrate`, `recover-migrate`) | **CI**: reproduced with Compose v5.7.1, Engine 29.9.3 | Incident recovered by hand on 2026-11-26; doctor not yet run on the host: **PENDING** (R1) | n/a |
-| A4. Failed migration fails closed; repeated migrations; volumes, sign-in and Tailnet kept | Yes (existing) | **CI**: `smoke_compose_env.sh`, `smoke_compose_postgres_upgrade.sh`, repro step 4 | Private SDK login, Project selection and a remote call passed after the 2026-11-26 recovery (operator report) | n/a |
-| A5. Cause of the 2026-11-26 interruption | n/a | Mechanism verified; trigger **not confirmed** (see [Preflight and recover](deployment-recovery#verified-cause-and-open-hypotheses)) | **BLOCKED**: needs Compose v5.8.0 and Dokploy's deploy log of the failed attempt | n/a |
-| B1. Traefik SNI passthrough with PROXY v2 on the installed Traefik | Yes (`render.sh`, two route files) | **CI**: Traefik v2.11 to v3.6.2 (`check_traefik_passthrough.sh`) | **PENDING** (R2) | |
-| B2. ACME DNS-01 staging issuance, renewal and reload | Yes (existing) | Partly (renewal script fails closed; atomic publication and reload with the real Envoy, #126) | **PENDING** (R3) | |
-| B3. TLS/SNI/ALPN h2, certificate verification, unauthenticated refusal, health path refused, origin bypass refused, from outside the Tailnet | Yes (existing verifier) | **CI** (real Envoy) | Staging, one external client with the explicit staging CA: 7/7 passed (operator report, #112). Second network (cloud): **PENDING** (R4) | |
-| B4. Signed-in listing and one execution through the gateway; client address in the audit log; no token in logs | Yes | **CI** | Staging: fresh CLI login, signed-in listing and one execution (`--signed-in --execute`, 8/8, result `nest-public-grpc-ok`) passed (operator report, #112). Release on the production name, 2026-11-29, revision `5aeb74acf464f80ad6da9433dfad79c9b64af486`: signed-in remote result through the gateway (historical operator report, [#112](https://github.com/cerulean-works/nest/issues/112#issuecomment-7365673208); not independently observed). Audit client address and token-in-log checks: **PENDING** (R5) | |
-| B5. Non-member, revoked member, wrong Project, unauthenticated, spoofed `x-forwarded-for`, batch script: refused, nothing submitted | Yes | **CI** | **PENDING** (R6) | |
-| B6. Size, rate, concurrency and admission limits; saturation measured | Yes | **CI** (rate limits) | **PENDING** (R7) | |
-| B7. Deadlines; cancellation before `sbatch` | Yes (H07) | **CI** | **PENDING** (R8) | |
-| B8. Cancellation after `sbatch` reconciled | Yes (C03/C04, [#125](https://github.com/cerulean-works/nest/issues/125)): `SubmitExecution`, `CancelExecution` | **CI** (`tests/test_detached.py`, synthetic FakeHpc) | **PENDING**: operator-only [R8 live runbook](detached-executions#r8-live-acceptance-operator-only) on the exact candidate | |
-| B9. Tailnet path unchanged throughout; rollback | Yes | **CI** | **PENDING** (R9) | |
-| C1. Hosted opt-in without Tailscale from an external client; verified TLS; no plaintext or insecure fallback | Yes (E08) | **CI** (`test_hosted_profile.py`) | Staging with the explicit staging CA from an external client: passed as part of R5 above (operator report; Tailscale-off instructed, not independently observed). Production name with `NEST_PROFILE=hosted`, 2026-11-29 at `5aeb74a`: verified TLS against public roots and a signed-in remote result (historical operator report, [#112](https://github.com/cerulean-works/nest/issues/112#issuecomment-7365673208); not independently observed, and not from an independent client proven to be off the Tailnet). Independent outside client and the approved-partner [clean-client check](early-access#clean-client-check-for-an-approved-partner): **PENDING** | |
-| C2. Project discovery and selection: one eligible, saved, override, several, revoked, none | Yes (E07) | **CI** (`test_project_selection.py`) | One eligible: private path passed 2026-11-26, staging gateway passed in R5 (operator reports). Saved, override, several, revoked, none: **PENDING** live | |
-| C3. Quickstart, Project selection and hosted docs; minimal uv example | Yes (refreshed in [#112](https://github.com/cerulean-works/nest/issues/112)) | Docs build, `tests/test_docs_quickstart.py` | n/a | |
-| D1. This runbook, rollback and monitoring | Yes | n/a | n/a | **PENDING** |
-| D2. Approved cohort, NCHC/HPC workload policy, public ingress | n/a | n/a | n/a | **PENDING** (operator). The maintainer's request in [#133](https://github.com/cerulean-works/nest/issues/133) directs Early Access onboarding docs for a trusted, approved cohort; the formal sign-off record (name, date, cohort and workload policy) is not yet recorded here |
-| D3. `HOSTED_PROFILE_DEFAULT=True` (default activation) and access beyond the approved Early Access cohort | **Not done, on purpose** | n/a | n/a | **BLOCKED** on every row above |
-
-Prerequisites outside this pilot: live acceptance of C03/C04 (implemented in
-#125, R8 runbook pending) for broad or long-running public use and for a
-Cloudflare-proxied edge; D02, D05, D06 and H05 for untrusted users or code.
-
-## Record each live run
-
-Copy this block into the issue for each gate. Leave out tokens, session or user
-IDs, email addresses, keys, `.env` contents and full logs:
-
-```text
-Gate:            B3 (R4)
-Date (UTC):      2026-..-..
-Operator:        <name>
-Nest revision:   <git rev-parse --short HEAD on the Dokploy checkout>
-Images:          controller <digest>, envoy v1.36.2, lego v4.25.2, traefik <version>
-Client network:  residential | cloud (<provider/region>)
-Command:         <exact command>
-Result:          <the JSON lines, or the sanitized summary>
-Status:          live passed | failed (<what>) | blocked (<what>)
-```
+Not yet validated on a live deployment: the deployment preflight (R1), the edge
+route and certificate renewal (R2, R3), the check from a cloud network (R4), the
+audit and log checks (R5), the refusals (R6), the limits (R7), deadlines and
+cancellation, including after `sbatch` (R8), the Tailnet regression and rollback
+(R9), and monitoring (R10).
 
 ## Runbook
 
@@ -114,6 +72,9 @@ Run it from a clean shell. Variables exported in the shell override `.env` for
 `docker compose` and for `nest-deploy-doctor.py preflight`, which warns when one
 does. Never run plain `dc config`: it prints every secret in `.env`.
 
+When you write down results, leave out tokens, session or user IDs, email
+addresses, keys, `.env` contents and full logs.
+
 ### R0. Revision and rollback point
 
 ```bash
@@ -123,16 +84,16 @@ docker image ls --digests | grep -E 'nest-controller|envoy|lego|traefik'
 python3 scripts/nest-deploy-doctor.py migrate-status --project "$APP"
 ```
 
-Record them, sanitized, in one shared R0 record per deployment (Main or Release),
-together with the applied migration head (`nest-db status` in the Controller
-image) and the HPC runtime: the Platform checkout's commit and the SIF or image
-digest (see [Build and roll out the HPC runtime image](runtime-image)). This is
-the evidence a new SDK pin needs: the Console bundle, a branch head or a docs
-page does not establish what is deployed. The rollback point is the previous Dokploy deployment of the same
-application. Its volumes (`postgres-data`, `tailscale-state`) are kept by every
-step on this page.
+Write these down once per deployment (Main or Release), sanitized, together with
+the applied migration head (`nest-db status` in the Controller image) and the HPC
+runtime: the Platform checkout's commit and the SIF or image digest (see
+[Build and roll out the HPC runtime image](runtime-image)). This record, not the
+Console bundle, a branch head or a docs page, is what establishes what is
+deployed, for example before you pin a new SDK commit. The rollback point is the
+previous Dokploy deployment of the same application. Its volumes (`postgres-data`,
+`tailscale-state`) are kept by every step on this page.
 
-### R1. Deployment preflight and migration (A1 to A4)
+### R1. Deployment preflight and migration
 
 ```bash
 python3 scripts/nest-deploy-doctor.py preflight      --project "$APP" --env-file "$CODE/.env"
@@ -153,13 +114,14 @@ fix the cause from `--logs 40`. With `public-grpc`, every `gateway-runtime` line
 must be `PASS` before R4 (see
 [The upstream name and the private path](public-grpc-gateway#the-upstream-name-and-the-private-path)),
 including `edge_proxy_runtime`: the RBAC peer Envoy enforces is Traefik's current
-address. Rerun it after any Traefik restart or Dokploy update; with
-`NEST_GRPC_EDGE_PROXY` unset the gateway follows a moved Traefik by itself (see
+address. Rerun it after any Traefik restart or Dokploy update. A pinned
+`NEST_GRPC_EDGE_PROXY` must be updated by hand when Traefik moves; only a gateway
+that follows the edge proxy by name tracks it by itself (see
 [Follow the edge proxy](public-grpc-gateway#follow-the-edge-proxy)).
 Then check that the private path still works, from a Tailnet client:
 `nest projects current` and one small remote call.
 
-### R2. Edge route (B1)
+### R2. Edge route
 
 ```bash
 docker exec dokploy-traefik traefik version
@@ -181,7 +143,7 @@ docker ps --format '{{.Names}} {{.Ports}}' | grep -E ':(50051|8443)->' || echo "
 curl -sS -o /dev/null -w '%{http_code}\n' https://<web origin of this deployment>/console
 ```
 
-### R3. Certificate (B2)
+### R3. Certificate
 
 ```bash
 dc logs grpc-certificates | tail -n 20
@@ -202,11 +164,12 @@ Expected:
 See [Certificate publication](public-grpc-gateway#certificate-publication) for
 the mechanism.
 
-**Renewal and reload continuity (bounded live evidence).** Run this in staging only.
-In production, wait for the natural renewal 30 days before expiry and collect the
-same evidence; never force a production issuance for it.
+**Check renewal and reload continuity.** Run this in staging only. In production,
+wait for the natural renewal 30 days before expiry and check the same results;
+never force a production issuance for it. The repository tests use local
+certificates only, so run this on each live deployment.
 
-1. Record the starting point:
+1. Note the starting point:
    - the publisher's `--status`
    - the gateway's start time and restart count: `docker inspect -f '{{.State.StartedAt}} {{.RestartCount}}' $(dc ps -q grpc-gateway)`
    - the current UTC time
@@ -238,7 +201,7 @@ same evidence; never force a production issuance for it.
    ```
 
    The publisher's `--watch` loop publishes the pair within a minute.
-4. Evidence to keep (serials and counts only, never key material):
+4. Expected (keep serials and counts only, never key material):
    - `--status` shows a new active serial.
    - `handshakes.log` holds only the old serial, then only the new one, and
      `grep -c FAIL handshakes.log` is `0`.
@@ -255,7 +218,7 @@ refused; the log line gives the reason.
   A rollback checks only that the older pair is still valid for
   `NEST_GRPC_CERT_MIN_VALIDITY` (3600 s by default), and lego schedules renewal
   from the newer pair it holds, so the older pair can lapse first. After a
-  rollback, record the active pair's `expires` from `--status`, and before that
+  rollback, note the active pair's `expires` from `--status`, and before that
   date return with `--publish` of the held pair or a deliberate issuance.
 - A certificate volume that was lost, replaced or restored from an older snapshot
   gets lego's current pair back on the next check, without a new issuance. The
@@ -274,10 +237,7 @@ refused; the log line gives the reason.
   [Certificate publication](public-grpc-gateway#certificate-publication), or let
   the next renewal do it.
 
-R3 stays **PENDING** until this live evidence exists for the deployment being
-accepted. The repository tests use local certificates only.
-
-### R4. Outside the Tailnet, no credential (B3)
+### R4. Outside the Tailnet, no credential
 
 From a machine **without Tailscale running**, once on a residential network and
 once on a cloud VM:
@@ -293,7 +253,7 @@ the certificate verifies against the explicit staging roots),
 `tls_wrong_name_refused`, `tls_http1_only_not_h2`, `unauthenticated_refused`,
 `non_nest_path_refused`, and both `origin_unreachable_*`.
 
-### R5. Signed in, hosted SDK, one execution (B4, C1, C2)
+### R5. Signed in, hosted SDK, one execution
 
 On the same outside client. For staging, name the staging gateway and its CA
 explicitly; the hosted profile itself accepts only public roots:
@@ -320,7 +280,7 @@ twice. Then on the host:
 dc exec controller nest-db audit list --limit 5   # client_address is the outside client's public address
 ```
 
-**No credential in any log (B4).** Never put a real token in a command, a shell
+**No credential in any log.** Never put a real token in a command, a shell
 variable, a file or an issue: `grep "<token>"` would leave it in shell history and
 in the process list. `nest-deploy-doctor.py log-leak-check` reads the values from
 standard input (or prompts without echo), searches every container log of the
@@ -375,15 +335,16 @@ read never counts as clean.
 
 If the check reports `LEAK`:
 
-- Do not open, copy or attach the logs. Record only the gate, the container name
-  and the count.
+- Do not open, copy or attach the logs. Note only the container name and the
+  count.
 - End the session at once: `nest logout` on the client, and on the host
   `dc exec controller nest-db sessions revoke` for that User (see
   [Revoke sessions](authentication#revoke-sessions)).
 - Stop public traffic ([Roll back](public-grpc-gateway#roll-back), step 1). Then
   discard the affected container's log by recreating it:
   `dc up -d --force-recreate <service>`. With the `json-file` driver that removes
-  its log file. Mark B4 failed until the cause is fixed and the check passes.
+  its log file. Treat this step as failed until the cause is fixed and the check
+  passes.
 
 Also cover the selection cases with one pilot account each: a saved choice
 (`nest projects use`), an explicit `NEST_PROJECT_ID`, several eligible Projects
@@ -392,7 +353,7 @@ with no terminal (`ProjectSelectionError`, nothing runs), and a revoked membersh
 R4 and R5 with `NEST_PROFILE=hosted` and none of the variables above, against
 `grpc.nest.cerulean.works:443` with system roots.
 
-### R6. Refusals (B5)
+### R6. Refusals
 
 With a non-member, a revoked member, and a member who names a wrong
 `NEST_PROJECT_ID`, run the same small call, then send one call without a session,
@@ -409,13 +370,13 @@ dc exec controller nest-db audit list --limit 20
 squeue -u <service account> --start; sacct -u <service account> -S <start time> -n -X -o JobID,JobName,State
 ```
 
-### R7. Limits and saturation (B6)
+### R7. Limits and saturation
 
 Within the approved pilot only, with the pilot limits from
 `deploy/public-grpc/staging.env.example`. Use a load tool (for example `ghz`)
 against `ListEligibleProjects` with a pilot session, never `Execute`. Raise the
 rate until you see `RESOURCE_EXHAUSTED` from the gateway (`200` request burst, 50
-per second) and from the Controller (`rate_limited`). Record the latency
+per second) and from the Controller (`rate_limited`). Note the latency
 percentiles, the error mix, and Envoy's and the Controller's memory
 (`docker stats --no-stream`). Check admission with `NEST_LIMIT_ACTIVE_PER_USER + 1`
 concurrent small calls: the extra one is refused with `limit_active_per_user`.
@@ -424,7 +385,7 @@ The pilot runs with `NEST_ADMISSION_POLICY=bounded` (the default; the pilot refu
 its own reviewed policy and revised negative tests first; see
 [Slurm-authoritative admission](admission-limits#trusted-deployments-only).
 
-### R8. Deadlines and cancellation (B7, B8)
+### R8. Deadlines and cancellation
 
 - A call with `NEST_RPC_TIMEOUT=30` to a function that sleeps 60 s ends in
   `DEADLINE_EXCEEDED`, and the submission is not repeated.
@@ -432,13 +393,11 @@ its own reviewed policy and revised negative tests first; see
   through the gateway (idle bound 1200 s).
 - Interrupt a call (Ctrl-C) while the result is still uploading or waiting for
   admission. Expected: `CANCELLED` before `sbatch`, with no job in `sacct`.
-- Cancellation before and after `sbatch` (B8), with a candidate that includes
-  C03/C04: follow the operator-only
-  [R8 live runbook](detached-executions#r8-live-acceptance-operator-only). On a
-  candidate without them, mark B8 **BLOCKED**, unless the operator records that
-  the pilot's bounded job length accepts it.
+- Cancellation before and after `sbatch`, on a revision that includes detached
+  executions (`SubmitExecution`, `CancelExecution`): follow the operator-only
+  [live cancellation check](detached-executions#live-cancellation-check-operator-only).
 
-### R9. Tailnet regression and rollback (B9)
+### R9. Tailnet regression and rollback
 
 Throughout R2 to R8, a Tailnet client runs `nest projects current` and one small
 call; both must keep working. Then rehearse the
@@ -460,23 +419,38 @@ Before production, alerts must exist and be delivered for:
 (`scripts/nest-monitor.py`), the separate `nest` scrape job, the Grafana-managed
 rules routed to one operator-approved contact point, safe drills and rollback. It
 changes neither the vLLM job nor the default contact point, and needs a reviewed
-change in the separately owned monitoring stack. R10 is **PENDING** until the
-checklist in [Live acceptance (R10)](monitoring#live-acceptance-r10) is recorded:
-the repository implementation and its CI tests are synthetic evidence only.
+change in the separately owned monitoring stack. This step is done when every item
+in its [Live acceptance checklist](monitoring#live-acceptance-checklist) holds on
+the live deployment; the repository's CI tests use synthetic series only.
 
-## Production activation (after approval only)
+## Turn on the hosted default (after approval only)
 
-1. The operator approves, in the issue: every gate above **live passed** (or
-   **BLOCKED** with an accepted, recorded scope decision for B8), the pilot
-   cohort, and the NCHC/HPC workload policy.
+1. The operator approves: every step above passed on the live deployment (or
+   cancellation after `sbatch` is explicitly scoped out by the operator), the
+   pilot cohort, and the NCHC/HPC workload policy.
 2. Repeat R2 and R3 with the production name and
    `NEST_GRPC_ACME_SERVER=https://acme-v02.api.letsencrypt.org/directory`. The
-   production DNS record (DNS only) already serves the trusted Early Access pilot
-   (see the note at the top of this page); confirm it is still DNS only instead of
-   creating it. Repeat R4, R5 and R9 against `grpc.nest.cerulean.works:443` with
-   system roots and `NEST_PROFILE=hosted`.
-3. Open the follow-up pull request that sets `HOSTED_PROFILE_DEFAULT = True`, with
-   the evidence linked. It is reviewed and merged by a person.
-4. Rollback at any time: revert that pull request (clients go back to the local
-   default, and the Tailnet path is untouched), then follow
-   [Roll back](public-grpc-gateway#roll-back).
+   production DNS record (DNS only) already serves the trusted Early Access pilot;
+   confirm it is still DNS only instead of creating it. Repeat R4, R5 and R9
+   against `grpc.nest.cerulean.works:443` with system roots and
+   `NEST_PROFILE=hosted`.
+3. Open the pull request that sets `HOSTED_PROFILE_DEFAULT = True`. A person
+   reviews and merges it.
+4. To undo it, revert that pull request (clients go back to the local default, and
+   the Tailnet path is untouched), then follow [Roll back](#roll-back) if public
+   traffic must stop too.
+
+## Roll back
+
+Fastest first. The Tailnet path stays in place throughout.
+
+1. **Stop public traffic:** delete `/etc/dokploy/traefik/dynamic/nest-grpc.yml`.
+   Traefik drops the route at once. The full procedure, including removing the
+   gateway, is in [Roll back](public-grpc-gateway#roll-back).
+2. **Hosted default:** revert the pull request that set
+   `HOSTED_PROFILE_DEFAULT = True`.
+3. **Edge proxy:** if a deployment follows the edge proxy by name, set
+   `NEST_GRPC_EDGE_PROXY` to Traefik's current address as a /32 again and recreate
+   the gateway (see [Roll out to Main and Release](public-grpc-gateway#roll-out-to-main-and-release)).
+4. **A whole deployment:** redeploy the previous Dokploy deployment recorded in
+   R0. Its volumes are kept.
