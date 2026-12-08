@@ -224,29 +224,38 @@ environment. Get its owner's approval first.
    NEST_SERVICE_EXECUTION=enabled
    ```
 
-7. **Check, then redeploy.** The doctor's `service_execution` check fails when
-   `NEST_SERVICE_EXECUTION=enabled` has no audience, or is misspelt, because the
-   Controller would refuse to start:
+7. **Check, then redeploy.** The doctor's `service_execution` check fails on any
+   workload setting the Controller would refuse to start with:
+   `NEST_SERVICE_EXECUTION` misspelt or `enabled` without an audience, an audience
+   that isn't 1 to 255 printable ASCII characters, `NEST_WORKLOAD_TOKEN_TTL`
+   outside 60 to 3600 seconds, or a missing `NEST_DATABASE_URL`,
+   `NEST_GOOGLE_CLIENT_ID` or session authentication:
 
    ```bash
    python3 scripts/nest-deploy-doctor.py preflight --project APP --env-file .env
    ```
 
-   Redeploy only when it reports `PASS service_execution`.
+   Redeploy only when it reports `PASS service_execution` and no other check
+   fails. A PASS covers the settings only: the schema, the Execution Registry,
+   Mode A access and the grants are what steps 1 to 5 and step 8 check.
 8. **Verify with one read-only call** from the trusted workflow, before any Run.
-   An exchange followed by a Project listing touches no HPC resource:
+   An exchange followed by a Project listing touches no HPC resource. Every
+   token goes through the environment or standard input, never a command's
+   arguments, so other processes on a shared self-hosted runner can't read it
+   from the process list:
 
    ```yaml
    - name: Check the Nest service session
      run: |
-       oidc=$(curl -sSf -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-         "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$NEST_WORKLOAD_AUDIENCE" | jq -r .value)
-       nest=$(jq -n --arg t "$oidc" --arg p "$NEST_SERVICE_PRINCIPAL_ID" \
-           '{token: $t, service_principal_id: $p}' \
+       oidc=$(printf 'header = "Authorization: Bearer %s"\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+         | curl -sSf --config - "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$NEST_WORKLOAD_AUDIENCE" \
+         | jq -r .value)
+       nest=$(oidc="$oidc" jq -n '{token: env.oidc, service_principal_id: env.NEST_SERVICE_PRINCIPAL_ID}' \
          | curl -sSf -H 'Content-Type: application/json' --data @- \
            "$NEST_AUTH_URL/auth/workload/token" | jq -r .access_token)
        echo "::add-mask::$nest"
-       curl -sSf -H "Authorization: Bearer $nest" "$NEST_AUTH_URL/api/workload/projects"
+       printf 'header = "Authorization: Bearer %s"\n' "$nest" \
+         | curl -sSf --config - "$NEST_AUTH_URL/api/workload/projects"
    ```
 
    Each listed Project shows `hpc_authority: true` once execution is enabled and

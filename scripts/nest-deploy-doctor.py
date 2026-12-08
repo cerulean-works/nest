@@ -27,9 +27,11 @@ preflight
     Traefik passthrough file matches the installed Traefik. It never creates, changes
     or deletes anything.
 
-    CI Executions (D10): `service_execution` fails when `NEST_SERVICE_EXECUTION` is
-    `enabled` without `NEST_WORKLOAD_OIDC_AUDIENCE`, or is neither `enabled` nor
-    `disabled`, because the Controller would refuse to start.
+    CI Executions (D10): `service_execution` fails on any workload setting the
+    Controller would refuse to start with: `NEST_SERVICE_EXECUTION` neither `enabled`
+    nor `disabled`, `enabled` without `NEST_WORKLOAD_OIDC_AUDIENCE`, or an audience
+    that is malformed, has a TTL outside 60 to 3600 seconds, or lacks
+    `NEST_DATABASE_URL`, `NEST_GOOGLE_CLIENT_ID` or session authentication.
 
     Several deployments on one host (#118): it also compares this deployment with
     every other Nest deployment there, running or stopped. One Compose project name
@@ -197,9 +199,12 @@ SETTINGS = (
     *HPC_SETTINGS,
     # Database TLS (#127): only whether each is set is used, never a value.
     *DATABASE_TLS_SETTINGS,
-    # CI Executions (D10): the mode, and only whether the audience is set.
+    # CI Executions (D10) and the workload exchange (B09): validated, never printed.
     "NEST_SERVICE_EXECUTION",
     "NEST_WORKLOAD_OIDC_AUDIENCE",
+    "NEST_WORKLOAD_TOKEN_TTL",
+    "NEST_GOOGLE_CLIENT_ID",
+    "NEST_CONTROLLER_AUTH",
 )
 
 Runner = Callable[[Sequence[str]], "Result"]
@@ -1133,31 +1138,63 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
 
 def service_execution_check(values: dict[str, str]) -> Check:
     """CI Executions by granted service principals (D10, docs/source/github-actions.md).
-    `NEST_SERVICE_EXECUTION=enabled` needs `NEST_WORKLOAD_OIDC_AUDIENCE`: without it
-    the Controller refuses to start. Reports only whether the audience is set."""
+    Mirrors the start-up checks of the workload settings (`_workload` in
+    `nest.config`): `NEST_SERVICE_EXECUTION=enabled` needs `NEST_WORKLOAD_OIDC_AUDIENCE`,
+    and a set audience needs a well-formed value, a TTL of 60 to 3600 seconds,
+    `NEST_DATABASE_URL`, `NEST_GOOGLE_CLIENT_ID` and session authentication. Any
+    failure would stop the Controller, so it fails here. Never prints a value.
+
+    It does not check what the Controller verifies only at run time: the database
+    schema, the Execution Registry, Mode A access or any grant."""
     mode = values.get("NEST_SERVICE_EXECUTION", "").strip()
     audience = values.get("NEST_WORKLOAD_OIDC_AUDIENCE", "").strip()
+    problems = []
     if mode not in ("", "disabled", "enabled"):
+        problems.append(f"NEST_SERVICE_EXECUTION must be enabled or disabled, got {mode!r}")
+    if not audience:
+        if mode == "enabled":
+            problems.append(
+                "NEST_SERVICE_EXECUTION=enabled needs NEST_WORKLOAD_OIDC_AUDIENCE (or set "
+                "NEST_SERVICE_EXECUTION=disabled)"
+            )
+        if values.get("NEST_WORKLOAD_TOKEN_TTL", "").strip():
+            problems.append("NEST_WORKLOAD_TOKEN_TTL needs NEST_WORKLOAD_OIDC_AUDIENCE")
+    else:
+        if not re.fullmatch(r"[\x21-\x7e]{1,255}", audience):
+            problems.append(
+                "NEST_WORKLOAD_OIDC_AUDIENCE must be 1 to 255 printable ASCII characters"
+            )
+        ttl_text = values.get("NEST_WORKLOAD_TOKEN_TTL", "").strip()
+        if ttl_text:
+            try:
+                ttl = float(ttl_text)
+            except ValueError:
+                ttl = float("nan")
+            if not 60 <= ttl <= 3600:
+                problems.append("NEST_WORKLOAD_TOKEN_TTL must be between 60 and 3600 seconds")
+        database = bool(values.get("NEST_DATABASE_URL", "").strip())
+        if not database:
+            problems.append("the workload exchange needs NEST_DATABASE_URL")
+        if not values.get("NEST_GOOGLE_CLIENT_ID", "").strip():
+            problems.append("the workload exchange needs NEST_GOOGLE_CLIENT_ID (the auth listener)")
+        # The Controller's own default: session with a database, none without.
+        auth = values.get("NEST_CONTROLLER_AUTH", "").strip() or ("session" if database else "none")
+        if auth != "session":
+            problems.append("the workload exchange needs NEST_CONTROLLER_AUTH=session")
+    if problems:
         return Check(
             "service_execution",
             "FAIL",
-            f"NEST_SERVICE_EXECUTION must be enabled or disabled, got {mode!r}; the Controller "
-            "would refuse to start",
+            "; ".join(problems) + "; the Controller would refuse to start",
         )
     if mode != "enabled":
-        exchange = "workload exchange on (audience set)" if audience else "exchange off"
+        exchange = "workload exchange settings valid" if audience else "exchange off"
         return Check("service_execution", "SKIP", f"disabled; {exchange}")
-    if not audience:
-        return Check(
-            "service_execution",
-            "FAIL",
-            "NEST_SERVICE_EXECUTION=enabled needs NEST_WORKLOAD_OIDC_AUDIENCE; the Controller "
-            "would refuse to start. Set the audience, or set NEST_SERVICE_EXECUTION=disabled",
-        )
     return Check(
         "service_execution",
         "PASS",
-        "enabled with an audience: granted service principals may run Executions",
+        "enabled; the workload settings the Controller checks at start-up are valid. Not "
+        "checked here: the schema, the Execution Registry, Mode A access and grants",
     )
 
 
