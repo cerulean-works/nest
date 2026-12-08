@@ -2667,7 +2667,9 @@ def main():
     `NEST_AUTH_HTTP_BIND` only when `NEST_GOOGLE_CLIENT_ID` is set, and never
     contacts Google at startup (see [`auth.start_auth_service`]). Serves RPCs on the
     bounded server of [`controller.build_server`] (`NEST_GRPC_*`, four worker threads
-    by default) with port reuse disabled, and TLS when
+    by default) with port reuse disabled; with port 0 in `NEST_CONTROLLER_BIND` the
+    system picks a free port, and the `Controller listening` log line reports the
+    address actually bound. Uses TLS when
     `NEST_TLS_CERT_FILE` and `NEST_TLS_KEY_FILE` are set. Handles SIGTERM and SIGINT
     by allowing active RPCs up to ten seconds to finish.
 
@@ -2748,8 +2750,11 @@ def main():
     auth = None
     try:
         logger.info("Controller configuration %s", json.dumps(config.summary(), sort_keys=True))
-        if not _add_port(server, config):
+        port = _add_port(server, config)
+        if not port:
             raise RuntimeError(f"Cannot bind Controller to {config.bind}")
+        # The port actually bound: `NEST_CONTROLLER_BIND` may name port 0.
+        listening = f"{config.bind.rpartition(':')[0]}:{port}"
         if sweeper is not None:
             # Attempts a stopped Controller left without a Slurm job ID become
             # unknown before any new submission is admitted.
@@ -2788,7 +2793,7 @@ def main():
         logger.info(
             "Controller listening address=%s executor=%s slurm_configured=%s tls=%s auth=%s "
             "database=%s email=%s google_sign_in=%s",
-            config.bind,
+            listening,
             config.executor,
             slurm_backend is not None,
             config.tls is not None,
