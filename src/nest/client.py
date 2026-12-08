@@ -1,5 +1,6 @@
 import re
 import sys
+import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -156,7 +157,7 @@ deadline can fall up to about a millisecond ahead of the client's.
 """
 
 
-def _reset_at_deadline(call: grpc.Call) -> bool:
+def _reset_at_deadline(call: grpc.Call, timeout: float, elapsed: float | None) -> bool:
     """
     Whether `call` is an `INTERNAL` stream reset that arrived at its own deadline.
 
@@ -165,14 +166,16 @@ def _reset_at_deadline(call: grpc.Call) -> bool:
     has already sent its response headers, as `Execute` does once it admits a call,
     Envoy cannot answer `DEADLINE_EXCEEDED` and resets the stream instead; grpc
     reports that as `INTERNAL` "Stream removed (RST_STREAM ...)". Whichever of the
-    two deadlines fires first is the same expiry, so a reset with no time left is
-    reported as one. A call without a deadline, or with time left, is not.
+    two deadlines fires first is the same expiry, so a reset once `timeout` has
+    passed is reported as one.
+
+    `elapsed` is the time since the call was sent, measured by the caller on the
+    monotonic clock: grpc's own `time_remaining()` follows the wall clock, which
+    can step. With no `elapsed`, or with time left, it is not a timeout.
     """
-    if call.code() != grpc.StatusCode.INTERNAL:
+    if call.code() != grpc.StatusCode.INTERNAL or elapsed is None:
         return False
-    time_remaining = getattr(call, "time_remaining", None)
-    remaining = time_remaining() if callable(time_remaining) else None
-    return remaining is not None and remaining <= DEADLINE_RESET_SLACK
+    return elapsed >= timeout - DEADLINE_RESET_SLACK
 
 
 def _controller_error(
@@ -184,6 +187,7 @@ def _controller_error(
     hosted: bool = False,
     tls: bool = False,
     submits: bool = True,
+    elapsed: float | None = None,
 ) -> Exception | None:
     """
     Converts a Controller RPC error into a typed Nest exception when possible.
@@ -198,6 +202,10 @@ def _controller_error(
         tls (`bool`): Whether the channel used TLS, used in messages.
         submits (`bool`): Whether the RPC can submit a Slurm job; a read-only one
             says it is safe to try again after a lost connection.
+        elapsed (`float`, *optional*): Monotonic seconds from sending the call to
+            its error, when the caller measured it; a gateway's stream reset after
+            `timeout` is then reported as the timeout (see
+            [`client._reset_at_deadline`]).
 
     Returns:
         `Exception | None`: The exception to raise, or `None` to re-raise `exc`.
@@ -235,7 +243,7 @@ def _controller_error(
             "Check NEST_PROJECT_ID and your role in that Project. Nothing was run."
         )
 
-    if status == grpc.StatusCode.DEADLINE_EXCEEDED or _reset_at_deadline(call):
+    if status == grpc.StatusCode.DEADLINE_EXCEEDED or _reset_at_deadline(call, timeout, elapsed):
         return RpcTimeoutError(
             f"Nest Controller at {address} did not reply within {timeout:g} seconds. "
             "Any Slurm job it submitted was not cancelled. Set NEST_RPC_TIMEOUT to "
@@ -633,6 +641,9 @@ def execute_remote(
     session = _session(config, interactive=False)
     choice: ProjectChoice | None = None
     execution_id: str | None = None
+    # When the Execute call itself was sent (monotonic), for a gateway's reset at
+    # its deadline; None while an earlier step (Project, features) is running.
+    sent_at: float | None = None
 
     def learn(metadata: Any) -> None:
         """Logs the call's execution ID once, the first time the Controller sends it."""
@@ -645,7 +656,8 @@ def execute_remote(
             logger.info("Execution accepted execution_id=%s", execution_id)
 
     def attempt(stub, session) -> execution_pb2.ExecuteResponse:
-        nonlocal choice
+        nonlocal choice, sent_at
+        sent_at = None
         token = session.access_token if session is not None else None
         user_id = session.user_id if session is not None else None
         # The Project is chosen before every call; the Controller authorizes it anew.
@@ -667,6 +679,7 @@ def execute_remote(
             request_serializer=execution_pb2.ExecuteRequest.SerializeToString,
             response_deserializer=execution_pb2.ExecuteResponse.FromString,
         )
+        sent_at = time.monotonic()
         call = send(request, timeout=timeout, metadata=metadata)
         # A Controller with the Execution Registry sends the execution ID in its
         # initial metadata once it admitted the call, before it waits for the job,
@@ -704,6 +717,7 @@ def execute_remote(
                 response = attempt(stub, session)
 
     except grpc.RpcError as exc:
+        elapsed = time.monotonic() - sent_at if sent_at is not None else None
         # Errors raised by stub calls are also `grpc.Call`s, which carry the status.
         status = cast(grpc.Call, exc).code()
         learn(cast(grpc.Call, exc).trailing_metadata())
@@ -719,6 +733,7 @@ def execute_remote(
             auth_url=config.auth_url,
             hosted=config.profile == "hosted",
             tls=config.tls,
+            elapsed=elapsed,
         )
         if error is None:
             _attach_execution_id(exc, execution_id)
