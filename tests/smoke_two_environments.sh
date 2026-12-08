@@ -131,6 +131,8 @@ write_env() { # env alias(empty: the default) allowed_peers [workdir]
         printf "NEST_GRPC_ALLOWED_PEERS='%s'\n" "$peers"
         printf "NEST_GRPC_EDGE_NETWORK='%s'\n" "$edge"
         printf "NEST_GRPC_EDGE_PROXY='%s/32'\n" "$edge_proxy"
+        # Pinned above; the name tells gateway-runtime which container is the edge proxy.
+        printf "NEST_GRPC_EDGE_PROXY_NAME='%s'\n" "$traefik"
         printf "NEST_GRPC_PUBLIC_HOST='%s'\n" "${host[$name]}"
         [ -z "$alias" ] || printf "NEST_GRPC_EDGE_ALIAS='%s'\n" "$alias"
     } > "$fixture/$name.env"
