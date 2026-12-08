@@ -273,10 +273,18 @@ def resolve_partition(
     if explicit:
         return PartitionChoice(explicit, "explicit")
     if config.partition:
+        if config.service_identity:
+            # Sent as given: the Controller refuses any partition from a service
+            # principal (partition_not_permitted), never runs it elsewhere. Say
+            # where it came from, since that refusal cannot.
+            logger.warning(
+                "NEST_PARTITION is set, but a CI service principal cannot select a "
+                "partition, so the Controller will refuse the call; unset NEST_PARTITION"
+            )
         return PartitionChoice(config.partition, "NEST_PARTITION")
     if config.service_identity:
-        # A CI service principal is not a User: it has no saved choice, and runs on
-        # the Platform's default partition unless NEST_PARTITION says otherwise.
+        # A CI service principal is not a User: it has no saved choice, and always
+        # runs on the Platform's default partition.
         return PartitionChoice(None, "platform default")
     chosen, slug = saved_choice(config, store_for(config), user_id, platform)
     if chosen is None:

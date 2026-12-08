@@ -9,6 +9,7 @@ Controller that lists `partition_auto`, which none does yet.
 """
 
 import json
+import logging
 import os
 from concurrent import futures
 from contextlib import ExitStack
@@ -331,6 +332,15 @@ def test_a_service_principal_has_no_saved_choice(tmp_path):
     assert store is not None
     store.set(partition_key(config, None, "big"), "16gpus")
     assert resolve_partition(config, None, None, _never).partition is None
+
+
+def test_nest_partition_for_a_service_principal_is_sent_with_a_warning(tmp_path, caplog):
+    """The Controller refuses it (partition_not_permitted); the SDK says why first."""
+    config = _config(tmp_path, service_token="nest_svc_" + "a" * 20, partition="cpu")
+    with caplog.at_level(logging.WARNING, logger="nest.partition_selection"):
+        choice = resolve_partition(config, None, None, _never)
+    assert (choice.partition, choice.source) == ("cpu", "NEST_PARTITION")
+    assert "service principal cannot select a partition" in caplog.text
 
 
 def test_choices_are_keyed_by_nest_account_and_platform(tmp_path):

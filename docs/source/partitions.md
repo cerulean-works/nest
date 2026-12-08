@@ -226,10 +226,11 @@ own `#SBATCH --partition` are passed to Slurm as before.
   (see above). Calls without it work unchanged.
 - **Older SDK, new Controller.** Older SDKs never send the field, so their calls
   run on the default partition as before.
-- **New SDK, Controller without `ListPartitions`.** `nest partitions list` says it
-  can't list them, and `nest partitions use` saves the name unchecked. A Controller
-  that doesn't name its Platform in `GetCapabilities` gets no saved choice; name
-  the Platform with `--platform` to save one for a Controller that does.
+- **New SDK, Controller without `ListPartitions`.** Such a Controller also doesn't
+  name its Platform in `GetCapabilities`. So `nest partitions list` fails and asks
+  for a Controller that names its Platform. `nest partitions use` needs
+  `--platform`, and then saves the name unchecked. Calls to that Controller get no
+  saved choice; the choice applies once a Controller of that Platform names it.
 - **Rollback.** An older Controller refuses to start on a database with 0028
   applied. Follow the restore procedure in
   [Store Controller records in PostgreSQL](database#0028-slurm-account-partitions).
