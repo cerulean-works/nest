@@ -120,9 +120,11 @@ class GpuTypeCapability:
         gres_type (`str | None`): The GRES type in the site's `gres.conf`, such as
             `nvidia_h200`, which may differ from the logical name.
         constraint (`str | None`): A node feature that selects only nodes of this type.
-        scheduler_enforced (`bool`): The operator verified that Slurm refuses to place
-            the job elsewhere when the feature is requested. A constraint that is not
-            verified is refused; a typed GRES is always scheduler-enforced.
+        scheduler_enforced (`bool`, *optional*): The operator's explicit attestation
+            that every node with the feature has only GPUs of this type, so Slurm
+            cannot place the job on another type. Defaults to `False`, which refuses
+            the constraint: a feature is never trusted by default. A typed GRES is
+            always enforced and ignores this field.
         max_gpus_per_node (`int`): GPUs of this type on each of its nodes. A request
             for more is refused, so a mixed partition's larger nodes never admit a
             request for its smaller type.
@@ -130,7 +132,7 @@ class GpuTypeCapability:
 
     gres_type: str | None = None
     constraint: str | None = None
-    scheduler_enforced: bool = True
+    scheduler_enforced: bool = False
     max_gpus_per_node: int = 0
 
     def __post_init__(self) -> None:
@@ -221,6 +223,13 @@ class PartitionCapability:
             raise ValueError(f"Partition {self.name} lists a GPU type twice")
         if any(not isinstance(rule, GpuTypeCapability) for _, rule in self.gpu_types):
             raise ValueError("GPU types must map to GpuTypeCapability")
+        # One GRES type or feature naming two logical types would make both the
+        # request and the observed allocation ambiguous.
+        for attribute in ("gres_type", "constraint"):
+            values = [getattr(rule, attribute) for _, rule in self.gpu_types]
+            values = [value for value in values if value is not None]
+            if len(set(values)) != len(values):
+                raise ValueError(f"Partition {self.name} maps one {attribute} to two GPU types")
         if any(not isinstance(runtime, RuntimeArtifact) for runtime in self.runtimes):
             raise ValueError("runtimes must be RuntimeArtifact")
         if len(set(self.runtimes)) != len(self.runtimes):
@@ -583,7 +592,5 @@ def observed_gpu_type(alloc_tres: str, capability: PartitionCapability) -> str |
     if len(allocated) != 1:
         return None
     (gres_type,) = allocated
-    for name, rule in capability.gpu_types:
-        if rule.gres_type == gres_type:
-            return name
-    return None
+    names = [name for name, rule in capability.gpu_types if rule.gres_type == gres_type]
+    return names[0] if len(names) == 1 else None

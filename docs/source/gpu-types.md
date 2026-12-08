@@ -30,6 +30,7 @@ verified, versioned capability inventory. For each partition it records:
 | CPU architecture | `x86_64` or `aarch64`, as `uname -m` reports it on the compute nodes |
 | GPU types | Logical names, such as `h200`, each with how Slurm enforces it |
 | Enforcement | Per GPU type: a typed GRES from the site's `gres.conf` (which may differ from the logical name, such as `nvidia_h200_141gb`), or a node feature the operator verified the scheduler enforces |
+| Attestation | A node feature counts only when the operator explicitly attests that it selects only that GPU type; without the attestation it is refused. Within a partition, each GRES type and each feature names at most one GPU type |
 | GPUs per node | Per GPU type: the count on each node of that type |
 | Runtimes | Digest and architecture of each runtime image verified on those nodes; only images of the partition's own architecture are used, and when there are several the Controller names one |
 | Work directory | The shared work directory the nodes mount; empty means unverified |

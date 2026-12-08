@@ -64,7 +64,14 @@ SITE_B = PlatformCapabilities(
         PartitionCapability(
             "h200_32gpu",
             "aarch64",
-            (("gb200", GpuTypeCapability(constraint="gb200", max_gpus_per_node=4)),),
+            (
+                (
+                    "gb200",
+                    GpuTypeCapability(
+                        constraint="gb200", scheduler_enforced=True, max_gpus_per_node=4
+                    ),
+                ),
+            ),
             runtimes=(ARM,),
             workdir="/scratch/nest-b",
         ),
@@ -171,6 +178,37 @@ def test_typed_gres_alias_lowers_to_site_gres_name():
 def test_mixed_partition_types_each_gpu_by_gres():
     assert resolve("l40s", "mixed", gpu=4).sbatch_args() == ("--gpus-per-node=l40s:4",)
     assert resolve("h200", "mixed", gpu=1).sbatch_args() == ("--gpus-per-node=nvidia_h200_141gb:1",)
+
+
+@pytest.mark.parametrize("attested", [{}, {"scheduler_enforced": False}])
+def test_constraint_without_explicit_attestation_is_refused(attested):
+    site = PlatformCapabilities(
+        "site-e",
+        1,
+        NOW,
+        (
+            PartitionCapability(
+                "grace",
+                "aarch64",
+                (
+                    (
+                        "gb200",
+                        GpuTypeCapability(constraint="gb200", max_gpus_per_node=4, **attested),
+                    ),
+                ),
+                runtimes=(ARM,),
+            ),
+        ),
+    )
+    grants = GpuTypeEntitlement.of({("grace", "gb200")})
+
+    refused("unenforced", "gb200", "grace", gpu=1, site=site, grants=grants)
+
+
+def test_typed_gres_is_enforced_without_attestation():
+    assert GpuTypeCapability(gres_type="h200").enforced
+    assert not GpuTypeCapability(constraint="h200").enforced
+    assert GpuTypeCapability(constraint="h200", scheduler_enforced=True).enforced
 
 
 def test_scheduler_enforced_constraint_keeps_count_untyped():
@@ -329,6 +367,22 @@ def test_every_flag_is_a_single_shell_word():
         lambda: GpuTypeCapability(constraint="a&b"),
         lambda: GpuTypeCapability(),
         lambda: GpuTypeCapability(gres_type="h200", constraint="h200"),
+        lambda: PartitionCapability(
+            "p",
+            "x86_64",
+            (
+                ("h200", GpuTypeCapability(gres_type="nvidia_h200")),
+                ("h200-nvl", GpuTypeCapability(gres_type="nvidia_h200")),
+            ),
+        ),
+        lambda: PartitionCapability(
+            "p",
+            "x86_64",
+            (
+                ("h200", GpuTypeCapability(constraint="hopper", scheduler_enforced=True)),
+                ("h100", GpuTypeCapability(constraint="hopper", scheduler_enforced=True)),
+            ),
+        ),
         lambda: RuntimeArtifact("sha256:short", "x86_64"),
         lambda: RuntimeArtifact("sha256:" + "a" * 64, "arm64"),
         lambda: PartitionCapability("p;q", "x86_64"),
