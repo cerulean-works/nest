@@ -125,6 +125,16 @@ class GatewayConfigurationTests(unittest.TestCase):
         self.assertEqual(rbac.count("direct_remote_ip"), 1)
         self.assertIn('direct_remote_ip: { address_prefix: "10.0.1.7", prefix_len: 32 }', rbac)
         self.assertIn("status=pinned", (self.out / "edge-proxy.state").read_text())
+        # The per-request edge gate comes first among the HTTP filters and passes.
+        self.assertIn(f"path: {self.out}/gate/edge-gate.yaml", text)
+        self.assertIn(f"watched_directory: {{ path: {self.out}/gate }}", text)
+        self.assertLess(
+            text.index("name: edge_gate"), text.index("envoy.filters.http.local_ratelimit")
+        )
+        gate = (self.out / "gate" / "edge-gate.yaml").read_text()
+        self.assertIn('version_info: "pass"', gate)
+        self.assertIn("rules: { action: DENY, policies: {} }", gate)
+        self.assertEqual(sorted(p.name for p in (self.out / "gate").iterdir()), ["edge-gate.yaml"])
         self.assertIn("use_remote_address: true", text)
         self.assertIn("xff_num_trusted_hops: 0", text)
         # Only the Nest service; everything else is 404.
@@ -1463,6 +1473,10 @@ class EdgeProxyFollowTests(unittest.TestCase):
         ):
             self.assertEqual(final[name], before[name], name)
         self.assertEqual(final["listener_manager.total_listeners_active"], "1")
+        # An ordinary move never touches the per-request gate.
+        self.assertEqual(
+            final["extension_config_discovery.http_filter.edge_gate.version_text"], '"pass"'
+        )
         self.assertEqual(self.health(), 0)
         log = self.log.read_text()
         self.assertIn(f"moved from {self.OLD}/32 to {self.NEW}/32", log)
@@ -1508,6 +1522,17 @@ class EdgeProxyFollowTests(unittest.TestCase):
         self.assertEqual(
             stats["extension_config_discovery.network_filter.edge_rbac.version_text"], '"none"'
         )
+        self.assertEqual(
+            stats["extension_config_discovery.http_filter.edge_gate.version_text"], '"refused"'
+        )
+        gate = (self.run_dir / "gate" / "edge-gate.yaml").read_text()
+        self.assertIn("rules: { action: ALLOW, policies: {} }", gate)
+
+    def assert_same_channel_refused(self, channel: grpc.Channel, address: str, opened: int):
+        """A harmless call on a channel admitted before the refusal is refused now (gRPC
+        PERMISSION_DENIED from the gate), on the same TCP connection: no reconnect."""
+        self.assertEqual(self.call(channel), grpc.StatusCode.PERMISSION_DENIED)
+        self.assertEqual(self.edges[address].accepted, opened)
 
     def test_a_squatter_that_held_the_name_while_traefik_was_away_is_not_kept(self):
         """Review of #182: Traefik (OLD) is recreated; while it is away another container
@@ -1518,8 +1543,14 @@ class EdgeProxyFollowTests(unittest.TestCase):
         self.wait_state("stale", f"{self.OLD}/32", "does not resolve")
         self.answer.write_text(self.OTHER)
         self.wait_state("ok", f"{self.OTHER}/32")
+        # The squatter opens a channel while it is the followed peer.
+        squatter = self.channel(self.OTHER)
+        self.assertEqual(self.call(squatter), grpc.StatusCode.UNIMPLEMENTED)
+        opened = self.edges[self.OTHER].accepted
         self.answer.write_text(f"{self.NEW} {self.OTHER}")
         self.assert_admits_no_one("resolves to 2 addresses")
+        # Its open channel carries no further call (review of #182).
+        self.assert_same_channel_refused(squatter, self.OTHER, opened + 1)  # +1: the refused probe
         for answer in (self.OTHER, self.NEW):  # following stays stopped
             self.answer.write_text(answer)
             time.sleep(3)
@@ -1530,13 +1561,21 @@ class EdgeProxyFollowTests(unittest.TestCase):
             f"following {self.NAME} until the gateway is recreated",
             log,
         )
-        self.assertIn(f"Envoy admits no edge proxy; {self.OTHER}/32 is refused", log)
+        self.assertIn(
+            f"Envoy admits no edge proxy: new connections from {self.OTHER}/32 are refused, "
+            "and connections already open carry no new request",
+            log,
+        )
 
     def test_a_second_claimant_beside_traefik_is_never_followed(self):
         """A second holder appears while Traefik runs (the name is ambiguous), then
         Traefik is recreated and the claimant is the only holder: it is never adopted."""
+        admitted = self.channel(self.OLD)
+        self.assertEqual(self.call(admitted), grpc.StatusCode.UNIMPLEMENTED)
+        opened = self.edges[self.OLD].accepted
         self.answer.write_text(f"{self.OLD} {self.OTHER}")
         self.assert_admits_no_one("resolves to 2 addresses")
+        self.assert_same_channel_refused(admitted, self.OLD, opened + 1)  # +1: the refused probe
         self.answer.write_text(self.OTHER)
         time.sleep(3)
         self.assert_admits_no_one("resolves to 2 addresses")

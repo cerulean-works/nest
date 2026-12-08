@@ -61,6 +61,8 @@
 # Files in the run directory besides envoy.yaml and certificate-sds.yaml:
 #   edge/edge-rbac.yaml    the RBAC filter Envoy loads (and reloads) for the edge peer,
 #                          alone in the directory Envoy watches
+#   gate/edge-gate.yaml    the per-request edge gate: pass, or refused once the edge
+#                          name was ambiguous (also for connections already open)
 #   edge-proxy.state       status=pinned|starting|ok|stale|refused, peer= (none when
 #                          Envoy admits no edge proxy), checked=, reason=: what
 #                          --health and `nest-deploy-doctor.py gateway-runtime` read
@@ -363,6 +365,26 @@ EOF
     mv "$out/edge-rbac.yaml.tmp" "$rbac"
 }
 
+# The edge gate, an HTTP RBAC filter Envoy evaluates on every request, also on
+# connections opened before: "pass" (a DENY rule with no policy denies nothing) or
+# "refused" (an ALLOW rule with no policy admits nothing). Alone in its own watched
+# directory, written once at start and once more if the edge name becomes ambiguous.
+gate_dir="$out/gate"
+gate="$gate_dir/edge-gate.yaml"
+write_gate() {
+    if [ "$1" = refused ]; then action=ALLOW; else action=DENY; fi
+    cat > "$out/edge-gate.yaml.tmp" <<EOF || return 1
+version_info: "$1"
+resources:
+  - "@type": type.googleapis.com/envoy.config.core.v3.TypedExtensionConfig
+    name: edge_gate
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC
+      rules: { action: $action, policies: {} }
+EOF
+    mv "$out/edge-gate.yaml.tmp" "$gate"
+}
+
 # status, peer, reason: one rename, so a reader never sees half a file.
 write_state() {
     {
@@ -383,12 +405,15 @@ printf "GET %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" "$2" >&
 cat <&3' admin "$admin" "$1" 2>/dev/null | tr -d '\r'
 }
 
-# Waits up to 15 s for Envoy to report that it accepted the RBAC filter for $1.
+# Waits up to 15 s for Envoy to report that it accepted the RBAC filter for $1 (the
+# network filter, edge_rbac, by default; $2 names another, such as
+# http_filter.edge_gate).
 wait_applied() {
     tries=0
+    filter=${2:-network_filter.edge_rbac}
     while [ "$tries" -lt 30 ] && kill -0 "$parent" 2>/dev/null; do
-        if admin_get '/stats?filter=network_filter.edge_rbac.version_text' \
-            | grep -qxF "extension_config_discovery.network_filter.edge_rbac.version_text: \"$1\""; then
+        if admin_get "/stats?filter=$filter.version_text" \
+            | grep -qxF "extension_config_discovery.$filter.version_text: \"$1\""; then
             return 0
         fi
         tries=$((tries + 1))
@@ -411,18 +436,20 @@ report() {
 # while Traefik was being recreated, so no holder is trusted: Envoy is switched to
 # admit no edge proxy, and the watcher stops following the name for good (until
 # the gateway is recreated, once an operator has removed the other claimant).
-# Retried every pass until Envoy confirms it.
+# The network RBAC refuses new connections; the edge gate refuses every further
+# request on the connections already open. Retried every pass until Envoy confirms
+# both.
 refuse() {
     if [ -z "$refused" ]; then
         refused="$1; Envoy admits no edge proxy and the gateway no longer follows $edge_name: remove the other holder of the name, then recreate the gateway"
         log "$1: switching Envoy from $current to admit no edge proxy, and no longer following $edge_name until the gateway is recreated"
     fi
     if [ "$current" != none ]; then
-        if [ "$written" != none ]; then
-            write_rbac none && written=none
-        fi
-        if [ "$written" = none ] && wait_applied none; then
-            log "Envoy admits no edge proxy; $current is refused for new connections"
+        [ "$gated" = refused ] || { write_gate refused && gated=refused; }
+        [ "$written" = none ] || { write_rbac none && written=none; }
+        if [ "$gated" = refused ] && [ "$written" = none ] \
+            && wait_applied refused http_filter.edge_gate && wait_applied none; then
+            log "Envoy admits no edge proxy: new connections from $current are refused, and connections already open carry no new request"
             current=none
         fi
     fi
@@ -441,6 +468,7 @@ watch_edge() {
     current=$written
     reported=
     refused=
+    gated=pass
     if wait_applied "$written"; then
         log "edge proxy $edge_name is $written; Envoy enforces it"
         write_state ok "$current" ""
@@ -489,7 +517,7 @@ watch_edge() {
 }
 
 umask 077
-mkdir -p "$out" "$rbac_dir"
+mkdir -p "$out" "$rbac_dir" "$gate_dir"
 sds="$out/certificate-sds.yaml"
 cat > "$sds.tmp" <<EOF
 resources:
@@ -505,6 +533,7 @@ resources:
 EOF
 mv "$sds.tmp" "$sds"
 write_rbac "$edge_address" "$edge_prefix" || fail "cannot write $rbac"
+write_gate pass || fail "cannot write $gate"
 if [ "$edge_mode" = pinned ]; then
     write_state pinned "$edge_address/$edge_prefix" ""
 else
@@ -513,6 +542,8 @@ fi
 sed -e "s|@PUBLIC_HOST@|$host|g" \
     -e "s|@RBAC_PATH@|$rbac|g" \
     -e "s|@RBAC_DIR@|$rbac_dir|g" \
+    -e "s|@GATE_PATH@|$gate|g" \
+    -e "s|@GATE_DIR@|$gate_dir|g" \
     -e "s|@UPSTREAM_HOST@|$upstream_host|g" \
     -e "s|@UPSTREAM_PORT@|$upstream_port|g" \
     -e "s|@LISTEN_PORT@|$listen|g" \

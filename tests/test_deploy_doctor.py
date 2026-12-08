@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from contextlib import redirect_stdout
@@ -1157,7 +1158,8 @@ def rbac_file(address, prefix):
 
 
 def admin_response(peers, chunk=40):
-    """Envoy's `/config_dump?resource=ecds_filters` answer: HTTP/1.1, chunked."""
+    """Envoy's whole `/config_dump` answer, as far as the doctor reads it: one ECDS
+    dump per filter type, the HTTP edge gate's first; HTTP/1.1, chunked."""
     principals = [
         {
             "direct_remote_ip": {
@@ -1167,30 +1169,48 @@ def admin_response(peers, chunk=40):
         }
         for p in peers
     ]
+    ecds = "type.googleapis.com/envoy.admin.v3.EcdsConfigDump"
     body = json.dumps(
         {
             "configs": [
+                {"@type": "type.googleapis.com/envoy.admin.v3.BootstrapConfigDump"},
                 {
-                    "@type": "type.googleapis.com/envoy.admin.v3.EcdsConfigDump.EcdsFilterConfig",
-                    "version_info": ",".join(peers),
-                    "ecds_filter": {
-                        "name": "edge_rbac",
-                        "typed_config": {
-                            # No peer (admitting nobody): an ALLOW rule without policies.
-                            "rules": {
-                                "policies": {
-                                    "edge_proxy": {
-                                        "permissions": [{"any": True}],
-                                        "principals": principals,
+                    "@type": ecds,
+                    "ecds_filters": [
+                        {
+                            "version_info": "pass",
+                            "ecds_filter": {
+                                "name": "edge_gate",
+                                "typed_config": {"rules": {"action": "DENY"}},
+                            },
+                        }
+                    ],
+                },
+                {
+                    "@type": ecds,
+                    "ecds_filters": [
+                        {
+                            "version_info": ",".join(peers),
+                            "ecds_filter": {
+                                "name": "edge_rbac",
+                                "typed_config": {
+                                    # No peer (admitting nobody): ALLOW without policies.
+                                    "rules": {
+                                        "policies": {
+                                            "edge_proxy": {
+                                                "permissions": [{"any": True}],
+                                                "principals": principals,
+                                            }
+                                        }
                                     }
-                                }
-                            }
-                            if peers
-                            else {},
-                            "stat_prefix": "edge_only",
-                        },
-                    },
-                }
+                                    if peers
+                                    else {},
+                                    "stat_prefix": "edge_only",
+                                },
+                            },
+                        }
+                    ],
+                },
             ]
         },
         indent=1,
@@ -1269,7 +1289,8 @@ class RuntimeDocker(FakeDocker):
             "resolves": ["10.0.1.7"],
             "rendered": ["10.0.1.7/32"],
             "enforced": ["10.0.1.7/32"],
-            "state": "status=ok\npeer=10.0.1.7/32\nchecked=1\nreason=\n",
+            # Confirmed just now by a running watcher.
+            "state": f"status=ok\npeer=10.0.1.7/32\nchecked={int(time.time())}\nreason=\n",
             **(edge or {}),
         }
 
@@ -1300,7 +1321,7 @@ class RuntimeDocker(FakeDocker):
                 return R(1, "", "cat: No such file or directory")
             return R(0, self.edge["state"])
         if command[:2] == ["bash", "-c"] and command[2] == doctor.ADMIN_GET:
-            assert command[5] == "/config_dump?resource=ecds_filters", command
+            assert command[5] == "/config_dump", command
             if self.edge["enforced"] is None:
                 return R(1, "", "bash: connect: Connection refused")
             if self.edge["enforced"] == "absent":  # an Envoy without the ECDS filter
@@ -1396,6 +1417,12 @@ class GatewayRuntimeTests(unittest.TestCase):
             "PASS edge_proxy_runtime: Envoy admits only 10.0.1.7/32, which is dokploy-traefik "
             f"on {EDGE} (following dokploy-traefik)",
         )
+        # A longer refresh widens the watcher's window as --health does (3 x 60 s).
+        controller, gateway = self.following()
+        gateway["Config"]["Env"].append("NEST_GRPC_EDGE_PROXY_REFRESH=60")
+        state = f"status=ok\npeer=10.0.1.7/32\nchecked={int(time.time()) - 100}\n"
+        code, out = self.run_runtime(self.healthy(controller, gateway, edge={"state": state}))
+        self.assertEqual(code, 0, out)
 
     def test_the_2026_12_06_outage_fails(self):
         """Traefik was recreated and moved from .54 to .19; the pinned gateway kept .54."""
@@ -1453,6 +1480,23 @@ class GatewayRuntimeTests(unittest.TestCase):
                 ["dokploy-traefik resolves inside the gateway to 10.0.1.66, 10.0.1.7"],
             ),
             "watcher stopped": (None, {"state": None}, ["edge watcher reports no state"]),
+            # Review of #182: a watcher that stopped leaves its last ok behind; the
+            # same window as --health (three intervals, at least 30 s) applies.
+            "watcher stopped after ok": (
+                None,
+                {"state": "status=ok\npeer=10.0.1.7/32\nchecked=1\nreason=\n"},
+                ["edge watcher last confirmed the peer", "it has stopped"],
+            ),
+            "ok just past the window": (
+                None,
+                {"state": f"status=ok\npeer=10.0.1.7/32\nchecked={int(time.time()) - 45}\n"},
+                ["more than 30 s"],
+            ),
+            "ok without a time": (
+                None,
+                {"state": "status=ok\npeer=10.0.1.7/32\nchecked=soon\n"},
+                ["edge watcher state has no valid time (soon)"],
+            ),
             "rbac file unreadable": (
                 None,
                 {"rendered": None},
@@ -1513,7 +1557,9 @@ class GatewayRuntimeTests(unittest.TestCase):
         response = admin_response(["10.0.1.7/32"], chunk=7)
         body = doctor.http_body(response)
         assert body is not None
-        self.assertEqual(json.loads(body)["configs"][0]["version_info"], "10.0.1.7/32")
+        self.assertEqual(
+            json.loads(body)["configs"][2]["ecds_filters"][0]["version_info"], "10.0.1.7/32"
+        )
         self.assertEqual(doctor.http_body("HTTP/1.1 200 OK\r\nx: y\r\n\r\nplain"), "plain")
         for broken in (
             "HTTP/1.1 426 Upgrade Required\r\n\r\nUpgrade Required",

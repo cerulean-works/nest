@@ -274,7 +274,7 @@ check that cannot run fails:
 | `upstream_setting` | The gateway's `NEST_GRPC_UPSTREAM` is the generic `controller` (an older checkout) or malformed |
 | `upstream_alias` | The upstream name is a DNS name of the Controller on any network other than `grpc-origin` |
 | `upstream_dns` | Inside the gateway the name does not resolve, or resolves to anything but exactly the Controller's grpc-origin address |
-| `edge_proxy_runtime` | The RBAC peer Envoy enforces, read from its admin config dump on the gateway's loopback, is not exactly the /32 of the one container that answers to the edge name on the edge network (`NEST_GRPC_EDGE_PROXY_NAME`, default `dokploy-traefik`); or `edge-rbac.yaml` says something else; or no container, or more than one, answers to that name. When the gateway follows the name, also when the name resolves inside the gateway to anything but that address, or the gateway's watcher does not report `ok`. A pinned `NEST_GRPC_EDGE_PROXY` that no longer matches Traefik fails here, with the fix (see [Follow the edge proxy](#follow-the-edge-proxy)) |
+| `edge_proxy_runtime` | The RBAC peer Envoy enforces, read from its admin config dump on the gateway's loopback, is not exactly the /32 of the one container that answers to the edge name on the edge network (`NEST_GRPC_EDGE_PROXY_NAME`, default `dokploy-traefik`); or `edge-rbac.yaml` says something else; or no container, or more than one, answers to that name. When the gateway follows the name, also when the name resolves inside the gateway to anything but that address, or the gateway's watcher does not report `ok`, or its last `ok` is older than three refresh intervals (at least 30 s, the `--health` window). A pinned `NEST_GRPC_EDGE_PROXY` that no longer matches Traefik fails here, with the fix (see [Follow the edge proxy](#follow-the-edge-proxy)) |
 | `controller_trust` | The Controller's `NEST_GRPC_TRUSTED_PROXIES` is not exactly the gateway's grpc-origin /32, its `NEST_GRPC_ALLOWED_PEERS` misses it, or either admits one of the gateway's other addresses. Those include its IPv4 and native IPv6 (`GlobalIPv6Address`) edge addresses. Either setting fails if it contains an IPv4-mapped IPv6 network. |
 | `private_path` | Positive, correlated evidence of the private path. A silent TCP probe runs from the gateway to the upstream; no byte is sent. It is identified by the socket it holds, and its 4-tuple must run from the gateway's grpc-origin address to the Controller's grpc-origin address and port. The Controller must hold the mirror of that tuple. Every other connection between any gateway address and any Controller address on that port, IPv4, IPv4-mapped or native IPv6, read from both containers' socket tables, must use the same two origin addresses. A probe that never connects fails, as does a socket table that exists but cannot be read. An absent `/proc/net/tcp6` (no IPv6) is fine. |
 
@@ -345,11 +345,20 @@ from.
 - If the name resolves to more than one address, another container claims it,
   and nothing tells the watcher which holder is Traefik. The peer Envoy enforces
   may itself be a claimant that held the name alone while Traefik was being
-  recreated. So no holder is trusted. The watcher rewrites the rule to admit
-  nobody (`version_info: "none"`), marks the state `refused`, and stops following
-  the name for good. Every public RPC then fails until an operator removes the
-  other holder and recreates the gateway. That outage is deliberate: it is
-  visible, and an impostor is never kept as the peer.
+  recreated. So no holder is trusted, and that includes connections it already
+  opened:
+  - The watcher rewrites the network rule to admit nobody
+    (`version_info: "none"`), so no new connection is accepted.
+  - It switches the *edge gate* to `refused`. The gate is an HTTP RBAC filter,
+    loaded the same way from `gate/edge-gate.yaml`, which Envoy evaluates on
+    every request, so every further call on a connection admitted earlier is
+    refused (gRPC `PERMISSION_DENIED`). A call already in progress runs to its
+    end.
+  - It marks the state `refused` and stops following the name for good.
+
+  Every public RPC then fails until an operator removes the other holder and
+  recreates the gateway. That outage is deliberate: it is visible, and an
+  impostor is never kept as the peer, not even on a connection it already holds.
 - `gateway-runtime`'s `edge_proxy_runtime` check fails in all these cases.
 
 **What happens to connections.** Only the network filter's configuration changes.
@@ -359,7 +368,10 @@ established connection keeps carrying calls (a long `Execute` included). After a
 move these connections can only come from the old Traefik container, which Docker
 has already stopped, so in practice they have already closed. The real-Envoy
 tests check that the listener counters do not change and that a connection opened
-before the move still carries calls on the same TCP connection.
+before the move still carries calls on the same TCP connection. An ordinary move
+never touches the edge gate. Only an ambiguous name closes the gate, and then
+calls on open connections are refused too (above), which the real-Envoy tests
+check on the same TCP connection.
 
 **Trust assumption.** Following the name moves Envoy's origin protection from an
 IP pin to trust in a DNS name. That is a change to the public-ingress trust
@@ -388,10 +400,12 @@ boundary, and it needs the maintainers' explicit sign-off before the rollout bel
     report them.
 - **What remains.**
   - A claimant that first appears while Traefik is absent, and is the name's
-    only holder, is followed. It stays the peer until Traefik comes back, at
-    which point the name is ambiguous and nobody is admitted. So the exposure is
-    limited to the window in which Traefik is missing, typically seconds during
-    a recreation. During that window the claimant can send PROXY headers naming
+    only holder, is followed. It stays the peer until Traefik comes back. At that
+    point the name is ambiguous: nobody is admitted, and calls on the
+    connections the claimant opened meanwhile are refused too. So the exposure
+    is limited to the window in which Traefik is missing, typically seconds
+    during a recreation, plus at most one refresh interval and any call already
+    in progress when the gate closes. During that window the claimant can send PROXY headers naming
     any client address, which affects per-address rate limits and the client
     address in audit records. It still needs valid credentials for any call.
   - The same applies at gateway start, for example after a host reboot that
@@ -500,8 +514,11 @@ Traefik's PROXY passthrough. They cover:
   changes; an unresolvable or off-link name keeps the last peer, marks the state
   `stale` and fails the health check; an ambiguous name makes Envoy admit nobody
   and stops following, both when a claimant appears beside Traefik and when one
-  that held the name alone while Traefik was away is joined by the new Traefik;
-  `gateway-runtime` reads the peer, or no peer, from this Envoy's admin port.
+  that held the name alone while Traefik was away is joined by the new Traefik,
+  and a harmless call on a channel admitted before is then refused on the same
+  TCP connection (the edge gate); `gateway-runtime` reads the peer, or no peer,
+  from this Envoy's admin port, and fails a watcher whose last `ok` is older than
+  the `--health` window.
 
 The compose check covers no published ports, the internal origin network, the
 gateway's fixed address, the grpc-origin-only upstream alias, and that only the

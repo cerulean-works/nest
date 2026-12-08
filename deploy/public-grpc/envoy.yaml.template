@@ -150,6 +150,21 @@ static_resources:
                         - match: { prefix: "/" }
                           direct_response: { status: 404 }
                 http_filters:
+                  # The edge gate, evaluated on every request (the network RBAC
+                  # above decides once per connection). It passes everything until
+                  # the edge name becomes ambiguous; then it refuses every request,
+                  # so connections admitted earlier, perhaps from a claimant that
+                  # held the name alone, carry no new call (review of #182). An
+                  # ordinary move of the edge proxy never touches it. Loaded from
+                  # edge-gate.yaml, alone in its watched directory.
+                  - name: edge_gate
+                    config_discovery:
+                      config_source:
+                        path_config_source:
+                          path: @GATE_PATH@
+                          watched_directory: { path: @GATE_DIR@ }
+                        resource_api_version: V3
+                      type_urls: ["type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC"]
                   # Overall request rate across all clients, answered as gRPC
                   # RESOURCE_EXHAUSTED. Per-address and per-User limits are the
                   # Controller's (NEST_GRPC_RATE_LIMIT_*).

@@ -2433,9 +2433,30 @@ def edge_alias_runtime(docker: Docker, gateway: dict, origin_name: str) -> Check
 EDGE_ENV = (
     "NEST_GRPC_EDGE_PROXY",
     "NEST_GRPC_EDGE_PROXY_NAME",
+    "NEST_GRPC_EDGE_PROXY_REFRESH",
     "NEST_GRPC_ADMIN_PORT",
     "NEST_GRPC_RUN_DIR",
 )
+
+
+def watcher_freshness(state: dict[str, str], refresh_text: str, now: float) -> str | None:
+    """Why the gateway's edge watcher is not known to be running, or None: its last
+    `ok` must be within three refresh intervals (at least 30 s), the same window as
+    `gateway-entrypoint.sh --health`, so a watcher that stopped is not taken as live."""
+    refresh = int(refresh_text) if refresh_text.isdigit() and 1 <= int(refresh_text) <= 300 else 10
+    window = max(30, 3 * refresh)
+    checked = state.get("checked", "")
+    if not checked.isdigit():
+        return f"the gateway's edge watcher state has no valid time ({checked or 'none'})"
+    age = int(now) - int(checked)
+    if age > window:
+        return (
+            f"the gateway's edge watcher last confirmed the peer {age} s ago (more than "
+            f"{window} s): it has stopped, so the next move of the edge proxy is not followed"
+        )
+    return None
+
+
 # One HTTP/1.1 GET to Envoy's admin port on the gateway's loopback, with bash's
 # /dev/tcp: the Envoy image has no curl, and the admin server refuses HTTP/1.0.
 ADMIN_GET = (
@@ -2487,10 +2508,10 @@ def _host_network(text: str):
 def enforced_edge_peers(docker: Docker, gateway_id: str, admin: str) -> list[str] | None:
     """The `direct_remote_ip` principals of the edge RBAC filter Envoy has in effect,
     from its admin config dump; None when it cannot be read or Envoy has no such
-    filter (a gateway from before the filter moved to edge-rbac.yaml)."""
-    result = docker.exec(
-        gateway_id, ["bash", "-c", ADMIN_GET, "admin", admin, "/config_dump?resource=ecds_filters"]
-    )
+    filter (a gateway from before the filter moved to edge-rbac.yaml). The whole dump
+    is read: Envoy keeps one ECDS dump per filter type (the HTTP edge gate's comes
+    first), and `?resource=ecds_filters` would return only one of them."""
+    result = docker.exec(gateway_id, ["bash", "-c", ADMIN_GET, "admin", admin, "/config_dump"])
     body = http_body(result.stdout) if result.returncode == 0 else None
     if body is None:
         return None
@@ -2498,9 +2519,15 @@ def enforced_edge_peers(docker: Docker, gateway_id: str, admin: str) -> list[str
         dump = json.loads(body)
     except ValueError:
         return None
+    filters = [
+        entry
+        for config in dump.get("configs") or []
+        if isinstance(config, dict)
+        for entry in config.get("ecds_filters") or []
+    ]
     peers = []
     found = False
-    for config in dump.get("configs") or []:
+    for config in filters:
         ecds = config.get("ecds_filter") or {}
         if ecds.get("name") != "edge_rbac":
             continue
@@ -2613,6 +2640,12 @@ def edge_proxy_runtime(docker: Docker, gateway: dict, origin_name: str) -> Check
                 f"the gateway's edge watcher reports {state.get('status') or 'no state'}"
                 + (f": {state['reason']}" if state.get("reason") else "")
             )
+        else:
+            stale = watcher_freshness(
+                state, env.get("NEST_GRPC_EDGE_PROXY_REFRESH", ""), time.time()
+            )
+            if stale:
+                problems.append(stale)
     elif enforced != [str(expected)]:
         problems.append(
             f"unset NEST_GRPC_EDGE_PROXY so the gateway follows {name}, or set it to {expected}, "
