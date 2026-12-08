@@ -1491,6 +1491,7 @@ class SlurmBackend:
         nodes: int = 0,
         worker_protocol: int | None = None,
         source: StagedSource | None = None,
+        partition_shape: JobShapePolicy | None = None,
     ) -> tuple[int, str]:
         """
         Stages a serialized call and submits the deployed worker batch script once.
@@ -1539,9 +1540,13 @@ class SlurmBackend:
                 verified source archive, staged beside the payload (see
                 [`backends.slurm.SlurmBackend.stage_source`]). Needs a worker of
                 [`outcome.SOURCE_PROTOCOL`].
+            partition_shape ([`config.JobShapePolicy`], *optional*): The site values of
+                the partition the call selected (see [`config.PartitionPolicy`]), used for
+                the job's layout and memory in place of the Platform's own. Unset uses
+                the Platform's. The interconnect preflight stays the Platform's.
 
-        Every worker job also requests `--mem` per node when the Platform sets
-        `MEMORY_PER_GPU`.
+        Every worker job also requests `--mem` per node when the Platform (or the
+        selected partition) sets `MEMORY_PER_GPU`.
 
         Returns:
             `tuple[int, str]`: Submitted job ID and the attempt's artifact directory.
@@ -1567,7 +1572,7 @@ class SlurmBackend:
         # Validate before any SSH command.
         execution_id = execution_id or new_execution_id()
         self.attempt_dir(execution_id, attempt)
-        shape = worker_shape(gpu, cpu, nodes, self.config.shape)
+        shape = worker_shape(gpu, cpu, nodes, partition_shape or self.config.shape)
         # Distributed calls need protocol 3 and calls with source protocol 4.
         self.require_worker_features(
             distributed=shape.distributed,

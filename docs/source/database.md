@@ -447,6 +447,7 @@ and a database upgraded release by release end with the same schema.
 | 0025 | `project_usage_limits` | **F02c:** `project_usage_limits` (a Project's own limits, Project-wide or per Platform) and `platform_limit_ceilings`, each versioned for optimistic concurrency; a platform administrator's override is `locked` and only another override may change or clear it; with their changes in the security audit log (`project.limits.*`, `platform.limit_ceiling.*`); admission reads them. Additive: no limit is set by the upgrade, so admission is unchanged until someone sets one |
 | 0026 | `service_principal_executions` | **D10:** an Execution, its reservation and a cancellation request may name a service principal (`owner_service_principal_id`, `cancel_requested_by_service_principal_id`) instead of a User, with exactly one owner per Execution, owner-scoped idempotency, and a trigger that refuses a service attempt that is not `controller_owned` or whose `run.submit` grant is not in force. Additive: every existing row names a User and is unchanged, and nothing runs as a principal until `NEST_SERVICE_EXECUTION=enabled` |
 | 0027 | `ci_access_requests` | **G02e:** `ci_access_requests`, a Project's request for CI access (repository and its numeric IDs, one ref, one workflow file, events, capabilities, Platform) and its decision; its request fields can't change and it is never deleted; a trigger allows only `pending` → `approved`, `rejected`, `withdrawn` or `expired`, and `approved` → `revoked`; each change in the security audit log (`ci_access.*`). Additive: no row exists after the upgrade, and the request table grants nothing (see below) |
+| 0028 | `slurm_account_partitions` | **E04/D08 (#191):** `project_platform_account_partitions`, the partitions besides the Platform's default that calls charging a Project's linked Slurm account may select; rows hang off the account link and go with it; operator managed (`nest-db account allow-partition`), added or removed but never changed; each change in the security audit log (`slurm_account.partition.*`). Additive: no row exists after the upgrade, so no call can select another partition until an operator adds one (see below) |
 
 D07 (0012) owns Platform identity: the Platform UUID and slug, its login nodes and
 its Project grants. D08 (0013) owns Slurm accounts, which reference D07's Platform,
@@ -454,6 +455,26 @@ and the Project×Platform account links, which reference D07's grant. Later
 migrations only reference these tables. Composite foreign keys keep every
 account link, job and execution attempt on its account's own Platform, and
 revoking a Project's grant removes its account links and default Platform.
+
+#### 0028: Slurm account partitions
+
+**Upgrade.** `nest-db upgrade` adds the empty `project_platform_account_partitions`
+table, its triggers and its audit trigger. It changes no existing row. Calls
+without `partition=` are admitted exactly as before. A call can select a partition
+other than the Platform's default only once the operator lists it in the
+Platform's `PARTITIONS` and entitles the Project's account with `nest-db account
+allow-partition` (see [Select a Slurm partition](partitions)). Once 0028 is
+applied, the previous version refuses to start, so deploy the new version right
+after the upgrade.
+
+**Rollback.** As with 0027, the only supported rollback is to restore the backup
+taken before the upgrade and deploy the older version with its configuration,
+following the same steps (compare the saved and restored `nest-db execution list`
+by attempt before the older Controller starts). Also remove the
+`<prefix>PARTITIONS` and `<prefix>PARTITION_<KEY>_*` settings: the older
+Controller refuses unknown `NEST_PLATFORM_<ID>_*` names. Attempts already
+submitted to a selected partition keep running there, and Slurm decides what
+happens to them.
 
 #### 0027: CI access requests (G02e)
 

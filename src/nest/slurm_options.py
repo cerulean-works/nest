@@ -129,9 +129,6 @@ _UNSUPPORTED: dict[str, dict[str, str]] = {
             "Project's Slurm account grants and default on the Platform (see 'Map Slurm "
             "accounts to Projects')"
         ),
-        "partition": (
-            "is not selectable per call: managed calls run on the Platform's configured partition"
-        ),
         "constraint": "is not supported yet",
         "gres": "is not supported yet; GPUs are requested with the portable `gpu` field",
     },
@@ -157,6 +154,8 @@ _PORTABLE = {
     "mem_per_gpu": "memory",
     "memory": "memory",
     "time": "time",
+    # One spelling for the one canonical field (#191): `@nest.remote(partition=...)`.
+    "partition": "partition",
 }
 """Slurm options that duplicate a portable field; set the portable field instead."""
 
