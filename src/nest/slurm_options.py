@@ -156,6 +156,8 @@ _PORTABLE = {
     "time": "time",
     # One spelling for the one canonical field (#191): `@nest.remote(partition=...)`.
     "partition": "partition",
+    # `@nest.remote(job_name=...)`, which keeps the `nest-` prefix.
+    "job_name": "job_name",
 }
 """Slurm options that duplicate a portable field; set the portable field instead."""
 
@@ -167,7 +169,6 @@ _MANAGED = frozenset(
         "error",
         "export",
         "input",
-        "job_name",
         "kill_on_bad_exit",
         "ntasks",
         "ntasks_per_node",
