@@ -124,8 +124,9 @@ grant that.
 **Environment builds.** Without `ENV_BUILD_PARTITION`, a call's environment
 build runs on the call's resolved partition, with the Platform's build allocation
 (`ENV_BUILD_GPUS`, `ENV_BUILD_CPUS`). Startup refuses a listed partition that
-couldn't hold that build. With `ENV_BUILD_PARTITION` set, every build runs there,
-whatever partition the call selected.
+couldn't hold that build, including one whose `MAX_TIME` is shorter than the
+build's own `00:10:00` limit. With `ENV_BUILD_PARTITION` set, every build runs
+there, whatever partition the call selected.
 
 **Batch scripts.** `SubmitJob` is unchanged. It is still refused under
 `NEST_LIMIT_BATCH_SCRIPTS=refuse`, as it is in the hosted pilot. Under `trusted`,

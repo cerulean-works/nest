@@ -1187,6 +1187,26 @@ class RegistryAdmission:
                 {"partition": name},
             ) from None
         ceiling = policy.max_time_seconds
+        build = slurm_time_seconds(ENVIRONMENT_BUILD_TIME)
+        if (
+            ceiling is not None
+            and request.environment_digest is not None
+            and policy.shape.env_build_partition is None
+            and build is not None
+            and build > ceiling
+        ):
+            # A cold cache builds on this partition with the build's own limit.
+            # Configuration refuses such a partition; this only guards a profile
+            # built another way. Refused whether or not the cache is warm, so the
+            # outcome never depends on cache state.
+            raise AdmissionRefusedError(
+                "partition_walltime",
+                f"Partition {name!r}'s maximum {policy.max_time!r} is shorter than the "
+                f"environment build's time limit {ENVIRONMENT_BUILD_TIME!r}, which would run "
+                "there; nothing was submitted",
+                grpc.StatusCode.INVALID_ARGUMENT,
+                {"partition": name, "limit": ceiling, "requested": build},
+            )
         if ceiling is not None:
             seconds = (slurm_time_seconds(time_limit) or None) if time_limit else None
             if seconds is None or seconds > ceiling:

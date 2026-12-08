@@ -268,6 +268,9 @@ DEFAULT_ENVIRONMENT_TIMEOUT = 1800.0
 DEFAULT_POLL_INTERVAL = 5.0
 DEFAULT_PENDING_BLOCKED_TIMEOUT = 120.0
 DEFAULT_PARTITION = "h200_256gpu"
+ENVIRONMENT_BUILD_TIME = "00:10:00"
+"""Time limit of the environment build: `scripts/environment-smoke.sbatch`'s own
+`#SBATCH --time`, which the Controller never overrides."""
 DEFAULT_TIME = "00:05:00"
 LEGACY_PROVIDER_ID = "default"
 """Platform Profile created from the `NEST_SLURM_*` settings."""
@@ -2397,6 +2400,18 @@ def _partition_policy(
                 f"'2-00:00:00', got {max_time[:40]!r}"
             )
             max_time = None
+    build_seconds = slurm_time_seconds(ENVIRONMENT_BUILD_TIME) or 0
+    if (
+        max_time is not None
+        and shape.env_build_partition is None
+        and (slurm_time_seconds(max_time) or 0) < build_seconds
+    ):
+        # A cold-cache call would submit its build here with the build's own limit.
+        reader.fail(
+            f"Partition {name!r}: {prefix}MAX_TIME ({max_time}) is shorter than the "
+            f"environment build's time limit ({ENVIRONMENT_BUILD_TIME}), which runs on the "
+            "call's partition; raise MAX_TIME or set ENV_BUILD_PARTITION"
+        )
     return PartitionPolicy(name, shape, max_time)
 
 

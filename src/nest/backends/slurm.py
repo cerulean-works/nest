@@ -12,6 +12,7 @@ from .. import outcome
 from .. import source as nest_source
 from .._logging import current_request_id, get_logger, operation
 from ..config import DEFAULT_PARTITION, JobShapePolicy, load_log_level
+from ..config import ENVIRONMENT_BUILD_TIME as _ENVIRONMENT_BUILD_TIME
 from ..errors import (
     ExecutionTimeoutError,
     InfrastructureError,
@@ -100,8 +101,8 @@ WORKER_DEFAULT_GPUS = 1
 """GPUs per node `scripts/worker.sbatch` requests when the Controller passes none."""
 WORKER_DEFAULT_CPUS = 1
 """CPUs per task `scripts/worker.sbatch` requests when the Controller passes none."""
-ENVIRONMENT_BUILD_TIME = "00:10:00"
-"""Time limit of the environment build."""
+ENVIRONMENT_BUILD_TIME = _ENVIRONMENT_BUILD_TIME
+"""Time limit of the environment build (`scripts/environment-smoke.sbatch`)."""
 
 PENDING_QUEUED = "queued"
 """Pending reason category: normal queue congestion that clears on its own."""

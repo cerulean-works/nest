@@ -12,8 +12,8 @@
 --
 -- A row hangs off its Project x Platform account link (0013): unlinking the account,
 -- or revoking the Project's Platform grant, removes its partitions. Rows are only
--- added or removed, never changed, and only by an operator (or removed with the
--- link or grant by the platform_admin who removes that, see below); every change is
+-- added or removed, never changed; added only by an operator, removed by an
+-- operator or an active platform_admin (see below); every change is
 -- recorded in the security audit log (slurm_account.partition.*). Nothing here
 -- grants a Platform, an account or an execution authority, and Slurm's own
 -- association and partition limits still decide. Additive: no row exists after the
@@ -36,11 +36,11 @@ CREATE TABLE project_platform_account_partitions (
 );
 
 -- An active platform_admin acting through Nest may remove an account link or a
--- Project's Platform grant (0017). Those deletes cascade here, so the same
--- administrator may delete these rows too. Adding an entitlement, or deleting
--- one directly, still needs an operator unless it is the cascade of such a
--- removal: the administrator check is the same as 0017's, in the writing
--- transaction. Otherwise this is 0017's function unchanged.
+-- Project's Platform grant (0017). Those deletes cascade here, so an active
+-- platform_admin may delete these rows too, by cascade or directly: a delete only
+-- narrows access and is audited. Adding an entitlement still needs an operator
+-- (changing one is forbidden). The administrator check is the same as 0017's, in
+-- the writing transaction. Otherwise this is 0017's function unchanged.
 CREATE OR REPLACE FUNCTION nest_require_operator() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE

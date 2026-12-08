@@ -325,6 +325,27 @@ def test_invalid_partition_settings_fail_at_startup(extra, message):
     assert message in _problems(_two_platforms(**extra))
 
 
+def test_a_max_time_shorter_than_the_environment_build_fails_at_startup():
+    # Review of #198 (P2): a cold-cache build runs on the call's partition with its
+    # own 10-minute limit, so a shorter MAX_TIME would submit an incompatible build.
+    text = _problems(_two_platforms(NEST_PLATFORM_BIG_PARTITION_16GPUS_MAX_TIME="00:05:00"))
+    assert "shorter than the environment build's time limit (00:10:00)" in text
+    # Exactly the build's limit fits, and ENV_BUILD_PARTITION moves the build away.
+    for extra in (
+        {"NEST_PLATFORM_BIG_PARTITION_16GPUS_MAX_TIME": "00:10:00"},
+        {
+            "NEST_PLATFORM_BIG_PARTITION_16GPUS_MAX_TIME": "00:05:00",
+            "NEST_PLATFORM_BIG_ENV_BUILD_PARTITION": "build",
+        },
+    ):
+        policy = (
+            load_controller_config(_two_platforms(**extra))
+            .platforms["big"]
+            .partition_policy("16gpus")
+        )
+        assert policy is not None and policy.max_time is not None
+
+
 def test_a_build_partition_override_lifts_the_build_fit_check():
     # With ENV_BUILD_PARTITION the build never runs on the selected partition.
     config = load_controller_config(
@@ -665,6 +686,44 @@ class RegistryPartitionTests(_PartitionMixin, _LimitsBase):
         self.assertIn("--partition=build", build["flags"])
         self.assertIn("--account=proj", build["flags"])
         self.assertIn("--partition=16gpus", worker["flags"])
+
+    def test_a_partition_too_short_for_the_build_is_refused_with_an_environment(self):
+        # A profile built without the startup check (which refuses it) is still safe.
+        short = (
+            dataclasses.replace(PARTITIONS[0], max_time="00:05:00"),
+            *PARTITIONS[1:],
+        )
+        self.use_partitions(short)
+        self.stub = self.serve(self.limited_admission())
+        error = self.refused(
+            lambda: self.call(partition="16gpus", time="00:02:00", environment=True)
+        )
+        self.assertEqual(error.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertIn("[partition_walltime]", error.details())
+        self.assertIn("environment build", error.details())
+        self.assert_nothing_sent()
+        # Without dependencies there is no build: the short job is admitted.
+        self.assertEqual(self.call(partition="16gpus", time="00:02:00"), 42)
+        [worker] = self.workers()
+        self.assertIn("--time=00:02:00", worker["flags"])
+
+    def test_a_build_partition_lets_a_short_partition_run_a_call_with_dependencies(self):
+        shape = dataclasses.replace(PLATFORM_SHAPE, env_build_partition="build")
+        short = tuple(
+            dataclasses.replace(
+                p,
+                shape=dataclasses.replace(p.shape, env_build_partition="build"),
+                max_time="00:05:00" if p.name == "16gpus" else p.max_time,
+            )
+            for p in PARTITIONS
+        )
+        self.use_partitions(short, shape)
+        self.stub = self.serve(self.limited_admission())
+        self.assertEqual(self.call(partition="16gpus", time="00:02:00", environment=True), 42)
+        build, worker = self.sbatch_calls()
+        self.assertIn("--partition=build", build["flags"])
+        self.assertIn("--partition=16gpus", worker["flags"])
+        self.assertIn("--time=00:02:00", worker["flags"])
 
     def test_a_platform_profile_without_partitions_refuses_them(self):
         # The contrasting Platform: the same entitlement rows, but nothing listed.
