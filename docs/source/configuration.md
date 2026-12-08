@@ -540,13 +540,19 @@ Service principals get no Controller HPC authority unless the operator sets
 The Management Console's **Connect to Project** page (see
 [Manage Projects in the browser](console#connect-to-a-project)) shows copyable setup
 commands built from these settings. Without them it offers no connection profile:
-it explains how to install Nest and sign in, and that the operator has not published
-connection settings. Users can never enter an endpoint there. Each setting needs
-Google sign-in (`NEST_GOOGLE_CLIENT_ID`).
+it explains how to install Nest and sign in, and shows the operator which of these
+settings to set (see [Connect to a Project](console#connect-to-a-project)). Users can
+never enter an endpoint there. Each setting needs Google sign-in
+(`NEST_GOOGLE_CLIENT_ID`).
+
+On **Main** (`https://main.nest.cerulean.works`) set
+`NEST_CONSOLE_CONTROLLER_ADDRESS=grpc.main.nest.cerulean.works:443` and
+`NEST_CONSOLE_CONTROLLER_TLS=true`: the hosted pilot profile never applies there, so
+without them Main's Connect page offers no Project selection or run commands.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `NEST_CONSOLE_CONTROLLER_ADDRESS` | Unset | The Controller's `host:port` as its users reach it privately, such as `nest-controller-release.tail8e5ba1.ts.net:50051` for Release. Shown first. Only a plain `host:port` is accepted, so nothing in it can change the copied shell commands. The hosted public gateway is refused here: offer it with `NEST_CONSOLE_HOSTED_PROFILE`. |
+| `NEST_CONSOLE_CONTROLLER_ADDRESS` | Unset | The Controller's `host:port` as its users reach it, such as `nest-controller-release.tail8e5ba1.ts.net:50051` (Release's Tailnet) or `grpc.main.nest.cerulean.works:443` (Main's public gateway, with `NEST_CONSOLE_CONTROLLER_TLS=true`, labelled *Public gateway*). Shown first. Only a plain `host:port` is accepted, so nothing in it can change the copied shell commands. The hosted public gateway is refused here: offer it with `NEST_CONSOLE_HOSTED_PROFILE`. |
 | `NEST_CONSOLE_CONTROLLER_TLS` | Unset | Required with a non-loopback address: `true` when that address serves TLS, `false` only for an encrypted, access-controlled private network such as an authorized Tailnet. With the hosted sign-in origin, a non-hosted address must be `true`, because the SDK sends the hosted session to it only over TLS (the copied settings then also name it in `NEST_HOSTED_SESSION_ADDRESS`). |
 | `NEST_CONSOLE_HOSTED_PROFILE` | `off` | `pilot` also offers the hosted connection profile (`NEST_PROFILE=hosted`), labelled as a pilot. Offered only on the canonical hosted sign-in origin (`https://nest.cerulean.works`), and only to Users an operator approved with `nest-db pilot approve` (default deny; see [Hosted pilot visibility](origin-migration#hosted-pilot-visibility)). On the earlier origin it is accepted, so an upgrade before the origin move still starts, but not offered; set it only once the operator has approved the [gateway pilot](public-grpc-gateway) and announced it to its cohort. It never changes the SDK's default: the hosted profile becomes the default only with `nest.config.HOSTED_PROFILE_DEFAULT` after H09, and the Console then shows it as needing no setting. |
 | `NEST_CONSOLE_INSTALL_REF` | `main` | The Git ref of the one-time install command the *Connect* panel shows: `main` for a Main deployment, or the release tag, such as `v0.1.0a5`, for a Release deployment. Only `main` or a `vX.Y.Z[aN|bN|rcN]` tag is accepted. |

@@ -152,18 +152,38 @@ run in. Like the SDK's listing, the answer is advice; every call is authorized a
 
 | Profile | Shown when | Settings |
 | --- | --- | --- |
-| Private network (or *Direct (TLS)*) | `NEST_CONSOLE_CONTROLLER_ADDRESS` is set; always first | `NEST_AUTH_URL` (this Nest's origin), `NEST_CONTROLLER_ADDRESS`, `NEST_CONTROLLER_TLS`, and `NEST_HOSTED_SESSION_ADDRESS` where the SDK requires it |
-| Hosted gateway, *Pilot* | `NEST_CONSOLE_HOSTED_PROFILE=pilot` on the hosted sign-in origin | `NEST_PROFILE=hosted` |
+| Private network, *Public gateway* or *Direct (TLS)* | `NEST_CONSOLE_CONTROLLER_ADDRESS` is set; always first. *Public gateway* when it is this deployment's own gateway over TLS, such as Main's `grpc.main.nest.cerulean.works:443` | `NEST_AUTH_URL` (this Nest's origin), `NEST_CONTROLLER_ADDRESS`, `NEST_CONTROLLER_TLS`, and `NEST_HOSTED_SESSION_ADDRESS` where the SDK requires it |
+| Hosted gateway, *Pilot* | `NEST_CONSOLE_HOSTED_PROFILE=pilot` on the hosted sign-in origin (`https://nest.cerulean.works`, Release) only | `NEST_PROFILE=hosted` |
 | Hosted gateway, default | Only after H09 switches `HOSTED_PROFILE_DEFAULT` on | None |
 
 The private profile is listed first, but when the server offers the hosted gateway the
 page starts on it; the user can still choose the private network.
 
-With no setting, the page shows only how to install and sign in, says that the
-operator has not published connection settings, and offers no Project selection or
-run commands, which could not reach the Controller. A deployment whose users should
-get working commands from the page sets `NEST_CONSOLE_CONTROLLER_ADDRESS` and
-`NEST_CONSOLE_CONTROLLER_TLS`. The server builds every command,
+With no profile for the caller, the page shows only how to install and sign in, and
+offers no Project selection or run commands, which could not reach the Controller.
+`GET /api/connect` then says why in `missing_profile`, and the page shows it:
+
+| `reason` | When | The page says |
+| --- | --- | --- |
+| `unpublished` | No `NEST_CONSOLE_CONTROLLER_ADDRESS`, and no hosted pilot here | This Nest doesn't offer its connection settings yet, with a *For the operator* box naming the settings to set |
+| `pilot_elsewhere` | `NEST_CONSOLE_HOSTED_PROFILE=pilot` on a sign-in origin other than Release's, such as Main, where the hosted profile never applies | The same, plus that the pilot setting has no effect on this Nest |
+| `pilot_not_approved` | The hosted pilot is offered here, but the operator has not approved this User | Ask the operator to add you to the pilot (no operator box) |
+
+The *For the operator* box fills in values only for the deployment's own public
+gateway: on Main, `NEST_CONSOLE_CONTROLLER_ADDRESS=grpc.main.nest.cerulean.works:443`
+and `NEST_CONSOLE_CONTROLLER_TLS=true`. Elsewhere, Release included, it names the
+settings with placeholders, so Main is never shown Release's names, nor the reverse.
+
+**Main must set its gateway.** Main signs in at `https://main.nest.cerulean.works`, so
+the hosted pilot profile, which sends only Release's session, is never offered there
+whatever `NEST_CONSOLE_HOSTED_PROFILE` says. Until Main's operator sets
+`NEST_CONSOLE_CONTROLLER_ADDRESS=grpc.main.nest.cerulean.works:443` and
+`NEST_CONSOLE_CONTROLLER_TLS=true` and redeploys, Main's Connect page offers no step 3
+even though the gateway works (P2 first recorded 2026-12-06). The copied settings are
+the ones in [Move the sign-in origin](origin-migration) for Main's public gateway.
+
+A deployment whose users should get working commands from the page sets
+`NEST_CONSOLE_CONTROLLER_ADDRESS` and `NEST_CONSOLE_CONTROLLER_TLS`. The server builds every command,
 quoting each value for a POSIX shell, from settings that were validated at startup
 (a plain `host:port`, nothing else free-form); the browser adds only a Project ID it
 checked is a UUID. No Project name, token, key or password is ever part of a

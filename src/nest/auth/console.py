@@ -53,7 +53,10 @@ from ..config import (
     CONSOLE_PATH,
     HOSTED_AUTH_URL,
     HOSTED_SESSION_ORIGINS,
+    MAIN_AUTH_URL,
+    MAIN_GRPC_ADDRESS,
     ConsoleConnectConfig,
+    hosted_deployment,
     hosted_session_refusal,
 )
 
@@ -70,6 +73,7 @@ __all__ = [
     "console_asset",
     "console_page",
     "install_command",
+    "missing_profile",
 ]
 
 CONSOLE_INDEX_PATHS = (CONSOLE_PATH, CONSOLE_PATH + "/")
@@ -264,19 +268,36 @@ def connection_profiles(
             # A custom address receives the hosted session only when named twice.
             settings.append(("NEST_HOSTED_SESSION_ADDRESS", address))
         private = not connect.controller_tls
+        own = hosted_deployment(origin=origin)
+        gateway = (
+            not private
+            and own is not None
+            and any(_config._same_address(address, known) for known in own.tls_addresses)
+        )
+        if private:
+            label = "Private network"
+            summary = (
+                f"Connect to {address} over your organization's private network "
+                "(for example its Tailnet). The connection is plaintext gRPC that only "
+                "the private network encrypts: use it only from a device on that network."
+            )
+        elif gateway:
+            # This deployment's own public gateway, such as Main's grpc.main name.
+            label = "Public gateway"
+            summary = (
+                f"Connect to {address}, this Nest's public gateway, over verified TLS, "
+                "without a private network."
+            )
+        else:
+            label = "Direct (TLS)"
+            summary = f"Connect to {address} over verified TLS."
         profiles.append(
             {
                 "id": "private",
-                "label": "Private network" if private else "Direct (TLS)",
+                "label": label,
                 "status": "available",
                 "transport": "private-network" if private else "tls",
-                "summary": (
-                    f"Connect to {address} over your organization's private network "
-                    "(for example its Tailnet). The connection is plaintext gRPC that only "
-                    "the private network encrypts: use it only from a device on that network."
-                    if private
-                    else f"Connect to {address} over verified TLS."
-                ),
+                "summary": summary,
                 "settings": [list(pair) for pair in settings],
                 "exports": _exports(settings),
             }
@@ -309,6 +330,46 @@ def connection_profiles(
     return profiles
 
 
+def missing_profile(
+    connect: ConsoleConnectConfig, origin: str, *, pilot_approved: bool = False
+) -> dict[str, object] | None:
+    """
+    Why the caller is offered no connection profile, or `None` when they are offered one.
+
+    `reason` is one of:
+
+    - `pilot_not_approved`: the hosted pilot is offered here, but not to this caller
+      (the operator approves Users with `nest-db pilot`), and nothing else is set.
+    - `pilot_elsewhere`: `NEST_CONSOLE_HOSTED_PROFILE=pilot` is set on a sign-in origin
+      other than [`config.HOSTED_AUTH_URL`], where the hosted profile never applies
+      (its session is Release's), such as Main.
+    - `unpublished`: the operator set no connection profile.
+
+    `operator_settings` are the `NEST_CONSOLE_*` settings that would publish one,
+    each `[name, value]` with `value` `None` where only the operator knows it. A
+    value is filled in only for this deployment's own public gateway, so Main is
+    never told Release's names, nor the reverse.
+    """
+    if connection_profiles(connect, origin, pilot_approved=pilot_approved):
+        return None
+    if connect.hosted_profile == "pilot" and origin == HOSTED_AUTH_URL:
+        return {"reason": "pilot_not_approved", "operator_settings": []}
+    if origin == MAIN_AUTH_URL:
+        settings: list[list[str | None]] = [
+            ["NEST_CONSOLE_CONTROLLER_ADDRESS", MAIN_GRPC_ADDRESS],
+            ["NEST_CONSOLE_CONTROLLER_TLS", "true"],
+        ]
+    else:
+        # Release included: its hosted pilot stays off until H09, so only a private
+        # address the operator chooses can be suggested.
+        settings = [
+            ["NEST_CONSOLE_CONTROLLER_ADDRESS", None],
+            ["NEST_CONSOLE_CONTROLLER_TLS", None],
+        ]
+    reason = "pilot_elsewhere" if connect.hosted_profile == "pilot" else "unpublished"
+    return {"reason": reason, "operator_settings": settings}
+
+
 def connect_payload(
     connect: ConsoleConnectConfig,
     origin: str,
@@ -324,7 +385,8 @@ def connect_payload(
     `auth_export` is the `NEST_AUTH_URL` line that names this Nest for sign-in, or
     `None` on Cerulean-hosted Nest, whose origin the CLI already defaults to.
     `pilot_approved` is the caller's hosted pilot approval (see
-    [`auth.connection_profiles`]).
+    [`auth.connection_profiles`]). `missing_profile` says why no profile is offered
+    (see [`auth.missing_profile`]), or is `None`.
     """
     return {
         "auth_url": origin,
@@ -334,6 +396,7 @@ def connect_payload(
         "install": install_command(connect.install_ref),
         "setup": [{"label": label, "command": command} for label, command in _SETUP_COMMANDS],
         "profiles": connection_profiles(connect, origin, pilot_approved=pilot_approved),
+        "missing_profile": missing_profile(connect, origin, pilot_approved=pilot_approved),
         "eligibility": {
             "evaluated": eligibility is not None,
             "projects": eligibility or [],
