@@ -33,7 +33,7 @@ class _ListBase(_DetachedBase):
     def ids(self, rows) -> list[str]:
         return [row.status.execution_id for row in rows]
 
-    def owner(self, row) -> tuple[str, str, str]:
+    def owned_by(self, row) -> tuple[str, str, str]:
         return (row.owner_kind, row.owner_user_id, row.owner_name)
 
     def slurm_queries(self) -> int:
@@ -69,14 +69,14 @@ class ListingTests(_ListBase):
         self.idle()
         # jobs:run reads runs but not the member list: the owner stays anonymous.
         [row] = self.listing()
-        self.assertEqual(self.owner(row), ("", "", ""))
+        self.assertEqual(self.owned_by(row), ("", "", ""))
         reader = self.token(self.owner, scope="projects:read")
         [row] = self.listing(token=reader)
-        self.assertEqual(self.owner(row), ("user", str(self.member), "member"))
+        self.assertEqual(self.owned_by(row), ("user", str(self.member), "member"))
         # A former member is no longer named, as the member list no longer names them.
         self.projects.remove_member(browser(self.owner), self.project, self.member)
         [row] = self.listing(token=reader)
-        self.assertEqual(self.owner(row), ("user", "", ""))
+        self.assertEqual(self.owned_by(row), ("user", "", ""))
 
     def test_a_listing_reads_the_registry_and_never_asks_slurm(self):
         self.hpc.hold_jobs("RUNNING")
