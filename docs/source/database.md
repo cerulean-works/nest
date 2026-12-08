@@ -464,9 +464,10 @@ revoking a Project's grant removes its account links and default Platform.
 
 **Upgrade.** `nest-db upgrade` adds the `ci_access_requests` table, its triggers
 and its audit trigger. It changes no existing row, creates no service principal,
-trust policy or grant, and needs no downtime: the previous Controller never reads
-the table. The Console's *CI access* pages work once the new Controller runs, and
-requests can be made and approved only while both `NEST_WORKLOAD_OIDC_AUDIENCE`
+trust policy or grant. A Controller that is already running the previous version
+never reads the table, but once 0027 is applied the previous version refuses to
+start again, so deploy the new version right after the upgrade. The Console's
+*CI access* pages work once the new Controller runs, and requests can be made and approved only while both `NEST_WORKLOAD_OIDC_AUDIENCE`
 and `NEST_SERVICE_EXECUTION=enabled` are set. See
 [Approve CI access requests](ci-access-approval).
 
@@ -475,12 +476,92 @@ tables (`service_principals`, `workload_trust_policies`,
 `service_principal_grants`). Approval writes rows there in the same transaction
 that marks the request approved, as `nest-db service-principal` would.
 
-**Rollback.** As for any release, restore the backup taken before the upgrade
-and deploy the older version. If you keep the database and only run an older
-Controller, the table stays and is ignored: principals already approved through
-the Console keep working, because they are ordinary B09 rows, and can be managed
-and revoked with `nest-db service-principal`. To stop them all first, list them
-and revoke each one by the name the query lists:
+**Rollback.** The only supported rollback is to restore the backup taken before
+the upgrade and deploy the older version together with its configuration. Do not
+keep the upgraded database and run only an older Controller: the older Nest
+refuses to start on a database that has `0027_ci_access_requests` applied (`The
+database has migration 0027_ci_access_requests, which this Nest version does not
+have`), and its `nest-db` refuses to upgrade or manage it. Never delete rows from
+`schema_migrations` to get around this.
+
+1. Before the upgrade, take a backup and check that it restores (see
+   [Back up and restore](#back-up-and-restore)).
+2. To roll back, stop the Controller and anything else that writes to the
+   database. Save the output of the *new* version's `nest-db execution list`: it
+   names every attempt still in flight and its Slurm job ID.
+3. Restore that backup and deploy the older image and configuration, but do not
+   start the Controller yet. Run the older `nest-db execution list` on the
+   restored database and compare the two lists by attempt: the `attempt` ID
+   together with its `execution=` and `platform=`. Never match by
+   `slurm_job_id` alone; each Platform's cluster numbers its own jobs, so two
+   Platforms can have jobs with the same ID. The restored records are as of the
+   backup, and the older Controller acts on them when it starts. A saved
+   attempt is untracked after the restore when either:
+   - the restored list does not have it: it was created after the backup, so
+     Nest cannot track or cancel it, and admission limits do not count it; or
+   - the restored list has it, but it may have reached `sbatch` after the
+     backup: the restored line has a different `slurm_job_id` or none, or the
+     saved line has none either (`submitting` or `unknown`). A restored
+     `submitting` attempt may still carry the `armed` fence it had at the
+     backup, and the older Controller would settle it as failed before `sbatch`
+     and release its reservation while the job runs.
+
+   For each untracked attempt:
+   - Work on the cluster of its `platform=`. With a `slurm_job_id`, check with
+     `sacct` there that the job ran under the saved `account=` and that its
+     submit line (`SubmitLine`) passes the worker script the saved `execution=`
+     ID. With no job ID (`slurm_job_id=-`, status `submitting` or `unknown`),
+     `sbatch` may still have run: look for a job with that account and
+     execution ID, as you would to
+     [reconcile an unknown attempt](execution-registry#reconcile-an-unknown-attempt).
+   - Once the evidence matches, cancel the job with `scancel` on that cluster,
+     or let it finish, and tell its owner that Nest will not report its
+     result. Either way, wait until `sacct` on that cluster shows the job in a
+     final state. If the restored line is `unknown`, you can instead record the
+     job you found with the older `nest-db`, as in
+     [reconcile an unknown attempt](execution-registry#reconcile-an-unknown-attempt),
+     and Nest tracks it again:
+
+     ```bash
+     nest-db execution reconcile ATTEMPT_ID --slurm-job-id N \
+       --operator ops --reason "rollback: sacct shows job N for this execution"
+     ```
+
+   Do not start the older Controller until every untracked attempt is
+   reconciled, its job is final in Slurm, or you have confirmed that it has no
+   job. If the evidence for an attempt is unclear (more than one matching job,
+   or Slurm accounting you cannot query), keep the Controller stopped and
+   resolve it first; do not guess.
+
+   For example, with two Platforms whose clusters both have a job 4711:
+
+   ```text
+   saved (new version, before the restore):
+   attempt 41 execution=3f2a… number=1 platform=cluster-a status=running slurm_job_id=4711 account=proj-a …
+   attempt 52 execution=e5c8… number=1 platform=cluster-a status=running slurm_job_id=4790 account=proj-a …
+   attempt 57 execution=9c0d… number=1 platform=cluster-b status=running slurm_job_id=4711 account=proj-b …
+   attempt 58 execution=b71e… number=1 platform=cluster-b status=unknown slurm_job_id=- account=proj-b …
+
+   restored (older version):
+   attempt 41 execution=3f2a… number=1 platform=cluster-a status=running slurm_job_id=4711 account=proj-a …
+   attempt 52 execution=e5c8… number=1 platform=cluster-a status=submitting slurm_job_id=- account=proj-a …
+   ```
+
+   Attempt 41 is unchanged. Attempt 52 is in both lists, but it reached
+   `sbatch` after the backup: check job 4790 on `cluster-a` and cancel or
+   drain it. Attempts 57 and 58 were created after the backup. Job 4711 on
+   `cluster-b` is untracked even though the restored list has a job 4711,
+   because that one is on `cluster-a`. Check and handle job 4711 on
+   `cluster-b` only, and look for attempt 58's job on `cluster-b` under
+   `proj-b`.
+4. Check that `nest-db status` reports a usable schema, then start the
+   Controller and check that it is healthy before you reopen access.
+
+The restore drops every change made after the backup, including CI access
+requests and the service principals approved through the Console. To revoke
+those principals before you restore (for example, so a pipeline stops at once),
+use the *new* version's `nest-db`, while the upgraded database is still running.
+List them, then revoke each one by the name the query lists:
 
 ```sql
 SELECT r.id, r.project_id, r.repository, p.name AS principal

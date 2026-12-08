@@ -17,17 +17,18 @@ concurrency:
 
 jobs:
   test:
-    name: test (${{ matrix.python-version }}, shard ${{ matrix.shard }}/3)
+    name: test (${{ matrix.python-version }}, shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
-    # The suite saturates one 4-vCPU runner at eight workers, so it is split into
-    # disjoint shards that run in parallel (tests/sharding.py); coverage is combined
-    # by the coverage job. Each shard provisions every fixture, because a test of any
-    # kind can land in any shard and the *_REQUIRED flags turn a skip into a failure.
+    timeout-minutes: 20
+    # The suite is split into disjoint shards, balanced by measured duration, that run
+    # in parallel (tests/sharding.py); coverage is combined by the coverage job. Each
+    # shard provisions every fixture, because a test of any kind can land in any shard
+    # and the *_REQUIRED flags turn a skip into a failure.
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.14"]
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     # A real PostgreSQL for the persistence, migration, and restart tests.
     services:
       postgres:
@@ -50,11 +51,13 @@ jobs:
       # Fail, rather than skip, if the real-browser tests cannot run.
       NEST_TEST_BROWSER_REQUIRED: "1"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the latest version of uv and set the python version
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           python-version: ${{ matrix.python-version }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
       - name: Install PostgreSQL 17 client tools for the backup and restore test
         run: |
           sudo apt-get update
@@ -104,22 +107,28 @@ jobs:
             echo "NEST_TEST_PROMTOOL=$RUNNER_TEMP/promtool"
             echo "NEST_TEST_PROMTOOL_REQUIRED=1"
           } >> "$GITHUB_ENV"
+      # The tests launch headless Chromium, which runs the headless shell only.
       - name: Install Chromium for the real-browser tests
-        run: uv run --frozen playwright install --with-deps chromium
-      # Eight pytest-xdist workers: the suite mostly waits on subprocesses, servers and
-      # PostgreSQL, and on the 4-vCPU runner wall time stops improving beyond eight
-      # (see docs/source/developing.md). Each shard leaves its combined coverage data
-      # in its own file for the coverage job.
+        run: uv run --frozen playwright install --with-deps --only-shell chromium
+      # One pytest-xdist worker per vCPU of the 4-vCPU runner: more workers than cores
+      # finish a little sooner but leave timing-sensitive tests short of CPU (#184), so
+      # CI buys its speed with more shards instead (see docs/source/developing.md).
+      # Idle workers take queued tests from busy ones (worksteal), so a shard does not
+      # wait on one worker's backlog of slow tests. Each shard leaves its combined
+      # coverage data and its tests' durations in files of its own for the coverage job.
       - name: Test with python ${{ matrix.python-version }}
         env:
-          NEST_TEST_SHARD: ${{ matrix.shard }}/3
+          NEST_TEST_SHARD: ${{ matrix.shard }}/4
           COVERAGE_FILE: .coverage.shard-${{ matrix.shard }}
-        run: uv run --frozen pytest --cov=src/nest --cov-report= --numprocesses 8 --durations 20
+          NEST_TEST_DURATIONS_OUT: durations-shard-${{ matrix.shard }}.json
+        run: uv run --frozen pytest --cov=src/nest --cov-report= --numprocesses 4 --dist worksteal --durations 20
       - name: Upload the coverage data
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-${{ matrix.python-version }}-shard-${{ matrix.shard }}
-          path: .coverage.shard-${{ matrix.shard }}
+          path: |
+            .coverage.shard-${{ matrix.shard }}
+            durations-shard-${{ matrix.shard }}.json
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 1
@@ -127,12 +136,15 @@ jobs:
   coverage:
     needs: test
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the latest version of uv and set the python version
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           python-version: "3.14"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
       - name: Download the coverage data of every shard
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -142,3 +154,14 @@ jobs:
         run: |
           uv run --frozen coverage combine .coverage.shard-*
           uv run --frozen coverage report
+      # The shards' measured durations, merged, to replace tests/test_durations.json
+      # when the shards drift apart (see docs/source/developing.md).
+      - name: Merge the test durations
+        run: jq --sort-keys --slurp add durations-shard-*.json > test_durations.json
+      - name: Upload the test durations
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-durations
+          path: test_durations.json
+          if-no-files-found: error
+          retention-days: 14
