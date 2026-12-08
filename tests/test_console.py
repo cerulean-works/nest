@@ -1780,7 +1780,9 @@ class ConnectProfileTests(unittest.TestCase):
         self.assertNotIn("main.nest", json.dumps(release))
         # A pilot setting where the hosted profile never applies is called out.
         pilot = ConsoleConnectConfig(hosted_profile="pilot")
-        self.assertEqual(missing_profile(pilot, MAIN_AUTH_URL)["reason"], "pilot_elsewhere")  # type: ignore[index]
+        elsewhere = missing_profile(pilot, MAIN_AUTH_URL)
+        assert elsewhere is not None
+        self.assertEqual(elsewhere["reason"], "pilot_elsewhere")
         # On the hosted origin, an unapproved caller is told so; an approved one gets it.
         self.assertEqual(
             missing_profile(pilot, HOSTED_AUTH_URL),
