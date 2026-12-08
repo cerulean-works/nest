@@ -296,6 +296,7 @@ def test_legacy_settings_list_partitions_too():
     ("extra", "message"),
     [
         ({"NEST_PLATFORM_BIG_PARTITIONS": "8gpus"}, "lists the default partition"),
+        ({"NEST_PLATFORM_BIG_PARTITIONS": "gpu, auto"}, "reserves for automatic placement"),
         ({"NEST_PLATFORM_BIG_PARTITIONS": "a-b, a.b"}, "would both be"),
         ({"NEST_PLATFORM_BIG_PARTITIONS": "gpu, gpu"}, "lists 'gpu' twice"),
         ({"NEST_PLATFORM_BIG_PARTITIONS": "a;b"}, "must list Slurm partition names"),

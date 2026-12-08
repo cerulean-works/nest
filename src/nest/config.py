@@ -2497,6 +2497,17 @@ def _partition_policies(
                 f"'.', '-'; at most 64), got {name[:80]!r}"
             )
             continue
+        if name == AUTO_PARTITION:
+            # The SDK reserves `auto` for automatic placement (partition_auto) and
+            # never sends it as a name, so a listed `auto` could never be selected.
+            # A default partition may still be called `auto`: calls on the default
+            # send no partition at all.
+            reader.fail(
+                f"{prefix}PARTITIONS lists {name!r}, which Nest reserves for automatic "
+                "placement, so calls could never select it; rename it in Slurm or leave it "
+                "out"
+            )
+            continue
         if name == default:
             reader.fail(
                 f"{prefix}PARTITIONS lists the default partition {name!r}, which is always "

@@ -89,7 +89,9 @@ Controller places calls yet: the SDK sends `auto` only to a Controller whose
 `GetCapabilities` lists `partition_auto`, and refuses the call with
 [`errors.UnsupportedFeatureError`] before anything is sent otherwise. A call is
 never run on the default partition instead. `auto` is therefore not usable as the
-name of a real partition.
+name of a real partition: the Controller refuses to start when `<prefix>PARTITIONS`
+lists one. A Platform's default partition may still be called `auto`, since calls
+on the default send no partition.
 
 ## What the Controller checks
 
