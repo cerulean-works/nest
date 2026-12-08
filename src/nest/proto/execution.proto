@@ -51,6 +51,12 @@ service ExecutionService {
     // sends a non-default field that an older Controller would silently drop; a
     // Controller older than this RPC answers UNIMPLEMENTED. Needs a session.
     rpc GetCapabilities(CapabilitiesRequest) returns (Capabilities);
+
+    // Lists the x-nest-project-id Project's executions on this Controller's
+    // Platform, newest first, as the registry records them. Authorized like
+    // GetExecution: a User needs run.read in the Project, and a service principal
+    // sees only the executions it submitted.
+    rpc ListExecutions(ListExecutionsRequest) returns (ListExecutionsResponse);
 }
 
 message CapabilitiesRequest {}
@@ -241,4 +247,42 @@ message CancelExecutionResponse {
     string outcome = 1;
     bool signalled = 2;
     ExecutionStatus execution = 3;
+}
+
+message ListExecutionsRequest {
+    // Only executions in these states (see ExecutionStatus.state); empty lists
+    // every state.
+    repeated string states = 1;
+    // Most executions to return: 0 (unset) means 50; at most 200.
+    int32 limit = 2;
+    // Only executions created after this RFC 3339 time with an offset, such as
+    // "2026-12-08T12:00:00+00:00"; empty (unset) means no bound.
+    string created_after = 3;
+}
+
+// One listed execution.
+message ExecutionSummary {
+    // As GetExecution returns it, from the registry only: evidence is
+    // "recorded" and no exit code is read (exit_code_known is false).
+    ExecutionStatus status = 1;
+    // Where a PREPARING execution is, from the attempt's durable records:
+    // "preparing" (nothing sent to Slurm yet), "environment_build" (the
+    // environment build job was submitted) or "staging" (the environment is
+    // ready; the call is staged and the worker submitted). Empty in every other
+    // state.
+    string stage = 2;
+    // The owning User's ID and display name, or the owning service principal's
+    // ID; the other owner field is empty.
+    string owner_user_id = 3;
+    string owner_name = 4;
+    string owner_service_principal_id = 5;
+    // "execution" or "batch".
+    string kind = 6;
+    // GPUs per node and nodes as requested; nodes is 0 for a single-process call.
+    int32 gpu = 7;
+    int32 nodes = 8;
+}
+
+message ListExecutionsResponse {
+    repeated ExecutionSummary executions = 1;
 }

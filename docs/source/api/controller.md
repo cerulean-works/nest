@@ -27,6 +27,7 @@ are set, bounded and guarded as described in
 | `ListEligibleProjects` | Empty | `projects` (repeated `id`, `name`, `role`), `projects_required` (bool) |
 | `GetExecution` | `execution_id` or `idempotency_key` | `ExecutionStatus`, including `exit_code_known`, `exit_code`, `exit_signal` (fields 15 to 17) and `outcome` (18) |
 | `GetExecutionLog` | `execution_id`, optional `offset` (int64), `limit` (int64, 0 for 64 KiB, at most 1 MiB) | `exists`, `data` (bytes), `offset`, `next_offset`, `size`, `slurm_job_id`, `state`, `terminal` |
+| `ListExecutions` | `states` (repeated string), `limit` (int32, 0 for 50, at most 200), `created_after` (RFC 3339 string), in the `x-nest-project-id` Project | `executions` (repeated `ExecutionSummary`: `status` (`ExecutionStatus`), `stage`, `owner_user_id`, `owner_name`, `owner_service_principal_id`, `kind`, `gpu`, `nodes`) |
 
 `environment` contains `pyproject_toml` and `uv_lock` bytes. When supplied, both
 must be nonempty. `gpu` and `cpu` must not be negative; `0` omits the Slurm flag.
@@ -72,6 +73,20 @@ with `user_session_required` or `other_platform`, and an out-of-range `limit` or
 negative `offset` with `INVALID_ARGUMENT`. See
 [Exit codes and logs](../detached-executions#exit-codes-and-logs).
 
+`ListExecutions` lists a Project's executions whose latest attempt is on this
+Controller's Platform, newest first, for dashboards and scripts. It reads the
+registry only: each `status` has `evidence` `recorded` and no exit code, and nothing
+is asked of Slurm (the recovery sweep keeps live attempts current). A `PREPARING`
+execution also has a `stage`: `preparing` (nothing sent to Slurm yet),
+`environment_build` (its environment build job was submitted), `staging` (the
+environment is ready; the call is staged and the worker submitted) or, for a batch
+job, `submitting`. A User needs `run.read` in the Project, the same check as
+`GetExecution` for each row, so any member, a viewer included, sees every member's
+executions; a service principal sees only its own. An execution whose admission
+was refused, and so has no attempt, is not listed. An unknown state, a `limit`
+outside 0 to 200 or a `created_after` without a UTC offset is `INVALID_ARGUMENT`.
+See [List executions](../detached-executions#list-executions).
+
 `ListEligibleProjects` answers which of the caller's Projects this Controller would
 accept a submission from now (role, Provider approval and the served Platform's
 grant), for the SDK's [Project selection](../project-selection). It only reads,
@@ -83,7 +98,7 @@ again. Without session authentication it answers `projects_required: false`.
 | Key | Value |
 | --- | --- |
 | `authorization` | `Bearer <access token>` of a Nest CLI session. Required with `NEST_CONTROLLER_AUTH=session`. |
-| `x-nest-project-id` | The Project a submission (`Execute`, `ExecuteDistributed`, `SubmitExecution`, `SubmitDistributed`, `SubmitJob`) runs in. Required with session authentication. The SDK sends `NEST_PROJECT_ID`, or the Project it [selected](../project-selection). |
+| `x-nest-project-id` | The Project a submission (`Execute`, `ExecuteDistributed`, `SubmitExecution`, `SubmitDistributed`, `SubmitJob`) runs in, or `ListExecutions` lists. Required with session authentication. The SDK sends `NEST_PROJECT_ID`, or the Project it [selected](../project-selection). |
 | `x-forwarded-for` | Read only from a peer in `NEST_GRPC_TRUSTED_PROXIES` (the public gateway), for rate limits, logs and the `client_address` of audit records. |
 | `x-nest-request-id` | Optional 32-character hex correlation ID, used in logs and audit records. |
 | `x-nest-platform` | Optional HPC Platform slug or ID for a registry-backed submission. It must be eligible for the Project; it is refused, never replaced. |

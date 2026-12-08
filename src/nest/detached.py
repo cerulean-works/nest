@@ -25,18 +25,28 @@ state a client sees, from the per-attempt evidence only:
 
 A state is never inferred from missing evidence: a scheduler that cannot be asked
 leaves the recorded state, reported with `evidence` `unavailable`.
+
+`ListExecutions` adds, for a `PREPARING` execution, the stage its attempt's
+durable records show ([`detached.preparation_stage`]); nothing else is guessed:
+
+| `submitting` attempt | Stage |
+| --- | --- |
+| no `sbatch` fence passed | `preparing` |
+| a call's fence passed, no worker protocol pinned | `environment_build` |
+| a call's worker protocol pinned | `staging` |
+| a batch job's fence passed | `submitting` |
 """
 
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent import futures
 from datetime import datetime
 
 from ._logging import get_logger
 from .admission import REMOTE_APPLICATION_ERROR
-from .db.executions import FINAL_ATTEMPT_STATUSES, Attempt, Execution
+from .db.executions import FINAL_ATTEMPT_STATUSES, Attempt, Execution, ListedExecution
 from .outcome import RAISED, RETURNED, WORKER_PROTOCOL
 from .proto import execution_pb2
 
@@ -45,9 +55,13 @@ logger = get_logger("nest.detached")
 __all__ = [
     "ACKNOWLEDGEMENTS",
     "EVIDENCE",
+    "STAGES",
     "STATES",
     "DetachedRunner",
+    "attempt_statuses",
     "execution_status",
+    "execution_summary",
+    "preparation_stage",
     "remote_outcome",
 ]
 
@@ -71,6 +85,65 @@ _STATE_OF_ATTEMPT = {
     "cancelled": "CANCELLED",
     "unknown": "UNKNOWN",
 }
+
+
+STAGES = ("preparing", "environment_build", "staging", "submitting")
+"""Where a `PREPARING` execution is (see [`detached.preparation_stage`])."""
+
+
+def attempt_statuses(states: Iterable[str]) -> list[str]:
+    """
+    The attempt statuses an execution's latest attempt has when a client sees it
+    in one of `states`, for filtering a listing in the registry.
+
+    Raises:
+        `ValueError`: If a state is not one of [`detached.STATES`].
+    """
+    wanted = set(states)
+    unknown = wanted - set(STATES)
+    if unknown:
+        raise ValueError(f"Unknown execution states: {', '.join(sorted(unknown))}")
+    return [status for status, state in _STATE_OF_ATTEMPT.items() if state in wanted]
+
+
+def preparation_stage(kind: str, attempt: Attempt) -> str:
+    """
+    Where a `submitting` attempt is, from its durable records only; `""` for an
+    attempt in any other status. The worker protocol is pinned once the
+    environment is ready and before the call is staged, and the `sbatch` fence is
+    passed before the environment build's `sbatch` (only when a build runs) and
+    before the job's own.
+
+    Args:
+        kind (`str`): The execution's kind, `execution` or `batch`.
+        attempt ([`db.executions.Attempt`]): Its latest attempt.
+    """
+    if attempt.status != "submitting":
+        return ""
+    if kind == "execution" and attempt.worker_protocol is not None:
+        return "staging"
+    if attempt.sbatch_started_at is None:
+        return "preparing"
+    return "environment_build" if kind == "execution" else "submitting"
+
+
+def execution_summary(listed: ListedExecution) -> execution_pb2.ExecutionSummary:
+    """
+    One `ListExecutions` row: the recorded state (no Slurm query and no exit
+    code), its stage, owner, kind and requested shape.
+    """
+    execution, attempt = listed.execution, listed.attempt
+    options = execution.requested_options
+    return execution_pb2.ExecutionSummary(
+        status=execution_status(execution, attempt, "recorded"),
+        stage=preparation_stage(execution.kind, attempt),
+        owner_user_id=str(execution.owner_user_id or ""),
+        owner_name=listed.owner_name or "",
+        owner_service_principal_id=str(execution.owner_service_principal_id or ""),
+        kind=execution.kind,
+        gpu=options.get("gpu", 0),
+        nodes=options.get("nodes", 0),
+    )
 
 
 def _timestamp(value: datetime | None) -> str:

@@ -217,3 +217,39 @@ class CancelExecutionResponse(_message.Message):
     signalled: bool
     execution: ExecutionStatus
     def __init__(self, outcome: _Optional[str] = ..., signalled: _Optional[bool] = ..., execution: _Optional[_Union[ExecutionStatus, _Mapping]] = ...) -> None: ...
+
+class ListExecutionsRequest(_message.Message):
+    __slots__ = ("states", "limit", "created_after")
+    STATES_FIELD_NUMBER: _ClassVar[int]
+    LIMIT_FIELD_NUMBER: _ClassVar[int]
+    CREATED_AFTER_FIELD_NUMBER: _ClassVar[int]
+    states: _containers.RepeatedScalarFieldContainer[str]
+    limit: int
+    created_after: str
+    def __init__(self, states: _Optional[_Iterable[str]] = ..., limit: _Optional[int] = ..., created_after: _Optional[str] = ...) -> None: ...
+
+class ExecutionSummary(_message.Message):
+    __slots__ = ("status", "stage", "owner_user_id", "owner_name", "owner_service_principal_id", "kind", "gpu", "nodes")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    STAGE_FIELD_NUMBER: _ClassVar[int]
+    OWNER_USER_ID_FIELD_NUMBER: _ClassVar[int]
+    OWNER_NAME_FIELD_NUMBER: _ClassVar[int]
+    OWNER_SERVICE_PRINCIPAL_ID_FIELD_NUMBER: _ClassVar[int]
+    KIND_FIELD_NUMBER: _ClassVar[int]
+    GPU_FIELD_NUMBER: _ClassVar[int]
+    NODES_FIELD_NUMBER: _ClassVar[int]
+    status: ExecutionStatus
+    stage: str
+    owner_user_id: str
+    owner_name: str
+    owner_service_principal_id: str
+    kind: str
+    gpu: int
+    nodes: int
+    def __init__(self, status: _Optional[_Union[ExecutionStatus, _Mapping]] = ..., stage: _Optional[str] = ..., owner_user_id: _Optional[str] = ..., owner_name: _Optional[str] = ..., owner_service_principal_id: _Optional[str] = ..., kind: _Optional[str] = ..., gpu: _Optional[int] = ..., nodes: _Optional[int] = ...) -> None: ...
+
+class ListExecutionsResponse(_message.Message):
+    __slots__ = ("executions",)
+    EXECUTIONS_FIELD_NUMBER: _ClassVar[int]
+    executions: _containers.RepeatedCompositeFieldContainer[ExecutionSummary]
+    def __init__(self, executions: _Optional[_Iterable[_Union[ExecutionSummary, _Mapping]]] = ...) -> None: ...

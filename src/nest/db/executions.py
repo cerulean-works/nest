@@ -44,7 +44,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Literal, LiteralString
@@ -865,6 +865,23 @@ class Attempt:
     def no_sbatch_issued(self) -> bool:
         """Whether the durable fence proves no `sbatch` was issued for the attempt."""
         return self.sbatch_fence == "armed"
+
+
+@dataclass(frozen=True)
+class ListedExecution:
+    """
+    One row of [`db.ExecutionRegistry.list_latest`].
+
+    Attributes:
+        execution ([`db.executions.Execution`]): The execution.
+        attempt ([`db.executions.Attempt`]): Its latest attempt.
+        owner_name (`str | None`): The owning User's display name; `None` when a
+            service principal owns it or the User has none.
+    """
+
+    execution: Execution
+    attempt: Attempt
+    owner_name: str | None
 
 
 @dataclass(frozen=True)
@@ -2243,6 +2260,68 @@ class ExecutionRegistry:
                 (project, limit),
             ).fetchall()
         return [_execution(row) for row in rows]
+
+    def list_latest(
+        self,
+        project_id: UUID | str,
+        *,
+        platform_id: UUID | str,
+        limit: int,
+        statuses: Collection[str] = (),
+        created_after: datetime | None = None,
+        owner_service_principal_id: UUID | str | None = None,
+    ) -> list[ListedExecution]:
+        """
+        A Project's executions whose latest attempt is on `platform_id`, newest
+        first, each with that attempt and its owner's display name.
+
+        An execution registered without any attempt (its admission was refused) is
+        not listed: nothing was reserved or prepared for it.
+
+        Args:
+            limit (`int`): Most executions to return.
+            statuses (`Collection[str]`, *optional*): Only those whose latest attempt
+                has one of these [`db.executions.ATTEMPT_STATUSES`]; empty lists all.
+            created_after (`datetime`, *optional*): Only those created after it.
+            owner_service_principal_id (`UUID`, *optional*): Only those this service
+                principal owns.
+        """
+        params = {
+            "project": as_uuid(project_id, "project_id"),
+            "platform": as_uuid(platform_id, "platform_id"),
+            "statuses": list(statuses) or None,
+            "after": created_after,
+            "service": (
+                as_uuid(owner_service_principal_id, "owner_service_principal_id")
+                if owner_service_principal_id is not None
+                else None
+            ),
+            "limit": limit,
+        }
+        with transaction(self.database, None, "list executions") as cursor:
+            rows = cursor.execute(
+                f"SELECT {_EXECUTION_COLUMNS}, latest_attempt_id, "
+                "(SELECT display_name FROM users WHERE id = owner_user_id) AS owner_name "
+                "FROM executions JOIN LATERAL ("
+                "SELECT id AS latest_attempt_id, status AS latest_status, "
+                "platform_id AS latest_platform_id FROM execution_attempts "
+                "WHERE execution_id = executions.execution_id "
+                "ORDER BY attempt_number DESC LIMIT 1"
+                ") latest ON true "
+                "WHERE project_id = %(project)s AND latest_platform_id = %(platform)s "
+                "AND (%(statuses)s::text[] IS NULL OR latest_status = ANY(%(statuses)s)) "
+                "AND (%(after)s::timestamptz IS NULL OR created_at > %(after)s) "
+                "AND (%(service)s::uuid IS NULL OR "
+                "(to_jsonb(executions) ->> 'owner_service_principal_id')::uuid = %(service)s) "
+                "ORDER BY created_at DESC, execution_id LIMIT %(limit)s",
+                params,
+            ).fetchall()
+            return [
+                ListedExecution(
+                    _execution(row), self._load(cursor, row["latest_attempt_id"]), row["owner_name"]
+                )
+                for row in rows
+            ]
 
     def find_by_slurm_job(
         self, platform_id: UUID | str, slurm_job_id: int, *, project_id: UUID | str

@@ -1,0 +1,225 @@
+"""Listing a Project's executions with their stage (`ListExecutions`).
+
+Served like `test_detached.py`: the real gRPC `ExecutionService` with session
+authentication, `RegistryAdmission` and a `DetachedRunner`, against a real
+PostgreSQL and the `FakeHpc` login node. A listing reads the registry only, so the
+tests check that it asks Slurm nothing, lists exactly what `GetExecution` lets the
+caller read, and reports a stage only from the attempt's durable records.
+"""
+
+import uuid
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+
+import grpc
+from test_detached import _DetachedBase
+from test_registry_admission import browser
+from test_service_execution import OPS, _ServiceBase
+
+from nest.admission import RegistryAdmission
+from nest.backends.slurm import SlurmBackend
+from nest.detached import attempt_statuses, preparation_stage
+from nest.proto import execution_pb2
+
+
+class _ListBase(_DetachedBase):
+    def listing(self, token=None, project=None, **fields):
+        return self.stub.ListExecutions(
+            execution_pb2.ListExecutionsRequest(**fields),
+            timeout=30,
+            metadata=self.metadata(token, project),
+        ).executions
+
+    def ids(self, rows) -> list[str]:
+        return [row.status.execution_id for row in rows]
+
+    def slurm_queries(self) -> int:
+        return len(self.hpc.calls("squeue")) + len(self.hpc.calls("sacct"))
+
+
+class ListingTests(_ListBase):
+    def test_every_member_lists_the_projects_executions_newest_first(self):
+        self.hpc.hold_jobs("RUNNING")
+        first = self.submit_detached()
+        self.idle()
+        second = self.submit_detached(token=self.token(self.owner))
+        self.idle()
+        viewer = self.identities.create_user(display_name="viewer").id
+        self.projects.add_member(browser(self.owner), self.project, viewer, "viewer")
+        for token in (self.token_member, self.token(viewer, scope="projects:read")):
+            rows = self.listing(token=token)
+            self.assertEqual(self.ids(rows), [second.execution_id, first.execution_id])
+        newest, oldest = self.listing()
+        self.assertEqual((newest.owner_user_id, newest.owner_name), (str(self.owner), "owner"))
+        self.assertEqual(
+            (oldest.owner_user_id, oldest.owner_name, oldest.owner_service_principal_id),
+            (str(self.member), "member", ""),
+        )
+        self.assertEqual(
+            (oldest.kind, oldest.gpu, oldest.nodes, oldest.stage), ("execution", 0, 0, "")
+        )
+        self.assertEqual(oldest.status.platform, "nano")
+        self.assertNotEqual(oldest.status.slurm_job_id, 0)
+
+    def test_a_listing_reads_the_registry_and_never_asks_slurm(self):
+        self.hpc.hold_jobs("RUNNING")
+        status = self.submit_detached()
+        self.idle()
+        asked = self.slurm_queries()
+        [row] = self.listing()
+        # Recorded at sbatch; only a status read asks Slurm and records RUNNING.
+        self.assertEqual((row.status.state, row.status.evidence), ("QUEUED", "recorded"))
+        self.assertFalse(row.status.exit_code_known)
+        self.assertEqual(self.slurm_queries(), asked)
+        self.assertEqual(self.get(status.execution_id).state, "RUNNING")
+        [row] = self.listing()
+        self.assertEqual(row.status.state, "RUNNING")
+
+    def test_outsiders_never_see_the_project(self):
+        self.submit_detached()
+        self.idle()
+        refused = self.refused(lambda: self.listing(token=self.token_outsider))
+        self.assertEqual(refused.code(), grpc.StatusCode.NOT_FOUND)
+        # Their own Project lists nothing of it.
+        self.assertEqual(list(self.listing(token=self.token_outsider, project=self.other)), [])
+        unknown = self.refused(lambda: self.listing(project=uuid.uuid4()))
+        self.assertEqual(unknown.code(), grpc.StatusCode.NOT_FOUND)
+
+    def test_states_limit_and_created_after_filter_the_list(self):
+        self.hpc.hold_jobs("RUNNING")
+        older = self.submit_detached()
+        self.idle()
+        self.get(older.execution_id)  # Records RUNNING.
+        between = datetime.now(UTC)
+        newer = self.submit_detached()
+        self.idle()
+        self.assertEqual(self.ids(self.listing(states=["RUNNING"])), [older.execution_id])
+        self.assertEqual(
+            self.ids(self.listing(states=["QUEUED", "RUNNING"])), self.ids(self.listing())
+        )
+        self.assertEqual(list(self.listing(states=["SUCCEEDED"])), [])
+        self.assertEqual(self.ids(self.listing(limit=1)), [newer.execution_id])
+        later = self.listing(created_after=between.isoformat())
+        self.assertEqual(self.ids(later), [newer.execution_id])
+        future = (between + timedelta(days=1)).isoformat()
+        self.assertEqual(list(self.listing(created_after=future)), [])
+
+    def test_invalid_requests_are_refused(self):
+        cases = {
+            "unknown state": {"states": ["DONE"]},
+            "limit too large": {"limit": 201},
+            "negative limit": {"limit": -1},
+            "not a time": {"created_after": "yesterday"},
+            "no offset": {"created_after": "2026-12-08T12:00:00"},
+        }
+        for name, fields in cases.items():
+            with self.subTest(name):
+                refused = self.refused(lambda fields=fields: self.listing(**fields))
+                self.assertEqual(refused.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        no_project = self.refused(
+            lambda: self.stub.ListExecutions(
+                execution_pb2.ListExecutionsRequest(),
+                timeout=30,
+                metadata=[("authorization", f"Bearer {self.token_member}")],
+            )
+        )
+        self.assertEqual(no_project.code(), grpc.StatusCode.INVALID_ARGUMENT)
+
+    def test_unadmitted_and_other_platform_executions_are_not_listed(self):
+        # Registered, but admission never recorded an attempt: nothing was reserved.
+        self.registry.register(self.project, self.member, "execution", {"gpu": 0, "cpu": 0})
+        self.assertEqual(list(self.listing()), [])
+        self.submit_detached()
+        self.idle()
+        self.assertEqual(len(self.listing()), 1)
+        elsewhere = self.registry.list_latest(self.project, platform_id=uuid.uuid4(), limit=10)
+        self.assertEqual(elsewhere, [])
+
+
+class StageTests(_ListBase):
+    def test_the_stage_follows_the_attempts_durable_records(self):
+        status = self.submit_detached()
+        self.idle()
+        [attempt] = self.registry.attempts(status.execution_id, project_id=self.project)
+        now = datetime.now(UTC)
+        cases = {
+            ("execution", "submitting", None, None): "preparing",
+            ("execution", "submitting", None, now): "environment_build",
+            ("execution", "submitting", 4, now): "staging",
+            ("execution", "submitting", 4, None): "staging",
+            ("batch", "submitting", None, None): "preparing",
+            ("batch", "submitting", None, now): "submitting",
+            ("execution", "submitted", 4, now): "",
+            ("execution", "running", 4, now): "",
+            ("execution", "unknown", None, now): "",
+            ("execution", "failed", None, None): "",
+        }
+        for (kind, state, protocol, fenced), expected in cases.items():
+            with self.subTest(kind=kind, state=state, protocol=protocol, fenced=fenced):
+                seen = replace(
+                    attempt, status=state, worker_protocol=protocol, sbatch_started_at=fenced
+                )
+                self.assertEqual(preparation_stage(kind, seen), expected)
+
+    def test_a_preparing_execution_is_listed_with_its_stage(self):
+        pinned = self.gate(RegistryAdmission, "pin_worker_protocol")
+        submitted = self.gate(SlurmBackend, "submit")
+        status = self.submit_detached()
+        self.assertTrue(pinned.reached.wait(30))
+        [row] = self.listing()
+        self.assertEqual((row.status.state, row.stage), ("PREPARING", "preparing"))
+        pinned.release.set()
+        self.assertTrue(submitted.reached.wait(30))
+        [row] = self.listing()
+        self.assertEqual((row.status.state, row.stage), ("PREPARING", "staging"))
+        submitted.release.set()
+        self.idle()
+        [row] = self.listing()
+        self.assertEqual(row.status.execution_id, status.execution_id)
+        self.assertEqual(row.stage, "")
+        self.assertEqual(self.ids(self.listing(states=["PREPARING"])), [])
+
+    def test_states_map_to_attempt_statuses(self):
+        self.assertEqual(attempt_statuses(["PREPARING"]), ["submitting"])
+        self.assertEqual(attempt_statuses(["QUEUED", "RUNNING"]), ["submitted", "running"])
+        self.assertEqual(attempt_statuses([]), [])
+        with self.assertRaises(ValueError):
+            attempt_statuses(["queued"])
+
+
+class ServiceListingTests(_ServiceBase):
+    def listing(self, token=None, project=None):
+        return self.stub.ListExecutions(
+            execution_pb2.ListExecutionsRequest(),
+            timeout=30,
+            metadata=self.metadata(token, project),
+        ).executions
+
+    def test_a_service_principal_lists_only_what_it_submitted(self):
+        own = self.submit_ci()
+        self.idle()
+        members = self.submit_detached()
+        self.idle()
+        [row] = self.listing(token=self.svc)
+        self.assertEqual(row.status.execution_id, own.execution_id)
+        self.assertEqual(
+            (row.owner_service_principal_id, row.owner_user_id, row.owner_name),
+            (str(self.principal.id), "", ""),
+        )
+        # A member sees both.
+        listed = {r.status.execution_id for r in self.listing()}
+        self.assertEqual(listed, {own.execution_id, members.execution_id})
+
+    def test_without_run_read_the_project_is_not_found(self):
+        self.submit_ci()
+        self.idle()
+        refused = self.refused(lambda: self.listing(token=self.svc, project=self.other))
+        self.assertEqual(refused.code(), grpc.StatusCode.NOT_FOUND)
+        self.principals.revoke_grant(self.grant.id, **OPS)
+        self.principals.grant(
+            self.principal.id, self.project, ["run.submit"], platform_id=self.platform_id, **OPS
+        )
+        refused = self.refused(lambda: self.listing(token=self.svc))
+        self.assertEqual(refused.code(), grpc.StatusCode.NOT_FOUND)
+        refusals = [(r["outcome"], r["reason"]) for r in self.audit_rows("run.read")]
+        self.assertEqual(refusals, [("denied", "capability")] * 2)

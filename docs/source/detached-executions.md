@@ -284,6 +284,31 @@ A CI service identity uses the same commands once its service principal is
 granted `run.read` in the Project; until then, service tokens are refused on every
 execution RPC.
 
+## List executions
+
+`ListExecutions` lists a Project's executions on the Controller's Platform, newest
+first, for a dashboard or a script that watches several at once. It takes the
+Project from `x-nest-project-id`, like a submission, and optionally `states` (such as
+`PREPARING`, `QUEUED` and `RUNNING` for what is live), `limit` (50 unless set, at
+most 200) and `created_after` (an RFC 3339 time with an offset). Each row holds the
+`ExecutionStatus` that `GetExecution` returns, as recorded (no exit code), and the
+owner's ID and display name, the kind and the requested GPUs and nodes.
+
+A `PREPARING` row also tells where the preparation is, from what the Controller has
+durably recorded for the attempt; nothing is guessed:
+
+| Stage | Meaning |
+| --- | --- |
+| `preparing` | Accepted; nothing has been sent to Slurm yet. |
+| `environment_build` | The environment build job was submitted. |
+| `staging` | The environment is ready; the call is being staged and the worker submitted. |
+| `submitting` | A batch job's `sbatch` is in progress. |
+
+Any member of the Project, a viewer included, may list it and sees every member's
+executions, as each could be read with `GetExecution`. A service principal with
+`run.read` sees only the executions it submitted. See
+[`ListExecutions`](api/controller#rpc-messages) for the fields and errors.
+
 ## Cancelling
 
 ```python

@@ -3,7 +3,7 @@ import re
 import signal
 import time
 from concurrent import futures
-from datetime import timedelta
+from datetime import datetime, timedelta
 from functools import wraps
 from typing import NoReturn
 from uuid import UUID
@@ -87,7 +87,7 @@ from .db import (
     verify,
 )
 from .db.executions import request_digest
-from .detached import DetachedRunner, execution_status
+from .detached import DetachedRunner, attempt_statuses, execution_status, execution_summary
 from .errors import (
     ERROR_KIND_METADATA,
     EXECUTION_AUTHORITY_METADATA,
@@ -258,6 +258,12 @@ class ClientGoneError(InfrastructureError):
     kind = "client_gone"
     status = grpc.StatusCode.CANCELLED
 
+
+LIST_EXECUTIONS_LIMIT = 50
+"""Executions `ListExecutions` returns when the request sets no `limit`."""
+
+MAX_LIST_EXECUTIONS_LIMIT = 200
+"""Most executions one `ListExecutions` call returns."""
 
 DETACHED_PREPARATIONS = 8
 """Detached executions one Controller stages and submits at once (C03); a further
@@ -446,7 +452,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 f"Service principals cannot call {rpc} on this Controller: only "
                 "registry-backed Execute, SubmitExecution, GetExecution, GetExecutionResult, "
                 "GetExecutionLog, "
-                "CancelExecution, ListEligibleProjects and GetCapabilities are available "
+                "CancelExecution, ListEligibleProjects, ListExecutions and GetCapabilities "
+                "are available "
                 "to CI workloads, "
                 "and only where the operator enabled service execution "
                 f"[{HPC_AUTHORITY_REASON}]",
@@ -2332,6 +2339,81 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             outcome=outcome,
             signalled=signalled,
             execution=execution_status(result.execution, result.attempt, evidence),
+        )
+
+    @_logged_rpc
+    def ListExecutions(self, request, context):
+        """
+        Lists the `x-nest-project-id` Project's executions whose latest attempt is
+        on this Controller's Platform, newest first, for dashboards.
+
+        Each row is read from the registry only (`evidence` `recorded`, no exit
+        code): nothing is asked of Slurm, and the recovery sweep keeps live
+        attempts current. A `PREPARING` row also names its stage (see
+        [`detached.preparation_stage`]). A User needs `run.read` in the Project,
+        exactly as to read each row with `GetExecution`; a service principal needs
+        its `run.read` grant and sees only the executions it submitted. An
+        execution registered without an attempt (admission refused it) is never
+        listed.
+
+        `states` filters by state, `limit` (0 for 50, at most 200) bounds the
+        answer and `created_after` (RFC 3339 with an offset) skips older
+        executions; any other value is `INVALID_ARGUMENT`.
+        """
+        principal = self._authenticate(context, "ListExecutions")
+        admission = self._require_registry(context, "ListExecutions")
+        access = self.access
+        assert access is not None and principal is not None
+        limit = request.limit or LIST_EXECUTIONS_LIMIT
+        if not 1 <= limit <= MAX_LIST_EXECUTIONS_LIMIT:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"limit must be between 1 and {MAX_LIST_EXECUTIONS_LIMIT}, or 0 for "
+                f"{LIST_EXECUTIONS_LIMIT}",
+            )
+        try:
+            statuses = attempt_statuses(request.states)
+            created_after = (
+                datetime.fromisoformat(request.created_after) if request.created_after else None
+            )
+        except ValueError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+            raise AssertionError("context.abort raises") from None
+        if created_after is not None and created_after.tzinfo is None:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "created_after must carry a UTC offset")
+        try:
+            project_id = access.project_of(context.invocation_metadata())
+        except ProjectRequiredError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+            raise AssertionError("context.abort raises") from None
+        service = principal if isinstance(principal, ServiceCaller) else None
+        try:
+            if service is not None:
+                self._guarded(context, lambda: access.authorize_service_list(service, project_id))
+            else:
+                user = principal
+                assert isinstance(user, Principal)
+                self._guarded(context, lambda: access.authorize_list(user, project_id))
+        except (AccessDeniedError, ServiceDeniedError) as exc:
+            _abort_denied(context, exc, "Project")
+        assert access.platform_id is not None
+        platform_id = access.platform_id
+        listed = self._guarded(
+            context,
+            lambda: admission.registry.list_latest(
+                project_id,
+                platform_id=platform_id,
+                limit=limit,
+                statuses=statuses,
+                created_after=created_after,
+                owner_service_principal_id=(
+                    service.service_principal_id if service is not None else None
+                ),
+            ),
+        )
+        logger.info("Executions listed project_id=%s count=%s", project_id, len(listed))
+        return execution_pb2.ListExecutionsResponse(
+            executions=[execution_summary(row) for row in listed]
         )
 
 
