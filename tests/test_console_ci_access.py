@@ -1,0 +1,443 @@
+"""The Console's *CI access* routes and pages (G02e), over HTTP and in Chromium.
+
+A Project's Owners and Admins request CI access for a GitHub repository; only a
+platform administrator approves, rejects or revokes it; approval yields a
+workflow with this deployment's values and never a token; revocation applies to
+the next request; and the routes keep the listener's same-origin, cookie and
+role rules, with no Project ID from the client as authority. The browser tests
+are skipped without Playwright unless `NEST_TEST_BROWSER_REQUIRED=1`, like
+`test_console`; all need PostgreSQL.
+"""
+
+import hashlib
+import json
+import secrets
+from datetime import UTC, datetime, timedelta
+
+from test_authz import browser
+from test_ci_access import AUDIENCE, FakeLookup, body
+from test_console import EVIL, OPS, _BrowserBase, _ConsoleBase
+
+from nest.authz.ci_access import CIAccessService, CIAccessSettings
+from nest.db import PlatformStore, ServicePrincipalStore
+
+
+class _CIBase(_ConsoleBase):
+    """The listener's CI access service, with GitHub's answers faked and Nano registered."""
+
+    enabled = True
+
+    def setUp(self):
+        super().setUp()
+        self.platforms = PlatformStore(self.db)
+        self.nano = self.platforms.create_platform("nano", "Nano", **OPS)
+        self.lookup = FakeLookup()
+        self.principals = ServicePrincipalStore(self.db)
+        self.ci = CIAccessService(
+            self.db,
+            self.service,
+            settings=CIAccessSettings(AUDIENCE if self.enabled else None, self.enabled),
+            lookup=self.lookup,
+        )
+        assert self.http.server is not None
+        self.http.server.ci_access = self.ci
+
+
+def exchange(principals: ServicePrincipalStore, principal_id) -> bytes:
+    """A service session for an approved principal, as the token exchange issues it."""
+    policy = principals.policies(principal_id)[0]
+    token_hash = hashlib.sha256(secrets.token_bytes(16)).digest()
+    principals.exchange(
+        principal_id,
+        policy.id,
+        issuer="https://token.actions.githubusercontent.com",
+        jti=secrets.token_hex(8),
+        token_expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        token_hash=token_hash,
+        ttl_seconds=600,
+        provenance={"ref": "refs/heads/main", "run_id": "42", "event_name": "push"},
+    )
+    return token_hash
+
+
+class CIAccessHTTPTests(_CIBase):
+    def setUp(self):
+        super().setUp()
+        self.pid, self.users = self.team()
+        self.platforms.grant_project("nano", self.pid, **OPS)
+        self.root = self.user("root")
+        self.identities.grant_platform_role(self.root, **OPS)
+        self.tokens = {role: self.token(user) for role, user in self.users.items()}
+        self.tokens["root"] = self.token(self.root)
+        self.path = f"/api/projects/{self.pid}/ci-access"
+
+    def ask(self, role="owner", **change):
+        return self.call(
+            "POST",
+            f"{self.path}/requests",
+            self.tokens[role],
+            body(platform=str(self.nano.id), **change),
+        )
+
+    def count(self, table: str) -> int:
+        row = self.conn.execute(f"SELECT count(*) FROM {table}").fetchone()
+        assert row is not None
+        return row[0]
+
+    def test_only_owners_and_admins_and_only_platform_admins_decide(self):
+        # A nonmember learns nothing; Viewers and Members are refused.
+        self.assertEqual(
+            self.call("GET", self.path, self.tokens["outsider"]), (404, {"error": "not_found"})
+        )
+        self.assertEqual(self.ask("outsider"), (404, {"error": "not_found"}))
+        for role in ("viewer", "member"):
+            denied = (403, {"error": "forbidden", "reason": "not_project_admin"})
+            self.assertEqual(self.call("GET", self.path, self.tokens[role]), denied, role)
+            self.assertEqual(self.ask(role), denied, role)
+            self.assertEqual(
+                self.call("POST", f"{self.path}/lookup", self.tokens[role], {"repository": "a/b"}),
+                denied,
+            )
+        # Owners and Admins request; a pending request grants nothing.
+        status, view = self.call("GET", self.path, self.tokens["admin"])
+        self.assertEqual((status, view["enabled"], view["role"]), (200, True, "admin"))
+        self.assertEqual(
+            sorted(view["capabilities"]), ["project.read", "run.cancel", "run.read", "run.submit"]
+        )
+        self.assertEqual([p["slug"] for p in view["platforms"]], ["nano"])
+        status, made = self.ask("admin")
+        self.assertEqual((status, made["status"], made["effective"]), (201, "pending", False))
+        self.assertEqual(self.count("service_principals"), 0)
+        rid = made["id"]
+        # Only a platform administrator approves: Project managers are refused.
+        for role in ("owner", "admin", "member"):
+            for action in ("approve", "reject", "revoke"):
+                self.assertEqual(
+                    self.call(
+                        "POST", f"/api/admin/ci-access/{rid}/{action}", self.tokens[role],
+                        {"reason": "self"},
+                    ),
+                    (403, {"error": "forbidden", "reason": "platform_admin_required"}),
+                )  # fmt: skip
+            self.assertEqual(
+                self.call("GET", "/api/admin/ci-access", self.tokens[role])[0], 403, role
+            )
+        # The approver needs a reason, for the audit log.
+        self.assertEqual(
+            self.call("POST", f"/api/admin/ci-access/{rid}/approve", self.tokens["root"])[0], 400
+        )
+        status, queue = self.call("GET", "/api/admin/ci-access", self.tokens["root"])
+        self.assertEqual([r["id"] for r in queue["requests"]], [rid])
+        self.assertEqual(queue["requests"][0]["platform_name"], "Nano")
+        self.assertEqual(self.count("service_principals"), 0)
+
+    def test_request_approve_workflow_and_revoke_on_the_next_request(self):
+        status, made = self.ask()
+        self.assertEqual(status, 201)
+        rid = made["id"]
+        detail = f"{self.path}/requests/{rid}"
+        status, before = self.call("GET", detail, self.tokens["owner"])
+        self.assertEqual((status, before["workflow"]), (200, None))
+
+        status, approved = self.call(
+            "POST", f"/api/admin/ci-access/{rid}/approve", self.tokens["root"],
+            {"reason": "Reviewed the workflow"},
+        )  # fmt: skip
+        self.assertEqual(
+            (status, approved["status"], approved["effective"]), (200, "approved", True)
+        )
+        principal = approved["service_principal"]["id"]
+
+        status, after = self.call("GET", detail, self.tokens["owner"])
+        self.assertEqual(status, 200)
+        workflow = after["workflow"]
+        self.assertEqual(workflow["path"], ".github/workflows/nest.yml")
+        for value in (AUDIENCE, principal, str(self.pid), "id-token: write"):
+            self.assertIn(value, workflow["yaml"])
+        # Never a token, header or secret: not in the workflow, not anywhere in the answer.
+        text = json.dumps(after)
+        for word in ("token_hash", "Bearer", "client_secret", "Authorization", "NEST_TOKEN"):
+            self.assertNotIn(word, text)
+        self.assertNotIn("secrets.", workflow["yaml"])
+
+        token = exchange(self.principals, principal)
+        self.assertIsNotNone(self.principals.authenticate(token))
+        status, after = self.call("GET", detail, self.tokens["owner"])
+        self.assertEqual([e["run_id"] for e in after["exchanges"]], ["42"])
+        self.assertNotIn(token.hex(), json.dumps(after))
+
+        status, revoked = self.call(
+            "POST", f"{detail}/revoke", self.tokens["admin"], {"reason": "rotating"}
+        )
+        self.assertEqual((status, revoked["status"], revoked["effective"]), (200, "revoked", False))
+        # The very next request with the session it had is refused.
+        self.assertIsNone(self.principals.authenticate(token))
+        self.assertEqual(
+            self.call("POST", f"{detail}/revoke", self.tokens["admin"], {})[1]["error"],
+            "request_state",
+        )
+        events = self.conn.execute(
+            "SELECT event, actor_user_id FROM security_audit_events "
+            "WHERE event LIKE 'ci_access.%%' AND outcome = 'succeeded' ORDER BY id"
+        ).fetchall()
+        self.assertEqual(
+            events,
+            [
+                ("ci_access.requested", self.users["owner"]),
+                ("ci_access.approved", self.root),
+                ("ci_access.revoked", self.users["admin"]),
+            ],
+        )
+
+    def test_a_forged_or_cross_project_id_finds_nothing(self):
+        _, made = self.ask()
+        rid = made["id"]
+        other, theirs = self.team()
+        their = self.token(theirs["owner"])
+        # Another Project's Owner, with this Project's request on their own route: not found.
+        mine_there = f"/api/projects/{other}/ci-access/requests/{rid}"
+        self.assertEqual(self.call("GET", mine_there, their), (404, {"error": "not_found"}))
+        for action in ("withdraw", "revoke"):
+            self.assertEqual(
+                self.call("POST", f"{mine_there}/{action}", their), (404, {"error": "not_found"})
+            )
+        # On this Project's route they aren't a member at all.
+        self.assertEqual(
+            self.call("GET", f"{self.path}/requests/{rid}", their), (404, {"error": "not_found"})
+        )
+        # A Project ID in the body is not authority: the route's Project is the one used.
+        status, made = self.call(
+            "POST", f"/api/projects/{other}/ci-access/requests", their,
+            {**body(capabilities=["project.read"]), "project_id": str(self.pid)},
+        )  # fmt: skip
+        self.assertEqual((status, made["project_id"]), (201, str(other)))
+        # A Platform granted to another Project is refused.
+        status, refused = self.call(
+            "POST", f"/api/projects/{other}/ci-access/requests", their,
+            body(platform=str(self.nano.id)),
+        )  # fmt: skip
+        self.assertEqual(status, 409, refused)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT project_id FROM ci_access_requests ORDER BY created_at"
+            ).fetchall(),
+            [(self.pid,), (other,)],
+        )
+
+    def test_cross_site_and_ended_sessions_are_refused(self):
+        owner = self.tokens["owner"]
+        sent = body(platform=str(self.nano.id))
+        for origin in (EVIL, None):
+            self.assertEqual(
+                self.call("POST", f"{self.path}/requests", owner, sent, origin=origin),
+                (403, {"error": "cross_origin"}),
+            )
+        status, _, _ = self.request(
+            "POST",
+            f"{self.path}/requests",
+            cookie=owner,
+            headers={"Origin": self.base, "Content-Type": "text/plain"},
+            raw=json.dumps(sent).encode(),
+        )
+        self.assertEqual(status, 415)
+        self.assertEqual(self.count("ci_access_requests"), 0)
+        _, made = self.ask()
+        self.assertEqual(
+            self.call(
+                "POST", f"/api/admin/ci-access/{made['id']}/approve", self.tokens["root"],
+                {"reason": "x"}, origin=EVIL,
+            ),
+            (403, {"error": "cross_origin"}),
+        )  # fmt: skip
+        self.assertEqual(self.count("service_principals"), 0)
+        # An ended session is refused at once, reads and changes alike.
+        self.identities.revoke_user_sessions(self.users["owner"])
+        self.assertEqual(self.call("GET", self.path, owner), (401, {"error": "unauthenticated"}))
+        self.assertEqual(self.ask(), (401, {"error": "unauthenticated"}))
+        # A CLI token in the cookie is not a browser session.
+        cli = self.token(self.users["admin"], kind="cli", scope="projects:read")
+        self.assertEqual(self.call("GET", self.path, cli)[0], 401)
+
+    def test_values_are_checked_on_the_server(self):
+        cases = {
+            "repository": ("example-org", "repository must be owner/name"),
+            "ref": ("main", "refs: 'main' is not an exact value Nest accepts"),
+            "events": (["pull_request"], None),
+        }
+        for field, (value, message) in cases.items():
+            status, refused = self.ask(**{field: value})
+            self.assertEqual((status, refused["error"]), (400, "invalid_ci_request"), field)
+            if message:
+                self.assertEqual(refused["message"], message)
+        status, refused = self.ask(repository=5)
+        self.assertEqual((status, refused), (400, {"error": "invalid_request"}))
+        # GitHub disagrees with the IDs: refused, never overridden.
+        status, refused = self.ask(repository_id="999")
+        self.assertEqual((status, refused["error"]), (409, "github_id_mismatch"))
+        # Without GitHub, pasted IDs are needed, and the command to find them is given.
+        self.lookup.answer = None
+        status, refused = self.ask(repository_id="", repository_owner_id="")
+        self.assertEqual(
+            (status, refused["error"], refused["command"]),
+            (409, "github_ids_required", "gh api repos/example-org/pipeline --jq '.id, .owner.id'"),
+        )
+        self.assertEqual(self.count("ci_access_requests"), 0)
+
+
+class CIAccessDisabledHTTPTests(_CIBase):
+    enabled = False
+
+    def test_nothing_can_become_effective(self):
+        pid, users = self.team()
+        owner = self.token(users["owner"])
+        path = f"/api/projects/{pid}/ci-access"
+        status, view = self.call("GET", path, owner)
+        self.assertEqual(
+            (status, view["enabled"], view["missing"]),
+            (200, False, ["workload_exchange", "service_execution"]),
+        )
+        self.assertEqual(
+            self.call("POST", f"{path}/requests", owner, body(capabilities=["project.read"])),
+            (
+                409,
+                {
+                    "error": "ci_access_disabled",
+                    "missing": ["workload_exchange", "service_execution"],
+                },
+            ),
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT count(*) FROM ci_access_requests").fetchone(), (0,)
+        )
+
+
+class CIAccessBrowserTests(_BrowserBase, _CIBase):
+    def manager(self, role: str):
+        """Signs in and joins a Project, with Nano granted, in `role`."""
+        me = self.sign_in()
+        pid, users = self.team()
+        self.service.add_member(browser(users["owner"]), pid, me, role)
+        self.platforms.grant_project("nano", pid, **OPS)
+        return me, pid, users
+
+    def fill_request(self, pid):
+        self.go(f"/projects/{pid}/ci-access", "CI access")
+        pages = self.nav.get_by_role("group", name="Project pages")
+        self.assertEqual(
+            pages.get_by_role("link", name="CI access").get_attribute("aria-current"), "page"
+        )
+        self.page.get_by_label("Repository", exact=True).fill("example-org/pipeline")
+        self.page.get_by_role("button", name="Look up IDs").click()
+        self.page.get_by_text("GitHub’s numeric IDs for example-org/pipeline").wait_for()
+        self.assertEqual(self.page.get_by_label("Repository ID").input_value(), "100000001")
+        self.assertEqual(self.page.get_by_label("Owner ID").input_value(), "200000001")
+        self.page.get_by_role("button", name="Request CI access").click()
+        self.note("CI access requested.")
+
+    def as_platform_admin(self, me):
+        self.identities.grant_platform_role(me, **OPS)
+        self.page.reload()
+        self.nav.get_by_role("link", name="CI access").last.click()
+        self.page.get_by_role("heading", name="CI access", level=1).wait_for()
+
+    def test_request_approve_and_copy_the_workflow_then_revoke(self):
+        me, pid, _ = self.manager("admin")
+        self.fill_request(pid)
+        table = self.page.get_by_role("table", name="CI access requests")
+        self.assertIn("Waiting for approval", table.inner_text())
+        self.assertEqual(
+            self.conn.execute("SELECT count(*) FROM service_principals").fetchone(), (0,)
+        )
+
+        # The same person is also a platform administrator here: the queue approves.
+        self.as_platform_admin(me)
+        self.page.get_by_role(
+            "button", name="Review and approve CI access for example-org/pipeline"
+        ).click()
+        dialog = self.dialog()
+        self.assertIn("100000001", dialog.inner_text())
+        self.assertIn("Nano", dialog.inner_text())
+        dialog.get_by_label("Reason", exact=True).fill("Reviewed the workflow file")
+        dialog.get_by_role("button", name="Approve", exact=True).click()
+        self.note("CI access approved for example-org/pipeline.")
+        principal = self.conn.execute("SELECT id FROM service_principals").fetchone()[0]
+
+        self.go(f"/projects/{pid}/ci-access", "CI access")
+        self.page.get_by_role("link", name="example-org/pipeline").click()
+        self.page.get_by_role("heading", name="example-org/pipeline", level=1).wait_for()
+        yaml = self.page.get_by_label("GitHub Actions workflow", exact=True).inner_text()
+        for value in (AUDIENCE, str(principal), str(pid), "id-token: write"):
+            self.assertIn(value, yaml)
+        self.page.get_by_role("button", name="Copy: GitHub Actions workflow").wait_for()
+
+        token = exchange(self.principals, principal)
+        self.page.reload()
+        self.page.get_by_role("table", name="Recent sign-ins").get_by_text("42").wait_for()
+        self.page.get_by_role("button", name="Revoke", exact=True).click()
+        dialog = self.dialog()
+        dialog.get_by_label("Reason", exact=True).fill("rotating")
+        dialog.get_by_role("button", name="Revoke access").click()
+        self.note("CI access revoked.")
+        self.assertIsNone(self.principals.authenticate(token))
+        self.page.get_by_text("Revoked").first.wait_for()
+        self.assert_clean()
+
+    def test_a_platform_administrator_rejects(self):
+        me, pid, _ = self.manager("admin")
+        self.fill_request(pid)
+        self.as_platform_admin(me)
+        self.page.get_by_role("button", name="Reject CI access for example-org/pipeline").click()
+        dialog = self.dialog()
+        dialog.get_by_role("button", name="Reject", exact=True).click()
+        dialog.get_by_text("Say why").wait_for()
+        dialog.get_by_label("Reason", exact=True).fill("wrong repository")
+        dialog.get_by_role("button", name="Reject", exact=True).click()
+        self.note("Request rejected.")
+        self.page.get_by_text("No requests are waiting.").wait_for()
+        self.assertEqual(
+            self.conn.execute("SELECT status, decision_reason FROM ci_access_requests").fetchall(),
+            [("rejected", "wrong repository")],
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT count(*) FROM service_principals").fetchone(), (0,)
+        )
+        self.go(f"/projects/{pid}/ci-access", "CI access")
+        self.assertIn(
+            "Rejected", self.page.get_by_role("table", name="CI access requests").inner_text()
+        )
+        self.assert_clean()
+
+    def test_members_are_denied_and_cannot_bypass_it(self):
+        _, pid, _ = self.manager("member")
+        pages = self.nav.get_by_role("group", name="Project pages")
+        self.go(f"/projects/{pid}/ci-access", "CI access")
+        self.page.get_by_text("Only the Project’s Owner and Admins can see this.").wait_for()
+        self.assertEqual(pages.get_by_role("link", name="CI access").count(), 0)
+        answer = self.page.evaluate(
+            """async ([pid, body]) => {
+                const r = await fetch(`/api/projects/${pid}/ci-access/requests`, {
+                    method: 'POST', credentials: 'same-origin',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify(body)});
+                return [r.status, await r.json()];
+            }""",
+            [str(pid), body(capabilities=["project.read"])],
+        )
+        self.assertEqual(answer, [403, {"error": "forbidden", "reason": "not_project_admin"}])
+        # Not a platform administrator: the queue is not theirs either.
+        self.go("/admin/ci-access", "Administration not available")
+        self.assertEqual(
+            self.conn.execute("SELECT count(*) FROM ci_access_requests").fetchone(), (0,)
+        )
+        self.assert_clean()
+
+    def test_an_ended_session_returns_to_sign_in(self):
+        me, pid, _ = self.manager("admin")
+        self.go(f"/projects/{pid}/ci-access", "CI access")
+        self.page.get_by_label("Repository", exact=True).fill("example-org/pipeline")
+        self.identities.revoke_user_sessions(me)
+        self.page.get_by_role("button", name="Request CI access").click()
+        self.page.get_by_role("heading", name="Sign in to Nest").wait_for()
+        self.assertEqual(
+            self.conn.execute("SELECT count(*) FROM ci_access_requests").fetchone(), (0,)
+        )
