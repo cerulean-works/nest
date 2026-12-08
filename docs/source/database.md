@@ -459,8 +459,9 @@ revoking a Project's grant removes its account links and default Platform.
 
 **Upgrade.** `nest-db upgrade` adds the `ci_access_requests` table, its triggers
 and its audit trigger. It changes no existing row, creates no service principal,
-trust policy or grant, and needs no downtime: the previous Controller never reads
-the table. The Console's *CI access* pages work once the new Controller runs, and
+trust policy or grant. A Controller that is already running the previous version
+never reads the table, but once 0027 is applied the previous version refuses to
+start again, so deploy the new version right after the upgrade. The Console's *CI access* pages work once the new Controller runs, and
 requests can be made and approved only while both `NEST_WORKLOAD_OIDC_AUDIENCE`
 and `NEST_SERVICE_EXECUTION=enabled` are set. See
 [Approve CI access requests](ci-access-approval).
@@ -470,12 +471,27 @@ tables (`service_principals`, `workload_trust_policies`,
 `service_principal_grants`). Approval writes rows there in the same transaction
 that marks the request approved, as `nest-db service-principal` would.
 
-**Rollback.** As for any release, restore the backup taken before the upgrade
-and deploy the older version. If you keep the database and only run an older
-Controller, the table stays and is ignored: principals already approved through
-the Console keep working, because they are ordinary B09 rows, and can be managed
-and revoked with `nest-db service-principal`. To stop them all first, list them
-and revoke each one by the name the query lists:
+**Rollback.** The only supported rollback is to restore the backup taken before
+the upgrade and deploy the older version together with its configuration. Do not
+keep the upgraded database and run only an older Controller: the older Nest
+refuses to start on a database that has `0027_ci_access_requests` applied (`The
+database has migration 0027_ci_access_requests, which this Nest version does not
+have`), and its `nest-db` refuses to upgrade or manage it. Never delete rows from
+`schema_migrations` to get around this.
+
+1. Before the upgrade, take a backup and check that it restores (see
+   [Back up and restore](#back-up-and-restore)).
+2. To roll back, stop the Controller and anything else that writes to the
+   database. Reconcile any Executions still running on the HPC platform first.
+3. Restore that backup, deploy the older image and configuration, and check that
+   `nest-db status` reports a usable schema and the Controller is healthy before
+   you reopen access.
+
+The restore drops every change made after the backup, including CI access
+requests and the service principals approved through the Console. To revoke
+those principals before you restore (for example, so a pipeline stops at once),
+use the *new* version's `nest-db`, while the upgraded database is still running.
+List them, then revoke each one by the name the query lists:
 
 ```sql
 SELECT r.id, r.project_id, r.repository, p.name AS principal
