@@ -56,6 +56,7 @@ import json
 import os
 import select
 import shutil
+import signal
 import sys
 import textwrap
 import time
@@ -112,17 +113,29 @@ if fault and fault["match"] in command:
     log("ssh-fault", mode=fault["mode"], command=command)
     if fault["mode"] == "after":
         # A remote host runs the command to its end even when the SSH client is
-        # killed: run it in its own session, then announce its exit status on the
-        # FIFO `FakeHpc.wait_for_hung_command` reads. `1<>` opens the FIFO read-write,
-        # so the write never waits for a reader.
-        notify = 'bash -c "$1"; echo $? 1<>"$2"'
+        # killed: run it in its own session, with its output in files rather than the
+        # client's pipes (which close when the client dies), then announce its exit
+        # status on the FIFO `FakeHpc.wait_for_hung_command` reads. `1<>` opens the
+        # FIFO read-write, so the write never waits for a reader. The `.running` file
+        # lets `FakeHpc` kill a command a failed test left behind.
+        notify = (
+            'run="$3/after-$$"; : > "$run.running"; '
+            'bash -c "$1" > "$run.out" 2> "$run.err"; status=$?; '
+            'rm -f "$run.running"; echo $status 1<>"$2"'
+        )
         remote = subprocess.Popen(
-            ["bash", "-c", notify, "remote", command, str(STATE / "after-done")],
+            ["bash", "-c", notify, "remote", command, str(STATE / "after-done"), str(STATE)],
             stdin=sys.stdin,
             start_new_session=True,
         )
         remote.wait()
-        sys.stdout.flush()
+        # While the client lives, it sees the output as before.
+        for name, stream in (("out", sys.stdout), ("err", sys.stderr)):
+            try:
+                stream.buffer.write((STATE / f"after-{remote.pid}.{name}").read_bytes())
+                stream.flush()
+            except BrokenPipeError:
+                pass
     elif fault["mode"] == "drop":
         subprocess.run(["bash", "-c", command], stdin=sys.stdin)
         sys.stdout.flush()
@@ -552,6 +565,15 @@ def build_fake_libibverbs(directory: Path) -> Path:
     return _compile(directory, "libibverbs", _FAKE_LIBIBVERBS, "fake verbs library")
 
 
+def _kill_hung_commands(state: Path) -> None:
+    """Kills the sessions of `hang_ssh(after=True)` commands that are still running."""
+    for marker in state.glob("after-*.running"):
+        try:
+            os.killpg(int(marker.name.split("-")[1].split(".")[0]), signal.SIGKILL)
+        except (ValueError, ProcessLookupError, PermissionError):
+            pass
+
+
 class FakeHpc:
     """A fake Slurm login node rooted in a temporary directory.
 
@@ -578,6 +600,7 @@ class FakeHpc:
         self.state = root / "state"
         self._after_done: int | None = None
         self._after_buffer = b""
+        weakref.finalize(self, _kill_hung_commands, self.state)
         for path in (self.base / "images", self.base / "jobs", self.bin, self.state):
             path.mkdir(parents=True)
         # The deployed Apptainer image that the backend and batch scripts expect.

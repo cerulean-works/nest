@@ -10,6 +10,7 @@ import os
 import re
 import select
 import subprocess
+import sys
 from contextlib import ExitStack
 from pathlib import Path
 from typing import cast
@@ -909,18 +910,26 @@ def test_ssh_timeout_during_sbatch_is_reported_and_not_resubmitted(start_slurm_c
 def test_a_hung_ssh_command_runs_to_its_end_after_the_client_is_killed(hpc, tmp_path):
     # The remote command reports that it started, then blocks on `gate` until the test
     # opens it, so the SSH client is killed while the command is still running,
-    # whatever the machine's speed.
+    # whatever the machine's speed. As in `SSHTransport`, the client's output goes to
+    # pipes, which close with it; the command then writes to both, as `sbatch` prints
+    # the job ID, and still exits 0.
     started, gate, marker = tmp_path / "started", tmp_path / "gate", tmp_path / "marker"
     os.mkfifo(started)
     os.mkfifo(gate)
     # Read-write: `select` waits for the line instead of seeing end of file.
     started_fd = os.open(started, os.O_RDWR | os.O_NONBLOCK)
     hpc.hang_ssh("from-the-gate", after=True)
-    command = f"echo up > {started}; cat {gate} > /dev/null; touch {marker}  # from-the-gate"
+    command = (
+        f"echo up > {started}; cat {gate} > /dev/null; touch {marker}; echo after-kill; "
+        f"{sys.executable} -c 'import sys; print(1); print(2, file=sys.stderr)'"
+        "  # from-the-gate"
+    )
     client = subprocess.Popen(
         [str(hpc.bin / "ssh"), hpc.host, command],
         env={**os.environ, **hpc.controller_settings()},
         stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
     )
     try:
         assert select.select([started_fd], [], [], 60)[0], "the remote command never started"
@@ -928,8 +937,13 @@ def test_a_hung_ssh_command_runs_to_its_end_after_the_client_is_killed(hpc, tmp_
         os.close(started_fd)
     client.kill()
     client.wait()
-    with open(gate, "w") as opened:
-        opened.write("go\n")
+    assert client.stdout is not None and client.stderr is not None
+    client.stdout.close()
+    client.stderr.close()
+    # Read-write never waits, and `cat` sees end of file when this last writer closes.
+    gate_fd = os.open(gate, os.O_RDWR)
+    os.write(gate_fd, b"go\n")
+    os.close(gate_fd)
     assert hpc.wait_for_hung_command() == 0
     assert marker.exists()
 
