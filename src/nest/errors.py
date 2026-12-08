@@ -341,6 +341,7 @@ REQUEST_FEATURES = {
         "a Nest Controller from v0.1.0a5 or later, whose Platform runs worker protocol 3",
     ),
     "walltime": ("time=", "a Nest Controller from v0.1.0a5 or later"),
+    "memory": ("memory=", "a Nest Controller from v0.1.0a5 or later"),
     "source": (
         "source=",
         "a Nest Controller from v0.1.0a5 or later, whose Platform runs worker protocol 4",

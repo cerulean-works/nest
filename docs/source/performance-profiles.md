@@ -27,7 +27,7 @@ and the benchmark does not include the preflight step.
 | Nodes, tasks | `--nodes=1 --ntasks=1` | `--nodes=N --ntasks-per-node=G` (one rank per GPU; one per node for `gpu=0`) | `backends/slurm.py` `worker_shape`, `submit` |
 | GPUs | `--gpus-per-node=gpu`, or the script default of 1 | same, per node | `WORKER_DEFAULT_GPUS`, `#SBATCH --gpus-per-node=1` |
 | CPUs | `--cpus-per-task=cpu`, or the script default of 1 | `cpu`, or the Platform's `DISTRIBUTED_CPUS` (Nano4: 12) | `JobShapePolicy` |
-| Memory | Script default `--mem=1G`, or `G × MEMORY_PER_GPU` when set | `G × MEMORY_PER_GPU` per node (required) | `JobShapePolicy` |
+| Memory | The call's `memory=` per node; else `G × MEMORY_PER_GPU` when set; else the script default `--mem=1G` | The call's `memory=` per node; else `G × MEMORY_PER_GPU` per node (one of them required) | `worker_shape`, `JobShapePolicy` |
 | Time | Platform `TIME` (default `00:05:00`) or the call's `time=` | same | `config.py` |
 | Step launch | none: one process in the batch step | `srun --kill-on-bad-exit=1 --ntasks-per-node=G --cpus-per-task=$SLURM_CPUS_PER_TASK` | `scripts/worker.sbatch` |
 | CPU binding, memory binding, distribution, SMT hint | Slurm's defaults (nothing passed) | Slurm's defaults (nothing passed) | — |

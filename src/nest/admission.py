@@ -129,7 +129,7 @@ from .backends.slurm import (
     environment_build_allocation,
     worker_shape,
 )
-from .config import AdmissionLimits, PlatformProfile, slurm_time_seconds
+from .config import AdmissionLimits, PlatformProfile, call_memory_mb, slurm_time_seconds
 from .db.connection import Database, DatabaseError
 from .db.executions import (
     FINAL_ATTEMPT_STATUSES,
@@ -345,7 +345,14 @@ class AdmissionRefusedError(Exception):
 
 
 _PER_REQUEST_LIMITS = frozenset(
-    {"cpu_per_request", "gpu_per_request", "nodes_per_request", "walltime", "walltime_unbounded"}
+    {
+        "cpu_per_request",
+        "gpu_per_request",
+        "nodes_per_request",
+        "walltime",
+        "walltime_unbounded",
+        "memory_per_node",
+    }
 )
 
 
@@ -373,6 +380,21 @@ def _limit_refusal(exc: AdmissionLimitError) -> AdmissionRefusedError:
         ),
         details,
     )
+
+
+def _memory_mb(request: SubmissionRequest) -> int | None:
+    """
+    A request's own memory per node in MiB, or `None` when it sets none. The
+    Controller validated it before admission; a batch script never carries one.
+    """
+    if request.kind != "execution" or not request.memory:
+        return None
+    try:
+        return call_memory_mb(request.memory)
+    except ValueError as exc:
+        raise AdmissionRefusedError(
+            "invalid_memory", f"{exc}; nothing was submitted", grpc.StatusCode.INVALID_ARGUMENT
+        ) from None
 
 
 class DuplicateSubmissionError(Exception):
@@ -429,6 +451,9 @@ class SubmissionRequest:
         nodes (`int`): Nodes of a distributed call; `0` is a single process.
         platform (`str | None`): Platform asked for (`x-nest-platform`).
         account, partition, time (`str | None`): Slurm options asked for.
+        memory (`str | None`): Memory per node asked for (`ExecuteRequest.memory`),
+            a Slurm size such as `32G`; it overrides the Platform's
+            `MEMORY_PER_GPU`.
         workdir, script (`str | None`): The batch script (`SubmitJob`).
         script_args (`tuple[str, ...]`): Its arguments.
         source_digest (`str | None`): Digest of the serialized call (`Execute`).
@@ -453,6 +478,7 @@ class SubmissionRequest:
     account: str | None = None
     partition: str | None = None
     time: str | None = None
+    memory: str | None = None
     workdir: str | None = None
     script: str | None = None
     script_args: tuple[str, ...] = ()
@@ -469,7 +495,8 @@ class SubmissionRequest:
         if self.nodes:
             # Only when set, so the digest of a single-process request is unchanged.
             options["nodes"] = self.nodes
-        for name in ("platform", "account", "partition", "time", "workdir", "script"):
+        # `memory` only when set, so the digest of a call without it is unchanged.
+        for name in ("platform", "account", "partition", "time", "memory", "workdir", "script"):
             value = getattr(self, name)
             if value is not None:
                 options[name] = value
@@ -581,6 +608,9 @@ class Admission:
     bounded: bool = False
     """Whether the job must be submitted pinned to its reservation (its nodes and tasks,
     explicit CPUs); see [`backends.slurm.SlurmBackend.submit_payload`]."""
+    memory_mb: int | None = None
+    """The call's own memory per node (`memory=`), in MiB, as admitted and recorded;
+    `None` leaves the Platform's `MEMORY_PER_GPU` or the worker script's default."""
 
     @property
     def execution_id(self) -> str:
@@ -1036,6 +1066,7 @@ class RegistryAdmission:
             "gpu": reservation.gpu,
             "nodes": reservation.nodes,
             "walltime_seconds": reservation.walltime_seconds,
+            **({"memory_mb": reservation.memory_mb} if request.memory else {}),
             "reserved": self.limits is not None,
             "admission_policy": self.limits.policy if self.limits is not None else None,
             "quota_enforced": self.limits is not None
@@ -1075,6 +1106,7 @@ class RegistryAdmission:
             resolution,
             details,
             bounded=self.limits is not None and reservation.bounded,
+            memory_mb=_memory_mb(request),
         )
 
     def _reservation(self, request: SubmissionRequest, time_limit: str | None) -> Reservation:
@@ -1099,14 +1131,22 @@ class RegistryAdmission:
             return Reservation(
                 cpu=request.cpu, gpu=request.gpu, walltime_seconds=walltime, bounded=False
             )
-        shape = worker_shape(request.gpu, request.cpu, request.nodes, self.profile.shape)
+        shape = worker_shape(
+            request.gpu, request.cpu, request.nodes, self.profile.shape, _memory_mb(request)
+        )
         gpu, cpu = shape.gpus, shape.cpus
         if request.environment_digest is not None:
             build = slurm_time_seconds(ENVIRONMENT_BUILD_TIME)
             build_gpus, build_cpus, _ = environment_build_allocation(self.profile.shape)
             gpu, cpu = max(gpu, build_gpus), max(cpu, build_cpus)
             walltime = max(walltime, build) if walltime and build else walltime
-        return Reservation(cpu=cpu, gpu=gpu, walltime_seconds=walltime, nodes=shape.nodes)
+        return Reservation(
+            cpu=cpu,
+            gpu=gpu,
+            walltime_seconds=walltime,
+            nodes=shape.nodes,
+            memory_mb=shape.memory_mb,
+        )
 
     def _check_repeat(self, execution: Execution, project_id: UUID, *, detached: bool) -> None:
         """
@@ -1197,6 +1237,20 @@ class RegistryAdmission:
                 ResolvedOption.requested(time, default=self.profile.time, default_source="platform")
                 if request.time
                 else ResolvedOption.defaulted(time, "platform")
+            )
+        if request.memory:
+            per_gpu = self.profile.shape.memory_per_gpu_mb
+            derived = (
+                worker_shape(request.gpu, request.cpu, request.nodes, self.profile.shape).memory_mb
+                if per_gpu is not None
+                else None
+            )
+            options["memory"] = (
+                ResolvedOption.requested(
+                    request.memory, default=f"{derived}M", default_source="platform"
+                )
+                if derived is not None
+                else ResolvedOption.requested(request.memory)
             )
         if request.kind == "batch":
             options["workdir"] = ResolvedOption.requested(request.workdir)

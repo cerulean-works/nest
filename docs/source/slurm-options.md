@@ -48,7 +48,8 @@ Everything else is refused before anything is staged, with a stable reason code:
 
 - `portable`: options that duplicate a portable field (`gpus`, `mem`, `time`,
   `nodes`, `cpus_per_task`, ...). Set the portable field instead, so one value has
-  one spelling.
+  one spelling: `mem`, `mem_per_cpu` and `mem_per_gpu` are all `memory=`, the
+  memory per node (`sbatch --mem`) that `nest.remote` accepts today.
 - `managed`: options Nest owns: dependencies, requeue, paths (`chdir`, `output`),
   environment (`export`), the task layout (`ntasks`, `ntasks_per_node`) and
   `kill_on_bad_exit`.

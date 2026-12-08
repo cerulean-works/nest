@@ -566,31 +566,41 @@ class InvalidShapeError(ValueError):
 
 
 class ShapeMemoryUnsetError(InvalidShapeError):
-    """A distributed call on a Platform whose operator has not set `MEMORY_PER_GPU`."""
+    """
+    A distributed call without `memory=` on a Platform whose operator has not set
+    `MEMORY_PER_GPU`.
+    """
 
     def __init__(self):
         super().__init__(
             "shape_memory_unset",
-            "Distributed calls (nodes=) need the Platform's memory per GPU, which is not "
-            "configured; without it every node would get the worker script's default "
-            "memory. The operator must set NEST_SLURM_MEMORY_PER_GPU (or "
-            "NEST_PLATFORM_<ID>_MEMORY_PER_GPU)",
+            "Distributed calls (nodes=) need a deliberate memory request per node: "
+            "memory= on the call, or the Platform's memory per GPU, which is not "
+            "configured; without either every node would get the worker script's default "
+            "memory. Set memory= (for example memory='64G'), or the operator must set "
+            "NEST_SLURM_MEMORY_PER_GPU (or NEST_PLATFORM_<ID>_MEMORY_PER_GPU)",
         )
 
 
-def worker_shape(gpu: int, cpu: int, nodes: int, policy: JobShapePolicy) -> WorkerShape:
+def worker_shape(
+    gpu: int, cpu: int, nodes: int, policy: JobShapePolicy, memory_mb: int | None = None
+) -> WorkerShape:
     """
-    The allocation of a worker job for a request's `gpu`, `cpu` and `nodes` (`0`:
-    a single process, not distributed) under the Platform's site values.
+    The allocation of a worker job for a request's `gpu`, `cpu`, `nodes` (`0`: a
+    single process, not distributed) and `memory_mb` under the Platform's site
+    values.
 
     `0` GPUs or CPUs take the worker script's default (one each); a distributed rank
-    with `0` CPUs takes the Platform's `DISTRIBUTED_CPUS`. Memory per node is the
-    node's GPU count times the Platform's `MEMORY_PER_GPU`, when set; otherwise no
-    `--mem` is passed and the worker script's `#SBATCH --mem` applies, which
+    with `0` CPUs takes the Platform's `DISTRIBUTED_CPUS`. Memory per node is, in
+    order: the call's own `memory_mb` (`@nest.remote(memory=...)`), else the node's
+    GPU count times the Platform's `MEMORY_PER_GPU`, when set; otherwise no `--mem`
+    is passed and the worker script's `#SBATCH --mem` applies, which
     [`backends.slurm.check_worker_shape`] refuses for a distributed call.
     """
     if gpu < 0 or cpu < 0 or nodes < 0:
         raise ValueError("Resource counts cannot be negative")
+    if memory_mb is not None and memory_mb < 1:
+        raise ValueError("Memory must be positive")
     distributed = nodes > 0
     gpus_per_node = gpu or WORKER_DEFAULT_GPUS
     if distributed:
@@ -599,9 +609,12 @@ def worker_shape(gpu: int, cpu: int, nodes: int, policy: JobShapePolicy) -> Work
     else:
         tasks_per_node = 1
         cpus_per_task = cpu or WORKER_DEFAULT_CPUS
-    memory = (
-        gpus_per_node * policy.memory_per_gpu_mb if policy.memory_per_gpu_mb is not None else None
-    )
+    if memory_mb is not None:
+        memory = memory_mb
+    elif policy.memory_per_gpu_mb is not None:
+        memory = gpus_per_node * policy.memory_per_gpu_mb
+    else:
+        memory = None
     return WorkerShape(
         nodes=max(nodes, 1),
         tasks_per_node=tasks_per_node,
@@ -619,14 +632,14 @@ def check_worker_shape(shape: WorkerShape, policy: JobShapePolicy) -> None:
     pend forever (`QOSMaxGRESPerAccount`) instead of rejecting it.
 
     Raises:
-        [`backends.slurm.ShapeMemoryUnsetError`]: If the call is distributed and the
-            Platform has no `MEMORY_PER_GPU`, so no node would get a deliberate
-            memory request.
+        [`backends.slurm.ShapeMemoryUnsetError`]: If the call is distributed with
+            no `memory=` and the Platform has no `MEMORY_PER_GPU`, so no node would
+            get a deliberate memory request.
         [`backends.slurm.InvalidShapeError`]: If the job needs more GPUs than one job
             can hold (`MAX_GPUS`), more CPUs on a node than it has (`CPUS_PER_NODE`),
             or more nodes than the partition has (`MAX_NODES`).
     """
-    if shape.distributed and policy.memory_per_gpu_mb is None:
+    if shape.distributed and shape.memory_mb is None:
         raise ShapeMemoryUnsetError()
     if policy.max_gpus is not None and shape.gpus > policy.max_gpus:
         raise InvalidShapeError(
@@ -1491,6 +1504,7 @@ class SlurmBackend:
         nodes: int = 0,
         worker_protocol: int | None = None,
         source: StagedSource | None = None,
+        memory_mb: int | None = None,
     ) -> tuple[int, str]:
         """
         Stages a serialized call and submits the deployed worker batch script once.
@@ -1540,8 +1554,13 @@ class SlurmBackend:
                 [`backends.slurm.SlurmBackend.stage_source`]). Needs a worker of
                 [`outcome.SOURCE_PROTOCOL`].
 
-        Every worker job also requests `--mem` per node when the Platform sets
-        `MEMORY_PER_GPU`.
+            memory_mb (`int`, *optional*): Memory per node of the call
+                (`@nest.remote(memory=...)`), passed as `--mem`. It takes precedence
+                over the Platform's `MEMORY_PER_GPU`; see
+                [`backends.slurm.worker_shape`].
+
+        Every worker job also requests `--mem` per node when the call sets
+        `memory_mb` or the Platform sets `MEMORY_PER_GPU`.
 
         Returns:
             `tuple[int, str]`: Submitted job ID and the attempt's artifact directory.
@@ -1567,7 +1586,7 @@ class SlurmBackend:
         # Validate before any SSH command.
         execution_id = execution_id or new_execution_id()
         self.attempt_dir(execution_id, attempt)
-        shape = worker_shape(gpu, cpu, nodes, self.config.shape)
+        shape = worker_shape(gpu, cpu, nodes, self.config.shape, memory_mb)
         # Distributed calls need protocol 3 and calls with source protocol 4.
         self.require_worker_features(
             distributed=shape.distributed,
