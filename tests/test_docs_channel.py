@@ -21,6 +21,7 @@ WORKFLOW = ROOT / ".github" / "workflows" / "docs.yml"
 spec = importlib.util.spec_from_file_location(
     "render_docs_channel", ROOT / "scripts" / "render_docs_channel.py"
 )
+assert spec is not None and spec.loader is not None
 channel = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(channel)
 
