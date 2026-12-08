@@ -1,30 +1,28 @@
-# Run the public gRPC gateway pilot (H08)
+# Run the public gRPC gateway pilot
 
-This page deploys, validates and rolls back the public gRPC gateway for the
-**bounded trusted pilot**. Clients reach the hosted Controller at
-`grpc.nest.cerulean.works:443` over verified TLS, without a VPN or Tailnet.
+This page is for operators. It deploys, validates and rolls back the public gRPC gateway for the **bounded trusted pilot**, through which clients reach the hosted Controller at `grpc.nest.cerulean.works:443` over verified TLS, without a VPN or Tailnet.
 
 > [!WARNING]
 > This is a pilot gateway, not a production release. On the production name it is
 > offered only to the approved, trusted [Early Access](early-access) cohort, which
-> opts in explicitly with `NEST_PROFILE=hosted`, within the operator-directed scope
-> of [#133](https://github.com/cerulean-works/nest/issues/133). The cohort is
-> operator policy, enforced only through Project membership, Provider approval and
-> Platform grants: the gateway has no per-user allowlist, and the Console pilot
-> mark (`nest-db pilot`) controls visibility only. **H09** (production
-> rollout and security sign-off) must still approve switching the SDK's hosted
-> default on, any access beyond the approved cohort, and any further public DNS,
-> route or firewall change (see [Connect to Cerulean-hosted Nest](hosted-connection)
-> and the [rollout runbook](hosted-rollout)). Reaching the gateway grants
-> nothing: every call still needs a Nest session, Project membership, Provider
-> approval and a Platform grant. Execution is still trusted Python run as one HPC
-> account (see [Security](security)). Untrusted users and untrusted code stay out of
-> scope until D02, D05, D06 and H05. **C03/C04** (detached execution and lifecycle
-> reconciliation) remain prerequisites for broader or long-running public
-> workloads, and for any Cloudflare-proxied edge.
+> opts in explicitly with `NEST_PROFILE=hosted`. The cohort is operator policy,
+> enforced only through Project membership, Provider approval and Platform grants:
+> the gateway has no per-user allowlist, and the Console pilot mark
+> (`nest-db pilot`) controls visibility only. Switching the SDK's hosted default
+> on, any access beyond the approved cohort, and any further public DNS, route or
+> firewall change are not done: they wait for the production rollout and security
+> approval (H09; see [Connect to Cerulean-hosted Nest](hosted-connection) and
+> [Roll out the hosted gRPC endpoint](hosted-rollout)). Reaching the gateway
+> grants nothing: every call still needs a Nest session, Project membership,
+> Provider approval and a Platform grant. Execution is still trusted Python run as
+> one HPC account (see [Security](security)); the gateway is not for untrusted
+> users or untrusted code. Cancellation and reconciliation after `sbatch` have not
+> been validated on a live cluster yet, so broader or long-running public
+> workloads, and a Cloudflare-proxied edge, are not supported.
 
-The design follows topology D of the [H06 transport study](public-grpc-transport)
-and the controls of [H07](public-api-security) and [F02a](admission-limits).
+The design is topology D of the [public gRPC transport study](public-grpc-transport),
+with the controls described in [Public API security](public-api-security) and
+[Admission limits](admission-limits).
 
 ## Topology
 
@@ -121,20 +119,22 @@ performs them.
    invited, trusted Projects for the Provider.
 
 3. **The edge proxy.** Envoy accepts connections, and PROXY headers, only from
-   Traefik. Leave `NEST_GRPC_EDGE_PROXY` unset: the gateway resolves
-   `NEST_GRPC_EDGE_PROXY_NAME` (default `dokploy-traefik`, the container Dokploy
-   runs) on the edge network, admits only its one address as a /32, and follows it
-   when Dokploy recreates Traefik on another address (see
-   [Follow the edge proxy](#follow-the-edge-proxy)). Check what it will resolve to:
+   Traefik. Find Traefik's address on the edge network:
 
    ```bash
    docker inspect dokploy-traefik \
      --format '{{(index .NetworkSettings.Networks "dokploy-network").IPAddress}}'
    ```
 
-   To pin it instead, set `NEST_GRPC_EDGE_PROXY=<that address>/32`. A pinned
-   gateway refuses every connection (it fails closed) when Traefik's address
-   changes, until the setting is updated and the gateway recreated.
+   Pin it, as the env examples do: `NEST_GRPC_EDGE_PROXY=<that address>/32`. A
+   pinned gateway refuses every connection (it fails closed) when Traefik's
+   address changes, until the setting is updated and the gateway recreated.
+   Alternatively, with `NEST_GRPC_EDGE_PROXY` unset, the gateway resolves
+   `NEST_GRPC_EDGE_PROXY_NAME` (default `dokploy-traefik`, the container Dokploy
+   runs) on the edge network, admits only its one address as a /32, and follows it
+   when Dokploy recreates Traefik on another address. That trusts a DNS name
+   instead of an address; read [Follow the edge proxy](#follow-the-edge-proxy),
+   including its trust assumption, before you opt in.
 
 4. **Certificate.** Either let the `public-grpc-acme` profile obtain it, or publish
    your own pair with `publish-certificate.sh --publish` (see
@@ -196,7 +196,7 @@ performs them.
    ```
 
    This is the single-deployment form. When a second Nest deployment shares the
-   host and Traefik (Main next to Release, #118), give each its own
+   host and Traefik (Main next to Release), give each its own
    `NEST_GRPC_EDGE_ALIAS` and its own file from `render.sh NAME VERSION --instance ID`,
    and never overwrite another deployment's file: see
    [Run Main and Release side by side](multi-environment).
@@ -221,8 +221,8 @@ performs them.
 
 Preflight reasons about settings and subnets before a deploy. It cannot see what
 Docker DNS answers inside the running gateway, or which address a connection
-really comes from. On the staging host on 2026-11-26 both answers were wrong, even
-though all ten preflight checks passed (#109):
+really comes from. Both can be wrong even when every preflight check passes, as
+happened once on a staging host:
 
 - Dokploy had attached the Controller to `dokploy-network`, the external edge
   network, for its HTTPS Domain, so the Controller and Envoy shared two networks.
@@ -305,16 +305,17 @@ volume changes in either direction.
 
 Envoy's first network filter admits only the edge proxy: an RBAC rule on the TCP
 peer (`direct_remote_ip`), checked before the PROXY header that names the client
-is trusted. On 2026-12-06 Docker recreated `dokploy-traefik`, its address on
-`dokploy-network` moved from 10.0.1.54 to 10.0.1.19, and both Main and Release,
-pinned to the old /32, refused every RPC until the operator set the new address
-by hand. The rule stays a single host; what changes is where the address comes
-from.
+is trusted. When Docker recreates `dokploy-traefik`, its address on
+`dokploy-network` can change, and a gateway pinned to the old /32 refuses every
+RPC until the operator sets the new address by hand. Following the edge proxy by
+name avoids that outage. The rule stays a single host; what changes is where the
+address comes from.
 
-Following is an **opt-in**, and it waits for the maintainers' sign-off on its
-trust boundary (**Trust assumption** below). Until then,
-every env example pins `NEST_GRPC_EDGE_PROXY`, and a deployment follows the name
-only once that pin is deleted from its environment.
+Following is an **opt-in** that changes the public-ingress trust boundary
+(**Trust assumption** below), and it waits for the maintainers' sign-off on that
+boundary. It has not been approved for Cerulean's hosted Main
+and Release deployments. Every env example pins `NEST_GRPC_EDGE_PROXY`, and a
+deployment follows the name only once that pin is deleted from its environment.
 
 **How it works.** With `NEST_GRPC_EDGE_PROXY` unset (the opt-in):
 
@@ -391,7 +392,9 @@ check on the same TCP connection.
 
 **Trust assumption.** Following the name moves Envoy's origin protection from an
 IP pin to trust in a DNS name. That is a change to the public-ingress trust
-boundary, and it needs the maintainers' explicit sign-off before the rollout below.
+boundary. Before the rollout below, it needs the maintainers' explicit sign-off,
+recorded on the pull request or issue that tracks the rollout, plus the operator's
+approval for each deployment.
 
 - **What is trusted.** The gateway trusts the one container that Docker's DNS
   answers for the edge name, at an address on one of its own networks. In
@@ -403,9 +406,9 @@ boundary, and it needs the maintainers' explicit sign-off before the rollout bel
   host are therefore enough to claim `dokploy-traefik`. A Compose service of
   that name is enough on its own, because Compose adds the service name as an
   alias on every network the service joins (the same reason
-  `NEST_GRPC_EDGE_ALIAS` must not be a service name, #118). Those rights do not
+  `NEST_GRPC_EDGE_ALIAS` must not be a service name). Those rights do not
   otherwise include changing this deployment's gateway. Treat other deployments
-  on the host as a separate party, as #118 does.
+  on the host as a separate party.
 - **What the gateway does about it.**
   - A claimant that appears beside Traefik makes the name ambiguous. The
     gateway refuses to start, or a running one admits nobody and stops
@@ -429,9 +432,10 @@ boundary, and it needs the maintainers' explicit sign-off before the rollout bel
   - The same applies to anyone with Docker access on the host. Such a person can
     change the gateway itself anyway.
 - **The default.** Pinning `NEST_GRPC_EDGE_PROXY` removes the dependency on DNS,
-  at the cost of the 2026-12-06 failure mode. It is what the env examples set,
-  and it stays fully supported after a sign-off. Keep it on any host where other
-  deployers are not trusted with the edge.
+  at the cost of the outage when Traefik moves. It is what the env examples set,
+  needs no sign-off, and stays fully supported; it is also the rollback for
+  following by name. Keep it on any host where other deployers are not
+  trusted with the edge.
 
 **Pinned, the default.** An explicit `NEST_GRPC_EDGE_PROXY` keeps its exact checks
 (an IPv4 /8 to /32 or IPv6 /32 to /128 CIDR, no default route) and is never
@@ -445,7 +449,8 @@ that keeps its pin behaves exactly as before, also after the new files are
 deployed. Following takes effect only when a deployment's pin is removed and its
 `grpc-gateway` container is recreated. That is a deploy: do it only with the
 maintainers' sign-off on the trust assumption above, recorded on the pull request
-or Issue, and with the operator's approval. Go one deployment at a time (Release,
+or issue that tracks the rollout, and with the operator's approval for that
+deployment. Go one deployment at a time (Release,
 then Main), and leave Dokploy, Traefik and every other service as they are.
 
 1. Before: `python3 scripts/nest-deploy-doctor.py gateway-runtime --project <appName>`.
@@ -493,7 +498,7 @@ roots as `--ca-file` (or system roots). If it names another Controller, such as
 your Tailnet one, the run fails before any session is read or any job is
 submitted; the script never redirects a session to the address you give it.
 Finally, check that no credential reached any log, with a synthetic canary and the
-real pilot session's tokens, as the rollout runbook's R5 describes (*No credential
+real pilot session's tokens, as [rollout step R5](hosted-rollout#r5-signed-in-hosted-sdk-one-execution) describes (*No credential
 in any log*):
 
 ```bash
@@ -504,10 +509,15 @@ The real tokens are piped in on standard input, never typed into a command. Neve
 `grep` a log for a pasted token: that leaves it in the shell history and the
 process list.
 
-### Evidence
+The checks that need a live deployment (a real name, a public CA and an outside
+network), with their commands and expected results, are in
+[Roll out the hosted gRPC endpoint](hosted-rollout).
 
-**CI evidence** (`tests/test_public_gateway.py`, `tests/test_project_selection.py`,
-`tests/test_hosted_profile.py`, `tests/check_shared_compose.py`). The Envoy tests run
+### Automated tests
+
+The repository tests (`tests/test_public_gateway.py`, `tests/test_project_selection.py`,
+`tests/test_hosted_profile.py`, `tests/check_shared_compose.py`) are synthetic: they
+use no live deployment. The Envoy tests run
 the pinned Envoy binary with the rendered configuration, in front of the real
 Controller, PostgreSQL and the fake login node, behind a local stand-in for
 Traefik's PROXY passthrough. They cover:
@@ -567,36 +577,9 @@ with the mismatch. The test
 environment has no IPv6, so a live dual-stack peer is covered by the guard's unit
 tests and the doctor's socket parsing, not by this run.
 
-**Synthetic evidence for this release** (Docker, no Nest credential, no public
-name). `tests/check_traefik_passthrough.sh` ran real Traefik v2.11.64, v3.2.5,
-v3.3.7, v3.4.5, v3.5.3 and v3.6.2 images with the route `render.sh` chose for
-each. All six routed by SNI with TLS passthrough and sent a PROXY v2 header. The
-wrong file for a version routes nothing. `nest-deploy-doctor.py preflight` was
-run against real Docker networks, including a squatting network that overlaps the
-origin subnet. This is not live acceptance.
-
-**Pending live acceptance (not claimed as passed).** These need the staging host,
-a real name, a public CA and an outside network. The
-[rollout runbook](hosted-rollout) lists the commands and expected results for
-each, and the evidence each one needs:
-
-- [ ] Staging record (DNS only) and the Traefik passthrough on the deployed Traefik
-  version (record `traefik version` and the rendered file).
-- [ ] ACME staging issuance, then renewal and reload without a restart.
-- [ ] `nest-deploy-doctor.py gateway-runtime` passes on the staging host after the
-  #109 fix is deployed (record its output).
-- [ ] `verify-public-grpc.py` passes from a residential network and from a cloud
-  VM, including `origin_unreachable_*` for the Controller and gateway ports.
-- [ ] `--signed-in` and `--execute` as an invited pilot user; a non-member, a
-  revoked member and a wrong Project are refused and submit nothing.
-- [ ] Rate limits and `RESOURCE_EXHAUSTED` measured through the real edge; load
-  and saturation (`ghz` or similar) with latency and memory recorded.
-- [ ] Cancellation: an interrupted call is answered `CANCELLED` before `sbatch`
-  (H07), and after `sbatch` its job and reservation are reconciled (C04 gap).
-- [ ] The Tailnet path still serves existing users throughout.
-- [ ] No token in the gateway's logs after the run.
-- [ ] Operator approval of the public ingress and the NCHC workload policy for the
-  pilot cohort.
+`tests/check_traefik_passthrough.sh` runs real Traefik v2.11 to v3.6 images with
+the route `render.sh` chooses for each, and checks SNI routing with TLS passthrough
+and a PROXY v2 header; the wrong file for a version routes nothing.
 
 ## Monitor
 
@@ -609,13 +592,16 @@ each, and the evidence each one needs:
   (`client_address`, actor, Project, reason) in [the security audit log](audit-log).
 - `days_left` from the validation script, daily.
 
+To turn these signals into alerts, see [Monitor the hosted pilot](monitoring).
+
 ## Certificate publication
 
-Issuance and publication are separate (#126). Before, `renew-certificate.sh`
-renamed the new key and then the new chain into the directory Envoy watches. Each
-rename triggered a reload, so between them Envoy read a new key with the old
-certificate and refused the pair (`KEY_VALUES_MISMATCH`). Had the gateway restarted
-at that moment, it could not have started TLS at all.
+Issuance and publication are separate. If the new key and the new chain were
+renamed one after the other into the directory Envoy watches, each rename would
+trigger a reload, and between them Envoy would read a new key with the old
+certificate and refuse the pair (`KEY_VALUES_MISMATCH`). A gateway restarted at
+that moment could not start TLS at all. Publication avoids this with a single
+switch:
 
 | Step | Who | What |
 | --- | --- | --- |
@@ -723,29 +709,31 @@ Fastest first. The Tailnet path stays in place throughout, so only clients that
 switched to the public address change back (unset `NEST_PROFILE`, or restore their
 Tailnet `NEST_CONTROLLER_ADDRESS`).
 
-1. **Stop public traffic:** delete `/etc/dokploy/traefik/dynamic/nest-grpc.yml`.
-   Traefik drops the route at once; every other router is untouched.
+1. **Stop public traffic:** delete the route file of the deployment you are
+   rolling back, and only that one. Traefik drops the route at once; every other
+   router is untouched. Check first that the file's `HostSNI` names the host you
+   mean to stop and that its service targets this deployment's gateway alias
+   (`NEST_GRPC_EDGE_ALIAS`).
+   - A single deployment, such as staging: the route file you installed, by
+     default `/etc/dokploy/traefik/dynamic/nest-grpc.yml`.
+   - On the shared Main and Release host: Release (the production name) is
+     `nest-grpc-release.yml`; Main is `nest-grpc.yml`, which is Main's only live
+     route. Never delete the other deployment's route file; see
+     [Roll back one environment](multi-environment#roll-back-one-environment).
 2. **Remove the gateway:** take `public-grpc` and `public-grpc-acme` out of
    `COMPOSE_PROFILES` and redeploy. The `grpc-certificates` and `grpc-acme-state`
    volumes keep the certificate for a later retry; delete them to discard it.
-   To go back to a release before #126 instead, redeploy it as usual: its
+   To go back to an older release whose `renew-certificate.sh` writes the live
+   pair itself (before the separate publisher), redeploy it as usual: its
    `renew-certificate.sh` renames regular files over the two symlinks, and its
    gateway reads the same paths. The `generations/`, `inbox/` and `current` entries
    it leaves are unused; nothing needs deleting, and a later upgrade adopts
    whatever pair is live then.
-3. **DNS:** delete the staging record; revoke the Cloudflare token.
+3. **DNS:** for a staging deployment, delete its staging record and revoke its
+   Cloudflare token. Do not delete the Main or production records, or a token
+   another deployment still uses, as part of rolling back one deployment.
 4. **Controller:** unset `NEST_PUBLIC_PILOT` (or leave it: the settings it
    requires are safe for the Tailnet path), and remove the grpc-origin subnet from
    `NEST_GRPC_ALLOWED_PEERS`. No data changes. Keep `NEST_GRPC_ORIGIN_SUBNET` and
    `NEST_GRPC_GATEWAY_ADDRESS`: the Controller still joins `grpc-origin`, and
    changing the subnet recreates the network.
-
-## Acceptance checklist (H08)
-
-- [x] Envoy gateway in topology D with verified TLS, HTTP/2, SNI, origin
-  protection, trusted proxy handling, rate limits and admission controls (CI).
-- [x] Controller pilot profile requiring session authentication, registry-backed
-  admission and `NEST_LIMIT_BATCH_SCRIPTS=refuse` (CI).
-- [x] Client address of each gRPC call recorded in the audit log (CI).
-- [x] Tailnet access preserved; deployment, validation and rollback documented.
-- [ ] Every pending live check above, then operator approval. H09 follows.

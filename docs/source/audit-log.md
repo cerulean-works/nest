@@ -1,5 +1,8 @@
 # Review the security audit log
 
+This page is for operators who need to see who did what in Nest, and to check
+that the record has not been changed.
+
 With a database (see [Store Controller records in PostgreSQL](database)), Nest
 records every security-relevant event in one append-only table,
 `security_audit_events`, from every interface. It complements the Project history
@@ -35,7 +38,7 @@ platform role history in `platform_audit_events` (see
 | `hosted_pilot.access.granted`, `hosted_pilot.access.revoked` | Trigger | An operator (`nest-db pilot`) lets a User (`target_user_id`) see the hosted pilot profile in the Console, or revokes it. Visibility only; see [Hosted pilot visibility](origin-migration#hosted-pilot-visibility). |
 | `project.create`, `admin.*` | Controller | A refused Project creation or [privileged management API](privileged-api) call (outcome `denied`), such as `platform_admin_required` or `browser_only`. Successful changes are recorded by the triggers above, with the administrator as actor and the reason as `note`. |
 | `project.default_platform.set`, `project.default_platform.cleared` | Trigger | A Project Owner or Admin chooses or clears the Project's default Platform, or the grant it pointed to is revoked. |
-| `project.limits.updated`, `project.limits.cleared` | Trigger | A Project's own usage limit is set, changed or cleared ([F02c](admission-limits#project-usage-limits-and-platform-ceilings-f02c)), with `limit`, `platform_id` (none for every Platform), `old_value`, `new_value` and `version`. A platform administrator's override has `override: true` and their reason as `note`, and a value it sets has `locked: true`. A Project admin's write to a locked value is recorded as `denied` with reason `locked_by_platform_override`. |
+| `project.limits.updated`, `project.limits.cleared` | Trigger | A Project's own usage limit is set, changed or cleared (see [Project usage limits](admission-limits#project-usage-limits-and-platform-ceilings)), with `limit`, `platform_id` (none for every Platform), `old_value`, `new_value` and `version`. A platform administrator's override has `override: true` and their reason as `note`, and a value it sets has `locked: true`. A Project admin's write to a locked value is recorded as `denied` with reason `locked_by_platform_override`. |
 | `project.limits.updated`, `project.limits.cleared`, `project.limits.read` | Controller | A refused limit change or read (outcome `denied`), such as `not_project_admin`, `not_a_member`, `browser_only`, `platform_not_authorized`, `version_conflict`, `above_platform_ceiling` or `invalid_limit`. |
 | `platform.limit_ceiling.updated`, `platform.limit_ceiling.cleared` | Trigger, Controller | A platform administrator sets, changes or clears a Platform's ceiling, with the same details and their reason as `note`; refused attempts are `denied` (such as `platform_admin_required`). |
 | `organization.created`, `organization.renamed`, `organization.deleted` | Trigger | An Organization is created, renamed or deleted. |

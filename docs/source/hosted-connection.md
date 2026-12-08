@@ -15,9 +15,9 @@ It needs no VPN or Tailnet.
 > compute by itself.
 >
 > Making the profile the default is a separate, reviewed change of
-> `nest.config.HOSTED_PROFILE_DEFAULT` that needs the H09 production rollout and
-> security sign-off; turning it back off is the rollback. The gates, and their
-> current status, are in the [rollout runbook](hosted-rollout).
+> `nest.config.HOSTED_PROFILE_DEFAULT` (now `False`) that needs a production
+> rollout and security review first; turning it back off is the rollback. Operators
+> find the procedure in the [rollout runbook](hosted-rollout).
 
 ## The flow
 
@@ -27,7 +27,7 @@ and opt in:
 
 ```bash
 uv add "nest @ git+https://github.com/cerulean-works/nest@5aeb74acf464f80ad6da9433dfad79c9b64af486"
-export NEST_PROFILE=hosted   # needed until the hosted profile becomes the default
+export NEST_PROFILE=hosted   # explicit opt-in; the hosted profile is not the default
 ```
 
 Do not install the development build (`@main`) for this profile: it can be newer
@@ -82,7 +82,7 @@ instead of guessing. Naming the gateway explicitly
 | The hosted Controller over the Tailnet (rollback, existing users) | The settings in [Private Tailnet path](#private-tailnet-path) | Sent, over the Tailnet only |
 
 An explicit `NEST_CONTROLLER_ADDRESS` always overrides the hosted default, also
-after H09. A session is only ever sent to the Controllers its sign-in origin
+once the hosted profile becomes the default. A session is only ever sent to the Controllers its sign-in origin
 applies to: a lookalike such as `grpc.nest.cerulean.works.example.org` or another
 port is a custom Controller and gets nothing.
 
@@ -126,25 +126,3 @@ access-controls the connection; never set it for a Controller on the public
 Internet. Install the SDK commit your operator names, then follow steps 2 to 4 of
 the [Quickstart](quickstart) without `export NEST_PROFILE=hosted`. See
 [Why these settings are explicit](configuration#why-the-hosted-controller-is-not-a-default).
-
-## Acceptance checklist (E08)
-
-- [x] First-party hosted profile with verified TLS and no plaintext fallback
-  (`tests/test_hosted_profile.py`: untrusted CA, wrong name and plaintext server all
-  fail before any call reaches a Controller).
-- [x] Explicit endpoint overrides, self-hosted deployments and local development
-  unchanged; the Tailnet path kept for rollback.
-- [x] Hosted sessions sent only to the hosted Controller; custom endpoints never
-  receive them, even with `NEST_AUTH_URL` left set to the hosted issuer, unless the
-  address is named again in `NEST_HOSTED_SESSION_ADDRESS` over TLS.
-- [x] Installation, first-call sign-in, Project selection and execution without
-  any `NEST_` setting, tested with the default switched on in the test only.
-- [x] The hosted default stays inactive (`HOSTED_PROFILE_DEFAULT = False`) until H09.
-- [ ] Staged validation against the live pilot gateway from an outside client
-  without Tailscale (gates C1 and C2 of the
-  [rollout runbook](hosted-rollout#evidence-matrix), run R5), then H09. The
-  operator-confirmed signed-in remote call through `grpc.nest.cerulean.works:443`
-  at commit `5aeb74acf464f80ad6da9433dfad79c9b64af486` on 2026-11-29 is historical
-  evidence for the Early Access pilot. It does not replace an independent outside
-  client, the [clean-client check](early-access#clean-client-check-for-an-approved-partner)
-  or H09.

@@ -219,8 +219,7 @@ started, and the caller gets a `RemoteExecutionError` whose `remote_type` is
 `nest.interconnect.InterconnectPreflightError`, recorded as a
 `remote_application_error` naming that type.
 
-On the deployed image of 2026-12-05, which lacked `libibverbs`, a Nano4 node would
-report `WARN`: eight InfiniBand HCAs and two RoCE ports visible, verbs library
+On a runtime image without `libibverbs`, a Nano4 node reports `WARN`: eight InfiniBand HCAs and two RoCE ports visible, verbs library
 missing.
 
 ## Limits and refusals

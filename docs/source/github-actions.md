@@ -182,7 +182,7 @@ environment. Get its owner's approval first.
    `NEST_CONTROLLER_AUTH=session`, the Execution Registry (`NEST_EXECUTOR=slurm`)
    and Mode A access to the Platform. Run `nest-db upgrade` so the schema has the
    service principal tables.
-2. **Review existing grants.** Grants recorded before D10 may carry `run.*`
+2. **Review existing grants.** Grants recorded by older Nest versions may carry `run.*`
    capabilities that become HPC authority once you enable this. List and revoke
    what wasn't meant (the query is in
    [Upgrade and rollback](workload-identity#upgrade-and-rollback)).

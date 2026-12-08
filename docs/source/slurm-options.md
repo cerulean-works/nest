@@ -1,11 +1,14 @@
-# Structured Slurm options and process binding (E04)
+# Structured Slurm options and process binding
 
-> **Status: contract and resolver only.** This page records the option model that
-> [`slurm_options`](./api/slurm-options) implements. `nest.remote` does not accept
-> `slurm=` yet: the SDK parameter, request digest, protocol field, admission and
-> worker `srun` lowering land in follow-up changes, sequenced after the open
-> walltime, source packaging, preflight and limits work. Until then no job's
-> command line changes.
+Background for operators and experienced users: how Nest models validated `sbatch`
+and `srun` options, which ones it accepts, and how each value is chosen from the
+request, the Project and the Platform's Slurm profile.
+
+> [!NOTE]
+> This option model is not available in calls yet. The validator and resolver,
+> [`slurm_options`](./api/slurm-options), exist, but `nest.remote` does not accept
+> `slurm=`, and no job's command line changes. The example below shows the
+> intended form.
 
 Nest-managed jobs follow progressive disclosure. A simple call sets only the
 portable `gpu`, `cpu`, `nodes`, `memory` and `time` fields and gets the Platform's
@@ -54,8 +57,8 @@ Everything else is refused before anything is staged, with a stable reason code:
   `sbatch.partition` are not selectable per call today: the Controller chooses the
   account from the Project's grants and default on the Platform (see
   [Map Slurm accounts to Projects](./slurm-accounts)) and runs managed calls on the
-  Platform's configured partition. Whether per-call account and partition selection
-  joins this contract is a pending maintainer decision. `srun.gpus_per_task` would
+  Platform's configured partition. Per-call account and partition selection is not
+  available. `srun.gpus_per_task` would
   hide a node's other GPUs from each rank.
 - `unknown`, `duplicate` (the same option twice, in either spelling) and `invalid`
   (a raw flag such as `--cpu-bind`, a non-string or an out-of-vocabulary value).
@@ -99,34 +102,18 @@ Project and profile step defaults do not apply to a single-process call.
 
 ## Idempotency and provenance
 
-Only the requested options enter the request digest, and nothing enters it when no
-option is requested, so existing idempotency keys keep their digests. Each attempt
-will record the requested options, every resolved option with its origin, and the
+Once calls accept these options, only the requested options enter the request
+digest, and nothing enters it when no option is requested, so existing idempotency
+keys keep their digests. Each attempt will record the requested options, every resolved option with its origin, and the
 profile ID and version ([`ResolvedSlurmOptions.record`](./api/slurm-options)).
 
-## Integration and rollout plan
-
-These steps remain, each on an updated `dev`:
-
-1. SDK: a `slurm=` argument on `nest.remote`, shared by `.remote()` and
-   `.submit()`, parsed locally without network access.
-2. Protocol: a new `ExecuteRequest` field allocated after the open walltime and
-   source fields. A Controller that predates it would ignore an unknown field, so
-   the client must refuse to send explicit options unless the Controller
-   advertises support, rather than have them silently discarded. Rolling back the
-   Controller then fails such calls safely; calls without options are unaffected.
-3. Admission: resolve against the Platform profile, Project defaults and QoS
-   grants; persist the record per attempt.
-4. Backend and worker: append `sbatch` flags to the allocation, and pass the
-   resolved `srun` flags to the worker as validated words, behind a new worker
-   protocol version so an older worker is refused instead of ignoring them.
-
-## Real Slurm acceptance
+## Validating a tuned profile on real Slurm
 
 Synthetic tests prove the command line, not its effect, and say nothing about
 performance. Before a tuned profile is enabled, an operator-approved run on the
 target Platform (named account, partition, budget, walltime and job count) should
-record for each binding:
+record for each binding (see
+[Benchmark Slurm launch settings](performance-profiles) for the harness):
 
 - per-rank CPU affinity (`taskset -p`, `SLURM_CPU_BIND`), memory policy
   (`numactl --show`) and visible GPUs (`CUDA_VISIBLE_DEVICES`, `nvidia-smi -L`);

@@ -1,26 +1,23 @@
-# Public gRPC transport feasibility (H06)
+# Public gRPC transport
 
-This page records the H06 feasibility study for a public, TLS-protected gRPC
-endpoint on port 443. It is a staging study. It changes no production DNS
-records, routes, firewall rules or Controller settings, and it enables no public
-pilot. The hosted Controller stays private on the Tailnet
-([Share a Controller over Tailscale](tailscale-shared)), and the existing HTTPS
-sign-in is unchanged by it (it has since moved to `nest.cerulean.works`; see
-[Move the sign-in origin](origin-migration)).
+Background for operators: how clients can reach a Controller over TLS-protected
+gRPC on port 443 without a VPN or Tailnet, which gateway topology Nest uses and
+why, what was measured, and the limits that follow. To deploy the gateway, see
+[Run the public gRPC gateway pilot](public-grpc-gateway). The Controller-side
+controls are in [Public API security and abuse controls](public-api-security).
 
 Being able to reach the Controller is not permission to run code on it. The
 [security model](security) still applies: approved Projects run trusted,
 deserialized Python as one HPC account. A public endpoint changes who can *try*
 to connect, not who is allowed to submit. Every call still needs a Nest session
-and a Project grant. H07, F02a, H08 and H09 remain separate tickets.
+and a Project grant.
 
-The reproducible PoC is in [`poc/public-grpc/`](https://github.com/cerulean-works/nest/tree/main/poc/public-grpc).
-The pilot deployment that implements this topology is
-[Run the public gRPC gateway pilot (H08)](public-grpc-gateway).
+The reproducible test setup is in
+[`poc/public-grpc/`](https://github.com/cerulean-works/nest/tree/main/poc/public-grpc).
 
 ## Summary
 
-- **Recommendation: a dedicated Envoy gRPC gateway (topology D).** It runs on the
+- **Topology: a dedicated Envoy gRPC gateway (topology D).** It runs on the
   Dokploy host next to the Controller. The shared Traefik passes its SNI name
   through on :443 by TLS passthrough. Cloudflare serves DNS only (grey cloud).
   Envoy holds the TLS certificate and reaches the Controller over h2c on a
@@ -33,38 +30,30 @@ The pilot deployment that implements this topology is
   work:
   - Envoy's default route timeout cuts every call at 15 s.
   - Traefik's stock 60 s read timeout resets bidi streams.
-  - Upstream HTTP/2 PINGs from the gateway make the grpcio origin close silent
-    calls with `too_many_pings`.
+  - Upstream HTTP/2 PINGs from the gateway make a grpcio origin with default
+    settings close silent calls with `too_many_pings`.
 
   The [results](#measured-results) give each run's numbers.
-- **Today's blocking `Execute` can run behind topologies C or D, but not behind
+- **The blocking `Execute` can run behind topologies C or D, but not behind
   Cloudflare's proxy.** The SDK waits up to 900 s for an `Execute` reply, and no
   byte flows in the meantime. On Free, Pro and Business plans Cloudflare's proxy
-  read timeout is about 100–125 s and cannot be changed. The blocking RPC also
-  ignores a client that goes away: the Controller thread and the Slurm job keep
-  running.
-  **Decision:** detached execution (C03/C04) must come before a
-  Cloudflare-proxied or otherwise middlebox-heavy pilot. It is **not** required
-  for a trusted-only staging pilot through the recommended gateway, which has the
+  read timeout is about 100–125 s and cannot be changed. Once `sbatch` has run, a
+  client that goes away does not stop the Slurm job. The gateway is therefore
+  offered only to trusted Projects, within the
   [limits listed below](#execute-against-proxy-deadlines).
-- **Pending live checks.** Nothing in this study touched a real public host,
-  domain, certificate authority or Cloudflare zone. The live checks are listed
-  [below](#pending-live-checks) as operator commands, and none of them is claimed
-  as passed.
 
 ## Topologies compared
 
-The provider facts come from the vendors' documentation as of 2026-11-24 and are
-cited in [Sources](#sources). The fetch tool could not open
-developers.cloudflare.com, doc.traefik.io or tailscale.com from this environment,
-so those facts come from search excerpts of those pages. Each one is marked for
-the operator to confirm on the page before rollout.
+The provider facts come from the vendors' documentation, cited in
+[Sources](#sources). Facts marked "(confirm)" were read from search excerpts of
+those pages rather than the page itself; confirm them on the vendor's page before
+relying on them.
 
-| | A. Cloudflare proxied (orange cloud) | B. Cloudflare Tunnel | C. Dokploy Traefik terminates TLS | **D. Dedicated Envoy (recommended)** | E. Tailscale Funnel |
+| | A. Cloudflare proxied (orange cloud) | B. Cloudflare Tunnel | C. Dokploy Traefik terminates TLS | **D. Dedicated Envoy (used)** | E. Tailscale Funnel |
 | --- | --- | --- | --- | --- | --- |
 | gRPC to a public hostname | Yes, on all plans, with the zone's **Network → gRPC** toggle (confirm) | **No.** Tunnel supports gRPC only through private-network routing with WARP clients; public hostnames are "not currently supported" (confirm) | Yes, router to an `h2c://` server (measured) | Yes (measured) | Possible with `--tcp` passthrough to our own TLS; HTTP/2 in `--https` mode not confirmed |
 | Plan or cost | Free $0, Pro about $20/mo, Business about $200/mo per zone (third-party listings, confirm); gRPC itself costs nothing extra | Free | No extra cost; already deployed | No extra cost; one more container | Included, but [not for production](#e-tailscale-funnel) |
-| Origin TLS | The origin must serve TLS with ALPN `h2` on **443**; the current h2c Controller cannot be the origin directly | cloudflared's `http2Origin` needs an HTTPS origin | Terminates at Traefik; h2c on the Docker network | Terminates at Envoy; h2c on a private network | Ours (passthrough) |
+| Origin TLS | The origin must serve TLS with ALPN `h2` on **443**; an h2c Controller cannot be the origin directly | cloudflared's `http2Origin` needs an HTTPS origin | Terminates at Traefik; h2c on the Docker network | Terminates at Envoy; h2c on a private network | Ours (passthrough) |
 | Certificate renewal | Edge certificate automatic. The origin needs one too: a Cloudflare Origin CA certificate (7 days to 15 years) or Let's Encrypt | Automatic | Automatic Let's Encrypt HTTP-01 by Dokploy | Envoy has no ACME client: lego or certbot with DNS-01 writes files, and Envoy reloads them through SDS. A cron job or timer to run and monitor | Automatic |
 | Stopping clients bypassing the gateway | Allowlist Cloudflare's IP ranges on 443, and/or use Authenticated Origin Pulls (mTLS); per-plan availability not confirmed | Inherent (outbound only) | The Controller is only on the internal network; Traefik is the only listener | The Controller is only on the internal network; Envoy is the only route to it (measured: direct origin connections refused) | Inherent |
 | Long silent unary (`Execute`) | **About 100–125 s** proxy read timeout; only Enterprise can raise it (to 6000 s) | n/a | Works (stock: 200 s; tuned: 1300 s); streams need the **entry-point-wide** `readTimeout: 0` | Works with **per-route** tuning, capped by the client's own `grpc-timeout` | Unpublished limits |
@@ -76,11 +65,10 @@ the operator to confirm on the page before rollout.
 Both C and D passed the same matrix ([Measured results](#measured-results)).
 They differ in where the timeout changes land.
 
-Stock Traefik already carries today's silent unary `Execute`: 200 s passed
-with the stock entry point. Its 60 s `readTimeout` resets any stream that is
-still sending at 60 s, though, which rules out C03/C04's streaming or long
-client-streaming RPCs. For those, topology C has to change Traefik's `websecure`
-entry point:
+Stock Traefik already carries a silent unary `Execute`: 200 s passed with the
+stock entry point. Its 60 s `readTimeout` resets any stream that is still sending
+at 60 s, though, which rules out streaming or long client-streaming RPCs. For
+those, topology C has to change Traefik's `websecure` entry point:
 
 - `readTimeout` goes from `60s` to `0`.
 - `idleTimeout` goes up as well.
@@ -97,11 +85,11 @@ The shared Traefik only has to pass one SNI name through, using a TCP router wit
 `tls.passthrough`. The [passthrough measurements](#measured-results) show that
 stock Traefik timeouts then do not affect the stream.
 
-If D's certificate automation is not wanted, C is the documented alternative.
-Use a separate entry point (its own port, or its own IP on :443) for gRPC, with
-the timeouts above, instead of changing `websecure`.
+If D's certificate automation is not wanted, C is the alternative. Use a separate
+entry point (its own port, or its own IP on :443) for gRPC, with the timeouts
+above, instead of changing `websecure`.
 
-### Why not A yet
+### Why not A
 
 Cloudflare proxied mode adds DDoS protection and hides the origin. Its proxy
 read timeout, however, ends any response that sends no bytes for about 100–125 s.
@@ -114,17 +102,17 @@ A also needs its own TLS listener at the origin on 443, plus a Cloudflare IP
 allowlist or Authenticated Origin Pulls. Cloudflare Access does not protect gRPC
 traffic, so Nest's own session authentication remains the only access control.
 
-Revisit A once execution is detached (C03/C04). Then every RPC is short or
-streams messages more often than the read timeout.
+A becomes possible only when every RPC is short or streams messages more often
+than the read timeout.
 
 ### E. Tailscale Funnel
 
 Funnel serves only on ports 443, 8443 and 10000. It relays traffic through
 Tailscale's servers under bandwidth limits that are not published and cannot be
 changed, and it has no SLA. It is fine for a demonstration, but it is not a
-public pilot transport.
+public transport.
 
-## Recommended topology (D)
+## Topology D
 
 ```text
 client (SDK, NEST_CONTROLLER_TLS=true)
@@ -159,7 +147,7 @@ The files are in `poc/public-grpc/`:
 - A reachable origin fails the bypass check.
 - The synthetic access check grants nothing beyond authentication.
 
-### Prerequisites for a live staging run
+### Prerequisites for a staging run
 
 - A staging hostname, for example `grpc.staging.<domain>`, set to **DNS only** in
   Cloudflare. Use a new staging record and leave production records unchanged.
@@ -176,7 +164,7 @@ The files are in `poc/public-grpc/`:
 
 Each check runs through the gateway with `probe.py`:
 
-| Check | What passes | Issue criterion |
+| Check | What passes | Covers |
 | --- | --- | --- |
 | `tls_certificate_sni_alpn_h2` | The chain verifies for the SNI name, ALPN selects `h2`, and TLS is 1.2 or later. Records the issuer and days left | TLS, SNI, ALPN h2 |
 | `tls_wrong_name_refused` | A client verifying another name refuses the certificate | SNI |
@@ -199,16 +187,14 @@ Each check runs through the gateway with `probe.py`:
 
 ### Environment and method
 
-- **Date:** 2026-11-24.
 - **Host:** Linux, Docker 29.9.3, Envoy `v1.36.2`, Traefik `v3.6.2`, grpcio 1.84.0
   on Python 3.14.
 - **Setup:** Local loopback, with the staging CA from `make_certs.py`.
 - **Topology:** The gateways ran with `--network host`. The origin listened on
   `127.0.0.1:50061` and the gateways on the host's non-loopback address, so the
   bypass check ran against that address.
-- **Not tested:** The `internal: true` network of `compose.yaml` has not been
-  run. Docker Hub rate limits blocked building the Controller image in this
-  environment, so that run is [pending](#pending-live-checks).
+- **Not covered:** The `internal: true` network of `compose.yaml` was not part of
+  these runs; check it with the [staging checks](#staging-checks).
 - **Latency:** Loopback latency says nothing about Internet latency, so none is
   reported.
 
@@ -248,15 +234,14 @@ What these show:
   with `max_stream_duration.grpc_timeout_header_max`. The stock config did not
   cut the bidi stream, because the route timeout starts only once the client
   finishes its request.
-- **Upstream HTTP/2 PING keepalive breaks grpcio origins.** grpcio servers,
-  including the Controller with its current options, allow a PING without data
-  only every 5 minutes. They count more frequent PINGs as strikes and close the
-  connection with `GOAWAY too_many_pings`. That killed silent calls after 158 s
-  and 257 s. The final `envoy.yaml` sends no PINGs to the origin. Any future
-  gateway, sidecar or load balancer in front of the Controller has the same
-  constraint (see the [contract](#proposed-transport-contract-for-h07-f02a-h08)).
-  Envoy's 30 s downstream PINGs to the client and the client's own 30 s
-  keepalive caused no errors.
+- **Upstream HTTP/2 PING keepalive breaks grpcio origins with default settings.**
+  By default a grpcio server allows a PING without data only every 5 minutes. It
+  counts more frequent PINGs as strikes and closes the connection with
+  `GOAWAY too_many_pings`. That killed silent calls after 158 s and 257 s. The
+  final `envoy.yaml` sends no PINGs to the origin. Any gateway, sidecar or load
+  balancer in front of the Controller has the same constraint (see the
+  [contract](#transport-contract)). Envoy's 30 s downstream PINGs to the client
+  and the client's own 30 s keepalive caused no errors.
 - **Envoy's `stream_idle_timeout` is the cap for silent calls.** The 1300 s
   silent call ended at exactly 1200.0 s, as configured. This is above the SDK's
   900 s deadline, by design.
@@ -264,9 +249,8 @@ What these show:
   directions, but not silent unary calls.** The bidi stream was reset at 60.0 s.
   The silent unary calls (90 s and 200 s) passed, because the client had already
   sent its whole request. Stock `idleTimeout` (180 s) did not close a connection
-  with an active call. Nest has no streaming RPC today, so stock Traefik would
-  carry today's `Execute`. A streaming result RPC from C03/C04 would need
-  `readTimeout: 0` on the entry point it uses.
+  with an active call. A streaming RPC would need `readTimeout: 0` on the entry
+  point it uses.
 - **SNI passthrough** through a stock Traefik entry point to Envoy kept every
   check, including a 650 s silent call. The shared Traefik therefore needs no
   timeout change for topology D.
@@ -277,7 +261,7 @@ What these show:
 
 ## Execute against proxy deadlines
 
-Today `Execute` is one blocking unary RPC:
+`Execute`, the RPC behind a blocking `.remote()` call, is one unary RPC:
 
 - The SDK sets a deadline from `NEST_RPC_TIMEOUT` (900 s by default).
 - The Controller waits up to `NEST_RESULT_TIMEOUT` (600 s) for the Slurm result.
@@ -287,79 +271,80 @@ Today `Execute` is one blocking unary RPC:
 
 A gateway in between therefore has to meet all of these conditions:
 
-1. **Allow more than 900 s of silence on one stream.** The recommended Envoy
-   configuration allows 1200 s (`stream_idle_timeout`) and is bounded by the
-   client's `grpc-timeout`, capped at 3600 s. Cloudflare's proxy on non-Enterprise
-   plans allows about 100–125 s, so this condition rules it out.
+1. **Allow more than 900 s of silence on one stream.** The Envoy configuration
+   allows 1200 s (`stream_idle_timeout`) and is bounded by the client's
+   `grpc-timeout`, capped at 3600 s. Cloudflare's proxy on non-Enterprise plans
+   allows about 100–125 s, so this condition rules it out.
 2. **Survive idle timeouts in NAT and firewalls on the client's network.** gRPC
    keepalive PINGs (`grpc.keepalive_time_ms`) refresh the client-to-gateway hop.
-   Envoy also PINGs the client every 30 s. The SDK sets no client keepalive
-   today, so H07/E08 should add one (see the
-   [contract](#proposed-transport-contract-for-h07-f02a-h08)).
-   Nothing may PING the Controller more often than every 5 minutes without data.
-   Its grpcio ping policy closes the connection, as measured above.
-3. **Accept that a cut call is not cancelled.** `ExecutionService.Execute` never
-   checks `context.is_active()` or registers a callback. When the gateway or the
-   client drops the call:
+   Envoy PINGs the client every 30 s, and the SDK's hosted profile sends a
+   keepalive every 30 s during a call. The gateway must not PING the Controller;
+   the Controller accepts at most one PING without data every 20 seconds (see
+   [Public API security](public-api-security#bounds)).
+3. **Accept that a cut call does not cancel a submitted job.** The Controller
+   checks that the client is still waiting before the environment build, staging
+   and `sbatch`. Once `sbatch` has run, when the gateway or the client drops the
+   call:
    - The Controller's worker thread keeps waiting for the Slurm result.
    - The Slurm job keeps running.
    - The SDK reports `DEADLINE_EXCEEDED` or `UNAVAILABLE`.
 
-   The Controller has four RPC worker threads. Four abandoned `Execute` calls make
-   it unresponsive until their jobs finish or `NEST_RESULT_TIMEOUT` expires.
+   Abandoned calls occupy the Controller's RPC worker threads (four by default)
+   until their jobs finish or `NEST_RESULT_TIMEOUT` expires.
    `deadline_propagation` and `client_cancellation` show that a gateway does pass
-   cancellation through; the Controller just does not act on it.
+   cancellation through.
 
-### Decision
+### Where the public gateway may be used
 
-Detached execution (C03/C04: submit returns an Execution ID, and the result is
-fetched or streamed separately) **must come before**:
+Because a dropped `Execute` leaves its job running and its thread busy, the
+public gateway is **not** supported:
 
-- any pilot behind Cloudflare's proxy, or behind any other proxy whose read
-  timeout is under 900 s;
-- any pilot open to callers beyond the operator-approved trusted Projects.
+- behind Cloudflare's proxy, or behind any other proxy whose read timeout is
+  under 900 s;
+- for callers beyond operator-approved trusted Projects.
 
-Without detached execution, ordinary network failures turn into orphaned jobs and
+Without these limits, ordinary network failures turn into orphaned jobs and
 exhausted Controller threads.
 
-C03/C04 is **not** required for a trusted-only staging pilot through topology D,
-within these limits:
+Through topology D, trusted Projects can use it within these limits:
 
 - calls shorter than 900 s;
 - payloads and results under 4 MiB;
 - operators who accept that a dropped call leaves its Slurm job running.
 
-### Explicitly unsupported
+[Detached executions](detached-executions) do not hold an RPC open while a job
+runs, but cancelling one after `sbatch` has not been validated on a live cluster
+yet, so they do not lift these limits.
 
-The following are unsupported until C03/C04 lands:
+### Not supported
 
 - An `Execute` longer than the SDK deadline, or than 1200 s of gateway idle time.
 - An `Execute` through Cloudflare proxied mode longer than about 100 s.
 - Payloads or results over 4 MiB. Both the SDK and the Controller use gRPC's
-  default receive limit, so this is the same as today.
-- Resuming a call after a connection is lost.
+  default limit.
+- Resuming a blocking call after a connection is lost.
 - gRPC-Web or browser clients.
 - Server reflection and health checks over the public endpoint. These paths
   return 404 by design.
 
 ## Security gaps and mitigations
 
-| Gap | Impact | Mitigation in this design | Owner |
-| --- | --- | --- | --- |
-| Anyone on the Internet can reach the gRPC handler | Unauthenticated callers reach `_authenticate` and cost one database lookup each | Path allowlist and connection limits at Envoy. Add a rate limit (`local_ratelimit`) and `global_downstream_max_connections` before a pilot. Brute force against random 256-bit session tokens is not practical, but the database load is real | H07 |
-| Gateway or client PINGs reach the Controller's grpcio ping policy | Silent `Execute` calls end with `UNAVAILABLE: Too many pings` | No upstream PINGs in `envoy.yaml`. A Controller-side ping policy must be set explicitly before any keepalive reaches it directly | H07, E08 |
-| Four Controller threads, and `Execute` ignores cancellation | A few slow or abandoned calls deny service to everyone | Envoy `max_concurrent_streams` and a per-connection limit. The real fix is detached execution | C03/C04 |
-| Bearer token in `authorization` metadata | A gateway that logs headers would leak sessions | Neither PoC gateway logs headers (Envoy's format has no `%REQ(authorization)%`; Traefik's access log drops headers). After each run, grep the gateway logs for the token: it must not appear | H07 |
-| Execution is still trusted Python as one HPC account | A public endpoint widens who can try | Unchanged: session plus Project grant, approved Projects only ([Security](security)). Transport reachability grants nothing | F02a, H08 |
-| Origin bypass | A Controller port opened to the public would skip the gateway | The Controller is only on an `internal: true` network with no published port, and the probe's `origin_unreachable` check must pass from outside. Keep `NEST_CONTROLLER_ALLOW_PLAINTEXT` only for the Tailnet and internal-network paths | H07 |
-| Certificate renewal (Envoy) | An expired certificate means a total outage | Let's Encrypt is moving to 64-day (2027-02-10) and 45-day (2028-02-16) certificates. Renew at about two-thirds of the lifetime or by ARI, alert at 14 days left (`tls_certificate_sni_alpn_h2` reports `days_left`), and use DNS-01 so that port 80 is not needed | H07 |
-| Cloudflare Access does not cover gRPC | It cannot be used as a second factor in mode A | Nest sessions are the only access control. Do not plan on Access | — |
-| `x-forwarded-for` and client IP | The audit log records the gateway's address | Envoy `use_remote_address: true` sets XFF, from Traefik's PROXY protocol header. Since H08 the Controller records it as `client_address` ([gateway pilot](public-grpc-gateway)) | H08 |
+| Gap | Impact | Mitigation |
+| --- | --- | --- |
+| Anyone on the Internet can reach the gRPC handler | Unauthenticated callers reach `_authenticate` and cost one database lookup each | Path allowlist, connection and request limits at Envoy, and per-address and per-User rate limits in the Controller ([Public API security](public-api-security)). Brute force against random 256-bit session tokens is not practical, but the database load is real |
+| Gateway or client PINGs reach the Controller's ping policy | Silent `Execute` calls end with `UNAVAILABLE: Too many pings` | No upstream PINGs in `envoy.yaml`. The Controller sets its ping policy explicitly (one PING without data per 20 s, 2 strikes) |
+| Few Controller threads, and a submitted job outlives a dropped `Execute` | A few slow or abandoned calls deny service to everyone | Envoy `max_concurrent_streams`, a per-connection limit, and `NEST_GRPC_MAX_CONCURRENT_RPCS` in the Controller |
+| Bearer token in `authorization` metadata | A gateway that logs headers would leak sessions | Neither gateway configuration logs headers (Envoy's format has no `%REQ(authorization)%`; Traefik's access log drops headers). After each run, grep the gateway logs for the token: it must not appear |
+| Execution is still trusted Python as one HPC account | A public endpoint widens who can try | Unchanged: session plus Project grant, approved Projects only ([Security](security)). Transport reachability grants nothing |
+| Origin bypass | A Controller port opened to the public would skip the gateway | The Controller is only on an `internal: true` network with no published port, `NEST_GRPC_ALLOWED_PEERS` refuses other peers, and the probe's `origin_unreachable` check must pass from outside. Keep `NEST_CONTROLLER_ALLOW_PLAINTEXT` only for the Tailnet and internal-network paths |
+| Certificate renewal (Envoy) | An expired certificate means a total outage | Let's Encrypt is moving to 64-day (2027-02-10) and 45-day (2028-02-16) certificates. Renew at about two-thirds of the lifetime or by ARI, alert at 14 days left (`tls_certificate_sni_alpn_h2` reports `days_left`), and use DNS-01 so that port 80 is not needed |
+| Cloudflare Access does not cover gRPC | It cannot be used as a second factor in mode A | Nest sessions are the only access control. Do not plan on Access |
+| `x-forwarded-for` and client IP | Without it, the audit log would record the gateway's address | Envoy `use_remote_address: true` sets XFF, from Traefik's PROXY protocol header. The Controller records it as `client_address` ([gateway pilot](public-grpc-gateway)) |
 
 ## Rollback
 
-The PoC changes nothing in production. A staging run is removed by reversing
-what it added:
+The test setup changes nothing in production. A staging run is removed by
+reversing what it added:
 
 1. `docker compose -f poc/public-grpc/compose.yaml --profile envoy --profile traefik down`.
    The stack has no volumes.
@@ -370,17 +355,15 @@ what it added:
 4. Delete `poc/public-grpc/.secrets/`. The synthetic token is not a Nest session,
    so nothing else needs revoking.
 
-For the eventual H07 rollout, the same steps apply. The Tailnet path (Tailscale
-Serve on :50051) stays in place throughout, so rolling back means removing the
-public route, and no client has to change except those that switched to the
-public address.
+The same steps apply to a production gateway. The Tailnet path (Tailscale Serve
+on :50051) stays in place throughout, so rolling back means removing the public
+route, and no client has to change except those that switched to the public
+address.
 
-## Proposed transport contract for H07, F02a, H08
+## Transport contract
 
-This is a proposal for review and is not implemented here. H07 owns the public
-gateway, F02a the access policy, H08 the audit fields and E08 the SDK default.
-The Controller side of the keepalive, message-size, origin and header-trust
-points is implemented by H07; see
+The gateway, the Controller and the SDK keep to these rules. The Controller side
+of the keepalive, message-size, origin and header-trust points is described in
 [Public API security and abuse controls](public-api-security).
 
 - **Address:** `grpc.<domain>:443`, using TLS 1.2+ (1.3 preferred) and ALPN `h2`
@@ -399,39 +382,31 @@ points is implemented by H07; see
   - The gateway honors it up to 3600 s (`grpc_timeout_header_max`) and has no
     route timeout of its own.
   - The stream idle timeout is at least the SDK's `NEST_RPC_TIMEOUT` plus a
-    margin. Today that is 1200 s.
-  - Once C03/C04 lands, unary RPCs should finish within 60 s, and long work
-    should stream or be polled. A Cloudflare-proxied edge then becomes possible.
+    margin: 1200 s.
 - **Keepalive:**
   - The gateway PINGs clients every 30 s.
-  - The SDK should set `grpc.keepalive_time_ms` to 30–60 s with
+  - The SDK's hosted profile sets `grpc.keepalive_time_ms` to 30 s with
     `keepalive_permit_without_calls=0`. Envoy accepts that (measured).
-  - The gateway must **not** PING the Controller more often than the Controller's
-    grpcio ping policy allows: one PING without data per 5 minutes by default.
-    The alternative is for the Controller to set
-    `grpc.http2.min_recv_ping_interval_without_data_ms` and
-    `grpc.http2.max_ping_strikes` explicitly. Otherwise silent calls die with
-    `too_many_pings` (measured).
-  - The same constraint applies if the Controller is ever exposed without Envoy:
-    SDK keepalives would then reach grpcio directly.
-- **Message size:** 4 MiB in each direction (gRPC default) until a ticket raises
-  it. Any increase must change the SDK, the Controller and the gateway together.
+  - The gateway must **not** PING the Controller. The Controller sets
+    `grpc.http2.min_recv_ping_interval_without_data_ms` (20 s) and
+    `grpc.http2.max_ping_strikes` (2) explicitly; a sender that PINGs more often
+    gets its silent calls closed with `too_many_pings`.
+- **Message size:** 4 MiB in each direction (gRPC default). Any increase must
+  change the SDK, the Controller and the gateway together.
 - **Origin:** The Controller listens only on a private network the gateway
   shares, for example h2c with `NEST_CONTROLLER_ALLOW_PLAINTEXT=true` on an
   `internal` Docker network, or TLS to the origin. It has no published host port.
   The Tailnet path remains.
 - **Observability:** The gateway logs method, gRPC status, sizes and duration,
-  but never headers or bodies. H08 decides whether the Controller records
-  `x-forwarded-for`.
-- **SDK default (E08):** The hosted SDK default changes from the Tailnet address
-  to the public one only after H07 passes this matrix live and the gates for
-  H08 and H09 are met.
+  but never headers or bodies. The Controller records the client address from
+  `x-forwarded-for` as `client_address`.
+- **SDK default:** The SDK connects to the public gateway only with the opt-in
+  hosted profile (`NEST_PROFILE=hosted`). It is not the default.
 
-## Pending live checks
+## Staging checks
 
-These checks need infrastructure or accounts that this study did not use. They
-are **not** claimed as passed. Each one runs only against a staging name and the
-synthetic origin.
+These checks need infrastructure and accounts that the local runs above did not
+use. Each one runs only against a staging name and the synthetic origin.
 
 ```bash
 cd poc/public-grpc
@@ -451,8 +426,8 @@ NEST_POC_TOKEN_FILE=.secrets/token uv run python probe.py grpc.staging.<domain>:
   --origin <staging-host-public-ip>:50061 --origin <staging-host-public-ip>:50051
 
 # 3. Only if evaluating topology A: a separate staging hostname, proxied, with gRPC
-#    enabled in the zone. Expect silent_unary_650s to fail at about 100–125 s, which
-#    confirms the decision above. Record the exact time and status.
+#    enabled in the zone. Expect silent_unary_650s to fail at about 100–125 s.
+#    Record the exact time and status.
 NEST_POC_TOKEN_FILE=.secrets/token uv run python probe.py grpc-cf.staging.<domain>:443 \
   --silent 60 --silent 130 --silent 650 --long-chat 300
 
@@ -460,25 +435,24 @@ NEST_POC_TOKEN_FILE=.secrets/token uv run python probe.py grpc-cf.staging.<domai
 docker compose logs envoy | grep -cF "$(cat .secrets/token)"   # must print 0
 ```
 
-The checklist for each run:
+What to confirm on each run:
 
-- [ ] Compose `internal` network: the origin is not reachable from the host or
+- The Compose `internal` network: the origin is not reachable from the host or
   the LAN.
-- [ ] The public certificate chain, renewal (`days_left`) and SNI behave as
-  expected for the staging name.
-- [ ] The matrix passes from a residential network and from a cloud VM, so the
+- The public certificate chain, renewal (`days_left`) and SNI behave as expected
+  for the staging name.
+- The matrix passes from a residential network and from a cloud VM, so the
   client-side NAT behavior is known.
-- [ ] Topology A's limit is measured (exact cut time, and the status the SDK
-  sees).
-- [ ] Traefik passthrough is checked on the real Dokploy Traefik version. The
-  version Dokploy installs could not be confirmed from Dokploy's documentation.
-- [ ] Authenticated Origin Pulls plan availability and Cloudflare's current
-  limits are confirmed on the primary pages, if A is reconsidered.
+- If topology A is evaluated: its exact cut time, and the status the SDK sees.
+- Traefik passthrough works on the Traefik version your Dokploy installs; it
+  could not be confirmed from Dokploy's documentation.
+- If A is considered: Authenticated Origin Pulls plan availability and
+  Cloudflare's current limits, on the primary pages.
 
 ## Sources
 
-Retrieved 2026-11-24. "Confirm" in the comparison marks facts read from search
-excerpts of these pages, not the page itself.
+"(confirm)" in the comparison marks facts read from search excerpts of these
+pages, not the page itself.
 
 - Cloudflare gRPC: <https://developers.cloudflare.com/network/grpc-connections/>
   and <https://developers.cloudflare.com/support/network/understanding-cloudflare-grpc-support/>

@@ -1,65 +1,64 @@
-# Public SSH egress feasibility and relay contract (D03)
+# Public SSH egress and relay boundaries
 
-This page is the D03 no-job feasibility package (roadmap wave W0). It covers two
-things:
+Background for operators: how to check, without logging in or submitting a job,
+whether a Controller can reach an HPC Platform's login node over the public
+Internet, and the boundaries a relay carrying users' own SSH sessions to that node
+must keep. It covers two things:
 
 1. **Egress feasibility.** Can the Controller open a direct public-Internet TCP
    connection to an HPC Platform's login node (normally port 22), and has the
-   Platform operator approved that? This is checked without logging in and
-   without submitting a Slurm job.
-2. **The relay contract.** The boundaries a future restricted, authenticated
-   gRPC/TLS relay must keep when it carries a user's opaque SSH bytes between
-   local OpenSSH and that login node.
+   Platform operator approved that?
+2. **The relay contract.** The boundaries a restricted, authenticated gRPC/TLS
+   relay must keep when it carries a user's opaque SSH bytes between local
+   OpenSSH and that login node.
+
+> [!WARNING]
+> No SSH relay is available. The Controller has no relay RPC, setting or route,
+> and the reference code stays in `poc/`. A relay also needs server-enforced mode
+> selection and a verified per-user HPC account binding, which are not available.
 
 The egress in question is **outbound** from the Controller to the login node. It
 is not Mode A's Tailnet route to the HPC system, and it is not the public
-*inbound* SDK ingress of H06–H09. Being able to reach the Controller's public
-gRPC endpoint says nothing about whether the Controller may reach a login node.
+*inbound* SDK endpoint ([Public gRPC transport](public-grpc-transport)). Being able
+to reach the Controller's public gRPC endpoint says nothing about whether the
+Controller may reach a login node.
 
-Nothing here is a production relay. No Controller RPC, setting or route is
-added or turned on, and no real host is contacted by tests or CI. The full D03
-relay is dispatched only after D01 (server-enforced mode selection) and D02
-(per-user HPC account binding) have landed, B07 and D07 are in place, and the
-operator feasibility evidence below has been reviewed.
-
-The code is in [`poc/ssh-egress/`](https://github.com/cerulean-works/nest/tree/main/poc/ssh-egress).
+No real host is contacted by tests or CI. The code is in
+[`poc/ssh-egress/`](https://github.com/cerulean-works/nest/tree/main/poc/ssh-egress).
 Its fixture tests are in `tests/test_ssh_egress_poc.py`.
 
 ## Naming: this is not today's `NEST_SLURM_SSH_MODE=B`
 
 In the current code, `B` (in `NEST_SLURM_SSH_MODE` and in a login node's
 `transport_modes`) means **Controller-managed key-based SSH**: the Controller
-holds a key and runs Slurm commands itself. The design doc's "Mode B", the
-*user-owned* SSH path through a relay, is a different thing. This page uses the
-design's independent dimensions and keeps the existing names unchanged:
+holds a key and runs Slurm commands itself. The *user-owned* SSH path through a
+relay is a different thing. This page describes it with independent dimensions
+and keeps the existing names unchanged:
 
-| Dimension | Value for the D03 relay |
+| Dimension | Value for the relay |
 | --- | --- |
 | `execution_authority` | `user_owned`: the user's own NCHC session runs every command |
 | `network_transport` | `direct_public_tcp`: Controller egress to the public login node, never the Tailnet |
-| `principal_type` | `human` (CI uses Controller-owned authority, D09/D10) |
+| `principal_type` | `human` (CI uses Controller-owned authority) |
 
-Existing `B` deployments are not reinterpreted. A versioned migration (D09)
-introduces the new fields.
+Existing `B` deployments are not reinterpreted.
 
-## Evidence classes
+## Synthetic and live evidence
 
-Every claim about D03 is one of three kinds, and they are reported separately.
+The probe and tests produce two kinds of evidence, reported separately:
 
-| Class | Meaning | What this package delivers |
+| Class | Meaning | Where it comes from |
 | --- | --- | --- |
-| **Implementation** | Code and documents exist and are reviewed | The probe, the reference relay model, the draft `relay.proto`, this page |
 | **Synthetic** | Checks passed against local, disposable fixtures | The fixture tests below; the probe with `--fixture` (all output marked `"evidence": "synthetic"`) |
-| **Live** | An authorized operator ran a check against the real Platform from the Controller's own network namespace | **None.** The steps are listed under [Operator smoke steps](#operator-smoke-steps-no-job) and nothing there is claimed as passed |
+| **Live** | An authorized operator ran a check against the real Platform from the Controller's own network namespace | The [operator smoke steps](#operator-smoke-steps-no-job) |
 
-Live evidence, once collected, is attached to the D03 Issue with the approval
-record below. A green CI run is synthetic evidence only.
+A green CI run is synthetic evidence only. It says nothing about whether a real
+login node is reachable.
 
 ## What must be approved before any live check
 
 Record these for each Platform (for Nano4: with NCHC) before anyone runs the
-live smoke. Keep the completed record with the D03 Issue, not in this
-repository.
+live smoke. Keep the completed record outside this repository.
 
 | Item | What to record | Why |
 | --- | --- | --- |
@@ -68,7 +67,7 @@ repository.
 | Source IP policy | The Controller's public egress address(es) (IPv4 and IPv6), whether they are static, and whether the operator allowlists them | The login node may rate-limit or block by source. A shared NAT or changing cloud address must be known in advance |
 | Expected endpoint | Login-node hostnames, port (normally 22), and the public addresses they are expected to resolve to | It becomes the server-side allowlist and the probe's `--approved-address` |
 | Host-key trust source | The SHA256 fingerprints and how they were obtained independently: the operator's published page, signed email or a support ticket. Not from the network path being tested | OpenSSH's strict checking against this pin is the only thing that proves it reached the real node (see [Host-key trust](#host-key-trust)) |
-| Authentication | The methods the login node offers (password, keyboard-interactive, MFA) | D04 must not assume public-key login |
+| Authentication | The methods the login node offers (password, keyboard-interactive, MFA) | The user's local SSH helper must not assume public-key login |
 | Abuse contacts | Who to contact if the operator sees unusual traffic, and how Nest pauses the relay | Needed before any user traffic |
 
 Without the operator approval and the source IP item, do not run even the
@@ -94,7 +93,7 @@ nothing about the Controller.
   is then NATed and routed by the host. A run directly on the host does **not**
   exercise the Controller's namespace. Use the disposable container below with
   `--context controller-namespace`. Host-only output is recorded as
-  `--context other` and never counts as acceptance evidence.
+  `--context other` and never counts as live evidence.
 - **Native Controller** (the process runs directly on the host). Run on that host
   with `--context native-host`.
 
@@ -200,26 +199,26 @@ historical observation, and the run is never `acceptance_eligible`. Prefer
 **3. Attach the output.** Save every JSON line, the route output, the revision
 and place records above and the operator's source-address confirmation with the
 approval record. The summary always has `slurm_jobs_submitted: 0` and
-`logins_attempted: 0`. For acceptance it must show `evidence: live`,
+`logins_attempted: 0`. To count as live evidence it must show `evidence: live`,
 `context: controller-namespace` (or `native-host`), `acceptance_eligible: true`,
 and every approved address in `addresses_tested`. Delete any saved keyscan file.
 
-Not part of this package, and not to be done without separate approval: an
+Not covered by these steps, and not to be done without separate approval: an
 interactive `ssh` login (even to check `whoami`), any Slurm command, a relay
 carrying real user sessions, or opening Controller firewall rules.
 
 ## Host-key trust
 
 - The trust anchor is the operator-published SHA256 fingerprint, obtained out of
-  band, stored as the login node's `host_key_pin_ref` (D07) and given to the
-  user's OpenSSH (D04) through a separate, authenticated channel.
+  band, stored as the login node's `host_key_pin_ref` and given to the user's
+  OpenSSH through a separate, authenticated channel.
 - The relay never supplies, learns or vouches for a host key. A key the relay or
   the probe observes is an observation over the same path that might be attacked.
 - OpenSSH runs with strict host-key checking against an application-owned known
   hosts file. Never turn strict checking off, never use `/dev/null` as the
   host-key database, and never trust on first use. Unknown or mismatched keys fail closed.
 - Rotation (announcing a new key ahead of time and overlapping old and new pins)
-  is an [open decision](#unresolved-decisions).
+  is an [open question](#open-design-questions).
 
 ## Relay contract
 
@@ -233,7 +232,7 @@ in the Controller that is held to the same tests.
 
 One bidirectional streaming call per OpenSSH connection:
 `rpc Open(stream ClientFrame) returns (stream ServerFrame)`. The local helper
-(OpenSSH's `ProxyCommand`, D04) sends an `OpenRelay` first, then `data` frames,
+(OpenSSH's `ProxyCommand`) sends an `OpenRelay` first, then `data` frames,
 and `half_close` when OpenSSH closes its write side. The server replies with
 `opened`, then `data`, and `half_close` on the login node's FIN. Errors end the
 call with a gRPC status and a stable `nest-relay-reason` trailer. The helper's
@@ -244,8 +243,8 @@ stdout carries SSH bytes only, and diagnostics go to stderr.
 | Boundary | Contract | Synthetic test |
 | --- | --- | --- |
 | No generic forwarding | `OpenRelay` has `platform_id`, `project_id` and an optional `attempt_id`, and nothing else. There is no host, port, address or URL field, and unknown fields are rejected | `test_client_cannot_name_a_destination`, `DraftProtoTests` |
-| Server-side allowlist | The login node comes from the Platform's active, approved login nodes (D07), which must have a host-key pin. Port 22 only unless the operator approved another | `test_destination_policy` |
-| Authorization first | The Nest session (call metadata over TLS, never a frame or process argument) is authenticated. D01 mode policy and B07 RBAC for the actor, Project and Platform are checked **before** any DNS lookup or socket | `test_denial_happens_before_dns_and_never_falls_back` |
+| Server-side allowlist | The login node comes from the Platform's active, approved login nodes, which must have a host-key pin. Port 22 only unless the operator approved another | `test_destination_policy` |
+| Authorization first | The Nest session (call metadata over TLS, never a frame or process argument) is authenticated. The mode policy and role-based access for the actor, Project and Platform are checked **before** any DNS lookup or socket | `test_denial_happens_before_dns_and_never_falls_back` |
 | No fallback | A denial, expired session or unreachable node ends the call. Nothing retries through Mode A, the Controller's credential or another Platform | same |
 | DNS and IP validation | Resolve once. Every answer must be globally routable unicast, not loopback, private, link-local, metadata, multicast or Tailnet, and must be in the operator-approved set when one is recorded. A mixed answer is rejected whole | `AddressPolicyTests`, `test_destination_policy` |
 | Rebinding defense | Connect to the validated address literal. Never hand the name to `connect()` and never resolve again within a stream | `test_rebinding_defense_connects_to_the_validated_literal` |
@@ -269,31 +268,31 @@ They are not proposed production values.
 
 A TCP connection, an SSH banner or a successful relayed login proves **nothing**
 about who the user is on the HPC system. The relay carries ciphertext and cannot
-see which UNIX account authenticated. HPC identity comes from D02's
-independently verified binding and the operator's own accounting. Nest never
+see which UNIX account authenticated. HPC identity comes from an independently
+verified per-user account binding and the operator's own accounting. Nest never
 infers it from reachability, the source address or a username the user typed.
 
-## Unresolved decisions
+## Open design questions
 
-These must be settled (and recorded in the design doc) before full D03 dispatch:
+A relay cannot be offered until these are settled:
 
-- **Operator acceptance.** Whether NCHC permits an application-level relay at all,
-  under what terms, and whether it wants per-user attribution beyond the shared
-  source address. The fallback, if the answer is no, is an approved NCHC-native
-  adapter (H01), not a workaround.
+- **Operator permission.** Whether NCHC permits an application-level relay at
+  all, under what terms, and whether it wants per-user attribution beyond the
+  shared source address. If the answer is no, the relay is not an option on that
+  Platform; do not work around it.
 - **Egress address.** A static egress address for the Controller, the IPv4/IPv6
   policy, and what happens when the provider changes it.
 - **Login-node choice and failover.** Pick the first healthy node, or fail over
   within a stream's connect budget. Relay health checks must not become
   unapproved probing.
-- **Gateway timeouts.** Relay streams last hours. H06 measured the gateway
-  defaults that cut long streams (Envoy's route timeout, Traefik's read timeout,
-  HTTP/2 PING policy). The route for `SshRelay` needs its own timeouts and
-  keepalives.
+- **Gateway timeouts.** Relay streams last hours. The gateway defaults that cut
+  long streams (Envoy's route timeout, Traefik's read timeout, HTTP/2 PING
+  policy; see [Public gRPC transport](public-grpc-transport#measured-results))
+  apply here too. The route for `SshRelay` needs its own timeouts and keepalives.
 - **Limits.** Production values for concurrency, rate, bytes and durations, and
-  whether they live in F02a admission policy.
+  whether they live in the [admission limits](admission-limits) policy.
 - **Frame protocol details.** The maximum frame size, whether to coalesce small
-  writes, and how `nest-relay-reason` maps onto gRPC status codes for the D04
+  writes, and how `nest-relay-reason` maps onto gRPC status codes for the local
   helper.
 - **Host-key distribution and rotation.** How pins reach the client (the
   authenticated Platform API or a signed bundle) and how rotation overlaps old
@@ -302,14 +301,3 @@ These must be settled (and recorded in the design doc) before full D03 dispatch:
   open streams immediately, or only blocks new ones.
 - **Audit retention.** How long relay records are kept, and whether the source
   port is recorded so that the operator's logs can be matched to Nest's.
-
-## Prerequisites for full D03
-
-- D01 server-enforced mode selection and D02 per-user, per-Platform binding have
-  merged. B07 audit and D07 login-node registry are in place.
-- The approval record and live smoke output above have been reviewed by the
-  maintainers.
-- The decisions above are recorded.
-
-Until then, keep the Controller unchanged: it has no relay RPC, and the PoC
-stays in `poc/`.

@@ -1,24 +1,23 @@
 # Verify the database connection with TLS
 
-The Controller and `migrate` of a hosted deployment (Main and Release on the
-Dokploy host) talk to the `local-db` PostgreSQL of their own Compose project.
-Without the settings on this page that connection uses libpq's default,
-`sslmode=prefer`, which the bundled server answers without TLS: passwords, sessions
-and job records cross the Compose network unencrypted, and nothing verifies which
-server answered. The startup line `Database connected ... tls=off` and
-`nest-db tls-status` show it.
+This page is for operators of a hosted deployment (Main and Release on the Dokploy
+host). It turns on **verified TLS** between the Controller and `migrate` and the
+`local-db` PostgreSQL of their own Compose project, and is the runbook for rolling
+it out, verifying it, rolling it back, and keeping its certificates current.
 
-This page turns on **verified TLS** for that connection, and is the runbook for
-rolling it out, rolling it back, and keeping its certificates current. It changes
-no data and no data-volume file, and needs no new service: external PostgreSQL
-stays the default, `local-db` stays optional, and Nest never falls back to another
-database, an implicit server or plaintext.
+Without these settings that connection uses libpq's default, `sslmode=prefer`,
+which the bundled server answers without TLS: passwords, sessions and job records
+cross the Compose network unencrypted, and nothing verifies which server answered.
+The startup line `Database connected ... tls=off` and `nest-db tls-status` show it.
+
+The procedure changes no data and no data-volume file, and needs no new service:
+external PostgreSQL stays the default, `local-db` stays optional, and Nest never
+falls back to another database, an implicit server or plaintext.
 
 > [!IMPORTANT]
 > Applying this to Main or Release is an operator decision with a maintenance
-> window (the database restarts). Nothing here was applied to a live deployment by
-> the change that added it: live acceptance is the [evidence checklist](#live-evidence-checklist)
-> below, run by the operator.
+> window (the database restarts). Nothing on this page is applied automatically:
+> the operator runs the rollout and the [verification checklist](#verify-the-rollout).
 
 ## Policy
 
@@ -31,65 +30,6 @@ database, an implicit server or plaintext.
 `NEST_DATABASE_TLS_REQUIRED` is off by default, so no existing deployment changes
 until its operator sets it. `scripts/nest-deploy-doctor.py preflight` reports a
 hosted deployment without it (`database_tls` WARN).
-
-## How it works
-
-Server side (`compose.dokploy.yaml`, `postgres` service, profile `local-db`):
-
-- With `NEST_POSTGRES_TLS_CERT` and `NEST_POSTGRES_TLS_KEY` set, the entrypoint copies
-  them into a private memory-only directory (`/run/nest-postgres-tls`, `0700`; key
-  `0600`, owned by `postgres`) and starts PostgreSQL with `ssl=on`,
-  `ssl_min_protocol_version=TLSv1.2` and a `pg_hba` generated there:
-
-  ```text
-  local     all all      trust          # the container's own Unix socket, as before
-  hostssl   all all all  scram-sha-256  # every TCP connection: TLS and a password
-  hostnossl all all all  reject         # plaintext TCP is refused by the server
-  ```
-
-  The data volume's own `pg_hba.conf` and `postgresql.conf` are not edited, so
-  removing the two settings restores the previous server exactly.
-- The certificate and key arrive as Compose configs: root-only (`0400`) files in
-  the container, never in its environment or `docker inspect`. They are still in
-  the Dokploy `.env`, as every other credential of the application is. Unset, each
-  is the placeholder `none`: an empty Compose config would instead bind-mount the
-  project directory, with its `.env`, into the container.
-- Compose does not notice a change to a config's content, so the certificate
-  (public) is also a label of the service. A new certificate therefore recreates
-  the `postgres` container on the next ordinary deploy. **Always replace the
-  certificate and the key together**: a key change alone would not recreate it.
-- Setting only one of them stops the container (`exit 64`) instead of serving
-  without TLS. A malformed certificate or key stops PostgreSQL itself.
-- `NEST_POSTGRES_TLS_HOSTNAME` adds a deployment-specific name for the server on
-  the project's own network, such as `nest-postgres-main`; it is the name the
-  certificate gives and the Controller dials. No port is published.
-
-Client side (Controller, `migrate`, `nest-db`; one loader, so one policy):
-
-- `NEST_DATABASE_TLS_REQUIRED=true` refuses to start unless the effective
-  `sslmode` is `verify-full`, a CA is configured (`NEST_DATABASE_SSLROOTCERT[_DATA]`
-  or `sslrootcert` in the URL; a URL CA needs `sslmode=verify-full` in the URL too),
-  the URL names a TCP host (libpq never uses TLS on a Unix socket, including a
-  percent-encoded path such as `%2Fvar%2Frun%2Fpostgresql`), `gssencmode` is unset
-  or `disable`, and libpq's own `PGSSLMODE`, `PGREQUIRESSL`, `PGSSLROOTCERT`,
-  `PGSSLNEGOTIATION` and `PGGSSENCMODE` are unset. Nothing is defaulted to a weaker
-  mode. `scripts/nest-deploy-doctor.py preflight` applies the same rules
-  (`database_tls`).
-- After connecting, every direct connection (the startup probe, `nest-db
-  upgrade`/`verify`/`status`/`tls-status`) and every new pooled connection must be
-  reported as TLS both by libpq (`PQsslInUse`) and by the server's `pg_stat_ssl`,
-  and is refused otherwise.
-- The startup line records the evidence, with no secret:
-  `Database connected url=postgresql://nest@nest-postgres-main:5432/nest sslmode=verify-full tls=TLSv1.3/TLS_AES_256_GCM_SHA384 tls_required=true ...`
-
-| Condition | Result |
-| --- | --- |
-| Wrong or another deployment's CA | `certificate verify failed`; Controller and `migrate` exit 3. |
-| URL host not in the certificate (for example `postgres`) | `server certificate for "..." does not match host name`; exit 3. |
-| Expired or not-yet-valid certificate | `certificate verify failed`; exit 3. |
-| Server without TLS (settings removed, wrong server) | `server does not support SSL, but SSL was required`; exit 3. |
-| Plaintext client to the TLS server | Refused by the server's `pg_hba` (`no encryption`). |
-| `sslmode` other than `verify-full`, no CA, a socket, a `PGSSL*` variable | Configuration error; exit 2. |
 
 ## Settings
 
@@ -180,18 +120,19 @@ dc exec -T postgres psql -U nest -d nest -tAc \
 Run `python3 scripts/nest-deploy-doctor.py preflight --project <appName> --env-file <.env>`
 (`database_tls` must PASS), then redeploy. `migrate` runs first with the same
 settings and must succeed before the Controller starts. Then run the
-[evidence checklist](#live-evidence-checklist).
+[verification checklist](#verify-the-rollout).
 
-## Live evidence checklist
+## Verify the rollout
 
-Record each item, for Main and for Release, with timestamps and the deployed
-revision. Keep passwords, keys and real user identifiers out of the record.
+Check each item, for Main and for Release, and keep a record with timestamps and
+the deployed revision. Keep passwords, keys and real user identifiers out of the
+record.
 
 1. `preflight`: `database_tls` PASS, no other new FAIL.
    Also record the host's `docker compose version`, and that the source files are
    root-only regular files on that version:
    `dc exec -T postgres stat -c '%a %U %F %n' /run/nest-postgres-tls-source/server.crt /run/nest-postgres-tls-source/server.key`
-   prints `400 root regular file` for both (they were checked here on Compose
+   prints `400 root regular file` for both (this has been checked on Compose
    v5.7.1 only).
 2. `migrate` log: `Schema is at version ... (already current)` on
    `postgresql://nest@nest-postgres-<deployment>:5432/nest`, exit 0.
@@ -259,6 +200,65 @@ TLS. Restore the step 0 backup only if data was damaged by something else.
 - The material entered in Dokploy is in the application's `.env` and the
   `postgres` container's root-only config files. Restrict who can read the Dokploy
   application and the host, as for every other credential.
+
+## How it works
+
+Server side (`compose.dokploy.yaml`, `postgres` service, profile `local-db`):
+
+- With `NEST_POSTGRES_TLS_CERT` and `NEST_POSTGRES_TLS_KEY` set, the entrypoint copies
+  them into a private memory-only directory (`/run/nest-postgres-tls`, `0700`; key
+  `0600`, owned by `postgres`) and starts PostgreSQL with `ssl=on`,
+  `ssl_min_protocol_version=TLSv1.2` and a `pg_hba` generated there:
+
+  ```text
+  local     all all      trust          # the container's own Unix socket, as before
+  hostssl   all all all  scram-sha-256  # every TCP connection: TLS and a password
+  hostnossl all all all  reject         # plaintext TCP is refused by the server
+  ```
+
+  The data volume's own `pg_hba.conf` and `postgresql.conf` are not edited, so
+  removing the two settings restores the previous server exactly.
+- The certificate and key arrive as Compose configs: root-only (`0400`) files in
+  the container, never in its environment or `docker inspect`. They are still in
+  the Dokploy `.env`, as every other credential of the application is. Unset, each
+  is the placeholder `none`: an empty Compose config would instead bind-mount the
+  project directory, with its `.env`, into the container.
+- Compose does not notice a change to a config's content, so the certificate
+  (public) is also a label of the service. A new certificate therefore recreates
+  the `postgres` container on the next ordinary deploy. **Always replace the
+  certificate and the key together**: a key change alone would not recreate it.
+- Setting only one of them stops the container (`exit 64`) instead of serving
+  without TLS. A malformed certificate or key stops PostgreSQL itself.
+- `NEST_POSTGRES_TLS_HOSTNAME` adds a deployment-specific name for the server on
+  the project's own network, such as `nest-postgres-main`; it is the name the
+  certificate gives and the Controller dials. No port is published.
+
+Client side (Controller, `migrate`, `nest-db`; one loader, so one policy):
+
+- `NEST_DATABASE_TLS_REQUIRED=true` refuses to start unless the effective
+  `sslmode` is `verify-full`, a CA is configured (`NEST_DATABASE_SSLROOTCERT[_DATA]`
+  or `sslrootcert` in the URL; a URL CA needs `sslmode=verify-full` in the URL too),
+  the URL names a TCP host (libpq never uses TLS on a Unix socket, including a
+  percent-encoded path such as `%2Fvar%2Frun%2Fpostgresql`), `gssencmode` is unset
+  or `disable`, and libpq's own `PGSSLMODE`, `PGREQUIRESSL`, `PGSSLROOTCERT`,
+  `PGSSLNEGOTIATION` and `PGGSSENCMODE` are unset. Nothing is defaulted to a weaker
+  mode. `scripts/nest-deploy-doctor.py preflight` applies the same rules
+  (`database_tls`).
+- After connecting, every direct connection (the startup probe, `nest-db
+  upgrade`/`verify`/`status`/`tls-status`) and every new pooled connection must be
+  reported as TLS both by libpq (`PQsslInUse`) and by the server's `pg_stat_ssl`,
+  and is refused otherwise.
+- The startup line records the evidence, with no secret:
+  `Database connected url=postgresql://nest@nest-postgres-main:5432/nest sslmode=verify-full tls=TLSv1.3/TLS_AES_256_GCM_SHA384 tls_required=true ...`
+
+| Condition | Result |
+| --- | --- |
+| Wrong or another deployment's CA | `certificate verify failed`; Controller and `migrate` exit 3. |
+| URL host not in the certificate (for example `postgres`) | `server certificate for "..." does not match host name`; exit 3. |
+| Expired or not-yet-valid certificate | `certificate verify failed`; exit 3. |
+| Server without TLS (settings removed, wrong server) | `server does not support SSL, but SSL was required`; exit 3. |
+| Plaintext client to the TLS server | Refused by the server's `pg_hba` (`no encryption`). |
+| `sslmode` other than `verify-full`, no CA, a socket, a `PGSSL*` variable | Configuration error; exit 2. |
 
 ## Diagnose
 
