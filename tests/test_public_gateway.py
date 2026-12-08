@@ -1636,6 +1636,37 @@ class EdgeProxyFollowTests(unittest.TestCase):
         self.answer.write_text(f"{self.OLD} {self.OTHER}")
         self.assert_envoy_stopped(admitted)
 
+    def test_a_stalled_admin_port_cannot_hold_up_the_refusal(self):
+        """Review of #182: the admin endpoint accepts the watcher's connection and then
+        never answers nor closes. Each admin request and the whole wait are bounded, so
+        the unverified refusal still stops Envoy, within the documented ~36 s."""
+        stall = socket.socket()
+        stall.bind(("127.0.0.1", 0))
+        stall.listen(64)
+        held: list[socket.socket] = []
+        self.addCleanup(lambda: [s.close() for s in [*held, stall]])
+
+        def accept() -> None:
+            while True:
+                try:
+                    held.append(stall.accept()[0])  # read nothing, answer nothing
+                except OSError:
+                    return
+
+        threading.Thread(target=accept, daemon=True).start()
+        admitted = self.channel(self.OLD)
+        self.assertEqual(self.call(admitted), grpc.StatusCode.UNIMPLEMENTED)
+        # The watcher's admin requests (bash -c SCRIPT admin PORT PATH) go to the stall.
+        port = stall.getsockname()[1]
+        redirect = self.stubs / "bash"
+        redirect.write_text(f'#!/bin/sh\nexec /bin/bash "$1" "$2" "$3" {port} "$5"\n')
+        redirect.chmod(0o755)
+        started = time.monotonic()
+        self.answer.write_text(f"{self.OLD} {self.OTHER}")
+        self.assert_envoy_stopped(admitted)
+        self.assertLess(time.monotonic() - started, 45)
+        self.assertTrue(held, "the watcher never connected to the stalled admin port")
+
     def test_a_second_claimant_beside_traefik_is_never_followed(self):
         """A second holder appears while Traefik runs (the name is ambiguous), then
         Traefik is recreated and the claimant is the only holder: it is never adopted."""

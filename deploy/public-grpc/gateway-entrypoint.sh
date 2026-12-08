@@ -417,25 +417,28 @@ write_state() {
 
 # An admin GET on loopback, with bash's /dev/tcp (the Envoy image has no curl). The
 # admin server refuses HTTP/1.0, so HTTP/1.1; the body may be chunked.
+# Each request is bounded (2 s, then killed), connect and read alike, so an admin
+# port that accepts and then stalls never holds up the watcher; `cat` replaces bash,
+# so nothing outlives the kill and keeps the pipe open.
 admin_get() {
-    command -v bash >/dev/null 2>&1 || return 1
-    bash -c 'exec 3<>"/dev/tcp/127.0.0.1/$1" || exit 1
+    command -v bash >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1 || return 1
+    timeout -k 1 2 bash -c 'exec 3<>"/dev/tcp/127.0.0.1/$1" || exit 1
 printf "GET %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" "$2" >&3
-cat <&3' admin "$admin" "$1" 2>/dev/null | tr -d '\r'
+exec cat <&3' admin "$admin" "$1" 2>/dev/null | tr -d '\r'
 }
 
-# Waits up to 15 s for Envoy to report that it accepted the RBAC filter for $1 (the
-# network filter, edge_rbac, by default; $2 names another, such as
-# http_filter.edge_gate).
+# Waits for Envoy to report that it accepted the RBAC filter for $1 (the network
+# filter, edge_rbac, by default; $2 names another, such as http_filter.edge_gate).
+# A hard deadline by the clock: no attempt starts after 15 s, and each is bounded
+# by admin_get's own 2 s, so it returns within about 18 s whatever the admin port does.
 wait_applied() {
-    tries=0
     filter=${2:-network_filter.edge_rbac}
-    while [ "$tries" -lt 30 ] && kill -0 "$parent" 2>/dev/null; do
+    deadline=$(( $(date +%s) + 15 ))
+    while [ "$(date +%s)" -lt "$deadline" ] && kill -0 "$parent" 2>/dev/null; do
         if admin_get "/stats?filter=$filter.version_text" \
             | grep -qxF "extension_config_discovery.$filter.version_text: \"$1\""; then
             return 0
         fi
-        tries=$((tries + 1))
         sleep 0.5
     done
     return 1
@@ -457,7 +460,8 @@ report() {
 # the gateway is recreated, once an operator has removed the other claimant).
 # The network RBAC refuses new connections; the edge gate refuses every further
 # request on the connections already open. Both files are written and Envoy must
-# confirm both within wait_applied's bound (15 s each). If either write fails or
+# confirm both within wait_applied's bound (about 18 s each, so the whole refusal
+# is decided within about 36 s of the ambiguity being seen). If either write fails or
 # Envoy does not confirm, the refusal cannot be verified, so Envoy is stopped: its
 # connections close and nothing it admitted is served any longer (the container
 # then restarts, and refuses to start while the name is still ambiguous). The state

@@ -361,8 +361,10 @@ only once that pin is deleted from its environment.
     end.
   - It marks the state `refused` and stops following the name for good. The
     state says `peer=none` only once Envoy has confirmed both files.
-  - If either file cannot be written, or Envoy does not confirm both within
-    15 s each, the refusal cannot be verified. The watcher then stops Envoy, so
+  - If either file cannot be written, or Envoy does not confirm both in time,
+    the refusal cannot be verified. Each admin request is bounded at 2 s, and
+    each wait has a 15 s deadline by the clock, so the decision comes within
+    about 36 s even if the admin port accepts and then stalls. The watcher then stops Envoy, so
     every connection closes and nothing is served. The container restarts and
     refuses to start while the name is still ambiguous.
 
