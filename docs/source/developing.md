@@ -225,7 +225,7 @@ Every push publishes publicly, to one of three channels:
 
 | Trigger | Published at | Matches |
 | --- | --- | --- |
-| Push to `main` | [docs.cerulean.works/nest/main/guide/](https://docs.cerulean.works/nest/main/guide/) | The Main (staging) deployment. Moves with every merge. Its Quickstart has Main's settings and it has a Main-only connection page, rendered at build time (see [Release status](releasing#how-main-and-tagged-docs-differ)) |
+| Push to `main` | [docs.cerulean.works/nest/main/guide/](https://docs.cerulean.works/nest/main/guide/) | The Main (staging) deployment. Moves with every merge. Once `NEST_DOCS_MAIN_CHANNEL` is `true`, its Quickstart has Main's settings and it has a Main-only connection page, rendered at build time (see [Turn on the Main docs channel](releasing#turn-on-the-main-docs-channel)) |
 | Push to `release` | [docs.cerulean.works/nest/release/guide/](https://docs.cerulean.works/nest/release/guide/) | The `release` branch, which the Release deployment runs. Moves with every push to `release` |
 | Push of a `v*` tag | `docs.cerulean.works/nest/<tag>/guide/` | The tagged commit. Not moved by later pushes; see below for how it can still be republished |
 
@@ -234,7 +234,7 @@ the `release` branch. Without it, doc-builder's default would publish that branc
 over `/nest/main/`.
 
 A manual run (or a re-run) publishes by the ref it runs on: on `main`, `/nest/main/`
-with Main's values; on `release`, `/nest/release/`; on a tag, it **republishes**
+with Main's values once the Main channel is on; on `release`, `/nest/release/`; on a tag, it **republishes**
 `/nest/<tag>/`; on any other branch, `/nest/main/`, with the committed Release
 text and without Main's values. A tag's docs are therefore stable by convention, not
 enforced: a manual run or re-run on a tag rebuilds them from the tagged commit's own

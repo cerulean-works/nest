@@ -42,8 +42,10 @@ version (`main` or `v0.1.0a5`) changes only the URL base and, when the build is
 given one (`--source_ref`), the Git ref that API source links point at. Links
 written into a page, such as `blob/main/examples/...`, are not rewritten.
 doc-builder has no conditional content, so a tag's docs
-and the `main` docs at the same commit have the same text, with one exception: the
-`main` build alone runs `scripts/render_docs_channel.py`, which replaces the
+and the `main` docs at the same commit have the same text, with one exception: once
+the Main docs channel is turned on (see
+[Turn on the Main docs channel](#turn-on-the-main-docs-channel)), the `main` build
+alone runs `scripts/render_docs_channel.py`, which replaces the
 Quickstart's marked `channel:` blocks with the Main deployment's values from
 `docs/channels/main/` and adds the Main-only page *Main development deployment*.
 The committed text is Release's, so the `release` branch and every tag build it
@@ -107,6 +109,25 @@ the `Docs` workflow on a tag rebuilds the tag's docs with the current
 `doc-builder@main` and republishes them (see
 [Publishing](developing#publishing)). `/nest/main/` follows `main` and the Main
 deployment.
+
+### Turn on the Main docs channel
+
+The `main` build renders the Main deployment's Quickstart and the Main-only page
+only when the repository variable `NEST_DOCS_MAIN_CHANNEL` is `true`. It is off by
+default, so `/nest/main/` keeps the Release text, which the README and earlier
+links send hosted pilot users to. Turn it on only in this order; each step is a
+maintainer or operator action:
+
+1. Push a `release` commit that contains the `release` docs trigger, and check
+   that [docs.cerulean.works/nest/release/guide/quickstart](https://docs.cerulean.works/nest/release/guide/quickstart)
+   serves the hosted pilot Quickstart. The Main pages link there.
+2. Merge a pull request that moves the README's Quickstart and guide links to
+   `/nest/release/`, so pilot users are not sent to Main's instructions.
+3. Set `NEST_DOCS_MAIN_CHANNEL=true` under the repository's Actions variables, and
+   push to `main` (or run `Docs` on `main`). Check that `/nest/main/guide/quickstart`
+   now shows the Main warning and `main.nest.cerulean.works`.
+
+To turn it off again, delete the variable and rebuild `main`.
 
 ## What a `v*` tag triggers
 

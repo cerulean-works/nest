@@ -63,7 +63,6 @@ class MainRenderTest(unittest.TestCase):
         for value in (
             "export NEST_AUTH_URL=https://main.nest.cerulean.works",
             "export NEST_CONTROLLER_ADDRESS=grpc.main.nest.cerulean.works:443",
-            "export NEST_HOSTED_SESSION_ADDRESS=grpc.main.nest.cerulean.works:443",
             "export NEST_CONTROLLER_TLS=true",
             "nest@main",
             "https://main.nest.cerulean.works/console",
@@ -71,6 +70,8 @@ class MainRenderTest(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertIn(value, self.quickstart)
         self.assertNotIn(HOSTED_LOGIN, self.quickstart)
+        # Main's gateway is a listed address; the unlisted-address override is not needed.
+        self.assertNotIn("export NEST_HOSTED_SESSION_ADDRESS", self.quickstart)
         self.assertNotIn(EARLY_ACCESS_PIN, self.quickstart)
         self.assertNotIn("https://nest.cerulean.works/console", self.quickstart)
 
@@ -95,17 +96,23 @@ class MainRenderTest(unittest.TestCase):
 
 
 class WorkflowTest(unittest.TestCase):
-    def test_only_main_builds_run_the_main_render(self):
-        lines = [
-            line.strip()
-            for line in WORKFLOW.read_text().splitlines()
-            if line.strip().startswith("pre_command:")
-        ]
-        expected = (
+    def test_only_main_builds_publish_the_main_render(self):
+        text = WORKFLOW.read_text()
+        build = text[text.index("\n  build:\n") : text.index("\n  build-main-channel:\n")]
+        check = text[text.index("\n  build-main-channel:\n") : text.index("\n  publish:\n")]
+        publish = text[text.index("\n  publish:\n") :]
+        # The publishing build renders Main only on main, behind the variable.
+        self.assertIn(
             "pre_command: ${{ github.ref == 'refs/heads/main' && "
-            "'python nest/scripts/render_docs_channel.py main nest/docs/source' || '' }}"
+            "vars.NEST_DOCS_MAIN_CHANNEL == 'true' && "
+            "'python nest/scripts/render_docs_channel.py main nest/docs/source' || '' }}",
+            build,
         )
-        self.assertEqual(lines, [expected])
+        # The pull request check renders Main but is never published.
+        self.assertIn("if: github.event_name == 'pull_request'", check)
+        self.assertIn("needs: build\n", publish)
+        self.assertNotIn("build-main-channel", publish)
+        self.assertEqual(text.count("pre_command:"), 2)
 
 
 if __name__ == "__main__":

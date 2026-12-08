@@ -25,10 +25,9 @@ step; this page collects the settings.
 In a terminal without settings from another connection:
 
 ```bash
-unset NEST_PROFILE NEST_CONTROLLER_TLS_CA_FILE NEST_PROJECT_ID
+unset NEST_PROFILE NEST_CONTROLLER_TLS_CA_FILE NEST_HOSTED_SESSION_ADDRESS NEST_PROJECT_ID
 export NEST_AUTH_URL=https://main.nest.cerulean.works
 export NEST_CONTROLLER_ADDRESS=grpc.main.nest.cerulean.works:443
-export NEST_HOSTED_SESSION_ADDRESS=grpc.main.nest.cerulean.works:443
 export NEST_CONTROLLER_TLS=true
 uv run nest login
 uv run nest projects current
@@ -38,11 +37,13 @@ uv run nest projects current
 | --- | --- |
 | `NEST_AUTH_URL` | Sign in at Main's own origin. `nest login`, `nest auth status`, `nest logout` and `.remote()` then use Main's session |
 | `NEST_CONTROLLER_ADDRESS` | Send calls to Main's public gateway instead of the local default |
-| `NEST_HOSTED_SESSION_ADDRESS` | Allow the SDK to send Main's session to that address, over TLS only |
 | `NEST_CONTROLLER_TLS=true` | Required for a non-loopback address; the SDK never falls back to plaintext |
 | No `NEST_PROFILE` | `NEST_PROFILE=hosted` selects the Release deployment and refuses Main's settings |
 
-See [Sign-in origin](configuration#sign-in-origin) for how the SDK decides which
+`grpc.main.nest.cerulean.works:443` is one of Main's own listed gateways, so the
+SDK sends Main's session to it over TLS without `NEST_HOSTED_SESSION_ADDRESS`; that
+override is only for unlisted addresses, so leave it unset. See
+[Sign-in origin](configuration#sign-in-origin) for how the SDK decides which
 session goes where.
 
 ## How Main differs from Release
@@ -57,7 +58,7 @@ session goes where.
 ## Switch back to Release
 
 ```bash
-unset NEST_AUTH_URL NEST_CONTROLLER_ADDRESS NEST_HOSTED_SESSION_ADDRESS NEST_CONTROLLER_TLS
+unset NEST_AUTH_URL NEST_CONTROLLER_ADDRESS NEST_CONTROLLER_TLS
 export NEST_PROFILE=hosted
 ```
 
