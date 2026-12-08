@@ -691,9 +691,10 @@ def connection_error(
             "Check:",
             "  - NEST_CONTROLLER_ADDRESS names the Controller you mean.",
             network,
-            "  - NEST_CONTROLLER_TLS matches the Controller's TLS setting.",
-            "  - The Controller is running.",
         ]
+        if not gateway:  # the gateway's own line already names the TLS setting
+            lines.append("  - NEST_CONTROLLER_TLS matches the Controller's TLS setting.")
+        lines.append("  - The Controller is running.")
     else:
         lines = [
             f"Cannot connect to the local Nest Controller at {address}{how} (UNAVAILABLE: {cause}).",

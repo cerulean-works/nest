@@ -126,6 +126,7 @@ def test_a_hosted_gateway_without_tls_never_claims_verified_tls():
     )
     assert "NEST_CONTROLLER_TLS=true" in message
     assert "serves only verified TLS" in message
+    assert "matches the Controller's TLS setting" not in message  # the specific line suffices
     for wrong in ("over verified TLS", "never falls back", "VPN", "Tailnet"):
         assert wrong not in message
 

@@ -66,6 +66,7 @@ The checks that follow depend on where the call went:
 | Connection | The message says |
 | --- | --- |
 | Cerulean-hosted gateway: `NEST_PROFILE=hosted`, or a hosted public gateway such as `grpc.main.nest.cerulean.works:443` | Run `nest auth status --check` (is Nest up and is your session accepted?) and `uv run python scripts/verify-public-grpc.py <address>` from a Nest checkout (TLS and the gateway, without a session), and check that your network allows outgoing HTTPS (port 443). If both checks pass, the gateway may be refusing connections for a while: try again later or tell your operator. It needs no VPN or Tailnet. |
+| A hosted public gateway with `NEST_CONTROLLER_TLS=false` | Set `NEST_CONTROLLER_TLS=true`: the gateway serves only verified TLS. The message does not claim TLS for this connection. |
 | A hosted deployment's Tailnet name | Your machine must be on that Tailnet. |
 | Any other address in `NEST_CONTROLLER_ADDRESS` (self-hosted or private) | Check `NEST_CONTROLLER_ADDRESS`, that your network reaches it (for example a VPN or Tailnet), `NEST_CONTROLLER_TLS`, and that the Controller is running. |
 | The default local Controller (`127.0.0.1:50051`) | Start it, or set `NEST_PROFILE=hosted` or `NEST_CONTROLLER_ADDRESS`. |
@@ -82,6 +83,9 @@ connection never cancels a Slurm job:
   timeout on a connection that was already open, such as a `keepalive watchdog
   timeout` while `.remote()` waits for a long job. Note the time of the call and
   check with your operator before calling again, as after an `RpcTimeoutError`.
+- A call that only reads, such as listing your Projects before a call or in
+  `nest projects`, says instead that it is safe to try again. Detached-execution
+  calls (`status`, `logs`, `cancel`, ...) still show the job warning.
 
 ## Access and onboarding errors
 
