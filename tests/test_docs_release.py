@@ -424,10 +424,15 @@ class QuickstartGpuWordingTests(unittest.TestCase):
         self.assertIn(f"`#SBATCH {directive.group(1)}`", QUICKSTART.read_text())
 
 
+@requires_docs
 class HostedRolloutApprovalTests(unittest.TestCase):
     """The hosted-default gate and its rollback (review of the docs cleanup, #188)."""
 
-    RUNBOOK = (DOCS / "hosted-rollout.md").read_text()
+    @classmethod
+    def setUpClass(cls):
+        # Read in setUpClass, not the class body: the Controller image has no docs,
+        # and unittest discovery imports this module there.
+        cls.RUNBOOK = (DOCS / "hosted-rollout.md").read_text()
 
     def test_rollback_never_deletes_mains_route_for_the_production_name(self):
         # nest-grpc.yml is Main's only live route; the production name is served by
@@ -438,6 +443,19 @@ class HostedRolloutApprovalTests(unittest.TestCase):
         self.assertNotIn("nest-grpc.yml", production)
         self.assertIn("Never delete the other deployment's route file", step)
         self.assertIn("multi-environment#roll-back-one-environment", step)
+
+    def test_gateway_rollback_and_r9_name_the_deployments_route(self):
+        # The gateway page's rollback is linked from this runbook: on the shared
+        # host it must not tell operators to delete Main's route for the production
+        # name, and the R9 rehearsal must not either.
+        gateway = (DOCS / "public-grpc-gateway.md").read_text()
+        step = " ".join(section(gateway, "## Roll back").split("\n2. ", 1)[0].split())
+        self.assertIn("nest-grpc-release.yml", step)
+        self.assertIn("Never delete the other deployment's route file", step)
+        self.assertIn("HostSNI", step)
+        r9 = " ".join(section(self.RUNBOOK, "### R9.").split())
+        self.assertIn("nest-grpc-release.yml", r9)
+        self.assertIn("never Main's `nest-grpc.yml` for the production name", r9)
 
     def test_default_activation_needs_a_recorded_approval_and_linked_evidence(self):
         steps = " ".join(section(self.RUNBOOK, "## Turn on the hosted default").split())

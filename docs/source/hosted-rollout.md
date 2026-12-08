@@ -406,10 +406,10 @@ its own reviewed policy and revised negative tests first; see
 
 Throughout R2 to R8, a Tailnet client runs `nest projects current` and one small
 call; both must keep working. Then rehearse the
-[rollback](public-grpc-gateway#roll-back): delete
-`/etc/dokploy/traefik/dynamic/nest-grpc.yml`, and check that R4's `tls` check now
-fails to connect while the Tailnet client still works. Restore the file
-afterwards.
+[rollback](#roll-back) for the deployment under test only: move its route file
+aside (production: `nest-grpc-release.yml`; never Main's `nest-grpc.yml` for the
+production name), and check that R4's `tls` check now fails to connect while the
+Tailnet client and the other deployment still work. Restore the file afterwards.
 
 ### R10. Monitoring
 

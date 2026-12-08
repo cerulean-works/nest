@@ -708,8 +708,17 @@ Fastest first. The Tailnet path stays in place throughout, so only clients that
 switched to the public address change back (unset `NEST_PROFILE`, or restore their
 Tailnet `NEST_CONTROLLER_ADDRESS`).
 
-1. **Stop public traffic:** delete `/etc/dokploy/traefik/dynamic/nest-grpc.yml`.
-   Traefik drops the route at once; every other router is untouched.
+1. **Stop public traffic:** delete the route file of the deployment you are
+   rolling back, and only that one. Traefik drops the route at once; every other
+   router is untouched. Check first that the file's `HostSNI` names the host you
+   mean to stop and that its service targets this deployment's gateway alias
+   (`NEST_GRPC_EDGE_ALIAS`).
+   - A single deployment, such as staging: the route file you installed, by
+     default `/etc/dokploy/traefik/dynamic/nest-grpc.yml`.
+   - On the shared Main and Release host: Release (the production name) is
+     `nest-grpc-release.yml`; Main is `nest-grpc.yml`, which is Main's only live
+     route. Never delete the other deployment's route file; see
+     [Roll back one environment](multi-environment#roll-back-one-environment).
 2. **Remove the gateway:** take `public-grpc` and `public-grpc-acme` out of
    `COMPOSE_PROFILES` and redeploy. The `grpc-certificates` and `grpc-acme-state`
    volumes keep the certificate for a later retry; delete them to discard it.
@@ -719,7 +728,9 @@ Tailnet `NEST_CONTROLLER_ADDRESS`).
    gateway reads the same paths. The `generations/`, `inbox/` and `current` entries
    it leaves are unused; nothing needs deleting, and a later upgrade adopts
    whatever pair is live then.
-3. **DNS:** delete the staging record; revoke the Cloudflare token.
+3. **DNS:** for a staging deployment, delete its staging record and revoke its
+   Cloudflare token. Do not delete the Main or production records, or a token
+   another deployment still uses, as part of rolling back one deployment.
 4. **Controller:** unset `NEST_PUBLIC_PILOT` (or leave it: the settings it
    requires are safe for the Tailnet path), and remove the grpc-origin subnet from
    `NEST_GRPC_ALLOWED_PEERS`. No data changes. Keep `NEST_GRPC_ORIGIN_SUBNET` and
