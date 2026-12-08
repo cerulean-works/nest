@@ -312,7 +312,8 @@ name avoids that outage. The rule stays a single host; what changes is where the
 address comes from.
 
 Following is an **opt-in** that changes the public-ingress trust boundary
-(**Trust assumption** below). It has not been approved for Cerulean's hosted Main
+(**Trust assumption** below), and it waits for the maintainers' sign-off on that
+boundary. It has not been approved for Cerulean's hosted Main
 and Release deployments. Every env example pins `NEST_GRPC_EDGE_PROXY`, and a
 deployment follows the name only once that pin is deleted from its environment.
 
@@ -391,7 +392,9 @@ check on the same TCP connection.
 
 **Trust assumption.** Following the name moves Envoy's origin protection from an
 IP pin to trust in a DNS name. That is a change to the public-ingress trust
-boundary: accept it explicitly for a deployment before the rollout below.
+boundary. Before the rollout below, it needs the maintainers' explicit sign-off,
+recorded on the pull request or issue that tracks the rollout, plus the operator's
+approval for each deployment.
 
 - **What is trusted.** The gateway trusts the one container that Docker's DNS
   answers for the edge name, at an address on one of its own networks. In
@@ -430,7 +433,7 @@ boundary: accept it explicitly for a deployment before the rollout below.
     change the gateway itself anyway.
 - **The default.** Pinning `NEST_GRPC_EDGE_PROXY` removes the dependency on DNS,
   at the cost of the outage when Traefik moves. It is what the env examples set,
-  and it stays fully supported. Keep it on any host where other deployers are not
+  and it stays fully supported after a sign-off. Keep it on any host where other deployers are not
   trusted with the edge.
 
 **Pinned, the default.** An explicit `NEST_GRPC_EDGE_PROXY` keeps its exact checks
@@ -443,9 +446,10 @@ container it compares the pinned peer with.
 The change ships in the gateway's files and `compose.dokploy.yaml`. A deployment
 that keeps its pin behaves exactly as before, also after the new files are
 deployed. Following takes effect only when a deployment's pin is removed and its
-`grpc-gateway` container is recreated. That is a deploy: do it only once the trust
-assumption above has been accepted for that deployment, and with the operator's
-approval. Go one deployment at a time (Release,
+`grpc-gateway` container is recreated. That is a deploy: do it only with the
+maintainers' sign-off on the trust assumption above, recorded on the pull request
+or issue that tracks the rollout, and with the operator's approval for that
+deployment. Go one deployment at a time (Release,
 then Main), and leave Dokploy, Traefik and every other service as they are.
 
 1. Before: `python3 scripts/nest-deploy-doctor.py gateway-runtime --project <appName>`.

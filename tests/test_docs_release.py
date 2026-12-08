@@ -424,5 +424,41 @@ class QuickstartGpuWordingTests(unittest.TestCase):
         self.assertIn(f"`#SBATCH {directive.group(1)}`", QUICKSTART.read_text())
 
 
+class HostedRolloutApprovalTests(unittest.TestCase):
+    """The hosted-default gate and its rollback (review of the docs cleanup, #188)."""
+
+    RUNBOOK = (DOCS / "hosted-rollout.md").read_text()
+
+    def test_rollback_never_deletes_mains_route_for_the_production_name(self):
+        # nest-grpc.yml is Main's only live route; the production name is served by
+        # Release's nest-grpc-release.yml.
+        step = " ".join(section(self.RUNBOOK, "## Roll back").split("\n2. ", 1)[0].split())
+        production = step[step.index("- Production") : step.index("- Main")]
+        self.assertIn("nest-grpc-release.yml", production)
+        self.assertNotIn("nest-grpc.yml", production)
+        self.assertIn("Never delete the other deployment's route file", step)
+        self.assertIn("multi-environment#roll-back-one-environment", step)
+
+    def test_default_activation_needs_a_recorded_approval_and_linked_evidence(self):
+        steps = " ".join(section(self.RUNBOOK, "## Turn on the hosted default").split())
+        approve, rest = steps.split(" 2. ", 1)
+        self.assertIn("in writing, recorded where the rollout is tracked", approve)
+        self.assertIn("decision to scope it out is recorded", approve)
+        self.assertIn("recorded live results and the approval linked", rest)
+        self.assertIn("Record each step's sanitized result", self.RUNBOOK)
+
+    def test_following_the_edge_proxy_needs_a_recorded_maintainer_sign_off(self):
+        gateway = " ".join((DOCS / "public-grpc-gateway.md").read_text().split())
+        trust = gateway[gateway.index("**Trust assumption.**") :].split(" - ", 1)[0]
+        rollout = gateway[gateway.index("### Roll out to Main and Release") :]
+        rollout = rollout.split(" 1. ", 1)[0]
+        for text in (trust, rollout):
+            self.assertRegex(text, r"maintainers' (explicit )?sign-off")
+            self.assertIn("recorded on the pull request or issue", text)
+            self.assertIn("operator's approval", text)
+        recovery = " ".join((DOCS / "deployment-recovery.md").read_text().split())
+        self.assertIn("maintainers have signed off", recovery)
+
+
 if __name__ == "__main__":
     unittest.main()

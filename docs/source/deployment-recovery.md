@@ -94,9 +94,11 @@ while the Tailnet path keeps working. `gateway-runtime` reports it as
 - **Lasting fix, opt-in**: remove `NEST_GRPC_EDGE_PROXY` so the gateway
   [follows the edge proxy by name](public-grpc-gateway#follow-the-edge-proxy). A
   recreated Traefik is then followed within `NEST_GRPC_EDGE_PROXY_REFRESH` seconds,
-  without a redeploy. This trusts the name rather than an address. Until that trust
-  assumption, described on that page, has been reviewed and accepted for your
-  deployment, keep the pin, as the env examples do.
+  without a redeploy. This trusts the name rather than an address. Until the
+  maintainers have signed off on that trust assumption (described on that page),
+  with the sign-off recorded on the tracking pull request or issue, and the
+  operator has approved it for your deployment, keep the pin, as the env examples
+  do.
 - **A following gateway refuses everyone**: `--health` says `edge proxy refused`,
   and `edge_proxy_runtime` reports `Envoy admits no peer` with the watcher state
   `refused: dokploy-traefik resolves to 2 addresses`. Another container claims the

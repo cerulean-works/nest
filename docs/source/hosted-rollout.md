@@ -25,13 +25,15 @@ the design, see [Public gRPC transport](public-grpc-transport).
 >   profile the SDK's default, admitting anyone beyond the approved cohort, and any
 >   further change to public DNS, routes or firewall happen only after every step
 >   below has passed on the live deployment and the operator has approved the
->   security and workload policy. The switch is a separate, small pull request,
+>   security and workload policy in writing, recorded where the rollout is tracked.
+>   The switch is a separate, small pull request,
 >   reviewed and merged by a person. It never weakens TLS or session binding. CI
 >   results do not replace the live runs.
 > - **Rollback is always available.** Deleting the Traefik route stops public
 >   traffic at once and leaves the Tailnet path untouched
 >   ([Roll back](#roll-back)). Keep `NEST_GRPC_EDGE_PROXY` pinned unless following
->   the edge proxy by name has been approved for the deployment; setting the pin
+>   the edge proxy by name has the maintainers' recorded sign-off and the operator's
+>   approval for the deployment; setting the pin
 >   again is the rollback for following
 >   ([Follow the edge proxy](public-grpc-gateway#follow-the-edge-proxy)).
 
@@ -72,8 +74,11 @@ Run it from a clean shell. Variables exported in the shell override `.env` for
 `docker compose` and for `nest-deploy-doctor.py preflight`, which warns when one
 does. Never run plain `dc config`: it prints every secret in `.env`.
 
-When you write down results, leave out tokens, session or user IDs, email
-addresses, keys, `.env` contents and full logs.
+Record each step's sanitized result where the rollout is tracked (the issue or
+pull request for the rollout): the date, the operator, the Nest revision on the
+Dokploy checkout, the image versions, the client network, the exact command, the
+result and its status (passed, failed or blocked). Leave out tokens, session or
+user IDs, email addresses, keys, `.env` contents and full logs.
 
 ### R0. Revision and rollback point
 
@@ -425,17 +430,20 @@ the live deployment; the repository's CI tests use synthetic series only.
 
 ## Turn on the hosted default (after approval only)
 
-1. The operator approves: every step above passed on the live deployment (or
-   cancellation after `sbatch` is explicitly scoped out by the operator), the
-   pilot cohort, and the NCHC/HPC workload policy.
+1. The operator approves in writing, recorded where the rollout is tracked: every
+   step above passed on the live deployment, with its sanitized result recorded
+   (or cancellation after `sbatch` is blocked and the operator's decision to scope
+   it out is recorded there too), the pilot cohort, and the NCHC/HPC workload
+   policy.
 2. Repeat R2 and R3 with the production name and
    `NEST_GRPC_ACME_SERVER=https://acme-v02.api.letsencrypt.org/directory`. The
    production DNS record (DNS only) already serves the trusted Early Access pilot;
    confirm it is still DNS only instead of creating it. Repeat R4, R5 and R9
    against `grpc.nest.cerulean.works:443` with system roots and
-   `NEST_PROFILE=hosted`.
-3. Open the pull request that sets `HOSTED_PROFILE_DEFAULT = True`. A person
-   reviews and merges it.
+   `NEST_PROFILE=hosted`. On the production name, R9's rollback rehearsal removes
+   Release's route file, `nest-grpc-release.yml`, never `nest-grpc.yml`.
+3. Open the pull request that sets `HOSTED_PROFILE_DEFAULT = True`, with the
+   recorded live results and the approval linked. A person reviews and merges it.
 4. To undo it, revert that pull request (clients go back to the local default, and
    the Tailnet path is untouched), then follow [Roll back](#roll-back) if public
    traffic must stop too.
@@ -444,9 +452,19 @@ the live deployment; the repository's CI tests use synthetic series only.
 
 Fastest first. The Tailnet path stays in place throughout.
 
-1. **Stop public traffic:** delete `/etc/dokploy/traefik/dynamic/nest-grpc.yml`.
-   Traefik drops the route at once. The full procedure, including removing the
-   gateway, is in [Roll back](public-grpc-gateway#roll-back).
+1. **Stop public traffic:** delete the route file of the deployment that serves
+   the name, and only that one. Traefik drops the route at once.
+   - Production (`grpc.nest.cerulean.works`, the Release deployment):
+     `/etc/dokploy/traefik/dynamic/nest-grpc-release.yml`.
+   - Main (`grpc.main.nest.cerulean.works`):
+     `/etc/dokploy/traefik/dynamic/nest-grpc.yml`.
+
+   Never delete the other deployment's route file: `nest-grpc.yml` is Main's only
+   live route, and removing it for a production incident takes Main down and
+   leaves the production name serving. Check first that the file's `HostSNI` names
+   the host you mean to stop. The per-deployment procedure is in
+   [Roll back one environment](multi-environment#roll-back-one-environment); removing
+   the gateway is in [Roll back](public-grpc-gateway#roll-back).
 2. **Hosted default:** revert the pull request that set
    `HOSTED_PROFILE_DEFAULT = True`.
 3. **Edge proxy:** if a deployment follows the edge proxy by name, set

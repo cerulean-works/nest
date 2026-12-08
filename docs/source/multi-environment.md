@@ -32,8 +32,9 @@ OAuth, issues a tag or moves data for you.
 
 ## Decisions to make first
 
-These are not settled by this page, and nothing here assumes an answer. Record
-each decision before you take the step that depends on it.
+These are not settled by this page, and nothing here assumes an answer. The
+maintainer makes each decision and records it on the issue that tracks the
+multi-environment rollout before anyone takes the step that depends on it.
 
 1. **Which application keeps today's Tailnet node** (`nest-controller`). The
    recommendation, and what the SDK's `HOSTED_DEPLOYMENTS` binding assumes, is that
@@ -235,8 +236,11 @@ Main's name.
   that file: it carries `grpc.main`.
 - `NEST_GOOGLE_REDIRECT_URL` and `NEST_PUBLIC_URL` name Main's own origin, with no
   `NEST_AUTH_LEGACY_ORIGINS`.
-- `main.env.example` still shows the original layout: the alternative Main values
-  are commented out under *PHASE 2 ONLY*. `preflight`'s `route_change` fails if
+- `main.env.example` still shows the original layout in two phases. *Phase 1* is
+  the application's current values, which the uncommented lines keep, so a deploy
+  changes nothing. *Phase 2* is Main's own names: those values are commented out
+  under *PHASE 2 ONLY*, and the running deployment already applied them on
+  2026-12-05 through the in-place route edit above. `preflight`'s `route_change` fails if
   Main's settings would change the running gateway's alias or name while an
   installed route still depends on it.
 - Renaming the alias to `nest-grpc-gateway-main` is not needed for isolation
