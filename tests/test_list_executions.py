@@ -33,6 +33,9 @@ class _ListBase(_DetachedBase):
     def ids(self, rows) -> list[str]:
         return [row.status.execution_id for row in rows]
 
+    def owner(self, row) -> tuple[str, str, str]:
+        return (row.owner_kind, row.owner_user_id, row.owner_name)
+
     def slurm_queries(self) -> int:
         return len(self.hpc.calls("squeue")) + len(self.hpc.calls("sacct"))
 
@@ -66,14 +69,14 @@ class ListingTests(_ListBase):
         self.idle()
         # jobs:run reads runs but not the member list: the owner stays anonymous.
         [row] = self.listing()
-        self.assertEqual((row.owner_kind, row.owner_user_id, row.owner_name), ("user", "", ""))
-        reader = self.token(self.member, scope="projects:read")
+        self.assertEqual(self.owner(row), ("", "", ""))
+        reader = self.token(self.owner, scope="projects:read")
         [row] = self.listing(token=reader)
-        self.assertEqual(row.owner_name, "member")
-        # A deleted User's name is not shown again.
-        self.identities.delete_user(self.member)
-        [row] = self.listing(token=self.token(self.owner, scope="projects:read"))
-        self.assertEqual((row.owner_user_id, row.owner_name), (str(self.member), ""))
+        self.assertEqual(self.owner(row), ("user", str(self.member), "member"))
+        # A former member is no longer named, as the member list no longer names them.
+        self.projects.remove_member(browser(self.owner), self.project, self.member)
+        [row] = self.listing(token=reader)
+        self.assertEqual(self.owner(row), ("user", "", ""))
 
     def test_a_listing_reads_the_registry_and_never_asks_slurm(self):
         self.hpc.hold_jobs("RUNNING")
@@ -113,6 +116,14 @@ class ListingTests(_ListBase):
         )
         self.assertEqual(list(self.listing(states=["SUCCEEDED"])), [])
         self.assertEqual(self.ids(self.listing(limit=1)), [newer.execution_id])
+        cut = self.stub.ListExecutions(
+            execution_pb2.ListExecutionsRequest(limit=1), timeout=30, metadata=self.metadata()
+        )
+        self.assertTrue(cut.truncated)
+        whole = self.stub.ListExecutions(
+            execution_pb2.ListExecutionsRequest(limit=2), timeout=30, metadata=self.metadata()
+        )
+        self.assertFalse(whole.truncated)
         later = self.listing(created_after=between.isoformat())
         self.assertEqual(self.ids(later), [newer.execution_id])
         future = (between + timedelta(days=1)).isoformat()

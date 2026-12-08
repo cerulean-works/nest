@@ -255,7 +255,7 @@ message ListExecutionsRequest {
     // every state.
     repeated string states = 1;
     // Most executions to return, the newest that match: 0 (unset) means 50; at
-    // most 200. There is no paging: narrow with states or created_after.
+    // most 200. There is no paging: truncated says when more matched.
     int32 limit = 2;
     // Only executions created after this RFC 3339 time with an offset, such as
     // "2026-12-08T12:00:00+00:00"; empty (unset) means no bound.
@@ -275,11 +275,13 @@ message ExecutionSummary {
     // ready; the call is staged and the worker submitted) or "submitting" (a
     // batch job's sbatch). Empty in every other state, and when nothing is known.
     string stage = 2;
-    // "user" or "service" (a service principal, such as a CI workload).
+    // Who owns it, only for a caller that may also list the Project's members
+    // (member.list: a browser session or a CLI session with projects:read) and
+    // for a service principal listing its own; all three are empty otherwise.
+    // owner_kind is "user" or "service" (a service principal, such as a CI
+    // workload). owner_user_id and owner_name name a User owner only while they
+    // are still a member of the Project; both are empty after that.
     string owner_kind = 3;
-    // The owning User's ID and display name (empty once the User is deleted),
-    // only for a caller that may also list the Project's members (member.list:
-    // a browser session or a CLI session with projects:read); empty otherwise.
     string owner_user_id = 4;
     string owner_name = 5;
     // "execution" or "batch".
@@ -291,4 +293,6 @@ message ExecutionSummary {
 
 message ListExecutionsResponse {
     repeated ExecutionSummary executions = 1;
+    // More executions matched than limit: narrow with states or created_after.
+    bool truncated = 2;
 }

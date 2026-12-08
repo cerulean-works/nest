@@ -249,7 +249,9 @@ class ExecutionSummary(_message.Message):
     def __init__(self, status: _Optional[_Union[ExecutionStatus, _Mapping]] = ..., stage: _Optional[str] = ..., owner_kind: _Optional[str] = ..., owner_user_id: _Optional[str] = ..., owner_name: _Optional[str] = ..., kind: _Optional[str] = ..., gpu: _Optional[int] = ..., nodes: _Optional[int] = ...) -> None: ...
 
 class ListExecutionsResponse(_message.Message):
-    __slots__ = ("executions",)
+    __slots__ = ("executions", "truncated")
     EXECUTIONS_FIELD_NUMBER: _ClassVar[int]
+    TRUNCATED_FIELD_NUMBER: _ClassVar[int]
     executions: _containers.RepeatedCompositeFieldContainer[ExecutionSummary]
-    def __init__(self, executions: _Optional[_Iterable[_Union[ExecutionSummary, _Mapping]]] = ...) -> None: ...
+    truncated: bool
+    def __init__(self, executions: _Optional[_Iterable[_Union[ExecutionSummary, _Mapping]]] = ..., truncated: _Optional[bool] = ...) -> None: ...

@@ -27,7 +27,7 @@ are set, bounded and guarded as described in
 | `ListEligibleProjects` | Empty | `projects` (repeated `id`, `name`, `role`), `projects_required` (bool) |
 | `GetExecution` | `execution_id` or `idempotency_key` | `ExecutionStatus`, including `exit_code_known`, `exit_code`, `exit_signal` (fields 15 to 17) and `outcome` (18) |
 | `GetExecutionLog` | `execution_id`, optional `offset` (int64), `limit` (int64, 0 for 64 KiB, at most 1 MiB) | `exists`, `data` (bytes), `offset`, `next_offset`, `size`, `slurm_job_id`, `state`, `terminal` |
-| `ListExecutions` | `states` (repeated string), `limit` (int32, 0 for 50, at most 200), `created_after` (RFC 3339 string), in the `x-nest-project-id` Project | `executions` (repeated `ExecutionSummary`: `status` (`ExecutionStatus`), `stage`, `owner_kind`, `owner_user_id`, `owner_name`, `kind`, `gpu`, `nodes`) |
+| `ListExecutions` | `states` (repeated string), `limit` (int32, 0 for 50, at most 200), `created_after` (RFC 3339 string), in the `x-nest-project-id` Project | `executions` (repeated `ExecutionSummary`: `status` (`ExecutionStatus`), `stage`, `owner_kind`, `owner_user_id`, `owner_name`, `kind`, `gpu`, `nodes`), `truncated` (bool) |
 
 `environment` contains `pyproject_toml` and `uv_lock` bytes. When supplied, both
 must be nonempty. `gpu` and `cpu` must not be negative; `0` omits the Slurm flag.
@@ -85,12 +85,14 @@ execution also has a `stage`: `preparing` (nothing sent to Slurm yet),
 environment is ready; the call is staged and the worker submitted) or, for a batch
 job, `submitting`. A User needs `run.read` in the Project, the same check as
 `GetExecution` for each row, so any member, a viewer included, sees every member's
-executions. `owner_kind` is `user` or `service`; the owner's `owner_user_id` and
-`owner_name` are filled only for a session that may also list the members (a
-browser session, or a CLI session with `projects:read`), and the name is empty once
-the User is deleted. A service principal sees only its own executions. The answer
-is the newest `limit` rows that match, with no paging: narrow it with `states` or
-`created_after`, which also bounds how much history is read. An execution whose admission
+executions. The owner fields are filled only for a session that may also list the
+members (a browser session, or a CLI session with `projects:read`): `owner_kind` is
+`user` or `service`, and `owner_user_id` and `owner_name` name a User owner only
+while they are still a member of the Project, so a listing shows no more of the
+members than the member list. A service principal sees only its own executions. The
+answer is the newest `limit` rows that match, with `truncated` set when more matched;
+there is no paging: narrow it with `states` or `created_after`, which also bounds how
+much history is read. An execution whose admission
 was refused, and so has no attempt, is not listed. An unknown state, a `limit`
 outside 0 to 200, or a `created_after` that is not RFC 3339 with a UTC offset is
 `INVALID_ARGUMENT`.

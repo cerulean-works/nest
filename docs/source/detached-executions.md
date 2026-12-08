@@ -292,9 +292,10 @@ Project from `x-nest-project-id`, like a submission, and optionally `states` (su
 `PREPARING`, `QUEUED` and `RUNNING` for what is live), `limit` (50 unless set, at
 most 200) and `created_after` (an RFC 3339 time with an offset). Each row holds the
 `ExecutionStatus` that `GetExecution` returns, as recorded (no exit code), whether a
-User or a service principal owns it (and which User, with their display name, when
-your session may list the Project's members), the kind and the requested GPUs and
-nodes. The listing asks Slurm nothing, so a job that started or ended since its last
+User or a service principal owns it and which User, with their display name (only
+when your session may list the Project's members, and only for a current member),
+the kind and the requested GPUs and nodes. `truncated` says more executions matched
+than `limit`. The listing asks Slurm nothing, so a job that started or ended since its last
 status read shows its earlier state until the Controller's settle sweep reaches it;
 `GetExecution` on a live row reads its current state.
 

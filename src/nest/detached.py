@@ -131,7 +131,7 @@ def preparation_stage(kind: str, attempt: Attempt) -> str:
 
 
 def execution_summary(
-    listed: ListedExecution, *, members_visible: bool
+    listed: ListedExecution, *, owners_visible: bool
 ) -> execution_pb2.ExecutionSummary:
     """
     One `ListExecutions` row: the recorded state (no Slurm query and no exit
@@ -139,19 +139,22 @@ def execution_summary(
 
     Args:
         listed ([`db.ListedExecution`]): The execution and its latest attempt.
-        members_visible (`bool`): Whether the caller may also list the Project's
-            members (`member.list`); only then does a User owner's ID and display
-            name appear, so a listing never shows more of the members than that.
+        owners_visible (`bool`): Whether the caller may see who owns it: a User
+            who may also list the Project's members (`member.list`), or a service
+            principal, which lists only its own. Otherwise every owner field is
+            empty. A User owner is named only while still a member, so a listing
+            never shows more of the members than the member list does.
     """
     execution, attempt = listed.execution, listed.attempt
     options = execution.requested_options
-    user = execution.owner_user_id if members_visible else None
+    member = execution.owner_user_id if owners_visible and listed.owner_member else None
+    kind = "user" if execution.owner_user_id is not None else "service"
     return execution_pb2.ExecutionSummary(
         status=execution_status(execution, attempt, "recorded"),
         stage=preparation_stage(execution.kind, attempt),
-        owner_kind="user" if execution.owner_user_id is not None else "service",
-        owner_user_id=str(user or ""),
-        owner_name=(listed.owner_name or "") if user is not None else "",
+        owner_kind=kind if owners_visible else "",
+        owner_user_id=str(member or ""),
+        owner_name=(listed.owner_name or "") if member is not None else "",
         kind=execution.kind,
         gpu=options.get("gpu", 0),
         nodes=options.get("nodes", 0),

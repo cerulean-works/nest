@@ -875,12 +875,15 @@ class ListedExecution:
     Attributes:
         execution ([`db.executions.Execution`]): The execution.
         attempt ([`db.executions.Attempt`]): Its latest attempt.
-        owner_name (`str | None`): The owning User's display name; `None` when a
-            service principal owns it, or the User has none or was deleted.
+        owner_member (`bool`): Whether a User owns it who is still a member of its
+            Project (and not deleted).
+        owner_name (`str | None`): That member's display name; `None` when there
+            is none or the owner is not a member.
     """
 
     execution: Execution
     attempt: Attempt
+    owner_member: bool
     owner_name: str | None
 
 
@@ -2301,26 +2304,37 @@ class ExecutionRegistry:
             ),
             "limit": limit,
         }
+        # Only a service principal's listing names the 0026 column, as find_by_key does.
+        service_filter: LiteralString = (
+            "AND owner_service_principal_id = %(service)s "
+            if owner_service_principal_id is not None
+            else ""
+        )
         with transaction(self.database, None, "list executions") as cursor:
             cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             rows = cursor.execute(
-                f"SELECT {_EXECUTION_COLUMNS}, latest_attempt_id, "
-                # A deleted User's name is not shown again.
-                "(SELECT display_name FROM users WHERE id = owner_user_id "
-                "AND status <> 'deleted') AS owner_name "
+                f"SELECT {_EXECUTION_COLUMNS}, latest_attempt_id, owner.member AS owner_member, "
+                "owner.display_name AS owner_name "
                 "FROM executions JOIN LATERAL ("
                 "SELECT id AS latest_attempt_id, status AS latest_status, "
                 "platform_id AS latest_platform_id FROM execution_attempts "
                 "WHERE execution_id = executions.execution_id "
                 "ORDER BY attempt_number DESC LIMIT 1"
                 ") latest ON true "
+                # The owner as the Project's member list shows them, or no row.
+                "LEFT JOIN LATERAL (SELECT true AS member, u.display_name FROM users u "
+                "JOIN project_memberships m ON m.user_id = u.id "
+                "WHERE u.id = executions.owner_user_id AND m.project_id = executions.project_id "
+                "AND u.status <> 'deleted') owner ON true "
                 "WHERE project_id = %(project)s AND latest_platform_id = %(platform)s "
                 "AND (%(statuses)s::text[] IS NULL OR latest_status = ANY(%(statuses)s)) "
                 "AND (%(after)s::timestamptz IS NULL OR created_at > %(after)s) "
-                "AND (%(service)s::uuid IS NULL OR owner_service_principal_id = %(service)s) "
+                f"{service_filter}"
                 "ORDER BY created_at DESC, execution_id LIMIT %(limit)s",
                 params,
             ).fetchall()
+            if not rows:
+                return []
             ids = [row["latest_attempt_id"] for row in rows]
             attempts = {
                 row["id"]: row
@@ -2356,6 +2370,7 @@ class ExecutionRegistry:
                     nodes.get(row["latest_attempt_id"], ()),
                     options.get(row["latest_attempt_id"], {}),
                 ),
+                bool(row["owner_member"]),
                 row["owner_name"],
             )
             for row in rows

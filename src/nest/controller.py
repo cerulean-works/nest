@@ -2418,7 +2418,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             lambda: admission.registry.list_latest(
                 project_id,
                 platform_id=platform_id,
-                limit=limit,
+                # One more than asked tells whether the answer was cut.
+                limit=limit + 1,
                 statuses=statuses,
                 created_after=created_after,
                 owner_service_principal_id=(
@@ -2428,9 +2429,14 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         )
         logger.info("Executions listed project_id=%s count=%s", project_id, len(listed))
         # As a member listing would: only a session that may list members sees them.
-        members_visible = user is not None and bool(session_allows(user, Action.MEMBER_LIST))
+        owners_visible = service is not None or bool(
+            user is not None and session_allows(user, Action.MEMBER_LIST)
+        )
         return execution_pb2.ListExecutionsResponse(
-            executions=[execution_summary(row, members_visible=members_visible) for row in listed]
+            executions=[
+                execution_summary(row, owners_visible=owners_visible) for row in listed[:limit]
+            ],
+            truncated=len(listed) > limit,
         )
 
 
