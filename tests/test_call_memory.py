@@ -15,6 +15,7 @@ The registry tests run against a real PostgreSQL (`NEST_TEST_DATABASE_URL`) and 
 import dataclasses
 import os
 import uuid
+from pathlib import Path
 from typing import cast
 
 import cloudpickle
@@ -36,6 +37,7 @@ from nest.backends.slurm import (
     worker_shape,
 )
 from nest.config import (
+    COMPUTE_QUOTA_SETTINGS,
     MAX_CALL_MEMORY_MB,
     AdmissionLimits,
     ConfigError,
@@ -203,6 +205,11 @@ def test_the_memory_limit_setting_is_read_and_validated():
     for bad in ("0", "lots", "1.5T", "512K"):
         with pytest.raises(ConfigError, match="NEST_LIMIT_MEMORY_PER_NODE"):
             load_controller_config({"NEST_LIMIT_MEMORY_PER_NODE": bad})
+    # Compose passes an unset variable through as "": that is unset, not invalid.
+    assert (
+        load_controller_config({"NEST_LIMIT_MEMORY_PER_NODE": ""}).limits.memory_per_node_mb
+        == MAX_CALL_MEMORY_MB
+    )
     # A compute quota the slurm policy would not enforce is refused, not ignored.
     with pytest.raises(ConfigError, match="NEST_LIMIT_MEMORY_PER_NODE"):
         load_controller_config(
@@ -212,6 +219,18 @@ def test_the_memory_limit_setting_is_read_and_validated():
                 "NEST_LIMIT_MEMORY_PER_NODE": "512G",
             }
         )
+
+
+@pytest.mark.parametrize(
+    "compose",
+    ["compose.yaml", "compose.dokploy.yaml", "compose.tailscale-shared.yaml", "compose-nop.yaml"],
+)
+def test_every_compose_controller_passes_every_compute_quota_through(compose):
+    # The Controller reads only platforms.env from a file; an operator's NEST_LIMIT_*
+    # reaches it only through `environment:`, or the limit silently keeps its default.
+    text = (Path(__file__).resolve().parents[1] / compose).read_text()
+    for name in COMPUTE_QUOTA_SETTINGS:
+        assert f"{name}: ${{{name}:-}}" in text, f"{compose} does not pass {name} through"
 
 
 # Request digest --------------------------------------------------------------------
