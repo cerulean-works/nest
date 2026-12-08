@@ -65,7 +65,8 @@ message CapabilitiesRequest {}
 message Capabilities {
     // Request features honored, such as "distributed" (ExecuteRequest.nodes,
     // through ExecuteDistributed and SubmitDistributed), "walltime"
-    // (ExecuteRequest.time) and "source" (ExecuteRequest.source). A feature
+    // (ExecuteRequest.time), "source" (ExecuteRequest.source) and "partition"
+    // (ExecuteRequest.partition). A feature
     // added later gets a new name; the SDK
     // refuses to send a field whose feature is missing.
     repeated string features = 1;
@@ -100,6 +101,36 @@ message ExecuteRequest {
     // applies its default, so the SDK sends it only to a Controller whose
     // GetCapabilities lists "walltime".
     string time = 7;
+
+    // Field 8 is left for the structured Slurm options of #166.
+
+    // The one Slurm partition (`sbatch --partition`) the call selects, such as
+    // "16gpus". Empty (unset) runs on the Platform's default partition, as before
+    // this field existed. The Controller admits it only through the Execution
+    // Registry, when it is the Platform's default or a partition the operator lists
+    // in <prefix>PARTITIONS that the Project's resolved Slurm account is entitled
+    // to, and when the call's shape and time limit fit it. Anything else is
+    // refused and never replaced with another partition. A service principal
+    // can't select one. A Controller older than this field would ignore it, so
+    // the SDK sends it only to a Controller whose GetCapabilities lists
+    // "partition".
+    string partition = 9;
+
+    // Field 10 is left for gpu_type (#192).
+
+    // Memory per node (`sbatch --mem`) of the call's worker job: a Slurm size in
+    // whole MiB with an optional M, G or T suffix, such as "32G" or "4096M"
+    // (no suffix means MiB). Empty (unset) keeps the Platform's memory: GPUs per
+    // node times the MEMORY_PER_GPU of the Platform (or of the selected
+    // partition) when set, else the worker script's default (passed explicitly
+    // under bounded admission); set, it replaces that value, and it satisfies a distributed call's
+    // need for a deliberate memory request (shape_memory_unset). 0, K sizes and
+    // fractions are refused (invalid_memory). Nest bounds it by
+    // NEST_LIMIT_MEMORY_PER_NODE only under NEST_ADMISSION_POLICY=bounded; on
+    // the legacy path and under slurm only Slurm's limits bound it. A Controller
+    // older than this field would drop it, so the SDK sends it only to a
+    // Controller whose GetCapabilities lists "memory".
+    string memory = 11;
 }
 
 message EnvironmentFiles {

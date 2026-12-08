@@ -358,7 +358,7 @@ def submit_call(
         `ConnectionError`: If the Controller stays unreachable.
         [`errors.AuthenticationRequiredError`], [`errors.RemoteAccessDeniedError`],
             [`errors.ProjectSelectionError`]: As for `.remote()`.
-        [`errors.UnsupportedFeatureError`]: If the call sets `nodes` or `time`, or
+        [`errors.UnsupportedFeatureError`]: If the call sets `nodes`, `time` or `memory`, or
             carries source, and the Controller does not honor it (see
             [`client.ControllerFeatures`]); a [`errors.DistributedUnsupportedError`]
             for `nodes`. Nothing was submitted, and the call is never sent without
@@ -377,13 +377,15 @@ def submit_call(
         )
         logger.info(
             "Submitting detached execution address=%s key=%s gpu=%s cpu=%s nodes=%s time=%s "
-            "payload_bytes=%s",
+            "memory=%s partition=%s payload_bytes=%s",
             config.address,
             key,
             resources.gpu,
             resources.cpu,
             resources.nodes,
             request.time or None,
+            request.memory or None,
+            request.partition or None,
             len(payload),
         )
         return _send_submission(config, request, key)

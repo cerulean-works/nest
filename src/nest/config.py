@@ -53,8 +53,8 @@ import math
 import os
 import re
 import stat
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from email.headerregistry import Address
 from email.utils import parseaddr
 from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
@@ -268,6 +268,9 @@ DEFAULT_ENVIRONMENT_TIMEOUT = 1800.0
 DEFAULT_POLL_INTERVAL = 5.0
 DEFAULT_PENDING_BLOCKED_TIMEOUT = 120.0
 DEFAULT_PARTITION = "h200_256gpu"
+ENVIRONMENT_BUILD_TIME = "00:10:00"
+"""Time limit of the environment build: `scripts/environment-smoke.sbatch`'s own
+`#SBATCH --time`, which the Controller never overrides."""
 DEFAULT_TIME = "00:05:00"
 LEGACY_PROVIDER_ID = "default"
 """Platform Profile created from the `NEST_SLURM_*` settings."""
@@ -295,9 +298,12 @@ PLATFORM_FIELDS = (
     "WORKDIR",
     "OPERATOR",
     "NAME",
+    "PARTITIONS",
     *SHAPE_FIELDS,
 )
-"""Suffixes of the `NEST_PLATFORM_<ID>_*` settings that define one HPC Platform."""
+"""Suffixes of the `NEST_PLATFORM_<ID>_*` settings that define one HPC Platform. A
+listed partition's own `PARTITION_<KEY>_*` settings (see
+[`config.PARTITION_SHAPE_SETTINGS`]) are checked with `PARTITIONS`."""
 
 EXECUTORS = ("local", "slurm")
 SSH_MODES = ("A", "B")
@@ -732,6 +738,111 @@ class JobShapePolicy:
         }
 
 
+PARTITION_SHAPE_SETTINGS = (
+    "CPUS_PER_NODE",
+    "MEMORY_PER_GPU",
+    "DISTRIBUTED_CPUS",
+    "MAX_GPUS",
+    "MAX_NODES",
+)
+"""The job-shape settings a selectable partition may set for itself
+(`<prefix>PARTITION_<KEY>_<SETTING>`); any it leaves unset are the Platform's."""
+
+
+@dataclass(frozen=True)
+class PartitionPolicy:
+    """
+    A Slurm partition that a call may select explicitly on a Platform
+    (`@nest.remote(partition=...)`), as the operator lists it in `<prefix>PARTITIONS`.
+
+    Listing a partition is the operator's statement that its nodes share the
+    Platform's CPU architecture, shared work directory, worker runtime and
+    environment cache. Nest can't verify that from configuration alone. Listing a
+    partition doesn't let any Project use it: each one also needs the Project's
+    Slurm account entitled to it in the database (`nest-db account allow-partition`).
+
+    Attributes:
+        name (`str`): The Slurm partition name, exactly as `sbatch --partition` takes it.
+        shape ([`config.JobShapePolicy`]): The partition's node size and job-size
+            ceilings: the Platform's, overridden by its own
+            `<prefix>PARTITION_<KEY>_CPUS_PER_NODE`, `_MEMORY_PER_GPU`,
+            `_DISTRIBUTED_CPUS`, `_MAX_GPUS` and `_MAX_NODES`. Its environment-build
+            settings are always the Platform's.
+        max_time (`str | None`): `<prefix>PARTITION_<KEY>_MAX_TIME`: the longest
+            Slurm time limit a job may ask for on the partition (its `MaxTime`). A
+            call whose time limit is longer, including the Platform default when
+            the call sets none, is refused, never shortened. Unset checks nothing,
+            and Slurm's own limit still applies.
+    """
+
+    name: str
+    shape: JobShapePolicy = field(default_factory=JobShapePolicy)
+    max_time: str | None = None
+
+    @property
+    def max_time_seconds(self) -> int | None:
+        """`max_time` in seconds, or `None` when it is unset."""
+        return slurm_time_seconds(self.max_time) if self.max_time is not None else None
+
+    def summary(self) -> dict[str, object]:
+        return {"name": self.name, "shape": self.shape.summary(), "max_time": self.max_time}
+
+
+def environment_build_problem(
+    selected: PartitionPolicy, lookup: Callable[[str], PartitionPolicy | None]
+) -> str | None:
+    """
+    Why a cold-cache environment build of a call on `selected` could not run, or
+    `None`. The build runs on the Platform's `ENV_BUILD_PARTITION` when it is set,
+    otherwise on the call's partition, with the Platform's `ENV_BUILD_CPUS`,
+    `ENV_BUILD_GPUS` and the build script's own time limit
+    ([`config.ENVIRONMENT_BUILD_TIME`]). When that target partition has a policy
+    here (`lookup`: the Platform's default or a listed partition), the build must
+    fit its CPUs per node, GPUs and maximum time. A build partition with no policy
+    here is the operator's own verified target (`ENV_BUILD_PARTITION`), and nothing
+    more is known to check.
+    """
+    shape = selected.shape
+    target_name = shape.env_build_partition or selected.name
+    target = lookup(target_name)
+    if target is None:
+        return None
+    where = (
+        f"the environment build of calls on {selected.name!r} runs on partition "
+        f"{target_name!r}" + (" (ENV_BUILD_PARTITION)" if shape.env_build_partition else "")
+    )
+    if target.shape.cpus_per_node is not None and shape.env_build_cpus > target.shape.cpus_per_node:
+        return (
+            f"{where}, whose CPUS_PER_NODE ({target.shape.cpus_per_node}) is below the build's "
+            f"ENV_BUILD_CPUS ({shape.env_build_cpus}); lower ENV_BUILD_CPUS or set "
+            "ENV_BUILD_PARTITION to a partition that fits"
+        )
+    if target.shape.max_gpus is not None and shape.env_build_gpus > target.shape.max_gpus:
+        return (
+            f"{where}, whose MAX_GPUS ({target.shape.max_gpus}) is below the build's "
+            f"ENV_BUILD_GPUS ({shape.env_build_gpus}); set ENV_BUILD_PARTITION to a partition "
+            "that fits"
+        )
+    ceiling = target.max_time_seconds
+    build = slurm_time_seconds(ENVIRONMENT_BUILD_TIME) or 0
+    if ceiling is not None and ceiling < build:
+        return (
+            f"{where}, whose MAX_TIME ({target.max_time}) is shorter than the build's time "
+            f"limit ({ENVIRONMENT_BUILD_TIME}); raise that MAX_TIME or set ENV_BUILD_PARTITION "
+            "to a partition that fits"
+        )
+    return None
+
+
+def partition_setting_key(name: str) -> str:
+    """
+    The `<KEY>` of a partition's `<prefix>PARTITION_<KEY>_*` settings: its name in
+    upper case, with `-` and `.` written as `_`. For example, `gpu-h100.long` becomes
+    `GPU_H100_LONG`.
+    """
+    return re.sub(r"[-.]", "_", name).upper()
+
+
 @dataclass(frozen=True)
 class PlatformProfile:
     """
@@ -759,6 +870,9 @@ class PlatformProfile:
         shape ([`config.JobShapePolicy`]): The site's node size and job-size ceilings
             for the default partition, from the `<prefix>CPUS_PER_NODE`,
             `MEMORY_PER_GPU`, `DISTRIBUTED_CPUS`, `MAX_GPUS` and `MAX_NODES` settings.
+        partitions (`tuple[config.PartitionPolicy, ...]`): `<prefix>PARTITIONS`:
+            the partitions besides `partition` that a call may select explicitly.
+            Empty (the default) means a call can only name the default partition.
     """
 
     id: str
@@ -772,6 +886,16 @@ class PlatformProfile:
     operator: str | None = None
     display_name: str | None = None
     shape: JobShapePolicy = field(default_factory=JobShapePolicy)
+    partitions: tuple[PartitionPolicy, ...] = ()
+
+    def partition_policy(self, name: str) -> PartitionPolicy | None:
+        """
+        The policy of partition `name` on this Platform: the default partition with
+        the Platform's own shape, a listed partition, or `None` when it is neither.
+        """
+        if name == self.partition:
+            return PartitionPolicy(self.partition, self.shape)
+        return next((p for p in self.partitions if p.name == name), None)
 
     @property
     def slurm_account(self) -> tuple[str, str]:
@@ -1223,6 +1347,10 @@ DEFAULT_LIMIT_NODES_PER_REQUEST = MAX_LIMIT
 DEFAULT_LIMIT_CPU_PER_PROJECT = MAX_LIMIT
 DEFAULT_LIMIT_GPU_PER_PROJECT = MAX_LIMIT
 DEFAULT_LIMIT_WALLTIME = "1-00:00:00"
+MAX_CALL_MEMORY_MB = MAX_LIMIT * 100
+"""Largest memory per node, in MiB (about 95 TiB), a call may ask for or
+`NEST_LIMIT_MEMORY_PER_NODE` may be set to: a request is always bounded."""
+DEFAULT_LIMIT_MEMORY_PER_NODE_MB = MAX_CALL_MEMORY_MB
 DEFAULT_LIMIT_SUBMISSIONS_PER_MINUTE = 30
 DEFAULT_LIMIT_ENVIRONMENT_BUILDS = 2
 BATCH_SCRIPT_MODES = ("trusted", "refuse")
@@ -1239,6 +1367,7 @@ COMPUTE_QUOTAS = (
     "cpu_per_project",
     "gpu_per_project",
     "walltime_seconds",
+    "memory_per_node_mb",
 )
 """The Nest compute quotas `NEST_ADMISSION_POLICY=slurm` does not enforce. The other
 limits (`submissions_per_minute`, `environment_builds`, `batch_scripts`) protect the
@@ -1253,6 +1382,7 @@ COMPUTE_QUOTA_SETTINGS = (
     "NEST_LIMIT_CPU_PER_PROJECT",
     "NEST_LIMIT_GPU_PER_PROJECT",
     "NEST_LIMIT_WALLTIME",
+    "NEST_LIMIT_MEMORY_PER_NODE",
 )
 
 PUBLIC_GATEWAY_IDLE_TIMEOUT = 1200.0
@@ -1323,6 +1453,87 @@ def check_call_time(value: str) -> str:
         )
     if seconds <= 0:
         raise ValueError("time must be positive; 0 (no time limit) is not accepted")
+    return value
+
+
+CALL_MEMORY_MAX_LENGTH = 16
+"""Longest per-call memory string a Controller accepts (`ExecuteRequest.memory`)."""
+
+_CALL_MEMORY = re.compile(r"([0-9]{1,12})([MGT]?)", re.IGNORECASE)
+_CALL_MEMORY_MIB = {"": 1, "M": 1, "G": 1024, "T": 1024 * 1024}
+
+
+def call_memory_mb(value: str, name: str = "memory") -> int:
+    """
+    The memory per node, in MiB, of a Slurm `--mem` size asked for one function
+    call (`@nest.remote(memory=...)`, `ExecuteRequest.memory`).
+
+    It must be a positive whole number of MiB in ASCII digits with an optional
+    `M`, `G` or `T` suffix (either case; no suffix means MiB, as in `sbatch
+    --mem`), such as `4096M`, `32G` or `1T`, and at most
+    [`config.MAX_CALL_MEMORY_MB`]. `0` (all of a node's memory in Slurm), `K`
+    sizes, fractions, spaces and Slurm's `mem-per-cpu`/`mem-per-gpu` forms are
+    refused.
+
+    Args:
+        value (`str`): The size.
+        name (`str`, *optional*, defaults to `"memory"`): What it is, for the error.
+
+    Raises:
+        `ValueError`: If it is not such a size.
+    """
+    match = (
+        _CALL_MEMORY.fullmatch(value)
+        if value and len(value) <= CALL_MEMORY_MAX_LENGTH and value.isascii()
+        else None
+    )
+    if match is None:
+        raise ValueError(
+            f"{name} must be a Slurm memory size per node such as '32G', '4096M' or '1T', "
+            f"got {value!r}"
+        )
+    mib = int(match.group(1)) * _CALL_MEMORY_MIB[match.group(2).upper()]
+    if mib <= 0:
+        raise ValueError(f"{name} must be positive; 0 (all of a node's memory) is not accepted")
+    if mib > MAX_CALL_MEMORY_MB:
+        raise ValueError(f"{name} must be at most {MAX_CALL_MEMORY_MB}M, got {value!r}")
+    return mib
+
+
+def check_call_memory(value: str) -> str:
+    """
+    Validates the memory per node asked for one function call (see
+    [`config.call_memory_mb`]) and returns it unchanged.
+
+    Raises:
+        `ValueError`: If it is not a positive, bounded Slurm memory size.
+    """
+    call_memory_mb(value)
+    return value
+
+
+CALL_PARTITION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+"""A Slurm partition name a call may select (`ExecuteRequest.partition`): up to 64
+ASCII letters, digits, `_`, `.` and `-`, starting with a letter or digit. A list
+(`a,b`) is not a name: one call selects one partition."""
+
+
+def check_call_partition(value: str) -> str:
+    """
+    Checks the syntax of the Slurm partition selected for one function call
+    (`@nest.remote(partition=...)`, `ExecuteRequest.partition`) and returns it
+    unchanged. Whether the partition exists, and whether the caller may use it,
+    is for the Controller to decide.
+
+    Raises:
+        `ValueError`: If it is not a single partition name (see
+            [`config.CALL_PARTITION`]).
+    """
+    if not value.isascii() or not CALL_PARTITION.fullmatch(value):
+        raise ValueError(
+            "partition must be one Slurm partition name: 1 to 64 ASCII letters, digits, "
+            f"'_', '.' or '-', starting with a letter or digit; got {value[:80]!r}"
+        )
     return value
 
 
@@ -1415,6 +1626,11 @@ class AdmissionLimits:
         sets a stricter bound.
         walltime_seconds (`int`): `NEST_LIMIT_WALLTIME` (a Slurm time): longest
             `--time` an attempt may run with.
+        memory_per_node_mb (`int`): `NEST_LIMIT_MEMORY_PER_NODE` (a Slurm memory
+            size), in MiB: most `--mem` a worker job may ask for on each node,
+            whether the call set `memory=` or the Platform's `MEMORY_PER_GPU`
+            supplied it. Defaults to [`config.MAX_CALL_MEMORY_MB`]: no Nest cap,
+            so Slurm's partition and QoS memory limits decide.
         submissions_per_minute (`int`): `NEST_LIMIT_SUBMISSIONS_PER_MINUTE`: new
             attempts one User may start in any 60 seconds, across replicas.
         environment_builds (`int`): `NEST_LIMIT_ENVIRONMENT_BUILDS`: environment
@@ -1437,6 +1653,7 @@ class AdmissionLimits:
     cpu_per_project: int = DEFAULT_LIMIT_CPU_PER_PROJECT
     gpu_per_project: int = DEFAULT_LIMIT_GPU_PER_PROJECT
     walltime_seconds: int = slurm_time_seconds(DEFAULT_LIMIT_WALLTIME) or 86_400
+    memory_per_node_mb: int = DEFAULT_LIMIT_MEMORY_PER_NODE_MB
     submissions_per_minute: int = DEFAULT_LIMIT_SUBMISSIONS_PER_MINUTE
     environment_builds: int = DEFAULT_LIMIT_ENVIRONMENT_BUILDS
     batch_scripts: str = "trusted"
@@ -1477,6 +1694,7 @@ class AdmissionLimits:
             "cpu_per_project": self.cpu_per_project,
             "gpu_per_project": self.gpu_per_project,
             "walltime_seconds": self.walltime_seconds,
+            "memory_per_node_mb": self.memory_per_node_mb,
             "submissions_per_minute": self.submissions_per_minute,
             "environment_builds": self.environment_builds,
         }
@@ -1640,6 +1858,7 @@ class ControllerConfig:
                     "workdir": p.workdir,
                     "ssh_user": p.ssh_user,
                     "shape": p.shape.summary(),
+                    "partitions": [q.summary() for q in p.partitions],
                 }
                 for p in self.platforms.values()
             },
@@ -2036,6 +2255,7 @@ def _profile(
     )
     user = reader.get(prefix + "SSH_USER")
     shape = _shape_policy(reader, prefix)
+    partitions = _partition_policies(reader, prefix, partition, shape)
 
     if legacy and executor != "slurm" and (nodes_raw is None or account is None):
         # Without both a host and an account there is no backend, as before.
@@ -2098,6 +2318,7 @@ def _profile(
         operator=operator,
         display_name=display_name,
         shape=shape,
+        partitions=partitions,
     )
 
 
@@ -2179,6 +2400,116 @@ def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
         env_build_cpus=build_cpus,
         env_build_partition=build_partition,
     )
+
+
+def _partition_policies(
+    reader: _Reader, prefix: str, default: str, platform: JobShapePolicy
+) -> tuple[PartitionPolicy, ...]:
+    """
+    Reads `<prefix>PARTITIONS` (comma-separated partition names) and each listed
+    partition's own `<prefix>PARTITION_<KEY>_*` settings. Unset means none: a call
+    may then select only the default partition, which is always allowed.
+    """
+    raw = reader.get(prefix + "PARTITIONS")
+    names = [name.strip() for name in raw.split(",")] if raw is not None else []
+    policies: list[PartitionPolicy] = []
+    keys: dict[str, str] = {}
+    for name in names:
+        if not name.isascii() or not CALL_PARTITION.fullmatch(name):
+            reader.fail(
+                f"{prefix}PARTITIONS must list Slurm partition names (letters, digits, '_', "
+                f"'.', '-'; at most 64), got {name[:80]!r}"
+            )
+            continue
+        if name == default:
+            reader.fail(
+                f"{prefix}PARTITIONS lists the default partition {name!r}, which is always "
+                f"selectable with the Platform's own shape; list only the others"
+            )
+            continue
+        key = partition_setting_key(name)
+        if key in keys:
+            reader.fail(
+                f"{prefix}PARTITIONS lists {keys[key]!r} and {name!r}, whose settings would "
+                f"both be {prefix}PARTITION_{key}_*"
+                if keys[key] != name
+                else f"{prefix}PARTITIONS lists {name!r} twice"
+            )
+            continue
+        keys[key] = name
+        policies.append(_partition_policy(reader, f"{prefix}PARTITION_{key}_", name, platform))
+    settings = (*PARTITION_SHAPE_SETTINGS, "MAX_TIME")
+    known = {f"{prefix}PARTITION_{key}_{setting}" for key in keys for setting in settings}
+    stray = sorted(
+        name
+        for name, value in reader.environ.items()
+        if name.startswith(prefix + "PARTITION_") and name not in known and value.strip()
+    )
+    if stray:
+        reader.fail(
+            ", ".join(stray)
+            + f" match no partition in {prefix}PARTITIONS and setting "
+            + "/".join(settings)
+            + "; fix the name or unset it"
+        )
+    selectable = {default: PartitionPolicy(default, platform), **{p.name: p for p in policies}}
+    reported: set[str] = set()
+    for policy in selectable.values():
+        problem = environment_build_problem(policy, selectable.get)
+        if problem is not None and problem not in reported:
+            reported.add(problem)
+            reader.fail(problem)
+    return tuple(policies)
+
+
+def _partition_policy(
+    reader: _Reader, prefix: str, name: str, platform: JobShapePolicy
+) -> PartitionPolicy:
+    """One listed partition: the Platform's shape with the partition's own overrides."""
+
+    def optional(setting: str) -> int | None:
+        if reader.get(prefix + setting) is None:
+            return None
+        return _bounded(reader, prefix + setting, 1)
+
+    overrides: dict[str, int | None] = {}
+    for setting, attribute in (
+        ("CPUS_PER_NODE", "cpus_per_node"),
+        ("DISTRIBUTED_CPUS", "distributed_cpus"),
+        ("MAX_GPUS", "max_gpus"),
+        ("MAX_NODES", "max_nodes"),
+    ):
+        value = optional(setting)
+        if value is not None:
+            overrides[attribute] = value
+    memory_raw = reader.get(prefix + "MEMORY_PER_GPU")
+    if memory_raw is not None:
+        match = _SLURM_SIZE.fullmatch(memory_raw.strip())
+        mib = int(int(match.group(1)) * _SIZE_MIB[match.group(2).upper()]) if match else 0
+        if mib < 1:
+            reader.fail(
+                f"{prefix}MEMORY_PER_GPU must be a Slurm memory size such as 204800M or "
+                f"200G, got {memory_raw!r}"
+            )
+        else:
+            overrides["memory_per_gpu_mb"] = mib
+    shape = replace(platform, **overrides)
+    if shape.cpus_per_node is not None and shape.distributed_cpus > shape.cpus_per_node:
+        reader.fail(
+            f"Partition {name!r}: DISTRIBUTED_CPUS ({shape.distributed_cpus}) exceeds "
+            f"CPUS_PER_NODE ({shape.cpus_per_node}); set {prefix}DISTRIBUTED_CPUS"
+        )
+    max_time = reader.get(prefix + "MAX_TIME")
+    if max_time is not None:
+        try:
+            check_call_time(max_time)
+        except ValueError:
+            reader.fail(
+                f"{prefix}MAX_TIME must be a bounded, positive Slurm time such as "
+                f"'2-00:00:00', got {max_time[:40]!r}"
+            )
+            max_time = None
+    return PartitionPolicy(name, shape, max_time)
 
 
 def _ssh_policy(reader: _Reader, profiles: list[PlatformProfile]) -> SSHPolicy:
@@ -3244,7 +3575,11 @@ def _default_platform(reader: _Reader, name: str, list_name: str, ids: list[str]
 def _check_platform_names(reader: _Reader, names: list[str], ids: list[str]) -> None:
     """Reports `NEST_PLATFORM_*` settings that belong to no listed Platform or field."""
     known = {f"NEST_PLATFORM_{i.upper()}_{f}" for i in ids for f in PLATFORM_FIELDS}
-    unknown = [name for name in names if name not in known]
+    # A listed Platform's PARTITION_<KEY>_* settings are checked against its PARTITIONS.
+    partition_prefixes = tuple(f"NEST_PLATFORM_{i.upper()}_PARTITION_" for i in ids)
+    unknown = [
+        name for name in names if name not in known and not name.startswith(partition_prefixes)
+    ]
     if unknown:
         reader.fail(
             ", ".join(unknown)
@@ -3686,6 +4021,13 @@ def _admission_limits(reader: _Reader, execution_registry: str) -> AdmissionLimi
             f"got {walltime_raw!r}"
         )
         walltime = AdmissionLimits.walltime_seconds
+    memory = DEFAULT_LIMIT_MEMORY_PER_NODE_MB
+    memory_raw = reader.get("NEST_LIMIT_MEMORY_PER_NODE")
+    if memory_raw is not None:
+        try:
+            memory = call_memory_mb(memory_raw.strip(), "NEST_LIMIT_MEMORY_PER_NODE")
+        except ValueError as exc:
+            reader.fail(str(exc))
     return AdmissionLimits(
         active_per_user=_bounded(
             reader, "NEST_LIMIT_ACTIVE_PER_USER", DEFAULT_LIMIT_ACTIVE_PER_USER
@@ -3712,6 +4054,7 @@ def _admission_limits(reader: _Reader, execution_registry: str) -> AdmissionLimi
             reader, "NEST_LIMIT_GPU_PER_PROJECT", DEFAULT_LIMIT_GPU_PER_PROJECT
         ),
         walltime_seconds=walltime,
+        memory_per_node_mb=memory,
         submissions_per_minute=_bounded(
             reader, "NEST_LIMIT_SUBMISSIONS_PER_MINUTE", DEFAULT_LIMIT_SUBMISSIONS_PER_MINUTE
         ),

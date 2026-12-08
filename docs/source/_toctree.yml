@@ -23,6 +23,8 @@ guide:
         title: Run functions on GPUs
       - local: multinode
         title: Run distributed functions on several nodes
+      - local: partitions
+        title: Select a Slurm partition
       - local: remote-errors
         title: Handle remote errors
       - local: detached-executions
@@ -115,6 +117,8 @@ guide:
         title: Structured Slurm options and process binding
       - local: performance-profiles
         title: Benchmark Slurm launch settings for performance profiles
+      - local: gpu-types
+        title: Explicit GPU types and runtime-compatible placement
   - title: Contributing
     sections:
       - local: developing
@@ -140,6 +144,10 @@ reference:
         title: Slurm backend
       - local: api/slurm-options
         title: Structured Slurm options
+      - local: api/gpu-types
+        title: Explicit GPU types
+      - local: api/partition-discovery
+        title: Partition discovery
       - local: api/db
         title: Database and migrations
       - local: api/mail

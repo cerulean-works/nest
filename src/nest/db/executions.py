@@ -168,6 +168,13 @@ class AccountNotPermittedError(ExecutionRegistryError):
     """The Slurm account is not an active account linked to the Project for the mode."""
 
 
+class PartitionNotPermittedError(ExecutionRegistryError):
+    """
+    The Slurm partition the call selected is no longer one the Project's account
+    is entitled to on the Platform (migration 0028).
+    """
+
+
 class ProviderNotApprovedError(ExecutionRegistryError):
     """The Provider no longer accepts Runs from the execution's Project (G03)."""
 
@@ -253,6 +260,14 @@ class Reservation:
             `False` for a `SubmitJob` script, whose own directives Nest cannot
             bound: the counts are then only what was requested.
         nodes (`int`): Nodes the job is allocated.
+        memory_mb (`int | None`): The `--mem` it is submitted with on each node, in
+            MiB: the call's `memory=`, else the Platform's `MEMORY_PER_GPU` times
+            its GPUs per node, else under bounded admission the worker script's
+            default passed explicitly; `None` when none applies (the script's own
+            default, under the `slurm` policy only). Checked against
+            `NEST_LIMIT_MEMORY_PER_NODE`; not a pooled
+            quota, so not stored with the reservation (the attempt's options
+            record it).
     """
 
     cpu: int = 0
@@ -260,6 +275,7 @@ class Reservation:
     walltime_seconds: int | None = None
     bounded: bool = True
     nodes: int = 1
+    memory_mb: int | None = None
 
 
 @dataclass(frozen=True)
@@ -356,6 +372,15 @@ def check_request_limits(limits: AdmissionLimits, reservation: Reservation) -> N
             reservation.walltime_seconds,
             reservation.walltime_seconds,
             f"The time limit may be at most {limits.walltime_seconds} seconds per submission",
+        )
+    if reservation.memory_mb is not None and reservation.memory_mb > limits.memory_per_node_mb:
+        raise AdmissionLimitError(
+            "memory_per_node",
+            limits.memory_per_node_mb,
+            reservation.memory_mb,
+            reservation.memory_mb,
+            f"At most {limits.memory_per_node_mb}M of memory may be requested per node "
+            f"(NEST_LIMIT_MEMORY_PER_NODE), but the job asks for {reservation.memory_mb}M",
         )
 
 
@@ -1149,6 +1174,30 @@ def _check_account(
         )
 
 
+def _check_partition(
+    cursor: Any,
+    endpoint: LoginEndpoint,
+    project_id: UUID,
+    slurm_account_id: int | None,
+    partition: str,
+) -> None:
+    """Re-checks a selected partition's entitlement for the account, share-locking it."""
+    row = (
+        cursor.execute(
+            "SELECT 1 FROM project_platform_account_partitions WHERE project_id = %s "
+            "AND platform_id = %s AND slurm_account_id = %s AND partition = %s FOR SHARE",
+            (project_id, endpoint.platform_id, slurm_account_id, partition),
+        ).fetchone()
+        if slurm_account_id is not None
+        else None
+    )
+    if row is None:
+        raise PartitionNotPermittedError(
+            f"The Project's Slurm account is not entitled to partition {partition!r} on the "
+            "Platform"
+        )
+
+
 def _jsonb(value: Any) -> Jsonb:
     # Reject values PostgreSQL would store differently from what was given.
     json.dumps(value, allow_nan=False)
@@ -1297,6 +1346,7 @@ class ExecutionRegistry:
         reservation: Reservation | None = None,
         limits: AdmissionLimits | None = None,
         authority: AuthorityPin | None = None,
+        partition_entitlement: str | None = None,
     ) -> Attempt:
         """
         Durably records a new `submitting` attempt before anything is submitted.
@@ -1380,6 +1430,12 @@ class ExecutionRegistry:
                 `user_owned` attempt against its owner's verified binding
                 (`principal.binding_id` and `binding_version`). A
                 `controller_owned` attempt names no binding.
+            partition_entitlement (`str`, *optional*): A partition the call
+                selected that is not the Platform's default. The charged account
+                must still be entitled to it on the endpoint's Platform (0028), and
+                that row is share-locked like the account link, so a concurrent
+                `forbid-partition` either waits or refuses this attempt
+                ([`db.executions.PartitionNotPermittedError`]).
         """
         if (principal.binding_id is None) != (principal.binding_version is None):
             raise ValueError("binding_id and binding_version must be given together")
@@ -1458,6 +1514,14 @@ class ExecutionRegistry:
                 slurm_account_id,
                 slurm_account_origin,
             )
+            if partition_entitlement is not None:
+                _check_partition(
+                    cursor,
+                    endpoint,
+                    execution["project_id"],
+                    slurm_account_id,
+                    partition_entitlement,
+                )
             if authority is not None:
                 _check_authority(cursor, endpoint, execution, principal, authority)
             # The authority columns exist from 0019 on; without a pin the insert

@@ -71,6 +71,8 @@ from .config import (
     ControllerConfig,
     JobShapePolicy,
     _is_loopback_address,
+    call_memory_mb,
+    check_call_partition,
     check_call_time,
     load_controller_config,
     load_executor,
@@ -301,6 +303,11 @@ def _still_wanted(context) -> bool:
         return False
     remaining = context.time_remaining()
     return remaining is None or remaining > 0
+
+
+def _request_memory_mb(request) -> int | None:
+    """An `ExecuteRequest`'s own memory per node in MiB (validated already), or `None`."""
+    return call_memory_mb(request.memory) if request.memory else None
 
 
 def _staged_source(request) -> StagedSource | None:
@@ -718,6 +725,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             nodes=request.nodes,
             # Only when set, so the request digest of a call without it is unchanged.
             time=request.time or None,
+            memory=request.memory or None,
+            partition=request.partition or None,
             source_digest=digest(request.payload),
             environment_digest=environment_digest,
             # The source changes what runs, so a retry under the same key with
@@ -827,7 +836,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             account=admission.account,
             partition=admission.partition,
             time=admission.time,
+            memory_mb=admission.memory_mb,
             bounded=admission.bounded,
+            # The selected partition's shape; None keeps the Platform's.
+            partition_shape=admission.shape,
             # Staging takes time: check again right before the worker's sbatch.
             before_submit=before("the worker's sbatch"),
             # Its own directory: a retry under the same key never touches it.
@@ -1163,10 +1175,21 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
     @staticmethod
     def _validate_execute(request, context) -> None:
         """
-        Refuses empty environment files, negative resource counts and a time limit
+        Refuses empty environment files, negative resource counts, a time limit
         that is not a bounded, positive Slurm time (`invalid_time`: unparsable, `0`
-        or `UNLIMITED`), before anything is authorized or recorded.
+        or `UNLIMITED`), a memory size that is not a bounded, positive Slurm size
+        (`invalid_memory`) and a partition that is not one Slurm partition name
+        (`invalid_partition`), before anything is authorized or recorded.
         """
+        if request.memory:
+            try:
+                call_memory_mb(request.memory)
+            except ValueError as exc:
+                context.set_trailing_metadata(((ERROR_KIND_METADATA, "invalid_memory"),))
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    _status_details(f"{exc}; nothing was submitted [invalid_memory]"),
+                )
         if request.time:
             try:
                 check_call_time(request.time)
@@ -1175,6 +1198,15 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 context.abort(
                     grpc.StatusCode.INVALID_ARGUMENT,
                     _status_details(f"{exc}; nothing was submitted [invalid_time]"),
+                )
+        if request.partition:
+            try:
+                check_call_partition(request.partition)
+            except ValueError as exc:
+                context.set_trailing_metadata(((ERROR_KIND_METADATA, "invalid_partition"),))
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    _status_details(f"{exc}; nothing was submitted [invalid_partition]"),
                 )
         if request.HasField("environment"):
             env = request.environment
@@ -1224,8 +1256,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         Refuses a call this Platform could never start (more GPUs than one job can
         hold, more CPUs than a node has, more nodes than the partition), from the
         Platform's site values, before anything is authorized or recorded; and a
-        distributed call without Slurm or on a Platform without `MEMORY_PER_GPU`
-        (`FAILED_PRECONDITION`, `shape_memory_unset`).
+        distributed call without Slurm, or with no `memory` on a Platform without
+        `MEMORY_PER_GPU` (`FAILED_PRECONDITION`, `shape_memory_unset`).
         """
         if mode != "slurm":
             if request.nodes > 0:
@@ -1237,11 +1269,18 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 )
             return
         policy = getattr(getattr(self.slurm_backend, "config", None), "shape", None)
+        if request.partition:
+            # Admission checks a selected partition's shape after authorization, so
+            # an unauthorized caller can't tell listed partitions from others here.
+            return
         if not isinstance(policy, JobShapePolicy):
             return  # No backend (_require_slurm_backend refuses it) or no site values
         try:
             check_worker_shape(
-                worker_shape(request.gpu, request.cpu, request.nodes, policy), policy
+                worker_shape(
+                    request.gpu, request.cpu, request.nodes, policy, _request_memory_mb(request)
+                ),
+                policy,
             )
         except InvalidShapeError as exc:
             # A Platform not configured for distributed calls is the operator's to fix.
@@ -1270,7 +1309,11 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         `NEST_LIMIT_WALLTIME` under admission limits); unset uses the Platform's
         `NEST_SLURM_TIME`. The environment build keeps its own limit, and the wait
         for the result stays bounded by `NEST_RESULT_TIMEOUT` whatever the job's
-        time: a longer job keeps running after this call times out.
+        time: a longer job keeps running after this call times out. A request
+        `memory` is the worker job's `sbatch --mem` per node (bounded by
+        `NEST_LIMIT_MEMORY_PER_NODE` under admission limits), in place of the
+        Platform's `MEMORY_PER_GPU`; the environment build keeps its own. The local
+        executor ignores both.
 
         Args:
             request (`execution_pb2.ExecuteRequest`): Serialized call, resource counts,
@@ -1341,16 +1384,28 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
 
         mode = self.executor or load_executor()
         logger.info(
-            "Execution received rpc=%s executor=%s gpu=%s cpu=%s nodes=%s time=%s payload_bytes=%s",
+            "Execution received rpc=%s executor=%s gpu=%s cpu=%s nodes=%s time=%s memory=%s "
+            "partition=%s payload_bytes=%s",
             rpc,
             mode,
             request.gpu,
             request.cpu,
             request.nodes,
             request.time or None,
+            request.memory or None,
+            request.partition or None,
             len(request.payload),
         )
         registry = mode == "slurm" and self.admission is not None
+        if request.partition and not registry:
+            # Only registry admission can check a partition against the Platform's
+            # policy and the Project's entitlement; it is never silently dropped.
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "partition_unavailable"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "This Controller selects partitions only with the Execution Registry "
+                "(NEST_EXECUTOR=slurm with a database); nothing was run [partition_unavailable]",
+            )
         if isinstance(principal, ServiceCaller) and not registry:
             # D10: a service principal runs only through registry admission, which
             # rechecks its grant with the attempt; never the legacy path or the
@@ -1388,6 +1443,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 "environment": request.HasField("environment"),
                 "source": request.source.digest if request.HasField("source") else None,
                 **({"time": request.time} if request.time else {}),
+                **({"memory": request.memory} if request.memory else {}),
+                **({"partition": request.partition} if request.partition else {}),
             },
             # The registry's admission selects and authorizes the Platform itself.
             platform_bound=mode == "slurm" and self.admission is None,
@@ -1453,6 +1510,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     environment_id=environment_id,
                     execution_id=execution_id,
                     time=request.time or None,
+                    memory_mb=_request_memory_mb(request),
                     nodes=request.nodes,
                     worker_protocol=protocol,
                     source=_staged_source(request),
@@ -2002,6 +2060,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 "environment": request.HasField("environment"),
                 "source": request.source.digest if request.HasField("source") else None,
                 **({"time": request.time} if request.time else {}),
+                **({"memory": request.memory} if request.memory else {}),
+                **({"partition": request.partition} if request.partition else {}),
             },
         )
         # A repeat of an accepted submission is answered before any capacity check:
