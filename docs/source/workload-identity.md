@@ -70,6 +70,12 @@ session, its trust policy or its principal takes effect on the next request.
 The steps below create the principal, trust a workflow and grant capabilities,
 then enable the exchange and use it from GitHub Actions.
 
+A Project's Owner or Admin can instead ask for this in the Console, and a
+platform administrator approves it there. Approval creates the same principal,
+trust policy and grant, through the same code, in one transaction. See
+[Request CI access for a Project](ci-access) and
+[Approve CI access requests](ci-access-approval).
+
 1. As an operator, create the principal, trust one workflow, and grant it
    capabilities. Every change needs `--operator` and `--reason` and is recorded in
    the [security audit log](audit-log). Get the numeric IDs from

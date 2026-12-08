@@ -37,6 +37,8 @@ guide:
         title: Invite people to a Project
       - local: console
         title: Manage Projects in the browser
+      - local: ci-access
+        title: Request CI access for a Project
       - local: hosted-connection
         title: Connect to Cerulean-hosted Nest
       - local: local-controller
@@ -87,6 +89,8 @@ guide:
         title: Admission limits for the trusted pilot (F02a)
       - local: workload-identity
         title: Authenticate CI workloads with GitHub Actions OIDC
+      - local: ci-access-approval
+        title: Approve CI access requests
       - local: audit-log
         title: Review the security audit log
   - title: "Operator guide: public gateway and design records"
