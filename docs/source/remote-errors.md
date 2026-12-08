@@ -42,7 +42,7 @@ Controller:
 | `RemoteExecutionError` | The function's remote type, message, and traceback. |
 | `AuthenticationRequiredError` | The Controller needs a Nest session and none was accepted (`UNAUTHENTICATED`). See [Access and onboarding errors](#access-and-onboarding-errors). |
 | `RemoteAccessDeniedError` | The Controller's Project, Provider, Platform or Slurm account policy refused the call (`PERMISSION_DENIED` or `NOT_FOUND`). Nothing ran. |
-| `ConnectionError` | Tailscale connectivity, Controller address, access rules, and whether the Controller is running. |
+| `ConnectionError` | The connection to the Controller failed (`UNAVAILABLE`). The message is worded for your connection; see [Connection failures](#connection-failures). |
 | `InfrastructureError` subclasses | SSH, Slurm, or deadline failures; see the table below. |
 | `grpc.RpcError` | `exc.code()` and `exc.details()` for any other Controller failure. |
 | `OSError` | Whether the local project's `pyproject.toml` and `uv.lock` can be read. |
@@ -50,6 +50,36 @@ Controller:
 
 Both access errors are `PermissionError`s. Every access refusal happens before
 anything is submitted, so it is safe to call again once the cause is fixed.
+
+## Connection failures
+
+A call that cannot reach the Controller raises a plain `ConnectionError`. Its first
+line names the endpoint, says where the connection failed when gRPC reports it (no
+connection could be opened, the TLS handshake failed, or the server closed the
+connection), and ends with gRPC's own details on one line. The original
+`grpc.RpcError` is chained as `exc.__cause__`, for `exc.__cause__.code()` and
+`exc.__cause__.details()`. The message never contains a token, a request header or
+the call's payload.
+
+The checks that follow depend on where the call went:
+
+| Connection | The message says |
+| --- | --- |
+| Cerulean-hosted gateway: `NEST_PROFILE=hosted`, or a hosted public gateway such as `grpc.main.nest.cerulean.works:443` | Run `nest auth status --check` (is Nest up and is your session accepted?) and `uv run python scripts/verify-public-grpc.py <address>` from a Nest checkout (TLS and the gateway, without a session), and check that your network allows outgoing HTTPS (port 443). If both checks pass, the gateway may be refusing connections for a while: try again later or tell your operator. It needs no VPN or Tailnet. |
+| A hosted deployment's Tailnet name | Your machine must be on that Tailnet. |
+| Any other address in `NEST_CONTROLLER_ADDRESS` (self-hosted or private) | Check `NEST_CONTROLLER_ADDRESS`, that your network reaches it (for example a VPN or Tailnet), `NEST_CONTROLLER_TLS`, and that the Controller is running. |
+| The default local Controller (`127.0.0.1:50051`) | Start it, or set `NEST_PROFILE=hosted` or `NEST_CONTROLLER_ADDRESS`. |
+
+Nest never falls back to an unencrypted connection, never resends a call, and a lost
+connection never cancels a Slurm job:
+
+- When gRPC reports that no connection was established (the TLS handshake failed,
+  nothing answered, or the server closed the connection before the call was sent),
+  the message says the call did not reach the Controller.
+- Otherwise, for example when the connection drops while `.remote()` is waiting,
+  the Controller may already have submitted a Slurm job that is still running. The
+  message says so. Note the time of the call and check with your operator before
+  calling again, as after an `RpcTimeoutError`.
 
 ## Access and onboarding errors
 
