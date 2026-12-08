@@ -27,7 +27,7 @@ are set, bounded and guarded as described in
 | `ListEligibleProjects` | Empty | `projects` (repeated `id`, `name`, `role`), `projects_required` (bool) |
 | `GetExecution` | `execution_id` or `idempotency_key` | `ExecutionStatus`, including `exit_code_known`, `exit_code`, `exit_signal` (fields 15 to 17) and `outcome` (18) |
 | `GetExecutionLog` | `execution_id`, optional `offset` (int64), `limit` (int64, 0 for 64 KiB, at most 1 MiB) | `exists`, `data` (bytes), `offset`, `next_offset`, `size`, `slurm_job_id`, `state`, `terminal` |
-| `ListExecutions` | `states` (repeated string), `limit` (int32, 0 for 50, at most 200), `created_after` (RFC 3339 string), in the `x-nest-project-id` Project | `executions` (repeated `ExecutionSummary`: `status` (`ExecutionStatus`), `stage`, `owner_user_id`, `owner_name`, `owner_service_principal_id`, `kind`, `gpu`, `nodes`) |
+| `ListExecutions` | `states` (repeated string), `limit` (int32, 0 for 50, at most 200), `created_after` (RFC 3339 string), in the `x-nest-project-id` Project | `executions` (repeated `ExecutionSummary`: `status` (`ExecutionStatus`), `stage`, `owner_kind`, `owner_user_id`, `owner_name`, `kind`, `gpu`, `nodes`) |
 
 `environment` contains `pyproject_toml` and `uv_lock` bytes. When supplied, both
 must be nonempty. `gpu` and `cpu` must not be negative; `0` omits the Slurm flag.
@@ -76,15 +76,24 @@ negative `offset` with `INVALID_ARGUMENT`. See
 `ListExecutions` lists a Project's executions whose latest attempt is on this
 Controller's Platform, newest first, for dashboards and scripts. It reads the
 registry only: each `status` has `evidence` `recorded` and no exit code, and nothing
-is asked of Slurm (the recovery sweep keeps live attempts current). A `PREPARING`
+is asked of Slurm. A live job therefore shows the state last recorded, by a
+`GetExecution` or by the settle sweep, which reaches an attempt only once it has been
+unchanged for longer than a blocking call waits (about 13 minutes by default); call
+`GetExecution` on a live row for its current state. A `PREPARING`
 execution also has a `stage`: `preparing` (nothing sent to Slurm yet),
 `environment_build` (its environment build job was submitted), `staging` (the
 environment is ready; the call is staged and the worker submitted) or, for a batch
 job, `submitting`. A User needs `run.read` in the Project, the same check as
 `GetExecution` for each row, so any member, a viewer included, sees every member's
-executions; a service principal sees only its own. An execution whose admission
+executions. `owner_kind` is `user` or `service`; the owner's `owner_user_id` and
+`owner_name` are filled only for a session that may also list the members (a
+browser session, or a CLI session with `projects:read`), and the name is empty once
+the User is deleted. A service principal sees only its own executions. The answer
+is the newest `limit` rows that match, with no paging: narrow it with `states` or
+`created_after`, which also bounds how much history is read. An execution whose admission
 was refused, and so has no attempt, is not listed. An unknown state, a `limit`
-outside 0 to 200 or a `created_after` without a UTC offset is `INVALID_ARGUMENT`.
+outside 0 to 200, or a `created_after` that is not RFC 3339 with a UTC offset is
+`INVALID_ARGUMENT`.
 See [List executions](../detached-executions#list-executions).
 
 `ListEligibleProjects` answers which of the caller's Projects this Controller would

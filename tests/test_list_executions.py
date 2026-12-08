@@ -49,17 +49,31 @@ class ListingTests(_ListBase):
         for token in (self.token_member, self.token(viewer, scope="projects:read")):
             rows = self.listing(token=token)
             self.assertEqual(self.ids(rows), [second.execution_id, first.execution_id])
-        newest, oldest = self.listing()
+        newest, oldest = self.listing(token=self.token(viewer, scope="projects:read"))
         self.assertEqual((newest.owner_user_id, newest.owner_name), (str(self.owner), "owner"))
         self.assertEqual(
-            (oldest.owner_user_id, oldest.owner_name, oldest.owner_service_principal_id),
-            (str(self.member), "member", ""),
+            (oldest.owner_kind, oldest.owner_user_id, oldest.owner_name),
+            ("user", str(self.member), "member"),
         )
         self.assertEqual(
             (oldest.kind, oldest.gpu, oldest.nodes, oldest.stage), ("execution", 0, 0, "")
         )
         self.assertEqual(oldest.status.platform, "nano")
         self.assertNotEqual(oldest.status.slurm_job_id, 0)
+
+    def test_owners_show_only_to_sessions_that_may_list_members(self):
+        self.submit_detached()
+        self.idle()
+        # jobs:run reads runs but not the member list: the owner stays anonymous.
+        [row] = self.listing()
+        self.assertEqual((row.owner_kind, row.owner_user_id, row.owner_name), ("user", "", ""))
+        reader = self.token(self.member, scope="projects:read")
+        [row] = self.listing(token=reader)
+        self.assertEqual(row.owner_name, "member")
+        # A deleted User's name is not shown again.
+        self.identities.delete_user(self.member)
+        [row] = self.listing(token=self.token(self.owner, scope="projects:read"))
+        self.assertEqual((row.owner_user_id, row.owner_name), (str(self.member), ""))
 
     def test_a_listing_reads_the_registry_and_never_asks_slurm(self):
         self.hpc.hold_jobs("RUNNING")
@@ -116,6 +130,9 @@ class ListingTests(_ListBase):
             with self.subTest(name):
                 refused = self.refused(lambda fields=fields: self.listing(**fields))
                 self.assertEqual(refused.code(), grpc.StatusCode.INVALID_ARGUMENT)
+                # The caller's value is never echoed back.
+                for value in ("DONE", "yesterday"):
+                    self.assertNotIn(value, refused.details())
         no_project = self.refused(
             lambda: self.stub.ListExecutions(
                 execution_pb2.ListExecutionsRequest(),
@@ -141,24 +158,24 @@ class StageTests(_ListBase):
         status = self.submit_detached()
         self.idle()
         [attempt] = self.registry.attempts(status.execution_id, project_id=self.project)
-        now = datetime.now(UTC)
         cases = {
-            ("execution", "submitting", None, None): "preparing",
-            ("execution", "submitting", None, now): "environment_build",
-            ("execution", "submitting", 4, now): "staging",
-            ("execution", "submitting", 4, None): "staging",
-            ("batch", "submitting", None, None): "preparing",
-            ("batch", "submitting", None, now): "submitting",
-            ("execution", "submitted", 4, now): "",
-            ("execution", "running", 4, now): "",
-            ("execution", "unknown", None, now): "",
-            ("execution", "failed", None, None): "",
+            ("execution", "submitting", None, "armed"): "preparing",
+            ("execution", "submitting", None, "passed"): "environment_build",
+            ("execution", "submitting", 4, "passed"): "staging",
+            ("execution", "submitting", 4, "armed"): "staging",
+            ("batch", "submitting", None, "armed"): "preparing",
+            ("batch", "submitting", None, "passed"): "submitting",
+            # Recorded before the fence existed: nothing is known, nothing is guessed.
+            ("execution", "submitting", None, None): "",
+            ("batch", "submitting", None, None): "",
+            ("execution", "submitted", 4, "passed"): "",
+            ("execution", "running", 4, "passed"): "",
+            ("execution", "unknown", None, "passed"): "",
+            ("execution", "failed", None, "armed"): "",
         }
-        for (kind, state, protocol, fenced), expected in cases.items():
-            with self.subTest(kind=kind, state=state, protocol=protocol, fenced=fenced):
-                seen = replace(
-                    attempt, status=state, worker_protocol=protocol, sbatch_started_at=fenced
-                )
+        for (kind, state, protocol, fence), expected in cases.items():
+            with self.subTest(kind=kind, state=state, protocol=protocol, fence=fence):
+                seen = replace(attempt, status=state, worker_protocol=protocol, sbatch_fence=fence)
                 self.assertEqual(preparation_stage(kind, seen), expected)
 
     def test_a_preparing_execution_is_listed_with_its_stage(self):
@@ -202,10 +219,7 @@ class ServiceListingTests(_ServiceBase):
         self.idle()
         [row] = self.listing(token=self.svc)
         self.assertEqual(row.status.execution_id, own.execution_id)
-        self.assertEqual(
-            (row.owner_service_principal_id, row.owner_user_id, row.owner_name),
-            (str(self.principal.id), "", ""),
-        )
+        self.assertEqual((row.owner_kind, row.owner_user_id, row.owner_name), ("service", "", ""))
         # A member sees both.
         listed = {r.status.execution_id for r in self.listing()}
         self.assertEqual(listed, {own.execution_id, members.execution_id})

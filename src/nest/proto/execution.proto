@@ -53,7 +53,8 @@ service ExecutionService {
     rpc GetCapabilities(CapabilitiesRequest) returns (Capabilities);
 
     // Lists the x-nest-project-id Project's executions on this Controller's
-    // Platform, newest first, as the registry records them. Authorized like
+    // Platform, newest first, as the registry records them (a live state can lag
+    // Slurm until GetExecution or the settle sweep refreshes it). Authorized like
     // GetExecution: a User needs run.read in the Project, and a service principal
     // sees only the executions it submitted.
     rpc ListExecutions(ListExecutionsRequest) returns (ListExecutionsResponse);
@@ -253,7 +254,8 @@ message ListExecutionsRequest {
     // Only executions in these states (see ExecutionStatus.state); empty lists
     // every state.
     repeated string states = 1;
-    // Most executions to return: 0 (unset) means 50; at most 200.
+    // Most executions to return, the newest that match: 0 (unset) means 50; at
+    // most 200. There is no paging: narrow with states or created_after.
     int32 limit = 2;
     // Only executions created after this RFC 3339 time with an offset, such as
     // "2026-12-08T12:00:00+00:00"; empty (unset) means no bound.
@@ -263,19 +265,23 @@ message ListExecutionsRequest {
 // One listed execution.
 message ExecutionSummary {
     // As GetExecution returns it, from the registry only: evidence is
-    // "recorded" and no exit code is read (exit_code_known is false).
+    // "recorded" and no exit code is read (exit_code_known is false). A job
+    // that started or ended since the last status read or settle sweep still
+    // shows its earlier state.
     ExecutionStatus status = 1;
     // Where a PREPARING execution is, from the attempt's durable records:
     // "preparing" (nothing sent to Slurm yet), "environment_build" (the
-    // environment build job was submitted) or "staging" (the environment is
-    // ready; the call is staged and the worker submitted). Empty in every other
-    // state.
+    // environment build job was submitted), "staging" (the environment is
+    // ready; the call is staged and the worker submitted) or "submitting" (a
+    // batch job's sbatch). Empty in every other state, and when nothing is known.
     string stage = 2;
-    // The owning User's ID and display name, or the owning service principal's
-    // ID; the other owner field is empty.
-    string owner_user_id = 3;
-    string owner_name = 4;
-    string owner_service_principal_id = 5;
+    // "user" or "service" (a service principal, such as a CI workload).
+    string owner_kind = 3;
+    // The owning User's ID and display name (empty once the User is deleted),
+    // only for a caller that may also list the Project's members (member.list:
+    // a browser session or a CLI session with projects:read); empty otherwise.
+    string owner_user_id = 4;
+    string owner_name = 5;
     // "execution" or "batch".
     string kind = 6;
     // GPUs per node and nodes as requested; nodes is 0 for a single-process call.

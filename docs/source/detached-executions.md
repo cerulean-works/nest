@@ -291,8 +291,12 @@ first, for a dashboard or a script that watches several at once. It takes the
 Project from `x-nest-project-id`, like a submission, and optionally `states` (such as
 `PREPARING`, `QUEUED` and `RUNNING` for what is live), `limit` (50 unless set, at
 most 200) and `created_after` (an RFC 3339 time with an offset). Each row holds the
-`ExecutionStatus` that `GetExecution` returns, as recorded (no exit code), and the
-owner's ID and display name, the kind and the requested GPUs and nodes.
+`ExecutionStatus` that `GetExecution` returns, as recorded (no exit code), whether a
+User or a service principal owns it (and which User, with their display name, when
+your session may list the Project's members), the kind and the requested GPUs and
+nodes. The listing asks Slurm nothing, so a job that started or ended since its last
+status read shows its earlier state until the Controller's settle sweep reaches it;
+`GetExecution` on a live row reads its current state.
 
 A `PREPARING` row also tells where the preparation is, from what the Controller has
 durably recorded for the attempt; nothing is guessed:

@@ -876,7 +876,7 @@ class ListedExecution:
         execution ([`db.executions.Execution`]): The execution.
         attempt ([`db.executions.Attempt`]): Its latest attempt.
         owner_name (`str | None`): The owning User's display name; `None` when a
-            service principal owns it or the User has none.
+            service principal owns it, or the User has none or was deleted.
     """
 
     execution: Execution
@@ -2275,8 +2275,11 @@ class ExecutionRegistry:
         A Project's executions whose latest attempt is on `platform_id`, newest
         first, each with that attempt and its owner's display name.
 
-        An execution registered without any attempt (its admission was refused) is
-        not listed: nothing was reserved or prepared for it.
+        Every row is read from one snapshot, so an attempt is reported in the status
+        it was selected by. An execution registered without any attempt (its
+        admission was refused) is not listed: nothing was reserved or prepared for
+        it. Without `created_after`, a filter that matches few rows reads the
+        Project's whole history to find them.
 
         Args:
             limit (`int`): Most executions to return.
@@ -2299,9 +2302,12 @@ class ExecutionRegistry:
             "limit": limit,
         }
         with transaction(self.database, None, "list executions") as cursor:
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             rows = cursor.execute(
                 f"SELECT {_EXECUTION_COLUMNS}, latest_attempt_id, "
-                "(SELECT display_name FROM users WHERE id = owner_user_id) AS owner_name "
+                # A deleted User's name is not shown again.
+                "(SELECT display_name FROM users WHERE id = owner_user_id "
+                "AND status <> 'deleted') AS owner_name "
                 "FROM executions JOIN LATERAL ("
                 "SELECT id AS latest_attempt_id, status AS latest_status, "
                 "platform_id AS latest_platform_id FROM execution_attempts "
@@ -2311,17 +2317,49 @@ class ExecutionRegistry:
                 "WHERE project_id = %(project)s AND latest_platform_id = %(platform)s "
                 "AND (%(statuses)s::text[] IS NULL OR latest_status = ANY(%(statuses)s)) "
                 "AND (%(after)s::timestamptz IS NULL OR created_at > %(after)s) "
-                "AND (%(service)s::uuid IS NULL OR "
-                "(to_jsonb(executions) ->> 'owner_service_principal_id')::uuid = %(service)s) "
+                "AND (%(service)s::uuid IS NULL OR owner_service_principal_id = %(service)s) "
                 "ORDER BY created_at DESC, execution_id LIMIT %(limit)s",
                 params,
             ).fetchall()
-            return [
-                ListedExecution(
-                    _execution(row), self._load(cursor, row["latest_attempt_id"]), row["owner_name"]
+            ids = [row["latest_attempt_id"] for row in rows]
+            attempts = {
+                row["id"]: row
+                for row in cursor.execute(
+                    f"SELECT {_ATTEMPT_COLUMNS} FROM {_ATTEMPT_FROM} WHERE a.id = ANY(%s)",
+                    (ids,),
+                ).fetchall()
+            }
+            nodes: dict[int, list[str]] = {}
+            for row in cursor.execute(
+                "SELECT attempt_id, node_name FROM execution_attempt_nodes "
+                "WHERE attempt_id = ANY(%s)",
+                (ids,),
+            ).fetchall():
+                nodes.setdefault(row["attempt_id"], []).append(row["node_name"])
+            options: dict[int, dict[str, ResolvedOption]] = {}
+            for row in cursor.execute(
+                "SELECT attempt_id, name, value, origin, default_value, default_source "
+                "FROM execution_attempt_options WHERE attempt_id = ANY(%s) ORDER BY name",
+                (ids,),
+            ).fetchall():
+                options.setdefault(row["attempt_id"], {})[row["name"]] = ResolvedOption(
+                    value=row["value"],
+                    origin=row["origin"],
+                    default_value=row["default_value"],
+                    default_source=row["default_source"],
                 )
-                for row in rows
-            ]
+        return [
+            ListedExecution(
+                _execution(row),
+                _attempt(
+                    attempts[row["latest_attempt_id"]],
+                    nodes.get(row["latest_attempt_id"], ()),
+                    options.get(row["latest_attempt_id"], {}),
+                ),
+                row["owner_name"],
+            )
+            for row in rows
+        ]
 
     def find_by_slurm_job(
         self, platform_id: UUID | str, slurm_job_id: int, *, project_id: UUID | str

@@ -35,7 +35,7 @@ from .admission import (
 from .audit import AuditLog, audit_interface
 from .auth.web import start_auth_service
 from .auth.workload import WorkloadExchange
-from .authz import Action, AuthorityRefusedError, Principal
+from .authz import Action, AuthorityRefusedError, Principal, session_allows
 from .authz.admin import ProviderPolicy
 from .authz.execution import (
     AllowedProjects,
@@ -87,7 +87,13 @@ from .db import (
     verify,
 )
 from .db.executions import request_digest
-from .detached import DetachedRunner, attempt_statuses, execution_status, execution_summary
+from .detached import (
+    STATES,
+    DetachedRunner,
+    attempt_statuses,
+    execution_status,
+    execution_summary,
+)
 from .errors import (
     ERROR_KIND_METADATA,
     EXECUTION_AUTHORITY_METADATA,
@@ -2348,13 +2354,15 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         on this Controller's Platform, newest first, for dashboards.
 
         Each row is read from the registry only (`evidence` `recorded`, no exit
-        code): nothing is asked of Slurm, and the recovery sweep keeps live
-        attempts current. A `PREPARING` row also names its stage (see
-        [`detached.preparation_stage`]). A User needs `run.read` in the Project,
-        exactly as to read each row with `GetExecution`; a service principal needs
-        its `run.read` grant and sees only the executions it submitted. An
-        execution registered without an attempt (admission refused it) is never
-        listed.
+        code): nothing is asked of Slurm, so a live job shows the state last
+        recorded, by a status read or by the settle sweep, which reaches an attempt
+        only after it has been unchanged for [`controller.settle_threshold`]. A
+        `PREPARING` row also names its stage (see [`detached.preparation_stage`]).
+        A User needs `run.read` in the Project, exactly as to read each row with
+        `GetExecution`, and sees the owner's ID and name only when the session may
+        also list the members; a service principal needs its `run.read` grant and
+        sees only the executions it submitted. An execution registered without an
+        attempt (admission refused it) is never listed.
 
         `states` filters by state, `limit` (0 for 50, at most 200) bounds the
         answer and `created_after` (RFC 3339 with an offset) skips older
@@ -2371,14 +2379,21 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 f"limit must be between 1 and {MAX_LIST_EXECUTIONS_LIMIT}, or 0 for "
                 f"{LIST_EXECUTIONS_LIMIT}",
             )
+        # Fixed messages: a caller's value is never echoed back or logged.
         try:
             statuses = attempt_statuses(request.states)
+        except ValueError:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT, f"states must be among {', '.join(STATES)}"
+            )
+            raise AssertionError("context.abort raises") from None
+        try:
             created_after = (
                 datetime.fromisoformat(request.created_after) if request.created_after else None
             )
-        except ValueError as exc:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
-            raise AssertionError("context.abort raises") from None
+        except ValueError:
+            created_after = None
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "created_after must be RFC 3339")
         if created_after is not None and created_after.tzinfo is None:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "created_after must carry a UTC offset")
         try:
@@ -2387,12 +2402,12 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
             raise AssertionError("context.abort raises") from None
         service = principal if isinstance(principal, ServiceCaller) else None
+        user = principal if isinstance(principal, Principal) else None
         try:
             if service is not None:
                 self._guarded(context, lambda: access.authorize_service_list(service, project_id))
             else:
-                user = principal
-                assert isinstance(user, Principal)
+                assert user is not None
                 self._guarded(context, lambda: access.authorize_list(user, project_id))
         except (AccessDeniedError, ServiceDeniedError) as exc:
             _abort_denied(context, exc, "Project")
@@ -2412,8 +2427,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             ),
         )
         logger.info("Executions listed project_id=%s count=%s", project_id, len(listed))
+        # As a member listing would: only a session that may list members sees them.
+        members_visible = user is not None and bool(session_allows(user, Action.MEMBER_LIST))
         return execution_pb2.ListExecutionsResponse(
-            executions=[execution_summary(row) for row in listed]
+            executions=[execution_summary(row, members_visible=members_visible) for row in listed]
         )
 
 

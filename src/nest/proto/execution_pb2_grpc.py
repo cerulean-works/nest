@@ -213,7 +213,8 @@ class ExecutionServiceServicer:
 
     def ListExecutions(self, request, context):
         """Lists the x-nest-project-id Project's executions on this Controller's
-        Platform, newest first, as the registry records them. Authorized like
+        Platform, newest first, as the registry records them (a live state can lag
+        Slurm until GetExecution or the settle sweep refreshes it). Authorized like
         GetExecution: a User needs run.read in the Project, and a service principal
         sees only the executions it submitted.
         """

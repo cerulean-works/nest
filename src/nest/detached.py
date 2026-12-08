@@ -31,10 +31,11 @@ durable records show ([`detached.preparation_stage`]); nothing else is guessed:
 
 | `submitting` attempt | Stage |
 | --- | --- |
-| no `sbatch` fence passed | `preparing` |
-| a call's fence passed, no worker protocol pinned | `environment_build` |
 | a call's worker protocol pinned | `staging` |
+| `sbatch` fence armed (no `sbatch` issued) | `preparing` |
+| a call's fence passed, no worker protocol pinned | `environment_build` |
 | a batch job's fence passed | `submitting` |
+| no fence recorded (before migration 0023) | none |
 """
 
 from __future__ import annotations
@@ -109,10 +110,10 @@ def attempt_statuses(states: Iterable[str]) -> list[str]:
 def preparation_stage(kind: str, attempt: Attempt) -> str:
     """
     Where a `submitting` attempt is, from its durable records only; `""` for an
-    attempt in any other status. The worker protocol is pinned once the
-    environment is ready and before the call is staged, and the `sbatch` fence is
-    passed before the environment build's `sbatch` (only when a build runs) and
-    before the job's own.
+    attempt in any other status, or one recorded without an `sbatch` fence, of
+    which nothing is known. The worker protocol is pinned once the environment is
+    ready and before the call is staged, and the fence is passed before the
+    environment build's `sbatch` (only when a build runs) and before the job's own.
 
     Args:
         kind (`str`): The execution's kind, `execution` or `batch`.
@@ -122,24 +123,35 @@ def preparation_stage(kind: str, attempt: Attempt) -> str:
         return ""
     if kind == "execution" and attempt.worker_protocol is not None:
         return "staging"
-    if attempt.sbatch_started_at is None:
+    if attempt.sbatch_fence == "armed":
         return "preparing"
-    return "environment_build" if kind == "execution" else "submitting"
+    if attempt.sbatch_fence == "passed":
+        return "environment_build" if kind == "execution" else "submitting"
+    return ""
 
 
-def execution_summary(listed: ListedExecution) -> execution_pb2.ExecutionSummary:
+def execution_summary(
+    listed: ListedExecution, *, members_visible: bool
+) -> execution_pb2.ExecutionSummary:
     """
     One `ListExecutions` row: the recorded state (no Slurm query and no exit
     code), its stage, owner, kind and requested shape.
+
+    Args:
+        listed ([`db.ListedExecution`]): The execution and its latest attempt.
+        members_visible (`bool`): Whether the caller may also list the Project's
+            members (`member.list`); only then does a User owner's ID and display
+            name appear, so a listing never shows more of the members than that.
     """
     execution, attempt = listed.execution, listed.attempt
     options = execution.requested_options
+    user = execution.owner_user_id if members_visible else None
     return execution_pb2.ExecutionSummary(
         status=execution_status(execution, attempt, "recorded"),
         stage=preparation_stage(execution.kind, attempt),
-        owner_user_id=str(execution.owner_user_id or ""),
-        owner_name=listed.owner_name or "",
-        owner_service_principal_id=str(execution.owner_service_principal_id or ""),
+        owner_kind="user" if execution.owner_user_id is not None else "service",
+        owner_user_id=str(user or ""),
+        owner_name=(listed.owner_name or "") if user is not None else "",
         kind=execution.kind,
         gpu=options.get("gpu", 0),
         nodes=options.get("nodes", 0),
