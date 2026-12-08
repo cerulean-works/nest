@@ -1,9 +1,10 @@
 import os
+import re
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import unittest.mock
@@ -39,42 +40,108 @@ def running_controller(**settings):
         yield process, stub
 
 
+LISTENING = re.compile(r"Controller listening address=(\S+)")
+
+
+class _ControllerOutput:
+    """
+    Drains a Controller's output on a thread, so the pipe never fills, and records
+    the address its `Controller listening` line reports.
+    """
+
+    def __init__(self, stream):
+        self.lines: list[str] = []
+        self.address: str | None = None
+        self.settled = threading.Event()
+        self._thread = threading.Thread(target=self._drain, args=(stream,), daemon=True)
+        self._thread.start()
+
+    def _drain(self, stream):
+        for line in stream:
+            self.lines.append(line)
+            if self.address is None and (match := LISTENING.search(line)):
+                self.address = match.group(1)
+                self.settled.set()
+        # The process ended: nobody waits for a line that will never come.
+        self.settled.set()
+
+    def text(self) -> str:
+        return "".join(self.lines)
+
+    def join(self):
+        self._thread.join(timeout=15)
+
+
 @contextmanager
 def controller_at_free_port(**settings):
-    """Starts `nest.controller` and yields its process, stub, and address."""
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
-    address = f"127.0.0.1:{port}"
-    env = controller_environment(NEST_CONTROLLER_BIND=address, **settings)
-    with tempfile.TemporaryFile(mode="w+") as log:
-        process = subprocess.Popen(
-            [sys.executable, "-m", "nest.controller"],
-            env=env,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-        )
-        try:
-            with grpc.insecure_channel(address) as channel:
-                try:
-                    grpc.channel_ready_future(channel).result(timeout=5)
-                except grpc.FutureTimeoutError:
-                    log.seek(0)
-                    raise AssertionError("Controller did not start:\n" + log.read())
-                yield process, execution_pb2_grpc.ExecutionServiceStub(channel), address
-        finally:
-            if process.poll() is None:
-                process.terminate()
+    """
+    Starts `nest.controller` and yields its process, stub, and address.
+
+    The Controller binds `127.0.0.1:0` itself and the address comes from its own
+    `Controller listening` line. Choosing a free port here and handing it over would
+    leave a gap in which another test's Controller can take the port: this one then
+    fails to bind, and the stub reaches the other Controller instead.
+    """
+    env = controller_environment(NEST_CONTROLLER_BIND="127.0.0.1:0", **settings)
+    process = subprocess.Popen(
+        [sys.executable, "-m", "nest.controller"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    assert process.stdout is not None
+    output = _ControllerOutput(process.stdout)
+    try:
+        if not output.settled.wait(timeout=30) or output.address is None:
+            raise AssertionError("Controller did not start:\n" + output.text())
+        address = output.address
+        with grpc.insecure_channel(address) as channel:
             try:
-                process.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+                grpc.channel_ready_future(channel).result(timeout=5)
+            except grpc.FutureTimeoutError:
+                raise AssertionError("Controller is not serving:\n" + output.text())
+            yield process, execution_pb2_grpc.ExecutionServiceStub(channel), address
+    finally:
+        if process.poll() is None:
+            process.terminate()
+        try:
+            process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        output.join()
 
 
 class ControllerTests(unittest.TestCase):
     def test_local_rpc_executes_a_function(self):
         with running_controller() as (_, stub):
+            payload = cloudpickle.dumps((lambda value: value * 2, (21,), {}))
+            response = stub.Execute(execution_pb2.ExecuteRequest(payload=payload), timeout=5)
+            self.assertEqual(cloudpickle.loads(response.result), 42)
+
+    def test_port_zero_binds_a_free_port_and_the_listening_line_reports_it(self):
+        with controller_at_free_port() as (process, _, address):
+            host, _, port = address.rpartition(":")
+            self.assertEqual(host, "127.0.0.1")
+            self.assertNotEqual(int(port), 0)
+            self.assertIsNone(process.poll())
+
+    def test_a_second_controller_on_a_taken_port_exits_instead_of_sharing_it(self):
+        # Why the test harness must not hand a Controller a port it chose earlier:
+        # the late Controller exits, while a client of that port reaches the first.
+        with controller_at_free_port() as (process, stub, address):
+            result = subprocess.run(
+                [sys.executable, "-m", "nest.controller"],
+                check=False,
+                env=controller_environment(NEST_CONTROLLER_BIND=address),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertRegex(result.stderr, rf"(?i)bind[^\n]*{re.escape(address)}")
+            self.assertIsNone(process.poll())
             payload = cloudpickle.dumps((lambda value: value * 2, (21,), {}))
             response = stub.Execute(execution_pb2.ExecuteRequest(payload=payload), timeout=5)
             self.assertEqual(cloudpickle.loads(response.result), 42)

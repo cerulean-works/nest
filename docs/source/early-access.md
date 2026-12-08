@@ -193,6 +193,24 @@ Nothing prompts without a terminal:
 - Keep the session file private. Do not copy it into CI secrets or containers you
   share. Ask your operator before running Nest from CI.
 
+### Cannot connect to the hosted gateway
+
+A `ConnectionError` that starts `Cannot connect to Cerulean-hosted Nest (Release) at
+grpc.nest.cerulean.works:443 over verified TLS` means the gateway did not take the
+call. The hosted connection needs no VPN or Tailnet. Check, in order:
+
+1. `uv run nest auth status --check`: whether Nest is up and accepts your session.
+2. `uv run python scripts/verify-public-grpc.py grpc.nest.cerulean.works:443` from a
+   Nest checkout: TLS and the gateway, without sending a session or running anything.
+3. That your network allows outgoing HTTPS (port 443).
+
+If all of these pass, the gateway may be refusing connections for a while: try again
+later or tell your operator. If the message says the call did not reach the
+Controller (gRPC reported that no connection was established), nothing was
+submitted. If it says a job may still be running, for example after a timeout
+during a long call, do not retry blindly (see [How a call behaves today](#how-a-call-behaves-today)). See
+[Connection failures](remote-errors#connection-failures).
+
 ### A call is refused
 
 A refused call runs nothing and names its reason, for example

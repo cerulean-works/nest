@@ -10,6 +10,13 @@ and deadlines, and [Handle remote errors](../remote-errors) for recovery example
 
 [[autodoc]] client.execute_remote
 
+A blocking call's execution ID is logged once the Controller admits it, carried
+by the exceptions it raises as `execution_id`, and returned by
+`last_execution_id()`; see
+[Follow a blocking call by its execution ID](../remote-errors#follow-a-blocking-call-by-its-execution-id).
+
+[[autodoc]] client.last_execution_id
+
 For direct gRPC calls, such as `SubmitJob`, pass the same session and Project
 metadata that `.remote()` sends:
 

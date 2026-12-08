@@ -41,7 +41,13 @@ from test_google_auth import Browser, free_port
 
 from nest import project_selection
 from nest.auth import INSECURE_SESSION_COOKIE, LOGIN_PATH, GoogleSignIn, start_auth_service
-from nest.auth.console import CONSOLE_CSP, PAGE_CSP, connection_profiles
+from nest.auth.console import (
+    CONSOLE_CSP,
+    PAGE_CSP,
+    connect_payload,
+    connection_profiles,
+    missing_profile,
+)
 from nest.authz import (
     Action,
     AllowedProjects,
@@ -52,6 +58,8 @@ from nest.authz import (
 from nest.authz.admin import ProviderPolicy
 from nest.config import (
     HOSTED_AUTH_URL,
+    MAIN_AUTH_URL,
+    MAIN_GRPC_ADDRESS,
     ConfigError,
     ConsoleConnectConfig,
     load_client_config,
@@ -1601,6 +1609,7 @@ class ConnectAPITests(_ConsoleBase):
             body["install"], "uv add 'nest @ git+https://github.com/cerulean-works/nest@main'"
         )
         [profile] = body["profiles"]
+        self.assertIsNone(body["missing_profile"])
         self.assertEqual((profile["id"], profile["status"]), ("private", "available"))
         self.assertEqual(
             profile["exports"],
@@ -1724,6 +1733,72 @@ class ConnectProfileTests(unittest.TestCase):
             settings_of(profile).items(),
         )
         load_client_config(settings_of(profile))
+
+    def test_main_publishes_its_own_public_gateway(self):
+        # Main (#118) offers no hosted profile: its operator names Main's gateway.
+        connect = ConsoleConnectConfig(MAIN_GRPC_ADDRESS, True)
+        [profile] = connection_profiles(connect, MAIN_AUTH_URL)
+        self.assertEqual((profile["label"], profile["transport"]), ("Public gateway", "tls"))
+        self.assertEqual(
+            settings_of(profile),
+            {
+                "NEST_AUTH_URL": MAIN_AUTH_URL,
+                "NEST_CONTROLLER_ADDRESS": MAIN_GRPC_ADDRESS,
+                "NEST_CONTROLLER_TLS": "true",
+            },
+        )
+        client = load_client_config(settings_of(profile))
+        self.assertEqual((client.address, client.tls), (MAIN_GRPC_ADDRESS, True))
+        self.assertIsNone(missing_profile(connect, MAIN_AUTH_URL))
+
+    def test_missing_profile_says_why_and_names_only_this_deployment(self):
+        nothing = ConsoleConnectConfig()
+        main = missing_profile(nothing, MAIN_AUTH_URL)
+        self.assertEqual(
+            main,
+            {
+                "reason": "unpublished",
+                "operator_settings": [
+                    ["NEST_CONSOLE_CONTROLLER_ADDRESS", MAIN_GRPC_ADDRESS],
+                    ["NEST_CONSOLE_CONTROLLER_TLS", "true"],
+                ],
+            },
+        )
+        release = missing_profile(nothing, HOSTED_AUTH_URL)
+        other = missing_profile(nothing, "https://nest.example")
+        for answer in (release, other):
+            self.assertEqual(
+                answer,
+                {
+                    "reason": "unpublished",
+                    "operator_settings": [
+                        ["NEST_CONSOLE_CONTROLLER_ADDRESS", None],
+                        ["NEST_CONSOLE_CONTROLLER_TLS", None],
+                    ],
+                },
+            )
+        # Never the other deployment's names.
+        self.assertNotIn("grpc.nest.cerulean.works", json.dumps(main))
+        self.assertNotIn("main.nest", json.dumps(release))
+        # A pilot setting where the hosted profile never applies is called out.
+        pilot = ConsoleConnectConfig(hosted_profile="pilot")
+        elsewhere = missing_profile(pilot, MAIN_AUTH_URL)
+        assert elsewhere is not None
+        self.assertEqual(elsewhere["reason"], "pilot_elsewhere")
+        # On the hosted origin, an unapproved caller is told so; an approved one gets it.
+        self.assertEqual(
+            missing_profile(pilot, HOSTED_AUTH_URL),
+            {"reason": "pilot_not_approved", "operator_settings": []},
+        )
+        self.assertIsNone(missing_profile(pilot, HOSTED_AUTH_URL, pilot_approved=True))
+        # An approval that could not be checked offers nothing, and says so, not "denied".
+        self.assertEqual(
+            missing_profile(pilot, HOSTED_AUTH_URL, pilot_approved=None),
+            {"reason": "pilot_unavailable", "operator_settings": []},
+        )
+        self.assertEqual(
+            connect_payload(pilot, HOSTED_AUTH_URL, None, pilot_approved=None)["profiles"], []
+        )
 
 
 class ConnectBrowserTests(_EligibilityBrowserBase):
@@ -1869,7 +1944,16 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         self.service.add_member(browser(owner), project.id, me, "member")
         self.make_ready(project.id)
         self.open_connect()
-        self.page.get_by_text("hasn’t published connection settings").first.wait_for()
+        why = self.page.locator("#connect-no-profile")
+        why.get_by_text("doesn’t offer its connection settings in the Console yet").wait_for()
+        self.assertEqual(why.get_attribute("data-reason"), "unpublished")
+        # The operator is told which settings publish one; only they know the values here.
+        operator = self.page.locator("#connect-operator")
+        operator.get_by_text("For the operator").click()
+        self.assertIn(
+            "NEST_CONSOLE_CONTROLLER_ADDRESS=<host:port>\nNEST_CONSOLE_CONTROLLER_TLS=<true|false>",
+            operator.locator("code").inner_text(),
+        )
         self.assertEqual(self.offered(), self.SETUP_ONLY)
         self.assertEqual(
             self.command("Connection settings and sign-in").splitlines(),
@@ -1881,6 +1965,97 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         )
         self.page.locator("#connect-needs-controller").wait_for()
         self.assert_clean()
+
+    # Main (#118): its own sign-in origin, no hosted profile. The answer is the server's own
+    # `connect_payload` for Main's origin, around this backend's real eligibility.
+
+    def serve_main_origin(self, connect: ConsoleConnectConfig):
+        def answer(route):
+            response = route.fetch()
+            if response.status != 200:  # signed out, refused: the server's own answer
+                route.fulfill(response=response)
+                return
+            body = response.json()
+            projects = body["eligibility"]["projects"] if body["eligibility"]["evaluated"] else None
+            route.fulfill(json=connect_payload(connect, MAIN_AUTH_URL, projects))
+
+        self.page.route("**/api/connect", answer)
+
+    def test_main_with_its_gateway_published_runs_an_eligible_project(self):
+        self.serve_main_origin(ConsoleConnectConfig(MAIN_GRPC_ADDRESS, True))
+        me = self.sign_in()
+        owner = self.user("pi")
+        project = owned_project(self.service, owner, "lab")
+        self.service.add_member(browser(owner), project.id, me, "member")
+        self.make_ready(project.id)
+        self.open_connect()
+        self.page.get_by_text("Public gateway:").wait_for()
+        self.assert_runnable_for(project.id)
+        self.assertEqual(
+            self.command("Connection settings and sign-in").splitlines(),
+            [
+                f"export NEST_AUTH_URL={MAIN_AUTH_URL}",
+                f"export NEST_CONTROLLER_ADDRESS={MAIN_GRPC_ADDRESS}",
+                "export NEST_CONTROLLER_TLS=true",
+                "uv run nest login",
+                "uv run nest auth status --check",
+            ],
+        )
+        self.assertEqual(self.page.locator("#connect-no-profile").count(), 0)
+        # Never Release's names on Main.
+        text = self.page.locator("#main").inner_text()
+        self.assertNotIn("grpc.nest.cerulean.works", text)
+        self.assertNotIn("NEST_PROFILE", text)
+        self.page.screenshot(
+            path=os.path.join(_evidence(), "console-connect-main.png"), full_page=True
+        )
+        self.assert_clean()
+
+    def test_main_without_its_gateway_tells_the_operator_the_exact_setting(self):
+        self.serve_main_origin(ConsoleConnectConfig())
+        me = self.sign_in()
+        owner = self.user("pi")
+        project = owned_project(self.service, owner, "lab")
+        self.service.add_member(browser(owner), project.id, me, "member")
+        self.make_ready(project.id)
+        self.open_connect()
+        operator = self.page.locator("#connect-operator")
+        operator.get_by_text("For the operator").click()
+        self.assertEqual(
+            operator.locator("code").inner_text(),
+            f"NEST_CONSOLE_CONTROLLER_ADDRESS={MAIN_GRPC_ADDRESS}\nNEST_CONSOLE_CONTROLLER_TLS=true",
+        )
+        self.page.locator("#connect-needs-controller").wait_for()
+        self.assertEqual(self.offered(), self.SETUP_ONLY)
+        self.assertNotIn("grpc.nest.cerulean.works", self.page.locator("#main").inner_text())
+        self.assert_clean()
+
+    def test_an_unapproved_pilot_user_is_told_why_not_unpublished(self):
+        def answer(route):
+            connect = ConsoleConnectConfig(hosted_profile="pilot")
+            route.fulfill(json=connect_payload(connect, HOSTED_AUTH_URL, None))
+
+        self.page.route("**/api/connect", answer)
+        self.sign_in()
+        self.open_connect()
+        why = self.page.locator("#connect-no-profile")
+        why.get_by_text("your account isn’t in it yet").wait_for()
+        self.assertEqual(self.page.locator("#connect-operator").count(), 0)
+        self.page.locator("#connect-needs-controller").get_by_text(
+            "adds you to the hosted pilot"
+        ).wait_for()
+        self.assert_clean()
+
+    def test_refused_connection_settings_say_so(self):
+        self.page.route(
+            "**/api/connect",
+            lambda route: route.fulfill(status=403, json={"error": "forbidden"}),
+        )
+        self.sign_in()
+        self.open_connect()
+        self.page.locator("#connect-unavailable").get_by_text(
+            "isn’t allowed to read the connection settings"
+        ).wait_for()
 
     def test_no_sign_in_export_where_the_cli_default_names_this_nest(self):
         # On Cerulean-hosted Nest the server sends no `NEST_AUTH_URL` line (null).
@@ -2301,6 +2476,16 @@ class ConsoleConnectConfigTests(unittest.TestCase):
         assert google is not None
         self.assertEqual(google.console, ConsoleConnectConfig())
         self.assertEqual(google.summary()["console"]["hosted_profile"], "off")
+
+    def test_main_accepts_its_own_public_gateway(self):
+        # The settings the Console tells Main's operator to set (missing_profile) start.
+        google = self.load(
+            MAIN_AUTH_URL,
+            NEST_CONSOLE_CONTROLLER_ADDRESS=MAIN_GRPC_ADDRESS,
+            NEST_CONSOLE_CONTROLLER_TLS="true",
+        )
+        assert google is not None
+        self.assertEqual(google.console, ConsoleConnectConfig(MAIN_GRPC_ADDRESS, True))
 
     def test_private_address_needs_an_explicit_transport(self):
         google = self.load(

@@ -160,6 +160,13 @@ class RemoteFunction:
         cancels it. Use [`remote.RemoteFunction.submit`] for work that can outlast
         that wait.
 
+        Once the Controller admits the call, the SDK logs its execution ID at INFO
+        (`Execution accepted execution_id=...`). Exceptions raised after that carry
+        it as `execution_id`, timeouts included, and
+        [`client.last_execution_id`] returns it after the call. Pass it to
+        `nest execution status` and `nest execution logs`. The return value is
+        only the function's.
+
         Args:
             *args (`Any`): Positional arguments passed to the wrapped function.
             **kwargs (`Any`): Keyword arguments passed to the wrapped function.
