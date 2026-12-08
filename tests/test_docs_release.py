@@ -476,6 +476,16 @@ class HostedRolloutApprovalTests(unittest.TestCase):
             self.assertIn("operator's approval", text)
         recovery = " ".join((DOCS / "deployment-recovery.md").read_text().split())
         self.assertIn("maintainers have signed off", recovery)
+        # The sign-off is for following by name; the pinned default needs none.
+        default = gateway[gateway.index("**The default.**") :].split(" - ", 1)[0]
+        self.assertNotIn("after a sign-off", default)
+        self.assertIn("needs no sign-off", default)
+
+    def test_main_layout_says_to_start_from_the_running_values(self):
+        layout = " ".join(section((DOCS / "multi-environment.md").read_text(), "## Current Main layout").split())
+        self.assertNotIn("so a deploy changes nothing", layout)
+        self.assertIn("Phase 1 lines **plus** the Phase 2 block uncommented", layout)
+        self.assertIn("not from the example", layout)
 
 
 if __name__ == "__main__":

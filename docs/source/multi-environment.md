@@ -237,10 +237,13 @@ Main's name.
 - `NEST_GOOGLE_REDIRECT_URL` and `NEST_PUBLIC_URL` name Main's own origin, with no
   `NEST_AUTH_LEGACY_ORIGINS`.
 - `main.env.example` still shows the original layout in two phases. *Phase 1* is
-  the application's current values, which the uncommented lines keep, so a deploy
-  changes nothing. *Phase 2* is Main's own names: those values are commented out
-  under *PHASE 2 ONLY*, and the running deployment already applied them on
-  2026-12-05 through the in-place route edit above. `preflight`'s `route_change` fails if
+  the uncommented lines: the staging application's original values. *Phase 2* is
+  Main's own names (`NEST_GRPC_PUBLIC_HOST` and Main's own origin), commented out
+  under *PHASE 2 ONLY*. The running Main already applied Phase 2 through the
+  in-place route edit above, so it corresponds to the Phase 1 lines **plus** the
+  Phase 2 block uncommented. A `.env` built from the uncommented lines alone would
+  change the running gateway's name: start from the running deployment's own
+  Environment values, not from the example. `preflight`'s `route_change` fails if
   Main's settings would change the running gateway's alias or name while an
   installed route still depends on it.
 - Renaming the alias to `nest-grpc-gateway-main` is not needed for isolation

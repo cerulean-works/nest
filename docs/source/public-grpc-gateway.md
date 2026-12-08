@@ -433,7 +433,8 @@ approval for each deployment.
     change the gateway itself anyway.
 - **The default.** Pinning `NEST_GRPC_EDGE_PROXY` removes the dependency on DNS,
   at the cost of the outage when Traefik moves. It is what the env examples set,
-  and it stays fully supported after a sign-off. Keep it on any host where other deployers are not
+  needs no sign-off, and stays fully supported; it is also the rollback for
+  following by name. Keep it on any host where other deployers are not
   trusted with the edge.
 
 **Pinned, the default.** An explicit `NEST_GRPC_EDGE_PROXY` keeps its exact checks
