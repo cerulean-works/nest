@@ -196,7 +196,7 @@ on a trusted private network such as an authorized Tailnet.
 
 | Variable | Default | Behavior |
 | --- | --- | --- |
-| `NEST_CONTROLLER_BIND` | `127.0.0.1:50051` | Listener `host:port`. Port `0` picks a free port; the `Controller listening address=` log line reports the one bound. |
+| `NEST_CONTROLLER_BIND` | `127.0.0.1:50051` | Listener `host:port`. Port `0` picks a free port, for tests and local tools; the `Controller listening address=` log line reports the one bound. Deployments need a fixed port: the image healthcheck probes the configured one. |
 | `NEST_EXECUTOR` | `local` | `local` runs calls in a subprocess; `slurm` submits them to the default Provider Profile. Other values are rejected. |
 | `NEST_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`. The Controller rejects other values; workers fall back to `INFO`. |
 | `NEST_SSH_TIMEOUT` | `60` | Seconds allowed for each SSH command or file transfer. When it expires, the call raises `SSHTimeoutError`, or `SubmissionUnknownError` during `sbatch`. |
