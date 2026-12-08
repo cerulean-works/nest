@@ -695,7 +695,8 @@ class JobShapePolicy:
             which passes no GPU flag; set `1` on a site whose partition refuses a job
             without a GPU.
         env_build_cpus (`int`): `<prefix>ENV_BUILD_CPUS`: CPUs per task of an
-            environment build job, always passed as `--cpus-per-task`. Defaults to 4.
+            environment build job, always passed as `--cpus-per-task`. Defaults to 4,
+            or `cpus_per_node` when that is smaller.
         env_build_partition (`str | None`): `<prefix>ENV_BUILD_PARTITION`: partition
             for environment build jobs, such as a CPU partition the call's account may
             use. Unset submits the build to the call's own partition.
@@ -2154,12 +2155,14 @@ def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
     if max_gpus is not None and build_gpus > max_gpus:
         reader.fail(f"{prefix}ENV_BUILD_GPUS ({build_gpus}) exceeds {prefix}MAX_GPUS ({max_gpus})")
         build_gpus = DEFAULT_ENV_BUILD_GPUS
-    build_cpus = _bounded(reader, prefix + "ENV_BUILD_CPUS", DEFAULT_ENV_BUILD_CPUS)
+    # The default fits a smaller node; only an explicit value can exceed CPUS_PER_NODE.
+    default_build_cpus = min(DEFAULT_ENV_BUILD_CPUS, cpus_per_node or DEFAULT_ENV_BUILD_CPUS)
+    build_cpus = _bounded(reader, prefix + "ENV_BUILD_CPUS", default_build_cpus)
     if cpus_per_node is not None and build_cpus > cpus_per_node:
         reader.fail(
             f"{prefix}ENV_BUILD_CPUS ({build_cpus}) exceeds {prefix}CPUS_PER_NODE ({cpus_per_node})"
         )
-        build_cpus = DEFAULT_ENV_BUILD_CPUS
+        build_cpus = default_build_cpus
     build_partition = reader.get(prefix + "ENV_BUILD_PARTITION")
     if build_partition is not None and not _SLURM_NAME.fullmatch(build_partition):
         reader.fail(f"{prefix}ENV_BUILD_PARTITION has unsupported characters: {build_partition!r}")

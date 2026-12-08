@@ -208,3 +208,12 @@ def test_cache_not_ready_names_the_build_partition(partition):
         backend.prepare_environment_bytes(pyproject_toml=b"", uv_lock=b"")
     assert "cache is not ready" in str(caught.value)
     assert ("ENV_BUILD_PARTITION 'cpu'" in str(caught.value)) == (partition is not None)
+
+
+def test_default_build_cpus_fit_a_small_node():
+    # An unset ENV_BUILD_CPUS never refuses a Platform that loaded before.
+    assert _legacy_shape(NEST_SLURM_CPUS_PER_NODE="2").env_build_cpus == 2
+    assert _legacy_shape(NEST_SLURM_CPUS_PER_NODE="104").env_build_cpus == DEFAULT_ENV_BUILD_CPUS
+    with pytest.raises(ConfigError) as caught:
+        load_controller_config(_legacy(NEST_SLURM_CPUS_PER_NODE="2", NEST_SLURM_ENV_BUILD_CPUS="4"))
+    assert "ENV_BUILD_CPUS (4) exceeds" in str(caught.value)
