@@ -1807,14 +1807,17 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         execution_id: str,
         *,
         audited: dict[str, object] | None = None,
+        output: bool = False,
     ) -> dict:
         """
         Checks `run.read` or `run.cancel` on an execution; returns its record. The
         one check of every execution-scoped RPC (see
         [`authz.ExecutionAccess.authorize_execution`], which also records an
-        allowed read when `audited` is given). A service principal is checked by
+        allowed read when `audited` is given and checks `artifact.read_sensitive`
+        when `output` is). A service principal is checked by
         [`authz.ExecutionAccess.authorize_service_run`] (D10), with the same
-        `audited`.
+        `audited`; it reads only the executions it submitted, so its `run.read`
+        grant also covers their output.
         """
         access, admission = self.access, self.admission
         assert access is not None and admission is not None and principal is not None
@@ -1828,7 +1831,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     principal, action, record, execution_id, audited=audited
                 )
             else:
-                access.authorize_execution(principal, action, record, execution_id, audited=audited)
+                access.authorize_execution(
+                    principal, action, record, execution_id, audited=audited, output=output
+                )
 
         try:
             self._guarded(context, check)
@@ -2217,12 +2222,17 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         Answered `FAILED_PRECONDITION` with `nest-error-kind`
         `execution_not_finished` while the execution is live, and
         `execution_failed`, `execution_cancelled` or `execution_unknown` when it
-        ended without a result. Authorized like `GetExecution`.
+        ended without a result. Authorized like `GetExecution`, and the result is a
+        sensitive artifact (`artifact.read_sensitive`): an Owner or Admin reads any
+        execution's, a member only their own, and a viewer none
+        (`PERMISSION_DENIED`).
         """
         principal = self._authenticate(context, "GetExecutionResult")
         admission = self._require_registry(context, "GetExecutionResult")
         execution_id = self._execution_ref(request, context)
-        record = self._authorize_execution(context, principal, Action.RUN_READ, execution_id)
+        record = self._authorize_execution(
+            context, principal, Action.RUN_READ, execution_id, output=True
+        )
         execution, attempt = self._latest(context, record)
         assert execution is not None
         state = execution_status(execution, attempt, "recorded")
@@ -2285,7 +2295,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
 
         Authorized like `GetExecution` (`run.read` in the execution's Project, the
         served Platform eligible; an execution the caller may not see is
-        `NOT_FOUND`), and every allowed read that is not refused below is
+        `NOT_FOUND`) and, as for the result, `artifact.read_sensitive` (an Owner or
+        Admin reads any execution's log, a member only their own, and a viewer none:
+        `PERMISSION_DENIED`), and every allowed read that is not refused below is
         recorded in the audit log (`run.read` with `read: logs`) before anything
         is read. `state` and
         `terminal` are refreshed from Slurm first, as `GetExecution` does, so a
@@ -2309,7 +2321,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         offset = request.offset if request.HasField("offset") else None
         if offset is not None and offset < 0:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "offset must not be negative")
-        record = self._authorize_execution(context, principal, Action.RUN_READ, execution_id)
+        record = self._authorize_execution(
+            context, principal, Action.RUN_READ, execution_id, output=True
+        )
         execution, attempt = self._latest(context, record)
         assert execution is not None
         if execution.kind != "execution":
@@ -2342,6 +2356,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             Action.RUN_READ,
             execution_id,
             audited={"read": "logs", "offset": offset, "limit": limit},
+            output=True,
         )
         # The state is refreshed from Slurm before the log is read, so once it is
         # final, the bytes read include everything the job wrote.

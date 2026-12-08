@@ -199,10 +199,9 @@ class ListingTests(_ListBase):
         self.assertIn("created_after", refused.details())
         self.assertEqual(len(self.listing()), 1)
 
-    def test_a_viewer_reads_the_result_and_log_of_any_listed_execution(self):
-        # Results and logs are ordinary artifacts, read with run.read like the
-        # execution itself (nest marks none sensitive), so a listing reveals no
-        # execution a viewer could not already read by its ID.
+    def test_a_viewer_lists_executions_but_never_reads_their_output(self):
+        # A listing makes every ID findable; results and logs are sensitive
+        # artifacts, so a viewer still reads none of them.
         self.submit_detached()
         self.idle()
         viewer = self.identities.create_user(display_name="viewer").id
@@ -211,15 +210,21 @@ class ListingTests(_ListBase):
         [row] = self.listing(token=token)
         self.assertEqual(row.owner_user_id, str(self.member))
         execution_id = row.status.execution_id
-        # The listing shows the recorded QUEUED; a status read records the end.
         self.assertEqual(self.get(execution_id, token=token).state, "SUCCEEDED")
-        self.assertEqual(cloudpickle.loads(self.result(execution_id, token=token).result), 42)
-        log = self.stub.GetExecutionLog(
-            execution_pb2.ExecutionLogRequest(execution_id=execution_id),
-            timeout=30,
-            metadata=self.metadata(token),
-        )
-        self.assertTrue(log.exists)
+        reads = {
+            "result": lambda: self.result(execution_id, token=token),
+            "log": lambda: self.stub.GetExecutionLog(
+                execution_pb2.ExecutionLogRequest(execution_id=execution_id),
+                timeout=30,
+                metadata=self.metadata(token),
+            ),
+        }
+        for name, read in reads.items():
+            with self.subTest(name):
+                refused = self.refused(read)
+                self.assertEqual(refused.code(), grpc.StatusCode.PERMISSION_DENIED)
+        # The owner of the execution still reads it.
+        self.assertEqual(cloudpickle.loads(self.result(execution_id).result), 42)
 
     def test_unadmitted_and_other_platform_executions_are_not_listed(self):
         # Registered, but admission never recorded an attempt: nothing was reserved.
@@ -284,6 +289,13 @@ class StageTests(_ListBase):
 
 
 class ServiceListingTests(_ServiceBase):
+    def log(self, execution_id, token=None):
+        return self.stub.GetExecutionLog(
+            execution_pb2.ExecutionLogRequest(execution_id=execution_id),
+            timeout=30,
+            metadata=self.metadata(token),
+        )
+
     def listing(self, token=None, project=None):
         return self.stub.ListExecutions(
             execution_pb2.ListExecutionsRequest(),
@@ -302,8 +314,8 @@ class ServiceListingTests(_ServiceBase):
         # A member sees both.
         listed = {r.status.execution_id for r in self.listing()}
         self.assertEqual(listed, {own.execution_id, members.execution_id})
-        # Nor may it read the member's by ID.
-        for call in (self.get, self.result):
+        # Nor may it read the member's by ID, its output included.
+        for call in (self.get, self.result, self.log):
             with self.subTest(rpc=call.__name__):
                 refused = self.refused(lambda call=call: call(members.execution_id, token=self.svc))
                 self.assertEqual(refused.code(), grpc.StatusCode.NOT_FOUND)

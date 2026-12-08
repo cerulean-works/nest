@@ -65,8 +65,12 @@ attempt's worker job output file (`<NEST_SLURM_WORKDIR>/worker-<job ID>.out`, a
 path the Controller derives from the recorded job ID): the last `limit` bytes
 without `offset`, otherwise from `offset`; pass `next_offset` back to follow a live
 log. `exists` is false when there is no job or file yet, and a symbolic link or
-non-regular file is never read. Both need `run.read` in the execution's Project,
-like `GetExecutionResult`; each allowed log read is recorded in the audit log
+non-regular file is never read. `GetExecutionResult` and `GetExecutionLog` need
+`run.read` in the execution's Project and, since an execution's result and log are
+sensitive artifacts, `artifact.read_sensitive`: an Owner or Admin reads every
+execution's, a member only their own, and a viewer none (`PERMISSION_DENIED`); a CLI
+session needs `jobs:run`. A service principal reads those of the executions it
+submitted. Each allowed log read is recorded in the audit log
 (`run.read`, `read: logs`) before the file is read. A batch job is refused with
 `FAILED_PRECONDITION` (`execution_no_log`), an attempt this Controller may not read
 with `user_session_required` or `other_platform`, and an out-of-range `limit` or a

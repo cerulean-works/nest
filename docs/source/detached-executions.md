@@ -248,8 +248,11 @@ print(part.text, end="")
   the trusted boundary of [Security and limitations](security); do not print
   secrets.
 
-Reading a log needs the same access as reading the execution: `run.read` in its
-Project and the served Platform still granted. Anyone else gets `NOT_FOUND`. Each
+Reading a log or a result needs the access to read the execution (`run.read` in its
+Project and the served Platform still granted; anyone else gets `NOT_FOUND`), and,
+as both are sensitive artifacts, `artifact.read_sensitive`: an Owner or Admin reads
+every execution's, a member only their own, and a viewer none (`PERMISSION_DENIED`,
+recorded as a refused `artifact.read_sensitive`). A CLI session needs `jobs:run`. Each
 allowed read is recorded in the audit log as `run.read` with `read: logs` before
 anything is read; a read whose record cannot be written is refused. A batch job
 submitted with `SubmitJob` has no worker log (`execution_no_log`), and such
@@ -313,11 +316,10 @@ durably recorded for the attempt; nothing is guessed:
 
 Any member of the Project, a viewer included, may list it and sees every member's
 executions, as each could be read with `GetExecution`. A service principal with
-`run.read` sees only the executions it submitted. A listing therefore reveals no
-execution its caller could not already read by ID. That includes each one's result
-and log: `GetExecutionResult` and `GetExecutionLog` are authorized with `run.read`
-like `GetExecution`, so a viewer reads them for every member's executions. Nest marks
-no execution output sensitive. See
+`run.read` sees only the executions it submitted. A listed execution's result and
+log stay sensitive artifacts: only an Owner or Admin, or the member who submitted
+it, reads them (see [Exit codes and logs](#exit-codes-and-logs) and
+[Roles](projects#roles)). See
 [`ListExecutions`](api/controller#rpc-messages) for the fields and errors.
 
 ## Cancelling

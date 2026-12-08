@@ -908,6 +908,7 @@ class ExecutionAccess:
         execution_id: str,
         *,
         audited: Mapping[str, object] | None = None,
+        output: bool = False,
     ) -> JobAccess:
         """
         Checks `run.read` or `run.cancel` on an execution by its Nest execution ID
@@ -925,6 +926,11 @@ class ExecutionAccess:
                 read in the audit log (`run.read`, `succeeded`, with these details,
                 such as `{"read": "logs"}`), and refuse it if the record cannot be
                 written. Refusals are always recorded.
+            output (`bool`, *optional*): The read returns the execution's output (its
+                result or log), a sensitive artifact: `artifact.read_sensitive` is
+                also needed, so an Owner or Admin reads every execution's, a member
+                only their own, and a viewer none. A refusal is `PERMISSION_DENIED`,
+                since the caller may still see the execution.
 
         Raises:
             [`authz.AccessDeniedError`]: If refused.
@@ -938,6 +944,7 @@ class ExecutionAccess:
             ("execution", execution_id),
             {"execution_id": execution_id},
             audited=audited,
+            output=output,
         )
 
     def authorize_list(self, principal: Principal, project_id: UUID) -> None:
@@ -999,6 +1006,7 @@ class ExecutionAccess:
         ident: Mapping[str, object],
         *,
         audited: Mapping[str, object] | None = None,
+        output: bool = False,
     ) -> JobAccess:
         project_id = record.get("project_id") if record else None
         if record is None or project_id is None:
@@ -1023,6 +1031,16 @@ class ExecutionAccess:
         )
         if not decision:
             raise AccessDeniedError(action, decision)
+        if output:
+            decision = self.authorizer.check(
+                principal,
+                Action.ARTIFACT_READ_SENSITIVE,
+                project_id,
+                target,
+                details={"provider": self.provider_id, **ident},
+            )
+            if not decision:
+                raise AccessDeniedError(Action.ARTIFACT_READ_SENSITIVE, decision)
         recorded = record.get("platform_id")
         check: dict[str, object] = dict(ident)
         platform = self.platform_id
