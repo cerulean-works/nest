@@ -36,6 +36,9 @@ from .errors import (
     connection_error,
     unsupported_features,
 )
+from .gpu_type_selection import GpuTypeChoice, resolve_gpu_type_choice
+from .gpu_type_selection import how_to_change as how_to_change_gpu_type
+from .gpu_types import PROTOCOL_CAPABILITY as GPU_TYPE_CAPABILITY
 from .partition_selection import PartitionChoice, how_to_change, resolve_partition
 from .project_selection import ProjectChoice, forget_refused, is_interactive, select_project
 from .proto import execution_pb2, execution_pb2_grpc
@@ -399,6 +402,8 @@ def build_request(
         partition=getattr(resources, "partition", None) or "",
         # Unset (empty) keeps the worker script's job name (nest-worker).
         job_name=getattr(resources, "job_name", None) or "",
+        # Unset (empty) asks for untyped GPUs, as before GPU types existed.
+        gpu_type=getattr(resources, "gpu_type", None) or "",
     )
     if project is not None:
         request.environment.CopyFrom(
@@ -434,7 +439,8 @@ def required_features(request: execution_pb2.ExecuteRequest) -> tuple[str, ...]:
     for `nodes`, `walltime` for `time`, `memory` for `memory`, `source` for a
     source archive, `partition` for `partition`, the reserved `partition_auto`
     (see [`errors.RESERVED_FEATURES`]) for `partition="auto"`, `job_name` for
-    `job_name`. None for a call with default values and no source.
+    `job_name`, [`gpu_types.PROTOCOL_CAPABILITY`] (`gpu_type/v1`) for `gpu_type`.
+    None for a call with default values and no source.
     """
     features = []
     if request.nodes > 0:
@@ -447,6 +453,8 @@ def required_features(request: execution_pb2.ExecuteRequest) -> tuple[str, ...]:
         features.append("job_name")
     if request.partition:
         features.append("partition_auto" if request.partition == AUTO_PARTITION else "partition")
+    if request.gpu_type:
+        features.append(GPU_TYPE_CAPABILITY)
     if request.HasField("source"):
         features.append("source")
     return tuple(features)
@@ -560,6 +568,39 @@ def choose_partition(
     return choice
 
 
+def choose_gpu_type(
+    config: ClientConfig,
+    request: execution_pb2.ExecuteRequest,
+    explicit: str,
+    user_id: object,
+    features: ControllerFeatures,
+    stub: Any,
+    metadata: Any,
+) -> GpuTypeChoice:
+    """
+    Sets `request.gpu_type` to the GPU type the call requires (see
+    [`gpu_type_selection.resolve_gpu_type_choice`]): the call's own `explicit` one,
+    else `NEST_GPU_TYPE`, else the saved choice for the Controller's Platform, else
+    none (untyped GPUs, sent as nothing, so the request is unchanged). Asks
+    `GetCapabilities` (through `features`) only when a saved choice exists.
+    """
+    choice = resolve_gpu_type_choice(
+        config,
+        explicit or None,
+        user_id,
+        lambda: features.platform(stub, metadata=metadata),
+    )
+    request.gpu_type = choice.gpu_type or ""
+    if choice.source in ("NEST_GPU_TYPE", "saved"):
+        logger.info(
+            "Requiring GPU type gpu_type=%s source=%s platform=%s",
+            choice.gpu_type,
+            choice.source,
+            choice.platform,
+        )
+    return choice
+
+
 def require_request_features(
     features: ControllerFeatures,
     stub: Any,
@@ -567,17 +608,23 @@ def require_request_features(
     choice: PartitionChoice | None,
     *,
     metadata: Any,
+    gpu_choice: GpuTypeChoice | None = None,
 ) -> None:
     """
     [`client.ControllerFeatures.require`] for the features `request` uses, saying
-    how to change a partition the call itself did not name when it is the one the
-    Controller cannot honor.
+    how to change a partition or GPU type the call itself did not name when it is
+    one the Controller cannot honor.
     """
     try:
         features.require(stub, required_features(request), metadata=metadata)
     except UnsupportedFeatureError as exc:
-        hint = how_to_change(choice) if choice is not None else ""
-        if hint and {"partition", "partition_auto"} & set(exc.features):
+        hints = []
+        if choice is not None and {"partition", "partition_auto"} & set(exc.features):
+            hints.append(how_to_change(choice))
+        if gpu_choice is not None and GPU_TYPE_CAPABILITY in exc.features:
+            hints.append(how_to_change_gpu_type(gpu_choice))
+        hint = " ".join(h for h in hints if h)
+        if hint:
             raise type(exc)(f"{exc} {hint}", exc.features) from exc
         raise
 
@@ -614,7 +661,9 @@ def execute_remote(
     in the Project [`project_selection.select_project`] chooses for this account
     and Controller; the Controller authorizes it on every call. A call without
     its own `partition` runs on `NEST_PARTITION` or the saved choice for the
-    Controller's Platform (see [`client.choose_partition`]). When the
+    Controller's Platform (see [`client.choose_partition`]), and one without its
+    own `gpu_type` requires `NEST_GPU_TYPE` or the saved choice for that Platform
+    (see [`client.choose_gpu_type`]). When the
     Controller requires a session and none is stored, an interactive terminal
     signs in through the browser and the call is sent once more; nothing ran the
     first time. Otherwise the call is never retried. Only send trusted functions
@@ -651,7 +700,8 @@ def execute_remote(
             Project can be chosen.
         [`errors.UnsupportedFeatureError`]: If the call sets `nodes`, `time`, `memory`
             or `job_name` or a partition (its own, `NEST_PARTITION` or the saved
-            choice; `auto` always, for now), or carries source, and the Controller
+            choice; `auto` always, for now) or a GPU type (likewise from any
+            source), or carries source, and the Controller
             does not honor it (see
             [`client.ControllerFeatures`]); a [`errors.DistributedUnsupportedError`]
             for `nodes`. Nothing was submitted, and the call is never sent without
@@ -719,8 +769,13 @@ def execute_remote(
         partition = choose_partition(
             config, request, explicit_partition, user_id, features, stub, metadata
         )
+        gpu_type = choose_gpu_type(
+            config, request, explicit_gpu_type, user_id, features, stub, metadata
+        )
         # Never send a field an older Controller would drop: check it honors them.
-        require_request_features(features, stub, request, partition, metadata=metadata)
+        require_request_features(
+            features, stub, request, partition, metadata=metadata, gpu_choice=gpu_type
+        )
         # A distributed call goes only through ExecuteDistributed: a Controller
         # that predates it answers UNIMPLEMENTED, where Execute would drop `nodes`.
         rpc = "ExecuteDistributed" if distributed else "Execute"
@@ -749,6 +804,7 @@ def execute_remote(
         return responses[0]
 
     explicit_partition = request.partition
+    explicit_gpu_type = request.gpu_type
     features = ControllerFeatures(address)
     # Connect to Controller
     try:

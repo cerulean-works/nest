@@ -78,7 +78,9 @@ message Capabilities {
     // added later gets a new name; the SDK
     // refuses to send a field whose feature is missing. "partition_auto"
     // (ExecuteRequest.partition "auto": the Controller places the call) is
-    // reserved: no Controller lists it yet.
+    // reserved: no Controller lists it yet. "gpu_type/v1" (ExecuteRequest.gpu_type)
+    // is listed only by a Controller that enforces GPU types against a verified
+    // operator capability inventory; none does yet.
     repeated string features = 1;
 
     // The slug of the HPC Platform this Controller runs calls on, when it admits
@@ -132,7 +134,19 @@ message ExecuteRequest {
     // "partition".
     string partition = 9;
 
-    // Field 10 is left for gpu_type (#192).
+    // The GPU type every GPU of the call's worker job must be, such as "h200": a
+    // strict constraint, never a preference, validated as a lowercase name of
+    // letters, digits, '_', '.' or '-' (at most 32 characters; invalid_gpu_type).
+    // Empty (unset) asks for untyped GPUs (`--gpus-per-node=<n>`), as before this
+    // field existed, and leaves the request digest unchanged. A Controller honors
+    // it only against its operator's verified GPU capability inventory for the
+    // call's partition and the Project's grants, lowering it to a typed GRES
+    // (`--gpus-per-node=<gres>:<n>`) or an enforced `--constraint`, and refuses
+    // (never substitutes) what it cannot enforce. A Controller without an
+    // inventory refuses it (FAILED_PRECONDITION, gpu_type_unsupported). An older
+    // Controller would drop it, so the SDK sends it only to a Controller whose
+    // GetCapabilities lists "gpu_type/v1".
+    string gpu_type = 10;
 
     // Memory per node (`sbatch --mem`) of the call's worker job: a Slurm size in
     // whole MiB with an optional M, G or T suffix, such as "32G" or "4096M"

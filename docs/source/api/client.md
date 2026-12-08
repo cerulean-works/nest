@@ -78,6 +78,22 @@ Platform, else the Platform's default (nothing sent).
 
 [[autodoc]] client.choose_partition
 
+## GPU type selection
+
+When `@nest.remote` names no `gpu_type`, each call chooses one as described in
+[Explicit GPU types](../gpu-types#where-the-gpu-type-comes-from): `NEST_GPU_TYPE`,
+else the choice `nest gpu-types use` saved for the Controller's Platform, else
+none (untyped GPUs, nothing sent). A type is sent only to a Controller that lists
+`gpu_type/v1`.
+
+[[autodoc]] gpu_type_selection.resolve_gpu_type_choice
+
+[[autodoc]] gpu_type_selection.GpuTypeChoice
+
+[[autodoc]] gpu_type_selection.GpuTypeStore
+
+[[autodoc]] client.choose_gpu_type
+
 ## Project selection
 
 When `NEST_PROJECT_ID` is unset, each call chooses its Project as described in

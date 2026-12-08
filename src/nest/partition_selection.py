@@ -94,35 +94,48 @@ def partition_key(config: ClientConfig, user_id: object, platform: str) -> Parti
     return PartitionKey(origin_of(config), str(user_id) if user_id else "", platform)
 
 
-class PartitionStore:
+class ChoiceStore:
     """
-    The saved partition choices, one per [`partition_selection.PartitionKey`], in a
-    JSON file written atomically with mode `0600` in a `0700` directory. An
+    Per-Platform choices of one kind, one per [`partition_selection.PartitionKey`],
+    in a JSON file written atomically with mode `0600` in a `0700` directory. An
     unreadable or foreign file is treated as empty and replaced on the next save.
+    Subclasses name the file's `KIND`, the list key `ITEMS`, the record field
+    `FIELD` and the value check.
 
     Args:
         path (`str`): Absolute path of the file.
     """
 
+    KIND = ""
+    VERSION = 1
+    ITEMS = ""
+    FIELD = ""
+    WHAT = "choice"
+
     def __init__(self, path: str):
         self.path = path
+
+    @staticmethod
+    def check(value: str) -> str:
+        """Returns `value` when it is a valid choice; raises `ValueError` otherwise."""
+        raise NotImplementedError
 
     def _records(self) -> list[dict[str, Any]]:
         data = read_private_json(self.path)
         if (
             not isinstance(data, dict)
-            or data.get("kind") != PARTITIONS_KIND
-            or data.get("version") != PARTITIONS_VERSION
-            or not isinstance(data.get("partitions"), list)
+            or data.get("kind") != self.KIND
+            or data.get("version") != self.VERSION
+            or not isinstance(data.get(self.ITEMS), list)
         ):
             return []
         return [
             record
-            for record in data["partitions"]
+            for record in data[self.ITEMS]
             if isinstance(record, dict)
             and all(
                 isinstance(record.get(k), str)
-                for k in ("origin", "user_id", "platform", "partition")
+                for k in ("origin", "user_id", "platform", self.FIELD)
             )
         ]
 
@@ -135,34 +148,34 @@ class PartitionStore:
         )
 
     def get(self, key: PartitionKey) -> str | None:
-        """The saved partition for `key`, or `None`. A malformed name is ignored."""
+        """The saved value for `key`, or `None`. A malformed value is ignored."""
         for record in self._records():
             if self._matches(record, key):
                 try:
-                    return check_call_partition(record["partition"])
+                    return self.check(record[self.FIELD])
                 except ValueError:
-                    logger.warning("Ignoring a malformed saved partition")
+                    logger.warning("Ignoring a malformed saved %s", self.WHAT)
                     return None
         return None
 
     def saved_for(self, origin: str, user_id: str) -> dict[str, str]:
         """Every saved choice of this account on this Nest, by Platform."""
         return {
-            r["platform"]: r["partition"]
+            r["platform"]: r[self.FIELD]
             for r in self._records()
             if r["origin"] == origin and r["user_id"] == user_id
         }
 
-    def set(self, key: PartitionKey, partition: str) -> None:
-        """Saves `partition` for `key`, replacing only that key's choice."""
-        check_call_partition(partition)
+    def set(self, key: PartitionKey, value: str) -> None:
+        """Saves `value` for `key`, replacing only that key's choice."""
+        self.check(value)
         records = [r for r in self._records() if not self._matches(r, key)]
         records.append(
             {
                 "origin": key.origin,
                 "user_id": key.user_id,
                 "platform": key.platform,
-                "partition": partition,
+                self.FIELD: value,
                 "saved_at": datetime.now(UTC).isoformat(),
             }
         )
@@ -179,16 +192,60 @@ class PartitionStore:
 
     def _write(self, records: list[dict[str, Any]]) -> None:
         write_private_json(
-            self.path,
-            {"kind": PARTITIONS_KIND, "version": PARTITIONS_VERSION, "partitions": records},
+            self.path, {"kind": self.KIND, "version": self.VERSION, self.ITEMS: records}
         )
+
+
+class PartitionStore(ChoiceStore):
+    """The saved partition choices (`nest partitions use`); see `ChoiceStore`."""
+
+    KIND = PARTITIONS_KIND
+    VERSION = PARTITIONS_VERSION
+    ITEMS = "partitions"
+    FIELD = "partition"
+    WHAT = "partition"
+
+    @staticmethod
+    def check(value: str) -> str:
+        return check_call_partition(value)
+
+
+def choices_file(config: ClientConfig, name: str) -> str | None:
+    """The path of choices file `name` beside `config`'s preferences file, or `None`."""
+    if not config.preferences_file:
+        return None
+    return os.path.join(os.path.dirname(config.preferences_file), name)
 
 
 def store_for(config: ClientConfig) -> PartitionStore | None:
     """The partition choices file of `config` (beside its preferences file), or `None`."""
-    if not config.preferences_file:
-        return None
-    return PartitionStore(os.path.join(os.path.dirname(config.preferences_file), PARTITIONS_FILE))
+    path = choices_file(config, PARTITIONS_FILE)
+    return PartitionStore(path) if path else None
+
+
+def saved_choice(
+    config: ClientConfig,
+    store: ChoiceStore | None,
+    user_id: object,
+    platform: Callable[[], str],
+) -> tuple[str | None, str | None]:
+    """
+    This account's saved choice in `store` for the Controller's Platform:
+    `(value, platform)`. `platform()` is called only when the account saved any
+    choice on this Nest; `(None, None)` when it has none or the Controller names no
+    Platform, `(None, slug)` when none is saved for that Platform.
+    """
+    if store is None:
+        return None, None
+    if not store.saved_for(origin_of(config), str(user_id) if user_id else ""):
+        return None, None
+    slug = platform()
+    if not slug:
+        logger.warning(
+            "The Controller does not report its Platform, so no saved %s applies", store.WHAT
+        )
+        return None, None
+    return store.get(partition_key(config, user_id, slug)), slug
 
 
 def resolve_partition(
@@ -221,20 +278,7 @@ def resolve_partition(
         # A CI service principal is not a User: it has no saved choice, and runs on
         # the Platform's default partition unless NEST_PARTITION says otherwise.
         return PartitionChoice(None, "platform default")
-    store = store_for(config)
-    if store is None:
-        return PartitionChoice(None, "platform default")
-    saved = store.saved_for(origin_of(config), str(user_id) if user_id else "")
-    if not saved:
-        return PartitionChoice(None, "platform default")
-    slug = platform()
-    if not slug:
-        logger.warning(
-            "The Controller does not report its Platform, so no saved partition applies; "
-            "using the Platform's default partition"
-        )
-        return PartitionChoice(None, "platform default")
-    chosen = store.get(partition_key(config, user_id, slug))
+    chosen, slug = saved_choice(config, store_for(config), user_id, platform)
     if chosen is None:
         return PartitionChoice(None, "platform default", slug)
     return PartitionChoice(chosen, "saved", slug)
@@ -284,11 +328,12 @@ class ListedPartition:
         }
 
 
-def controller_platform(channel: grpc.Channel, metadata: Any) -> str:
+def controller_capabilities(channel: grpc.Channel, metadata: Any) -> tuple[str, frozenset[str]]:
     """
-    The Platform the Controller runs calls on, from `GetCapabilities`; empty when it
-    does not say (it predates this, or does not admit through the Execution
-    Registry, so it cannot select a partition).
+    The Controller's `GetCapabilities`: the Platform it runs calls on (empty when it
+    does not say: it predates this, or does not admit through the Execution
+    Registry, so it cannot select a partition) and the request features it honors.
+    Both empty for a Controller that answers `UNIMPLEMENTED`.
 
     Raises:
         `grpc.RpcError`: For a refusal other than `UNIMPLEMENTED`.
@@ -300,9 +345,14 @@ def controller_platform(channel: grpc.Channel, metadata: Any) -> str:
         )
     except grpc.RpcError as exc:
         if cast(grpc.Call, exc).code() == grpc.StatusCode.UNIMPLEMENTED:
-            return ""
+            return "", frozenset()
         raise
-    return reply.platform
+    return reply.platform, frozenset(reply.features)
+
+
+def controller_platform(channel: grpc.Channel, metadata: Any) -> str:
+    """The Platform of [`partition_selection.controller_capabilities`]."""
+    return controller_capabilities(channel, metadata)[0]
 
 
 def list_partitions(

@@ -18,6 +18,10 @@ Usage:
     nest partitions current [--platform SLUG] [--json]
     nest partitions use NAME|auto [--platform SLUG]   # save the partition calls run on
     nest partitions forget [--platform SLUG]          # back to the Platform's default
+    nest gpu-types list [--platform SLUG] [--json]    # whether the Platform enforces types
+    nest gpu-types current [--platform SLUG] [--json]
+    nest gpu-types use TYPE [--platform SLUG]         # save the GPU type calls require
+    nest gpu-types forget [--platform SLUG]           # back to untyped GPUs
     nest execution status ID [--wait [--timeout S]] [--json]
     nest execution logs ID [--tail BYTES] [--offset N] [--follow [--timeout S]] [--json]
 
@@ -50,6 +54,13 @@ so a name meant for one cluster never reaches another. `NEST_PARTITION` override
 it, and the decorator's `partition=` overrides both. `use auto` saves automatic
 placement, which calls get only from a Controller that offers it; until then they
 are refused. `nest partition` is the same command.
+
+`nest gpu-types` likewise saves, per Platform and account, the GPU type (such as
+`h200`) a call that names none in `@nest.remote(gpu_type=...)` requires.
+`NEST_GPU_TYPE` overrides it, and the decorator's `gpu_type=` overrides both. A
+type is sent only to a Controller that enforces GPU types (`gpu_type/v1`); none
+does yet, so calls that require one are refused until then. `nest gpu-type` is the
+same command.
 
 `nest execution` reads a detached execution by its ID from the same Controller, for
 example in a CI step: `status` prints its state, the Slurm job's exit code and the
@@ -217,6 +228,31 @@ def _parser() -> argparse.ArgumentParser:
         "forget",
         parents=[on_platform],
         help="forget the saved partition: calls use the Platform's default again",
+    )
+    gpu_type_parser = commands.add_parser(
+        "gpu-types",
+        aliases=["gpu-type"],
+        help="choose the GPU type calls require, per HPC Platform",
+    )
+    gpu_type_actions = gpu_type_parser.add_subparsers(dest="action", required=True)
+    gpu_type_actions.add_parser(
+        "list",
+        parents=[on_platform, as_json],
+        help="show whether the Platform's Controller enforces GPU types, and your choice",
+    )
+    gpu_type_actions.add_parser(
+        "current",
+        parents=[on_platform, as_json],
+        help="show the GPU type a call that names none requires, and why",
+    )
+    use_gpu_type = gpu_type_actions.add_parser(
+        "use", parents=[on_platform], help="save the GPU type calls require, for this Platform"
+    )
+    use_gpu_type.add_argument("gpu_type", metavar="TYPE", help="a GPU type name, such as h200")
+    gpu_type_actions.add_parser(
+        "forget",
+        parents=[on_platform],
+        help="forget the saved GPU type: calls ask for untyped GPUs again",
     )
     execution = commands.add_parser(
         "execution", help="read a detached execution's status or log by its ID"
@@ -821,6 +857,175 @@ def _current_partition(client, platform: str, saved: str | None, as_json: bool) 
     return 0
 
 
+def _gpu_types(args) -> int:
+    """
+    `nest gpu-types`: the GPU type a call that names none in `@nest.remote` requires,
+    saved per HPC Platform (see [`gpu_type_selection`]).
+
+    The Platform is `--platform`, else the one the SDK's Controller reports in
+    `GetCapabilities`, so a type saved for one Platform never applies on another.
+    `list` reports whether that Controller enforces GPU types (`gpu_type/v1`); the
+    types themselves come from its operator's inventory, which no Controller
+    publishes yet, so it lists none.
+    """
+    from . import gpu_type_selection as gpu_types
+    from . import partition_selection as partitions
+    from .client import _channel, _controller_error
+    from .gpu_types import PROTOCOL_CAPABILITY, parse_gpu_type
+
+    client = load_client_config()
+    name = None
+    if args.action == "use":
+        try:
+            name = parse_gpu_type(args.gpu_type.strip())
+        except ValueError as exc:
+            print(f"nest: {exc}", file=sys.stderr)
+            return 2
+    platform = args.platform.strip().lower() if args.platform else None
+    if platform is not None and not _PLATFORM_SLUG.fullmatch(platform):
+        print(
+            "nest: --platform must be a Platform slug, such as nano4 (see `nest platforms list`)",
+            file=sys.stderr,
+        )
+        return 2
+    token = user_id = None
+    if client.auth_url is not None:
+        from .login import ensure_session
+
+        session = ensure_session(load_cli_auth_config(url=client.auth_url))
+        token, user_id = session.access_token, session.user_id
+    enforced: bool | None = None  # Unknown when the Controller was not asked.
+    if platform is None or args.action in ("list", "use"):
+        try:
+            with _channel(client) as channel:
+                served, features = partitions.controller_capabilities(
+                    channel, _cli_metadata(client, token)
+                )
+        except grpc.RpcError as exc:
+            error = _controller_error(
+                exc,
+                client.address,
+                partitions.LIST_TIMEOUT,
+                auth_url=client.auth_url,
+                hosted=client.profile == "hosted",
+                tls=client.tls,
+                submits=False,  # asking capabilities submits nothing
+            )
+            if platform is None or args.action == "list":
+                print(f"nest: {error or exc}", file=sys.stderr)
+                return 3 if isinstance(error, ConnectionError) else 1
+            served, features = "", frozenset()
+        if platform is None and not served:
+            print(
+                f"nest: the Controller at {client.address} does not say which HPC Platform "
+                "it runs calls on (it predates Platform-scoped choices, or has no Execution "
+                "Registry). Name the Platform with --platform.",
+                file=sys.stderr,
+            )
+            return 1
+        if served and platform in (None, served):
+            enforced = PROTOCOL_CAPABILITY in features
+        elif args.action == "list":
+            print(
+                f"nest: the Controller at {client.address} runs calls on "
+                f"{served or 'an unnamed Platform'}, not {platform}; point "
+                "NEST_CONTROLLER_ADDRESS at a Controller of that Platform to list its GPU "
+                "types.",
+                file=sys.stderr,
+            )
+            return 1
+        platform = platform or served
+    assert platform is not None
+    store = gpu_types.store_for(client)
+    key = partitions.partition_key(client, user_id, platform)
+    saved = store.get(key) if store is not None else None
+    if args.action == "list":
+        return _print_gpu_types(client, platform, bool(enforced), saved, args.json)
+    if args.action == "current":
+        return _current_gpu_type(client, platform, saved, args.json)
+    if store is None:
+        return 2
+    if args.action == "forget":
+        removed = store.remove(key)
+        print(
+            f"Forgot the saved GPU type for {platform}; calls there ask for untyped GPUs."
+            if removed
+            else f"No GPU type was saved for {platform}."
+        )
+        return 0
+    assert name is not None
+    store.set(key, name)
+    print(
+        f"Calls on {platform} now require GPU type {name} unless @nest.remote(gpu_type=...) "
+        "or NEST_GPU_TYPE names another."
+    )
+    if enforced is False:
+        print(
+            f"nest: the Controller at {client.address} does not enforce GPU types yet (its "
+            f"GetCapabilities does not list {PROTOCOL_CAPABILITY}), so calls are refused "
+            "before anything is sent (never run on another GPU type) until it does; `nest "
+            "gpu-types forget` goes back to untyped GPUs.",
+            file=sys.stderr,
+        )
+    elif enforced is None:
+        print(
+            f"nest: {name!r} was not checked against {platform}'s GPU types; the Controller "
+            "checks it on every call.",
+            file=sys.stderr,
+        )
+    if client.gpu_type is not None:
+        print(
+            f"nest: NEST_GPU_TYPE is set to {client.gpu_type}, so calls require that type "
+            "until you unset it.",
+            file=sys.stderr,
+        )
+    return 0
+
+
+def _print_gpu_types(client, platform: str, enforced: bool, saved: str | None, as_json: bool):
+    if as_json:
+        payload = {
+            "platform": platform,
+            "enforced": enforced,
+            "saved_gpu_type": saved,
+            "env_gpu_type": client.gpu_type,
+            "gpu_types": [],
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+    if not enforced:
+        print(
+            f"{platform}: the Controller at {client.address} does not enforce GPU types yet, "
+            "so it offers none; calls with a GPU type are refused there and calls without "
+            "one ask for untyped GPUs."
+        )
+    else:
+        print(
+            f"{platform}: the Controller enforces GPU types against its operator's "
+            "inventory, but this version of nest cannot list them; ask the operator."
+        )
+    for label, value in (("saved", saved), ("NEST_GPU_TYPE", client.gpu_type)):
+        if value is not None:
+            print(f"  {label}: {value}")
+    return 0
+
+
+def _current_gpu_type(client, platform: str, saved: str | None, as_json: bool) -> int:
+    if client.gpu_type is not None:
+        gpu_type, source = client.gpu_type, "NEST_GPU_TYPE"
+    elif saved is not None:
+        gpu_type, source = saved, "saved"
+    else:
+        gpu_type, source = None, "untyped"
+    if as_json:
+        print(json.dumps({"platform": platform, "gpu_type": gpu_type, "source": source}))
+    elif gpu_type is None:
+        print(f"{platform}: untyped GPUs (nothing saved)")
+    else:
+        print(f"{platform}: {gpu_type} ({source})")
+    return 0
+
+
 EXIT_NOT_SUCCEEDED = 4
 """`nest execution` exit status: the execution ended without succeeding."""
 
@@ -945,8 +1150,10 @@ def main(argv: list[str] | None = None) -> int:
             # Refused, not found, not signed in, or a Controller error: never a pass.
             print(f"nest: {exc}", file=sys.stderr)
             return 1
-    if args.command in ("projects", "project", "partitions", "partition"):
+    if args.command in ("projects", "project", "partitions", "partition", "gpu-types", "gpu-type"):
         try:
+            if args.command.startswith("gpu-type"):
+                return _gpu_types(args)
             return _projects(args) if args.command.startswith("project") else _partitions(args)
         except ConfigError as exc:
             print(f"nest: {exc}", file=sys.stderr)

@@ -364,13 +364,19 @@ RESERVED_FEATURES = {
         "partition='auto'",
         "a Nest Controller that places calls on a partition itself (no release yet)",
     ),
+    "gpu_type/v1": (
+        "gpu_type=",
+        "a Nest Controller that enforces GPU types against a verified inventory (no release yet)",
+    ),
 }
 """
 Request features the SDK knows but no Controller honors yet, so no Controller lists
 them: `partition_auto` is `partition="auto"` (from `@nest.remote`, `NEST_PARTITION` or
-`nest partitions use auto`). The SDK refuses such a call before anything is sent; an
-older Controller would treat `auto` as a partition name and refuse it, never run it
-on its default partition.
+`nest partitions use auto`), and `gpu_type/v1` (`gpu_types.PROTOCOL_CAPABILITY`) is an
+explicit GPU type (from `@nest.remote`, `NEST_GPU_TYPE` or `nest gpu-types use`). The
+SDK refuses such a call before anything is sent; an older Controller would treat
+`auto` as a partition name and refuse it, and would ignore a GPU type and run the
+call on any GPU, so neither is ever sent to it.
 """
 
 

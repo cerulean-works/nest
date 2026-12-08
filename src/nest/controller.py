@@ -3,7 +3,7 @@ import re
 import signal
 import time
 from concurrent import futures
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from functools import wraps
 from typing import NoReturn
 from uuid import UUID
@@ -64,6 +64,7 @@ from .backends.slurm import (
     environment_id,
     new_execution_id,
     parse_exit_code,
+    worker_allocation,
     worker_shape,
 )
 from .config import (
@@ -116,6 +117,7 @@ from .errors import (
     SubmissionUnknownError,
 )
 from .executor import execute
+from .gpu_types import GpuTypeError, resolve_gpu_type
 from .mail import start_email_service
 from .outcome import WORKER_PROTOCOL, InvalidOutcomeError
 from .proto import execution_pb2, execution_pb2_grpc
@@ -1184,8 +1186,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         or `UNLIMITED`), a memory size that is not a bounded, positive Slurm size
         (`invalid_memory`), a partition that is not one Slurm partition name
         (`invalid_partition`) and a job name that is not 1-64 letters, digits, `.`,
-        `_` or `-` after the `nest-` prefix (`invalid_job_name`), before anything is
-        authorized or recorded.
+        `_` or `-` after the `nest-` prefix (`invalid_job_name`), and any explicit
+        GPU type (see `_refuse_gpu_type`), before anything is authorized or
+        recorded.
         """
         if request.memory:
             try:
@@ -1223,6 +1226,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     grpc.StatusCode.INVALID_ARGUMENT,
                     _status_details(f"{exc}; nothing was submitted [invalid_job_name]"),
                 )
+        if request.gpu_type:
+            ExecutionService._refuse_gpu_type(request, context)
         if request.HasField("environment"):
             env = request.environment
 
@@ -1265,6 +1270,41 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 verified.size,
                 len(request.source.archive),
             )
+
+    @staticmethod
+    def _refuse_gpu_type(request, context) -> None:
+        """
+        Refuses an explicit GPU type (`ExecuteRequest.gpu_type`) before anything is
+        authorized or recorded: `invalid_gpu_type` (`INVALID_ARGUMENT`) for a value
+        that is not a GPU type name, else `gpu_type_unsupported`
+        (`FAILED_PRECONDITION`). This Controller has no operator GPU capability
+        inventory to validate a type against and lower it to a typed GRES or an
+        enforced `--constraint` (see [`gpu_types.resolve_gpu_type`]), so it never
+        lists `gpu_type/v1` and fails closed rather than run the call on untyped
+        GPUs. A Platform-wide refusal, so it reveals nothing about grants.
+        """
+        try:
+            resolve_gpu_type(
+                request.gpu_type,
+                gpus_per_node=worker_allocation(request.gpu, request.cpu)[0],
+                partition=request.partition or "default",
+                inventory=None,
+                entitlement=None,
+                now=datetime.now(UTC),
+            )
+        except GpuTypeError as exc:
+            kind = "invalid_gpu_type" if exc.code == "invalid" else "gpu_type_unsupported"
+            code = (
+                grpc.StatusCode.INVALID_ARGUMENT
+                if exc.code == "invalid"
+                else grpc.StatusCode.FAILED_PRECONDITION
+            )
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, kind),))
+            reason = str(exc).rstrip(".")
+            context.abort(code, _status_details(f"{reason}; nothing was submitted [{kind}]"))
+            raise AssertionError("context.abort raises") from None
+        # Unreachable without an inventory; refuse rather than drop the type.
+        raise AssertionError("an explicit GPU type resolved without an inventory")
 
     def _check_shape(self, request, context, mode: str) -> None:
         """

@@ -58,6 +58,13 @@ without the registry, where no call can select a partition); the SDK keys a save
 partition choice by it. A new optional request field adds its own feature name.
 `partition_auto` (`partition: "auto"`, automatic placement) is reserved: no
 Controller lists it yet, so the SDK refuses such a call before sending it.
+`gpu_type/v1` (`gpu_type`, field 10) is listed only by a Controller that enforces
+GPU types against its operator's verified capability inventory. None does yet:
+`Execute`, `ExecuteDistributed`, `SubmitExecution` and `SubmitDistributed` refuse
+a `gpu_type` before anything is authorized or recorded, with `INVALID_ARGUMENT`
+(`invalid_gpu_type`) for a malformed name and otherwise `FAILED_PRECONDITION`
+(`gpu_type_unsupported`), and never run the call on untyped GPUs. See
+[Explicit GPU types](../gpu-types).
 
 `ListPartitions` answers `nest partitions list`: the Platform's default partition,
 then those the operator lists in `<prefix>PARTITIONS` in order, each with its
