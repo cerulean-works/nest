@@ -273,7 +273,16 @@ LEGACY_PROVIDER_ID = "default"
 """Platform Profile created from the `NEST_SLURM_*` settings."""
 LEGACY_PLATFORM_ID = LEGACY_PROVIDER_ID
 
-SHAPE_FIELDS = ("CPUS_PER_NODE", "MEMORY_PER_GPU", "DISTRIBUTED_CPUS", "MAX_GPUS", "MAX_NODES")
+SHAPE_FIELDS = (
+    "CPUS_PER_NODE",
+    "MEMORY_PER_GPU",
+    "DISTRIBUTED_CPUS",
+    "MAX_GPUS",
+    "MAX_NODES",
+    "ENV_BUILD_GPUS",
+    "ENV_BUILD_CPUS",
+    "ENV_BUILD_PARTITION",
+)
 """Suffixes of a Platform's optional site values for job shapes; see `PlatformProfile`."""
 
 PLATFORM_FIELDS = (
@@ -642,6 +651,10 @@ class LoginNode:
 
 DEFAULT_DISTRIBUTED_CPUS = 1
 """CPUs per rank of a distributed call when the Platform sets no `DISTRIBUTED_CPUS`."""
+DEFAULT_ENV_BUILD_GPUS = 0
+"""GPUs per node of an environment build when the Platform sets no `ENV_BUILD_GPUS`."""
+DEFAULT_ENV_BUILD_CPUS = 4
+"""CPUs per task of an environment build when the Platform sets no `ENV_BUILD_CPUS`."""
 
 
 @dataclass(frozen=True)
@@ -677,6 +690,16 @@ class JobShapePolicy:
             [`interconnect`].
         interconnect_preflight_timeout (`int`): `<prefix>INTERCONNECT_PREFLIGHT_TIMEOUT`:
             seconds the per-node checks may take together (1 to 600, default 60).
+        env_build_gpus (`int`): `<prefix>ENV_BUILD_GPUS`: GPUs per node of an
+            environment build job (`uv sync`, which needs no GPU). Defaults to `0`,
+            which passes no GPU flag; set `1` on a site whose partition refuses a job
+            without a GPU.
+        env_build_cpus (`int`): `<prefix>ENV_BUILD_CPUS`: CPUs per task of an
+            environment build job, always passed as `--cpus-per-task`. Defaults to 4,
+            or `cpus_per_node` when that is smaller.
+        env_build_partition (`str | None`): `<prefix>ENV_BUILD_PARTITION`: partition
+            for environment build jobs, such as a CPU partition the call's account may
+            use. Unset submits the build to the call's own partition.
     """
 
     cpus_per_node: int | None = None
@@ -686,6 +709,13 @@ class JobShapePolicy:
     max_nodes: int | None = None
     interconnect_preflight: str = interconnect.DEFAULT_MODE
     interconnect_preflight_timeout: int = interconnect.DEFAULT_TIMEOUT
+    env_build_gpus: int = DEFAULT_ENV_BUILD_GPUS
+    env_build_cpus: int = DEFAULT_ENV_BUILD_CPUS
+    env_build_partition: str | None = None
+
+    def __post_init__(self):
+        if self.env_build_gpus < 0 or self.env_build_cpus < 1:
+            raise ValueError("Environment build needs no negative GPUs and at least one CPU")
 
     def summary(self) -> dict[str, int | str | None]:
         return {
@@ -696,6 +726,9 @@ class JobShapePolicy:
             "max_nodes": self.max_nodes,
             "interconnect_preflight": self.interconnect_preflight,
             "interconnect_preflight_timeout": self.interconnect_preflight_timeout,
+            "env_build_gpus": self.env_build_gpus,
+            "env_build_cpus": self.env_build_cpus,
+            "env_build_partition": self.env_build_partition,
         }
 
 
@@ -2117,14 +2150,34 @@ def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
                 f"{interconnect.MAX_TIMEOUT} seconds, got {preflight_timeout}"
             )
             preflight_timeout = interconnect.DEFAULT_TIMEOUT
+    max_gpus = optional("MAX_GPUS")
+    build_gpus = _bounded(reader, prefix + "ENV_BUILD_GPUS", DEFAULT_ENV_BUILD_GPUS, minimum=0)
+    if max_gpus is not None and build_gpus > max_gpus:
+        reader.fail(f"{prefix}ENV_BUILD_GPUS ({build_gpus}) exceeds {prefix}MAX_GPUS ({max_gpus})")
+        build_gpus = DEFAULT_ENV_BUILD_GPUS
+    # The default fits a smaller node; only an explicit value can exceed CPUS_PER_NODE.
+    default_build_cpus = min(DEFAULT_ENV_BUILD_CPUS, cpus_per_node or DEFAULT_ENV_BUILD_CPUS)
+    build_cpus = _bounded(reader, prefix + "ENV_BUILD_CPUS", default_build_cpus)
+    if cpus_per_node is not None and build_cpus > cpus_per_node:
+        reader.fail(
+            f"{prefix}ENV_BUILD_CPUS ({build_cpus}) exceeds {prefix}CPUS_PER_NODE ({cpus_per_node})"
+        )
+        build_cpus = default_build_cpus
+    build_partition = reader.get(prefix + "ENV_BUILD_PARTITION")
+    if build_partition is not None and not _SLURM_NAME.fullmatch(build_partition):
+        reader.fail(f"{prefix}ENV_BUILD_PARTITION has unsupported characters: {build_partition!r}")
+        build_partition = None
     return JobShapePolicy(
         cpus_per_node=cpus_per_node,
         memory_per_gpu_mb=memory_mb,
         distributed_cpus=distributed,
-        max_gpus=optional("MAX_GPUS"),
+        max_gpus=max_gpus,
         max_nodes=optional("MAX_NODES"),
         interconnect_preflight=preflight,
         interconnect_preflight_timeout=preflight_timeout,
+        env_build_gpus=build_gpus,
+        env_build_cpus=build_cpus,
+        env_build_partition=build_partition,
     )
 
 

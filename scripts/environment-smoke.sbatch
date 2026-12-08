@@ -3,11 +3,14 @@
 #SBATCH --account=ACD115198
 #SBATCH --partition=h200_256gpu
 #SBATCH --nodes=1
-#SBATCH --gpus-per-node=1
-#SBATCH --cpus-per-task=12
+#SBATCH --cpus-per-task=4
 #SBATCH --mem=2G
 #SBATCH --time=00:10:00
 #SBATCH --output=env-%j.out
+#
+# No GPU directive: `uv sync` needs none. The Controller passes the Platform's
+# NEST_*_ENV_BUILD_CPUS as --cpus-per-task, and --gpus-per-node and --partition
+# only when the operator sets ENV_BUILD_GPUS or ENV_BUILD_PARTITION.
 
 set -euo pipefail
 

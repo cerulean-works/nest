@@ -287,10 +287,14 @@ Limits count what Slurm is asked to allocate, not only the counts in the RPC.
   CPUs and `N` nodes. The per-request and per-Project limits count those totals.
   See [Run distributed functions on several nodes](multinode).
 - **`Execute` with an environment.** A cache miss runs the build job
-  (`scripts/environment-smoke.sbatch`: one node, 1 GPU, 12 CPUs, 10 minutes)
-  before the worker, within the same attempt. Since admission cannot know in
-  advance whether the cache is warm, it reserves the larger of the two
-  allocations: at least 1 GPU, 12 CPUs and 10 minutes.
+  (`scripts/environment-smoke.sbatch`: one node, 10 minutes, and the Platform's
+  [build allocation](configuration#environment-build): by default no GPU and
+  4 CPUs) before the worker, within the same attempt. Since admission cannot know
+  in advance whether the cache is warm, it reserves the larger of the two
+  allocations, GPUs and CPUs each: by default the worker's GPUs (at least 1),
+  at least 4 CPUs and at least 10 minutes. A Platform that sets
+  `ENV_BUILD_GPUS` or `ENV_BUILD_CPUS` is reserved those values instead, so the
+  reservation always matches what the build job asks Slurm for.
 - **Walltime of a call.** `@nest.remote(time=...)` (`ExecuteRequest.time`) is the
   worker job's `--time`, reserved with the attempt; without it, the Platform's
   `NEST_SLURM_TIME`. With an environment, the larger of that and the build's 10
@@ -311,12 +315,13 @@ Limits count what Slurm is asked to allocate, not only the counts in the RPC.
   only the bound of the operator's own default. Its default is one day. Set it to
   the longest function call you will allow (for example `01:00:00` for a
   35-minute evaluation) before deploying a Controller that accepts `time`.
-- **Account.** The environment build is charged to the same Slurm account and partition that admission authorized and recorded for the attempt, never to the Platform Profile's default account.
+- **Account.** The environment build is charged to the same Slurm account and partition that admission authorized and recorded for the attempt, never to the Platform Profile's default account. The one exception is a partition the operator names in the Platform's `ENV_BUILD_PARTITION`: the build then runs there, still under the attempt's account.
 - **`SubmitJob`.** See [Batch scripts](#batch-scripts).
 
 The per-request bounds (`*_PER_REQUEST`, `WALLTIME`) apply to these effective
 values too, so a request that asks for nothing can still exceed a per-request
-CPU bound below 12 when it needs an environment build.
+CPU bound below the build's CPUs (4 by default) when it needs an environment
+build.
 
 ### Batch scripts
 

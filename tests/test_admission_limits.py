@@ -39,8 +39,6 @@ from nest.admission import (
 )
 from nest.authz import AdminService, Principal
 from nest.backends.slurm import (
-    ENVIRONMENT_BUILD_CPUS,
-    ENVIRONMENT_BUILD_GPUS,
     ENVIRONMENT_BUILD_TIME,
     WORKER_DEFAULT_CPUS,
     WORKER_DEFAULT_GPUS,
@@ -48,6 +46,7 @@ from nest.backends.slurm import (
     SlurmConfig,
 )
 from nest.config import (
+    DEFAULT_ENV_BUILD_CPUS,
     AdmissionLimits,
     ConfigError,
     JobShapePolicy,
@@ -943,18 +942,37 @@ class EffectiveAllocationTests(_LimitsBase):
         admission = self.limited_admission(limits=AdmissionLimits(active_per_user=10))
         self.admit_directly(admission, environment_digest="sha256:" + "a" * 64)
         reservation = self.reservation_of_latest()
+        # The build holds no GPU by default, so the GPU is the worker's default one.
         self.assertEqual(
             (reservation["gpu"], reservation["cpu"], reservation["walltime_seconds"]),
             (
-                ENVIRONMENT_BUILD_GPUS,
-                ENVIRONMENT_BUILD_CPUS,
+                WORKER_DEFAULT_GPUS,
+                DEFAULT_ENV_BUILD_CPUS,
                 slurm_time_seconds(ENVIRONMENT_BUILD_TIME),
             ),
         )
         # A request beyond the build's allocation is reserved as asked.
         self.admit_directly(admission, environment_digest="sha256:" + "b" * 64, gpu=2, cpu=1)
         reservation = self.reservation_of_latest()
-        self.assertEqual((reservation["gpu"], reservation["cpu"]), (2, ENVIRONMENT_BUILD_CPUS))
+        self.assertEqual((reservation["gpu"], reservation["cpu"]), (2, DEFAULT_ENV_BUILD_CPUS))
+        self.admit_directly(admission, environment_digest="sha256:" + "c" * 64, gpu=1, cpu=8)
+        reservation = self.reservation_of_latest()
+        self.assertEqual((reservation["gpu"], reservation["cpu"]), (1, 8))
+
+    def test_environment_reserves_the_platforms_build_allocation(self):
+        self.profile = dataclasses.replace(
+            self.profile, shape=JobShapePolicy(env_build_gpus=2, env_build_cpus=16)
+        )
+        admission = self.limited_admission(limits=AdmissionLimits(active_per_user=10))
+        self.admit_directly(admission, environment_digest="sha256:" + "a" * 64)
+        reservation = self.reservation_of_latest()
+        self.assertEqual((reservation["gpu"], reservation["cpu"]), (2, 16))
+        # Without an environment no build runs, so only the worker is reserved.
+        self.admit_directly(admission)
+        reservation = self.reservation_of_latest()
+        self.assertEqual(
+            (reservation["gpu"], reservation["cpu"]), (WORKER_DEFAULT_GPUS, WORKER_DEFAULT_CPUS)
+        )
 
     def test_script_defaults_match_the_reserved_constants(self):
         scripts = Path(__file__).resolve().parents[1] / "scripts"
@@ -971,8 +989,9 @@ class EffectiveAllocationTests(_LimitsBase):
         self.assertEqual(int(worker["gpus-per-node"]), WORKER_DEFAULT_GPUS)
         self.assertEqual(int(worker["cpus-per-task"]), WORKER_DEFAULT_CPUS)
         build = directives("environment-smoke.sbatch")
-        self.assertEqual(int(build["gpus-per-node"]), ENVIRONMENT_BUILD_GPUS)
-        self.assertEqual(int(build["cpus-per-task"]), ENVIRONMENT_BUILD_CPUS)
+        # No GPU directive at all: Nest never passes --gpus-per-node=0 to clear one.
+        self.assertFalse({"gpus-per-node", "gpus", "gres", "gpus-per-task"} & build.keys())
+        self.assertEqual(int(build["cpus-per-task"]), DEFAULT_ENV_BUILD_CPUS)
         self.assertEqual(build["time"], ENVIRONMENT_BUILD_TIME)
         self.assertEqual(build["nodes"], "1")
         for script in (worker, build):
@@ -1300,9 +1319,7 @@ class EnvironmentBuildLifecycleTests(_LimitsBase):
     def assert_held_unknown(self, build_job_id):
         [held] = self.held()
         self.assertEqual(held["status"], "unknown")
-        self.assertEqual(
-            (held["gpu"], held["cpu"]), (ENVIRONMENT_BUILD_GPUS, ENVIRONMENT_BUILD_CPUS)
-        )
+        self.assertEqual((held["gpu"], held["cpu"]), (WORKER_DEFAULT_GPUS, DEFAULT_ENV_BUILD_CPUS))
         [attempt] = self.attempts()
         self.assertEqual(attempt["error_kind"], "environment_build_unknown")
         self.assertIsNone(attempt["slurm_job_id"])
@@ -1492,8 +1509,27 @@ class BuildAccountTests(_LimitsBase):
         self.assertIn("--account=proj", build["flags"])
         self.assertIn("--partition=dev", build["flags"])
         self.assertNotIn("--account=legacy-acct", build["flags"])
+        # By default the build asks for no GPU and the Platform's modest CPU count.
+        self.assertIn(f"--cpus-per-task={DEFAULT_ENV_BUILD_CPUS}", build["flags"])
+        self.assertFalse([flag for flag in build["flags"] if flag.startswith("--gpus")])
         [attempt] = self.attempts()
         self.assertEqual(attempt["slurm_account"], "proj")
+
+    def test_platform_build_allocation_and_partition_are_submitted(self):
+        # A site whose GPU partition needs a GPU per job keeps one; another sends
+        # builds to a CPU partition. The authorized account is never replaced.
+        shape = JobShapePolicy(env_build_gpus=1, env_build_cpus=12, env_build_partition="cpu")
+        self.profile = dataclasses.replace(self.profile, shape=shape)
+        self.backend = SlurmBackend(dataclasses.replace(self.backend.config, shape=shape))
+        self.stub = self.serve(
+            self.limited_admission(limits=AdmissionLimits(active_per_user=10)), self.backend
+        )
+        self.execute_with_environment()
+        [build] = self.sbatch_calls()
+        for flag in ("--account=proj", "--partition=cpu", "--gpus-per-node=1"):
+            self.assertIn(flag, build["flags"])
+        self.assertIn("--cpus-per-task=12", build["flags"])
+        self.assertNotIn("--partition=dev", build["flags"])
 
     def test_unlinked_account_refuses_before_any_build(self):
         self.accounts.unlink_project(self.project, self.platform_id, "proj", **OPS)
