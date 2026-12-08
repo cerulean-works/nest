@@ -682,6 +682,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 )
                 context.abort(grpc.StatusCode.ALREADY_EXISTS, str(exc))
                 raise AssertionError("context.abort raises") from None
+            self._acknowledge_admission(context, admission_service, admission)
             with admission_service.waiting(admission):
                 return self._run_registry_execution(
                     request, context, admission_service, admission, slot
@@ -894,6 +895,33 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             admission_service.failed(admission, exc, submitted=submitted)
             context.abort(grpc.StatusCode.INTERNAL, _status_details(str(exc)))
         raise AssertionError("context.abort raises")
+
+    def _acknowledge_admission(self, context, admission_service, admission) -> None:
+        """
+        Sends an admitted blocking call's execution ID in the initial metadata,
+        before the wait, so the client can follow it with `nest execution
+        status|logs` even if its own deadline passes first. The trailing metadata
+        repeats it; a client that predates this ignores the header.
+
+        A client that went away during admission cannot receive it: the attempt
+        is then settled as a known failure before any side effect (its
+        reservation released), never left `submitting` for recovery.
+        """
+        step = "the execution ID was sent"
+        self._abandon_if_gone(context, admission_service, admission, step)
+        try:
+            context.send_initial_metadata(((EXECUTION_ID_METADATA, admission.execution_id),))
+        except grpc.RpcError:
+            # The client went away between the check and the send.
+            error = ClientGoneError(
+                f"The call was cancelled or its deadline passed before {step}; "
+                "nothing was submitted"
+            )
+            logger.warning(
+                "Execution abandoned before %s execution_id=%s", step, admission.execution_id
+            )
+            admission_service.failed(admission, error, submitted=False)
+            _abort_infrastructure(context, error, execution_id=admission.execution_id)
 
     def _abandon_if_gone(self, context, admission_service, admission, step: str) -> None:
         """

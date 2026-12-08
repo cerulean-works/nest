@@ -1,3 +1,4 @@
+import re
 import sys
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -20,6 +21,7 @@ from .config import (
 from .errors import (
     AUTHORIZATION_METADATA,
     ERROR_KIND_METADATA,
+    EXECUTION_ID_METADATA,
     INFRASTRUCTURE_ERRORS,
     JOB_ID_METADATA,
     PENDING_REASON_METADATA,
@@ -40,6 +42,64 @@ if TYPE_CHECKING:
     from .login import NestSession
 
 logger = get_logger(__name__)
+
+_EXECUTION_ID = re.compile(r"[0-9a-f]{32}")
+_EXECUTION_ID_ATTRIBUTE = "execution_id"
+_last_execution_id: ContextVar[str | None] = ContextVar("nest_last_execution_id", default=None)
+
+
+def last_execution_id() -> str | None:
+    """
+    The execution ID of the latest blocking remote call made in this thread (or
+    asyncio task), once the Controller reported it.
+
+    `.remote()` returns only the function's value, so this is where its execution
+    ID is found after a successful call. Pass the ID to `nest execution status`
+    and `nest execution logs`. Each call clears it first, so it is never the ID
+    of an earlier call. Failed calls carry the ID as the exception's
+    `execution_id` attribute.
+
+    Returns:
+        `str | None`: The 32-character execution ID, or `None` when the latest
+            call has none: the Controller refused it before admission, uses the
+            legacy (`NEST_EXECUTION_REGISTRY=legacy`) path, or predates
+            execution IDs, or its deadline passed before an older Controller
+            could report it.
+
+    Example:
+
+    ```python
+    >>> from nest.client import last_execution_id
+    >>> result = compute.remote(21)  # doctest: +SKIP
+    >>> last_execution_id()  # doctest: +SKIP
+    '4795d3a88c544e069e0be05db9626b03'
+    ```
+    """
+    return _last_execution_id.get()
+
+
+def _execution_id_from(metadata: Any) -> str | None:
+    """The `nest-execution-id` value of gRPC metadata, if it is a valid ID."""
+    for key, value in metadata or ():
+        if key == EXECUTION_ID_METADATA and isinstance(value, str):
+            return value if _EXECUTION_ID.fullmatch(value) else None
+    return None
+
+
+def _attach_execution_id(error: BaseException, execution_id: str | None) -> None:
+    """
+    Records a known execution ID on an exception raised by a blocking call: as its
+    `execution_id` attribute and as a note shown with its traceback.
+    """
+    if execution_id is None:
+        return
+    # Set on the instance: builtin and gRPC exceptions (ConnectionError,
+    # grpc.RpcError) have no such field, so callers read it with getattr.
+    setattr(error, _EXECUTION_ID_ATTRIBUTE, execution_id)
+    error.add_note(
+        f"Nest execution ID: {execution_id}. Check it with `nest execution status "
+        f"{execution_id}` and read its log with `nest execution logs {execution_id}`."
+    )
 
 
 def channel_options(config: ClientConfig) -> list[tuple[str, int]]:
@@ -504,6 +564,8 @@ def execute_remote(
         `grpc.RpcError`: If another RPC error occurs.
         [`errors.RemoteExecutionError`]: If the result contains a remote error record.
     """
+    # First, so a call that fails in any step never leaves an earlier call's ID.
+    _last_execution_id.set(None)
     request = build_request(func, resources, project, args, kwargs)
     payload = request.payload
     distributed = request.nodes > 0
@@ -526,6 +588,17 @@ def execute_remote(
 
     session = _session(config, interactive=False)
     choice: ProjectChoice | None = None
+    execution_id: str | None = None
+
+    def learn(metadata: Any) -> None:
+        """Logs the call's execution ID once, the first time the Controller sends it."""
+        nonlocal execution_id
+        if execution_id is not None:
+            return
+        execution_id = _execution_id_from(metadata)
+        if execution_id is not None:
+            _last_execution_id.set(execution_id)
+            logger.info("Execution accepted execution_id=%s", execution_id)
 
     def attempt(stub, session) -> execution_pb2.ExecuteResponse:
         nonlocal choice
@@ -541,8 +614,30 @@ def execute_remote(
         features.require(stub, needed, metadata=metadata)
         # A distributed call goes only through ExecuteDistributed: a Controller
         # that predates it answers UNIMPLEMENTED, where Execute would drop `nodes`.
-        send = stub.ExecuteDistributed if distributed else stub.Execute
-        return send(request, timeout=timeout, metadata=metadata)
+        rpc = "ExecuteDistributed" if distributed else "Execute"
+        # Invoked as unary-stream, which is the same on the wire for a unary RPC:
+        # grpc's unary-unary client receives the initial metadata only together
+        # with the reply, and the execution ID must reach the caller before that.
+        send = channel.unary_stream(
+            f"/nest.ExecutionService/{rpc}",
+            request_serializer=execution_pb2.ExecuteRequest.SerializeToString,
+            response_deserializer=execution_pb2.ExecuteResponse.FromString,
+        )
+        call = send(request, timeout=timeout, metadata=metadata)
+        # A Controller with the Execution Registry sends the execution ID in its
+        # initial metadata once it admitted the call, before it waits for the job,
+        # and again in its trailing metadata; an older one only in the trailing
+        # metadata, or not at all. initial_metadata() returns as soon as headers
+        # arrive, or when the call ends without any.
+        learn(call.initial_metadata())
+        # Raises the call (a grpc.RpcError) when it ends with an error status.
+        responses = list(call)
+        learn(call.trailing_metadata())
+        if len(responses) != 1:
+            error = RuntimeError(f"Nest Controller at {address} answered {rpc} without one reply")
+            _attach_execution_id(error, execution_id)
+            raise error
+        return responses[0]
 
     needed = required_features(request)
     features = ControllerFeatures(address)
@@ -567,6 +662,7 @@ def execute_remote(
     except grpc.RpcError as exc:
         # Errors raised by stub calls are also `grpc.Call`s, which carry the status.
         status = cast(grpc.Call, exc).code()
+        learn(cast(grpc.Call, exc).trailing_metadata())
         logger.error("Controller RPC failed address=%s status=%s", address, status.name)
         if distributed and status == grpc.StatusCode.UNIMPLEMENTED:
             raise unsupported_features(
@@ -581,6 +677,7 @@ def execute_remote(
             tls=config.tls,
         )
         if error is None:
+            _attach_execution_id(exc, execution_id)
             raise
         if (
             isinstance(error, RemoteAccessDeniedError)
@@ -598,12 +695,17 @@ def execute_remote(
                     else "."
                 )
             )
+        _attach_execution_id(error, execution_id)
         raise error from exc
 
     logger.debug("Result received result_bytes=%s", len(response.result))
 
     # Deserialze result or raise a remote exception
-    return _decode_remote_result(response.result)
+    try:
+        return _decode_remote_result(response.result)
+    except RemoteExecutionError as exc:
+        _attach_execution_id(exc, execution_id)
+        raise
 
 
 def _decode_remote_result(data: bytes) -> Any:
