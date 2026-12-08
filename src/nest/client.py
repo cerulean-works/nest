@@ -147,6 +147,34 @@ def _channel(config: ClientConfig) -> grpc.Channel:
     return grpc.secure_channel(config.address, grpc.ssl_channel_credentials(roots), options=options)
 
 
+DEADLINE_RESET_SLACK = 0.1
+"""
+Seconds before the call's own deadline within which a stream reset still counts
+as that deadline (see [`client._reset_at_deadline`]). grpc writes the remaining
+time into `grpc-timeout` truncated to whole milliseconds, so the gateway's
+deadline can fall up to about a millisecond ahead of the client's.
+"""
+
+
+def _reset_at_deadline(call: grpc.Call) -> bool:
+    """
+    Whether `call` is an `INTERNAL` stream reset that arrived at its own deadline.
+
+    The public gateway (Envoy, `max_stream_duration.grpc_timeout_header_max`)
+    enforces the same deadline the client sent in `grpc-timeout`. When the Controller
+    has already sent its response headers, as `Execute` does once it admits a call,
+    Envoy cannot answer `DEADLINE_EXCEEDED` and resets the stream instead; grpc
+    reports that as `INTERNAL` "Stream removed (RST_STREAM ...)". Whichever of the
+    two deadlines fires first is the same expiry, so a reset with no time left is
+    reported as one. A call without a deadline, or with time left, is not.
+    """
+    if call.code() != grpc.StatusCode.INTERNAL:
+        return False
+    time_remaining = getattr(call, "time_remaining", None)
+    remaining = time_remaining() if callable(time_remaining) else None
+    return remaining is not None and remaining <= DEADLINE_RESET_SLACK
+
+
 def _controller_error(
     exc: grpc.RpcError,
     address: str,
@@ -207,7 +235,7 @@ def _controller_error(
             "Check NEST_PROJECT_ID and your role in that Project. Nothing was run."
         )
 
-    if status == grpc.StatusCode.DEADLINE_EXCEEDED:
+    if status == grpc.StatusCode.DEADLINE_EXCEEDED or _reset_at_deadline(call):
         return RpcTimeoutError(
             f"Nest Controller at {address} did not reply within {timeout:g} seconds. "
             "Any Slurm job it submitted was not cancelled. Set NEST_RPC_TIMEOUT to "

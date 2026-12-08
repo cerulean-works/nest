@@ -507,6 +507,17 @@ class FakeCall(grpc.RpcError):
         return self._metadata
 
 
+class DeadlineCall(FakeCall):
+    """A finished call that reports the time left before its deadline, as grpc's does."""
+
+    def __init__(self, code, details, remaining):
+        super().__init__(code, details)
+        self._remaining = remaining
+
+    def time_remaining(self):
+        return self._remaining
+
+
 class ClientClassificationTests(unittest.TestCase):
     def test_every_kind_round_trips(self):
         for kind, error_class in INFRASTRUCTURE_ERRORS.items():
@@ -554,6 +565,21 @@ class ClientClassificationTests(unittest.TestCase):
 
     def test_unclassified_errors_are_reraised(self):
         self.assertIsNone(_controller_error(FakeCall(grpc.StatusCode.INTERNAL), "addr", 900))
+
+    def test_a_stream_reset_at_the_deadline_is_an_rpc_timeout(self):
+        # The gateway enforces the same grpc-timeout; after response headers it can
+        # only reset the stream, which grpc reports as INTERNAL.
+        reset = "Stream removed (RST_STREAM with error code 0)"
+        error = _controller_error(DeadlineCall(grpc.StatusCode.INTERNAL, reset, 0.0), "addr", 5)
+        self.assertIsInstance(error, RpcTimeoutError)
+        self.assertIn("within 5 seconds", str(error))
+        # A reset with time left, or on a call without a deadline, is not a timeout.
+        for remaining in (30.0, None):
+            call = DeadlineCall(grpc.StatusCode.INTERNAL, reset, remaining)
+            self.assertIsNone(_controller_error(call, "addr", 900))
+        # Nor is any other status that arrives at the deadline.
+        call = DeadlineCall(grpc.StatusCode.UNKNOWN, "boom", 0.0)
+        self.assertIsNone(_controller_error(call, "addr", 900))
 
     def test_rpc_timeout_setting(self):
         def timeout(value):
