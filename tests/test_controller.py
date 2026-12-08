@@ -41,26 +41,43 @@ def running_controller(**settings):
 
 @contextmanager
 def controller_at_free_port(**settings):
-    """Starts `nest.controller` and yields its process, stub, and address."""
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
-    address = f"127.0.0.1:{port}"
-    env = controller_environment(NEST_CONTROLLER_BIND=address, **settings)
+    """Starts `nest.controller` and yields its process, stub, and address.
+
+    The free port is found by binding and closing a socket, so another test process can take it
+    before the controller binds. A controller that exits before it is ready gets a new port.
+    """
     with tempfile.TemporaryFile(mode="w+") as log:
-        process = subprocess.Popen(
-            [sys.executable, "-m", "nest.controller"],
-            env=env,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-        )
+        for attempt in range(3):
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                port = listener.getsockname()[1]
+            address = f"127.0.0.1:{port}"
+            env = controller_environment(NEST_CONTROLLER_BIND=address, **settings)
+            log.seek(0)
+            log.truncate()
+            process = subprocess.Popen(
+                [sys.executable, "-m", "nest.controller"],
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
+            channel = grpc.insecure_channel(address)
+            try:
+                grpc.channel_ready_future(channel).result(timeout=5)
+                break
+            except grpc.FutureTimeoutError:
+                channel.close()
+                exited = process.poll() is not None
+                if not exited:
+                    process.kill()
+                process.wait()
+                log.seek(0)
+                output = log.read()
+                if exited and "Address already in use" in output and attempt < 2:
+                    continue
+                raise AssertionError("Controller did not start:\n" + output)
         try:
-            with grpc.insecure_channel(address) as channel:
-                try:
-                    grpc.channel_ready_future(channel).result(timeout=5)
-                except grpc.FutureTimeoutError:
-                    log.seek(0)
-                    raise AssertionError("Controller did not start:\n" + log.read())
+            with channel:
                 yield process, execution_pb2_grpc.ExecutionServiceStub(channel), address
         finally:
             if process.poll() is None:
