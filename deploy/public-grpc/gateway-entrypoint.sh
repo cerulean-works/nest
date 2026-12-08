@@ -319,6 +319,10 @@ for port in "$listen" "$admin"; do
         fail "listener and admin ports must be 0 (tests only) to 65535, got '$port'"
     fi
 done
+# Canonical decimal, so 00 is 0 wherever the script compares it (admin_get) and 09901
+# stays 9901 (not octal, as $((...)) would read it).
+listen=$(echo "$listen" | sed 's/^0*\([0-9]\)/\1/')
+admin=$(echo "$admin" | sed 's/^0*\([0-9]\)/\1/')
 case "$certs" in
     /*) ;;
     *) fail "NEST_GRPC_CERT_DIR must be an absolute path" ;;

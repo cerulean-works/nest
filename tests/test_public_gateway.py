@@ -254,6 +254,16 @@ class GatewayConfigurationTests(unittest.TestCase):
         self.assertIn(f"--admin-address-path {self.out / 'run' / 'admin.address'}", started.stdout)
         self.assertNotIn("STALE-ADMIN-ADDRESS", started.stdout)
 
+    def test_port_values_are_canonical_decimal(self):
+        """Review of #190: 00 is port 0 for the watcher too (admin_get compares with 0),
+        and a leading zero never makes a port octal."""
+        text = self.rendered(NEST_GRPC_LISTEN_PORT="09443", NEST_GRPC_ADMIN_PORT="00")
+        self.assertIn("address: 0.0.0.0, port_value: 9443 }", text)
+        self.assertIn("address: 127.0.0.1, port_value: 0 }", text)
+        # The value rendered is the one admin_get compares with 0, so with 00 the
+        # watcher reads admin.address rather than dialing /dev/tcp/127.0.0.1/00.
+        self.assertNotRegex(text, r"port_value: 0\d")
+
     def test_upstream_must_resolve_only_inside_grpc_origin(self):
         """#109: Envoy is not started when the upstream name also resolves elsewhere."""
         origin = {"NEST_GRPC_ORIGIN_SUBNET": "10.253.250.0/28"}
