@@ -125,6 +125,15 @@ class WorkloadConfigTests(unittest.TestCase):
                 assert workload is not None
                 self.assertIs(workload.service_execution, expected)
 
+    def test_disabled_needs_no_audience(self):
+        """The Compose files forward `disabled` by default, and an operator rolls back
+        by setting it; neither may stop a Controller without the exchange."""
+        env = _env(NEST_WORKLOAD_OIDC_AUDIENCE="", NEST_SERVICE_EXECUTION="disabled")
+        self.assertIsNone(load_controller_config(env).workload)
+        misspelt = _env(NEST_WORKLOAD_OIDC_AUDIENCE="", NEST_SERVICE_EXECUTION="off")
+        with self.assertRaises(ConfigError):
+            load_controller_config(misspelt)
+
     def test_invalid_or_incomplete_settings_fail_at_start(self):
         cases = {
             "ttl too long": _env(NEST_WORKLOAD_TOKEN_TTL="7200"),
