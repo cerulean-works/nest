@@ -133,7 +133,7 @@ anything is submitted.
 ```python
 @nest.remote(gpu=1, job_name="train-resnet")  # squeue shows nest-train-resnet
 def train(config):
-    ...
+    return config
 ```
 
 `nest.remote.Resources(gpu=0, cpu=0, nodes=None, time=None, memory=None,
