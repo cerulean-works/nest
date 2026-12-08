@@ -544,36 +544,43 @@ def _connection_phase(details: str | None) -> tuple[str | None, bool]:
     What gRPC's transport details tell about where a connection failed: a short
     description (or `None` when they say nothing reliable), and whether gRPC
     reports that no connection was established, so the call was never sent.
+
+    Only gRPC's own pre-connection marker (`failed to connect to all addresses`)
+    counts as evidence that nothing was sent. The same TLS, reset or timeout
+    words also end calls on an open connection (such as a `keepalive watchdog
+    timeout` during a long call), so without the marker the call may have been
+    sent and the description stays neutral.
     """
     text = (details or "").lower()
-    never_connected = "failed to connect" in text
-    if any(word in text for word in ("ssl", "tls", "handshake", "certificate", "x509", "alpn")):
-        return "the TLS handshake failed", True
-    if any(
+    never_connected = "failed to connect to all addresses" in text
+    tls = any(word in text for word in ("ssl", "tls", "handshake", "certificate", "x509", "alpn"))
+    closed = any(
         word in text
         for word in ("socket closed", "connection reset", "end of tcp stream", "broken pipe")
-    ):
-        if never_connected:
+    )
+    timed_out = any(word in text for word in ("timed out", "timeout"))
+    not_opened = any(
+        word in text for word in ("connection refused", "dns", "resolve", "no route", "unreachable")
+    )
+    if never_connected:
+        if tls:
+            return "the TLS handshake failed", True
+        if closed:
             return (
                 "the server accepted the connection, then closed it before the call was sent",
                 True,
             )
-        return "the connection was closed while the call was in progress", False
-    if any(
-        word in text
-        for word in (
-            "connection refused",
-            "dns",
-            "resolve",
-            "no route",
-            "unreachable",
-            "timed out",
-            "timeout",
-        )
-    ):
-        return "no connection could be opened", True
-    if never_connected:
+        if not_opened or timed_out:
+            return "no connection could be opened", True
         return "no connection could be established", True
+    if tls:
+        return "a TLS error ended the connection", False
+    if closed:
+        return "the connection was closed", False
+    if timed_out:
+        return "the connection timed out", False
+    if not_opened:
+        return "the connection was lost", False
     return None, False
 
 

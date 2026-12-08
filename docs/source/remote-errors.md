@@ -73,13 +73,15 @@ The checks that follow depend on where the call went:
 Nest never falls back to an unencrypted connection, never resends a call, and a lost
 connection never cancels a Slurm job:
 
-- When gRPC reports that no connection was established (the TLS handshake failed,
-  nothing answered, or the server closed the connection before the call was sent),
-  the message says the call did not reach the Controller.
-- Otherwise, for example when the connection drops while `.remote()` is waiting,
-  the Controller may already have submitted a Slurm job that is still running. The
-  message says so. Note the time of the call and check with your operator before
-  calling again, as after an `RpcTimeoutError`.
+- Only when gRPC itself reports that no connection was established (its details
+  say `failed to connect to all addresses`: the TLS handshake failed, nothing
+  answered, or the server closed the connection before the call was sent) does the
+  message say the call did not reach the Controller. Nothing was submitted then.
+- In every other case the Controller may already have submitted a Slurm job that is
+  still running, and the message says so. That includes a TLS error, a reset or a
+  timeout on a connection that was already open, such as a `keepalive watchdog
+  timeout` while `.remote()` waits for a long job. Note the time of the call and
+  check with your operator before calling again, as after an `RpcTimeoutError`.
 
 ## Access and onboarding errors
 

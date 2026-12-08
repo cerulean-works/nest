@@ -206,8 +206,9 @@ call. The hosted connection needs no VPN or Tailnet. Check, in order:
 
 If all of these pass, the gateway may be refusing connections for a while: try again
 later or tell your operator. If the message says the call did not reach the
-Controller, nothing was submitted. If it says a job may still be running, do not
-retry blindly (see [How a call behaves today](#how-a-call-behaves-today)). See
+Controller (gRPC reported that no connection was established), nothing was
+submitted. If it says a job may still be running, for example after a timeout
+during a long call, do not retry blindly (see [How a call behaves today](#how-a-call-behaves-today)). See
 [Connection failures](remote-errors#connection-failures).
 
 ### A call is refused

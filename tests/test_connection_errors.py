@@ -35,6 +35,10 @@ TLS_FAILED = (
     "OPENSSL_internal:CERTIFICATE_VERIFY_FAILED"
 )
 MID_CALL = "Socket closed"
+REFUSED = (
+    "failed to connect to all addresses; last error: UNAVAILABLE: "
+    "ipv4:198.51.100.4:50051: Connection refused"
+)
 
 
 class FakeCall(grpc.RpcError):
@@ -106,12 +110,11 @@ def test_tailnet_name_keeps_the_network_hint(address):
 
 
 def test_custom_controller_names_the_setting_and_keeps_the_network_hint():
-    message = unavailable("nest.lab.example.org:50051", "connection refused")
+    message = unavailable("nest.lab.example.org:50051", REFUSED)
     first = message.splitlines()[0]
     assert first == (
         "Cannot connect to the Nest Controller at nest.lab.example.org:50051 "
-        "(NEST_CONTROLLER_ADDRESS): no connection could be opened "
-        "(UNAVAILABLE: connection refused)."
+        f"(NEST_CONTROLLER_ADDRESS): no connection could be opened (UNAVAILABLE: {REFUSED})."
     )
     assert "NEST_CONTROLLER_ADDRESS names the Controller" in message
     assert "VPN or Tailnet" in message
@@ -131,11 +134,52 @@ def test_local_default_says_to_start_it():
 def test_a_drop_during_the_call_says_the_job_may_still_run():
     for address, hosted in ((HOSTED_GRPC_ADDRESS, True), ("nest.lab.example.org:50051", False)):
         message = unavailable(address, MID_CALL, hosted=hosted)
-        assert "closed while the call was in progress" in message.splitlines()[0]
+        assert "the connection was closed" in message.splitlines()[0]
         assert "may have submitted a Slurm job that is still running" in message
         assert "does not cancel it" in message
         assert "never resends" in message
         assert "did not reach the Controller" not in message
+
+
+@pytest.mark.parametrize(
+    ("details", "phase"),
+    [
+        # gRPC's detail for an in-flight call whose keepalive PING went unanswered:
+        # the hosted profile's most likely drop during a long call.
+        ("keepalive watchdog timeout", "the connection timed out"),
+        ("Connection timed out", "the connection timed out"),
+        ("SSL_ERROR_SYSCALL: Connection reset by peer", "a TLS error ended the connection"),
+        ("Connection reset by peer", "the connection was closed"),
+        ("Network is unreachable", "the connection was lost"),
+    ],
+)
+def test_mid_call_failures_without_the_pre_connection_marker_may_have_been_sent(details, phase):
+    for address, hosted in ((HOSTED_GRPC_ADDRESS, True), ("nest.lab.example.org:50051", False)):
+        message = unavailable(address, details, hosted=hosted)
+        assert f": {phase} (UNAVAILABLE:" in message.splitlines()[0]
+        assert "may have submitted a Slurm job that is still running" in message
+        assert "did not reach the Controller" not in message
+        for wrong in ("TLS handshake failed", "could be opened", "before the call was sent"):
+            assert wrong not in message
+
+
+@pytest.mark.parametrize(
+    ("last_error", "phase"),
+    [
+        ("Ssl handshake failed: SSL_ERROR_SSL", "the TLS handshake failed"),
+        ("Connection timed out", "no connection could be opened"),
+        ("Connection refused", "no connection could be opened"),
+        ("DNS resolution failed", "no connection could be opened"),
+        ("Socket closed", "closed it before the call was sent"),
+        ("something new", "no connection could be established"),
+    ],
+)
+def test_failures_with_the_pre_connection_marker_were_never_sent(last_error, phase):
+    details = f"failed to connect to all addresses; last error: UNAVAILABLE: {last_error}"
+    message = unavailable(HOSTED_GRPC_ADDRESS, details, hosted=True)
+    assert phase in message.splitlines()[0]
+    assert "did not reach the Controller" in message
+    assert "may have submitted" not in message
 
 
 def test_unknown_details_claim_nothing_about_tls_or_submission():
