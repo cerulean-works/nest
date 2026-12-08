@@ -825,7 +825,7 @@ def test_calls_with_default_values_make_no_extra_rpc(stub_controller, features):
 def test_the_controller_lists_the_features_it_honors(start):
     stub = start()
     reply = stub.GetCapabilities(execution_pb2.CapabilitiesRequest(), timeout=30)
-    assert list(reply.features) == ["distributed", "source", "walltime"] == sorted(REQUEST_FEATURES)
+    assert list(reply.features) == ["distributed", "partition", "source", "walltime"] == sorted(REQUEST_FEATURES)
 
 
 def test_rank_zero_is_never_confused_with_a_single_process(start, hpc):
