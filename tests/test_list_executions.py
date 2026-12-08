@@ -78,6 +78,14 @@ class ListingTests(_ListBase):
         [row] = self.listing(token=reader)
         self.assertEqual(self.owned_by(row), ("user", "", ""))
 
+    def test_a_deleted_owner_is_not_named(self):
+        self.submit_detached()
+        self.idle()
+        # A deleted User keeps a membership row; the listing still names nobody.
+        self.identities.delete_user(self.member)
+        [row] = self.listing(token=self.token(self.owner, scope="projects:read"))
+        self.assertEqual(self.owned_by(row), ("user", "", ""))
+
     def test_a_listing_reads_the_registry_and_never_asks_slurm(self):
         self.hpc.hold_jobs("RUNNING")
         status = self.submit_detached()
@@ -124,6 +132,9 @@ class ListingTests(_ListBase):
             execution_pb2.ListExecutionsRequest(limit=2), timeout=30, metadata=self.metadata()
         )
         self.assertFalse(whole.truncated)
+        # The rows a cut answer left out: before its oldest creation time.
+        rest = self.listing(created_before=cut.executions[-1].status.created_at)
+        self.assertEqual(self.ids(rest), [older.execution_id])
         later = self.listing(created_after=between.isoformat())
         self.assertEqual(self.ids(later), [newer.execution_id])
         future = (between + timedelta(days=1)).isoformat()
@@ -136,6 +147,7 @@ class ListingTests(_ListBase):
             "negative limit": {"limit": -1},
             "not a time": {"created_after": "yesterday"},
             "no offset": {"created_after": "2026-12-08T12:00:00"},
+            "upper bound not a time": {"created_before": "tomorrow"},
         }
         for name, fields in cases.items():
             with self.subTest(name):

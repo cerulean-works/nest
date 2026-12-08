@@ -290,7 +290,7 @@ execution RPC.
 first, for a dashboard or a script that watches several at once. It takes the
 Project from `x-nest-project-id`, like a submission, and optionally `states` (such as
 `PREPARING`, `QUEUED` and `RUNNING` for what is live), `limit` (50 unless set, at
-most 200) and `created_after` (an RFC 3339 time with an offset). Each row holds the
+most 200) and `created_after` and `created_before` (RFC 3339 times with an offset). Each row holds the
 `ExecutionStatus` that `GetExecution` returns, as recorded (no exit code), whether a
 User or a service principal owns it and which User, with their display name (only
 when your session may list the Project's members, and only for a current member),

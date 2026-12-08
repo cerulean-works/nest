@@ -255,11 +255,14 @@ message ListExecutionsRequest {
     // every state.
     repeated string states = 1;
     // Most executions to return, the newest that match: 0 (unset) means 50; at
-    // most 200. There is no paging: truncated says when more matched.
+    // most 200. truncated says when more matched; see created_before.
     int32 limit = 2;
     // Only executions created after this RFC 3339 time with an offset, such as
     // "2026-12-08T12:00:00+00:00"; empty (unset) means no bound.
     string created_after = 3;
+    // Only executions created before this time, in the same form: pass the
+    // oldest created_at of a truncated answer to list the rows it left out.
+    string created_before = 4;
 }
 
 // One listed execution.
@@ -276,11 +279,12 @@ message ExecutionSummary {
     // batch job's sbatch). Empty in every other state, and when nothing is known.
     string stage = 2;
     // Who owns it, only for a caller that may also list the Project's members
-    // (member.list: a browser session or a CLI session with projects:read) and
-    // for a service principal listing its own; all three are empty otherwise.
-    // owner_kind is "user" or "service" (a service principal, such as a CI
-    // workload). owner_user_id and owner_name name a User owner only while they
-    // are still a member of the Project; both are empty after that.
+    // (member.list: a CLI session with projects:read, which nest login asks for
+    // by default) and for a service principal listing its own; all three are
+    // empty otherwise. owner_kind is "user" or "service" (a service principal,
+    // such as a CI workload). owner_user_id and owner_name name a User owner
+    // only while they are still a member of the Project and not deleted; both
+    // are empty after that.
     string owner_kind = 3;
     string owner_user_id = 4;
     string owner_name = 5;

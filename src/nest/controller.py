@@ -2365,8 +2365,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         attempt (admission refused it) is never listed.
 
         `states` filters by state, `limit` (0 for 50, at most 200) bounds the
-        answer and `created_after` (RFC 3339 with an offset) skips older
-        executions; any other value is `INVALID_ARGUMENT`.
+        answer (`truncated` says more matched), and `created_after` and
+        `created_before` (RFC 3339 with an offset) bound the creation time, so the
+        rows a cut answer left out are reached by passing its oldest `created_at`
+        as `created_before`; any other value is `INVALID_ARGUMENT`.
         """
         principal = self._authenticate(context, "ListExecutions")
         admission = self._require_registry(context, "ListExecutions")
@@ -2387,15 +2389,17 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 grpc.StatusCode.INVALID_ARGUMENT, f"states must be among {', '.join(STATES)}"
             )
             raise AssertionError("context.abort raises") from None
-        try:
-            created_after = (
-                datetime.fromisoformat(request.created_after) if request.created_after else None
-            )
-        except ValueError:
-            created_after = None
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "created_after must be RFC 3339")
-        if created_after is not None and created_after.tzinfo is None:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "created_after must carry a UTC offset")
+        bounds: dict[str, datetime | None] = {}
+        for name in ("created_after", "created_before"):
+            text = getattr(request, name)
+            try:
+                bounds[name] = datetime.fromisoformat(text) if text else None
+            except ValueError:
+                bounds[name] = None
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"{name} must be RFC 3339")
+            bound = bounds[name]
+            if bound is not None and bound.tzinfo is None:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"{name} must carry a UTC offset")
         try:
             project_id = access.project_of(context.invocation_metadata())
         except ProjectRequiredError as exc:
@@ -2421,13 +2425,20 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 # One more than asked tells whether the answer was cut.
                 limit=limit + 1,
                 statuses=statuses,
-                created_after=created_after,
+                created_after=bounds["created_after"],
+                created_before=bounds["created_before"],
                 owner_service_principal_id=(
                     service.service_principal_id if service is not None else None
                 ),
             ),
         )
-        logger.info("Executions listed project_id=%s count=%s", project_id, len(listed))
+        truncated = len(listed) > limit
+        logger.info(
+            "Executions listed project_id=%s count=%s truncated=%s",
+            project_id,
+            min(len(listed), limit),
+            truncated,
+        )
         # As a member listing would: only a session that may list members sees them.
         owners_visible = service is not None or bool(
             user is not None and session_allows(user, Action.MEMBER_LIST)
@@ -2436,7 +2447,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             executions=[
                 execution_summary(row, owners_visible=owners_visible) for row in listed[:limit]
             ],
-            truncated=len(listed) > limit,
+            truncated=truncated,
         )
 
 

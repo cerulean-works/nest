@@ -140,10 +140,10 @@ def execution_summary(
     Args:
         listed ([`db.ListedExecution`]): The execution and its latest attempt.
         owners_visible (`bool`): Whether the caller may see who owns it: a User
-            who may also list the Project's members (`member.list`), or a service
-            principal, which lists only its own. Otherwise every owner field is
-            empty. A User owner is named only while still a member, so a listing
-            never shows more of the members than the member list does.
+            whose session may also list the Project's members (`member.list`), or a
+            service principal, which lists only its own. Otherwise every owner
+            field is empty. A User owner is named only while still a member and not
+            deleted ([`db.ListedExecution`]).
     """
     execution, attempt = listed.execution, listed.attempt
     options = execution.requested_options

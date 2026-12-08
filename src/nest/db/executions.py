@@ -2272,6 +2272,7 @@ class ExecutionRegistry:
         limit: int,
         statuses: Collection[str] = (),
         created_after: datetime | None = None,
+        created_before: datetime | None = None,
         owner_service_principal_id: UUID | str | None = None,
     ) -> list[ListedExecution]:
         """
@@ -2289,6 +2290,7 @@ class ExecutionRegistry:
             statuses (`Collection[str]`, *optional*): Only those whose latest attempt
                 has one of these [`db.executions.ATTEMPT_STATUSES`]; empty lists all.
             created_after (`datetime`, *optional*): Only those created after it.
+            created_before (`datetime`, *optional*): Only those created before it.
             owner_service_principal_id (`UUID`, *optional*): Only those this service
                 principal owns.
         """
@@ -2297,6 +2299,7 @@ class ExecutionRegistry:
             "platform": as_uuid(platform_id, "platform_id"),
             "statuses": list(statuses) or None,
             "after": created_after,
+            "before": created_before,
             "service": (
                 as_uuid(owner_service_principal_id, "owner_service_principal_id")
                 if owner_service_principal_id is not None
@@ -2321,7 +2324,8 @@ class ExecutionRegistry:
                 "WHERE execution_id = executions.execution_id "
                 "ORDER BY attempt_number DESC LIMIT 1"
                 ") latest ON true "
-                # The owner as the Project's member list shows them, or no row.
+                # The owner while still a member of the Project and not deleted
+                # (a deleted User keeps a membership row), or no row.
                 "LEFT JOIN LATERAL (SELECT true AS member, u.display_name FROM users u "
                 "JOIN project_memberships m ON m.user_id = u.id "
                 "WHERE u.id = executions.owner_user_id AND m.project_id = executions.project_id "
@@ -2329,6 +2333,7 @@ class ExecutionRegistry:
                 "WHERE project_id = %(project)s AND latest_platform_id = %(platform)s "
                 "AND (%(statuses)s::text[] IS NULL OR latest_status = ANY(%(statuses)s)) "
                 "AND (%(after)s::timestamptz IS NULL OR created_at > %(after)s) "
+                "AND (%(before)s::timestamptz IS NULL OR created_at < %(before)s) "
                 f"{service_filter}"
                 "ORDER BY created_at DESC, execution_id LIMIT %(limit)s",
                 params,
