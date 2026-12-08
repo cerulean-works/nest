@@ -1347,6 +1347,10 @@ DEFAULT_LIMIT_NODES_PER_REQUEST = MAX_LIMIT
 DEFAULT_LIMIT_CPU_PER_PROJECT = MAX_LIMIT
 DEFAULT_LIMIT_GPU_PER_PROJECT = MAX_LIMIT
 DEFAULT_LIMIT_WALLTIME = "1-00:00:00"
+MAX_CALL_MEMORY_MB = MAX_LIMIT * 100
+"""Largest memory per node, in MiB (about 95 TiB), a call may ask for or
+`NEST_LIMIT_MEMORY_PER_NODE` may be set to: a request is always bounded."""
+DEFAULT_LIMIT_MEMORY_PER_NODE_MB = MAX_CALL_MEMORY_MB
 DEFAULT_LIMIT_SUBMISSIONS_PER_MINUTE = 30
 DEFAULT_LIMIT_ENVIRONMENT_BUILDS = 2
 BATCH_SCRIPT_MODES = ("trusted", "refuse")
@@ -1363,6 +1367,7 @@ COMPUTE_QUOTAS = (
     "cpu_per_project",
     "gpu_per_project",
     "walltime_seconds",
+    "memory_per_node_mb",
 )
 """The Nest compute quotas `NEST_ADMISSION_POLICY=slurm` does not enforce. The other
 limits (`submissions_per_minute`, `environment_builds`, `batch_scripts`) protect the
@@ -1377,6 +1382,7 @@ COMPUTE_QUOTA_SETTINGS = (
     "NEST_LIMIT_CPU_PER_PROJECT",
     "NEST_LIMIT_GPU_PER_PROJECT",
     "NEST_LIMIT_WALLTIME",
+    "NEST_LIMIT_MEMORY_PER_NODE",
 )
 
 PUBLIC_GATEWAY_IDLE_TIMEOUT = 1200.0
@@ -1447,6 +1453,62 @@ def check_call_time(value: str) -> str:
         )
     if seconds <= 0:
         raise ValueError("time must be positive; 0 (no time limit) is not accepted")
+    return value
+
+
+CALL_MEMORY_MAX_LENGTH = 16
+"""Longest per-call memory string a Controller accepts (`ExecuteRequest.memory`)."""
+
+_CALL_MEMORY = re.compile(r"([0-9]{1,12})([MGT]?)", re.IGNORECASE)
+_CALL_MEMORY_MIB = {"": 1, "M": 1, "G": 1024, "T": 1024 * 1024}
+
+
+def call_memory_mb(value: str, name: str = "memory") -> int:
+    """
+    The memory per node, in MiB, of a Slurm `--mem` size asked for one function
+    call (`@nest.remote(memory=...)`, `ExecuteRequest.memory`).
+
+    It must be a positive whole number of MiB in ASCII digits with an optional
+    `M`, `G` or `T` suffix (either case; no suffix means MiB, as in `sbatch
+    --mem`), such as `4096M`, `32G` or `1T`, and at most
+    [`config.MAX_CALL_MEMORY_MB`]. `0` (all of a node's memory in Slurm), `K`
+    sizes, fractions, spaces and Slurm's `mem-per-cpu`/`mem-per-gpu` forms are
+    refused.
+
+    Args:
+        value (`str`): The size.
+        name (`str`, *optional*, defaults to `"memory"`): What it is, for the error.
+
+    Raises:
+        `ValueError`: If it is not such a size.
+    """
+    match = (
+        _CALL_MEMORY.fullmatch(value)
+        if value and len(value) <= CALL_MEMORY_MAX_LENGTH and value.isascii()
+        else None
+    )
+    if match is None:
+        raise ValueError(
+            f"{name} must be a Slurm memory size per node such as '32G', '4096M' or '1T', "
+            f"got {value!r}"
+        )
+    mib = int(match.group(1)) * _CALL_MEMORY_MIB[match.group(2).upper()]
+    if mib <= 0:
+        raise ValueError(f"{name} must be positive; 0 (all of a node's memory) is not accepted")
+    if mib > MAX_CALL_MEMORY_MB:
+        raise ValueError(f"{name} must be at most {MAX_CALL_MEMORY_MB}M, got {value!r}")
+    return mib
+
+
+def check_call_memory(value: str) -> str:
+    """
+    Validates the memory per node asked for one function call (see
+    [`config.call_memory_mb`]) and returns it unchanged.
+
+    Raises:
+        `ValueError`: If it is not a positive, bounded Slurm memory size.
+    """
+    call_memory_mb(value)
     return value
 
 
@@ -1564,6 +1626,11 @@ class AdmissionLimits:
         sets a stricter bound.
         walltime_seconds (`int`): `NEST_LIMIT_WALLTIME` (a Slurm time): longest
             `--time` an attempt may run with.
+        memory_per_node_mb (`int`): `NEST_LIMIT_MEMORY_PER_NODE` (a Slurm memory
+            size), in MiB: most `--mem` a worker job may ask for on each node,
+            whether the call set `memory=` or the Platform's `MEMORY_PER_GPU`
+            supplied it. Defaults to [`config.MAX_CALL_MEMORY_MB`]: no Nest cap,
+            so Slurm's partition and QoS memory limits decide.
         submissions_per_minute (`int`): `NEST_LIMIT_SUBMISSIONS_PER_MINUTE`: new
             attempts one User may start in any 60 seconds, across replicas.
         environment_builds (`int`): `NEST_LIMIT_ENVIRONMENT_BUILDS`: environment
@@ -1586,6 +1653,7 @@ class AdmissionLimits:
     cpu_per_project: int = DEFAULT_LIMIT_CPU_PER_PROJECT
     gpu_per_project: int = DEFAULT_LIMIT_GPU_PER_PROJECT
     walltime_seconds: int = slurm_time_seconds(DEFAULT_LIMIT_WALLTIME) or 86_400
+    memory_per_node_mb: int = DEFAULT_LIMIT_MEMORY_PER_NODE_MB
     submissions_per_minute: int = DEFAULT_LIMIT_SUBMISSIONS_PER_MINUTE
     environment_builds: int = DEFAULT_LIMIT_ENVIRONMENT_BUILDS
     batch_scripts: str = "trusted"
@@ -1626,6 +1694,7 @@ class AdmissionLimits:
             "cpu_per_project": self.cpu_per_project,
             "gpu_per_project": self.gpu_per_project,
             "walltime_seconds": self.walltime_seconds,
+            "memory_per_node_mb": self.memory_per_node_mb,
             "submissions_per_minute": self.submissions_per_minute,
             "environment_builds": self.environment_builds,
         }
@@ -3952,6 +4021,13 @@ def _admission_limits(reader: _Reader, execution_registry: str) -> AdmissionLimi
             f"got {walltime_raw!r}"
         )
         walltime = AdmissionLimits.walltime_seconds
+    memory = DEFAULT_LIMIT_MEMORY_PER_NODE_MB
+    memory_raw = reader.get("NEST_LIMIT_MEMORY_PER_NODE")
+    if memory_raw is not None:
+        try:
+            memory = call_memory_mb(memory_raw.strip(), "NEST_LIMIT_MEMORY_PER_NODE")
+        except ValueError as exc:
+            reader.fail(str(exc))
     return AdmissionLimits(
         active_per_user=_bounded(
             reader, "NEST_LIMIT_ACTIVE_PER_USER", DEFAULT_LIMIT_ACTIVE_PER_USER
@@ -3978,6 +4054,7 @@ def _admission_limits(reader: _Reader, execution_registry: str) -> AdmissionLimi
             reader, "NEST_LIMIT_GPU_PER_PROJECT", DEFAULT_LIMIT_GPU_PER_PROJECT
         ),
         walltime_seconds=walltime,
+        memory_per_node_mb=memory,
         submissions_per_minute=_bounded(
             reader, "NEST_LIMIT_SUBMISSIONS_PER_MINUTE", DEFAULT_LIMIT_SUBMISSIONS_PER_MINUTE
         ),

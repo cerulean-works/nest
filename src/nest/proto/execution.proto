@@ -108,6 +108,22 @@ message ExecuteRequest {
     // the SDK sends it only to a Controller whose GetCapabilities lists
     // "partition".
     string partition = 9;
+
+    // Field 10 is left for gpu_type (#192).
+
+    // Memory per node (`sbatch --mem`) of the call's worker job: a Slurm size in
+    // whole MiB with an optional M, G or T suffix, such as "32G" or "4096M"
+    // (no suffix means MiB). Empty (unset) keeps the Platform's memory: GPUs per
+    // node times the MEMORY_PER_GPU of the Platform (or of the selected
+    // partition) when set, else the worker script's default (passed explicitly
+    // under bounded admission); set, it replaces that value, and it satisfies a distributed call's
+    // need for a deliberate memory request (shape_memory_unset). 0, K sizes and
+    // fractions are refused (invalid_memory). Nest bounds it by
+    // NEST_LIMIT_MEMORY_PER_NODE only under NEST_ADMISSION_POLICY=bounded; on
+    // the legacy path and under slurm only Slurm's limits bound it. A Controller
+    // older than this field would drop it, so the SDK sends it only to a
+    // Controller whose GetCapabilities lists "memory".
+    string memory = 11;
 }
 
 message EnvironmentFiles {

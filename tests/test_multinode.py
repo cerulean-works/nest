@@ -827,7 +827,7 @@ def test_the_controller_lists_the_features_it_honors(start):
     reply = stub.GetCapabilities(execution_pb2.CapabilitiesRequest(), timeout=30)
     assert (
         list(reply.features)
-        == ["distributed", "partition", "source", "walltime"]
+        == ["distributed", "memory", "partition", "source", "walltime"]
         == sorted(REQUEST_FEATURES)
     )
 

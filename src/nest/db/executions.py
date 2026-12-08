@@ -255,6 +255,14 @@ class Reservation:
             `False` for a `SubmitJob` script, whose own directives Nest cannot
             bound: the counts are then only what was requested.
         nodes (`int`): Nodes the job is allocated.
+        memory_mb (`int | None`): The `--mem` it is submitted with on each node, in
+            MiB: the call's `memory=`, else the Platform's `MEMORY_PER_GPU` times
+            its GPUs per node, else under bounded admission the worker script's
+            default passed explicitly; `None` when none applies (the script's own
+            default, under the `slurm` policy only). Checked against
+            `NEST_LIMIT_MEMORY_PER_NODE`; not a pooled
+            quota, so not stored with the reservation (the attempt's options
+            record it).
     """
 
     cpu: int = 0
@@ -262,6 +270,7 @@ class Reservation:
     walltime_seconds: int | None = None
     bounded: bool = True
     nodes: int = 1
+    memory_mb: int | None = None
 
 
 @dataclass(frozen=True)
@@ -358,6 +367,15 @@ def check_request_limits(limits: AdmissionLimits, reservation: Reservation) -> N
             reservation.walltime_seconds,
             reservation.walltime_seconds,
             f"The time limit may be at most {limits.walltime_seconds} seconds per submission",
+        )
+    if reservation.memory_mb is not None and reservation.memory_mb > limits.memory_per_node_mb:
+        raise AdmissionLimitError(
+            "memory_per_node",
+            limits.memory_per_node_mb,
+            reservation.memory_mb,
+            reservation.memory_mb,
+            f"At most {limits.memory_per_node_mb}M of memory may be requested per node "
+            f"(NEST_LIMIT_MEMORY_PER_NODE), but the job asks for {reservation.memory_mb}M",
         )
 
 

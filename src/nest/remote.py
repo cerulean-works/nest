@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .client import SourceSetting, execute_remote, source_setting
-from .config import check_call_partition, check_call_time
+from .config import check_call_memory, check_call_partition, check_call_time
 from .execution import Execution, submit_call
 
 
@@ -31,6 +31,10 @@ class Resources:
             call's worker job, as a Slurm time string. A `datetime.timedelta` given
             to [`remote.remote`] is converted to one. `None` uses the Platform's
             default (`NEST_SLURM_TIME`).
+        memory (`str | None`, *optional*): Memory per node of the call's worker job
+            (`sbatch --mem`), as a Slurm size such as `"32G"` or `"4096M"`. `None`
+            uses the Platform's memory per GPU times the GPUs per node, or the worker
+            script's default.
         partition (`str | None`, *optional*): The one Slurm partition
             (`sbatch --partition`) the call's worker job runs on. `None` uses the
             Platform's default partition. The Controller decides whether the call
@@ -41,18 +45,21 @@ class Resources:
     cpu: int = 0
     nodes: int | None = None
     time: str | None = None
+    memory: str | None = None
     partition: str | None = None
 
     def __post_init__(self):
         """
-        Validates the resource counts, the time limit and the partition name.
+        Validates the resource counts, the time limit, the memory size and the
+        partition name.
 
         Raises:
-            `TypeError`: If a count is not an integer, or `time` or `partition` is
-                not a string.
+            `TypeError`: If a count is not an integer, or `time`, `memory` or
+                `partition` is not a string.
             `ValueError`: If a count is negative, `nodes` is less than one, `time`
-                is not a bounded, positive Slurm time, or `partition` is not one
-                Slurm partition name.
+                is not a bounded, positive Slurm time, `memory` is not a bounded,
+                positive Slurm memory size, or `partition` is not one Slurm
+                partition name.
         """
         for name in ("gpu", "cpu", "nodes"):
             value = getattr(self, name)
@@ -68,6 +75,10 @@ class Resources:
             if not isinstance(self.time, str):
                 raise TypeError("time must be a Slurm time string or a datetime.timedelta")
             check_call_time(self.time)
+        if self.memory is not None:
+            if isinstance(self.memory, bool) or not isinstance(self.memory, str):
+                raise TypeError("memory must be a Slurm memory size string such as '32G'")
+            check_call_memory(self.memory)
         if self.partition is not None:
             if not isinstance(self.partition, str):
                 raise TypeError("partition must be a Slurm partition name (a string)")
@@ -285,6 +296,7 @@ def remote(
     cpu: int = 0,
     nodes: int | None = None,
     time: str | timedelta | None = None,
+    memory: str | None = None,
     partition: str | None = None,
     project: str | Path | None = None,
     source: SourceSetting = None,
@@ -307,6 +319,16 @@ def remote(
             the Platform's default (`NEST_SLURM_TIME`). For long work, use
             `.submit()`: a blocking `.remote()` still stops waiting after the
             Controller's result timeout while the job keeps running.
+        memory (`str`, *optional*): Memory per node of each call's worker job
+            (`sbatch --mem`): a Slurm size in whole MiB with an optional `M`, `G` or
+            `T` suffix, such as `"32G"`, `"4096M"` or `"1T"` (no suffix means MiB).
+            It is per node, also for a distributed call, where all of a node's
+            ranks share it. It must be positive and bounded (`0`, `K` sizes and
+            fractions are refused), and the Controller refuses one above its
+            `NEST_LIMIT_MEMORY_PER_NODE`. It replaces the Platform's memory (its
+            `MEMORY_PER_GPU` times the GPUs per node), and lets a distributed call run
+            on a Platform without `MEMORY_PER_GPU`. Omit it to keep the Platform's
+            memory, or the worker script's default where it sets none.
         partition (`str`, *optional*): The Slurm partition each call's worker job
             runs on, such as `"16gpus"`. Omit it to use the Platform's default
             partition, as before. The Controller runs the call there only if the
@@ -333,16 +355,17 @@ def remote(
         `Callable`: A decorator that wraps a function in [`remote.RemoteFunction`].
 
     Raises:
-        `TypeError`: If a count is not an integer, or `time` or `partition` has
-            another type.
+        `TypeError`: If a count is not an integer, or `time`, `memory` or
+            `partition` has another type.
         `ValueError`: If a count is out of range, `time` is not a bounded,
-            positive Slurm time, or `partition` is not one Slurm partition name.
+            positive Slurm time, `memory` is not a bounded, positive Slurm memory
+            size, or `partition` is not one Slurm partition name.
 
     Example:
 
     ```python
     >>> import nest
-    >>> @nest.remote(gpu=1, time="2:00:00")
+    >>> @nest.remote(gpu=1, time="2:00:00", memory="32G")
     ... def compute(x):
     ...     return x * 2
     >>> compute.local(21)
@@ -354,6 +377,7 @@ def remote(
         cpu=cpu,
         nodes=nodes,
         time=slurm_time(time) if time is not None else None,
+        memory=memory,
         partition=partition,
     )
 

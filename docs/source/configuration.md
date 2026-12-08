@@ -343,12 +343,12 @@ requests that Slurm would accept but could never start. Each is also a Platform
 field (`NEST_PLATFORM_<ID>_CPUS_PER_NODE`, ...; `NEST_PROVIDER_<ID>_*` for the
 legacy form). Every one is unset by default, which checks nothing and keeps the
 earlier behavior for single-process calls; distributed calls (`nodes=`) need
-`MEMORY_PER_GPU`.
+`MEMORY_PER_GPU` unless they set `memory=` themselves.
 
 | Variable | Behavior | NCHC Nano4 `h200_256gpu` |
 | --- | --- | --- |
 | `NEST_SLURM_CPUS_PER_NODE` | Usable CPUs of one node (Slurm's `CPUEfctv`). A request whose `gpu × cpu` (distributed) or `cpu` exceeds it is refused (`shape_cpus_per_node`). | `104` |
-| `NEST_SLURM_MEMORY_PER_GPU` | Slurm memory size (`200G`, `204800M`, ...). Each worker job asks for `--mem=` this times its GPUs per node. Unset, a single-process worker job gets the worker script's `#SBATCH --mem=1G`, and distributed calls are refused with `FAILED_PRECONDITION` (`shape_memory_unset`) before anything is registered or submitted. | `200G` |
+| `NEST_SLURM_MEMORY_PER_GPU` | Slurm memory size (`200G`, `204800M`, ...). Each worker job asks for `--mem=` this times its GPUs per node, unless the call sets `@nest.remote(memory=...)`, which replaces it. Unset, a single-process worker job without `memory=` gets the worker script's `#SBATCH --mem=1G`, and distributed calls without `memory=` are refused with `FAILED_PRECONDITION` (`shape_memory_unset`) before anything is registered or submitted. | `200G` |
 | `NEST_SLURM_DISTRIBUTED_CPUS` | CPUs per rank when a distributed call asks for `cpu=0`. Default `1`; at most `CPUS_PER_NODE`. | `12` |
 | `NEST_SLURM_MAX_GPUS` | Most GPUs one job could ever start with, such as the account's QoS `MaxTRESPA=gres/gpu`. Larger requests are refused (`shape_gpus`). | `256` |
 | `NEST_SLURM_MAX_NODES` | Nodes in the partition. Larger `nodes` are refused (`shape_nodes`). | `151` |
@@ -751,8 +751,8 @@ call again.
 
 ### Resources
 
-`@nest.remote(gpu=..., cpu=..., nodes=..., time=...)` defaults to `gpu=0`,
-`cpu=0`, no `nodes` and no `time`. The Slurm Controller passes `gpu` to the worker
+`@nest.remote(gpu=..., cpu=..., nodes=..., time=..., memory=...)` defaults to
+`gpu=0`, `cpu=0`, no `nodes`, no `time` and no `memory`. The Slurm Controller passes `gpu` to the worker
 job as `--gpus-per-node`, `cpu` as `--cpus-per-task` and `time` as `--time`.
 `time` is a Slurm time string (`"120"` is 120 minutes, `"2:00:00"`,
 `"1-00:00:00"`) or a `datetime.timedelta`; unset, the Platform's
@@ -768,7 +768,16 @@ ceiling at all: Slurm's partition and QoS limits decide. `cpu=0` asks for one CP
 for `NEST_SLURM_DISTRIBUTED_CPUS` per rank); `gpu=0` uses the worker script's
 `#SBATCH` GPU directive. `nodes` makes the call distributed; see
 [Run distributed functions on several nodes](multinode) and
-[Job shape](#job-shape). The worker exposes GPUs to the function only
+[Job shape](#job-shape). `memory` is the worker job's `--mem` per node, a Slurm
+size such as `"32G"` or `"4096M"` (no suffix: MiB). Memory per node is chosen in
+this order: the call's `memory`; else the GPUs per node times the Platform's
+`MEMORY_PER_GPU`; else no `--mem`, so the worker script's `#SBATCH --mem=1G`
+applies (under `NEST_ADMISSION_POLICY=bounded` the Controller passes that default
+explicitly, `--mem=1024M`, and bounds it like any other). `0`, `K` sizes and fractions are refused (`INVALID_ARGUMENT`,
+`invalid_memory`). Under `NEST_ADMISSION_POLICY=bounded` a memory per node above
+`NEST_LIMIT_MEMORY_PER_NODE` is refused (`limit_memory_per_node`) before anything
+is registered; under `slurm` and on the legacy path only Slurm's limits (such as
+the partition's `MaxMemPerNode`) bound it. The worker exposes GPUs to the function only
 when `gpu` is positive; see [Run functions on GPUs](gpus). Environment builds use
 the Platform's build allocation (by default no GPU and 4 CPUs; see
 [Environment build](#environment-build)) and the time limit in the deployed

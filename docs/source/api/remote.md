@@ -84,6 +84,30 @@ Controller ignores `time`. A Controller older than Nest v0.1.0a5 would drop
 raises [`errors.UnsupportedFeatureError`] before anything is submitted when it
 does not honor them.
 
+`memory` sets the worker job's `sbatch --mem`: the memory **per node**, as a
+Slurm size in whole MiB with an optional `M`, `G` or `T` suffix (either case),
+such as `"32G"`, `"4096M"` or `"1T"`; no suffix means MiB, as in `sbatch --mem`.
+`0` (all of a node's memory in Slurm), `K` sizes, fractions and Slurm's
+per-CPU/per-GPU forms are refused. It replaces the Platform's memory, which is
+the GPUs per node times `NEST_SLURM_MEMORY_PER_GPU` when that is set and
+otherwise the worker script's `#SBATCH --mem=1G`, so a CPU-only call can ask for
+memory too. Unset, nothing changes. For a distributed call it is the memory of
+each node, shared by that node's ranks, and it lets the call run on a Platform
+without `MEMORY_PER_GPU` (which otherwise refuses it with `shape_memory_unset`).
+The Controller refuses a size above its `NEST_LIMIT_MEMORY_PER_NODE` under
+bounded admission (`limit_memory_per_node`), and there also bounds the worker
+script's 1G default, which it then passes explicitly. Environment builds keep their own
+memory, and the local Controller ignores `memory`. A Controller that does not
+list the `memory` capability (any Controller before this field) is never sent
+the call: the SDK raises [`errors.UnsupportedFeatureError`] instead of letting it
+run with less memory.
+
+```python
+@nest.remote(cpu=8, memory="64G", time="1:00:00")
+def preprocess(path):
+    return path
+```
+
 `partition` selects the one Slurm partition each call's worker job runs on, such
 as `@nest.remote(gpu=16, partition="16gpus")`. Unset, calls run on the Platform's
 default partition. The Controller decides whether the call may use it: the
@@ -93,15 +117,17 @@ fit. Otherwise nothing runs, and no other partition is used instead. The SDK
 sends it only to a Controller whose `GetCapabilities` lists `partition`. See
 [Select a Slurm partition](../partitions).
 
-`nest.remote.Resources(gpu=0, cpu=0, nodes=None, time=None, partition=None)` is a
-frozen dataclass with integer `gpu` and `cpu` fields, an optional integer `nodes`,
-an optional Slurm time string `time` and an optional partition name `partition`.
-It raises `TypeError` for non-integer counts, or for a `time` or `partition` that
+`nest.remote.Resources(gpu=0, cpu=0, nodes=None, time=None, memory=None,
+partition=None)` is a frozen dataclass with integer `gpu` and `cpu` fields, an
+optional integer `nodes`, an optional Slurm time string `time`, an optional Slurm
+memory size `memory` and an optional partition name `partition`. It raises
+`TypeError` for non-integer counts, or for a `time`, `memory` or `partition` that
 is not a string. It raises `ValueError` for negative counts, `nodes` below one, a
 `time` that is not a bounded, positive Slurm time (`0` and `UNLIMITED` included),
-or a `partition` that is not one Slurm partition name. So `@nest.remote(cpu=-1)`,
-`@nest.remote(time="UNLIMITED")` and `@nest.remote(partition="a,b")` fail when
-the decorator is created.
+a `memory` that is not a bounded, positive Slurm size, or a `partition` that is
+not one Slurm partition name. So `@nest.remote(cpu=-1)`,
+`@nest.remote(time="UNLIMITED")`, `@nest.remote(memory="0")` and
+`@nest.remote(partition="a,b")` fail when the decorator is created.
 Nest creates it from the decorator arguments; callers normally do not need to
 construct it directly.
 
