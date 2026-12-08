@@ -2363,16 +2363,25 @@ class SlurmBackend:
         )
         if progress is not None:
             progress.submitted(job_id)
+        build_partition = self.config.shape.env_build_partition
         logger.info(
-            "Environment build submitted job_id=%s environment_id=%s", job_id, Path(env_dir).name
+            "Environment build submitted job_id=%s environment_id=%s partition=%s",
+            job_id,
+            Path(env_dir).name,
+            build_partition or partition or self.config.partition,
         )
         self.wait_environment(job_id)
         if progress is not None:
             progress.finished()
 
         if not self.environment_ready(env_dir):
-            raise InfrastructureError(
-                "Environment build completed but cache is not ready", job_id=job_id
-            )
+            message = "Environment build completed but cache is not ready"
+            if build_partition:
+                message += (
+                    f"; the build ran on ENV_BUILD_PARTITION {build_partition!r}, whose nodes "
+                    "must have the same CPU architecture, work directory and image as the "
+                    "login and worker nodes"
+                )
+            raise InfrastructureError(message, job_id=job_id)
 
         return env_dir

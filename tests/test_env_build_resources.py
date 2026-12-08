@@ -183,3 +183,28 @@ def test_site_build_sbatch_keeps_a_gpu_or_uses_its_partition():
 def test_negative_build_counts_are_refused_before_submission():
     with pytest.raises(ValueError):
         _sbatch_args(JobShapePolicy(), gpu=-1)
+
+
+@pytest.mark.parametrize("partition", [None, "cpu"])
+def test_cache_not_ready_names_the_build_partition(partition):
+    from nest.errors import InfrastructureError
+
+    backend = SlurmBackend(
+        SlurmConfig(
+            ssh_host="hpc",
+            account="acct",
+            worker_workdir=WORKDIR,
+            shape=JobShapePolicy(env_build_partition=partition),
+        )
+    )
+    env_dir = f"{WORKDIR}/environments/{ENV_ID}"
+    with (
+        mock.patch.object(backend, "stage_environment_bytes", return_value=env_dir),
+        mock.patch.object(backend, "environment_ready", return_value=False),
+        mock.patch.object(backend, "build_environment", return_value=7),
+        mock.patch.object(backend, "wait_environment"),
+        pytest.raises(InfrastructureError) as caught,
+    ):
+        backend.prepare_environment_bytes(pyproject_toml=b"", uv_lock=b"")
+    assert "cache is not ready" in str(caught.value)
+    assert ("ENV_BUILD_PARTITION 'cpu'" in str(caught.value)) == (partition is not None)

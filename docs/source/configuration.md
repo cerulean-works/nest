@@ -366,7 +366,7 @@ other job; a call's `gpu` and `cpu` never change them.
 | --- | --- | --- |
 | `NEST_SLURM_ENV_BUILD_GPUS` | `0` | GPUs per node, a whole number from `0`. `0` passes no GPU flag and the script has no GPU directive, so the job holds no GPU. Set `1` on a site whose GPU partition refuses a job without a GPU. At most `MAX_GPUS` when that is set. |
 | `NEST_SLURM_ENV_BUILD_CPUS` | `4` | CPUs per task, passed as `--cpus-per-task`. At least `1`; at most `CPUS_PER_NODE` when that is set. |
-| `NEST_SLURM_ENV_BUILD_PARTITION` | Unset | Partition for the build, such as a CPU partition. Unset, the build runs on the call's partition (the request's, or the Platform's `PARTITION`). Set, it replaces that partition for the build only; the account stays the one admission authorized, and the worker keeps the call's partition. Same characters as `PARTITION`. |
+| `NEST_SLURM_ENV_BUILD_PARTITION` | Unset | Partition for the build, such as a CPU partition. Unset, the build runs on the call's partition (the request's, or the Platform's `PARTITION`). Set, it replaces that partition for the build only; the account stays the one admission authorized, and the worker keeps the call's partition. Its nodes must have the same CPU architecture (`uname -m`) as the login and worker nodes and see the same work directory and image: the runtime cache is keyed on the architecture, so a mismatch fails every cache miss with `Environment build completed but cache is not ready`. Same characters as `PARTITION`. |
 
 Nest never changes a partition, account or resource count on its own: the build
 runs exactly where and with what these settings say, and a site that refuses it
@@ -375,6 +375,13 @@ fails the build with Slurm's own error (for example `JobBlockedError` with
 build's and the worker's GPUs and CPUs; see
 [What is reserved](admission-limits#what-is-reserved). The memory (`2G`) and
 time limit (`00:10:00`) stay in the script.
+
+The build's partition must match the worker's CPU architecture, work directory
+and runtime image; only the scheduler resources may differ. The execution and
+audit records still show the call's partition: with `ENV_BUILD_PARTITION` set,
+the partition a build actually ran on appears only in the Controller log
+(`Environment build submitted ... partition=`) and in Slurm's accounting for the
+build job. Recording each build's own allocation is tracked separately.
 
 **Upgrading.** Earlier releases built every environment with 1 GPU and 12 CPUs
 from the script's own directives, on the call's partition. After the upgrade a
