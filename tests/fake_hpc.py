@@ -39,7 +39,9 @@ Failure injection, for timeout and ambiguity regressions:
 
 - `FakeHpc.hang_ssh(match)` makes SSH commands containing `match` hang, either
   before running (nothing happens remotely) or after running (the remote command
-  took effect, but the caller never hears back).
+  took effect, but the caller never hears back). After running, the command runs
+  to its end in its own session even if the caller kills SSH, as on a real host;
+  `FakeHpc.wait_for_hung_command()` waits for that and returns its exit status.
 - `FakeHpc.drop_ssh(match)` runs the command, then exits with status 255 as if the
   connection dropped.
 - `FakeHpc.hold_jobs(state, reason)` makes `sbatch` record `state` (for example
@@ -52,9 +54,12 @@ Failure injection, for timeout and ambiguity regressions:
 
 import json
 import os
+import select
 import shutil
 import sys
 import textwrap
+import time
+import weakref
 from pathlib import Path
 
 REPOSITORY = Path(__file__).resolve().parent.parent
@@ -105,7 +110,20 @@ fault_file = STATE / "ssh-fault.json"
 fault = json.loads(fault_file.read_text()) if fault_file.exists() else None
 if fault and fault["match"] in command:
     log("ssh-fault", mode=fault["mode"], command=command)
-    if fault["mode"] in ("after", "drop"):
+    if fault["mode"] == "after":
+        # A remote host runs the command to its end even when the SSH client is
+        # killed: run it in its own session, then announce its exit status on the
+        # FIFO `FakeHpc.wait_for_hung_command` reads. `1<>` opens the FIFO read-write,
+        # so the write never waits for a reader.
+        notify = 'bash -c "$1"; echo $? 1<>"$2"'
+        remote = subprocess.Popen(
+            ["bash", "-c", notify, "remote", command, str(STATE / "after-done")],
+            stdin=sys.stdin,
+            start_new_session=True,
+        )
+        remote.wait()
+        sys.stdout.flush()
+    elif fault["mode"] == "drop":
         subprocess.run(["bash", "-c", command], stdin=sys.stdin)
         sys.stdout.flush()
     if fault["mode"] == "drop":
@@ -558,6 +576,8 @@ class FakeHpc:
         self.base = root / "nest"
         self.bin = root / "bin"
         self.state = root / "state"
+        self._after_done: int | None = None
+        self._after_buffer = b""
         for path in (self.base / "images", self.base / "jobs", self.bin, self.state):
             path.mkdir(parents=True)
         # The deployed Apptainer image that the backend and batch scripts expect.
@@ -682,7 +702,38 @@ class FakeHpc:
                 it takes effect remotely before the connection hangs.
         """
         fault = {"match": match, "mode": "after" if after else "before"}
+        if after and self._after_done is None:
+            fifo = self.state / "after-done"
+            os.mkfifo(fifo)
+            # Read-write, so the FIFO always has a writer and `select` waits for an
+            # exit status instead of reporting end of file.
+            self._after_done = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+            weakref.finalize(self, os.close, self._after_done)
         (self.state / "ssh-fault.json").write_text(json.dumps(fault))
+
+    def wait_for_hung_command(self, timeout: float = 60) -> int:
+        """
+        Waits until a command that `hang_ssh(match, after=True)` intercepted has run to
+        its end on the fake login node, whether or not the caller killed SSH first.
+
+        Args:
+            timeout (`float`, *optional*, defaults to `60`): Seconds before the wait
+                fails; a deadline for a broken test, not a delay.
+
+        Returns:
+            `int`: The command's exit status. Each call returns the next command's.
+        """
+        if self._after_done is None:
+            raise AssertionError("hang_ssh(match, after=True) was not called")
+        deadline = time.monotonic() + timeout
+        while b"\n" not in self._after_buffer:
+            remaining = deadline - time.monotonic()
+            ready, _, _ = select.select([self._after_done], [], [], max(remaining, 0))
+            if not ready:
+                raise AssertionError(f"the hung SSH command did not finish in {timeout}s")
+            self._after_buffer += os.read(self._after_done, 4096)
+        line, _, self._after_buffer = self._after_buffer.partition(b"\n")
+        return int(line)
 
     def drop_ssh(self, match: str) -> None:
         """Runs SSH commands containing `match`, then fails with SSH's exit status 255."""

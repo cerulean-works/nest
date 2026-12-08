@@ -6,7 +6,10 @@ process over gRPC. Slurm tests use `FakeHpc`, so the Controller's SSH commands,
 environment build, and the worker all run unchanged without a cluster.
 """
 
+import os
 import re
+import select
+import subprocess
 from contextlib import ExitStack
 from pathlib import Path
 from typing import cast
@@ -887,8 +890,10 @@ def test_ssh_timeout_during_sbatch_is_reported_and_not_resubmitted(start_slurm_c
     with pytest.raises(SubmissionUnknownError) as caught:
         noop.remote()
     error = caught.value
-    # sbatch really submitted the job, but the Controller never received its ID.
+    # sbatch really submitted the job, but the Controller never received its ID. The
+    # SSH timeout can fire while the fake sbatch still runs the job: wait for it.
     [job] = _worker_jobs(hpc)
+    assert hpc.wait_for_hung_command() == 0
     assert hpc.job_state(job["job_id"]) == "COMPLETED"
     assert error.code() == grpc.StatusCode.UNKNOWN
     assert error.job_id is None
@@ -899,6 +904,34 @@ def test_ssh_timeout_during_sbatch_is_reported_and_not_resubmitted(start_slurm_c
     assert len(hpc.calls("sbatch")) == 1
     last_ssh = hpc.calls("ssh")[-1]["argv"][-1]
     assert "sbatch" in last_ssh
+
+
+def test_a_hung_ssh_command_runs_to_its_end_after_the_client_is_killed(hpc, tmp_path):
+    # The remote command reports that it started, then blocks on `gate` until the test
+    # opens it, so the SSH client is killed while the command is still running,
+    # whatever the machine's speed.
+    started, gate, marker = tmp_path / "started", tmp_path / "gate", tmp_path / "marker"
+    os.mkfifo(started)
+    os.mkfifo(gate)
+    # Read-write: `select` waits for the line instead of seeing end of file.
+    started_fd = os.open(started, os.O_RDWR | os.O_NONBLOCK)
+    hpc.hang_ssh("from-the-gate", after=True)
+    command = f"echo up > {started}; cat {gate} > /dev/null; touch {marker}  # from-the-gate"
+    client = subprocess.Popen(
+        [str(hpc.bin / "ssh"), hpc.host, command],
+        env={**os.environ, **hpc.controller_settings()},
+        stdin=subprocess.DEVNULL,
+    )
+    try:
+        assert select.select([started_fd], [], [], 60)[0], "the remote command never started"
+    finally:
+        os.close(started_fd)
+    client.kill()
+    client.wait()
+    with open(gate, "w") as opened:
+        opened.write("go\n")
+    assert hpc.wait_for_hung_command() == 0
+    assert marker.exists()
 
 
 def test_ssh_drop_after_sbatch_started_is_ambiguous(slurm_controller, hpc):
