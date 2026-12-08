@@ -892,9 +892,10 @@ def test_ssh_timeout_during_sbatch_is_reported_and_not_resubmitted(start_slurm_c
         noop.remote()
     error = caught.value
     # sbatch really submitted the job, but the Controller never received its ID. The
-    # SSH timeout can fire while the fake sbatch still runs the job: wait for it.
-    [job] = _worker_jobs(hpc)
+    # SSH timeout can fire before the fake sbatch has even logged the submission, or
+    # while it still runs the job: wait for it before reading either.
     assert hpc.wait_for_hung_command() == 0
+    [job] = _worker_jobs(hpc)
     assert hpc.job_state(job["job_id"]) == "COMPLETED"
     assert error.code() == grpc.StatusCode.UNKNOWN
     assert error.job_id is None
@@ -910,9 +911,10 @@ def test_ssh_timeout_during_sbatch_is_reported_and_not_resubmitted(start_slurm_c
 def test_a_hung_ssh_command_runs_to_its_end_after_the_client_is_killed(hpc, tmp_path):
     # The remote command reports that it started, then blocks on `gate` until the test
     # opens it, so the SSH client is killed while the command is still running,
-    # whatever the machine's speed. As in `SSHTransport`, the client's output goes to
-    # pipes, which close with it; the command then writes to both, as `sbatch` prints
-    # the job ID, and still exits 0.
+    # whatever the machine's speed. Its record (`marker`) appears only after the kill,
+    # as the fake sbatch's log line can. As in `SSHTransport`, the client's output
+    # goes to pipes, which close with it; the command then writes to both, as `sbatch`
+    # prints the job ID, and still exits 0.
     started, gate, marker = tmp_path / "started", tmp_path / "gate", tmp_path / "marker"
     os.mkfifo(started)
     os.mkfifo(gate)
