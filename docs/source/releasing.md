@@ -42,7 +42,14 @@ version (`main` or `v0.1.0a5`) changes only the URL base and, when the build is
 given one (`--source_ref`), the Git ref that API source links point at. Links
 written into a page, such as `blob/main/examples/...`, are not rewritten.
 doc-builder has no conditional content, so a tag's docs
-and the `main` docs at the same commit have the same text. The release-prep pull
+and the `main` docs at the same commit have the same text, with one exception: the
+`main` build alone runs `scripts/render_docs_channel.py`, which replaces the
+Quickstart's marked `channel:` blocks with the Main deployment's values from
+`docs/channels/main/` and adds the Main-only page *Main development deployment*.
+The committed text is Release's, so the `release` branch and every tag build it
+unchanged, and promoting a commit can never carry Main settings into them.
+`tests/test_docs_channel.py` fails if a Main address appears in the committed
+Quickstart. Edit a block's Release text and its Main file together. The release-prep pull
 request therefore writes the release install so that it is true both before and
 after the tag:
 
@@ -92,9 +99,14 @@ GitHub runs the `Docs` workflow file of the pushed commit, so the channel starts
 only once a push to `release` contains the workflow change that adds the `release`
 trigger. Until then `/nest/release/` does not exist.
 
-Tags remain the immutable record. `/nest/<tag>/` never changes once published,
-so link to a tag's docs from release notes and anywhere a reader needs the text
-that shipped with a version. `/nest/main/` follows `main` and the Main deployment.
+Tags remain the stable record. Later pushes to `main` or `release` never touch
+`/nest/<tag>/`, and its source is always the tagged commit, so link to a tag's docs
+from release notes and anywhere a reader needs the text that shipped with a
+version. That stability is a convention, not enforced: a manual run or re-run of
+the `Docs` workflow on a tag rebuilds the tag's docs with the current
+`doc-builder@main` and republishes them (see
+[Publishing](developing#publishing)). `/nest/main/` follows `main` and the Main
+deployment.
 
 ## What a `v*` tag triggers
 

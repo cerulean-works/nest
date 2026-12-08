@@ -15,6 +15,10 @@ name: Docs
 # everything else, so a release push must pass `version: release` explicitly to
 # BOTH jobs, or it would overwrite /nest/main/. Main and tags pass an empty
 # version and keep doc-builder's defaults.
+#
+# The committed docs are the Release text. The main build alone also runs
+# scripts/render_docs_channel.py (see the build job's pre_command), which swaps in
+# the Main deployment's Quickstart values and adds the Main-only connection page.
 on:
   push:
     branches: [main, release]
@@ -45,6 +49,11 @@ jobs:
       # `release` cannot select this channel; a pull request's ref is
       # refs/pull/<n>/merge and keeps doc-builder's pr_<n> default.
       version: ${{ github.ref == 'refs/heads/release' && 'release' || '' }}
+      # Only the main build renders the Main deployment's Quickstart values and its
+      # Main-only page into the checkout (nest/ in doc-builder's workspace) before
+      # building. Release, tag and pull request builds keep the committed Release
+      # text, so a promotion to release can never carry Main settings.
+      pre_command: ${{ github.ref == 'refs/heads/main' && 'python nest/scripts/render_docs_channel.py main nest/docs/source' || '' }}
 
   publish:
     needs: build

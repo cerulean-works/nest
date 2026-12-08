@@ -1,0 +1,111 @@
+"""
+The Main docs channel must never leak into the Release docs, and must replace every
+deployment-specific block when it is rendered.
+
+The committed `docs/source` is the Release text (the `release` branch and `v*`
+tags). Only the `main` docs build runs `scripts/render_docs_channel.py main` through
+doc-builder's `pre_command` (see `.github/workflows/docs.yml`).
+"""
+
+import importlib.util
+import re
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DOCS = ROOT / "docs" / "source"
+WORKFLOW = ROOT / ".github" / "workflows" / "docs.yml"
+
+spec = importlib.util.spec_from_file_location(
+    "render_docs_channel", ROOT / "scripts" / "render_docs_channel.py"
+)
+channel = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(channel)
+
+MAIN_ONLY = re.compile(r"main\.nest\.cerulean\.works|grpc\.main\.nest")
+EARLY_ACCESS_PIN = "5aeb74acf464f80ad6da9433dfad79c9b64af486"
+HOSTED_LOGIN = "\nexport NEST_PROFILE=hosted\nuv run nest login\n"
+
+
+class ReleaseTextTest(unittest.TestCase):
+    def test_committed_docs_are_the_release_text(self):
+        channel.check_release(DOCS)
+
+    def test_release_quickstart_has_no_main_address(self):
+        self.assertIsNone(MAIN_ONLY.search((DOCS / "quickstart.md").read_text()))
+
+    def test_release_quickstart_keeps_the_hosted_path(self):
+        text = (DOCS / "quickstart.md").read_text()
+        self.assertIn(HOSTED_LOGIN, text)
+        self.assertIn(EARLY_ACCESS_PIN, text)
+        self.assertIn("https://nest.cerulean.works/console", text)
+
+    def test_main_page_is_not_a_release_page(self):
+        self.assertFalse((DOCS / "main-deployment.md").exists())
+        self.assertNotIn("main-deployment", (DOCS / "_toctree.yml").read_text())
+
+
+class MainRenderTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.docs = self.tmp / "source"
+        shutil.copytree(DOCS, self.docs)
+        channel.render_main(self.docs)
+        self.quickstart = (self.docs / "quickstart.md").read_text()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_main_values_replace_the_release_ones(self):
+        for value in (
+            "export NEST_AUTH_URL=https://main.nest.cerulean.works",
+            "export NEST_CONTROLLER_ADDRESS=grpc.main.nest.cerulean.works:443",
+            "export NEST_HOSTED_SESSION_ADDRESS=grpc.main.nest.cerulean.works:443",
+            "export NEST_CONTROLLER_TLS=true",
+            "nest@main",
+            "https://main.nest.cerulean.works/console",
+        ):
+            with self.subTest(value=value):
+                self.assertIn(value, self.quickstart)
+        self.assertNotIn(HOSTED_LOGIN, self.quickstart)
+        self.assertNotIn(EARLY_ACCESS_PIN, self.quickstart)
+        self.assertNotIn("https://nest.cerulean.works/console", self.quickstart)
+
+    def test_shared_steps_are_unchanged(self):
+        release = (DOCS / "quickstart.md").read_text()
+        for heading in ("## 3. Create main.py", "## 4. Run", "## Several Projects, or none"):
+            start = release.index(heading)
+            shared = release[start : release.index("\n## ", start + 1)]
+            shared = channel.BLOCK.sub("", shared)
+            for line in filter(None, shared.splitlines()):
+                with self.subTest(heading=heading, line=line):
+                    self.assertIn(line, self.quickstart)
+
+    def test_main_page_is_listed_once(self):
+        self.assertTrue((self.docs / "main-deployment.md").exists())
+        toctree = (self.docs / "_toctree.yml").read_text()
+        self.assertEqual(toctree.count("local: main-deployment\n"), 1)
+
+    def test_rendering_twice_fails(self):
+        with self.assertRaises(channel.ChannelError):
+            channel.render_main(self.docs)
+
+
+class WorkflowTest(unittest.TestCase):
+    def test_only_main_builds_run_the_main_render(self):
+        lines = [
+            line.strip()
+            for line in WORKFLOW.read_text().splitlines()
+            if line.strip().startswith("pre_command:")
+        ]
+        expected = (
+            "pre_command: ${{ github.ref == 'refs/heads/main' && "
+            "'python nest/scripts/render_docs_channel.py main nest/docs/source' || '' }}"
+        )
+        self.assertEqual(lines, [expected])
+
+
+if __name__ == "__main__":
+    unittest.main()

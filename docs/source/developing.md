@@ -201,6 +201,15 @@ Check links and build the full HTML site:
 .venv/bin/doc-builder build nest docs/source --version main --build_dir build --html
 ```
 
+That builds the committed Release text. To see the `main` channel as published,
+render a copy first; the script edits the directory it is given in place:
+
+```bash
+mkdir -p build && rm -rf build/main-source && cp -r docs/source build/main-source
+.venv/bin/python scripts/render_docs_channel.py main build/main-source
+.venv/bin/doc-builder build nest build/main-source --version main --build_dir build --html
+```
+
 Do not use `--not_python_module`: Reference pages import Nest to read its
 docstrings. A later `uv sync` can remove doc-builder because it is installed as
 an extra development tool; reinstall it before previewing again.
@@ -216,13 +225,20 @@ Every push publishes publicly, to one of three channels:
 
 | Trigger | Published at | Matches |
 | --- | --- | --- |
-| Push to `main` | [docs.cerulean.works/nest/main/guide/](https://docs.cerulean.works/nest/main/guide/) | The Main (staging) deployment. Moves with every merge |
+| Push to `main` | [docs.cerulean.works/nest/main/guide/](https://docs.cerulean.works/nest/main/guide/) | The Main (staging) deployment. Moves with every merge. Its Quickstart has Main's settings and it has a Main-only connection page, rendered at build time (see [Release status](releasing#how-main-and-tagged-docs-differ)) |
 | Push to `release` | [docs.cerulean.works/nest/release/guide/](https://docs.cerulean.works/nest/release/guide/) | The `release` branch, which the Release deployment runs. Moves with every push to `release` |
-| Push of a `v*` tag | `docs.cerulean.works/nest/<tag>/guide/` | The tagged commit. Immutable once published |
+| Push of a `v*` tag | `docs.cerulean.works/nest/<tag>/guide/` | The tagged commit. Not moved by later pushes; see below for how it can still be republished |
 
 The workflow passes `version: release` to both the build and the publish job for
 the `release` branch. Without it, doc-builder's default would publish that branch
-over `/nest/main/`. A manual run from any branch other than `release`, or a tag,
-publishes to `/nest/main/`. See the
+over `/nest/main/`.
+
+A manual run (or a re-run) publishes by the ref it runs on: on `main`, `/nest/main/`
+with Main's values; on `release`, `/nest/release/`; on a tag, it **republishes**
+`/nest/<tag>/`; on any other branch, `/nest/main/`, with the committed Release
+text and without Main's values. A tag's docs are therefore stable by convention, not
+enforced: a manual run or re-run on a tag rebuilds them from the tagged commit's own
+sources, but with the current `doc-builder@main`, and replaces what was published.
+Do not dispatch on a tag to refresh `/nest/main/`. See the
 [doc-builder publishing guide](https://github.com/cerulean-works/doc-builder/blob/main/docs/source/publishing.md)
 for reusable workflow details.
