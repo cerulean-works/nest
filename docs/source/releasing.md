@@ -24,7 +24,7 @@ initiative.
 | Newest published release tag | `v0.1.0a4`, a pre-release published 2026-11-12, at commit `492055e` (pull request #11) |
 | Source package version in every tag `v0.1.0a1` to `v0.1.0a4` | `0.1.0a1`: the tags were created without a version bump |
 | `main` relative to `v0.1.0a4` | Every change from pull request #12 on is unreleased, including the `nest` command, sign-in and sessions, Projects and Project selection, PostgreSQL, the Console, the Execution Registry and the public gateway pilot |
-| Documentation | `main` is published at [docs.cerulean.works/nest/main/guide/](https://docs.cerulean.works/nest/main/guide/). A `v*` tag publishes its own version of the docs |
+| Documentation | `main` is published at [docs.cerulean.works/nest/main/guide/](https://docs.cerulean.works/nest/main/guide/). The `release` branch is published at [docs.cerulean.works/nest/release/guide/](https://docs.cerulean.works/nest/release/guide/) (see [Release branch docs](#release-branch-docs)). A `v*` tag publishes its own version of the docs |
 
 **Consequence for users:** the [Quickstart](quickstart) and
 [Install Nest](installation) install the release `v0.1.0a5`, once it is listed on
@@ -77,6 +77,24 @@ and only the `/nest/<version>/` link base differs:
 After the tag, a follow-up pull request to `main` updates the *Current state*
 table above (the newest published tag). The tag's own docs keep the conditional
 wording, which stays true.
+
+## Release branch docs
+
+The Release deployment can run a commit of the `release` branch that has no tag,
+so no tag's docs describe it. Every push to `release` therefore publishes that
+branch's own `docs/source` **publicly** at
+[docs.cerulean.works/nest/release/guide/](https://docs.cerulean.works/nest/release/guide/).
+This channel moves: each push replaces it, and it shows the branch head, which may
+be ahead of what the Release deployment currently runs until the operator deploys
+it. Treat a push to `release` as publishing docs.
+
+GitHub runs the `Docs` workflow file of the pushed commit, so the channel starts
+only once a push to `release` contains the workflow change that adds the `release`
+trigger. Until then `/nest/release/` does not exist.
+
+Tags remain the immutable record. `/nest/<tag>/` never changes once published,
+so link to a tag's docs from release notes and anywhere a reader needs the text
+that shipped with a version. `/nest/main/` follows `main` and the Main deployment.
 
 ## What a `v*` tag triggers
 

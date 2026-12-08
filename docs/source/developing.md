@@ -207,13 +207,22 @@ an extra development tool; reinstall it before previewing again.
 
 ## Publishing
 
-The `Docs` workflow builds and publishes on pushes to `main` or a `v*` tag.
-It can also be run manually from GitHub Actions. The repository needs access to
+The `Docs` workflow builds and publishes on pushes to `main`, `release` or a `v*`
+tag. It can also be run manually from GitHub Actions. The repository needs access to
 `DOC_BUILDER_R2_ACCESS_KEY_ID`, `DOC_BUILDER_R2_SECRET_ACCESS_KEY`, and
 `CLOUDFLARE_ACCOUNT_ID`.
 
-The `main` site is served at
-[docs.cerulean.works/nest/main/guide/](https://docs.cerulean.works/nest/main/guide/).
-A tag publishes a separate version. See the
+Every push publishes publicly, to one of three channels:
+
+| Trigger | Published at | Matches |
+| --- | --- | --- |
+| Push to `main` | [docs.cerulean.works/nest/main/guide/](https://docs.cerulean.works/nest/main/guide/) | The Main (staging) deployment. Moves with every merge |
+| Push to `release` | [docs.cerulean.works/nest/release/guide/](https://docs.cerulean.works/nest/release/guide/) | The `release` branch, which the Release deployment runs. Moves with every push to `release` |
+| Push of a `v*` tag | `docs.cerulean.works/nest/<tag>/guide/` | The tagged commit. Immutable once published |
+
+The workflow passes `version: release` to both the build and the publish job for
+the `release` branch. Without it, doc-builder's default would publish that branch
+over `/nest/main/`. A manual run from any branch other than `release`, or a tag,
+publishes to `/nest/main/`. See the
 [doc-builder publishing guide](https://github.com/cerulean-works/doc-builder/blob/main/docs/source/publishing.md)
 for reusable workflow details.
