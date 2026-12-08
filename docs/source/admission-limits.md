@@ -327,10 +327,16 @@ Limits count what Slurm is asked to allocate, not only the counts in the RPC.
   `MEMORY_PER_GPU` times its GPUs per node. Memory is not a pooled quota: it is
   not summed per Project and not stored with the reservation, but each attempt's
   options record the requested size and the Platform value it replaced, and the
-  admission audit record its `memory_mb`. Under `bounded`, a memory per node above
-  `NEST_LIMIT_MEMORY_PER_NODE`, whether the call set it or `MEMORY_PER_GPU`
-  derived it, is refused (`limit_memory_per_node`) before the execution is
-  registered. Under `slurm` and on the legacy path, Slurm's partition and QoS
+  admission audit record its `memory_mb`. Under `bounded`, a single-process call
+  without `memory=` on a Platform without `MEMORY_PER_GPU` is submitted with the
+  worker script's default passed explicitly (`--mem=1024M`, recorded as a
+  `worker` default), so the limit counts what Slurm is asked for even if a
+  deployed script was edited. Under `bounded`, a memory per node above
+  `NEST_LIMIT_MEMORY_PER_NODE`, whether the call set it, `MEMORY_PER_GPU`
+  derived it or it is that worker default, is refused (`limit_memory_per_node`)
+  before the execution is registered: a limit below 1G therefore needs
+  `memory=` on every call or a `MEMORY_PER_GPU` that fits. Under `slurm` and on
+  the legacy path, no `--mem` is added and Slurm's partition and QoS
   limits decide (`sbatch` refuses a node size no node has). The SDK and the
   Controller refuse `0`, `K` sizes and fractions (`INVALID_ARGUMENT`,
   `invalid_memory`) under either policy. The environment build keeps its own
@@ -365,7 +371,8 @@ admission limit can bound its allocation. Nest therefore makes no claim to:
 Worker jobs ask for `--mem` per node when the call sets
 `@nest.remote(memory=...)` or the Platform sets `NEST_SLURM_MEMORY_PER_GPU`;
 otherwise a single-process worker job gets the worker script's
-`#SBATCH --mem=1G`, and a distributed call (`nodes=`) is refused
+`#SBATCH --mem=1G` (passed explicitly as `--mem=1024M` under `bounded`), and a
+distributed call (`nodes=`) is refused
 (`shape_memory_unset`). Under `bounded`, `NEST_LIMIT_MEMORY_PER_NODE` bounds the
 memory per node; see [What is reserved](#what-is-reserved). Repeated requests are bounded by the per-minute limit and the
 [per-User RPC rate limit](public-api-security); an idempotent retry of a request

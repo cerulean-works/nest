@@ -125,6 +125,7 @@ from .authz.policy import Principal
 from .authz.workload import ServiceCaller, actor_fields
 from .backends.slurm import (
     ENVIRONMENT_BUILD_TIME,
+    WORKER_DEFAULT_MEMORY_MB,
     SlurmBackend,
     environment_build_allocation,
     worker_shape,
@@ -609,8 +610,11 @@ class Admission:
     """Whether the job must be submitted pinned to its reservation (its nodes and tasks,
     explicit CPUs); see [`backends.slurm.SlurmBackend.submit_payload`]."""
     memory_mb: int | None = None
-    """The call's own memory per node (`memory=`), in MiB, as admitted and recorded;
-    `None` leaves the Platform's `MEMORY_PER_GPU` or the worker script's default."""
+    """The memory per node the worker is submitted with explicitly, in MiB, as admitted
+    and recorded: the call's own `memory=`, or under bounded admission the worker
+    script's default when nothing else sets it (see
+    [`admission.AdmissionService.worker_memory_mb`]); `None` leaves the Platform's
+    `MEMORY_PER_GPU` or the worker script's default."""
 
     @property
     def execution_id(self) -> str:
@@ -1066,7 +1070,7 @@ class RegistryAdmission:
             "gpu": reservation.gpu,
             "nodes": reservation.nodes,
             "walltime_seconds": reservation.walltime_seconds,
-            **({"memory_mb": reservation.memory_mb} if request.memory else {}),
+            **({"memory_mb": reservation.memory_mb} if "memory" in options else {}),
             "reserved": self.limits is not None,
             "admission_policy": self.limits.policy if self.limits is not None else None,
             "quota_enforced": self.limits is not None
@@ -1106,8 +1110,35 @@ class RegistryAdmission:
             resolution,
             details,
             bounded=self.limits is not None and reservation.bounded,
-            memory_mb=_memory_mb(request),
+            memory_mb=self.worker_memory_mb(request),
         )
+
+    def worker_memory_mb(self, request: SubmissionRequest) -> int | None:
+        """
+        The memory per node, in MiB, the worker job is submitted with explicitly
+        (`--mem`), as reserved and checked against `NEST_LIMIT_MEMORY_PER_NODE`.
+
+        The call's own `memory=` when it sets one. Otherwise, under bounded admission
+        (`NEST_ADMISSION_POLICY=bounded`), a single-node call on a Platform without
+        `MEMORY_PER_GPU` gets the worker script's default
+        ([`backends.slurm.WORKER_DEFAULT_MEMORY_MB`]) passed explicitly, so the limit
+        bounds what Slurm is asked for rather than an unchecked `#SBATCH --mem` in the
+        deployed script. `None` otherwise: the Platform's `MEMORY_PER_GPU` applies
+        (and is reserved), a distributed call without either is refused earlier
+        (`shape_memory_unset`), and under the `slurm` policy the script's own default
+        applies, as before.
+        """
+        memory = _memory_mb(request)
+        if (
+            memory is None
+            and request.kind == "execution"
+            and not request.nodes
+            and self.limits is not None
+            and self.limits.compute_quotas
+            and self.profile.shape.memory_per_gpu_mb is None
+        ):
+            return WORKER_DEFAULT_MEMORY_MB
+        return memory
 
     def _reservation(self, request: SubmissionRequest, time_limit: str | None) -> Reservation:
         """
@@ -1132,7 +1163,11 @@ class RegistryAdmission:
                 cpu=request.cpu, gpu=request.gpu, walltime_seconds=walltime, bounded=False
             )
         shape = worker_shape(
-            request.gpu, request.cpu, request.nodes, self.profile.shape, _memory_mb(request)
+            request.gpu,
+            request.cpu,
+            request.nodes,
+            self.profile.shape,
+            self.worker_memory_mb(request),
         )
         gpu, cpu = shape.gpus, shape.cpus
         if request.environment_digest is not None:
@@ -1252,6 +1287,9 @@ class RegistryAdmission:
                 if derived is not None
                 else ResolvedOption.requested(request.memory)
             )
+        elif (memory := self.worker_memory_mb(request)) is not None:
+            # Bounded admission passes the worker script's default explicitly.
+            options["memory"] = ResolvedOption.defaulted(f"{memory}M", "worker")
         if request.kind == "batch":
             options["workdir"] = ResolvedOption.requested(request.workdir)
             options["script"] = ResolvedOption.requested(request.script)

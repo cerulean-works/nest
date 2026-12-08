@@ -745,7 +745,8 @@ for `NEST_SLURM_DISTRIBUTED_CPUS` per rank); `gpu=0` uses the worker script's
 size such as `"32G"` or `"4096M"` (no suffix: MiB). Memory per node is chosen in
 this order: the call's `memory`; else the GPUs per node times the Platform's
 `MEMORY_PER_GPU`; else no `--mem`, so the worker script's `#SBATCH --mem=1G`
-applies. `0`, `K` sizes and fractions are refused (`INVALID_ARGUMENT`,
+applies (under `NEST_ADMISSION_POLICY=bounded` the Controller passes that default
+explicitly, `--mem=1024M`, and bounds it like any other). `0`, `K` sizes and fractions are refused (`INVALID_ARGUMENT`,
 `invalid_memory`). Under `NEST_ADMISSION_POLICY=bounded` a memory per node above
 `NEST_LIMIT_MEMORY_PER_NODE` is refused (`limit_memory_per_node`) before anything
 is registered; under `slurm` and on the legacy path only Slurm's limits (such as

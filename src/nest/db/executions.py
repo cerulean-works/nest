@@ -250,8 +250,10 @@ class Reservation:
         nodes (`int`): Nodes the job is allocated.
         memory_mb (`int | None`): The `--mem` it is submitted with on each node, in
             MiB: the call's `memory=`, else the Platform's `MEMORY_PER_GPU` times
-            its GPUs per node; `None` when neither applies (the worker script's
-            default). Checked against `NEST_LIMIT_MEMORY_PER_NODE`; not a pooled
+            its GPUs per node, else under bounded admission the worker script's
+            default passed explicitly; `None` when none applies (the script's own
+            default, under the `slurm` policy only). Checked against
+            `NEST_LIMIT_MEMORY_PER_NODE`; not a pooled
             quota, so not stored with the reservation (the attempt's options
             record it).
     """

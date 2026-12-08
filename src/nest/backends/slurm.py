@@ -100,6 +100,11 @@ WORKER_DEFAULT_GPUS = 1
 """GPUs per node `scripts/worker.sbatch` requests when the Controller passes none."""
 WORKER_DEFAULT_CPUS = 1
 """CPUs per task `scripts/worker.sbatch` requests when the Controller passes none."""
+WORKER_DEFAULT_MEMORY_MB = 1024
+"""Memory per node, in MiB, `scripts/worker.sbatch` requests (`#SBATCH --mem=1G`) when
+the Controller passes none. Under bounded admission the Controller passes it explicitly
+instead, so `NEST_LIMIT_MEMORY_PER_NODE` bounds what Slurm is asked for even if a
+deployed script was edited."""
 ENVIRONMENT_BUILD_TIME = "00:10:00"
 """Time limit of the environment build."""
 

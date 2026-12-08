@@ -95,7 +95,8 @@ memory too. Unset, nothing changes. For a distributed call it is the memory of
 each node, shared by that node's ranks, and it lets the call run on a Platform
 without `MEMORY_PER_GPU` (which otherwise refuses it with `shape_memory_unset`).
 The Controller refuses a size above its `NEST_LIMIT_MEMORY_PER_NODE` under
-bounded admission (`limit_memory_per_node`). Environment builds keep their own
+bounded admission (`limit_memory_per_node`), and there also bounds the worker
+script's 1G default, which it then passes explicitly. Environment builds keep their own
 memory, and the local Controller ignores `memory`. A Controller that does not
 list the `memory` capability (any Controller before this field) is never sent
 the call: the SDK raises [`errors.UnsupportedFeatureError`] instead of letting it

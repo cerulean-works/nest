@@ -30,6 +30,7 @@ from test_multinode import _SEND, stub_controller  # noqa: F401 (fixture)
 
 import nest
 from nest.backends.slurm import (
+    WORKER_DEFAULT_MEMORY_MB,
     JobShapePolicy,
     ShapeMemoryUnsetError,
     SlurmBackend,
@@ -231,6 +232,13 @@ def test_every_compose_controller_passes_every_compute_quota_through(compose):
     text = (Path(__file__).resolve().parents[1] / compose).read_text()
     for name in COMPUTE_QUOTA_SETTINGS:
         assert f"{name}: ${{{name}:-}}" in text, f"{compose} does not pass {name} through"
+
+
+def test_the_worker_default_memory_matches_the_worker_script():
+    # Bounded admission passes this explicitly in place of the script's own default.
+    script = (Path(__file__).resolve().parents[1] / "scripts" / "worker.sbatch").read_text()
+    [directive] = [line for line in script.splitlines() if line.startswith("#SBATCH --mem=")]
+    assert call_memory_mb(directive.removeprefix("#SBATCH --mem=")) == WORKER_DEFAULT_MEMORY_MB
 
 
 # Request digest --------------------------------------------------------------------
@@ -480,20 +488,87 @@ class RegistryMemoryTests(_LimitsBase):
             ResolvedOption.requested("8G", default="20480M", default_source="platform"),
         )
 
-    def test_unset_memory_changes_nothing(self):
-        self.assertEqual(self.call(), 42)
-        [worker] = self.sbatch_calls()
-        self.assertEqual(_mem(worker["flags"]), [])
-        [execution] = self.sql("SELECT requested_options FROM executions")
-        self.assertNotIn("memory", execution["requested_options"])
-        [attempt] = self.attempts()
-        recorded = self.registry.get_attempt(attempt["id"])
-        assert recorded is not None
-        self.assertNotIn("memory", recorded.options)
+    def with_limit(self, mib):
+        limits = dataclasses.replace(self.limits, memory_per_node_mb=mib)
+        self.stub = self.serve(self.limited_admission(limits=limits), self.backend)
+
+    def admitted_details(self):
         [admitted] = [
             e for e in self.audit.events(event="execution.admit") if e.outcome == "succeeded"
         ]
-        self.assertNotIn("memory_mb", admitted.details)
+        return admitted.details
+
+    def recorded_options(self):
+        [attempt] = self.attempts()
+        recorded = self.registry.get_attempt(attempt["id"])
+        assert recorded is not None
+        return recorded.options
+
+    def test_unset_memory_passes_the_worker_default_explicitly(self):
+        # Without MEMORY_PER_GPU, bounded admission does not leave --mem to the deployed
+        # script: it passes the script's 1G default, so the limit bounds what Slurm gets.
+        self.assertEqual(self.call(), 42)
+        [worker] = self.sbatch_calls()
+        self.assertEqual(_mem(worker["flags"]), [f"--mem={WORKER_DEFAULT_MEMORY_MB}M"])
+        # The request itself is unchanged (same digest); the attempt records the default.
+        [execution] = self.sql("SELECT requested_options FROM executions")
+        self.assertNotIn("memory", execution["requested_options"])
+        self.assertEqual(
+            self.recorded_options()["memory"],
+            ResolvedOption.defaulted(f"{WORKER_DEFAULT_MEMORY_MB}M", "worker"),
+        )
+        self.assertEqual(self.admitted_details()["memory_mb"], WORKER_DEFAULT_MEMORY_MB)
+
+    def test_unset_memory_is_refused_under_a_limit_below_the_worker_default(self):
+        # 512M is a valid limit, but an ordinary call would get the script's 1G.
+        self.with_limit(512)
+        error = self.refused(self.call)
+        self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertIn("limit_memory_per_node", error.details())
+        self.assertIn("1024M", error.details())
+        self.assert_nothing_sent()
+        self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
+        [denied] = [e for e in self.audit.events(event="execution.admit") if e.outcome == "denied"]
+        self.assertEqual(denied.reason, "limit_memory_per_node")
+        self.assertEqual(denied.details["limit"], 512)
+
+    def test_unset_memory_is_admitted_at_a_limit_of_exactly_the_worker_default(self):
+        self.with_limit(WORKER_DEFAULT_MEMORY_MB)
+        self.assertEqual(self.call(), 42)
+        self.assertEqual(
+            _mem(self.sbatch_calls()[0]["flags"]), [f"--mem={WORKER_DEFAULT_MEMORY_MB}M"]
+        )
+
+    def test_explicit_memory_within_a_sub_default_limit_is_admitted(self):
+        self.with_limit(512)
+        self.assertEqual(self.call(memory="512M"), 42)
+        self.assertEqual(self.call(memory="256M"), 42)
+        first, second = self.sbatch_calls()
+        self.assertEqual(_mem(first["flags"]), ["--mem=512M"])
+        self.assertEqual(_mem(second["flags"]), ["--mem=256M"])
+        error = self.refused(lambda: self.call(memory="513M"))
+        self.assertIn("limit_memory_per_node", error.details())
+        self.assertEqual(len(self.sbatch_calls()), 2)
+
+    def test_derived_memory_replaces_the_worker_default(self):
+        # With MEMORY_PER_GPU the derived size is submitted and bounded; no worker
+        # default is added or recorded, as before.
+        self.with_memory_per_gpu(384)
+        self.with_limit(512)
+        self.assertEqual(self.call(), 42)  # the default 1 GPU x 384M
+        self.assertEqual(_mem(self.sbatch_calls()[0]["flags"]), ["--mem=384M"])
+        self.assertNotIn("memory", self.recorded_options())
+        self.assertNotIn("memory_mb", self.admitted_details())
+        error = self.refused(lambda: self.call(gpu=2))  # 2 x 384M = 768M > 512M
+        self.assertIn("limit_memory_per_node", error.details())
+        self.assertEqual(len(self.sbatch_calls()), 1)
+
+    def test_the_slurm_policy_leaves_unset_memory_to_the_script(self):
+        self.stub = self.serve(self.limited_admission(limits=AdmissionLimits(policy="slurm")))
+        self.assertEqual(self.call(), 42)
+        self.assertEqual(_mem(self.sbatch_calls()[0]["flags"]), [])
+        self.assertNotIn("memory", self.recorded_options())
+        self.assertNotIn("memory_mb", self.admitted_details())
 
     def test_memory_above_the_limit_is_refused_with_nothing_registered_or_sent(self):
         for memory in ("65537M", "65G", "1T"):
@@ -552,6 +627,17 @@ class DetachedMemoryTests(_Limited):
         self.idle()
         [worker] = self.sbatch_calls()
         self.assertEqual(_mem(worker["flags"]), ["--mem=16384M"])
+        self.assertEqual(self.get(status.execution_id).state, "SUCCEEDED")
+
+    def test_detached_submission_without_memory_gets_the_bounded_worker_default(self):
+        status = self.stub.SubmitExecution(
+            execution_pb2.ExecuteRequest(payload=payload(lambda: 42)),
+            timeout=30,
+            metadata=self.metadata(x_nest_idempotency_key=uuid.uuid4().hex),
+        )
+        self.idle()
+        [worker] = self.sbatch_calls()
+        self.assertEqual(_mem(worker["flags"]), [f"--mem={WORKER_DEFAULT_MEMORY_MB}M"])
         self.assertEqual(self.get(status.execution_id).state, "SUCCEEDED")
 
     def test_the_same_key_with_another_memory_is_a_conflict(self):
