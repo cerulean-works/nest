@@ -32,7 +32,7 @@ unchanged, and the benchmark does not include the preflight step.
 | CPU binding, memory binding, distribution, SMT hint | Slurm's defaults (nothing passed) | Slurm's defaults (nothing passed) | — |
 | GPU visibility | `CUDA_VISIBLE_DEVICES` from Slurm, passed into Apptainer with `--nv` | every rank sees all of its node's GPUs and selects `LOCAL_RANK` | `scripts/worker.sbatch` |
 | NCCL variables | none set | none set | `docs/source/multinode.md` |
-| Environment build | 1 GPU, 12 CPUs, `00:10:00` | — | `ENVIRONMENT_BUILD_*` |
+| Environment build | no GPU, 4 CPUs, `00:10:00` on the call's partition (Platform `ENV_BUILD_*`) | — | `JobShapePolicy`, `ENVIRONMENT_BUILD_TIME` |
 
 The benchmark's **baseline** variant reproduces the distributed step launch exactly;
 a test (`test_baseline_srun_matches_worker_script`) fails if `worker.sbatch`
