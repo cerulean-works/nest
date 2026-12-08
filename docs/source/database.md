@@ -490,7 +490,12 @@ have`), and its `nest-db` refuses to upgrade or manage it. Never delete rows fro
    submitted after the backup: the restored database has no record of it, so
    Nest cannot track or cancel it, and admission limits do not count it. Cancel
    it with `scancel`, or let it finish and tell its owner that Nest will not
-   report its result.
+   report its result. A saved attempt with no Slurm job ID (`slurm_job_id=-`,
+   status `submitting` or `unknown`) that the restored list does not have may
+   still have reached `sbatch`. Look for its job on the cluster, for example
+   with `sacct` for the saved account around the saved `updated_at`, as you
+   would to
+   [reconcile an unknown attempt](execution-registry#reconcile-an-unknown-attempt).
 4. Check that `nest-db status` reports a usable schema, then start the
    Controller and check that it is healthy before you reopen access.
 
