@@ -12,7 +12,6 @@ import grpc
 from . import source as nest_source
 from ._logging import current_request_id, get_logger, operation, request_context
 from .config import (
-    DEFAULT_CONTROLLER_ADDRESS,
     DEFAULT_GRPC_MAX_MESSAGE_BYTES,
     HOSTED_GRPC_ADDRESS,
     ClientConfig,
@@ -30,6 +29,7 @@ from .errors import (
     RemoteAccessDeniedError,
     RemoteExecutionError,
     RpcTimeoutError,
+    connection_error,
     unsupported_features,
 )
 from .project_selection import ProjectChoice, forget_refused, is_interactive, select_project
@@ -94,6 +94,8 @@ def _controller_error(
     *,
     auth_url: str | None = None,
     hosted: bool = False,
+    tls: bool = False,
+    submits: bool = True,
 ) -> Exception | None:
     """
     Converts a Controller RPC error into a typed Nest exception when possible.
@@ -105,6 +107,9 @@ def _controller_error(
         auth_url (`str`, *optional*): The sign-in origin whose session was used,
             used in messages.
         hosted (`bool`): Whether `address` is the hosted profile's gateway.
+        tls (`bool`): Whether the channel used TLS, used in messages.
+        submits (`bool`): Whether the RPC can submit a Slurm job; a read-only one
+            says it is safe to try again after a lost connection.
 
     Returns:
         `Exception | None`: The exception to raise, or `None` to re-raise `exc`.
@@ -149,23 +154,9 @@ def _controller_error(
             "allow longer calls."
         )
 
-    if status == grpc.StatusCode.UNAVAILABLE and hosted:
-        return ConnectionError(
-            f"Cannot connect to Cerulean-hosted Nest at {address} over verified TLS.\n\n"
-            "Please check that your network allows outgoing HTTPS (port 443), and try "
-            "again later. Nest never falls back to an unencrypted connection. To use "
-            "another Controller, set NEST_CONTROLLER_ADDRESS (and NEST_CONTROLLER_TLS)."
-        )
-
     if status == grpc.StatusCode.UNAVAILABLE:
-        return ConnectionError(
-            f"Cannot connect to Nest Controller at {address}.\n\n"
-            "Please check:\n"
-            "  - NEST_CONTROLLER_ADDRESS names the Controller "
-            f"(default {DEFAULT_CONTROLLER_ADDRESS}).\n"
-            "  - Your network can reach it, for example through a VPN or Tailnet.\n"
-            "  - NEST_CONTROLLER_TLS matches the Controller's TLS setting.\n"
-            "  - The Controller is running."
+        return connection_error(
+            address, call.details(), hosted_profile=hosted, tls=tls, submits=submits
         )
 
     return None
@@ -261,6 +252,8 @@ def session_metadata(
                     config.rpc_timeout,
                     auth_url=config.auth_url,
                     hosted=config.profile == "hosted",
+                    tls=config.tls,
+                    submits=False,  # listing Projects submits nothing
                 )
                 if error is None:
                     raise
@@ -580,7 +573,12 @@ def execute_remote(
                 address, ("distributed",), "it answered ExecuteDistributed with UNIMPLEMENTED"
             ) from exc
         error = _controller_error(
-            exc, address, timeout, auth_url=config.auth_url, hosted=config.profile == "hosted"
+            exc,
+            address,
+            timeout,
+            auth_url=config.auth_url,
+            hosted=config.profile == "hosted",
+            tls=config.tls,
         )
         if error is None:
             raise
