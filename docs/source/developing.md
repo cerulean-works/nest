@@ -71,7 +71,7 @@ suite serially; `--numprocesses` (`-n`) spreads tests over worker processes:
 
 ```bash
 uv run pytest                          # serial
-uv run pytest --numprocesses 8         # 8 workers, as in CI
+uv run pytest --numprocesses 4         # 4 workers, as each CI shard
 uv run pytest --numprocesses 8 --cov=src/nest --durations 20
 ```
 
@@ -96,15 +96,24 @@ set (852 tests) with coverage:
 | 8       | 88 s      |
 | 12      | 84 s      |
 
-CI uses eight workers: beyond that, wall time stops improving. To go faster, CI splits
-the suite into disjoint shards that run on separate runners. `NEST_TEST_SHARD` selects
-one shard locally the same way (`tests/sharding.py`): tests are grouped by unittest
-class, or by module for plain test functions, and the groups are balanced by test
-count. Unset, every test runs.
+More workers than cores also leave timing-sensitive tests short of CPU, so CI runs one
+worker per vCPU and buys its speed with shards instead: it splits the suite into four
+disjoint shards that run on separate 4-vCPU runners. `NEST_TEST_SHARD` selects one
+shard locally the same way (`tests/sharding.py`): tests are grouped by unittest class,
+or by module for plain test functions, and the groups are balanced by the durations
+recorded in `tests/test_durations.json`. A group the file does not list yet counts as
+its number of tests times the median measured per-test duration. Unset, every test
+runs.
 
 ```bash
-NEST_TEST_SHARD=2/3 uv run pytest --numprocesses 8   # the second of three shards
+NEST_TEST_SHARD=2/4 uv run pytest --numprocesses 4   # the second of four shards
 ```
+
+When `NEST_TEST_DURATIONS_OUT` names a file, pytest writes each group's measured
+seconds (setup, call and teardown) to it. Every CI run merges its shards' files into
+the `test-durations` artifact of the `coverage` job. When the shards' test step times
+drift apart, replace `tests/test_durations.json` with that artifact from a recent `dev`
+run. A stale file only unbalances the shards; it never changes which tests run.
 
 ### CI topology
 
@@ -112,17 +121,19 @@ Each pull request runs four workflows concurrently. A new commit cancels the pul
 request's superseded runs; runs for pushes to `main`, tags and manual dispatches are
 never cancelled.
 
-- **Tests** (`test (3.14, shard N/3)` and `coverage`): three parallel shard jobs,
+- **Tests** (`test (3.14, shard N/4)` and `coverage`): four parallel shard jobs,
   each with PostgreSQL 17, a TLS PostgreSQL, the PostgreSQL 17 client tools, Envoy,
-  promtool and Chromium, running its third of the suite with coverage on eight
+  promtool and Chromium, running its quarter of the suite with coverage on four
   workers. Every shard provisions every fixture, since any test can land in any
-  shard. The `coverage` job combines the shards' coverage data and reports it.
+  shard. The `coverage` job combines the shards' coverage data and reports it, and
+  merges their measured durations into the `test-durations` artifact.
 - **Code Quality**: ruff lint, ruff format and ty.
-- **Controller container**: five parallel `smoke (...)` jobs, each on its own
+- **Controller container**: eight parallel `smoke (...)` jobs, each on its own
   runner with its own Controller image build: `controller` (Compose file validation,
   the in-image unittest suite, `smoke_compose.sh`), `postgres`, `env-only`,
-  `postgres-upgrade` and `tailnet-ssh`. The `test` job keeps the workflow's single
-  check and fails unless every smoke job succeeded.
+  `postgres-upgrade`, `postgres-tls`, `tailnet-ssh`, `public-grpc-networks` and
+  `two-environments`. The `test` job keeps the workflow's single check and fails
+  unless every smoke job succeeded.
 - **HPC runtime image**: builds the `hpc-runtime` target once as an OCI archive,
   runs `smoke_hpc_runtime.sh` against that exact image and records its manifest.
   Only pushes to `main` and release tags publish to GHCR, from separate jobs; see
