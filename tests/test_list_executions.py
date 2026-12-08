@@ -211,6 +211,8 @@ class ListingTests(_ListBase):
         [row] = self.listing(token=token)
         self.assertEqual(row.owner_user_id, str(self.member))
         execution_id = row.status.execution_id
+        # The listing shows the recorded QUEUED; a status read records the end.
+        self.assertEqual(self.get(execution_id, token=token).state, "SUCCEEDED")
         self.assertEqual(cloudpickle.loads(self.result(execution_id, token=token).result), 42)
         log = self.stub.GetExecutionLog(
             execution_pb2.ExecutionLogRequest(execution_id=execution_id),
