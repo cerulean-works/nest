@@ -21,22 +21,17 @@ themselves are in the [Quickstart](quickstart).
 | gRPC endpoint | `grpc.nest.cerulean.works:443`, verified TLS against public roots |
 | Connection setting | `export NEST_PROFILE=hosted`, one explicit opt-in per terminal |
 
-**Evidence and its date.** On 2026-11-29 the operator confirmed that the Release
+**Why this commit.** On 2026-11-29 the operator confirmed that the Release
 deployment ran this exact commit, that its public gateway served verified TLS on
 `grpc.nest.cerulean.works:443`, and that a signed-in SDK at this commit returned a
-remote result there, with rate and resource limits enforced. That is historical
-evidence, not a live check made when you read this page.
+remote result there, with rate and resource limits enforced. That is a historical
+check, not a live one made when you read this page.
 
-**What the Release deployment runs now.** A read-only R0 record on 2026-12-05
-(#152) found the Release Controller at `ad64942`, the same code tree as `main`'s
-`ce6d195`, with database schema `0024`, and an HPC runtime built from `454fe71`
-whose worker scripts match `ce6d195`. So the Release Controller is now newer than
-this pinned SDK. That establishes what is deployed, not that a newer SDK works with
-it: no signed-in run of a newer SDK against Release has been recorded, and the
-maintainer has not approved a new pin. Until both happen the Quickstart keeps
-this commit, which still has the blocking `.remote()` call it uses. The pin
-changes only after the maintainer approves a new compatible commit and the
-operator announces it.
+**The Release Controller is newer than this SDK.** The Release Controller has since
+been updated (to `ad64942`). A newer SDK has not yet been verified against it, so
+the Quickstart keeps this commit, which still has the blocking `.remote()` call it
+uses. The pin changes only after the maintainer approves a new compatible commit
+and the operator announces it.
 
 **Why a commit and not a tag.** The planned pre-release tag `v0.1.0a5` is not
 published yet, so its tag does not exist. The development build `@main`
@@ -48,13 +43,13 @@ Quickstart installs. See [Install Nest](installation#install-for-the-hosted-earl
 
 - The hosted profile is **not the SDK's default**. Without `NEST_PROFILE=hosted`,
   `.remote()` still calls a local Controller at `127.0.0.1:50051`. Making it the
-  default needs the separate H09 production sign-off.
+  default needs a separate production rollout and security review (tracked as
+  H09).
 - Detached execution (submit now, collect later), cancellation from the SDK and
-  lifecycle reconciliation (C03/C04, [Submit detached executions](detached-executions))
-  are implemented in the repository after this commit, and the Release
-  Controller recorded on 2026-12-05 includes them. The pinned SDK has no
-  `.submit()`, and they have not been accepted live (R8). Only the blocking
-  `.remote()` call described below is part of Early Access.
+  lifecycle reconciliation ([Submit detached executions](detached-executions))
+  came after this commit. The Release Controller includes them, but the pinned SDK
+  has no `.submit()`, and they have not been validated on the live deployment.
+  Only the blocking `.remote()` call described below is part of Early Access.
 - The Console's *Connect* page may not show the hosted profile or this commit yet.
   Follow the Quickstart, not the Console, for the install command.
 - The tagged release `v0.1.0a5` and its tagged docs. See
@@ -62,7 +57,7 @@ Quickstart installs. See [Install Nest](installation#install-for-the-hosted-earl
 
 ## Who can join
 
-You can run remote calls once **all** of these hold. Each is decided by a person;
+You can run remote calls once **all** of these hold. Each is granted by a person;
 nothing in the SDK can grant it.
 
 1. **Invitation to a Project.** A Project's Owner or Admin invites you by email or
@@ -92,8 +87,8 @@ call and nothing runs. Item 2 is not checked at run time.
 their Project membership, withdraw the Project's Provider approval or Platform
 grant, or revoke their session or disable their account, as applicable. Then
 confirm that a call is refused. Live tests of those refusals on the hosted
-deployment are still pending in the [rollout runbook](hosted-rollout) (B5, R6);
-access isolation is not yet established there.
+deployment are still pending (see the [rollout runbook](hosted-rollout)), so access
+isolation is not yet established there.
 
 ## How a call behaves today
 

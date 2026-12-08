@@ -1,16 +1,16 @@
-# Public API security and abuse controls (H07)
+# Public API security and abuse controls
 
-This page describes the Controller-side controls that make the gRPC execution
-service safe to put behind the public gateway of the
-[H06 transport study](public-grpc-transport) (topology D: Traefik TCP SNI
-passthrough to a dedicated Envoy, h2c to the Controller on a private network).
-It changes no production DNS, route, firewall or Controller deployment, and it
-enables no public pilot. The hosted Controller stays on the Tailnet.
+Background for operators: how the Controller protects its gRPC execution service
+when clients reach it through a public gateway, what each control refuses, and how
+to configure it. The gateway itself follows topology D of
+[Public gRPC transport](public-grpc-transport) (Traefik TCP SNI passthrough to a
+dedicated Envoy, h2c to the Controller on a private network); to deploy it, see
+[Run the public gRPC gateway pilot](public-grpc-gateway).
 
-Reaching the Controller is still not permission to run code on it. The
-[security model](security) is unchanged: approved Projects run trusted,
-deserialized Python as one HPC account. Untrusted execution stays blocked until
-D02, D05, D06 and H05 land.
+Reaching the Controller is not permission to run code on it. The
+[security model](security) applies unchanged: approved Projects run trusted,
+deserialized Python as one HPC account. Untrusted users and untrusted code are not
+supported.
 
 ## Order of checks
 
@@ -39,11 +39,11 @@ the worker, which unpickles them on the cluster.
 
 With `NEST_EXECUTOR=local`, `Execute` unpickles the call inside the Controller,
 next to its database and SSH credentials. With session authentication that path
-is now off unless the listener is loopback (a developer's own machine) or the
+is off unless the listener is loopback (a developer's own machine) or the
 operator sets `NEST_CONTROLLER_LOCAL_EXECUTION=true`. Refused calls get
 `FAILED_PRECONDITION` and are never unpickled. Without authentication nothing
-changes, since any caller could already run code. A public or staging pilot must
-use `NEST_EXECUTOR=slurm`.
+changes, since any caller could already run code. A public or staging deployment
+must use `NEST_EXECUTOR=slurm`.
 
 ## Client address and proxy trust
 
@@ -56,7 +56,7 @@ it is limited by. With no trusted proxy configured, `x-forwarded-for` is ignored
 
 For topology D, set Envoy's address on the private network as the only trusted
 proxy, and keep `use_remote_address: true` in `envoy.yaml` so Envoy sets the
-header itself. Since H08 every audit record of a gRPC call carries this address as
+header itself. Every audit record of a gRPC call carries this address as
 `client_address`; see [Run the public gRPC gateway pilot](public-grpc-gateway).
 
 ## Origin bypass protection
@@ -72,12 +72,12 @@ the network-level controls: the Controller still publishes no port, and the
 
 | Bound | Default | Why |
 | --- | --- | --- |
-| Message size, both directions, after decompression | 4 MiB | gRPC's default, which the SDK also uses; a 5 KiB gzip request that inflates past the limit is refused unread. Raise it only with the SDK and the gateway together (H06 contract). |
+| Message size, both directions, after decompression | 4 MiB | gRPC's default, which the SDK also uses; a 5 KiB gzip request that inflates past the limit is refused unread. Raise it only with the SDK and the gateway together (see the [transport contract](public-grpc-transport#transport-contract)). |
 | Worker result downloaded from the cluster | the message size, less 16 bytes of envelope | The login node is asked for at most one byte past the bound (`head -c`), the Controller reads no further, kills SSH, and answers `RESOURCE_EXHAUSTED` with `nest-error-kind: result_too_large`. The job completed, so its attempt is settled `failed` (`result_too_large`) and its reservation released; the result stays in the execution directory. Standard error of that download is kept to 64 KiB. |
 | Request metadata | 16 KiB | A session token, Project and request ID are well under 1 KiB. |
-| RPC worker threads | 4 | Unchanged from before H07. |
+| RPC worker threads | 4 | |
 | RPCs running or queued | 32 | Excess calls are refused at once instead of queueing without limit; memory is bounded by this times the message size. |
-| HTTP/2 PING without data | one per 20 s, 2 strikes | Explicit policy from the H06 contract: accepts the SDK's planned 30–60 s keepalive; the gateway still must not PING the Controller upstream. |
+| HTTP/2 PING without data | one per 20 s, 2 strikes | An explicit policy that accepts the SDK's 30 to 60 s keepalive; the gateway still must not PING the Controller upstream. |
 | Calls per minute per client address | 600 (burst 60) | Before authentication: unauthenticated callers cost a database lookup each. |
 | Calls per minute per Nest User | 300 (burst 30) | After authentication, across all of a User's sessions. The SDK's status polling is well under it. |
 
@@ -100,8 +100,8 @@ token was guessed: a call is charged to a User only after its session is accepte
 
 ## Deadlines and cancellation of `Execute`
 
-`Execute` is still one blocking unary RPC. These limits from H06 remain and are
-**not** fixed here:
+`Execute` (a blocking `.remote()` call) is one unary RPC that waits for the
+result. These limits apply to it:
 
 - The Controller checks that the client is still waiting before each side effect
   (the environment build, staging the payload, `sbatch`). Once `sbatch` has run,
@@ -110,10 +110,12 @@ token was guessed: a call is charged to a User only after its session is accepte
   [reservation](admission-limits) until Slurm reports it finished.
 - Abandoned calls still occupy worker threads. `NEST_GRPC_MAX_CONCURRENT_RPCS`
   bounds the queue behind them, and per-User admission limits bound how many one
-  User can start, but the real fix is detached execution.
-- **C03/C04 (detached execution) remain required** before any pilot behind
-  Cloudflare's proxy or any proxy with a read timeout under 900 s, and before any
-  pilot open beyond operator-approved trusted Projects.
+  User can start.
+- Do not run the gateway behind Cloudflare's proxy or any proxy with a read
+  timeout under 900 s, and do not open it beyond operator-approved trusted
+  Projects. [Detached executions](detached-executions) do not hold a thread while
+  a job runs, but cancelling one after `sbatch` has not been validated on a live
+  cluster yet.
 
 ## Configuration
 
@@ -128,6 +130,10 @@ token was guessed: a call is charged to a User only after its session is accepte
 | `NEST_GRPC_ALLOWED_PEERS` | Unset (all) | Comma-separated IP addresses or CIDR networks; connections from anywhere else are refused before authentication. |
 | `NEST_GRPC_TRUSTED_PROXIES` | Unset (none) | Gateways whose `x-forwarded-for` names the client address. |
 | `NEST_CONTROLLER_LOCAL_EXECUTION` | `true` on a loopback listener or without authentication, else `false` | Whether an authenticated Controller with `NEST_EXECUTOR=local` runs calls in its own process. Refused with `NEST_EXECUTOR=slurm`. |
+
+Safe defaults apply without any of these settings, and an existing Tailnet
+deployment needs no change: its callers are within the default rate limits, and
+`NEST_GRPC_ALLOWED_PEERS` is unset.
 
 ## Gateway fixtures
 
@@ -145,16 +151,12 @@ NEST_GRPC_TRUSTED_PROXIES=<Envoy's address on that network>
 NEST_LIMIT_BATCH_SCRIPTS=refuse                 # batch scripts cannot be quota-bounded
 ```
 
-Safe defaults apply without any of these settings, and the existing Tailnet
-deployment needs no change: its callers are within the default rate limits, and
-`NEST_GRPC_ALLOWED_PEERS` is unset.
+## Upgrade and rollback
 
-## Rollout and rollback
-
-Rollout is a Controller upgrade: `nest-db upgrade` (applies
+Enabling these controls is a Controller upgrade: `nest-db upgrade` (applies
 `0018_admission_reservations`; see [Admission limits](admission-limits)), then
-redeploy. Nothing public changes until the H06 gateway is deployed, which stays
-an operator decision outside this change.
+redeploy. Nothing public changes until a public gateway is deployed, which is an
+operator decision.
 
 Rollback, fastest first:
 
@@ -165,35 +167,34 @@ Rollback, fastest first:
    the backup taken before `nest-db upgrade` and deploy the previous image (see
    [Upgrade the schema](database)). Reservations recorded since the upgrade are
    lost with the restore; nothing on the cluster changes.
-3. Remove a staging gateway as described in the
-   [H06 rollback](public-grpc-transport#rollback). The Tailnet path stays.
+3. Remove a staging gateway as described in
+   [Public gRPC transport](public-grpc-transport#rollback). The Tailnet path stays.
 
-## Evidence
+## What the tests cover
 
-**In CI** (`tests/test_public_api_security.py`, `tests/test_admission_limits.py`,
-`tests/test_pilot_integration.py`, against real PostgreSQL and the fake login
-node): oversized and compressed-oversized requests, oversized responses,
-malformed messages, the origin allowlist, proxy header trust, per-address and
-per-User rate limits, the concurrency bound, missing, malformed, invalid,
-expired and revoked credentials, a wrong or missing Project, a missing scope,
-legitimate session reuse and rotation, policy and admission-database outages,
-the local-execution block, and that no refusal stages, deserializes or submits
-anything. Status codes, details and trailers pass through the guard unchanged.
+`tests/test_public_api_security.py`, `tests/test_admission_limits.py` and
+`tests/test_pilot_integration.py` run against real PostgreSQL and a fake login
+node. They cover oversized and compressed-oversized requests, oversized
+responses, malformed messages, the origin allowlist, proxy header trust,
+per-address and per-User rate limits, the concurrency bound, missing, malformed,
+invalid, expired and revoked credentials, a wrong or missing Project, a missing
+scope, legitimate session reuse and rotation, policy and admission-database
+outages, the local-execution block, and that no refusal stages, deserializes or
+submits anything. Status codes, details and trailers pass through the guard
+unchanged.
 
-**Pending live checks (not claimed as passed).** These need staging or production
-infrastructure and stay with H08 (staging/pilot) and H09 (release):
+The tests do not exercise a real gateway or deployed infrastructure. Check these
+on your own deployment:
 
-- [ ] The H06 matrix (`probe.py`) through the real gateway with the real
+- The transport probe (`probe.py`) through the real gateway with the real
   Controller image, including `origin_unreachable_*` from outside, with
   `NEST_GRPC_ALLOWED_PEERS` set.
-- [ ] Rate limits and `RESOURCE_EXHAUSTED` behavior measured through Envoy from an
-  outside network, and `x-forwarded-for` from Envoy's `use_remote_address`.
-- [ ] Load and saturation against a staging Controller (`ghz` or similar) with
-  the default bounds, recording latency and memory.
-- [ ] Carried forward from G03 (#79) and G02a (#84): concurrent revocation under
-  load across two Controller replicas, a database outage during live traffic,
-  replica consistency of approvals and reservations on the deployed database, the
-  privileged write/CSRF negative matrix against the deployed sign-in origin, and
-  verified PostgreSQL TLS (`NEST_DATABASE_SSLMODE=verify-full`) on the deployed
-  database. CI covers each of these against a local PostgreSQL only.
-- [ ] Gateway logs grepped for a real staging session token after a run (must be 0).
+- Rate limits and `RESOURCE_EXHAUSTED` behavior through Envoy from an outside
+  network, and `x-forwarded-for` from Envoy's `use_remote_address`.
+- Load and saturation with the default bounds, recording latency and memory.
+- Concurrent revocation under load across two Controller replicas, a database
+  outage during live traffic, replica consistency of approvals and reservations,
+  the privileged write/CSRF negative cases against the deployed sign-in origin,
+  and verified PostgreSQL TLS (`NEST_DATABASE_SSLMODE=verify-full`). The tests
+  cover each of these against a local PostgreSQL only.
+- That the gateway logs contain no session token after a run.

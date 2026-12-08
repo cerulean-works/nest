@@ -1,5 +1,9 @@
 # Bootstrap and recover platform administration
 
+This page is for operators of a Nest deployment. It covers creating the first
+platform administrator, managing and deleting Users as an administrator, and
+recovering administration when no usable administrator is left.
+
 `platform_admin` is the service-wide role that manages Nest itself. It grants no
 Project role and no Provider or HPC access (see
 [Users, Projects and memberships](database#users-projects-and-memberships)). A new

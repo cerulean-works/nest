@@ -47,7 +47,7 @@ from unittest import mock
 
 import cloudpickle
 import grpc
-from hosted_fixture import CertificateAuthority
+from hosted_fixture import CertificateAuthority, envoy_ports
 from test_registry_admission import _Base, browser
 
 from nest import config as nest_config
@@ -210,7 +210,10 @@ class GatewayConfigurationTests(unittest.TestCase):
                 assert found, tool
                 (stubs / tool).symlink_to(found)
         envoy = stubs / "envoy"
-        envoy.write_text("#!/bin/sh\necho ENVOY-STARTED\n")
+        envoy.write_text(
+            '#!/bin/sh\necho ENVOY-STARTED "$@"\n'
+            '[ ! -e "$NEST_GRPC_RUN_DIR/admin.address" ] || echo STALE-ADMIN-ADDRESS\n'
+        )
         envoy.chmod(0o755)
         environment = {
             "PATH": f"{stubs}:/usr/bin:/bin" if addresses is not None else str(stubs),
@@ -226,6 +229,40 @@ class GatewayConfigurationTests(unittest.TestCase):
             text=True,
             check=False,
         )
+
+    def test_port_zero_lets_envoy_bind_the_listener_and_admin_ports(self):
+        """For tests only: Envoy binds port 0 itself and reports the admin port it got,
+        so no other process can take a port between its choice and Envoy's bind (the
+        "Address already in use" flake in PR #188). The upstream still needs a port."""
+        text = self.rendered(NEST_GRPC_LISTEN_PORT="0", NEST_GRPC_ADMIN_PORT="0")
+        self.assertIn("address: 127.0.0.1, port_value: 0 }", text)
+        self.assertIn("address: 0.0.0.0, port_value: 0 }", text)
+        refused = render(
+            self.out / "upstream-zero",
+            NEST_GRPC_EDGE_PROXY="10.0.1.7/32",
+            NEST_GRPC_UPSTREAM="nest-controller:0",
+        )
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn("ports must be 1 to 65535, got '0'", refused.stderr)
+
+        # A previous run's admin address is gone before Envoy starts, and Envoy is
+        # told where to write its own.
+        (self.out / "run").mkdir()
+        (self.out / "run" / "admin.address").write_text("127.0.0.1:9")
+        started = self.start("10.253.250.2", NEST_GRPC_ADMIN_PORT="0")
+        self.assertEqual(started.returncode, 0, started.stderr)
+        self.assertIn(f"--admin-address-path {self.out / 'run' / 'admin.address'}", started.stdout)
+        self.assertNotIn("STALE-ADMIN-ADDRESS", started.stdout)
+
+    def test_port_values_are_canonical_decimal(self):
+        """Review of #190: 00 is port 0 for the watcher too (admin_get compares with 0),
+        and a leading zero never makes a port octal."""
+        text = self.rendered(NEST_GRPC_LISTEN_PORT="09443", NEST_GRPC_ADMIN_PORT="00")
+        self.assertIn("address: 0.0.0.0, port_value: 9443 }", text)
+        self.assertIn("address: 127.0.0.1, port_value: 0 }", text)
+        # The value rendered is the one admin_get compares with 0, so with 00 the
+        # watcher reads admin.address rather than dialing /dev/tcp/127.0.0.1/00.
+        self.assertNotRegex(text, r"port_value: 0\d")
 
     def test_upstream_must_resolve_only_inside_grpc_origin(self):
         """#109: Envoy is not started when the upstream name also resolves elsewhere."""
@@ -937,18 +974,16 @@ class EnvoyGatewayTests(_Base):
         self.server = server
 
         self.edge_address = _edge_bind_address()
-        listen, admin = _free_port(), _free_port()
         result = render(
             work / "run",
             NEST_GRPC_PUBLIC_HOST="localhost",
             NEST_GRPC_EDGE_PROXY=f"{self.edge_address}/32",
             NEST_GRPC_UPSTREAM=f"127.0.0.1:{controller_port}",
-            NEST_GRPC_LISTEN_PORT=str(listen),
-            NEST_GRPC_ADMIN_PORT=str(admin),
+            NEST_GRPC_LISTEN_PORT="0",
+            NEST_GRPC_ADMIN_PORT="0",
             NEST_GRPC_CERT_DIR=str(certs),
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.listen = listen
         self.log = work / "envoy.log"
         handle = self.enterContext(open(self.log, "w"))
         envoy = subprocess.Popen(
@@ -959,14 +994,16 @@ class EnvoyGatewayTests(_Base):
                 "--use-dynamic-base-id",
                 "--log-level",
                 "warning",
+                "--admin-address-path",
+                str(work / "run" / "admin.address"),
             ],
             stdout=handle,
             stderr=subprocess.STDOUT,
         )
         self.addCleanup(envoy.wait, 30)
         self.addCleanup(envoy.terminate)
-        self.wait_ready(admin, envoy)
-        self.edge = EdgeProxy(listen, self.edge_address)
+        _, self.listen = envoy_ports(self, envoy, work / "run" / "admin.address", self.log, "Envoy")
+        self.edge = EdgeProxy(self.listen, self.edge_address)
         self.addCleanup(self.edge.close)
 
         # The SDK's hosted profile, pointed at the edge: install, sign in, run.
@@ -980,20 +1017,6 @@ class EnvoyGatewayTests(_Base):
         )
         self.enterContext(mock.patch.object(nest_config, "HOSTED_PROFILE", profile))
         self.store_session(self.member, self.token_member)
-
-    def wait_ready(self, admin: int, envoy: subprocess.Popen):
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            if envoy.poll() is not None:
-                self.fail(f"Envoy exited: {self.log.read_text()[-4000:]}")
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{admin}/ready", timeout=2) as answer:
-                    if answer.read().strip() == b"LIVE":
-                        return
-            except OSError:
-                pass
-            time.sleep(0.2)
-        self.fail(f"Envoy did not become ready: {self.log.read_text()[-4000:]}")
 
     def access_log(self, *expected: str) -> str:
         """Envoy's log once it holds every expected line. Envoy writes access-log
@@ -1363,7 +1386,6 @@ class EdgeProxyFollowTests(unittest.TestCase):
         wrapper.write_text(f'#!/bin/sh\nexec {ENVOY} "$@" --use-dynamic-base-id\n')
         wrapper.chmod(0o755)
 
-        self.listen, self.admin = _free_port(), _free_port()
         self.run_dir = work / "run"
         self.env = {
             "PATH": f"{stubs}:/usr/bin:/bin",
@@ -1371,8 +1393,10 @@ class EdgeProxyFollowTests(unittest.TestCase):
             "NEST_GRPC_EDGE_PROXY_NAME": self.NAME,
             "NEST_GRPC_EDGE_PROXY_REFRESH": "1",
             "NEST_GRPC_UPSTREAM": f"127.0.0.1:{_free_port()}",
-            "NEST_GRPC_LISTEN_PORT": str(self.listen),
-            "NEST_GRPC_ADMIN_PORT": str(self.admin),
+            # Envoy binds both itself (envoy_ports reads them back), so no other
+            # test can take either first.
+            "NEST_GRPC_LISTEN_PORT": "0",
+            "NEST_GRPC_ADMIN_PORT": "0",
             "NEST_GRPC_CERT_DIR": str(certs),
             "NEST_GRPC_RUN_DIR": str(self.run_dir),
             "NEST_ENVOY_BINARY": str(wrapper),
@@ -1391,19 +1415,9 @@ class EdgeProxyFollowTests(unittest.TestCase):
         self.stubs = stubs
         self.addCleanup(gateway.wait, 30)
         self.addCleanup(gateway.terminate)
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            if gateway.poll() is not None:
-                self.fail(f"the gateway exited: {self.log.read_text()[-4000:]}")
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{self.admin}/ready", timeout=2) as r:
-                    if r.read().strip() == b"LIVE":
-                        break
-            except OSError:
-                pass
-            time.sleep(0.2)
-        else:
-            self.fail(f"Envoy did not become ready: {self.log.read_text()[-4000:]}")
+        self.admin, self.listen = envoy_ports(
+            self, gateway, self.run_dir / "admin.address", self.log, "the gateway"
+        )
         self.wait_state("ok", f"{self.OLD}/32")
         self.edges = {}
         for address in (self.OLD, self.NEW, self.OTHER):

@@ -22,7 +22,7 @@ The decorator returns a `nest.remote.RemoteFunction`. The implementation is in
 | `__call__(*args, **kwargs)` | Delegates to `local`. | The same result as calling `.local()`. |
 | `remote(*args, **kwargs)` | Sends the function, arguments, and optional project files to the Controller. | The decoded remote result; blocks until completion, failure, or the Controller's `NEST_RESULT_TIMEOUT` (the job keeps running after a timeout). |
 | `submit_with_key(key, *args, **kwargs)` | `submit` under an idempotency key you choose and keep; repeating it returns the same execution. | An `nest.Execution` handle. |
-| `submit(*args, **kwargs)` | Submits the same call as a durable detached execution (C03); returns once the Controller accepted it. Needs a Controller with the Execution Registry. | An `nest.Execution` handle; see [Detached executions](../detached-executions). |
+| `submit(*args, **kwargs)` | Submits the same call as a durable detached execution; returns once the Controller accepted it. Needs a Controller with the Execution Registry. | An `nest.Execution` handle; see [Detached executions](../detached-executions). |
 
 The wrapper exposes `func` (the original function), `resources` (a `Resources`
 instance), and `project` (a resolved `Path`, or `None`). It preserves the original
@@ -47,7 +47,7 @@ and `nest execution logs`; see
 
 ## Detached executions
 
-`submit()` returns an `nest.Execution` (C03). See
+`submit()` returns an `nest.Execution`. See
 [Submit detached executions and cancel them](../detached-executions).
 
 [[autodoc]] execution.Execution
