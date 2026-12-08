@@ -10,6 +10,7 @@ from nest.partition_discovery import (
     DiscoveryUnavailableError,
     GpuTypeCapability,
     PartitionCapability,
+    PartitionObservation,
     PlacementRefusedError,
     PlacementRequest,
     PlatformInventory,
@@ -373,7 +374,12 @@ def test_record_distinguishes_candidates_from_actual_placement():
     assert "start" not in decision.record_json()  # no start-time claims
 
     actual = confirm_placement(decision, "h200_long", "gpu:h200:8(IDX:0-7)")
-    assert actual == {"partition": "h200_long", "gpu_type": "h200", "consistent": True}
+    assert actual == {
+        "partition": "h200_long",
+        "placed": True,
+        "gpu_type": "h200",
+        "consistent": True,
+    }
     assert not confirm_placement(decision, "gb200", "gpu:gb200:4")["consistent"]
     assert not confirm_placement(decision, "h200_long", "gpu:gb200:8")["consistent"]
 
@@ -422,3 +428,136 @@ def test_malformed_or_oversized_output_is_unavailable(sinfo):
 def test_naive_timestamp_is_refused():
     with pytest.raises(DiscoveryUnavailableError):
         build_observation("site", SINFO, SCONTROL, datetime(2026, 12, 8))
+
+
+SECRET = "SENTINEL-\x1b]0;TOKEN\x07"
+
+
+@pytest.mark.parametrize(
+    ("sinfo", "scontrol"),
+    [
+        (f"h200|up|4|128|{SECRET}", SCONTROL),  # malformed row
+        (f"h200|up|{SECRET}|128|1|1:00:00|(null)|x|idle", SCONTROL),
+        (f"h200|up|4|128|1|1:00:00|gpu:{SECRET}:8|x|idle", SCONTROL),
+        (f"h200|up|4|128|1|{SECRET}|(null)|x|idle", SCONTROL),
+        (f"h200|up|{'9' * 5000}|128|1|1:00:00|(null)|x|idle", SCONTROL),
+        (f"h200|up|4|128|1|1:00:00|gpu:h200:{'9' * 5000}|x|idle", SCONTROL),
+        (f"h200|up|4|128|1|{'9' * 5000}|(null)|x|idle", SCONTROL),
+        (f"h200|up|4|128|{SECRET * 50000}", SCONTROL),
+        (SINFO, f"Name={SECRET} State=UP"),
+        (SINFO, f"PartitionName=cpu MaxNodes={SECRET} State=UP"),
+        (SINFO, f"PartitionName=cpu MaxTime={SECRET} State=UP"),
+    ],
+)
+def test_errors_never_carry_remote_output(sinfo, scontrol):
+    with pytest.raises(DiscoveryUnavailableError) as error:
+        discover("site", lambda c: sinfo if c == SINFO_COMMAND else scontrol, clock=lambda: NOW)
+    text = str(error.value) + repr(error.value)
+    assert "SENTINEL" not in text and "TOKEN" not in text and "99999" not in text
+    assert len(text) < 300
+    assert error.value.__cause__ is None
+
+
+def test_inventory_key_must_equal_partition_name():
+    with pytest.raises(ValueError):
+        PlatformInventory(
+            platform="site",
+            policy_version="v1",
+            partitions={"cpu": capability("unlisted")},
+        )
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: PlatformInventory(platform="bad site", policy_version="v1", partitions={}),
+        lambda: PlatformInventory(
+            platform="site", policy_version="v1", partitions={}, default_gpu_type="h200;x"
+        ),
+        lambda: GpuTypeCapability("h200 --uid=0"),
+        lambda: GpuTypeCapability("h200", constraint="a,b"),
+        lambda: capability("p", gpu_types={"h 200": GpuTypeCapability("h200")}),
+    ],
+)
+def test_inventory_identifiers_are_validated(build):
+    with pytest.raises(ValueError):
+        build()
+
+
+@pytest.mark.parametrize("state", ["idle*", "idle$", "idle@", "mixed!", "idle%", "reserved"])
+def test_flagged_or_reserved_nodes_are_not_usable(state):
+    sinfo = f"cpu|up|20|64|256000|infinite|(null)|x86|{state}"
+    with pytest.raises(PlacementRefusedError) as error:
+        place(
+            request(gpus_per_node=0, gpu_type=None, nodes=1, time_seconds=None),
+            obs=observation(sinfo=sinfo),
+        )
+    assert reasons(error.value.decision)["cpu"] == "nodes"
+
+
+@pytest.mark.parametrize("state", ["idle~", "idle#", "mixed"])
+def test_powered_off_nodes_remain_usable(state):
+    sinfo = f"cpu|up|20|64|256000|infinite|(null)|x86|{state}"
+    decision = place(
+        request(gpus_per_node=0, gpu_type=None, nodes=1, time_seconds=None),
+        obs=observation(sinfo=sinfo),
+    )
+    assert decision.partition_list == "cpu"
+
+
+def test_confirm_placement_requires_evidence_and_reads_tres():
+    inventory = PlatformInventory(
+        platform="site",
+        policy_version="placement-v1",
+        partitions={k: INVENTORY.partitions[k] for k in ("h200_32gpu", "h200_long")},
+        native_multi_partition=True,
+    )
+    decision = place(inventory=inventory)
+    for unknown in (None, "", "mps:100", "cpu=8,mem=1G"):
+        assert not confirm_placement(decision, "h200_long", unknown)["consistent"]
+    tres = confirm_placement(decision, "h200_long", "cpu=8,gres/gpu=8,gres/gpu:h200=8")
+    assert tres["consistent"] and tres["gpu_type"] == "h200"
+    assert not confirm_placement(decision, "h200_long", "gres/gpu=8,gres/gpu:gb200=8")["consistent"]
+    pending = confirm_placement(decision, "h200_32gpu,h200_long", None)
+    assert pending["consistent"] and not pending["placed"]
+    assert not confirm_placement(decision, "h200_32gpu,gb200", None)["consistent"]
+    with pytest.raises(DiscoveryUnavailableError) as error:
+        confirm_placement(decision, "h200_long", f"gres/gpu:{SECRET}=8")
+    assert "SENTINEL" not in str(error.value)
+
+
+def test_naive_times_are_refused():
+    with pytest.raises(PlacementRefusedError) as error:
+        place(now=datetime(2026, 12, 8, 12, 0))
+    assert error.value.code == "invalid"
+    with pytest.raises(DiscoveryUnavailableError):
+        PartitionObservation("site", datetime(2026, 12, 8), "sinfo+scontrol", {}, "0" * 64)
+
+
+def test_refusal_message_is_bounded_and_names_only_usable_partitions():
+    rows = [f"p{i}|up|1|64|256000|infinite|(null)|x86|down" for i in range(4000)]
+    scontrol = "\n".join(f"PartitionName=p{i} State=UP" for i in range(4000))
+    inventory = PlatformInventory(
+        platform="site",
+        policy_version="v1",
+        partitions={f"p{i}": capability(f"p{i}") for i in range(20)},
+    )
+    with pytest.raises(PlacementRefusedError) as error:
+        place(
+            request(gpus_per_node=0, gpu_type=None, nodes=1, time_seconds=None),
+            obs=observation(sinfo="\n".join(rows), scontrol=scontrol),
+            inventory=inventory,
+            entitled={f"p{i}" for i in range(15)},
+        )
+    message = str(error.value)
+    assert len(message) < 600
+    assert "p3999" not in message and "p17" not in message
+    assert "and 5 more" in message
+    assert len(reasons(error.value.decision)) == 4000
+
+
+@pytest.mark.parametrize("time_seconds", [True, 1.5, "3600"])
+def test_time_must_be_integer_seconds(time_seconds):
+    with pytest.raises(PlacementRefusedError) as error:
+        request(time_seconds=time_seconds)
+    assert error.value.code == "invalid"

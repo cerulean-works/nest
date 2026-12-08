@@ -64,11 +64,22 @@ MAX_ROWS = 4096
 """Most `sinfo` rows or `scontrol` partitions Nest parses."""
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
-_GRES_ITEM = re.compile(r"(?P<name>[A-Za-z0-9_.-]+)(?::(?P<type>[A-Za-z0-9_.-]+))?:(?P<count>\d+)")
-_COUNT = re.compile(r"(?P<value>\d+)(?P<plus>\+)?")
-_USABLE_STATES = frozenset({"idle", "mixed", "allocated", "completing", "planned", "reserved"})
-"""Node states that can run a job now or later. Down, drained, failed, unknown and
-maintenance nodes do not count toward capacity."""
+_GRES_ITEM = re.compile(
+    r"(?P<name>[A-Za-z0-9_.-]{1,64})(?::(?P<type>[A-Za-z0-9_.-]{1,64}))?:(?P<count>\d{1,9})"
+)
+_TRES_GPU = re.compile(r"gres/gpu(?::(?P<type>[A-Za-z0-9_.-]{1,64}))?=(?P<count>\d{1,9})")
+_COUNT = re.compile(r"(?P<value>\d{1,12})(?P<plus>\+)?")
+_MAX_TIME_TEXT = 32
+_MAX_SHOWN = 10
+"""Most exclusions named in a refusal message."""
+_STATE = re.compile(r"(?P<base>[a-z]{1,32})(?P<flags>[^a-z]*)")
+_USABLE_STATES = frozenset({"idle", "mixed", "allocated", "completing", "planned"})
+"""Node states that can run a job now or later. Down, drained, failed, unknown,
+maintenance and reserved nodes do not count toward capacity."""
+_HARMLESS_FLAGS = frozenset("~#")
+"""State suffixes that keep a node usable: `~` powered off and `#` powering up, which
+Slurm resumes for a job. Any other suffix, such as `*` (not responding), `$`
+(maintenance), `@` (pending reboot), `!` or `%` (powering down), makes it unusable."""
 
 
 class DiscoveryUnavailableError(RuntimeError):
@@ -107,7 +118,7 @@ class NodeGroup:
         gres (`tuple[tuple[str, str | None, int], ...]`): `(name, type, count)` per node,
             such as `("gpu", "h200", 8)`. An untyped GRES has type `None`.
         features (`frozenset[str]`): Node features usable as `--constraint`.
-        state (`str`): Node state in lowercase, without Slurm's flag suffixes.
+        state (`str`): Node state in lowercase, with Slurm's flag suffixes.
     """
 
     count: int
@@ -119,7 +130,12 @@ class NodeGroup:
 
     @property
     def usable(self) -> bool:
-        return self.state in _USABLE_STATES
+        match = _STATE.fullmatch(self.state)
+        return (
+            match is not None
+            and match["base"] in _USABLE_STATES
+            and set(match["flags"]) <= _HARMLESS_FLAGS
+        )
 
     def gpus(self, gres_type: str | None) -> int:
         """GPUs per node of `gres_type`, or of any type when `None`."""
@@ -180,6 +196,10 @@ class PartitionObservation:
     partitions: Mapping[str, PartitionState]
     digest: str
 
+    def __post_init__(self) -> None:
+        if self.observed_at.tzinfo is None:
+            raise DiscoveryUnavailableError("observed_at must be timezone-aware")
+
     def age(self, now: datetime) -> timedelta:
         return now - self.observed_at
 
@@ -197,6 +217,12 @@ class GpuTypeCapability:
 
     gres_type: str
     constraint: str | None = None
+
+    def __post_init__(self) -> None:
+        if not _NAME.fullmatch(self.gres_type):
+            raise ValueError(f"Invalid GRES type {self.gres_type!r}")
+        if self.constraint is not None and not _NAME.fullmatch(self.constraint):
+            raise ValueError(f"Invalid node feature {self.constraint!r}")
 
 
 @dataclass(frozen=True)
@@ -228,6 +254,9 @@ class PartitionCapability:
     def __post_init__(self) -> None:
         if not _NAME.fullmatch(self.name):
             raise ValueError(f"Invalid partition name {self.name!r}")
+        for gpu_type, verified in self.gpu_types.items():
+            if not _NAME.fullmatch(gpu_type) or not isinstance(verified, GpuTypeCapability):
+                raise ValueError(f"Invalid GPU type entry {gpu_type!r} on {self.name}")
 
 
 @dataclass(frozen=True)
@@ -252,6 +281,16 @@ class PlatformInventory:
     default_gpu_type: str | None = None
     native_multi_partition: bool = False
     max_age: timedelta = timedelta(minutes=2)
+
+    def __post_init__(self) -> None:
+        if not _NAME.fullmatch(self.platform):
+            raise ValueError(f"Invalid Platform {self.platform!r}")
+        if self.default_gpu_type is not None and not _NAME.fullmatch(self.default_gpu_type):
+            raise ValueError(f"Invalid default GPU type {self.default_gpu_type!r}")
+        for key, capability in self.partitions.items():
+            # Allowlist and entitlement checks use the key; argv uses the name.
+            if not isinstance(capability, PartitionCapability) or key != capability.name:
+                raise ValueError(f"Inventory key {key!r} must equal its partition's name")
 
 
 @dataclass(frozen=True)
@@ -294,8 +333,12 @@ class PlacementRequest:
                 raise PlacementRefusedError("invalid", f"{name} must be a nonnegative integer")
         if self.nodes < 1:
             raise PlacementRefusedError("invalid", "nodes must be at least 1")
-        if self.time_seconds is not None and self.time_seconds <= 0:
-            raise PlacementRefusedError("invalid", "time must be positive")
+        if self.time_seconds is not None and (
+            not isinstance(self.time_seconds, int)
+            or isinstance(self.time_seconds, bool)
+            or self.time_seconds <= 0
+        ):
+            raise PlacementRefusedError("invalid", "time must be a positive integer of seconds")
         if self.gpu_type is not None:
             if self.gpus_per_node == 0:
                 raise PlacementRefusedError(
@@ -451,7 +494,7 @@ def _bounded(output: str, command: str) -> str:
 def _count(value: str, what: str) -> int:
     match = _COUNT.fullmatch(value.strip())
     if not match:
-        raise DiscoveryUnavailableError(f"Unparseable {what} {value!r} in sinfo output")
+        raise DiscoveryUnavailableError(f"unparseable {what}")
     return int(match["value"])
 
 
@@ -463,6 +506,7 @@ def parse_gres(value: str) -> tuple[tuple[str, str | None, int], ...]:
 
     Raises:
         [`partition_discovery.DiscoveryUnavailableError`]: If an item is unparseable.
+            The message never contains the value.
     """
     value = value.strip()
     if value in ("", "(null)"):
@@ -475,18 +519,40 @@ def parse_gres(value: str) -> tuple[tuple[str, str | None, int], ...]:
             continue
         match = _GRES_ITEM.fullmatch(raw)
         if not match:
-            raise DiscoveryUnavailableError(f"Unparseable GRES {raw!r} in sinfo output")
+            raise DiscoveryUnavailableError("unparseable GRES")
         items.append((match["name"], match["type"], int(match["count"])))
     return tuple(items)
+
+
+def _observed_gpus(value: str) -> tuple[set[str | None], bool]:
+    """GPU types and whether any GPU is present, from GRES or allocated TRES text."""
+    if "gres/" in value or "=" in value:
+        types: set[str | None] = set()
+        gpus = False
+        for item in value.split(","):
+            item = item.strip()
+            if not item.startswith("gres/gpu"):
+                continue
+            match = _TRES_GPU.fullmatch(item)
+            if not match:
+                raise DiscoveryUnavailableError("unparseable TRES")
+            if int(match["count"]):
+                gpus = True
+                # The untyped total `gres/gpu=N` accompanies typed entries; skip it.
+                if match["type"] is not None:
+                    types.add(match["type"])
+        return types, gpus
+    items = [(kind, count) for name, kind, count in parse_gres(value) if name == "gpu"]
+    return {kind for kind, count in items if count}, any(count for _, count in items)
 
 
 def _time_limit(value: str) -> int | None:
     value = value.strip()
     if value.lower() in ("infinite", "unlimited"):
         return None
-    seconds = slurm_time_seconds(value)
+    seconds = slurm_time_seconds(value) if len(value) <= _MAX_TIME_TEXT else None
     if seconds is None:
-        raise DiscoveryUnavailableError(f"Unparseable time limit {value!r} in Slurm output")
+        raise DiscoveryUnavailableError("unparseable time limit")
     return seconds
 
 
@@ -506,26 +572,35 @@ def parse_sinfo(output: str) -> dict[str, list[tuple[bool, NodeGroup, int | None
     lines = [line for line in output.splitlines() if line.strip()]
     if len(lines) > MAX_ROWS:
         raise DiscoveryUnavailableError(f"sinfo returned more than {MAX_ROWS} rows")
-    for line in lines:
-        fields = line.strip().split("|")
-        if len(fields) != 9:
-            raise DiscoveryUnavailableError(f"Malformed sinfo row {line.strip()!r}")
-        name, avail, nodes, cpus, memory, limit, gres, features, state = fields
-        if not _NAME.fullmatch(name):
-            continue
-        group = NodeGroup(
-            count=_count(nodes, "node count"),
-            cpus=_count(cpus, "CPU count"),
-            memory_mb=_count(memory, "memory"),
-            gres=parse_gres(gres),
-            features=frozenset(
-                f for f in features.split(",") if f and f != "(null)" and _NAME.fullmatch(f)
-            ),
-            # Slurm appends flags such as `*` (not responding) or `~` (powered off).
-            state=re.sub(r"[^a-z]+$", "", state.strip().lower()),
-        )
-        rows.setdefault(name, []).append((avail.strip().lower() == "up", group, _time_limit(limit)))
+    for index, line in enumerate(lines, 1):
+        try:
+            name, row = _sinfo_row(line)
+        except DiscoveryUnavailableError as exc:
+            # Remote values never enter the message: only the command, row and reason.
+            raise DiscoveryUnavailableError(f"sinfo row {index}: {exc}") from None
+        if name is not None and row is not None:
+            rows.setdefault(name, []).append(row)
     return rows
+
+
+def _sinfo_row(line: str) -> tuple[str | None, tuple[bool, NodeGroup, int | None] | None]:
+    fields = line.strip().split("|")
+    if len(fields) != 9:
+        raise DiscoveryUnavailableError("malformed row")
+    name, avail, nodes, cpus, memory, limit, gres, features, state = fields
+    if not _NAME.fullmatch(name):
+        return None, None
+    group = NodeGroup(
+        count=_count(nodes, "node count"),
+        cpus=_count(cpus, "CPU count"),
+        memory_mb=_count(memory, "memory"),
+        gres=parse_gres(gres),
+        features=frozenset(
+            f for f in features.split(",") if f and f != "(null)" and _NAME.fullmatch(f)
+        ),
+        state=state.strip().lower(),
+    )
+    return name, (avail.strip().lower() == "up", group, _time_limit(limit))
 
 
 def _name_set(value: str | None) -> frozenset[str] | None:
@@ -552,7 +627,7 @@ def parse_scontrol_partitions(output: str) -> dict[str, dict[str, str]]:
     lines = [line for line in output.splitlines() if line.strip()]
     if len(lines) > MAX_ROWS:
         raise DiscoveryUnavailableError(f"scontrol returned more than {MAX_ROWS} partitions")
-    for line in lines:
+    for index, line in enumerate(lines, 1):
         fields: dict[str, str] = {}
         for token in line.split():
             key, sep, value = token.partition("=")
@@ -560,7 +635,7 @@ def parse_scontrol_partitions(output: str) -> dict[str, dict[str, str]]:
                 fields[key] = value
         name = fields.get("PartitionName")
         if name is None:
-            raise DiscoveryUnavailableError(f"Malformed scontrol partition line {line.strip()!r}")
+            raise DiscoveryUnavailableError(f"scontrol partition {index}: no PartitionName")
         if _NAME.fullmatch(name):
             partitions[name] = fields
     return partitions
@@ -600,16 +675,22 @@ def build_observation(
             )
             continue
         max_nodes_text = fields.get("MaxNodes", "UNLIMITED")
-        if "MaxTime" in fields:
-            max_time = _time_limit(fields["MaxTime"])
+        try:
+            if "MaxTime" in fields:
+                max_time = _time_limit(fields["MaxTime"])
+            max_nodes = (
+                None
+                if max_nodes_text.upper() == "UNLIMITED"
+                else _count(max_nodes_text, "MaxNodes")
+            )
+        except DiscoveryUnavailableError as exc:
+            raise DiscoveryUnavailableError(f"scontrol partition {name}: {exc}") from None
         partitions[name] = PartitionState(
             name=name,
             available=sinfo_up and fields.get("State", "").upper() == "UP",
             node_groups=tuple(group for _, group, _ in rows),
             max_time_seconds=max_time,
-            max_nodes=None
-            if max_nodes_text.upper() == "UNLIMITED"
-            else _count(max_nodes_text, "MaxNodes"),
+            max_nodes=max_nodes,
             allow_accounts=_name_set(fields.get("AllowAccounts")),
             deny_accounts=_optional_set(fields.get("DenyAccounts")),
             allow_qos=_name_set(fields.get("AllowQos")),
@@ -765,6 +846,8 @@ def select_placement(
             is eligible. The error carries the decision when candidates were evaluated.
     """
     now = now or datetime.now(UTC)
+    if now.tzinfo is None:
+        raise PlacementRefusedError("invalid", "now must be timezone-aware")
     if not enabled:
         raise PlacementRefusedError(
             "disabled",
@@ -821,7 +904,12 @@ def select_placement(
             now,
             inventory.policy_version,
         )
-        summary = "; ".join(f"{e.partition}: {e.reason}" for e in exclusions) or "none observed"
+        # Name only partitions the Project may use; the full list stays in the decision.
+        relevant = [e for e in exclusions if e.reason not in ("not_allowlisted", "not_entitled")]
+        shown = "; ".join(f"{e.partition}: {e.reason}" for e in relevant[:_MAX_SHOWN])
+        if len(relevant) > _MAX_SHOWN:
+            shown += f"; and {len(relevant) - _MAX_SHOWN} more"
+        summary = shown or "no partition is both approved and granted to this Project"
         wanted = f"{request.nodes} node(s) x {request.gpus_per_node} GPU"
         if gpu_type:
             wanted += f" ({gpu_type})"
@@ -862,25 +950,46 @@ def confirm_placement(
     Args:
         decision (`PlacementDecision`): The decision the job was submitted with.
         partition (`str`): The partition Slurm reports for the job.
-        gres (`str | None`): The GRES Slurm reports for the allocation, such as
-            `gpu:h200:8`, or `None` if not reported.
+        gres (`str | None`): The GPUs Slurm reports for the allocation, as GRES
+            (`gpu:h200:8`) or allocated TRES (`cpu=8,gres/gpu=8,gres/gpu:h200=8`), or
+            `None` if not reported.
 
     Returns:
-        `dict`: The actual placement record: `partition`, `gpu_type` (the observed GRES
-        type, or `None` when unreported or untyped) and `consistent`.
-        `consistent` is `False` when the partition was not submitted or the observed
-        GRES type differs from the decision's, which the caller must surface rather
-        than accept.
+        `dict`: The actual placement record: `partition`, `placed` (`False` while a
+        pending job still shows the submitted list), `gpu_type` (the observed GPU
+        type, or `None` when unreported or untyped) and `consistent`. `consistent` is
+        `False` when a partition was not submitted, a GPU-type decision sees no GPUs,
+        or the observed type differs from the decision's; the caller must surface
+        that rather than accept it.
+
+    Raises:
+        [`partition_discovery.DiscoveryUnavailableError`]: If `gres` is unparseable.
+            The message never contains the value.
     """
-    observed_types = {kind for name, kind, _ in parse_gres(gres or "") if name == "gpu"}
-    observed_type = next(iter(observed_types)) if len(observed_types) == 1 else None
-    submitted = next((c for c in decision.submitted if c.partition == partition), None)
-    if submitted is None:
+    types, gpus = _observed_gpus(gres or "")
+    observed_type = next(iter(types)) if len(types) == 1 else None
+    submitted = {c.partition: c for c in decision.submitted}
+    reported = partition.split(",")
+    placed = len(reported) == 1
+    if not set(reported) <= set(submitted):
         consistent = False
-    elif submitted.gres_type is None:
+    elif not placed:
+        # A pending native job still shows the submitted list; nothing is placed yet.
         consistent = True
     else:
-        # A constraint-enforced type runs on untyped GRES; a typed one must match exactly.
-        allowed = {submitted.gres_type} | ({None} if submitted.constraint else set())
-        consistent = observed_types <= allowed
-    return {"partition": partition, "gpu_type": observed_type, "consistent": consistent}
+        candidate = submitted[partition]
+        if candidate.gres_type is None:
+            consistent = True
+        elif not gpus:
+            # A typed decision must see GPUs; no report is unknown, never confirmation.
+            consistent = False
+        else:
+            # A constraint-enforced type runs on untyped GRES; a typed one must match.
+            allowed = {candidate.gres_type} | ({None} if candidate.constraint else set())
+            consistent = types <= allowed
+    return {
+        "partition": partition,
+        "placed": placed,
+        "gpu_type": observed_type,
+        "consistent": consistent,
+    }
