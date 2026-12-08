@@ -563,8 +563,9 @@ class ClientClassificationTests(unittest.TestCase):
             error = _controller_error(reset, "addr", 5, elapsed=elapsed)
             self.assertIsInstance(error, RpcTimeoutError)
             self.assertIn("within 5 seconds", str(error))
-        # A reset with time left, or one the caller did not time, is not a timeout.
-        for elapsed in (3.0, None):
+        # A reset with time left (well before the deadline, or just outside the
+        # slack), or one the caller did not time, stays an INTERNAL error.
+        for elapsed in (3.0, 4.85, None):
             self.assertIsNone(_controller_error(reset, "addr", 5, elapsed=elapsed))
         # Nor is any other status that arrives at the deadline.
         other = FakeCall(grpc.StatusCode.UNKNOWN, "boom")
