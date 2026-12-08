@@ -19,7 +19,7 @@ from nest.backends.slurm import (
     SlurmJobInfo,
     classify_pending_reason,
 )
-from nest.client import _controller_error
+from nest.client import _controller_error, execute_remote
 from nest.config import load_client_config, load_controller_config
 from nest.controller import ExecutionService
 from nest.errors import (
@@ -570,6 +570,62 @@ class ClientClassificationTests(unittest.TestCase):
         # Nor is any other status that arrives at the deadline.
         other = FakeCall(grpc.StatusCode.UNKNOWN, "boom")
         self.assertIsNone(_controller_error(other, "addr", 5, elapsed=5.0))
+
+    def run_reset(self, *, execute_takes=None, select_takes=None):
+        """`execute_remote` with a 5 s timeout and an INTERNAL reset raised by the
+        Execute call (`execute_takes` seconds after it is sent) or by Project
+        selection (`select_takes` seconds in), on a fake monotonic clock."""
+        now = [100.0]
+        reset = FakeCall(grpc.StatusCode.INTERNAL, "Stream removed (RST_STREAM with error code 0)")
+
+        def after(seconds):
+            def fail(*args, **kwargs):
+                now[0] += seconds
+                raise reset
+
+            return fail
+
+        execute = mock.MagicMock()
+        execute.initial_metadata.return_value = ()
+        if execute_takes is not None:
+            execute.__iter__.side_effect = after(execute_takes)
+        channel = mock.MagicMock()
+        channel.unary_stream.return_value = mock.Mock(return_value=execute)
+        opened = mock.MagicMock()
+        opened.__enter__.return_value = channel
+        request = SimpleNamespace(
+            payload=b"", nodes=0, time="", memory="", partition="", job_name=""
+        )
+        config = load_client_config({"NEST_RPC_TIMEOUT": "5"})
+        with (
+            mock.patch("nest.client.time", SimpleNamespace(monotonic=lambda: now[0])),
+            mock.patch("nest.client.build_request", return_value=request),
+            mock.patch("nest.client.required_features", return_value=()),
+            mock.patch("nest.client.load_client_config", return_value=config),
+            mock.patch("nest.client._session", return_value=None),
+            mock.patch("nest.client._channel", return_value=opened),
+            mock.patch("nest.client.ControllerFeatures"),
+            mock.patch(
+                "nest.client.select_project",
+                side_effect=after(select_takes) if select_takes is not None else None,
+                return_value=None,
+            ),
+            self.assertRaises(grpc.RpcError) as caught,
+        ):
+            execute_remote(lambda: None, Resources(), None)
+        return caught.exception, reset
+
+    def test_execute_remote_times_the_reset_from_the_execute_call(self):
+        error, reset = self.run_reset(execute_takes=5.0)
+        self.assertIsInstance(error, RpcTimeoutError)
+        self.assertIs(error.__cause__, reset)
+        # With time left on the call, the reset is raised as it came.
+        error, reset = self.run_reset(execute_takes=3.0)
+        self.assertIs(error, reset)
+        # An INTERNAL error before Execute was sent is never its timeout, however
+        # long that step took.
+        error, reset = self.run_reset(select_takes=6.0)
+        self.assertIs(error, reset)
 
     def test_rpc_timeout_setting(self):
         def timeout(value):
