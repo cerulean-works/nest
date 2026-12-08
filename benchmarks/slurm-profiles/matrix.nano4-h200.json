@@ -1,0 +1,37 @@
+{
+  "schema": "nest.bench.matrix/v1",
+  "name": "nano4-h200-binding",
+  "description": "Draft Stage B matrix: one H200 node, eight ranks, Nest's current launch against candidate CPU/NUMA binding, distribution and SMT settings. Six variants give six balanced orders, covered exactly by 2 jobs x 3 rounds. Size time and rounds from an approved dry timing before the Stage B request. Not authorized for submission: the account, budget and runner must be approved by the operator first.",
+  "profile": "profiles/nano4-h200.json",
+  "allocation": {
+    "partition": "h200_256gpu",
+    "account": null,
+    "nodes": 1,
+    "gpus_per_node": 8,
+    "cpus_per_task": 12,
+    "memory": "1600G",
+    "time": "00:45:00"
+  },
+  "runner": ["python3"],
+  "workloads": [
+    {"name": "probe"},
+    {"name": "cpu-triad", "elements": 20000000},
+    {"name": "gpu-matmul", "size": 8192, "dtype": "bfloat16"},
+    {"name": "nccl-allreduce", "sizes_bytes": [8, 1048576, 67108864, 1073741824]}
+  ],
+  "variants": [
+    {"name": "native", "srun": {}, "note": "scripts/worker.sbatch today"},
+    {"name": "cores", "srun": {"cpu_bind": "cores"}},
+    {"name": "cores-local", "srun": {"cpu_bind": "cores", "mem_bind": "local"}},
+    {"name": "ldoms-local", "srun": {"cpu_bind": "ldoms", "mem_bind": "local"}},
+    {"name": "block-cyclic", "srun": {"cpu_bind": "cores", "distribution": "block:cyclic"}},
+    {"name": "smt-off-6cpu", "srun": {"cpu_bind": "cores", "threads_per_core": 1, "cpus_per_task": 6}}
+  ],
+  "baseline": "native",
+  "jobs": 2,
+  "rounds": 3,
+  "warmup": 3,
+  "trials": 10,
+  "threshold": 0.03,
+  "budget": {"max_jobs": 2, "max_gpu_hours": 12}
+}
