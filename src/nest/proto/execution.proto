@@ -51,6 +51,13 @@ service ExecutionService {
     // sends a non-default field that an older Controller would silently drop; a
     // Controller older than this RPC answers UNIMPLEMENTED. Needs a session.
     rpc GetCapabilities(CapabilitiesRequest) returns (Capabilities);
+
+    // Lists the x-nest-project-id Project's executions on this Controller's
+    // Platform, newest first, as the registry records them (a live state can lag
+    // Slurm until GetExecution or the settle sweep refreshes it). Authorized like
+    // GetExecution: a User needs run.read in the Project, and a service principal
+    // sees only the executions it submitted.
+    rpc ListExecutions(ListExecutionsRequest) returns (ListExecutionsResponse);
 }
 
 message CapabilitiesRequest {}
@@ -285,4 +292,59 @@ message CancelExecutionResponse {
     string outcome = 1;
     bool signalled = 2;
     ExecutionStatus execution = 3;
+}
+
+message ListExecutionsRequest {
+    // Only executions in these states (see ExecutionStatus.state); empty lists
+    // every state.
+    repeated string states = 1;
+    // Most executions to return, the newest that match: 0 (unset) means 50; at
+    // most 200. next_page_token says when more matched.
+    int32 limit = 2;
+    // Only executions created after this RFC 3339 time with an offset, such as
+    // "2026-12-08T12:00:00+00:00"; empty (unset) means no bound.
+    string created_after = 3;
+    // Only executions created before this time, in the same form.
+    string created_before = 4;
+    // A next_page_token this call returned, to list the rows after that
+    // answer's last, with the same filters; empty (unset) starts from the newest.
+    string page_token = 5;
+}
+
+// One listed execution.
+message ExecutionSummary {
+    // As GetExecution returns it, from the registry only: evidence is
+    // "recorded" and no exit code is read (exit_code_known is false). A job
+    // that started or ended since the last status read or settle sweep still
+    // shows its earlier state.
+    ExecutionStatus status = 1;
+    // Where a PREPARING execution is, from the attempt's durable records:
+    // "preparing" (nothing sent to Slurm yet), "environment_build" (the
+    // environment build job was submitted), "staging" (the environment is
+    // ready; the call is staged and the worker submitted) or "submitting" (a
+    // batch job's sbatch). Empty in every other state, and when nothing is known.
+    string stage = 2;
+    // Who owns it, only for a caller that may also list the Project's members
+    // (member.list: a CLI session with projects:read, which nest login asks for
+    // by default) and for a service principal listing its own; all three are
+    // empty otherwise. owner_kind is "user" or "service" (a service principal,
+    // such as a CI workload). owner_user_id and owner_name name a User owner
+    // only while they are still a member of the Project and not deleted; both
+    // are empty after that.
+    string owner_kind = 3;
+    string owner_user_id = 4;
+    string owner_name = 5;
+    // "execution" or "batch".
+    string kind = 6;
+    // GPUs per node and nodes as requested; nodes is 0 for a single-process call.
+    int32 gpu = 7;
+    int32 nodes = 8;
+}
+
+message ListExecutionsResponse {
+    // Newest first, ordered by created_at and then execution_id.
+    repeated ExecutionSummary executions = 1;
+    // Set when more executions matched than limit: pass it back as page_token
+    // for the next rows. Empty when this answer holds the last of them.
+    string next_page_token = 2;
 }

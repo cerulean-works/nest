@@ -27,6 +27,7 @@ are set, bounded and guarded as described in
 | `ListEligibleProjects` | Empty | `projects` (repeated `id`, `name`, `role`), `projects_required` (bool) |
 | `GetExecution` | `execution_id` or `idempotency_key` | `ExecutionStatus`, including `exit_code_known`, `exit_code`, `exit_signal` (fields 15 to 17) and `outcome` (18) |
 | `GetExecutionLog` | `execution_id`, optional `offset` (int64), `limit` (int64, 0 for 64 KiB, at most 1 MiB) | `exists`, `data` (bytes), `offset`, `next_offset`, `size`, `slurm_job_id`, `state`, `terminal` |
+| `ListExecutions` | `states` (repeated string), `limit` (int32, 0 for 50, at most 200), `created_after` and `created_before` (RFC 3339 strings), `page_token`, in the `x-nest-project-id` Project | `executions` (repeated `ExecutionSummary`: `status` (`ExecutionStatus`), `stage`, `owner_kind`, `owner_user_id`, `owner_name`, `kind`, `gpu`, `nodes`), `next_page_token` |
 
 `environment` contains `pyproject_toml` and `uv_lock` bytes. When supplied, both
 must be nonempty. `gpu` and `cpu` must not be negative; `0` omits the Slurm flag.
@@ -65,13 +66,45 @@ attempt's worker job output file (`<NEST_SLURM_WORKDIR>/worker-<job ID>.out`, a
 path the Controller derives from the recorded job ID): the last `limit` bytes
 without `offset`, otherwise from `offset`; pass `next_offset` back to follow a live
 log. `exists` is false when there is no job or file yet, and a symbolic link or
-non-regular file is never read. Both need `run.read` in the execution's Project,
-like `GetExecutionResult`; each allowed log read is recorded in the audit log
+non-regular file is never read. `GetExecutionResult` and `GetExecutionLog` need
+`run.read` in the execution's Project and, since an execution's result and log are
+sensitive artifacts, `artifact.read_sensitive`: an Owner or Admin reads every
+execution's, a member only their own, and a viewer none (`PERMISSION_DENIED`); a CLI
+session needs `jobs:run`. A service principal reads those of the executions it
+submitted. Each allowed log read is recorded in the audit log
 (`run.read`, `read: logs`) before the file is read. A batch job is refused with
 `FAILED_PRECONDITION` (`execution_no_log`), an attempt this Controller may not read
 with `user_session_required` or `other_platform`, and an out-of-range `limit` or a
 negative `offset` with `INVALID_ARGUMENT`. See
 [Exit codes and logs](../detached-executions#exit-codes-and-logs).
+
+`ListExecutions` lists a Project's executions whose latest attempt is on this
+Controller's Platform, newest first, for dashboards and scripts. It reads the
+registry only: each `status` has `evidence` `recorded` and no exit code, and nothing
+is asked of Slurm. A live job therefore shows the state last recorded, by a
+`GetExecution` or by the settle sweep, which reaches an attempt only once it has been
+unchanged for longer than a blocking call waits (about 13 minutes by default); call
+`GetExecution` on a live row for its current state. A `PREPARING`
+execution also has a `stage`: `preparing` (nothing sent to Slurm yet),
+`environment_build` (its environment build job was submitted), `staging` (the
+environment is ready; the call is staged and the worker submitted) or, for a batch
+job, `submitting`. A User needs `run.read` in the Project, the same check as
+`GetExecution` for each row, so any member, a viewer included, sees every member's
+executions. The owner fields are filled only for a session that may also list the
+members (a CLI session with `projects:read`, which `nest login` asks for by default):
+`owner_kind` is `user` or `service`, and `owner_user_id` and `owner_name` name a User
+owner only while they are still a member of the Project and not deleted. A service
+principal sees only its own executions. The answer is the newest `limit` rows that
+match, ordered by `created_at` and then `execution_id`, with `next_page_token` set
+when more matched: pass it back as `page_token`, with the same filters, for the next
+rows, none skipped or repeated when several share a creation time. `created_after`
+also bounds how much history is read, so a dashboard should pass it: a listing whose
+query runs past 10 seconds is `DEADLINE_EXCEEDED`. An execution whose admission
+was refused, and so has no attempt, is not listed. An unknown state, a `limit`
+outside 0 to 200, a `created_after` or `created_before` that is not RFC 3339 with a
+UTC offset, or a `page_token` this call did not return is
+`INVALID_ARGUMENT`.
+See [List executions](../detached-executions#list-executions).
 
 `ListEligibleProjects` answers which of the caller's Projects this Controller would
 accept a submission from now (role, Provider approval and the served Platform's
@@ -84,7 +117,7 @@ again. Without session authentication it answers `projects_required: false`.
 | Key | Value |
 | --- | --- |
 | `authorization` | `Bearer <access token>` of a Nest CLI session. Required with `NEST_CONTROLLER_AUTH=session`. |
-| `x-nest-project-id` | The Project a submission (`Execute`, `ExecuteDistributed`, `SubmitExecution`, `SubmitDistributed`, `SubmitJob`) runs in. Required with session authentication. The SDK sends `NEST_PROJECT_ID`, or the Project it [selected](../project-selection). |
+| `x-nest-project-id` | The Project a submission (`Execute`, `ExecuteDistributed`, `SubmitExecution`, `SubmitDistributed`, `SubmitJob`) runs in, or `ListExecutions` lists. Required with session authentication. The SDK sends `NEST_PROJECT_ID`, or the Project it [selected](../project-selection). |
 | `x-forwarded-for` | Read only from a peer in `NEST_GRPC_TRUSTED_PROXIES` (the public gateway), for rate limits, logs and the `client_address` of audit records. |
 | `x-nest-request-id` | Optional 32-character hex correlation ID, used in logs and audit records. |
 | `x-nest-platform` | Optional HPC Platform slug or ID for a registry-backed submission. It must be eligible for the Project; it is refused, never replaced. |
