@@ -510,13 +510,24 @@ have`), and its `nest-db` refuses to upgrade or manage it. Never delete rows fro
      execution ID, as you would to
      [reconcile an unknown attempt](execution-registry#reconcile-an-unknown-attempt).
    - Once the evidence matches, cancel the job with `scancel` on that cluster,
-     or let it finish and tell its owner that Nest will not report its result
-     (until it finishes, admission limits do not count it). If the restored
-     line is `unknown`, you can instead record the job you found with the older
-     `nest-db execution reconcile ATTEMPT_ID --slurm-job-id N`, and Nest tracks
-     it again.
+     or let it finish, and tell its owner that Nest will not report its
+     result. Either way, wait until `sacct` on that cluster shows the job in a
+     final state. If the restored line is `unknown`, you can instead record the
+     job you found with the older `nest-db`, as in
+     [reconcile an unknown attempt](execution-registry#reconcile-an-unknown-attempt),
+     and Nest tracks it again:
 
-   Do not start the older Controller until every untracked attempt is handled.
+     ```bash
+     nest-db execution reconcile ATTEMPT_ID --slurm-job-id N \
+       --operator ops --reason "rollback: sacct shows job N for this execution"
+     ```
+
+   Do not start the older Controller until every untracked attempt is
+   reconciled, its job is final in Slurm, or you have confirmed that it has no
+   job. If the evidence for an attempt is unclear (more than one matching job,
+   or Slurm accounting you cannot query), keep the Controller stopped and
+   resolve it first; do not guess.
+
    For example, with two Platforms whose clusters both have a job 4711:
 
    ```text
