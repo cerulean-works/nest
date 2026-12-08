@@ -31,6 +31,7 @@ from nest.authz.ci_access import (
 )
 from nest.config import HOSTED_AUTH_URL, ConsoleConnectConfig
 from nest.db import PlatformStore, ServicePrincipalStore, service_cli
+from nest.db._transaction import audit_context, transaction
 from nest.db.ci_access import (
     CIAccessError,
     CIAccessNotFoundError,
@@ -40,7 +41,6 @@ from nest.db.ci_access import (
     principal_name,
     validate_request,
 )
-from nest.db._transaction import audit_context, transaction
 from nest.db.service_principals import validate_trust_policy
 
 AUDIENCE = "https://nest.example/workload"
@@ -561,7 +561,7 @@ class CIAccessServiceTests(_Base):
                 found = self.principals._lock_principal(cursor, principal)
                 with audit_context(cursor, operator="ops", reason="racing grant"):
                     added["grant"] = self.principals.insert_grant(
-                        cursor, found, other, None, ("project.read",)
+                        cursor, found, other, None, ["project.read"]
                     )
                 locked.set()
                 release.wait(10)

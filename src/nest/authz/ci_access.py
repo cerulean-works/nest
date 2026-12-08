@@ -566,8 +566,6 @@ class CIAccessService:
             principal, "ci_access.revoke", {"request_id": str(rid)}
         ) as cursor:
             found = self.store.get(cursor, rid, lock=True)
-            revoked = self.store.revoke(
-                cursor, found, principal.user_id, why, whole_principal=True
-            )
+            revoked = self.store.revoke(cursor, found, principal.user_id, why, whole_principal=True)
         logger.info("CI access revoked request_id=%s", rid)
         return revoked
