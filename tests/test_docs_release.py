@@ -482,7 +482,9 @@ class HostedRolloutApprovalTests(unittest.TestCase):
         self.assertIn("needs no sign-off", default)
 
     def test_main_layout_says_to_start_from_the_running_values(self):
-        layout = " ".join(section((DOCS / "multi-environment.md").read_text(), "## Current Main layout").split())
+        layout = " ".join(
+            section((DOCS / "multi-environment.md").read_text(), "## Current Main layout").split()
+        )
         self.assertNotIn("so a deploy changes nothing", layout)
         self.assertIn("Phase 1 lines **plus** the Phase 2 block uncommented", layout)
         self.assertIn("not from the example", layout)
