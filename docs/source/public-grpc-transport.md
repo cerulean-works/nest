@@ -383,8 +383,10 @@ of the keepalive, message-size, origin and header-trust points is described in
     route timeout of its own. A longer deadline still ends at 1200 s, so the SDK
     refuses `NEST_RPC_TIMEOUT` above 1200 for the Cerulean-hosted gateways, and
     reports a reset at that limit as `RpcTimeoutError`.
-  - The stream idle timeout is at least the SDK's `NEST_RPC_TIMEOUT` plus a
-    margin: 1200 s.
+  - The stream idle timeout is 1200 s, the same as the longest deadline. With
+    the SDK's default `NEST_RPC_TIMEOUT` (900 s) that leaves a 300 s margin; at
+    the 1200 s maximum there is none, and either limit ends a silent call at
+    1200 s.
 - **Keepalive:**
   - The gateway PINGs clients every 30 s.
   - The SDK's hosted profile sets `grpc.keepalive_time_ms` to 30 s with
