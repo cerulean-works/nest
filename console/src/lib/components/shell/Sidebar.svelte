@@ -1,5 +1,6 @@
 <script lang="ts">
 	import ActivityIcon from '@lucide/svelte/icons/activity';
+	import CpuIcon from '@lucide/svelte/icons/cpu';
 	import FolderIcon from '@lucide/svelte/icons/folder';
 	import FolderOpenIcon from '@lucide/svelte/icons/folder-open';
 	import GaugeIcon from '@lucide/svelte/icons/gauge';
@@ -66,7 +67,7 @@
 	const current = (match: boolean) => (match ? ('page' as const) : undefined);
 </script>
 
-<!-- The Project open in the list: its pages, one step in. Every member reads Usage limits;
+<!-- The Project open in the list: its pages, one step in. Every member reads Executions and Usage limits;
      Invitations, Activity and CI access are its managers' only, as the server allows. -->
 {#snippet children(id: string, role: string)}
 	<div class="ml-6 grid gap-px py-px" role="group" aria-label="Project pages">
@@ -76,6 +77,13 @@
 			aria-current={current(route === '/projects/[id]')}
 		>
 			<UsersIcon /> Members
+		</a>
+		<a
+			class={ITEM}
+			href={resolve('/projects/[id]/executions', { id })}
+			aria-current={current(!!route?.startsWith('/projects/[id]/executions'))}
+		>
+			<CpuIcon /> Executions
 		</a>
 		<a
 			class={ITEM}

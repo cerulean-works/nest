@@ -53,7 +53,6 @@ from .authz.workload import (
     ServiceDeniedError,
 )
 from .backends.slurm import (
-    FINAL_JOB_STATES,
     BuildProgress,
     InvalidShapeError,
     ShapeMemoryUnsetError,
@@ -63,7 +62,6 @@ from .backends.slurm import (
     check_worker_shape,
     environment_id,
     new_execution_id,
-    parse_exit_code,
     worker_allocation,
     worker_shape,
 )
@@ -98,6 +96,7 @@ from .detached import (
     attempt_statuses,
     execution_status,
     execution_summary,
+    observed_status,
     page_position,
     page_token,
 )
@@ -1950,84 +1949,14 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
     ) -> execution_pb2.ExecutionStatus:
         """
         The execution's state, refreshed from Slurm through this Controller's own
-        channel when its latest attempt has a live job this Controller may operate.
-        Missing evidence never settles anything: a failed query, or a job Slurm no
-        longer reports, leaves the recorded state with `evidence` `unavailable`.
-        With `exit_code`, a final job's exit code is read from accounting too.
+        channel (see [`detached.observed_status`]); a database failure is
+        `UNAVAILABLE`.
         """
         admission = self.admission
         assert admission is not None
-        execution, attempt = self._latest(context, record)
-        evidence = "recorded"
-        if (
-            attempt is not None
-            and attempt.status in ("submitted", "running")
-            and attempt.slurm_job_id is not None
-        ):
-            refusal = admission.operable(attempt)
-            if refusal is not None:
-                evidence = refusal
-            else:
-                try:
-                    state = admission.backend.status(attempt.slurm_job_id)
-                except InfrastructureError as exc:
-                    logger.warning(
-                        "Execution status not refreshed execution_id=%s job_id=%s kind=%s",
-                        attempt.execution_id,
-                        attempt.slurm_job_id,
-                        exc.kind,
-                    )
-                    evidence = "unavailable"
-                else:
-                    base = state.split()[0] if state else ""
-                    # A job Slurm no longer reports is not evidence of anything.
-                    evidence = "unavailable" if base in ("", "UNKNOWN") else "current"
-                    admission.observe(
-                        {
-                            "attempt_id": attempt.id,
-                            "execution_id": attempt.execution_id,
-                            "kind": execution.kind if execution else None,
-                            "status": attempt.status,
-                        },
-                        state,
-                    )
-                    execution, attempt = self._latest(context, record)
-        elif attempt is not None and attempt.status == "unknown":
-            evidence = admission.operable(attempt) or "recorded"
-        assert execution is not None
-        return execution_status(
-            execution, attempt, evidence, self._exit_code(attempt) if exit_code else None
+        return self._guarded(
+            context, lambda: observed_status(admission, record, exit_code=exit_code)
         )
-
-    def _exit_code(self, attempt) -> tuple[int, int] | None:
-        """
-        A final attempt's `(exit status, signal)` from Slurm accounting, read now
-        through this Controller's own channel; `None` when it is not final, has no
-        job, may not be operated here, or accounting does not report a final state
-        with a well-formed `ExitCode`. Never fails the status it is part of.
-        """
-        admission = self.admission
-        assert admission is not None
-        if (
-            attempt is None
-            or attempt.status not in ("succeeded", "failed", "cancelled")
-            or attempt.slurm_job_id is None
-            or admission.operable(attempt) is not None
-        ):
-            return None
-        try:
-            record = admission.backend.accounting(attempt.slurm_job_id)
-        except InfrastructureError as exc:
-            logger.warning(
-                "Exit code not read execution_id=%s job_id=%s kind=%s",
-                attempt.execution_id,
-                attempt.slurm_job_id,
-                exc.kind,
-            )
-            return None
-        if record is None or record.state.split()[0] not in FINAL_JOB_STATES:
-            return None
-        return parse_exit_code(record.exit_code)
 
     def _repeated_submission(self, context, principal, attribution, submission):
         """
@@ -3176,6 +3105,8 @@ def main():
             eligibility=access,
             # Shown beside the Project usage limits only where admission applies them.
             admission_limits=config.limits if config.execution_registry == "required" else None,
+            # The Console's Executions pages read the registry through `access`.
+            admission=admission,
             workload=(
                 WorkloadExchange(config.workload, database)
                 if config.workload is not None and database is not None

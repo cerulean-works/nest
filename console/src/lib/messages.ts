@@ -36,12 +36,23 @@ export const ERRORS: Record<string, string> = {
 		'That is above this Platform’s ceiling, which a platform administrator sets. Choose a lower value.',
 	invalid_limit: 'Enter a whole number, 1 or more, within the limit’s maximum.',
 	locked_by_platform_override:
-		'A platform administrator set this limit. Only a platform administrator can change or clear it.'
+		'A platform administrator set this limit. Only a platform administrator can change or clear it.',
+	executions_unavailable: 'This Nest doesn’t keep an Execution Registry, so it has no executions.',
+	hpc_unreachable:
+		'The HPC login node couldn’t be reached just now, so nothing was read. Try again shortly.',
+	execution_no_log:
+		'A batch job writes its output wherever its own script says; Nest doesn’t keep it.',
+	other_platform: 'This run is on another HPC Platform, so this Nest can’t read it.',
+	user_session_required:
+		'Reading this run needs the submitter’s own HPC session, which this Nest doesn’t have.',
+	listing_timeout: 'That listing reads too much history. Choose a shorter time range.',
+	log_unavailable: 'There is no log to download.'
 };
 
 /** Why a 403 refused. */
 export const REASONS: Record<string, string> = {
 	role: 'Your role doesn’t allow this.',
+	not_own_run: 'Only the member who submitted a run can cancel it.',
 	owner_only: 'Only the Project Owner can do this.',
 	owner_protected: 'The Owner’s membership can’t be changed or removed.',
 	owner_by_transfer_only: 'The Owner role can be given only by an ownership transfer.',
