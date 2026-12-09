@@ -57,31 +57,39 @@ def _requires_python(content: bytes) -> str | None:
 def check_project(pyproject_toml: bytes, uv_lock: bytes) -> None:
     """
     Refuses a uv project whose `requires-python`, in `pyproject.toml` or `uv.lock`,
-    excludes this client's Python version: the remote environment could not run a
-    function this interpreter pickles. A missing or unparsable specifier is left
-    to uv.
+    admits no release of this client's Python minor version: the remote environment
+    could not run a function this interpreter pickles. Pickles are compatible
+    within a minor version, so a patch-level bound such as `>=3.14.2` is accepted
+    from any 3.14 client. A missing or unparsable specifier is left to uv.
 
     Raises:
-        [`errors.PythonVersionMismatchError`]: If either specifier excludes this
-            interpreter's version. Nothing was sent.
+        [`errors.PythonVersionMismatchError`]: If either specifier excludes every
+            release of this interpreter's minor version. Nothing was sent.
     """
-    version = ".".join(map(str, sys.version_info[:3]))
+    minor = client_version()
     for name, content in (("pyproject.toml", pyproject_toml), ("uv.lock", uv_lock)):
         spec = _requires_python(content)
         if spec is None:
             continue
         try:
-            allowed = SpecifierSet(spec).contains(version, prereleases=True)
+            specifier = SpecifierSet(spec)
         except InvalidSpecifier:
             continue  # uv reports an invalid specifier itself
-        if not allowed:
+        if not any(
+            specifier.contains(f"{minor}.{patch}", prereleases=True)
+            for patch in range(_PATCH_RELEASES)
+        ):
             raise PythonVersionMismatchError(
-                f"The project's {name} requires-python {spec!r} excludes this client's "
-                f"Python {version}. Nest runs the function with the same Python minor "
-                f"version that pickled it, so the remote environment must use Python "
-                f"{client_version()}: allow it in requires-python and run `uv lock`, or "
-                f"call from a Python version the project allows. Nothing was sent"
+                f"The project's {name} requires-python {spec!r} excludes Python {minor}, "
+                f"this client's version. Nest runs the function with the same Python "
+                f"minor version that pickled it, so the remote environment must use "
+                f"Python {minor}: allow it in requires-python (for example "
+                f"'>={minor}') and run `uv lock`. Nothing was sent"
             )
+
+
+_PATCH_RELEASES = 100
+"""Patch releases of a minor version tried against `requires-python`."""
 
 
 def check_interpreter(expected: str | None, actual: str) -> None:
@@ -103,6 +111,8 @@ def check_interpreter(expected: str | None, actual: str) -> None:
     raise PythonVersionMismatchError(
         f"The call was pickled by Python {expected}, but its remote environment runs "
         f"Python {actual}; Nest unpickles a call only with the same Python minor "
-        f"version, so it did not run. Make the project's requires-python select "
-        f"Python {expected} (and run `uv lock`), or call from Python {actual}"
+        f"version, so it did not run. Set the project's requires-python to select "
+        f"Python {expected} (for example '>={expected}') and run `uv lock`: the "
+        f"changed lock gives the environment a new ID, so it is rebuilt with the "
+        f"runtime image's Python"
     )

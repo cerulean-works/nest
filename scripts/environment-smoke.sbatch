@@ -131,8 +131,8 @@ else
     if (( status != 0 )); then
         rm -rf "$RUNTIME_DIR/.venv"
         echo "error: uv sync failed with exit status $status." >&2
-        echo "hint: the environment is built with the runtime image's Python; a" >&2
-        echo "hint: requires-python that excludes it cannot be built." >&2
+        echo "hint: if uv reports no interpreter satisfying requires-python: the" >&2
+        echo "hint: environment is built only with the runtime image's Python." >&2
 
         if uses_git; then
             echo "hint: uv.lock pins Git dependencies. Compute nodes must reach each Git host" >&2

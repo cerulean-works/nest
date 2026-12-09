@@ -224,6 +224,8 @@ class RemoteFunction:
 
         Raises:
             `OSError`: If project environment files cannot be read.
+            [`errors.PythonVersionMismatchError`]: If the project's `requires-python`
+                excludes this client's Python minor version. Nothing was sent.
             [`source.SourcePackagingError`]: If the source project cannot be
                 packaged safely; nothing was sent.
             `ConnectionError`: If the controller is unavailable.
@@ -260,6 +262,8 @@ class RemoteFunction:
 
         Raises:
             `OSError`: If project environment files cannot be read.
+            [`errors.PythonVersionMismatchError`]: If the project's `requires-python`
+                excludes this client's Python minor version. Nothing was sent.
             `ConnectionError`: If the Controller stays unreachable.
             `grpc.RpcError`: If the Controller refused the submission, such as an
                 admission limit or a Controller without the Execution Registry.

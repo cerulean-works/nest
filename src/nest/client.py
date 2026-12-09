@@ -740,6 +740,8 @@ def execute_remote(
 
     Raises:
         `OSError`: If project environment files cannot be read.
+        [`errors.PythonVersionMismatchError`]: If the project's `requires-python`
+            excludes this client's Python minor version. Nothing was sent.
         [`source.SourcePackagingError`]: If the source project cannot be packaged
             safely; nothing was sent.
         [`config.ConfigError`]: If a client setting is invalid. It is a `ValueError`.

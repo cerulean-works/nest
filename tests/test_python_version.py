@@ -75,6 +75,7 @@ def test_project_excluding_the_client_python_is_refused(pyproject, lock, name):
     message = str(caught.value)
     assert name in message
     assert f"must use Python {CLIENT}" in message
+    assert "uv lock" in message
     assert message.endswith("Nothing was sent")
     assert isinstance(caught.value, ValueError)
 
@@ -84,6 +85,12 @@ def test_project_excluding_the_client_python_is_refused(pyproject, lock, name):
     [
         (PYPROJECT.format(spec=f">={CLIENT}"), LOCK.format(spec=f">={CLIENT}")),
         (PYPROJECT.format(spec=f"=={CLIENT}.*"), LOCK.format(spec=">=3.10,<4")),
+        # Pickles are compatible within a minor version: a patch-level floor above
+        # this client's own patch release is still accepted.
+        (
+            PYPROJECT.format(spec=f">={CLIENT}.{sys.version_info.micro + 1}"),
+            LOCK.format(spec=f">={CLIENT}.{sys.version_info.micro + 1}"),
+        ),
         # No specifier, or one uv itself reports, is left to uv.
         ('[project]\nname = "demo"\n', "version = 1\n"),
         (PYPROJECT.format(spec="not a specifier"), "not = [toml"),
@@ -184,6 +191,9 @@ def test_worker_reports_a_mismatch_before_unpickling(
     assert f"pickled by Python {OTHER}" in error.remote_message
     assert f"runs Python {CLIENT}" in error.remote_message
     assert "did not run" in error.remote_message
+    # The remedy is the project's requires-python, never another client Python.
+    assert "requires-python" in error.remote_message
+    assert "call from" not in error.remote_message
     assert not marker.exists()
     assert len(_jobs(hpc, WORKER_SCRIPT)) == 1
 

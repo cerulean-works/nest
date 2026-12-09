@@ -50,8 +50,13 @@ unpickling or bytecode error:
   Controller records it as an application failure, like any other remote
   exception.
 
-Make the project allow your client's Python version and run `uv lock`, or call
-from the Python version the remote environment runs.
+To fix either case, set the project's `requires-python` to allow your client's
+Python minor version (for example `requires-python = ">=3.14"`), then run `uv lock`.
+The changed lock gives the environment a new ID, so the environment is rebuilt with
+the runtime image's Python. This also fixes an environment that an earlier Nest
+release built with another Python. That environment keeps its ID, and Nest reuses
+it until the lock changes. A patch-level bound such as `>=3.14.2` is accepted from
+any 3.14 client, because pickles are compatible within a minor version.
 
 A Controller refuses a request whose `python_version` field is not a major.minor
 such as `3.14` with `INVALID_ARGUMENT` (`nest-error-kind` `invalid_python_version`).
