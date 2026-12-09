@@ -379,8 +379,10 @@ of the keepalive, message-size, origin and header-trust points is described in
   `nest-error-kind` trailer pass through unchanged.
 - **Deadlines:**
   - The client always sends `grpc-timeout`.
-  - The gateway honors it up to 3600 s (`grpc_timeout_header_max`) and has no
-    route timeout of its own.
+  - The gateway honors it up to 1200 s (`grpc_timeout_header_max`) and has no
+    route timeout of its own. A longer deadline still ends at 1200 s, so the SDK
+    refuses `NEST_RPC_TIMEOUT` above 1200 for the Cerulean-hosted gateways, and
+    reports a reset at that limit as `RpcTimeoutError`.
   - The stream idle timeout is at least the SDK's `NEST_RPC_TIMEOUT` plus a
     margin: 1200 s.
 - **Keepalive:**

@@ -35,6 +35,10 @@ from nest.config import (
     HOSTED_CONTROLLER_ALIASES,
     HOSTED_GRPC_ADDRESS,
     HOSTED_PROFILE_DEFAULT,
+    MAIN_AUTH_URL,
+    MAIN_GRPC_ADDRESS,
+    MAIN_TAILNET_ADDRESS,
+    PUBLIC_GATEWAY_DEADLINE_MAX,
     PUBLIC_GATEWAY_IDLE_TIMEOUT,
     ConfigError,
     is_hosted_controller,
@@ -152,6 +156,65 @@ class HostedSettingsTests(HostedCase):
                 load_client_config({"NEST_CONTROLLER_KEEPALIVE": value})
         with self.assertRaisesRegex(ConfigError, "NEST_PREFERENCES_FILE must be an absolute"):
             load_client_config({"NEST_PREFERENCES_FILE": "prefs.json"})
+
+    def test_rpc_timeout_is_capped_for_every_public_gateway(self):
+        # The gateway ends every call at grpc_timeout_header_max, even with time left,
+        # so a longer NEST_RPC_TIMEOUT is refused wherever the SDK knows it is in use.
+        cap = PUBLIC_GATEWAY_DEADLINE_MAX
+        longer = str(cap + 1)
+        staging = "staging.example.org:443"
+        gateways = {
+            "hosted profile": {"NEST_PROFILE": "hosted"},
+            "hosted gateway by address": {
+                "NEST_CONTROLLER_ADDRESS": HOSTED_GRPC_ADDRESS,
+                "NEST_CONTROLLER_TLS": "true",
+            },
+            "Main's gateway": {
+                "NEST_CONTROLLER_ADDRESS": MAIN_GRPC_ADDRESS,
+                "NEST_CONTROLLER_TLS": "true",
+                "NEST_AUTH_URL": MAIN_AUTH_URL,
+            },
+            "Main's gateway, no session": {
+                "NEST_CONTROLLER_ADDRESS": MAIN_GRPC_ADDRESS.upper(),
+                "NEST_CONTROLLER_TLS": "true",
+            },
+            "hosted staging gateway": {
+                "NEST_CONTROLLER_ADDRESS": staging,
+                "NEST_CONTROLLER_TLS": "true",
+                "NEST_AUTH_URL": HOSTED_AUTH_URL,
+                "NEST_HOSTED_SESSION_ADDRESS": staging,
+            },
+        }
+        for name, environ in gateways.items():
+            with self.subTest(name):
+                self.assertEqual(
+                    load_client_config({**environ, "NEST_RPC_TIMEOUT": str(cap)}).rpc_timeout,
+                    cap,
+                )
+                with self.assertRaisesRegex(
+                    ConfigError,
+                    rf"NEST_RPC_TIMEOUT must be at most {cap:g} seconds with .*public gateway"
+                    rf".*\(got {cap + 1:g}\)",
+                ):
+                    load_client_config({**environ, "NEST_RPC_TIMEOUT": longer})
+        # Direct connections are not capped: a Tailnet name reaches its Controller
+        # without the gateway, and the SDK cannot know what is behind other addresses.
+        direct = {
+            "Main's Tailnet name": {
+                "NEST_CONTROLLER_ADDRESS": MAIN_TAILNET_ADDRESS,
+                "NEST_CONTROLLER_TLS": "false",
+                "NEST_AUTH_URL": MAIN_AUTH_URL,
+            },
+            "custom": {
+                "NEST_CONTROLLER_ADDRESS": "controller.example.org:50051",
+                "NEST_CONTROLLER_TLS": "true",
+            },
+            "loopback": {},
+        }
+        for name, environ in direct.items():
+            with self.subTest(name):
+                config = load_client_config({**environ, "NEST_RPC_TIMEOUT": "3600"})
+                self.assertEqual(config.rpc_timeout, 3600)
 
     def test_activated_default_keeps_explicit_and_local_choices(self):
         with mock.patch.object(nest_config, "HOSTED_PROFILE_DEFAULT", True):

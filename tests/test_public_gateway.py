@@ -50,10 +50,12 @@ import grpc
 from hosted_fixture import CertificateAuthority, envoy_ports
 from test_registry_admission import _Base, browser
 
+from nest import client as nest_client
 from nest import config as nest_config
 from nest.audit import AuditLog, audit_interface
 from nest.client import execute_remote
 from nest.config import (
+    PUBLIC_GATEWAY_DEADLINE_MAX,
     PUBLIC_GATEWAY_IDLE_TIMEOUT,
     PUBLIC_PILOT_REQUIREMENTS,
     ConfigError,
@@ -149,7 +151,7 @@ class GatewayConfigurationTests(unittest.TestCase):
         self.assertIn("direct_response: { status: 404 }", text)
         # Deadlines and idle bounds match the Controller's pilot contract.
         self.assertIn(f"stream_idle_timeout: {PUBLIC_GATEWAY_IDLE_TIMEOUT:g}s", text)
-        self.assertIn(f"grpc_timeout_header_max: {PUBLIC_GATEWAY_IDLE_TIMEOUT:g}s", text)
+        self.assertIn(f"grpc_timeout_header_max: {PUBLIC_GATEWAY_DEADLINE_MAX:g}s", text)
         self.assertIn("timeout: 0s", text)
         # Admission limits at the gateway.
         for needle in (
@@ -934,6 +936,17 @@ def _edge_bind_address() -> str:
         return "127.0.0.1"
 
 
+def _gateway_deadline_max(seconds: int):
+    """Runs the marked [`EnvoyGatewayTests`] test with the gateway's
+    `grpc_timeout_header_max` lowered to `seconds`."""
+
+    def mark(test):
+        test.gateway_deadline_max = seconds
+        return test
+
+    return mark
+
+
 @unittest.skipUnless(
     ENVOY or ENVOY_REQUIRED, "set NEST_TEST_ENVOY to an Envoy binary to run the gateway tests"
 )
@@ -984,6 +997,13 @@ class EnvoyGatewayTests(_Base):
             NEST_GRPC_CERT_DIR=str(certs),
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        limit = getattr(getattr(self, self._testMethodName), "gateway_deadline_max", None)
+        if limit is not None:
+            rendered = work / "run" / "envoy.yaml"
+            text = rendered.read_text()
+            stock = f"grpc_timeout_header_max: {PUBLIC_GATEWAY_DEADLINE_MAX:g}s"
+            self.assertEqual(text.count(stock), 1)
+            rendered.write_text(text.replace(stock, f"grpc_timeout_header_max: {limit}s"))
         self.log = work / "envoy.log"
         handle = self.enterContext(open(self.log, "w"))
         envoy = subprocess.Popen(
@@ -1186,6 +1206,25 @@ class EnvoyGatewayTests(_Base):
             self.run_hosted(NEST_RPC_TIMEOUT="5")
         self.assertEqual(len(self.sbatch_calls()), 1)
         time.sleep(1)
+        self.assertEqual(len(self.sbatch_calls()), 1)
+
+    @_gateway_deadline_max(3)
+    def test_a_deadline_above_the_gateway_limit_ends_there_as_an_rpc_timeout(self):
+        # A gateway the SDK does not know as one (its config check passes 10 s),
+        # honoring deadlines up to 3 s: it resets the call at 3 s with time left.
+        self.hpc.hold_jobs("RUNNING")
+        started = time.monotonic()
+        with (
+            mock.patch.object(nest_client, "PUBLIC_GATEWAY_DEADLINE_MAX", 3.0),
+            self.assertRaises(RpcTimeoutError) as caught,
+        ):
+            self.run_hosted(NEST_RPC_TIMEOUT="10")
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 8, "the gateway's limit, not the client's deadline, ended it")
+        self.assertIn("ended the call after 3 seconds", str(caught.exception))
+        self.assertIn("NEST_RPC_TIMEOUT (10 seconds)", str(caught.exception))
+        cause = cast(grpc.Call, caught.exception.__cause__)
+        self.assertEqual(cause.code(), grpc.StatusCode.INTERNAL)
         self.assertEqual(len(self.sbatch_calls()), 1)
 
     def test_the_controller_is_reached_only_through_the_edge_proxy(self):

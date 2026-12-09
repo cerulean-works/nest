@@ -17,6 +17,7 @@ from .config import (
     AUTO_PARTITION,
     DEFAULT_GRPC_MAX_MESSAGE_BYTES,
     HOSTED_GRPC_ADDRESS,
+    PUBLIC_GATEWAY_DEADLINE_MAX,
     ClientConfig,
     load_client_config,
 )
@@ -169,6 +170,31 @@ How grpc's `INTERNAL` details describe a stream the peer reset with HTTP/2
 "Stream removed (RST_STREAM (Received RST_STREAM with error code 0))".
 """
 
+_RESET_CODE = re.compile(r"\bRST_STREAM with error code (\d+)\b")
+"""The HTTP/2 error code of any stream reset grpc's details describe."""
+
+GATEWAY_CAP_WINDOW = 2.0
+"""
+Seconds after [`config.PUBLIC_GATEWAY_DEADLINE_MAX`] within which a stream reset
+still counts as the gateway's limit (see [`client._reset_at_gateway_cap`]): the
+gateway starts its timer when the call reaches it and the reset takes a trip back.
+"""
+
+NEAR_DEADLINE_WINDOW = 2.0
+"""
+Seconds before a deadline (the call's own, or the gateway's limit below it) within
+which an `INTERNAL` that is not the gateway's reset is logged at debug level (see
+[`client._log_unmatched_internal`]).
+"""
+
+
+def _peer_reset(call: grpc.Call) -> bool:
+    """Whether `call` ended in `INTERNAL` because the peer reset the stream with
+    `NO_ERROR` ([`client._PEER_RESET`])."""
+    return call.code() == grpc.StatusCode.INTERNAL and bool(
+        _PEER_RESET.search(call.details() or "")
+    )
+
 
 def _reset_at_deadline(call: grpc.Call, timeout: float, elapsed: float | None) -> bool:
     """
@@ -184,15 +210,63 @@ def _reset_at_deadline(call: grpc.Call, timeout: float, elapsed: float | None) -
 
     Both are required. Any other `INTERNAL`, such as an error the Controller itself
     returned, stays as it came even at the deadline, and so does a reset with time
-    left. `elapsed` is the time since the call was sent, measured by the caller on
-    the monotonic clock: grpc's own `time_remaining()` follows the wall clock, which
-    can step. With no `elapsed`, it is not a timeout.
+    left (except at the gateway's own limit, see [`client._reset_at_gateway_cap`]).
+    `elapsed` is the time since the call was sent, measured by the caller on the
+    monotonic clock: grpc's own `time_remaining()` follows the wall clock, which can
+    step. With no `elapsed`, it is not a timeout.
     """
-    if call.code() != grpc.StatusCode.INTERNAL or elapsed is None:
-        return False
-    if not _PEER_RESET.search(call.details() or ""):
+    if elapsed is None or not _peer_reset(call):
         return False
     return elapsed >= timeout - DEADLINE_RESET_SLACK
+
+
+def _reset_at_gateway_cap(call: grpc.Call, timeout: float, elapsed: float | None) -> bool:
+    """
+    Whether `call` is a peer's stream reset at the public gateway's deadline limit,
+    [`config.PUBLIC_GATEWAY_DEADLINE_MAX`], while `timeout` had time left.
+
+    The gateway honors `grpc-timeout` only up to that limit, so a longer deadline
+    still ends there, with the same `NO_ERROR` reset as at the call's own deadline
+    (see [`client._reset_at_deadline`]). The SDK refuses such a `NEST_RPC_TIMEOUT`
+    for the gateways it knows ([`config.is_public_gateway`]); this covers a custom
+    address behind one. The reset must arrive from the limit to
+    [`client.GATEWAY_CAP_WINDOW`] after it.
+    """
+    if elapsed is None or timeout <= PUBLIC_GATEWAY_DEADLINE_MAX or not _peer_reset(call):
+        return False
+    cap = PUBLIC_GATEWAY_DEADLINE_MAX
+    return cap - DEADLINE_RESET_SLACK <= elapsed < cap + GATEWAY_CAP_WINDOW
+
+
+def _log_unmatched_internal(call: grpc.Call, timeout: float, elapsed: float | None) -> None:
+    """
+    Logs, at debug level, an unclassified `INTERNAL` that arrived within
+    [`client.NEAR_DEADLINE_WINDOW`] of the call's deadline, or of the gateway's
+    limit below it, but is not the gateway's reset, so it stays `INTERNAL`. This
+    makes a change in how a gateway or grpc ends a call at its deadline visible.
+
+    Only timings, the length of the details and the HTTP/2 code of a stream reset
+    are logged: never the details themselves, which can carry the Controller's
+    error text, or any metadata.
+    """
+    if call.code() != grpc.StatusCode.INTERNAL or elapsed is None:
+        return
+    deadlines = [timeout]
+    if timeout > PUBLIC_GATEWAY_DEADLINE_MAX:
+        deadlines.append(PUBLIC_GATEWAY_DEADLINE_MAX)
+    if not any(d - NEAR_DEADLINE_WINDOW <= elapsed for d in deadlines):
+        return
+    details = call.details() or ""
+    reset = _RESET_CODE.search(details)
+    logger.debug(
+        "INTERNAL near the deadline is not a deadline reset, kept as INTERNAL "
+        "elapsed=%.3f timeout=%g gateway_limit=%g reset_code=%s details_length=%d",
+        elapsed,
+        timeout,
+        PUBLIC_GATEWAY_DEADLINE_MAX,
+        reset.group(1) if reset else "none",
+        len(details),
+    )
 
 
 def _controller_error(
@@ -221,8 +295,9 @@ def _controller_error(
             says it is safe to try again after a lost connection.
         elapsed (`float`, *optional*): Monotonic seconds from sending the call to
             its error, when the caller measured it; a gateway's stream reset after
-            `timeout` is then reported as the timeout (see
-            [`client._reset_at_deadline`]).
+            `timeout`, or at the gateway's own limit below it, is then reported as
+            the timeout (see [`client._reset_at_deadline`] and
+            [`client._reset_at_gateway_cap`]).
 
     Returns:
         `Exception | None`: The exception to raise, or `None` to re-raise `exc`.
@@ -266,6 +341,15 @@ def _controller_error(
             "Any Slurm job it submitted was not cancelled. Set NEST_RPC_TIMEOUT to "
             "allow longer calls."
         )
+    if _reset_at_gateway_cap(call, timeout, elapsed):
+        return RpcTimeoutError(
+            f"The gateway in front of Nest Controller at {address} ended the call after "
+            f"{PUBLIC_GATEWAY_DEADLINE_MAX:g} seconds, its longest deadline, before "
+            f"NEST_RPC_TIMEOUT ({timeout:g} seconds) expired. Any Slurm job it submitted "
+            f"was not cancelled. Set NEST_RPC_TIMEOUT to at most "
+            f"{PUBLIC_GATEWAY_DEADLINE_MAX:g} seconds for this Controller."
+        )
+    _log_unmatched_internal(call, timeout, elapsed)
 
     if status == grpc.StatusCode.UNAVAILABLE:
         return connection_error(
