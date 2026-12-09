@@ -35,6 +35,23 @@ fi
 IMAGE="$BASE/images/uv-python314.sif"
 ENV_DIR="$BASE/environments/$ENV_ID"
 
+# Every container runs through container_exec: a clean environment, the work directory
+# at /workspace, and none of the host home directory. HOME, the uv cache and the XDG
+# cache are this deployment's own, under its work directory. Apptainer does not let
+# --env set HOME, so --home names it; the job's host working directory is not in the
+# container, so --pwd starts it in /workspace.
+mkdir -p "$BASE/home" "$BASE/cache/uv"
+container_exec() {
+    apptainer exec \
+        --cleanenv \
+        --home "$BASE/home" \
+        --pwd /workspace \
+        --env "UV_CACHE_DIR=/workspace/cache/uv" \
+        --env "XDG_CACHE_HOME=/workspace/cache" \
+        --bind "$BASE:/workspace" \
+        "$@"
+}
+
 # Masks credentials that uv, Git or SSH may echo back from a URL, such as
 # https://user:token@host/... or a GitHub token, before they reach the job log.
 redact() {
@@ -74,7 +91,7 @@ else
     rm -f "$READY"
     rm -rf "$RUNTIME_DIR/.venv"
 
-    if uses_git && ! apptainer exec --cleanenv "$IMAGE" git --version >/dev/null 2>&1; then
+    if uses_git && ! container_exec "$IMAGE" git --version >/dev/null 2>&1; then
         echo "error: uv.lock pins Git dependencies, but $IMAGE has no git executable." >&2
         echo "hint: rebuild the image from the Dockerfile's hpc-runtime target; see the" >&2
         echo "hint: Nest documentation, 'Build and roll out the HPC runtime image'." >&2
@@ -86,16 +103,14 @@ else
     # (no ~/.netrc, ~/.gitconfig, ~/.git-credentials or uv credential store), Git
     # ignores user and system configuration and never prompts, and SSH reads no
     # ssh_config, offers no keys, agent or Kerberos ticket, and keeps strict
-    # host-key checking. TLS verification stays on. uv keeps its usual cache and
-    # Python installations under the real home directory.
+    # host-key checking. TLS verification stays on. uv keeps its cache and Python
+    # installations in the deployment's own directories (see container_exec).
     BUILD_HOME="$RUNTIME_DIR/.build-home"
     rm -rf "$BUILD_HOME"
     mkdir -m 700 "$BUILD_HOME"
 
     status=0
-    apptainer exec \
-        --cleanenv \
-        --bind "$BASE:/workspace" \
+    container_exec \
         "$IMAGE" \
         sh -c '
             set -eu
@@ -143,9 +158,7 @@ fi
 flock -u 9
 
 # Verify environment
-apptainer exec \
-    --cleanenv \
-    --bind "$BASE:/workspace" \
+container_exec \
     "$IMAGE" \
     sh -c '
         PYTHON="/workspace/environments/$1/runtimes/$2/.venv/bin/python"
