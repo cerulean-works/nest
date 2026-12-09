@@ -500,6 +500,40 @@ class ReleaseSourceTests(unittest.TestCase):
         # is not what the Release Controller runs (#209 review).
         self.assertNotIn(EARLY_ACCESS_PIN[:7], branch_docs)
 
+    def test_the_moving_head_is_pinned_to_the_approved_sha(self):
+        # Deploy takes whatever `release` is when pressed (#209 review, lkw50197).
+        checklist = self.flat["releasing.md"]
+        for guard in (
+            "naming the exact `release` SHA",
+            "merge no other promotion into `release` from the approval",
+            "`git rev-parse origin/release` is still the approved SHA",
+            "If it moved, do not Deploy",
+            "confirm that the commit Dokploy deployed is the approved SHA",
+            "Drain or reconcile",
+            "Record the admission policy",
+        ):
+            with self.subTest(guard=guard):
+                self.assertIn(guard, checklist)
+
+    def test_rollback_is_a_recorded_prerequisite_not_a_redeploy(self):
+        checklist = self.flat["releasing.md"]
+        self.assertIn("Rollback is a prerequisite, not a given.", checklist)
+        self.assertIn("cannot bring back an earlier commit", checklist)
+        self.assertIn("never start older code on the newer schema", checklist)
+        self.assertIn("(database#back-up-and-restore)", checklist)
+        rollback = section(self.pages["multi-environment.md"], "## Roll back one environment")
+        rollback = " ".join(rollback.split())
+        self.assertNotIn("previous `release` commit, and restore", rollback)
+        self.assertIn("cannot bring back the previous commit", rollback)
+        self.assertIn("stopping is the only rollback", rollback)
+
+    def test_the_upgrade_path_records_the_walltime_policy(self):
+        upgrade = " ".join(section(self.pages["v0.1.0a5.md"], "## Operator upgrade path").split())
+        self.assertIn("Choose and record the walltime policy before Deploy", upgrade)
+        self.assertIn("it never means unlimited", upgrade)
+        self.assertIn("unless the policy is `bounded`", upgrade)
+        self.assertIn("verify that the backup restores", upgrade)
+
 
 @requires_docs
 class HostedRolloutApprovalTests(unittest.TestCase):

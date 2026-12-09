@@ -457,9 +457,15 @@ unchanged.
 
 ## Roll back one environment
 
-- **Release:** remove `nest-grpc-release.yml` (gRPC stops for that name only), stop
-  or redeploy the Release application at its previous `release` commit, and restore its own
-  backup if needed. Main's containers, route and volumes are not touched.
+- **Release:** remove `nest-grpc-release.yml` (gRPC stops for that name only) or
+  stop the Release application. Pressing Deploy deploys the current head of
+  `release`, so it cannot bring back the previous commit, and `release` is never
+  force-pushed. Bringing back the previous commit needs the mechanism the operator
+  verified and recorded before the first Deploy (see
+  [Release checklist](releasing#release-prep-checklist), step 5); without one,
+  stopping is the only rollback. After a migration, restore Release's own
+  pre-upgrade backup before any older code starts. Main's containers, route and
+  volumes are not touched.
 - **Main:** redeploy the previous `main` commit, or restore its previous
   Environment values. Its route file, if changed, goes back to the kept copy.
 - Never run `docker compose down --volumes` on either application, never

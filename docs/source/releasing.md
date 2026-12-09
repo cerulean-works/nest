@@ -212,13 +212,44 @@ order below follows from that.
    Controller schema, the HPC runtime image digest, and the compatibility rule
    *SDK at or after the Controller's commit*. Mark Early Access, and state which
    live validations are still outstanding, such as the hosted profile default.
-5. **Runs the deployment preflight** in
-   [Preflight and recover a Dokploy deployment](deployment-recovery), takes a
-   backup and verifies that it restores before any migration runs, and records
-   the operator's explicit approval of the rollout. The rollout is the operator
-   pressing Deploy on the Release application, which deploys the current head of
-   `release`; merging into `release` or pushing the tag does not deploy by
-   itself. All of this comes before that Deploy, never after.
+5. **Prepares and approves one exact `release` commit.** The rollout is the
+   operator pressing Deploy on the Release application, which deploys whatever
+   the head of `release` is at that moment; merging into `release` or pushing the
+   tag does not deploy by itself. Because that head can move, everything below is
+   tied to the SHA recorded in step 3, and all of it comes before Deploy:
+   - **Record the rollback target,** read-only: the commit the Release
+     deployment runs now, its `nest-db status`, the worker script revision in each
+     Platform's `NEST_SLURM_WORKDIR/project` checkout and the HPC runtime digest.
+   - **Record the admission policy** the release will run with, including
+     `NEST_ADMISSION_POLICY`, `NEST_LIMIT_WALLTIME` and `NEST_LIMIT_MEMORY_PER_NODE`
+     (see the release notes' *Operator upgrade path*). Do not change a policy
+     silently, and do not weaken a public-pilot requirement to make startup pass.
+   - **Drain or reconcile** running and unknown attempts, then take a backup and
+     verify that it restores, before any migration runs.
+   - **Run the deployment preflight** in
+     [Preflight and recover a Dokploy deployment](deployment-recovery), and record
+     the operator's explicit approval of the rollout **naming the exact `release`
+     SHA**.
+   - **Freeze `release`:** merge no other promotion into `release` from the
+     approval until the deployed commit is confirmed below.
+   - **Immediately before pressing Deploy,** run `git fetch origin` and check that
+     `git rev-parse origin/release` is still the approved SHA. If it moved, do not
+     Deploy: repeat steps 3 and 5 for the new head.
+   - **After Deploy,** confirm that the commit Dokploy deployed is the approved
+     SHA, the Controller is healthy and the migration succeeded. If it is not the
+     approved SHA, treat it as an unapproved rollout: stop and roll back.
+
+   **Rollback is a prerequisite, not a given.** Pressing Deploy again deploys the
+   current head of `release`, so it cannot bring back an earlier commit, and
+   `release` is never force-pushed to an older commit. Before the first Deploy
+   under this model, the operator verifies and records how this Dokploy
+   application deploys an exact earlier commit without moving a shared branch.
+   Until that is recorded, there is no verified way to roll back the code. A
+   rollback past a migration also needs the database: stop the Controller and
+   every writer, restore the backup taken before that upgrade (never start older
+   code on the newer schema; see [Back up and restore](database#back-up-and-restore)),
+   reconcile the jobs submitted after the backup with Slurm, and put the recorded
+   worker script and HPC runtime back.
 
 **Release-specific gates.** The maintainer can set additional gates for a
 release. They are listed in that release's draft notes in `docs/release-notes/`,
