@@ -76,7 +76,10 @@ nest/
 │   └── src/
 │       └── nest/
 ├── environments/
-└── jobs/
+├── jobs/
+├── home/
+└── cache/
+    └── uv/
 ```
 
 Directory purposes:
@@ -85,6 +88,8 @@ Directory purposes:
 - `project/`: The deployed Nest runtime and Slurm scripts.
 - `environments/`: Cached Python environments for user projects.
 - `jobs/`: Execution inputs, outputs, and temporary files.
+- `home/` and `cache/`: The containers' home directory and caches, including uv's
+  package cache (`cache/uv`). The batch scripts create them.
 
 The Nest runtime, Slurm scripts, and Apptainer image must be deployed by the host before starting remote executions.
 
@@ -94,6 +99,35 @@ The Nest runtime, Slurm scripts, and Apptainer image must be deployed by the hos
 [Build and roll out the HPC runtime image](runtime-image).
 
 The Controller passes the configured working directory to Slurm jobs. Inside Apptainer, this directory is mounted at `/workspace`.
+
+### Containers do not see the host home directory
+
+Every container the batch scripts start (the worker, the environment build and the
+image probes) runs with `apptainer exec --cleanenv --home <workdir>/home:/workspace/home`
+instead of Apptainer's default home mount, so code in a job cannot read or write the
+submitting account's home directory. Inside the container:
+
+| Variable | Value | Host directory |
+|---|---|---|
+| `HOME` | `/workspace/home` | `<workdir>/home` |
+| `UV_CACHE_DIR` | `/workspace/cache/uv` | `<workdir>/cache/uv` |
+| `XDG_CACHE_HOME` | `/workspace/cache` | `<workdir>/cache` |
+
+`HOME` is set with `--home` because Apptainer does not let `--env` override it.
+Apptainer still mounts the job's working directory, which is the work directory
+itself, since the Controller runs `sbatch` there.
+
+Each deployment therefore keeps its own uv cache under its work directory. After
+upgrading from scripts that used the account's `~/.cache/uv`, the first job and
+environment build of each deployment start with a cold cache and take longer;
+later jobs reuse it. The old `~/.cache/uv` is no longer read; remove it only when
+nothing else on the account uses it.
+
+Give each deployment its own `NEST_SLURM_WORKDIR`, never one inside another
+deployment's work directory (for example Release under `.../nest-main/`): every
+container of a deployment can write its whole work directory, including a nested
+one. Separate HPC accounts or UNIX users are a capacity and isolation decision for
+the operator; a separate work directory does not replace them.
 
 Changing `NEST_SLURM_WORKDIR` does not automatically migrate existing files or deploy the runtime to the new location.
 

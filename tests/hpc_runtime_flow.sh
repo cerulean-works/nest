@@ -4,9 +4,10 @@
 # tests/smoke_hpc_runtime.sh runs this in a fresh container of the image, so the uv
 # and Git caches start empty. A small `apptainer exec` emulator stands in for
 # Apptainer: the container already is the image, `--bind SRC:/workspace` becomes a
-# symlink, and `--cleanenv` keeps only PATH, HOME and the names listed in
-# RUNTIME_KEEP_ENV. Needs network access to PyPI and github.com. This is container
-# validation only; it does not exercise Slurm or a real Apptainer.
+# symlink, `--home SRC:DST` sets HOME to DST, and `--cleanenv` keeps only PATH,
+# HOME and the names listed in RUNTIME_KEEP_ENV. Needs network access to PyPI and
+# github.com. This is container validation only; it does not exercise Slurm or a
+# real Apptainer.
 #
 # Usage: bash tests/hpc_runtime_flow.sh [REPOSITORY]
 #   EXPECT=ready (default): Git dependency installs, imports in the user runtime,
@@ -37,11 +38,13 @@ set -euo pipefail
 [[ "$1" == exec ]] || { echo "emulator supports only exec" >&2; exit 2; }
 shift
 clean=0
+home=$HOME
 extra=()
 while [[ "$1" == --* ]]; do
     case "$1" in
         --cleanenv) clean=1; shift ;;
         --env) extra+=("$2"); shift 2 ;;
+        --home) home=${2#*:}; shift 2 ;;
         --bind)
             source=${2%%:*} target=${2#*:}
             [[ -e "$target" ]] || ln -s "$source" "$target"
@@ -52,13 +55,13 @@ while [[ "$1" == --* ]]; do
 done
 shift  # The image: this container.
 if (( clean )); then
-    keep=("PATH=$PATH" "HOME=$HOME")
+    keep=("PATH=$PATH" "HOME=$home")
     for name in ${RUNTIME_KEEP_ENV:-}; do
         [[ -n "${!name:-}" ]] && keep+=("$name=${!name}")
     done
     exec env -i "${keep[@]}" "${extra[@]}" "$@"
 fi
-exec env "${extra[@]}" "$@"
+exec env "HOME=$home" "${extra[@]}" "$@"
 SHIM
 chmod +x "$work/bin/apptainer"
 export PATH="$work/bin:$PATH"
@@ -122,7 +125,7 @@ EOF
 printf 'machine github.com login operator password operator-secret\n' > "$HOME/.netrc"
 
 echo "=== Cold build: PyPI and Git dependencies from empty caches ==="
-[[ ! -e "$HOME/.cache/uv" ]] || fail "uv cache is not empty"
+[[ ! -e "$HOME/.cache/uv" && ! -e "$base/cache/uv" ]] || fail "uv cache is not empty"
 build "$env_id" "$work/cold.log" || fail "cold build failed"
 grep -q "Environment cache miss" "$work/cold.log" || fail "expected a cache miss"
 grep -q "Environment ready" "$work/cold.log" || fail "expected a ready runtime"
@@ -132,7 +135,8 @@ runtime="$base/environments/$env_id/runtimes/$first_runtime"
 [[ ! -e "$runtime/.build-home" ]] || fail "per-build home was not removed"
 "$runtime/.venv/bin/python" -c 'import iniconfig, six; assert six.__version__ == "1.17.0"' ||
     fail "dependencies are not importable"
-[[ -d "$HOME/.cache/uv" ]] || fail "uv did not use its usual cache directory"
+[[ -n "$(ls -A "$base/cache/uv")" ]] || fail "uv did not use the deployment's cache directory"
+[[ ! -e "$HOME/.cache/uv" ]] || fail "uv used a cache in the operator's home directory"
 
 echo "=== Nest runtime: user environment and no-project calls ==="
 cp -r "$repo/pyproject.toml" "$repo/uv.lock" "$repo/README.md" "$repo/LICENSE" "$repo/src" \

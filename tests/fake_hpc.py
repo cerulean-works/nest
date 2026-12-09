@@ -21,7 +21,9 @@ then run unmodified:
   first task to exit non-zero has the others killed (`SIGKILL` to their groups) and
   sets srun's status, as Slurm does. `FakeHpc.kill_rank` makes one rank die without
   reporting. `scontrol show hostnames` expands `fake-node[1-N]`, one per line.
-- `apptainer exec --bind SRC:DST` rewrites `DST` to `SRC` in the command. `--nv`
+- `apptainer exec --bind SRC:DST` rewrites `DST` to `SRC` in the command and in
+  `--env` values. `--home SRC:DST` does the same and sets `HOME`, which `--cleanenv`
+  otherwise keeps from the host, as Apptainer's default home mount does. `--nv`
   puts a fake NVIDIA driver (`libcuda.so.1`, built with `cc`) on `LD_LIBRARY_PATH`;
   `FakeHpc.nvidia_driver` makes it fail or removes it. Every container inspects a
   fake root for the interconnect preflight (`NEST_INTERCONNECT_ROOT`), with no RDMA
@@ -395,7 +397,7 @@ print(
 args = sys.argv[1:]
 if args.pop(0) != "exec":
     sys.exit("fake apptainer supports only exec")
-clean, nv, extra_env, binds = False, False, {}, []
+clean, nv, extra_env, binds, home = False, False, {}, [], None
 while args[0].startswith("--"):
     flag = args.pop(0)
     if flag == "--cleanenv":
@@ -407,17 +409,27 @@ while args[0].startswith("--"):
         extra_env[key] = value
     elif flag == "--bind":
         binds.append(args.pop(0).split(":", 1))
+    elif flag == "--home":
+        source, _, target = args.pop(0).partition(":")
+        home = [source, target or source]
     else:
         sys.exit(f"unsupported apptainer flag {flag}")
 image, command = args[0], args[1:]
 if not Path(image).is_file():
     sys.exit(f"image not found: {image}")
-for source, target in binds:
+mounts = ([home] if home else []) + binds
+for source, target in mounts:
     command = [part.replace(target, source) for part in command]
-log("apptainer", image=image, env=extra_env, clean=clean, nv=nv)
+    extra_env = {key: value.replace(target, source) for key, value in extra_env.items()}
+log(
+    "apptainer", image=image, env=extra_env, clean=clean, nv=nv, home=home, binds=binds,
+    command=command,
+)
 keep = ("PATH", "HOME", "TMPDIR") + tuple(k for k in os.environ if k.startswith("FAKE_HPC_"))
 env = {k: v for k, v in os.environ.items() if k in keep} if clean else dict(os.environ)
 env.update(extra_env)
+if home:
+    env["HOME"] = home[0]
 driver = STATE / "nvidia-driver.json"
 driver = json.loads(driver.read_text()) if driver.exists() else {}
 if nv and driver.get("present", True):
@@ -444,7 +456,9 @@ os.execvpe(command[0], command, env)
 """,
     "uv": """
 args = sys.argv[1:]
-ENV_KEYS = ("HOME", "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "SSH_AUTH_SOCK")
+ENV_KEYS = (
+    "HOME", "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "XDG_CACHE_HOME", "SSH_AUTH_SOCK"
+)
 env = {k: v for k, v in os.environ.items() if k in ENV_KEYS or k.startswith("GIT_")}
 log("uv", argv=args, cwd=os.getcwd(), env=env)
 if "--frozen" not in args:

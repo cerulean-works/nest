@@ -329,7 +329,7 @@ Platform `default`. This is the form Compose passes through from `.env`:
 | `NEST_SLURM_ACCOUNT` | Unset | Default Slurm account. |
 | `NEST_SLURM_PARTITION` | `h200_256gpu` | Slurm partition for the team allocation. Set this to a partition available to the configured account for other deployments. |
 | `NEST_SLURM_TIME` | `00:05:00` | Default `sbatch --time`, in a Slurm format such as `30`, `00:05:00` or `1-00:00:00`, for a call without `@nest.remote(time=...)`. Environment builds keep their script's limit. |
-| `NEST_SLURM_WORKDIR` | Unset | Absolute shared HPC directory containing `project/`, `images/`, `environments/` and `jobs/`. |
+| `NEST_SLURM_WORKDIR` | Unset | Absolute shared HPC directory containing `project/`, `images/`, `environments/` and `jobs/`. Containers use its `home/` as `HOME` and its `cache/` for uv and other caches, never the account's home. Use one per deployment, not one inside another deployment's. |
 
 With `NEST_EXECUTOR=slurm`, a login node, account and work directory are required.
 In local mode a login node and account are enough to enable the job status and
