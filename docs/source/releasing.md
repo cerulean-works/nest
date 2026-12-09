@@ -239,17 +239,20 @@ order below follows from that.
      SHA, the Controller is healthy and the migration succeeded. If it is not the
      approved SHA, treat it as an unapproved rollout: stop and roll back.
 
-   **Rollback is a prerequisite, not a given.** Pressing Deploy again deploys the
+   **Code rollback is stop-only until an exact-commit rollback is verified.**
+   Pressing Deploy again deploys the
    current head of `release`, so it cannot bring back an earlier commit, and
-   `release` is never force-pushed to an older commit. Before the first Deploy
-   under this model, the operator verifies and records how this Dokploy
-   application deploys an exact earlier commit without moving a shared branch.
-   Until that is recorded, there is no verified way to roll back the code. A
-   rollback past a migration also needs the database: stop the Controller and
-   every writer, restore the backup taken before that upgrade (never start older
-   code on the newer schema; see [Back up and restore](database#back-up-and-restore)),
+   `release` is never force-pushed to an older commit. No verified exact-commit
+   rollback exists for the Release application yet: the code rollback is
+   **stop-only**. The first Deploy may go ahead on that basis only once the
+   operator **explicitly accepts and records that risk** before pressing Deploy,
+   as part of gate G7. If the deploy fails, stop the Release application, restore
+   the pre-upgrade backup before any older code runs (never start older code on
+   the newer schema; see [Back up and restore](database#back-up-and-restore)),
    reconcile the jobs submitted after the backup with Slurm, and put the recorded
-   worker script and HPC runtime back.
+   worker script and HPC runtime back. Verifying how this Dokploy application
+   deploys an exact earlier commit without moving a shared branch is a
+   recommended follow-up, not a gate.
 
 **Release-specific gates.** The maintainer can set additional gates for a
 release. They are listed in that release's draft notes in `docs/release-notes/`,
@@ -295,7 +298,9 @@ For `v0.1.0a5`, the tag waits for all of these:
   `nest.cerulean.works` and `grpc.nest.cerulean.works`), credentials, PostgreSQL
   databases and volumes, Tailnet identity, and HPC workdirs and runtime state; an
   operator-approved aggregate capacity policy if both use the same HPC account;
-  and a redeploy of one that leaves the other's routes and state untouched.
+  a redeploy of one that leaves the other's routes and state untouched; and,
+  before the first Release Deploy, the operator's recorded acceptance that the
+  code rollback is stop-only (step 5).
 
 **The tag.**
 

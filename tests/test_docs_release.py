@@ -517,7 +517,10 @@ class ReleaseSourceTests(unittest.TestCase):
 
     def test_rollback_is_a_recorded_prerequisite_not_a_redeploy(self):
         checklist = self.flat["releasing.md"]
-        self.assertIn("Rollback is a prerequisite, not a given.", checklist)
+        self.assertIn(
+            "Code rollback is stop-only until an exact-commit rollback is verified.", checklist
+        )
+        self.assertNotIn("Rollback is a prerequisite, not a given.", checklist)
         self.assertIn("cannot bring back an earlier commit", checklist)
         self.assertIn("never start older code on the newer schema", checklist)
         self.assertIn("(database#back-up-and-restore)", checklist)
@@ -527,12 +530,53 @@ class ReleaseSourceTests(unittest.TestCase):
         self.assertIn("cannot bring back the previous commit", rollback)
         self.assertIn("stopping is the only rollback", rollback)
 
+    def test_stop_only_rollback_is_accepted_and_recorded_before_the_first_deploy(self):
+        # Maintainer decision on #209's review: the first Release Deploy may go
+        # ahead with a stop-only code rollback once the operator accepts and records
+        # it (G7); a verified exact-commit rollback is a follow-up, not a gate.
+        checklist = self.flat["releasing.md"]
+        self.assertIn("No verified exact-commit rollback exists", checklist)
+        self.assertIn("explicitly accepts and records that risk", checklist)
+        self.assertIn("recommended follow-up, not a gate", checklist)
+        self.assertIn("recorded acceptance that the code rollback is stop-only", checklist)
+        self.assertNotIn("Until that is recorded, there is no verified way", checklist)
+        rollback = " ".join(
+            section(self.pages["multi-environment.md"], "## Roll back one environment").split()
+        )
+        self.assertIn("recommended follow-up, not a gate", rollback)
+        notes = self.flat["v0.1.0a5.md"]
+        g7 = notes[notes.index("| G7 |") :]
+        g7 = g7[: g7.index("**pending**")]
+        self.assertIn("accepts and records that the code rollback is stop-only", g7)
+        self.assertIn("restoring the pre-upgrade backup before any older code runs", g7)
+        self.assertIn("not part of this gate", g7)
+        upgrade = " ".join(section(self.pages["v0.1.0a5.md"], "## Operator upgrade path").split())
+        self.assertIn("acceptance of the stop-only code rollback (gate G7)", upgrade)
+
     def test_the_upgrade_path_records_the_walltime_policy(self):
         upgrade = " ".join(section(self.pages["v0.1.0a5.md"], "## Operator upgrade path").split())
         self.assertIn("Choose and record the walltime policy before Deploy", upgrade)
         self.assertIn("it never means unlimited", upgrade)
         self.assertIn("unless the policy is `bounded`", upgrade)
         self.assertIn("verify that the backup restores", upgrade)
+
+    def test_the_upgrade_path_names_the_worker_script_protocol(self):
+        # Review of #209: the worker step said "protocol 2", the outcome record
+        # protocol, not the protocol the promoted worker script declares.
+        from nest.outcome import (
+            DISTRIBUTED_PROTOCOL,
+            SCRIPT_PROTOCOL,
+            SOURCE_PROTOCOL,
+            WORKER_PROTOCOL,
+        )
+
+        upgrade = " ".join(section(self.pages["v0.1.0a5.md"], "## Operator upgrade path").split())
+        step = upgrade[upgrade.index("2. Update each Platform") : upgrade.index("3. **Choose")]
+        self.assertNotIn("worker, protocol 2", step)
+        self.assertIn(f"declares protocol {SCRIPT_PROTOCOL}", step)
+        self.assertIn(f"calls carrying source need {SOURCE_PROTOCOL}", step)
+        self.assertIn(f"distributed calls need at least {DISTRIBUTED_PROTOCOL}", step)
+        self.assertIn(f"`nest.outcome.WORKER_PROTOCOL`, stays {WORKER_PROTOCOL}", step)
 
 
 @requires_docs
