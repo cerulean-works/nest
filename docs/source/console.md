@@ -396,6 +396,10 @@ data.
 
 ## Develop the Console
 
+The Console builds with Node.js 24, the version CI uses. pnpm comes from Node's
+corepack at the version `packageManager` names in `console/package.json`: run
+`corepack enable` once.
+
 ```bash
 cd console
 pnpm install

@@ -161,7 +161,8 @@ schema history survive both.
 ## Develop the Console
 
 The Management Console is a SvelteKit app in `console/`, whose static build is
-committed under `src/nest/auth/console_assets/app/`. Run `pnpm dev` in `console/`
+committed under `src/nest/auth/console_assets/app/`. It builds with Node.js 24 and
+the pnpm that `corepack enable` provides. Run `pnpm dev` in `console/`
 for the pages alone, and `pnpm build` before committing a change, since CI fails on
 a stale build. See [Manage Projects in the browser](console#develop-the-console).
 
