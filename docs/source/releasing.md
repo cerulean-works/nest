@@ -239,7 +239,8 @@ order below follows from that.
      SHA, the Controller is healthy and the migration succeeded. If it is not the
      approved SHA, treat it as an unapproved rollout: stop and roll back.
 
-   **Rollback is a prerequisite, not a given.** Pressing Deploy again deploys the
+   **Code rollback is stop-only until an exact-commit rollback is verified.**
+   Pressing Deploy again deploys the
    current head of `release`, so it cannot bring back an earlier commit, and
    `release` is never force-pushed to an older commit. No verified exact-commit
    rollback exists for the Release application yet: the code rollback is
