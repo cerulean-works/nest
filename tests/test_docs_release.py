@@ -489,6 +489,13 @@ class ReleaseSourceTests(unittest.TestCase):
         for step in ("rollback target", "preflight", "backup", "restores", "approval"):
             with self.subTest(step=step):
                 self.assertIn(step, branch_docs)
+        # A tag is on `main`; Release deploys a `release` merge head. The checklist
+        # must tie them together by tree (#209 review).
+        checklist = self.flat["releasing.md"]
+        self.assertIn("git merge-base --is-ancestor <candidate> origin/release", checklist)
+        self.assertIn("git diff --quiet <candidate> origin/release", checklist)
+        self.assertNotIn("Release deployment runs the tagged commit", checklist)
+        self.assertNotIn("deployed from the tagged commit", self.flat["v0.1.0a5.md"])
         # The running revision is recorded from Dokploy, not hard-coded: the SDK pin
         # is not what the Release Controller runs (#209 review).
         self.assertNotIn(EARLY_ACCESS_PIN[:7], branch_docs)

@@ -183,7 +183,8 @@ order below follows from that.
      (`5aeb74acf464f80ad6da9433dfad79c9b64af486` today, which the Quickstart,
      README, landing page, [Hosted Early Access pilot](early-access) and
      `examples/hosted_remote.py` install until a tag is published), replaced by
-     the release pin once the Release deployment runs the tagged commit, keeping the
+     the release pin once the Release deployment runs a `release` head whose tree
+     matches the tagged commit (step 3), keeping the
      `NEST_PROFILE=hosted` opt-in until the hosted profile is the default. That
      pin has no `.submit()`.
      A replacement commit pin before the tag needs recorded evidence of the
@@ -196,6 +197,17 @@ order below follows from that.
 3. **Checks `main` at the commit to tag:** all `main` push workflows succeeded on
    that exact commit (Tests, Code Quality, Controller container, HPC runtime
    image, Docs), and the HPC runtime image's `sha-<commit>` tag is published.
+   A tag must be on `main`, while Release deploys the head of `release`, a merge
+   commit that is never on `main`. So check that the `release` head to deploy is
+   the merge of this candidate, with the same tree, and record both SHAs:
+
+   ```bash
+   git fetch origin
+   git merge-base --is-ancestor <candidate> origin/release   # the candidate is merged
+   git diff --quiet <candidate> origin/release               # and the trees are identical
+   ```
+
+   If either fails, `release` is not the candidate: do not Deploy or tag until it is.
 4. **Writes the release notes:** the changes since the last tag, the minimum
    Controller schema, the HPC runtime image digest, and the compatibility rule
    *SDK at or after the Controller's commit*. Mark Early Access, and state which
