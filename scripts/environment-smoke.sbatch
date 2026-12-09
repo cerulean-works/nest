@@ -76,6 +76,9 @@ RUNTIME_ID=$(
 
 RUNTIME_DIR="$ENV_DIR/runtimes/$RUNTIME_ID"
 READY="$RUNTIME_DIR/.ready"
+# The content of .ready says the runtime was built with the deployment's own home
+# (container_exec). The Controller rebuilds a runtime whose .ready lacks it.
+READY_MARK="nest-runtime-home: workdir"
 
 mkdir -p "$RUNTIME_DIR"
 
@@ -83,7 +86,22 @@ mkdir -p "$RUNTIME_DIR"
 exec 9>"$RUNTIME_DIR/.build.lock"
 flock -x 9
 
-if [[ -f "$READY" && -d "$RUNTIME_DIR/.venv/lib" ]]; then
+# A runtime built before container_exec, while containers still saw the host home,
+# may link a uv-managed Python there, which containers no longer see. Keep it only if
+# its Python still runs; otherwise rebuild it.
+runtime_usable() {
+    grep -qxF "$READY_MARK" "$READY" && return
+    if container_exec "$IMAGE" \
+        "/workspace/environments/$ENV_ID/runtimes/$RUNTIME_ID/.venv/bin/python" -c "" \
+        >/dev/null 2>&1; then
+        printf '%s\n' "$READY_MARK" > "$READY"
+        return
+    fi
+    echo "Runtime Python does not run without the host home directory; rebuilding"
+    return 1
+}
+
+if [[ -f "$READY" && -d "$RUNTIME_DIR/.venv/lib" ]] && runtime_usable; then
     echo "Environment cache hit"
 else
     echo "Environment cache miss"
@@ -150,7 +168,7 @@ else
     fi
 
     # Only mark ready after successful installation
-    touch "$READY"
+    printf '%s\n' "$READY_MARK" > "$READY"
     echo "Environment ready"
 fi
 

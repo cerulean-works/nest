@@ -111,6 +111,12 @@ configuration binds by default.
 - Each deployment keeps its own uv cache under its work directory. The first jobs
   after this change, and after a new work directory is set up, start with a cold
   cache and take longer.
+- Python environments built before this change may use a uv-managed Python from
+  the host home directory, which containers no longer see. On the first call that
+  uses each such environment, the Controller submits an environment build job. That
+  job keeps the environment if its Python still runs in the container, and rebuilds
+  it otherwise. No manual cleanup is needed. Deploy the Controller and the Slurm
+  scripts of the same release together.
 - Give each deployment, and each Platform of a deployment, its own
   `NEST_SLURM_WORKDIR` (or `NEST_PLATFORM_<ID>_WORKDIR`). Never place one inside
   another deployment's work directory: its containers would see that deployment's

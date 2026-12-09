@@ -344,6 +344,45 @@ def test_containers_never_mount_the_host_home(slurm_controller, hpc, project):
     assert "uv run --frozen --no-dev" in run["argv"][len(isolation) + 11]
 
 
+def test_runtime_built_with_the_host_home_is_checked_then_kept_or_rebuilt(
+    slurm_controller, hpc, project
+):
+    @nest.remote(project=project)
+    def ping():
+        return "pong"
+
+    def syncs():
+        return [c for c in hpc.calls("uv") if c["argv"][0] == "sync"]
+
+    assert ping.remote() == "pong"
+    [runtime] = _runtimes(hpc)
+    assert (runtime / ".ready").read_text() == "nest-runtime-home: workdir\n"
+
+    # A runtime from before the deployment's own home has an empty .ready. The
+    # Controller has it checked; its Python still runs, so it is kept and marked.
+    (runtime / ".ready").write_text("")
+    assert ping.remote() == "pong"
+    assert len(_build_jobs(hpc)) == 2
+    assert len(syncs()) == 1
+    assert (runtime / ".ready").read_text() == "nest-runtime-home: workdir\n"
+
+    # One whose Python links into the host home, which containers no longer see, is
+    # rebuilt instead of failing every call.
+    (runtime / ".ready").write_text("")
+    python = runtime / ".venv" / "bin" / "python"
+    python.unlink()
+    python.symlink_to(hpc.base.parent / "host-home" / "python" / "bin" / "python3.12")
+    assert ping.remote() == "pong"
+    assert len(_build_jobs(hpc)) == 3
+    assert len(syncs()) == 2
+    assert python.resolve().exists()
+    assert (runtime / ".ready").read_text() == "nest-runtime-home: workdir\n"
+
+    # A marked runtime is a cache hit: no build job.
+    assert ping.remote() == "pong"
+    assert len(_build_jobs(hpc)) == 3
+
+
 def test_environment_cache_miss_then_hit(slurm_controller, hpc, project):
     @nest.remote(project=project)
     def ping():
