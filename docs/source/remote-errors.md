@@ -65,11 +65,11 @@ The checks that follow depend on where the call went:
 
 | Connection | The message says |
 | --- | --- |
-| Cerulean-hosted gateway: `NEST_PROFILE=hosted`, or a hosted public gateway such as `grpc.main.nest.cerulean.works:443` | Run `nest auth status --check` (is Nest up and is your session accepted?) and `uv run python scripts/verify-public-grpc.py <address>` from a Nest checkout (TLS and the gateway, without a session), and check that your network allows outgoing HTTPS (port 443). If both checks pass, the gateway may be refusing connections for a while: try again later or tell your operator. It needs no VPN or Tailnet. |
+| Cerulean-hosted gateway: no setting (the default from `v0.1.0a5`), `NEST_PROFILE=hosted`, or a hosted public gateway such as `grpc.main.nest.cerulean.works:443` | Run `nest auth status --check` (is Nest up and is your session accepted?) and `uv run python scripts/verify-public-grpc.py <address>` from a Nest checkout (TLS and the gateway, without a session), and check that your network allows outgoing HTTPS (port 443). If both checks pass, the gateway may be refusing connections for a while: try again later or tell your operator. It needs no VPN or Tailnet. |
 | A hosted public gateway with `NEST_CONTROLLER_TLS=false` | Set `NEST_CONTROLLER_TLS=true`: the gateway serves only verified TLS. The message does not claim TLS for this connection. |
 | A hosted deployment's Tailnet name | Your machine must be on that Tailnet. |
 | Any other address in `NEST_CONTROLLER_ADDRESS` (self-hosted or private) | Check `NEST_CONTROLLER_ADDRESS`, that your network reaches it (for example a VPN or Tailnet), `NEST_CONTROLLER_TLS`, and that the Controller is running. |
-| The default local Controller (`127.0.0.1:50051`) | Start it, or set `NEST_PROFILE=hosted` or `NEST_CONTROLLER_ADDRESS`. |
+| The local Controller (`127.0.0.1:50051`: `NEST_PROFILE=local`, or the default before `v0.1.0a5`) | Start it, or unset `NEST_PROFILE` (or set it to `hosted`), or set `NEST_CONTROLLER_ADDRESS`. |
 
 Nest never falls back to an unencrypted connection, never resends a call, and a lost
 connection never cancels a Slurm job:

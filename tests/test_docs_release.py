@@ -223,7 +223,9 @@ class EarlyAccessPinTests(unittest.TestCase):
         status = section((DOCS / "early-access.md").read_text(), "## What is available today")
         self.assertIn("2026-11-29", status)
         self.assertIn("historical", status)
-        self.assertIn("not the SDK's default", status)
+        # The pin predates the hosted default (#221), so its users still opt in.
+        self.assertIn("predates the hosted default", status)
+        self.assertIn("export NEST_PROFILE=hosted", status)
         self.assertIn("H09", status)
 
     def test_gate_records_agree_that_the_gateway_serves_the_cohort(self):
@@ -251,6 +253,33 @@ class EarlyAccessPinTests(unittest.TestCase):
         self.assertNotIn("before any production DNS", warning)
         self.assertIn("NEST_PROFILE=hosted", warning)
         self.assertIn("H09", warning)
+
+    def test_the_zero_env_hosted_path_is_canonical_from_v0_1_0a5(self):
+        # #221 (G5, G6a): the first-run pages name the zero-env path for v0.1.0a5
+        # and say that the pinned, earlier commit still needs the opt-in.
+        pages = {
+            "quickstart": section(QUICKSTART.read_text(), "## 2. Log in"),
+            "readme": section(README.read_text(), "## Quickstart"),
+            "index": section((DOCS / "index.md").read_text(), "## Quickstart"),
+            "hosted-connection": (DOCS / "hosted-connection.md").read_text(),
+            "installation": INSTALLATION.read_text(),
+        }
+        for name, text in pages.items():
+            with self.subTest(page=name):
+                flat = " ".join(text.split()).lower()
+                self.assertIn("the hosted profile is the sdk's default", flat)
+                self.assertIn("v0.1.0a5", flat)
+        # The way back for private users, and the mixed-version rule.
+        hosted = " ".join((DOCS / "hosted-connection.md").read_text().split())
+        self.assertIn("`NEST_PROFILE=local`", hosted)
+        self.assertIn("Earlier SDKs keep the local default", hosted)
+        notes = (ROOT / "docs" / "release-notes" / "v0.1.0a5.md").read_text()
+        gate, evidence = [line for line in notes.splitlines() if line.startswith("| G5 |")]
+        self.assertIn("**approved**", gate)
+        for g5 in (gate, evidence):
+            self.assertIn("issuecomment-7548063534", g5)
+        self.assertIn("Hosted default and existing private users", notes)
+        self.assertNotIn("HOSTED_PROFILE_DEFAULT = False", notes)
 
     def test_the_cohort_is_not_described_as_a_server_side_check(self):
         # The pilot mark controls Console visibility only (#96, G02c); the cohort is

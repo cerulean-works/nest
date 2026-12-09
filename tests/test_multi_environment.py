@@ -1504,7 +1504,8 @@ class MainClientConfigTests(unittest.TestCase):
     def test_defaults_never_name_main(self):
         from nest import config
 
-        self.assertFalse(config.HOSTED_PROFILE_DEFAULT)
+        self.assertTrue(config.HOSTED_PROFILE_DEFAULT)  # Release's gateway, never Main's
+        self.assertNotIn("main.", config.load_client_config({}).address)
         for value in (
             config.HOSTED_AUTH_URL,
             config.HOSTED_GRPC_ADDRESS,

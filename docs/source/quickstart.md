@@ -14,8 +14,9 @@ the [Operator guide](index#operator-guide) instead.
 
 > [!NOTE]
 > Nest is in **Early Access**: a trusted pilot by invitation, not a public service,
-> and the API may change before 1.0. The hosted profile is an explicit opt-in
-> (`NEST_PROFILE=hosted`); it is not the SDK's default. See
+> and the API may change before 1.0. From `v0.1.0a5` on, the hosted profile is the
+> SDK's default, so no setting is needed; the commit pinned below predates that
+> and still needs `NEST_PROFILE=hosted`. See
 > [Hosted Early Access pilot](early-access) for what is available, current limits
 > and why the SDK is pinned to one commit.
 
@@ -65,7 +66,10 @@ commit has the blocking `.remote()` call used below, but not `.submit()`. See
 
 <!-- channel:login -->
 
-Opt in to the hosted profile in this terminal, then sign in:
+From `v0.1.0a5` on, the hosted profile is the SDK's default, so a fresh terminal
+needs no setting: just `uv run nest login`. The Early Access commit installed
+above predates that default, so with it, opt in to the hosted profile in this
+terminal, then sign in:
 
 ```bash
 export NEST_PROFILE=hosted
@@ -84,9 +88,10 @@ Waiting for approval...
 Signed in to Nest.
 ```
 
-`NEST_PROFILE=hosted` sends your calls to `grpc.nest.cerulean.works:443` over
-verified TLS with the session from `https://nest.cerulean.works`. Set it in every
-new terminal you run Nest from: the hosted profile is not the SDK's default.
+The hosted profile sends your calls to `grpc.nest.cerulean.works:443` over verified
+TLS with the session from `https://nest.cerulean.works`. With the pinned commit, set
+`NEST_PROFILE=hosted` in every new terminal you run Nest from; with `v0.1.0a5` and
+later, a fresh terminal needs nothing.
 
 <!-- /channel:login -->
 
@@ -205,7 +210,8 @@ Details: [Choose the Project your calls run in](project-selection).
 A refused call runs nothing and names the reason, for example
 `AuthenticationRequiredError` (log in again) or `RemoteAccessDeniedError` (your
 role or the Project's approval). A `ConfigError` naming `NEST_PROFILE=hosted` means
-the terminal still has settings from another connection. See
+the terminal still has settings from another connection; without `NEST_PROFILE`,
+such settings take precedence over the hosted default instead. See
 [Troubleshooting](early-access#troubleshooting) and
 [Access and onboarding errors](remote-errors#access-and-onboarding-errors).
 `uv run nest auth status --check` shows whether your session is accepted, and
@@ -237,7 +243,8 @@ issue.
 <!-- channel:other-ways -->
 
 These are not part of the hosted Early Access path above. Use them only when they
-apply to you, in a terminal without `NEST_PROFILE=hosted`:
+apply to you, in a terminal without `NEST_PROFILE=hosted`. Each names its
+Controller, which takes precedence over the hosted default:
 
 <!-- /channel:other-ways -->
 
@@ -283,10 +290,12 @@ uv run python -m nest.controller
 # terminal 2: unset the shared Controller's settings first
 unset NEST_PROFILE NEST_CONTROLLER_ADDRESS NEST_CONTROLLER_TLS NEST_CONTROLLER_TLS_CA_FILE \
       NEST_AUTH_URL NEST_HOSTED_SESSION_ADDRESS NEST_PROJECT_ID
+export NEST_PROFILE=local    # the local Controller, not the hosted default
 uv run python main.py
 ```
 
-The SDK's default address is `127.0.0.1:50051`. This Controller uses
+`NEST_PROFILE=local` selects the local Controller at `127.0.0.1:50051` instead of
+the hosted default. This Controller uses
 `NEST_CONTROLLER_AUTH=none`: it has no sign-in, no Projects and no authorization,
 and runs every call it receives as a subprocess of the Controller, with the
 Controller's own Python environment. It is safe only on loopback or another

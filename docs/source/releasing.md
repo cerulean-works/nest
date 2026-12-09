@@ -184,9 +184,10 @@ order below follows from that.
      README, landing page, [Hosted Early Access pilot](early-access) and
      `examples/hosted_remote.py` install until a tag is published), replaced by
      the release pin once the Release deployment runs a `release` head whose tree
-     matches the tagged commit (step 3), keeping the
-     `NEST_PROFILE=hosted` opt-in until the hosted profile is the default. That
-     pin has no `.submit()`.
+     matches the tagged commit (step 3). The release pin needs no
+     `NEST_PROFILE=hosted`, since `v0.1.0a5` makes the hosted profile the default
+     (#221); the commit pin predates that and keeps it. That pin has no
+     `.submit()`.
      A replacement commit pin before the tag needs recorded evidence of the
      Release deployment's actual Controller revision and image, applied
      migrations and HPC runtime, and a check that the new SDK commit works with
@@ -277,7 +278,8 @@ For `v0.1.0a5`, the tag waits for all of these:
   verified **after** the tag, in step 7; no tag is pushed merely to run this check;
 - the production rollout and security review of the hosted profile (H09) is
   explicitly approved, including the reviewed switch of
-  `nest.config.HOSTED_PROFILE_DEFAULT`;
+  `nest.config.HOSTED_PROFILE_DEFAULT` (G5: approved for the trusted Early Access
+  cohort in #90; the switch is #221);
 - the release docs are re-checked after the origin change (#96), so that the
   tagged Quickstart, Install, [Connect to Cerulean-hosted Nest](hosted-connection) and landing pages
   describe the zero-env hosted path as the canonical path; the Tailnet connection

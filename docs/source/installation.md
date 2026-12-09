@@ -51,6 +51,8 @@ runs a new one. Then follow the [Quickstart](quickstart) from step 2.
 `.remote()` call. It predates [detached executions](detached-executions):
 `.submit()`, execution handles and SDK cancellation are not in it. The Release
 Controller supports them, but they have not been validated on the live deployment.
+It also predates the hosted default, so set `NEST_PROFILE=hosted` with it, as the
+[Quickstart](quickstart) does.
 
 ## Install with uv
 
@@ -95,6 +97,13 @@ Run Nest and its `nest` command through the project environment:
 uv run nest --help
 uv run python main.py
 ```
+
+From `v0.1.0a5` on, the hosted profile is the SDK's default: with no `NEST_*`
+setting, Nest connects to Cerulean-hosted Nest (`grpc.nest.cerulean.works:443`,
+sign-in at `https://nest.cerulean.works`) over verified TLS. For a private,
+self-hosted or local Controller, set `NEST_PROFILE=local` or name it with
+`NEST_CONTROLLER_ADDRESS`; see
+[Connect to Cerulean-hosted Nest](hosted-connection#other-controllers-keep-working).
 
 A tag never moves, so `uv lock --upgrade-package nest` keeps a tag pin on the same
 commit. To move to a later release, change `@v0.1.0a5` in `pyproject.toml`. The
