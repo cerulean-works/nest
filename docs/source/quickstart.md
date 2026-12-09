@@ -50,9 +50,11 @@ uv add "nest @ git+https://github.com/cerulean-works/nest@5aeb74acf464f80ad6da94
 ```
 
 `uv.lock` now pins exactly this commit. Run every command below from this directory
-with `uv run`. Install this commit, not a tag or `main`: the planned release tag
-`v0.1.0a5` is not published yet, so its tag does not exist, and the
-development build `@main` can be incompatible with the hosted deployment. This
+with `uv run`. Install this commit, not `main`: the development build `@main` can
+be incompatible with the hosted deployment. Until the planned release `v0.1.0a5`
+is listed on the [Releases page](https://github.com/cerulean-works/nest/releases),
+its tag does not exist and installing it fails; once it is listed and your operator
+announces it, see [Install with uv](installation#install-with-uv). This
 commit has the blocking `.remote()` call used below, but not `.submit()`. See
 [Install for the hosted Early Access pilot](installation#install-for-the-hosted-early-access-pilot).
 

@@ -60,8 +60,11 @@ install the [pinned commit](#install-for-the-hosted-early-access-pilot) instead.
 **First check** that `v0.1.0a5` is listed on the
 [Releases page](https://github.com/cerulean-works/nest/releases): until it is
 published there, it is only *planned*, the tag does not exist and the command
-below fails; see [Releases and `@main`](#releases-and-main) for what to install
-until then. In a new or existing uv project:
+below fails with `failed to fetch branch or tag v0.1.0a5`. That error means the
+release is not published yet, not that your setup is wrong: install the
+[pinned commit](#install-for-the-hosted-early-access-pilot) if you are in the
+hosted pilot, or see [Releases and `@main`](#releases-and-main). Once it is listed,
+in a new or existing uv project:
 
 ```bash
 uv init --python 3.14 my-project   # only for a new project

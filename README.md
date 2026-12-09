@@ -27,10 +27,10 @@ Release Controller has since been updated (to `ad64942`), but no newer SDK has
 been verified against it yet, so the pin stays. This commit has the blocking
 `.remote()` call but not `.submit()` (detached executions), which came later. The
 planned
-pre-release `v0.1.0a5` is not published yet: install it only once it is listed on
-the [Releases page](https://github.com/cerulean-works/nest/releases). Until then
-`@v0.1.0a5` installs nothing, and the development build `@main` can be
-incompatible with the hosted deployment. The older tags (`v0.1.0a1` to
+pre-release `v0.1.0a5` can be installed only once it is listed on the
+[Releases page](https://github.com/cerulean-works/nest/releases). Until then its
+tag does not exist and `@v0.1.0a5` installs nothing. The development build `@main`
+can be incompatible with the hosted deployment. The older tags (`v0.1.0a1` to
 `v0.1.0a4`) predate sign-in, so the authenticated Controller refuses them. See
 [Install Nest](docs/source/installation.md#releases-and-main) and
 [Release checklist](docs/source/releasing.md).
