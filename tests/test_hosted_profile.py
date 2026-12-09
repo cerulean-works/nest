@@ -180,6 +180,11 @@ class HostedSettingsTests(HostedCase):
         self.assertEqual(
             (tailnet.address, tailnet.auth_url), (HOSTED_CONTROLLER_ALIASES[0], HOSTED_AUTH_URL)
         )
+        # A timeout the gateway cannot honor names the way back to the local Controller.
+        with self.assertRaisesRegex(ConfigError, "set NEST_PROFILE=local"):
+            load_client_config({"NEST_RPC_TIMEOUT": str(PUBLIC_GATEWAY_IDLE_TIMEOUT + 1)})
+        slow = {"NEST_PROFILE": "local", "NEST_RPC_TIMEOUT": str(PUBLIC_GATEWAY_IDLE_TIMEOUT + 1)}
+        self.assertEqual(load_client_config(slow).profile, "local")
         # Conflicting explicit settings are still refused under the default.
         for endpoint in (
             {"NEST_CONTROLLER_ADDRESS": "nest.lab.example:50051"},

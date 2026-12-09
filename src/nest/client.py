@@ -510,9 +510,10 @@ def execute_remote(
     """
     Serializes a function call and executes it through the controller.
 
-    Reads its settings with [`config.load_client_config`]: the hosted connection
-    profile (`NEST_PROFILE=hosted`, verified TLS to [`config.HOSTED_GRPC_ADDRESS`]),
-    or `NEST_CONTROLLER_ADDRESS`, else [`config.DEFAULT_CONTROLLER_ADDRESS`]. The call
+    Reads its settings with [`config.load_client_config`]: `NEST_CONTROLLER_ADDRESS`
+    (or `NEST_PROFILE=local`, [`config.DEFAULT_CONTROLLER_ADDRESS`]) when set, else the
+    hosted connection profile, the default (verified TLS to
+    [`config.HOSTED_GRPC_ADDRESS`]; `NEST_PROFILE=hosted` names it explicitly). The call
     has a 900-second deadline unless `NEST_RPC_TIMEOUT` sets another positive number
     of seconds. Non-loopback custom addresses require an explicit
     `NEST_CONTROLLER_TLS` setting or `NEST_CONTROLLER_TLS_CA_FILE`. A TLS failure is

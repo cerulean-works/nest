@@ -4226,6 +4226,12 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
             reader.fail(
                 f"NEST_RPC_TIMEOUT must be at most {PUBLIC_GATEWAY_IDLE_TIMEOUT:g} seconds with "
                 "the hosted Controller, whose gateway ends a call that is silent for longer"
+                + (
+                    "; Cerulean-hosted Nest is the SDK's default: set NEST_PROFILE=local "
+                    "for the local Controller"
+                    if by_default
+                    else ""
+                )
             )
     else:
         auth_url, source = resolve_auth_url(
