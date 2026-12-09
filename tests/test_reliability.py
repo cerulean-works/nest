@@ -493,6 +493,10 @@ class PendingWaitTests(Polling, unittest.TestCase):
             backend(limit_timeout=-1)
 
 
+GATEWAY_RESET = "Stream removed (RST_STREAM (Received RST_STREAM with error code 0))"
+"""The details grpc gave for Envoy's reset at the deadline (CI, #204 and dev 3f5c4c1)."""
+
+
 class FakeCall(grpc.RpcError):
     def __init__(self, code, details="", metadata=()):
         self._code, self._details, self._metadata = code, details, metadata
@@ -558,7 +562,7 @@ class ClientClassificationTests(unittest.TestCase):
     def test_a_stream_reset_at_the_deadline_is_an_rpc_timeout(self):
         # The gateway enforces the same grpc-timeout; after response headers it can
         # only reset the stream, which grpc reports as INTERNAL.
-        reset = FakeCall(grpc.StatusCode.INTERNAL, "Stream removed (RST_STREAM with error code 0)")
+        reset = FakeCall(grpc.StatusCode.INTERNAL, GATEWAY_RESET)
         for elapsed in (5.0, 5.2, 4.95):  # 4.95: grpc's millisecond truncation of the header
             error = _controller_error(reset, "addr", 5, elapsed=elapsed)
             self.assertIsInstance(error, RpcTimeoutError)
@@ -571,12 +575,32 @@ class ClientClassificationTests(unittest.TestCase):
         other = FakeCall(grpc.StatusCode.UNKNOWN, "boom")
         self.assertIsNone(_controller_error(other, "addr", 5, elapsed=5.0))
 
-    def run_reset(self, *, execute_takes=None, select_takes=None):
-        """`execute_remote` with a 5 s timeout and an INTERNAL reset raised by the
-        Execute call (`execute_takes` seconds after it is sent) or by Project
-        selection (`select_takes` seconds in), on a fake monotonic clock."""
+    def test_a_genuine_internal_error_at_the_deadline_is_not_a_timeout(self):
+        # Only the peer's NO_ERROR reset is the gateway's deadline. The Controller's
+        # own INTERNAL, or a reset with an error code, stays as it came, even at or
+        # past the deadline.
+        for details in (
+            "Exception iterating responses: boom",
+            "Stream removed (RST_STREAM (Received RST_STREAM with error code 2))",
+            "",
+        ):
+            call = FakeCall(grpc.StatusCode.INTERNAL, details)
+            for elapsed in (4.95, 5.0, 6.0):
+                with self.subTest(details=details, elapsed=elapsed):
+                    self.assertIsNone(_controller_error(call, "addr", 5, elapsed=elapsed))
+        # A classified INTERNAL keeps its own type at the deadline.
+        failed = FakeCall(
+            grpc.StatusCode.INTERNAL, GATEWAY_RESET, ((ERROR_KIND_METADATA, "slurm_job_failed"),)
+        )
+        self.assertIsInstance(_controller_error(failed, "addr", 5, elapsed=5.0), SlurmJobError)
+
+    def run_reset(self, *, execute_takes=None, select_takes=None, details=None):
+        """`execute_remote` with a 5 s timeout and an INTERNAL error (the gateway's
+        reset unless `details` says otherwise) raised by the Execute call
+        (`execute_takes` seconds after it is sent) or by Project selection
+        (`select_takes` seconds in), on a fake monotonic clock."""
         now = [100.0]
-        reset = FakeCall(grpc.StatusCode.INTERNAL, "Stream removed (RST_STREAM with error code 0)")
+        reset = FakeCall(grpc.StatusCode.INTERNAL, GATEWAY_RESET if details is None else details)
 
         def after(seconds):
             def fail(*args, **kwargs):
@@ -625,6 +649,9 @@ class ClientClassificationTests(unittest.TestCase):
         # An INTERNAL error before Execute was sent is never its timeout, however
         # long that step took.
         error, reset = self.run_reset(select_takes=6.0)
+        self.assertIs(error, reset)
+        # The Controller's own INTERNAL from Execute at the deadline stays INTERNAL.
+        error, reset = self.run_reset(execute_takes=5.0, details="Exception iterating responses")
         self.assertIs(error, reset)
 
     def test_rpc_timeout_setting(self):

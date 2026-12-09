@@ -156,24 +156,35 @@ time into `grpc-timeout` truncated to whole milliseconds, so the gateway's
 deadline can fall up to about a millisecond ahead of the client's.
 """
 
+_PEER_RESET = re.compile(r"\bRST_STREAM with error code 0\b")
+"""
+How grpc's `INTERNAL` details describe a stream the peer reset with HTTP/2
+`NO_ERROR` (code 0), as Envoy does when it ends a stream at its deadline:
+"Stream removed (RST_STREAM (Received RST_STREAM with error code 0))".
+"""
+
 
 def _reset_at_deadline(call: grpc.Call, timeout: float, elapsed: float | None) -> bool:
     """
-    Whether `call` is an `INTERNAL` stream reset that arrived at its own deadline.
+    Whether `call` is a peer's stream reset that arrived at the call's own deadline.
 
     The public gateway (Envoy, `max_stream_duration.grpc_timeout_header_max`)
     enforces the same deadline the client sent in `grpc-timeout`. When the Controller
     has already sent its response headers, as `Execute` does once it admits a call,
-    Envoy cannot answer `DEADLINE_EXCEEDED` and resets the stream instead; grpc
-    reports that as `INTERNAL` "Stream removed (RST_STREAM ...)". Whichever of the
-    two deadlines fires first is the same expiry, so a reset once `timeout` has
-    passed is reported as one.
+    Envoy cannot answer `DEADLINE_EXCEEDED` and resets the stream with `NO_ERROR`
+    instead; grpc reports that as `INTERNAL` with the details [`client._PEER_RESET`]
+    matches. Whichever of the two deadlines fires first is the same expiry, so such
+    a reset once `timeout` has passed is reported as one.
 
-    `elapsed` is the time since the call was sent, measured by the caller on the
-    monotonic clock: grpc's own `time_remaining()` follows the wall clock, which
-    can step. With no `elapsed`, or with time left, it is not a timeout.
+    Both are required. Any other `INTERNAL`, such as an error the Controller itself
+    returned, stays as it came even at the deadline, and so does a reset with time
+    left. `elapsed` is the time since the call was sent, measured by the caller on
+    the monotonic clock: grpc's own `time_remaining()` follows the wall clock, which
+    can step. With no `elapsed`, it is not a timeout.
     """
     if call.code() != grpc.StatusCode.INTERNAL or elapsed is None:
+        return False
+    if not _PEER_RESET.search(call.details() or ""):
         return False
     return elapsed >= timeout - DEADLINE_RESET_SLACK
 
