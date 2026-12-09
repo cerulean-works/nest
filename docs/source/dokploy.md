@@ -141,9 +141,12 @@ passed through.
 The Tailscale policy, tags, sharing and verification steps are the same as for the
 file-based shared deployment: follow
 [Share a Controller over Tailscale](tailscale-shared) from *Sharing eligibility and
-quarantine* onwards, using `-f compose.dokploy.yaml` in its commands. The reviewed
-`docker/tailscale-serve/serve.json` from the checkout is used unless you set
-`NEST_TAILSCALE_SERVE_CONFIG` to a replacement JSON document. Use single quotes,
+quarantine* onwards, using `-f compose.dokploy.yaml` in its commands. The sidecar writes the
+reviewed default, the content of `docker/tailscale-serve/serve.json`, unless you set
+`NEST_TAILSCALE_SERVE_CONFIG` to a replacement JSON document. It never reads the
+file from the checkout: no service in `compose.dokploy.yaml` bind-mounts a path
+from it (see
+[A gRPC service sees no scripts after a redeploy](deployment-recovery#a-grpc-service-sees-no-scripts-after-a-redeploy)). Use single quotes,
 so Compose leaves `${TS_CERT_DOMAIN}` for the sidecar to expand.
 
 ## Change a setting such as Provider approval

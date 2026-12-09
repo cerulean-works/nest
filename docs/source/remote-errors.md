@@ -32,6 +32,44 @@ A `gpu=` function whose allocated GPUs are unusable does not run; it raises
 `RemoteExecutionError` with `remote_type` `nest.gpu.GpuUnavailableError`. See
 [GPU errors](gpus#gpu-errors).
 
+## Python version mismatch
+
+Nest unpickles a call only with the Python minor version of the client that
+pickled it (see [Python version](project-dependencies#python-version)). A mismatch
+fails early, as `nest.errors.PythonVersionMismatchError`, instead of as an
+unpickling or bytecode error:
+
+- **Before submission.** The project's `requires-python` in `pyproject.toml` or
+  `uv.lock` excludes your client's Python. `.remote()` and `.submit()` raise
+  `PythonVersionMismatchError`, a `ValueError`, and nothing is sent. The message
+  names the file and the specifier.
+- **On the worker.** The remote interpreter's major.minor differs from the one
+  your client recorded at submission. The call does not run and raises
+  `RemoteExecutionError` with `remote_type`
+  `nest.errors.PythonVersionMismatchError`. The message names both versions. The
+  Controller records it as an application failure, like any other remote
+  exception. The check fails closed: if the environment's interpreter cannot be
+  started, times out or does not report its version, the call also does not run
+  and raises the same error, naming the reason. Calling again is safe.
+
+A call without `project=` runs in the Platform's Nest worker, which has no
+`requires-python` of yours to change. For a mismatch there, call from a client on
+the Python minor version the message names, or ask the Platform operator to update
+the worker.
+
+To fix a mismatch in a project environment, set the project's `requires-python` to
+allow your client's Python minor version (for example `requires-python = ">=3.14"`),
+then run `uv lock`.
+The changed lock gives the environment a new ID, so the environment is rebuilt with
+the runtime image's Python. This also fixes an environment that an earlier Nest
+release built with another Python. That environment keeps its ID, and Nest reuses
+it until the lock changes. A patch-level bound such as `>=3.14.2` is accepted from
+any 3.14 client, because pickles are compatible within a minor version.
+
+A Controller refuses a request whose `python_version` field is not a major.minor
+such as `3.14` with `INVALID_ARGUMENT` (`nest-error-kind` `invalid_python_version`).
+The SDK always sends a valid one.
+
 ## Connection and Controller failures
 
 A remote Python exception is different from a failure to reach or run the
@@ -46,6 +84,7 @@ Controller:
 | `InfrastructureError` subclasses | SSH, Slurm, or deadline failures; see the table below. |
 | `grpc.RpcError` | `exc.code()` and `exc.details()` for any other Controller failure. |
 | `OSError` | Whether the local project's `pyproject.toml` and `uv.lock` can be read. |
+| `PythonVersionMismatchError` | The project's `requires-python` excludes your client's Python; see [Python version mismatch](#python-version-mismatch). Nothing was sent. |
 | `ValueError` | Negative `gpu` or `cpu` counts, or an invalid client setting (`nest.config.ConfigError`), such as `NEST_RPC_TIMEOUT` or a `NEST_PROJECT_ID` that is not a UUID. |
 
 Both access errors are `PermissionError`s. Every access refusal happens before

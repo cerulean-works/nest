@@ -173,6 +173,15 @@ message ExecuteRequest {
     // would drop it, so the SDK sends it only to a Controller whose
     // GetCapabilities lists "job_name".
     string job_name = 12;
+
+    // Major.minor version of the Python that pickled `payload`, such as "3.14".
+    // cloudpickle only loads in the same Python minor version, so the Controller
+    // stages it beside input.pkl and the worker refuses to unpickle the call with
+    // an interpreter of another version (nest.errors.PythonVersionMismatchError)
+    // instead of failing while unpickling. Empty (unset) checks nothing, as before
+    // this field existed. A Controller older than this field drops it, which is
+    // harmless, so the SDK always sends it.
+    string python_version = 13;
 }
 
 message EnvironmentFiles {

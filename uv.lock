@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.14"
 
 [[package]]
@@ -355,6 +355,7 @@ source = { editable = "." }
 dependencies = [
     { name = "cloudpickle" },
     { name = "grpcio" },
+    { name = "packaging" },
     { name = "protobuf" },
     { name = "psycopg", extra = ["binary"] },
     { name = "psycopg-pool" },
@@ -376,6 +377,7 @@ dev = [
 requires-dist = [
     { name = "cloudpickle", specifier = ">=3.1.2" },
     { name = "grpcio", specifier = ">=1.84.0" },
+    { name = "packaging", specifier = ">=24.0" },
     { name = "protobuf", specifier = ">=7.36.2" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },
     { name = "psycopg-pool", specifier = ">=3.2" },
