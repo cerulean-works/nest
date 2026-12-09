@@ -12,7 +12,7 @@ import re
 import unittest
 from importlib.resources import files
 
-from page_look import console_tokens
+from page_look import TOKENS, console_tokens
 
 from nest.auth import web
 from nest.auth.console import CONSOLE_ASSETS, PAGE_CSP
@@ -45,6 +45,9 @@ def _built_tokens(css: str, light: str, dark: str) -> dict[str, dict[str, str]]:
     }
 
 
+# The Controller container's smoke run has the tests but not the Console's source tree; the
+# test shards and the Console job, which have both, check the tokens.
+@unittest.skipUnless(TOKENS.is_file(), "requires the Console source (console/src/lib/tokens.css)")
 class SharedTokenTests(unittest.TestCase):
     def assert_carries_tokens(self, built: dict[str, dict[str, str]], what: str) -> None:
         for scheme, tokens in console_tokens().items():
@@ -82,6 +85,8 @@ class SharedTokenTests(unittest.TestCase):
             "the Console bundle",
         )
 
+
+class PagesStylesheetTests(unittest.TestCase):
     def test_the_stylesheet_loads_only_its_own_fonts(self):
         css = PAGES.joinpath("pages.css").read_text(encoding="utf-8")
         urls = re.findall(r"url\(([^)]*)\)", css)
