@@ -603,8 +603,9 @@ class ClientClassificationTests(unittest.TestCase):
             with self.subTest(elapsed=elapsed):
                 error = _controller_error(reset, "addr", 1800, elapsed=elapsed)
                 self.assertIsInstance(error, RpcTimeoutError)
-                self.assertIn(f"ended the call after {cap:g} seconds", str(error))
-                self.assertIn("NEST_RPC_TIMEOUT (1800 seconds)", str(error))
+                self.assertIn(f"was reset after {cap:g} seconds", str(error))
+                self.assertIn("NEST_RPC_TIMEOUT (1800 seconds) still had time left", str(error))
+                self.assertIn("a gateway in front of this Controller likely ended it", str(error))
                 self.assertIn(f"at most {cap:g} seconds", str(error))
         # A reset away from the limit, untimed, or any other INTERNAL at it, stays.
         for elapsed in (cap - 50, cap + GATEWAY_CAP_WINDOW, 1500.0, None):
