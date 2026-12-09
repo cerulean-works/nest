@@ -16,6 +16,8 @@ and a Chromium; they are skipped without them unless `NEST_TEST_BROWSER_REQUIRED
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import os
 import re
 import threading
@@ -138,6 +140,31 @@ class ListenerPagesShareTheConsoleStylesheet(unittest.TestCase):
             self.assertIn("Nest never asks for your HPC password or one-time code.", page, name)
         # The listener's old stylesheet is gone, so nothing can link a copy that drifts.
         self.assertIsNone(console_asset("console.css"))
+
+    def test_page_csps_change_only_by_the_font_source(self):
+        # The policy before #240, plus `font-src 'self'` for the Console's self-hosted fonts:
+        # still no script, no inline style and no other origin.
+        self.assertEqual(
+            PAGE_CSP,
+            "default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self'; "
+            "base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        )
+        script = hashlib.sha256(web._INVITATION_SCRIPT.encode()).digest()
+        self.assertEqual(
+            web._INVITATION_CSP,
+            f"{PAGE_CSP}; script-src 'sha256-{base64.b64encode(script).decode()}'",
+        )
+        # The invitation script is the one it was, so its hash is too.
+        self.assertEqual(
+            base64.b64encode(script).decode(),
+            "iHxTKV2bHVCpjnrL06qtGyQ/lHv0FaDMh2WcmhB8k+I=",
+        )
+        self.assertEqual(web._INVITATION_PAGE.count("<script>"), 1)
+        self.assertEqual(console._stylesheet(console._INDEX), CONSOLE_STYLESHEET)
+        for links in (0, 2):
+            index = '<link href="/console/_app/immutable/assets/a.css" rel="stylesheet">' * links
+            with self.assertRaises(RuntimeError):
+                console._stylesheet(index)
 
     def test_every_class_the_templates_use_is_in_the_console_stylesheet(self):
         source = Path(web.__file__).read_text(encoding="utf-8")
