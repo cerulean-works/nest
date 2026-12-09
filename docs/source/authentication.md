@@ -3,9 +3,12 @@
 Nest Users sign in with their Google account. The Controller runs the OAuth 2.0
 authorization code flow with PKCE itself, verifies the OpenID Connect ID token
 Google returns, and links the sign-in to a Nest User by Google's stable subject ID
-(`sub`), never by email address. The flow follows Flock's server-run Google
-sign-in, with the ID token's signature checked against Google's published keys and
-the pending sign-in stored in PostgreSQL rather than a signed cookie.
+(`sub`), never by email address. The ID token's signature is checked against
+Google's published keys, and the pending sign-in is stored in PostgreSQL rather
+than a signed cookie.
+
+This page is for operators: it covers setting up Google sign-in, how sign-in and
+browser sessions work, revoking sessions, and rotating or disabling the client.
 
 Google sign-in is opt-in: without `NEST_GOOGLE_CLIENT_ID` the Controller opens no
 HTTP listener and reads no other Google setting.
@@ -215,6 +218,7 @@ claim value.
 | 401 | Bad signature, issuer, audience, `azp`, time, subject or nonce | Google's answer could not be verified. |
 | 403 | `email_verified` is not `true`, or no email | Your Google account's email address is not verified. |
 | 403 | The User is disabled | Your Nest account is disabled. |
+| 403 | The User was deleted: the same Google issuer and subject still resolve to the deleted User, and no new account is created | Your Nest account was deleted. A Nest administrator can tell you more. |
 | 502 | Google refused the code exchange, such as a wrong client secret or redirect URI | Google did not confirm the sign-in. Start again. |
 | 503 | Google or the database is unreachable, or 10,000 sign-ins are pending | (varies) |
 

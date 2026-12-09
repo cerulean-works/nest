@@ -1,5 +1,8 @@
 # Security and limitations
 
+This page is for operators and users of a Nest deployment. It states what Nest
+protects, what it does not, and its known limitations.
+
 Nest currently uses Python object serialization for remote function execution.
 
 Deserializing untrusted Python payloads may execute arbitrary code.
@@ -24,9 +27,9 @@ For the current team deployment, restrict network access using Tailscale Grants 
 Do not expose the Controller directly to the public Internet.
 
 [Public API security and abuse controls](public-api-security) describes the
-Controller-side bounds, rate limits and origin checks (H07), and
+Controller-side bounds, rate limits and origin checks, and
 [Admission limits](admission-limits) the per-User, per-Project and per-Platform
-quotas (F02a). They limit abuse by authenticated, trusted callers; they do not make
+quotas. They limit abuse by authenticated, trusted callers; they do not make
 it safe to run untrusted code.
 
 The [shared Tailscale deployment](tailscale-shared) exposes only TCP 50051 to
@@ -38,6 +41,19 @@ Project roles (see [Share Projects and manage roles](projects)) are enforced by
 one server-side, deny-by-default policy on the Projects API and the gRPC execution
 service alike. They grant no HPC authority: Run actions also need the Provider's
 permission, which no Project role or Platform Admin role implies.
+
+A CI service principal (see [CI workload identity](workload-identity)) is never a
+Project member. It may run Executions only on a Controller where the operator set
+`NEST_SERVICE_EXECUTION=enabled` (off by default, so `run.*` grants recorded by
+earlier releases give no authority until then), and only where an explicit `run.submit` grant on
+the Project and the served Platform is in force. It may read and cancel only its own
+Executions with `run.read` and `run.cancel`, and always runs as the Controller's
+Mode A account with the Project's mapped Slurm account: never Mode B, a person's
+HPC binding or a fallback account. Grants are read on every request and checked
+again, with the session, trust policy and principal locked, in the transaction
+that records each attempt; the database refuses a service attempt without one.
+`SubmitJob`, `GetJobStatus`, `CancelJob` and every User API refuse service
+sessions.
 
 ## Authenticated execution
 
@@ -124,7 +140,7 @@ reference to check, never as authority.
   actor, session, Project, reason (such as `platform_not_authorized`) and Platform
   ID, never an endpoint credential. See [Review the security audit log](audit-log).
 
-**Execution authority and HPC bindings (D01, D02).** Whose HPC identity a
+**Execution authority and HPC bindings.** Whose HPC identity a
 registry-backed submission runs as is decided on the server from the deployment
 (`NEST_EXECUTION_AUTHORITIES`), Platform and Project policies, before any login
 node is selected. A client can only ask for an authority; one the policies do not
@@ -133,8 +149,8 @@ Mode A credentials. `user_owned` needs the caller's own HPC account binding
 verified by an operator-recorded, independent attestation: a typed username or a
 successful relay is no evidence. Each attempt pins its authority, policy versions
 and binding version. No password, OTP, SSH key or session is stored. This is a
-policy and audit control, not HPC isolation: per-user UNIX, workspace and job
-isolation (D05, D06) remain release gates for untrusted users. See
+policy and audit control, not HPC isolation: Nest has no per-user UNIX, workspace
+or job isolation yet, so do not admit untrusted users. See
 [Authorize execution authority and HPC account bindings](hpc-access).
 
 Future interfaces, such as the Relay, a Web UI or Mode B interactive SSH, must use
@@ -151,7 +167,7 @@ environment settings ([Deploy on Dokploy from environment variables](dokploy)),
 never in Git, a committed `.env`, or Compose YAML. Keep `StrictHostKeyChecking yes` with a verified `known_hosts`; never use
 `accept-new`, `no`, or `/dev/null` to work around a host-key error. The test suite
 fails if a tracked file contains a private key or token, or weakens host-key
-verification. See [Deployment validation and roadmap](deployment-architecture).
+verification. See [How deployments are validated](deployment-architecture).
 
 Every credential can also be given directly in the environment
 ([Credential sources](configuration#credential-sources)): the database password,

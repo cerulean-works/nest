@@ -29,7 +29,7 @@ Owner.
 | Transfer ownership, delete the Project | yes | no | no | no |
 | Submit a Run, if the Provider permits it | yes | yes | yes | no |
 | Cancel one's own Run, if the Provider permits it | yes | yes | yes | no |
-| Read artifacts marked sensitive | yes | yes | of own Runs | no |
+| Read sensitive artifacts, such as an execution's result and log | yes | yes | of own Runs | no |
 | See the eligible HPC Platforms and the default Platform | yes | yes | yes | yes |
 | Choose the default among eligible Platforms | yes | yes | no | no |
 
@@ -208,6 +208,6 @@ Email invitations and Invite Links have their own routes under
 [Invite people to a Project](invitations).
 
 The gRPC execution service authorizes Project access with
-[`authz.ExecutionAccess`] (see [Security](security)). When it chooses a Platform per
-request (C01 Part 2), it must call [`authz.PlatformCatalog.select_platform`] like
+[`authz.ExecutionAccess`] (see [Security](security)). If it chooses a Platform per
+request, it must call [`authz.PlatformCatalog.select_platform`] like
 every other interface.

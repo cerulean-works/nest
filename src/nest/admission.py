@@ -58,16 +58,37 @@ SSH) keeps its meaning and is not reinterpreted as a User's session: the default
 (`hpc_binding_unavailable`), and even a verified identity is refused at the
 transport step (`mode_b_transport_unavailable`), until D09 routes it.
 
+Service principals (D10): a [`authz.ServiceCaller`] already authorized for
+`run.submit` takes the same path with its own steps 1 to 4. The Platform is
+only the one this Controller serves, still granted to the Project (a named other
+Platform is refused as not found); the authority is `controller_owned` or
+nothing; the transport mode must be A; the HPC identity is the Controller's own;
+and the account is the Project's mapped default for Mode A (naming an account is
+refused). Nothing falls back to a User's identity, Mode B or another account.
+The execution is registered as the principal's, and step 5 rechecks its service
+session, trust policy, principal and `run.submit` grant under lock in the
+transaction that records the attempt, as it rechecks a User's membership.
+
 Admission limits (F02a): with [`config.AdmissionLimits`], step 5 also rechecks the
 submitter's session and membership and reserves the attempt's CPUs, GPUs and
-walltime against per-User, per-Project and per-Platform bounds, atomically with
+walltime against per-owner (a User, or a service principal counted on its own as
+one owner), per-Project and per-Platform bounds, atomically with
 the attempt (see [`db.ExecutionRegistry.begin_attempt`]). The reservation is held
 while the attempt is live and released only when it reaches a final state:
 `succeeded`, `failed` (including a failure known to precede `sbatch`) or
 `cancelled`. A timeout, a lost RPC or a restart never releases it, and neither does
 `unknown`. [`admission.RegistryAdmission.settle`] polls Slurm for live attempts
 nobody is waiting on, so a finished job's reservation is released even when no
-client asks for its status.
+client asks for its status. Under `NEST_ADMISSION_POLICY=slurm` the deployment's
+compute quotas are left to Slurm, while the per-minute rate, build slots,
+batch-script policy and the reservation itself are kept.
+
+Project usage limits (F02c): the CPU, GPU, node, walltime and per-Project limits
+checked in that transaction are the effective ones: the smallest of the limit the
+Project's Owners and Admins set, the Platform's ceiling a platform administrator
+set, and the deployment's `NEST_LIMIT_*` (see [`db.limits.effective_limits`]).
+Limits stored in the database are enforced under either admission policy. A
+refusal names the limit's source in its audit details (`limit_source`).
 """
 
 from __future__ import annotations
@@ -86,18 +107,40 @@ import grpc
 
 from ._logging import get_logger
 from .audit import AuditLog
-from .authz.accounts import AccountResolution, AccountResolutionError, AccountResolver, HPCIdentity
-from .authz.hpc_access import AuthorityRefusedError, AuthorityResolver
-from .authz.platforms import PlatformCatalog, PlatformResolutionError, PlatformSelection
-from .authz.policy import Principal
-from .backends.slurm import (
-    ENVIRONMENT_BUILD_CPUS,
-    ENVIRONMENT_BUILD_GPUS,
-    ENVIRONMENT_BUILD_TIME,
-    SlurmBackend,
-    worker_allocation,
+from .authz.accounts import (
+    AccountResolution,
+    AccountResolutionError,
+    AccountResolver,
+    HPCIdentity,
+    resolve_account,
 )
-from .config import AdmissionLimits, PlatformProfile, slurm_time_seconds
+from .authz.hpc_access import AuthorityRefusedError, AuthorityResolver
+from .authz.platforms import (
+    PlatformCatalog,
+    PlatformResolutionError,
+    PlatformSelection,
+    select_endpoint,
+)
+from .authz.policy import Principal
+from .authz.workload import ServiceCaller, actor_fields
+from .backends.slurm import (
+    ENVIRONMENT_BUILD_TIME,
+    WORKER_DEFAULT_MEMORY_MB,
+    InvalidShapeError,
+    SlurmBackend,
+    check_worker_shape,
+    environment_build_allocation,
+    worker_shape,
+)
+from .config import (
+    AdmissionLimits,
+    JobShapePolicy,
+    PartitionPolicy,
+    PlatformProfile,
+    call_memory_mb,
+    environment_build_problem,
+    slurm_time_seconds,
+)
 from .db.connection import Database, DatabaseError
 from .db.executions import (
     FINAL_ATTEMPT_STATUSES,
@@ -114,6 +157,8 @@ from .db.executions import (
     ExecutionRegistryError,
     HPCPrincipal,
     IdempotencyConflictError,
+    InvalidTransitionError,
+    PartitionNotPermittedError,
     PlatformUnavailableError,
     ProviderNotApprovedError,
     Reservation,
@@ -312,12 +357,31 @@ class AdmissionRefusedError(Exception):
 
 
 _PER_REQUEST_LIMITS = frozenset(
-    {"cpu_per_request", "gpu_per_request", "walltime", "walltime_unbounded"}
+    {
+        "cpu_per_request",
+        "gpu_per_request",
+        "nodes_per_request",
+        "walltime",
+        "walltime_unbounded",
+        "memory_per_node",
+    }
 )
 
 
 def _limit_refusal(exc: AdmissionLimitError) -> AdmissionRefusedError:
-    """A refusal for an admission limit: per-request bounds are the caller's to fix."""
+    """
+    A refusal for an admission limit: per-request bounds are the caller's to fix.
+    Its details name the limit's source (`deployment`, `project` or
+    `platform_ceiling`, F02c) and, for a per-Project limit, its scope.
+    """
+    details: dict[str, Any] = {
+        "limit": exc.limit,
+        "current": exc.current,
+        "requested": exc.requested,
+        "limit_source": exc.source,
+    }
+    if exc.scope is not None:
+        details["limit_scope"] = exc.scope
     return AdmissionRefusedError(
         f"limit_{exc.reason}",
         str(exc),
@@ -326,8 +390,23 @@ def _limit_refusal(exc: AdmissionLimitError) -> AdmissionRefusedError:
             if exc.reason in _PER_REQUEST_LIMITS
             else grpc.StatusCode.RESOURCE_EXHAUSTED
         ),
-        {"limit": exc.limit, "current": exc.current, "requested": exc.requested},
+        details,
     )
+
+
+def _memory_mb(request: SubmissionRequest) -> int | None:
+    """
+    A request's own memory per node in MiB, or `None` when it sets none. The
+    Controller validated it before admission; a batch script never carries one.
+    """
+    if request.kind != "execution" or not request.memory:
+        return None
+    try:
+        return call_memory_mb(request.memory)
+    except ValueError as exc:
+        raise AdmissionRefusedError(
+            "invalid_memory", f"{exc}; nothing was submitted", grpc.StatusCode.INVALID_ARGUMENT
+        ) from None
 
 
 class DuplicateSubmissionError(Exception):
@@ -381,12 +460,20 @@ class SubmissionRequest:
     Attributes:
         kind (`str`): `execution` (`Execute`) or `batch` (`SubmitJob`).
         gpu, cpu (`int`): Requested counts; `0` omits the flag.
+        nodes (`int`): Nodes of a distributed call; `0` is a single process.
         platform (`str | None`): Platform asked for (`x-nest-platform`).
         account, partition, time (`str | None`): Slurm options asked for.
+        memory (`str | None`): Memory per node asked for (`ExecuteRequest.memory`),
+            a Slurm size such as `32G`; it overrides the Platform's
+            `MEMORY_PER_GPU`.
         workdir, script (`str | None`): The batch script (`SubmitJob`).
         script_args (`tuple[str, ...]`): Its arguments.
         source_digest (`str | None`): Digest of the serialized call (`Execute`).
         environment_digest (`str | None`): Digest of the environment files.
+        project_source (`tuple[str, tuple[str, ...]] | None`): The verified digest
+            and the ordered Python paths of the caller's source archive (E02), when
+            the call carries one. It changes what the worker runs, so it is part of
+            the request digest: one idempotency key never names two snapshots.
         idempotency_key (`str | None`): `x-nest-idempotency-key`.
         authority (`str | None`): Execution authority asked for
             (`x-nest-execution-authority`); only a request, never a grant.
@@ -398,15 +485,18 @@ class SubmissionRequest:
     kind: str
     gpu: int = 0
     cpu: int = 0
+    nodes: int = 0
     platform: str | None = None
     account: str | None = None
     partition: str | None = None
     time: str | None = None
+    memory: str | None = None
     workdir: str | None = None
     script: str | None = None
     script_args: tuple[str, ...] = ()
     source_digest: str | None = None
     environment_digest: str | None = None
+    project_source: tuple[str, tuple[str, ...]] | None = None
     idempotency_key: str | None = None
     authority: str | None = None
     detached: bool = False
@@ -414,7 +504,11 @@ class SubmissionRequest:
     def requested_options(self) -> dict[str, Any]:
         """The options as requested, before any default; part of the request digest."""
         options: dict[str, Any] = {"gpu": self.gpu, "cpu": self.cpu}
-        for name in ("platform", "account", "partition", "time", "workdir", "script"):
+        if self.nodes:
+            # Only when set, so the digest of a single-process request is unchanged.
+            options["nodes"] = self.nodes
+        # `memory` only when set, so the digest of a call without it is unchanged.
+        for name in ("platform", "account", "partition", "time", "memory", "workdir", "script"):
             value = getattr(self, name)
             if value is not None:
                 options[name] = value
@@ -424,6 +518,13 @@ class SubmissionRequest:
             options["source_digest"] = self.source_digest
         if self.environment_digest is not None:
             options["environment_digest"] = self.environment_digest
+        if self.project_source is not None:
+            # Only when sent, so the digest of a call without source is unchanged.
+            archive_digest, python_paths = self.project_source
+            options["project_source"] = {
+                "digest": archive_digest,
+                "python_paths": list(python_paths),
+            }
         if self.authority is not None:
             options["execution_authority"] = self.authority
         if self.detached:
@@ -517,8 +618,18 @@ class Admission:
     resolution: AccountResolution
     details: Mapping[str, Any] = field(default_factory=dict)
     bounded: bool = False
-    """Whether the job must be submitted pinned to its reservation (one node, one task,
+    """Whether the job must be submitted pinned to its reservation (its nodes and tasks,
     explicit CPUs); see [`backends.slurm.SlurmBackend.submit_payload`]."""
+    memory_mb: int | None = None
+    """The memory per node the worker is submitted with explicitly, in MiB, as admitted
+    and recorded: the call's own `memory=`, or under bounded admission the worker
+    script's default when nothing else sets it (see
+    [`admission.AdmissionService.worker_memory_mb`]); `None` leaves the
+    `MEMORY_PER_GPU` of the Platform (or the selected partition) or the worker
+    script's default."""
+    shape: JobShapePolicy | None = None
+    """The job shape of the resolved partition when the call selected a partition
+    other than the Platform's default; `None` keeps the Platform's own shape."""
 
     @property
     def execution_id(self) -> str:
@@ -613,7 +724,7 @@ class RegistryAdmission:
 
     def admit(
         self,
-        principal: Principal,
+        principal: Principal | ServiceCaller,
         project_id: UUID,
         request: SubmissionRequest,
         *,
@@ -624,7 +735,8 @@ class RegistryAdmission:
         has been submitted when this returns or raises.
 
         Args:
-            principal ([`authz.Principal`]): The authenticated caller, already
+            principal ([`authz.Principal`] or [`authz.ServiceCaller`]): The
+                authenticated caller (a User, or a service principal), already
                 authorized for `run.submit` in `project_id`.
             project_id (`UUID`): The execution's immutable Project.
             request ([`admission.SubmissionRequest`]): What was asked for.
@@ -637,12 +749,15 @@ class RegistryAdmission:
             [`authz.AccessDeniedError`]: If the session may not use Platforms.
             [`db.DatabaseError`]: If the database is unavailable.
         """
+        actor = actor_fields(principal)
         try:
             return self._admit(principal, project_id, request, execution_id)
         except AdmissionRefusedError as exc:
             logger.warning(
-                "Submission refused user_id=%s project_id=%s kind=%s reason=%s",
-                principal.user_id,
+                "Submission refused user_id=%s service_principal_id=%s project_id=%s kind=%s "
+                "reason=%s",
+                actor["actor_user_id"],
+                actor["details"].get("service_principal_id"),
                 project_id,
                 request.kind,
                 exc.reason,
@@ -650,8 +765,8 @@ class RegistryAdmission:
             self.audit.record(
                 "execution.admit",
                 "denied",
-                actor_user_id=principal.user_id,
-                session_id=principal.session_id,
+                actor_user_id=actor["actor_user_id"],
+                session_id=actor["session_id"],
                 project_id=project_id,
                 resource_type="execution",
                 resource_id=execution_id,
@@ -661,20 +776,99 @@ class RegistryAdmission:
                     "platform_id": str(self.platform_id),
                     "gpu": request.gpu,
                     "cpu": request.cpu,
+                    **actor["details"],
                     **exc.details,
                 },
             )
             raise
 
+    def _service_platform(self, project_id: UUID, request: SubmissionRequest) -> PlatformSelection:
+        """
+        The Platform of a service principal's submission: only the one this
+        Controller serves, active and granted to the live Project now. A request
+        naming another Platform is refused as not found, never served elsewhere.
+        """
+        platform = self.catalog.store.get_platform(self.platform_id)
+        if (
+            platform is None
+            or not platform.active
+            or not self.catalog.store.serves_project(platform.id, project_id)
+        ):
+            raise AdmissionRefusedError(
+                "platform_not_found", "Platform not found", grpc.StatusCode.NOT_FOUND
+            )
+        if request.platform is not None:
+            if request.platform.strip() not in (str(platform.id), platform.slug):
+                raise AdmissionRefusedError(
+                    "platform_not_found", "Platform not found", grpc.StatusCode.NOT_FOUND
+                )
+            return PlatformSelection(platform, "explicit", project_id)
+        # The Controller's own Platform is the operator's choice for every principal.
+        return PlatformSelection(platform, "server_default", project_id)
+
+    def _service_account(
+        self,
+        caller: ServiceCaller,
+        project_id: UUID,
+        platform: Platform,
+        identity: HPCIdentity,
+        requested: str | None,
+    ) -> AccountResolution:
+        """
+        The Slurm account of a service principal's Mode A submission: the
+        Project's mapped default on the Platform (D08), never one it names.
+        """
+        actor = actor_fields(caller)
+        try:
+            if requested is not None:
+                raise AccountResolutionError(
+                    "account_not_permitted",
+                    "A service principal's job charges the Project's mapped Slurm account; it "
+                    "cannot name one",
+                )
+            return resolve_account(
+                self.accounts.store.mapping(project_id, platform.id),
+                mode="A",
+                identity=identity,
+            )
+        except AccountResolutionError as exc:
+            self.audit.record(
+                "slurm_account.resolve",
+                "denied",
+                actor_user_id=None,
+                session_id=actor["session_id"],
+                project_id=project_id,
+                resource_type="platform",
+                resource_id=str(platform.id),
+                reason=exc.reason,
+                details={"platform_id": str(platform.id), "mode": "A", **actor["details"]},
+            )
+            raise
+
     def _admit(
         self,
-        principal: Principal,
+        principal: Principal | ServiceCaller,
         project_id: UUID,
         request: SubmissionRequest,
         execution_id: str,
     ) -> Admission:
+        service = principal if isinstance(principal, ServiceCaller) else None
+        user = principal if isinstance(principal, Principal) else None
+        if (service is None) == (user is None):
+            raise TypeError("A submission is a User's or a service principal's")
+        if service is not None and request.kind != "execution":
+            # Batch scripts carry their own #SBATCH directives: never for a principal.
+            raise AdmissionRefusedError(
+                "batch_not_permitted",
+                "A service principal may not submit batch scripts; nothing was submitted",
+                grpc.StatusCode.PERMISSION_DENIED,
+            )
         try:
-            selection = self.catalog.select_platform(principal, project_id, request.platform)
+            if service is not None:
+                selection = self._service_platform(project_id, request)
+            else:
+                assert isinstance(principal, Principal)
+                selection = self.catalog.select_platform(principal, project_id, request.platform)
         except PlatformNotFoundError:
             raise AdmissionRefusedError(
                 "platform_not_found", "Platform not found", grpc.StatusCode.NOT_FOUND
@@ -713,25 +907,56 @@ class RegistryAdmission:
                 details=decision.details(),
             )
         mode = self.profile.ssh_mode
-        try:
-            endpoint = self.catalog.select_login_node(
-                principal, platform.id, mode=mode, project_id=project_id
+        if service is not None and mode != "A":
+            raise AdmissionRefusedError(
+                "service_mode_unsupported",
+                f"A service principal runs only through the Controller's Mode A access to "
+                f"{platform.slug!r}; this Controller uses Mode {mode}, so nothing was submitted",
+                grpc.StatusCode.PERMISSION_DENIED,
             )
+        try:
+            if service is not None:
+                endpoint = select_endpoint(
+                    platform,
+                    self.catalog.store.login_nodes(platform.id, include_disabled=False),
+                    mode,
+                )
+            else:
+                assert isinstance(principal, Principal)
+                endpoint = self.catalog.select_login_node(
+                    principal, platform.id, mode=mode, project_id=project_id
+                )
         except NoLoginNodeError, EndpointNotApprovedError:
             raise AdmissionRefusedError(
                 "no_login_node",
                 f"Platform {platform.slug!r} has no approved login node for Mode {mode}",
             ) from None
-        trusted = self.identities.resolve(principal, platform, mode)
         try:
-            resolution = self.accounts.resolve(
-                principal,
-                project_id,
-                mode=mode,
-                identity=trusted.identity,
-                platform=platform.id,
-                account=request.account,
-            )
+            if service is not None:
+                if self.profile.ssh_user is None:
+                    raise AdmissionRefusedError(
+                        "hpc_identity_unconfigured",
+                        f"The operator's UNIX user for {platform.slug!r} is not configured",
+                    )
+                # The Controller's own identity, never a User's (no source consulted).
+                trusted = TrustedHPCIdentity(
+                    HPCIdentity.controller(platform.id),
+                    HPCPrincipal(unix_user=self.profile.ssh_user),
+                )
+                resolution = self._service_account(
+                    service, project_id, platform, trusted.identity, request.account
+                )
+            else:
+                assert isinstance(principal, Principal)
+                trusted = self.identities.resolve(principal, platform, mode)
+                resolution = self.accounts.resolve(
+                    principal,
+                    project_id,
+                    mode=mode,
+                    identity=trusted.identity,
+                    platform=platform.id,
+                    account=request.account,
+                )
         except AccountResolutionError as exc:
             raise AdmissionRefusedError(
                 exc.reason, str(exc), grpc.StatusCode.PERMISSION_DENIED
@@ -753,9 +978,19 @@ class RegistryAdmission:
             raise AdmissionRefusedError(
                 "native_default_unsupported", "The native Slurm default cannot be used here"
             )
-        partition = request.partition or self.profile.partition
         time_limit = request.time or self.profile.time
-        reservation = self._reservation(request, time_limit)
+        selected = self._partition(service, project_id, platform, request, resolution, time_limit)
+        partition = (
+            selected.name if selected is not None else (request.partition or self.profile.partition)
+        )
+        # Only a selected non-default partition needs its entitlement held at the attempt.
+        entitlement = (
+            selected.name
+            if selected is not None and selected.name != self.profile.partition
+            else None
+        )
+        shape = selected.shape if selected is not None else self.profile.shape
+        reservation = self._reservation(request, time_limit, shape)
         if (
             self.limits is not None
             and request.kind == "batch"
@@ -773,20 +1008,29 @@ class RegistryAdmission:
                 check_request_limits(self.limits, reservation)
             except AdmissionLimitError as exc:
                 raise _limit_refusal(exc) from None
-        options = self._options(request, selection, resolution, partition, time_limit)
+        options = self._options(request, selection, resolution, partition, time_limit, shape)
+        memory_mb = self.worker_memory_mb(request, shape)
         try:
             execution, created = self.registry.register(
                 project_id,
-                principal.user_id,
+                user.user_id if user is not None else None,
                 request.kind,
                 request.requested_options(),
                 idempotency_key=request.idempotency_key,
                 execution_id=execution_id,
+                owner_service_principal_id=(
+                    service.service_principal_id if service is not None else None
+                ),
             )
         except IdempotencyConflictError as exc:
             raise AdmissionRefusedError("idempotency_conflict", str(exc)) from None
         if not created:
             self._check_repeat(execution, project_id, detached=request.detached)
+        if user is not None:
+            submitter = Submitter(user.user_id, user.session_id)
+        else:
+            assert service is not None
+            submitter = Submitter.service(service.service_principal_id, service.session_id)
         try:
             attempt = self.registry.begin_attempt(
                 execution.execution_id,
@@ -798,10 +1042,11 @@ class RegistryAdmission:
                 environment_digest=request.environment_digest,
                 provider=self.provider_approval,
                 provider_revocations=self.provider_revocations,
-                submitter=Submitter(principal.user_id, principal.session_id),
+                submitter=submitter,
                 reservation=reservation if self.limits is not None else None,
                 limits=self.limits,
                 authority=decision.pin(),
+                partition_entitlement=entitlement,
             )
         except AuthorityNotPermittedError as exc:
             raise AdmissionRefusedError(
@@ -838,6 +1083,13 @@ class RegistryAdmission:
             raise AdmissionRefusedError(
                 "account_not_permitted", str(exc), grpc.StatusCode.PERMISSION_DENIED
             ) from None
+        except PartitionNotPermittedError as exc:
+            raise AdmissionRefusedError(
+                "partition_not_permitted",
+                str(exc),
+                grpc.StatusCode.PERMISSION_DENIED,
+                {"partition": partition},
+            ) from None
         details = {
             "execution_id": execution.execution_id,
             "attempt": attempt.attempt_number,
@@ -848,12 +1100,22 @@ class RegistryAdmission:
             **decision.details(),
             "account": resolution.account_name,
             "account_origin": resolution.origin,
+            "partition": partition,
+            "partition_origin": "explicit" if request.partition else "platform",
             "cpu": reservation.cpu,
             "gpu": reservation.gpu,
+            "nodes": reservation.nodes,
             "walltime_seconds": reservation.walltime_seconds,
+            **({"memory_mb": reservation.memory_mb} if "memory" in options else {}),
             "reserved": self.limits is not None,
-            "quota_enforced": self.limits is not None and reservation.bounded,
+            "admission_policy": self.limits.policy if self.limits is not None else None,
+            "quota_enforced": self.limits is not None
+            and self.limits.compute_quotas
+            and reservation.bounded,
         }
+        actor = actor_fields(principal)
+        if service is not None:
+            details["service_principal_id"] = str(service.service_principal_id)
         logger.info(
             "Submission admitted " + " ".join(f"{key}=%s" for key in details),
             *details.values(),
@@ -861,12 +1123,17 @@ class RegistryAdmission:
         self.audit.record(
             "execution.admit",
             "succeeded",
-            actor_user_id=principal.user_id,
-            session_id=principal.session_id,
+            actor_user_id=actor["actor_user_id"],
+            session_id=actor["session_id"],
             project_id=project_id,
             resource_type="execution",
             resource_id=execution.execution_id,
-            details={**details, "platform_id": str(platform.id), "kind": request.kind},
+            details={
+                **details,
+                **actor["details"],
+                "platform_id": str(platform.id),
+                "kind": request.kind,
+            },
         )
         return Admission(
             execution,
@@ -879,30 +1146,198 @@ class RegistryAdmission:
             resolution,
             details,
             bounded=self.limits is not None and reservation.bounded,
+            memory_mb=memory_mb,
+            shape=selected.shape if selected is not None and entitlement is not None else None,
         )
 
-    @staticmethod
-    def _reservation(request: SubmissionRequest, time_limit: str | None) -> Reservation:
+    def worker_memory_mb(
+        self, request: SubmissionRequest, shape: JobShapePolicy | None = None
+    ) -> int | None:
+        """
+        The memory per node, in MiB, the worker job is submitted with explicitly
+        (`--mem`), as reserved and checked against `NEST_LIMIT_MEMORY_PER_NODE`.
+
+        The call's own `memory=` when it sets one. Otherwise, under bounded admission
+        (`NEST_ADMISSION_POLICY=bounded`), a single-node call whose job shape (`shape`,
+        the selected partition's; else the Platform's) has no `MEMORY_PER_GPU` gets the
+        worker script's default ([`backends.slurm.WORKER_DEFAULT_MEMORY_MB`]) passed
+        explicitly, so the limit bounds what Slurm is asked for rather than an
+        unchecked `#SBATCH --mem` in the deployed script. `None` otherwise: the
+        shape's `MEMORY_PER_GPU` applies (and is reserved), a distributed call without
+        either is refused earlier (`shape_memory_unset`), and under the `slurm`
+        policy the script's own default applies, as before.
+        """
+        memory = _memory_mb(request)
+        if (
+            memory is None
+            and request.kind == "execution"
+            and not request.nodes
+            and self.limits is not None
+            and self.limits.compute_quotas
+            and (shape or self.profile.shape).memory_per_gpu_mb is None
+        ):
+            return WORKER_DEFAULT_MEMORY_MB
+        return memory
+
+    def _partition(
+        self,
+        service: ServiceCaller | None,
+        project_id: UUID,
+        platform: Platform,
+        request: SubmissionRequest,
+        resolution: AccountResolution,
+        time_limit: str | None,
+    ) -> PartitionPolicy | None:
+        """
+        The partition a call (`kind` `execution`) selected, checked against the
+        server's own policy. Returns `None` when it selected none, and for a batch
+        script, whose partition is passed as before.
+
+        A selected partition must be the Platform's default or one the operator
+        lists in `<prefix>PARTITIONS`, and a listed one must also be entitled to
+        the resolved Slurm account (0028; re-checked with the attempt). The call's
+        shape must fit the partition, and its time limit, the Platform default when
+        it sets none, must not exceed the partition's `MAX_TIME`. Nothing is
+        changed to make the call fit: it is refused, and no other partition, account
+        or resource is chosen instead. A service principal can't select one: it runs
+        with the Project's mapped account on the Platform's own partition.
+
+        Raises:
+            [`admission.AdmissionRefusedError`]: `partition_not_permitted`
+                (`PERMISSION_DENIED`) for a service principal or an account that
+                isn't entitled; `partition_unknown` (`INVALID_ARGUMENT`) for a
+                partition the Platform doesn't list; a shape reason or
+                `partition_walltime` (`INVALID_ARGUMENT`) for a call that doesn't fit.
+        """
+        if request.kind != "execution" or request.partition is None:
+            return None
+        name = request.partition
+        if service is not None:
+            raise AdmissionRefusedError(
+                "partition_not_permitted",
+                "A service principal's job runs on the Platform's default partition with "
+                "the Project's mapped Slurm account; it cannot select a partition. Nothing "
+                "was submitted",
+                grpc.StatusCode.PERMISSION_DENIED,
+                {"partition": name},
+            )
+        policy = self.profile.partition_policy(name)
+        if policy is None:
+            raise AdmissionRefusedError(
+                "partition_unknown",
+                f"Partition {name!r} is not one that calls may select on {platform.slug!r}; "
+                "nothing was submitted, and no other partition is used instead",
+                grpc.StatusCode.INVALID_ARGUMENT,
+                {"partition": name},
+            )
+        if name != self.profile.partition:
+            link = (
+                self.accounts.store.mapping(project_id, platform.id).link(resolution.account_name)
+                if resolution.account_name is not None
+                else None
+            )
+            if link is None or name not in link.partitions:
+                raise AdmissionRefusedError(
+                    "partition_not_permitted",
+                    f"The Project's Slurm account {resolution.account_name!r} is not entitled "
+                    f"to partition {name!r} on {platform.slug!r}; nothing was submitted",
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    {"partition": name, "account": resolution.account_name},
+                )
+        try:
+            # The call's own memory= counts: it satisfies a distributed call on a
+            # partition without MEMORY_PER_GPU, as on the Platform's own shape.
+            check_worker_shape(
+                worker_shape(
+                    request.gpu, request.cpu, request.nodes, policy.shape, _memory_mb(request)
+                ),
+                policy.shape,
+            )
+        except InvalidShapeError as exc:
+            raise AdmissionRefusedError(
+                exc.reason,
+                f"{exc} (partition {name!r}); nothing was submitted",
+                grpc.StatusCode.INVALID_ARGUMENT,
+                {"partition": name},
+            ) from None
+        ceiling = policy.max_time_seconds
+        build_problem = (
+            environment_build_problem(policy, self.profile.partition_policy)
+            if request.environment_digest is not None
+            else None
+        )
+        if build_problem is not None:
+            # A cold cache builds on the effective build partition (ENV_BUILD_PARTITION,
+            # or this one). Configuration refuses such a profile; this only guards a
+            # profile built another way. Refused whether or not the cache is warm, so
+            # the outcome never depends on cache state.
+            raise AdmissionRefusedError(
+                "partition_build_incompatible",
+                f"{build_problem[0].upper()}{build_problem[1:]}. Nothing was submitted",
+                grpc.StatusCode.INVALID_ARGUMENT,
+                {"partition": name},
+            )
+        if ceiling is not None:
+            seconds = (slurm_time_seconds(time_limit) or None) if time_limit else None
+            if seconds is None or seconds > ceiling:
+                raise AdmissionRefusedError(
+                    "partition_walltime",
+                    f"The job's time limit {time_limit!r} exceeds partition {name!r}'s maximum "
+                    f"{policy.max_time!r}; set a shorter time=. Nothing was submitted",
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    {"partition": name, "limit": ceiling, "requested": seconds},
+                )
+        return policy
+
+    def _reservation(
+        self,
+        request: SubmissionRequest,
+        time_limit: str | None,
+        policy: JobShapePolicy | None = None,
+    ) -> Reservation:
         """
         What the job is allocated, not just what was asked for.
 
-        `Execute`: the worker runs on one node as one task, with the request's GPUs
-        and CPUs or the worker script's defaults where it asks for `0` (the default
-        GPU is allocated even for a CPU-only call). With an environment, a build may
-        run first with its own allocation, so the larger of the two is reserved.
-        `SubmitJob`: only what was requested, marked not bounded.
+        `Execute`: the worker's whole allocation as [`backends.slurm.worker_shape`]
+        lays it out: one task on one node, or for a distributed call one rank per
+        GPU on each of its nodes, with the request's GPUs and CPUs or the defaults
+        where it asks for `0` (the default GPU is allocated even for a CPU-only
+        call). With an environment, a build may run first with its own allocation
+        (the Platform's `ENV_BUILD_GPUS` and `ENV_BUILD_CPUS`, as
+        [`backends.slurm.environment_build_allocation`] submits it), so the larger of
+        the two is reserved. `SubmitJob`: only what was requested,
+        marked not bounded.
+
+        A time of `0` is Slurm's "no time limit", so it is no walltime (`None`),
+        like `UNLIMITED`. `policy` is the selected partition's shape (see
+        [`config.PartitionPolicy`]); unset, the Platform's.
         """
-        walltime = slurm_time_seconds(time_limit) if time_limit else None
+        walltime = (slurm_time_seconds(time_limit) or None) if time_limit else None
         if request.kind == "batch":
             return Reservation(
                 cpu=request.cpu, gpu=request.gpu, walltime_seconds=walltime, bounded=False
             )
-        gpu, cpu = worker_allocation(request.gpu, request.cpu)
+        policy = policy or self.profile.shape
+        shape = worker_shape(
+            request.gpu,
+            request.cpu,
+            request.nodes,
+            policy,
+            self.worker_memory_mb(request, policy),
+        )
+        gpu, cpu = shape.gpus, shape.cpus
         if request.environment_digest is not None:
             build = slurm_time_seconds(ENVIRONMENT_BUILD_TIME)
-            gpu, cpu = max(gpu, ENVIRONMENT_BUILD_GPUS), max(cpu, ENVIRONMENT_BUILD_CPUS)
+            build_gpus, build_cpus, _ = environment_build_allocation(self.profile.shape)
+            gpu, cpu = max(gpu, build_gpus), max(cpu, build_cpus)
             walltime = max(walltime, build) if walltime and build else walltime
-        return Reservation(cpu=cpu, gpu=gpu, walltime_seconds=walltime)
+        return Reservation(
+            cpu=cpu,
+            gpu=gpu,
+            walltime_seconds=walltime,
+            nodes=shape.nodes,
+            memory_mb=shape.memory_mb,
+        )
 
     def _check_repeat(self, execution: Execution, project_id: UUID, *, detached: bool) -> None:
         """
@@ -960,11 +1395,13 @@ class RegistryAdmission:
         resolution: AccountResolution,
         partition: str,
         time: str | None,
+        shape: JobShapePolicy | None = None,
     ) -> dict[str, ResolvedOption]:
         platform_id = str(selection.platform.id)
         options = {
             "gpu": ResolvedOption.requested(request.gpu),
             "cpu": ResolvedOption.requested(request.cpu),
+            **({"nodes": ResolvedOption.requested(request.nodes)} if request.nodes else {}),
             "platform": (
                 ResolvedOption.requested(platform_id)
                 if selection.origin == "explicit"
@@ -993,6 +1430,26 @@ class RegistryAdmission:
                 if request.time
                 else ResolvedOption.defaulted(time, "platform")
             )
+        # The selected partition's shape, when it has its own; else the Platform's.
+        shape = shape or self.profile.shape
+        if request.memory:
+            derived = (
+                worker_shape(request.gpu, request.cpu, request.nodes, shape).memory_mb
+                if shape.memory_per_gpu_mb is not None
+                else None
+            )
+            options["memory"] = (
+                ResolvedOption.requested(
+                    request.memory,
+                    default=f"{derived}M",
+                    default_source="platform" if shape is self.profile.shape else "partition",
+                )
+                if derived is not None
+                else ResolvedOption.requested(request.memory)
+            )
+        elif (memory := self.worker_memory_mb(request, shape)) is not None:
+            # Bounded admission passes the worker script's default explicitly.
+            options["memory"] = ResolvedOption.defaulted(f"{memory}M", "worker")
         if request.kind == "batch":
             options["workdir"] = ResolvedOption.requested(request.workdir)
             options["script"] = ResolvedOption.requested(request.script)
@@ -1143,6 +1600,8 @@ class RegistryAdmission:
             [`errors.SharedArtifactsRetryError`]: If the worker predates it, and an
                 earlier attempt of the execution already reached Slurm in the
                 shared directory this retry would use.
+            [`admission.SubmissionFencedError`]: If the attempt was cancelled, or
+                recovery settled it, meanwhile; nothing is submitted.
             [`errors.DatabaseUnavailableError`]: If it cannot be recorded; nothing is
                 submitted then.
             [`errors.InfrastructureError`]: If the script cannot be read.
@@ -1168,6 +1627,15 @@ class RegistryAdmission:
         try:
             self.registry.record_worker_protocol(admission.attempt.id, protocol)
         except (DatabaseError, ExecutionRegistryError) as exc:
+            if isinstance(exc, InvalidTransitionError):
+                # Refused because the attempt is no longer `submitting`: a cancellation
+                # or recovery got there first, exactly as at the fence.
+                try:
+                    current = self.registry.get_attempt(admission.attempt.id)
+                except DatabaseError:
+                    current = None
+                if current is not None and current.status != "submitting":
+                    raise self._fenced(admission, current, "staging the payload") from exc
             raise DatabaseUnavailableError(
                 f"The attempt's worker protocol could not be recorded ({exc}); nothing was "
                 "submitted"
@@ -1381,7 +1849,14 @@ class RegistryAdmission:
             ) from exc
         if passed:
             return
-        current = self.registry.get_attempt(admission.attempt.id)
+        raise self._fenced(admission, self.registry.get_attempt(admission.attempt.id), step)
+
+    @staticmethod
+    def _fenced(admission: Admission, current: Attempt | None, step: str) -> SubmissionFencedError:
+        """
+        Logs that a cancellation or recovery stopped the attempt before `step`, and
+        returns the [`admission.SubmissionFencedError`] to raise.
+        """
         cancelled = current is not None and current.cancel_requested_at is not None
         logger.warning(
             "Submission fenced before %s execution_id=%s attempt=%s status=%s cancelled=%s",
@@ -1391,7 +1866,7 @@ class RegistryAdmission:
             current.status if current else None,
             cancelled,
         )
-        raise SubmissionFencedError(
+        return SubmissionFencedError(
             f"Execution {admission.execution_id} was "
             + ("cancelled" if cancelled else "settled by the Controller's recovery")
             + f" before {step}; nothing was submitted",
@@ -1433,7 +1908,7 @@ class RegistryAdmission:
         return None
 
     def cancel(
-        self, principal: Principal, project_id: UUID, execution_id: str
+        self, principal: Principal | ServiceCaller, project_id: UUID, execution_id: str
     ) -> tuple[CancelResult, bool]:
         """
         Cancels an execution (`CancelExecution`), already authorized for
@@ -1452,8 +1927,14 @@ class RegistryAdmission:
             [`db.executions.ExecutionNotFoundError`]: If it is not in `project_id`.
             [`db.DatabaseError`]: If the database is unavailable.
         """
+        actor = actor_fields(principal)
         result = self.registry.request_cancel(
-            execution_id, project_id=project_id, user_id=principal.user_id
+            execution_id,
+            project_id=project_id,
+            user_id=actor["actor_user_id"],
+            service_principal_id=(
+                principal.service_principal_id if isinstance(principal, ServiceCaller) else None
+            ),
         )
         signalled = False
         attempt = result.attempt
@@ -1470,12 +1951,13 @@ class RegistryAdmission:
         self.audit.record(
             "execution.cancel",
             "succeeded",
-            actor_user_id=principal.user_id,
-            session_id=principal.session_id,
+            actor_user_id=actor["actor_user_id"],
+            session_id=actor["session_id"],
             project_id=project_id,
             resource_type="execution",
             resource_id=execution_id,
             details={
+                **actor["details"],
                 "outcome": result.outcome,
                 "attempt": attempt.attempt_number if attempt else None,
                 "status": result.attempt.status if result.attempt else None,

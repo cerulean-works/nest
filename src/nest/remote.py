@@ -1,10 +1,13 @@
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import timedelta
 from functools import update_wrapper
 from pathlib import Path
 from typing import Any
 
-from .client import execute_remote
+from .client import SourceSetting, execute_remote, source_setting
+from .config import check_call_memory, check_call_partition, check_call_time
 from .execution import Execution, submit_call
 
 
@@ -14,29 +17,100 @@ class Resources:
     Stores the resource counts sent with a remote execution request.
 
     Attributes:
-        gpu (`int`, *optional*, defaults to `0`): Number of requested GPUs.
-        cpu (`int`, *optional*, defaults to `1`): Number of requested CPUs. The Slurm
-            controller requests them with `sbatch --cpus-per-task`; `0` keeps the
-            worker script's own setting.
+        gpu (`int`, *optional*, defaults to `0`): Number of requested GPUs per node.
+        cpu (`int`, *optional*, defaults to `0`): Number of requested CPUs per task,
+            requested with `sbatch --cpus-per-task`. `0` uses the Platform's default:
+            one CPU for a single process, the operator's distributed default (for
+            example 12) for each rank of a distributed call.
+        nodes (`int | None`, *optional*): Number of nodes for a distributed call.
+            `None` runs the call as one process on one node. A number (`1` or more)
+            runs it as one rank per GPU on every node, with `RANK`, `WORLD_SIZE`,
+            `LOCAL_RANK`, `MASTER_ADDR` and `MASTER_PORT` set for
+            `torch.distributed`; the call returns rank 0's value.
+        time (`str | None`, *optional*): Slurm time limit (`sbatch --time`) of the
+            call's worker job, as a Slurm time string. A `datetime.timedelta` given
+            to [`remote.remote`] is converted to one. `None` uses the Platform's
+            default (`NEST_SLURM_TIME`).
+        memory (`str | None`, *optional*): Memory per node of the call's worker job
+            (`sbatch --mem`), as a Slurm size such as `"32G"` or `"4096M"`. `None`
+            uses the Platform's memory per GPU times the GPUs per node, or the worker
+            script's default.
+        partition (`str | None`, *optional*): The one Slurm partition
+            (`sbatch --partition`) the call's worker job runs on. `None` uses the
+            Platform's default partition. The Controller decides whether the call
+            may use it.
     """
 
     gpu: int = 0
-    cpu: int = 1
+    cpu: int = 0
+    nodes: int | None = None
+    time: str | None = None
+    memory: str | None = None
+    partition: str | None = None
 
     def __post_init__(self):
         """
-        Validates the resource counts.
+        Validates the resource counts, the time limit, the memory size and the
+        partition name.
 
         Raises:
-            `TypeError`: If a count is not an integer.
-            `ValueError`: If a count is negative.
+            `TypeError`: If a count is not an integer, or `time`, `memory` or
+                `partition` is not a string.
+            `ValueError`: If a count is negative, `nodes` is less than one, `time`
+                is not a bounded, positive Slurm time, `memory` is not a bounded,
+                positive Slurm memory size, or `partition` is not one Slurm
+                partition name.
         """
-        for name in ("gpu", "cpu"):
+        for name in ("gpu", "cpu", "nodes"):
             value = getattr(self, name)
+            if name == "nodes" and value is None:
+                continue
             if isinstance(value, bool) or not isinstance(value, int):
                 raise TypeError(f"{name} must be an integer")
             if value < 0:
                 raise ValueError(f"{name} cannot be negative")
+        if self.nodes is not None and self.nodes < 1:
+            raise ValueError("nodes must be at least 1")
+        if self.time is not None:
+            if not isinstance(self.time, str):
+                raise TypeError("time must be a Slurm time string or a datetime.timedelta")
+            check_call_time(self.time)
+        if self.memory is not None:
+            if isinstance(self.memory, bool) or not isinstance(self.memory, str):
+                raise TypeError("memory must be a Slurm memory size string such as '32G'")
+            check_call_memory(self.memory)
+        if self.partition is not None:
+            if not isinstance(self.partition, str):
+                raise TypeError("partition must be a Slurm partition name (a string)")
+            check_call_partition(self.partition)
+
+
+def slurm_time(value: str | timedelta) -> str:
+    """
+    A per-call time limit as the Slurm time string sent to the Controller.
+
+    Args:
+        value (`str | timedelta`): A Slurm time string, returned unchanged, or a
+            `datetime.timedelta`, rounded up to whole seconds and written as
+            `H:MM:SS` (or `D-HH:MM:SS` from one day).
+
+    Raises:
+        `TypeError`: If it is neither.
+        `ValueError`: If it is not a bounded, positive time.
+    """
+    if isinstance(value, timedelta):
+        seconds = math.ceil(value.total_seconds())
+        if seconds <= 0:
+            raise ValueError("time must be positive")
+        days, rest = divmod(seconds, 86_400)
+        hours, rest = divmod(rest, 3_600)
+        minutes, seconds = divmod(rest, 60)
+        if days:
+            return check_call_time(f"{days}-{hours:02d}:{minutes:02d}:{seconds:02d}")
+        return check_call_time(f"{hours}:{minutes:02d}:{seconds:02d}")
+    if not isinstance(value, str):
+        raise TypeError("time must be a Slurm time string or a datetime.timedelta")
+    return check_call_time(value)
 
 
 class RemoteFunction:
@@ -47,6 +121,8 @@ class RemoteFunction:
         func (`Callable`): Original function.
         resources ([`remote.Resources`]): Resource counts for remote requests.
         project (`Path`, *optional*): Resolved project directory, if provided.
+        source (`bool | str | Path | None`): Which local source project remote
+            calls send; see [`remote.remote`].
     """
 
     def __init__(
@@ -54,6 +130,7 @@ class RemoteFunction:
         func: Callable,
         resources: Resources,
         project: str | Path | None = None,
+        source: SourceSetting = None,
     ):
         """
         Stores a function, its resources, and its resolved project directory.
@@ -63,9 +140,16 @@ class RemoteFunction:
             resources ([`remote.Resources`]): Resource counts for remote requests.
             project (`str | Path`, *optional*): Project directory. Expands `~` and
                 resolves the path without checking for environment files.
+            source (`bool | str | Path`, *optional*): See [`remote.remote`].
+
+        Raises:
+            `TypeError`: If `source` is not `None`, a boolean or a path.
         """
+        if not (source is None or isinstance(source, (bool, str, Path))):
+            raise TypeError("source must be None, True, False or a directory path")
         self.func = func
         self.resources = resources
+        self.source = source
 
         self.project = Path(project).expanduser().resolve() if project is not None else None
 
@@ -91,6 +175,20 @@ class RemoteFunction:
         """
         Sends the wrapped function to the controller and waits for its result.
 
+        The wait is bounded: the Controller waits at most its result timeout
+        (`NEST_RESULT_TIMEOUT`, 600 seconds by default) and the client its RPC
+        deadline, whatever `time=` allows the job. When either expires, the call
+        raises while the Slurm job keeps running to its own time limit; nothing
+        cancels it. Use [`remote.RemoteFunction.submit`] for work that can outlast
+        that wait.
+
+        Once the Controller admits the call, the SDK logs its execution ID at INFO
+        (`Execution accepted execution_id=...`). Exceptions raised after that carry
+        it as `execution_id`, timeouts included, and
+        [`client.last_execution_id`] returns it after the call. Pass it to
+        `nest execution status` and `nest execution logs`. The return value is
+        only the function's.
+
         Args:
             *args (`Any`): Positional arguments passed to the wrapped function.
             **kwargs (`Any`): Keyword arguments passed to the wrapped function.
@@ -100,6 +198,8 @@ class RemoteFunction:
 
         Raises:
             `OSError`: If project environment files cannot be read.
+            [`source.SourcePackagingError`]: If the source project cannot be
+                packaged safely; nothing was sent.
             `ConnectionError`: If the controller is unavailable.
             [`errors.RpcTimeoutError`]: If the 900-second request deadline expires.
             [`errors.InfrastructureError`]: If the Controller reports a classified
@@ -107,7 +207,8 @@ class RemoteFunction:
             `grpc.RpcError`: If another RPC error occurs.
             [`errors.RemoteExecutionError`]: If the worker returns a remote error record.
         """
-        return execute_remote(self.func, self.resources, self.project, *args, **kwargs)
+        with source_setting(self.source):
+            return execute_remote(self.func, self.resources, self.project, *args, **kwargs)
 
     def submit(self, *args: Any, **kwargs: Any) -> Execution:
         """
@@ -119,7 +220,9 @@ class RemoteFunction:
         Slurm submission continue on the Controller even if this process exits.
         Each call is a separate, independent execution: nothing orders them, and
         whether they run at the same time is up to Slurm. `.remote()` is unchanged
-        and still blocks.
+        and still blocks. This is the path for long work: with `time=` on the
+        decorator, the job may run up to that limit (within the Controller's
+        `NEST_LIMIT_WALLTIME`) and no connection is held while it runs.
 
         Args:
             *args (`Any`): Positional arguments passed to the wrapped function.
@@ -138,7 +241,8 @@ class RemoteFunction:
                 every automatic resend; the Controller may have accepted it. Recover
                 it with the error's `recover()`, never by submitting again.
         """
-        return submit_call(self.func, self.resources, self.project, args, kwargs)
+        with source_setting(self.source):
+            return submit_call(self.func, self.resources, self.project, args, kwargs)
 
     def submit_with_key(self, idempotency_key: str, /, *args: Any, **kwargs: Any) -> Execution:
         """
@@ -159,9 +263,15 @@ class RemoteFunction:
             [`errors.SubmissionNotAcknowledgedError`]: If no reply arrived; recover
                 it with its `recover()`.
         """
-        return submit_call(
-            self.func, self.resources, self.project, args, kwargs, idempotency_key=idempotency_key
-        )
+        with source_setting(self.source):
+            return submit_call(
+                self.func,
+                self.resources,
+                self.project,
+                args,
+                kwargs,
+                idempotency_key=idempotency_key,
+            )
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """
@@ -183,35 +293,93 @@ class RemoteFunction:
 def remote(
     *,
     gpu: int = 0,
-    cpu: int = 1,
+    cpu: int = 0,
+    nodes: int | None = None,
+    time: str | timedelta | None = None,
+    memory: str | None = None,
+    partition: str | None = None,
     project: str | Path | None = None,
+    source: SourceSetting = None,
 ):
     """
     Creates a decorator that adds local and remote execution to a function.
 
     Args:
-        gpu (`int`, *optional*, defaults to `0`): Number of requested GPUs.
-        cpu (`int`, *optional*, defaults to `1`): Number of requested CPUs. The Slurm
-            controller requests them with `sbatch --cpus-per-task`.
+        gpu (`int`, *optional*, defaults to `0`): Number of requested GPUs per node.
+        cpu (`int`, *optional*, defaults to `0`): Number of requested CPUs per task,
+            requested with `sbatch --cpus-per-task`. `0` uses the Platform's default.
+        nodes (`int`, *optional*): Number of nodes for a distributed call: one rank
+            per GPU on every node, returning rank 0's value. Omit it to run one
+            process on one node. See [`remote.Resources`].
+        time (`str | timedelta`, *optional*): Slurm time limit of each call's
+            worker job (`sbatch --time`): a Slurm time string such as `"2:00:00"`,
+            `"120"` (minutes) or `"1-00:00:00"`, or a `datetime.timedelta`. It must
+            be positive and bounded (`0` and `UNLIMITED` are refused), and the
+            Controller refuses one above its `NEST_LIMIT_WALLTIME`. Omit it to use
+            the Platform's default (`NEST_SLURM_TIME`). For long work, use
+            `.submit()`: a blocking `.remote()` still stops waiting after the
+            Controller's result timeout while the job keeps running.
+        memory (`str`, *optional*): Memory per node of each call's worker job
+            (`sbatch --mem`): a Slurm size in whole MiB with an optional `M`, `G` or
+            `T` suffix, such as `"32G"`, `"4096M"` or `"1T"` (no suffix means MiB).
+            It is per node, also for a distributed call, where all of a node's
+            ranks share it. It must be positive and bounded (`0`, `K` sizes and
+            fractions are refused), and the Controller refuses one above its
+            `NEST_LIMIT_MEMORY_PER_NODE`. It replaces the Platform's memory (its
+            `MEMORY_PER_GPU` times the GPUs per node), and lets a distributed call run
+            on a Platform without `MEMORY_PER_GPU`. Omit it to keep the Platform's
+            memory, or the worker script's default where it sets none.
+        partition (`str`, *optional*): The Slurm partition each call's worker job
+            runs on, such as `"16gpus"`. Omit it to use the Platform's default
+            partition, as before. The Controller runs the call there only if the
+            operator lists the partition for the Platform and your Project's Slurm
+            account is entitled to it, and only if the call's `gpu`, `cpu`, `nodes`
+            and `time` fit it. Otherwise the call is refused and nothing runs. Nest
+            never picks another partition instead. Works with `.remote()` and
+            `.submit()`, and needs a Controller that supports it.
         project (`str | Path`, *optional*): Directory containing `pyproject.toml`
-            and `uv.lock`. Remote calls send these files to the controller.
-            Project source files and data are not transferred.
+            and `uv.lock`. Remote calls send these dependency files to the
+            Controller, which prepares the remote environment from them. It does
+            not choose the source sent; see `source`.
+        source (`bool | str | Path`, *optional*): The local source project remote
+            calls send. By default (`None`) Nest discovers it from where the
+            function is defined (else the `__main__` script, else the working
+            directory): the nearest directory with a `pyproject.toml`, or the uv
+            workspace that lists it. Its files are packaged without `.git`,
+            virtual environments, caches, credentials or data files, and are
+            importable on the worker. Without a `pyproject.toml` no source is
+            sent. `False` sends none; a directory path packages that root
+            instead. See [`source`].
 
     Returns:
         `Callable`: A decorator that wraps a function in [`remote.RemoteFunction`].
+
+    Raises:
+        `TypeError`: If a count is not an integer, or `time`, `memory` or
+            `partition` has another type.
+        `ValueError`: If a count is out of range, `time` is not a bounded,
+            positive Slurm time, `memory` is not a bounded, positive Slurm memory
+            size, or `partition` is not one Slurm partition name.
 
     Example:
 
     ```python
     >>> import nest
-    >>> @nest.remote(gpu=1)
+    >>> @nest.remote(gpu=1, time="2:00:00", memory="32G")
     ... def compute(x):
     ...     return x * 2
     >>> compute.local(21)
     42
     ```
     """
-    resources = Resources(gpu=gpu, cpu=cpu)
+    resources = Resources(
+        gpu=gpu,
+        cpu=cpu,
+        nodes=nodes,
+        time=slurm_time(time) if time is not None else None,
+        memory=memory,
+        partition=partition,
+    )
 
     def decorator(func: Callable) -> RemoteFunction:
         """
@@ -223,6 +391,6 @@ def remote(
         Returns:
             [`remote.RemoteFunction`]: The wrapped function.
         """
-        return RemoteFunction(func, resources, project=project)
+        return RemoteFunction(func, resources, project=project, source=source)
 
     return decorator

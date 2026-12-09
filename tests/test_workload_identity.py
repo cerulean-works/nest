@@ -106,10 +106,33 @@ class WorkloadConfigTests(unittest.TestCase):
         self.assertIsNone(load_controller_config(_env(NEST_WORKLOAD_OIDC_AUDIENCE="")).workload)
         config = load_controller_config(_env())
         self.assertEqual(config.workload, WorkloadIdentityConfig(AUDIENCE, 600.0))
-        self.assertEqual(config.summary()["workload"], {"audience": AUDIENCE, "token_ttl": 600.0})
+        self.assertEqual(
+            config.summary()["workload"],
+            {"audience": AUDIENCE, "token_ttl": 600.0, "service_execution": False},
+        )
         ttl = load_controller_config(_env(NEST_WORKLOAD_TOKEN_TTL="120")).workload
         assert ttl is not None
         self.assertEqual(ttl.token_ttl, 120.0)
+
+    def test_service_execution_is_an_explicit_operator_opt_in(self):
+        """D10: run.* grants are honoured only with NEST_SERVICE_EXECUTION=enabled."""
+        default = load_controller_config(_env()).workload
+        assert default is not None
+        self.assertFalse(default.service_execution)
+        for value, expected in (("disabled", False), ("enabled", True)):
+            with self.subTest(value):
+                workload = load_controller_config(_env(NEST_SERVICE_EXECUTION=value)).workload
+                assert workload is not None
+                self.assertIs(workload.service_execution, expected)
+
+    def test_disabled_needs_no_audience(self):
+        """The Compose files forward `disabled` by default, and an operator rolls back
+        by setting it; neither may stop a Controller without the exchange."""
+        env = _env(NEST_WORKLOAD_OIDC_AUDIENCE="", NEST_SERVICE_EXECUTION="disabled")
+        self.assertIsNone(load_controller_config(env).workload)
+        misspelt = _env(NEST_WORKLOAD_OIDC_AUDIENCE="", NEST_SERVICE_EXECUTION="off")
+        with self.assertRaises(ConfigError):
+            load_controller_config(misspelt)
 
     def test_invalid_or_incomplete_settings_fail_at_start(self):
         cases = {
@@ -117,6 +140,10 @@ class WorkloadConfigTests(unittest.TestCase):
             "ttl too short": _env(NEST_WORKLOAD_TOKEN_TTL="10"),
             "ttl alone": _env(NEST_WORKLOAD_OIDC_AUDIENCE="", NEST_WORKLOAD_TOKEN_TTL="60"),
             "audience with spaces": _env(NEST_WORKLOAD_OIDC_AUDIENCE="a b"),
+            "execution alone": _env(
+                NEST_WORKLOAD_OIDC_AUDIENCE="", NEST_SERVICE_EXECUTION="enabled"
+            ),
+            "execution misspelt": _env(NEST_SERVICE_EXECUTION="on"),
             "no auth listener": _env(
                 NEST_GOOGLE_CLIENT_ID="", NEST_GOOGLE_CLIENT_SECRET="", NEST_GOOGLE_REDIRECT_URL=""
             ),
@@ -1050,7 +1077,8 @@ class ServiceAuthorizationTests(_Base):
             self.assertEqual(event.session_id, caller.session_id)
             self.assertEqual(event.details["principal_type"], "service")
 
-    def test_execution_capabilities_never_give_hpc_authority(self):
+    def test_execution_capabilities_hold_only_where_granted(self):
+        """D10: run.* is checked like any capability, per Project and Platform."""
         self.store.grant(
             self.principal.id,
             self.project,
@@ -1061,9 +1089,12 @@ class ServiceAuthorizationTests(_Base):
         access = ServiceAccess(self.db, self.audit)
         caller = self.caller()
         for capability in ("run.submit", "run.read", "run.cancel"):
-            with self.subTest(capability), self.assertRaises(ServiceDeniedError) as caught:
+            with self.subTest(capability):
                 access.require(caller, capability, self.project, platform_id=self.platform_id)
-            self.assertEqual(caught.exception.reason, HPC_AUTHORITY_REASON)
+                for project, platform in ((self.other, self.platform_id), (self.project, None)):
+                    with self.assertRaises(ServiceDeniedError) as caught:
+                        access.require(caller, capability, project, platform_id=platform)
+                    self.assertEqual(caught.exception.reason, "not_found")
 
     def test_a_service_principal_is_no_project_member(self):
         principal = Principal(self.principal.id, "cli", frozenset({"jobs:run", "projects:read"}))
@@ -1107,6 +1138,9 @@ class GrpcTests(_Base):
             "time_limit) VALUES ('nano', 'A', ARRAY['login'], 'acct', 'dev', '00:05:00')"
         )
         self.slurm = FakeSlurm()
+        self.stub = self.serve(service_execution=True)
+
+    def serve(self, *, service_execution: bool):
         access = ExecutionAccess(
             self.db,
             AllowedProjects([str(self.project)]),
@@ -1114,19 +1148,21 @@ class GrpcTests(_Base):
             platform_id=self.platform_id,
             audit=self.audit,
             workload=True,
+            service_execution=service_execution,
         )
         jobs = JobStore(self.db, "nano", platform_id=self.platform_id)
         service = ExecutionService(self.slurm, executor="local", jobs=jobs, access=access)
-        self.server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
-        execution_pb2_grpc.add_ExecutionServiceServicer_to_server(service, self.server)
-        port = self.server.add_insecure_port("127.0.0.1:0")
-        self.server.start()
-        self.addCleanup(self.server.stop, None)
+        server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
+        execution_pb2_grpc.add_ExecutionServiceServicer_to_server(service, server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        self.addCleanup(server.stop, None)
         channel = grpc.insecure_channel(f"127.0.0.1:{port}")
         self.addCleanup(channel.close)
-        self.stub = execution_pb2_grpc.ExecutionServiceStub(channel)
+        return execution_pb2_grpc.ExecutionServiceStub(channel)
 
-    def calls(self, token: str):
+    def calls(self, token: str, stub=None):
+        stub = stub or self.stub
         metadata = [
             ("authorization", f"Bearer {token}"),
             ("x-nest-project-id", str(self.project)),
@@ -1137,28 +1173,50 @@ class GrpcTests(_Base):
         ]
         payload = cloudpickle.dumps((lambda: 42, (), {}))
         return {
-            "Execute": lambda: self.stub.Execute(
+            "Execute": lambda: stub.Execute(
                 execution_pb2.ExecuteRequest(payload=payload), timeout=10, metadata=metadata
             ),
-            "SubmitJob": lambda: self.stub.SubmitJob(
+            "SubmitJob": lambda: stub.SubmitJob(
                 execution_pb2.SubmitJobRequest(script="#!/bin/bash\ntrue\n"),
                 timeout=10,
                 metadata=metadata,
             ),
-            "GetJobStatus": lambda: self.stub.GetJobStatus(
+            "GetJobStatus": lambda: stub.GetJobStatus(
                 execution_pb2.JobStatusRequest(job_id=4001), timeout=10, metadata=metadata
             ),
-            "CancelJob": lambda: self.stub.CancelJob(
+            "CancelJob": lambda: stub.CancelJob(
                 execution_pb2.CancelJobRequest(job_id=4001), timeout=10, metadata=metadata
             ),
-            "ListEligibleProjects": lambda: self.stub.ListEligibleProjects(
+            "ListEligibleProjects": lambda: stub.ListEligibleProjects(
                 execution_pb2.ListEligibleProjectsRequest(), timeout=10, metadata=metadata
+            ),
+            "ExecuteDistributed": lambda: stub.ExecuteDistributed(
+                execution_pb2.ExecuteRequest(payload=payload, nodes=2),
+                timeout=10,
+                metadata=metadata,
+            ),
+            "SubmitDistributed": lambda: stub.SubmitDistributed(
+                execution_pb2.ExecuteRequest(payload=payload, nodes=2),
+                timeout=10,
+                metadata=[*metadata, ("x-nest-idempotency-key", "svc")],
+            ),
+            "GetCapabilities": lambda: stub.GetCapabilities(
+                execution_pb2.CapabilitiesRequest(), timeout=10, metadata=metadata
             ),
         }
 
-    def test_every_execution_rpc_refuses_a_service_principal(self):
+    def test_raw_job_rpcs_and_off_registry_execute_refuse_a_service_principal(self):
+        """Granted run.* still never reaches SubmitJob, raw job RPCs, or an Execute
+        served off the Execution Registry (here the local executor); D10 runs a
+        principal's Executions only through registry admission."""
         token = self.exchange().token
-        for rpc, call in self.calls(token).items():
+        calls = self.calls(token)
+        del calls["ListEligibleProjects"]
+        # The SDK probes GetCapabilities before it sends `time` or `nodes`: a
+        # service session gets the features, with no grant needed.
+        features = calls.pop("GetCapabilities")().features
+        self.assertIn("walltime", features)
+        for rpc, call in calls.items():
             with self.subTest(rpc), self.assertRaises(grpc.RpcError) as caught:
                 call()
             error: Any = caught.exception
@@ -1174,12 +1232,53 @@ class GrpcTests(_Base):
             for e in self.events(name)
             if e.reason == HPC_AUTHORITY_REASON
         ]
-        self.assertEqual(len(denied), 5)
+        self.assertEqual(len(denied), 6)
+        # The distributed RPCs are submissions, recorded as such (never `run.read`).
+        self.assertEqual(
+            sorted(
+                e.details["rpc"]
+                for e in self.events("run.submit")
+                if e.reason == HPC_AUTHORITY_REASON and "Distributed" in e.details["rpc"]
+            ),
+            ["ExecuteDistributed", "SubmitDistributed"],
+        )
         for event in denied:
             self.assertIsNone(event.actor_user_id)
             self.assertEqual(event.project_id, self.project)
             self.assertEqual(event.details["service_principal_id"], str(self.principal.id))
         self.assertNotIn(token, self.audit_text())
+
+    def test_without_the_operator_opt_in_granted_run_capabilities_refuse(self):
+        """A grant carrying run.* (as B09 recorded them, "recorded only") gives no
+        HPC authority until the operator sets NEST_SERVICE_EXECUTION=enabled: every
+        RPC, Project discovery included, refuses as B09 did."""
+        token = self.exchange().token
+        stub = self.serve(service_execution=False)
+        for rpc, call in self.calls(token, stub).items():
+            with self.subTest(rpc), self.assertRaises(grpc.RpcError) as caught:
+                call()
+            error: Any = caught.exception
+            self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
+            kinds = dict(error.trailing_metadata() or ())
+            self.assertEqual(kinds.get(ERROR_KIND_METADATA), HPC_AUTHORITY_REASON)
+        self.assertEqual(self.slurm.calls, [])
+        self.assertEqual(self.sql("SELECT count(*) FROM jobs"), [(0,)])
+        denied = [
+            e
+            for name in ("run.submit", "run.read", "run.cancel")
+            for e in self.events(name)
+            if e.reason == HPC_AUTHORITY_REASON
+        ]
+        self.assertEqual(len(denied), 8)
+        self.assertNotIn(token, self.audit_text())
+
+    def test_capabilities_need_a_session(self):
+        with self.assertRaises(grpc.RpcError) as caught:
+            self.stub.GetCapabilities(execution_pb2.CapabilitiesRequest(), timeout=10)
+        self.assertEqual(
+            caught.exception.code(),  # ty: ignore[missing-attribute]
+            grpc.StatusCode.UNAUTHENTICATED,
+        )
 
     def test_unknown_or_revoked_service_tokens_are_unauthenticated(self):
         issued = self.exchange()

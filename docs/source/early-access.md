@@ -16,18 +16,22 @@ themselves are in the [Quickstart](quickstart).
 
 | Item | Value |
 | --- | --- |
-| SDK to install | Commit `5aeb74acf464f80ad6da9433dfad79c9b64af486` of `cerulean-works/nest` (package version `0.1.0a5`), with Python 3.14 and uv |
+| SDK to install | Early Access commit `5aeb74acf464f80ad6da9433dfad79c9b64af486` of `cerulean-works/nest` (package version `0.1.0a5`), with Python 3.14 and uv. Blocking `.remote()` only: it has no `.submit()` |
 | Sign-in and Console | `https://nest.cerulean.works` |
 | gRPC endpoint | `grpc.nest.cerulean.works:443`, verified TLS against public roots |
 | Connection setting | `export NEST_PROFILE=hosted`, one explicit opt-in per terminal |
 
-**Evidence and its date.** On 2026-11-29 the operator confirmed that the Release
+**Why this commit.** On 2026-11-29 the operator confirmed that the Release
 deployment ran this exact commit, that its public gateway served verified TLS on
 `grpc.nest.cerulean.works:443`, and that a signed-in SDK at this commit returned a
-remote result there, with rate and resource limits enforced. That is historical
-evidence, not a live check made when you read this page. Before you rely on it, ask
-your operator to confirm that the Release deployment still runs the same commit.
-The pin changes only when the operator announces a new compatible commit.
+remote result there, with rate and resource limits enforced. That is a historical
+check, not a live one made when you read this page.
+
+**The Release Controller is newer than this SDK.** The Release Controller has since
+been updated (to `ad64942`). A newer SDK has not yet been verified against it, so
+the Quickstart keeps this commit, which still has the blocking `.remote()` call it
+uses. The pin changes only after the maintainer approves a new compatible commit
+and the operator announces it.
 
 **Why a commit and not a tag.** The planned pre-release tag `v0.1.0a5` is not
 published yet, so its tag does not exist. The development build `@main`
@@ -39,10 +43,13 @@ Quickstart installs. See [Install Nest](installation#install-for-the-hosted-earl
 
 - The hosted profile is **not the SDK's default**. Without `NEST_PROFILE=hosted`,
   `.remote()` still calls a local Controller at `127.0.0.1:50051`. Making it the
-  default needs the separate H09 production sign-off.
+  default needs a separate production rollout and security review (tracked as
+  H09).
 - Detached execution (submit now, collect later), cancellation from the SDK and
-  lifecycle reconciliation (C03/C04) are not deployed. Only the blocking
-  `.remote()` call described below is.
+  lifecycle reconciliation ([Submit detached executions](detached-executions))
+  came after this commit. The Release Controller includes them, but the pinned SDK
+  has no `.submit()`, and they have not been validated on the live deployment.
+  Only the blocking `.remote()` call described below is part of Early Access.
 - The Console's *Connect* page may not show the hosted profile or this commit yet.
   Follow the Quickstart, not the Console, for the install command.
 - The tagged release `v0.1.0a5` and its tagged docs. See
@@ -50,7 +57,7 @@ Quickstart installs. See [Install Nest](installation#install-for-the-hosted-earl
 
 ## Who can join
 
-You can run remote calls once **all** of these hold. Each is decided by a person;
+You can run remote calls once **all** of these hold. Each is granted by a person;
 nothing in the SDK can grant it.
 
 1. **Invitation to a Project.** A Project's Owner or Admin invites you by email or
@@ -80,8 +87,8 @@ call and nothing runs. Item 2 is not checked at run time.
 their Project membership, withdraw the Project's Provider approval or Platform
 grant, or revoke their session or disable their account, as applicable. Then
 confirm that a call is refused. Live tests of those refusals on the hosted
-deployment are still pending in the [rollout runbook](hosted-rollout) (B5, R6);
-access isolation is not yet established there.
+deployment are still pending (see the [rollout runbook](hosted-rollout)), so access
+isolation is not yet established there.
 
 ## How a call behaves today
 
@@ -142,7 +149,7 @@ that Project for the hosted Controller on purpose.
 
 `AuthenticationRequiredError`, or `uv run nest auth status --check` reporting that
 the session is not accepted, means the session expired or was revoked. Sign in
-again with `uv run nest login`. A session from the earlier origin
+again with `uv run nest login`. A session from the retired origin
 `https://auth.nest.cerulean.works` belongs to a different deployment and is never
 sent to the hosted gateway, and `NEST_AUTH_URL` set to any origin other than
 `https://nest.cerulean.works` is refused together with the profile. Unset
@@ -180,6 +187,24 @@ Nothing prompts without a terminal:
 
 - Keep the session file private. Do not copy it into CI secrets or containers you
   share. Ask your operator before running Nest from CI.
+
+### Cannot connect to the hosted gateway
+
+A `ConnectionError` that starts `Cannot connect to Cerulean-hosted Nest (Release) at
+grpc.nest.cerulean.works:443 over verified TLS` means the gateway did not take the
+call. The hosted connection needs no VPN or Tailnet. Check, in order:
+
+1. `uv run nest auth status --check`: whether Nest is up and accepts your session.
+2. `uv run python scripts/verify-public-grpc.py grpc.nest.cerulean.works:443` from a
+   Nest checkout: TLS and the gateway, without sending a session or running anything.
+3. That your network allows outgoing HTTPS (port 443).
+
+If all of these pass, the gateway may be refusing connections for a while: try again
+later or tell your operator. If the message says the call did not reach the
+Controller (gRPC reported that no connection was established), nothing was
+submitted. If it says a job may still be running, for example after a timeout
+during a long call, do not retry blindly (see [How a call behaves today](#how-a-call-behaves-today)). See
+[Connection failures](remote-errors#connection-failures).
 
 ### A call is refused
 

@@ -4,14 +4,17 @@ import traceback
 from pathlib import Path
 
 
-def main():
+def main() -> int:
     """
     Runs a serialized call inside the user's Python environment.
 
     Reads input and output paths from `sys.argv`. Loads cloudpickle from the
-    `.nest-bootstrap` directory beside the input file. Writes the return value
+    `.nest-bootstrap` directory beside the output file, and puts the directories
+    in `NEST_SOURCE_PATH` (the caller's extracted source) on `sys.path` after it.
+    Writes the return value
     or a remote error record to the output file, then the outcome sidecar
-    (`nest_outcome`, a copy of `nest.outcome`) saying which.
+    (`nest_outcome`, a copy of `nest.outcome`) saying which. Returns the exit
+    status: non-zero (`RANK_RAISED_EXIT`) only for a distributed rank that raised.
 
     Raises:
         `ValueError`: If the command line does not contain exactly two arguments.
@@ -24,9 +27,14 @@ def main():
     input_path = Path(sys.argv[1])
     output_path = Path(sys.argv[2])
 
-    # Load the cloudpickle version provided by Nest
-    bootstrap_dir = input_path.parent / ".nest-bootstrap"
+    # Load the cloudpickle version provided by Nest, which the worker copied beside
+    # this process's output.
+    bootstrap_dir = output_path.parent / ".nest-bootstrap"
     sys.path.insert(0, str(bootstrap_dir))
+    # The caller's extracted source (`NEST_SOURCE_PATH`, set by the worker), importable
+    # before the call is unpickled; `-I` ignores PYTHONPATH.
+    source_paths = [p for p in os.environ.get("NEST_SOURCE_PATH", "").split(os.pathsep) if p]
+    sys.path[1:1] = source_paths
 
     import cloudpickle
     import nest_outcome  # ty: ignore[import-not-found]
@@ -45,35 +53,49 @@ def main():
         request_context(os.getenv("NEST_REQUEST_ID")),
         operation(logger, "User environment execution"),
     ):
-        _execute(input_path, output_path, cloudpickle, nest_outcome, logger)
+        return _execute(input_path, output_path, cloudpickle, nest_outcome, logger)
 
 
-def _execute(input_path, output_path, cloudpickle, outcome, logger):
+def _execute(input_path, output_path, cloudpickle, outcome, logger) -> int:
+    """
+    Runs the call and records its outcome. Returns the exit status: `0`, or
+    `outcome.RANK_RAISED_EXIT` for a distributed rank whose call raised, so that srun
+    stops the other ranks.
+    """
     try:
         with input_path.open("rb") as f:
             func, args, kwargs = cloudpickle.load(f)
 
         result = func(*args, **kwargs)
+        if os.environ.get("NEST_DISCARD_RESULT") == "1":
+            # A distributed call keeps only rank 0's value.
+            result = None
 
         with outcome.publish(output_path) as f:
             cloudpickle.dump(result, f)
 
     except Exception as exc:
         logger.exception("User function failed job_dir=%s", input_path.parent)
+        rank = (
+            f"rank {os.environ.get('RANK')} of {os.environ.get('WORLD_SIZE')}: "
+            if outcome.distributed()
+            else ""
+        )
         error = {
             "__nest_remote_error_v1__": True,
             "type": outcome.error_type_of(exc),
-            "message": str(exc),
+            "message": rank + str(exc),
             "traceback": traceback.format_exc(),
         }
 
         with outcome.publish(output_path) as f:
             cloudpickle.dump(error, f)
         outcome.write(output_path.parent, outcome.RAISED, error["type"])
-        return
+        return outcome.RANK_RAISED_EXIT if outcome.distributed() else 0
 
     outcome.write(output_path.parent, outcome.RETURNED)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

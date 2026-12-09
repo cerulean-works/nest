@@ -36,19 +36,21 @@ the submitter's session and membership still allow it, takes the `nest.admission
 advisory lock, counts the reservations held by live attempts, and records the new
 attempt's reservation, all in the transaction that records the attempt. A
 reservation is held while its attempt is live and released only by the attempt
-reaching a final state (see migration 0018).
+reaching a final state (see migration 0018). Under `NEST_ADMISSION_POLICY=slurm`
+the compute quotas are not checked, but the reservation is recorded and held alike.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Literal, LiteralString
 from uuid import UUID
 
+import psycopg
 from psycopg.types.json import Jsonb
 
 from .._logging import get_logger
@@ -58,6 +60,7 @@ from ._transaction import as_uuid, transaction
 from .connection import Database
 from .hpc_access import AuthorityPin, effective_policy
 from .identity import lock_session_family
+from .limits import EffectiveLimit, effective_limits
 from .platforms import DEFAULT_SSH_PORT, EndpointNotApprovedError, LoginEndpoint
 
 logger = get_logger("nest.db.executions")
@@ -94,8 +97,12 @@ _EXECUTION_AFTER_ATTEMPT = {"succeeded": "succeeded", "failed": "failed", "cance
 _MAX_ERROR_MESSAGE = 4000
 
 _EXECUTION_COLUMNS = (
-    "execution_id, project_id, owner_user_id, kind, idempotency_key, request_digest, "
-    "requested_options, status, created_at, updated_at, finished_at"
+    "execution_id, project_id, owner_user_id, "
+    # Added by 0026. Read through to_jsonb so a database not yet upgraded reads NULL.
+    "(to_jsonb(executions) ->> 'owner_service_principal_id')::uuid "
+    "AS owner_service_principal_id, kind, "
+    "idempotency_key, request_digest, requested_options, status, created_at, updated_at, "
+    "finished_at"
 )
 _ATTEMPT_COLUMNS = (
     "a.id, a.execution_id, a.attempt_number, a.platform_id, p.slug AS platform_slug, "
@@ -119,7 +126,10 @@ _ATTEMPT_COLUMNS = (
     "(to_jsonb(a) ->> 'sbatch_started_at')::timestamptz AS sbatch_started_at, "
     "(to_jsonb(a) ->> 'cancel_requested_at')::timestamptz AS cancel_requested_at, "
     "(to_jsonb(a) ->> 'cancel_requested_by')::uuid AS cancel_requested_by, "
-    "(to_jsonb(a) ->> 'cancel_signalled_at')::timestamptz AS cancel_signalled_at"
+    "(to_jsonb(a) ->> 'cancel_signalled_at')::timestamptz AS cancel_signalled_at, "
+    # Added by 0026, read the same way.
+    "(to_jsonb(a) ->> 'cancel_requested_by_service_principal_id')::uuid "
+    "AS cancel_requested_by_service_principal_id"
 )
 _ATTEMPT_FROM = "execution_attempts a JOIN hpc_platforms p ON p.id = a.platform_id"
 # Restricts an attempt query to one Project; its parameter comes first.
@@ -158,14 +168,28 @@ class AccountNotPermittedError(ExecutionRegistryError):
     """The Slurm account is not an active account linked to the Project for the mode."""
 
 
+class PartitionNotPermittedError(ExecutionRegistryError):
+    """
+    The Slurm partition the call selected is no longer one the Project's account
+    is entitled to on the Platform (migration 0028).
+    """
+
+
 class ProviderNotApprovedError(ExecutionRegistryError):
     """The Provider no longer accepts Runs from the execution's Project (G03)."""
+
+
+class ListingTimeoutError(ExecutionRegistryError):
+    """A listing read more history than its statement budget allows."""
 
 
 class SubmitterNotAuthorizedError(ExecutionRegistryError):
     """
     The submitter's session was revoked or expired, the User was disabled, or their
-    membership no longer allows `run.submit`, since the call was authorized.
+    membership no longer allows `run.submit`, since the call was authorized. For a
+    service principal: its service session, trust policy or principal was revoked
+    or expired, or no grant in force gives it `run.submit` on the Project and
+    Platform any more.
     """
 
 
@@ -195,13 +219,31 @@ class AdmissionLimitError(ExecutionRegistryError):
         current (`int`): What is already held (or, for a per-request limit, what was
             asked for).
         requested (`int`): What this attempt would add.
+        source (`str`): Where the limit comes from: `deployment` (`NEST_LIMIT_*`),
+            `project` (set by the Project's administrators) or `platform_ceiling`
+            (a platform administrator's ceiling) (F02c).
+        scope (`str | None`): For a per-Project limit, whether it counts the
+            Project's live attempts on every Platform (`project`) or only on the
+            attempt's Platform (`platform`).
     """
 
-    def __init__(self, reason: str, limit: int, current: int, requested: int, message: str):
+    def __init__(
+        self,
+        reason: str,
+        limit: int,
+        current: int,
+        requested: int,
+        message: str,
+        *,
+        source: str = "deployment",
+        scope: str | None = None,
+    ):
         self.reason = reason
         self.limit = limit
         self.current = current
         self.requested = requested
+        self.source = source
+        self.scope = scope
         super().__init__(message)
 
 
@@ -211,32 +253,68 @@ class Reservation:
     What an attempt reserves while it is live.
 
     Attributes:
-        cpu, gpu (`int`): CPUs per task and GPUs per node the job is allocated (one
-            node, one task), including the batch script's defaults.
+        cpu, gpu (`int`): CPUs and GPUs the whole job is allocated, across all its
+            nodes and tasks, including the worker script's defaults.
         walltime_seconds (`int | None`): The `--time` it is submitted with.
         bounded (`bool`): Whether the job's allocation is pinned to `cpu` and `gpu`.
             `False` for a `SubmitJob` script, whose own directives Nest cannot
             bound: the counts are then only what was requested.
+        nodes (`int`): Nodes the job is allocated.
+        memory_mb (`int | None`): The `--mem` it is submitted with on each node, in
+            MiB: the call's `memory=`, else the Platform's `MEMORY_PER_GPU` times
+            its GPUs per node, else under bounded admission the worker script's
+            default passed explicitly; `None` when none applies (the script's own
+            default, under the `slurm` policy only). Checked against
+            `NEST_LIMIT_MEMORY_PER_NODE`; not a pooled
+            quota, so not stored with the reservation (the attempt's options
+            record it).
     """
 
     cpu: int = 0
     gpu: int = 0
     walltime_seconds: int | None = None
     bounded: bool = True
+    nodes: int = 1
+    memory_mb: int | None = None
 
 
 @dataclass(frozen=True)
 class Submitter:
     """
-    Who is submitting, rechecked when the attempt is recorded.
+    Who is submitting, rechecked when the attempt is recorded: a Nest User or a
+    service principal (D10), never both.
 
     Attributes:
-        user_id (`UUID`): The Nest User; must own the execution.
-        session_id (`UUID | None`): Their session, when the call carried one.
+        user_id (`UUID | None`): The Nest User; must own the execution.
+        session_id (`UUID | None`): Their session, when the call carried one. For
+            a service principal, its service session, which is required.
+        service_principal_id (`UUID | None`): The service principal; must own the
+            execution.
     """
 
-    user_id: UUID
+    user_id: UUID | None
     session_id: UUID | None = None
+    service_principal_id: UUID | None = None
+
+    def __post_init__(self):
+        if (self.user_id is None) == (self.service_principal_id is None):
+            raise ValueError("A submitter is a User or a service principal")
+        if self.service_principal_id is not None and self.session_id is None:
+            raise ValueError("A service principal submits through a service session")
+
+    @classmethod
+    def service(cls, service_principal_id: UUID, session_id: UUID) -> Submitter:
+        """A service principal submitting through one service session."""
+        return cls(None, session_id, service_principal_id)
+
+    def owns(self, execution: Mapping[str, Any]) -> bool:
+        """Whether this submitter owns an `executions` row."""
+        if self.service_principal_id is not None:
+            return execution.get("owner_service_principal_id") == self.service_principal_id
+        return (
+            execution.get("owner_service_principal_id") is None
+            and execution["owner_user_id"] == self.user_id
+        )
 
 
 _SUBMIT_ROLES = ["owner", "admin", "member"]
@@ -245,12 +323,16 @@ _SUBMIT_ROLES = ["owner", "admin", "member"]
 
 def check_request_limits(limits: AdmissionLimits, reservation: Reservation) -> None:
     """
-    Checks the per-request bounds of `limits` that need no database.
+    Checks the per-request bounds of `limits` that need no database. Under
+    `NEST_ADMISSION_POLICY=slurm` these are compute quotas Nest does not enforce:
+    Slurm's partition and QoS limits decide, so nothing is checked.
 
     Raises:
         [`db.AdmissionLimitError`]: If one is exceeded, or the walltime is
             unknown, which cannot be bounded.
     """
+    if not limits.compute_quotas:
+        return
     if reservation.cpu > limits.cpu_per_request:
         raise AdmissionLimitError(
             "cpu_per_request",
@@ -266,6 +348,14 @@ def check_request_limits(limits: AdmissionLimits, reservation: Reservation) -> N
             reservation.gpu,
             reservation.gpu,
             f"At most {limits.gpu_per_request} GPUs may be requested per submission",
+        )
+    if reservation.nodes > limits.nodes_per_request:
+        raise AdmissionLimitError(
+            "nodes_per_request",
+            limits.nodes_per_request,
+            reservation.nodes,
+            reservation.nodes,
+            f"At most {limits.nodes_per_request} nodes may be requested per submission",
         )
     if reservation.walltime_seconds is None:
         raise AdmissionLimitError(
@@ -283,12 +373,89 @@ def check_request_limits(limits: AdmissionLimits, reservation: Reservation) -> N
             reservation.walltime_seconds,
             f"The time limit may be at most {limits.walltime_seconds} seconds per submission",
         )
+    if reservation.memory_mb is not None and reservation.memory_mb > limits.memory_per_node_mb:
+        raise AdmissionLimitError(
+            "memory_per_node",
+            limits.memory_per_node_mb,
+            reservation.memory_mb,
+            reservation.memory_mb,
+            f"At most {limits.memory_per_node_mb}M of memory may be requested per node "
+            f"(NEST_LIMIT_MEMORY_PER_NODE), but the job asks for {reservation.memory_mb}M",
+        )
 
 
-def _check_submitter(cursor: Any, submitter: Submitter, project_id: UUID) -> None:
+def _storable_walltime(seconds: int | None) -> int | None:
+    """The walltime as the reservation records it: positive and within an `integer`."""
+    if seconds is None or not 0 < seconds <= MAX_RESERVED_WALLTIME:
+        return None
+    return seconds
+
+
+def _check_service_submitter(
+    cursor: Any, submitter: Submitter, project_id: UUID, platform_id: UUID
+) -> None:
+    """
+    Re-checks a service principal (D10), holding the locks every revocation
+    conflicts with until the attempt commits: the principal row (`FOR SHARE`;
+    revoking it updates it), its service session and that session's trust policy,
+    the grant giving `run.submit` on the Project and the attempt's Platform, and
+    the Platform's grant to the Project. A revocation, expiry or Platform change
+    that commits first refuses the attempt; one that starts later waits until the
+    attempt and its reservation are committed. Expiry is read with the wall clock,
+    after the locks were granted.
+    """
+    principal = cursor.execute(
+        "SELECT status FROM service_principals WHERE id = %s FOR SHARE",
+        (submitter.service_principal_id,),
+    ).fetchone()
+    if principal is None or principal["status"] != "active":
+        raise SubmitterNotAuthorizedError("The service principal is revoked")
+    # The trust policy before the session, the order revoking a policy uses.
+    policy = cursor.execute(
+        "SELECT tp.status FROM workload_trust_policies tp "
+        "JOIN service_sessions s ON s.trust_policy_id = tp.id "
+        "WHERE s.id = %s AND s.service_principal_id = %s FOR SHARE OF tp",
+        (submitter.session_id, submitter.service_principal_id),
+    ).fetchone()
+    session = cursor.execute(
+        "SELECT revoked_at, expires_at > clock_timestamp() AS live FROM service_sessions "
+        "WHERE id = %s AND service_principal_id = %s FOR SHARE",
+        (submitter.session_id, submitter.service_principal_id),
+    ).fetchone()
+    if (
+        policy is None
+        or policy["status"] != "active"
+        or session is None
+        or session["revoked_at"] is not None
+        or not session["live"]
+    ):
+        raise SubmitterNotAuthorizedError("The service session was revoked or has expired")
+    grant = cursor.execute(
+        "SELECT 1 FROM service_principal_grants g "
+        "JOIN projects p ON p.id = g.project_id AND p.deleted_at IS NULL "
+        "JOIN hpc_platforms hp ON hp.id = g.platform_id AND hp.status = 'active' "
+        "JOIN hpc_platform_project_grants pg "
+        "ON pg.platform_id = g.platform_id AND pg.project_id = g.project_id "
+        "WHERE g.service_principal_id = %s AND g.project_id = %s AND g.platform_id = %s "
+        "AND g.status = 'active' AND 'run.submit' = ANY (g.capabilities) "
+        "FOR SHARE OF g, pg",
+        (submitter.service_principal_id, project_id, platform_id),
+    ).fetchone()
+    if grant is None:
+        raise SubmitterNotAuthorizedError(
+            "No grant in force gives the service principal run.submit on this Project and "
+            "Platform any more"
+        )
+
+
+def _check_submitter(
+    cursor: Any, submitter: Submitter, project_id: UUID, platform_id: UUID | None = None
+) -> None:
     """
     Re-checks the session, User and membership, holding the locks every
-    revocation conflicts with until the attempt commits.
+    revocation conflicts with until the attempt commits. A service principal is
+    re-checked by its own rules instead (see `_check_service_submitter`), which
+    need the attempt's `platform_id`.
 
     The locks follow the order session rotation and revocation use (see
     `db.identity.lock_session_family`): the session family's advisory lock, then the User
@@ -299,6 +466,11 @@ def _check_submitter(cursor: Any, submitter: Submitter, project_id: UUID) -> Non
     commits first is seen here and refuses the attempt, and one that starts later
     waits until this attempt and its reservation are committed.
     """
+    if submitter.service_principal_id is not None:
+        if platform_id is None:
+            raise ValueError("A service principal is re-checked on the attempt's Platform")
+        _check_service_submitter(cursor, submitter, project_id, platform_id)
+        return
     if submitter.session_id is not None:
         family = cursor.execute(
             "SELECT family_id FROM user_sessions WHERE id = %s AND user_id = %s",
@@ -345,6 +517,73 @@ def _check_submitter(cursor: Any, submitter: Submitter, project_id: UUID) -> Non
 
 _ADMISSION_LOCK = "SELECT pg_advisory_xact_lock(hashtextextended('nest.admission', 0))"
 
+MAX_RESERVED_WALLTIME = 2**31 - 1
+"""Longest walltime, in seconds, `execution_reservations.walltime_seconds` (an
+`integer`) can hold. A longer one can only pass admission under
+`NEST_ADMISSION_POLICY=slurm`, where Slurm decides; it is recorded as unknown."""
+
+
+_LIMIT_SOURCE_TEXT = {
+    "deployment": "the limit of {limit}",
+    "project": "the Project's own limit of {limit} (set by its Owners and Admins)",
+    "platform_ceiling": "this Platform's ceiling of {limit} (set by a platform administrator)",
+}
+
+_CHECK_ORDER = (
+    "submissions_per_minute",
+    "active_per_user",
+    "active_per_project",
+    "active_per_platform",
+    "cpu_per_project",
+    "gpu_per_project",
+)
+
+_REQUEST_LIMIT_TEXT = {
+    "cpu_per_request": ("CPUs", "requested per submission"),
+    "gpu_per_request": ("GPUs", "requested per submission"),
+    "nodes_per_request": ("nodes", "requested per submission"),
+    "walltime_seconds": ("seconds of time limit", "per submission"),
+}
+
+
+def _check_effective_request(effective: list[EffectiveLimit], reservation: Reservation) -> None:
+    """
+    The per-request checks of the effective limits (F02c), with the source of
+    each. A deployment limit was already checked by [`db.check_request_limits`]
+    unless the policy leaves it to Slurm; checking it again here is harmless.
+    """
+    asked = {
+        "cpu_per_request": reservation.cpu,
+        "gpu_per_request": reservation.gpu,
+        "nodes_per_request": reservation.nodes,
+        "walltime_seconds": reservation.walltime_seconds,
+    }
+    for limit in effective:
+        if limit.scope != "request":
+            continue
+        value = asked[limit.name]
+        bound = _LIMIT_SOURCE_TEXT[limit.source].format(limit=limit.value)
+        if value is None:
+            raise AdmissionLimitError(
+                "walltime_unbounded",
+                limit.value,
+                0,
+                0,
+                "The submission has no bounded Slurm time limit, and "
+                f"{bound} seconds applies; request one such as 01:00:00",
+                source=limit.source,
+            )
+        if value > limit.value:
+            what, per = _REQUEST_LIMIT_TEXT[limit.name]
+            raise AdmissionLimitError(
+                "walltime" if limit.name == "walltime_seconds" else limit.name,
+                limit.value,
+                value,
+                value,
+                f"{value} {what} {per} is above {bound}. Nothing was submitted",
+                source=limit.source,
+            )
+
 
 def _reserve(
     cursor: Any,
@@ -357,19 +596,50 @@ def _reserve(
     """
     Counts held reservations under the admission lock and records this attempt's,
     or raises [`db.AdmissionLimitError`] (rolling the attempt back).
+
+    The CPU, GPU, node, walltime and per-Project limits are the effective ones
+    (F02c, [`db.limits.effective_limits`]): the smallest of the Project's own
+    limit, the Platform's ceiling and the deployment's `NEST_LIMIT_*`, read with
+    their rows share-locked in this transaction. Under
+    `NEST_ADMISSION_POLICY=slurm` the deployment's compute quotas
+    ([`config.COMPUTE_QUOTAS`]) are not checked, but the per-minute submission
+    rate and every limit stored in the database are; the reservation is recorded
+    all the same, with the policy and the effective limits in its `limits`.
     """
     check_request_limits(limits, reservation)
+    effective = effective_limits(cursor, execution["project_id"], platform_id, limits)
+    _check_effective_request(effective, reservation)
     cursor.execute(_ADMISSION_LOCK)
+    # The per-owner limits (active_per_user, submissions_per_minute) count the
+    # execution's owner: a User, or a service principal on its own (D10), never
+    # pooled with any User. Project and Platform limits count everyone.
+    owner = {
+        "user": execution["owner_user_id"],
+        "service": execution.get("owner_service_principal_id"),
+    }
+    # A User's own Runs are those with that owner_user_id (a principal's have none),
+    # so the User path names no 0026 column and works on a database not yet upgraded.
+    same_owner: LiteralString = (
+        "r.owner_user_id = %(user)s"
+        if owner["service"] is None
+        else "r.owner_service_principal_id = %(service)s"
+    )
     held = cursor.execute(
-        "SELECT count(*) FILTER (WHERE r.owner_user_id = %(user)s) AS user_active, "
+        f"SELECT count(*) FILTER (WHERE {same_owner}) AS user_active, "
         "count(*) FILTER (WHERE r.project_id = %(project)s) AS project_active, "
         "count(*) FILTER (WHERE r.platform_id = %(platform)s) AS platform_active, "
         "COALESCE(sum(r.cpu) FILTER (WHERE r.project_id = %(project)s), 0) AS project_cpu, "
-        "COALESCE(sum(r.gpu) FILTER (WHERE r.project_id = %(project)s), 0) AS project_gpu "
+        "COALESCE(sum(r.gpu) FILTER (WHERE r.project_id = %(project)s), 0) AS project_gpu, "
+        "count(*) FILTER (WHERE r.project_id = %(project)s AND r.platform_id = %(platform)s) "
+        "AS project_platform_active, "
+        "COALESCE(sum(r.cpu) FILTER (WHERE r.project_id = %(project)s "
+        "AND r.platform_id = %(platform)s), 0) AS project_platform_cpu, "
+        "COALESCE(sum(r.gpu) FILTER (WHERE r.project_id = %(project)s "
+        "AND r.platform_id = %(platform)s), 0) AS project_platform_gpu "
         "FROM execution_reservations r JOIN execution_attempts a ON a.id = r.attempt_id "
         "WHERE a.status = ANY(%(live)s) AND a.id <> %(attempt)s",
         {
-            "user": execution["owner_user_id"],
+            **owner,
             "project": execution["project_id"],
             "platform": platform_id,
             "live": list(LIVE_ATTEMPT_STATUSES),
@@ -377,67 +647,92 @@ def _reserve(
         },
     ).fetchone()
     recent = cursor.execute(
-        "SELECT count(*) AS n FROM execution_reservations "
-        "WHERE owner_user_id = %s AND created_at > now() - interval '60 seconds'",
-        (execution["owner_user_id"],),
+        f"SELECT count(*) AS n FROM execution_reservations r WHERE {same_owner} "
+        "AND r.created_at > now() - interval '60 seconds'",
+        owner,
     ).fetchone()["n"]
-    checks = (
-        ("submissions_per_minute", limits.submissions_per_minute, recent, 1, "new submissions"),
-        ("active_per_user", limits.active_per_user, held["user_active"], 1, "your active Runs"),
+    checks: list[tuple[str, int, int, int, str, str, str | None]] = [
         (
-            "active_per_project",
-            limits.active_per_project,
-            held["project_active"],
+            "submissions_per_minute",
+            limits.submissions_per_minute,
+            recent,
             1,
-            "the Project's active Runs",
+            "new submissions",
+            "deployment",
+            None,
         ),
-        (
-            "active_per_platform",
-            limits.active_per_platform,
-            held["platform_active"],
-            1,
-            "the Platform's active Runs",
-        ),
-        (
-            "cpu_per_project",
-            limits.cpu_per_project,
-            held["project_cpu"],
-            reservation.cpu,
-            "CPUs reserved by the Project",
-        ),
-        (
-            "gpu_per_project",
-            limits.gpu_per_project,
-            held["project_gpu"],
-            reservation.gpu,
-            "GPUs reserved by the Project",
-        ),
-    )
-    for reason, limit, current, requested, what in checks:
-        if requested and current + requested > limit:
+    ]
+    if limits.compute_quotas:
+        checks += [
+            (
+                "active_per_user",
+                limits.active_per_user,
+                held["user_active"],
+                1,
+                "your active Runs",
+                "deployment",
+                None,
+            ),
+            (
+                "active_per_platform",
+                limits.active_per_platform,
+                held["platform_active"],
+                1,
+                "the Platform's active Runs",
+                "deployment",
+                None,
+            ),
+        ]
+    per_project = {
+        "active_per_project": ("active", 1, "the Project's active Runs"),
+        "cpu_per_project": ("cpu", reservation.cpu, "CPUs reserved by the Project"),
+        "gpu_per_project": ("gpu", reservation.gpu, "GPUs reserved by the Project"),
+    }
+    for limit in effective:
+        if limit.name not in per_project:
+            continue
+        column, requested, what = per_project[limit.name]
+        if limit.scope == "platform":
+            current, what = held[f"project_platform_{column}"], what + " on this Platform"
+        else:
+            current = held[f"project_{column}"]
+        checks.append(
+            (limit.name, limit.value, current, requested, what, limit.source, limit.scope)
+        )
+    # The order refusals were always reported in: the first exceeded limit names the reason.
+    checks.sort(key=lambda check: _CHECK_ORDER.index(check[0]))
+    for reason, bound, current, requested, what, source, scope in checks:
+        if requested and current + requested > bound:
             window = " in the last minute" if reason == "submissions_per_minute" else ""
+            above = _LIMIT_SOURCE_TEXT[source].format(limit=bound)
             raise AdmissionLimitError(
                 reason,
-                limit,
+                bound,
                 int(current),
                 requested,
                 f"Admission limit reached: {what}{window} would be {int(current) + requested}, "
-                f"above the limit of {limit}. Nothing was submitted; retry once a Run finishes",
+                f"above {above}. Nothing was submitted; retry once a Run finishes",
+                source=source,
+                scope=scope,
             )
+    owner_column: LiteralString = (
+        "owner_user_id" if owner["service"] is None else "owner_service_principal_id"
+    )
+    recorded = {**limits.summary(), "effective": [limit.summary() for limit in effective]}
     cursor.execute(
-        "INSERT INTO execution_reservations (attempt_id, project_id, owner_user_id, "
+        f"INSERT INTO execution_reservations (attempt_id, project_id, {owner_column}, "
         "platform_id, cpu, gpu, walltime_seconds, bounded, limits) "
         "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
         (
             attempt_id,
             execution["project_id"],
-            execution["owner_user_id"],
+            owner["user"] if owner["service"] is None else owner["service"],
             platform_id,
             reservation.cpu,
             reservation.gpu,
-            reservation.walltime_seconds,
+            _storable_walltime(reservation.walltime_seconds),
             reservation.bounded,
-            _jsonb(limits.summary()),
+            _jsonb(recorded),
         ),
     )
 
@@ -503,7 +798,8 @@ class Execution:
     Attributes:
         execution_id (`str`): Stable Nest execution ID (32 lowercase hex characters).
         project_id (`UUID`): The Project it runs in.
-        owner_user_id (`UUID`): The Nest User who owns it.
+        owner_user_id (`UUID | None`): The Nest User who owns it, or `None` when a
+            service principal does.
         kind (`str`): `execution` or `batch`.
         idempotency_key (`str | None`): The caller's idempotency key.
         request_digest (`bytes`): SHA-256 of the canonical request.
@@ -511,11 +807,13 @@ class Execution:
         status (`str`): One of [`db.executions.EXECUTION_STATUSES`].
         created_at, updated_at (`datetime`): Row timestamps.
         finished_at (`datetime | None`): When it succeeded or was cancelled.
+        owner_service_principal_id (`UUID | None`): The service principal that
+            owns it (D10), or `None` when a User does. Exactly one owner is set.
     """
 
     execution_id: str
     project_id: UUID
-    owner_user_id: UUID
+    owner_user_id: UUID | None
     kind: str
     idempotency_key: str | None
     request_digest: bytes
@@ -524,6 +822,7 @@ class Execution:
     created_at: datetime
     updated_at: datetime
     finished_at: datetime | None
+    owner_service_principal_id: UUID | None = None
 
 
 @dataclass(frozen=True)
@@ -590,11 +889,32 @@ class Attempt:
     cancel_requested_at: datetime | None = None
     cancel_requested_by: UUID | None = None
     cancel_signalled_at: datetime | None = None
+    cancel_requested_by_service_principal_id: UUID | None = None
 
     @property
     def no_sbatch_issued(self) -> bool:
         """Whether the durable fence proves no `sbatch` was issued for the attempt."""
         return self.sbatch_fence == "armed"
+
+
+@dataclass(frozen=True)
+class ListedExecution:
+    """
+    One row of [`db.ExecutionRegistry.list_latest`].
+
+    Attributes:
+        execution ([`db.executions.Execution`]): The execution.
+        attempt ([`db.executions.Attempt`]): Its latest attempt.
+        owner_member (`bool`): Whether a User owns it who is still a member of its
+            Project (and not deleted).
+        owner_name (`str | None`): That member's display name; `None` when there
+            is none or the owner is not a member.
+    """
+
+    execution: Execution
+    attempt: Attempt
+    owner_member: bool
+    owner_name: str | None
 
 
 @dataclass(frozen=True)
@@ -650,6 +970,7 @@ def _execution(row: dict[str, Any]) -> Execution:
         created_at=row["created_at"],
         updated_at=row["updated_at"],
         finished_at=row["finished_at"],
+        owner_service_principal_id=row.get("owner_service_principal_id"),
     )
 
 
@@ -710,6 +1031,9 @@ def _attempt(
         cancel_requested_at=row.get("cancel_requested_at"),
         cancel_requested_by=row.get("cancel_requested_by"),
         cancel_signalled_at=row.get("cancel_signalled_at"),
+        cancel_requested_by_service_principal_id=row.get(
+            "cancel_requested_by_service_principal_id"
+        ),
     )
 
 
@@ -850,6 +1174,30 @@ def _check_account(
         )
 
 
+def _check_partition(
+    cursor: Any,
+    endpoint: LoginEndpoint,
+    project_id: UUID,
+    slurm_account_id: int | None,
+    partition: str,
+) -> None:
+    """Re-checks a selected partition's entitlement for the account, share-locking it."""
+    row = (
+        cursor.execute(
+            "SELECT 1 FROM project_platform_account_partitions WHERE project_id = %s "
+            "AND platform_id = %s AND slurm_account_id = %s AND partition = %s FOR SHARE",
+            (project_id, endpoint.platform_id, slurm_account_id, partition),
+        ).fetchone()
+        if slurm_account_id is not None
+        else None
+    )
+    if row is None:
+        raise PartitionNotPermittedError(
+            f"The Project's Slurm account is not entitled to partition {partition!r} on the "
+            "Platform"
+        )
+
+
 def _jsonb(value: Any) -> Jsonb:
     # Reject values PostgreSQL would store differently from what was given.
     json.dumps(value, allow_nan=False)
@@ -878,12 +1226,13 @@ class ExecutionRegistry:
     def register(
         self,
         project_id: UUID | str,
-        owner_user_id: UUID | str,
+        owner_user_id: UUID | str | None,
         kind: str,
         requested_options: Mapping[str, Any],
         *,
         idempotency_key: str | None = None,
         execution_id: str | None = None,
+        owner_service_principal_id: UUID | str | None = None,
     ) -> tuple[Execution, bool]:
         """
         Registers a logical execution, or returns the one already registered.
@@ -899,6 +1248,9 @@ class ExecutionRegistry:
             idempotency_key (`str`, *optional*): Printable ASCII, 1 to 200 characters.
             execution_id (`str`, *optional*): A pre-generated execution ID; one is
                 generated when omitted.
+            owner_service_principal_id (`UUID`, *optional*): The owning service
+                principal (D10), instead of a User: pass `owner_user_id=None`.
+                Idempotency keys are scoped to whichever owns the execution.
 
         Returns:
             `tuple[Execution, bool]`: The execution, and whether this call created it.
@@ -909,25 +1261,42 @@ class ExecutionRegistry:
             [`db.DatabaseError`]: If the database refuses the row.
         """
         project = as_uuid(project_id, "project_id")
-        owner = as_uuid(owner_user_id, "owner_user_id")
+        if (owner_user_id is None) == (owner_service_principal_id is None):
+            raise ValueError("An execution is owned by a User or a service principal")
+        user = as_uuid(owner_user_id, "owner_user_id") if owner_user_id is not None else None
+        service = (
+            as_uuid(owner_service_principal_id, "owner_service_principal_id")
+            if owner_service_principal_id is not None
+            else None
+        )
         if kind not in ("execution", "batch"):
             raise ValueError(f"Unknown execution kind {kind!r}")
         digest = request_digest(kind, requested_options)
         new_id = execution_id or new_execution_id()
+        # A User's execution names only owner_user_id, so registering one needs no
+        # 0026 column (a database not yet upgraded still works).
+        owner_column: LiteralString = (
+            "owner_user_id" if service is None else "owner_service_principal_id"
+        )
+        conflict: LiteralString = (
+            "(project_id, owner_user_id, idempotency_key) WHERE idempotency_key IS NOT NULL"
+            if service is None
+            else "(project_id, owner_service_principal_id, idempotency_key) "
+            "WHERE owner_service_principal_id IS NOT NULL AND idempotency_key IS NOT NULL"
+        )
         with transaction(self.database, None, "register an execution") as cursor:
             row = cursor.execute(
                 f"""
-                INSERT INTO executions (execution_id, project_id, owner_user_id, kind,
+                INSERT INTO executions (execution_id, project_id, {owner_column}, kind,
                     idempotency_key, request_digest, requested_options)
                 VALUES (%s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (project_id, owner_user_id, idempotency_key)
-                    WHERE idempotency_key IS NOT NULL DO NOTHING
+                ON CONFLICT {conflict} DO NOTHING
                 RETURNING {_EXECUTION_COLUMNS}
                 """,
                 (
                     new_id,
                     project,
-                    owner,
+                    user if service is None else service,
                     kind,
                     idempotency_key,
                     digest,
@@ -945,8 +1314,8 @@ class ExecutionRegistry:
                 return created, True
             existing = cursor.execute(
                 f"SELECT {_EXECUTION_COLUMNS} FROM executions "
-                "WHERE project_id = %s AND owner_user_id = %s AND idempotency_key = %s",
-                (project, owner, idempotency_key),
+                f"WHERE project_id = %s AND {owner_column} = %s AND idempotency_key = %s",
+                (project, user if service is None else service, idempotency_key),
             ).fetchone()
         assert existing is not None
         found = _execution(existing)
@@ -977,6 +1346,7 @@ class ExecutionRegistry:
         reservation: Reservation | None = None,
         limits: AdmissionLimits | None = None,
         authority: AuthorityPin | None = None,
+        partition_entitlement: str | None = None,
     ) -> Attempt:
         """
         Durably records a new `submitting` attempt before anything is submitted.
@@ -1060,6 +1430,12 @@ class ExecutionRegistry:
                 `user_owned` attempt against its owner's verified binding
                 (`principal.binding_id` and `binding_version`). A
                 `controller_owned` attempt names no binding.
+            partition_entitlement (`str`, *optional*): A partition the call
+                selected that is not the Platform's default. The charged account
+                must still be entitled to it on the endpoint's Platform (0028), and
+                that row is share-locked like the account link, so a concurrent
+                `forbid-partition` either waits or refuses this attempt
+                ([`db.executions.PartitionNotPermittedError`]).
         """
         if (principal.binding_id is None) != (principal.binding_version is None):
             raise ValueError("binding_id and binding_version must be given together")
@@ -1070,17 +1446,24 @@ class ExecutionRegistry:
             check_request_limits(limits, reservation)
         with transaction(self.database, None, "record an execution attempt") as cursor:
             execution = cursor.execute(
-                "SELECT status, project_id, owner_user_id FROM executions "
-                "WHERE execution_id = %s FOR UPDATE",
+                "SELECT status, project_id, owner_user_id, "
+                "(to_jsonb(executions) ->> 'owner_service_principal_id')::uuid "
+                "AS owner_service_principal_id "
+                "FROM executions WHERE execution_id = %s FOR UPDATE",
                 (execution_id,),
             ).fetchone()
             if execution is None:
                 raise ExecutionNotFoundError("The execution does not exist")
-            if submitter is not None and submitter.user_id != execution["owner_user_id"]:
+            if submitter is not None and not submitter.owns(execution):
                 raise SubmitterNotAuthorizedError("Only the execution's owner may submit it")
+            if execution["owner_service_principal_id"] is not None and submitter is None:
+                # A principal's attempt is always re-checked (the schema checks too).
+                raise SubmitterNotAuthorizedError(
+                    "A service principal's attempt needs its submitter"
+                )
             if submitter is not None:
                 # Before any other lock, in the order session revocation uses.
-                _check_submitter(cursor, submitter, execution["project_id"])
+                _check_submitter(cursor, submitter, execution["project_id"], endpoint.platform_id)
             if execution["status"] in ("succeeded", "cancelled"):
                 raise ExecutionClosedError(f"The execution already {execution['status']}")
             live = cursor.execute(
@@ -1131,6 +1514,14 @@ class ExecutionRegistry:
                 slurm_account_id,
                 slurm_account_origin,
             )
+            if partition_entitlement is not None:
+                _check_partition(
+                    cursor,
+                    endpoint,
+                    execution["project_id"],
+                    slurm_account_id,
+                    partition_entitlement,
+                )
             if authority is not None:
                 _check_authority(cursor, endpoint, execution, principal, authority)
             # The authority columns exist from 0019 on; without a pin the insert
@@ -1292,7 +1683,12 @@ class ExecutionRegistry:
         return row is not None
 
     def request_cancel(
-        self, execution_id: str, *, project_id: UUID | str, user_id: UUID | None
+        self,
+        execution_id: str,
+        *,
+        project_id: UUID | str,
+        user_id: UUID | None,
+        service_principal_id: UUID | None = None,
     ) -> CancelResult:
         """
         Records a request to cancel an execution's live attempt, in one transaction
@@ -1308,11 +1704,16 @@ class ExecutionRegistry:
         - A repeated request changes nothing (`already_requested`); an execution
           with no live attempt is answered as it stands (`final` or `none`).
 
+        The requester is `user_id`, or `service_principal_id` for a service
+        principal (D10); `None` for both is the Controller itself.
+
         Raises:
             [`db.executions.ExecutionNotFoundError`]: If the execution is not in
                 `project_id`.
         """
         project = as_uuid(project_id, "project_id")
+        if user_id is not None and service_principal_id is not None:
+            raise ValueError("A cancellation is requested by a User or a service principal")
         with transaction(self.database, None, "cancel an execution") as cursor:
             execution = cursor.execute(
                 f"SELECT {_EXECUTION_COLUMNS} FROM executions "
@@ -1335,15 +1736,22 @@ class ExecutionRegistry:
                 attempt = self._load(cursor, latest["id"]) if latest else None
                 outcome = "final" if attempt is not None else "none"
                 return CancelResult(outcome, _execution(execution), attempt)
+            # A User's request names only cancel_requested_by (no 0026 column).
+            requester: LiteralString = (
+                "cancel_requested_by"
+                if service_principal_id is None
+                else "cancel_requested_by_service_principal_id"
+            )
+            requested_by = user_id if service_principal_id is None else service_principal_id
             if live["cancel_requested_at"] is not None:
                 outcome = "already_requested"
             elif live["status"] == "submitting" and live["sbatch_fence"] == "armed":
                 cursor.execute(
                     "UPDATE execution_attempts SET status = 'cancelled', updated_at = now(), "
-                    "cancel_requested_at = now(), cancel_requested_by = %s, "
+                    f"cancel_requested_at = now(), {requester} = %s, "
                     "error_kind = 'cancelled_before_sbatch', error_message = %s, "
                     "finished_at = now() WHERE id = %s",
-                    (user_id, _CANCELLED_BEFORE_SBATCH, live["id"]),
+                    (requested_by, _CANCELLED_BEFORE_SBATCH, live["id"]),
                 )
                 cursor.execute(
                     "UPDATE executions SET status = 'cancelled', updated_at = now(), "
@@ -1353,9 +1761,9 @@ class ExecutionRegistry:
                 outcome = "cancelled"
             else:
                 cursor.execute(
-                    "UPDATE execution_attempts SET cancel_requested_at = now(), "
-                    "cancel_requested_by = %s WHERE id = %s",
-                    (user_id, live["id"]),
+                    f"UPDATE execution_attempts SET cancel_requested_at = now(), {requester} = %s "
+                    "WHERE id = %s",
+                    (requested_by, live["id"]),
                 )
                 outcome = "requested"
             attempt = self._load(cursor, live["id"])
@@ -1763,7 +2171,9 @@ class ExecutionRegistry:
         """The reservation of one attempt, with whether it is held. Controller-internal."""
         with transaction(self.database, None, "read an admission reservation") as cursor:
             return cursor.execute(
-                "SELECT r.attempt_id, r.project_id, r.owner_user_id, r.platform_id, r.cpu, "
+                "SELECT r.attempt_id, r.project_id, r.owner_user_id, "
+                "(to_jsonb(r) ->> 'owner_service_principal_id')::uuid "
+                "AS owner_service_principal_id, r.platform_id, r.cpu, "
                 "r.gpu, r.walltime_seconds, r.bounded, r.limits, r.created_at, a.status, "
                 "a.status = ANY(%s) AS held FROM execution_reservations r "
                 "JOIN execution_attempts a ON a.id = r.attempt_id WHERE r.attempt_id = %s",
@@ -1777,7 +2187,8 @@ class ExecutionRegistry:
         Who owns the latest attempt that received `slurm_job_id` on `platform_id`,
         for authorizing a job operation, or `None`.
 
-        Returns `project_id`, `submitted_by_user_id` (the execution's owner),
+        Returns `project_id`, `submitted_by_user_id` (the execution's owner, `None`
+        when a service principal owns it), `submitted_by_service_principal_id`,
         `execution_id`, `attempt_id`, `kind`, `status` and `created_at`; the same
         fields as a legacy `jobs` record, so [`authz.ExecutionAccess.authorize_job`]
         decides both alike. Controller-internal: it spans every Project and is used
@@ -1787,6 +2198,8 @@ class ExecutionRegistry:
         with transaction(self.database, None, "find an execution attempt") as cursor:
             return cursor.execute(
                 "SELECT e.project_id, e.owner_user_id AS submitted_by_user_id, "
+                "(to_jsonb(e) ->> 'owner_service_principal_id')::uuid "
+                "AS submitted_by_service_principal_id, "
                 "e.execution_id, e.kind, a.id AS attempt_id, a.status, a.created_at "
                 f"FROM {_ATTEMPT_FROM} JOIN executions e ON e.execution_id = a.execution_id "
                 "WHERE a.platform_id = %s AND a.slurm_job_id = %s ORDER BY a.id DESC LIMIT 1",
@@ -1794,20 +2207,37 @@ class ExecutionRegistry:
             ).fetchone()
 
     def find_by_key(
-        self, project_id: UUID | str, owner_user_id: UUID | str, idempotency_key: str
+        self,
+        project_id: UUID | str,
+        owner_user_id: UUID | str | None,
+        idempotency_key: str,
+        *,
+        owner_service_principal_id: UUID | str | None = None,
     ) -> Execution | None:
         """
-        The execution `owner_user_id` registered in `project_id` under
+        The execution `owner_user_id` (or, with `owner_user_id=None`, the service
+        principal `owner_service_principal_id`) registered in `project_id` under
         `idempotency_key`, or `None`. Read-only: lets a repeated detached submission
         be recognized before any capacity check (see `SubmitExecution`).
         """
+        if (owner_user_id is None) == (owner_service_principal_id is None):
+            raise ValueError("Name the owning User or the owning service principal")
+        user = as_uuid(owner_user_id, "owner_user_id") if owner_user_id is not None else None
+        service = (
+            as_uuid(owner_service_principal_id, "owner_service_principal_id")
+            if owner_service_principal_id is not None
+            else None
+        )
+        owner_column: LiteralString = (
+            "owner_user_id" if service is None else "owner_service_principal_id"
+        )
         with transaction(self.database, None, "find an execution by key") as cursor:
             row = cursor.execute(
                 f"SELECT {_EXECUTION_COLUMNS} FROM executions WHERE project_id = %s "
-                "AND owner_user_id = %s AND idempotency_key = %s",
+                f"AND {owner_column} = %s AND idempotency_key = %s",
                 (
                     as_uuid(project_id, "project_id"),
-                    as_uuid(owner_user_id, "owner_user_id"),
+                    user if service is None else service,
                     idempotency_key,
                 ),
             ).fetchone()
@@ -1826,6 +2256,8 @@ class ExecutionRegistry:
         with transaction(self.database, None, "find an execution") as cursor:
             return cursor.execute(
                 "SELECT e.project_id, e.owner_user_id AS submitted_by_user_id, "
+                "(to_jsonb(e) ->> 'owner_service_principal_id')::uuid "
+                "AS submitted_by_service_principal_id, "
                 "e.execution_id, e.kind, e.created_at, a.id AS attempt_id, a.status, "
                 "a.platform_id FROM executions e LEFT JOIN LATERAL ("
                 "SELECT id, status, platform_id FROM execution_attempts "
@@ -1900,6 +2332,143 @@ class ExecutionRegistry:
                 (project, limit),
             ).fetchall()
         return [_execution(row) for row in rows]
+
+    def list_latest(
+        self,
+        project_id: UUID | str,
+        *,
+        platform_id: UUID | str,
+        limit: int,
+        statuses: Collection[str] = (),
+        created_after: datetime | None = None,
+        created_before: datetime | None = None,
+        older_than: tuple[datetime, str] | None = None,
+        owner_service_principal_id: UUID | str | None = None,
+    ) -> list[ListedExecution]:
+        """
+        A Project's executions whose latest attempt is on `platform_id`, newest
+        first (by creation time, then execution ID), each with that attempt and its
+        owner's display name.
+
+        Every row is read from one snapshot, so an attempt is reported in the status
+        it was selected by. An execution registered without any attempt (its
+        admission was refused) is not listed: nothing was reserved or prepared for
+        it. Without `created_after`, a filter that matches few rows reads the
+        Project's whole history to find them, so the query is cancelled after 10
+        seconds.
+
+        Args:
+            limit (`int`): Most executions to return.
+            statuses (`Collection[str]`, *optional*): Only those whose latest attempt
+                has one of these [`db.executions.ATTEMPT_STATUSES`]; empty lists all.
+            created_after (`datetime`, *optional*): Only those created after it.
+            created_before (`datetime`, *optional*): Only those created before it.
+            older_than (`tuple[datetime, str]`, *optional*): Only those after this
+                creation time and execution ID in the listing's order: the last row of
+                the previous page, so rows created at the same instant are neither
+                skipped nor repeated.
+            owner_service_principal_id (`UUID`, *optional*): Only those this service
+                principal owns.
+
+        Raises:
+            ListingTimeoutError: The query ran past its 10 seconds.
+        """
+        params = {
+            "project": as_uuid(project_id, "project_id"),
+            "platform": as_uuid(platform_id, "platform_id"),
+            "statuses": list(statuses) or None,
+            "after": created_after,
+            "before": created_before,
+            "older_at": older_than[0] if older_than is not None else None,
+            "older_id": older_than[1] if older_than is not None else None,
+            "service": (
+                as_uuid(owner_service_principal_id, "owner_service_principal_id")
+                if owner_service_principal_id is not None
+                else None
+            ),
+            "limit": limit,
+        }
+        # Only a service principal's listing names the 0026 column, as find_by_key does.
+        service_filter: LiteralString = (
+            "AND owner_service_principal_id = %(service)s "
+            if owner_service_principal_id is not None
+            else ""
+        )
+        with transaction(self.database, None, "list executions") as cursor:
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            cursor.execute("SET LOCAL statement_timeout = '10s'")
+            try:
+                rows = cursor.execute(
+                    f"SELECT {_EXECUTION_COLUMNS}, latest_attempt_id, owner.member AS owner_member, "
+                    "owner.display_name AS owner_name "
+                    "FROM executions JOIN LATERAL ("
+                    "SELECT id AS latest_attempt_id, status AS latest_status, "
+                    "platform_id AS latest_platform_id FROM execution_attempts "
+                    "WHERE execution_id = executions.execution_id "
+                    "ORDER BY attempt_number DESC LIMIT 1"
+                    ") latest ON true "
+                    # The owner while still a member of the Project and not deleted
+                    # (a deleted User keeps a membership row), or no row.
+                    "LEFT JOIN LATERAL (SELECT true AS member, u.display_name FROM users u "
+                    "JOIN project_memberships m ON m.user_id = u.id "
+                    "WHERE u.id = executions.owner_user_id AND m.project_id = executions.project_id "
+                    "AND u.status <> 'deleted') owner ON true "
+                    "WHERE project_id = %(project)s AND latest_platform_id = %(platform)s "
+                    "AND (%(statuses)s::text[] IS NULL OR latest_status = ANY(%(statuses)s)) "
+                    "AND (%(after)s::timestamptz IS NULL OR created_at > %(after)s) "
+                    "AND (%(before)s::timestamptz IS NULL OR created_at < %(before)s) "
+                    "AND (%(older_at)s::timestamptz IS NULL "
+                    "OR (created_at, execution_id) < (%(older_at)s, %(older_id)s::text)) "
+                    f"{service_filter}"
+                    "ORDER BY created_at DESC, execution_id DESC LIMIT %(limit)s",
+                    params,
+                ).fetchall()
+            except psycopg.errors.QueryCanceled:
+                raise ListingTimeoutError(
+                    "The listing read past its 10 seconds; narrow it with created_after"
+                ) from None
+            if not rows:
+                return []
+            ids = [row["latest_attempt_id"] for row in rows]
+            attempts = {
+                row["id"]: row
+                for row in cursor.execute(
+                    f"SELECT {_ATTEMPT_COLUMNS} FROM {_ATTEMPT_FROM} WHERE a.id = ANY(%s)",
+                    (ids,),
+                ).fetchall()
+            }
+            nodes: dict[int, list[str]] = {}
+            for row in cursor.execute(
+                "SELECT attempt_id, node_name FROM execution_attempt_nodes "
+                "WHERE attempt_id = ANY(%s)",
+                (ids,),
+            ).fetchall():
+                nodes.setdefault(row["attempt_id"], []).append(row["node_name"])
+            options: dict[int, dict[str, ResolvedOption]] = {}
+            for row in cursor.execute(
+                "SELECT attempt_id, name, value, origin, default_value, default_source "
+                "FROM execution_attempt_options WHERE attempt_id = ANY(%s) ORDER BY name",
+                (ids,),
+            ).fetchall():
+                options.setdefault(row["attempt_id"], {})[row["name"]] = ResolvedOption(
+                    value=row["value"],
+                    origin=row["origin"],
+                    default_value=row["default_value"],
+                    default_source=row["default_source"],
+                )
+        return [
+            ListedExecution(
+                _execution(row),
+                _attempt(
+                    attempts[row["latest_attempt_id"]],
+                    nodes.get(row["latest_attempt_id"], ()),
+                    options.get(row["latest_attempt_id"], {}),
+                ),
+                bool(row["owner_member"]),
+                row["owner_name"],
+            )
+            for row in rows
+        ]
 
     def find_by_slurm_job(
         self, platform_id: UUID | str, slurm_job_id: int, *, project_id: UUID | str

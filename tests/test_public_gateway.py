@@ -20,6 +20,7 @@ Four parts:
 """
 
 import importlib.util
+import ipaddress
 import json
 import os
 import re
@@ -46,7 +47,7 @@ from unittest import mock
 
 import cloudpickle
 import grpc
-from hosted_fixture import CertificateAuthority
+from hosted_fixture import CertificateAuthority, envoy_ports
 from test_registry_admission import _Base, browser
 
 from nest import config as nest_config
@@ -68,7 +69,7 @@ from nest.rpc_guard import RpcGuard
 
 ROOT = Path(__file__).resolve().parents[1]
 GATEWAY = ROOT / "deploy" / "public-grpc"
-RESOURCES = types.SimpleNamespace(gpu=0, cpu=0)
+RESOURCES = types.SimpleNamespace(gpu=0, cpu=0, nodes=None)
 CLIENT = "203.0.113.7"
 """The client address the stand-in edge proxy announces by PROXY protocol."""
 
@@ -111,9 +112,29 @@ class GatewayConfigurationTests(unittest.TestCase):
         self.assertIn(f"path: {self.out}/certificate-sds.yaml", text)
         sds = (self.out / "certificate-sds.yaml").read_text()
         self.assertIn("watched_directory: { path: /certs }", sds)
-        # PROXY protocol is trusted only from the edge proxy's own address.
+        # PROXY protocol is trusted only from the edge proxy's own address, which the
+        # RBAC filter Envoy loads from edge-rbac.yaml admits, and nothing else.
         self.assertIn("envoy.filters.listener.proxy_protocol", text)
-        self.assertIn('direct_remote_ip: { address_prefix: "10.0.1.7", prefix_len: 32 }', text)
+        # The file is alone in the watched directory (the state file is outside it).
+        self.assertIn(f"path: {self.out}/edge/edge-rbac.yaml", text)
+        self.assertIn(f"watched_directory: {{ path: {self.out}/edge }}", text)
+        self.assertEqual(sorted(p.name for p in (self.out / "edge").iterdir()), ["edge-rbac.yaml"])
+        rbac = (self.out / "edge" / "edge-rbac.yaml").read_text()
+        self.assertIn('version_info: "10.0.1.7/32"', rbac)
+        self.assertIn("action: ALLOW", rbac)
+        self.assertEqual(rbac.count("direct_remote_ip"), 1)
+        self.assertIn('direct_remote_ip: { address_prefix: "10.0.1.7", prefix_len: 32 }', rbac)
+        self.assertIn("status=pinned", (self.out / "edge-proxy.state").read_text())
+        # The per-request edge gate comes first among the HTTP filters and passes.
+        self.assertIn(f"path: {self.out}/gate/edge-gate.yaml", text)
+        self.assertIn(f"watched_directory: {{ path: {self.out}/gate }}", text)
+        self.assertLess(
+            text.index("name: edge_gate"), text.index("envoy.filters.http.local_ratelimit")
+        )
+        gate = (self.out / "gate" / "edge-gate.yaml").read_text()
+        self.assertIn('version_info: "pass"', gate)
+        self.assertIn("rules: { action: DENY, policies: {} }", gate)
+        self.assertEqual(sorted(p.name for p in (self.out / "gate").iterdir()), ["edge-gate.yaml"])
         self.assertIn("use_remote_address: true", text)
         self.assertIn("xff_num_trusted_hops: 0", text)
         # Only the Nest service; everything else is 404.
@@ -184,12 +205,15 @@ class GatewayConfigurationTests(unittest.TestCase):
             getent.chmod(0o755)
         else:
             # Only the tools the script needs, so there is no getent anywhere on PATH.
-            for tool in ("awk", "cat", "dirname", "grep", "mkdir", "mv", "sed", "sort"):
+            for tool in ("awk", "cat", "date", "dirname", "grep", "mkdir", "mv", "sed", "sort"):
                 found = shutil.which(tool)
                 assert found, tool
                 (stubs / tool).symlink_to(found)
         envoy = stubs / "envoy"
-        envoy.write_text("#!/bin/sh\necho ENVOY-STARTED\n")
+        envoy.write_text(
+            '#!/bin/sh\necho ENVOY-STARTED "$@"\n'
+            '[ ! -e "$NEST_GRPC_RUN_DIR/admin.address" ] || echo STALE-ADMIN-ADDRESS\n'
+        )
         envoy.chmod(0o755)
         environment = {
             "PATH": f"{stubs}:/usr/bin:/bin" if addresses is not None else str(stubs),
@@ -205,6 +229,40 @@ class GatewayConfigurationTests(unittest.TestCase):
             text=True,
             check=False,
         )
+
+    def test_port_zero_lets_envoy_bind_the_listener_and_admin_ports(self):
+        """For tests only: Envoy binds port 0 itself and reports the admin port it got,
+        so no other process can take a port between its choice and Envoy's bind (the
+        "Address already in use" flake in PR #188). The upstream still needs a port."""
+        text = self.rendered(NEST_GRPC_LISTEN_PORT="0", NEST_GRPC_ADMIN_PORT="0")
+        self.assertIn("address: 127.0.0.1, port_value: 0 }", text)
+        self.assertIn("address: 0.0.0.0, port_value: 0 }", text)
+        refused = render(
+            self.out / "upstream-zero",
+            NEST_GRPC_EDGE_PROXY="10.0.1.7/32",
+            NEST_GRPC_UPSTREAM="nest-controller:0",
+        )
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn("ports must be 1 to 65535, got '0'", refused.stderr)
+
+        # A previous run's admin address is gone before Envoy starts, and Envoy is
+        # told where to write its own.
+        (self.out / "run").mkdir()
+        (self.out / "run" / "admin.address").write_text("127.0.0.1:9")
+        started = self.start("10.253.250.2", NEST_GRPC_ADMIN_PORT="0")
+        self.assertEqual(started.returncode, 0, started.stderr)
+        self.assertIn(f"--admin-address-path {self.out / 'run' / 'admin.address'}", started.stdout)
+        self.assertNotIn("STALE-ADMIN-ADDRESS", started.stdout)
+
+    def test_port_values_are_canonical_decimal(self):
+        """Review of #190: 00 is port 0 for the watcher too (admin_get compares with 0),
+        and a leading zero never makes a port octal."""
+        text = self.rendered(NEST_GRPC_LISTEN_PORT="09443", NEST_GRPC_ADMIN_PORT="00")
+        self.assertIn("address: 0.0.0.0, port_value: 9443 }", text)
+        self.assertIn("address: 127.0.0.1, port_value: 0 }", text)
+        # The value rendered is the one admin_get compares with 0, so with 00 the
+        # watcher reads admin.address rather than dialing /dev/tcp/127.0.0.1/00.
+        self.assertNotRegex(text, r"port_value: 0\d")
 
     def test_upstream_must_resolve_only_inside_grpc_origin(self):
         """#109: Envoy is not started when the upstream name also resolves elsewhere."""
@@ -238,13 +296,36 @@ class GatewayConfigurationTests(unittest.TestCase):
         self.assertIn("getent is missing", result.stderr)
         self.assertNotIn("ENVOY-STARTED", result.stdout)
 
+    def test_env_examples_keep_the_edge_proxy_pinned(self):
+        """Review of #182: following the edge proxy by name changes the trust boundary
+        and is an opt-in after the maintainers' sign-off, so every example a deployment
+        is built from still pins NEST_GRPC_EDGE_PROXY (uncommented) and leaves the name
+        commented out."""
+        examples = (
+            GATEWAY.parent / "environments" / "main.env.example",
+            GATEWAY.parent / "environments" / "release.env.example",
+            GATEWAY / "staging.env.example",
+        )
+        for example in examples:
+            with self.subTest(example.name):
+                lines = example.read_text().splitlines()
+                pins = [line for line in lines if line.startswith("NEST_GRPC_EDGE_PROXY=")]
+                self.assertEqual(len(pins), 1, pins)
+                self.assertRegex(pins[0], r"^NEST_GRPC_EDGE_PROXY='<traefik address[^>]*>/32'$")
+                self.assertFalse(
+                    [line for line in lines if line.startswith("NEST_GRPC_EDGE_PROXY_NAME=")]
+                )
+                self.assertIn("# NEST_GRPC_EDGE_PROXY_NAME='dokploy-traefik'", lines)
+                self.assertIn("Opt-in, only after the maintainers sign off", example.read_text())
+
     def test_localhost_is_accepted_for_local_tests(self):
         text = self.rendered(NEST_GRPC_PUBLIC_HOST="localhost")
         self.assertIn('server_names: ["localhost"]', text)
 
     def test_unsafe_or_malformed_values_are_refused(self):
         cases = {
-            "unset edge": {},
+            # Neither pinned nor resolvable (.invalid never resolves, RFC 6761).
+            "unset edge": {"NEST_GRPC_EDGE_PROXY_NAME": "nest-edge.invalid"},
             "default route": {"NEST_GRPC_EDGE_PROXY": "0.0.0.0/0"},
             "wide network": {"NEST_GRPC_EDGE_PROXY": "10.0.0.0/7"},
             "no prefix": {"NEST_GRPC_EDGE_PROXY": "10.0.1.7"},
@@ -269,6 +350,183 @@ class GatewayConfigurationTests(unittest.TestCase):
                 result = render(self.out / label.replace(" ", "-"), **env)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertFalse((self.out / label.replace(" ", "-") / "envoy.yaml").exists())
+
+    def follow(self, answers: dict[str, str], *args: str, **env) -> subprocess.CompletedProcess:
+        """Runs the entrypoint (`--render` by default) with NEST_GRPC_EDGE_PROXY unset and a
+        stub getent answering each name with its whitespace-separated addresses. The
+        stub records every name it is asked for in `getent.log`. The gateway's
+        interfaces are on 10.0.1.0/24, 10.0.16.0/20, fd00:1::/64 and fd00:3::/62, with
+        10.9.0.0/16 and fd00:9::/48 only reachable through a router."""
+        stubs = self.out / "edge-stubs"
+        stubs.mkdir(exist_ok=True)
+        if "NEST_GRPC_PROC_NET" not in env:
+            env["NEST_GRPC_PROC_NET"] = str(
+                fake_routes(
+                    stubs / "net",
+                    [("10.0.1.0", 24, None), ("10.0.16.0", 20, None), ("10.9.0.0", 16, "10.0.1.1")],
+                    [("fd00:1::", 64, None), ("fd00:3::", 62, None), ("fd00:9::", 48, "fd00:1::1")],
+                )
+            )
+        cases = "".join(
+            f'    {name}) for a in {addresses}; do echo "$a STREAM $2"; echo "$a DGRAM"; done ;;\n'
+            for name, addresses in answers.items()
+        )
+        getent = stubs / "getent"
+        getent.write_text(
+            "#!/bin/sh\n"
+            f'echo "$2" >> {stubs}/getent.log\n'
+            'case "$2" in\n' + cases + "    *) exit 2 ;;\nesac\n"
+        )
+        getent.chmod(0o755)
+        environment = {"PATH": f"{stubs}:/usr/bin:/bin", **env}
+        return subprocess.run(
+            [
+                "/bin/sh",
+                str(GATEWAY / "gateway-entrypoint.sh"),
+                *(args or ("--render", str(self.out / "run"))),
+            ],
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_edge_proxy_is_followed_by_name_as_one_host_prefix(self):
+        result = self.follow({"dokploy-traefik": "10.0.1.19"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rbac = (self.out / "run" / "edge" / "edge-rbac.yaml").read_text()
+        self.assertIn('direct_remote_ip: { address_prefix: "10.0.1.19", prefix_len: 32 }', rbac)
+        self.assertIn('version_info: "10.0.1.19/32"', rbac)
+        self.assertIn("followed: dokploy-traefik", result.stderr)
+        state = (self.out / "run" / "edge-proxy.state").read_text()
+        self.assertIn("status=starting", state)
+        self.assertIn("peer=10.0.1.19/32", state)
+        # Another name, and IPv6: always the host prefix.
+        result = self.follow(
+            {"traefik.edge": "fd00:1::19"}, NEST_GRPC_EDGE_PROXY_NAME="traefik.edge"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rbac = (self.out / "run" / "edge" / "edge-rbac.yaml").read_text()
+        self.assertIn('direct_remote_ip: { address_prefix: "fd00:1::19", prefix_len: 128 }', rbac)
+        # On-link through a prefix that is not a whole octet or nibble.
+        for address in ("10.0.31.5", "fd00:3:0:3::1", "FD00:0001:0:0:0:0:0:19"):
+            with self.subTest(address=address):
+                result = self.follow({"dokploy-traefik": address})
+                self.assertEqual(result.returncode, 0, result.stderr)
+        # An off-link answer beside the on-link one does not make the name ambiguous.
+        result = self.follow({"dokploy-traefik": "203.0.113.5 10.0.1.19"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rbac = (self.out / "run" / "edge" / "edge-rbac.yaml").read_text()
+        self.assertIn('address_prefix: "10.0.1.19", prefix_len: 32', rbac)
+        # No routing table to check against: refused, never assumed on-link.
+        result = self.follow(
+            {"dokploy-traefik": "10.0.1.19"}, NEST_GRPC_PROC_NET=str(self.out / "nothing")
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("not on any network this gateway joins", result.stderr)
+
+    def test_edge_proxy_resolution_fails_closed(self):
+        cases = {
+            "no address": ("", "dokploy-traefik does not resolve"),
+            "two addresses": ("10.0.1.19 10.0.1.54", "resolves to 2 addresses"),
+            "both families": ("10.0.1.19 fd00:1::19", "resolves to 2 addresses"),
+            "unspecified": ("0.0.0.0", "not one host address"),
+            "not an address": ("10.0.1.300", "not one host address"),
+            # Docker's DNS forwards names it does not know to the host's resolvers: an
+            # answer that is not on one of the gateway's own networks is refused.
+            "off-link IPv4": ("10.0.2.19", "not on any network this gateway joins"),
+            "public IPv4": ("203.0.113.5", "not on any network this gateway joins"),
+            "past a /20": ("10.0.32.1", "not on any network this gateway joins"),
+            "behind a router": ("10.9.0.5", "not on any network this gateway joins"),
+            "off-link IPv6": ("fd00:2::19", "not on any network this gateway joins"),
+            "past a /62": ("fd00:3:0:4::1", "not on any network this gateway joins"),
+            "IPv6 behind a router": ("fd00:9::5", "not on any network this gateway joins"),
+            # Off-link answers are dropped before counting: never "ambiguous" (which
+            # would latch a refusal at runtime), only unresolved.
+            "two off-link": ("203.0.113.5 203.0.113.6", "not on any network this gateway joins"),
+        }
+        for label, (addresses, message) in cases.items():
+            with self.subTest(label):
+                shutil.rmtree(self.out / "run", ignore_errors=True)
+                result = self.follow({"dokploy-traefik": addresses})
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertIn("Set NEST_GRPC_EDGE_PROXY", result.stderr)
+                self.assertFalse((self.out / "run" / "envoy.yaml").exists())
+                self.assertFalse((self.out / "run" / "edge" / "edge-rbac.yaml").exists())
+        for env, message in (
+            ({"NEST_GRPC_EDGE_PROXY_NAME": "traefik;rm"}, "NEST_GRPC_EDGE_PROXY_NAME must be"),
+            ({"NEST_GRPC_EDGE_PROXY_REFRESH": "0"}, "NEST_GRPC_EDGE_PROXY_REFRESH must be"),
+            ({"NEST_GRPC_EDGE_PROXY_REFRESH": "301"}, "NEST_GRPC_EDGE_PROXY_REFRESH must be"),
+        ):
+            with self.subTest(env=env):
+                result = self.follow({"dokploy-traefik": "10.0.1.19"}, **env)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+
+    def test_a_pinned_edge_proxy_is_never_resolved(self):
+        """An explicit NEST_GRPC_EDGE_PROXY keeps its exact checks; the name is unused."""
+        result = self.follow({"dokploy-traefik": "10.0.1.19"}, NEST_GRPC_EDGE_PROXY="10.0.1.54/32")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rbac = (self.out / "run" / "edge" / "edge-rbac.yaml").read_text()
+        self.assertIn('address_prefix: "10.0.1.54", prefix_len: 32', rbac)
+        self.assertFalse((self.out / "edge-stubs" / "getent.log").exists())
+        self.assertIn("pinned by NEST_GRPC_EDGE_PROXY", result.stderr)
+        result = self.follow({"dokploy-traefik": "10.0.1.19"}, NEST_GRPC_EDGE_PROXY="10.0.1.0/7")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("no wide or default route", result.stderr)
+
+    def test_health_reports_the_enforced_peer(self):
+        run = self.out / "health"
+        run.mkdir()
+
+        def health(
+            status: str | None, checked: int | None = None, **env
+        ) -> subprocess.CompletedProcess:
+            state = run / "edge-proxy.state"
+            moment = int(time.time()) if checked is None else checked
+            if status is None:
+                state.unlink(missing_ok=True)
+            else:
+                state.write_text(
+                    f"status={status}\npeer=10.0.1.19/32\nchecked={moment}\nreason=why\n"
+                )
+            return subprocess.run(
+                ["/bin/sh", str(GATEWAY / "gateway-entrypoint.sh"), "--health"],
+                env={"PATH": "/usr/bin:/bin", "NEST_GRPC_RUN_DIR": str(run), **env},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        self.assertEqual(health("pinned", checked=0).returncode, 0)
+        self.assertEqual(health("ok").returncode, 0)
+        for status in ("stale", "starting"):
+            refused = health(status)
+            self.assertEqual(refused.returncode, 1, refused.stdout)
+            self.assertIn("Envoy keeps 10.0.1.19/32", refused.stdout)
+        refused = health("refused")
+        self.assertEqual(refused.returncode, 1, refused.stdout)
+        self.assertIn("edge proxy refused: why", refused.stdout)
+        self.assertIn("10.0.1.19/32 until it confirms admitting none", refused.stdout)
+        (run / "edge-proxy.state").write_text(
+            f"status=refused\npeer=none\nchecked={int(time.time())}\nreason=why\n"
+        )
+        refused = subprocess.run(
+            ["/bin/sh", str(GATEWAY / "gateway-entrypoint.sh"), "--health"],
+            env={"PATH": "/usr/bin:/bin", "NEST_GRPC_RUN_DIR": str(run)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(refused.returncode, 1, refused.stdout)
+        self.assertIn("Envoy admits no edge proxy", refused.stdout)
+        # The watcher stopped: an ok older than three intervals (at least 30 s) fails.
+        self.assertEqual(health("ok", checked=int(time.time()) - 25).returncode, 0)
+        self.assertEqual(health("ok", checked=int(time.time()) - 40).returncode, 1)
+        late = health("ok", checked=int(time.time()) - 100, NEST_GRPC_EDGE_PROXY_REFRESH="60")
+        self.assertEqual(late.returncode, 0, late.stdout)
+        self.assertEqual(health(None).returncode, 1)
 
     @unittest.skipUnless(
         os.environ.get("NEST_TEST_ENVOY", "").strip() or shutil.which("envoy"),
@@ -364,6 +622,7 @@ class PublicPilotConfigTests(unittest.TestCase):
             },
             "NEST_EXECUTION_REGISTRY=required": {"NEST_EXECUTION_REGISTRY": "legacy"},
             "NEST_LIMIT_BATCH_SCRIPTS=refuse": {"NEST_LIMIT_BATCH_SCRIPTS": "trusted"},
+            "NEST_ADMISSION_POLICY=bounded": {"NEST_ADMISSION_POLICY": "slurm"},
             "NEST_GRPC_ALLOWED_PEERS (the gateway": {"NEST_GRPC_ALLOWED_PEERS": None},
             "without a default route": {"NEST_GRPC_ALLOWED_PEERS": "0.0.0.0/0"},
             "NEST_GRPC_TRUSTED_PROXIES (the gateway": {"NEST_GRPC_TRUSTED_PROXIES": None},
@@ -381,7 +640,7 @@ class PublicPilotConfigTests(unittest.TestCase):
             with self.subTest(expected):
                 self.assertIn(expected, self.problems(**changes))
         self.assertIn("NEST_EXECUTOR=slurm", self.problems(NEST_EXECUTOR="local"))
-        self.assertEqual(len(PUBLIC_PILOT_REQUIREMENTS), 11)
+        self.assertEqual(len(PUBLIC_PILOT_REQUIREMENTS), 12)
 
     def test_mapped_form_networks_cannot_hide_an_ipv4_range(self):
         """#109 review: `::ffff:0:0/96` is every IPv4 address; it must not slip past
@@ -405,6 +664,24 @@ class PublicPilotConfigTests(unittest.TestCase):
         rpc = load_controller_config({"NEST_GRPC_ALLOWED_PEERS": "fd00::/64,::/1"}).rpc
         self.assertEqual([str(n) for n in rpc.allowed_peers], ["fd00::/64", "::/1"])
 
+    def test_the_pilot_keeps_bounded_admission(self):
+        """#154: Slurm-authoritative admission is for trusted deployments; the pilot's
+        H09 contract keeps the Nest compute quotas until a hosted policy is approved."""
+        self.assertEqual(load_controller_config(self.PILOT).limits.policy, "bounded")
+        config = load_controller_config({**self.PILOT, "NEST_ADMISSION_POLICY": "bounded"})
+        self.assertTrue(config.limits.compute_quotas)
+        problems = self.problems(NEST_ADMISSION_POLICY="slurm")
+        self.assertIn("NEST_PUBLIC_PILOT=true requires NEST_ADMISSION_POLICY=bounded", problems)
+        # The same configuration without the pilot flag is a trusted deployment.
+        trusted = load_controller_config(
+            {**self.PILOT, "NEST_PUBLIC_PILOT": "", "NEST_ADMISSION_POLICY": "slurm"}
+        )
+        self.assertFalse(trusted.public_pilot)
+        self.assertEqual(trusted.limits.policy, "slurm")
+        with self.assertLogs("nest.audit", "INFO") as logs:
+            record_start(trusted, None)
+        self.assertIn('"admission_policy": "slurm"', "\n".join(logs.output))
+
     def test_tls_or_an_explicit_private_plaintext_is_required(self):
         problems = self.problems(NEST_CONTROLLER_ALLOW_PLAINTEXT=None)
         self.assertIn("ALLOW_PLAINTEXT", problems)
@@ -414,6 +691,7 @@ class PublicPilotConfigTests(unittest.TestCase):
         with self.assertLogs("nest.audit", "INFO") as logs:
             record_start(config, None)
         self.assertIn('"public_pilot": true', "\n".join(logs.output))
+        self.assertIn('"admission_policy": "bounded"', "\n".join(logs.output))
 
 
 class AuditClientAddressTests(unittest.TestCase):
@@ -472,6 +750,8 @@ class EdgeProxy:
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.port = self.listener.getsockname()[1]
         self.closed = False
+        self.accepted = 0
+        """Connections relayed so far: each is one new TCP connection to the gateway."""
         threading.Thread(target=self._accept, daemon=True).start()
 
     def _accept(self):
@@ -480,6 +760,7 @@ class EdgeProxy:
                 downstream, address = self.listener.accept()
             except OSError:
                 return
+            self.accepted += 1
             threading.Thread(target=self._relay, args=(downstream, address), daemon=True).start()
 
     def _relay(self, downstream: socket.socket, address):
@@ -515,6 +796,16 @@ class EdgeProxy:
 
 VERIFIER = ROOT / "scripts" / "verify-public-grpc.py"
 MONITOR = ROOT / "scripts" / "nest-monitor.py"
+DOCTOR = ROOT / "scripts" / "nest-deploy-doctor.py"
+
+
+def _load_doctor():
+    spec = importlib.util.spec_from_file_location("nest_deploy_doctor_gateway", DOCTOR)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # dataclasses look their module up
+    spec.loader.exec_module(module)
+    return module
 
 
 def _load_verifier():
@@ -683,18 +974,16 @@ class EnvoyGatewayTests(_Base):
         self.server = server
 
         self.edge_address = _edge_bind_address()
-        listen, admin = _free_port(), _free_port()
         result = render(
             work / "run",
             NEST_GRPC_PUBLIC_HOST="localhost",
             NEST_GRPC_EDGE_PROXY=f"{self.edge_address}/32",
             NEST_GRPC_UPSTREAM=f"127.0.0.1:{controller_port}",
-            NEST_GRPC_LISTEN_PORT=str(listen),
-            NEST_GRPC_ADMIN_PORT=str(admin),
+            NEST_GRPC_LISTEN_PORT="0",
+            NEST_GRPC_ADMIN_PORT="0",
             NEST_GRPC_CERT_DIR=str(certs),
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.listen = listen
         self.log = work / "envoy.log"
         handle = self.enterContext(open(self.log, "w"))
         envoy = subprocess.Popen(
@@ -705,14 +994,16 @@ class EnvoyGatewayTests(_Base):
                 "--use-dynamic-base-id",
                 "--log-level",
                 "warning",
+                "--admin-address-path",
+                str(work / "run" / "admin.address"),
             ],
             stdout=handle,
             stderr=subprocess.STDOUT,
         )
         self.addCleanup(envoy.wait, 30)
         self.addCleanup(envoy.terminate)
-        self.wait_ready(admin, envoy)
-        self.edge = EdgeProxy(listen, self.edge_address)
+        _, self.listen = envoy_ports(self, envoy, work / "run" / "admin.address", self.log, "Envoy")
+        self.edge = EdgeProxy(self.listen, self.edge_address)
         self.addCleanup(self.edge.close)
 
         # The SDK's hosted profile, pointed at the edge: install, sign in, run.
@@ -726,20 +1017,6 @@ class EnvoyGatewayTests(_Base):
         )
         self.enterContext(mock.patch.object(nest_config, "HOSTED_PROFILE", profile))
         self.store_session(self.member, self.token_member)
-
-    def wait_ready(self, admin: int, envoy: subprocess.Popen):
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            if envoy.poll() is not None:
-                self.fail(f"Envoy exited: {self.log.read_text()[-4000:]}")
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{admin}/ready", timeout=2) as answer:
-                    if answer.read().strip() == b"LIVE":
-                        return
-            except OSError:
-                pass
-            time.sleep(0.2)
-        self.fail(f"Envoy did not become ready: {self.log.read_text()[-4000:]}")
 
     def access_log(self, *expected: str) -> str:
         """Envoy's log once it holds every expected line. Envoy writes access-log
@@ -831,6 +1108,30 @@ class EnvoyGatewayTests(_Base):
             e for e in self.audit.events(event="execution.admit") if e.outcome == "succeeded"
         ]
         self.assertEqual(admit.details.get("client_address"), CLIENT)
+
+    def test_the_distributed_rpcs_are_routed_to_the_controller(self):
+        """Not 404/UNIMPLEMENTED at the gateway: the Controller itself answers them."""
+        stub = self.gateway_stub()
+        request = execution_pb2.ExecuteRequest(payload=b"x", nodes=2)
+        for name, call in (
+            ("ExecuteDistributed", stub.ExecuteDistributed),
+            ("SubmitDistributed", stub.SubmitDistributed),
+        ):
+            with self.subTest(name), self.assertRaises(grpc.RpcError) as caught:
+                call(request, timeout=30)
+            error = cast(grpc.Call, caught.exception)
+            self.assertEqual(error.code(), grpc.StatusCode.UNAUTHENTICATED)
+            self.assertIn("nest login", error.details() or "")
+        # The capability check needs a session through the gateway too.
+        with self.assertRaises(grpc.RpcError) as caught:
+            stub.GetCapabilities(execution_pb2.CapabilitiesRequest(), timeout=30)
+        self.assertEqual(cast(grpc.Call, caught.exception).code(), grpc.StatusCode.UNAUTHENTICATED)
+        self.access_log(
+            "/nest.ExecutionService/ExecuteDistributed",
+            "/nest.ExecutionService/SubmitDistributed",
+            "/nest.ExecutionService/GetCapabilities",
+        )
+        self.assertEqual(self.sbatch_calls(), [])
 
     def test_unauthenticated_and_unknown_paths_are_refused_before_anything_runs(self):
         with self.assertRaises(grpc.RpcError) as caught:
@@ -992,3 +1293,429 @@ class EnvoyGatewayTests(_Base):
         flags = counters.get("flags", {})
         self.assertGreaterEqual(flags.get("UF", 0) + flags.get("UH", 0), 1, detail)
         self.assertNotIn("other", flags, detail)
+
+
+def fake_routes(
+    directory: Path,
+    ipv4: list[tuple[str, int, str | None]],
+    ipv6: list[tuple[str, int, str | None]] | None = None,
+) -> Path:
+    """A stand-in for /proc/net (NEST_GRPC_PROC_NET) with `route` and `ipv6_route` in
+    the kernel's formats: (network, prefix length, gateway or None for on-link). A
+    default route through a router is always added, which must never count."""
+    directory.mkdir(parents=True, exist_ok=True)
+
+    def le(address: str) -> str:
+        return ipaddress.IPv4Address(address).packed[::-1].hex().upper()
+
+    lines = ["Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT"]
+    for network, length, gateway in [*ipv4, ("0.0.0.0", 0, "10.0.1.1")]:
+        mask = str(ipaddress.IPv4Network(f"0.0.0.0/{length}").netmask)
+        lines.append(
+            f"eth0\t{le(network)}\t{le(gateway or '0.0.0.0')}\t0001\t0\t0\t0\t{le(mask)}\t0\t0\t0"
+        )
+    (directory / "route").write_text("\n".join(lines) + "\n")
+    zero = "0" * 32
+    rows = []
+    for network, length, gateway in [*(ipv6 or []), ("::", 0, "fd00:1::1"), ("fe80::", 64, None)]:
+        hop = ipaddress.IPv6Address(gateway).packed.hex() if gateway else zero
+        rows.append(
+            f"{ipaddress.IPv6Address(network).packed.hex()} {length:02x} {zero} 00 {hop} "
+            "00000100 00000001 00000000 00000001     eth0"
+        )
+    (directory / "ipv6_route").write_text("\n".join(rows) + "\n")
+    return directory
+
+
+def _loopback_aliases(*addresses: str) -> bool:
+    """Whether every address can be bound (Linux routes all of 127.0.0.0/8 to lo)."""
+    for address in addresses:
+        try:
+            with socket.socket() as sock:
+                sock.bind((address, 0))
+        except OSError:
+            return False
+    return True
+
+
+@unittest.skipUnless(
+    ENVOY or ENVOY_REQUIRED, "set NEST_TEST_ENVOY to an Envoy binary to run the gateway tests"
+)
+@unittest.skipUnless(
+    (GATEWAY / "gateway-entrypoint.sh").is_file(),
+    "requires the repository's deploy/public-grpc files (absent in the Controller image)",
+)
+class EdgeProxyFollowTests(unittest.TestCase):
+    """
+    The gateway follows its edge proxy by name (NEST_GRPC_EDGE_PROXY unset), as after
+    Dokploy recreated Traefik on 2026-12-06 and its address moved: the real entrypoint,
+    its watcher and the production template in front of the real Envoy, with the
+    name's answer (a stub getent) changed while it runs. Three stand-in edge proxies
+    connect from three loopback addresses.
+    """
+
+    OLD, NEW, OTHER = "127.0.0.2", "127.0.0.3", "127.0.0.4"
+    NAME = "nest-edge-fixture"
+
+    def setUp(self):
+        if not ENVOY:
+            self.fail("NEST_TEST_ENVOY_REQUIRED=1 but no Envoy binary was found")
+        if not _loopback_aliases(self.OLD, self.NEW, self.OTHER):
+            self.skipTest("needs 127.0.0.2-4 on the loopback interface (Linux)")
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.work = work
+        certs = work / "certs"
+        certs.mkdir()
+        self.ca = CertificateAuthority()
+        chain, key = self.ca.issue("localhost")
+        (certs / "fullchain.pem").write_bytes(chain)
+        (certs / "privkey.pem").write_bytes(key)
+
+        stubs = work / "stubs"
+        stubs.mkdir()
+        self.answer = work / "answer"
+        self.answer.write_text(self.OLD)
+        getent = stubs / "getent"
+        getent.write_text(
+            "#!/bin/sh\n"
+            f'[ "$2" = {self.NAME} ] || exit 2\n'
+            f'for a in $(cat {self.answer}); do echo "$a STREAM $2"; echo "$a DGRAM"; done\n'
+        )
+        getent.chmod(0o755)
+        wrapper = stubs / "envoy"
+        wrapper.write_text(f'#!/bin/sh\nexec {ENVOY} "$@" --use-dynamic-base-id\n')
+        wrapper.chmod(0o755)
+
+        self.run_dir = work / "run"
+        self.env = {
+            "PATH": f"{stubs}:/usr/bin:/bin",
+            "NEST_GRPC_PUBLIC_HOST": "localhost",
+            "NEST_GRPC_EDGE_PROXY_NAME": self.NAME,
+            "NEST_GRPC_EDGE_PROXY_REFRESH": "1",
+            "NEST_GRPC_UPSTREAM": f"127.0.0.1:{_free_port()}",
+            # Envoy binds both itself (envoy_ports reads them back), so no other
+            # test can take either first.
+            "NEST_GRPC_LISTEN_PORT": "0",
+            "NEST_GRPC_ADMIN_PORT": "0",
+            "NEST_GRPC_CERT_DIR": str(certs),
+            "NEST_GRPC_RUN_DIR": str(self.run_dir),
+            "NEST_ENVOY_BINARY": str(wrapper),
+            # The stand-ins' "edge network" is 127.0.0.0/8.
+            "NEST_GRPC_PROC_NET": str(fake_routes(work / "net", [("127.0.0.0", 8, None)])),
+        }
+        self.log = work / "gateway.log"
+        handle = self.enterContext(open(self.log, "w"))
+        gateway = subprocess.Popen(
+            ["/bin/sh", str(GATEWAY / "gateway-entrypoint.sh")],
+            env=self.env,
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+        )
+        self.gateway = gateway
+        self.stubs = stubs
+        self.addCleanup(gateway.wait, 30)
+        self.addCleanup(gateway.terminate)
+        self.admin, self.listen = envoy_ports(
+            self, gateway, self.run_dir / "admin.address", self.log, "the gateway"
+        )
+        self.wait_state("ok", f"{self.OLD}/32")
+        self.edges = {}
+        for address in (self.OLD, self.NEW, self.OTHER):
+            self.edges[address] = EdgeProxy(self.listen, address)
+            self.addCleanup(self.edges[address].close)
+
+    def state(self) -> dict[str, str]:
+        path = self.run_dir / "edge-proxy.state"
+        lines = path.read_text().splitlines() if path.exists() else []
+        return dict(line.split("=", 1) for line in lines if "=" in line)
+
+    def wait_state(self, status: str, peer: str, reason: str = "") -> dict[str, str]:
+        deadline = time.monotonic() + 30
+        while True:
+            state = self.state()
+            if (
+                state.get("status") == status
+                and state.get("peer") == peer
+                and reason in state.get("reason", "")
+            ):
+                return state
+            if time.monotonic() > deadline:
+                self.fail(f"state {state}, not {status} {peer}: {self.log.read_text()[-4000:]}")
+            time.sleep(0.2)
+
+    def stats(self) -> dict[str, str]:
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.admin}/stats", timeout=5) as r:
+            lines = r.read().decode().splitlines()
+        return dict(line.split(": ", 1) for line in lines if ": " in line)
+
+    def health(self) -> int:
+        return subprocess.run(
+            ["/bin/sh", str(GATEWAY / "gateway-entrypoint.sh"), "--health"],
+            env=self.env,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        ).returncode
+
+    def channel(self, address: str) -> grpc.Channel:
+        """A channel with its own connection (no subchannel shared with another channel)."""
+        channel = grpc.secure_channel(
+            f"localhost:{self.edges[address].port}",
+            grpc.ssl_channel_credentials(self.ca.pem),
+            options=[("grpc.use_local_subchannel_pool", 1), ("grpc.enable_retries", 0)],
+        )
+        self.addCleanup(channel.close)
+        return channel
+
+    def call(self, channel: grpc.Channel) -> grpc.StatusCode:
+        """A path the gateway answers itself (404, so UNIMPLEMENTED) once the connection
+        is admitted; a refused connection is UNAVAILABLE. No upstream is involved."""
+        try:
+            channel.unary_unary("/grpc.health.v1.Health/Check")(b"", timeout=10)
+        except grpc.RpcError as exc:
+            return cast(grpc.Call, exc).code()
+        return grpc.StatusCode.OK
+
+    def admitted(self, address: str) -> bool:
+        return self.call(self.channel(address)) == grpc.StatusCode.UNIMPLEMENTED
+
+    def test_a_moved_edge_proxy_is_followed_without_dropping_connections(self):
+        self.assertTrue(self.admitted(self.OLD))
+        self.assertFalse(self.admitted(self.NEW))
+        self.assertEqual(self.health(), 0)
+        # One long-lived connection from the old address, open across the move.
+        open_channel = self.channel(self.OLD)
+        self.assertEqual(self.call(open_channel), grpc.StatusCode.UNIMPLEMENTED)
+        connections = self.edges[self.OLD].accepted
+        before = self.stats()
+
+        self.answer.write_text(self.NEW)
+        self.wait_state("ok", f"{self.NEW}/32")
+        rbac = (self.run_dir / "edge" / "edge-rbac.yaml").read_text()
+        self.assertIn(f'address_prefix: "{self.NEW}", prefix_len: 32', rbac)
+        self.assertNotIn(self.OLD, rbac)
+        after = self.stats()
+        prefix = "extension_config_discovery.network_filter.edge_rbac."
+        self.assertEqual(after[prefix + "version_text"], f'"{self.NEW}/32"')
+        self.assertGreater(
+            int(after[prefix + "update_success"]), int(before[prefix + "update_success"])
+        )
+        # The new peer is admitted and the old one refused, for new connections.
+        self.assertTrue(self.admitted(self.NEW))
+        denied = int(self.stats().get("edge_only.rbac.denied", "0"))
+        self.assertFalse(self.admitted(self.OLD))
+        self.assertGreater(int(self.stats()["edge_only.rbac.denied"]), denied)
+        # The connection opened before the move still carries calls, on the same TCP
+        # connection, and the listener was neither replaced, updated nor drained.
+        self.assertEqual(self.call(open_channel), grpc.StatusCode.UNIMPLEMENTED)
+        self.assertEqual(self.edges[self.OLD].accepted, connections + 1)  # +1: the refused one
+        final = self.stats()
+        for name in (
+            "listener_manager.listener_modified",
+            "listener_manager.listener_in_place_updated",
+            "listener_manager.listener_removed",
+            "listener_manager.total_filter_chains_draining",
+            "listener_manager.total_listeners_draining",
+        ):
+            self.assertEqual(final[name], before[name], name)
+        self.assertEqual(final["listener_manager.total_listeners_active"], "1")
+        # An ordinary move never touches the per-request gate.
+        self.assertEqual(
+            final["extension_config_discovery.http_filter.edge_gate.version_text"], '"pass"'
+        )
+        self.assertEqual(self.health(), 0)
+        log = self.log.read_text()
+        self.assertIn(f"moved from {self.OLD}/32 to {self.NEW}/32", log)
+        self.assertIn(f"Envoy enforces the new RBAC peer {self.NEW}/32", log)
+
+    def test_an_unresolvable_name_keeps_the_last_good_peer(self):
+        for answer, reason in (
+            ("", "does not resolve"),
+            # Off the gateway's networks (an upstream resolver's answer).
+            ("10.99.0.1", "not on any network this gateway joins"),
+        ):
+            with self.subTest(answer=answer):
+                self.answer.write_text(answer)
+                self.wait_state("stale", f"{self.OLD}/32", reason)
+                self.assertNotEqual(self.health(), 0)
+                # Never open: the last good peer only.
+                self.assertTrue(self.admitted(self.OLD))
+                self.assertFalse(self.admitted(self.OTHER))
+                self.assertFalse(self.admitted(self.NEW))
+                rbac = (self.run_dir / "edge" / "edge-rbac.yaml").read_text()
+                self.assertEqual(rbac.count("direct_remote_ip"), 1)
+                self.assertIn(f'address_prefix: "{self.OLD}", prefix_len: 32', rbac)
+        self.answer.write_text(self.OLD)
+        self.wait_state("ok", f"{self.OLD}/32")
+        self.assertEqual(self.health(), 0)
+        log = self.log.read_text()
+        self.assertIn(f"cannot re-resolve the edge proxy: {self.NAME} does not resolve", log)
+        self.assertIn(f"Envoy keeps {self.OLD}/32", log)
+        self.assertIn(f"{self.NAME} resolves to {self.OLD}/32 again", log)
+
+    def assert_admits_no_one(self, reason: str) -> None:
+        state = self.wait_state("refused", "none", reason)
+        self.assertIn(
+            "remove the other holder of the name, then recreate the gateway", state["reason"]
+        )
+        self.assertNotEqual(self.health(), 0)
+        for address in (self.OLD, self.NEW, self.OTHER):
+            self.assertFalse(self.admitted(address), address)
+        rbac = (self.run_dir / "edge" / "edge-rbac.yaml").read_text()
+        self.assertIn('version_info: "none"', rbac)
+        self.assertNotIn("direct_remote_ip", rbac)
+        stats = self.stats()
+        self.assertEqual(
+            stats["extension_config_discovery.network_filter.edge_rbac.version_text"], '"none"'
+        )
+        self.assertEqual(
+            stats["extension_config_discovery.http_filter.edge_gate.version_text"], '"refused"'
+        )
+        gate = (self.run_dir / "gate" / "edge-gate.yaml").read_text()
+        self.assertIn("rules: { action: ALLOW, policies: {} }", gate)
+
+    def assert_same_channel_refused(self, channel: grpc.Channel, address: str, opened: int):
+        """A harmless call on a channel admitted before the refusal is refused now (gRPC
+        PERMISSION_DENIED from the gate), on the same TCP connection: no reconnect."""
+        self.assertEqual(self.call(channel), grpc.StatusCode.PERMISSION_DENIED)
+        self.assertEqual(self.edges[address].accepted, opened)
+
+    def test_a_squatter_that_held_the_name_while_traefik_was_away_is_not_kept(self):
+        """Review of #182: Traefik (OLD) is recreated; while it is away another container
+        (OTHER) is the name's only holder and is followed; when the new Traefik (NEW)
+        comes up beside it the name is ambiguous, and nobody is admitted, the squatter
+        included, from then on, whatever the name resolves to."""
+        self.answer.write_text("")
+        self.wait_state("stale", f"{self.OLD}/32", "does not resolve")
+        self.answer.write_text(self.OTHER)
+        self.wait_state("ok", f"{self.OTHER}/32")
+        # The squatter opens a channel while it is the followed peer.
+        squatter = self.channel(self.OTHER)
+        self.assertEqual(self.call(squatter), grpc.StatusCode.UNIMPLEMENTED)
+        opened = self.edges[self.OTHER].accepted
+        self.answer.write_text(f"{self.NEW} {self.OTHER}")
+        self.assert_admits_no_one("resolves to 2 addresses")
+        # Its open channel carries no further call (review of #182).
+        self.assert_same_channel_refused(squatter, self.OTHER, opened + 1)  # +1: the refused probe
+        for answer in (self.OTHER, self.NEW):  # following stays stopped
+            self.answer.write_text(answer)
+            time.sleep(3)
+            self.assert_admits_no_one("resolves to 2 addresses")
+        log = self.log.read_text()
+        self.assertIn(
+            f"switching Envoy from {self.OTHER}/32 to admit no edge proxy, and no longer "
+            f"following {self.NAME} until the gateway is recreated",
+            log,
+        )
+        self.assertIn(
+            f"Envoy admits no edge proxy: new connections from {self.OTHER}/32 are refused, "
+            "and connections already open carry no new request",
+            log,
+        )
+
+    def assert_envoy_stopped(self, channel: grpc.Channel) -> None:
+        """The refusal could not be verified, so the watcher stopped Envoy: the gateway
+        process ends, the channel admitted before carries no call, and the state says
+        why without claiming that Envoy admits no one."""
+        try:
+            self.gateway.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            self.fail(f"Envoy was not stopped: {self.log.read_text()[-4000:]}")
+        self.assertNotEqual(self.call(channel), grpc.StatusCode.UNIMPLEMENTED)
+        state = self.state()
+        self.assertEqual(state.get("status"), "refused", state)
+        self.assertEqual(state.get("peer"), f"{self.OLD}/32", state)
+        self.assertIn("Envoy did not confirm the refusal and was stopped", state.get("reason", ""))
+        self.assertIn(f"could not confirm that Envoy refuses {self.OLD}/32", self.log.read_text())
+
+    def test_a_refusal_that_cannot_be_written_stops_envoy(self):
+        """Review of #182: publishing the refusal fails (the gate's directory is gone and
+        a file is in its place, which even root cannot rename into)."""
+        admitted = self.channel(self.OLD)
+        self.assertEqual(self.call(admitted), grpc.StatusCode.UNIMPLEMENTED)
+        gate_dir = self.run_dir / "gate"
+        shutil.rmtree(gate_dir)
+        gate_dir.write_text("not a directory\n")
+        self.answer.write_text(f"{self.OLD} {self.OTHER}")
+        self.assert_envoy_stopped(admitted)
+
+    def test_a_refusal_envoy_does_not_acknowledge_stops_envoy(self):
+        """Review of #182: the files are written but Envoy's acknowledgement cannot be
+        read (the watcher's admin requests fail), so the refusal is unverified."""
+        admitted = self.channel(self.OLD)
+        self.assertEqual(self.call(admitted), grpc.StatusCode.UNIMPLEMENTED)
+        failing = self.stubs / "bash"  # admin_get runs bash from PATH; the stubs come first
+        failing.write_text("#!/bin/sh\nexit 1\n")
+        failing.chmod(0o755)
+        self.answer.write_text(f"{self.OLD} {self.OTHER}")
+        self.assert_envoy_stopped(admitted)
+
+    def test_a_stalled_admin_port_cannot_hold_up_the_refusal(self):
+        """Review of #182: the admin endpoint accepts the watcher's connection and then
+        never answers nor closes. Each admin request and the whole wait are bounded, so
+        the unverified refusal still stops Envoy, within the documented ~36 s."""
+        stall = socket.socket()
+        stall.bind(("127.0.0.1", 0))
+        stall.listen(64)
+        held: list[socket.socket] = []
+        self.addCleanup(lambda: [s.close() for s in [*held, stall]])
+
+        def accept() -> None:
+            while True:
+                try:
+                    held.append(stall.accept()[0])  # read nothing, answer nothing
+                except OSError:
+                    return
+
+        threading.Thread(target=accept, daemon=True).start()
+        admitted = self.channel(self.OLD)
+        self.assertEqual(self.call(admitted), grpc.StatusCode.UNIMPLEMENTED)
+        # The watcher's admin requests (bash -c SCRIPT admin PORT PATH) go to the stall.
+        port = stall.getsockname()[1]
+        redirect = self.stubs / "bash"
+        redirect.write_text(f'#!/bin/sh\nexec /bin/bash "$1" "$2" "$3" {port} "$5"\n')
+        redirect.chmod(0o755)
+        started = time.monotonic()
+        self.answer.write_text(f"{self.OLD} {self.OTHER}")
+        self.assert_envoy_stopped(admitted)
+        self.assertLess(time.monotonic() - started, 45)
+        self.assertTrue(held, "the watcher never connected to the stalled admin port")
+
+    def test_a_second_claimant_beside_traefik_is_never_followed(self):
+        """A second holder appears while Traefik runs (the name is ambiguous), then
+        Traefik is recreated and the claimant is the only holder: it is never adopted."""
+        admitted = self.channel(self.OLD)
+        self.assertEqual(self.call(admitted), grpc.StatusCode.UNIMPLEMENTED)
+        opened = self.edges[self.OLD].accepted
+        self.answer.write_text(f"{self.OLD} {self.OTHER}")
+        self.assert_admits_no_one("resolves to 2 addresses")
+        self.assert_same_channel_refused(admitted, self.OLD, opened + 1)  # +1: the refused probe
+        self.answer.write_text(self.OTHER)
+        time.sleep(3)
+        self.assert_admits_no_one("resolves to 2 addresses")
+        self.assertNotIn(f"to {self.OTHER}/32", self.log.read_text())
+
+    @unittest.skipUnless(DOCTOR.is_file(), "requires the repository's scripts/")
+    def test_the_doctor_reads_the_peer_envoy_enforces(self):
+        """`nest-deploy-doctor.py gateway-runtime` reads the RBAC peer in effect through
+        the same admin request it sends into the gateway, here run locally."""
+        doctor = _load_doctor()
+
+        def here(argv):
+            argv = list(argv)
+            assert argv[:3] == ["docker", "exec", "gateway"], argv
+            done = subprocess.run(argv[3:], capture_output=True, text=True, timeout=30, check=False)
+            return doctor.Result(done.returncode, done.stdout, done.stderr)
+
+        docker = doctor.Docker(run=here)
+        peers = doctor.enforced_edge_peers(docker, "gateway", str(self.admin))
+        self.assertEqual(peers, [f"{self.OLD}/32"])
+        self.answer.write_text(self.NEW)
+        self.wait_state("ok", f"{self.NEW}/32")
+        self.assertEqual(
+            doctor.enforced_edge_peers(docker, "gateway", str(self.admin)), [f"{self.NEW}/32"]
+        )
+        # Admitting no one is read as no peer (an empty list), not as unreadable.
+        self.answer.write_text(f"{self.NEW} {self.OTHER}")
+        self.wait_state("refused", "none", "resolves to 2 addresses")
+        self.assertEqual(doctor.enforced_edge_peers(docker, "gateway", str(self.admin)), [])

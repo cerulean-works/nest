@@ -13,18 +13,97 @@ are set, bounded and guarded as described in
 
 | RPC | Request fields | Response fields |
 | --- | --- | --- |
-| `Execute` | `payload` (bytes), `gpu` and `cpu` (int32), optional `environment` | `result` (bytes) |
+| `Execute` | `payload` (bytes), `gpu`, `cpu` and `nodes` (int32, must be `0`), optional `environment` | `result` (bytes) |
+| `SubmitExecution` | As `Execute`, with `x-nest-idempotency-key` metadata | `ExecutionStatus`: `execution_id`, `state`, `acknowledgement`, `attempt`, `slurm_job_id`, `slurm_state`, `platform`, `error_kind`, `error_message`, `cancel_requested`, `evidence`, `terminal`, `created_at`, `updated_at` |
+| `GetExecution` | `ExecutionRef`: `execution_id`, or `idempotency_key` in the `x-nest-project-id` Project | `ExecutionStatus` |
+| `GetExecutionResult` | `ExecutionRef` | `result` (bytes) |
+| `CancelExecution` | `ExecutionRef` | `outcome`, `signalled` (bool), `execution` (`ExecutionStatus`) |
+| `ExecuteDistributed` | As `Execute`, with `nodes` of at least 1 | `result` (bytes) |
+| `SubmitDistributed` | As `SubmitExecution`, with `nodes` of at least 1 | `ExecutionStatus` |
+| `GetCapabilities` | Empty | `features` (repeated string): the request features honored, `distributed`, `memory`, `source` and `walltime` |
 | `GetJobStatus` | `job_id` (int64) | `state` (string) |
 | `SubmitJob` | `workdir`, `script`, `account`, `partition`, `time` (strings), `gpu` and `cpu` (int32), `script_args` (repeated string) | `job_id` (int64) |
 | `CancelJob` | `job_id` (int64) | Empty response |
 | `ListEligibleProjects` | Empty | `projects` (repeated `id`, `name`, `role`), `projects_required` (bool) |
+| `GetExecution` | `execution_id` or `idempotency_key` | `ExecutionStatus`, including `exit_code_known`, `exit_code`, `exit_signal` (fields 15 to 17) and `outcome` (18) |
+| `GetExecutionLog` | `execution_id`, optional `offset` (int64), `limit` (int64, 0 for 64 KiB, at most 1 MiB) | `exists`, `data` (bytes), `offset`, `next_offset`, `size`, `slurm_job_id`, `state`, `terminal` |
+| `ListExecutions` | `states` (repeated string), `limit` (int32, 0 for 50, at most 200), `created_after` and `created_before` (RFC 3339 strings), `page_token`, in the `x-nest-project-id` Project | `executions` (repeated `ExecutionSummary`: `status` (`ExecutionStatus`), `stage`, `owner_kind`, `owner_user_id`, `owner_name`, `kind`, `gpu`, `nodes`), `next_page_token` |
 
 `environment` contains `pyproject_toml` and `uv_lock` bytes. When supplied, both
 must be nonempty. `gpu` and `cpu` must not be negative; `0` omits the Slurm flag.
+`nodes` (field 5) must not be negative; `0`, the value an older client sends, is a
+single-process call, and a positive count is a distributed call (see
+[Run distributed functions on several nodes](../multinode)). A distributed call
+goes only through `ExecuteDistributed` or `SubmitDistributed`, which are
+authorized (`run.submit`), admitted, shape-checked and audited exactly as
+`Execute` and `SubmitExecution` and need `nodes` of at least 1
+(`INVALID_ARGUMENT` otherwise). `Execute` and `SubmitExecution` refuse `nodes`
+above 0 with `FAILED_PRECONDITION` (`distributed_rpc_required`) before anything
+is authorized or recorded. They are separate RPCs so that a Controller that
+predates distributed calls answers `UNIMPLEMENTED`, which the SDK reports as
+`DistributedUnsupportedError`, instead of dropping the unknown field and running
+the call as one process.
+
+`GetCapabilities` lists the request features this Controller honors: fields an
+older Controller would drop without an error (`distributed` for `nodes`,
+`walltime` for `time`, `memory` for `memory`, `source` for a source archive). The SDK asks it once per connection, only before a call
+that sets one of them, and raises `UnsupportedFeatureError` before submitting
+when the feature is missing or the RPC is `UNIMPLEMENTED`. It needs a session
+with session authentication, like every execution RPC, and counts against the
+caller's rate limit, but reveals nothing about a Project or Platform. A new
+optional request field adds its own feature name.
 `SubmitJob` passes each `script_args` element to the script, after its path,
 verbatim as one argument, so an element is never an `sbatch` option. Slurm job
 operations require a configured backend, even when `Execute` uses local mode.
 Cancellation requests do not wait for a job to stop.
+
+`GetExecution` reports the worker job's exit code only once the execution is
+final, from a `sacct` query made when asked (`exit_code_known` false otherwise,
+with `exit_code` and `exit_signal` 0), and `outcome` (`returned` or `raised`) from
+the recorded outcome. `GetExecutionLog` returns at most `limit` bytes of the latest
+attempt's worker job output file (`<NEST_SLURM_WORKDIR>/worker-<job ID>.out`, a
+path the Controller derives from the recorded job ID): the last `limit` bytes
+without `offset`, otherwise from `offset`; pass `next_offset` back to follow a live
+log. `exists` is false when there is no job or file yet, and a symbolic link or
+non-regular file is never read. `GetExecutionResult` and `GetExecutionLog` need
+`run.read` in the execution's Project and, since an execution's result and log are
+sensitive artifacts, `artifact.read_sensitive`: an Owner or Admin reads every
+execution's, a member only their own, and a viewer none (`PERMISSION_DENIED`); a CLI
+session needs `jobs:run`. A service principal reads those of the executions it
+submitted. Each allowed log read is recorded in the audit log
+(`run.read`, `read: logs`) before the file is read. A batch job is refused with
+`FAILED_PRECONDITION` (`execution_no_log`), an attempt this Controller may not read
+with `user_session_required` or `other_platform`, and an out-of-range `limit` or a
+negative `offset` with `INVALID_ARGUMENT`. See
+[Exit codes and logs](../detached-executions#exit-codes-and-logs).
+
+`ListExecutions` lists a Project's executions whose latest attempt is on this
+Controller's Platform, newest first, for dashboards and scripts. It reads the
+registry only: each `status` has `evidence` `recorded` and no exit code, and nothing
+is asked of Slurm. A live job therefore shows the state last recorded, by a
+`GetExecution` or by the settle sweep, which reaches an attempt only once it has been
+unchanged for longer than a blocking call waits (about 13 minutes by default); call
+`GetExecution` on a live row for its current state. A `PREPARING`
+execution also has a `stage`: `preparing` (nothing sent to Slurm yet),
+`environment_build` (its environment build job was submitted), `staging` (the
+environment is ready; the call is staged and the worker submitted) or, for a batch
+job, `submitting`. A User needs `run.read` in the Project, the same check as
+`GetExecution` for each row, so any member, a viewer included, sees every member's
+executions. The owner fields are filled only for a session that may also list the
+members (a CLI session with `projects:read`, which `nest login` asks for by default):
+`owner_kind` is `user` or `service`, and `owner_user_id` and `owner_name` name a User
+owner only while they are still a member of the Project and not deleted. A service
+principal sees only its own executions. The answer is the newest `limit` rows that
+match, ordered by `created_at` and then `execution_id`, with `next_page_token` set
+when more matched: pass it back as `page_token`, with the same filters, for the next
+rows, none skipped or repeated when several share a creation time. `created_after`
+also bounds how much history is read, so a dashboard should pass it: a listing whose
+query runs past 10 seconds is `DEADLINE_EXCEEDED`. An execution whose admission
+was refused, and so has no attempt, is not listed. An unknown state, a `limit`
+outside 0 to 200, a `created_after` or `created_before` that is not RFC 3339 with a
+UTC offset, or a `page_token` this call did not return is
+`INVALID_ARGUMENT`.
+See [List executions](../detached-executions#list-executions).
 
 `ListEligibleProjects` answers which of the caller's Projects this Controller would
 accept a submission from now (role, Provider approval and the served Platform's
@@ -37,7 +116,7 @@ again. Without session authentication it answers `projects_required: false`.
 | Key | Value |
 | --- | --- |
 | `authorization` | `Bearer <access token>` of a Nest CLI session. Required with `NEST_CONTROLLER_AUTH=session`. |
-| `x-nest-project-id` | The Project a submission (`Execute`, `SubmitJob`) runs in. Required with session authentication. The SDK sends `NEST_PROJECT_ID`, or the Project it [selected](../project-selection). |
+| `x-nest-project-id` | The Project a submission (`Execute`, `ExecuteDistributed`, `SubmitExecution`, `SubmitDistributed`, `SubmitJob`) runs in, or `ListExecutions` lists. Required with session authentication. The SDK sends `NEST_PROJECT_ID`, or the Project it [selected](../project-selection). |
 | `x-forwarded-for` | Read only from a peer in `NEST_GRPC_TRUSTED_PROXIES` (the public gateway), for rate limits, logs and the `client_address` of audit records. |
 | `x-nest-request-id` | Optional 32-character hex correlation ID, used in logs and audit records. |
 | `x-nest-platform` | Optional HPC Platform slug or ID for a registry-backed submission. It must be eligible for the Project; it is refused, never replaced. |
@@ -72,6 +151,7 @@ parsing messages:
 | `limit_environment_builds` | `RESOURCE_EXHAUSTED` |
 | `client_gone` | `CANCELLED` |
 | `result_too_large` | `RESOURCE_EXHAUSTED` |
+| `distributed_rpc_required` | `FAILED_PRECONDITION` (`nodes` sent through `Execute` or `SubmitExecution`) |
 
 Admission limits ([Admission limits](../admission-limits)) answer
 `RESOURCE_EXHAUSTED` or `FAILED_PRECONDITION` with the limit's reason in the

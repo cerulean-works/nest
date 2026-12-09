@@ -1,5 +1,8 @@
+import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -7,9 +10,10 @@ from typing import TYPE_CHECKING, Any, cast
 import cloudpickle
 import grpc
 
+from . import source as nest_source
 from ._logging import current_request_id, get_logger, operation, request_context
 from .config import (
-    DEFAULT_CONTROLLER_ADDRESS,
+    DEFAULT_GRPC_MAX_MESSAGE_BYTES,
     HOSTED_GRPC_ADDRESS,
     ClientConfig,
     load_client_config,
@@ -17,6 +21,7 @@ from .config import (
 from .errors import (
     AUTHORIZATION_METADATA,
     ERROR_KIND_METADATA,
+    EXECUTION_ID_METADATA,
     INFRASTRUCTURE_ERRORS,
     JOB_ID_METADATA,
     PENDING_REASON_METADATA,
@@ -26,14 +31,75 @@ from .errors import (
     RemoteAccessDeniedError,
     RemoteExecutionError,
     RpcTimeoutError,
+    connection_error,
+    unsupported_features,
 )
 from .project_selection import ProjectChoice, forget_refused, is_interactive, select_project
 from .proto import execution_pb2, execution_pb2_grpc
+from .service_auth import ServiceCredential, service_credential
 
 if TYPE_CHECKING:
     from .login import NestSession
 
 logger = get_logger(__name__)
+
+_EXECUTION_ID = re.compile(r"[0-9a-f]{32}")
+_EXECUTION_ID_ATTRIBUTE = "execution_id"
+_last_execution_id: ContextVar[str | None] = ContextVar("nest_last_execution_id", default=None)
+
+
+def last_execution_id() -> str | None:
+    """
+    The execution ID of the latest blocking remote call made in this thread (or
+    asyncio task), once the Controller reported it.
+
+    `.remote()` returns only the function's value, so this is where its execution
+    ID is found after a successful call. Pass the ID to `nest execution status`
+    and `nest execution logs`. Each call clears it first, so it is never the ID
+    of an earlier call. Failed calls carry the ID as the exception's
+    `execution_id` attribute.
+
+    Returns:
+        `str | None`: The 32-character execution ID, or `None` when the latest
+            call has none: the Controller refused it before admission, uses the
+            legacy (`NEST_EXECUTION_REGISTRY=legacy`) path, or predates
+            execution IDs, or its deadline passed before an older Controller
+            could report it.
+
+    Example:
+
+    ```python
+    >>> from nest.client import last_execution_id
+    >>> result = compute.remote(21)  # doctest: +SKIP
+    >>> last_execution_id()  # doctest: +SKIP
+    '4795d3a88c544e069e0be05db9626b03'
+    ```
+    """
+    return _last_execution_id.get()
+
+
+def _execution_id_from(metadata: Any) -> str | None:
+    """The `nest-execution-id` value of gRPC metadata, if it is a valid ID."""
+    for key, value in metadata or ():
+        if key == EXECUTION_ID_METADATA and isinstance(value, str):
+            return value if _EXECUTION_ID.fullmatch(value) else None
+    return None
+
+
+def _attach_execution_id(error: BaseException, execution_id: str | None) -> None:
+    """
+    Records a known execution ID on an exception raised by a blocking call: as its
+    `execution_id` attribute and as a note shown with its traceback.
+    """
+    if execution_id is None:
+        return
+    # Set on the instance: builtin and gRPC exceptions (ConnectionError,
+    # grpc.RpcError) have no such field, so callers read it with getattr.
+    setattr(error, _EXECUTION_ID_ATTRIBUTE, execution_id)
+    error.add_note(
+        f"Nest execution ID: {execution_id}. Check it with `nest execution status "
+        f"{execution_id}` and read its log with `nest execution logs {execution_id}`."
+    )
 
 
 def channel_options(config: ClientConfig) -> list[tuple[str, int]]:
@@ -88,6 +154,8 @@ def _controller_error(
     *,
     auth_url: str | None = None,
     hosted: bool = False,
+    tls: bool = False,
+    submits: bool = True,
 ) -> Exception | None:
     """
     Converts a Controller RPC error into a typed Nest exception when possible.
@@ -99,6 +167,9 @@ def _controller_error(
         auth_url (`str`, *optional*): The sign-in origin whose session was used,
             used in messages.
         hosted (`bool`): Whether `address` is the hosted profile's gateway.
+        tls (`bool`): Whether the channel used TLS, used in messages.
+        submits (`bool`): Whether the RPC can submit a Slurm job; a read-only one
+            says it is safe to try again after a lost connection.
 
     Returns:
         `Exception | None`: The exception to raise, or `None` to re-raise `exc`.
@@ -143,37 +214,30 @@ def _controller_error(
             "allow longer calls."
         )
 
-    if status == grpc.StatusCode.UNAVAILABLE and hosted:
-        return ConnectionError(
-            f"Cannot connect to Cerulean-hosted Nest at {address} over verified TLS.\n\n"
-            "Please check that your network allows outgoing HTTPS (port 443), and try "
-            "again later. Nest never falls back to an unencrypted connection. To use "
-            "another Controller, set NEST_CONTROLLER_ADDRESS (and NEST_CONTROLLER_TLS)."
-        )
-
     if status == grpc.StatusCode.UNAVAILABLE:
-        return ConnectionError(
-            f"Cannot connect to Nest Controller at {address}.\n\n"
-            "Please check:\n"
-            "  - NEST_CONTROLLER_ADDRESS names the Controller "
-            f"(default {DEFAULT_CONTROLLER_ADDRESS}).\n"
-            "  - Your network can reach it, for example through a VPN or Tailnet.\n"
-            "  - NEST_CONTROLLER_TLS matches the Controller's TLS setting.\n"
-            "  - The Controller is running."
+        return connection_error(
+            address, call.details(), hosted_profile=hosted, tls=tls, submits=submits
         )
 
     return None
 
 
-def _session(config: ClientConfig, *, interactive: bool) -> NestSession | None:
+def _session(config: ClientConfig, *, interactive: bool) -> NestSession | ServiceCredential | None:
     """
     The stored Nest session of `config.auth_url`, refreshed when needed, or `None`
     when no sign-in origin applies to this Controller (see [`config.ClientConfig`])
     or no one is signed in and `interactive` is `False`. Only the session of
     `config.auth_url` is read, so a Controller never receives another Nest's session.
+
+    When the environment names a CI service identity (`NEST_SERVICE_TOKEN`, or
+    `NEST_SERVICE_PRINCIPAL_ID` with `NEST_WORKLOAD_AUDIENCE`, D10), that service
+    session is used instead, held in memory only; no stored User session is read
+    and the browser is never opened, whatever `interactive` says.
     """
     if config.auth_url is None:
         return None
+    if config.service_identity:
+        return service_credential(config)
     from .config import load_cli_auth_config
     from .login import NotSignedInError, ensure_session
 
@@ -248,11 +312,186 @@ def session_metadata(
                     config.rpc_timeout,
                     auth_url=config.auth_url,
                     hosted=config.profile == "hosted",
+                    tls=config.tls,
+                    submits=False,  # listing Projects submits nothing
                 )
                 if error is None:
                     raise
                 raise error from exc
     return call_metadata(config, token, choice.project_id if choice else None)
+
+
+SourceSetting = bool | str | Path | None
+"""`source=` of [`remote.remote`]: `None` or `True` discovers, `False` sends none, a
+path names the root."""
+
+_source_setting: ContextVar[SourceSetting] = ContextVar("nest_source_setting", default=None)
+
+
+@contextmanager
+def source_setting(setting: SourceSetting) -> Generator[None]:
+    """Applies a function's `source=` to the remote calls made inside the block."""
+    token = _source_setting.set(setting)
+    try:
+        yield
+    finally:
+        _source_setting.reset(token)
+
+
+def _source_archive(func: Callable) -> execution_pb2.SourceArchive | None:
+    """
+    The caller's packaged source project for a remote call of `func` (see
+    [`source`]), or `None` when `source=False` or no project is found.
+
+    Raises:
+        [`source.SourcePackagingError`]: If the project cannot be packaged safely.
+    """
+    setting = _source_setting.get()
+    if setting is False:
+        return None
+    root = None if setting is None or setting is True else Path(setting)
+    found = nest_source.discover(func, root)
+    if found is None:
+        logger.debug("No source project found; sending no source")
+        return None
+    package = nest_source.package(found)
+    logger.info(
+        "Source packaged digest=%s files=%s bytes=%s archive_bytes=%s",
+        package.digest,
+        package.files,
+        package.size,
+        len(package.archive),
+    )
+    return execution_pb2.SourceArchive(
+        archive=package.archive, digest=package.digest, python_paths=package.python_paths
+    )
+
+
+def build_request(
+    func: Callable,
+    resources: Any,
+    project: Path | None,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> execution_pb2.ExecuteRequest:
+    """
+    The `ExecuteRequest` of `func(*args, **kwargs)`: the serialized call, its
+    resources, the dependency files of `project` when given, and the caller's
+    source project (see [`source`]) unless the function's `source=` is `False`.
+
+    Raises:
+        `OSError`: If project environment files cannot be read.
+        [`source.SourcePackagingError`]: If the source project cannot be packaged.
+    """
+    request = execution_pb2.ExecuteRequest(
+        payload=cloudpickle.dumps((func, args, kwargs)),
+        gpu=resources.gpu,
+        cpu=resources.cpu,
+        nodes=resources.nodes or 0,
+        # Unset (empty) keeps the Platform's default time limit.
+        time=getattr(resources, "time", None) or "",
+        # Unset (empty) keeps the Platform's memory per node.
+        memory=getattr(resources, "memory", None) or "",
+        # Unset (empty) keeps the Platform's default partition.
+        partition=getattr(resources, "partition", None) or "",
+    )
+    if project is not None:
+        request.environment.CopyFrom(
+            execution_pb2.EnvironmentFiles(
+                pyproject_toml=(project / "pyproject.toml").read_bytes(),
+                uv_lock=(project / "uv.lock").read_bytes(),
+            )
+        )
+    archive = _source_archive(func)
+    if archive is not None:
+        request.source.CopyFrom(archive)
+        # The archive shares the Controller's (and gateway's) 4 MiB message limit
+        # with the arguments: say so here rather than as an opaque RESOURCE_EXHAUSTED.
+        if request.ByteSize() > DEFAULT_GRPC_MAX_MESSAGE_BYTES:
+            raise nest_source.SourcePackagingError(
+                f"The call is {request.ByteSize()} bytes with its source archive "
+                f"({len(archive.archive)} bytes) and pickled arguments "
+                f"({len(request.payload)} bytes), over the {DEFAULT_GRPC_MAX_MESSAGE_BYTES}-byte "
+                "message limit. Exclude large files from the source ([tool.nest.source] "
+                "exclude), pass large data by path on the HPC filesystem, or call with "
+                "@nest.remote(source=False). Nothing was sent"
+            )
+    return request
+
+
+CAPABILITIES_TIMEOUT = 30.0
+"""Most seconds a `GetCapabilities` call may take."""
+
+
+def required_features(request: execution_pb2.ExecuteRequest) -> tuple[str, ...]:
+    """
+    The request features (see [`errors.REQUEST_FEATURES`]) a call uses: `distributed`
+    for `nodes`, `walltime` for `time`, `memory` for `memory`, `source` for a
+    source archive, `partition` for `partition`. None for a call with default
+    values and no source.
+    """
+    features = []
+    if request.nodes > 0:
+        features.append("distributed")
+    if request.time:
+        features.append("walltime")
+    if request.memory:
+        features.append("memory")
+    if request.partition:
+        features.append("partition")
+    if request.HasField("source"):
+        features.append("source")
+    return tuple(features)
+
+
+class ControllerFeatures:
+    """
+    The request features one Controller connection honors, asked with
+    `GetCapabilities` at most once, and only by a call that uses one: a call with
+    default values makes no extra RPC.
+
+    Args:
+        address (`str`): The Controller's address, used in messages.
+    """
+
+    def __init__(self, address: str):
+        self.address = address
+        self._honored: frozenset[str] | None = None
+
+    def require(self, stub: Any, features: tuple[str, ...], *, metadata: Any) -> None:
+        """
+        Returns when the Controller honors every one of `features`.
+
+        Raises:
+            [`errors.UnsupportedFeatureError`]: If it does not list one, or answers
+                `GetCapabilities` with `UNIMPLEMENTED` (it predates them). Nothing
+                was submitted. A [`errors.DistributedUnsupportedError`] when
+                `distributed` is missing.
+            `grpc.RpcError`: If `GetCapabilities` fails otherwise.
+        """
+        if not features:
+            return
+        if self._honored is None:
+            try:
+                reply = stub.GetCapabilities(
+                    execution_pb2.CapabilitiesRequest(),
+                    timeout=CAPABILITIES_TIMEOUT,
+                    metadata=metadata,
+                )
+            except grpc.RpcError as exc:
+                if cast(grpc.Call, exc).code() != grpc.StatusCode.UNIMPLEMENTED:
+                    raise
+                raise unsupported_features(
+                    self.address,
+                    features,
+                    "it answered GetCapabilities with UNIMPLEMENTED, so it predates them",
+                ) from exc
+            self._honored = frozenset(reply.features)
+        missing = tuple(f for f in features if f not in self._honored)
+        if missing:
+            raise unsupported_features(
+                self.address, missing, f"its GetCapabilities does not list {', '.join(missing)}"
+            )
 
 
 def _logged_execution(method):
@@ -294,7 +533,9 @@ def execute_remote(
 
     Args:
         func (`Callable`): Function to serialize with cloudpickle.
-        resources (`Any`): Object with `gpu` and `cpu` resource counts.
+        resources (`Any`): Object with `gpu` and `cpu` resource counts, and
+            `nodes` (`None` or at least 1); a call with `nodes` is sent through
+            `ExecuteDistributed`, any other through `Execute`.
         project (`Path | None`): Directory whose `pyproject.toml` and `uv.lock`
             are sent with the request. `None` omits environment files.
         *args (`Any`): Positional arguments for the function.
@@ -303,8 +544,13 @@ def execute_remote(
     Returns:
         `Any`: The decoded worker result.
 
+    The caller's local source project, discovered from where `func` is defined, is
+    packaged and sent with the call (see [`source`] and [`client.build_request`]).
+
     Raises:
         `OSError`: If project environment files cannot be read.
+        [`source.SourcePackagingError`]: If the source project cannot be packaged
+            safely; nothing was sent.
         [`config.ConfigError`]: If a client setting is invalid. It is a `ValueError`.
         `ConnectionError`: If gRPC reports that the controller is unavailable.
         [`errors.AuthenticationRequiredError`]: If the Controller requires a Nest
@@ -313,6 +559,11 @@ def execute_remote(
             Provider refused the call. A refused saved Project choice is forgotten.
         [`errors.ProjectSelectionError`]: If `NEST_PROJECT_ID` is unset and no
             Project can be chosen.
+        [`errors.UnsupportedFeatureError`]: If the call sets `nodes`, `time` or `memory`, or
+            carries source, and the Controller does not honor it (see
+            [`client.ControllerFeatures`]); a [`errors.DistributedUnsupportedError`]
+            for `nodes`. Nothing was submitted, and the call is never sent without
+            that argument.
         [`login.AuthError`]: If signing in fails.
         [`errors.RpcTimeoutError`]: If the RPC deadline expires.
         [`errors.InfrastructureError`]: If the Controller reports a classified SSH or
@@ -322,41 +573,43 @@ def execute_remote(
         `grpc.RpcError`: If another RPC error occurs.
         [`errors.RemoteExecutionError`]: If the result contains a remote error record.
     """
-    # Serialize function and arguments
-    payload = cloudpickle.dumps((func, args, kwargs))
-
-    request = execution_pb2.ExecuteRequest(
-        payload=payload,
-        gpu=resources.gpu,
-        cpu=resources.cpu,
-    )
-
-    if project is not None:
-        pyproject_path = project / "pyproject.toml"
-        lock_path = project / "uv.lock"
-
-        request.environment.CopyFrom(
-            execution_pb2.EnvironmentFiles(
-                pyproject_toml=pyproject_path.read_bytes(),
-                uv_lock=lock_path.read_bytes(),
-            )
-        )
+    # First, so a call that fails in any step never leaves an earlier call's ID.
+    _last_execution_id.set(None)
+    request = build_request(func, resources, project, args, kwargs)
+    payload = request.payload
+    distributed = request.nodes > 0
 
     config = load_client_config()
     address, timeout = config.address, config.rpc_timeout
 
     logger.info(
-        "Calling controller address=%s profile=%s tls=%s gpu=%s cpu=%s payload_bytes=%s",
+        "Calling controller address=%s profile=%s tls=%s gpu=%s cpu=%s nodes=%s time=%s "
+        "memory=%s partition=%s payload_bytes=%s",
         address,
         config.profile,
         config.tls,
         resources.gpu,
         resources.cpu,
+        resources.nodes,
+        request.time or None,
+        request.memory or None,
+        request.partition or None,
         len(payload),
     )
 
     session = _session(config, interactive=False)
     choice: ProjectChoice | None = None
+    execution_id: str | None = None
+
+    def learn(metadata: Any) -> None:
+        """Logs the call's execution ID once, the first time the Controller sends it."""
+        nonlocal execution_id
+        if execution_id is not None:
+            return
+        execution_id = _execution_id_from(metadata)
+        if execution_id is not None:
+            _last_execution_id.set(execution_id)
+            logger.info("Execution accepted execution_id=%s", execution_id)
 
     def attempt(stub, session) -> execution_pb2.ExecuteResponse:
         nonlocal choice
@@ -367,10 +620,38 @@ def execute_remote(
         project = choice.project_id if choice is not None else None
         if choice is not None and choice.source != "NEST_PROJECT_ID":
             logger.info("Running in Project project_id=%s source=%s", project, choice.source)
-        return stub.Execute(
-            request, timeout=timeout, metadata=call_metadata(config, token, project)
+        metadata = call_metadata(config, token, project)
+        # Never send a field an older Controller would drop: check it honors them.
+        features.require(stub, needed, metadata=metadata)
+        # A distributed call goes only through ExecuteDistributed: a Controller
+        # that predates it answers UNIMPLEMENTED, where Execute would drop `nodes`.
+        rpc = "ExecuteDistributed" if distributed else "Execute"
+        # Invoked as unary-stream, which is the same on the wire for a unary RPC:
+        # grpc's unary-unary client receives the initial metadata only together
+        # with the reply, and the execution ID must reach the caller before that.
+        send = channel.unary_stream(
+            f"/nest.ExecutionService/{rpc}",
+            request_serializer=execution_pb2.ExecuteRequest.SerializeToString,
+            response_deserializer=execution_pb2.ExecuteResponse.FromString,
         )
+        call = send(request, timeout=timeout, metadata=metadata)
+        # A Controller with the Execution Registry sends the execution ID in its
+        # initial metadata once it admitted the call, before it waits for the job,
+        # and again in its trailing metadata; an older one only in the trailing
+        # metadata, or not at all. initial_metadata() returns as soon as headers
+        # arrive, or when the call ends without any.
+        learn(call.initial_metadata())
+        # Raises the call (a grpc.RpcError) when it ends with an error status.
+        responses = list(call)
+        learn(call.trailing_metadata())
+        if len(responses) != 1:
+            error = RuntimeError(f"Nest Controller at {address} answered {rpc} without one reply")
+            _attach_execution_id(error, execution_id)
+            raise error
+        return responses[0]
 
+    needed = required_features(request)
+    features = ControllerFeatures(address)
     # Connect to Controller
     try:
         with _channel(config) as channel:
@@ -392,11 +673,22 @@ def execute_remote(
     except grpc.RpcError as exc:
         # Errors raised by stub calls are also `grpc.Call`s, which carry the status.
         status = cast(grpc.Call, exc).code()
+        learn(cast(grpc.Call, exc).trailing_metadata())
         logger.error("Controller RPC failed address=%s status=%s", address, status.name)
+        if distributed and status == grpc.StatusCode.UNIMPLEMENTED:
+            raise unsupported_features(
+                address, ("distributed",), "it answered ExecuteDistributed with UNIMPLEMENTED"
+            ) from exc
         error = _controller_error(
-            exc, address, timeout, auth_url=config.auth_url, hosted=config.profile == "hosted"
+            exc,
+            address,
+            timeout,
+            auth_url=config.auth_url,
+            hosted=config.profile == "hosted",
+            tls=config.tls,
         )
         if error is None:
+            _attach_execution_id(exc, execution_id)
             raise
         if (
             isinstance(error, RemoteAccessDeniedError)
@@ -414,12 +706,17 @@ def execute_remote(
                     else "."
                 )
             )
+        _attach_execution_id(error, execution_id)
         raise error from exc
 
     logger.debug("Result received result_bytes=%s", len(response.result))
 
     # Deserialze result or raise a remote exception
-    return _decode_remote_result(response.result)
+    try:
+        return _decode_remote_result(response.result)
+    except RemoteExecutionError as exc:
+        _attach_execution_id(exc, execution_id)
+        raise
 
 
 def _decode_remote_result(data: bytes) -> Any:

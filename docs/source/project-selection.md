@@ -5,7 +5,7 @@ the server-side group whose membership, Provider approval and Platform grants
 decide who may run what. A Nest Project is unrelated to the local directory whose
 `pyproject.toml` and `uv.lock` a call sends (`remote(project=...)`).
 
-You no longer have to set `NEST_PROJECT_ID`. When it is unset, the SDK asks the
+You do not have to set `NEST_PROJECT_ID`. When it is unset, the SDK asks the
 Controller which of your Projects it would accept a call from now, and chooses:
 
 | Order | Source | When |
@@ -60,11 +60,11 @@ Controller, never reuses it. An unreadable file is ignored and replaced.
 nest projects list            # the Projects you may run in here; * marks the saved one
 nest projects current         # what the next call would use, and why (never prompts)
 nest projects select          # choose one from a list, by name, and save it
-nest projects use <ID>        # save one (it must be eligible)
+nest projects use <ID|NAME>   # save one (it must be eligible); no terminal needed
 nest projects forget          # forget the saved choice
 ```
 
-`--json` prints machine-readable output for `list` and `current`. In scripts and
+`nest project` is the same command. `--json` prints machine-readable output for `list` and `current`. In scripts and
 CI, set `NEST_PROJECT_ID` instead: it is the only choice that never depends on what
 is stored on the machine. The [Management Console](console#connect-to-a-project)
 shows the `nest projects use` command with your Project's ID filled in.
@@ -95,8 +95,28 @@ The SDK now runs in Protein folding (member) [5a92...] on grpc.nest.cerulean.wor
 - With `NEST_PROJECT_ID` set, it says that the variable keeps overriding what you
   save, and `nest projects current` keeps reporting the variable.
 - Without a terminal it changes nothing and exits 1, listing the Projects and
-  pointing to `nest projects use <ID>`. With no eligible Project it exits 1 with
+  pointing to `nest projects use`. With no eligible Project it exits 1 with
   onboarding guidance.
+
+### Choose by name without a terminal
+
+`nest projects use` takes either a Project's ID or its name, so a script, a
+notebook or a remote shell can switch without looking up an ID:
+
+```bash
+nest projects use "Protein folding"
+```
+
+- The name is matched exactly, ignoring case and surrounding spaces, against the
+  Projects the Controller lists as eligible right now. A Project that is no longer
+  eligible is refused and nothing is saved.
+- A name several eligible Projects share is never guessed: the command exits 1,
+  lists their IDs and saves nothing. Use the ID, or `nest projects select`.
+- An ID is checked first, in any spelling (upper case, without hyphens). With an
+  ID the output is the same as before, for scripts that parse it.
+- With `NEST_PROJECT_ID` set, it saves the choice and says that the variable keeps
+  overriding it.
+- A saved choice grants nothing: the Controller authorizes every call again.
 
 ## Compatibility
 
@@ -105,30 +125,3 @@ then sends no Project, as before, and that Controller answers as it always did
 (it asks for `NEST_PROJECT_ID` when it needs one). A Controller without session
 authentication needs no Project; nothing is listed or sent. `nest projects`
 reports either case.
-
-## Acceptance checklist (E07a)
-
-- [x] `nest projects select` uses `ListEligibleProjects` and the same preference
-  store as the implicit prompt and `nest projects use`.
-- [x] Choice by name and role; duplicate names disambiguated by ID, never guessed.
-- [x] Cancellation, non-interactive use and no eligible Project change nothing.
-- [x] An active `NEST_PROJECT_ID` is explained and still reported as effective.
-- [x] The choice is re-authorized before it is saved; `list`, `current`, `use`,
-  `forget` and their JSON output are unchanged
-  (`tests/test_project_selection.py::ProjectsCommandTests`).
-
-## Acceptance checklist (E07)
-
-- [x] `NEST_PROJECT_ID` keeps the highest precedence and is never second-guessed.
-- [x] A valid saved Project is reused; one no longer eligible is forgotten.
-- [x] The only eligible Project is used automatically.
-- [x] Several eligible Projects prompt on a terminal and fail clearly without one;
-  none eligible fails with onboarding guidance; nothing runs in either case.
-- [x] Saved choices are scoped by account, sign-in origin and Controller, and hold
-  no secret.
-- [x] The Controller revalidates membership, approval and grant on every execution;
-  a refused saved choice is forgotten.
-- [x] Tested against a recording Controller and against the real Controller with
-  PostgreSQL (`tests/test_project_selection.py`), including custom endpoints and
-  noninteractive use. Live pilot validation is part of the
-  [H08 checklist](public-grpc-gateway#evidence).

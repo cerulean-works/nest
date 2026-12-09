@@ -32,6 +32,44 @@ service ExecutionService {
     // Cancels an execution: before sbatch at once, afterwards by scancel of the
     // exact recorded Slurm job, settled only by the state Slurm reports.
     rpc CancelExecution(ExecutionRef) returns (CancelExecutionResponse);
+
+    // Returns a bounded part of an execution's worker job log (its Slurm output
+    // file), read through the Controller's own channel. Authorized like
+    // GetExecution and recorded in the audit log.
+    rpc GetExecutionLog(ExecutionLogRequest) returns (ExecutionLog);
+
+    // Execute for a distributed call (nodes >= 1). A separate RPC, so a Controller
+    // that predates distributed calls answers UNIMPLEMENTED instead of dropping
+    // `nodes` and running one process.
+    rpc ExecuteDistributed(ExecuteRequest) returns (ExecuteResponse);
+
+    // SubmitExecution for a distributed call (nodes >= 1), for the same reason.
+    // Needs x-nest-idempotency-key.
+    rpc SubmitDistributed(ExecuteRequest) returns (ExecutionStatus);
+
+    // Lists the request features this Controller honors. The SDK asks before it
+    // sends a non-default field that an older Controller would silently drop; a
+    // Controller older than this RPC answers UNIMPLEMENTED. Needs a session.
+    rpc GetCapabilities(CapabilitiesRequest) returns (Capabilities);
+
+    // Lists the x-nest-project-id Project's executions on this Controller's
+    // Platform, newest first, as the registry records them (a live state can lag
+    // Slurm until GetExecution or the settle sweep refreshes it). Authorized like
+    // GetExecution: a User needs run.read in the Project, and a service principal
+    // sees only the executions it submitted.
+    rpc ListExecutions(ListExecutionsRequest) returns (ListExecutionsResponse);
+}
+
+message CapabilitiesRequest {}
+
+message Capabilities {
+    // Request features honored, such as "distributed" (ExecuteRequest.nodes,
+    // through ExecuteDistributed and SubmitDistributed), "walltime"
+    // (ExecuteRequest.time), "source" (ExecuteRequest.source) and "partition"
+    // (ExecuteRequest.partition). A feature
+    // added later gets a new name; the SDK
+    // refuses to send a field whose feature is missing.
+    repeated string features = 1;
 }
 
 message ExecuteRequest {
@@ -40,11 +78,74 @@ message ExecuteRequest {
     int32 cpu = 3;
 
     EnvironmentFiles environment = 4;
+
+    // Nodes of a distributed call: one rank per GPU on each node. 0 (unset) runs
+    // one process on one node. Sent only to ExecuteDistributed and
+    // SubmitDistributed, which need nodes >= 1; Execute and
+    // SubmitExecution refuse nodes > 0 with FAILED_PRECONDITION.
+    int32 nodes = 5;
+
+    // The caller's local source project (E02), extracted on the worker and put on
+    // sys.path before the call is unpickled. Unset sends no source, as before this
+    // field existed. Needs worker script protocol 4.
+    SourceArchive source = 6;
+
+    // Slurm time limit (`sbatch --time`) of the call's worker job, such as
+    // "2:00:00", "120" (minutes) or "1-00:00:00". Empty (unset) uses the
+    // Platform's NEST_SLURM_TIME, as before this field existed. 0 and UNLIMITED
+    // are refused. Nest bounds it by NEST_LIMIT_WALLTIME only under
+    // NEST_ADMISSION_POLICY=bounded, and by a Project limit or Platform ceiling
+    // (F02c), once set, under either policy. On the legacy
+    // (NEST_EXECUTION_REGISTRY=legacy) path only Slurm's partition and QoS
+    // limits bound it. A Controller older than this field ignores it and
+    // applies its default, so the SDK sends it only to a Controller whose
+    // GetCapabilities lists "walltime".
+    string time = 7;
+
+    // Field 8 is left for the structured Slurm options of #166.
+
+    // The one Slurm partition (`sbatch --partition`) the call selects, such as
+    // "16gpus". Empty (unset) runs on the Platform's default partition, as before
+    // this field existed. The Controller admits it only through the Execution
+    // Registry, when it is the Platform's default or a partition the operator lists
+    // in <prefix>PARTITIONS that the Project's resolved Slurm account is entitled
+    // to, and when the call's shape and time limit fit it. Anything else is
+    // refused and never replaced with another partition. A service principal
+    // can't select one. A Controller older than this field would ignore it, so
+    // the SDK sends it only to a Controller whose GetCapabilities lists
+    // "partition".
+    string partition = 9;
+
+    // Field 10 is left for gpu_type (#192).
+
+    // Memory per node (`sbatch --mem`) of the call's worker job: a Slurm size in
+    // whole MiB with an optional M, G or T suffix, such as "32G" or "4096M"
+    // (no suffix means MiB). Empty (unset) keeps the Platform's memory: GPUs per
+    // node times the MEMORY_PER_GPU of the Platform (or of the selected
+    // partition) when set, else the worker script's default (passed explicitly
+    // under bounded admission); set, it replaces that value, and it satisfies a distributed call's
+    // need for a deliberate memory request (shape_memory_unset). 0, K sizes and
+    // fractions are refused (invalid_memory). Nest bounds it by
+    // NEST_LIMIT_MEMORY_PER_NODE only under NEST_ADMISSION_POLICY=bounded; on
+    // the legacy path and under slurm only Slurm's limits bound it. A Controller
+    // older than this field would drop it, so the SDK sends it only to a
+    // Controller whose GetCapabilities lists "memory".
+    string memory = 11;
 }
 
 message EnvironmentFiles {
     bytes pyproject_toml = 1;
     bytes uv_lock = 2;
+}
+
+// A deterministic source snapshot; see nest.source.
+message SourceArchive {
+    // gzip-compressed tar of regular files and in-archive symlinks.
+    bytes archive = 1;
+    // "sha256:" and the hexadecimal SHA-256 of the uncompressed tar.
+    string digest = 2;
+    // Archive directories to put on sys.path, relative ("." is the archive root).
+    repeated string python_paths = 3;
 }
 
 message ExecuteResponse {
@@ -127,6 +228,48 @@ message ExecutionStatus {
     bool terminal = 12;
     string created_at = 13;
     string updated_at = 14;
+    // Whether exit_code and exit_signal hold Slurm's ExitCode of the job: set only
+    // once the attempt is final and Slurm accounting reported a final state now.
+    bool exit_code_known = 15;
+    // The job's exit status and the signal that ended it (0 when none), from
+    // Slurm's ExitCode "<status>:<signal>". A function that raised normally still
+    // exits 0: its outcome is "raised".
+    int32 exit_code = 16;
+    int32 exit_signal = 17;
+    // "returned" or "raised", from the worker's outcome record; "" when unknown
+    // (no final outcome yet, a legacy worker, or no record).
+    string outcome = 18;
+}
+
+message ExecutionLogRequest {
+    string execution_id = 1;
+    // Byte position in the log to read from. Unset reads the log's end (a tail).
+    optional int64 offset = 2;
+    // Most bytes to return: 0 (unset) means 64 KiB; at most 1 MiB.
+    int64 limit = 3;
+}
+
+// A part of an execution's worker job log. The bytes are the job's output as
+// written, neither redacted nor annotated by Nest.
+message ExecutionLog {
+    string execution_id = 1;
+    // False when the job has no log: no Slurm job yet, or its output file does
+    // not exist (yet, or any more). Nothing is guessed then.
+    bool exists = 2;
+    bytes data = 3;
+    // Where data starts in the log.
+    int64 offset = 4;
+    // offset + len(data): the offset to read from next, to follow the log.
+    int64 next_offset = 5;
+    // The log's size when it was read.
+    int64 size = 6;
+    // The latest attempt's Slurm job ID; 0 when there is none.
+    int64 slurm_job_id = 7;
+    // The execution's state (see ExecutionStatus.state), refreshed from Slurm
+    // before the log was read, and whether it is final: once final and
+    // next_offset reaches size, no more output follows.
+    string state = 8;
+    bool terminal = 9;
 }
 
 message CancelExecutionResponse {
@@ -136,4 +279,59 @@ message CancelExecutionResponse {
     string outcome = 1;
     bool signalled = 2;
     ExecutionStatus execution = 3;
+}
+
+message ListExecutionsRequest {
+    // Only executions in these states (see ExecutionStatus.state); empty lists
+    // every state.
+    repeated string states = 1;
+    // Most executions to return, the newest that match: 0 (unset) means 50; at
+    // most 200. next_page_token says when more matched.
+    int32 limit = 2;
+    // Only executions created after this RFC 3339 time with an offset, such as
+    // "2026-12-08T12:00:00+00:00"; empty (unset) means no bound.
+    string created_after = 3;
+    // Only executions created before this time, in the same form.
+    string created_before = 4;
+    // A next_page_token this call returned, to list the rows after that
+    // answer's last, with the same filters; empty (unset) starts from the newest.
+    string page_token = 5;
+}
+
+// One listed execution.
+message ExecutionSummary {
+    // As GetExecution returns it, from the registry only: evidence is
+    // "recorded" and no exit code is read (exit_code_known is false). A job
+    // that started or ended since the last status read or settle sweep still
+    // shows its earlier state.
+    ExecutionStatus status = 1;
+    // Where a PREPARING execution is, from the attempt's durable records:
+    // "preparing" (nothing sent to Slurm yet), "environment_build" (the
+    // environment build job was submitted), "staging" (the environment is
+    // ready; the call is staged and the worker submitted) or "submitting" (a
+    // batch job's sbatch). Empty in every other state, and when nothing is known.
+    string stage = 2;
+    // Who owns it, only for a caller that may also list the Project's members
+    // (member.list: a CLI session with projects:read, which nest login asks for
+    // by default) and for a service principal listing its own; all three are
+    // empty otherwise. owner_kind is "user" or "service" (a service principal,
+    // such as a CI workload). owner_user_id and owner_name name a User owner
+    // only while they are still a member of the Project and not deleted; both
+    // are empty after that.
+    string owner_kind = 3;
+    string owner_user_id = 4;
+    string owner_name = 5;
+    // "execution" or "batch".
+    string kind = 6;
+    // GPUs per node and nodes as requested; nodes is 0 for a single-process call.
+    int32 gpu = 7;
+    int32 nodes = 8;
+}
+
+message ListExecutionsResponse {
+    // Newest first, ordered by created_at and then execution_id.
+    repeated ExecutionSummary executions = 1;
+    // Set when more executions matched than limit: pass it back as page_token
+    // for the next rows. Empty when this answer holds the last of them.
+    string next_page_token = 2;
 }

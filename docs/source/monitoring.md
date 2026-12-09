@@ -1,14 +1,15 @@
-# Monitor the hosted pilot (R10)
+# Monitor the hosted pilot
 
-This page sets up the R10 gate of the [hosted rollout](hosted-rollout#r10-monitoring):
-alerts for the public gateway, the Controller and each deployment's migration, using
-the existing Prometheus and Grafana. It is opt-in and changes nothing until an
-operator installs it. Nothing here deploys a service, edits the vLLM job or its file
-discovery, changes the default contact point, or turns on H09.
+This page is for operators of the public gRPC gateway. It sets up alerts for the
+gateway, the Controller and each deployment's migration, using the existing
+Prometheus and Grafana, as the [monitoring step of the hosted rollout](hosted-rollout#r10-monitoring)
+requires. It is opt-in and changes nothing until an operator installs it. Nothing
+here deploys a service, edits the vLLM job or its file discovery, changes the
+default contact point, or makes the hosted profile the SDK's default.
 
-**Status: repository implementation only.** The R10 live checks at the
-[end of this page](#live-acceptance-r10) are **PENDING** until the operator records
-evidence. A merged pull request or green CI does not complete R10.
+The repository ships the collectors, rules and examples; CI tests them against
+synthetic series only. Before you rely on the alerts, check each item of the
+[Live acceptance checklist](#live-acceptance-checklist) on the live deployment.
 
 **One deployment per host by default.** As shipped, the collector file names,
 state directories, units, `job="nest"` selector and Grafana rule UIDs identify a
@@ -243,6 +244,12 @@ sudo systemd-analyze verify /etc/systemd/system/nest-monitor*.service
 sudo systemctl daemon-reload
 ```
 
+These steps install **one** unnamed set, for a host with a single deployment. For
+Main and Release on one host, run only the shared preparation above (the clone,
+users, group, textfile directory, `/etc/nest-monitor` and the CA). Skip the unnamed
+env-file `install`, the `cp` of the units and their `verify` and `daemon-reload`,
+and continue with [One set per deployment](#one-set-per-deployment).
+
 The probe runs the verifier with `uv` (`/usr/local/bin/uv` in the unit; adjust the
 path). Its virtual environment and cache are under `/var/cache/nest-monitor-probe`,
 so the checkout stays unchanged.
@@ -256,7 +263,8 @@ cat /var/lib/node_exporter/textfile/nest/*.prom
 ```
 
 Expected: `migration: completed` (or the status you know to be true), probe `pass`,
-and `nest_public_tls_certificate_days_left` matching R4. Then enable the timers:
+and `nest_public_tls_certificate_days_left` matching the verifier's output from
+[rollout step R4](hosted-rollout#r4-outside-the-tailnet-no-credential). Then enable the timers:
 
 ```bash
 sudo systemctl enable --now nest-monitor.timer nest-monitor-probe.timer
@@ -282,8 +290,9 @@ checkout.
    `--job <name>`. Optionally drop the copy from the node_exporter job with
    `metric_relabel_configs: [{source_labels: [__name__], regex: "nest_.*", action: drop}]`.
 3. In Prometheus, check that the series arrive
-   (`nest_monitor_collector_success{job="nest"}`: four collectors, all 1) and that
-   `node_textfile_scrape_error` is 0.
+   (`nest_monitor_collector_success{job="nest"}`: four collectors, all 1, per
+   deployment; with one set per deployment, four series for each `environment`
+   label, eight for Main and Release) and that `node_textfile_scrape_error` is 0.
 
 ## Provision the alerts
 
@@ -306,14 +315,13 @@ checkout.
 4. With the rules paused, open each rule's query and check that it answers 0. Then
    render again without `--paused` and deploy that.
 
-   On a deployment whose `migrate` container is already gone (the staging baseline
-   of #114), the migration status is `absent` and `NestMigrationNotCompleted`'s
+   On a deployment whose `migrate` container is already gone, the migration status is `absent` and `NestMigrationNotCompleted`'s
    query answers 1: that is correct, since no completion was ever observed for the
    running Controller container. Unpause every other rule, and keep only that one
    paused (edit the rendered file's `isPaused` for its UID, `nest-migration-not-completed`)
    until the next approved deploy, after which `migrate-status` and the collector
-   show `completed`; then unpause it and tick the migration item under
-   [Live acceptance](#live-acceptance-r10).
+   show `completed`; then unpause it and check the migration item of the
+   [Live acceptance checklist](#live-acceptance-checklist).
 
 Prometheus can evaluate the same rules instead (`rule_files:` with
 `nest-alerts.rules.yml`), but Prometheus has no Alertmanager here, so Grafana-managed
@@ -365,7 +373,7 @@ None of these generates load, signs in, submits a job or changes a route:
   (14 days does not fire, 13 does; the 15-minute grace), so no real expiry or failed
   migration is needed.
 
-Record the notification received and the time it resolved for each drill.
+For each drill, check that the notification arrives and that the alert resolves.
 
 ## Roll back
 
@@ -379,18 +387,89 @@ Each step is independent and leaves the deployment untouched:
    deleting the file; add a `deleteRules` entry for each UID, or delete the folder).
 3. Remove the `nest` scrape job and the textfile mount.
 
-## Live acceptance (R10)
+### One set per deployment
 
-**PENDING** until the operator records each item in the rollout issue:
+The shipped units pass no `--environment` and use fixed state directories, so
+install a renamed copy per deployment.
 
-- [ ] Collectors installed from a reviewed commit; first manual run output reviewed
-      (no address, token or ID in any `.prom` file).
+1. **Shared preparation, once per host.** From
+   [Install the collectors](#install-the-collectors), run the clone and checkout,
+   the `useradd`, `groupadd` and `usermod` lines, the `2775` textfile directory,
+   `/etc/nest-monitor`, and the staging CA if a probe needs one. Do **not** run the
+   unnamed env-file `install`, the `cp` of the units, or their `verify` and
+   `daemon-reload`: the steps below replace them.
+2. **Per deployment.** For each `<env>` (`main`, `release`; a lower-case letter,
+   then up to 7 lower-case letters or digits), install its env file and renamed
+   units, then edit `/etc/nest-monitor/nest-monitor-<env>.env` (that deployment's
+   `NEST_MONITOR_PROJECT` appName, `NEST_MONITOR_PROBE_ADDRESS` and, for a staging
+   certificate, `NEST_MONITOR_PROBE_CA_FILE`):
+
+```bash
+env=release   # then again with env=main
+sudo install -m 0644 /opt/nest-monitor/deploy/monitoring/systemd/nest-monitor.env.example \
+    /etc/nest-monitor/nest-monitor-$env.env   # this deployment's appName and public name
+for unit in nest-monitor nest-monitor-probe; do
+  sed -e "s#/etc/nest-monitor/nest-monitor.env#/etc/nest-monitor/nest-monitor-$env.env#" \
+      -e "s#/var/\(lib\|cache\)/$unit\([/ ]\|\$\)#/var/\1/$unit-$env\2#g" \
+      -e "s#\(Directory=\)$unit\$#\1$unit-$env#" \
+      -e "s#\(--state-dir /var/lib/$unit-$env\)#\1 --environment $env#" \
+      /opt/nest-monitor/deploy/monitoring/systemd/$unit.service \
+    | sudo tee /etc/systemd/system/$unit-$env.service >/dev/null
+  sudo cp /opt/nest-monitor/deploy/monitoring/systemd/$unit.timer /etc/systemd/system/$unit-$env.timer
+done
+sudo systemd-analyze verify /etc/systemd/system/nest-monitor*-$env.service
+```
+
+3. **Start each deployment's set**, reviewing its first output before enabling the
+   timers:
+
+```bash
+sudo systemctl daemon-reload
+for env in main release; do
+  sudo systemctl start nest-monitor-$env.service nest-monitor-probe-$env.service
+  journalctl -u nest-monitor-$env.service -u nest-monitor-probe-$env.service -n 20
+  cat /var/lib/node_exporter/textfile/nest/nest_${env}_*.prom
+done
+```
+
+Expected for each `<env>`: the same as for a single set, and every series carries
+`environment="<env>"`. Then enable the renamed timers:
+
+```bash
+sudo systemctl enable --now nest-monitor-main.timer nest-monitor-probe-main.timer \
+    nest-monitor-release.timer nest-monitor-probe-release.timer
+```
+
+Check each copied unit by eye: its `EnvironmentFile`, `StateDirectory`, the
+probe's `CacheDirectory` and uv paths, `ReadWritePaths`, `--state-dir` and
+`--environment` must all name `<env>`, and the renamed timer starts the
+same-named service. The shipped probe unit trusts
+`--ca-file ${NEST_MONITOR_PROBE_CA_FILE}`, which suits a staging certificate. For a
+name with a publicly trusted certificate, such as Release's, replace
+`--ca-file ${NEST_MONITOR_PROBE_CA_FILE}` with `--system-roots` in that copy. Do not
+install the unnamed units on the same host. Render the alert rules once per
+deployment with the same `--environment` (see
+[Run Main and Release side by side](multi-environment#monitoring)).
+
+## Live acceptance checklist
+
+Check each item on the live deployment before you rely on the alerts. Check it
+per deployment: the `environment="<name>"` label of its series and alerts (`main`,
+`release`), or *unlabeled, single deployment*. A pass on one deployment does not
+cover the other.
+
+- [ ] Collectors installed from a reviewed commit, one set per deployment on a
+      shared host, each with its own `--environment`, state directory and units;
+      first manual run output reviewed (no address, token or ID in any `.prom`
+      file; every series carries the expected `environment` label).
 - [ ] Monitoring-stack change reviewed by its owner: textfile mount, `nest` job,
-      `node_textfile_scrape_error` 0, four collectors reporting 1.
-- [ ] Probe series match the R4 verifier output (`days_left`, every check passing).
-- [ ] Gateway and Controller counters move with the normal R4/R9 traffic already
-      planned (no extra load).
-- [ ] Migration status `completed` after the next approved deploy, and the recorded
+      `node_textfile_scrape_error` 0, four collectors reporting 1 per
+      `environment` label (eight series for Main and Release on one host).
+- [ ] Probe series match the verifier output of rollout step R4 (`days_left`,
+      every check passing).
+- [ ] Gateway and Controller counters move with the normal R4 to R9 rollout
+      traffic (no extra load).
+- [ ] Migration status `completed` after the next deploy, and the recorded
       evidence survives the `migrate` container's removal, if it is removed.
 - [ ] Contact point approved by the operator, its **Test** delivered, rules
       provisioned paused, queries answering 0, then unpaused.

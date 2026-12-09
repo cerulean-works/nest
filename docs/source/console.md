@@ -4,7 +4,9 @@ The Management Console is a browser page on the Controller's auth listener, at
 `https://<your Nest>/console`. With it, a signed-in User can see their Projects,
 connect their computer to one, and manage members, invitations and roles without
 the CLI. Platform administrators also
-get the privileged pages, which use the privileged management API (G03).
+get the privileged pages, which use the [privileged management API](privileged-api).
+This page is for Console users and administrators first; the architecture,
+development and deployment notes at the end are for operators and contributors.
 
 The Console is a client of the same JSON routes as the CLI. It makes no permission
 decisions: the Controller checks every request against the
@@ -17,17 +19,21 @@ use, but hiding a control changes nothing on the server.
 | --- | --- | --- | --- |
 | Sign in, account menu, sign out | `/console` | Everyone | Google sign-in; the account menu shows your name and email, the theme (Light, Dark, System) and sign out |
 | Home | `/console#/` | Any signed-in User | The next steps that apply to you (invitations to answer, connecting your computer, what a Project you manage still needs), then your Projects with whether each can run here |
-| Connect | `/console#/connect` | Any signed-in User | Copyable install, connection, sign-in and `nest projects use` commands for the Project chosen on the page (G02c) |
+| Connect | `/console#/connect` | Any signed-in User | Copyable install, connection, sign-in and `nest projects use` commands for the Project chosen on the page |
 | Your projects | `/console#/projects` | Any signed-in User | Searchable list with a role filter, your role and whether each Project can run here; platform administrators also get *New project* |
 | New project | `/console#/projects/new` | `platform_admin` | A name and an Owner found by searching names and email addresses. The old address `#/admin/new` opens this page |
 | Project: members | `/console#/projects/<id>` | Every role | Members by name; Owner and Admin add members by email, change roles and remove; non-Owners leave |
 | Project: invitations | `/console#/projects/<id>/invitations` | Owner, Admin | Email invitations (invite, resend, revoke) and Invite Links (create, revoke) |
 | Project: activity | `/console#/projects/<id>/activity` | Owner, Admin | Recent membership changes (Project audit) |
+| Project: usage limits | `/console#/projects/<id>/limits` | Every role reads; Owner, Admin change | The Project's own limits, on every Platform and per Platform, beside the limit that applies and where it comes from, and what the Project's live work holds now; set, change and clear (see [Usage limits](#usage-limits)) |
+| Project: CI access | `/console#/projects/<id>/ci-access`, `…/ci-access/<request>` | Owner, Admin | Request CI access for a GitHub Actions workflow, withdraw or revoke it; once approved, the workflow file to copy, the runs that signed in and their Executions (see [Request CI access for a Project](ci-access)) |
 | Invitations | `/console#/invitations` | Any signed-in User | Accept or decline; join with an invitation link or Invite Link |
 | Platform: All projects | `/console#/admin` | `platform_admin` | Every Project, searched on the server by name, with its Owner, member count and whether it is ready to run |
 | Platform: a Project's setup | `/console#/admin/projects/<id>` | `platform_admin` | The *Ready to run* checklist, members, Platform grants, Slurm account links, Provider approvals and recent changes |
 | Platform: Users | `/console#/admin/users`, `#/admin/users/<id>` | `platform_admin` | The user directory, searched by name or email, with each person's service role; a user's details, Projects and recent activity, and making another active user a platform administrator or removing the role, with its history |
 | Platform: Email | `/console#/admin/email` | `platform_admin` | Whether email delivery is on and its non-secret settings; send a test email to one address and watch its delivery state ([Send a test email from the Console](email#send-a-test-email-from-the-console)) |
+| Platform: Usage limits | `/console#/admin/limits` | `platform_admin` | Each Platform's ceilings, set, changed and cleared with a reason, beside this Nest's own limits; the Projects that set limits of their own |
+| Platform: CI access | `/console#/admin/ci-access` | `platform_admin` | Requests for CI access across Projects; approve, reject or revoke with a reason (see [Approve CI access requests](ci-access-approval)) |
 
 The sidebar lists Home, Invitations (with the number pending) and Connect, then
 your Projects. The Project you are viewing opens in place with its pages. Platform
@@ -54,10 +60,44 @@ picks a new Project's Owner by searching. IDs appear only where they help suppor
 small, with a copy button.
 
 These are left out on purpose: renaming, transferring or deleting a Project (use
-the CLI or the API), changing a User's status (operator CLI), changing your own
-platform role (another administrator, or `nest-db admin`), and Organizations. **Executions, usage, results, budgets and HPC
-account binding** (G01, G02b, Mode B) are later milestones: the Console has no
-navigation entry, count or placeholder data for them.
+the CLI or the API), disabling or re-enabling a User (operator CLI; deleting a User is in
+**Admin > Users**), changing your own
+platform role (another administrator, or `nest-db admin`), and Organizations. **Executions, usage accounting (GPU-hours), results, budgets and per-user HPC
+account binding** are not available in the Console: it has no navigation entry,
+count or placeholder data for them.
+
+## Usage limits
+
+*Project → Usage limits* shows one table for **All Platforms** and one for each
+Platform the Project is granted (and any it was granted and still has limits on).
+For each limit (GPUs, CPUs and nodes per job, wall time per job, GPUs and CPUs in
+use, jobs in flight) it shows:
+
+- **Project's limit**: the value the Project's Owners and Admins set, or *Not set*;
+- **Applies**: the limit admission uses, the smallest of the Project's value, the
+  Platform's ceiling and this Nest's own `NEST_LIMIT_*` setting, with where it
+  comes from; *No Nest limit — Slurm decides* where none applies;
+- **Platform ceiling**: on a Platform's table, the ceiling a platform
+  administrator set there (*None* if none), whichever value applies;
+- **In use**: for GPUs, CPUs and jobs in flight, what the Project's live
+  attempts hold now (their reservations), against the limit;
+- **Last changed**: when and by whom.
+
+Owners and Admins get *Set*, *Change* and *Clear*. A Platform's value can't go
+above its ceiling (the dialog says so before sending, and the server refuses it
+anyway). A value a platform administrator set as an override is shown
+read-only, marked *Set by a platform administrator*, with no *Change* or
+*Clear*: only a platform administrator can change or clear it. Every change names the version the page read: if someone else changed
+the limit meanwhile, the change is refused, the page reads the current value
+again and the dialog says to check it and try again. Members and Viewers see the
+same page read-only; a page whose Project you lost says it is not available, and
+an ended session shows sign-in. The page says plainly that Slurm's QoS and
+account limits still apply and that lowering a limit stops no running work.
+
+Platform administrators set ceilings on *Platform → Usage limits*, with a reason
+for the audit log, and see which Projects set limits of their own. Overriding a
+Project's limits is in the [privileged API](privileged-api), not the Console. See
+[Project usage limits and Platform ceilings](admission-limits#project-usage-limits-and-platform-ceilings).
 
 ## Add a member by email
 
@@ -116,29 +156,50 @@ run in. Like the SDK's listing, the answer is advice; every call is authorized a
 
 | Profile | Shown when | Settings |
 | --- | --- | --- |
-| Private network (or *Direct (TLS)*) | `NEST_CONSOLE_CONTROLLER_ADDRESS` is set; always first | `NEST_AUTH_URL` (this Nest's origin), `NEST_CONTROLLER_ADDRESS`, `NEST_CONTROLLER_TLS`, and `NEST_HOSTED_SESSION_ADDRESS` where the SDK requires it |
-| Hosted gateway, *Pilot* | `NEST_CONSOLE_HOSTED_PROFILE=pilot` on the hosted sign-in origin | `NEST_PROFILE=hosted` |
-| Hosted gateway, default | Only after H09 switches `HOSTED_PROFILE_DEFAULT` on | None |
+| Private network, *Public gateway* or *Direct (TLS)* | `NEST_CONSOLE_CONTROLLER_ADDRESS` is set; always first. *Public gateway* when it is this deployment's own gateway over TLS, such as Main's `grpc.main.nest.cerulean.works:443` | `NEST_AUTH_URL` (this Nest's origin), `NEST_CONTROLLER_ADDRESS`, `NEST_CONTROLLER_TLS`, and `NEST_HOSTED_SESSION_ADDRESS` where the SDK requires it |
+| Hosted gateway, *Pilot* | `NEST_CONSOLE_HOSTED_PROFILE=pilot` on the hosted sign-in origin (`https://nest.cerulean.works`, Release) only | `NEST_PROFILE=hosted` |
+| Hosted gateway, default | Only if `HOSTED_PROFILE_DEFAULT` is switched on (it is off) | None |
 
 The private profile is listed first, but when the server offers the hosted gateway the
 page starts on it; the user can still choose the private network.
 
-With no setting, the page shows only how to install and sign in, says that the
-operator has not published connection settings, and offers no Project selection or
-run commands, which could not reach the Controller. A deployment whose users should
-get working commands from the page sets `NEST_CONSOLE_CONTROLLER_ADDRESS` and
-`NEST_CONSOLE_CONTROLLER_TLS`. The server builds every command,
+With no profile for the caller, the page shows only how to install and sign in, and
+offers no Project selection or run commands, which could not reach the Controller.
+`GET /api/connect` then says why in `missing_profile`, and the page shows it:
+
+| `reason` | When | The page says |
+| --- | --- | --- |
+| `unpublished` | No `NEST_CONSOLE_CONTROLLER_ADDRESS`, and no hosted pilot here | This Nest doesn't offer its connection settings yet, with a *For the operator* box naming the settings to set |
+| `pilot_elsewhere` | `NEST_CONSOLE_HOSTED_PROFILE=pilot` on a sign-in origin other than Release's, such as Main, where the hosted profile never applies | The same, plus that the pilot setting has no effect on this Nest |
+| `pilot_not_approved` | The hosted pilot is offered here, but the operator has not approved this User | Ask the operator to add you to the pilot (no operator box) |
+| `pilot_unavailable` | The hosted pilot is offered here, but the database could not say whether this User is approved (nothing is offered: fail closed) | Nest couldn't check your access just now; reload in a moment (no operator box) |
+
+The *For the operator* box fills in values only for the deployment's own public
+gateway: on Main, `NEST_CONSOLE_CONTROLLER_ADDRESS=grpc.main.nest.cerulean.works:443`
+and `NEST_CONSOLE_CONTROLLER_TLS=true`. Elsewhere, Release included, it names the
+settings with placeholders, so Main is never shown Release's names, nor the reverse.
+
+**Main must set its gateway.** Main signs in at `https://main.nest.cerulean.works`, so
+the hosted pilot profile, which sends only Release's session, is never offered there
+whatever `NEST_CONSOLE_HOSTED_PROFILE` says. Until Main's operator sets
+`NEST_CONSOLE_CONTROLLER_ADDRESS=grpc.main.nest.cerulean.works:443` and
+`NEST_CONSOLE_CONTROLLER_TLS=true` and redeploys, Main's Connect page offers no step 3
+even though the gateway works. The copied settings are
+the ones in [Move the sign-in origin](origin-migration) for Main's public gateway.
+
+A deployment whose users should get working commands from the page sets
+`NEST_CONSOLE_CONTROLLER_ADDRESS` and `NEST_CONSOLE_CONTROLLER_TLS`. The server builds every command,
 quoting each value for a POSIX shell, from settings that were validated at startup
 (a plain `host:port`, nothing else free-form); the browser adds only a Project ID it
 checked is a UUID. No Project name, token, key or password is ever part of a
 command. The tests load each profile's settings through the SDK's own
 `load_client_config` to prove they are accepted as copied.
 
-## Platform pages use the G03 API
+## Platform pages use the privileged API
 
 Creating a Project, the user directory, platform administrator roles, Platform
-grants, Slurm account links and Provider approvals all go through the privileged management API under `/api/admin`
-([#79](https://github.com/cerulean-works/nest/issues/79)). The Console never uses
+grants, Slurm account links and Provider approvals all go through the
+[privileged management API](privileged-api) under `/api/admin`. The Console never uses
 another route, a direct database write or a client-side shortcut for these actions:
 
 - A server without `/api/admin` (no `AuthHTTPServer.admin`) renders the page with
@@ -206,7 +267,8 @@ confirmation that reads the current impact first:
 
 It says what changes now and what is kept. Deleting someone who still owns a
 Project, or who is an Organization's only active admin, is refused until that
-changes. Confirming needs their email address typed out and a reason. Cancel
+changes. Confirming needs their email address typed out (their name if they have
+none, otherwise their ID; case does not matter) and a reason. Cancel
 changes nothing. A deleted user's page shows a **Deleted user** notice and keeps
 their Projects and activity as records. Deleted users are hidden from the Users
 directory and from people pickers, and listed under **Deleted** on the Users page.
@@ -246,7 +308,7 @@ browser ──HTTPS──▶ TLS reverse proxy ──HTTP──▶ Controller au
                                                 ├─ GET /console, /console/_app/* (the built app)
                                                 ├─ GET /console/console.css, cerulean-mark.png (listener pages)
                                                 ├─ /auth/google/login, callback, /auth/session*
-                                                └─ /api/projects, /api/invitations, /api/connect, /api/admin (G03)
+                                                └─ /api/projects, /api/invitations, /api/connect, /api/admin
 ```
 
 - **Same origin, no BFF.** The Console page, the sign-in routes and the API are
@@ -367,9 +429,9 @@ Nothing beyond [Sign in with Google](authentication) is needed:
    what the page shows, nothing else.
 4. Open `https://<your Nest>/console`.
 
-`NEST_GOOGLE_REDIRECT_URL` can't use a `/console` path. Keep the Console private,
-like the rest of the listener, until public exposure is approved separately. This
-change doesn't publish anything.
+`NEST_GOOGLE_REDIRECT_URL` can't use a `/console` path. Keep the Console as private
+as the rest of the listener; exposing it publicly is a separate decision. Enabling
+the Console publishes nothing by itself.
 
 ## Test locally
 

@@ -1,10 +1,10 @@
-# Release status and checklist
+# Release checklist
 
-This page records what is true for `main` versus a tagged Early Access release, and
-what a maintainer checks before creating the next pre-release tag. Creating a tag,
-changing the package version, publishing a release and deploying are explicit
-maintainer and operator actions; nothing in this repository does them on its own
-initiative.
+This page is for maintainers. It explains how a tagged Early Access release differs
+from `main` and lists what to check before creating the next pre-release tag.
+Creating a tag, changing the package version, publishing a release and deploying
+are explicit maintainer and operator actions; nothing in this repository does them
+on its own initiative.
 
 ## Four kinds of version
 
@@ -15,23 +15,27 @@ initiative.
 | **Commit** | The SHA pinned in a user's `uv.lock`, or the Controller's checkout | What is actually installed or running. Compare commits, not version strings |
 | **Deployed revision** | The commit, schema and HPC runtime digest of a running Controller | Ask the operator; `nest-db status` shows the schema and [the runtime image page](runtime-image) shows the digest |
 
-## Current state (checked on 2026-11-27)
+## Check what is released
 
-| Item | Value |
-| --- | --- |
-| Source package version on `main` | `0.1.0a5`, set by the release-prep pull request for the planned tag `v0.1.0a5` |
-| Planned next tag | `v0.1.0a5`. It is published only once it appears on the [Releases page](https://github.com/cerulean-works/nest/releases); creating it is the maintainer's decision (checklist step 6), and it is **blocked** until its [release-specific gates](#release-prep-checklist) have evidence |
-| Newest published release tag | `v0.1.0a4`, a pre-release published 2026-11-12, at commit `492055e` (pull request #11) |
-| Source package version in every tag `v0.1.0a1` to `v0.1.0a4` | `0.1.0a1`: the tags were created without a version bump |
-| `main` relative to `v0.1.0a4` | Every change from pull request #12 on is unreleased, including the `nest` command, sign-in and sessions, Projects and Project selection, PostgreSQL, the Console, the Execution Registry and the public gateway pilot |
-| Documentation | `main` is published at [docs.cerulean.works/nest/main/guide/](https://docs.cerulean.works/nest/main/guide/). A `v*` tag publishes its own version of the docs |
+The newest published tag is the newest entry on the
+[Releases page](https://github.com/cerulean-works/nest/releases); a tag that is not
+listed there is only planned. The source package version on `main` is `version` in
+`pyproject.toml`. The tags `v0.1.0a1` to `v0.1.0a4` were created without a version
+bump, so they all report `0.1.0a1`. `main` is published at
+[docs.cerulean.works/nest/main/guide/](https://docs.cerulean.works/nest/main/guide/),
+the `release` branch at
+[docs.cerulean.works/nest/release/guide/](https://docs.cerulean.works/nest/release/guide/)
+(see [Release branch docs](#release-branch-docs)), and each `v*` tag publishes its
+own version of the docs.
 
-**Consequence for users:** the [Quickstart](quickstart) and
-[Install Nest](installation) install the release `v0.1.0a5`, once it is listed on
-the Releases page. Until then the only install is the development build from
-`main`, labeled as such. The existing tags predate session authentication: an SDK
-installed from `v0.1.0a4` has no `nest` command and sends no session, so an
-authenticated Controller refuses its calls with `UNAUTHENTICATED`.
+**What users install:** the [Quickstart](quickstart) and
+[Install Nest](installation) install the release `v0.1.0a5` once it is listed on
+the Releases page. Until then, members of the hosted Early Access pilot install
+the Early Access commit `5aeb74a` (no `.submit()`), and developers the development
+build from `main`, labeled as such. The tags `v0.1.0a1` to `v0.1.0a4` predate
+session authentication: an SDK installed from them has no `nest` command and sends
+no session, so an authenticated Controller refuses its calls with
+`UNAUTHENTICATED`.
 
 ## How `main` and tagged docs differ
 
@@ -40,7 +44,16 @@ version (`main` or `v0.1.0a5`) changes only the URL base and, when the build is
 given one (`--source_ref`), the Git ref that API source links point at. Links
 written into a page, such as `blob/main/examples/...`, are not rewritten.
 doc-builder has no conditional content, so a tag's docs
-and the `main` docs at the same commit have the same text. The release-prep pull
+and the `main` docs at the same commit have the same text, with one exception: once
+the Main docs channel is turned on (see
+[Turn on the Main docs channel](#turn-on-the-main-docs-channel)), the `main` build
+alone runs `scripts/render_docs_channel.py`, which replaces the
+Quickstart's marked `channel:` blocks with the Main deployment's values from
+`docs/channels/main/` and adds the Main-only page *Main development deployment*.
+The committed text is Release's, so the `release` branch and every tag build it
+unchanged, and promoting a commit can never carry Main settings into them.
+`tests/test_docs_channel.py` fails if a Main address appears in the committed
+Quickstart. Edit a block's Release text and its Main file together. The release-prep pull
 request therefore writes the release install so that it is true both before and
 after the tag:
 
@@ -72,9 +85,57 @@ and only the `/nest/<version>/` link base differs:
 .venv/bin/doc-builder build nest docs/source --version v0.1.0a5 --build_dir build/tag --html
 ```
 
-After the tag, a follow-up pull request to `main` updates the *Current state*
-table above (the newest published tag). The tag's own docs keep the conditional
-wording, which stays true.
+The tag's own docs keep the conditional wording, which stays true after the tag.
+
+## Release branch docs
+
+The Release deployment is deployed from the current head of the `release`
+branch, and only when the operator presses **Deploy** on the Release application
+in Dokploy (see [Run Main and Release side by side](multi-environment)). It has no
+automatic deploys: merging into `release` does not deploy by itself, and neither
+does pushing a tag. A `v*` tag is a label for a release, not the deploy source.
+Before pressing Deploy, the operator records, read-only from Dokploy, the commit
+the Release deployment runs now (the rollback target), runs the preflight, takes
+a backup and verifies that it restores (before any migration runs), and records
+the approval of the rollout (step 5).
+
+Every push to `release` publishes that branch's own `docs/source` **publicly** at
+[docs.cerulean.works/nest/release/guide/](https://docs.cerulean.works/nest/release/guide/).
+This channel moves: each push replaces it, and it shows the branch head, which may
+be ahead of what the Release deployment currently runs until the operator presses
+Deploy. Treat a push to `release` as publishing docs, not as deploying.
+
+GitHub runs the `Docs` workflow file of the pushed commit, so the channel starts
+only once a push to `release` contains the workflow change that adds the `release`
+trigger. Until then `/nest/release/` does not exist.
+
+Tags remain the stable record. Later pushes to `main` or `release` never touch
+`/nest/<tag>/`, and its source is always the tagged commit, so link to a tag's docs
+from release notes and anywhere a reader needs the text that shipped with a
+version. That stability is a convention, not enforced: a manual run or re-run of
+the `Docs` workflow on a tag rebuilds the tag's docs with the current
+`doc-builder@main` and republishes them (see
+[Publishing](developing#publishing)). `/nest/main/` follows `main` and the Main
+deployment.
+
+### Turn on the Main docs channel
+
+The `main` build renders the Main deployment's Quickstart and the Main-only page
+only when the repository variable `NEST_DOCS_MAIN_CHANNEL` is `true`. It is off by
+default, so `/nest/main/` keeps the Release text, which the README and earlier
+links send hosted pilot users to. Turn it on only in this order; each step is a
+maintainer or operator action:
+
+1. Push a `release` commit that contains the `release` docs trigger, and check
+   that [docs.cerulean.works/nest/release/guide/quickstart](https://docs.cerulean.works/nest/release/guide/quickstart)
+   serves the hosted pilot Quickstart. The Main pages link there.
+2. Merge a pull request that moves the README's Quickstart and guide links to
+   `/nest/release/`, so pilot users are not sent to Main's instructions.
+3. Set `NEST_DOCS_MAIN_CHANNEL=true` under the repository's Actions variables, and
+   push to `main` (or run `Docs` on `main`). Check that `/nest/main/guide/quickstart`
+   now shows the Main warning and `main.nest.cerulean.works`.
+
+To turn it off again, delete the variable and rebuild `main`.
 
 ## What a `v*` tag triggers
 
@@ -82,14 +143,15 @@ wording, which stays true.
 | --- | --- |
 | `Docs` (`.github/workflows/docs.yml`) | Builds and publishes a separate docs version for the tag |
 | `HPC runtime image` (`.github/workflows/hpc-runtime-image.yml`) | Adds the tag to the digest `main` already published for that commit; fails if the commit is not on `main` or its `sha-` image is missing (see [Published images](runtime-image#published-images)) |
-| Dokploy (configured outside this repository) | The Release application, if the operator configured it to follow tags. Under #118 it is a separate Compose application from the Main deployment, which follows `main`. Verify the actual trigger behavior; treat the tag as a production rollout decision |
+| Dokploy (configured outside this repository) | Nothing. The Release application deploys the head of the `release` branch, only when the operator presses Deploy (see [Release branch docs](#release-branch-docs)). It is a separate Compose application from the Main deployment, which follows `main` |
 | `Tests` (`.github/workflows/tests.yml`) | Runs the test suite again on the tagged commit |
 | `Controller container`, `Code Quality` | Not triggered by tags; they run on `main` and pull requests |
 
 ## Release-prep checklist
 
-A tag publishes the tagged commit's **own, immutable** documentation, and pushing
-it also starts the operator's Dokploy deployment. Everything the tagged release
+A tag publishes the tagged commit's **own, immutable** documentation. It does not
+deploy anything: the Release deployment changes only when the operator presses
+Deploy on the head of `release`. Everything the tagged release
 should say, including its pinned install command, must therefore be on `main`
 **before** the tag: a later commit to `main` cannot change the tag's docs. The
 order below follows from that.
@@ -121,30 +183,80 @@ order below follows from that.
      (`5aeb74acf464f80ad6da9433dfad79c9b64af486` today, which the Quickstart,
      README, landing page, [Hosted Early Access pilot](early-access) and
      `examples/hosted_remote.py` install until a tag is published), replaced by
-     the release pin once the Release deployment runs the tag, keeping the
-     `NEST_PROFILE=hosted` opt-in until H09 makes the profile the default;
+     the release pin once the Release deployment runs a `release` head whose tree
+     matches the tagged commit (step 3), keeping the
+     `NEST_PROFILE=hosted` opt-in until the hosted profile is the default. That
+     pin has no `.submit()`.
+     A replacement commit pin before the tag needs recorded evidence of the
+     Release deployment's actual Controller revision and image, applied
+     migrations and HPC runtime, and a check that the new SDK commit works with
+     them, including `.submit()` if the docs offer it. The Console bundle, the
+     `release` branch head and `main` are not that evidence;
    - the Console's install command (`nest.auth.console.INSTALL_COMMAND`), which a
-     Release deployment must serve as the release pin (see the gates below);
-   - this page's *Current state* table.
+     Release deployment must serve as the release pin (see the gates below).
 3. **Checks `main` at the commit to tag:** all `main` push workflows succeeded on
    that exact commit (Tests, Code Quality, Controller container, HPC runtime
    image, Docs), and the HPC runtime image's `sha-<commit>` tag is published.
+   A tag must be on `main`, while Release deploys the head of `release`, a merge
+   commit that is never on `main`. So check that the `release` head to deploy is
+   the merge of this candidate, with the same tree, and record both SHAs:
+
+   ```bash
+   git fetch origin
+   git merge-base --is-ancestor <candidate> origin/release   # the candidate is merged
+   git diff --quiet <candidate> origin/release               # and the trees are identical
+   ```
+
+   If either fails, `release` is not the candidate: do not Deploy or tag until it is.
 4. **Writes the release notes:** the changes since the last tag, the minimum
    Controller schema, the HPC runtime image digest, and the compatibility rule
    *SDK at or after the Controller's commit*. Mark Early Access, and state which
-   live acceptance (for example H09) is still pending.
-5. **Runs the deployment preflight** in
-   [Preflight and recover a Dokploy deployment](deployment-recovery) and records
-   the operator's explicit approval of the rollout. Pushing the tag **is** the
-   rollout trigger, so this approval comes before step 6, never after.
+   live validations are still outstanding, such as the hosted profile default.
+5. **Prepares and approves one exact `release` commit.** The rollout is the
+   operator pressing Deploy on the Release application, which deploys whatever
+   the head of `release` is at that moment; merging into `release` or pushing the
+   tag does not deploy by itself. Because that head can move, everything below is
+   tied to the SHA recorded in step 3, and all of it comes before Deploy:
+   - **Record the rollback target,** read-only: the commit the Release
+     deployment runs now, its `nest-db status`, the worker script revision in each
+     Platform's `NEST_SLURM_WORKDIR/project` checkout and the HPC runtime digest.
+   - **Record the admission policy** the release will run with, including
+     `NEST_ADMISSION_POLICY`, `NEST_LIMIT_WALLTIME` and `NEST_LIMIT_MEMORY_PER_NODE`
+     (see the release notes' *Operator upgrade path*). Do not change a policy
+     silently, and do not weaken a public-pilot requirement to make startup pass.
+   - **Drain or reconcile** running and unknown attempts, then take a backup and
+     verify that it restores, before any migration runs.
+   - **Run the deployment preflight** in
+     [Preflight and recover a Dokploy deployment](deployment-recovery), and record
+     the operator's explicit approval of the rollout **naming the exact `release`
+     SHA**.
+   - **Freeze `release`:** merge no other promotion into `release` from the
+     approval until the deployed commit is confirmed below.
+   - **Immediately before pressing Deploy,** run `git fetch origin` and check that
+     `git rev-parse origin/release` is still the approved SHA. If it moved, do not
+     Deploy: repeat steps 3 and 5 for the new head.
+   - **After Deploy,** confirm that the commit Dokploy deployed is the approved
+     SHA, the Controller is healthy and the migration succeeded. If it is not the
+     approved SHA, treat it as an unapproved rollout: stop and roll back.
+
+   **Rollback is a prerequisite, not a given.** Pressing Deploy again deploys the
+   current head of `release`, so it cannot bring back an earlier commit, and
+   `release` is never force-pushed to an older commit. Before the first Deploy
+   under this model, the operator verifies and records how this Dokploy
+   application deploys an exact earlier commit without moving a shared branch.
+   Until that is recorded, there is no verified way to roll back the code. A
+   rollback past a migration also needs the database: stop the Controller and
+   every writer, restore the backup taken before that upgrade (never start older
+   code on the newer schema; see [Back up and restore](database#back-up-and-restore)),
+   reconcile the jobs submitted after the backup with Slurm, and put the recorded
+   worker script and HPC runtime back.
 
 **Release-specific gates.** The maintainer can set additional gates for a
 release. They are listed in that release's draft notes in `docs/release-notes/`,
 and each one needs evidence before step 6. While any of them lacks evidence, the
 release is **blocked**, not ready, whatever CI says.
 
-For `v0.1.0a5` (maintainer decision, 2026-11-28, #116 and #96), the tag waits for
-all of these:
+For `v0.1.0a5`, the tag waits for all of these:
 
 - the canonical Console and sign-in origin `https://nest.cerulean.works` (#96) is
   merged, and the candidate to tag contains it, including its docs;
@@ -153,23 +265,29 @@ all of these:
 - production TLS and the gateway at `grpc.nest.cerulean.works:443` are verified
   against system roots;
 - a clean client with **no `NEST_*` settings and no Tailnet** passes on the
-  production endpoint: the Release Console shows the install command for the
-  `v0.1.0a5` tag, then `nest login` at the new origin, automatic selection of the
-  sole eligible Project, `42` locally and remotely, the matching audit records,
-  and no unauthorized work;
-- H09 is explicitly approved (#90), including the reviewed switch of
+  production endpoint **before the tag**, with the SDK installed from the exact
+  candidate commit (`@<candidate SHA>`, since the tag does not exist yet): `nest
+  login` at the new origin, automatic selection of the sole eligible Project, `42`
+  locally and remotely, the matching audit records, and no unauthorized work. The
+  Release Console's *Connect* command is checked as text: it names the `v0.1.0a5`
+  tag (`NEST_CONSOLE_INSTALL_REF=v0.1.0a5`). Installing from the tag itself is
+  verified **after** the tag, in step 7; no tag is pushed merely to run this check;
+- the production rollout and security review of the hosted profile (H09) is
+  explicitly approved, including the reviewed switch of
   `nest.config.HOSTED_PROFILE_DEFAULT`;
-- the release docs are re-checked after #96, so that the tagged Quickstart,
-  Install, [Connect to Cerulean-hosted Nest](hosted-connection) and landing pages
+- the release docs are re-checked after the origin change (#96), so that the
+  tagged Quickstart, Install, [Connect to Cerulean-hosted Nest](hosted-connection) and landing pages
   describe the zero-env hosted path as the canonical path; the Tailnet connection
   block (`nest-controller.tail8e5ba1.ts.net`, today the Main/staging application)
   is paired with the release pin only if it reaches a Release Controller; and
   `examples/hosted_remote.py` no longer offers `@main` to Release users;
 - the Console's install command (`nest.auth.console.INSTALL_COMMAND`, served by
   `GET /api/connect`) pins the `v0.1.0a5` tag on the Release deployment and
-  `@main` on the Main deployment. One constant cannot be right for both, so this needs a
-  deployment-configured or version-derived ref, a code change tracked in #96 or
-  #118;
+  `@main` on the Main deployment. The deployment setting `NEST_CONSOLE_INSTALL_REF`
+  (default `main`) provides this; the operator records the running value of
+  each deployment read-only. It accepts only `main` or a tag, so before the tag
+  the Release Console cannot show the Early Access commit, and users follow the
+  Quickstart;
 - Main and Release run as independent deployments on the shared host (#118),
   reviewed and verified by the operator: distinct edge gateway aliases and
   Traefik router, service and transport names, separate routes and certificates
@@ -188,16 +306,19 @@ all of these:
 
 7. **Verifies the published release:** the tag's docs version exists and its
    Install page shows the pinned command for this tag; a fresh
-   `uv add "nest @ git+https://github.com/cerulean-works/nest@<tag>"` installs
-   the package version that matches the tag, and `uv run nest --help` works; the runtime image tag points
-   at the reviewed digest; and the operator confirms the deployed checkout SHA, a
-   healthy Controller and a migration success.
+   `uv add "nest @ git+https://github.com/cerulean-works/nest@<tag>"` resolves in
+   `uv.lock` to the commit verified before the tag, installs the package version
+   that matches the tag, and `uv run nest --help` works; the same install from a
+   clean client completes the hosted run checked before the tag; the runtime image
+   tag points at the reviewed digest; and the operator confirms the deployed
+   checkout SHA, a healthy Controller and a migration success. A failure here is
+   fixed forward (step 8), not by moving the tag.
 8. **Fixes forward, never by moving the tag.** If the tagged docs or release are
    wrong, publish a corrected follow-up tag through the same steps; published tags
    and image tags are not rewritten.
 
 Pushing a tag does not switch on the hosted profile default
 (`nest.config.HOSTED_PROFILE_DEFAULT`), change DNS or open the public gateway:
-those are separate, reviewed H09 actions in the [rollout runbook](hosted-rollout).
+those are separate, reviewed actions in the [rollout runbook](hosted-rollout).
 When a release depends on them, as `v0.1.0a5` does, they are completed and
 verified **before** the tag, as release-specific gates.

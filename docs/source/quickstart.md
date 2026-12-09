@@ -1,5 +1,12 @@
 # Quickstart
 
+<!-- Blocks between `channel:` markers are deployment-specific. This committed text
+     is the Release deployment's, published for the `release` branch and `v*` tags.
+     The `main` docs build replaces each block with docs/channels/main/quickstart/
+     <name>.md (scripts/render_docs_channel.py). Edit both versions together. -->
+
+<!-- channel:intro -->
+
 Run a Python function on HPC with Cerulean-hosted Nest: install it, log in, write
 `main.py` and run it. This page is for a member of the approved
 [hosted Early Access pilot](early-access). Operators who run a Controller start at
@@ -8,9 +15,11 @@ the [Operator guide](index#operator-guide) instead.
 > [!NOTE]
 > Nest is in **Early Access**: a trusted pilot by invitation, not a public service,
 > and the API may change before 1.0. The hosted profile is an explicit opt-in
-> (`NEST_PROFILE=hosted`) until the separate H09 production sign-off makes it the
-> default. See [Hosted Early Access pilot](early-access) for what is available,
-> current limits and the evidence behind the pinned commit.
+> (`NEST_PROFILE=hosted`); it is not the SDK's default. See
+> [Hosted Early Access pilot](early-access) for what is available, current limits
+> and why the SDK is pinned to one commit.
+
+<!-- /channel:intro -->
 
 ## Before you start
 
@@ -21,12 +30,18 @@ the [Operator guide](index#operator-guide) instead.
 | An eligible Project | An invitation from the Project's Owner or an Admin, admission to the Early Access cohort, and the operator's Provider approval and Platform grant. See [Who can join](early-access#who-can-join) |
 | A fresh terminal | One without `NEST_*` settings from another connection. Otherwise see [Settings left over from another connection](early-access#settings-left-over-from-another-connection) |
 
+<!-- channel:no-settings -->
+
 No Tailscale, VPN, Controller address, certificate file or Project ID is needed.
+
+<!-- /channel:no-settings -->
 
 ## 1. Install
 
-Create a project and add the Nest SDK at the commit that the hosted Release
-deployment runs:
+<!-- channel:install -->
+
+Create a project and add the Nest SDK at the Early Access commit, the one the
+operator confirmed on the hosted Release deployment on 2026-11-29:
 
 ```bash
 uv init --python 3.14 hello-nest
@@ -37,10 +52,15 @@ uv add "nest @ git+https://github.com/cerulean-works/nest@5aeb74acf464f80ad6da94
 `uv.lock` now pins exactly this commit. Run every command below from this directory
 with `uv run`. Install this commit, not a tag or `main`: the planned release tag
 `v0.1.0a5` is not published yet, so its tag does not exist, and the
-development build `@main` can be incompatible with the hosted deployment. See
+development build `@main` can be incompatible with the hosted deployment. This
+commit has the blocking `.remote()` call used below, but not `.submit()`. See
 [Install for the hosted Early Access pilot](installation#install-for-the-hosted-early-access-pilot).
 
+<!-- /channel:install -->
+
 ## 2. Log in
+
+<!-- channel:login -->
 
 Opt in to the hosted profile in this terminal, then sign in:
 
@@ -63,8 +83,9 @@ Signed in to Nest.
 
 `NEST_PROFILE=hosted` sends your calls to `grpc.nest.cerulean.works:443` over
 verified TLS with the session from `https://nest.cerulean.works`. Set it in every
-new terminal you run Nest from; it is needed until the hosted profile becomes the
-default.
+new terminal you run Nest from: the hosted profile is not the SDK's default.
+
+<!-- /channel:login -->
 
 Open the link on any device, sign in with Google, check that the page shows the
 same code, and choose **Approve**. Then check which Project your calls will run in:
@@ -134,9 +155,32 @@ The first `42` was computed on your machine, the second on the cluster:
   See
   [Run functions on GPUs](gpus#limitations) and
   [What is reserved](admission-limits#what-is-reserved).
+- This call sends no dependency files, so it builds no environment. A call with
+  `@nest.remote(project=...)` whose `pyproject.toml` and `uv.lock` are new to the
+  cluster first builds their Python environment in a **separate Slurm job**, before
+  the call's own job. That build job uses the resources of the deployed build script,
+  whatever the call requests: one GPU and 12 CPUs, for up to 10 minutes, with the
+  default `scripts/environment-smoke.sbatch`. It is charged to the same Project
+  account. Later calls with the same files reuse the environment. See
+  [Use project dependencies](project-dependencies).
+- A blocking `.remote()` returns only the function's value. It gets no Nest
+  execution ID, so `nest execution status` and `nest execution logs`, which take
+  that ID, cannot follow it.
+
+<!-- channel:detached -->
+
+Detached executions (`.submit()`, whose handle's `.id` is that execution ID) are
+not in the Early Access commit installed above. See
+[Submit detached executions](detached-executions) for what a later release adds.
+
+<!-- /channel:detached -->
+
+<!-- channel:example -->
 
 The same program, with the same pinned dependency declared inline, is
 [`examples/hosted_remote.py`](https://github.com/cerulean-works/nest/blob/main/examples/hosted_remote.py).
+
+<!-- /channel:example -->
 
 ## Several Projects, or none
 
@@ -174,15 +218,25 @@ issue.
   packages from your uv project.
 - [Run functions on GPUs](gpus) with `@nest.remote(gpu=1)`.
 - [Handle remote errors](remote-errors) in your application.
+
+<!-- channel:console -->
+
 - [Manage Projects in the browser](console): members and invitations at
   `https://nest.cerulean.works/console`. Its *Connect* page may not show the
   hosted profile or the pinned commit yet; use the install command on this page.
+
+<!-- /channel:console -->
+
 - [Remote functions and resources](api/remote) for the full API.
 
 ## Other ways to connect
 
+<!-- channel:other-ways -->
+
 These are not part of the hosted Early Access path above. Use them only when they
 apply to you, in a terminal without `NEST_PROFILE=hosted`:
+
+<!-- /channel:other-ways -->
 
 - *Cerulean-hosted Nest over its private Tailnet:* for existing private users and
   rollback, with settings from your operator; see

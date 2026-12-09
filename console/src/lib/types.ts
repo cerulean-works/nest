@@ -77,6 +77,15 @@ export interface Connect {
 	install: string;
 	setup: { label: string; command: string }[];
 	profiles: ConnectProfile[];
+	/**
+	 * Why no profile is offered, or null when one is. `operator_settings` are the settings that
+	 * would publish one, each `[name, value]`, `value` null where only the operator knows it.
+	 * Optional so an older server's answer still reads as "unpublished".
+	 */
+	missing_profile?: {
+		reason: 'unpublished' | 'pilot_unavailable' | 'pilot_not_approved' | 'pilot_elsewhere' | string;
+		operator_settings: [string, string | null][];
+	} | null;
 	eligibility: {
 		evaluated: boolean;
 		projects: { id: string; eligible: boolean; reasons: string[] }[];
@@ -266,6 +275,72 @@ export interface RoleEvent {
 	actor_operator: string | null;
 	database_role: string;
 	reason: string | null;
+}
+
+/** A usage limit a Project or a Platform ceiling may set (F02c). */
+export type LimitName =
+	| 'cpu_per_request'
+	| 'gpu_per_request'
+	| 'nodes_per_request'
+	| 'walltime_seconds'
+	| 'cpu_per_project'
+	| 'gpu_per_project'
+	| 'active_per_project';
+
+/** A Project's own value of one limit; `platform_id` null applies on every Platform. */
+export interface ProjectLimit {
+	platform_id: string | null;
+	limit: LimitName;
+	value: number;
+	version: number;
+	/** Set by a platform administrator's override: the Project's admins cannot change it. */
+	locked: boolean;
+	/** The name only for a current member: a platform administrator's override shows none. */
+	updated_by: { id: string; display_name: string | null } | null;
+	updated_at: string | null;
+}
+
+/** A platform administrator's ceiling of one limit on one Platform. */
+export interface LimitCeiling {
+	platform_id: string;
+	limit: LimitName;
+	value: number;
+	version: number;
+	updated_at: string | null;
+}
+
+/** What a Project's live attempts hold now. */
+export interface LimitUsage {
+	active: number;
+	cpu: number;
+	gpu: number;
+}
+
+/** `GET /api/projects/<id>/limits`, and `/api/admin/projects/<id>/limits`. */
+export interface ProjectLimits {
+	project_id: string;
+	role: string | null;
+	can_edit: boolean;
+	limit_names: LimitName[];
+	max_values: Record<LimitName, number>;
+	admission_policy: 'nest' | 'slurm';
+	platforms: { id: string; slug: string; display_name: string; granted: boolean }[];
+	limits: ProjectLimit[];
+	ceilings: LimitCeiling[];
+	/** The deployment's own cap, null where it sets none (or leaves it to Slurm). */
+	deployment: Record<LimitName, number | null>;
+	usage: { total: LimitUsage; platforms: Record<string, LimitUsage> };
+}
+
+/** `GET /api/admin/limits`. */
+export interface AdminLimits {
+	limit_names: LimitName[];
+	max_values: Record<LimitName, number>;
+	admission_policy: 'nest' | 'slurm';
+	platforms: Platform[];
+	ceilings: LimitCeiling[];
+	deployment: Record<LimitName, number | null>;
+	projects: { id: string; name: string; limits: number; updated_at: string | null }[];
 }
 
 export interface AuditEvent {

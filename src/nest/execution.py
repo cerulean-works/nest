@@ -32,6 +32,7 @@ execution, and an operator reconciles it.
 
 from __future__ import annotations
 
+import dataclasses
 import re
 import sys
 import time
@@ -41,16 +42,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-import cloudpickle
 import grpc
 
 from ._logging import get_logger, operation, request_context
 from .client import (
+    ControllerFeatures,
     _channel,
     _controller_error,
     _decode_remote_result,
     _session,
+    build_request,
     call_metadata,
+    required_features,
 )
 from .config import ClientConfig, load_client_config
 from .errors import (
@@ -60,13 +63,27 @@ from .errors import (
     ExecutionOutcomeUnknownError,
     RemoteAccessDeniedError,
     SubmissionNotAcknowledgedError,
+    unsupported_features,
 )
 from .project_selection import ProjectChoice, forget_refused, select_project
 from .proto import execution_pb2, execution_pb2_grpc
 
 logger = get_logger(__name__)
 
-__all__ = ["CancelOutcome", "Execution", "ExecutionStatus", "submit_call", "submit_remote"]
+__all__ = [
+    "CancelOutcome",
+    "Execution",
+    "ExecutionLog",
+    "ExecutionStatus",
+    "submit_call",
+    "submit_remote",
+]
+
+DEFAULT_LOG_BYTES = 64 * 1024
+"""Bytes [`execution.Execution.logs`] returns by default."""
+
+MAX_LOG_BYTES = 1024 * 1024
+"""Most bytes one [`execution.Execution.logs`] call returns."""
 
 TERMINAL_STATES = frozenset({"SUCCEEDED", "FAILED", "CANCELLED"})
 """States after which nothing changes."""
@@ -104,6 +121,13 @@ class ExecutionStatus:
             `unavailable` (Slurm could not be asked now), or
             `user_session_required` / `other_platform` (this Controller may not ask).
         terminal (`bool`): Whether the state can no longer change.
+        exit_code (`int | None`): The Slurm job's exit status once it is final, as
+            Slurm accounting reports it (`ExitCode`); `None` while unknown. A
+            function that raised normally still exits 0: see `outcome`.
+        exit_signal (`int | None`): The signal that ended the job (`0` for none),
+            known together with `exit_code`.
+        outcome (`str | None`): `returned` or `raised`, from the worker's outcome
+            record; `None` when unknown.
     """
 
     execution_id: str
@@ -118,9 +142,22 @@ class ExecutionStatus:
     cancel_requested: bool = False
     evidence: str = "recorded"
     terminal: bool = False
+    exit_code: int | None = None
+    exit_signal: int | None = None
+    outcome: str | None = None
+
+    @property
+    def succeeded(self) -> bool:
+        """Whether the execution finished and its function returned (`SUCCEEDED`)."""
+        return self.state == "SUCCEEDED"
+
+    def as_dict(self) -> dict[str, Any]:
+        """The status as a JSON-ready dictionary, as `nest execution status --json` prints it."""
+        return {**dataclasses.asdict(self), "succeeded": self.succeeded}
 
     @classmethod
     def from_proto(cls, status: execution_pb2.ExecutionStatus) -> ExecutionStatus:
+        known = status.exit_code_known
         return cls(
             execution_id=status.execution_id,
             state=status.state,
@@ -134,6 +171,75 @@ class ExecutionStatus:
             cancel_requested=status.cancel_requested,
             evidence=status.evidence or "recorded",
             terminal=status.terminal,
+            exit_code=status.exit_code if known else None,
+            exit_signal=status.exit_signal if known else None,
+            outcome=status.outcome or None,
+        )
+
+
+@dataclass(frozen=True)
+class ExecutionLog:
+    """
+    A part of an execution's worker job log, from [`execution.Execution.logs`].
+
+    The bytes are the job's output (stdout and stderr, all ranks of a distributed
+    call together) as it wrote them; Nest neither redacts nor adds anything.
+
+    Attributes:
+        execution_id (`str`): The execution.
+        exists (`bool`): `False` when there is no log: no Slurm job yet, or its
+            output file does not exist (yet, or any more).
+        data (`bytes`): The bytes read.
+        offset (`int`): Where `data` starts in the log.
+        next_offset (`int`): Where to read next to follow the log
+            (`offset + len(data)`).
+        size (`int`): The log's size when it was read.
+        slurm_job_id (`int | None`): The job whose log this is.
+        state (`str`): The execution's state, refreshed before the log was read.
+        terminal (`bool`): Whether the execution is final: once `next_offset`
+            reaches `size`, no more output follows.
+    """
+
+    execution_id: str
+    exists: bool
+    data: bytes = b""
+    offset: int = 0
+    next_offset: int = 0
+    size: int = 0
+    slurm_job_id: int | None = None
+    state: str = ""
+    terminal: bool = False
+
+    @property
+    def text(self) -> str:
+        """`data` decoded as UTF-8, with undecodable bytes replaced."""
+        return self.data.decode(errors="replace")
+
+    @property
+    def complete(self) -> bool:
+        """
+        Whether to stop following: read to the end of a final execution's log, or
+        of one whose state is `UNKNOWN`.
+
+        `UNKNOWN` stops following as it stops [`execution.Execution.wait`]: Nest
+        can no longer tell whether more output will come, so a follower does not
+        poll forever. Check `state` to tell the two apart.
+        """
+        stopped = self.terminal or self.state == "UNKNOWN"
+        return stopped and (not self.exists or self.next_offset >= self.size)
+
+    @classmethod
+    def from_proto(cls, log: execution_pb2.ExecutionLog) -> ExecutionLog:
+        return cls(
+            execution_id=log.execution_id,
+            exists=log.exists,
+            data=log.data,
+            offset=log.offset,
+            next_offset=log.next_offset,
+            size=log.size,
+            slurm_job_id=log.slurm_job_id or None,
+            state=log.state,
+            terminal=log.terminal,
         )
 
 
@@ -190,6 +296,7 @@ def _connected[T](
             STATUS_TIMEOUT,
             auth_url=config.auth_url,
             hosted=config.profile == "hosted",
+            tls=config.tls,
         )
         if error is None:
             raise
@@ -247,24 +354,21 @@ def submit_call(
 
     Raises:
         `OSError`: If project environment files cannot be read.
+        [`source.SourcePackagingError`]: If the source project cannot be packaged.
         `ConnectionError`: If the Controller stays unreachable.
         [`errors.AuthenticationRequiredError`], [`errors.RemoteAccessDeniedError`],
             [`errors.ProjectSelectionError`]: As for `.remote()`.
+        [`errors.UnsupportedFeatureError`]: If the call sets `nodes`, `time` or `memory`, or
+            carries source, and the Controller does not honor it (see
+            [`client.ControllerFeatures`]); a [`errors.DistributedUnsupportedError`]
+            for `nodes`. Nothing was submitted, and the call is never sent without
+            that argument.
         `grpc.RpcError`: If the Controller refused the submission otherwise, such
             as an admission limit (`RESOURCE_EXHAUSTED`).
     """
     with request_context(), operation(logger, "Detached submission"):
-        payload = cloudpickle.dumps((func, args, kwargs))
-        request = execution_pb2.ExecuteRequest(
-            payload=payload, gpu=resources.gpu, cpu=resources.cpu
-        )
-        if project is not None:
-            request.environment.CopyFrom(
-                execution_pb2.EnvironmentFiles(
-                    pyproject_toml=(project / "pyproject.toml").read_bytes(),
-                    uv_lock=(project / "uv.lock").read_bytes(),
-                )
-            )
+        request = build_request(func, resources, project, args, kwargs)
+        payload = request.payload
         config = load_client_config()
         key = (
             check_idempotency_key(idempotency_key)
@@ -272,11 +376,16 @@ def submit_call(
             else f"nest-submit-{uuid.uuid4().hex}"
         )
         logger.info(
-            "Submitting detached execution address=%s key=%s gpu=%s cpu=%s payload_bytes=%s",
+            "Submitting detached execution address=%s key=%s gpu=%s cpu=%s nodes=%s time=%s "
+            "memory=%s partition=%s payload_bytes=%s",
             config.address,
             key,
             resources.gpu,
             resources.cpu,
+            resources.nodes,
+            request.time or None,
+            request.memory or None,
+            request.partition or None,
             len(payload),
         )
         return _send_submission(config, request, key)
@@ -322,6 +431,8 @@ def _send_submission(
     pinned = owner
     timeout = min(config.rpc_timeout, SUBMIT_TIMEOUT)
     choice: ProjectChoice | None = None
+    needed = required_features(request)
+    features = ControllerFeatures(config.address)  # this send's one channel
 
     def submit(stub, session) -> execution_pb2.ExecutionStatus:
         nonlocal choice, unacknowledged, pinned
@@ -338,12 +449,26 @@ def _send_submission(
                 with _channel(config) as channel:
                     choice = select_project(config, channel, token, user_id)
             project = choice.project_id if choice is not None else None
+        # Never send a field an older Controller would drop: check it honors them,
+        # before anything is sent.
+        features.require(stub, needed, metadata=call_metadata(config, token, project))
         metadata = (*call_metadata(config, token, project), (IDEMPOTENCY_METADATA, key))
+        # A distributed call goes only through SubmitDistributed: a
+        # Controller that predates it answers UNIMPLEMENTED, where SubmitExecution
+        # would drop `nodes`.
+        distributed = request.nodes > 0
+        send = stub.SubmitDistributed if distributed else stub.SubmitExecution
         for retry in range(SUBMIT_RETRIES + 1):
             try:
-                return stub.SubmitExecution(request, timeout=timeout, metadata=metadata)
+                return send(request, timeout=timeout, metadata=metadata)
             except grpc.RpcError as exc:
                 code = cast(grpc.Call, exc).code()
+                if distributed and code == grpc.StatusCode.UNIMPLEMENTED:
+                    raise unsupported_features(
+                        config.address,
+                        ("distributed",),
+                        "it answered SubmitDistributed with UNIMPLEMENTED",
+                    ) from exc
                 if code in _RETRYABLE and pinned is _UNPINNED:
                     # This send may have been accepted for this User: pin them.
                     pinned = user_id
@@ -481,7 +606,11 @@ class Execution:
         return execution_pb2.ExecutionRef(execution_id=self.id)
 
     def status(self) -> ExecutionStatus:
-        """Asks the Controller for the execution's current state."""
+        """
+        Asks the Controller for the execution's current state, including, once it
+        is final, the job's `exit_code` and `exit_signal` and the function's
+        `outcome`.
+        """
         config = load_client_config()
 
         def get(stub, session):
@@ -493,6 +622,52 @@ class Execution:
         with request_context():
             self._last = ExecutionStatus.from_proto(_connected(config, get))
         return self._last
+
+    def logs(self, tail: int = DEFAULT_LOG_BYTES, *, offset: int | None = None) -> ExecutionLog:
+        """
+        Reads the execution's worker job log through the Controller: its last
+        `tail` bytes, or, with `offset`, at most `tail` bytes from there. To follow
+        a running execution, pass each answer's `next_offset` back as `offset`
+        until [`execution.ExecutionLog.complete`].
+
+        ```python
+        print(job.logs().text)                        # the last 64 KiB
+        part = job.logs(offset=0)                     # from the start
+        part = job.logs(offset=part.next_offset)      # what was written since
+        ```
+
+        Needs `run.read` in the execution's Project, like `status()`; every read is
+        recorded in the Controller's audit log.
+
+        Args:
+            tail (`int`, *optional*, defaults to 64 KiB): Most bytes returned, 1 to
+                1 MiB.
+            offset (`int`, *optional*): Where to start reading; `None` reads the end.
+
+        Returns:
+            [`execution.ExecutionLog`]: The bytes and where they lie in the log;
+                `exists` is `False` when there is no log (yet).
+
+        Raises:
+            `ValueError`: If `tail` or `offset` is out of range.
+        """
+        if type(tail) is not int or not 1 <= tail <= MAX_LOG_BYTES:
+            raise ValueError(f"tail must be between 1 and {MAX_LOG_BYTES} bytes")
+        if offset is not None and (type(offset) is not int or offset < 0):
+            raise ValueError("offset must be a non-negative integer")
+        config = load_client_config()
+        request = execution_pb2.ExecutionLogRequest(execution_id=self.id, limit=tail)
+        if offset is not None:
+            request.offset = offset
+
+        def read(stub, session):
+            token = session.access_token if session is not None else None
+            return stub.GetExecutionLog(
+                request, timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
+            )
+
+        with request_context():
+            return ExecutionLog.from_proto(_connected(config, read))
 
     def wait(self, timeout: float | None = None, poll_interval: float = 5.0) -> ExecutionStatus:
         """

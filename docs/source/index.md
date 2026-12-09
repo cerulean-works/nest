@@ -35,8 +35,9 @@ uv run python main.py
 ```
 
 You need uv, a Google account and an eligible Project; no Tailscale, Controller
-address or Project ID. The commit is the one the hosted Release deployment runs;
-the planned release `v0.1.0a5` is not published yet (see
+address or Project ID. The commit is the Early Access commit the operator confirmed
+on the hosted Release deployment (it has `.remote()` but not `.submit()`); the
+planned release `v0.1.0a5` is not published yet (see
 [Install Nest](installation)).
 
 No access yet? See [Who can join](early-access#who-can-join). Something wrong? See
@@ -52,7 +53,7 @@ No access yet? See [Who can join](early-access#who-can-join). Something wrong? S
   [roles](projects), [invitations](invitations) and the
   [Management Console](console).
 - Connections: [the Cerulean-hosted profile](hosted-connection) (public gateway,
-  explicit opt-in for the Early Access pilot; the default only after H09), its
+  explicit opt-in for the Early Access pilot, not the default), its
   [private Tailnet path](hosted-connection#private-tailnet-path) and
   [client settings](configuration#client).
 
@@ -69,8 +70,7 @@ scripts and HPC runtime, and approve each Project:
    [Build and roll out the HPC runtime image](runtime-image).
 3. Share it: [over Tailscale](tailscale-shared), or through the
    [public gRPC gateway pilot](public-grpc-gateway), which serves the trusted
-   Early Access cohort; its [rollout runbook](hosted-rollout) tracks the H09
-   production sign-off.
+   Early Access cohort, with its [rollout runbook](hosted-rollout).
 4. [Onboard a Project](project-onboarding): Provider approval, Platform grant and
    Slurm account, through `nest-db`, the [privileged API](privileged-api) or the
    Console.
@@ -85,5 +85,5 @@ scripts and HPC runtime, and approve each Project:
 ## Contributing
 
 [Develop Nest and its docs](developing) covers tests and the docs preview;
-[Release status and checklist](releasing) covers versions, tags and what a
-pre-release needs.
+[Release checklist](releasing) covers versions, tags and what a pre-release
+needs.

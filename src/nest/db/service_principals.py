@@ -40,6 +40,7 @@ __all__ = [
     "SERVICE_CAPABILITIES",
     "TRUSTED_EVENTS",
     "ExchangeRefusedError",
+    "PrincipalSpec",
     "ServiceGrant",
     "ServicePrincipal",
     "ServicePrincipalError",
@@ -47,6 +48,13 @@ __all__ = [
     "ServicePrincipalStore",
     "ServiceSession",
     "TrustPolicy",
+    "TrustPolicySpec",
+    "change_refusal",
+    "validate_capabilities",
+    "validate_events",
+    "validate_principal",
+    "validate_repository",
+    "validate_trust_policy",
 ]
 
 GITHUB_ACTIONS_ISSUER = "https://token.actions.githubusercontent.com"
@@ -54,8 +62,9 @@ GITHUB_ACTIONS_ISSUER = "https://token.actions.githubusercontent.com"
 
 SERVICE_CAPABILITIES = ("project.read", "platform.read", "run.read", "run.submit", "run.cancel")
 """Capabilities a [`db.ServiceGrant`] may name. Every one but `project.read` needs a
-Platform. The `run.*` capabilities have no effect yet: no service principal is
-given Controller HPC authority (see *CI workload identity*)."""
+Platform. The `run.*` capabilities let a service principal submit, read and
+cancel its own registry executions in the Project on that Platform, in Mode A
+through the Project's mapped Slurm account only (D10, see *CI workload identity*)."""
 
 PLATFORM_CAPABILITIES = frozenset(SERVICE_CAPABILITIES) - {"project.read"}
 """Capabilities that only a Platform-scoped grant may carry."""
@@ -272,6 +281,29 @@ def _session(row: Mapping[str, Any]) -> ServiceSession:
     return ServiceSession(**{k: row[k] for k in ServiceSession.__dataclass_fields__})
 
 
+_REFUSALS = (
+    ("service_principal_grants_active", "An active grant exists; revoke it first"),
+    ("service_principal_grants_project_live", "The Project is not live"),
+    ("service_principal_grants_platform_granted", "The Platform is not granted to the Project"),
+    ("service_principal_grants_platform_id_fkey", "The Platform does not exist"),
+    ("service_principal_grants_project_id_fkey", "The Project does not exist"),
+)
+
+
+def change_refusal(exc: DatabaseError, *, name: str | None = None) -> Exception:
+    """
+    What an operator change the schema refused means, as a
+    [`db.ServicePrincipalError`], or `exc` itself for any other failure.
+    """
+    text = str(exc)
+    if "service_principals_name_unique" in text:
+        return ServicePrincipalError(f"A service principal named {name} exists")
+    for constraint, message in _REFUSALS:
+        if constraint in text:
+            return ServicePrincipalError(message)
+    return exc
+
+
 def _exact_list(values: Iterable[str], pattern: re.Pattern[str], name: str, *, empty: bool):
     items: list[str] = []
     for value in values:
@@ -284,6 +316,142 @@ def _exact_list(values: Iterable[str], pattern: re.Pattern[str], name: str, *, e
     if len(items) > 20:
         raise ValueError(f"{name} may name at most 20 values")
     return items
+
+
+@dataclass(frozen=True)
+class PrincipalSpec:
+    """A service principal's validated settings, as [`db.validate_principal`] returns them."""
+
+    name: str
+    description: str | None
+    max_active_sessions: int
+    max_exchanges_per_hour: int
+
+
+@dataclass(frozen=True)
+class TrustPolicySpec:
+    """A trust policy's validated, deduplicated values ([`db.validate_trust_policy`])."""
+
+    audience: str
+    repository: str
+    repository_id: str
+    repository_owner_id: str
+    refs: tuple[str, ...]
+    workflows: tuple[str, ...]
+    environments: tuple[str, ...]
+    event_names: tuple[str, ...]
+
+
+def validate_principal(
+    name: str,
+    *,
+    description: str | None = None,
+    max_active_sessions: int = 4,
+    max_exchanges_per_hour: int = 60,
+) -> PrincipalSpec:
+    """
+    A service principal's settings, checked as `nest-db service-principal create`
+    and the Console's approval (G02e) both check them.
+
+    Raises:
+        `ValueError`: For an invalid value.
+    """
+    if not isinstance(name, str) or not _NAME.fullmatch(name):
+        raise ValueError(
+            "name must be lowercase letters, digits, '-' and '_', starting with a letter, "
+            "at most 63 characters"
+        )
+    if description is not None and not 1 <= len(description.strip()) <= 500:
+        raise ValueError("description must be 1 to 500 characters")
+    if not 1 <= max_active_sessions <= 100:
+        raise ValueError("max_active_sessions must be 1 to 100")
+    if not 1 <= max_exchanges_per_hour <= 10_000:
+        raise ValueError("max_exchanges_per_hour must be 1 to 10000")
+    return PrincipalSpec(
+        name,
+        description.strip() if description else None,
+        max_active_sessions,
+        max_exchanges_per_hour,
+    )
+
+
+def validate_repository(repository: str, repository_id: str, repository_owner_id: str) -> None:
+    """
+    A GitHub repository as a trust policy pins it: `owner/name` and GitHub's numeric
+    repository and owner IDs.
+
+    Raises:
+        `ValueError`: For a value that is not exact.
+    """
+    if not isinstance(repository, str) or not _REPOSITORY.fullmatch(repository):
+        raise ValueError("repository must be owner/name")
+    for name, value in (
+        ("repository_id", repository_id),
+        ("repository_owner_id", repository_owner_id),
+    ):
+        if not isinstance(value, str) or not _NUMERIC_ID.fullmatch(value):
+            raise ValueError(f"{name} must be GitHub's numeric ID")
+
+
+def validate_events(event_names: Iterable[str]) -> list[str]:
+    """
+    Triggering events a trust policy may accept, deduplicated.
+
+    Raises:
+        `ValueError`: For an event a fork can cause, an unknown one, or none.
+    """
+    events: list[str] = []
+    for event in event_names:
+        if event not in TRUSTED_EVENTS:
+            raise ValueError(
+                f"event {str(event)[:40]!r} cannot be trusted; use "
+                f"{', '.join(TRUSTED_EVENTS)} (events a fork can trigger never are)"
+            )
+        if event not in events:
+            events.append(event)
+    if not events:
+        raise ValueError("event_names must name at least one event")
+    return events
+
+
+def validate_trust_policy(
+    *,
+    audience: str,
+    repository: str,
+    repository_id: str,
+    repository_owner_id: str,
+    refs: Iterable[str],
+    workflows: Iterable[str],
+    environments: Iterable[str] = (),
+    event_names: Iterable[str] = ("push",),
+) -> TrustPolicySpec:
+    """
+    A GitHub Actions trust policy, checked exactly as `nest-db service-principal
+    trust` and the Console's CI access requests (G02e) both check it: every value
+    exact (no wildcard, prefix or pattern), numeric repository and owner IDs,
+    branch or tag refs only, workflow files of the repository itself, and only
+    events a fork cannot cause.
+
+    Raises:
+        `ValueError`: For a value Nest does not accept.
+    """
+    if not isinstance(audience, str) or not _AUDIENCE.fullmatch(audience):
+        raise ValueError("audience must be 1 to 255 printable ASCII characters")
+    validate_repository(repository, repository_id, repository_owner_id)
+    ref_list = _exact_list(refs, _REF, "refs", empty=False)
+    workflow_list = _exact_list(workflows, _WORKFLOW, "workflows", empty=False)
+    environment_list = _exact_list(environments, _ENVIRONMENT, "environments", empty=True)
+    events = validate_events(event_names)
+    return TrustPolicySpec(
+        audience,
+        repository,
+        repository_id,
+        repository_owner_id,
+        tuple(ref_list),
+        tuple(workflow_list),
+        tuple(environment_list),
+        tuple(events),
+    )
 
 
 def validate_capabilities(capabilities: Iterable[str], *, platform: bool) -> list[str]:
@@ -344,39 +512,20 @@ class ServicePrincipalStore:
             `ValueError`: For an invalid argument.
             [`db.ServicePrincipalError`]: If the name is taken.
         """
-        if not isinstance(name, str) or not _NAME.fullmatch(name):
-            raise ValueError(
-                "name must be lowercase letters, digits, '-' and '_', starting with a letter, "
-                "at most 63 characters"
-            )
-        if description is not None and not 1 <= len(description.strip()) <= 500:
-            raise ValueError("description must be 1 to 500 characters")
-        if not 1 <= max_active_sessions <= 100:
-            raise ValueError("max_active_sessions must be 1 to 100")
-        if not 1 <= max_exchanges_per_hour <= 10_000:
-            raise ValueError("max_exchanges_per_hour must be 1 to 10000")
+        spec = validate_principal(
+            name,
+            description=description,
+            max_active_sessions=max_active_sessions,
+            max_exchanges_per_hour=max_exchanges_per_hour,
+        )
         try:
             with (
                 transaction(self.database, None, "create a service principal") as cursor,
                 audit_context(cursor, operator=operator, reason=reason),
             ):
-                row = cursor.execute(
-                    "INSERT INTO service_principals (name, description, "
-                    "max_active_sessions, max_exchanges_per_hour) VALUES (%s, %s, %s, %s) "
-                    f"RETURNING {_PRINCIPAL_COLUMNS}",
-                    (
-                        name,
-                        description.strip() if description else None,
-                        max_active_sessions,
-                        max_exchanges_per_hour,
-                    ),
-                ).fetchone()
+                return self.insert_principal(cursor, spec)
         except DatabaseError as exc:
-            if "service_principals_name_unique" in str(exc):
-                raise ServicePrincipalError(f"A service principal named {name} exists") from None
-            raise
-        assert row is not None
-        return _principal(row)
+            raise change_refusal(exc, name=name) from None
 
     def add_trust_policy(
         self,
@@ -402,55 +551,20 @@ class ServicePrincipalStore:
             [`db.ServicePrincipalNotFoundError`]: If the principal is unknown.
             [`db.ServicePrincipalError`]: If it is revoked.
         """
-        if not isinstance(audience, str) or not _AUDIENCE.fullmatch(audience):
-            raise ValueError("audience must be 1 to 255 printable ASCII characters")
-        if not isinstance(repository, str) or not _REPOSITORY.fullmatch(repository):
-            raise ValueError("repository must be owner/name")
-        for name, value in (
-            ("repository_id", repository_id),
-            ("repository_owner_id", repository_owner_id),
-        ):
-            if not isinstance(value, str) or not _NUMERIC_ID.fullmatch(value):
-                raise ValueError(f"{name} must be GitHub's numeric ID")
-        ref_list = _exact_list(refs, _REF, "refs", empty=False)
-        workflow_list = _exact_list(workflows, _WORKFLOW, "workflows", empty=False)
-        environment_list = _exact_list(environments, _ENVIRONMENT, "environments", empty=True)
-        events: list[str] = []
-        for event in event_names:
-            if event not in TRUSTED_EVENTS:
-                raise ValueError(
-                    f"event {str(event)[:40]!r} cannot be trusted; use "
-                    f"{', '.join(TRUSTED_EVENTS)} (events a fork can trigger never are)"
-                )
-            if event not in events:
-                events.append(event)
-        if not events:
-            raise ValueError("event_names must name at least one event")
+        spec = validate_trust_policy(
+            audience=audience,
+            repository=repository,
+            repository_id=repository_id,
+            repository_owner_id=repository_owner_id,
+            refs=refs,
+            workflows=workflows,
+            environments=environments,
+            event_names=event_names,
+        )
         with transaction(self.database, None, "add a trust policy") as cursor:
             found = self._lock_principal(cursor, principal)
-            if not found.active:
-                raise ServicePrincipalError("The service principal is revoked")
             with audit_context(cursor, operator=operator, reason=reason):
-                row = cursor.execute(
-                    "INSERT INTO workload_trust_policies (service_principal_id, issuer, audience, "
-                    "repository, repository_id, repository_owner_id, refs, workflows, "
-                    f"environments, event_names) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
-                    f"RETURNING {_POLICY_COLUMNS}",
-                    (
-                        found.id,
-                        GITHUB_ACTIONS_ISSUER,
-                        audience,
-                        repository,
-                        repository_id,
-                        repository_owner_id,
-                        ref_list,
-                        workflow_list,
-                        environment_list,
-                        events,
-                    ),
-                ).fetchone()
-        assert row is not None
-        return _policy(row)
+                return self.insert_trust_policy(cursor, found, spec)
 
     def grant(
         self,
@@ -478,32 +592,148 @@ class ServicePrincipalStore:
         try:
             with transaction(self.database, None, "grant a service principal") as cursor:
                 found = self._lock_principal(cursor, principal)
-                if not found.active:
-                    raise ServicePrincipalError("The service principal is revoked")
                 with audit_context(cursor, operator=operator, reason=reason):
-                    row = cursor.execute(
-                        "INSERT INTO service_principal_grants (service_principal_id, project_id, "
-                        f"platform_id, capabilities) VALUES (%s, %s, %s, %s) "
-                        f"RETURNING {_GRANT_COLUMNS}",
-                        (found.id, pid, platform, caps),
-                    ).fetchone()
+                    return self.insert_grant(cursor, found, pid, platform, caps)
         except DatabaseError as exc:
-            text = str(exc)
-            for constraint, message in (
-                ("service_principal_grants_active", "An active grant exists; revoke it first"),
-                ("service_principal_grants_project_live", "The Project is not live"),
-                (
-                    "service_principal_grants_platform_granted",
-                    "The Platform is not granted to the Project",
-                ),
-                ("service_principal_grants_platform_id_fkey", "The Platform does not exist"),
-                ("service_principal_grants_project_id_fkey", "The Project does not exist"),
-            ):
-                if constraint in text:
-                    raise ServicePrincipalError(message) from None
-            raise
+            raise change_refusal(exc) from None
+
+    # The writes every operator change shares ---------------------------------
+    #
+    # `nest-db service-principal create`, `trust` and `grant` above and the
+    # Console's approval of a CI access request (`db.CIAccessStore.approve`, G02e)
+    # all write through these, after the same validation, so the two can't
+    # diverge. Each runs in the caller's transaction, whose audit context must
+    # name an operator: the schema refuses the change otherwise.
+
+    def insert_principal(
+        self, cursor: psycopg.Cursor[dict[str, Any]], spec: PrincipalSpec
+    ) -> ServicePrincipal:
+        """Creates an active service principal from validated settings."""
+        row = cursor.execute(
+            "INSERT INTO service_principals (name, description, "
+            "max_active_sessions, max_exchanges_per_hour) VALUES (%s, %s, %s, %s) "
+            f"RETURNING {_PRINCIPAL_COLUMNS}",
+            (spec.name, spec.description, spec.max_active_sessions, spec.max_exchanges_per_hour),
+        ).fetchone()
+        assert row is not None
+        return _principal(row)
+
+    def insert_trust_policy(
+        self,
+        cursor: psycopg.Cursor[dict[str, Any]],
+        principal: ServicePrincipal,
+        spec: TrustPolicySpec,
+    ) -> TrustPolicy:
+        """
+        Adds a validated trust policy to a principal locked by this transaction.
+
+        Raises:
+            [`db.ServicePrincipalError`]: If the principal is revoked.
+        """
+        if not principal.active:
+            raise ServicePrincipalError("The service principal is revoked")
+        row = cursor.execute(
+            "INSERT INTO workload_trust_policies (service_principal_id, issuer, audience, "
+            "repository, repository_id, repository_owner_id, refs, workflows, "
+            "environments, event_names) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+            f"RETURNING {_POLICY_COLUMNS}",
+            (
+                principal.id,
+                GITHUB_ACTIONS_ISSUER,
+                spec.audience,
+                spec.repository,
+                spec.repository_id,
+                spec.repository_owner_id,
+                list(spec.refs),
+                list(spec.workflows),
+                list(spec.environments),
+                list(spec.event_names),
+            ),
+        ).fetchone()
+        assert row is not None
+        return _policy(row)
+
+    def insert_grant(
+        self,
+        cursor: psycopg.Cursor[dict[str, Any]],
+        principal: ServicePrincipal,
+        project_id: UUID,
+        platform_id: UUID | None,
+        capabilities: list[str],
+    ) -> ServiceGrant:
+        """
+        Grants validated capabilities to a principal locked by this transaction.
+        The schema checks the Project is live and the Platform granted to it.
+
+        Raises:
+            [`db.ServicePrincipalError`]: If the principal is revoked.
+        """
+        if not principal.active:
+            raise ServicePrincipalError("The service principal is revoked")
+        row = cursor.execute(
+            "INSERT INTO service_principal_grants (service_principal_id, project_id, "
+            "platform_id, capabilities) VALUES (%s, %s, %s, %s) "
+            f"RETURNING {_GRANT_COLUMNS}",
+            (principal.id, project_id, platform_id, capabilities),
+        ).fetchone()
         assert row is not None
         return _grant(row)
+
+    def revoke_principal_in(
+        self, cursor: psycopg.Cursor[dict[str, Any]], principal_id: UUID
+    ) -> ServicePrincipal:
+        """
+        Revokes a principal in the caller's transaction, with its policies, grants
+        and sessions (the schema cascades). A revoked one is returned unchanged.
+        """
+        found = self._lock_principal(cursor, principal_id)
+        if not found.active:
+            return found
+        row = cursor.execute(
+            "UPDATE service_principals SET status = 'revoked', revoked_at = now() "
+            f"WHERE id = %s RETURNING {_PRINCIPAL_COLUMNS}",
+            (found.id,),
+        ).fetchone()
+        assert row is not None
+        logger.info("Service principal revoked id=%s", found.id)
+        return _principal(row)
+
+    def revoke_project_grant_in(
+        self,
+        cursor: psycopg.Cursor[dict[str, Any]],
+        principal_id: UUID,
+        grant_id: int,
+        project_id: UUID,
+    ) -> ServicePrincipal:
+        """
+        Revokes one grant of a principal on one Project in the caller's
+        transaction, and the principal itself only if it then holds no active
+        grant anywhere. Authority the principal holds in other Projects is never
+        touched. The principal row is locked first, as every grant insert locks
+        it, so the check can't miss a grant being added at the same time.
+        """
+        found = self._lock_principal(cursor, principal_id)
+        cursor.execute(
+            "UPDATE service_principal_grants SET status = 'revoked', "
+            "revoked_at = COALESCE(revoked_at, now()) "
+            "WHERE id = %s AND service_principal_id = %s AND project_id = %s "
+            "AND status = 'active'",
+            (grant_id, found.id, project_id),
+        )
+        others = cursor.execute(
+            "SELECT count(*) AS n FROM service_principal_grants "
+            "WHERE service_principal_id = %s AND status = 'active'",
+            (found.id,),
+        ).fetchone()
+        assert others is not None
+        if others["n"] == 0:
+            return self.revoke_principal_in(cursor, found.id)
+        logger.info(
+            "Service principal grant revoked id=%s; the principal keeps %d other grants",
+            grant_id,
+            others["n"],
+        )
+        return found
 
     def revoke_principal(
         self, principal: UUID | str, *, operator: str, reason: str
@@ -520,14 +750,7 @@ class ServicePrincipalStore:
             if not found.active:
                 return found
             with audit_context(cursor, operator=operator, reason=reason):
-                row = cursor.execute(
-                    "UPDATE service_principals SET status = 'revoked', revoked_at = now() "
-                    f"WHERE id = %s RETURNING {_PRINCIPAL_COLUMNS}",
-                    (found.id,),
-                ).fetchone()
-        assert row is not None
-        logger.info("Service principal revoked id=%s", found.id)
-        return _principal(row)
+                return self.revoke_principal_in(cursor, found.id)
 
     def revoke_policy(self, policy_id: UUID | str, *, operator: str, reason: str) -> TrustPolicy:
         """Revokes a trust policy for good, and every session it issued."""

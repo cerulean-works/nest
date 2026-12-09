@@ -10,6 +10,13 @@ and deadlines, and [Handle remote errors](../remote-errors) for recovery example
 
 [[autodoc]] client.execute_remote
 
+A blocking call's execution ID is logged once the Controller admits it, carried
+by the exceptions it raises as `execution_id`, and returned by
+`last_execution_id()`; see
+[Follow a blocking call by its execution ID](../remote-errors#follow-a-blocking-call-by-its-execution-id).
+
+[[autodoc]] client.last_execution_id
+
 For direct gRPC calls, such as `SubmitJob`, pass the same session and Project
 metadata that `.remote()` sends:
 
@@ -19,11 +26,38 @@ from nest.client import session_metadata
 stub.SubmitJob(request, timeout=30, metadata=session_metadata())
 ```
 
+[[autodoc]] client.build_request
+
+## Source packaging
+
+Remote calls send the caller's local source project; see
+[Send your local source code](../source-packaging).
+
+[[autodoc]] source.discover
+
+[[autodoc]] source.package
+
+[[autodoc]] source.SourceRoot
+
+[[autodoc]] source.SourcePackage
+
+[[autodoc]] source.SourcePackagingError
+
 [[autodoc]] client.session_metadata
 
 [[autodoc]] client.call_metadata
 
 [[autodoc]] client.channel_options
+
+## Controller features
+
+Before a call that sets `nodes` or `time`, which a Controller older than Nest
+v0.1.0a5 would drop without an error, the SDK checks that the Controller honors
+them with `GetCapabilities`. A call with default values makes no extra request.
+
+[[autodoc]] client.ControllerFeatures
+
+[[autodoc]] client.required_features
 
 ## Project selection
 

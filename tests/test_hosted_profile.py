@@ -42,7 +42,7 @@ from nest.config import (
 )
 
 CUSTOM_AUTH_URL = "https://nest.example.com"
-RESOURCES = types.SimpleNamespace(gpu=0, cpu=0)
+RESOURCES = types.SimpleNamespace(gpu=0, cpu=0, nodes=None)
 
 
 def double(x):
@@ -265,6 +265,8 @@ class HostedTransportTests(HostedCase):
                     self.run_hosted(NEST_RPC_TIMEOUT="5")
                 self.assertIn("verified TLS", str(caught.exception))
                 self.assertIn("never falls back", str(caught.exception))
+                self.assertNotIn("VPN", str(caught.exception))
+                self.assertIsInstance(caught.exception.__cause__, nest_client.grpc.RpcError)
                 # Nothing reached the Controller: no call, no token.
                 self.assertEqual(controller.calls, [])
 

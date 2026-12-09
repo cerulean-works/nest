@@ -14,10 +14,12 @@ it from the GitHub repository. The recommended way is to add it to a
 
 ## Install for the hosted Early Access pilot
 
-Cerulean-hosted Nest's Release deployment runs commit
-`5aeb74acf464f80ad6da9433dfad79c9b64af486` (operator-confirmed on 2026-11-29; see
-[What is available today](early-access#what-is-available-today)). Install exactly
-that commit:
+Members of the hosted Early Access pilot install one exact commit,
+`5aeb74acf464f80ad6da9433dfad79c9b64af486`. The operator confirmed on 2026-11-29
+that Cerulean-hosted Nest's Release deployment ran it (see
+[What is available today](early-access#what-is-available-today)). The Release
+Controller has since been updated (to `ad64942`), but no newer SDK has been
+verified against it yet, so install exactly that commit:
 
 ```bash
 uv init --python 3.14 hello-nest   # only for a new project
@@ -44,6 +46,11 @@ keeps the same commit. The package reports version `0.1.0a5`, like every commit 
 `main` since the version bump, so compare the commit, not the version string.
 Change the commit only when your operator announces that the Release deployment
 runs a new one. Then follow the [Quickstart](quickstart) from step 2.
+
+**What this commit includes.** Sign-in, Project selection and the blocking
+`.remote()` call. It predates [detached executions](detached-executions):
+`.submit()`, execution handles and SDK cancellation are not in it. The Release
+Controller supports them, but they have not been validated on the live deployment.
 
 ## Install with uv
 
@@ -132,7 +139,7 @@ specific commit, replace `@main` with `@<commit>`.
 **Older tags.** `v0.1.0a1` to `v0.1.0a4` predate sign-in: an SDK installed from one
 of them has no `nest` command and sends no session, so an authenticated
 Controller refuses it. They also all report version `0.1.0a1`. Do not use them
-with a shared Controller. See [Release status and checklist](releasing).
+with a shared Controller. See [Release checklist](releasing).
 
 ### Install with pip
 

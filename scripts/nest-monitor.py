@@ -905,7 +905,11 @@ def main(
         return 2
     args = parser().parse_args(raw)
     if args.environment is not None and not ENVIRONMENT.match(args.environment):
-        print("refused: --environment is 1-8 lower-case letters or digits", file=sys.stderr)
+        print(
+            "refused: --environment is a lower-case letter, then up to 7 lower-case letters "
+            "or digits",
+            file=sys.stderr,
+        )
         return 2
     docker = docker or doctor.Docker()
     now = clock()

@@ -4,6 +4,7 @@
 	import ChevronRightIcon from '@lucide/svelte/icons/chevron-right';
 	import ClockIcon from '@lucide/svelte/icons/clock';
 	import FolderIcon from '@lucide/svelte/icons/folder';
+	import GaugeIcon from '@lucide/svelte/icons/gauge';
 	import HouseIcon from '@lucide/svelte/icons/house';
 	import InboxIcon from '@lucide/svelte/icons/inbox';
 	import LayersIcon from '@lucide/svelte/icons/layers';
@@ -21,6 +22,7 @@
 	import UserPlusIcon from '@lucide/svelte/icons/user-plus';
 	import UsersIcon from '@lucide/svelte/icons/users';
 	import UsersRoundIcon from '@lucide/svelte/icons/users-round';
+	import WorkflowIcon from '@lucide/svelte/icons/workflow';
 	import { Command } from 'bits-ui';
 	import type { Component } from 'svelte';
 	import { cubicOut } from 'svelte/easing';
@@ -84,7 +86,13 @@
 			label: name,
 			rows: () => {
 				const rows: Entry[] = [
-					{ label: 'Members', icon: UsersIcon, href: resolve('/projects/[id]', { id }) }
+					{ label: 'Members', icon: UsersIcon, href: resolve('/projects/[id]', { id }) },
+					{
+						label: 'Usage limits',
+						keywords: ['quota', 'gpu', 'cpu', 'walltime', 'limit'],
+						icon: GaugeIcon,
+						href: resolve('/projects/[id]/limits', { id })
+					}
 				];
 				if (role && MANAGERS.includes(role))
 					rows.push(
@@ -99,6 +107,12 @@
 							keywords: ['audit', 'history'],
 							icon: ActivityIcon,
 							href: resolve('/projects/[id]/activity', { id })
+						},
+						{
+							label: 'CI access',
+							keywords: ['github', 'actions', 'workflow', 'oidc', 'service principal'],
+							icon: WorkflowIcon,
+							href: resolve('/projects/[id]/ci-access', { id })
 						}
 					);
 				if (shell.admin)
@@ -212,6 +226,20 @@
 						keywords: ['smtp', 'mail', 'test', 'platform', 'admin', 'delivery'],
 						icon: MailIcon,
 						href: resolve('/admin/email')
+					},
+					{
+						label: 'Usage limits',
+						detail: 'Platform',
+						keywords: ['ceiling', 'quota', 'gpu', 'cpu', 'limit', 'platform', 'admin'],
+						icon: GaugeIcon,
+						href: resolve('/admin/limits')
+					},
+					{
+						label: 'CI access',
+						detail: 'Platform',
+						keywords: ['github', 'actions', 'approve', 'service principal', 'admin'],
+						icon: WorkflowIcon,
+						href: resolve('/admin/ci-access')
 					}
 				]
 			]);

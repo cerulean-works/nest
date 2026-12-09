@@ -24,6 +24,14 @@ Detached executions need a Controller that runs the Execution Registry
 other Controller refuses `.submit()` with `FAILED_PRECONDITION`
 (`detached_unavailable`); `.remote()` still works there.
 
+> [!NOTE]
+> The SDK of the hosted Early Access pilot (commit `5aeb74a`, see
+> [Install Nest](installation#install-for-the-hosted-early-access-pilot)) predates
+> this page and has no `.submit()`. The Release Controller (`ad64942`) includes
+> detached executions, but they have not been validated on the live deployment
+> and no newer SDK is pinned for it yet; use `.remote()` there until your operator
+> announces otherwise.
+
 ## What `.submit()` guarantees
 
 - **Durable acceptance.** When `.submit()` returns, the Controller has already
@@ -53,12 +61,65 @@ other Controller refuses `.submit()` with `FAILED_PRECONDITION`
 - **`.remote()` is unchanged.** It still blocks, with the same deadline and
   errors as before.
 
+## Long-running work
+
+Every worker job has a Slurm time limit. Without `time=` it is the Platform
+default (`NEST_SLURM_TIME`, `00:05:00` unless the operator changed it), and Slurm
+stops a longer call with state `TIMEOUT`. Ask for the time the call needs on the
+decorator, and submit it detached:
+
+```python
+from datetime import timedelta
+
+import nest
+
+
+@nest.remote(gpu=1, time="0:45:00")  # or time=timedelta(minutes=45)
+def evaluate(checkpoint): ...
+
+
+job = evaluate.submit_with_key("eval-2026-12-06-step-12000", "step-12000")
+print(job.id)  # your process may exit now
+result = job.result()  # later, from this or another process (Execution.find)
+```
+
+- **Format.** A Slurm time string (`"45"` is 45 minutes, `"2:00:00"`,
+  `"1-00:00:00"`) or a `datetime.timedelta` (rounded up to whole seconds). `0`
+  and `UNLIMITED` are refused: every call runs bounded. An invalid value raises
+  `ValueError` when the decorator is created, and the Controller refuses it from
+  any client with `INVALID_ARGUMENT` (`invalid_time`) before anything is recorded.
+- **Ceiling.** Under `NEST_ADMISSION_POLICY=bounded` the Controller refuses a time
+  above `NEST_LIMIT_WALLTIME` (one day by default; ask your operator for your
+  deployment's value) with `FAILED_PRECONDITION` (`limit_walltime`), before the
+  call is registered or anything is sent to Slurm. The admitted time is reserved
+  with the call and recorded on its attempt. Slurm's partition and QoS limits
+  still apply on top.
+- **Why `.submit()`.** A blocking `.remote()` waits at most the Controller's
+  `NEST_RESULT_TIMEOUT` (600 seconds by default) and the client's
+  `NEST_RPC_TIMEOUT`, and the public gateway drops a call that stays silent much
+  longer. A `.remote()` of a 35-minute job therefore raises a timeout while the
+  job keeps running to its own limit; nothing cancels it, and its result is not
+  returned to that call. `.submit()` holds no connection while the job runs:
+  `job.result()` polls in short requests for as long as you let it.
+- **Retries.** The time is part of the request: submitting the same key with a
+  different `time` is refused as `idempotency_conflict`. A call without `time`
+  keeps the request digest it had before this option existed.
+- **Older Controllers.** A Controller older than this option (`ExecuteRequest`
+  field 7) would ignore `time` without an error and run the job with its default
+  limit. So before sending `time`, the SDK asks the Controller's
+  `GetCapabilities` whether it honors `walltime` (once per connection; a call
+  without `time` makes no extra request). If not, or if the Controller predates
+  that RPC, it raises `nest.errors.UnsupportedFeatureError` before anything is
+  submitted, naming the minimum Controller (Nest v0.1.0a5 or later). It never
+  sends the call without `time`.
+
 ## The execution handle
 
 | Method | Does |
 | --- | --- |
 | `job.id` | The stable Nest execution ID (32 hexadecimal characters). |
-| `job.status()` | Asks the Controller for the current state. |
+| `job.status()` | Asks the Controller for the current state, and once it is final the job's exit code and the function's outcome. |
+| `job.logs(tail=65536, offset=None)` | Reads the worker job's log: its last `tail` bytes, or `tail` bytes from `offset` (see [Exit codes and logs](#exit-codes-and-logs)). |
 | `job.wait(timeout=None)` | Polls until the execution is final, or `UNKNOWN`. A timeout raises `TimeoutError` and cancels nothing. |
 | `job.result(timeout=None)` | Waits, then returns the function's value, or raises (below). |
 | `job.cancel()` | Asks the Controller to cancel it. Safe to repeat. |
@@ -138,6 +199,129 @@ just asked Slurm through its own channel), `recorded` (from its records),
 the recorded state is shown, never a guess), or `user_session_required` /
 `other_platform` (this Controller may not ask on your behalf).
 
+## Exit codes and logs
+
+Once an execution is final, `status()` also reports:
+
+| Field | Meaning |
+| --- | --- |
+| `exit_code`, `exit_signal` | Slurm's `ExitCode` of the worker job (`<status>:<signal>` in `sacct`), read from Slurm accounting when you ask. `None` while the execution is live, or when accounting cannot be asked or reports no final state; never a guess. |
+| `outcome` | `returned` or `raised`, from the worker's outcome record. `None` when unknown: not final, a failure outside the function, or a legacy worker. |
+
+A function that raised still exits `0`: the worker records the exception and the
+job completes, so the state is `FAILED` with `outcome` `raised`. A job Slurm killed
+reports its signal, for example `exit_signal` `9` after a cancellation, and a
+non-zero `exit_code` means the job itself failed. The state (`SUCCEEDED` or not)
+is what decides pass or fail; the exit code says how the job ended.
+
+`job.logs()` returns an [`execution.ExecutionLog`]: a bounded part of the worker
+job's Slurm output file, its standard output and standard error, as the job wrote
+them. Nest neither redacts the bytes nor adds anything to them.
+
+```python
+log = job.logs()  # the last 64 KiB
+print(log.text)
+part = job.logs(offset=0)  # up to 64 KiB from the start
+while not part.complete:  # follow a running execution
+    print(part.text, end="")
+    time.sleep(5)
+    part = job.logs(offset=part.next_offset)
+print(part.text, end="")
+```
+
+- `tail` is at most 1 MiB per call (64 KiB by default). Without `offset` you get
+  the end of the log; with it, at most `tail` bytes from there. `next_offset` is
+  where the next read continues, and `complete` is true once the log is read to
+  its end and the execution is final or `UNKNOWN`. `UNKNOWN` stops a follower as
+  it stops `job.wait()`, because Nest can no longer tell whether more output will
+  come; check `part.state` to tell it from a final state.
+- `exists` is `False` while there is no log yet (no Slurm job, or no output file),
+  or when the file is gone. A distributed call writes every rank's output to its
+  one job log, in arrival order.
+- The Controller reads the file over its own SSH channel from a path it derives
+  itself (`<NEST_SLURM_WORKDIR>/worker-<job ID>.out`, the worker script's
+  `#SBATCH --output`), from the job ID it recorded. Nothing you send names a path.
+  A symbolic link or anything other than a regular file is reported as no log and
+  never followed.
+- The log holds whatever the job printed, including anything your function
+  prints. In Mode A the job runs as the Controller's shared HPC identity, inside
+  the trusted boundary of [Security and limitations](security); do not print
+  secrets.
+
+Reading a log or a result needs the access to read the execution (`run.read` in its
+Project and the served Platform still granted; anyone else gets `NOT_FOUND`), and,
+as both are sensitive artifacts, `artifact.read_sensitive`: an Owner or Admin reads
+every execution's, a member only their own, and a viewer none (`PERMISSION_DENIED`,
+recorded as a refused `artifact.read_sensitive`). A CLI session needs `jobs:run`. Each
+allowed read is recorded in the audit log as `run.read` with `read: logs` before
+anything is read; a read whose record cannot be written is refused. A batch job
+submitted with `SubmitJob` has no worker log (`execution_no_log`), and such
+refusals are not recorded as reads. Every read is recorded, so `--follow` adds one
+audit row per poll: 720 an hour at the default 5-second interval.
+
+### Use it in CI
+
+`nest execution` reads one execution by ID from the configured Controller, so a CI
+job can decide pass or fail:
+
+```bash
+nest execution status "$EXECUTION_ID" --wait --timeout 3600 --json > status.json
+status=$?
+nest execution logs "$EXECUTION_ID" --tail 1048576 > job.log
+exit $status
+```
+
+| Command | Prints | Exit status |
+| --- | --- | --- |
+| `nest execution status ID [--json]` | State, Slurm job, exit code and signal, outcome, error | `0` `SUCCEEDED`; `4` `FAILED`, `CANCELLED` or `UNKNOWN`; `5` not final yet |
+| `nest execution status ID --wait [--timeout S]` | The same, once final (or `UNKNOWN`) | As above; `5` if the timeout passed first (nothing is cancelled) |
+| `nest execution logs ID [--tail BYTES] [--offset N] [--json]` | The raw log bytes, or one JSON object with `text`, `data_base64` and the offsets | `0` once read |
+| `nest execution logs ID --follow [--interval S] [--timeout S]` | New output as it arrives, until the execution is final (or `UNKNOWN`) | As `status --wait`; when the timeout passes first (checked after every read), as `status` at that read: `5` if not final yet |
+
+Every command also exits `1` when you are not signed in, or the execution is not
+found or not yours to read, `2` for an invalid argument, and `3` when the
+Controller is unreachable. A failure to read never exits `0`. `--json` from
+`status` holds every `ExecutionStatus` field plus `succeeded`.
+
+A CI service identity uses the same commands once its service principal is
+granted `run.read` in the Project; until then, service tokens are refused on every
+execution RPC.
+
+## List executions
+
+`ListExecutions` lists a Project's executions on the Controller's Platform, newest
+first, for a dashboard or a script that watches several at once. It takes the
+Project from `x-nest-project-id`, like a submission, and optionally `states` (such as
+`PREPARING`, `QUEUED` and `RUNNING` for what is live), `limit` (50 unless set, at
+most 200) and `created_after` and `created_before` (RFC 3339 times with an offset). Each row holds the
+`ExecutionStatus` that `GetExecution` returns, as recorded (no exit code), whether a
+User or a service principal owns it and which User, with their display name (only
+when your session may list the Project's members, and only for a current member),
+the kind and the requested GPUs and nodes. When more executions matched than `limit`,
+`next_page_token` is set: pass it back as `page_token`, with the same filters, for the
+next rows. Pages follow creation time and then execution ID, so executions created at
+the same instant are neither skipped nor repeated. The listing asks Slurm nothing, so a job that started or ended since its last
+status read shows its earlier state until the Controller's settle sweep reaches it;
+`GetExecution` on a live row reads its current state.
+
+A `PREPARING` row also tells where the preparation is, from what the Controller has
+durably recorded for the attempt; nothing is guessed:
+
+| Stage | Meaning |
+| --- | --- |
+| `preparing` | Accepted; nothing has been sent to Slurm yet. |
+| `environment_build` | The environment build job was submitted. |
+| `staging` | The environment is ready; the call is being staged and the worker submitted. |
+| `submitting` | A batch job's `sbatch` is in progress. |
+
+Any member of the Project, a viewer included, may list it and sees every member's
+executions, as each could be read with `GetExecution`. A service principal with
+`run.read` sees only the executions it submitted. A listed execution's result and
+log stay sensitive artifacts: only an Owner or Admin, or the member who submitted
+it, reads them (see [Exit codes and logs](#exit-codes-and-logs) and
+[Roles](projects#roles)). See
+[`ListExecutions`](api/controller#rpc-messages) for the fields and errors.
+
 ## Cancelling
 
 ```python
@@ -186,7 +370,7 @@ locks the same row. As a result:
 The Controller asks Slurm only for attempts it is allowed to operate: attempts
 on the Platform it serves, run under its own Mode A identity. Nothing ever runs,
 queries or cancels a Mode B or `user_owned` execution with the Controller's
-credentials. Such executions are refused at admission today (D03/D05).
+credentials. Such executions are refused at admission today.
 
 ## Operator notes
 
@@ -198,21 +382,27 @@ credentials. Such executions are refused at admission today (D03/D05).
 - Audit events: `execution.admit` (submission), `run.cancel` (authorization),
   and `execution.cancel` (the outcome: `cancelled`, `requested`,
   `already_requested`, `final` or `none`, plus whether `scancel` was sent).
+  Every log read is `run.read` `succeeded` with `read: logs`, its `offset` and
+  `limit`, never the log's contents.
+- `status()` of a final execution runs one `sacct` query per call for its exit
+  code; `logs()` runs one `wc`/`tail` per call. Both are read-only and use the
+  Controller's existing SSH channel and limits.
 - The sweep runs every five minutes, at start, and on each Controller replica. It
   re-signals pending cancellations at most every two minutes per job, and only
   for the exact recorded job ID on the served Platform.
 
-## R8 live acceptance (operator only)
+## Live cancellation check (operator only)
 
-This is a bounded check of B7 and B8 in the
-[hosted rollout](hosted-rollout#r8-deadlines-and-cancellation-b7-b8) on the exact
-candidate. **It submits at most three short jobs to a real cluster, so do not run
-it without explicit operator authorization** for that scope. It does not replace
-the CI evidence (`tests/test_detached.py`, synthetic), and the CI evidence does
-not replace it.
+This is a bounded check, on a real cluster and the exact candidate commit, that
+deadlines and cancellation after `sbatch` behave as described above (see also the
+[hosted rollout](hosted-rollout)). **It submits at most three short jobs, so do
+not run it without explicit operator authorization** for that scope. It
+complements the synthetic CI tests (`tests/test_detached.py`); neither replaces
+the other.
 
 Record the following before you start:
 
+- the deployment under test (Main or Release) and its database;
 - the candidate commit;
 - the Platform;
 - the Project, a test Project only;
@@ -222,8 +412,8 @@ Record the following before you start:
 Keep tokens, real user IDs and account names out of the record. Use the
 execution IDs and Slurm job IDs only.
 
-1. **Baseline.** Record the held reservation count for the Release database, and
-   the test account's jobs in `squeue`, with the service account as usual.
+1. **Baseline.** Record the held reservation count for the database of the
+   deployment under test, and the test account's jobs in `squeue`, with the service account as usual.
    Expected: no live test attempts.
 2. **Cancel before `sbatch` (no job).** Submit a call with a project
    environment whose build is not cached, and cancel it within a few seconds,

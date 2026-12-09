@@ -44,16 +44,48 @@ OUTCOME_VERSION = 1
 
 WORKER_PROTOCOL = 2
 """
-Protocol of this worker: per-attempt artifact directories, atomic publication and
-a mandatory outcome record. `scripts/worker.sbatch` declares it on a line
-`# nest-worker-protocol: 2`, which the Controller reads before submitting.
+Lowest worker protocol with per-attempt artifact directories, atomic publication and
+a mandatory outcome record. `scripts/worker.sbatch` declares its protocol on a line
+`# nest-worker-protocol: N`, which the Controller reads before submitting.
 """
+
+DISTRIBUTED_PROTOCOL = 3
+"""
+Lowest worker protocol that runs a distributed call (`nodes=`): one rank per GPU on
+every node through `srun`, rank 0's result published as the call's. Protocol 3 keeps
+every protocol 2 behavior for a single-process call.
+"""
+
+SOURCE_PROTOCOL = 4
+"""
+Lowest worker protocol that runs a call with the caller's source project (E02): the
+script extracts the staged archive once per job (`python -m nest.worker
+--extract-source`), and the worker puts it on `sys.path` before unpickling. Protocol
+4 keeps every protocol 3 behavior for a call without source.
+"""
+
+SCRIPT_PROTOCOL = SOURCE_PROTOCOL
+"""The protocol `scripts/worker.sbatch` in this repository declares."""
 
 MAX_OUTCOME_BYTES = 1024
 """Largest sidecar the Controller reads; a larger one is invalid."""
 
 RETURNED = "returned"
 RAISED = "raised"
+
+RANK_RAISED_EXIT = 3
+"""
+Exit status of a distributed rank that recorded a `raised` outcome. Non-zero so that
+`srun --kill-on-bad-exit=1` stops the other ranks instead of leaving them blocked in
+a collective; the worker script still completes the job with the merged error.
+A single process exits 0 after recording either outcome.
+"""
+
+
+def distributed() -> bool:
+    """Whether this process is a rank of a distributed call (`NEST_DISTRIBUTED=1`)."""
+    return os.environ.get("NEST_DISTRIBUTED") == "1"
+
 
 _MAX_ERROR_TYPE = 256
 # A module path and qualified name, such as `torch.cuda.OutOfMemoryError` or

@@ -44,6 +44,8 @@ Usage:
     nest-db account unlink   PLATFORM NAME --project-id UUID
     nest-db account clear-default  PLATFORM --project-id UUID
     nest-db account native-default PLATFORM --project-id UUID --allow | --forbid
+    nest-db account allow-partition | forbid-partition PLATFORM NAME PARTITION
+                             --project-id UUID
     (every change also takes --operator NAME --reason TEXT)
 
     # Execution authority policies and HPC account bindings (see "HPC access"):
@@ -867,6 +869,18 @@ def _account_parser(commands) -> None:
     choice = native.add_mutually_exclusive_group(required=True)
     choice.add_argument("--allow", action="store_true")
     choice.add_argument("--forbid", action="store_true")
+    for name, verb in (
+        ("allow-partition", "let calls charging an account select a partition"),
+        ("forbid-partition", "stop calls charging an account selecting a partition"),
+    ):
+        entitlement = actions.add_parser(name, parents=[change, project], help=verb)
+        entitlement.add_argument("platform", metavar="PLATFORM")
+        entitlement.add_argument("name", metavar="NAME")
+        entitlement.add_argument(
+            "partition",
+            metavar="PARTITION",
+            help="a partition the Platform also lists in its PARTITIONS setting",
+        )
 
 
 def _print_account(account: SlurmAccount) -> None:
@@ -883,6 +897,7 @@ def _print_link(link: ProjectAccountLink) -> None:
         f"  link {link.account.account_name} id={link.account.id} "
         f"modes={','.join(link.modes)} default={'yes' if link.is_default else 'no'} "
         f"status={link.account.status} kind={link.account.kind}"
+        f" partitions={','.join(link.partitions) or '-'}"
     )
 
 
@@ -946,6 +961,20 @@ def _account(database: Database, args: argparse.Namespace) -> int:
                 print("No change: the Project has no default account", file=sys.stderr)
                 return 1
             print(f"Project {args.project_id} has no default account on {args.platform}")
+        elif args.action in ("allow-partition", "forbid-partition"):
+            allow = args.action == "allow-partition"
+            change = store.allow_partition if allow else store.forbid_partition
+            if not change(args.project_id, args.platform, args.name, args.partition, **audit):
+                print(
+                    f"No change: {args.name} was {'already' if allow else 'not'} entitled to "
+                    f"partition {args.partition}",
+                    file=sys.stderr,
+                )
+                return 1
+            print(
+                f"Calls of Project {args.project_id} charging {args.name} on {args.platform} "
+                f"{'may now' if allow else 'may no longer'} select partition {args.partition}"
+            )
         else:
             store.set_native_default(args.project_id, args.platform, args.allow, **audit)
             print(

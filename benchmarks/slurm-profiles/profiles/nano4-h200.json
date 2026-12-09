@@ -1,0 +1,35 @@
+{
+  "schema": "nest.bench.profile/v1",
+  "platform": "nano4",
+  "profile": "baseline",
+  "version": 1,
+  "status": "proposed",
+  "description": "Conservative baseline for NCHC Nano4 h200_256gpu: every step option is native (omitted), which is exactly the launch scripts/worker.sbatch performs today. Tuned values need reviewed benchmark evidence (#167 Stage B/C).",
+  "applicability": {
+    "partition": {"value": "h200_256gpu", "origin": "operator-reported", "evidence": "Design Doc E03a checkpoint: operator confirmed site and partition"},
+    "gpu_model": {"value": "NVIDIA H200", "origin": "operator-reported", "evidence": "Design Doc #71 acceptance: jobs 853815/853821 reported NVIDIA H200"},
+    "architecture": {"value": "x86_64", "origin": "design-doc", "evidence": "docs/source/multinode.md: runtime image is x86_64; GB200 (Arm) unsupported"},
+    "runtime_oci_digest": {"value": "sha256:10b06cdab0a78a394875160c828f6823904762a2430da607f0e7cd4df2873928", "origin": "operator-reported", "evidence": "Design Doc E03a checkpoint (canonical runtime activated on Nano4)"},
+    "cuda_driver_api": {"value": "13.0", "origin": "operator-reported", "evidence": "Design Doc #71 regression worker log: cuda_driver=13.0"},
+    "torch_build_tested": {"value": "2.15.0+cu132", "origin": "operator-reported", "evidence": "Design Doc #71 regression; a user project's choice, not part of the Platform"},
+    "slurm_version": {"value": null, "origin": "unknown"},
+    "nccl_version": {"value": null, "origin": "unknown", "note": "Comes with the user's PyTorch wheel; recorded per run by the harness"},
+    "apptainer_version": {"value": null, "origin": "unknown"},
+    "cpu_model": {"value": null, "origin": "unknown"}
+  },
+  "capabilities": {
+    "task_affinity": {"value": true, "origin": "operator-reported", "evidence": "Design Doc site policy evidence: TaskPlugin=task/cgroup,task/affinity; cgroup/v2"},
+    "smt": {"value": null, "origin": "unknown"},
+    "numa_nodes_per_node": {"value": null, "origin": "unknown"},
+    "gpus_per_node": {"value": 8, "origin": "assumed", "note": "Inferred from the read-only probe in docs/source/multinode.md (one InfiniBand HCA per GPU, eight HCAs); not directly measured"},
+    "cpus_per_node": {"value": 104, "origin": "operator-reported", "evidence": "docs/source/configuration.md job-shape table: NEST_SLURM_CPUS_PER_NODE=104 (Slurm CPUEfctv)"},
+    "rdma_devices": {"value": 8, "origin": "operator-reported", "evidence": "docs/source/multinode.md read-only probe: mlx5_0, mlx5_3..mlx5_9 InfiniBand; device availability is not proof of NCCL transport"}
+  },
+  "srun": {
+    "cpu_bind": {"value": null, "origin": "native"},
+    "mem_bind": {"value": null, "origin": "native"},
+    "gpu_bind": {"value": null, "origin": "native"},
+    "distribution": {"value": null, "origin": "native"},
+    "hint": {"value": null, "origin": "native"}
+  }
+}

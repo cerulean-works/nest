@@ -25,7 +25,8 @@ WORKER_SCRIPT = ROOT / "scripts" / "worker.sbatch"
 RELEASES_PAGE = "https://github.com/cerulean-works/nest/releases"
 TAG_INSTALL = re.compile(r"cerulean-works/nest(?:\.git)?@(v\d[\w.]*)")
 COMMIT_INSTALL = re.compile(r"cerulean-works/nest(?:\.git)?@([0-9a-f]{40})\b")
-# The commit the hosted Release deployment runs (operator-confirmed 2026-11-29, #133).
+# The Early Access commit: operator-confirmed on the Release deployment on 2026-11-29
+# (#133). Historical evidence; it is replaced only from R0 evidence (#112, #152).
 EARLY_ACCESS_PIN = "5aeb74acf464f80ad6da9433dfad79c9b64af486"
 PIN_INSTALL = f'uv add "nest @ git+https://github.com/cerulean-works/nest@{EARLY_ACCESS_PIN}"'
 
@@ -308,11 +309,67 @@ class ReleaseGateTests(unittest.TestCase):
             with self.subTest(gate=gate):
                 self.assertIn(gate, gates)
 
-    def test_draft_notes_document_the_legacy_origin(self):
-        legacy = section(self.notes(), "## Legacy sign-in origin")
-        self.assertIn("auth.nest.cerulean.works", legacy)
-        self.assertIn("nest login", legacy)
-        self.assertIn("invitation", legacy)
+    def test_draft_notes_document_the_retired_origin(self):
+        retired = section(self.notes(), "## Retired sign-in origin")
+        self.assertIn("auth.nest.cerulean.works", retired)
+        self.assertIn("retired", retired)
+        self.assertIn("nest login", retired)
+        self.assertIn("invitation", retired)
+        self.assertIn("NEST_AUTH_LEGACY_ORIGINS", retired)  # self-hosted support kept
+        self.assertNotIn("If Main moves", retired)
+
+    def test_draft_notes_name_the_candidate_schema_head(self):
+        # #152: the notes must not lag the migration chain of the candidate.
+        migrations = sorted((ROOT / "src" / "nest" / "db" / "migrations").glob("[0-9]*.sql"))
+        head = migrations[-1].stem
+        notes = self.notes()
+        (facts,) = [
+            line for line in notes.splitlines() if "Minimum Controller database schema" in line
+        ]
+        self.assertIn(f"`{head}`", facts)
+        number = head.split("_", 1)[0]
+        self.assertIn(f"schema `{number}`", notes)
+
+    def test_the_tag_gate_is_not_circular(self):
+        # #152 (G4): the candidate is checked before the tag from its commit, and the
+        # immutable tag install only after it; no tag is pushed merely to test.
+        gates = section(self.notes(), "## Release status: BLOCKED")
+        (g4,) = [line for line in gates.splitlines() if line.startswith("| G4 |")]
+        self.assertIn("@<candidate SHA>", g4)
+        self.assertIn("only after the tag", g4)
+        checklist = section(RELEASING.read_text(), "## Release-prep checklist")
+        self.assertIn("@<candidate SHA>", checklist)
+        self.assertIn("**after** the tag, in step 7", checklist)
+
+    def test_the_early_access_pin_is_labeled_with_its_limits(self):
+        # #152 (F3): the historical pin lacks `.submit()`; say so wherever it is
+        # explained, and keep the deployed-revision evidence gap visible.
+        for page in (README, DOCS / "installation.md", DOCS / "early-access.md", QUICKSTART):
+            with self.subTest(page=page.name):
+                text = page.read_text()
+                self.assertIn(".submit()", text)
+                self.assertIn("2026-11-29", text)
+        self.assertIn("no `.submit()`", (DOCS / "detached-executions.md").read_text())
+
+    def test_recorded_r0_provenance_is_stated_but_not_compatibility(self):
+        # Review of #153 (P2): R0 of 2026-12-05 is recorded; the docs state the
+        # deployed revision but keep the pin until a compatibility run and approval.
+        for page in (
+            README,
+            DOCS / "installation.md",
+            DOCS / "early-access.md",
+            DOCS / "detached-executions.md",
+            ROOT / "docs" / "release-notes" / f"v{package_version()}.md",
+        ):
+            with self.subTest(page=page.name):
+                text = page.read_text()
+                self.assertIn("ad64942", text)
+                self.assertNotIn("No newer evidence", text)
+                self.assertNotIn("no sanitized record yet", text)
+        status = section((DOCS / "early-access.md").read_text(), "## What is available today")
+        # Review of #153 (P3): the maintainer approves a pin; the operator announces it.
+        self.assertIn("maintainer approves a new compatible commit", status)
+        self.assertNotIn("changes only when the operator announces", status)
 
     def test_draft_notes_do_not_exclude_h09_from_the_release(self):
         notes = self.notes()
@@ -365,6 +422,183 @@ class QuickstartGpuWordingTests(unittest.TestCase):
         )
         assert directive is not None, "scripts/worker.sbatch has no --gpus-per-node default"
         self.assertIn(f"`#SBATCH {directive.group(1)}`", QUICKSTART.read_text())
+
+
+@requires_docs
+class ReleaseSourceTests(unittest.TestCase):
+    """Every page names the same Release source (#207 review).
+
+    Release is deployed from the head of the `release` branch, only when the operator
+    presses Deploy in Dokploy. Neither a merge into `release` nor a tag deploys it.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        # Read in setUpClass: the Controller image has no docs (see below).
+        cls.pages = {
+            "releasing.md": RELEASING.read_text(),
+            "developing.md": (DOCS / "developing.md").read_text(),
+            "multi-environment.md": (DOCS / "multi-environment.md").read_text(),
+            # Comment markers removed, so a sentence wrapped across comment lines matches.
+            "release.env.example": re.sub(
+                r"^#\s?",
+                "",
+                (ROOT / "deploy" / "environments" / "release.env.example").read_text(),
+                flags=re.MULTILINE,
+            ),
+            "docs.yml": (ROOT / ".github" / "workflows" / "docs.yml").read_text(),
+            "README.md": README.read_text(),
+            "v0.1.0a5.md": (ROOT / "docs" / "release-notes" / "v0.1.0a5.md").read_text(),
+        }
+        cls.flat = {name: " ".join(text.split()) for name, text in cls.pages.items()}
+
+    def test_no_page_says_a_tag_deploys_release(self):
+        tag_source = re.compile(
+            r"approved,? immutable `v\*` tag"
+            r"|Pushing the tag \*\*is\*\* the rollout trigger"
+            r"|Pushing the tag is itself the Dokploy production rollout"
+            r"|tag-triggered deployment"
+            r"|configured it to follow tags"
+            r"|If the Release application follows tags"
+            r"|Release from its tag"
+            r"|source is the approved tag",
+            re.IGNORECASE,
+        )
+        for name, text in self.flat.items():
+            with self.subTest(page=name):
+                self.assertIsNone(tag_source.search(text))
+
+    def test_every_source_statement_names_the_release_head_and_a_manual_deploy(self):
+        for name in (
+            "releasing.md",
+            "developing.md",
+            "multi-environment.md",
+            "release.env.example",
+        ):
+            with self.subTest(page=name):
+                text = self.flat[name]
+                self.assertRegex(text, r"head of the `release`\s+branch|`release` branch head")
+                self.assertRegex(text, r"(presses|pressing) \*{0,2}Deploy")
+
+    def test_a_merge_does_not_deploy_and_deploy_is_gated(self):
+        branch_docs = " ".join(
+            section(self.pages["releasing.md"], "## Release branch docs").split()
+        )
+        self.assertIn("merging into `release` does not deploy by itself", branch_docs)
+        self.assertIn("A `v*` tag is a label for a release, not the deploy source", branch_docs)
+        for step in ("rollback target", "preflight", "backup", "restores", "approval"):
+            with self.subTest(step=step):
+                self.assertIn(step, branch_docs)
+        # A tag is on `main`; Release deploys a `release` merge head. The checklist
+        # must tie them together by tree (#209 review).
+        checklist = self.flat["releasing.md"]
+        self.assertIn("git merge-base --is-ancestor <candidate> origin/release", checklist)
+        self.assertIn("git diff --quiet <candidate> origin/release", checklist)
+        self.assertNotIn("Release deployment runs the tagged commit", checklist)
+        self.assertNotIn("deployed from the tagged commit", self.flat["v0.1.0a5.md"])
+        # The running revision is recorded from Dokploy, not hard-coded: the SDK pin
+        # is not what the Release Controller runs (#209 review).
+        self.assertNotIn(EARLY_ACCESS_PIN[:7], branch_docs)
+
+    def test_the_moving_head_is_pinned_to_the_approved_sha(self):
+        # Deploy takes whatever `release` is when pressed (#209 review, lkw50197).
+        checklist = self.flat["releasing.md"]
+        for guard in (
+            "naming the exact `release` SHA",
+            "merge no other promotion into `release` from the approval",
+            "`git rev-parse origin/release` is still the approved SHA",
+            "If it moved, do not Deploy",
+            "confirm that the commit Dokploy deployed is the approved SHA",
+            "Drain or reconcile",
+            "Record the admission policy",
+        ):
+            with self.subTest(guard=guard):
+                self.assertIn(guard, checklist)
+
+    def test_rollback_is_a_recorded_prerequisite_not_a_redeploy(self):
+        checklist = self.flat["releasing.md"]
+        self.assertIn("Rollback is a prerequisite, not a given.", checklist)
+        self.assertIn("cannot bring back an earlier commit", checklist)
+        self.assertIn("never start older code on the newer schema", checklist)
+        self.assertIn("(database#back-up-and-restore)", checklist)
+        rollback = section(self.pages["multi-environment.md"], "## Roll back one environment")
+        rollback = " ".join(rollback.split())
+        self.assertNotIn("previous `release` commit, and restore", rollback)
+        self.assertIn("cannot bring back the previous commit", rollback)
+        self.assertIn("stopping is the only rollback", rollback)
+
+    def test_the_upgrade_path_records_the_walltime_policy(self):
+        upgrade = " ".join(section(self.pages["v0.1.0a5.md"], "## Operator upgrade path").split())
+        self.assertIn("Choose and record the walltime policy before Deploy", upgrade)
+        self.assertIn("it never means unlimited", upgrade)
+        self.assertIn("unless the policy is `bounded`", upgrade)
+        self.assertIn("verify that the backup restores", upgrade)
+
+
+@requires_docs
+class HostedRolloutApprovalTests(unittest.TestCase):
+    """The hosted-default gate and its rollback (review of the docs cleanup, #188)."""
+
+    @classmethod
+    def setUpClass(cls):
+        # Read in setUpClass, not the class body: the Controller image has no docs,
+        # and unittest discovery imports this module there.
+        cls.RUNBOOK = (DOCS / "hosted-rollout.md").read_text()
+
+    def test_rollback_never_deletes_mains_route_for_the_production_name(self):
+        # nest-grpc.yml is Main's only live route; the production name is served by
+        # Release's nest-grpc-release.yml.
+        step = " ".join(section(self.RUNBOOK, "## Roll back").split("\n2. ", 1)[0].split())
+        production = step[step.index("- Production") : step.index("- Main")]
+        self.assertIn("nest-grpc-release.yml", production)
+        self.assertNotIn("nest-grpc.yml", production)
+        self.assertIn("Never delete the other deployment's route file", step)
+        self.assertIn("multi-environment#roll-back-one-environment", step)
+
+    def test_gateway_rollback_and_r9_name_the_deployments_route(self):
+        # The gateway page's rollback is linked from this runbook: on the shared
+        # host it must not tell operators to delete Main's route for the production
+        # name, and the R9 rehearsal must not either.
+        gateway = (DOCS / "public-grpc-gateway.md").read_text()
+        step = " ".join(section(gateway, "## Roll back").split("\n2. ", 1)[0].split())
+        self.assertIn("nest-grpc-release.yml", step)
+        self.assertIn("Never delete the other deployment's route file", step)
+        self.assertIn("HostSNI", step)
+        r9 = " ".join(section(self.RUNBOOK, "### R9.").split())
+        self.assertIn("nest-grpc-release.yml", r9)
+        self.assertIn("never Main's `nest-grpc.yml` for the production name", r9)
+
+    def test_default_activation_needs_a_recorded_approval_and_linked_evidence(self):
+        steps = " ".join(section(self.RUNBOOK, "## Turn on the hosted default").split())
+        approve, rest = steps.split(" 2. ", 1)
+        self.assertIn("in writing, recorded where the rollout is tracked", approve)
+        self.assertIn("decision to scope it out is recorded", approve)
+        self.assertIn("recorded live results and the approval linked", rest)
+        self.assertIn("Record each step's sanitized result", self.RUNBOOK)
+
+    def test_following_the_edge_proxy_needs_a_recorded_maintainer_sign_off(self):
+        gateway = " ".join((DOCS / "public-grpc-gateway.md").read_text().split())
+        trust = gateway[gateway.index("**Trust assumption.**") :].split(" - ", 1)[0]
+        rollout = gateway[gateway.index("### Roll out to Main and Release") :]
+        rollout = rollout.split(" 1. ", 1)[0]
+        for text in (trust, rollout):
+            self.assertRegex(text, r"maintainers' (explicit )?sign-off")
+            self.assertIn("recorded on the pull request or issue", text)
+            self.assertIn("operator's approval", text)
+        recovery = " ".join((DOCS / "deployment-recovery.md").read_text().split())
+        self.assertIn("maintainers have signed off", recovery)
+        # The sign-off is for following by name; the pinned default needs none.
+        default = gateway[gateway.index("**The default.**") :].split(" - ", 1)[0]
+        self.assertNotIn("after a sign-off", default)
+        self.assertIn("needs no sign-off", default)
+
+    def test_main_layout_says_to_start_from_the_running_values(self):
+        layout = " ".join(
+            section((DOCS / "multi-environment.md").read_text(), "## Current Main layout").split()
+        )
+        self.assertNotIn("so a deploy changes nothing", layout)
+        self.assertIn("Phase 1 lines **plus** the Phase 2 block uncommented", layout)
+        self.assertIn("not from the example", layout)
 
 
 if __name__ == "__main__":

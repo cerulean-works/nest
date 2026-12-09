@@ -21,11 +21,19 @@ the Controller image and built from the same base and uv:
 | Git | Debian `git` | uv clones Git dependencies with the `git` executable |
 | CA certificates | Debian `ca-certificates` | Git verifies HTTPS servers |
 | OpenSSH client | Debian `openssh-client` | `ssh://` Git URLs |
+| InfiniBand verbs | Debian `rdma-core`, `libibverbs1`, `ibverbs-providers`, `librdmacm1` | NCCL and MPI in [distributed calls](multinode) use the HCAs Apptainer binds from `/dev/infiniband`; without them NCCL falls back to TCP |
+
+An image without the verbs libraries still runs distributed calls, over TCP
+sockets. On NCHC Nano4 (Apptainer 1.4.3, unprivileged, the SIF mounted with
+`squashfuse_ll` and `fuse-overlayfs` rather than unpacked), `/dev/infiniband` is
+visible in the container, but an older image had no `libibverbs.so.1` or
+`/etc/libibverbs.d`, so it could not use the HCAs. Verify a new image with `apptainer exec --nv <sif> ibv_devinfo -l` on an allocated node, which
+should list the node's `mlx5_*` devices.
 
 An image without Git can install PyPI-only lockfiles but fails on a cold cache as
 soon as `uv.lock` pins a Git source, such as
 `six @ git+https://github.com/benjaminp/six@<commit>`. uv then reports
-`Git executable not found`. The build script now detects this case before
+`Git executable not found`. The build script detects this case before
 running uv; see [Diagnostics](#diagnostics).
 
 ## Published images
@@ -55,7 +63,7 @@ Images are published to `ghcr.io/cerulean-works/nest-hpc-runtime`:
 Deploy by digest (`@sha256:…`), not by tag. A tag tells you where to look; the
 digest is what you verify, pull and record.
 
-The first push to `main` after this workflow lands creates the package. A
+The first publishing push to `main` creates the package. A
 package created by a workflow is private unless the organization's settings say
 otherwise, and its visibility, linked repository and access are organization
 decisions that CI never changes. The publish job reports the package's actual
@@ -189,9 +197,8 @@ Record both:
 | Compute-node smoke | Job ID and result of `apptainer-smoke.sbatch` |
 | Activated / previous | Date of the rename, SHA-256 of `uv-python314.sif.previous` |
 
-No published image has been validated on real compute nodes yet. That
-validation, and the first publication's package visibility, stay pending until an
-operator records the evidence above; CI exercises the image in Docker only.
+No published image has been validated on real compute nodes yet, and the
+package's visibility has not been reviewed. CI exercises the image in Docker only.
 
 ## Build the image
 
@@ -407,49 +414,16 @@ replaced by the canonical `hpc-runtime` build. Do not assume other sites allow
 fakeroot, or give compute nodes outbound access to package mirrors or
 github.com; check with the cluster administrators.
 
-## Validation record (2026-11-25)
+## Not verified yet
 
-Live, hosted M1 Mode A deployment, sanitized: no account names, paths, Project
-IDs or credentials are recorded here.
+CI and the repository's tests build the image and run the build and worker scripts
+in Docker, with an `apptainer exec` emulator. These have not been verified on a
+real cluster yet:
 
-| Check | Result |
-| --- | --- |
-| Sign-in | Google browser sign-in and CLI approval (`nest login`) against `https://auth.nest.cerulean.works` |
-| Authorization | Project membership, operator Platform grant and Slurm account link, and Provider approval (`NEST_PROVIDER_ALLOWED_PROJECTS`) all in place; the call was accepted |
-| Transport | `NEST_CONTROLLER_ADDRESS=nest-controller.tail8e5ba1.ts.net:50051` with `NEST_CONTROLLER_TLS=false` over the authorized Tailnet |
-| Image | The deployed SIF lacked Git; Git builds failed with exit 3 as described [above](#updated-controller-old-image). It was replaced by a site-specific repaired image (built in node-local `/tmp`), not by the canonical `hpc-runtime` build |
-| Result | After the image swap, an authenticated `.remote()` call ran as a Slurm job and returned `[1234567 1234567 1234567]`; the Controller retrieved the result from the cluster |
+- the canonical `hpc-runtime` image (built here or published) deployed on real
+  compute nodes, with a cold-cache environment build recorded against its SHA-256;
+- a real Apptainer conversion and `apptainer exec` of that image;
+- compute-node network access to github.com on any Platform.
 
-Not yet verified, so the live acceptance of the Git-enabled runtime (A08) is
-**not** complete:
-
-- a cold-cache build job recorded against the new image's SHA-256, with its
-  `env-<job>.out`;
-- the canonical `hpc-runtime` image deployed in place of the repaired one, with
-  its manifest;
-- the Execution Registry entries and security audit records for the run;
-- negative authorization checks on the live deployment (unapproved Project,
-  missing Platform grant, missing account link, Viewer role);
-- Controller restart and recovery with jobs in flight.
-
-## Validation record (2026-11-24)
-
-Recorded against `main` at `39635e4` for issue #62.
-
-| Check | Result | Where |
-| --- | --- | --- |
-| Original failure reproduced | `uv lock` of the Git fixture in `python:3.14-slim-bookworm` with uv 0.13.1 and no Git failed with `Git executable not found` | Local Docker |
-| Image without Git is diagnosed | `EXPECT=no-git bash tests/hpc_runtime_flow.sh` in that image exited 3 with the Git diagnostic; no runtime was marked ready | Local Docker |
-| Build and worker scripts with real uv and Git | `tests/hpc_runtime_flow.sh` passed with uv 0.13.1, Git 2.43.0 and CPython 3.14.8, using the `apptainer exec` emulator: cold build from empty caches installed `iniconfig==2.1.0` and `six==1.17.0` from commit `ebd9b3af…`; `worker.sbatch` imported both in the user environment; a no-project call returned its result; a second build hit the cache; a changed image rebuilt under a new runtime ID and left the old one ready; an unreachable Git source failed with the hint, no credentials in the log, and no ready runtime | Local host, not the image |
-| Fake-cluster regressions | `tests/test_runtime_e2e.py`: credential-isolated Git environment, missing-Git diagnostic, PyPI-only builds without Git, sanitized failure output, image change invalidation | `pytest`, every pull request |
-| `hpc-runtime` image build and in-image flow | `tests/smoke_hpc_runtime.sh` | CI (originally the `Controller container` workflow, now `HPC runtime image`); the local sandbox could not reach Debian mirrors |
-
-The local base image digest was
-`python@sha256:b3239c3decf32ac32957604130bb546bcd5a4c8952070ed02ebfa2dd5cc1114b`
-(amd64). No SIF was built or deployed for this record.
-
-Not verified: the contents of the SIF currently deployed on nano4, a real
-Apptainer conversion and `apptainer exec`, a Slurm build on a compute node, and
-compute-node network access to github.com on nano4 or other platforms. Before
-relying on Git dependencies on a platform, run the verification and rollout steps
-above there and record the SIF's SHA-256 and the result.
+Before relying on Git dependencies on a Platform, run the verification and rollout
+steps above there and record the SIF's SHA-256 and the result.

@@ -29,6 +29,16 @@ CONTROLLER_SETTINGS = {
     "NEST_SLURM_SSH_USER",
     "NEST_SLURM_PARTITION",
     "NEST_SLURM_TIME",
+    "NEST_SLURM_CPUS_PER_NODE",
+    "NEST_SLURM_MEMORY_PER_GPU",
+    "NEST_SLURM_DISTRIBUTED_CPUS",
+    "NEST_SLURM_MAX_GPUS",
+    "NEST_SLURM_MAX_NODES",
+    "NEST_SLURM_INTERCONNECT_PREFLIGHT",
+    "NEST_SLURM_INTERCONNECT_PREFLIGHT_TIMEOUT",
+    "NEST_SLURM_ENV_BUILD_GPUS",
+    "NEST_SLURM_ENV_BUILD_CPUS",
+    "NEST_SLURM_ENV_BUILD_PARTITION",
     "NEST_SSH_MODES_ALLOWED",
     "NEST_SSH_KNOWN_HOSTS",
     "NEST_SSH_KNOWN_HOSTS_DATA",
@@ -53,14 +63,17 @@ CONTROLLER_SETTINGS = {
     "NEST_GRPC_RATE_LIMIT_PER_USER",
     "NEST_GRPC_ALLOWED_PEERS",
     "NEST_GRPC_TRUSTED_PROXIES",
+    "NEST_ADMISSION_POLICY",
     "NEST_LIMIT_ACTIVE_PER_USER",
     "NEST_LIMIT_ACTIVE_PER_PROJECT",
     "NEST_LIMIT_ACTIVE_PER_PLATFORM",
     "NEST_LIMIT_CPU_PER_REQUEST",
     "NEST_LIMIT_GPU_PER_REQUEST",
+    "NEST_LIMIT_NODES_PER_REQUEST",
     "NEST_LIMIT_CPU_PER_PROJECT",
     "NEST_LIMIT_GPU_PER_PROJECT",
     "NEST_LIMIT_WALLTIME",
+    "NEST_LIMIT_MEMORY_PER_NODE",
     "NEST_LIMIT_SUBMISSIONS_PER_MINUTE",
     "NEST_LIMIT_ENVIRONMENT_BUILDS",
     "NEST_LIMIT_BATCH_SCRIPTS",
@@ -117,6 +130,7 @@ CONTROLLER_SETTINGS = {
     "NEST_AUTH_LEGACY_ORIGINS",
     "NEST_WORKLOAD_OIDC_AUDIENCE",
     "NEST_WORKLOAD_TOKEN_TTL",
+    "NEST_SERVICE_EXECUTION",
     "NEST_PLATFORMS_ENV",
 }
 # Variables that only the Dokploy file's sidecar or PostgreSQL may see.
@@ -379,18 +393,12 @@ def check_dokploy(dokploy):
         "services"
     ]["controller"]["environment"]
     assert google["NEST_AUTH_HTTP_BIND"] == "0.0.0.0:8080"
-    # CI workload identity stays off unless its audience is set, and both of its
-    # settings reach the Controller unchanged when they are.
+    # CI workload identity stays off unless its audience is set, service execution
+    # (D10) stays disabled unless the operator enables it, and all three settings
+    # reach the Controller unchanged when they are set.
     assert controller["environment"]["NEST_WORKLOAD_OIDC_AUDIENCE"] == ""
     assert controller["environment"]["NEST_WORKLOAD_TOKEN_TTL"] == ""
-    workload = render(
-        "compose.dokploy.yaml",
-        NEST_TAILSCALE_AUTHKEY="",
-        NEST_WORKLOAD_OIDC_AUDIENCE="https://auth.nest.example.org/workload",
-        NEST_WORKLOAD_TOKEN_TTL="300",
-    )["services"]["controller"]["environment"]
-    assert workload["NEST_WORKLOAD_OIDC_AUDIENCE"] == "https://auth.nest.example.org/workload"
-    assert workload["NEST_WORKLOAD_TOKEN_TTL"] == "300"
+    check_service_execution()
     # Optional PostgreSQL and migrations: the password reaches PostgreSQL as a file
     # from NEST_DATABASE_PASSWORD; only the database settings reach `migrate`.
     full = render(
@@ -420,6 +428,27 @@ def check_dokploy(dokploy):
     assert depends["postgres"]["condition"] == "service_healthy"
     assert not depends["migrate"].get("required", True)
     check_public_gateway()
+
+
+def check_service_execution():
+    """Every Controller definition forwards the CI settings, `disabled` by default."""
+    workload = {
+        "NEST_WORKLOAD_OIDC_AUDIENCE": "https://auth.nest.example.org/workload",
+        "NEST_WORKLOAD_TOKEN_TTL": "300",
+        "NEST_SERVICE_EXECUTION": "enabled",
+    }
+    for name in (
+        "compose.yaml",
+        "compose-nop.yaml",
+        "compose.tailscale.yaml",
+        "compose.tailscale-shared.yaml",
+        "compose.dokploy.yaml",
+    ):
+        default = render(name, NEST_TAILSCALE_AUTHKEY="")["services"]["controller"]
+        assert default["environment"]["NEST_SERVICE_EXECUTION"] == "disabled", name
+        enabled = render(name, NEST_TAILSCALE_AUTHKEY="", **workload)["services"]["controller"]
+        for key, value in workload.items():
+            assert enabled["environment"][key] == value, (name, key)
 
 
 def check_public_gateway():
@@ -483,6 +512,16 @@ def check_public_gateway():
     assert config["source"] == str(ROOT / "deploy/public-grpc") and config["read_only"]
     assert certificates["source"] == "grpc-certificates" and certificates["read_only"]
     assert gateway["environment"]["NEST_GRPC_EDGE_PROXY"] == "10.0.1.7/32"
+    # Unpinned, the gateway follows Dokploy's Traefik by name (2026-12-06 outage), and
+    # its health check reports whether Envoy enforces the edge proxy's current peer.
+    assert gateway["environment"]["NEST_GRPC_EDGE_PROXY_NAME"] == "dokploy-traefik"
+    assert gateway["environment"]["NEST_GRPC_EDGE_PROXY_REFRESH"] == "10"
+    assert gateway["healthcheck"]["test"] == [
+        "CMD",
+        "/bin/sh",
+        "/opt/nest-grpc/gateway-entrypoint.sh",
+        "--health",
+    ]
     # #109: the gateway dials a name that exists only on grpc-origin. The generic
     # `controller` name also resolves on the edge network Dokploy attaches.
     assert gateway["environment"]["NEST_GRPC_UPSTREAM"] == "controller-grpc-origin:50051"

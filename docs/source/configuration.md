@@ -1,5 +1,8 @@
 # Environment variables and defaults
 
+This page is the reference for every Nest setting, for users of the SDK and CLI
+and for operators of a Controller.
+
 Nest is configured only through environment variables. The same names work for a
 native process (`python -m nest.controller`), Docker Compose, and Dokploy. No project
 checkout, YAML or JSON configuration file, or `.env` file is required: Compose reads
@@ -79,9 +82,12 @@ environment. Prefer the file form where a secret-file mount is available; see
 | `NEST_CONTROLLER_TLS` | `false` for loopback, `true` when a CA file is set | Use a TLS channel with server certificate verification. Accepts `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`. |
 | `NEST_CONTROLLER_TLS_CA_FILE` | Unset | Absolute path to PEM roots for the Controller's certificate. With TLS enabled, an unset file uses gRPC's default trust roots. |
 | `NEST_PROJECT_ID` | Unset | ID of the Project your calls run in, sent as `x-nest-project-id` metadata. Always wins. When unset, a Controller with session authentication is asked which Projects you may run in, and the SDK uses your saved choice, the only eligible Project, or asks on a terminal; see [Choose the Project your calls run in](project-selection). |
-| `NEST_PROFILE` | Unset (`local` until H09) | `hosted` uses the [hosted connection profile](hosted-connection): verified TLS to `grpc.nest.cerulean.works:443` with the hosted session. It cannot be combined with `NEST_CONTROLLER_ADDRESS`, `NEST_CONTROLLER_TLS`, `NEST_CONTROLLER_TLS_CA_FILE` or another `NEST_AUTH_URL`. `local` keeps the local default. Not a default until the H09 sign-off. |
-| `NEST_CONTROLLER_KEEPALIVE` | `30` with the hosted profile, else `0` | Seconds between HTTP/2 keepalive PINGs during a call, `0` (off) or 20 to 300. The Controller refuses PINGs more often than every 20 seconds, and a Controller older than H07 refuses them more often than every 5 minutes, so leave it off for those. |
+| `NEST_PROFILE` | Unset (`local`) | `hosted` uses the [hosted connection profile](hosted-connection): verified TLS to `grpc.nest.cerulean.works:443` with the hosted session. It cannot be combined with `NEST_CONTROLLER_ADDRESS`, `NEST_CONTROLLER_TLS`, `NEST_CONTROLLER_TLS_CA_FILE` or another `NEST_AUTH_URL`. `local` keeps the local default. The hosted profile is opt-in: it is not the default. |
+| `NEST_CONTROLLER_KEEPALIVE` | `30` with the hosted profile, else `0` | Seconds between HTTP/2 keepalive PINGs during a call, `0` (off) or 20 to 300. The Controller refuses PINGs more often than every 20 seconds, and an older Controller without that 20-second floor refuses them more often than every 5 minutes, so leave it off for those. |
 | `NEST_PREFERENCES_FILE` | `$XDG_CONFIG_HOME/nest/preferences.json`, or `~/.config/nest/preferences.json` | Absolute path where saved Project choices are kept, mode `0600`, one per sign-in origin, Controller and Nest User. Holds no secret. |
+| `NEST_SERVICE_TOKEN` | Unset | A CI service session token (`nest_svc_...`) from the [workload exchange](workload-identity). Calls authenticate as that service principal instead of a User, with no browser. Needs `NEST_AUTH_URL` (or the hosted profile), and is sent only to the Controller that origin pairs with. Never written to disk or logged. Can't be combined with `NEST_SERVICE_PRINCIPAL_ID`. |
+| `NEST_SERVICE_PRINCIPAL_ID` | Unset | With `NEST_WORKLOAD_AUDIENCE`, the SDK requests the GitHub Actions job's OIDC token (the job needs `permissions: id-token: write`) and exchanges it at `NEST_AUTH_URL` for a service session, held in memory only. A UUID; not a secret. |
+| `NEST_WORKLOAD_AUDIENCE` | Unset | The audience of that OIDC token: the Controller's `NEST_WORKLOAD_OIDC_AUDIENCE`. |
 
 Set these in the process running your Nest application. They do not configure
 where the Controller listens. Invalid client settings raise `nest.config.ConfigError`
@@ -104,9 +110,9 @@ The CLI and the SDK resolve the sign-in origin the same way
 | Order | Source | CLI (`nest ...`) | SDK (`.remote()`, [`client.session_metadata`]) |
 | --- | --- | --- | --- |
 | 1 | `--url` | yes | not applicable |
-| 2 | `NEST_AUTH_URL` | yes | yes; but a hosted origin (`https://nest.cerulean.works`, or the earlier `https://auth.nest.cerulean.works`) only for a hosted Controller, its MagicDNS name, or an address also set in `NEST_HOSTED_SESSION_ADDRESS` over TLS (otherwise `ConfigError`, before any session is read) |
+| 2 | `NEST_AUTH_URL` | yes | yes; but a hosted origin (`https://nest.cerulean.works`, Main's `https://main.nest.cerulean.works`, or the retired `https://auth.nest.cerulean.works`) only for a hosted Controller, its MagicDNS name, or an address also set in `NEST_HOSTED_SESSION_ADDRESS` over TLS (otherwise `ConfigError`, before any session is read) |
 | 3 | Hosted default, `https://nest.cerulean.works` | yes | only for the hosted gateway `grpc.nest.cerulean.works:443`; not for the MagicDNS name |
-| - | Hosted profile (`NEST_PROFILE=hosted`) | not applicable | always `https://nest.cerulean.works`; another `NEST_AUTH_URL`, including the earlier `https://auth.nest.cerulean.works`, is an error asking you to run `nest login` again |
+| - | Hosted profile (`NEST_PROFILE=hosted`) | not applicable | always `https://nest.cerulean.works`; another `NEST_AUTH_URL`, including the retired `https://auth.nest.cerulean.works`, is an error asking you to run `nest login` again |
 | - | None | never | no session is sent and no sign-in starts |
 
 Hosted users who connect by the MagicDNS name therefore set
@@ -115,8 +121,8 @@ sends no session and the call fails with `AuthenticationRequiredError`.
 
 The hosted session is a credential for Cerulean-hosted Nest, so naming its issuer
 is not enough to send it elsewhere: with `NEST_AUTH_URL=https://nest.cerulean.works`
-(or the earlier `https://auth.nest.cerulean.works`, whose stored session is bound the
-same way and never moved to the new origin),
+(or another hosted origin: a session stored for the retired
+`https://auth.nest.cerulean.works` is bound the same way, to Main, and never moved),
 any other `NEST_CONTROLLER_ADDRESS` (`nest.config.HOSTED_DEPLOYMENTS` lists each deployment's
 MagicDNS name, and another deployment's Controller is always refused) is a configuration error unless `NEST_HOSTED_SESSION_ADDRESS` names
 the same address and `NEST_CONTROLLER_TLS` is on. Use that only for a hosted
@@ -169,8 +175,9 @@ export NEST_PROJECT_ID="<project-id>"
 MagicDNS name, verified end to end with `https://nest.cerulean.works` (sign-in,
 automatic Project selection, a GPU `.remote()` call). Main, the development and
 staging deployment, has its own node, `nest-controller.tail8e5ba1.ts.net`, and its
-own database: its sessions come from its own origin (today
-`https://auth.nest.cerulean.works`), and the SDK refuses to send one deployment's
+own database: its sessions come from its own origin,
+`https://main.nest.cerulean.works` (the earlier `https://auth.nest.cerulean.works`
+is retired), and the SDK refuses to send one deployment's
 session to the other's Controller (`nest.config.HOSTED_DEPLOYMENTS`). `nest.cerulean.works:50051`
 (`nest.config.HOSTED_CONTROLLER_ADDRESS`) is retired: `nest.cerulean.works` is now
 the hosted Web Console origin, so the SDK refuses that address rather than send a
@@ -182,7 +189,8 @@ set it to pin a Project, as before.
 
 The Tailnet path stays supported for existing users and as the rollback of the
 [hosted connection profile](hosted-connection), which reaches the same Controller
-through its public gateway with verified TLS once H09 approves it.
+through its public gateway with verified TLS. The hosted profile is opt-in; set
+`NEST_PROFILE=hosted` to use it.
 
 For a non-loopback address, set `NEST_CONTROLLER_TLS=true` or provide a CA file
 to use TLS. Set `NEST_CONTROLLER_TLS=false` explicitly for a plaintext deployment
@@ -192,11 +200,11 @@ on a trusted private network such as an authorized Tailnet.
 
 | Variable | Default | Behavior |
 | --- | --- | --- |
-| `NEST_CONTROLLER_BIND` | `127.0.0.1:50051` | Listener `host:port`. |
+| `NEST_CONTROLLER_BIND` | `127.0.0.1:50051` | Listener `host:port`. Port `0` picks a free port, for tests and local tools; the `Controller listening address=` log line reports the one bound. Deployments need a fixed port: the image healthcheck probes the configured one. |
 | `NEST_EXECUTOR` | `local` | `local` runs calls in a subprocess; `slurm` submits them to the default Provider Profile. Other values are rejected. |
 | `NEST_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`. The Controller rejects other values; workers fall back to `INFO`. |
 | `NEST_SSH_TIMEOUT` | `60` | Seconds allowed for each SSH command or file transfer. When it expires, the call raises `SSHTimeoutError`, or `SubmissionUnknownError` during `sbatch`. |
-| `NEST_RESULT_TIMEOUT` | `600` | Seconds the Controller polls a worker job. When it expires, the call raises `QueueTimeoutError` or `ExecutionTimeoutError`. |
+| `NEST_RESULT_TIMEOUT` | `600` | Seconds the Controller polls a worker job for a blocking `.remote()` call. When it expires, the call raises `QueueTimeoutError` or `ExecutionTimeoutError`; the job keeps running to its own time limit. Detached `.submit()` calls do not wait on it. |
 | `NEST_ENVIRONMENT_TIMEOUT` | `1800` | Seconds the Controller polls an environment build job. When it expires, the same timeout classes are raised. |
 | `NEST_POLL_INTERVAL` | `5` | Seconds between Slurm status queries. |
 | `NEST_PENDING_BLOCKED_TIMEOUT` | `120` | Seconds a job may stay pending for a reason it cannot outwait, such as `PartitionConfig`, `InvalidQOS`, a per-job limit, or a hold, before the call raises `JobBlockedError`. `0` stops at the first such observation. Set it above `NEST_RESULT_TIMEOUT` to wait for the full deadline instead. |
@@ -216,7 +224,8 @@ on a trusted private network such as an authorized Tailnet.
 | `NEST_GRPC_MAX_MESSAGE_BYTES`, `NEST_GRPC_MAX_METADATA_BYTES` | `4194304`, `16384` | Largest message (after decompression) and request metadata. Change the message size only with the SDK and gateway. |
 | `NEST_GRPC_RATE_LIMIT_PER_PEER`, `NEST_GRPC_RATE_LIMIT_PER_USER` | `600`, `300` | Calls per minute per client address (before authentication) and per Nest User (after); `0` turns one off. |
 | `NEST_GRPC_ALLOWED_PEERS`, `NEST_GRPC_TRUSTED_PROXIES` | Unset | Networks the Controller accepts connections from (origin bypass protection), and gateways whose `x-forwarded-for` is trusted. An IPv4-mapped peer is compared as its IPv4 address. Write IPv4 ranges as IPv4: an IPv4-mapped IPv6 entry such as `::ffff:10.0.0.0/104` is refused. See [Public API security](public-api-security). |
-| `NEST_PUBLIC_PILOT` | `false` | `true` marks this Controller as the origin of the public gRPC gateway's bounded trusted pilot (H08). Startup then fails unless session authentication, `NEST_EXECUTOR=slurm`, `NEST_EXECUTION_REGISTRY=required`, `NEST_LIMIT_BATCH_SCRIPTS=refuse`, `NEST_GRPC_ALLOWED_PEERS`, `NEST_GRPC_TRUSTED_PROXIES` inside them, nonzero rate limits, the 4 MiB message limit, no wildcard Provider approval, TLS or explicit private plaintext, and `NEST_ENVIRONMENT_TIMEOUT` plus `NEST_RESULT_TIMEOUT` under 1200 seconds all hold. See [Public gRPC gateway](public-grpc-gateway). |
+| `NEST_PUBLIC_PILOT` | `false` | `true` marks this Controller as the origin of the public gRPC gateway's bounded trusted pilot. Startup then fails unless session authentication, `NEST_EXECUTOR=slurm`, `NEST_EXECUTION_REGISTRY=required`, `NEST_LIMIT_BATCH_SCRIPTS=refuse`, `NEST_ADMISSION_POLICY=bounded`, `NEST_GRPC_ALLOWED_PEERS`, `NEST_GRPC_TRUSTED_PROXIES` inside them, nonzero rate limits, the 4 MiB message limit, no wildcard Provider approval, TLS or explicit private plaintext, and `NEST_ENVIRONMENT_TIMEOUT` plus `NEST_RESULT_TIMEOUT` under 1200 seconds all hold. See [Public gRPC gateway](public-grpc-gateway). |
+| `NEST_ADMISSION_POLICY` | `bounded` | `bounded` enforces Nest's compute quotas (`NEST_LIMIT_*`). `slurm` leaves compute allocation to Slurm's associations, QoS and partition limits: it requires `NEST_EXECUTION_REGISTRY=required`, refuses explicit compute-quota variables, keeps the submission rate, build and batch-script limits, and is refused with `NEST_PUBLIC_PILOT=true`. Trusted deployments only. See [Slurm-authoritative admission](admission-limits#slurm-authoritative-admission). |
 | `NEST_LIMIT_*` | See [Admission limits](admission-limits) | Per-User, per-Project and per-Platform admission limits enforced by the Execution Registry: `ACTIVE_PER_USER`, `ACTIVE_PER_PROJECT`, `ACTIVE_PER_PLATFORM`, `CPU_PER_REQUEST`, `GPU_PER_REQUEST`, `CPU_PER_PROJECT`, `GPU_PER_PROJECT`, `WALLTIME`, `SUBMISSIONS_PER_MINUTE`, `ENVIRONMENT_BUILDS`, and `BATCH_SCRIPTS` (`trusted` or `refuse`; set `refuse` for a bounded pilot). |
 | `NEST_PROVIDER_ALLOWED_PROJECTS` | Unset (no Project) | Startup-only Provider approval, used only with `NEST_PROVIDER_APPROVALS=environment` (revocations recorded in the database still refuse new submissions then): Project IDs, comma-separated, whose members' Runs the Controller's Provider accepts, or `*` for every Project. Every job runs as the Controller's HPC account, so this is the operator's approval; no Project role grants it. Read only at start: after a change, recreate the Controller container (in Dokploy, **Deploy** again). Needs `NEST_CONTROLLER_AUTH=session`. It is never imported into the database by itself; see [Move Provider approvals to the database](project-onboarding#move-provider-approvals-to-the-database). |
 | `NEST_PROVIDER_APPROVALS` | `environment` while `NEST_PROVIDER_ALLOWED_PROJECTS` is set, otherwise `database` | Where Provider approvals come from. `database` reads them from PostgreSQL at every submission (`nest-db provider`, or the [privileged management API](privileged-api)), so they change without a redeploy, on every Controller sharing the database; registry admission checks the approval again in the transaction that records the attempt. `environment` keeps `NEST_PROVIDER_ALLOWED_PROJECTS`. `database` together with `NEST_PROVIDER_ALLOWED_PROJECTS` is refused at start. Needs `NEST_CONTROLLER_AUTH=session`. |
@@ -261,7 +270,12 @@ These are kept apart on purpose:
 | `NEST_PLATFORM_<ID>_SSH_MODE` | `A` | `A` (trusted operator SSH) or `B` (managed SSH); see below. |
 | `NEST_PLATFORM_<ID>_SSH_USER` | Unset | Remote user. Required in Mode B. |
 | `NEST_PLATFORM_<ID>_PARTITION` | `h200_256gpu` | Default Slurm partition. |
+| `NEST_PLATFORM_<ID>_PARTITIONS` | Unset | Other partitions calls may select with `partition=`; see [Selectable partitions](#selectable-partitions). |
+| `NEST_PLATFORM_<ID>_PARTITION_<KEY>_*` | Unset | A listed partition's own job shape and maximum time; see [Selectable partitions](#selectable-partitions). |
 | `NEST_PLATFORM_<ID>_TIME` | `00:05:00` | Default `sbatch --time`. |
+| `NEST_PLATFORM_<ID>_CPUS_PER_NODE`, `_MEMORY_PER_GPU`, `_DISTRIBUTED_CPUS`, `_MAX_GPUS`, `_MAX_NODES` | Unset | The Platform's job shape; see [Job shape](#job-shape). |
+| `NEST_PLATFORM_<ID>_INTERCONNECT_PREFLIGHT`, `_INTERCONNECT_PREFLIGHT_TIMEOUT` | `warn`, `60` | See [Interconnect preflight](#interconnect-preflight). |
+| `NEST_PLATFORM_<ID>_ENV_BUILD_GPUS`, `_ENV_BUILD_CPUS`, `_ENV_BUILD_PARTITION` | `0`, `4`, unset | The environment build job's allocation; see [Environment build](#environment-build). |
 | `NEST_PLATFORM_<ID>_OPERATOR` | Unset | Operator label: lowercase letters, digits, `.`, `-` and `_`, at most 64. Input is lowercased. |
 | `NEST_PLATFORM_<ID>_NAME` | Unset | Display name, 1 to 100 printable characters. |
 
@@ -314,12 +328,124 @@ Platform `default`. This is the form Compose passes through from `.env`:
 | `NEST_SLURM_SSH_USER` | Unset | Remote user. Required in Mode B; in Mode A it overrides the SSH config. |
 | `NEST_SLURM_ACCOUNT` | Unset | Default Slurm account. |
 | `NEST_SLURM_PARTITION` | `h200_256gpu` | Slurm partition for the team allocation. Set this to a partition available to the configured account for other deployments. |
-| `NEST_SLURM_TIME` | `00:05:00` | Default `sbatch --time`, in a Slurm format such as `30`, `00:05:00` or `1-00:00:00`. Environment builds keep their script's limit. |
+| `NEST_SLURM_TIME` | `00:05:00` | Default `sbatch --time`, in a Slurm format such as `30`, `00:05:00` or `1-00:00:00`, for a call without `@nest.remote(time=...)`. Environment builds keep their script's limit. |
 | `NEST_SLURM_WORKDIR` | Unset | Absolute shared HPC directory containing `project/`, `images/`, `environments/` and `jobs/`. |
 
 With `NEST_EXECUTOR=slurm`, a login node, account and work directory are required.
 In local mode a login node and account are enough to enable the job status and
 cancel RPCs.
+
+#### Job shape
+
+These settings describe the Platform's hardware and scheduler limits. They are
+operator values, not Nest quotas: Nest uses them only to size jobs and to refuse
+requests that Slurm would accept but could never start. Each is also a Platform
+field (`NEST_PLATFORM_<ID>_CPUS_PER_NODE`, ...; `NEST_PROVIDER_<ID>_*` for the
+legacy form). Every one is unset by default, which checks nothing and keeps the
+earlier behavior for single-process calls; distributed calls (`nodes=`) need
+`MEMORY_PER_GPU` unless they set `memory=` themselves.
+
+| Variable | Behavior | NCHC Nano4 `h200_256gpu` |
+| --- | --- | --- |
+| `NEST_SLURM_CPUS_PER_NODE` | Usable CPUs of one node (Slurm's `CPUEfctv`). A request whose `gpu × cpu` (distributed) or `cpu` exceeds it is refused (`shape_cpus_per_node`). | `104` |
+| `NEST_SLURM_MEMORY_PER_GPU` | Slurm memory size (`200G`, `204800M`, ...). Each worker job asks for `--mem=` this times its GPUs per node, unless the call sets `@nest.remote(memory=...)`, which replaces it. Unset, a single-process worker job without `memory=` gets the worker script's `#SBATCH --mem=1G`, and distributed calls without `memory=` are refused with `FAILED_PRECONDITION` (`shape_memory_unset`) before anything is registered or submitted. | `200G` |
+| `NEST_SLURM_DISTRIBUTED_CPUS` | CPUs per rank when a distributed call asks for `cpu=0`. Default `1`; at most `CPUS_PER_NODE`. | `12` |
+| `NEST_SLURM_MAX_GPUS` | Most GPUs one job could ever start with, such as the account's QoS `MaxTRESPA=gres/gpu`. Larger requests are refused (`shape_gpus`). | `256` |
+| `NEST_SLURM_MAX_NODES` | Nodes in the partition. Larger `nodes` are refused (`shape_nodes`). | `151` |
+
+The Nano4 column is what a read-only survey found on 2026-12-05; take your own
+values from `scontrol show partition`, `scontrol show node` and
+`sacctmgr show qos`, and update them when the site changes. A refused request
+fails with `INVALID_ARGUMENT` (`FAILED_PRECONDITION` for `shape_memory_unset`) and
+the reason in `nest-error-kind`, before anything is registered or submitted.
+
+#### Selectable partitions
+
+By default a call can only run on the Platform's default partition (`PARTITION`).
+`PARTITIONS` lists the other partitions a call may select with
+`@nest.remote(partition=...)`. Listing one is necessary but not sufficient: the
+Project's Slurm account must also be entitled to it (`nest-db account
+allow-partition`). See [Select a Slurm partition](partitions).
+
+| Variable | Default | Behavior |
+| --- | --- | --- |
+| `NEST_SLURM_PARTITIONS` | Unset | Comma-separated partition names, each 1 to 64 ASCII letters, digits, `_`, `.` or `-`, starting with a letter or digit. The default partition is always selectable and must not be listed. Unset, no other partition is selectable. |
+| `NEST_SLURM_PARTITION_<KEY>_CPUS_PER_NODE`, `_MEMORY_PER_GPU`, `_DISTRIBUTED_CPUS`, `_MAX_GPUS`, `_MAX_NODES` | The Platform's | The listed partition's [job shape](#job-shape), used for shape checks, reservations and the worker's `--mem`. Each setting left unset is the Platform's. |
+| `NEST_SLURM_PARTITION_<KEY>_MAX_TIME` | Unset | The longest time limit a call may have on the partition, as a bounded Slurm time. A longer one, including the Platform's `TIME` when the call sets none, is refused (`partition_walltime`), never shortened. The environment build (limit `00:10:00`) runs on `ENV_BUILD_PARTITION`, or on the call's partition without it; when that partition is the default or a listed one, a `MAX_TIME` shorter than the build is refused at startup. Unset checks nothing, and Slurm's own limit still applies. |
+
+`<KEY>` is the partition name in upper case with `-` and `.` written as `_`: the
+settings of `gpu-h100.long` are `<prefix>PARTITION_GPU_H100_LONG_*`. Startup
+refuses two listed names that share a key, a `PARTITION_<KEY>_*` setting of a
+partition that isn't listed, and a partition whose nodes couldn't hold the
+environment build when `ENV_BUILD_PARTITION` is unset. Environment build settings
+and the interconnect preflight are always the Platform's.
+
+Only list partitions whose nodes share the Platform's CPU architecture, shared
+work directory and runtime image: every partition uses the Platform's worker
+runtime and environment cache.
+
+#### Environment build
+
+On a cache miss, the environment build job (`scripts/environment-smoke.sbatch`)
+runs `uv sync` in the runtime image before the worker. It needs no GPU, so by
+default it asks for none. These Platform fields
+(`NEST_PLATFORM_<ID>_ENV_BUILD_GPUS`, ...; `NEST_PROVIDER_<ID>_*` for the legacy
+form) set its allocation. They apply to every build on that Platform and to no
+other job; a call's `gpu` and `cpu` never change them.
+
+| Variable | Default | Behavior |
+| --- | --- | --- |
+| `NEST_SLURM_ENV_BUILD_GPUS` | `0` | GPUs per node, a whole number from `0`. `0` passes no GPU flag and the script has no GPU directive, so the job holds no GPU. Set `1` on a site whose GPU partition refuses a job without a GPU. At most `MAX_GPUS` when that is set. |
+| `NEST_SLURM_ENV_BUILD_CPUS` | `4` | CPUs per task, passed as `--cpus-per-task`. At least `1`; an explicit value above `CPUS_PER_NODE` is refused at startup. Unset on a Platform whose `CPUS_PER_NODE` is below 4, the default is `CPUS_PER_NODE`. |
+| `NEST_SLURM_ENV_BUILD_PARTITION` | Unset | Partition for the build, such as a CPU partition. Unset, the build runs on the call's partition (the one it selected with `partition=`, or the Platform's `PARTITION`). Set, it replaces that partition for the build only; the account stays the one admission authorized, and the worker keeps the call's partition. Its nodes must have the same CPU architecture (`uname -m`) as the login and worker nodes and see the same work directory and image: the runtime cache is keyed on the architecture, so a mismatch fails every cache miss with `Environment build completed but cache is not ready`. Same characters as `PARTITION`. |
+
+Nest never changes a partition, account or resource count on its own: the build
+runs exactly where and with what these settings say, and a site that refuses it
+fails the build with Slurm's own error (for example `JobBlockedError` with
+`PartitionConfig`, or the `sbatch` message). Admission reserves the larger of the
+build's and the worker's GPUs and CPUs; see
+[What is reserved](admission-limits#what-is-reserved). The memory (`2G`) and
+time limit (`00:10:00`) stay in the script.
+
+The build's partition must match the worker's CPU architecture, work directory
+and runtime image; only the scheduler resources may differ. The execution and
+audit records still show the call's partition: with `ENV_BUILD_PARTITION` set,
+the partition a build actually ran on appears only in the Controller log
+(`Environment build submitted ... partition=`) and in Slurm's accounting for the
+build job. Recording each build's own allocation is tracked separately.
+
+**Upgrading.** Earlier releases built every environment with 1 GPU and 12 CPUs
+from the script's own directives, on the call's partition. After the upgrade a
+build asks for no GPU and 4 CPUs, without any setting. To keep the old
+allocation, set `ENV_BUILD_GPUS=1` and `ENV_BUILD_CPUS=12`. A rollback restores
+the old script and the old flags; the new settings are then not read, and a
+`NEST_PLATFORM_<ID>_ENV_BUILD_*` setting left in place fails the older
+Controller's strict name check, so remove it before rolling back. The script and
+the Controller change together: deploy the `scripts/` of the same commit (see
+[Deploy a Slurm Controller](deploy)). The script's runtime-image requirements
+are unchanged, so the published image stays compatible.
+
+#### Interconnect preflight
+
+Before the ranks of a multi-node GPU call start, the worker checks each node's
+high-speed network stack as the ranks' container sees it, and records the result;
+see [Interconnect preflight](multinode#interconnect-preflight). Like the job shape,
+these are Platform fields (`NEST_PLATFORM_<ID>_INTERCONNECT_PREFLIGHT`, ...).
+
+| Variable | Default | Behavior |
+| --- | --- | --- |
+| `NEST_SLURM_INTERCONNECT_PREFLIGHT` | `warn` | `warn` checks and records `PASS`, `WARN`, `UNSUPPORTED` or `INCONCLUSIVE`, then starts the ranks whatever the result. `fail` starts them only on `PASS`; otherwise the call fails with `nest.interconnect.InterconnectPreflightError` and no rank starts. `off` skips the check (recorded as `SKIPPED`). Case-insensitive. |
+| `NEST_SLURM_INTERCONNECT_PREFLIGHT_TIMEOUT` | `60` | Seconds, 1 to 600, the per-node checks may take together, container start included. A node that has not reported by then makes the result `INCONCLUSIVE`. |
+
+The check reads devices, sysfs and the image's verbs library only; it sends no
+traffic and does not prove that NCCL will use RDMA. It adds one short `srun` step
+with one task per node to each multi-node GPU call; single-node calls are recorded
+as `SKIPPED` and never refused. Use `fail` only on a Platform whose nodes are
+expected to pass: on a site without RDMA every multi-node GPU call would fail.
+`fail` also requires a deployed worker script that runs the preflight; with an
+older script, a multi-node GPU call is refused with `WorkerProtocolError` before
+anything is staged. In `warn` mode a failure of the check itself never stops the
+call.
 
 #### Migrating from Compute Provider settings
 
@@ -472,28 +598,36 @@ opt-in and enabled by `NEST_WORKLOAD_OIDC_AUDIENCE`. It's served by the auth
 listener, so it needs Google sign-in, plus `NEST_DATABASE_URL` and
 `NEST_CONTROLLER_AUTH=session`. Which repositories, refs, workflows and
 environments are trusted is set per service principal in the database, never here.
-Service principals get no Controller HPC authority. See
+Service principals get no Controller HPC authority unless the operator sets
+`NEST_SERVICE_EXECUTION=enabled`, and then only what their `run.*` grants allow. See
 [Authenticate CI workloads with GitHub Actions OIDC](workload-identity).
 
 | Variable | Default | Behavior |
 | --- | --- | --- |
 | `NEST_WORKLOAD_OIDC_AUDIENCE` | Unset (disabled) | The exact `aud` a workload token must carry, and every trust policy must name, such as `https://auth.nest.example.org/workload`. 1 to 255 printable ASCII characters. Choose one unique to this deployment. |
 | `NEST_WORKLOAD_TOKEN_TTL` | `600` | Seconds a service session is accepted. 60 to 3600. Never refreshed: the job exchanges a new OIDC token instead. |
+| `NEST_SERVICE_EXECUTION` | `disabled` | `enabled` lets granted service principals run CI Executions on this Controller: `Execute`, `SubmitExecution`, `GetExecution`, `GetExecutionResult`, `GetExecutionLog`, `CancelExecution`, `ListEligibleProjects` and `ListExecutions`, each still checked against the principal's `run.*` grants, and `GetCapabilities`, which needs no grant. `disabled` refuses them all with `noninteractive_auth_unavailable`, whatever is granted. `enabled` needs `NEST_WORKLOAD_OIDC_AUDIENCE`; `disabled` needs nothing. Review existing `run.*` grants before enabling it (see [Upgrade and rollback](workload-identity#upgrade-and-rollback)). Every supported Compose file forwards it, `disabled` by default; see [Run Nest from GitHub Actions](github-actions#for-operators-enable-ci-executions). |
 
 ### Console connection profiles
 
 The Management Console's **Connect to Project** page (see
 [Manage Projects in the browser](console#connect-to-a-project)) shows copyable setup
 commands built from these settings. Without them it offers no connection profile:
-it explains how to install Nest and sign in, and that the operator has not published
-connection settings. Users can never enter an endpoint there. Each setting needs
-Google sign-in (`NEST_GOOGLE_CLIENT_ID`).
+it explains how to install Nest and sign in, and shows the operator which of these
+settings to set (see [Connect to a Project](console#connect-to-a-project)). Users can
+never enter an endpoint there. Each setting needs Google sign-in
+(`NEST_GOOGLE_CLIENT_ID`).
+
+On **Main** (`https://main.nest.cerulean.works`) set
+`NEST_CONSOLE_CONTROLLER_ADDRESS=grpc.main.nest.cerulean.works:443` and
+`NEST_CONSOLE_CONTROLLER_TLS=true`: the hosted pilot profile never applies there, so
+without them Main's Connect page offers no Project selection or run commands.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `NEST_CONSOLE_CONTROLLER_ADDRESS` | Unset | The Controller's `host:port` as its users reach it privately, such as `nest-controller-release.tail8e5ba1.ts.net:50051` for Release. Shown first. Only a plain `host:port` is accepted, so nothing in it can change the copied shell commands. The hosted public gateway is refused here: offer it with `NEST_CONSOLE_HOSTED_PROFILE`. |
+| `NEST_CONSOLE_CONTROLLER_ADDRESS` | Unset | The Controller's `host:port` as its users reach it, such as `nest-controller-release.tail8e5ba1.ts.net:50051` (Release's Tailnet) or `grpc.main.nest.cerulean.works:443` (Main's public gateway, with `NEST_CONSOLE_CONTROLLER_TLS=true`, labelled *Public gateway*). Shown first. Only a plain `host:port` is accepted, so nothing in it can change the copied shell commands. The hosted public gateway is refused here: offer it with `NEST_CONSOLE_HOSTED_PROFILE`. |
 | `NEST_CONSOLE_CONTROLLER_TLS` | Unset | Required with a non-loopback address: `true` when that address serves TLS, `false` only for an encrypted, access-controlled private network such as an authorized Tailnet. With the hosted sign-in origin, a non-hosted address must be `true`, because the SDK sends the hosted session to it only over TLS (the copied settings then also name it in `NEST_HOSTED_SESSION_ADDRESS`). |
-| `NEST_CONSOLE_HOSTED_PROFILE` | `off` | `pilot` also offers the hosted connection profile (`NEST_PROFILE=hosted`), labelled as a pilot. Offered only on the canonical hosted sign-in origin (`https://nest.cerulean.works`), and only to Users an operator approved with `nest-db pilot approve` (default deny; see [Hosted pilot visibility](origin-migration#hosted-pilot-visibility)). On the earlier origin it is accepted, so an upgrade before the origin move still starts, but not offered; set it only once the operator has approved the [gateway pilot](public-grpc-gateway) and announced it to its cohort. It never changes the SDK's default: the hosted profile becomes the default only with `nest.config.HOSTED_PROFILE_DEFAULT` after H09, and the Console then shows it as needing no setting. |
+| `NEST_CONSOLE_HOSTED_PROFILE` | `off` | `pilot` also offers the hosted connection profile (`NEST_PROFILE=hosted`), labelled as a pilot. Offered only on the canonical hosted sign-in origin (`https://nest.cerulean.works`), and only to Users an operator approved with `nest-db pilot approve` (default deny; see [Hosted pilot visibility](origin-migration#hosted-pilot-visibility)). On the earlier origin it is accepted, so an upgrade before the origin move still starts, but not offered; set it only once the operator has approved the [gateway pilot](public-grpc-gateway) and announced it to its cohort. It never changes the SDK's default: the hosted profile is opt-in (`nest.config.HOSTED_PROFILE_DEFAULT` is `False`). If that default is ever turned on, the Console shows the profile as needing no setting. |
 | `NEST_CONSOLE_INSTALL_REF` | `main` | The Git ref of the one-time install command the *Connect* panel shows: `main` for a Main deployment, or the release tag, such as `v0.1.0a5`, for a Release deployment. Only `main` or a `vX.Y.Z[aN|bN|rcN]` tag is accepted. |
 
 ### Platform administrator bootstrap
@@ -589,7 +723,7 @@ The image healthcheck runs `python -m nest.healthcheck`, which reads the same
 | Environment build polling | 1,800 seconds | `NEST_ENVIRONMENT_TIMEOUT` | `QueueTimeoutError` or `ExecutionTimeoutError` |
 | Job pending for a reason it cannot outwait | 120 seconds | `NEST_PENDING_BLOCKED_TIMEOUT` | `JobBlockedError` |
 | Job pending on a QoS or association limit | Polling deadline | `NEST_PENDING_LIMIT_TIMEOUT` | `JobBlockedError` |
-| Slurm job time limit | `00:05:00` | `NEST_SLURM_TIME` or `NEST_PROVIDER_<ID>_TIME` | `ExecutionTimeoutError` (Slurm state `TIMEOUT`) |
+| Slurm job time limit | `00:05:00` | `@nest.remote(time=...)` per call, bounded by `NEST_LIMIT_WALLTIME` under `NEST_ADMISSION_POLICY=bounded` and by a Project limit or Platform ceiling under either policy (on `NEST_EXECUTION_REGISTRY=legacy`, only by Slurm's partition and QoS limits); otherwise `NEST_SLURM_TIME` or `NEST_PROVIDER_<ID>_TIME` | `ExecutionTimeoutError` (Slurm state `TIMEOUT`) |
 | Environment build time limit | `00:10:00` | `#SBATCH --time` in `scripts/environment-smoke.sbatch` | `ExecutionTimeoutError` (Slurm state `TIMEOUT`) |
 
 The client RPC deadline covers the whole call: environment preparation, queueing,
@@ -600,6 +734,16 @@ end with `RpcTimeoutError` while the Controller keeps waiting. Raise
 Controller error. Status queries and downloads can extend each polling deadline by
 up to one SSH timeout.
 
+The job's time limit and the wait for its result are separate. `time=` lets the
+job run longer, but a blocking `.remote()` still waits only
+`NEST_RESULT_TIMEOUT` on the Controller (600 seconds by default; a public pilot
+Controller keeps `NEST_ENVIRONMENT_TIMEOUT` plus `NEST_RESULT_TIMEOUT` under 1,200
+seconds) and `NEST_RPC_TIMEOUT` on the client. When either expires, the call
+raises `ExecutionTimeoutError` or `RpcTimeoutError` while the job keeps running
+to its own limit. For work longer than that wait, such as a 35-minute
+evaluation, use `.submit()`; see
+[Submit detached executions](detached-executions#long-running-work).
+
 No timeout cancels a submitted Slurm job, and Nest never retries a submission.
 `JobBlockedError` cancels the job only when `NEST_CANCEL_BLOCKED_JOBS` is `true`.
 [Handle remote errors](remote-errors) describes each error and when it is safe to
@@ -607,12 +751,37 @@ call again.
 
 ### Resources
 
-`@nest.remote(gpu=..., cpu=...)` defaults to `gpu=0`, `cpu=1`. The Slurm
-Controller passes `gpu` to the worker job as `--gpus-per-node` and `cpu` as
-`--cpus-per-task`. A count of `0` uses the worker script's `#SBATCH` directive
-(one CPU in `scripts/worker.sbatch`). The worker exposes GPUs to the function only
-when `gpu` is positive; see [Run functions on GPUs](gpus). Environment builds use the resource
-counts and time limit in the deployed `scripts/environment-smoke.sbatch`.
+`@nest.remote(gpu=..., cpu=..., nodes=..., time=..., memory=...)` defaults to
+`gpu=0`, `cpu=0`, no `nodes`, no `time` and no `memory`. The Slurm Controller passes `gpu` to the worker
+job as `--gpus-per-node`, `cpu` as `--cpus-per-task` and `time` as `--time`.
+`time` is a Slurm time string (`"120"` is 120 minutes, `"2:00:00"`,
+`"1-00:00:00"`) or a `datetime.timedelta`; unset, the Platform's
+`NEST_SLURM_TIME` applies. `0`, `UNLIMITED` and unparsable values are refused when
+the decorator is created and, from older clients, by the Controller
+(`INVALID_ARGUMENT`, `invalid_time`). Under `NEST_ADMISSION_POLICY=bounded` a time
+above `NEST_LIMIT_WALLTIME` is refused (`limit_walltime`) before anything is
+registered; a Project's wall-time limit or a Platform ceiling, once set, bounds
+it the same way under either policy; see [Admission limits](admission-limits).
+Under `NEST_ADMISSION_POLICY=slurm`, `NEST_LIMIT_WALLTIME` itself is not
+enforced, and on the legacy path (`NEST_EXECUTION_REGISTRY=legacy`) Nest sets no
+ceiling at all: Slurm's partition and QoS limits decide. `cpu=0` asks for one CPU (a distributed call asks
+for `NEST_SLURM_DISTRIBUTED_CPUS` per rank); `gpu=0` uses the worker script's
+`#SBATCH` GPU directive. `nodes` makes the call distributed; see
+[Run distributed functions on several nodes](multinode) and
+[Job shape](#job-shape). `memory` is the worker job's `--mem` per node, a Slurm
+size such as `"32G"` or `"4096M"` (no suffix: MiB). Memory per node is chosen in
+this order: the call's `memory`; else the GPUs per node times the Platform's
+`MEMORY_PER_GPU`; else no `--mem`, so the worker script's `#SBATCH --mem=1G`
+applies (under `NEST_ADMISSION_POLICY=bounded` the Controller passes that default
+explicitly, `--mem=1024M`, and bounds it like any other). `0`, `K` sizes and fractions are refused (`INVALID_ARGUMENT`,
+`invalid_memory`). Under `NEST_ADMISSION_POLICY=bounded` a memory per node above
+`NEST_LIMIT_MEMORY_PER_NODE` is refused (`limit_memory_per_node`) before anything
+is registered; under `slurm` and on the legacy path only Slurm's limits (such as
+the partition's `MaxMemPerNode`) bound it. The worker exposes GPUs to the function only
+when `gpu` is positive; see [Run functions on GPUs](gpus). Environment builds use
+the Platform's build allocation (by default no GPU and 4 CPUs; see
+[Environment build](#environment-build)) and the time limit in the deployed
+`scripts/environment-smoke.sbatch`, whatever the call's `gpu`, `cpu` and `time`.
 Use `gpu=1` for a smoke test on the team's Nano4 partition.
 Negative counts are rejected before anything is submitted. The local Controller
 does not allocate resources.

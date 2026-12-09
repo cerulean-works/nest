@@ -1,6 +1,6 @@
 """Shared fixtures for the hosted-profile, Project-selection and gateway tests.
 
-A throwaway CA and server certificates, a recording Controller (with or without
+A throwaway CA and server certificates, the ports a gateway Envoy bound, a recording Controller (with or without
 TLS) that answers `ListEligibleProjects` and `Execute`, stored CLI sessions, and a
 patch that points the hosted connection profile at a local server. Nothing here
 contacts a real host.
@@ -9,10 +9,15 @@ contacts a real host.
 from __future__ import annotations
 
 import datetime
+import json
 import os
+import re
 import secrets
+import subprocess
 import tempfile
+import time
 import unittest
+import urllib.request
 import uuid
 from concurrent import futures
 from dataclasses import replace
@@ -217,3 +222,41 @@ class HostedCase(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         return profile
+
+
+def envoy_ports(
+    case: unittest.TestCase, process: subprocess.Popen, address_file: Path, log: Path, what: str
+) -> tuple[int, int]:
+    """
+    The admin and public listener ports an Envoy bound, once it is ready.
+
+    The gateway fixtures render port 0 for both, so Envoy binds them itself. Choosing
+    free ports here and handing them over would leave a gap in which another test
+    (another xdist worker) can take one: Envoy then fails with "Address already in
+    use". The admin port comes from `address_file` (`--admin-address-path`), the
+    listener's from the admin `/listeners` output. `what` names the process in the
+    failure message.
+    """
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            case.fail(f"{what} exited: {log.read_text()[-4000:]}")
+        text = address_file.read_text() if address_file.exists() else ""
+        if match := re.fullmatch(r"127\.0\.0\.1:(\d+)\s*", text):
+            admin = int(match.group(1))
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{admin}/ready", timeout=2) as r:
+                    if r.read().strip() == b"LIVE":
+                        return admin, _listener_port(admin)
+            except OSError:
+                pass
+        time.sleep(0.2)
+    case.fail(f"Envoy did not become ready: {log.read_text()[-4000:]}")
+
+
+def _listener_port(admin: int) -> int:
+    url = f"http://127.0.0.1:{admin}/listeners?format=json"
+    with urllib.request.urlopen(url, timeout=5) as answer:
+        statuses = json.load(answer)["listener_statuses"]
+    (listener,) = (s for s in statuses if s["name"] == "public_grpc")
+    return int(listener["local_address"]["socket_address"]["port_value"])

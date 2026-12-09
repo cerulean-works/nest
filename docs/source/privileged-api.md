@@ -28,9 +28,11 @@ Every route is deny by default. A request is served only when all of these hold:
   otherwise);
 - a change names a `reason` of 1 to 1000 characters (`400` otherwise).
 
-Without a session, every route answers `401`. Refusals are recorded in the
+Without a session, every route answers `401`. Authorization refusals (for example
+`browser_only` or `platform_admin_required`) are recorded in the
 [security audit log](audit-log) with the actor, the action (such as
-`admin.provider.approve`) and the reason.
+`admin.provider.approve`) and the reason. Validation and state refusals (`400`,
+`404`, `409`) change nothing and are not recorded there.
 
 `platform_admin` still grants no Project role, Platform, Slurm account, Provider
 approval or HPC identity. Creating a Project for someone else does not make the
@@ -68,6 +70,13 @@ credential.
 | `GET` | `/api/admin/email/tests` | | `{"tests": [...]}`: the last 20 test messages of the past 30 days, newest first |
 | `POST` | `/api/admin/email/tests` | `recipient` (one address), `request_id` (a UUID per deliberate send) | `201` the queued test message; `200` with `"replayed": true` for a retried `request_id` |
 | `GET` | `/api/admin/email/tests/<id>` | | One test message |
+| `GET` | `/api/admin/ci-access` | `status` (`pending` by default, a status, or `all`), `limit` (1 to 200, default 50) | `{"enabled", "missing", "requests"}`: CI access requests across Projects, with Project and Platform names (see [Approve CI access requests](ci-access-approval)) |
+| `GET` | `/api/admin/ci-access/<id>` | | One CI access request |
+| `POST` | `/api/admin/ci-access/<id>/approve`, `/reject`, `/revoke` | `reason` | The request; approval creates its service principal, trust policy and grant in one transaction. `409 ci_access_disabled`, `409 request_state` |
+| `GET` | `/api/admin/limits` | | `{"limit_names", "max_values", "admission_policy", "platforms", "ceilings", "deployment", "projects"}`: every Platform's ceilings and the Projects that set limits of their own (see [Project usage limits and Platform ceilings](admission-limits#project-usage-limits-and-platform-ceilings)) |
+| `POST` | `/api/admin/platforms/<platform>/ceilings` | `limit`, `value` (`null` clears), `expected_version` (`0` when none was set), `reason` | `{"changed": bool, ...}` the ceilings view; `409 version_conflict` with `current_version` |
+| `GET` | `/api/admin/projects/<id>/limits` | | A Project's limits, as its members see them on *Usage limits* (`role` is `null`) |
+| `POST` | `/api/admin/projects/<id>/limits` | `platform` (slug, ID or `null` for every Platform), `limit`, `value` (`null` clears), `expected_version`, `reason` | `{"changed": bool, ...}`; an override, still within the Platform's ceiling (`409 above_platform_ceiling`). The value it sets is locked (`"locked": true`): the Project's Owners and Admins get `409 locked_by_platform_override` until a platform administrator clears it here |
 
 A test message has `id`, `request_id`, `requested_by` (`id`, `name`),
 `recipient_hint` (masked, such as `a•••@example.org`), `status` (`pending`,
@@ -170,8 +179,10 @@ approval, HPC identity or service principal authority. Each change is recorded i
 `actor_user_id` the caller, `target_user_id`, `reason`, `occurred_at` and
 `database_role`, and no `actor_operator`) and in the security audit log
 (`admin.platform_role.grant` or `.revoke`, `note` the reason) in the same
-transaction. Refusals are recorded in the security audit log under the same event
-names with outcome `denied`.
+transaction. Authorization refusals (`browser_only`, `platform_admin_required`,
+`self_role_change`) are recorded in the security audit log under the same event
+names with outcome `denied`. A `400` (reason), `404 user_not_found`, `409` for a
+disabled User or `409 last_platform_admin` changes nothing and is not recorded.
 
 `GET /api/admin/users/<user-id>/role-events` returns those platform audit entries
 for one User, newest first, whoever made them: each has `id`, `occurred_at`,
@@ -237,8 +248,10 @@ it. Restoring or physically erasing a User is not supported.
 
 The security audit log records `user.deleted`, with the caller as actor and the
 reason as `note`. Each ended role is recorded as `platform_role_revoked` in
-`platform_audit_events`. Refusals are recorded as `admin.user.delete` with outcome
-`denied`.
+`platform_audit_events`. Authorization refusals (`browser_only`,
+`platform_admin_required`, `self_deletion`) are recorded as `admin.user.delete` with
+outcome `denied`. A `400` (reason), `404 user_not_found`, `409 deletion_blocked` or
+`409 last_platform_admin` changes nothing and is not recorded.
 
 `GET /api/admin/users/<user-id>/deletion-impact` is the read the confirmation
 shows. It returns:

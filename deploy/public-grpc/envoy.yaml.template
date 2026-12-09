@@ -10,7 +10,8 @@
 #
 # Admission at the gateway, before the Controller sees anything:
 #   - only connections from the edge proxy (RBAC on the TCP peer, before PROXY
-#     protocol is trusted), so no other container can claim a client address;
+#     protocol is trusted, always one host prefix), so no other container can
+#     claim a client address;
 #   - only the configured SNI name, TLS 1.2+, ALPN h2;
 #   - a cap on connections, a new-connection rate, a request rate, 16 concurrent
 #     streams per connection, 16 KiB of headers, 10 s to send them;
@@ -72,18 +73,25 @@ static_resources:
                       resource_api_version: V3
           filters:
             # Origin protection for the gateway itself: only the edge proxy may
-            # connect. `direct_remote_ip` is the TCP peer, not the PROXY header.
-            - name: envoy.filters.network.rbac
-              typed_config:
-                "@type": type.googleapis.com/envoy.extensions.filters.network.rbac.v3.RBAC
-                stat_prefix: edge_only
-                rules:
-                  action: ALLOW
-                  policies:
-                    edge_proxy:
-                      permissions: [{ any: true }]
-                      principals:
-                        - direct_remote_ip: { address_prefix: "@EDGE_ADDRESS@", prefix_len: @EDGE_PREFIX@ }
+            # connect. The RBAC filter (`direct_remote_ip`, the TCP peer, not the
+            # PROXY header) is the one resource of the file below, which the
+            # entrypoint writes with the edge proxy's host prefix before Envoy
+            # starts. When the gateway follows the edge proxy by name, it rewrites
+            # the file when that name moves to another address; Envoy applies the
+            # new peer to new connections without touching the listener or the
+            # connections already open, and keeps the last good filter if a file
+            # is ever refused. When the name becomes ambiguous the file admits no
+            # peer at all. Without the file the filter has no configuration and
+            # every connection is closed. The file is alone in the watched
+            # directory, so nothing else makes Envoy reload it.
+            - name: edge_rbac
+              config_discovery:
+                config_source:
+                  path_config_source:
+                    path: @RBAC_PATH@
+                    watched_directory: { path: @RBAC_DIR@ }
+                  resource_api_version: V3
+                type_urls: ["type.googleapis.com/envoy.extensions.filters.network.rbac.v3.RBAC"]
             - name: envoy.filters.network.connection_limit
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.connection_limit.v3.ConnectionLimit
@@ -142,6 +150,21 @@ static_resources:
                         - match: { prefix: "/" }
                           direct_response: { status: 404 }
                 http_filters:
+                  # The edge gate, evaluated on every request (the network RBAC
+                  # above decides once per connection). It passes everything until
+                  # the edge name becomes ambiguous; then it refuses every request,
+                  # so connections admitted earlier, perhaps from a claimant that
+                  # held the name alone, carry no new call (review of #182). An
+                  # ordinary move of the edge proxy never touches it. Loaded from
+                  # edge-gate.yaml, alone in its watched directory.
+                  - name: edge_gate
+                    config_discovery:
+                      config_source:
+                        path_config_source:
+                          path: @GATE_PATH@
+                          watched_directory: { path: @GATE_DIR@ }
+                        resource_api_version: V3
+                      type_urls: ["type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC"]
                   # Overall request rate across all clients, answered as gRPC
                   # RESOURCE_EXHAUSTED. Per-address and per-User limits are the
                   # Controller's (NEST_GRPC_RATE_LIMIT_*).
