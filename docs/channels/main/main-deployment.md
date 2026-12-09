@@ -36,7 +36,7 @@ uv run nest projects current
 | Setting | Why |
 | --- | --- |
 | `NEST_AUTH_URL` | Sign in at Main's own origin. `nest login`, `nest auth status`, `nest logout` and `.remote()` then use Main's session |
-| `NEST_CONTROLLER_ADDRESS` | Send calls to Main's public gateway instead of the local default |
+| `NEST_CONTROLLER_ADDRESS` | Send calls to Main's public gateway. Without it, an SDK from `main` uses the hosted default, which is Release, and refuses Main's `NEST_AUTH_URL` |
 | `NEST_CONTROLLER_TLS=true` | Required for a non-loopback address; the SDK never falls back to plaintext |
 | No `NEST_PROFILE` | `NEST_PROFILE=hosted` selects the Release deployment and refuses Main's settings |
 

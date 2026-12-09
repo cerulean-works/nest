@@ -10,7 +10,7 @@ name: Docs
 #
 # Three published channels:
 #   push to main     -> /nest/main/     (the Main deployment; doc-builder default)
-#   push to release  -> /nest/release/  (moving; what the Release deployment runs)
+#   push to release  -> /nest/release/  (moving; the head Release deploys on a manual Deploy)
 #   push of a v* tag -> /nest/<tag>/    (immutable record; doc-builder default)
 # doc-builder defaults an empty `version` to the tag on tag pushes and to `main` for
 # everything else, so a release push must pass `version: release` explicitly to

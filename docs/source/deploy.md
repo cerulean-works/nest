@@ -76,7 +76,9 @@ nest/
 │   └── src/
 │       └── nest/
 ├── environments/
-└── jobs/
+├── jobs/
+├── home/
+└── cache/
 ```
 
 Directory purposes:
@@ -85,6 +87,8 @@ Directory purposes:
 - `project/`: The deployed Nest runtime and Slurm scripts.
 - `environments/`: Cached Python environments for user projects.
 - `jobs/`: Execution inputs, outputs, and temporary files.
+- `home/` and `cache/`: The containers' home directory and this deployment's uv and
+  XDG caches. The Slurm scripts create them.
 
 The Nest runtime, Slurm scripts, and Apptainer image must be deployed by the host before starting remote executions.
 
@@ -94,6 +98,36 @@ The Nest runtime, Slurm scripts, and Apptainer image must be deployed by the hos
 [Build and roll out the HPC runtime image](runtime-image).
 
 The Controller passes the configured working directory to Slurm jobs. Inside Apptainer, this directory is mounted at `/workspace`.
+
+### Container isolation
+
+Nest's containers do not see the host home directory of the account that submits
+the jobs. Every `apptainer exec` in the Slurm scripts passes `--home` with the
+deployment's `home/` directory, and sets `UV_CACHE_DIR` to `/workspace/cache/uv` and
+`XDG_CACHE_HOME` to `/workspace/cache`. Code in a worker can therefore reach only
+its own deployment's work directory, plus whatever the site's Apptainer
+configuration binds by default.
+
+- Each deployment keeps its own uv cache under its work directory. The first jobs
+  after this change, and after a new work directory is set up, start with a cold
+  cache and take longer.
+- Python environments built before this change may use a uv-managed Python from
+  the host home directory, which containers no longer see. On the first call that
+  uses each such environment, the Controller submits an environment build job. That
+  job keeps the environment if its Python still runs in the container, and rebuilds
+  it otherwise. No manual cleanup is needed.
+- **Roll out in this order:** update each Platform's Nest checkout (its
+  `project/scripts`) first, then the Controller. The older Controller accepts
+  runtimes from the new scripts. A Controller updated first rejects every runtime
+  that an older checkout builds, and every call that uses a Python environment
+  fails with `Environment build completed but cache is not ready`. If that
+  happens, update the checkout; no runtime needs to be removed.
+- Give each deployment, and each Platform of a deployment, its own
+  `NEST_SLURM_WORKDIR` (or `NEST_PLATFORM_<ID>_WORKDIR`). Never place one inside
+  another deployment's work directory: its containers would see that deployment's
+  files.
+- The scripts rely on the site allowing `--home` with a custom directory
+  (`user bind control = yes` in `apptainer.conf`, the default).
 
 Changing `NEST_SLURM_WORKDIR` does not automatically migrate existing files or deploy the runtime to the new location.
 

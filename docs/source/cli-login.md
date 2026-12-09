@@ -47,7 +47,7 @@ Waiting for approval...
 ```
 
 `.remote()` is different: it applies the hosted sign-in on its own only for the
-hosted gateway (`NEST_PROFILE=hosted`), which is the path of the
+hosted gateway (the default from `v0.1.0a5`, or `NEST_PROFILE=hosted`), which is the path of the
 [Quickstart](quickstart). Users who reach the hosted Controller over its private
 Tailnet set `NEST_AUTH_URL=https://nest.cerulean.works` so their calls carry the
 session (see [Private Tailnet path](hosted-connection#private-tailnet-path)). With
