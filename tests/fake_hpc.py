@@ -72,7 +72,7 @@ def build_worker_bundle(directory: Path, *, marker: str | None = None) -> Path:
     """
     Builds a worker bundle from this checkout for the fake cluster.
 
-    Its `site/` holds a copy of `src/nest`; the fake runtime image's interpreter (the
+    Its `site/` holds a copy of the installed `nest` package; the fake runtime image's interpreter (the
     test interpreter) supplies the dependencies. `marker` adds a file, which gives the
     bundle another ID, as a new Nest version would.
 
@@ -81,13 +81,15 @@ def build_worker_bundle(directory: Path, *, marker: str | None = None) -> Path:
     """
     import platform
 
+    import nest
     from nest.worker_bundle import SCRIPTS, seal
 
     (directory / "scripts").mkdir(parents=True)
     for name in SCRIPTS:
         shutil.copy2(REPOSITORY / "scripts" / name, directory / "scripts" / name)
+    # The installed package: `src/nest` in a checkout, site-packages in the image.
     shutil.copytree(
-        REPOSITORY / "src" / "nest",
+        Path(nest.__file__).parent,
         directory / "site" / "nest",
         ignore=shutil.ignore_patterns("__pycache__"),
     )
@@ -743,7 +745,8 @@ class FakeHpc:
             "FAKE_HPC_RDMA_LIBS": str(self.rdma_libs),
         }
         if self.legacy:
-            del settings["NEST_WORKER_BUNDLE"]
+            # Empty, not absent: the Controller image sets its own bundle.
+            settings["NEST_WORKER_BUNDLE"] = ""
         return settings
 
     def fabric(
