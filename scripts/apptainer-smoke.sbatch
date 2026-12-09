@@ -19,10 +19,32 @@ if [[ "$BASE" != /* ]]; then
     exit 1
 fi
 
+if [[ ! -d "$BASE" ]]; then
+    echo "Nest work directory does not exist: $BASE"
+    exit 1
+fi
+
 if [[ ! -r "$IMAGE" ]]; then
     echo "Image not found: $IMAGE"
     exit 1
 fi
+
+# Every probe runs through container_exec, as Nest's jobs do: a clean environment,
+# the work directory at /workspace, and none of the host home directory. HOME, the
+# uv cache and the XDG cache are this deployment's own, under its work directory.
+# Apptainer does not let --env set HOME, so --home names it; --pwd starts the
+# container in /workspace.
+mkdir -p "$BASE/home" "$BASE/cache/uv"
+container_exec() {
+    apptainer exec \
+        --cleanenv \
+        --home "$BASE/home" \
+        --pwd /workspace \
+        --env "UV_CACHE_DIR=/workspace/cache/uv" \
+        --env "XDG_CACHE_HOME=/workspace/cache" \
+        --bind "$BASE:/workspace" \
+        "$@"
+}
 
 echo "=== Image ==="
 echo "Path: $IMAGE"
@@ -33,12 +55,12 @@ hostname
 python3 --version
 
 echo "=== Apptainer ==="
-apptainer exec --cleanenv "$IMAGE" python --version
-apptainer exec --cleanenv "$IMAGE" uv --version
+container_exec "$IMAGE" python --version
+container_exec "$IMAGE" uv --version
 # Git, the CA bundle and the SSH client are required for uv Git dependencies.
-apptainer exec --cleanenv "$IMAGE" git --version
-apptainer exec --cleanenv "$IMAGE" ssh -V
-apptainer exec --cleanenv "$IMAGE" test -s /etc/ssl/certs/ca-certificates.crt
+container_exec "$IMAGE" git --version
+container_exec "$IMAGE" ssh -V
+container_exec "$IMAGE" test -s /etc/ssl/certs/ca-certificates.crt
 
 # Triton builds a small CPython extension with the image's C compiler at run time
 # (torch.compile, FlashAttention kernels); build and import one the same way.
@@ -54,11 +76,11 @@ suffix=$(python -c "import sysconfig; print(sysconfig.get_config_var(\"EXT_SUFFI
 cc -O1 -shared -fPIC -I"$include" "$dir/m.c" -o "$dir/nest_cc_check$suffix"
 cd "$dir" && python -c "import nest_cc_check" && echo "C compiler: builds and loads a CPython extension"
 '
-apptainer exec --cleanenv "$IMAGE" cc --version
-apptainer exec --cleanenv "$IMAGE" sh -c "$cc_check"
+container_exec "$IMAGE" cc --version
+container_exec "$IMAGE" sh -c "$cc_check"
 
 echo "=== Container Python ==="
-apptainer exec --cleanenv "$IMAGE" \
+container_exec "$IMAGE" \
     python -c 'import sys; print(sys.executable)'
 
 echo "=== Done ==="
