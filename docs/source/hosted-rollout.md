@@ -9,25 +9,28 @@ the design, see [Public gRPC transport](public-grpc-transport).
 > [!IMPORTANT]
 > **Nothing on this page turns anything on by itself.** Keep these limits in mind:
 >
-> - **The hosted profile is opt-in.** `nest.config.HOSTED_PROFILE_DEFAULT` is
->   `False`. Clients use the public endpoint only when they set
->   `NEST_PROFILE=hosted`.
+> - **The hosted profile is the default from `v0.1.0a5`.** The maintainer approved
+>   H09 for the trusted Early Access cohort in
+>   [#90](https://github.com/cerulean-works/nest/issues/90#issuecomment-7548063534), accepting that the staging evidence below is incomplete, and
+>   #221 sets `nest.config.HOSTED_PROFILE_DEFAULT = True` for `v0.1.0a5`. Earlier
+>   SDKs, including the pinned Early Access commit, use the public endpoint only
+>   with `NEST_PROFILE=hosted`. The SDK switch deploys nothing: the `v0.1.0a5`
+>   operator gates still apply before the tag and before any Release Deploy.
 > - **Trusted Early Access pilot only.** The Release deployment's gateway already
->   answers on `grpc.nest.cerulean.works:443` for an approved, trusted cohort that
->   opts in with `NEST_PROFILE=hosted` (see [Hosted Early Access pilot](early-access)).
+>   answers on `grpc.nest.cerulean.works:443` for an approved, trusted cohort (see
+>   [Hosted Early Access pilot](early-access)).
 >   The cohort is operator policy, enforced through Project membership, Provider
 >   approval and Platform grants, not by a per-user allowlist.
 > - **Not for untrusted users or untrusted code.** Execution is trusted Python run
 >   as one HPC account (see [Security](security)). Broad or long-running public use,
 >   and a Cloudflare-proxied edge, also need cancellation after `sbatch` to be
 >   validated on a live cluster first.
-> - **Default activation and wider access wait for approval.** Making the hosted
->   profile the SDK's default, admitting anyone beyond the approved cohort, and any
->   further change to public DNS, routes or firewall happen only after every step
->   below has passed on the live deployment and the operator has approved the
->   security and workload policy in writing, recorded where the rollout is tracked.
->   The switch is a separate, small pull request,
->   reviewed and merged by a person. It never weakens TLS or session binding. CI
+> - **Wider access waits for approval.** Admitting anyone beyond the approved
+>   cohort, and any further change to public DNS, routes or firewall, happen only
+>   after every step below has passed on the live deployment and the operator has
+>   approved the security and workload policy in writing, recorded where the
+>   rollout is tracked. The default switch was a separate, small pull request,
+>   reviewed and merged by a person; it never weakens TLS or session binding. CI
 >   results do not replace the live runs.
 > - **Rollback is always available.** Deleting the Traefik route stops public
 >   traffic at once and leaves the Tailnet path untouched
@@ -43,7 +46,7 @@ the design, see [Public gRPC transport](public-grpc-transport).
 | --- | --- |
 | C1. Hosted opt-in without Tailscale from an external client, with verified TLS and no plaintext or insecure fallback | On the production name with `NEST_PROFILE=hosted`: verified TLS against public roots and a signed-in remote result, from a historical operator report, not independently observed. A check from an independent client proven to be off the Tailnet, and the approved-partner [clean-client check](early-access#clean-client-check-for-an-approved-partner): **PENDING** |
 | D2. Approved cohort, HPC workload policy and public ingress | Operator approval: **PENDING** |
-| D3. `HOSTED_PROFILE_DEFAULT=True` (default activation) and access beyond the approved cohort | Not done, on purpose. **BLOCKED** until every step below has passed on the live deployment and the approval above is given |
+| D3. `HOSTED_PROFILE_DEFAULT=True` (default activation) and access beyond the approved cohort | Default activation for the trusted cohort: **APPROVED** by the maintainer in [#90](https://github.com/cerulean-works/nest/issues/90#issuecomment-7548063534) with the staging evidence accepted as incomplete; the switch is #221, for `v0.1.0a5`; it reaches users with an SDK that contains it (`@main` builds once it merges, the `v0.1.0a5` release once published), not the pinned Early Access commit. Access beyond the approved cohort, and broad or untrusted use: **BLOCKED** until every step below has passed on the live deployment and the approval above is given |
 
 Not yet validated on a live deployment: the deployment preflight (R1), the edge
 route and certificate renewal (R2, R3), the check from a cloud network (R4), the
@@ -444,7 +447,9 @@ the live deployment; the repository's CI tests use synthetic series only.
    Release's route file, `nest-grpc-release.yml`, never `nest-grpc.yml`.
 3. Open the pull request that sets `HOSTED_PROFILE_DEFAULT = True`, with the
    recorded live results and the approval linked. A person reviews and merges it.
-4. To undo it, revert that pull request (clients go back to the local default, and
+   For `v0.1.0a5` this is #221, under the approval in #90.
+4. To undo it, revert that pull request in a new SDK release (clients of that
+   release go back to the local default, already installed SDKs keep theirs, and
    the Tailnet path is untouched), then follow [Roll back](#roll-back) if public
    traffic must stop too.
 
@@ -466,7 +471,9 @@ Fastest first. The Tailnet path stays in place throughout.
    [Roll back one environment](multi-environment#roll-back-one-environment); removing
    the gateway is in [Roll back](public-grpc-gateway#roll-back).
 2. **Hosted default:** revert the pull request that set
-   `HOSTED_PROFILE_DEFAULT = True`.
+   `HOSTED_PROFILE_DEFAULT = True` (#221). Only SDKs released after the revert go
+   back to the local default; stopping public traffic (step 1) is what reaches
+   every installed SDK.
 3. **Edge proxy:** if a deployment follows the edge proxy by name, set
    `NEST_GRPC_EDGE_PROXY` to Traefik's current address as a /32 again and recreate
    the gateway (see [Roll out to Main and Release](public-grpc-gateway#roll-out-to-main-and-release)).

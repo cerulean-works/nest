@@ -161,9 +161,17 @@ schema history survive both.
 ## Develop the Console
 
 The Management Console is a SvelteKit app in `console/`, whose static build is
-committed under `src/nest/auth/console_assets/app/`. Run `pnpm dev` in `console/`
+committed under `src/nest/auth/console_assets/app/`. It builds with Node.js 24 and
+the pnpm that `corepack enable` provides. Run `pnpm dev` in `console/`
 for the pages alone, and `pnpm build` before committing a change, since CI fails on
 a stale build. See [Manage Projects in the browser](console#develop-the-console).
+
+The listener's own pages (CLI sign-in approval, sign-in results and errors, and
+invitations) are rendered by the server in `src/nest/auth/web.py` and link the
+Console's built stylesheet. Their classes are styled in
+`console/src/lib/listener.css`, from the Console's tokens, so rebuild the Console
+after changing either file. `tests/test_listener_pages.py` fails if a template
+uses a class the stylesheet lacks.
 
 ## Regenerate Protobuf Code
 
@@ -237,7 +245,7 @@ Every push publishes publicly, to one of three channels:
 | Trigger | Published at | Matches |
 | --- | --- | --- |
 | Push to `main` | [docs.cerulean.works/nest/main/guide/](https://docs.cerulean.works/nest/main/guide/) | The Main (staging) deployment. Moves with every merge. Once `NEST_DOCS_MAIN_CHANNEL` is `true`, its Quickstart has Main's settings and it has a Main-only connection page, rendered at build time (see [Turn on the Main docs channel](releasing#turn-on-the-main-docs-channel)) |
-| Push to `release` | [docs.cerulean.works/nest/release/guide/](https://docs.cerulean.works/nest/release/guide/) | The `release` branch, which the Release deployment runs. Moves with every push to `release` |
+| Push to `release` | [docs.cerulean.works/nest/release/guide/](https://docs.cerulean.works/nest/release/guide/) | The `release` branch head, which the Release deployment deploys when the operator presses Deploy in Dokploy; a push does not deploy by itself (see [Release branch docs](releasing#release-branch-docs)). Moves with every push to `release` |
 | Push of a `v*` tag | `docs.cerulean.works/nest/<tag>/guide/` | The tagged commit. Not moved by later pushes; see below for how it can still be republished |
 
 The workflow passes `version: release` to both the build and the publish job for

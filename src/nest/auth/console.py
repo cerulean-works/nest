@@ -13,7 +13,6 @@ answered by the server.
 | --- | --- |
 | `GET /console` | The Console page |
 | `GET /console/_app/...` | Its script, stylesheet and fonts (hashed, cached for good) |
-| `GET /console/console.css` | The listener pages' stylesheet |
 | `GET /console/cerulean-mark.png` | The mark (Cerulean's, until Nest has its own) |
 | `GET /api/connect` | Connection profiles and the caller's Project eligibility (G02c) |
 
@@ -22,7 +21,8 @@ JSON routes (`'self'`) plus, by their hashes, the page's two inline scripts (the
 before the first paint, and SvelteKit's start) and the one fixed `style` attribute in its
 templates (SvelteKit's route announcer), so no other inline script or style, no framing and
 no cross-origin request; the other routes keep their own stricter policy. The sign-in, CLI
-approval and invitation pages keep their own stylesheet, `console.css`, and the Nest mark.
+approval and invitation pages link the Console's own stylesheet ([`CONSOLE_STYLESHEET`]),
+under [`PAGE_CSP`], which runs no script.
 
 The *Connect to Project* commands are built here, on the server, from the
 operator's [`config.ConsoleConnectConfig`] and this listener's own origin, every
@@ -65,6 +65,7 @@ __all__ = [
     "CONSOLE_CSP",
     "CONSOLE_HEADERS",
     "CONSOLE_INDEX_PATHS",
+    "CONSOLE_STYLESHEET",
     "INSTALL_COMMAND",
     "PAGE_CSP",
     "ConsoleAsset",
@@ -80,11 +81,10 @@ CONSOLE_INDEX_PATHS = (CONSOLE_PATH, CONSOLE_PATH + "/")
 """Paths that serve the Console page."""
 
 CONSOLE_ASSETS = {
-    "console.css": "text/css; charset=utf-8",
     "cerulean-mark.png": "image/png",
 }
-"""The listener pages' static files under `CONSOLE_PATH/` (their stylesheet and the mark), with
-their content types."""
+"""The static files under `CONSOLE_PATH/` outside the built app (the mark, which the listener's
+pages and the Console's icon use), with their content types."""
 
 _PACKAGE = files(__package__).joinpath("console_assets")
 _APP = _PACKAGE.joinpath("app")
@@ -122,6 +122,19 @@ def _source(text: str) -> str:
     return f"'sha256-{base64.b64encode(hashlib.sha256(text.encode()).digest()).decode()}'"
 
 
+def _stylesheet(index: str) -> str:
+    links = re.findall(r'<link href="([^"]+)" rel="stylesheet">', index)
+    if len(links) != 1 or not re.fullmatch(
+        r"/console/_app/immutable/assets/[\w.-]+\.css", links[0]
+    ):
+        raise RuntimeError(f"the built Console must link one hashed stylesheet, not {links}")
+    return links[0]
+
+
+CONSOLE_STYLESHEET = _stylesheet(_INDEX)
+"""The Console's one stylesheet, by its hashed path: the listener's own pages link it too, so they
+take the Console's tokens and components from the same build."""
+
 _SCRIPTS = re.findall(r"<script>(.*?)</script>", _INDEX, flags=re.DOTALL)
 """The page's inline scripts: the theme, applied before the first paint, and SvelteKit's start."""
 
@@ -148,12 +161,12 @@ CONSOLE_CSP = (
 the page's own inline scripts and fixed style attributes by their hashes."""
 
 PAGE_CSP = (
-    "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; "
+    "default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self'; base-uri 'none'; "
     "form-action 'self'; frame-ancestors 'none'"
 )
 """The Content Security Policy of the listener's own HTML pages (sign-in results, CLI
-approval, invitations): their stylesheet and the mark, and no script at all
-(the invitation page adds the hash of its one script)."""
+approval, invitations): the Console's stylesheet, its self-hosted fonts and the mark, and no
+script at all (the invitation page adds the hash of its one script)."""
 
 
 def install_command(ref: str = "main") -> str:
@@ -242,9 +255,12 @@ def connection_profiles(
     [`config.load_controller_config`]) and the same as shell lines in `exports`.
     The hosted profile appears only with `NEST_CONSOLE_HOSTED_PROFILE=pilot` on the
     canonical hosted sign-in origin ([`config.HOSTED_AUTH_URL`]). While it is a
-    pilot it is offered only to a caller the operator approved (`pilot_approved`);
-    once [`config.HOSTED_PROFILE_DEFAULT`] (H09) makes it the SDK's `default`, it
-    needs no setting at all and is shown to every signed-in caller.
+    pilot it is offered only to a caller the operator approved (`pilot_approved`).
+    With [`config.HOSTED_PROFILE_DEFAULT`] on (since v0.1.0a5, H09) it is the SDK's
+    `default` and needs no setting at all, but it is still offered only to an
+    approved caller: the H09 approval covers the trusted pilot cohort only. Others
+    are answered exactly as with the default off. Visibility only: the Controller
+    authorizes every call.
 
     Args:
         connect ([`config.ConsoleConnectConfig`]): The operator's settings.
@@ -305,7 +321,7 @@ def connection_profiles(
     if connect.hosted_profile == "pilot" and origin == HOSTED_AUTH_URL:
         # Read at call time: H09 activation is the one reviewed change of this flag.
         default = _config.HOSTED_PROFILE_DEFAULT
-        if not (default or pilot_approved):
+        if not pilot_approved:  # the trusted pilot cohort only, default or not (H09)
             return profiles
         settings = [] if default else [("NEST_PROFILE", "hosted")]
         profiles.append(
@@ -318,7 +334,7 @@ def connection_profiles(
                     "Connect through the Cerulean-hosted public gateway over verified TLS, "
                     "without a private network. "
                     + (
-                        "It is the SDK's default."
+                        "It is the SDK's default: no setting is needed."
                         if default
                         else "It is a pilot your operator approved you for."
                     )
@@ -366,8 +382,8 @@ def missing_profile(
             ["NEST_CONSOLE_CONTROLLER_TLS", "true"],
         ]
     else:
-        # Release included: its hosted pilot stays off until H09, so only a private
-        # address the operator chooses can be suggested.
+        # Release included: its hosted profile is offered only once the operator sets
+        # NEST_CONSOLE_HOSTED_PROFILE, so only a private address can be suggested.
         settings = [
             ["NEST_CONSOLE_CONTROLLER_ADDRESS", None],
             ["NEST_CONSOLE_CONTROLLER_TLS", None],

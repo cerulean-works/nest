@@ -35,6 +35,23 @@ fi
 IMAGE="$BASE/images/uv-python314.sif"
 ENV_DIR="$BASE/environments/$ENV_ID"
 
+# Every container runs through container_exec: a clean environment, the work directory
+# at /workspace, and none of the host home directory. HOME, the uv cache and the XDG
+# cache are this deployment's own, under its work directory. Apptainer does not let
+# --env set HOME, so --home names it; the job's host working directory is not in the
+# container, so --pwd starts it in /workspace.
+mkdir -p "$BASE/home" "$BASE/cache/uv"
+container_exec() {
+    apptainer exec \
+        --cleanenv \
+        --home "$BASE/home" \
+        --pwd /workspace \
+        --env "UV_CACHE_DIR=/workspace/cache/uv" \
+        --env "XDG_CACHE_HOME=/workspace/cache" \
+        --bind "$BASE:/workspace" \
+        "$@"
+}
+
 # Masks credentials that uv, Git or SSH may echo back from a URL, such as
 # https://user:token@host/... or a GitHub token, before they reach the job log.
 redact() {
@@ -59,6 +76,9 @@ RUNTIME_ID=$(
 
 RUNTIME_DIR="$ENV_DIR/runtimes/$RUNTIME_ID"
 READY="$RUNTIME_DIR/.ready"
+# The content of .ready says the runtime was built with the deployment's own home
+# (container_exec). The Controller rebuilds a runtime whose .ready lacks it.
+READY_MARK="nest-runtime-home: workdir"
 
 mkdir -p "$RUNTIME_DIR"
 
@@ -66,7 +86,22 @@ mkdir -p "$RUNTIME_DIR"
 exec 9>"$RUNTIME_DIR/.build.lock"
 flock -x 9
 
-if [[ -f "$READY" && -d "$RUNTIME_DIR/.venv/lib" ]]; then
+# A runtime built before container_exec, while containers still saw the host home,
+# may link a uv-managed Python there, which containers no longer see. Keep it only if
+# its Python still runs; otherwise rebuild it.
+runtime_usable() {
+    grep -qxF "$READY_MARK" "$READY" && return
+    if container_exec "$IMAGE" \
+        "/workspace/environments/$ENV_ID/runtimes/$RUNTIME_ID/.venv/bin/python" -c "" \
+        >/dev/null 2>&1; then
+        printf '%s\n' "$READY_MARK" > "$READY"
+        return
+    fi
+    echo "Runtime Python does not run without the host home directory; rebuilding"
+    return 1
+}
+
+if [[ -f "$READY" && -d "$RUNTIME_DIR/.venv/lib" ]] && runtime_usable; then
     echo "Environment cache hit"
 else
     echo "Environment cache miss"
@@ -74,7 +109,7 @@ else
     rm -f "$READY"
     rm -rf "$RUNTIME_DIR/.venv"
 
-    if uses_git && ! apptainer exec --cleanenv "$IMAGE" git --version >/dev/null 2>&1; then
+    if uses_git && ! container_exec "$IMAGE" git --version >/dev/null 2>&1; then
         echo "error: uv.lock pins Git dependencies, but $IMAGE has no git executable." >&2
         echo "hint: rebuild the image from the Dockerfile's hpc-runtime target; see the" >&2
         echo "hint: Nest documentation, 'Build and roll out the HPC runtime image'." >&2
@@ -86,23 +121,21 @@ else
     # (no ~/.netrc, ~/.gitconfig, ~/.git-credentials or uv credential store), Git
     # ignores user and system configuration and never prompts, and SSH reads no
     # ssh_config, offers no keys, agent or Kerberos ticket, and keeps strict
-    # host-key checking. TLS verification stays on. uv keeps its usual cache and
-    # Python installations under the real home directory.
+    # host-key checking. TLS verification stays on. uv keeps its cache and Python
+    # installations in the deployment's own directories (see container_exec).
     #
     # The venv uses the image's own Python, never one uv downloads or a managed
-    # Python another build left in that home directory: Nest unpickles each call
-    # with the Python minor version of the client that pickled it, and the image
-    # carries that version. A requires-python that excludes the image's Python
-    # fails here, not at the first call (the client refuses one that excludes its
-    # own Python before sending anything).
+    # Python an earlier build installed: Nest unpickles each call with the Python
+    # minor version of the client that pickled it, and the image carries that
+    # version. A requires-python that excludes the image's Python fails here, not
+    # at the first call (the client refuses one that excludes its own Python
+    # before sending anything).
     BUILD_HOME="$RUNTIME_DIR/.build-home"
     rm -rf "$BUILD_HOME"
     mkdir -m 700 "$BUILD_HOME"
 
     status=0
-    apptainer exec \
-        --cleanenv \
-        --bind "$BASE:/workspace" \
+    container_exec \
         "$IMAGE" \
         sh -c '
             set -eu
@@ -146,7 +179,7 @@ else
     fi
 
     # Only mark ready after successful installation
-    touch "$READY"
+    printf '%s\n' "$READY_MARK" > "$READY"
     echo "Environment ready"
 fi
 
@@ -154,9 +187,7 @@ fi
 flock -u 9
 
 # Verify environment
-apptainer exec \
-    --cleanenv \
-    --bind "$BASE:/workspace" \
+container_exec \
     "$IMAGE" \
     sh -c '
         PYTHON="/workspace/environments/$1/runtimes/$2/.venv/bin/python"

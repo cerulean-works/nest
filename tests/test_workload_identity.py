@@ -75,6 +75,7 @@ from nest.db import (
     JobStore,
     PlatformStore,
     ServicePrincipalError,
+    ServicePrincipalNotFoundError,
     ServicePrincipalStore,
     SessionStore,
     hash_token,
@@ -1579,6 +1580,128 @@ class CLITests(_Base):
     def test_changes_need_an_operator_and_reason(self):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             nest_db(["service-principal", "create", "nameless"])
+
+
+class LimitTests(_Base):
+    """An operator changes a principal's quotas in place (migration 0029, #223)."""
+
+    def setUp(self):
+        super().setUp()
+        self.small = self.store.create_principal("small-ci", max_active_sessions=1, **OPS)
+        self.store.add_trust_policy(
+            self.small.id,
+            audience=AUDIENCE,
+            repository=REPOSITORY,
+            repository_id=REPOSITORY_ID,
+            repository_owner_id=OWNER_ID,
+            refs=[REF],
+            workflows=[WORKFLOW],
+            **OPS,
+        )
+        self.store.grant(self.small.id, self.project, ["project.read"], **OPS)
+
+    def test_a_raised_session_limit_admits_overlapping_runs(self):
+        self.exchange(principal=self.small.id)
+        self.assertEqual(self.refused(principal=self.small.id), "session_quota")
+        changed = self.store.set_limits(
+            "small-ci", max_active_sessions=3, operator="ops", reason="overlapping CI runs"
+        )
+        self.assertEqual((changed.max_active_sessions, changed.max_exchanges_per_hour), (3, 60))
+        self.exchange(principal=self.small.id)
+        self.exchange(principal=self.small.id)
+        self.assertEqual(self.refused(principal=self.small.id), "session_quota")
+        [event] = self.events("service_principal.limits_changed")
+        self.assertEqual(event.actor_operator, "ops")
+        self.assertEqual(event.note, "overlapping CI runs")
+        self.assertEqual(event.resource_id, str(self.small.id))
+        self.assertEqual(
+            {k: event.details[k] for k in ("old_max_active_sessions", "max_active_sessions")},
+            {"old_max_active_sessions": 1, "max_active_sessions": 3},
+        )
+
+    def test_a_lowered_limit_ends_no_live_session_and_applies_to_the_next_exchange(self):
+        issued = [self.exchange() for _ in range(3)]
+        self.store.set_limits(self.principal.id, max_active_sessions=2, **OPS)
+        self.assertEqual(len(self.store.active_sessions(self.principal.id)), len(issued))
+        self.assertEqual(self.refused(), "session_quota")
+        self.store.set_limits(self.principal.id, max_exchanges_per_hour=3, **OPS)
+        self.store.set_limits(self.principal.id, max_active_sessions=10, **OPS)
+        self.assertEqual(self.refused(), "exchange_quota")
+
+    def test_an_unchanged_limit_records_nothing(self):
+        same = self.store.set_limits(self.small.id, max_active_sessions=1, **OPS)
+        self.assertEqual(same, self.small)
+        self.assertEqual(self.events("service_principal.limits_changed"), [])
+
+    def test_limits_keep_their_bounds(self):
+        changes: tuple[dict[str, Any], ...] = (
+            {},
+            {"max_active_sessions": 0},
+            {"max_active_sessions": 101},
+            {"max_exchanges_per_hour": 0},
+            {"max_exchanges_per_hour": 10_001},
+        )
+        for change in changes:
+            with self.subTest(change), self.assertRaises(ValueError):
+                self.store.set_limits(self.small.id, **change, **OPS)
+        self.assertEqual(self.store.get_principal(self.small.id), self.small)
+        with self.assertRaises(ServicePrincipalNotFoundError):
+            self.store.set_limits("no-such-ci", max_active_sessions=2, **OPS)
+
+    def test_a_revoked_principal_keeps_its_limits(self):
+        self.store.revoke_principal(self.small.id, **OPS)
+        with self.assertRaises(ServicePrincipalError):
+            self.store.set_limits(self.small.id, max_active_sessions=5, **OPS)
+        with self.assertRaises(psycopg.errors.IntegrityConstraintViolation):
+            self.operator_update("max_active_sessions", 5)
+
+    def test_the_schema_still_guards_everything_else(self):
+        with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+            self.sql(
+                "UPDATE service_principals SET max_active_sessions = 50 WHERE id = %s",
+                self.small.id,
+            )
+        for column, value in (("name", "renamed"), ("description", "changed")):
+            with (
+                self.subTest(column),
+                self.assertRaises(psycopg.errors.IntegrityConstraintViolation),
+            ):
+                self.operator_update(column, value)
+        self.assertEqual(self.store.get_principal(self.small.id), self.small)
+
+    def test_cli(self):
+        ops = ("--operator", "ops-cli", "--reason", "flock PR runs")
+        code, out, err = self.run_cli(
+            "service-principal", "set-limits", "small-ci", "--max-active-sessions", "8", *ops
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("max_active_sessions=8 max_exchanges_per_hour=60", out)
+        code, out, _ = self.run_cli("service-principal", "show", "small-ci")
+        self.assertIn("max_active_sessions=8", out)
+        code, _, err = self.run_cli(
+            "service-principal", "set-limits", "small-ci", "--max-active-sessions", "500", *ops
+        )
+        self.assertEqual(code, 2, err)
+        code, _, err = self.run_cli("service-principal", "set-limits", "small-ci", *ops)
+        self.assertEqual(code, 2, err)
+        self.store.revoke_principal(self.small.id, **OPS)
+        code, _, err = self.run_cli(
+            "service-principal", "set-limits", "small-ci", "--max-active-sessions", "9", *ops
+        )
+        self.assertEqual((code, "revoked" in err), (1, True))
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            nest_db(["service-principal", "set-limits", "small-ci", "--max-active-sessions", "9"])
+
+    run_cli = CLITests.run_cli
+
+    def operator_update(self, column: str, value: object) -> None:
+        """Changes a column of `small-ci` directly, as a named operator."""
+        with connect(self.url) as conn:
+            conn.execute("SELECT set_config('nest.audit_operator', 'x', false)")
+            conn.execute(
+                f"UPDATE service_principals SET {column} = %s WHERE id = %s",
+                (value, self.small.id),
+            )
 
 
 class ExchangeDatabaseFailureTests(_Base):

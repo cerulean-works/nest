@@ -4,8 +4,9 @@ This page is for operators. It deploys, validates and rolls back the public gRPC
 
 > [!WARNING]
 > This is a pilot gateway, not a production release. On the production name it is
-> offered only to the approved, trusted [Early Access](early-access) cohort, which
-> opts in explicitly with `NEST_PROFILE=hosted`. The cohort is operator policy,
+> offered only to the approved, trusted [Early Access](early-access) cohort. Its
+> SDKs reach it by default from `v0.1.0a5` (H09, #90), and earlier ones with
+> `NEST_PROFILE=hosted`. The cohort is operator policy,
 > enforced only through Project membership, Provider approval and Platform grants:
 > the gateway has no per-user allowlist, and the Console pilot mark
 > (`nest-db pilot`) controls visibility only. Switching the SDK's hosted default

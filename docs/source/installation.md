@@ -51,6 +51,8 @@ runs a new one. Then follow the [Quickstart](quickstart) from step 2.
 `.remote()` call. It predates [detached executions](detached-executions):
 `.submit()`, execution handles and SDK cancellation are not in it. The Release
 Controller supports them, but they have not been validated on the live deployment.
+It also predates the hosted default, so set `NEST_PROFILE=hosted` with it, as the
+[Quickstart](quickstart) does.
 
 ## Install with uv
 
@@ -58,10 +60,13 @@ These docs also describe the planned release `v0.1.0a5`, the first pre-release t
 includes sign-in. Until it is published, members of the hosted Early Access pilot
 install the [pinned commit](#install-for-the-hosted-early-access-pilot) instead.
 **First check** that `v0.1.0a5` is listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases): until it is
-published there, it is only *planned*, the tag does not exist and the command
-below fails; see [Releases and `@main`](#releases-and-main) for what to install
-until then. In a new or existing uv project:
+[Releases page](https://github.com/cerulean-works/nest/releases), and do not
+install it until it is: until then it is only *planned*, and the command below may
+fail with `failed to fetch branch or tag v0.1.0a5`. That error means the release
+is not published yet, not that your setup is wrong: install the
+[pinned commit](#install-for-the-hosted-early-access-pilot) if you are in the
+hosted pilot, or see [Releases and `@main`](#releases-and-main). Once it is listed,
+in a new or existing uv project:
 
 ```bash
 uv init --python 3.14 my-project   # only for a new project
@@ -92,6 +97,13 @@ Run Nest and its `nest` command through the project environment:
 uv run nest --help
 uv run python main.py
 ```
+
+From `v0.1.0a5` on, the hosted profile is the SDK's default: with no `NEST_*`
+setting, Nest connects to Cerulean-hosted Nest (`grpc.nest.cerulean.works:443`,
+sign-in at `https://nest.cerulean.works`) over verified TLS. For a private,
+self-hosted or local Controller, set `NEST_PROFILE=local` or name it with
+`NEST_CONTROLLER_ADDRESS`; see
+[Connect to Cerulean-hosted Nest](hosted-connection#other-controllers-keep-working).
 
 A tag never moves, so `uv lock --upgrade-package nest` keeps a tag pin on the same
 commit. To move to a later release, change `@v0.1.0a5` in `pyproject.toml`. The

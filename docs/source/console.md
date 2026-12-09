@@ -157,8 +157,8 @@ run in. Like the SDK's listing, the answer is advice; every call is authorized a
 | Profile | Shown when | Settings |
 | --- | --- | --- |
 | Private network, *Public gateway* or *Direct (TLS)* | `NEST_CONSOLE_CONTROLLER_ADDRESS` is set; always first. *Public gateway* when it is this deployment's own gateway over TLS, such as Main's `grpc.main.nest.cerulean.works:443` | `NEST_AUTH_URL` (this Nest's origin), `NEST_CONTROLLER_ADDRESS`, `NEST_CONTROLLER_TLS`, and `NEST_HOSTED_SESSION_ADDRESS` where the SDK requires it |
-| Hosted gateway, *Pilot* | `NEST_CONSOLE_HOSTED_PROFILE=pilot` on the hosted sign-in origin (`https://nest.cerulean.works`, Release) only | `NEST_PROFILE=hosted` |
-| Hosted gateway, default | Only if `HOSTED_PROFILE_DEFAULT` is switched on (it is off) | None |
+| Hosted gateway, default | `NEST_CONSOLE_HOSTED_PROFILE=pilot` on the hosted sign-in origin (`https://nest.cerulean.works`, Release) only, still only to approved Users, while `HOSTED_PROFILE_DEFAULT` is on (from `v0.1.0a5`). The page says no setting is needed | None |
+| Hosted gateway, *Pilot* | The same, while `HOSTED_PROFILE_DEFAULT` is off (a Controller before `v0.1.0a5`, or a rollback) | `NEST_PROFILE=hosted` |
 
 The private profile is listed first, but when the server offers the hosted gateway the
 page starts on it; the user can still choose the private network.
@@ -306,7 +306,7 @@ policy in the server's answer, never from the click alone.
 ```text
 browser ──HTTPS──▶ TLS reverse proxy ──HTTP──▶ Controller auth listener (NEST_AUTH_HTTP_BIND)
                                                 ├─ GET /console, /console/_app/* (the built app)
-                                                ├─ GET /console/console.css, cerulean-mark.png (listener pages)
+                                                ├─ GET /console/cerulean-mark.png (the mark)
                                                 ├─ /auth/google/login, callback, /auth/session*
                                                 └─ /api/projects, /api/invitations, /api/connect, /api/admin
 ```
@@ -359,10 +359,11 @@ browser ──HTTPS──▶ TLS reverse proxy ──HTTP──▶ Controller au
   same-origin`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and
   `Cache-Control: no-store`. Every other route keeps its own policy:
   `default-src 'none'; frame-ancestors 'none'` for the JSON API. The sign-in
-  result, CLI approval and invitation pages load the Console's stylesheet and mark
-  under `default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none';
-  form-action 'self'; frame-ancestors 'none'` (the invitation page adds the hash of
-  its one script); none of them runs a same-origin script.
+  result, CLI approval and invitation pages load the Console's own built
+  stylesheet, its self-hosted fonts and the mark under `default-src 'none';
+  style-src 'self'; font-src 'self'; img-src 'self'; base-uri 'none'; form-action
+  'self'; frame-ancestors 'none'` (the invitation page adds the hash of its one
+  script); none of them runs a same-origin script.
   `Referrer-Policy: same-origin` is needed because a same-origin `fetch` POST from
   a `no-referrer` page sends `Origin: null`, which the CSRF check refuses.
 - **No secrets in the browser.** The Console holds no client secret, database URL,
@@ -395,6 +396,10 @@ When adding a page, build it from these components, and never insert markup from
 data.
 
 ## Develop the Console
+
+The Console builds with Node.js 24, the version CI uses. pnpm comes from Node's
+corepack at the version `packageManager` names in `console/package.json`: run
+`corepack enable` once.
 
 ```bash
 cd console

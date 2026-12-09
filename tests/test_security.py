@@ -139,14 +139,20 @@ class SecureTransportConfigTests(unittest.TestCase):
     def test_client_project_and_auth_url(self):
         project = uuid.uuid4()
         config = load_client_config(
-            {"NEST_PROJECT_ID": str(project).upper(), "NEST_AUTH_URL": "https://nest.example.com/"}
+            {
+                "NEST_PROFILE": "local",
+                "NEST_PROJECT_ID": str(project).upper(),
+                "NEST_AUTH_URL": "https://nest.example.com/",
+            }
         )
         self.assertEqual(config.project_id, str(project))
         self.assertEqual(config.auth_url, "https://nest.example.com")
         with self.assertRaises(ConfigError):
             load_client_config({"NEST_PROJECT_ID": "nope"})
         with self.assertRaises(ConfigError):
-            load_client_config({"NEST_AUTH_URL": "http://nest.example.com"})
+            load_client_config(
+                {"NEST_PROFILE": "local", "NEST_AUTH_URL": "http://nest.example.com"}
+            )
 
 
 class RedactionTests(unittest.TestCase):

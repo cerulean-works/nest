@@ -91,9 +91,13 @@ from uuid import UUID
 from .._logging import get_logger
 from ..audit import audit_interface
 from ..authz import (
+    MAX_BATCH,
     AccessDeniedError,
     AdminService,
+    BatchOutcome,
+    BatchTooLargeError,
     ExecutionAccess,
+    InvitationRateLimitError,
     InvitationService,
     LastPlatformAdminError,
     Organization,
@@ -188,6 +192,7 @@ from .cli import (
 from .console import (
     CONSOLE_HEADERS,
     CONSOLE_INDEX_PATHS,
+    CONSOLE_STYLESHEET,
     IMMUTABLE,
     PAGE_CSP,
     connect_payload,
@@ -277,6 +282,10 @@ MAX_BODY_BYTES = 4096
 WORKLOAD_MAX_BODY_BYTES = 16384
 """Largest workload token exchange body accepted: a workload token plus its JSON."""
 
+BATCH_INVITE_MAX_BODY_BYTES = 32768
+"""Largest batch invitation body accepted: `MAX_BATCH` addresses of up to 320
+characters each, plus their JSON."""
+
 _SECURITY_HEADERS = {
     "Cache-Control": "no-store",
     # The callback URL holds the authorization code: never pass it on as a referrer.
@@ -295,22 +304,24 @@ _FORM_PAGE_HEADERS = {"Referrer-Policy": "same-origin", "Content-Security-Policy
 def _frame(title: str, body: str, *, root: str = "") -> str:
     """
     A `str.format` template of one of the listener's own pages: the Console's
-    stylesheet and mark around a card holding `title` (a `{title}` field or text
-    without braces) and `body`. No script and no inline style, for `PAGE_CSP`.
+    sign-in card, with its mark, around `title` (a `{title}` field or text without
+    braces) and `body`. It links the Console's own stylesheet, whose
+    `listener.css` styles these classes, and `scheme-auto` follows the operating
+    system's light or dark appearance. No script and no inline style, for `PAGE_CSP`.
     """
     return (
-        f'<!doctype html><html lang="en"{root}><head><meta charset="utf-8">'
+        f'<!doctype html><html lang="en" class="scheme-auto"{root}><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<meta name="color-scheme" content="light dark">'
         f"<title>{title} · Nest</title>"
-        f'<link rel="stylesheet" href="{CONSOLE_PATH}/console.css"></head>'
-        '<body class="page"><header class="page-bar">'
-        f'<a class="brand" href="{CONSOLE_PATH}">'
-        f'<img class="brand-mark" src="{CONSOLE_PATH}/cerulean-mark.png" alt="" width="28" height="28">'
-        '<span class="brand-name">Nest</span></a></header>'
-        '<main class="page-main"><div class="card page-card">'
-        f"<h1>{title}</h1>{body}</div>"
+        f'<link rel="icon" href="{CONSOLE_PATH}/cerulean-mark.png" type="image/png">'
+        f'<link rel="stylesheet" href="{CONSOLE_STYLESHEET}"></head>'
+        '<body class="listener-page"><main class="page-main"><div class="page-card">'
+        f'<a class="page-brand" href="{CONSOLE_PATH}" aria-label="Nest Console">'
+        f'<img src="{CONSOLE_PATH}/cerulean-mark.png" alt="" width="32" height="32"></a>'
+        f"<h1>{title}</h1>{body}"
         '<p class="page-foot">Nest never asks for your HPC password or one-time code.</p>'
-        "</main></body></html>"
+        "</div></main></body></html>"
     )
 
 
@@ -1657,7 +1668,11 @@ class _Handler(BaseHTTPRequestHandler):
             if content_type != "application/json":
                 self._json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "invalid_request"})
                 return
-            body = self._read_body()
+            # A full batch of long addresses is larger than the default body limit allows.
+            batch = path.startswith(PROJECTS_API_PATH + "/") and path.rstrip("/").endswith(
+                "/invitations/batch"
+            )
+            body = self._read_body(limit=BATCH_INVITE_MAX_BODY_BYTES if batch else MAX_BODY_BYTES)
             if body is None:
                 return
             try:
@@ -1691,6 +1706,17 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.NOT_FOUND, {"error": "user_not_found"})
         except NoAccountForEmailError:
             self._json(HTTPStatus.NOT_FOUND, {"error": "no_account_for_email"})
+        except InvitationRateLimitError as exc:
+            self._json(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                {"error": "rate_limited", "limit": exc.scope, "retry_after": exc.retry_after},
+                headers={"Retry-After": str(exc.retry_after)},
+            )
+        except BatchTooLargeError as exc:
+            self._json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "batch_too_large", "max_batch": MAX_BATCH, "count": exc.count},
+            )
         except DuplicateMemberError:
             self._json(HTTPStatus.CONFLICT, {"error": "already_member"})
         except AlreadyInvitedError as exc:
@@ -2074,16 +2100,35 @@ class _Handler(BaseHTTPRequestHandler):
     def _project_invitations_api(self, method: str, parts: list[str], who: Principal, body: dict):
         """`/api/projects/<id>/invitations` and `/invite-links`, for Owners and Admins."""
         pid = _parse_uuid(parts[0])
-        item = _parse_int_id(parts[2]) if len(parts) > 2 else None
-        if pid is None or (len(parts) > 2 and item is None):
+        # `invitations/batch` is a named route, not an ID.
+        named = len(parts) == 3 and parts[1] == "invitations" and parts[2] in _NAMED_INVITATIONS
+        item = _parse_int_id(parts[2]) if len(parts) > 2 and not named else None
+        if pid is None or (len(parts) > 2 and not named and item is None):
             self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
             return
-        shape = tuple("{n}" if i == 2 else part for i, part in enumerate(parts[1:], 1))
+        shape = tuple(
+            "{n}" if i == 2 and not named else part for i, part in enumerate(parts[1:], 1)
+        )
         if not self._route(method, _INVITATION_ROUTES.get(shape)):
             return
         service = self.app.invitations
         include_closed = self._query_value("include_closed") == "true"
-        if shape == ("invitations",) and method == "GET":
+        if shape == ("invitations", "batch"):
+            emails = body.get("emails")
+            if isinstance(emails, str):
+                emails = [emails]
+            if not isinstance(emails, list) or not all(isinstance(e, str) for e in emails):
+                raise TypeError("emails must be a list of strings")
+            outcomes = service.invite_many(
+                who,
+                pid,
+                emails,
+                _string(body, "role"),
+                ttl_seconds=_optional_number(body, "ttl_seconds"),
+                send_email=_optional_bool(body, "send_email", True),
+            )
+            self._json(HTTPStatus.OK, _batch_json(outcomes))
+        elif shape == ("invitations",) and method == "GET":
             found = service.invitations(who, pid, include_closed=include_closed)
             self._json(HTTPStatus.OK, {"invitations": [_invitation_json(i) for i in found]})
         elif shape == ("invitations",):
@@ -2203,8 +2248,12 @@ _ORGANIZATION_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
 """Organizations API routes under `ORGANIZATIONS_API_PATH` and their methods."""
 
 
+_NAMED_INVITATIONS = ("batch",)
+"""Routes under `<id>/invitations/` that are names, not invitation IDs."""
+
 _INVITATION_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("invitations",): ("GET", "POST"),
+    ("invitations", "batch"): ("POST",),
     ("invitations", "{n}", "resend"): ("POST",),
     ("invitations", "{n}", "revoke"): ("POST",),
     ("invite-links",): ("GET", "POST"),
@@ -2467,6 +2516,26 @@ def _invitation_json(invitation: EmailInvitation) -> dict[str, object]:
 
 def _issued_json(invitation: EmailInvitation, link: str, emailed: bool) -> dict[str, object]:
     return {"invitation": _invitation_json(invitation), "link": link, "emailed": emailed}
+
+
+def _outcome_json(outcome: BatchOutcome) -> dict[str, object]:
+    item: dict[str, object] = {"email": outcome.email, "status": outcome.status}
+    if outcome.issued is not None:
+        issued = outcome.issued
+        item.update(_issued_json(issued.invitation, issued.link, issued.emailed))
+    if outcome.invitation_id is not None:
+        item["invitation_id"] = outcome.invitation_id
+    if outcome.retry_after is not None:
+        item["retry_after"] = outcome.retry_after
+    return item
+
+
+def _batch_json(outcomes: list[BatchOutcome]) -> dict[str, object]:
+    """A batch invitation's answer: each address's outcome, and how many had each."""
+    counts: dict[str, int] = {}
+    for outcome in outcomes:
+        counts[outcome.status] = counts.get(outcome.status, 0) + 1
+    return {"results": [_outcome_json(o) for o in outcomes], "counts": counts}
 
 
 def _link_json(link: InviteLink) -> dict[str, object]:

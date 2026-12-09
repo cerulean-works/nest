@@ -89,13 +89,21 @@ The tag's own docs keep the conditional wording, which stays true after the tag.
 
 ## Release branch docs
 
-The Release deployment can run a commit of the `release` branch that has no tag,
-so no tag's docs describe it. Every push to `release` therefore publishes that
-branch's own `docs/source` **publicly** at
+The Release deployment is deployed from the current head of the `release`
+branch, and only when the operator presses **Deploy** on the Release application
+in Dokploy (see [Run Main and Release side by side](multi-environment)). It has no
+automatic deploys: merging into `release` does not deploy by itself, and neither
+does pushing a tag. A `v*` tag is a label for a release, not the deploy source.
+Before pressing Deploy, the operator records, read-only from Dokploy, the commit
+the Release deployment runs now (the rollback target), runs the preflight, takes
+a backup and verifies that it restores (before any migration runs), and records
+the approval of the rollout (step 5).
+
+Every push to `release` publishes that branch's own `docs/source` **publicly** at
 [docs.cerulean.works/nest/release/guide/](https://docs.cerulean.works/nest/release/guide/).
 This channel moves: each push replaces it, and it shows the branch head, which may
-be ahead of what the Release deployment currently runs until the operator deploys
-it. Treat a push to `release` as publishing docs.
+be ahead of what the Release deployment currently runs until the operator presses
+Deploy. Treat a push to `release` as publishing docs, not as deploying.
 
 GitHub runs the `Docs` workflow file of the pushed commit, so the channel starts
 only once a push to `release` contains the workflow change that adds the `release`
@@ -135,14 +143,15 @@ To turn it off again, delete the variable and rebuild `main`.
 | --- | --- |
 | `Docs` (`.github/workflows/docs.yml`) | Builds and publishes a separate docs version for the tag |
 | `HPC runtime image` (`.github/workflows/hpc-runtime-image.yml`) | Adds the tag to the digest `main` already published for that commit; fails if the commit is not on `main` or its `sha-` image is missing (see [Published images](runtime-image#published-images)) |
-| Dokploy (configured outside this repository) | The Release application, if the operator configured it to follow tags. It is a separate Compose application from the Main deployment, which follows `main`. Verify the actual trigger behavior; treat the tag as a production rollout decision |
+| Dokploy (configured outside this repository) | Nothing. The Release application deploys the head of the `release` branch, only when the operator presses Deploy (see [Release branch docs](#release-branch-docs)). It is a separate Compose application from the Main deployment, which follows `main` |
 | `Tests` (`.github/workflows/tests.yml`) | Runs the test suite again on the tagged commit |
 | `Controller container`, `Code Quality` | Not triggered by tags; they run on `main` and pull requests |
 
 ## Release-prep checklist
 
-A tag publishes the tagged commit's **own, immutable** documentation, and pushing
-it also starts the operator's Dokploy deployment. Everything the tagged release
+A tag publishes the tagged commit's **own, immutable** documentation. It does not
+deploy anything: the Release deployment changes only when the operator presses
+Deploy on the head of `release`. Everything the tagged release
 should say, including its pinned install command, must therefore be on `main`
 **before** the tag: a later commit to `main` cannot change the tag's docs. The
 order below follows from that.
@@ -174,9 +183,11 @@ order below follows from that.
      (`5aeb74acf464f80ad6da9433dfad79c9b64af486` today, which the Quickstart,
      README, landing page, [Hosted Early Access pilot](early-access) and
      `examples/hosted_remote.py` install until a tag is published), replaced by
-     the release pin once the Release deployment runs the tag, keeping the
-     `NEST_PROFILE=hosted` opt-in until the hosted profile is the default. That
-     pin has no `.submit()`.
+     the release pin once the Release deployment runs a `release` head whose tree
+     matches the tagged commit (step 3). The release pin needs no
+     `NEST_PROFILE=hosted`, since `v0.1.0a5` makes the hosted profile the default
+     (#221); the commit pin predates that and keeps it. That pin has no
+     `.submit()`.
      A replacement commit pin before the tag needs recorded evidence of the
      Release deployment's actual Controller revision and image, applied
      migrations and HPC runtime, and a check that the new SDK commit works with
@@ -187,14 +198,62 @@ order below follows from that.
 3. **Checks `main` at the commit to tag:** all `main` push workflows succeeded on
    that exact commit (Tests, Code Quality, Controller container, HPC runtime
    image, Docs), and the HPC runtime image's `sha-<commit>` tag is published.
+   A tag must be on `main`, while Release deploys the head of `release`, a merge
+   commit that is never on `main`. So check that the `release` head to deploy is
+   the merge of this candidate, with the same tree, and record both SHAs:
+
+   ```bash
+   git fetch origin
+   git merge-base --is-ancestor <candidate> origin/release   # the candidate is merged
+   git diff --quiet <candidate> origin/release               # and the trees are identical
+   ```
+
+   If either fails, `release` is not the candidate: do not Deploy or tag until it is.
 4. **Writes the release notes:** the changes since the last tag, the minimum
    Controller schema, the HPC runtime image digest, and the compatibility rule
    *SDK at or after the Controller's commit*. Mark Early Access, and state which
    live validations are still outstanding, such as the hosted profile default.
-5. **Runs the deployment preflight** in
-   [Preflight and recover a Dokploy deployment](deployment-recovery) and records
-   the operator's explicit approval of the rollout. Pushing the tag **is** the
-   rollout trigger, so this approval comes before step 6, never after.
+5. **Prepares and approves one exact `release` commit.** The rollout is the
+   operator pressing Deploy on the Release application, which deploys whatever
+   the head of `release` is at that moment; merging into `release` or pushing the
+   tag does not deploy by itself. Because that head can move, everything below is
+   tied to the SHA recorded in step 3, and all of it comes before Deploy:
+   - **Record the rollback target,** read-only: the commit the Release
+     deployment runs now, its `nest-db status`, the worker script revision in each
+     Platform's `NEST_SLURM_WORKDIR/project` checkout and the HPC runtime digest.
+   - **Record the admission policy** the release will run with, including
+     `NEST_ADMISSION_POLICY`, `NEST_LIMIT_WALLTIME` and `NEST_LIMIT_MEMORY_PER_NODE`
+     (see the release notes' *Operator upgrade path*). Do not change a policy
+     silently, and do not weaken a public-pilot requirement to make startup pass.
+   - **Drain or reconcile** running and unknown attempts, then take a backup and
+     verify that it restores, before any migration runs.
+   - **Run the deployment preflight** in
+     [Preflight and recover a Dokploy deployment](deployment-recovery), and record
+     the operator's explicit approval of the rollout **naming the exact `release`
+     SHA**.
+   - **Freeze `release`:** merge no other promotion into `release` from the
+     approval until the deployed commit is confirmed below.
+   - **Immediately before pressing Deploy,** run `git fetch origin` and check that
+     `git rev-parse origin/release` is still the approved SHA. If it moved, do not
+     Deploy: repeat steps 3 and 5 for the new head.
+   - **After Deploy,** confirm that the commit Dokploy deployed is the approved
+     SHA, the Controller is healthy and the migration succeeded. If it is not the
+     approved SHA, treat it as an unapproved rollout: stop and roll back.
+
+   **Code rollback is stop-only until an exact-commit rollback is verified.**
+   Pressing Deploy again deploys the
+   current head of `release`, so it cannot bring back an earlier commit, and
+   `release` is never force-pushed to an older commit. No verified exact-commit
+   rollback exists for the Release application yet: the code rollback is
+   **stop-only**. The first Deploy may go ahead on that basis only once the
+   operator **explicitly accepts and records that risk** before pressing Deploy,
+   as part of gate G7. If the deploy fails, stop the Release application, restore
+   the pre-upgrade backup before any older code runs (never start older code on
+   the newer schema; see [Back up and restore](database#back-up-and-restore)),
+   reconcile the jobs submitted after the backup with Slurm, and put the recorded
+   worker script and HPC runtime back. Verifying how this Dokploy application
+   deploys an exact earlier commit without moving a shared branch is a
+   recommended follow-up, not a gate.
 
 **Release-specific gates.** The maintainer can set additional gates for a
 release. They are listed in that release's draft notes in `docs/release-notes/`,
@@ -219,7 +278,8 @@ For `v0.1.0a5`, the tag waits for all of these:
   verified **after** the tag, in step 7; no tag is pushed merely to run this check;
 - the production rollout and security review of the hosted profile (H09) is
   explicitly approved, including the reviewed switch of
-  `nest.config.HOSTED_PROFILE_DEFAULT`;
+  `nest.config.HOSTED_PROFILE_DEFAULT` (G5: approved for the trusted Early Access
+  cohort in #90; the switch is #221);
 - the release docs are re-checked after the origin change (#96), so that the
   tagged Quickstart, Install, [Connect to Cerulean-hosted Nest](hosted-connection) and landing pages
   describe the zero-env hosted path as the canonical path; the Tailnet connection
@@ -240,7 +300,9 @@ For `v0.1.0a5`, the tag waits for all of these:
   `nest.cerulean.works` and `grpc.nest.cerulean.works`), credentials, PostgreSQL
   databases and volumes, Tailnet identity, and HPC workdirs and runtime state; an
   operator-approved aggregate capacity policy if both use the same HPC account;
-  and a redeploy of one that leaves the other's routes and state untouched.
+  a redeploy of one that leaves the other's routes and state untouched; and,
+  before the first Release Deploy, the operator's recorded acceptance that the
+  code rollback is stop-only (step 5).
 
 **The tag.**
 

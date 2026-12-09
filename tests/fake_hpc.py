@@ -21,7 +21,10 @@ then run unmodified:
   first task to exit non-zero has the others killed (`SIGKILL` to their groups) and
   sets srun's status, as Slurm does. `FakeHpc.kill_rank` makes one rank die without
   reporting. `scontrol show hostnames` expands `fake-node[1-N]`, one per line.
-- `apptainer exec --bind SRC:DST` rewrites `DST` to `SRC` in the command. `--nv`
+- `apptainer exec --bind SRC:DST` rewrites `DST` to `SRC` in the command and in
+  `--env` values. `--home SRC` sets HOME (the directory must exist), `--pwd` the
+  working directory; an exec with neither `--home` nor `--no-home` fails, since it
+  would mount the host home directory. `--nv`
   puts a fake NVIDIA driver (`libcuda.so.1`, built with `cc`) on `LD_LIBRARY_PATH`;
   `FakeHpc.nvidia_driver` makes it fail or removes it. Every container inspects a
   fake root for the interconnect preflight (`NEST_INTERCONNECT_ROOT`), with no RDMA
@@ -395,13 +398,19 @@ print(
 args = sys.argv[1:]
 if args.pop(0) != "exec":
     sys.exit("fake apptainer supports only exec")
-clean, nv, extra_env, binds = False, False, {}, []
+clean, nv, extra_env, binds, home, pwd = False, False, {}, [], None, None
 while args[0].startswith("--"):
     flag = args.pop(0)
     if flag == "--cleanenv":
         clean = True
     elif flag == "--nv":
         nv = True
+    elif flag == "--home":
+        home = args.pop(0)
+    elif flag == "--no-home":
+        home = ""
+    elif flag == "--pwd":
+        pwd = args.pop(0)
     elif flag == "--env":
         key, value = args.pop(0).split("=", 1)
         extra_env[key] = value
@@ -412,12 +421,30 @@ while args[0].startswith("--"):
 image, command = args[0], args[1:]
 if not Path(image).is_file():
     sys.exit(f"image not found: {image}")
-for source, target in binds:
-    command = [part.replace(target, source) for part in command]
-log("apptainer", image=image, env=extra_env, clean=clean, nv=nv)
+if home is None:
+    # Apptainer's default, `mount home = yes`, would mount the host home directory.
+    sys.exit("fake apptainer: refusing to mount the host home directory")
+if home and not Path(home.split(":", 1)[0]).is_dir():
+    sys.exit(f"home directory not found: {home}")
+
+
+def outside(value):
+    for source, target in binds:
+        value = value.replace(target, source)
+    return value
+
+
+command = [outside(part) for part in command]
+log("apptainer", argv=sys.argv[1:], image=image, env=extra_env, clean=clean, nv=nv, home=home, pwd=pwd)
+extra_env = {key: outside(value) for key, value in extra_env.items()}
 keep = ("PATH", "HOME", "TMPDIR") + tuple(k for k in os.environ if k.startswith("FAKE_HPC_"))
 env = {k: v for k, v in os.environ.items() if k in keep} if clean else dict(os.environ)
 env.update(extra_env)
+if home:
+    # Like Apptainer, which mounts the home directory and sets HOME to it.
+    env["HOME"] = outside(home.split(":", 1)[-1])
+if pwd:
+    os.chdir(outside(pwd))
 driver = STATE / "nvidia-driver.json"
 driver = json.loads(driver.read_text()) if driver.exists() else {}
 if nv and driver.get("present", True):
