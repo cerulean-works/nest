@@ -307,7 +307,7 @@ For `v0.1.0a5`, the tag waits for all of these:
   runtime-state isolation, checked on the first Release job after Deploy: the
   worker's `HOME` and uv cache are under the Release deployment's
   `NEST_SLURM_WORKDIR` and the host home directory is not visible (#224, #228;
-  the worker checkout is updated to the release SHA before Deploy, in lockstep);
+  the worker checkout must be updated to the release SHA before Deploy);
   and,
   before the first Release Deploy, the operator's recorded acceptance that the
   code rollback is stop-only (step 5).
