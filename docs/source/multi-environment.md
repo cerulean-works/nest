@@ -351,8 +351,8 @@ ledger. If both submit to **the same Slurm account on the same cluster**, each o
 admits up to its own limits, so the cluster sees the sum. Two deployments with
 `NEST_LIMIT_ACTIVE_PER_PLATFORM=4` can hold 8 jobs. The policy:
 
-1. **Separate workdirs, always.** Each deployment deploys its own runtime version
-   into `<workdir>/project`. It also keeps its own `environments/` cache and
+1. **Separate workdirs, always.** Each deployment stages its own worker bundles
+   under `<workdir>/releases/`. It also keeps its own `environments/` cache and
    `jobs/` inputs, outputs and worker state. Use distinct paths such as
    `<cluster path>/nest-main` and `<cluster path>/nest-release` on every Platform.
    `preflight` fails when another deployment on the host uses the same workdir or a

@@ -140,9 +140,9 @@ record, `outcome.json`, next to it:
 
 ### Worker protocol and per-attempt artifacts
 
-Before staging an `Execute`, the Controller reads the protocol that the
-Platform's deployed worker script declares (`# nest-worker-protocol: 2` in
-`project/scripts/worker.sbatch`) and pins it on the attempt (`worker_protocol`,
+Before staging an `Execute`, the Controller reads the protocol that its worker
+script declares (`# nest-worker-protocol: 2` in `scripts/worker.sbatch` of its
+[worker bundle](deploy#worker-bundle)) and pins it on the attempt (`worker_protocol`,
 migration `0021_attempt_worker_protocol`), before `sbatch`. The pinned value, not
 whatever is deployed later, decides how the attempt settles.
 
@@ -159,7 +159,7 @@ A worker script that declares no protocol predates the outcome record. By
 default the Controller refuses it (`NEST_LEGACY_WORKERS=refuse`): the `Execute`
 fails with `FAILED_PRECONDITION` (`worker_protocol_unsupported`) before anything
 is staged, and the attempt is `failed` with that kind, so the call can be retried
-once the Platform's Nest checkout is updated. During a rollout an operator can set
+once a newer Controller is deployed. During a rollout an operator can set
 `NEST_LEGACY_WORKERS=allow`: such an attempt (`worker_protocol` 1) runs in the
 shared execution directory, as before, and its completion without a record is an
 **unverified** success. Anything that depends on a verified success must exclude
@@ -220,11 +220,11 @@ not apply to it.
 
 ### Roll out
 
-1. Update each Platform's Nest checkout (the worker script and worker) first, or
-   set `NEST_LEGACY_WORKERS=allow` for the rollout.
-2. Run `nest-db upgrade` (migration `0021_attempt_worker_protocol` is additive),
-   then update the Controller.
-3. Once every Platform's worker declares protocol 2, unset `NEST_LEGACY_WORKERS`.
+1. Run `nest-db upgrade` (migration `0021_attempt_worker_protocol` is additive),
+   then update the Controller. Its worker bundle declares the current protocol, so
+   there is nothing to update on the cluster first.
+2. Since the worker bundle, the script a Controller submits is always its own, so
+   `NEST_LEGACY_WORKERS` no longer changes anything; unset it.
 
 ## Reconcile an unknown attempt
 

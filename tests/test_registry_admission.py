@@ -97,7 +97,12 @@ class _Base(PostgresTestCase):
         self.hpc = FakeHpc(root)
         settings = self.hpc.controller_settings()
         patcher = mock.patch.dict(
-            os.environ, {k: v for k, v in settings.items() if k.startswith(("PATH", "FAKE_"))}
+            os.environ,
+            {
+                k: v
+                for k, v in settings.items()
+                if k.startswith(("PATH", "FAKE_", "NEST_WORKER_BUNDLE_"))
+            },
         )
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -170,6 +175,10 @@ class _Base(PostgresTestCase):
         self.stub = self.serve(self.admission)
         self.token_member = self.token(self.member)
         self.token_outsider = self.token(self.outsider)
+
+    def rebuild_bundle(self):
+        """Has the backend build its bundle again from the edited source, like a deploy."""
+        self.backend._bundle = None
 
     def open_database(self) -> Database:
         db = Database(
@@ -525,9 +534,10 @@ class ApplicationOutcomeTests(_Base):
 
     def deploy_legacy_worker(self):
         """A worker script from before the outcome record: it declares no protocol."""
-        script = self.hpc.base / "project" / "scripts" / "worker.sbatch"
+        script = self.hpc.bundle_source / "scripts" / "worker.sbatch"
         lines = script.read_text().splitlines(keepends=True)
         script.write_text("".join(line for line in lines if "nest-worker-protocol" not in line))
+        self.rebuild_bundle()
 
     # The contract --------------------------------------------------------------
 
@@ -853,8 +863,9 @@ class ApplicationOutcomeTests(_Base):
     def deploy_current_worker(self):
         shutil.copyfile(
             Path(__file__).resolve().parent.parent / "scripts" / "worker.sbatch",
-            self.hpc.base / "project" / "scripts" / "worker.sbatch",
+            self.hpc.bundle_source / "scripts" / "worker.sbatch",
         )
+        self.rebuild_bundle()
 
     def test_legacy_retry_in_the_shared_directory_needs_a_new_key(self):
         # A mixed rollout: a legacy script runs the current worker, which still

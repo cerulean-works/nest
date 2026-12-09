@@ -36,7 +36,7 @@ from nest.errors import ERROR_KIND_METADATA
 from nest.proto import execution_pb2
 from nest.remote import Resources, slurm_time
 
-WORKER_SCRIPT = "project/scripts/worker.sbatch"
+WORKER_SCRIPT = "/scripts/worker.sbatch"
 
 
 # SDK ---------------------------------------------------------------------------
@@ -171,7 +171,7 @@ def start(monkeypatch, hpc):
 
 
 def _workers(hpc):
-    return [call for call in hpc.calls("sbatch") if call["script"] == WORKER_SCRIPT]
+    return [call for call in hpc.calls("sbatch") if call["script"].endswith(WORKER_SCRIPT)]
 
 
 def test_remote_passes_the_time_as_sbatch_time(start, hpc):

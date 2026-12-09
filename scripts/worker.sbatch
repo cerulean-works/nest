@@ -14,6 +14,10 @@
 # The next line says this script honors the interconnect preflight arguments (ninth
 # to eleventh); see nest.interconnect.
 # nest-worker-interconnect-preflight: 1
+#
+# The Controller stages this script with the Nest code it runs as a worker bundle,
+# <work directory>/releases/<bundle ID>/, and passes the bundle ID as the twelfth
+# argument; see nest.worker_bundle. Nothing runs from a Nest checkout.
 
 set -euo pipefail
 
@@ -53,6 +57,12 @@ fi
 PREFLIGHT_MODE="${9:-warn}"
 PREFLIGHT_TIMEOUT="${10:-60}"
 PLATFORM_ID="${11-}"
+# The worker bundle this job runs, staged by the Controller that submitted it.
+BUNDLE="${12-}"
+if [[ ! "$BUNDLE" =~ ^[0-9a-f]{64}$ ]]; then
+    printf 'Invalid worker bundle ID: %q\n' "$BUNDLE"
+    exit 1
+fi
 if [[ ! "$PREFLIGHT_MODE" =~ ^(off|warn|fail)$ || ! "$PREFLIGHT_TIMEOUT" =~ ^[1-9][0-9]{0,2}$ ||
     ! "$PLATFORM_ID" =~ ^[a-z0-9_-]{0,64}$ ]]; then
     printf 'Invalid interconnect preflight: %q %q %q\n' "$PREFLIGHT_MODE" "$PREFLIGHT_TIMEOUT" "$PLATFORM_ID"
@@ -97,6 +107,30 @@ if [[ ! -d "$BASE" ]]; then
     exit 1
 fi
 
+# Use the bundle only if it holds exactly the files its manifest lists, unchanged, and
+# nothing in it is a symlink or writable by others; nest.backends.slurm checks the
+# same when it stages the bundle.
+verify_bundle() {
+    [[ -f "$1/MANIFEST.sha256" ]] || return 1
+    [[ "$(sha256sum < "$1/MANIFEST.sha256" | cut -d' ' -f1)" == "$2" ]] || return 1
+    [[ -z "$(find "$1" ! -type f ! -type d -print -quit)" ]] || return 1
+    [[ -z "$(find "$1" -perm /022 -print -quit)" ]] || return 1
+    [[ "$(find "$1" -type f ! -path "$1/MANIFEST.sha256" | wc -l)" -eq \
+        "$(wc -l < "$1/MANIFEST.sha256")" ]] || return 1
+    (cd "$1" && sha256sum --check --quiet --strict MANIFEST.sha256) > /dev/null 2>&1
+}
+if [[ -n "$(find "$BASE" "$BASE/releases" -maxdepth 0 -perm -002 -print -quit)" ]]; then
+    echo "$BASE or $BASE/releases is writable by every user; the function did not run." >&2
+    exit 1
+fi
+if ! verify_bundle "$BASE/releases/$BUNDLE" "$BUNDLE"; then
+    echo "Worker bundle $BASE/releases/$BUNDLE is missing or does not match its manifest;" >&2
+    echo "the function did not run. The Controller stages it again at its next call once" >&2
+    echo "the directory is moved aside; see the Nest deployment guide, 'Worker bundle'." >&2
+    exit 1
+fi
+echo "Worker bundle: [$BUNDLE]"
+
 # Every container runs through container_exec: a clean environment, the work directory
 # at /workspace, and none of the host home directory. HOME, the uv cache and the XDG
 # cache are this deployment's own, under its work directory. Apptainer does not let
@@ -114,8 +148,46 @@ container_exec() {
         "$@"
 }
 
-# Resolve user Python environment
 IMAGE="$BASE/images/uv-python314.sif"
+
+# Nest's third-party dependencies, from the bundle's uv.lock, in an environment of the
+# bundle and architecture. The batch step syncs it once, before the first container
+# that runs Nest, and jobs sync it one at a time; once synced, `uv sync` changes
+# nothing and needs no network. Nest itself runs from the bundle (PYTHONPATH, never
+# installed); -P keeps the working directory off sys.path. Byte code goes to the
+# deployment's cache, since the bundle is read-only.
+WORKER_ENV="$BUNDLE-$(uname -m)"
+WORKER_ENV_SYNCED=""
+sync_worker_env() {
+    [[ -z "$WORKER_ENV_SYNCED" ]] || return 0
+    mkdir -p "$BASE/worker-envs"
+    exec 8>"$BASE/worker-envs/$WORKER_ENV.lock"
+    flock -x 8
+    container_exec --env "CUDA_VISIBLE_DEVICES=" \
+        --env "UV_PROJECT_ENVIRONMENT=/workspace/worker-envs/$WORKER_ENV" \
+        "$IMAGE" \
+        sh -c 'cd "$1" && uv sync --frozen --no-dev --no-install-project --quiet' \
+        sh "/workspace/releases/$BUNDLE"
+    flock -u 8
+    exec 8>&-
+    WORKER_ENV_SYNCED=1
+}
+
+# Runs `python -m` with Nest from the bundle: apptainer options, then `--`, then the
+# module and its arguments.
+nest_exec() {
+    local -a options=()
+    while (( $# )) && [[ "$1" != -- ]]; do options+=("$1"); shift; done
+    (( $# )) && shift
+    container_exec \
+        "${options[@]}" \
+        --env "PYTHONPATH=/workspace/releases/$BUNDLE/src" \
+        --env "PYTHONPYCACHEPREFIX=/workspace/cache/pycache" \
+        "$IMAGE" \
+        "/workspace/worker-envs/$WORKER_ENV/bin/python" -P -m "$@"
+}
+
+# Resolve user Python environment
 
 if [[ -n "$ENV_ID" ]]; then
 
@@ -256,32 +328,21 @@ gpu_setup() {
 }
 
 # Runs `nest.worker` once in the container, writing the result to jobs/<path>/<$1>.
-# Further arguments are extra `apptainer exec` options and, after `--`, extra `uv run`
-# options.
+# Further arguments are extra `apptainer exec` options.
 run_worker() {
     local output="$1"
     shift
-    local -a container=() uv=()
-    while (( $# )) && [[ "$1" != -- ]]; do container+=("$1"); shift; done
-    (( $# )) && shift
-    uv=("$@")
 
-    container_exec \
+    nest_exec \
         "${GPU_ARGS[@]}" \
-        "${container[@]}" \
+        "$@" \
         --env "NEST_GPU_REQUESTED=$GPU_REQUEST" \
         --env "NEST_REQUEST_ID=$REQUEST_ID" \
         --env "NEST_LOG_LEVEL=$LOG_LEVEL" \
-        "$IMAGE" \
-        sh -c '
-            cd /workspace/project
-            path="$1"; output="$2"; user_python="$3"; shift 3
-
-            uv run --frozen --no-dev "$@" python -m nest.worker \
-                "/workspace/jobs/$path/input.pkl" \
-                "/workspace/jobs/$path/$output" \
-                "$user_python"
-        ' sh "$JOB_PATH" "$output" "$USER_PYTHON_CONTAINER" "${uv[@]}"
+        -- nest.worker \
+        "/workspace/jobs/$JOB_PATH/input.pkl" \
+        "/workspace/jobs/$JOB_PATH/$output" \
+        "$USER_PYTHON_CONTAINER"
 }
 
 # One rank of a distributed call, run by srun in each task. Every rank sees all of its
@@ -310,8 +371,7 @@ run_rank() {
         # Only rank 0's value is returned: the others record only whether they raised.
         ranks+=(--env "NEST_DISCARD_RESULT=1")
     fi
-    # The batch step already synced the project: ranks only read it.
-    run_worker "ranks/$rank/output.pkl" "${ranks[@]}" -- --no-sync
+    run_worker "ranks/$rank/output.pkl" "${ranks[@]}"
 }
 
 # Records that the interconnect preflight did not run, and why (a constant phrase).
@@ -326,22 +386,22 @@ skip_preflight() {
 # Run by srun once per node: records what the ranks' container sees of the node's
 # high-speed network (see nest.interconnect). Reads only; opens no device.
 probe_node() {
-    container_exec --env "CUDA_VISIBLE_DEVICES=" "$IMAGE" \
-        sh -c 'cd /workspace/project && uv run --frozen --no-dev --no-sync python -m nest.interconnect probe "$1"' \
-        sh "/workspace/jobs/$JOB_PATH/interconnect/node-${SLURM_NODEID:?}.json"
+    nest_exec --env "CUDA_VISIBLE_DEVICES=" -- \
+        nest.interconnect probe "/workspace/jobs/$JOB_PATH/interconnect/node-${SLURM_NODEID:?}.json"
 }
 
 # Protocol 4: verify and extract the caller's source archive, once per job, before the
 # call or any rank starts; the worker puts it on sys.path. Jobs without source skip it.
 if [[ -f "$BASE/jobs/$JOB_PATH/source.json" ]]; then
-    container_exec --env "CUDA_VISIBLE_DEVICES=" --env "NEST_LOG_LEVEL=$LOG_LEVEL" "$IMAGE" \
-        sh -c 'cd /workspace/project && uv run --frozen --no-dev python -m nest.worker --extract-source "/workspace/jobs/$1"' \
-        sh "$JOB_PATH"
+    sync_worker_env
+    nest_exec --env "CUDA_VISIBLE_DEVICES=" --env "NEST_LOG_LEVEL=$LOG_LEVEL" -- \
+        nest.worker --extract-source "/workspace/jobs/$JOB_PATH"
 fi
 
 if [[ "$MODE" != distributed ]]; then
     gpu_setup
     skip_preflight "single-process call"
+    sync_worker_env
     run_worker output.pkl
 else
     NEST_NNODES="${SLURM_NNODES:?Slurm did not set SLURM_NNODES}"
@@ -362,12 +422,10 @@ else
     NEST_MASTER_PORT=$(( 20000 + SLURM_JOB_ID % 10000 ))
     echo "Distributed call nodes=$NEST_NNODES world_size=$NEST_WORLD_SIZE tasks_per_node=$NEST_TASKS_PER_NODE master=$NEST_MASTER_ADDR:$NEST_MASTER_PORT"
 
-    # Sync the project environment once, here, so the ranks never write it at once.
-    GPU_ARGS=(--env "CUDA_VISIBLE_DEVICES=")
-    container_exec "${GPU_ARGS[@]}" "$IMAGE" \
-        sh -c 'cd /workspace/project && uv run --frozen --no-dev python -c ""'
+    # Sync Nest's environment once, here, so the ranks never write it at once.
+    sync_worker_env
 
-    export BASE IMAGE JOB_PATH USER_PYTHON_CONTAINER GPU_REQUEST REQUEST_ID LOG_LEVEL \
+    export BASE BUNDLE WORKER_ENV IMAGE JOB_PATH USER_PYTHON_CONTAINER GPU_REQUEST REQUEST_ID LOG_LEVEL \
         NEST_NNODES NEST_WORLD_SIZE NEST_TASKS_PER_NODE NEST_MASTER_ADDR NEST_MASTER_PORT
 
     # Interconnect preflight, before any rank starts. In fail mode, a result other
@@ -392,19 +450,18 @@ else
         PROBE_STATUS=0
         timeout --kill-after=10 "$PREFLIGHT_TIMEOUT" \
             srun --ntasks="$NEST_NNODES" --ntasks-per-node=1 --cpus-per-task=1 \
-            bash -c "set -euo pipefail; $(declare -f container_exec probe_node); probe_node" ||
+            bash -c "set -euo pipefail; $(declare -f container_exec nest_exec probe_node); probe_node" ||
             PROBE_STATUS=$?
         # The image's identity: reuse the hash computed for the environment, if any.
         IMAGE_SHA256="${IMAGE_HASH:-$(sha256sum "$IMAGE" | cut -d' ' -f1 || true)}"
-        container_exec --env "CUDA_VISIBLE_DEVICES=" --env "NEST_LOG_LEVEL=$LOG_LEVEL" \
+        nest_exec --env "CUDA_VISIBLE_DEVICES=" --env "NEST_LOG_LEVEL=$LOG_LEVEL" \
             --env "NEST_PREFLIGHT_PLATFORM=$PLATFORM_ID" \
             --env "NEST_PREFLIGHT_SLURM_JOB=${SLURM_JOB_ID:-}" \
             --env "NEST_PREFLIGHT_IMAGE=$IMAGE" \
             --env "NEST_PREFLIGHT_IMAGE_SHA256=$IMAGE_SHA256" \
             --env "NEST_PREFLIGHT_STARTED_AT=$PREFLIGHT_STARTED_AT" \
-            "$IMAGE" \
-            sh -c 'cd /workspace/project && uv run --frozen --no-dev --no-sync python -m nest.interconnect summarize "/workspace/jobs/$1" "$2" "$3" "$4"' \
-            sh "$JOB_PATH" "$PREFLIGHT_MODE" "$NEST_NNODES" "$PROBE_STATUS" ||
+            -- nest.interconnect summarize \
+            "/workspace/jobs/$JOB_PATH" "$PREFLIGHT_MODE" "$NEST_NNODES" "$PROBE_STATUS" ||
             PREFLIGHT_STATUS=$?
         if (( PREFLIGHT_STATUS != 0 && PREFLIGHT_STATUS != 3 )); then
             echo "Interconnect preflight could not be summarized status=$PREFLIGHT_STATUS" >&2
@@ -434,17 +491,15 @@ else
     srun --kill-on-bad-exit=1 \
         --ntasks-per-node="$NEST_TASKS_PER_NODE" \
         --cpus-per-task="${SLURM_CPUS_PER_TASK:-1}" \
-        bash -c "set -euo pipefail; $(declare -f container_exec gpu_error gpu_setup run_worker run_rank); run_rank" ||
+        bash -c "set -euo pipefail; $(declare -f container_exec nest_exec gpu_error gpu_setup run_worker run_rank); run_rank" ||
         SRUN_STATUS=$?
     echo "Ranks finished srun_status=$SRUN_STATUS"
 
     # The call's result: rank 0's value, or the lowest raising rank's error, which
     # completes the job as an application error. With a lost rank and no raised one,
     # the merge fails and so does the job.
-    GPU_ARGS=(--env "CUDA_VISIBLE_DEVICES=")
-    container_exec "${GPU_ARGS[@]}" --env "NEST_LOG_LEVEL=$LOG_LEVEL" "$IMAGE" \
-        sh -c 'cd /workspace/project && uv run --frozen --no-dev --no-sync python -m nest.worker --merge-ranks "/workspace/jobs/$1" "$2"' \
-        sh "$JOB_PATH" "$NEST_WORLD_SIZE"
+    nest_exec --env "CUDA_VISIBLE_DEVICES=" --env "NEST_LOG_LEVEL=$LOG_LEVEL" -- \
+        nest.worker --merge-ranks "/workspace/jobs/$JOB_PATH" "$NEST_WORLD_SIZE"
 fi
 
 # Both the result and its outcome record must exist for the job to complete.

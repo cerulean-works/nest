@@ -152,6 +152,7 @@ def _sbatch_args(shape: JobShapePolicy, **kwargs) -> list[str]:
     result = mock.Mock(returncode=0, stdout=b"12345\n", stderr=b"")
     with (
         mock.patch.object(backend, "_require_session"),
+        mock.patch.object(backend, "ensure_worker_bundle"),
         mock.patch.object(backend.transport, "run", return_value=result) as run,
     ):
         job_id = backend.build_environment(f"{WORKDIR}/environments/{ENV_ID}", **kwargs)
@@ -159,6 +160,26 @@ def _sbatch_args(shape: JobShapePolicy, **kwargs) -> list[str]:
     [call] = run.call_args_list
     command = call.args[0]
     return command.split(" && ")[-1].split()
+
+
+def backend_script() -> str:
+    bundle = SlurmBackend(SlurmConfig(ssh_host="hpc", account="acct")).worker_bundle
+    return f"releases/{bundle.bundle_id}/scripts/environment-smoke.sbatch"
+
+
+def test_build_sbatch_runs_only_while_the_bundle_is_staged():
+    backend = SlurmBackend(SlurmConfig(ssh_host="hpc", account="acct", worker_workdir=WORKDIR))
+    result = mock.Mock(returncode=0, stdout=b"12345\n", stderr=b"")
+    with (
+        mock.patch.object(backend, "_require_session"),
+        mock.patch.object(backend, "ensure_worker_bundle"),
+        mock.patch.object(backend.transport, "run", return_value=result) as run,
+    ):
+        backend.build_environment(f"{WORKDIR}/environments/{ENV_ID}")
+    manifest = f"releases/{backend.worker_bundle.bundle_id}/MANIFEST.sha256"
+    steps = run.call_args.args[0].split(" && ")
+    assert steps[1].startswith(f"{{ test -f {manifest} ||")
+    assert steps[2] == "echo nest-sbatch-started"
 
 
 def test_default_build_sbatch_has_no_gpu_flag():
@@ -169,7 +190,9 @@ def test_default_build_sbatch_has_no_gpu_flag():
     assert not [arg for arg in args if arg.startswith(("--gpus", "--gres"))]
     # The build keeps its script's time limit, not the worker default.
     assert not [arg for arg in args if arg.startswith("--time")]
-    assert args[-3:] == ["project/scripts/environment-smoke.sbatch", ENV_ID, WORKDIR]
+    # The build script of the Controller's own bundle, only if it is still staged.
+    script = backend_script()
+    assert args[-3:] == [script, ENV_ID, WORKDIR]
 
 
 def test_site_build_sbatch_keeps_a_gpu_or_uses_its_partition():
@@ -207,8 +230,8 @@ def test_cache_not_ready_names_the_build_partition(partition):
     ):
         backend.prepare_environment_bytes(pyproject_toml=b"", uv_lock=b"")
     assert "cache is not ready" in str(caught.value)
-    # A checkout older than the Controller writes no ready mark: the error says so.
-    assert "update each Platform's checkout before the Controller" in str(caught.value)
+    # The build script comes from the Controller's own bundle: no checkout to blame.
+    assert "checkout" not in str(caught.value)
     assert ("ENV_BUILD_PARTITION 'cpu'" in str(caught.value)) == (partition is not None)
 
 

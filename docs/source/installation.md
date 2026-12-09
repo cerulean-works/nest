@@ -195,13 +195,15 @@ in with a newer `nest` installed elsewhere.
 
 ## SDK, Controller and HPC runtime versions
 
-Three separately deployed pieces must be compatible:
+Three separately deployed pieces must be compatible. The Nest code that Slurm jobs
+run is not one of them: the Controller stages it on the cluster itself, as its
+[worker bundle](deploy#worker-bundle).
 
 | Piece | Who updates it | How to see its version |
 | --- | --- | --- |
 | **SDK** (`nest` package in your environment, including the `nest` command) | You, with `uv lock --upgrade-package nest` | The commit in `uv.lock`, as above |
 | **Controller** (the gRPC service, sign-in listener and database schema) | The operator, by redeploying the Controller and running `nest-db upgrade` | Ask the operator; `nest-db status` shows the schema |
-| **HPC runtime** (`NEST_SLURM_WORKDIR/project`, its Slurm scripts and `images/uv-python314.sif`) | The operator, on the cluster | [Build and roll out the HPC runtime image](runtime-image) |
+| **HPC runtime image** (`images/uv-python314.sif` in `NEST_SLURM_WORKDIR`) | The operator, on the cluster | [Build and roll out the HPC runtime image](runtime-image) |
 
 Keep your SDK at or after the commit the Controller was deployed from. Your own
 `uv.lock` only describes the environment on your machine and, with

@@ -7,7 +7,7 @@ COPY src/ ./src/
 RUN uv sync --locked --no-dev --no-editable --compile-bytecode
 
 # HPC runtime image, converted to `images/uv-python314.sif` on the cluster. It runs
-# `uv sync` for user environments and `uv run` for the deployed Nest runtime, so it
+# `uv sync` for user environments and for the worker bundle Nest stages, so it
 # carries the same Python and uv as the Controller, plus Git (uv's Git dependency
 # sources), CA certificates (verified HTTPS) and the OpenSSH client (ssh:// Git
 # URLs). It also carries the user-space InfiniBand verbs libraries and providers
@@ -40,6 +40,13 @@ RUN apt-get update \
 
 WORKDIR /opt/nest
 COPY --from=builder /opt/nest/.venv/ /opt/nest/.venv/
+# The worker bundle's files: the Controller stages them on each Platform's cluster
+# (`<workdir>/releases/<bundle ID>/`), so no Nest checkout is needed there. See
+# nest.worker_bundle.
+COPY scripts/worker.sbatch scripts/environment-smoke.sbatch scripts/apptainer-smoke.sbatch \
+    /opt/nest/worker-bundle/scripts/
+COPY pyproject.toml uv.lock /opt/nest/worker-bundle/
+COPY src/nest/ /opt/nest/worker-bundle/src/nest/
 COPY --chmod=755 docker/controller-entrypoint.sh /usr/local/bin/nest-controller-entrypoint
 
 ENV PATH="/opt/nest/.venv/bin:$PATH" \

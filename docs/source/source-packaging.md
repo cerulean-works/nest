@@ -156,12 +156,12 @@ the Controller's own state, so the local executor never does.
 
 ## Compatibility
 
-- **Worker script protocol 4.** Calls with source need the Platform's
-  `scripts/worker.sbatch` to declare `# nest-worker-protocol: 4`. On an older
-  script the Controller refuses such a call with `WorkerProtocolError`
-  (`FAILED_PRECONDITION`) before staging anything; ask the operator to update the
-  Platform's Nest checkout, or pass `source=False`. Calls without source run on
-  older scripts as before.
+- **Worker script protocol 4.** Calls with source need the worker script to
+  declare `# nest-worker-protocol: 4`. The script ships with the Controller (its
+  [worker bundle](deploy#worker-bundle)), so every Controller that accepts source
+  also runs it. An older script is refused with `WorkerProtocolError`
+  (`FAILED_PRECONDITION`) before anything is staged; pass `source=False`, or ask the
+  operator to deploy a newer Controller.
 - **Older Controllers** would drop the new request field and run the call against
   their own installed code, so the SDK never sends source to one. Before a call
   with source it asks the Controller once per connection (`GetCapabilities`) and

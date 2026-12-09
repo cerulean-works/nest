@@ -218,8 +218,11 @@ order below follows from that.
    tag does not deploy by itself. Because that head can move, everything below is
    tied to the SHA recorded in step 3, and all of it comes before Deploy:
    - **Record the rollback target,** read-only: the commit the Release
-     deployment runs now, its `nest-db status`, the worker script revision in each
-     Platform's `NEST_SLURM_WORKDIR/project` checkout and the HPC runtime digest.
+     deployment runs now, its `nest-db status`, its worker bundle ID
+     (`python -m nest.worker_bundle status`) and the HPC runtime digest. There is
+     no Platform checkout to roll back: the previous Controller still has its
+     bundle staged, and stages it again if it was removed (see
+     [Worker bundle](deploy#worker-bundle)).
    - **Record the admission policy** the release will run with, including
      `NEST_ADMISSION_POLICY`, `NEST_LIMIT_WALLTIME` and `NEST_LIMIT_MEMORY_PER_NODE`
      (see the release notes' *Operator upgrade path*). Do not change a policy
@@ -250,7 +253,9 @@ order below follows from that.
    the pre-upgrade backup before any older code runs (never start older code on
    the newer schema; see [Back up and restore](database#back-up-and-restore)),
    reconcile the jobs submitted after the backup with Slurm, and put the recorded
-   worker script and HPC runtime back. Verifying how this Dokploy application
+   HPC runtime back. The worker code needs no separate rollback: the older
+   Controller runs its own [worker bundle](deploy#worker-bundle), which stays staged
+   beside the new one. Verifying how this Dokploy application
    deploys an exact earlier commit without moving a shared branch is a
    recommended follow-up, not a gate.
 

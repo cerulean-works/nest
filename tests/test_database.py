@@ -767,7 +767,7 @@ class ControllerDatabaseTests(PostgresTestCase):
 
     @staticmethod
     def worker_jobs(hpc):
-        return [c for c in hpc.calls("sbatch") if c["script"] == "project/scripts/worker.sbatch"]
+        return [c for c in hpc.calls("sbatch") if c["script"].endswith("/scripts/worker.sbatch")]
 
     @staticmethod
     def job_rows(url):

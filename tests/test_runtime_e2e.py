@@ -38,8 +38,8 @@ from nest.errors import (
 )
 from nest.proto import execution_pb2
 
-WORKER_SCRIPT = "project/scripts/worker.sbatch"
-BUILD_SCRIPT = "project/scripts/environment-smoke.sbatch"
+WORKER_SCRIPT = "/scripts/worker.sbatch"
+BUILD_SCRIPT = "/scripts/environment-smoke.sbatch"
 
 
 @pytest.fixture
@@ -93,11 +93,20 @@ def _metadata(error: grpc.Call) -> dict:
 
 
 def _worker_jobs(hpc):
-    return [call for call in hpc.calls("sbatch") if call["script"] == WORKER_SCRIPT]
+    return [call for call in hpc.calls("sbatch") if call["script"].endswith(WORKER_SCRIPT)]
 
 
 def _build_jobs(hpc):
-    return [call for call in hpc.calls("sbatch") if call["script"] == BUILD_SCRIPT]
+    return [call for call in hpc.calls("sbatch") if call["script"].endswith(BUILD_SCRIPT)]
+
+
+def _environment_syncs(hpc):
+    """`uv sync` runs of user environments, not of Nest's own worker environment."""
+    return [
+        call
+        for call in hpc.calls("uv")
+        if call["argv"][0] == "sync" and "/environments/" in call["cwd"]
+    ]
 
 
 def _assert_meaningful_traceback(error: RemoteExecutionError, *frames: str):
@@ -173,9 +182,14 @@ def test_slurm_job_executes_and_returns_result(slurm_controller, hpc):
     assert result["total"] == 6
 
     [job] = _worker_jobs(hpc)
-    execution_id, environment_id, workdir, request_id, log_level, gpu, attempt = job["args"]
+    execution_id, environment_id, workdir, request_id, log_level, gpu, attempt, *rest = job["args"]
     # This Controller records only the legacy jobs table: one directory per execution.
     assert attempt == ""
+    # A single process: no distributed settings, then the bundle the job runs.
+    bundle = hpc.bundle().bundle_id
+    assert rest == ["", "", "", "", bundle]
+    assert job["script"] == f"releases/{bundle}/scripts/worker.sbatch"
+    assert not (hpc.base / "project").exists()
     job_dir = hpc.base / "jobs" / execution_id
     assert (job_dir / "input.pkl").is_file()
     assert (job_dir / "output.pkl").stat().st_size > 0
@@ -322,7 +336,7 @@ def test_containers_never_mount_the_host_home(slurm_controller, hpc, project):
     [job] = _worker_jobs(hpc)
     [run] = [call for call in calls if "NEST_GPU_REQUESTED" in call["env"]]
     environment_id, runtime = build["args"][0], _runtimes(hpc)[0].name
-    request_id, gpus = job["args"][3], job["args"][5]
+    request_id, gpus, bundle = job["args"][3], job["args"][5], job["args"][11]
     assert run["argv"][len(isolation) :] == [
         "--env",
         "CUDA_VISIBLE_DEVICES=",
@@ -332,16 +346,25 @@ def test_containers_never_mount_the_host_home(slurm_controller, hpc, project):
         f"NEST_REQUEST_ID={request_id}",
         "--env",
         "NEST_LOG_LEVEL=INFO",
+        "--env",
+        f"PYTHONPATH=/workspace/releases/{bundle}/src",
+        "--env",
+        "PYTHONPYCACHEPREFIX=/workspace/cache/pycache",
         str(hpc.image),
-        "sh",
-        "-c",
-        run["argv"][len(isolation) + 11],
-        "sh",
-        job["args"][0],
-        "output.pkl",
+        f"/workspace/worker-envs/{bundle}-{os.uname().machine}/bin/python",
+        "-P",
+        "-m",
+        "nest.worker",
+        f"/workspace/jobs/{job['args'][0]}/input.pkl",
+        f"/workspace/jobs/{job['args'][0]}/output.pkl",
         f"/workspace/environments/{environment_id}/runtimes/{runtime}/.venv/bin/python",
     ]
-    assert "uv run --frozen --no-dev" in run["argv"][len(isolation) + 11]
+    # Nest's own environment is synced from the bundle's lock, never installing Nest.
+    [sync] = [call for call in calls if "UV_PROJECT_ENVIRONMENT" in call["env"]]
+    assert sync["env"]["UV_PROJECT_ENVIRONMENT"] == (
+        f"/workspace/worker-envs/{bundle}-{os.uname().machine}"
+    )
+    assert "uv sync --frozen --no-dev --no-install-project" in sync["argv"][-3]
 
 
 def test_runtime_built_with_the_host_home_is_checked_then_kept_or_rebuilt(
@@ -352,7 +375,7 @@ def test_runtime_built_with_the_host_home_is_checked_then_kept_or_rebuilt(
         return "pong"
 
     def syncs():
-        return [c for c in hpc.calls("uv") if c["argv"][0] == "sync"]
+        return _environment_syncs(hpc)
 
     assert ping.remote() == "pong"
     [runtime] = _runtimes(hpc)
@@ -395,14 +418,14 @@ def test_environment_cache_miss_then_hit(slurm_controller, hpc, project):
     assert ping.remote() == "pong"
     assert len(_build_jobs(hpc)) == 1
     assert len(uploads()) == 2
-    syncs = [c for c in hpc.calls("uv") if c["argv"][0] == "sync"]
+    syncs = _environment_syncs(hpc)
     assert len(syncs) == 1
 
     # Second call: both caches hit, so nothing is uploaded or rebuilt.
     assert ping.remote() == "pong"
     assert len(_build_jobs(hpc)) == 1
     assert len(uploads()) == 2
-    assert len([c for c in hpc.calls("uv") if c["argv"][0] == "sync"]) == 1
+    assert len(_environment_syncs(hpc)) == 1
 
     [first, second] = _worker_jobs(hpc)
     assert first["args"][1] == second["args"][1] == _build_jobs(hpc)[0]["args"][0]
@@ -483,7 +506,7 @@ def test_environment_build_isolates_git_from_operator_credentials(slurm_controll
         return "pong"
 
     assert ping.remote() == "pong"
-    [sync] = [c for c in hpc.calls("uv") if c["argv"][0] == "sync"]
+    [sync] = _environment_syncs(hpc)
     env = sync["env"]
     [runtime] = _runtimes(hpc)
     # An empty per-build home hides ~/.netrc, ~/.gitconfig and stored credentials.
@@ -527,7 +550,7 @@ def test_git_dependency_without_git_in_image_fails_with_diagnostic(slurm_control
     assert "hpc-runtime target" in output
     assert "the runtime was not marked ready" in output
     # The build stops before uv, and nothing is marked ready or executed.
-    assert [c for c in hpc.calls("uv") if c["argv"][0] == "sync"] == []
+    assert _environment_syncs(hpc) == []
     assert not list((hpc.base / "environments").glob("*/runtimes/*/.ready"))
     assert _worker_jobs(hpc) == []
 
@@ -653,8 +676,9 @@ def test_controller_ssh_and_sbatch_commands_are_stable(slurm_controller, hpc, pr
     # Positional contract with scripts/environment-smoke.sbatch and worker.sbatch.
     assert build["args"] == [build["args"][0], str(hpc.base)]
     for job, environment_id, gpus in ((gpu_job, build["args"][0], "1"), (cpu_job, "", "0")):
-        execution_id, env, workdir, request_id, log_level, gpu, attempt = job["args"]
+        execution_id, env, workdir, request_id, log_level, gpu, attempt, *rest = job["args"]
         assert attempt == ""
+        assert rest == ["", "", "", "", hpc.bundle().bundle_id]
         assert re.fullmatch(r"[0-9a-f]{32}", execution_id)
         assert re.fullmatch(r"[0-9a-f]{32}", request_id)
         assert (env, workdir, log_level, gpu) == (environment_id, str(hpc.base), "INFO", gpus)
@@ -1009,7 +1033,7 @@ def test_ssh_timeout_during_sbatch_is_reported_and_not_resubmitted(start_slurm_c
     assert error.code() == grpc.StatusCode.UNKNOWN
     assert error.job_id is None
     execution_id = job["args"][0]
-    assert "status of project/scripts/worker.sbatch is unknown" in error.details()
+    assert f"status of {hpc.worker_script()} is unknown" in error.details()
     assert f"Execution ID: {execution_id}" in error.details()
     # Exactly one submission, and no polling or download afterward.
     assert len(hpc.calls("sbatch")) == 1

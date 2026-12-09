@@ -48,7 +48,7 @@ from nest.errors import (
 from nest.proto import execution_pb2
 from nest.worker import RankLostError, merge_ranks
 
-WORKER_SCRIPT = "project/scripts/worker.sbatch"
+WORKER_SCRIPT = "/scripts/worker.sbatch"
 
 NANO4_H200 = JobShapePolicy(
     cpus_per_node=104,
@@ -86,7 +86,7 @@ def start(monkeypatch, hpc):
 
 
 def _workers(hpc):
-    return [call for call in hpc.calls("sbatch") if call["script"] == WORKER_SCRIPT]
+    return [call for call in hpc.calls("sbatch") if call["script"].endswith(WORKER_SCRIPT)]
 
 
 def _call(error: BaseException) -> grpc.Call:
@@ -338,7 +338,7 @@ def test_distributed_call_runs_every_rank_and_returns_rank_zero(start, hpc, tmp_
     ):
         assert flag in flags
     assert not any(f.startswith(("--gpus-per-task", "--ntasks=")) for f in flags)
-    assert job["args"][7:] == ["distributed", "warn", "60", "default"]
+    assert job["args"][7:11] == ["distributed", "warn", "60", "default"]
     # The interconnect preflight's step (one task per node), then the ranks'.
     probe, srun = hpc.calls("srun")
     assert "--ntasks-per-node=1" in probe["flags"]
@@ -347,11 +347,15 @@ def test_distributed_call_runs_every_rank_and_returns_rank_zero(start, hpc, tmp_
     # Only rank 0's value is kept; the others record whether they raised.
     job_dir = _job_dir(hpc, job)
     assert cloudpickle.loads((job_dir / "ranks" / "1" / "output.pkl").read_bytes()) is None
-    # The project is synced once by the batch step; the ranks only read it.
-    syncing_runs = [
-        c for c in hpc.calls("uv") if c["argv"][0] == "run" and "--no-sync" not in c["argv"]
-    ]
-    assert len(syncing_runs) == 1
+    # Nest's own environment is synced once, by the batch step; the ranks only read it.
+    syncs = [c for c in hpc.calls("uv") if c["argv"][0] == "sync" and "/releases/" in c["cwd"]]
+    assert len(syncs) == 1
+    # Every rank, and the batch step, runs the bundle the Controller staged.
+    assert job["args"][11] == hpc.bundle().bundle_id
+    runs = [c for c in hpc.calls("apptainer") if "nest.worker" in c["argv"]]
+    assert len(runs) == 4 + 1  # four ranks, then the merge
+    for run in runs:
+        assert run["env"]["PYTHONPATH"] == f"/workspace/releases/{job['args'][11]}/src"
 
 
 def test_a_failing_rank_is_reported_with_its_rank(start, hpc):
@@ -520,7 +524,7 @@ def test_a_platform_without_memory_per_gpu_refuses_distributed_calls(start, hpc)
 
 
 def test_a_worker_script_without_distributed_ranks_is_refused_before_staging(start, hpc):
-    script = hpc.base / "project" / "scripts" / "worker.sbatch"
+    script = hpc.bundle_source / "scripts" / "worker.sbatch"
     script.write_text(
         script.read_text().replace(
             f"# nest-worker-protocol: {outcome.SCRIPT_PROTOCOL}", "# nest-worker-protocol: 2"

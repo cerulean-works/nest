@@ -9,7 +9,9 @@ replace it safely.
 
 Every Slurm job runs in this image. `scripts/environment-smoke.sbatch` uses it to
 run `uv sync --frozen --no-dev --no-install-project` for a user's `uv.lock`, and
-`scripts/worker.sbatch` uses it to run the deployed Nest runtime with `uv run`.
+`scripts/worker.sbatch` uses it to run Nest from the worker bundle the Controller
+stages, after syncing Nest's dependencies with `uv sync`
+(see [Worker bundle](deploy#worker-bundle)).
 
 The image is the `hpc-runtime` target of the repository's `Dockerfile`, next to
 the Controller image and built from the same base and uv:
@@ -242,11 +244,14 @@ apptainer exec --cleanenv images/uv-python314.sif.new uv --version
 apptainer exec --cleanenv images/uv-python314.sif.new python --version
 ```
 
-Then check it on a compute node, where jobs actually run. Adjust the partition
-and account lines in the script for your cluster:
+Then check it on a compute node, where jobs actually run. The script is in the
+staged worker bundle (`python -m nest.worker_bundle status` in the Controller
+container prints its directory); set the partition and account for your cluster
+on the command line:
 
 ```bash
-sbatch project/scripts/apptainer-smoke.sbatch "$PWD" "$PWD/images/uv-python314.sif.new"
+sbatch --account=<account> --partition=<partition> \
+    "releases/<bundle ID>/scripts/apptainer-smoke.sbatch" "$PWD" "$PWD/images/uv-python314.sif.new"
 ```
 
 The job prints the image's SHA-256 and checks Python, uv, Git, the SSH client and

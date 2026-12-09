@@ -52,6 +52,20 @@ A job pending for a reason it cannot outwait for `blocked_timeout` seconds raise
 
 [[autodoc]] backends.slurm.new_execution_id
 
+## Worker bundle
+
+The Slurm scripts and Nest code jobs run, built from the Controller's own files and
+staged under `<workdir>/releases/<bundle ID>/`. See
+[Worker bundle](../deploy#worker-bundle).
+
+[[autodoc]] worker_bundle.WorkerBundle
+
+[[autodoc]] worker_bundle.build
+
+[[autodoc]] worker_bundle.default_source
+
+[[autodoc]] worker_bundle.WorkerBundleSourceError
+
 ## Transports and session capabilities
 
 A transport runs the core's commands and advertises, through

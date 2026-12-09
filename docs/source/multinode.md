@@ -53,8 +53,9 @@ same function, so write it the way you would write a `torchrun` script.
   would drop `nodes` and run the function as one process. The same check covers
   `time=` (feature `walltime`) and `memory=` (feature `memory`). Calls with none of them make no extra request and work
   as before on older Controllers.
-- **Worker protocol 3**: the Platform's `scripts/worker.sbatch` must declare
-  protocol 3, or the call is refused with `WorkerProtocolError` before staging.
+- **Worker protocol 3**: the worker script in the Controller's
+  [worker bundle](deploy#worker-bundle) must declare protocol 3, or the call is
+  refused with `WorkerProtocolError` before staging.
 - **A deliberate memory per node**: `@nest.remote(memory=...)` on the call, or
   `NEST_SLURM_MEMORY_PER_GPU` (or `NEST_PLATFORM_<ID>_MEMORY_PER_GPU`) set on the
   Platform; with neither, the call is refused with `FAILED_PRECONDITION`
@@ -252,11 +253,11 @@ Other refusals:
   (`shape_memory_unset`), before anything is registered or submitted. Set
   `memory=` on the call, or the operator sets the memory per GPU; single-process
   calls are not affected.
-- `nodes` against a deployed worker script older than protocol 3:
-  `WorkerProtocolError`, before anything is staged. Update `scripts/worker.sbatch`
-  in the Platform's `project/` checkout.
+- `nodes` against a worker script older than protocol 3: `WorkerProtocolError`,
+  before anything is staged. The script ships with the Controller: deploy a newer
+  one.
 - A multi-node GPU call when the Platform sets `INTERCONNECT_PREFLIGHT=fail` but
-  the deployed worker script does not run the preflight: `WorkerProtocolError`,
+  the worker script does not run the preflight: `WorkerProtocolError`,
   before anything is staged.
 - `nodes=0` or a negative count: `ValueError` in the decorator.
 - `nodes` against a Controller older than this release, or one whose

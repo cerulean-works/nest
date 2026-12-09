@@ -77,7 +77,9 @@ RUNTIME_ID=$(
 RUNTIME_DIR="$ENV_DIR/runtimes/$RUNTIME_ID"
 READY="$RUNTIME_DIR/.ready"
 # The content of .ready says the runtime was built with the deployment's own home
-# (container_exec). The Controller rebuilds a runtime whose .ready lacks it.
+# (container_exec). The Controller rebuilds a runtime whose .ready lacks it. Neither
+# the runtime ID nor the mark names the worker bundle: a user environment does not
+# run Nest's code, so a new Controller version reuses every ready runtime.
 READY_MARK="nest-runtime-home: workdir"
 
 mkdir -p "$RUNTIME_DIR"

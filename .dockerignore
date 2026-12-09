@@ -9,5 +9,9 @@
 !src/**
 !docker/
 !docker/controller-entrypoint.sh
+!scripts/
+!scripts/worker.sbatch
+!scripts/environment-smoke.sbatch
+!scripts/apptainer-smoke.sbatch
 **/__pycache__/
 **/*.pyc

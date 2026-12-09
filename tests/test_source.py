@@ -51,7 +51,7 @@ from nest.source import (
     verify,
 )
 
-WORKER_SCRIPT = "project/scripts/worker.sbatch"
+WORKER_SCRIPT = "/scripts/worker.sbatch"
 _SEND = multinode._SEND
 # The scripted Controller of the capability tests.
 scripted_controller = multinode.stub_controller
@@ -752,7 +752,7 @@ def tasks(tmp_path, load, monkeypatch):
 
 
 def _workers(hpc):
-    return [call for call in hpc.calls("sbatch") if call["script"] == WORKER_SCRIPT]
+    return [call for call in hpc.calls("sbatch") if call["script"].endswith(WORKER_SCRIPT)]
 
 
 def _job_dir(hpc, job) -> Path:
@@ -774,7 +774,7 @@ def test_a_remote_call_imports_a_local_helper_module(start, hpc, tasks):
     assert manifest["digest"].startswith("sha256:")
     assert not (job_dir / "source" / ".env").exists()
     assert not (job_dir / "source" / "data").exists()
-    extractions = [c for c in hpc.calls("uv") if "--extract-source" in c["argv"]]
+    extractions = [c for c in hpc.calls("apptainer") if "--extract-source" in c["argv"]]
     assert len(extractions) == 1
 
 
@@ -797,7 +797,7 @@ def test_ranks_of_a_distributed_call_share_one_extraction(start, hpc, tasks):
     assert (value, rank) == (10, "0")
     [job] = _workers(hpc)
     assert Path(helper_file) == _job_dir(hpc, job) / "source" / "helpers.py"
-    extractions = [c for c in hpc.calls("uv") if "--extract-source" in c["argv"]]
+    extractions = [c for c in hpc.calls("apptainer") if "--extract-source" in c["argv"]]
     assert len(extractions) == 1
 
 
@@ -857,7 +857,7 @@ def test_source_false_needs_no_capability(scripted_controller, tasks, features):
 
 
 def test_an_older_worker_script_is_refused_before_staging(start, hpc, tasks):
-    script = hpc.base / "project" / "scripts" / "worker.sbatch"
+    script = hpc.bundle_source / "scripts" / "worker.sbatch"
     script.write_text(
         script.read_text().replace(
             f"# nest-worker-protocol: {outcome.SCRIPT_PROTOCOL}",
@@ -988,13 +988,14 @@ class RegistrySourceTests(_SourceProject, registry._Base):
         self.assertEqual(Path(helper_file), job_dir / "source" / "helpers.py")
 
     def test_an_older_script_fails_the_attempt_before_staging(self):
-        script = self.hpc.base / "project" / "scripts" / "worker.sbatch"
+        script = self.hpc.bundle_source / "scripts" / "worker.sbatch"
         script.write_text(
             script.read_text().replace(
                 f"# nest-worker-protocol: {outcome.SCRIPT_PROTOCOL}",
                 f"# nest-worker-protocol: {outcome.DISTRIBUTED_PROTOCOL}",
             )
         )
+        self.rebuild_bundle()
         error = self.refused(
             lambda: self.stub.Execute(self.request(), timeout=60, metadata=self.metadata())
         )
@@ -1005,13 +1006,14 @@ class RegistrySourceTests(_SourceProject, registry._Base):
         self.assertFalse(any(self.hpc.base.joinpath("jobs").rglob(source.ARCHIVE_FILE)))
 
     def test_an_older_script_is_refused_before_the_environment_build(self):
-        script = self.hpc.base / "project" / "scripts" / "worker.sbatch"
+        script = self.hpc.bundle_source / "scripts" / "worker.sbatch"
         script.write_text(
             script.read_text().replace(
                 f"# nest-worker-protocol: {outcome.SCRIPT_PROTOCOL}",
                 f"# nest-worker-protocol: {outcome.DISTRIBUTED_PROTOCOL}",
             )
         )
+        self.rebuild_bundle()
         _write(self.project_root / "uv.lock", "version = 1\n")
         request = client.build_request(self.compute, Resources(), self.project_root, (3,), {})
         self.assertTrue(request.HasField("environment") and request.HasField("source"))

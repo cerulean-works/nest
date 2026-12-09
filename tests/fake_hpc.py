@@ -30,10 +30,20 @@ then run unmodified:
   fake root for the interconnect preflight (`NEST_INTERCONNECT_ROOT`), with no RDMA
   device until `FakeHpc.fabric` adds HCAs and, optionally, a fake `libibverbs.so.1`.
 - `uv run ... python` uses the test interpreter, which has Nest installed;
-  `uv sync` creates a real virtual environment at `UV_PROJECT_ENVIRONMENT`. Each
-  call logs its HOME, uv cache, and Git and SSH environment variables.
-- `flock -x FD` and `flock -u FD` really lock and unlock the inherited descriptor,
-  so concurrent builds of one environment are serialized as on a real node.
+  `uv sync` creates a real virtual environment at `UV_PROJECT_ENVIRONMENT`, except
+  for Nest's own worker environment (`worker-envs/`), whose `bin/python` runs the
+  test interpreter: it has Nest's dependencies, and takes Nest itself from the
+  staged bundle (`PYTHONPATH`). Each call logs its HOME, uv cache, and Git and SSH
+  environment variables.
+- `flock [-w SECONDS] -x FD` and `flock -u FD` really lock and unlock the inherited
+  descriptor, so concurrent builds of one environment, and concurrent bundle
+  staging, are serialized as on a real node.
+- `squeue --user=U --format=%o` lists the script path of each queued or running
+  job, for worker bundle collection; `FakeHpc.fail_squeue_listing` makes it fail.
+
+The work directory has no Nest checkout: the Controller stages its worker bundle
+under `releases/`, built from `FakeHpc.bundle_source` (`NEST_WORKER_BUNDLE_SOURCE`),
+a copy of this checkout's scripts that a test may edit before the Controller starts.
 
 Every shim appends its invocation to a JSON-lines log so tests can assert the
 exact commands the Controller sends to the cluster.
@@ -53,6 +63,8 @@ Failure injection, for timeout and ambiguity regressions:
   `FakeHpc.set_job_state` then moves a held job on.
 - `FakeHpc.scancel_keeps_final_states()` makes `scancel` refuse a finished job, as
   Slurm does, instead of recording it cancelled.
+- `FakeHpc.release_job(job_id)` later runs a held job from the copy of its script
+  taken at submission, as Slurm starts a queued job.
 """
 
 import json
@@ -157,15 +169,22 @@ while args and args[0].startswith("--"):
 script, script_args = args[0], args[1:]
 import fcntl
 # Concurrent sbatch calls must each get a distinct job ID, as from Slurm.
-with open(STATE / "next-job-id", "a+") as counter:
-    fcntl.flock(counter, fcntl.LOCK_EX)
-    counter.seek(0)
-    job_id = int(counter.read() or 1000)
-    counter.seek(0)
-    counter.truncate()
-    counter.write(str(job_id + 1))
-log("sbatch", cwd=os.getcwd(), flags=flags, script=script, args=script_args, job_id=job_id)
-hold = STATE / "hold-state"
+released = os.environ.pop("FAKE_HPC_RUN_JOB", None)
+if released:
+    # FakeHpc.release_job: a held job starts now, from Slurm's copy of its script.
+    job_id = int(released)
+else:
+    with open(STATE / "next-job-id", "a+") as counter:
+        fcntl.flock(counter, fcntl.LOCK_EX)
+        counter.seek(0)
+        job_id = int(counter.read() or 1000)
+        counter.seek(0)
+        counter.truncate()
+        counter.write(str(job_id + 1))
+    log("sbatch", cwd=os.getcwd(), flags=flags, script=script, args=script_args, job_id=job_id)
+    copy = STATE / f"job-{job_id}.sbatch"
+    copy.write_bytes(Path(script).read_bytes())
+hold = STATE / "hold-state" if not released else STATE / "no-hold"
 options = dict(flag[2:].split("=", 1) for flag in flags if "=" in flag)
 hold_reason = STATE / "hold-reason"
 (STATE / f"job-{job_id}.json").write_text(json.dumps({
@@ -173,7 +192,10 @@ hold_reason = STATE / "hold-reason"
     "account": options.get("account", ""),
     "reason": hold_reason.read_text() if hold_reason.exists() else "None",
     "gpus": options.get("gpus-per-node", "0"),
+    "command": os.path.join(os.getcwd(), script),
 }))
+if released:
+    script = str(STATE / f"job-{job_id}.sbatch")
 if hold.exists():
     state_file(job_id).write_text(hold.read_text())
 elif Path(script).name.startswith("pending"):
@@ -228,6 +250,17 @@ else:
 print(f"{job_id};fake-cluster" if "--parsable" in flags else f"Submitted batch job {job_id}")
 """,
     "squeue": """
+user = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--user=")), None)
+if user is not None:
+    # `squeue --noheader --user=U --format=%o`: the command of each queued or running job.
+    log("squeue", argv=sys.argv[1:])
+    if (STATE / "squeue-fails").exists():
+        print("squeue: error: Unable to contact slurm controller", file=sys.stderr)
+        sys.exit(1)
+    for path in sorted(STATE.glob("job-*.state")):
+        if path.read_text() in ("PENDING", "RUNNING", "CONFIGURING", "COMPLETING"):
+            print(meta(path.name[4:-6]).get("command", ""))
+    sys.exit(0)
 job_id = job_flag(sys.argv[1:])
 path = state_file(job_id)
 state = path.read_text() if path.exists() else None
@@ -484,6 +517,15 @@ if args[0] == "sync":
         if not Path(name).is_file():
             sys.exit(f"missing {name}")
     target = os.environ["UV_PROJECT_ENVIRONMENT"]
+    if "/worker-envs/" in target:
+        # Nest's own dependencies: the test interpreter has them. Its `bin/python`
+        # runs that interpreter, which takes Nest itself from the bundle (PYTHONPATH).
+        (Path(target) / "bin").mkdir(parents=True, exist_ok=True)
+        python = Path(target) / "bin" / "python"
+        if not python.exists():
+            python.write_text(f'#!/bin/sh\\nexec {os.environ["FAKE_HPC_PYTHON"]} "$@"\\n')
+            python.chmod(0o755)
+        sys.exit(0)
     subprocess.run(
         [os.environ["FAKE_HPC_PYTHON"], "-m", "venv", "--without-pip", target], check=True
     )
@@ -492,13 +534,31 @@ sys.exit(f"unsupported uv command {args[0]}")
 """,
     "flock": """
 import fcntl
-# `flock -x FD` and `flock -u FD` act on the descriptor inherited from the calling
-# shell, as util-linux flock(1) does: the lock stays held after this process exits,
-# until the shell unlocks or closes the descriptor.
+# `flock [-w SECONDS] -x FD` and `flock -u FD` act on the descriptor inherited from the
+# calling shell, as util-linux flock(1) does: the lock stays held after this process
+# exits, until the shell unlocks or closes the descriptor. `-w` gives up with status 1.
 args = sys.argv[1:]
+wait = None
+if args[:1] == ["-w"]:
+    wait = float(args[1])
+    args = args[2:]
 if len(args) != 2 or args[0] not in ("-x", "-u") or not args[1].isdigit():
-    sys.exit(f"fake flock supports only -x FD and -u FD, got {args}")
-fcntl.flock(int(args[1]), fcntl.LOCK_EX if args[0] == "-x" else fcntl.LOCK_UN)
+    sys.exit(f"fake flock supports only [-w N] -x FD and -u FD, got {sys.argv[1:]}")
+fd = int(args[1])
+if args[0] == "-u":
+    fcntl.flock(fd, fcntl.LOCK_UN)
+elif wait is None:
+    fcntl.flock(fd, fcntl.LOCK_EX)
+else:
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                sys.exit(1)
+            time.sleep(0.05)
 """,
 }
 
@@ -633,9 +693,14 @@ class FakeHpc:
         # The deployed Apptainer image that the backend and batch scripts expect.
         self.image = self.base / "images" / "uv-python314.sif"
         self.image.write_bytes(b"fake apptainer image")
-        # The deployed project contains the worker scripts.
-        (self.base / "project").mkdir()
-        shutil.copytree(REPOSITORY / "scripts", self.base / "project" / "scripts")
+        # The Controller's worker bundle source (NEST_WORKER_BUNDLE_SOURCE): its own
+        # copy of the scripts, which a test may edit before the Controller starts,
+        # and this checkout's package and lock. The work directory has no Nest
+        # checkout: the Controller stages the bundle under releases/.
+        self.bundle_source = root / "bundle-source"
+        shutil.copytree(REPOSITORY / "scripts", self.bundle_source / "scripts")
+        for name in ("src", "pyproject.toml", "uv.lock"):
+            (self.bundle_source / name).symlink_to(REPOSITORY / name)
 
         self.nvidia_libs = root / "nvidia"
         self.rdma_libs = root / "rdma"
@@ -659,6 +724,7 @@ class FakeHpc:
             "NEST_SLURM_HOST": self.host,
             "NEST_SLURM_ACCOUNT": "test-account",
             "NEST_SLURM_WORKDIR": str(self.base),
+            "NEST_WORKER_BUNDLE_SOURCE": str(self.bundle_source),
             "NEST_LOG_LEVEL": "INFO",
             "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
             "FAKE_HPC_HOST": self.host,
@@ -807,6 +873,59 @@ class FakeHpc:
         reporting, once the other ranks have ended.
         """
         (self.state / "srun-kill-rank").write_text(str(rank))
+
+    def fail_squeue_listing(self) -> None:
+        """Makes `squeue --user=...` (the queue listing) fail, as when slurmctld is down."""
+        (self.state / "squeue-fails").write_text("")
+
+    def bundle(self):
+        """The worker bundle built from `bundle_source`, as the Controller builds it."""
+        from nest import worker_bundle
+
+        return worker_bundle.build(self.bundle_source)
+
+    def stage_bundle(self) -> str:
+        """
+        Stages the worker bundle under `base/releases/` as the Controller does (read-only,
+        complete), for tests that submit a script directly; returns its ID.
+        """
+        import io
+        import tarfile
+
+        bundle = self.bundle()
+        target = self.base / "releases" / bundle.bundle_id
+        if not target.exists():
+            with tarfile.open(fileobj=io.BytesIO(bundle.archive())) as tar:
+                tar.extractall(target, filter="data")
+            for path in (target, *target.rglob("*")):
+                path.chmod(path.stat().st_mode & ~0o222)
+        return bundle.bundle_id
+
+    def worker_script(self) -> str:
+        """The worker script path the Controller submits, relative to `base`."""
+        return f"releases/{self.bundle().bundle_id}/scripts/worker.sbatch"
+
+    def build_script(self) -> str:
+        """The environment build script path the Controller submits, relative to `base`."""
+        return f"releases/{self.bundle().bundle_id}/scripts/environment-smoke.sbatch"
+
+    def release_job(self, job_id: int) -> str:
+        """
+        Runs a job that `hold_jobs` held, as Slurm starts it later: from the copy of
+        its script taken at submission, with its arguments. Returns its final state.
+        """
+        [call] = [c for c in self.calls("sbatch") if c["job_id"] == job_id]
+        env = {**os.environ, **self.controller_settings(), "FAKE_HPC_RUN_JOB": str(job_id)}
+        import subprocess
+
+        subprocess.run(
+            [str(self.bin / "sbatch"), *call["flags"], call["script"], *call["args"]],
+            cwd=call["cwd"],
+            env=env,
+            check=True,
+            capture_output=True,
+        )
+        return self.job_state(job_id) or ""
 
     def scancel_keeps_final_states(self) -> None:
         """Makes `scancel` refuse a job that already finished, as Slurm does."""

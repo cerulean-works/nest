@@ -262,15 +262,27 @@ class DatabaseUnavailableError(InfrastructureError):
 
 class WorkerProtocolError(InfrastructureError):
     """
-    The deployed worker script cannot run this call: it predates the outcome record
-    (worker protocol 1) and this Controller refuses legacy workers
+    The worker script cannot run this call: it predates the outcome record (worker
+    protocol 1) and this Controller refuses legacy workers
     (`NEST_LEGACY_WORKERS=refuse`, the default), or the call is distributed
-    (`nodes=`) and the script predates distributed ranks (protocol 3). Raised before
-    anything is staged or submitted: update the Platform's Nest checkout, or have
-    the operator allow legacy workers during a rollout.
+    (`nodes=`) and the script predates distributed ranks (protocol 3). The script
+    ships in the Controller's worker bundle, so this means the Controller itself is
+    too old. Raised before anything is staged or submitted.
     """
 
     kind = "worker_protocol_unsupported"
+    status = grpc.StatusCode.FAILED_PRECONDITION
+
+
+class WorkerBundleError(InfrastructureError):
+    """
+    The Controller cannot stage or use its worker bundle on the cluster: the bundle's
+    directory there does not match its manifest, or staging failed. Nothing was
+    submitted. The message says what to fix; see the deployment guide, "Worker
+    bundle".
+    """
+
+    kind = "worker_bundle_unavailable"
     status = grpc.StatusCode.FAILED_PRECONDITION
 
 
@@ -726,6 +738,7 @@ INFRASTRUCTURE_ERRORS: dict[str, type[InfrastructureError]] = {
         SSHTimeoutError,
         SubmissionUnknownError,
         WorkerProtocolError,
+        WorkerBundleError,
         SharedArtifactsRetryError,
         QueueTimeoutError,
         JobBlockedError,

@@ -6,9 +6,11 @@
 # Apptainer: the container already is the image, `--bind SRC:/workspace` becomes a
 # symlink, `--home DIR` sets HOME (an exec without it fails, as it would mount the
 # host home), `--pwd` the working directory, and `--cleanenv` keeps only PATH, HOME
-# and the names listed in RUNTIME_KEEP_ENV. Needs network access to PyPI and
-# github.com. This is container validation only; it does not exercise Slurm or a
-# real Apptainer.
+# and the names listed in RUNTIME_KEEP_ENV. An `ssh` emulator runs the Controller's
+# remote commands locally, so its real code stages the worker bundle under
+# releases/: there is no Nest checkout in the work directory. Needs network access
+# to PyPI and github.com. This is container validation only; it does not exercise
+# Slurm or a real Apptainer.
 #
 # Usage: bash tests/hpc_runtime_flow.sh [REPOSITORY]
 #   EXPECT=ready (default): Git dependency installs, imports in the user runtime,
@@ -25,7 +27,7 @@ fixture="$repo/tests/fixtures/git-dependency"
 work=$(mktemp -d)
 base="$work/nest"
 export HOME="$work/home"
-mkdir -p "$HOME" "$work/bin" "$base"/{images,environments,jobs,project}
+mkdir -p "$HOME" "$work/bin" "$base"/{images,environments,jobs}
 
 if [[ -e /workspace ]]; then
     echo "/workspace already exists; run this in a disposable container" >&2
@@ -70,6 +72,18 @@ fi
 exec env "${extra[@]}" "$@"
 SHIM
 chmod +x "$work/bin/apptainer"
+
+# `ssh [-o OPTION]... [-p PORT] [-l USER] HOST COMMAND`, run locally as the login node
+# would, with the standard input passed on (the bundle upload).
+cat > "$work/bin/ssh" <<'SHIM'
+#!/bin/bash
+while [[ "$1" == -* ]]; do shift 2; done
+shift
+exec bash -c "$1"
+SHIM
+# `squeue --noheader --user=U --format=%o`: no job is queued.
+printf '#!/bin/sh\nexit 0\n' > "$work/bin/squeue"
+chmod +x "$work/bin/ssh" "$work/bin/squeue"
 export PATH="$work/bin:$PATH"
 
 fail() {
@@ -144,21 +158,49 @@ runtime="$base/environments/$env_id/runtimes/$first_runtime"
 [[ -n "$(ls -A "$base/cache/uv")" ]] || fail "uv did not use the deployment's cache"
 [[ ! -e "$HOME/.cache/uv" ]] || fail "uv used the host home's cache"
 
-echo "=== Nest runtime: user environment and no-project calls ==="
-cp -r "$repo/pyproject.toml" "$repo/uv.lock" "$repo/README.md" "$repo/LICENSE" "$repo/src" \
-    "$repo/scripts" "$base/project/"
+echo "=== The Controller stages its worker bundle ==="
+# The Controller's own environment: Nest's dependencies, and Nest from the checkout.
+controller() {
+    (cd "$repo" && UV_PROJECT_ENVIRONMENT="$work/controller" \
+        uv sync --frozen --no-dev --no-install-project --quiet)
+    PYTHONPATH="$repo/src" NEST_WORKER_BUNDLE_SOURCE="$repo" "$work/controller/bin/python" "$@"
+}
+controller - "$base" > "$work/bundle-id" <<'PY'
+import sys
 
+from nest.backends.slurm import SlurmBackend, SlurmConfig
+
+backend = SlurmBackend(SlurmConfig(ssh_host="login", account="acct", worker_workdir=sys.argv[1]))
+assert backend.ensure_worker_bundle() == "staged"
+assert backend.ensure_worker_bundle(force=True) == "present"
+assert backend.check_worker_bundle() == "present"
+print(backend.worker_bundle.bundle_id)
+PY
+bundle=$(cat "$work/bundle-id")
+[[ "$bundle" =~ ^[0-9a-f]{64}$ ]] || fail "no bundle ID: $bundle"
+[[ -f "$base/releases/$bundle/MANIFEST.sha256" ]] || fail "the bundle was not staged"
+[[ -z "$(find "$base/releases" -name '.staging-*')" ]] || fail "a staging directory was left"
+[[ -z "$(find "$base/releases/$bundle" -perm /222)" ]] || fail "the bundle is writable"
+[[ ! -e "$base/project" ]] || fail "a Nest checkout exists"
+
+worker() {
+    # Usage: worker EXECUTION_ID ENV_ID; the remaining arguments empty, then the bundle.
+    bash "$base/releases/$bundle/scripts/worker.sbatch" "$1" "$2" "$base" "" INFO \
+        "" "" "" "" "" "" "$bundle"
+}
+
+echo "=== Nest runtime: user environment and no-project calls ==="
 with_env_job=$(printf 'a%.0s' {1..32})
 no_env_job=$(printf 'b%.0s' {1..32})
-mkdir "$base/jobs/$with_env_job" "$base/jobs/$no_env_job"
+tampered_job=$(printf 'c%.0s' {1..32})
+mkdir "$base/jobs/$with_env_job" "$base/jobs/$no_env_job" "$base/jobs/$tampered_job"
 (
-    cd "$base/project"
-    uv run --frozen --no-dev python - "$base/jobs" "$with_env_job" "$no_env_job" <<'PY'
+    controller - "$base/jobs" "$with_env_job" "$no_env_job" "$tampered_job" <<'PY'
 import sys
 
 import cloudpickle
 
-jobs, with_env, no_env = sys.argv[1:]
+jobs, with_env, no_env, tampered = sys.argv[1:]
 
 
 def probe():
@@ -174,19 +216,24 @@ def double(x):
     return x * 2
 
 
-for job, call in ((with_env, (probe, (), {})), (no_env, (double, (21,), {}))):
+for job, call in (
+    (with_env, (probe, (), {})),
+    (no_env, (double, (21,), {})),
+    (tampered, (double, (1,), {})),
+):
     with open(f"{jobs}/{job}/input.pkl", "wb") as f:
         cloudpickle.dump(call, f)
 PY
 )
 
-bash "$repo/scripts/worker.sbatch" "$with_env_job" "$env_id" "$base" "" INFO ||
-    fail "worker with the user environment failed"
-bash "$repo/scripts/worker.sbatch" "$no_env_job" "" "$base" "" INFO ||
-    fail "worker without a project failed"
+worker "$with_env_job" "$env_id" > "$work/with-env.log" 2>&1 ||
+    { cat "$work/with-env.log"; fail "worker with the user environment failed"; }
+grep -q "Worker bundle: \[$bundle\]" "$work/with-env.log" || fail "the worker did not check its bundle"
+worker "$no_env_job" "" || fail "worker without a project failed"
+[[ -x "$base/worker-envs/$bundle-$(uname -m)/bin/python" ]] || fail "no worker environment"
+[[ -z "$(find "$base/releases/$bundle" -name __pycache__)" ]] || fail "the bundle was written to"
 (
-    cd "$base/project"
-    uv run --frozen --no-dev python - "$base/jobs" "$with_env_job" "$no_env_job" "$env_id" <<'PY'
+    controller - "$base/jobs" "$with_env_job" "$no_env_job" "$env_id" <<'PY'
 import sys
 
 import cloudpickle
@@ -201,6 +248,31 @@ with open(f"{jobs}/{no_env}/output.pkl", "rb") as f:
 print("User runtime imported six", version, "from", prefix)
 PY
 ) || fail "remote results are wrong"
+
+echo "=== A changed bundle is refused before the function runs ==="
+chmod u+w "$base/releases/$bundle/src/nest/worker.py"
+echo "# changed" >> "$base/releases/$bundle/src/nest/worker.py"
+status=0
+worker "$tampered_job" "" > "$work/tampered.log" 2>&1 || status=$?
+(( status != 0 )) || fail "a changed bundle ran"
+grep -q "does not match its manifest" "$work/tampered.log" || fail "missing bundle diagnostic"
+[[ ! -e "$base/jobs/$tampered_job/output.pkl" ]] || fail "the function ran"
+status=0
+controller - "$base" <<'PY' || status=$?
+import sys
+
+from nest.backends.slurm import SlurmBackend, SlurmConfig
+from nest.errors import WorkerBundleError
+
+backend = SlurmBackend(SlurmConfig(ssh_host="login", account="acct", worker_workdir=sys.argv[1]))
+try:
+    backend.ensure_worker_bundle()
+except WorkerBundleError as exc:
+    assert "does not match its manifest" in str(exc), exc
+else:
+    raise SystemExit("the Controller used a changed bundle")
+PY
+(( status == 0 )) || fail "the Controller did not refuse the changed bundle"
 
 echo "=== Cache hit ==="
 build "$env_id" "$work/hit.log" || fail "cached build failed"

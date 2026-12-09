@@ -217,7 +217,7 @@ on a trusted private network such as an authorized Tailnet.
 | `NEST_CONTROLLER_AUTH` | `session` with `NEST_DATABASE_URL`, otherwise `none` | `session` authenticates every gRPC call with a Nest CLI session and authorizes it with the Project policy (see [Security and limitations](security#authenticated-execution)). Needs `NEST_DATABASE_URL`. `none` serves every caller that can reach the listener. |
 | `NEST_CONTROLLER_ALLOW_PLAINTEXT` | `false` | With `NEST_CONTROLLER_AUTH=session`, a non-loopback listener needs TLS (`NEST_TLS_*`) because every call carries a session token. `true` approves plaintext gRPC on a network that is already encrypted and access-controlled, such as an authorized Tailnet. Ignored with `NEST_CONTROLLER_AUTH=none`. |
 | `NEST_EXECUTION_REGISTRY` | `required` with session authentication, else `legacy` | `required` admits every Slurm submission through the durable Execution Registry, which needs `NEST_CONTROLLER_AUTH=session` and, for a Mode A Platform, its `SSH_USER`. `legacy` keeps the trusted Mode A path that records only `jobs`; it is refused for a Mode B Platform under session authentication. See [Admit submissions through the Execution Registry](execution-registry). |
-| `NEST_LEGACY_WORKERS` | `refuse` | `refuse` refuses a registry-backed `Execute` whose Platform's worker script (`project/scripts/worker.sbatch`) predates the outcome record (it declares no `# nest-worker-protocol: 2`), before anything is staged or submitted, with `FAILED_PRECONDITION` (`worker_protocol_unsupported`). `allow` admits it during a rollout: the job runs in the shared execution directory as before, and its completion is recorded as an unverified success (`worker_protocol` 1). See [Application failures](execution-registry#application-failures). |
+| `NEST_LEGACY_WORKERS` | `refuse` | `refuse` refuses a registry-backed `Execute` whose worker script (`scripts/worker.sbatch` in the Controller's [worker bundle](deploy#worker-bundle)) predates the outcome record (it declares no `# nest-worker-protocol: 2`), before anything is staged or submitted, with `FAILED_PRECONDITION` (`worker_protocol_unsupported`). `allow` admits it during a rollout: the job runs in the shared execution directory as before, and its completion is recorded as an unverified success (`worker_protocol` 1). Since the worker bundle, a Controller always submits its own current script, so this setting no longer changes anything. See [Application failures](execution-registry#application-failures). |
 | `NEST_EXECUTION_AUTHORITIES` | `controller_owned` | The execution authorities this deployment permits: `controller_owned` (Mode A, Controller SSH) and/or `user_owned` (Mode B, the User's own HPC account), comma-separated. The Platform and Project policies must permit an authority too. Anything but `controller_owned` needs `NEST_EXECUTION_REGISTRY=required`. `user_owned` submissions are authorized and then refused until the user-owned transport exists; they never fall back to the Controller's credentials. Where all three layers permit `user_owned`, submissions that ask for no authority (every SDK and CLI submission) resolve to `user_owned` and are refused too. See [Authorize execution authority and HPC account bindings](hpc-access). |
 | `NEST_CONTROLLER_LOCAL_EXECUTION` | `true` on a loopback listener or without authentication, else `false` | Whether an authenticated Controller with `NEST_EXECUTOR=local` deserializes and runs calls in its own process. Refused with `NEST_EXECUTOR=slurm`. See [Public API security](public-api-security#the-controller-side-code-path). |
 | `NEST_GRPC_MAX_WORKERS`, `NEST_GRPC_MAX_CONCURRENT_RPCS` | `4`, `32` | RPC worker threads, and RPCs running or queued at once; more get `RESOURCE_EXHAUSTED`. |
@@ -329,7 +329,8 @@ Platform `default`. This is the form Compose passes through from `.env`:
 | `NEST_SLURM_ACCOUNT` | Unset | Default Slurm account. |
 | `NEST_SLURM_PARTITION` | `h200_256gpu` | Slurm partition for the team allocation. Set this to a partition available to the configured account for other deployments. |
 | `NEST_SLURM_TIME` | `00:05:00` | Default `sbatch --time`, in a Slurm format such as `30`, `00:05:00` or `1-00:00:00`, for a call without `@nest.remote(time=...)`. Environment builds keep their script's limit. |
-| `NEST_SLURM_WORKDIR` | Unset | Absolute shared HPC directory containing `project/`, `images/`, `environments/` and `jobs/`. |
+| `NEST_SLURM_WORKDIR` | Unset | Absolute shared HPC directory containing `images/`, `releases/` (the worker bundles the Controller stages), `worker-envs/`, `environments/` and `jobs/`. See [HPC Work Directory](deploy#hpc-work-directory). |
+| `NEST_WORKER_BUNDLE_SOURCE` | `/opt/nest/worker-bundle` in the Controller image, else the source checkout | Directory the Controller builds its [worker bundle](deploy#worker-bundle) from: `scripts/`, `src/nest/`, `pyproject.toml` and `uv.lock`. Leave it unset in the image; it is for development and tests. |
 
 With `NEST_EXECUTOR=slurm`, a login node, account and work directory are required.
 In local mode a login node and account are enough to enable the job status and
@@ -846,9 +847,8 @@ logging setup replaces the application's root logger handlers.
    The worker and isolated user interpreter receive the request ID and log level
    explicitly, including when Apptainer clears the host environment.
 
-Deploy the updated Python runtime **and** `scripts/worker.sbatch` together to
-preserve the request ID and log level across Slurm workers. Existing three-argument
-worker script invocations still work; their worker generates its own request ID.
+The worker script and the worker come from the same [worker bundle](deploy#worker-bundle),
+so the request ID and log level always reach the Slurm workers.
 
 Slurm polling records the initial state and later state changes at `INFO`, so an
 unchanged queue state does not flood the log. A timeout records the job ID; it does

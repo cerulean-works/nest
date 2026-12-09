@@ -165,6 +165,7 @@ class SubmitTests(unittest.TestCase):
         slurm = backend()
         with (
             mock.patch.object(slurm, "stage_payload", return_value="/nest/jobs/" + "a" * 32),
+            mock.patch.object(slurm, "ensure_worker_bundle"),
             mock.patch.object(slurm, "submit", side_effect=SubmissionUnknownError("lost")) as sub,
             self.assertRaises(SubmissionUnknownError) as caught,
         ):

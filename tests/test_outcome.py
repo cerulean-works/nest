@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -10,7 +11,7 @@ from unittest import mock
 import cloudpickle
 import pytest
 
-from nest import outcome
+from nest import outcome, worker_bundle
 from nest.admission import completion
 from nest.backends.slurm import SlurmBackend, SlurmConfig
 from nest.errors import RemoteCommandError, SSHError
@@ -227,21 +228,17 @@ def test_attempt_directories_are_per_attempt_under_the_execution():
         ("#!/bin/bash\n# nest-worker-protocol: two\n", 1),
     ],
 )
-def test_worker_protocol_is_read_from_the_deployed_script(tmp_path, script, protocol):
-    (tmp_path / "project" / "scripts").mkdir(parents=True)
-    (tmp_path / "project" / "scripts" / "worker.sbatch").write_text(script)
+def test_worker_protocol_is_read_from_the_bundled_script(tmp_path, script, protocol):
+    shutil.copytree(REPOSITORY / "scripts", tmp_path / "scripts")
+    for name in ("src", "pyproject.toml", "uv.lock"):
+        (tmp_path / name).symlink_to(REPOSITORY / name)
+    (tmp_path / "scripts" / "worker.sbatch").write_text(script)
     slurm = SlurmBackend(
-        SlurmConfig(
-            ssh_host="hpc", account="acct", work_root="/nest/jobs", worker_workdir=str(tmp_path)
-        )
+        SlurmConfig(ssh_host="hpc", account="acct", work_root="/nest/jobs", worker_workdir="/w"),
+        bundle=worker_bundle.build(tmp_path),
     )
-
-    def run(command):
-        return subprocess.run(
-            ["bash", "-c", command], check=True, capture_output=True, text=True
-        ).stdout.strip()
-
-    with mock.patch.object(SlurmBackend, "_run_remote", side_effect=run):
+    # The script ships with the Controller: reading it needs no SSH.
+    with mock.patch.object(SlurmBackend, "_ssh", side_effect=AssertionError("no SSH")):
         assert slurm.worker_protocol() == protocol
 
 

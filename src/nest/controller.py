@@ -1,6 +1,7 @@
 import json
 import re
 import signal
+import threading
 import time
 from concurrent import futures
 from datetime import datetime, timedelta
@@ -113,6 +114,7 @@ from .errors import (
     RemoteCommandError,
     SlurmJobError,
     SubmissionUnknownError,
+    WorkerBundleError,
 )
 from .executor import execute
 from .mail import start_email_service
@@ -121,6 +123,7 @@ from .proto import execution_pb2, execution_pb2_grpc
 from .rpc_guard import RpcGuard, current_client, server_options
 from .source import InvalidSourceError
 from .source import verify as verify_source
+from .worker_bundle import WorkerBundleSourceError
 
 logger = get_logger("nest.controller")
 
@@ -2600,6 +2603,24 @@ def build_backend(config: ControllerConfig) -> SlurmBackend | None:
     )
 
 
+def stage_worker_bundle(backend: SlurmBackend) -> None:
+    """
+    Stages the Controller's worker bundle on the cluster and removes old ones, at
+    startup and in the background. Never raises: if the cluster is unreachable, the
+    first call stages the bundle instead, and its error reaches the caller.
+
+    Args:
+        backend ([`backends.slurm.SlurmBackend`]): The default Platform's backend.
+    """
+    try:
+        backend.ensure_worker_bundle()
+        backend.collect_worker_bundles()
+    except WorkerBundleError as exc:
+        logger.error("Worker bundle unusable: %s", exc)
+    except (InfrastructureError, WorkerBundleSourceError, ValueError) as exc:
+        logger.warning("Worker bundle not staged at startup; the first call stages it: %s", exc)
+
+
 def _log_bootstrap(database: Database, config: ControllerConfig) -> None:
     """Says whether NEST_BOOTSTRAP_ADMIN_GOOGLE_EMAIL can still take effect."""
     if config.bootstrap_admin_email is None:
@@ -3001,6 +3022,13 @@ def main():
             # unknown before any new submission is admitted.
             sweeper.start()
         server.start()
+        if slurm_backend is not None and slurm_backend.config.worker_workdir:
+            threading.Thread(
+                target=stage_worker_bundle,
+                args=(slurm_backend,),
+                name="nest-worker-bundle",
+                daemon=True,
+            ).start()
         record_start(config, database)
         auth = start_auth_service(
             config.google,

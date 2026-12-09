@@ -54,8 +54,8 @@ from nest.errors import ERROR_KIND_METADATA, REQUEST_FEATURES, UnsupportedFeatur
 from nest.proto import execution_pb2
 from nest.remote import Resources
 
-WORKER_SCRIPT = "project/scripts/worker.sbatch"
-BUILD_SCRIPT = "project/scripts/environment-smoke.sbatch"
+WORKER_SCRIPT = "/scripts/worker.sbatch"
+BUILD_SCRIPT = "/scripts/environment-smoke.sbatch"
 
 INVALID_NAMES = [
     "",
@@ -460,7 +460,7 @@ def test_legacy_controller_runs_a_call_without_partition_as_before(start, hpc):
         return "quick"
 
     assert quick.remote() == "quick"
-    [worker] = [c for c in hpc.calls("sbatch") if c["script"] == WORKER_SCRIPT]
+    [worker] = [c for c in hpc.calls("sbatch") if c["script"].endswith(WORKER_SCRIPT)]
     assert "--partition=dev" in worker["flags"]
 
 
@@ -559,7 +559,7 @@ class RegistryPartitionTests(_PartitionMixin, _LimitsBase):
         return cloudpickle.loads(response.result)
 
     def workers(self):
-        return [c for c in self.sbatch_calls() if c["script"] == WORKER_SCRIPT]
+        return [c for c in self.sbatch_calls() if c["script"].endswith(WORKER_SCRIPT)]
 
     def recorded(self):
         [attempt] = self.attempts()[-1:]
@@ -712,7 +712,7 @@ class RegistryPartitionTests(_PartitionMixin, _LimitsBase):
     def test_environment_build_runs_on_the_selected_partition(self):
         self.assertEqual(self.call(partition="16gpus", environment=True), 42)
         build, worker = self.sbatch_calls()
-        self.assertEqual(build["script"], BUILD_SCRIPT)
+        self.assertTrue(build["script"].endswith(BUILD_SCRIPT))
         self.assertIn("--partition=16gpus", build["flags"])
         self.assertIn("--partition=16gpus", worker["flags"])
         # The build keeps its own allocation policy: no GPU for the build.

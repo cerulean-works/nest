@@ -1612,8 +1612,8 @@ class RegistryAdmission:
                 f"The worker script on {self.profile.id!r} declares protocol {protocol}, which "
                 f"predates the outcome record (protocol {WORKER_PROTOCOL}), so this Controller "
                 "could not tell a function that raised from one that returned. Nothing was "
-                "submitted. Update the Platform's Nest checkout, or allow legacy workers "
-                "during the rollout (NEST_LEGACY_WORKERS=allow)."
+                "submitted. Deploy a Controller whose worker bundle declares it, or allow "
+                "legacy workers (NEST_LEGACY_WORKERS=allow)."
             )
         if protocol < WORKER_PROTOCOL and self._shares_artifacts(admission):
             raise SharedArtifactsRetryError(

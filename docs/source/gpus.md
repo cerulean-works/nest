@@ -80,23 +80,17 @@ execution can be retried. Only scheduler or transport failures, including
 
 ## Roll out
 
-The change has two parts that can be deployed in either order:
-
-1. Update the Controller. It passes the GPU request as the worker script's sixth
-   argument; an older script ignores it.
-2. Update `scripts/worker.sbatch` in the deployed `project/` directory on the
-   cluster. Until the Controller is updated, the new script runs every job CPU-only,
-   as before.
+Deploy the Controller: it stages the worker script with its
+[worker bundle](deploy#worker-bundle) and passes the GPU request as the script's
+sixth argument.
 
 Then, on an authorized NVIDIA node, run the example above with `gpu=1`, then `gpu=2`
 where the account allows it, and a `gpu=0` function that checks
 `torch.cuda.is_available()` is `False`. Each job's output file shows the decision
 (`GPU mode: enabled requested=1 allocated=1 CUDA_VISIBLE_DEVICES=...`).
 
-To roll back, restore the previous `scripts/worker.sbatch`; a job launched by it
-gets no `--nv`, so GPU functions fail at `torch.cuda.is_available()` as before.
-If the cluster copy carries a local `--nv` edit, compare it with the release
-before replacing it.
+To roll back, deploy the previous Controller; its jobs run its own bundle's
+script.
 
 ## Limitations
 

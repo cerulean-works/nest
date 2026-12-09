@@ -152,6 +152,7 @@ parsing messages:
 | `client_gone` | `CANCELLED` |
 | `result_too_large` | `RESOURCE_EXHAUSTED` |
 | `distributed_rpc_required` | `FAILED_PRECONDITION` (`nodes` sent through `Execute` or `SubmitExecution`) |
+| `worker_bundle_unavailable` | `FAILED_PRECONDITION` (the worker bundle cannot be staged or does not match its manifest) |
 
 Admission limits ([Admission limits](../admission-limits)) answer
 `RESOURCE_EXHAUSTED` or `FAILED_PRECONDITION` with the limit's reason in the
