@@ -281,6 +281,10 @@ MAX_BODY_BYTES = 4096
 WORKLOAD_MAX_BODY_BYTES = 16384
 """Largest workload token exchange body accepted: a workload token plus its JSON."""
 
+BATCH_INVITE_MAX_BODY_BYTES = 32768
+"""Largest batch invitation body accepted: `MAX_BATCH` addresses of up to 320
+characters each, plus their JSON."""
+
 _SECURITY_HEADERS = {
     "Cache-Control": "no-store",
     # The callback URL holds the authorization code: never pass it on as a referrer.
@@ -1661,7 +1665,11 @@ class _Handler(BaseHTTPRequestHandler):
             if content_type != "application/json":
                 self._json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "invalid_request"})
                 return
-            body = self._read_body()
+            # A full batch of long addresses is larger than the default body limit allows.
+            batch = path.startswith(PROJECTS_API_PATH + "/") and path.rstrip("/").endswith(
+                "/invitations/batch"
+            )
+            body = self._read_body(limit=BATCH_INVITE_MAX_BODY_BYTES if batch else MAX_BODY_BYTES)
             if body is None:
                 return
             try:

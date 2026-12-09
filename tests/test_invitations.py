@@ -815,6 +815,22 @@ class InvitationHTTPTests(_InvitationBase):
             (status, body),
             (400, {"error": "batch_too_large", "max_batch": MAX_BATCH, "count": MAX_BATCH + 1}),
         )
+        # A full batch of long addresses fits, though it is larger than other bodies may be.
+        domain = ".".join(["b" * 63] * 3) + ".example.org"
+        longest = [f"{i:02}{'a' * 62}@{domain}" for i in range(MAX_BATCH)]
+        status, body = self.call(
+            "POST", batch, cookie=owner, body={"emails": longest, "role": "viewer"}
+        )
+        self.assertEqual((status, body.get("counts")), (200, {"created": MAX_BATCH}))
+        self.assertEqual(
+            self.call(
+                "POST",
+                f"/api/projects/{pid}/invitations",
+                cookie=owner,
+                body={"email": longest[0], "role": "viewer", "pad": "x" * 5000},
+            )[0],
+            413,
+        )
         for bad in ({"emails": [1], "role": "viewer"}, {"emails": [], "role": "viewer"}, {}):
             with self.subTest(body=bad):
                 self.assertEqual(

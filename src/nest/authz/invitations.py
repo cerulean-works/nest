@@ -600,7 +600,11 @@ class InvitationService:
         with transaction(self.database, None, "suggest people to invite") as cursor:
             everyone = is_platform_admin(cursor, principal.user_id)
             rows = cursor.execute(
-                "SELECT u.display_name, lower(btrim(u.email)) AS email FROM users u "
+                # `users.email` is not unique: each address is offered once, under one
+                # of its Users' names, chosen the same way every time.
+                "SELECT display_name, email FROM ("
+                "SELECT DISTINCT ON (lower(btrim(u.email))) "
+                "u.display_name, lower(btrim(u.email)) AS email FROM users u "
                 "WHERE u.status = 'active' AND u.email IS NOT NULL AND btrim(u.email) <> '' "
                 "AND (lower(coalesce(u.display_name, '')) LIKE %(like)s ESCAPE '\\' "
                 "     OR lower(u.email) LIKE %(like)s ESCAPE '\\') "
@@ -611,7 +615,8 @@ class InvitationService:
                 "     JOIN projects p ON p.id = mine.project_id AND p.deleted_at IS NULL "
                 "     JOIN project_memberships theirs ON theirs.project_id = mine.project_id "
                 "     WHERE mine.user_id = %(caller)s AND theirs.user_id = u.id)) "
-                "ORDER BY lower(coalesce(u.display_name, u.email)), u.id LIMIT %(limit)s",
+                "ORDER BY lower(btrim(u.email)), u.display_name NULLS LAST, u.created_at, u.id"
+                ") found ORDER BY lower(coalesce(display_name, email)), email LIMIT %(limit)s",
                 {
                     "like": like_pattern(term),
                     "pid": pid,

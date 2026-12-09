@@ -194,7 +194,7 @@ class SuggestionTests(_InvitationBase):
         self.pid, self.users = self.team()
         self.owner = browser(self.users["owner"])
 
-    def person(self, name: str, email: str):
+    def person(self, name: str | None, email: str):
         return self.identities.create_user(display_name=name, email=email).id
 
     def project_with(self, owner, *members, name="other"):
@@ -232,6 +232,15 @@ class SuggestionTests(_InvitationBase):
             (self.users["owner"], shared),
         )
         self.assertEqual(self.found(self.owner, "grace"), [])
+
+    def test_an_address_shared_by_two_users_is_offered_once(self):
+        first = self.person("Grace", "grace@example.org")
+        second = self.person(None, " Grace@Example.org ")
+        self.project_with(self.users["owner"], first, second)
+        found = self.invitations.suggest(self.owner, self.pid, "grace")
+        self.assertEqual(
+            [(s.display_name, s.email) for s in found], [("Grace", "grace@example.org")]
+        )
 
     def test_members_of_the_project_are_not_offered(self):
         colleague = self.person("Lin Colleague", "lin@example.org")
