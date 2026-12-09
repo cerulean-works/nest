@@ -105,6 +105,7 @@ attempt in flight per execution.
 | The job completed, but the function raised | `failed`, `slurm_state` `COMPLETED`, `remote_application_error` | The remote error record (`RemoteExecutionError`), unchanged |
 | The job completed, but its outcome record could not be read, or is missing | stays `submitted` until a status query or the settle sweep reads it (see [Application failures](#application-failures)) | The result, unchanged |
 | The Platform's worker script predates the outcome record | `failed`, `worker_protocol_unsupported`, before anything is staged | `FAILED_PRECONDITION`, `nest-error-kind: worker_protocol_unsupported` |
+| The Platform's copy of the Controller's worker bundle does not match its checksums, or its upload did not verify | `failed`, before anything is staged or submitted | `FAILED_PRECONDITION`, `nest-error-kind: worker_bundle_unavailable`, with what to do (see [Worker bundle](deploy#worker-bundle)) |
 | Slurm accepted the job, but its job ID could not be stored (after brief retries) | `submitting`; the Controller records the kept job ID at its next recovery sweep, also after the attempt was marked `unknown` | `UNKNOWN`, `nest-error-kind: submission_unknown`, with the job ID in `nest-job-id`; never a success |
 | A timeout or lost status query while waiting | stays `submitted` | The classified error; the job is not cancelled |
 
@@ -140,9 +141,10 @@ record, `outcome.json`, next to it:
 
 ### Worker protocol and per-attempt artifacts
 
-Before staging an `Execute`, the Controller reads the protocol that the
-Platform's deployed worker script declares (`# nest-worker-protocol: 2` in
-`project/scripts/worker.sbatch`) and pins it on the attempt (`worker_protocol`,
+Before staging an `Execute`, the Controller reads the protocol that the worker
+script declares (`# nest-worker-protocol: 2` in `scripts/worker.sbatch` of its
+[worker bundle](deploy#worker-bundle), or of the Platform's legacy `project/`
+checkout without one) and pins it on the attempt (`worker_protocol`,
 migration `0021_attempt_worker_protocol`), before `sbatch`. The pinned value, not
 whatever is deployed later, decides how the attempt settles.
 
@@ -159,7 +161,8 @@ A worker script that declares no protocol predates the outcome record. By
 default the Controller refuses it (`NEST_LEGACY_WORKERS=refuse`): the `Execute`
 fails with `FAILED_PRECONDITION` (`worker_protocol_unsupported`) before anything
 is staged, and the attempt is `failed` with that kind, so the call can be retried
-once the Platform's Nest checkout is updated. During a rollout an operator can set
+once the Platform's legacy Nest checkout is updated. A Controller with a worker
+bundle always runs its own protocol. During a rollout an operator can set
 `NEST_LEGACY_WORKERS=allow`: such an attempt (`worker_protocol` 1) runs in the
 shared execution directory, as before, and its completion without a record is an
 **unverified** success. Anything that depends on a verified success must exclude
@@ -220,8 +223,10 @@ not apply to it.
 
 ### Roll out
 
-1. Update each Platform's Nest checkout (the worker script and worker) first, or
-   set `NEST_LEGACY_WORKERS=allow` for the rollout.
+1. With a worker bundle (the Controller image), nothing on the cluster needs
+   updating. A Controller without one: update each Platform's legacy Nest
+   checkout (the worker script and worker) first, or set
+   `NEST_LEGACY_WORKERS=allow` for the rollout.
 2. Run `nest-db upgrade` (migration `0021_attempt_worker_protocol` is additive),
    then update the Controller.
 3. Once every Platform's worker declares protocol 2, unset `NEST_LEGACY_WORKERS`.

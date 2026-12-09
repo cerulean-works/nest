@@ -93,11 +93,17 @@ def _metadata(error: grpc.Call) -> dict:
 
 
 def _worker_jobs(hpc):
-    return [call for call in hpc.calls("sbatch") if call["script"] == WORKER_SCRIPT]
+    return [
+        call for call in hpc.calls("sbatch") if call["script"].endswith("scripts/worker.sbatch")
+    ]
 
 
 def _build_jobs(hpc):
-    return [call for call in hpc.calls("sbatch") if call["script"] == BUILD_SCRIPT]
+    return [
+        call
+        for call in hpc.calls("sbatch")
+        if call["script"].endswith("scripts/environment-smoke.sbatch")
+    ]
 
 
 def _assert_meaningful_traceback(error: RemoteExecutionError, *frames: str):
@@ -173,9 +179,14 @@ def test_slurm_job_executes_and_returns_result(slurm_controller, hpc):
     assert result["total"] == 6
 
     [job] = _worker_jobs(hpc)
-    execution_id, environment_id, workdir, request_id, log_level, gpu, attempt = job["args"]
+    execution_id, environment_id, workdir, request_id, log_level, gpu, attempt = job["args"][:7]
     # This Controller records only the legacy jobs table: one directory per execution.
     assert attempt == ""
+    # A single-process call leaves the distributed arguments empty; the twelfth pins
+    # the job to the staged worker bundle, which ran it.
+    assert job["args"][7:] == ["", "", "", "", hpc.bundle_id]
+    assert job["script"] == f"{hpc.base}/releases/{hpc.bundle_id}/scripts/worker.sbatch"
+    assert f"Worker bundle: [{hpc.bundle_id}]" in hpc.job_output(job["job_id"])
     job_dir = hpc.base / "jobs" / execution_id
     assert (job_dir / "input.pkl").is_file()
     assert (job_dir / "output.pkl").stat().st_size > 0
@@ -336,12 +347,14 @@ def test_containers_never_mount_the_host_home(slurm_controller, hpc, project):
         )
         assert call["env"]["UV_CACHE_DIR"] == str(hpc.base / "cache" / "uv")
 
-    # Apart from the isolation, run_worker assembles the same command as before.
+    # Apart from the isolation, run_worker runs the staged worker bundle's code.
     [build] = _build_jobs(hpc)
     [job] = _worker_jobs(hpc)
     [run] = [call for call in calls if "NEST_GPU_REQUESTED" in call["env"]]
     environment_id, runtime = build["args"][0], _runtimes(hpc)[0].name
     request_id, gpus = job["args"][3], job["args"][5]
+    python = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    job_dir = f"/workspace/jobs/{job['args'][0]}"
     assert run["argv"][len(isolation) :] == [
         "--env",
         "CUDA_VISIBLE_DEVICES=",
@@ -351,16 +364,26 @@ def test_containers_never_mount_the_host_home(slurm_controller, hpc, project):
         f"NEST_REQUEST_ID={request_id}",
         "--env",
         "NEST_LOG_LEVEL=INFO",
+        "--env",
+        f"PYTHONPATH=/workspace/releases/{hpc.bundle_id}/site",
+        "--env",
+        "PYTHONNOUSERSITE=1",
+        "--env",
+        "PYTHONDONTWRITEBYTECODE=1",
+        "--env",
+        "PYTHONSAFEPATH=1",
         str(hpc.image),
         "sh",
         "-c",
-        run["argv"][len(isolation) + 11],
+        'cd /workspace && exec "$@"',
         "sh",
-        job["args"][0],
-        "output.pkl",
+        python,
+        "-m",
+        "nest.worker",
+        f"{job_dir}/input.pkl",
+        f"{job_dir}/output.pkl",
         f"/workspace/environments/{environment_id}/runtimes/{runtime}/.venv/bin/python",
     ]
-    assert "uv run --frozen --no-dev" in run["argv"][len(isolation) + 11]
 
 
 def test_runtime_built_with_the_host_home_is_checked_then_kept_or_rebuilt(
@@ -672,7 +695,8 @@ def test_controller_ssh_and_sbatch_commands_are_stable(slurm_controller, hpc, pr
     # Positional contract with scripts/environment-smoke.sbatch and worker.sbatch.
     assert build["args"] == [build["args"][0], str(hpc.base)]
     for job, environment_id, gpus in ((gpu_job, build["args"][0], "1"), (cpu_job, "", "0")):
-        execution_id, env, workdir, request_id, log_level, gpu, attempt = job["args"]
+        execution_id, env, workdir, request_id, log_level, gpu, attempt = job["args"][:7]
+        assert job["args"][7:] == ["", "", "", "", hpc.bundle_id]
         assert attempt == ""
         assert re.fullmatch(r"[0-9a-f]{32}", execution_id)
         assert re.fullmatch(r"[0-9a-f]{32}", request_id)
@@ -776,7 +800,7 @@ def test_submit_job_passes_script_args_verbatim_and_cpu(slurm_controller, hpc, t
     assert len(hpc.calls("sbatch")) == submitted
 
     # A NUL byte cannot reach a command line, so it is refused before SSH.
-    ssh_calls = len(hpc.calls("ssh"))
+    ssh_calls = len(hpc.request_ssh_calls())
     with pytest.raises(grpc.RpcError) as caught:
         slurm_controller.SubmitJob(
             execution_pb2.SubmitJobRequest(
@@ -785,7 +809,7 @@ def test_submit_job_passes_script_args_verbatim_and_cpu(slurm_controller, hpc, t
             timeout=30,
         )
     assert cast(grpc.Call, caught.value).code() == grpc.StatusCode.INVALID_ARGUMENT
-    assert len(hpc.calls("ssh")) == ssh_calls
+    assert len(hpc.request_ssh_calls()) == ssh_calls
 
 
 # CPU resource forwarding
@@ -820,7 +844,7 @@ def test_negative_resources_are_rejected_before_submission(slurm_controller, hpc
             execution_pb2.ExecuteRequest(payload=b"unused", cpu=-2), timeout=30
         )
     assert cast(grpc.Call, caught.value).code() == grpc.StatusCode.INVALID_ARGUMENT
-    assert hpc.calls("ssh") == []
+    assert hpc.request_ssh_calls() == []
 
 
 # Timeout classification
@@ -1028,7 +1052,7 @@ def test_ssh_timeout_during_sbatch_is_reported_and_not_resubmitted(start_slurm_c
     assert error.code() == grpc.StatusCode.UNKNOWN
     assert error.job_id is None
     execution_id = job["args"][0]
-    assert "status of project/scripts/worker.sbatch is unknown" in error.details()
+    assert f"releases/{hpc.bundle_id}/scripts/worker.sbatch is unknown" in error.details()
     assert f"Execution ID: {execution_id}" in error.details()
     # Exactly one submission, and no polling or download afterward.
     assert len(hpc.calls("sbatch")) == 1

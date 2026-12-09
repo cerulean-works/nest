@@ -461,7 +461,7 @@ def test_legacy_controller_runs_a_call_without_partition_as_before(start, hpc):
         return "quick"
 
     assert quick.remote() == "quick"
-    [worker] = [c for c in hpc.calls("sbatch") if c["script"] == WORKER_SCRIPT]
+    [worker] = [c for c in hpc.calls("sbatch") if c["script"].endswith("scripts/worker.sbatch")]
     assert "--partition=dev" in worker["flags"]
 
 
@@ -560,7 +560,7 @@ class RegistryPartitionTests(_PartitionMixin, _LimitsBase):
         return cloudpickle.loads(response.result)
 
     def workers(self):
-        return [c for c in self.sbatch_calls() if c["script"] == WORKER_SCRIPT]
+        return [c for c in self.sbatch_calls() if c["script"].endswith("scripts/worker.sbatch")]
 
     def recorded(self):
         [attempt] = self.attempts()[-1:]
