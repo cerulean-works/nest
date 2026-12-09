@@ -619,6 +619,40 @@ class ClientClassificationTests(unittest.TestCase):
         self.assertIsInstance(error, RpcTimeoutError)
         self.assertIn(f"within {cap:g} seconds", str(error))
 
+    def test_deadline_exceeded_at_the_gateway_limit_with_time_left_is_the_limit(self):
+        # The gateway's limit can also end the call as DEADLINE_EXCEEDED from a
+        # peer (the gateway's reply, or the Controller's when the capped deadline
+        # reaches it first), long before the client's own deadline.
+        cap = PUBLIC_GATEWAY_DEADLINE_MAX
+        expired = FakeCall(grpc.StatusCode.DEADLINE_EXCEEDED, "Deadline Exceeded")
+        for elapsed in (cap - 0.05, cap, cap + 1.5):
+            with self.subTest(elapsed=elapsed):
+                error = _controller_error(expired, "addr", 1800, elapsed=elapsed)
+                self.assertIsInstance(error, RpcTimeoutError)
+                self.assertIn(f"was reset after {cap:g} seconds", str(error))
+                self.assertIn("NEST_RPC_TIMEOUT (1800 seconds) still had time left", str(error))
+        # Away from the limit or untimed, it is still the client's deadline message.
+        for elapsed in (cap - 50, cap + GATEWAY_CAP_WINDOW, 1799.95, None):
+            with self.subTest(elapsed=elapsed):
+                error = _controller_error(expired, "addr", 1800, elapsed=elapsed)
+                self.assertIsInstance(error, RpcTimeoutError)
+                self.assertIn("within 1800 seconds", str(error))
+        # A NEST_RPC_TIMEOUT just above the limit that expires inside the window is
+        # the call's own deadline, whichever way it ended.
+        reset = FakeCall(grpc.StatusCode.INTERNAL, GATEWAY_RESET)
+        for call in (expired, reset):
+            with self.subTest(code=call.code()):
+                error = _controller_error(call, "addr", cap + 1, elapsed=cap + 1)
+                self.assertIsInstance(error, RpcTimeoutError)
+                self.assertIn(f"within {cap + 1:g} seconds", str(error))
+        # A classified DEADLINE_EXCEEDED keeps its own type at the limit.
+        queued = FakeCall(
+            grpc.StatusCode.DEADLINE_EXCEEDED, "q", ((ERROR_KIND_METADATA, "queue_timeout"),)
+        )
+        self.assertIsInstance(
+            _controller_error(queued, "addr", 1800, elapsed=cap), QueueTimeoutError
+        )
+
     def test_an_unmatched_internal_near_the_deadline_is_logged_at_debug(self):
         secret = "Exception iterating responses: token=nest_secret_payload"
         cases = [
