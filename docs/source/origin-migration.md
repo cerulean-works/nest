@@ -273,9 +273,11 @@ Find a User ID with `nest-db admin find-user --email ADDRESS`.
   for.
 - **Not activation.** With `NEST_CONSOLE_HOSTED_PROFILE=off`, no one is shown
   the profile, approved or not. From `v0.1.0a5`, `HOSTED_PROFILE_DEFAULT` is
-  `True`: the hosted profile is the SDK's default and needs no setting, so with
-  `pilot` the Console shows it to every signed-in user and per-User approval no
-  longer applies. Approvals stay recorded for a rollback.
+  `True`: the hosted profile is the SDK's default and needs no setting. With
+  `pilot` the Console still shows it only to approved Users, now labelled as the
+  default; others see exactly what they saw before. The H09 approval covers the
+  trusted pilot cohort only; widening the Console's audience is a separate
+  decision.
 - Private profiles (`NEST_CONSOLE_CONTROLLER_ADDRESS`) are shown as before,
   whatever the approval.
 

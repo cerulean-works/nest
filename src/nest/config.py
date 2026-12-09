@@ -1194,9 +1194,10 @@ class ConsoleConnectConfig:
         hosted_profile (`str`): `NEST_CONSOLE_HOSTED_PROFILE`: `off` (the default) or
             `pilot`, which also offers `NEST_PROFILE=hosted`, labelled as a pilot. Only
             for the hosted sign-in origin, and only once the operator has approved the
-            gateway pilot. With [`config.HOSTED_PROFILE_DEFAULT`] on (since
-            v0.1.0a5) `pilot` offers the profile to every signed-in User as the SDK's
-            default, which needs no setting; this setting never changes the SDK.
+            gateway pilot, and only to Users it approved (`nest-db pilot`). With
+            [`config.HOSTED_PROFILE_DEFAULT`] on (since v0.1.0a5) it is labelled as
+            the SDK's default, which needs no setting; this setting never changes
+            the SDK.
         install_ref (`str`): `NEST_CONSOLE_INSTALL_REF`, the Git ref of the install
             command the panel shows: `main` (the default, for a Main deployment) or a
             release tag such as `v0.1.0a5` (for a Release deployment).

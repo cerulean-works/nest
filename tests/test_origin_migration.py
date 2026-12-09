@@ -389,8 +389,12 @@ class ConsoleOriginCopyTests(unittest.TestCase):
             [p["id"] for p in connection_profiles(off, HOSTED_AUTH_URL, pilot_approved=True)],
             ["private"],
         )
-        # Since H09 (v0.1.0a5) it is the public default for every caller.
-        _, hosted = connection_profiles(connect, HOSTED_AUTH_URL)
+        # Since H09 (v0.1.0a5) it is the SDK's default, still shown only to the
+        # approved pilot cohort: the approval covers that cohort only.
+        self.assertEqual(
+            [p["id"] for p in connection_profiles(connect, HOSTED_AUTH_URL)], ["private"]
+        )
+        _, hosted = connection_profiles(connect, HOSTED_AUTH_URL, pilot_approved=True)
         self.assertEqual((hosted["status"], hosted["exports"]), ("default", []))
 
 
@@ -498,17 +502,23 @@ class PilotOnlyAPITests(PilotCohortAPITests):
 
 
 class HostedDefaultAPITests(PilotCohortAPITests):
-    """`/api/connect` with the SDK's hosted default on (v0.1.0a5, #221): every
-    signed-in User is shown the hosted profile, which needs no setting."""
+    """`/api/connect` with the SDK's hosted default on (v0.1.0a5, #221): the hosted
+    profile is the default and needs no setting, and the Console still shows it only
+    to the approved pilot cohort (the cohort tests above run here too)."""
 
     hosted_default: ClassVar[bool] = True
 
-    def test_only_approved_active_users_see_the_pilot_and_revocation_applies_now(self):
-        self.skipTest("the pilot cohort applies only with the default off")
-
-    def test_every_user_sees_the_zero_env_default(self):
-        user = self.user("unapproved")
-        status, body = self.call("GET", "/api/connect", self.token(user))
+    def test_both_cohorts_under_the_default(self):
+        approved, other = self.user("approved"), self.user("unapproved")
+        self.pilot.approve(approved, **OPS)
+        _, before = self.call("GET", "/api/connect", self.token(other))
+        with mock.patch("nest.config.HOSTED_PROFILE_DEFAULT", False):
+            _, rolled_back = self.call("GET", "/api/connect", self.token(other))
+        # Not approved: exactly the answer the Console gave before the switch.
+        self.assertEqual(before, rolled_back)
+        self.assertEqual([p["id"] for p in before["profiles"]], ["private"])
+        # Approved: the hosted profile as the default, with nothing to set.
+        status, body = self.call("GET", "/api/connect", self.token(approved))
         self.assertEqual(status, 200, body)
         private, hosted = body["profiles"]
         self.assertEqual(private["id"], "private")  # the Tailnet path stays offered

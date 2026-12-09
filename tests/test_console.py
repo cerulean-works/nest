@@ -1722,14 +1722,22 @@ class ConnectProfileTests(unittest.TestCase):
         self.assertEqual(
             [p["id"] for p in connection_profiles(connect, "https://nest.example")], ["private"]
         )
-        # Since H09 (v0.1.0a5) the hosted profile is the default, shown to every
-        # caller, and needs no setting: zero settings resolve to it in the SDK.
-        private, hosted = connection_profiles(connect, HOSTED_AUTH_URL)
+        # Since H09 (v0.1.0a5) the hosted profile is the default and needs no setting:
+        # zero settings resolve to it in the SDK. The Console still shows it only to
+        # the approved pilot cohort (default deny), as the H09 approval covers.
+        self.assertEqual(
+            [p["id"] for p in connection_profiles(connect, HOSTED_AUTH_URL)], ["private"]
+        )
+        self.assertEqual(
+            missing_profile(ConsoleConnectConfig(hosted_profile="pilot"), HOSTED_AUTH_URL),
+            {"reason": "pilot_not_approved", "operator_settings": []},
+        )
+        private, hosted = connection_profiles(connect, HOSTED_AUTH_URL, pilot_approved=True)
         self.assertEqual((hosted["status"], hosted["exports"]), ("default", []))
         self.assertIn("no setting is needed", str(hosted["summary"]))
         self.assertEqual(load_client_config(settings_of(hosted)).profile, "hosted")
         self.assertEqual(load_client_config(settings_of(private)).profile, "custom")
-        self.assertIsNone(missing_profile(connect, HOSTED_AUTH_URL))
+        self.assertIsNone(missing_profile(connect, HOSTED_AUTH_URL, pilot_approved=True))
 
     def test_a_custom_address_gets_the_hosted_session_only_when_named_twice_over_tls(self):
         connect = ConsoleConnectConfig("staging.example.org:443", True)
@@ -1808,13 +1816,19 @@ class ConnectProfileTests(unittest.TestCase):
                 connect_payload(pilot, HOSTED_AUTH_URL, None, pilot_approved=None)["profiles"],
                 [],
             )
-        # With the default on (v0.1.0a5) every caller gets the zero-env profile.
-        for approved in (False, None, True):
+        # With the default on (v0.1.0a5) the approved cohort gets the zero-env profile;
+        # everyone else gets exactly the answer they got with the default off.
+        for approved in (False, None):
             with self.subTest(approved=approved):
-                self.assertIsNone(missing_profile(pilot, HOSTED_AUTH_URL, pilot_approved=approved))
                 payload = connect_payload(pilot, HOSTED_AUTH_URL, None, pilot_approved=approved)
-                [hosted] = cast(list[dict[str, Any]], payload["profiles"])
-                self.assertEqual((hosted["status"], hosted["exports"]), ("default", []))
+                with mock.patch("nest.config.HOSTED_PROFILE_DEFAULT", False):
+                    before = connect_payload(pilot, HOSTED_AUTH_URL, None, pilot_approved=approved)
+                self.assertEqual(payload, before)
+                self.assertEqual(payload["profiles"], [])
+        self.assertIsNone(missing_profile(pilot, HOSTED_AUTH_URL, pilot_approved=True))
+        payload = connect_payload(pilot, HOSTED_AUTH_URL, None, pilot_approved=True)
+        [hosted] = cast(list[dict[str, Any]], payload["profiles"])
+        self.assertEqual((hosted["status"], hosted["exports"]), ("default", []))
 
 
 class ConnectBrowserTests(_EligibilityBrowserBase):
@@ -2132,8 +2146,8 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         self.assert_clean()
 
     def test_the_hosted_default_needs_no_setting(self):
-        # v0.1.0a5 (#221): every signed-in User starts on the zero-env hosted path.
-        self.serve_hosted_origin(pilot_approved=False, hosted_default=True)
+        # v0.1.0a5 (#221): an approved pilot User starts on the zero-env hosted path.
+        self.serve_hosted_origin(pilot_approved=True, hosted_default=True)
         self.sign_in()
         self.open_connect()
         choice = self.page.locator('input[name="profile"]')
@@ -2156,7 +2170,15 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         self.assert_clean()
 
     def test_an_unapproved_user_is_offered_only_the_private_network(self):
-        self.serve_hosted_origin(pilot_approved=False)
+        self.check_unapproved(hosted_default=False)
+
+    def test_the_hosted_default_is_not_shown_outside_the_pilot_cohort(self):
+        # v0.1.0a5 (#221): the H09 approval covers the trusted pilot cohort only, so
+        # an unapproved User's Connect page is the same with the default on.
+        self.check_unapproved(hosted_default=True)
+
+    def check_unapproved(self, *, hosted_default: bool):
+        self.serve_hosted_origin(pilot_approved=False, hosted_default=hosted_default)
         self.sign_in()
         self.open_connect()
         self.page.get_by_text("Private network:").wait_for()
