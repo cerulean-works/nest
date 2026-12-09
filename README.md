@@ -20,17 +20,12 @@ approves your Project. See
 [Hosted Early Access pilot](docs/source/early-access.md) for who can join, current
 limits and troubleshooting.
 
-The Quickstart installs the Early Access commit
-`5aeb74acf464f80ad6da9433dfad79c9b64af486` (package version `0.1.0a5`), the
-commit the operator confirmed on the hosted Release deployment on 2026-11-29. The
-Release Controller has since been updated (to `ad64942`), but no newer SDK has
-been verified against it yet, so the pin stays. This commit has the blocking
-`.remote()` call but not `.submit()` (detached executions), which came later. The
-planned
-pre-release `v0.1.0a5` can be installed only once it is listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases). Do not install
-`@v0.1.0a5` until then: it is only planned, and the install may fail. The development build `@main`
-can be incompatible with the hosted deployment. The older tags (`v0.1.0a1` to
+The Quickstart installs the pre-release `v0.1.0a5` (package version `0.1.0a5`),
+the first release with sign-in, `.remote()` and `.submit()`. Check that it is
+listed on the [Releases page](https://github.com/cerulean-works/nest/releases)
+first, and do not install `@v0.1.0a5` until it is: until then it is only planned,
+and the install may fail. The development build `@main` is for developers and the
+Main deployment, and can be incompatible with the hosted deployment. The older tags (`v0.1.0a1` to
 `v0.1.0a4`) predate sign-in, so the authenticated Controller refuses them. See
 [Install Nest](docs/source/installation.md#releases-and-main) and
 [Release checklist](docs/source/releasing.md).
@@ -43,27 +38,26 @@ approval; see [Who can join](docs/source/early-access.md#who-can-join)) and a
 terminal without `NEST_*` settings from another connection. No Tailscale,
 Controller address, certificate or Project ID is needed.
 
-**1. Install** the SDK at the commit the hosted deployment runs:
+**1. Install** the release `v0.1.0a5`, once it is listed on the
+[Releases page](https://github.com/cerulean-works/nest/releases):
 
 ```bash
 uv init --python 3.14 hello-nest
 cd hello-nest
-uv add "nest @ git+https://github.com/cerulean-works/nest@5aeb74acf464f80ad6da9433dfad79c9b64af486"
+uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
 ```
 
 **2. Log in**, approving the CLI in a browser, then check your Project:
 
 ```bash
-export NEST_PROFILE=hosted    # needed with this pre-v0.1.0a5 commit, in every new terminal
 uv run nest login
 uv run nest projects current    # "<project-id> (only eligible)": no Project ID needed
 ```
 
-From `v0.1.0a5` on, the hosted profile is the SDK's default: with no `NEST_*`
-setting, Nest connects to `grpc.nest.cerulean.works:443` over verified TLS with the
-session from `https://nest.cerulean.works`. The commit above predates that default,
-so with it set `NEST_PROFILE=hosted` in every new terminal. Private and self-hosted
-users set `NEST_PROFILE=local` or name their Controller with
+The hosted profile is the SDK's default: with no `NEST_*` settings, it connects to
+`grpc.nest.cerulean.works:443` over verified TLS with the session from
+`https://nest.cerulean.works`. Private and
+self-hosted users set `NEST_PROFILE=local` or name their Controller with
 `NEST_CONTROLLER_ADDRESS`; see
 [Connect to Cerulean-hosted Nest](docs/source/hosted-connection.md).
 

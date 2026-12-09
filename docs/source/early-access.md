@@ -16,48 +16,35 @@ themselves are in the [Quickstart](quickstart).
 
 | Item | Value |
 | --- | --- |
-| SDK to install | Early Access commit `5aeb74acf464f80ad6da9433dfad79c9b64af486` of `cerulean-works/nest` (package version `0.1.0a5`), with Python 3.14 and uv. Blocking `.remote()` only: it has no `.submit()` |
+| SDK to install | Release `v0.1.0a5` of `cerulean-works/nest` (package version `0.1.0a5`), once it is listed on the [Releases page](https://github.com/cerulean-works/nest/releases), with Python 3.14 and uv |
 | Sign-in and Console | `https://nest.cerulean.works` |
 | gRPC endpoint | `grpc.nest.cerulean.works:443`, verified TLS against public roots |
-| Connection setting | With this commit, `export NEST_PROFILE=hosted` in each terminal: it predates the hosted default. None with the `v0.1.0a5` release or later |
+| Connection setting | None: `v0.1.0a5` makes the hosted profile the SDK's default (H09, #90). The Early Access commit `5aeb74a` predates the hosted default and needs `export NEST_PROFILE=hosted` in each terminal |
 
-**Why this commit.** On 2026-11-29 the operator confirmed that the Release
-deployment ran this exact commit, that its public gateway served verified TLS on
-`grpc.nest.cerulean.works:443`, and that a signed-in SDK at this commit returned a
-remote result there, with rate and resource limits enforced. That is a historical
-check, not a live one made when you read this page.
+**Why this release.** Before the tag, the SDK installed from the exact commit
+that `v0.1.0a5` names was checked against the Release deployment running that same
+commit; the [release notes](https://github.com/cerulean-works/nest/releases) record
+that check. It is a check made before the release, not a live one made when you
+read this page. Do not install `v0.1.0a5` until it is listed on the Releases page:
+until then it is only planned, and the install may fail.
 
-**The Release Controller is newer than this SDK.** The Release Controller has since
-been updated (to `ad64942`). A newer SDK has not yet been verified against it, so
-the Quickstart keeps this commit, which still has the blocking `.remote()` call it
-uses. The pin changes only after the maintainer approves a new compatible commit
-and the operator announces it.
+**Earlier pilot SDK.** Before `v0.1.0a5`, the pilot installed the Early Access
+commit `5aeb74a`, confirmed on the Release deployment on 2026-11-29. It has no
+`.submit()`; replace it with `@v0.1.0a5` as described in
+[Install with uv](installation#install-with-uv).
 
-**Why a commit and not a tag.** Do not install the planned pre-release
-`v0.1.0a5` until it is listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases): until then it is
-only planned, and the install may fail. Once it is listed, the pin changes only
-when the maintainer approves and the operator announces it. The development build `@main`
-moves with every merge and can be incompatible with the Release deployment, so it
-is no substitute. A full commit hash names exactly one tree, which is what the
-Quickstart installs. See [Install Nest](installation#install-for-the-hosted-early-access-pilot).
+**Why not `@main`.** The development build `@main` moves with every merge and can
+be incompatible with the Release deployment, so it is no substitute.
 
-**Not part of Early Access yet:**
+**Limits of what is validated:**
 
-- The **zero-env hosted default**. H09 approved it for this pilot (#90), and the
-  `v0.1.0a5` release makes the hosted profile the SDK's default, so no setting is
-  needed. The pinned commit predates that change, although it reports package
-  version `0.1.0a5`: with it, `.remote()` without `NEST_PROFILE=hosted` still calls
-  a local Controller at `127.0.0.1:50051`.
 - Detached execution (submit now, collect later), cancellation from the SDK and
   lifecycle reconciliation ([Submit detached executions](detached-executions))
-  came after this commit. The Release Controller includes them, but the pinned SDK
-  has no `.submit()`, and they have not been validated on the live deployment.
-  Only the blocking `.remote()` call described below is part of Early Access.
-- The Console's *Connect* page may not show the hosted profile or this commit yet.
-  Follow the Quickstart, not the Console, for the install command.
-- The tagged release `v0.1.0a5` and its tagged docs. See
-  [Move to a tagged release later](#move-to-a-tagged-release-later).
+  are in `v0.1.0a5`. Which of them were validated on the live deployment before
+  the release is stated in the
+  [release notes](https://github.com/cerulean-works/nest/releases).
+- If the Console's *Connect* page shows a different install command from the
+  Quickstart, follow the Quickstart.
 
 ## Who can join
 
@@ -126,8 +113,15 @@ isolation is not yet established there.
 
 ### Settings left over from another connection
 
-The hosted profile fixes the Controller, its TLS settings and the sign-in origin, so
-the SDK refuses a terminal that also names another Controller instead of guessing:
+With no `NEST_*` settings the SDK uses the hosted profile, but explicit settings
+left in a terminal still win: a leftover `NEST_CONTROLLER_ADDRESS` or
+`NEST_AUTH_URL` silently points your calls at that other Controller. If calls go
+somewhere unexpected, check the target with `uv run nest auth status` and
+`env | grep '^NEST_'`, and clear the leftovers as below.
+
+When the terminal sets `NEST_PROFILE=hosted` explicitly, the hosted profile fixes
+the Controller, its TLS settings and the sign-in origin, so the SDK refuses a
+terminal that also names another Controller instead of guessing:
 
 ```text
 nest.config.ConfigError: Invalid Nest configuration:
@@ -135,11 +129,9 @@ nest.config.ConfigError: Invalid Nest configuration:
 ```
 
 This happens after a private Tailnet connection, a staging pilot, a self-hosted Nest
-or an old shell profile. Without `NEST_PROFILE` (the `v0.1.0a5` release and later),
-such leftovers are not refused: an explicit Controller setting always wins over the
-hosted default, so calls go to the Controller it names. Either way, open a new
-terminal, or clear those settings and set the profile again (harmless with
-`v0.1.0a5`, needed with the pinned commit):
+or an old shell profile. Open a new terminal, or clear those settings and name
+the hosted profile explicitly, so that any setting you missed fails loudly instead
+of being used:
 
 ```bash
 unset NEST_AUTH_URL NEST_CONTROLLER_ADDRESS NEST_CONTROLLER_TLS NEST_CONTROLLER_TLS_CA_FILE \
@@ -188,7 +180,6 @@ Nothing prompts without a terminal:
   raises `ProjectSelectionError` (`ambiguous`) and lists them:
 
   ```bash
-  export NEST_PROFILE=hosted
   export NEST_PROJECT_ID="<project-id>"    # from `uv run nest projects list`
   ```
 
@@ -234,7 +225,7 @@ so agree on a time with the operator first.
 3. Check the installed commit:
 
    ```bash
-   grep -A2 '^name = "nest"' uv.lock    # must show 5aeb74acf464f80ad6da9433dfad79c9b64af486
+   grep -A2 '^name = "nest"' uv.lock    # must show rev=v0.1.0a5 and the release's commit
    ```
 
 4. After `uv run nest login`, `uv run nest projects current` ends in
@@ -247,12 +238,11 @@ so agree on a time with the operator first.
 Until an operator has confirmed such a run for your cohort, treat onboarding as
 untested for you.
 
-## Move to a tagged release later
+## Move from the Early Access commit
 
-When `v0.1.0a5` is listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases) and the operator
-announces that the Release deployment runs it, change the commit in
-`pyproject.toml` to `v0.1.0a5` as described in
-[Install with uv](installation#install-with-uv). That release makes the hosted
-profile the SDK's default, so `NEST_PROFILE=hosted` is no longer needed; keeping it
-is harmless.
+If you installed the Early Access commit `5aeb74a` before `v0.1.0a5`, change it in
+`pyproject.toml` to `v0.1.0a5` once the release is listed on the
+[Releases page](https://github.com/cerulean-works/nest/releases), as described in
+[Install with uv](installation#install-with-uv), and remove
+`export NEST_PROFILE=hosted` from your shell profile: `v0.1.0a5` uses the hosted
+profile without it.

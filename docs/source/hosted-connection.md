@@ -15,7 +15,7 @@ It needs no VPN or Tailnet.
 >
 > **Mixed versions.** Earlier SDKs keep the local default (`127.0.0.1:50051`) and
 > need `export NEST_PROFILE=hosted`. That includes the Early Access commit `5aeb74a`
-> the [Quickstart](quickstart) pins until v0.1.0a5 is announced, although it reports
+> (no `.submit()`) that the pilot installed before v0.1.0a5, although it reports
 > package version `0.1.0a5`. The setting is harmless with v0.1.0a5 and later.
 >
 > The default is `nest.config.HOSTED_PROFILE_DEFAULT` (`True`). Setting it back to
@@ -24,13 +24,13 @@ It needs no VPN or Tailnet.
 
 ## The flow
 
-Install the SDK (see [Install Nest](installation)). With v0.1.0a5 or later nothing
-else is needed. With the Early Access commit the operator pinned before v0.1.0a5,
-also opt in:
+Install the release `v0.1.0a5` once it is listed on the
+[Releases page](https://github.com/cerulean-works/nest/releases) (see
+[Install with uv](installation#install-with-uv)); with no `NEST_*` settings it uses
+the hosted profile:
 
 ```bash
-uv add "nest @ git+https://github.com/cerulean-works/nest@5aeb74acf464f80ad6da9433dfad79c9b64af486"
-export NEST_PROFILE=hosted   # only for SDKs before v0.1.0a5, such as this commit
+uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
 ```
 
 Do not install the development build (`@main`) for this profile: it can be newer

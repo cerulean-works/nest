@@ -30,9 +30,11 @@ own version of the docs.
 
 **What users install:** the [Quickstart](quickstart) and
 [Install Nest](installation) install the release `v0.1.0a5` once it is listed on
-the Releases page. Until then, members of the hosted Early Access pilot install
-the Early Access commit `5aeb74a` (no `.submit()`), and developers the development
-build from `main`, labeled as such. The tags `v0.1.0a1` to `v0.1.0a4` predate
+the Releases page; nobody installs it before it is listed there. Developers install the
+development build from `main`, labeled as such. Before `v0.1.0a5`, members of the
+hosted Early Access pilot installed the Early Access commit `5aeb74a` (no
+`.submit()`); the maintainer decided on 2026-12-09 to replace that pin with the
+release rather than keep it as a fallback. The tags `v0.1.0a1` to `v0.1.0a4` predate
 session authentication: an SDK installed from them has no `nest` command and sends
 no session, so an authenticated Controller refuses its calls with
 `UNAUTHENTICATED`.
@@ -179,15 +181,16 @@ order below follows from that.
      string;
    - `@main` only as a separately labeled *development build*, for the Main
      deployment or while the target is unpublished;
-   - the hosted pilot's commit pin
-     (`5aeb74acf464f80ad6da9433dfad79c9b64af486` today, which the Quickstart,
-     README, landing page, [Hosted Early Access pilot](early-access) and
-     `examples/hosted_remote.py` install until a tag is published), replaced by
-     the release pin once the Release deployment runs a `release` head whose tree
-     matches the tagged commit (step 3). The release pin needs no
-     `NEST_PROFILE=hosted`, since `v0.1.0a5` makes the hosted profile the default
-     (#221); the commit pin predates that and keeps it. That pin has no
-     `.submit()`.
+   - any hosted pilot commit pin (the Quickstart, README, landing page,
+     [Hosted Early Access pilot](early-access) and `examples/hosted_remote.py`),
+     replaced by the release pin. Because a tag's docs cannot change, the
+     replacement is part of the tagged commit; before the tag, the Release
+     deployment runs a `release` head whose tree matches that commit (step 3),
+     and the SDK installed from the candidate commit (`@<candidate SHA>`) is
+     checked against it, with that evidence in the GitHub Release text. The
+     release pin needs no `NEST_PROFILE=hosted`, since `v0.1.0a5` makes the hosted
+     profile the default (#221). For `v0.1.0a5` this replaces the Early Access
+     commit `5aeb74a` (maintainer decision, 2026-12-09).
      A replacement commit pin before the tag needs recorded evidence of the
      Release deployment's actual Controller revision and image, applied
      migrations and HPC runtime, and a check that the new SDK commit works with
@@ -300,7 +303,12 @@ For `v0.1.0a5`, the tag waits for all of these:
   `nest.cerulean.works` and `grpc.nest.cerulean.works`), credentials, PostgreSQL
   databases and volumes, Tailnet identity, and HPC workdirs and runtime state; an
   operator-approved aggregate capacity policy if both use the same HPC account;
-  a redeploy of one that leaves the other's routes and state untouched; and,
+  a redeploy of one that leaves the other's routes and state untouched;
+  runtime-state isolation, checked on the first Release job after Deploy: the
+  worker's `HOME` and uv cache are under the Release deployment's
+  `NEST_SLURM_WORKDIR` and the host home directory is not visible (#224, #228;
+  the worker checkout is updated to the release SHA before Deploy, in lockstep);
+  and,
   before the first Release Deploy, the operator's recorded acceptance that the
   code rollback is stop-only (step 5).
 

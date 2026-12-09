@@ -4,7 +4,7 @@ The Quickstart must stay runnable and agree with the SDK.
 `docs/source/quickstart.md` and `README.md` show the same four steps (install, log
 in, create `main.py`, run) of the hosted Early Access path. These tests run that
 `main.py` through a real local Controller and check its documented output, check
-that the documented settings (the explicit `NEST_PROFILE=hosted` opt-in, the
+that the documented settings (none on the hosted path, the
 troubleshooting cleanup and the private Tailnet path) are accepted by the SDK's own
 loader and send the hosted session only where they should, and check that the docs
 navigation lists every page exactly once.
@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -35,9 +36,18 @@ QUICKSTART = DOCS / "quickstart.md"
 EARLY_ACCESS = DOCS / "early-access.md"
 HOSTED_CONNECTION = DOCS / "hosted-connection.md"
 README = ROOT / "README.md"
-# The commit the hosted Release deployment runs (operator-confirmed 2026-11-29, #133).
+# The historical Early Access commit (#133), replaced by the release install (M3).
 EARLY_ACCESS_PIN = "5aeb74acf464f80ad6da9433dfad79c9b64af486"
-PIN_INSTALL = f'uv add "nest @ git+https://github.com/cerulean-works/nest@{EARLY_ACCESS_PIN}"'
+
+
+def release_tag() -> str:
+    """`v<package version>`: the tag the hosted path installs."""
+    return "v" + tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+
+
+def release_install() -> str:
+    return f'uv add "nest @ git+https://github.com/cerulean-works/nest@{release_tag()}"'
+
 
 FENCE = re.compile(r"```(\w*)\n(.*?)```", re.DOTALL)
 
@@ -106,21 +116,22 @@ class QuickstartTests(unittest.TestCase):
         self.assertIn("@nest.remote(cpu=1)", quickstart_main())
         self.assertNotIn("gpu", quickstart_main())
 
-    def test_install_starts_a_fresh_uv_project_at_the_pinned_commit(self):
+    def test_install_starts_a_fresh_uv_project_at_the_release(self):
         install = blocks(section(QUICKSTART.read_text(), "## 1. Install"), "bash")[0]
         self.assertEqual(
             install.splitlines(),
-            ["uv init --python 3.14 hello-nest", "cd hello-nest", PIN_INSTALL],
+            ["uv init --python 3.14 hello-nest", "cd hello-nest", release_install()],
         )
+        self.assertNotIn(EARLY_ACCESS_PIN, QUICKSTART.read_text())
 
     def test_readme_installs_the_same_commit(self):
         readme = blocks(section(README.read_text(), "## Quickstart"), "bash")[0]
         quickstart = blocks(section(QUICKSTART.read_text(), "## 1. Install"), "bash")[0]
         self.assertEqual(readme, quickstart)
 
-    def test_log_in_opts_in_to_the_hosted_profile_and_nothing_else(self):
+    def test_log_in_needs_no_setting_and_uses_the_hosted_profile(self):
         login = blocks(section(QUICKSTART.read_text(), "## 2. Log in"), "bash")[0]
-        self.assertEqual(login.splitlines(), ["export NEST_PROFILE=hosted", "uv run nest login"])
+        self.assertEqual(login.splitlines(), ["uv run nest login"])
         config = load_client_config(exports(login))
         self.assertEqual(config.profile, "hosted")
         self.assertEqual(config.address, HOSTED_GRPC_ADDRESS)
@@ -161,13 +172,14 @@ class QuickstartTests(unittest.TestCase):
         readme = exports("\n".join(blocks(section(README.read_text(), "## Quickstart"), "bash")))
         quickstart = exports("\n".join(blocks(QUICKSTART.read_text(), "bash")[:2]))
         self.assertEqual(readme, quickstart)
-        self.assertEqual(readme, {"NEST_PROFILE": "hosted"})
+        self.assertEqual(readme, {})
 
     def test_the_checked_in_example_uses_the_same_resources_and_commit(self):
         example = (ROOT / "examples" / "hosted_remote.py").read_text()
         self.assertIn("@nest.remote(cpu=1)\ndef compute(x):", example)
         self.assertIn("return x * 2", example)
-        self.assertIn(f"cerulean-works/nest@{EARLY_ACCESS_PIN}", example)
+        self.assertIn(f"cerulean-works/nest@{release_tag()}", example)
+        self.assertNotIn(EARLY_ACCESS_PIN, example)
 
 
 def r5_environment(ca_file: str) -> dict[str, str]:
@@ -248,18 +260,6 @@ class ConnectionSwitchTests(unittest.TestCase):
         self.assertEqual(config["auth_url"], HOSTED_AUTH_URL)
         self.assertIsNone(config["project_id"])
 
-    def test_quickstart_log_in_after_r5_is_refused_not_redirected(self):
-        # A stale terminal must fail loudly (and the troubleshooting section says so),
-        # never quietly send the hosted session to the leftover staging endpoint.
-        login = blocks(section(QUICKSTART.read_text(), "## 2. Log in"), "bash")[0]
-        result = config_after(login, self.leftovers)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("NEST_PROFILE=hosted fixes the Controller", result.stderr)
-        documented = section(
-            EARLY_ACCESS.read_text(), "### Settings left over from another connection"
-        )
-        self.assertIn("NEST_PROFILE=hosted fixes the Controller", documented)
-
     def test_zero_env_terminal_reaches_the_hosted_gateway(self):
         # v0.1.0a5 (#221): a fresh terminal with no NEST_* setting is the hosted path.
         result = config_after("uv run nest login", {})
@@ -274,14 +274,23 @@ class ConnectionSwitchTests(unittest.TestCase):
         result = config_after("uv run nest login", self.leftovers)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["address"], "grpc.staging.example.org:443")
-        documented = " ".join(
-            section(
-                EARLY_ACCESS.read_text(), "### Settings left over from another connection"
-            ).split()
+        # The Quickstart's own login does the same in a stale terminal (#221: explicit
+        # settings keep winning), so troubleshooting says so, and its cleanup names
+        # the hosted profile explicitly so that a missed leftover fails loudly.
+        login = blocks(section(QUICKSTART.read_text(), "## 2. Log in"), "bash")[0]
+        result = config_after(login, self.leftovers)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["address"], "grpc.staging.example.org:443")
+        documented = section(
+            EARLY_ACCESS.read_text(), "### Settings left over from another connection"
         )
-        self.assertIn(
-            "an explicit Controller setting always wins over the hosted default", documented
-        )
+        self.assertIn("explicit settings\nleft in a terminal still win", documented)
+        self.assertIn("NEST_PROFILE=hosted fixes the Controller", documented)
+        cleanup = blocks(documented, "bash")[0]
+        self.assertEqual(exports(cleanup), {"NEST_PROFILE": "hosted"})
+        refused = config_after(cleanup.replace("unset", ": unset"), self.leftovers)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("NEST_PROFILE=hosted fixes the Controller", refused.stderr)
 
     def test_troubleshooting_cleanup_after_r5(self):
         config = self.load(
@@ -304,7 +313,8 @@ class ConnectionSwitchTests(unittest.TestCase):
             EARLY_ACCESS.read_text(), "### Scripts, CI, notebooks and other runs without a terminal"
         )
         settings = exports("\n".join(blocks(script, "bash")))
-        self.assertEqual(settings["NEST_PROFILE"], "hosted")
+        # The hosted profile is the default (H09): scripts set only the Project.
+        self.assertNotIn("NEST_PROFILE", settings)
         self.assertIn("NEST_PROJECT_ID", settings)
 
     def test_the_private_path_without_cleanup_is_refused(self):
