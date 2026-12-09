@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 import cloudpickle
 import grpc
 
+from . import python_version
 from . import source as nest_source
 from ._logging import current_request_id, get_logger, operation, request_context
 from .config import (
@@ -434,6 +435,8 @@ def build_request(
 
     Raises:
         `OSError`: If project environment files cannot be read.
+        [`errors.PythonVersionMismatchError`]: If the project's `requires-python`
+            excludes this interpreter's version (see [`python_version`]).
         [`source.SourcePackagingError`]: If the source project cannot be packaged.
     """
     request = execution_pb2.ExecuteRequest(
@@ -451,13 +454,15 @@ def build_request(
         job_name=getattr(resources, "job_name", None) or "",
         # Unset (empty) asks for untyped GPUs, as before GPU types existed.
         gpu_type=getattr(resources, "gpu_type", None) or "",
+        # The worker refuses to unpickle the call with another Python minor version.
+        python_version=python_version.client_version(),
     )
     if project is not None:
+        pyproject_toml = (project / "pyproject.toml").read_bytes()
+        uv_lock = (project / "uv.lock").read_bytes()
+        python_version.check_project(pyproject_toml, uv_lock)
         request.environment.CopyFrom(
-            execution_pb2.EnvironmentFiles(
-                pyproject_toml=(project / "pyproject.toml").read_bytes(),
-                uv_lock=(project / "uv.lock").read_bytes(),
-            )
+            execution_pb2.EnvironmentFiles(pyproject_toml=pyproject_toml, uv_lock=uv_lock)
         )
     archive = _source_archive(func)
     if archive is not None:

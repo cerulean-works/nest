@@ -1,0 +1,108 @@
+"""
+The Python minor version a call is pickled and unpickled with.
+
+Nest ships a call's function and arguments with cloudpickle, which only loads in
+the Python minor version that pickled it: another version fails while
+unpickling, or later with a bytecode error. The client therefore refuses a
+project whose `requires-python` excludes its own Python
+([`python_version.check_project`]), records its major.minor in the request
+(`ExecuteRequest.python_version`), and the worker compares it with the
+interpreter that would run the call before unpickling
+([`python_version.check_interpreter`]).
+"""
+
+import re
+import sys
+import tomllib
+
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
+
+from .errors import PythonVersionMismatchError
+
+VERSION_FILE = "python_version"
+"""
+File beside `input.pkl` holding the client's major.minor, such as `3.14`, which
+the Controller stages with the payload and the worker checks before unpickling.
+"""
+
+_VERSION = re.compile(r"[0-9]{1,3}\.[0-9]{1,3}")
+
+PROBE = "import sys; print('%d.%d' % sys.version_info[:2])"
+"""Prints an interpreter's major.minor; valid in every Python version."""
+
+
+def client_version() -> str:
+    """This interpreter's major.minor, such as `3.14`."""
+    return f"{sys.version_info.major}.{sys.version_info.minor}"
+
+
+def is_version(value: str) -> bool:
+    """Whether `value` is a major.minor version such as `3.14`."""
+    return _VERSION.fullmatch(value) is not None
+
+
+def _requires_python(content: bytes) -> str | None:
+    """The top-level `requires-python` of a uv.lock, or of a pyproject.toml's `[project]`."""
+    try:
+        data = tomllib.loads(content.decode())
+    except UnicodeDecodeError, tomllib.TOMLDecodeError:
+        return None  # uv reports an unreadable file itself
+    value = data.get("requires-python")
+    if value is None:
+        project = data.get("project")
+        value = project.get("requires-python") if isinstance(project, dict) else None
+    return value if isinstance(value, str) else None
+
+
+def check_project(pyproject_toml: bytes, uv_lock: bytes) -> None:
+    """
+    Refuses a uv project whose `requires-python`, in `pyproject.toml` or `uv.lock`,
+    excludes this client's Python version: the remote environment could not run a
+    function this interpreter pickles. A missing or unparsable specifier is left
+    to uv.
+
+    Raises:
+        [`errors.PythonVersionMismatchError`]: If either specifier excludes this
+            interpreter's version. Nothing was sent.
+    """
+    version = ".".join(map(str, sys.version_info[:3]))
+    for name, content in (("pyproject.toml", pyproject_toml), ("uv.lock", uv_lock)):
+        spec = _requires_python(content)
+        if spec is None:
+            continue
+        try:
+            allowed = SpecifierSet(spec).contains(version, prereleases=True)
+        except InvalidSpecifier:
+            continue  # uv reports an invalid specifier itself
+        if not allowed:
+            raise PythonVersionMismatchError(
+                f"The project's {name} requires-python {spec!r} excludes this client's "
+                f"Python {version}. Nest runs the function with the same Python minor "
+                f"version that pickled it, so the remote environment must use Python "
+                f"{client_version()}: allow it in requires-python and run `uv lock`, or "
+                f"call from a Python version the project allows. Nothing was sent"
+            )
+
+
+def check_interpreter(expected: str | None, actual: str) -> None:
+    """
+    Refuses to unpickle a call with an interpreter of another major.minor version
+    than the client that pickled it.
+
+    Args:
+        expected (`str | None`): The client's major.minor recorded at submission;
+            `None` (an older client or Controller) checks nothing.
+        actual (`str`): The major.minor of the interpreter that would run the call.
+
+    Raises:
+        [`errors.PythonVersionMismatchError`]: If the versions differ. The call
+            did not run.
+    """
+    if expected is None or expected == actual:
+        return
+    raise PythonVersionMismatchError(
+        f"The call was pickled by Python {expected}, but its remote environment runs "
+        f"Python {actual}; Nest unpickles a call only with the same Python minor "
+        f"version, so it did not run. Make the project's requires-python select "
+        f"Python {expected} (and run `uv lock`), or call from Python {actual}"
+    )

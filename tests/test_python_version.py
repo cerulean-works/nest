@@ -1,0 +1,212 @@
+"""The Python minor version a call is pickled and unpickled with.
+
+cloudpickle loads a call only in the Python minor version that pickled it. The client
+refuses a project whose `requires-python` excludes its own Python before anything is
+sent, records its major.minor in `ExecuteRequest.python_version` (field 13), the
+Controller stages it beside `input.pkl`, and the worker compares it with the
+interpreter that would unpickle the call, reporting
+`nest.errors.PythonVersionMismatchError` instead of crashing. The environment build
+uses the image's own Python, and environment IDs do not change.
+"""
+
+import sys
+from pathlib import Path
+from typing import cast
+
+import cloudpickle
+import grpc
+import pytest
+from fake_hpc import FakeHpc
+from test_controller import controller_at_free_port
+
+import nest
+from nest import python_version
+from nest.backends.slurm import environment_id
+from nest.errors import ERROR_KIND_METADATA, PythonVersionMismatchError, RemoteExecutionError
+from nest.proto import execution_pb2
+
+CLIENT = f"{sys.version_info.major}.{sys.version_info.minor}"
+OTHER = f"{sys.version_info.major}.{sys.version_info.minor - 1}"
+BUILD_SCRIPT = "project/scripts/environment-smoke.sbatch"
+WORKER_SCRIPT = "project/scripts/worker.sbatch"
+
+PYPROJECT = '[project]\nname = "demo"\nversion = "0"\nrequires-python = "{spec}"\n'
+LOCK = 'version = 1\nrequires-python = "{spec}"\n'
+
+
+@pytest.fixture
+def hpc(tmp_path):
+    return FakeHpc(tmp_path)
+
+
+@pytest.fixture
+def slurm_controller(monkeypatch, hpc):
+    with controller_at_free_port(**hpc.controller_settings()) as (_, stub, address):
+        monkeypatch.setenv("NEST_CONTROLLER_ADDRESS", address)
+        yield stub
+
+
+def _project(tmp_path: Path, pyproject: str, lock: str) -> Path:
+    directory = tmp_path / "project"
+    directory.mkdir()
+    (directory / "pyproject.toml").write_text(pyproject)
+    (directory / "uv.lock").write_text(lock)
+    return directory
+
+
+def _jobs(hpc, script):
+    return [call for call in hpc.calls("sbatch") if call["script"] == script]
+
+
+# Client side
+
+
+@pytest.mark.parametrize(
+    ("pyproject", "lock", "name"),
+    [
+        (PYPROJECT.format(spec=f"<{CLIENT}"), LOCK.format(spec=">=3.10"), "pyproject.toml"),
+        (PYPROJECT.format(spec=">=3.10"), LOCK.format(spec=f"=={OTHER}.*"), "uv.lock"),
+        (PYPROJECT.format(spec=f"~={OTHER}.0"), "version = 1\n", "pyproject.toml"),
+    ],
+)
+def test_project_excluding_the_client_python_is_refused(pyproject, lock, name):
+    with pytest.raises(PythonVersionMismatchError) as caught:
+        python_version.check_project(pyproject.encode(), lock.encode())
+    message = str(caught.value)
+    assert name in message
+    assert f"must use Python {CLIENT}" in message
+    assert message.endswith("Nothing was sent")
+    assert isinstance(caught.value, ValueError)
+
+
+@pytest.mark.parametrize(
+    ("pyproject", "lock"),
+    [
+        (PYPROJECT.format(spec=f">={CLIENT}"), LOCK.format(spec=f">={CLIENT}")),
+        (PYPROJECT.format(spec=f"=={CLIENT}.*"), LOCK.format(spec=">=3.10,<4")),
+        # No specifier, or one uv itself reports, is left to uv.
+        ('[project]\nname = "demo"\n', "version = 1\n"),
+        (PYPROJECT.format(spec="not a specifier"), "not = [toml"),
+        (b"\xff\xfe".decode("latin-1"), ""),
+    ],
+)
+def test_project_allowing_the_client_python_passes(pyproject, lock):
+    python_version.check_project(pyproject.encode(), lock.encode())
+
+
+def test_check_interpreter():
+    python_version.check_interpreter(None, OTHER)  # nothing recorded: older client
+    python_version.check_interpreter(CLIENT, CLIENT)
+    with pytest.raises(PythonVersionMismatchError, match=f"pickled by Python {CLIENT}"):
+        python_version.check_interpreter(CLIENT, OTHER)
+
+
+def test_build_request_records_the_client_version(tmp_path):
+    from nest.client import build_request
+    from nest.remote import Resources
+
+    project = _project(
+        tmp_path, PYPROJECT.format(spec=f">={CLIENT}"), LOCK.format(spec=f">={CLIENT}")
+    )
+    request = build_request(lambda: 1, Resources(), project, (), {})
+    assert request.python_version == CLIENT
+    assert request.environment.uv_lock == LOCK.format(spec=f">={CLIENT}").encode()
+    assert build_request(lambda: 1, Resources(), None, (), {}).python_version == CLIENT
+
+
+def test_mismatched_project_is_refused_before_anything_is_sent(slurm_controller, hpc, tmp_path):
+    project = _project(
+        tmp_path, PYPROJECT.format(spec=f"=={OTHER}.*"), LOCK.format(spec=f"=={OTHER}.*")
+    )
+
+    @nest.remote(project=project)
+    def ping():
+        return "pong"
+
+    with pytest.raises(PythonVersionMismatchError):
+        ping.remote()
+    assert hpc.calls("ssh") == []
+    assert hpc.calls("sbatch") == []
+
+
+# Matching projects: unchanged environment, pinned build, recorded version
+
+
+def test_matching_project_runs_with_an_unchanged_environment_id(slurm_controller, hpc, tmp_path):
+    pyproject = PYPROJECT.format(spec=f">={CLIENT}")
+    lock = LOCK.format(spec=f">={CLIENT}")
+    project = _project(tmp_path, pyproject, lock)
+
+    @nest.remote(project=project)
+    def version():
+        return f"{sys.version_info.major}.{sys.version_info.minor}"
+
+    assert version.remote() == CLIENT
+    [build] = _jobs(hpc, BUILD_SCRIPT)
+    # The same formula as before: an existing environment is not rebuilt.
+    assert build["args"][0] == environment_id(pyproject.encode(), lock.encode())
+    # The build uses the image's own Python, never a downloaded or managed one.
+    [sync] = [call for call in hpc.calls("uv") if call["argv"][0] == "sync"]
+    assert sync["env"]["UV_PYTHON_PREFERENCE"] == "only-system"
+    assert sync["env"]["UV_PYTHON_DOWNLOADS"] == "never"
+    # The Controller staged the client's version beside the payload.
+    [staged] = hpc.base.rglob(python_version.VERSION_FILE)
+    assert staged.read_text() == CLIENT
+    assert (staged.parent / "input.pkl").is_file()
+
+
+# Worker side
+
+
+@pytest.mark.parametrize("with_project", [True, False])
+def test_worker_reports_a_mismatch_before_unpickling(
+    slurm_controller, hpc, tmp_path, monkeypatch, with_project
+):
+    project = (
+        _project(tmp_path, PYPROJECT.format(spec=">=3.10"), LOCK.format(spec=">=3.10"))
+        if with_project
+        else None
+    )
+    marker = tmp_path / "ran"
+
+    # The client claims another minor version than the remote interpreter runs.
+    monkeypatch.setattr(python_version, "client_version", lambda: OTHER)
+
+    @nest.remote(project=project)
+    def touch():
+        marker.write_text("ran")
+        return "ran"
+
+    with pytest.raises(RemoteExecutionError) as caught:
+        touch.remote()
+    error = caught.value
+    assert error.remote_type == "nest.errors.PythonVersionMismatchError"
+    assert f"pickled by Python {OTHER}" in error.remote_message
+    assert f"runs Python {CLIENT}" in error.remote_message
+    assert "did not run" in error.remote_message
+    assert not marker.exists()
+    assert len(_jobs(hpc, WORKER_SCRIPT)) == 1
+
+
+def test_controller_refuses_an_invalid_python_version(slurm_controller, hpc):
+    with pytest.raises(grpc.RpcError) as caught:
+        slurm_controller.Execute(
+            execution_pb2.ExecuteRequest(
+                payload=cloudpickle.dumps((lambda: 1, (), {})), python_version="3.14; id"
+            ),
+            timeout=30,
+        )
+    error = cast(grpc.Call, caught.value)
+    assert error.code() == grpc.StatusCode.INVALID_ARGUMENT
+    assert dict(error.trailing_metadata() or ())[ERROR_KIND_METADATA] == "invalid_python_version"
+    assert hpc.calls("sbatch") == []
+
+
+def test_a_request_without_a_version_still_runs(slurm_controller, hpc):
+    # An older client sends no python_version: nothing is staged or checked.
+    response = slurm_controller.Execute(
+        execution_pb2.ExecuteRequest(payload=cloudpickle.dumps((lambda: 7, (), {}))),
+        timeout=60,
+    )
+    assert cloudpickle.loads(response.result) == 7
+    assert list(hpc.base.rglob(python_version.VERSION_FILE)) == []

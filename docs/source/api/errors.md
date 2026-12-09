@@ -12,6 +12,13 @@ what each error means and when it is safe to call again.
 
 [[autodoc]] errors.RemoteExecutionError
 
+`PythonVersionMismatchError` is a `ValueError`. The client raises it before sending a
+call whose project excludes the client's Python version, and the worker reports it
+as a `RemoteExecutionError` record when the remote interpreter's version differs.
+See [Python version mismatch](../remote-errors#python-version-mismatch).
+
+[[autodoc]] errors.PythonVersionMismatchError
+
 ## Infrastructure errors
 
 [[autodoc]] errors.InfrastructureError

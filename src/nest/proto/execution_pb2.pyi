@@ -19,7 +19,7 @@ class Capabilities(_message.Message):
     def __init__(self, features: _Optional[_Iterable[str]] = ..., platform: _Optional[str] = ...) -> None: ...
 
 class ExecuteRequest(_message.Message):
-    __slots__ = ("payload", "gpu", "cpu", "environment", "nodes", "source", "time", "partition", "gpu_type", "memory", "job_name")
+    __slots__ = ("payload", "gpu", "cpu", "environment", "nodes", "source", "time", "partition", "gpu_type", "memory", "job_name", "python_version")
     PAYLOAD_FIELD_NUMBER: _ClassVar[int]
     GPU_FIELD_NUMBER: _ClassVar[int]
     CPU_FIELD_NUMBER: _ClassVar[int]
@@ -31,6 +31,7 @@ class ExecuteRequest(_message.Message):
     GPU_TYPE_FIELD_NUMBER: _ClassVar[int]
     MEMORY_FIELD_NUMBER: _ClassVar[int]
     JOB_NAME_FIELD_NUMBER: _ClassVar[int]
+    PYTHON_VERSION_FIELD_NUMBER: _ClassVar[int]
     payload: bytes
     gpu: int
     cpu: int
@@ -42,7 +43,8 @@ class ExecuteRequest(_message.Message):
     gpu_type: str
     memory: str
     job_name: str
-    def __init__(self, payload: _Optional[bytes] = ..., gpu: _Optional[int] = ..., cpu: _Optional[int] = ..., environment: _Optional[_Union[EnvironmentFiles, _Mapping]] = ..., nodes: _Optional[int] = ..., source: _Optional[_Union[SourceArchive, _Mapping]] = ..., time: _Optional[str] = ..., partition: _Optional[str] = ..., gpu_type: _Optional[str] = ..., memory: _Optional[str] = ..., job_name: _Optional[str] = ...) -> None: ...
+    python_version: str
+    def __init__(self, payload: _Optional[bytes] = ..., gpu: _Optional[int] = ..., cpu: _Optional[int] = ..., environment: _Optional[_Union[EnvironmentFiles, _Mapping]] = ..., nodes: _Optional[int] = ..., source: _Optional[_Union[SourceArchive, _Mapping]] = ..., time: _Optional[str] = ..., partition: _Optional[str] = ..., gpu_type: _Optional[str] = ..., memory: _Optional[str] = ..., job_name: _Optional[str] = ..., python_version: _Optional[str] = ...) -> None: ...
 
 class EnvironmentFiles(_message.Message):
     __slots__ = ("pyproject_toml", "uv_lock")

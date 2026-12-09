@@ -32,6 +32,31 @@ A `gpu=` function whose allocated GPUs are unusable does not run; it raises
 `RemoteExecutionError` with `remote_type` `nest.gpu.GpuUnavailableError`. See
 [GPU errors](gpus#gpu-errors).
 
+## Python version mismatch
+
+Nest unpickles a call only with the Python minor version of the client that
+pickled it (see [Python version](project-dependencies#python-version)). A mismatch
+fails early, as `nest.errors.PythonVersionMismatchError`, instead of as an
+unpickling or bytecode error:
+
+- **Before submission.** The project's `requires-python` in `pyproject.toml` or
+  `uv.lock` excludes your client's Python. `.remote()` and `.submit()` raise
+  `PythonVersionMismatchError`, a `ValueError`, and nothing is sent. The message
+  names the file and the specifier.
+- **On the worker.** The remote interpreter's major.minor differs from the one
+  your client recorded at submission. The call does not run and raises
+  `RemoteExecutionError` with `remote_type`
+  `nest.errors.PythonVersionMismatchError`. The message names both versions. The
+  Controller records it as an application failure, like any other remote
+  exception.
+
+Make the project allow your client's Python version and run `uv lock`, or call
+from the Python version the remote environment runs.
+
+A Controller refuses a request whose `python_version` field is not a major.minor
+such as `3.14` with `INVALID_ARGUMENT` (`nest-error-kind` `invalid_python_version`).
+The SDK always sends a valid one.
+
 ## Connection and Controller failures
 
 A remote Python exception is different from a failure to reach or run the
@@ -46,6 +71,7 @@ Controller:
 | `InfrastructureError` subclasses | SSH, Slurm, or deadline failures; see the table below. |
 | `grpc.RpcError` | `exc.code()` and `exc.details()` for any other Controller failure. |
 | `OSError` | Whether the local project's `pyproject.toml` and `uv.lock` can be read. |
+| `PythonVersionMismatchError` | The project's `requires-python` excludes your client's Python; see [Python version mismatch](#python-version-mismatch). Nothing was sent. |
 | `ValueError` | Negative `gpu` or `cpu` counts, or an invalid client setting (`nest.config.ConfigError`), such as `NEST_RPC_TIMEOUT` or a `NEST_PROJECT_ID` that is not a UUID. |
 
 Both access errors are `PermissionError`s. Every access refusal happens before

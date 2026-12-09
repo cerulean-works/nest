@@ -444,7 +444,14 @@ os.execvpe(command[0], command, env)
 """,
     "uv": """
 args = sys.argv[1:]
-ENV_KEYS = ("HOME", "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "SSH_AUTH_SOCK")
+ENV_KEYS = (
+    "HOME",
+    "UV_CACHE_DIR",
+    "UV_PYTHON_INSTALL_DIR",
+    "UV_PYTHON_PREFERENCE",
+    "UV_PYTHON_DOWNLOADS",
+    "SSH_AUTH_SOCK",
+)
 env = {k: v for k, v in os.environ.items() if k in ENV_KEYS or k.startswith("GIT_")}
 log("uv", argv=args, cwd=os.getcwd(), env=env)
 if "--frozen" not in args:
