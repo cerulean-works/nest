@@ -425,6 +425,117 @@ class QuickstartGpuWordingTests(unittest.TestCase):
 
 
 @requires_docs
+class ReleaseSourceTests(unittest.TestCase):
+    """Every page names the same Release source (#207 review).
+
+    Release is deployed from the head of the `release` branch, only when the operator
+    presses Deploy in Dokploy. Neither a merge into `release` nor a tag deploys it.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        # Read in setUpClass: the Controller image has no docs (see below).
+        cls.pages = {
+            "releasing.md": RELEASING.read_text(),
+            "developing.md": (DOCS / "developing.md").read_text(),
+            "multi-environment.md": (DOCS / "multi-environment.md").read_text(),
+            # Comment markers removed, so a sentence wrapped across comment lines matches.
+            "release.env.example": re.sub(
+                r"^#\s?",
+                "",
+                (ROOT / "deploy" / "environments" / "release.env.example").read_text(),
+                flags=re.MULTILINE,
+            ),
+            "docs.yml": (ROOT / ".github" / "workflows" / "docs.yml").read_text(),
+            "README.md": README.read_text(),
+            "v0.1.0a5.md": (ROOT / "docs" / "release-notes" / "v0.1.0a5.md").read_text(),
+        }
+        cls.flat = {name: " ".join(text.split()) for name, text in cls.pages.items()}
+
+    def test_no_page_says_a_tag_deploys_release(self):
+        tag_source = re.compile(
+            r"approved,? immutable `v\*` tag"
+            r"|Pushing the tag \*\*is\*\* the rollout trigger"
+            r"|Pushing the tag is itself the Dokploy production rollout"
+            r"|tag-triggered deployment"
+            r"|configured it to follow tags"
+            r"|If the Release application follows tags"
+            r"|Release from its tag"
+            r"|source is the approved tag",
+            re.IGNORECASE,
+        )
+        for name, text in self.flat.items():
+            with self.subTest(page=name):
+                self.assertIsNone(tag_source.search(text))
+
+    def test_every_source_statement_names_the_release_head_and_a_manual_deploy(self):
+        for name in (
+            "releasing.md",
+            "developing.md",
+            "multi-environment.md",
+            "release.env.example",
+        ):
+            with self.subTest(page=name):
+                text = self.flat[name]
+                self.assertRegex(text, r"head of the `release`\s+branch|`release` branch head")
+                self.assertRegex(text, r"(presses|pressing) \*{0,2}Deploy")
+
+    def test_a_merge_does_not_deploy_and_deploy_is_gated(self):
+        branch_docs = " ".join(
+            section(self.pages["releasing.md"], "## Release branch docs").split()
+        )
+        self.assertIn("merging into `release` does not deploy by itself", branch_docs)
+        self.assertIn("A `v*` tag is a label for a release, not the deploy source", branch_docs)
+        for step in ("rollback target", "preflight", "backup", "restores", "approval"):
+            with self.subTest(step=step):
+                self.assertIn(step, branch_docs)
+        # A tag is on `main`; Release deploys a `release` merge head. The checklist
+        # must tie them together by tree (#209 review).
+        checklist = self.flat["releasing.md"]
+        self.assertIn("git merge-base --is-ancestor <candidate> origin/release", checklist)
+        self.assertIn("git diff --quiet <candidate> origin/release", checklist)
+        self.assertNotIn("Release deployment runs the tagged commit", checklist)
+        self.assertNotIn("deployed from the tagged commit", self.flat["v0.1.0a5.md"])
+        # The running revision is recorded from Dokploy, not hard-coded: the SDK pin
+        # is not what the Release Controller runs (#209 review).
+        self.assertNotIn(EARLY_ACCESS_PIN[:7], branch_docs)
+
+    def test_the_moving_head_is_pinned_to_the_approved_sha(self):
+        # Deploy takes whatever `release` is when pressed (#209 review, lkw50197).
+        checklist = self.flat["releasing.md"]
+        for guard in (
+            "naming the exact `release` SHA",
+            "merge no other promotion into `release` from the approval",
+            "`git rev-parse origin/release` is still the approved SHA",
+            "If it moved, do not Deploy",
+            "confirm that the commit Dokploy deployed is the approved SHA",
+            "Drain or reconcile",
+            "Record the admission policy",
+        ):
+            with self.subTest(guard=guard):
+                self.assertIn(guard, checklist)
+
+    def test_rollback_is_a_recorded_prerequisite_not_a_redeploy(self):
+        checklist = self.flat["releasing.md"]
+        self.assertIn("Rollback is a prerequisite, not a given.", checklist)
+        self.assertIn("cannot bring back an earlier commit", checklist)
+        self.assertIn("never start older code on the newer schema", checklist)
+        self.assertIn("(database#back-up-and-restore)", checklist)
+        rollback = section(self.pages["multi-environment.md"], "## Roll back one environment")
+        rollback = " ".join(rollback.split())
+        self.assertNotIn("previous `release` commit, and restore", rollback)
+        self.assertIn("cannot bring back the previous commit", rollback)
+        self.assertIn("stopping is the only rollback", rollback)
+
+    def test_the_upgrade_path_records_the_walltime_policy(self):
+        upgrade = " ".join(section(self.pages["v0.1.0a5.md"], "## Operator upgrade path").split())
+        self.assertIn("Choose and record the walltime policy before Deploy", upgrade)
+        self.assertIn("it never means unlimited", upgrade)
+        self.assertIn("unless the policy is `bounded`", upgrade)
+        self.assertIn("verify that the backup restores", upgrade)
+
+
+@requires_docs
 class HostedRolloutApprovalTests(unittest.TestCase):
     """The hosted-default gate and its rollback (review of the docs cleanup, #188)."""
 
