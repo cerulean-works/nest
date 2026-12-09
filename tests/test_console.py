@@ -1014,8 +1014,8 @@ class ConsoleBrowserTests(_BrowserBase):
             "link", name="Invitations"
         ).click()
         self.page.get_by_role("heading", name="Email invitations").wait_for()
-        self.page.get_by_label("Email", exact=True).fill("guest@example.org")
-        self.page.get_by_label("Email the invitation").uncheck()
+        self.page.get_by_label("Emails", exact=True).fill("guest@example.org")
+        self.page.get_by_label("Email the invitations").uncheck()
         self.page.get_by_role("button", name="Invite", exact=True).click()
         self.note("Invitation created.")
         first = self.page.get_by_label("Invitation link", exact=True).input_value()
@@ -1073,6 +1073,48 @@ class ConsoleBrowserTests(_BrowserBase):
         self.note("You joined shared.")
         self.assertEqual(self.role(pid, str(joiner)), "viewer")
         self.nav.get_by_role("link", name="shared", exact=True).wait_for()
+        self.assert_clean()
+
+    def test_owner_invites_several_people_at_once(self):
+        me = self.sign_in()
+        pid, users = self.team()
+        self.service.add_member(browser(users["owner"]), pid, me, "admin")
+        self.invite(pid, users["owner"], "pending@example.org")
+        self.go(f"/projects/{pid}/invitations", "Invitations")
+        field = self.page.get_by_label("Emails", exact=True)
+        # Pasted addresses, repeats counted once; one role and one request for all.
+        field.fill(
+            "ann@example.org Bo@Example.org, not-an-address\npending@example.org bo@example.org"
+        )
+        self.page.get_by_label("Email the invitations").uncheck()
+        self.page.get_by_role("button", name="Invite 4 people", exact=True).click()
+        self.note("2 invitations created. 2 not invited: see below.")
+        results = self.page.get_by_role("table", name="Invitation results")
+        for address, outcome in (
+            ("ann@example.org", "Invited"),
+            ("bo@example.org", "Invited"),
+            ("not-an-address", "Not a valid email address"),
+            ("pending@example.org", "Already has a pending invitation"),
+        ):
+            results.locator("tr", has_text=address).get_by_text(outcome).wait_for()
+        for address in ("ann@example.org", "bo@example.org"):
+            results.get_by_role("button", name=f"Copy invitation link for {address}").wait_for()
+        self.assertEqual(results.get_by_role("button").count(), 2)
+        # Only what is worth fixing stays in the field.
+        self.assertEqual(field.input_value(), "not-an-address")
+        self.assertEqual(
+            [
+                row[0]
+                for row in self.conn.execute(
+                    "SELECT invited_email_normalized FROM project_email_invitations "
+                    "WHERE project_id = %s AND status = 'pending' "
+                    "ORDER BY invited_email_normalized",
+                    (pid,),
+                )
+            ],
+            ["ann@example.org", "bo@example.org", "pending@example.org"],
+        )
+        self.assertIn(f"/api/projects/{pid}/invitations/batch", self.posted)
         self.assert_clean()
 
     def test_own_invitations_are_accepted_and_declined(self):
