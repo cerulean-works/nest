@@ -40,7 +40,7 @@ import shutil
 import stat
 import sys
 import tarfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -122,6 +122,8 @@ class WorkerBundle:
     version: str
     machine: str
     python: str
+    digests: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
+    """Each file's sha256, as `SHA256SUMS` lists it and `load` verified it."""
 
     @classmethod
     def load(cls, path: str | os.PathLike[str]) -> WorkerBundle:
@@ -174,6 +176,7 @@ class WorkerBundle:
             version=str(manifest.get("version", "")),
             machine=platform[0],
             python=platform[1],
+            digests=listed,
         )
 
     def script(self, name: str) -> str:
@@ -189,10 +192,11 @@ class WorkerBundle:
         return (self.path / "scripts" / name).read_text(encoding="utf-8")
 
     def file_sha256(self, name: str) -> str:
-        """The sha256 of one of the bundle's files, from the Controller's copy."""
-        if name not in self.files:
+        """The sha256 of one of the bundle's files, as sealed in `SHA256SUMS` (which
+        the bundle ID covers), never re-read from the Controller's copy."""
+        if name not in self.digests:
             raise ValueError(f"{name!r} is not in the worker bundle")
-        return _sha256(self.path / name)
+        return self.digests[name]
 
     def archive(self) -> bytes:
         """

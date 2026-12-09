@@ -86,6 +86,18 @@ def test_sealing_refuses_paths_that_need_quoting(tmp_path):
         seal(root, machine="x86 64", python="cpython-314")
 
 
+def test_script_digests_come_from_the_sealed_sums(tmp_path):
+    bundle = _sealed(tmp_path)
+    sums = (bundle.path / "SHA256SUMS").read_text()
+    digest = bundle.file_sha256("scripts/worker.sbatch")
+    assert f"{digest}  scripts/worker.sbatch\n" in sums
+    # A later change to the Controller's copy does not change what is expected.
+    (bundle.path / "scripts" / "worker.sbatch").write_text("changed\n")
+    assert bundle.file_sha256("scripts/worker.sbatch") == digest
+    with pytest.raises(ValueError):
+        bundle.file_sha256("scripts/missing.sbatch")
+
+
 def test_the_archive_is_reproducible(tmp_path):
     bundle = _sealed(tmp_path)
     assert bundle.archive() == bundle.archive()

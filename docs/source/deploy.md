@@ -185,8 +185,9 @@ file; the bundle ID is the sha256 of `SHA256SUMS`.
   refused: submissions fail with `FAILED_PRECONDITION`
   (`worker_bundle_unavailable`) before anything is staged or submitted, and the
   Controller does not replace it. Inspect it, remove it, and the Controller stages
-  a fresh copy before the next submission. Every job verifies its bundle again
-  before running any of its code, and refuses one for another machine
+  a fresh copy before the next submission. Before `sbatch`, the Controller checks the
+  script it submits against the sealed checksums (see *Submission lease*); the job
+  then verifies the whole bundle again before running any of its code, and refuses one for another machine
   (`platform`).
 - **Pinning.** Jobs are submitted from `releases/<bundle ID>/scripts/` with the
   bundle ID as an argument, and run `python -m nest.worker` from
