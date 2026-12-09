@@ -622,7 +622,7 @@ class ClientClassificationTests(unittest.TestCase):
         secret = "Exception iterating responses: token=nest_secret_payload"
         cases = [
             (FakeCall(grpc.StatusCode.INTERNAL, secret), 5, 4.0, "reset_code=none"),
-            (FakeCall(grpc.StatusCode.INTERNAL, secret), 5, 6.0, "reset_code=none"),
+            (FakeCall(grpc.StatusCode.INTERNAL, secret), 5, 6.5, "reset_code=none"),
             (
                 FakeCall(grpc.StatusCode.INTERNAL, GATEWAY_RESET.replace("0)", "2)")),
                 5,
@@ -662,6 +662,15 @@ class ClientClassificationTests(unittest.TestCase):
         for call, elapsed in quiet:
             with self.subTest(elapsed=elapsed), self.assertNoLogs("nest.client", "DEBUG"):
                 _controller_error(call, "addr", 5, elapsed=elapsed)
+        # Far past either deadline (here between the gateway's limit and a longer
+        # NEST_RPC_TIMEOUT, or long after the call's own), nothing is logged either.
+        for timeout, elapsed in ((1800, 1500.0), (5, 7.5)):
+            call = FakeCall(grpc.StatusCode.INTERNAL, secret)
+            with (
+                self.subTest(timeout=timeout, elapsed=elapsed),
+                self.assertNoLogs("nest.client", "DEBUG"),
+            ):
+                self.assertIsNone(_controller_error(call, "addr", timeout, elapsed=elapsed))
 
     def run_reset(self, *, execute_takes=None, select_takes=None, details=None):
         """`execute_remote` with a 5 s timeout and an INTERNAL error (the gateway's

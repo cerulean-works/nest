@@ -240,9 +240,10 @@ def _reset_at_gateway_cap(call: grpc.Call, timeout: float, elapsed: float | None
 
 def _log_unmatched_internal(call: grpc.Call, timeout: float, elapsed: float | None) -> None:
     """
-    Logs, at debug level, an unclassified `INTERNAL` that arrived within
-    [`client.NEAR_DEADLINE_WINDOW`] of the call's deadline, or of the gateway's
-    limit below it, but is not the gateway's reset, so it stays `INTERNAL`. This
+    Logs, at debug level, an unclassified `INTERNAL` that arrived from
+    [`client.NEAR_DEADLINE_WINDOW`] before to [`client.GATEWAY_CAP_WINDOW`] after
+    the call's deadline, or the gateway's limit below it, but is not the gateway's
+    reset, so it stays `INTERNAL`. This
     makes a change in how a gateway or grpc ends a call at its deadline visible.
 
     Only timings, the length of the details and the HTTP/2 code of a stream reset
@@ -254,7 +255,7 @@ def _log_unmatched_internal(call: grpc.Call, timeout: float, elapsed: float | No
     deadlines = [timeout]
     if timeout > PUBLIC_GATEWAY_DEADLINE_MAX:
         deadlines.append(PUBLIC_GATEWAY_DEADLINE_MAX)
-    if not any(d - NEAR_DEADLINE_WINDOW <= elapsed for d in deadlines):
+    if not any(d - NEAR_DEADLINE_WINDOW <= elapsed < d + GATEWAY_CAP_WINDOW for d in deadlines):
         return
     details = call.details() or ""
     reset = _RESET_CODE.search(details)

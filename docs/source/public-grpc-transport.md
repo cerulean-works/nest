@@ -273,7 +273,7 @@ A gateway in between therefore has to meet all of these conditions:
 
 1. **Allow more than 900 s of silence on one stream.** The Envoy configuration
    allows 1200 s (`stream_idle_timeout`) and is bounded by the client's
-   `grpc-timeout`, capped at 3600 s. Cloudflare's proxy on non-Enterprise plans
+   `grpc-timeout`, capped at 1200 s. Cloudflare's proxy on non-Enterprise plans
    allows about 100–125 s, so this condition rules it out.
 2. **Survive idle timeouts in NAT and firewalls on the client's network.** gRPC
    keepalive PINGs (`grpc.keepalive_time_ms`) refresh the client-to-gateway hop.
