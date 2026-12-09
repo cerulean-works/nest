@@ -209,6 +209,7 @@ from .workload import WorkloadExchange, WorkloadExchangeError
 if TYPE_CHECKING:
     from ..admission import RegistryAdmission
     from ..mail import EmailService
+    from ..rpc_guard import TokenBuckets
 
 logger = get_logger("nest.auth.web")
 
@@ -2638,6 +2639,9 @@ class AuthHTTPServer(ThreadingHTTPServer):
             Execution Registry admission, which the Console's Executions pages read
             through `eligibility`'s checks. Without either, they answer
             `executions_unavailable`.
+        execution_limiter ([`rpc_guard.TokenBuckets`], *optional*): The per-User
+            rate limit of the Executions routes that reach the HPC system; the
+            Controller passes its `RpcGuard`'s User buckets.
     """
 
     daemon_threads = True
@@ -2663,11 +2667,14 @@ class AuthHTTPServer(ThreadingHTTPServer):
         admission_limits: AdmissionLimits | None = None,
         ci_access: CIAccessService | None = None,
         admission: RegistryAdmission | None = None,
+        execution_limiter: TokenBuckets | None = None,
     ):
         self.sign_in = sign_in
         self.eligibility = eligibility
         self.executions = (
-            ExecutionConsole(eligibility, admission) if eligibility is not None else None
+            ExecutionConsole(eligibility, admission, execution_limiter)
+            if eligibility is not None
+            else None
         )
         self.workload = workload
         self.service_access = (
@@ -2779,6 +2786,7 @@ def start_auth_service(
     workload: WorkloadExchange | None = None,
     admission_limits: AdmissionLimits | None = None,
     admission: RegistryAdmission | None = None,
+    execution_limiter: TokenBuckets | None = None,
 ) -> AuthService:
     """
     Starts the auth listener when Google sign-in is configured.
@@ -2806,6 +2814,8 @@ def start_auth_service(
             admission limits, shown beside the Project usage limits (F02c).
         admission ([`admission.RegistryAdmission`], *optional*): The Controller's
             Execution Registry admission, for the Console's Executions pages.
+        execution_limiter ([`rpc_guard.TokenBuckets`], *optional*): The per-User
+            rate limit those pages' HPC-reaching routes share with the RPCs.
 
     Raises:
         `OSError`: If `NEST_AUTH_HTTP_BIND` cannot be bound.
@@ -2826,6 +2836,7 @@ def start_auth_service(
         workload=workload,
         admission_limits=admission_limits,
         admission=admission,
+        execution_limiter=execution_limiter,
     )
     thread = threading.Thread(target=server.serve_forever, name="nest-auth-http", daemon=True)
     thread.start()

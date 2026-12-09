@@ -43,7 +43,9 @@ role the Project's runs (see the permission matrix in [`authz.decide`]).
 
 Refusals: `404 not_found`, `403 forbidden` (with `reason`), `400 invalid_request`
 (with `message`), `409 executions_unavailable` (this Controller keeps no
-Execution Registry), `409 execution_no_log` (a batch job's output is wherever its
+Execution Registry), `429 rate_limited` (with `Retry-After`: the routes that reach the HPC system
+share the caller's `NEST_GRPC_RATE_LIMIT_PER_USER` budget with the RPCs),
+`409 execution_no_log` (a batch job's output is wherever its
 script writes), `409 other_platform` / `user_session_required` (this Controller
 cannot read that attempt), `503 hpc_unreachable` (the login node could not be
 asked now; nothing is guessed) and `503 unavailable` (the database).
@@ -87,6 +89,7 @@ from ..errors import DatabaseUnavailableError, InfrastructureError
 if TYPE_CHECKING:
     from ..admission import RegistryAdmission
     from ..authz import ExecutionAccess, Principal
+    from ..rpc_guard import TokenBuckets
     from .web import _Handler
 
 __all__ = ["LOG_VIEW_BYTES", "ExecutionConsole", "project_executions_api"]
@@ -118,6 +121,14 @@ _ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
 # (its Slurm account, HPC identity, work directory or script) stays out of the
 # browser.
 _RESOURCES = ("cpu", "gpu", "gpu_type", "nodes", "partition", "time", "memory", "job_name")
+
+
+class RateLimitedError(Exception):
+    """The caller made too many calls that reach the HPC system; `retry_after` seconds until one is free."""
+
+    def __init__(self, retry_after: float):
+        self.retry_after = retry_after
+        super().__init__("rate limited")
 
 
 class ExecutionsUnavailableError(Exception):
@@ -169,11 +180,31 @@ class ExecutionConsole:
             check: every route is decided by it.
         admission ([`admission.RegistryAdmission`] or `None`): The Controller's
             admission; `None` where no Execution Registry is kept.
+        limiter ([`rpc_guard.TokenBuckets`], *optional*): The per-User rate limit
+            of the routes that reach the HPC system (one run, its log, its
+            cancellation). The Controller passes its `RpcGuard`'s own User buckets
+            (`NEST_GRPC_RATE_LIMIT_PER_USER`), so these routes and the equivalent
+            RPCs share one budget per User. `None` limits nothing (tests).
     """
 
-    def __init__(self, access: ExecutionAccess, admission: RegistryAdmission | None):
+    def __init__(
+        self,
+        access: ExecutionAccess,
+        admission: RegistryAdmission | None,
+        limiter: TokenBuckets | None = None,
+    ):
         self.access = access
         self.admission = admission
+        self.limiter = limiter
+
+    def _limit(self, who: Principal) -> None:
+        """Takes one of the caller's tokens before anything reaches the HPC system."""
+        if self.limiter is None:
+            return
+        retry = self.limiter.allow(str(who.user_id))
+        if retry is not None:
+            logger.warning("Console execution route rate-limited scope=user")
+            raise RateLimitedError(retry)
 
     def _admission(self) -> RegistryAdmission:
         if self.admission is None or self.access.platform_id is None:
@@ -288,6 +319,7 @@ class ExecutionConsole:
                 see the Project's runs but not this one's output.
         """
         admission = self._admission()
+        self._limit(who)
         record = self._record(who, project_id, execution_id, Action.RUN_READ, output=True)
         status = observed_status(admission, record)
         execution = admission.registry.get(execution_id, project_id=project_id)
@@ -351,6 +383,7 @@ class ExecutionConsole:
             [`errors.InfrastructureError`]: The login node could not be asked.
         """
         admission = self._admission()
+        self._limit(who)
         record = self._record(who, project_id, execution_id, Action.RUN_READ, output=True)
         execution, attempt = latest_attempt(admission, record)
         assert execution is not None
@@ -429,6 +462,7 @@ class ExecutionConsole:
             [`authz.AccessDeniedError`]: Not found, or `403 not_own_run` / `role`.
         """
         admission = self._admission()
+        self._limit(who)
         self._record(who, project_id, execution_id, Action.RUN_CANCEL)
         result, signalled = admission.cancel(who, project_id, execution_id)
         outcome = {
@@ -596,6 +630,13 @@ def project_executions_api(handler: _Handler, method: str, parts: list[str], who
         else:
             assert eid is not None
             handler._json(HTTPStatus.OK, service.cancel(who, pid, eid))
+    except RateLimitedError as exc:
+        retry = max(1, round(exc.retry_after))
+        handler._json(
+            HTTPStatus.TOO_MANY_REQUESTS,
+            {"error": "rate_limited", "limit": "user", "retry_after": retry},
+            headers={"Retry-After": str(retry)},
+        )
     except ExecutionsUnavailableError:
         handler._json(HTTPStatus.CONFLICT, {"error": "executions_unavailable"})
     except LogRefusedError as exc:

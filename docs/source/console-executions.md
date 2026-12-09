@@ -135,7 +135,11 @@ The routes behind the page are `GET /api/projects/<id>/executions` (with
 `state`, `created_after`, `created_before`, `mine`, `limit` and `page_token`),
 `GET .../executions/<execution ID>`, `GET .../executions/<execution ID>/logs`
 (with `download=1` for the file) and `POST .../executions/<execution ID>/cancel`.
-They are served by the auth listener inside the Controller process. On a
+They are served by the auth listener inside the Controller process. The routes that reach the HPC system (one run, its log and its cancellation)
+take a token from the same per-User budget as the gRPC calls,
+`NEST_GRPC_RATE_LIMIT_PER_USER`. When it is spent, they answer `429
+rate_limited` with `Retry-After`, and nothing reaches the login node. A
+page's 10-second polling uses about 12 calls a minute. On a
 Controller without the Execution Registry, they answer `409
 executions_unavailable`, and the page says that this Nest doesn't record
 executions.

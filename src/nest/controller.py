@@ -3107,6 +3107,8 @@ def main():
             admission_limits=config.limits if config.execution_registry == "required" else None,
             # The Console's Executions pages read the registry through `access`.
             admission=admission,
+            # One per-User budget for those pages' SSH-reaching routes and the RPCs.
+            execution_limiter=guard.users,
             workload=(
                 WorkloadExchange(config.workload, database)
                 if config.workload is not None and database is not None

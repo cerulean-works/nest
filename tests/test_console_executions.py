@@ -17,6 +17,7 @@ import urllib.parse
 import urllib.request
 from datetime import UTC, datetime, timedelta
 from typing import NoReturn
+from unittest import mock
 
 from fake_oidc import CLIENT_ID, CLIENT_SECRET, FakeGoogle
 from test_console import BROWSER_REQUIRED, _evidence
@@ -30,6 +31,7 @@ from nest.auth.executions_api import LOG_VIEW_BYTES
 from nest.backends.slurm import SlurmBackend
 from nest.config import load_controller_config
 from nest.db.identity import hash_token
+from nest.rpc_guard import TokenBuckets
 
 try:
     from playwright.sync_api import Error as PlaywrightError
@@ -65,7 +67,7 @@ class _ConsoleExecutionsBase(_LogBase):
         self.http = self.listen(registry=True)
         self.cookies: dict = {}
 
-    def listen(self, *, registry: bool):
+    def listen(self, *, registry: bool, limiter=None):
         """Starts an auth listener, with the Execution Registry admission or without."""
         fake = FakeGoogle()
         self.addCleanup(fake.close)
@@ -87,6 +89,7 @@ class _ConsoleExecutionsBase(_LogBase):
             sign_in=GoogleSignIn(config, self.db, endpoints=fake.endpoints, timeout=5),
             eligibility=self.access,
             admission=self.admission if registry else None,
+            execution_limiter=limiter,
         )
         self.addCleanup(service.stop)
         return service
@@ -446,6 +449,39 @@ class LogTests(_ConsoleExecutionsBase):
         self.assertEqual((log["status"], log["state"]), ("not_started", "PREPARING"))
         gate.release.set()
         self.idle()
+
+
+class RateLimitTests(_ConsoleExecutionsBase):
+    def test_routes_that_reach_the_hpc_system_share_the_users_rate_limit(self):
+        execution_id = self.submit_as(self.member)
+        self.http.stop()
+        # 6 calls a minute: a burst of 5, then one every 10 seconds. The clock stands still.
+        buckets = TokenBuckets(6, clock=lambda: 1000.0)
+        self.listen(registry=True, limiter=buckets)
+        reads = mock.patch.object(
+            SlurmBackend, "read_log_window", autospec=True, side_effect=SlurmBackend.read_log_window
+        )
+        counted = reads.start()
+        self.addCleanup(reads.stop)
+        for _ in range(4):
+            self.ok("GET", self.path(execution_id, "/logs"), self.member)
+        self.ok("GET", self.path(execution_id), self.member)
+        status, headers, body = self.raw("GET", self.path(execution_id, "/logs"), self.member)
+        self.assertEqual(status, 429)
+        self.assertEqual(json.loads(body)["error"], "rate_limited")
+        self.assertEqual(headers["Retry-After"], "10")
+        self.assertEqual(counted.call_count, 4)  # The refused read never reached SSH.
+        for path, method in (
+            (self.path(execution_id), "GET"),
+            (self.path(execution_id, "/cancel"), "POST"),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self.api(method, path, self.member)[0], 429)
+        # Another User has their own budget; the listing reaches no HPC and isn't counted.
+        self.ok("GET", self.path(execution_id), self.owner)
+        self.ok("GET", self.path(), self.member)
+        # The budget is the RPCs' too: the same buckets refuse this User there.
+        self.assertIsNotNone(buckets.allow(str(self.member)))
 
 
 class CancelTests(_ConsoleExecutionsBase):
