@@ -313,8 +313,31 @@ nest-db service-principal prune                         # forget expired token u
 Revocation is final and nothing is deleted. Revoking a trust policy revokes the
 sessions it issued. Revoking a principal revokes its policies, grants and sessions
 in the same transaction. Principals, policies and grants are immutable apart from
-revocation, so to change one, revoke it and create another. The database itself
-refuses changes that don't name an operator.
+revocation and a principal's two quotas, so to change anything else, revoke it and
+create another. The database itself refuses changes that don't name an operator.
+
+### Change a principal's quotas
+
+A principal's quotas can be changed in place, for example when several workflow
+runs of one repository overlap and the fifth is refused with `HTTP 429
+session_quota`:
+
+```bash
+nest-db service-principal set-limits nest-ci --max-active-sessions 8 \
+    --operator ops --reason "pull request runs overlap with pushes and the watcher"
+nest-db service-principal set-limits nest-ci --max-exchanges-per-hour 120 \
+    --operator ops --reason "hourly watcher plus CI"
+```
+
+`--max-active-sessions` is 1 to 100 and `--max-exchanges-per-hour` 1 to 10000; give
+either or both. The change applies from the principal's next token exchange. A
+lower limit ends no live session: sessions already issued run until they expire
+or are revoked, and new exchanges are refused until the count drops below the
+limit. A revoked principal's quotas can't change. Each change is recorded in the
+security audit log as `service_principal.limits_changed`, with the old and new
+values. A session quota bounds concurrent CI sessions only; what those sessions
+may run on Slurm is still bounded by the Project's usage limits and the Platform's
+ceilings.
 
 The security audit log records each principal, policy and grant change
 (`service_principal.*`, `workload_policy.*`, `service_grant.*`), each session
@@ -335,6 +358,13 @@ repository of their own, so such tokens must not be able to fill the database.
 `nest-db upgrade` applies `0020_service_principals`. It only adds tables, changes
 no existing row, and creates no principal, so nothing changes until an operator
 creates one and sets `NEST_WORKLOAD_OIDC_AUDIENCE`.
+
+`0029_service_principal_limits` lets an operator change a principal's
+`max_active_sessions` and `max_exchanges_per_hour` with `nest-db service-principal
+set-limits`; every other column stays immutable. It changes no row. Once it is
+applied, the previous version refuses to start, so deploy the new version right
+after the upgrade; rolling back means restoring the backup taken before it, as
+for [0028](database#0028-slurm-account-partitions).
 
 `0026_service_principal_executions` lets an Execution, its
 reservation and a cancellation name a service principal instead of a User, with
