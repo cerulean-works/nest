@@ -274,9 +274,10 @@ class EarlyAccessPinTests(unittest.TestCase):
         self.assertIn("`NEST_PROFILE=local`", hosted)
         self.assertIn("Earlier SDKs keep the local default", hosted)
         notes = (ROOT / "docs" / "release-notes" / "v0.1.0a5.md").read_text()
-        (g5,) = [line for line in notes.splitlines() if line.startswith("| G5 |")]
-        self.assertIn("**approved**", g5)
-        self.assertIn("issuecomment-7548063534", g5)
+        gate, evidence = [line for line in notes.splitlines() if line.startswith("| G5 |")]
+        self.assertIn("**approved**", gate)
+        for g5 in (gate, evidence):
+            self.assertIn("issuecomment-7548063534", g5)
         self.assertIn("Hosted default and existing private users", notes)
         self.assertNotIn("HOSTED_PROFILE_DEFAULT = False", notes)
 
