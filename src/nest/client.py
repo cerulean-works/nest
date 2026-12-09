@@ -14,6 +14,7 @@ import grpc
 from . import source as nest_source
 from ._logging import current_request_id, get_logger, operation, request_context
 from .config import (
+    AUTO_PARTITION,
     DEFAULT_GRPC_MAX_MESSAGE_BYTES,
     HOSTED_GRPC_ADDRESS,
     ClientConfig,
@@ -32,9 +33,14 @@ from .errors import (
     RemoteAccessDeniedError,
     RemoteExecutionError,
     RpcTimeoutError,
+    UnsupportedFeatureError,
     connection_error,
     unsupported_features,
 )
+from .gpu_type_selection import GpuTypeChoice, resolve_gpu_type_choice
+from .gpu_type_selection import how_to_change as how_to_change_gpu_type
+from .gpu_types import PROTOCOL_CAPABILITY as GPU_TYPE_CAPABILITY
+from .partition_selection import PartitionChoice, how_to_change, resolve_partition
 from .project_selection import ProjectChoice, forget_refused, is_interactive, select_project
 from .proto import execution_pb2, execution_pb2_grpc
 from .service_auth import ServiceCredential, service_credential
@@ -443,6 +449,8 @@ def build_request(
         partition=getattr(resources, "partition", None) or "",
         # Unset (empty) keeps the worker script's job name (nest-worker).
         job_name=getattr(resources, "job_name", None) or "",
+        # Unset (empty) asks for untyped GPUs, as before GPU types existed.
+        gpu_type=getattr(resources, "gpu_type", None) or "",
     )
     if project is not None:
         request.environment.CopyFrom(
@@ -476,8 +484,10 @@ def required_features(request: execution_pb2.ExecuteRequest) -> tuple[str, ...]:
     """
     The request features (see [`errors.REQUEST_FEATURES`]) a call uses: `distributed`
     for `nodes`, `walltime` for `time`, `memory` for `memory`, `source` for a
-    source archive, `partition` for `partition`, `job_name` for `job_name`. None
-    for a call with default values and no source.
+    source archive, `partition` for `partition`, the reserved `partition_auto`
+    (see [`errors.RESERVED_FEATURES`]) for `partition="auto"`, `job_name` for
+    `job_name`, [`gpu_types.PROTOCOL_CAPABILITY`] (`gpu_type/v1`) for `gpu_type`.
+    None for a call with default values and no source.
     """
     features = []
     if request.nodes > 0:
@@ -489,7 +499,9 @@ def required_features(request: execution_pb2.ExecuteRequest) -> tuple[str, ...]:
     if request.job_name:
         features.append("job_name")
     if request.partition:
-        features.append("partition")
+        features.append("partition_auto" if request.partition == AUTO_PARTITION else "partition")
+    if request.gpu_type:
+        features.append(GPU_TYPE_CAPABILITY)
     if request.HasField("source"):
         features.append("source")
     return tuple(features)
@@ -508,6 +520,39 @@ class ControllerFeatures:
     def __init__(self, address: str):
         self.address = address
         self._honored: frozenset[str] | None = None
+        self._platform = ""
+        self._unimplemented: grpc.RpcError | None = None
+
+    def _ask(self, stub: Any, metadata: Any) -> None:
+        """Calls `GetCapabilities` once; `UNIMPLEMENTED` is remembered as honoring nothing."""
+        if self._honored is not None:
+            return
+        try:
+            reply = stub.GetCapabilities(
+                execution_pb2.CapabilitiesRequest(),
+                timeout=CAPABILITIES_TIMEOUT,
+                metadata=metadata,
+            )
+        except grpc.RpcError as exc:
+            if cast(grpc.Call, exc).code() != grpc.StatusCode.UNIMPLEMENTED:
+                raise
+            self._unimplemented = exc
+            self._honored = frozenset()
+            return
+        self._honored = frozenset(reply.features)
+        platform = getattr(reply, "platform", "")
+        self._platform = platform if isinstance(platform, str) else ""
+
+    def platform(self, stub: Any, *, metadata: Any) -> str:
+        """
+        The Platform the Controller runs calls on, as `GetCapabilities` names it
+        (asked at most once); empty when it does not say.
+
+        Raises:
+            `grpc.RpcError`: If `GetCapabilities` fails other than `UNIMPLEMENTED`.
+        """
+        self._ask(stub, metadata)
+        return self._platform
 
     def require(self, stub: Any, features: tuple[str, ...], *, metadata: Any) -> None:
         """
@@ -522,27 +567,113 @@ class ControllerFeatures:
         """
         if not features:
             return
-        if self._honored is None:
-            try:
-                reply = stub.GetCapabilities(
-                    execution_pb2.CapabilitiesRequest(),
-                    timeout=CAPABILITIES_TIMEOUT,
-                    metadata=metadata,
-                )
-            except grpc.RpcError as exc:
-                if cast(grpc.Call, exc).code() != grpc.StatusCode.UNIMPLEMENTED:
-                    raise
-                raise unsupported_features(
-                    self.address,
-                    features,
-                    "it answered GetCapabilities with UNIMPLEMENTED, so it predates them",
-                ) from exc
-            self._honored = frozenset(reply.features)
+        self._ask(stub, metadata)
+        assert self._honored is not None
+        if self._unimplemented is not None:
+            raise unsupported_features(
+                self.address,
+                features,
+                "it answered GetCapabilities with UNIMPLEMENTED, so it predates them",
+            ) from self._unimplemented
         missing = tuple(f for f in features if f not in self._honored)
         if missing:
             raise unsupported_features(
                 self.address, missing, f"its GetCapabilities does not list {', '.join(missing)}"
             )
+
+
+def choose_partition(
+    config: ClientConfig,
+    request: execution_pb2.ExecuteRequest,
+    explicit: str,
+    user_id: object,
+    features: ControllerFeatures,
+    stub: Any,
+    metadata: Any,
+) -> PartitionChoice:
+    """
+    Sets `request.partition` to the partition the call runs on (see
+    [`partition_selection.resolve_partition`]): the call's own `explicit` one,
+    else `NEST_PARTITION`, else the saved choice for the Controller's Platform, else
+    none (the Platform's default, sent as nothing, so the request is unchanged).
+    Asks `GetCapabilities` (through `features`) only when a saved choice exists.
+    """
+    choice = resolve_partition(
+        config,
+        explicit or None,
+        user_id,
+        lambda: features.platform(stub, metadata=metadata),
+    )
+    request.partition = choice.partition or ""
+    if choice.source in ("NEST_PARTITION", "saved"):
+        logger.info(
+            "Running on partition partition=%s source=%s platform=%s",
+            choice.partition,
+            choice.source,
+            choice.platform,
+        )
+    return choice
+
+
+def choose_gpu_type(
+    config: ClientConfig,
+    request: execution_pb2.ExecuteRequest,
+    explicit: str,
+    user_id: object,
+    features: ControllerFeatures,
+    stub: Any,
+    metadata: Any,
+) -> GpuTypeChoice:
+    """
+    Sets `request.gpu_type` to the GPU type the call requires (see
+    [`gpu_type_selection.resolve_gpu_type_choice`]): the call's own `explicit` one,
+    else `NEST_GPU_TYPE`, else the saved choice for the Controller's Platform, else
+    none (untyped GPUs, sent as nothing, so the request is unchanged). Asks
+    `GetCapabilities` (through `features`) only when a saved choice exists.
+    """
+    choice = resolve_gpu_type_choice(
+        config,
+        explicit or None,
+        user_id,
+        lambda: features.platform(stub, metadata=metadata),
+    )
+    request.gpu_type = choice.gpu_type or ""
+    if choice.source in ("NEST_GPU_TYPE", "saved"):
+        logger.info(
+            "Requiring GPU type gpu_type=%s source=%s platform=%s",
+            choice.gpu_type,
+            choice.source,
+            choice.platform,
+        )
+    return choice
+
+
+def require_request_features(
+    features: ControllerFeatures,
+    stub: Any,
+    request: execution_pb2.ExecuteRequest,
+    choice: PartitionChoice | None,
+    *,
+    metadata: Any,
+    gpu_choice: GpuTypeChoice | None = None,
+) -> None:
+    """
+    [`client.ControllerFeatures.require`] for the features `request` uses, saying
+    how to change a partition or GPU type the call itself did not name when it is
+    one the Controller cannot honor.
+    """
+    try:
+        features.require(stub, required_features(request), metadata=metadata)
+    except UnsupportedFeatureError as exc:
+        hints = []
+        if choice is not None and {"partition", "partition_auto"} & set(exc.features):
+            hints.append(how_to_change(choice))
+        if gpu_choice is not None and GPU_TYPE_CAPABILITY in exc.features:
+            hints.append(how_to_change_gpu_type(gpu_choice))
+        hint = " ".join(h for h in hints if h)
+        if hint:
+            raise type(exc)(f"{exc} {hint}", exc.features) from exc
+        raise
 
 
 def _logged_execution(method):
@@ -575,7 +706,11 @@ def execute_remote(
     [`login.ensure_session`]) is sent as a bearer token. Any other Controller
     receives no session. The call runs in `NEST_PROJECT_ID`, or, when it is unset,
     in the Project [`project_selection.select_project`] chooses for this account
-    and Controller; the Controller authorizes it on every call. When the
+    and Controller; the Controller authorizes it on every call. A call without
+    its own `partition` runs on `NEST_PARTITION` or the saved choice for the
+    Controller's Platform (see [`client.choose_partition`]), and one without its
+    own `gpu_type` requires `NEST_GPU_TYPE` or the saved choice for that Platform
+    (see [`client.choose_gpu_type`]). When the
     Controller requires a session and none is stored, an interactive terminal
     signs in through the browser and the call is sent once more; nothing ran the
     first time. Otherwise the call is never retried. Only send trusted functions
@@ -611,7 +746,10 @@ def execute_remote(
         [`errors.ProjectSelectionError`]: If `NEST_PROJECT_ID` is unset and no
             Project can be chosen.
         [`errors.UnsupportedFeatureError`]: If the call sets `nodes`, `time`, `memory`
-            or `job_name`, or carries source, and the Controller does not honor it (see
+            or `job_name` or a partition (its own, `NEST_PARTITION` or the saved
+            choice; `auto` always, for now) or a GPU type (likewise from any
+            source), or carries source, and the Controller
+            does not honor it (see
             [`client.ControllerFeatures`]); a [`errors.DistributedUnsupportedError`]
             for `nodes`. Nothing was submitted, and the call is never sent without
             that argument.
@@ -677,8 +815,18 @@ def execute_remote(
         if choice is not None and choice.source != "NEST_PROJECT_ID":
             logger.info("Running in Project project_id=%s source=%s", project, choice.source)
         metadata = call_metadata(config, token, project)
+        # Decided on every attempt from the call's own value: nothing ran before a
+        # retry, which may be the first attempt with a session (and a saved choice).
+        partition = choose_partition(
+            config, request, explicit_partition, user_id, features, stub, metadata
+        )
+        gpu_type = choose_gpu_type(
+            config, request, explicit_gpu_type, user_id, features, stub, metadata
+        )
         # Never send a field an older Controller would drop: check it honors them.
-        features.require(stub, needed, metadata=metadata)
+        require_request_features(
+            features, stub, request, partition, metadata=metadata, gpu_choice=gpu_type
+        )
         # A distributed call goes only through ExecuteDistributed: a Controller
         # that predates it answers UNIMPLEMENTED, where Execute would drop `nodes`.
         rpc = "ExecuteDistributed" if distributed else "Execute"
@@ -707,7 +855,8 @@ def execute_remote(
             raise error
         return responses[0]
 
-    needed = required_features(request)
+    explicit_partition = request.partition
+    explicit_gpu_type = request.gpu_type
     features = ControllerFeatures(address)
     # Connect to Controller
     try:

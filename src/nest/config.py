@@ -64,6 +64,7 @@ from uuid import UUID
 
 from . import interconnect
 from ._logging import LOG_LEVELS, parse_log_level
+from .gpu_types import parse_gpu_type
 from .runtime_files import (
     RuntimeFileError,
     check_ssh_config,
@@ -1575,6 +1576,12 @@ CALL_PARTITION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 ASCII letters, digits, `_`, `.` and `-`, starting with a letter or digit. A list
 (`a,b`) is not a name: one call selects one partition."""
 
+AUTO_PARTITION = "auto"
+"""The partition value that asks the Controller to place a call itself. The SDK sends
+it only to a Controller whose `GetCapabilities` lists `partition_auto`, which none
+does yet; anywhere else the call is refused before anything is sent, never run on
+the default partition instead."""
+
 
 def check_call_partition(value: str) -> str:
     """
@@ -1970,7 +1977,16 @@ class ClientConfig:
             (see [`config.HostedProfile`]); `None` everywhere else.
         preferences_file (`str | None`): `NEST_PREFERENCES_FILE`, where the SDK
             keeps each account's chosen Project (no secrets), by default
-            `$XDG_CONFIG_HOME/nest/preferences.json`.
+            `$XDG_CONFIG_HOME/nest/preferences.json`. Saved partition choices
+            (`nest partitions use`) live beside it in `partitions.json`, and saved
+            GPU type choices (`nest gpu-types use`) in `gpu-types.json`.
+        partition (`str | None`): `NEST_PARTITION`, the Slurm partition (or
+            [`config.AUTO_PARTITION`]) a call that names none in `@nest.remote`
+            runs on; it overrides the saved choice. See
+            [`partition_selection.resolve_partition`].
+        gpu_type (`str | None`): `NEST_GPU_TYPE`, the GPU type a call that names
+            none in `@nest.remote` requires; it overrides the saved choice. See
+            [`gpu_type_selection.resolve_gpu_type_choice`].
         service_token (`str | None`): `NEST_SERVICE_TOKEN`, a CI service session
             token (`nest_svc_...`) issued by `auth_url`'s Nest (D10). Sent instead of
             any stored User session, never written anywhere, never refreshed.
@@ -1995,6 +2011,8 @@ class ClientConfig:
     keepalive: float = 0.0
     tls_root_certificates: bytes | None = field(default=None, repr=False)
     preferences_file: str | None = None
+    partition: str | None = None
+    gpu_type: str | None = None
     service_token: str | None = field(default=None, repr=False)
     service_principal_id: str | None = None
     workload_audience: str | None = None
@@ -2477,6 +2495,17 @@ def _partition_policies(
             reader.fail(
                 f"{prefix}PARTITIONS must list Slurm partition names (letters, digits, '_', "
                 f"'.', '-'; at most 64), got {name[:80]!r}"
+            )
+            continue
+        if name == AUTO_PARTITION:
+            # The SDK reserves `auto` for automatic placement (partition_auto) and
+            # never sends it as a name, so a listed `auto` could never be selected.
+            # A default partition may still be called `auto`: calls on the default
+            # send no partition at all.
+            reader.fail(
+                f"{prefix}PARTITIONS lists {name!r}, which Nest reserves for automatic "
+                "placement, so calls could never select it; rename it in Slurm or leave it "
+                "out"
             )
             continue
         if name == default:
@@ -4190,6 +4219,20 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
     preferences = reader.get("NEST_PREFERENCES_FILE") or default_preferences_file(reader.environ)
     if not os.path.isabs(preferences):
         reader.fail(f"NEST_PREFERENCES_FILE must be an absolute path, got {preferences!r}")
+    partition = reader.get("NEST_PARTITION")
+    if partition is not None:
+        try:
+            check_call_partition(partition)
+        except ValueError as exc:
+            reader.fail(f"NEST_PARTITION: {exc}")
+            partition = None
+    gpu_type = reader.get("NEST_GPU_TYPE")
+    if gpu_type is not None:
+        try:
+            parse_gpu_type(gpu_type)
+        except ValueError as exc:
+            reader.fail(f"NEST_GPU_TYPE: {exc}")
+            gpu_type = None
 
     use_hosted = profile_choice == "hosted" or (
         HOSTED_PROFILE_DEFAULT and profile_choice is None and not endpoint_settings
@@ -4302,6 +4345,8 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
         keepalive=keepalive,
         tls_root_certificates=roots,
         preferences_file=preferences,
+        partition=partition,
+        gpu_type=gpu_type,
         service_token=service_token,
         service_principal_id=service_principal,
         workload_audience=audience,

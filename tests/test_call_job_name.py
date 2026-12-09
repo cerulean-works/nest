@@ -163,8 +163,9 @@ def test_field_twelve_carries_the_job_name():
     descriptor = execution_pb2.DESCRIPTOR.message_types_by_name["ExecuteRequest"]
     assert descriptor.fields_by_name["job_name"].number == 12
     assert descriptor.fields_by_name["memory"].number == 11
-    # 8 (#166 structured options) and 10 (#192 gpu_type) stay free.
-    assert not {f.number for f in descriptor.fields} & {8, 10}
+    assert descriptor.fields_by_name["gpu_type"].number == 10  # #192
+    # 8 (#166 structured options) stays free.
+    assert 8 not in {f.number for f in descriptor.fields}
 
 
 def test_the_job_name_is_part_of_the_digest_only_when_set():
