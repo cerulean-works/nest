@@ -29,16 +29,17 @@ write `main.py`, run.
 uv init --python 3.14 hello-nest
 cd hello-nest
 uv add "nest @ git+https://github.com/cerulean-works/nest@5aeb74acf464f80ad6da9433dfad79c9b64af486"
-export NEST_PROFILE=hosted
+export NEST_PROFILE=hosted   # only for this commit; v0.1.0a5 needs no setting
 uv run nest login
 uv run python main.py
 ```
 
 You need uv, a Google account and an eligible Project; no Tailscale, Controller
-address or Project ID. The commit is the Early Access commit the operator confirmed
-on the hosted Release deployment (it has `.remote()` but not `.submit()`); the
-planned release `v0.1.0a5` is not published yet (see
-[Install Nest](installation)).
+address or Project ID. From `v0.1.0a5` the hosted profile is the SDK's default, so
+no `NEST_*` setting is needed at all. The commit is the Early Access commit the
+operator confirmed on the hosted Release deployment (it has `.remote()` but not
+`.submit()`, and predates the hosted default). The planned release `v0.1.0a5` is
+not published yet (see [Install Nest](installation)).
 
 No access yet? See [Who can join](early-access#who-can-join). Something wrong? See
 [Troubleshooting](early-access#troubleshooting). Working alone without a cluster?
@@ -53,7 +54,7 @@ No access yet? See [Who can join](early-access#who-can-join). Something wrong? S
   [roles](projects), [invitations](invitations) and the
   [Management Console](console).
 - Connections: [the Cerulean-hosted profile](hosted-connection) (public gateway,
-  explicit opt-in for the Early Access pilot, not the default), its
+  the SDK's default from `v0.1.0a5`, for the trusted Early Access pilot), its
   [private Tailnet path](hosted-connection#private-tailnet-path) and
   [client settings](configuration#client).
 

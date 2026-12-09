@@ -14,8 +14,9 @@ the [Operator guide](index#operator-guide) instead.
 
 > [!NOTE]
 > Nest is in **Early Access**: a trusted pilot by invitation, not a public service,
-> and the API may change before 1.0. The hosted profile is an explicit opt-in
-> (`NEST_PROFILE=hosted`); it is not the SDK's default. See
+> and the API may change before 1.0. From v0.1.0a5 the hosted profile is the SDK's
+> default: no setting is needed. The Early Access commit installed below predates
+> that, so with it you set `NEST_PROFILE=hosted` (step 2). See
 > [Hosted Early Access pilot](early-access) for what is available, current limits
 > and why the SDK is pinned to one commit.
 
@@ -62,10 +63,12 @@ commit has the blocking `.remote()` call used below, but not `.submit()`. See
 
 <!-- channel:login -->
 
-Opt in to the hosted profile in this terminal, then sign in:
+Sign in. The first line is needed only because the Early Access commit installed
+above predates the hosted default; with v0.1.0a5 or later, run `uv run nest login`
+alone:
 
 ```bash
-export NEST_PROFILE=hosted
+export NEST_PROFILE=hosted   # only for the Early Access commit; v0.1.0a5 needs no setting
 uv run nest login
 ```
 
@@ -81,9 +84,11 @@ Waiting for approval...
 Signed in to Nest.
 ```
 
-`NEST_PROFILE=hosted` sends your calls to `grpc.nest.cerulean.works:443` over
-verified TLS with the session from `https://nest.cerulean.works`. Set it in every
-new terminal you run Nest from: the hosted profile is not the SDK's default.
+Your calls go to `grpc.nest.cerulean.works:443` over verified TLS with the session
+from `https://nest.cerulean.works`. From v0.1.0a5 that is the SDK's default, so a
+terminal with no `NEST_*` setting needs nothing more. With the Early Access commit,
+set `NEST_PROFILE=hosted` in every new terminal you run Nest from. It stays valid
+after you upgrade.
 
 <!-- /channel:login -->
 
@@ -234,7 +239,8 @@ issue.
 <!-- channel:other-ways -->
 
 These are not part of the hosted Early Access path above. Use them only when they
-apply to you, in a terminal without `NEST_PROFILE=hosted`:
+apply to you, in a terminal without `NEST_PROFILE=hosted`. Each names its
+Controller explicitly, which overrides the hosted default:
 
 <!-- /channel:other-ways -->
 
@@ -257,8 +263,9 @@ export NEST_CONTROLLER_ADDRESS="controller.example.com:50051"
 export NEST_CONTROLLER_TLS=true                   # false only on a trusted private network
 ```
 
-For a private CA, also set `NEST_CONTROLLER_TLS_CA_FILE=/path/to/ca.pem`. Then
-follow steps 1 to 4 without `export NEST_PROFILE=hosted`, installing the SDK
+For a private CA, also set `NEST_CONTROLLER_TLS_CA_FILE=/path/to/ca.pem`. The
+explicit address overrides the hosted default. Then follow steps 1 to 4 without
+`export NEST_PROFILE=hosted`, installing the SDK
 version your operator names. With `NEST_AUTH_URL` set, `nest login`, `nest auth status`,
 `nest logout` and `.remote()` all use that Nest, and the Cerulean-hosted sign-in
 is never contacted. Without it, a Controller other than the hosted one receives
@@ -280,10 +287,12 @@ uv run python -m nest.controller
 # terminal 2: unset the shared Controller's settings first
 unset NEST_PROFILE NEST_CONTROLLER_ADDRESS NEST_CONTROLLER_TLS NEST_CONTROLLER_TLS_CA_FILE \
       NEST_AUTH_URL NEST_HOSTED_SESSION_ADDRESS NEST_PROJECT_ID
+export NEST_PROFILE=local   # the local Controller, not the hosted default
 uv run python main.py
 ```
 
-The SDK's default address is `127.0.0.1:50051`. This Controller uses
+`NEST_PROFILE=local` uses `127.0.0.1:50051`. SDKs before v0.1.0a5 use it without
+the setting. This Controller uses
 `NEST_CONTROLLER_AUTH=none`: it has no sign-in, no Projects and no authorization,
 and runs every call it receives as a subprocess of the Controller, with the
 Controller's own Python environment. It is safe only on loopback or another

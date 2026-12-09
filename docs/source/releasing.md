@@ -184,9 +184,9 @@ order below follows from that.
      README, landing page, [Hosted Early Access pilot](early-access) and
      `examples/hosted_remote.py` install until a tag is published), replaced by
      the release pin once the Release deployment runs a `release` head whose tree
-     matches the tagged commit (step 3), keeping the
-     `NEST_PROFILE=hosted` opt-in until the hosted profile is the default. That
-     pin has no `.submit()`.
+     matches the tagged commit (step 3). That pin predates the hosted default
+     (#221), so the docs keep `NEST_PROFILE=hosted` next to it, labelled as
+     needed only for that commit. That pin has no `.submit()`.
      A replacement commit pin before the tag needs recorded evidence of the
      Release deployment's actual Controller revision and image, applied
      migrations and HPC runtime, and a check that the new SDK commit works with
@@ -277,7 +277,8 @@ For `v0.1.0a5`, the tag waits for all of these:
   verified **after** the tag, in step 7; no tag is pushed merely to run this check;
 - the production rollout and security review of the hosted profile (H09) is
   explicitly approved, including the reviewed switch of
-  `nest.config.HOSTED_PROFILE_DEFAULT`;
+  `nest.config.HOSTED_PROFILE_DEFAULT` (for `v0.1.0a5`: approved for the trusted
+  Early Access cohort in #90, switched by #221);
 - the release docs are re-checked after the origin change (#96), so that the
   tagged Quickstart, Install, [Connect to Cerulean-hosted Nest](hosted-connection) and landing pages
   describe the zero-env hosted path as the canonical path; the Tailnet connection
@@ -322,8 +323,9 @@ For `v0.1.0a5`, the tag waits for all of these:
    wrong, publish a corrected follow-up tag through the same steps; published tags
    and image tags are not rewritten.
 
-Pushing a tag does not switch on the hosted profile default
-(`nest.config.HOSTED_PROFILE_DEFAULT`), change DNS or open the public gateway:
+Pushing a tag does not itself switch the hosted profile default
+(`nest.config.HOSTED_PROFILE_DEFAULT`, a reviewed source change, #221 for
+`v0.1.0a5`), change DNS or open the public gateway:
 those are separate, reviewed actions in the [rollout runbook](hosted-rollout).
 When a release depends on them, as `v0.1.0a5` does, they are completed and
 verified **before** the tag, as release-specific gates.

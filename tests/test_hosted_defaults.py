@@ -125,8 +125,10 @@ class AuthURLResolutionTests(unittest.TestCase):
 
     def test_sdk_uses_hosted_sign_in_only_for_the_hosted_controller(self):
         cases = [
-            ({}, None),  # the default local Controller
-            ({"NEST_AUTH_URL": ""}, None),
+            ({}, (HOSTED_AUTH_URL, "hosted profile")),  # the hosted default (H09)
+            ({"NEST_AUTH_URL": ""}, (HOSTED_AUTH_URL, "hosted profile")),
+            ({"NEST_PROFILE": "local"}, None),  # the local Controller
+            ({"NEST_PROFILE": "local", "NEST_AUTH_URL": ""}, None),
             ({"NEST_CONTROLLER_ADDRESS": "localhost:50051"}, None),
             (
                 {
@@ -182,7 +184,10 @@ class AuthURLResolutionTests(unittest.TestCase):
                 },
                 (CUSTOM_AUTH_URL, "NEST_AUTH_URL"),
             ),
-            ({"NEST_AUTH_URL": CUSTOM_AUTH_URL}, (CUSTOM_AUTH_URL, "NEST_AUTH_URL")),
+            (
+                {"NEST_PROFILE": "local", "NEST_AUTH_URL": CUSTOM_AUTH_URL},
+                (CUSTOM_AUTH_URL, "NEST_AUTH_URL"),
+            ),
         ]
         for env, expected in cases:
             with self.subTest(env=env):
@@ -191,7 +196,11 @@ class AuthURLResolutionTests(unittest.TestCase):
                 self.assertEqual(got, expected or (None, None))
 
     def test_hosted_controller_is_never_a_default_address_or_plaintext_default(self):
-        self.assertEqual(load_client_config({}).address, DEFAULT_CONTROLLER_ADDRESS)
+        # Without settings: the hosted gateway over verified TLS, never plaintext.
+        zero = load_client_config({})
+        self.assertEqual((zero.address, zero.tls), (HOSTED_GRPC_ADDRESS, True))
+        local = load_client_config({"NEST_PROFILE": "local"})
+        self.assertEqual(local.address, DEFAULT_CONTROLLER_ADDRESS)
         self.assertEqual(DEFAULT_CONTROLLER_ADDRESS, "127.0.0.1:50051")
         # Naming the Tailnet Controller still needs an explicit transport choice.
         with self.assertRaisesRegex(ConfigError, "requires an explicit NEST_CONTROLLER_TLS"):

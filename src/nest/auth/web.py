@@ -88,6 +88,7 @@ from typing import TYPE_CHECKING, cast
 from urllib.parse import parse_qs, quote, urlsplit
 from uuid import UUID
 
+from .. import config as _config
 from .._logging import get_logger
 from ..audit import audit_interface
 from ..authz import (
@@ -1904,11 +1905,13 @@ class _Handler(BaseHTTPRequestHandler):
     def _pilot_approved(self, who: Principal) -> bool | None:
         """
         Whether the caller may be shown the hosted pilot profile: asked only while
-        it is offered. `None` when the database cannot say, which offers nothing
-        (fail closed) but tells the caller the check failed rather than that they
-        are not approved. Visibility only; the Controller authorizes every call.
+        it is offered as a pilot, not once it is the SDK's default
+        ([`config.HOSTED_PROFILE_DEFAULT`]), which every caller is shown. `None` when
+        the database cannot say, which offers nothing (fail closed) but tells the
+        caller the check failed rather than that they are not approved. Visibility
+        only; the Controller authorizes every call.
         """
-        if self.app.connect.hosted_profile != "pilot":
+        if self.app.connect.hosted_profile != "pilot" or _config.HOSTED_PROFILE_DEFAULT:
             return False
         try:
             approved = self.app.pilot.is_approved(who.user_id)

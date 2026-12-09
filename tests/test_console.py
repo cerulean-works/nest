@@ -1705,25 +1705,29 @@ class ConnectProfileTests(unittest.TestCase):
         connect = ConsoleConnectConfig(
             "nest-controller-release.tail8e5ba1.ts.net:50051", False, hosted_profile="pilot"
         )
-        # Offered to a caller the operator approved for the pilot (default deny).
-        self.assertEqual(
-            [p["id"] for p in connection_profiles(connect, HOSTED_AUTH_URL)], ["private"]
-        )
-        private, hosted = connection_profiles(connect, HOSTED_AUTH_URL, pilot_approved=True)
-        self.assertEqual(private["id"], "private")  # the existing Tailnet path first
-        self.assertEqual(
-            (hosted["status"], hosted["exports"]), ("pilot", ["export NEST_PROFILE=hosted"])
-        )
-        for profile in (private, hosted):
-            load_client_config(settings_of(profile))
+        # With the H09 default off (its rollback): offered only to a caller the operator
+        # approved for the pilot (default deny).
+        with mock.patch("nest.config.HOSTED_PROFILE_DEFAULT", False):
+            self.assertEqual(
+                [p["id"] for p in connection_profiles(connect, HOSTED_AUTH_URL)], ["private"]
+            )
+            private, hosted = connection_profiles(connect, HOSTED_AUTH_URL, pilot_approved=True)
+            self.assertEqual(private["id"], "private")  # the existing Tailnet path first
+            self.assertEqual(
+                (hosted["status"], hosted["exports"]), ("pilot", ["export NEST_PROFILE=hosted"])
+            )
+            for profile in (private, hosted):
+                load_client_config(settings_of(profile))
         # Another origin is never offered the hosted session's profile.
         self.assertEqual(
             [p["id"] for p in connection_profiles(connect, "https://nest.example")], ["private"]
         )
-        # After H09 the hosted profile is the default and needs no setting.
-        with mock.patch("nest.config.HOSTED_PROFILE_DEFAULT", True):
-            hosted = connection_profiles(connect, HOSTED_AUTH_URL)[1]
+        # Since H09 the hosted profile is the default and needs no setting: the
+        # zero-env client resolves to it, and the private profile still works.
+        private, hosted = connection_profiles(connect, HOSTED_AUTH_URL)
         self.assertEqual((hosted["status"], hosted["exports"]), ("default", []))
+        self.assertEqual(load_client_config(settings_of(hosted)).profile, "hosted")
+        self.assertEqual(load_client_config(settings_of(private)).profile, "custom")
 
     def test_a_custom_address_gets_the_hosted_session_only_when_named_twice_over_tls(self):
         connect = ConsoleConnectConfig("staging.example.org:443", True)
@@ -1785,20 +1789,26 @@ class ConnectProfileTests(unittest.TestCase):
         elsewhere = missing_profile(pilot, MAIN_AUTH_URL)
         assert elsewhere is not None
         self.assertEqual(elsewhere["reason"], "pilot_elsewhere")
-        # On the hosted origin, an unapproved caller is told so; an approved one gets it.
-        self.assertEqual(
-            missing_profile(pilot, HOSTED_AUTH_URL),
-            {"reason": "pilot_not_approved", "operator_settings": []},
-        )
-        self.assertIsNone(missing_profile(pilot, HOSTED_AUTH_URL, pilot_approved=True))
-        # An approval that could not be checked offers nothing, and says so, not "denied".
-        self.assertEqual(
-            missing_profile(pilot, HOSTED_AUTH_URL, pilot_approved=None),
-            {"reason": "pilot_unavailable", "operator_settings": []},
-        )
-        self.assertEqual(
-            connect_payload(pilot, HOSTED_AUTH_URL, None, pilot_approved=None)["profiles"], []
-        )
+        # Since H09 the hosted origin offers the default to every caller.
+        for approved in (False, None, True):
+            self.assertIsNone(missing_profile(pilot, HOSTED_AUTH_URL, pilot_approved=approved))
+        # With the default off (its rollback), an unapproved caller is told so; an
+        # approved one gets it.
+        with mock.patch("nest.config.HOSTED_PROFILE_DEFAULT", False):
+            self.assertEqual(
+                missing_profile(pilot, HOSTED_AUTH_URL),
+                {"reason": "pilot_not_approved", "operator_settings": []},
+            )
+            self.assertIsNone(missing_profile(pilot, HOSTED_AUTH_URL, pilot_approved=True))
+            # An approval that could not be checked offers nothing, and says so.
+            self.assertEqual(
+                missing_profile(pilot, HOSTED_AUTH_URL, pilot_approved=None),
+                {"reason": "pilot_unavailable", "operator_settings": []},
+            )
+            self.assertEqual(
+                connect_payload(pilot, HOSTED_AUTH_URL, None, pilot_approved=None)["profiles"],
+                [],
+            )
 
 
 class ConnectBrowserTests(_EligibilityBrowserBase):
@@ -2031,9 +2041,14 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         self.assert_clean()
 
     def test_an_unapproved_pilot_user_is_told_why_not_unpublished(self):
+        # The pilot rules hold while the H09 default is off (its rollback).
+        with mock.patch("nest.config.HOSTED_PROFILE_DEFAULT", False):
+            payload = connect_payload(
+                ConsoleConnectConfig(hosted_profile="pilot"), HOSTED_AUTH_URL, None
+            )
+
         def answer(route):
-            connect = ConsoleConnectConfig(hosted_profile="pilot")
-            route.fulfill(json=connect_payload(connect, HOSTED_AUTH_URL, None))
+            route.fulfill(json=payload)
 
         self.page.route("**/api/connect", answer)
         self.sign_in()
@@ -2076,12 +2091,16 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
     # Where the server offers the hosted gateway (the hosted sign-in origin, an approved
     # pilot or the default), the page starts on it; the private network stays a choice.
 
-    def serve_hosted_origin(self, *, pilot_approved: bool):
-        """Answers `/api/connect` with the profiles the hosted sign-in origin offers."""
+    def serve_hosted_origin(self, *, pilot_approved: bool, default: bool = False):
+        """
+        Answers `/api/connect` with the profiles the hosted sign-in origin offers, with
+        the hosted profile as the SDK's default (`default`) or as a pilot.
+        """
         connect = ConsoleConnectConfig(
             "nest-controller-release.tail8e5ba1.ts.net:50051", False, hosted_profile="pilot"
         )
-        profiles = connection_profiles(connect, HOSTED_AUTH_URL, pilot_approved=pilot_approved)
+        with mock.patch("nest.config.HOSTED_PROFILE_DEFAULT", default):
+            profiles = connection_profiles(connect, HOSTED_AUTH_URL, pilot_approved=pilot_approved)
 
         def answer(route):
             body = route.fetch().json()
@@ -2106,6 +2125,28 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         settings = self.command("Connection settings and sign-in")
         self.assertIn("export NEST_CONTROLLER_TLS=false", settings)
         self.assertNotIn("NEST_PROFILE", settings)
+        self.assert_clean()
+
+    def test_the_hosted_default_needs_no_setting(self):
+        # H09 (#221): the zero-env hosted path, for every signed-in User.
+        self.serve_hosted_origin(pilot_approved=False, default=True)
+        self.sign_in()
+        self.open_connect()
+        choice = self.page.locator('input[name="profile"]')
+        self.assertEqual([c.get_attribute("value") for c in choice.all()], ["private", "hosted"])
+        self.assertTrue(choice.and_(self.page.locator('[value="hosted"]')).is_checked())
+        self.page.locator("#connect-default").get_by_text("Default").wait_for()
+        self.page.locator("#connect-zero-env").get_by_text("Nothing to set").wait_for()
+        self.assertEqual(
+            self.command("Connection settings and sign-in").splitlines(),
+            ["uv run nest login", "uv run nest auth status --check"],
+        )
+        self.assertNotIn("NEST_PROFILE", self.page.locator("#main").inner_text())
+        # The private network stays a choice, with its own settings.
+        choice.and_(self.page.locator('[value="private"]')).check()
+        settings = self.command("Connection settings and sign-in")
+        self.assertIn("export NEST_CONTROLLER_TLS=false", settings)
+        self.assertEqual(self.page.locator("#connect-zero-env").count(), 0)
         self.assert_clean()
 
     def test_an_unapproved_user_is_offered_only_the_private_network(self):

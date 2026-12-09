@@ -19,7 +19,7 @@ themselves are in the [Quickstart](quickstart).
 | SDK to install | Early Access commit `5aeb74acf464f80ad6da9433dfad79c9b64af486` of `cerulean-works/nest` (package version `0.1.0a5`), with Python 3.14 and uv. Blocking `.remote()` only: it has no `.submit()` |
 | Sign-in and Console | `https://nest.cerulean.works` |
 | gRPC endpoint | `grpc.nest.cerulean.works:443`, verified TLS against public roots |
-| Connection setting | `export NEST_PROFILE=hosted`, one explicit opt-in per terminal |
+| Connection setting | With the Early Access commit, `export NEST_PROFILE=hosted` in each terminal. From v0.1.0a5, none: the hosted profile is the SDK's default |
 
 **Why this commit.** On 2026-11-29 the operator confirmed that the Release
 deployment ran this exact commit, that its public gateway served verified TLS on
@@ -41,10 +41,10 @@ Quickstart installs. See [Install Nest](installation#install-for-the-hosted-earl
 
 **Not part of Early Access yet:**
 
-- The hosted profile is **not the SDK's default**. Without `NEST_PROFILE=hosted`,
-  `.remote()` still calls a local Controller at `127.0.0.1:50051`. Making it the
-  default needs a separate production rollout and security review (tracked as
-  H09).
+- The **hosted default** is not in the pinned SDK. v0.1.0a5 makes the hosted profile
+  the SDK's default, approved for this trusted cohort (H09, #90). The Early Access
+  commit predates that: without `NEST_PROFILE=hosted`, its `.remote()` still calls
+  a local Controller at `127.0.0.1:50051`.
 - Detached execution (submit now, collect later), cancellation from the SDK and
   lifecycle reconciliation ([Submit detached executions](detached-executions))
   came after this commit. The Release Controller includes them, but the pinned SDK
@@ -131,8 +131,10 @@ nest.config.ConfigError: Invalid Nest configuration:
 ```
 
 This happens after a private Tailnet connection, a staging pilot, a self-hosted Nest
-or an old shell profile. Open a new terminal, or clear those settings and set the
-profile again:
+or an old shell profile. From v0.1.0a5 a terminal without `NEST_PROFILE` gets no
+such error: an explicit Controller setting wins over the hosted default, so the
+leftover Controller is used instead. Open a new terminal, or clear those settings
+and set the profile again:
 
 ```bash
 unset NEST_AUTH_URL NEST_CONTROLLER_ADDRESS NEST_CONTROLLER_TLS NEST_CONTROLLER_TLS_CA_FILE \
@@ -246,5 +248,6 @@ When `v0.1.0a5` is listed on the
 [Releases page](https://github.com/cerulean-works/nest/releases) and the operator
 announces that the Release deployment runs it, change the commit in
 `pyproject.toml` to `v0.1.0a5` as described in
-[Install with uv](installation#install-with-uv). Keep `NEST_PROFILE=hosted` until
-the operator announces that the hosted profile is the default.
+[Install with uv](installation#install-with-uv). v0.1.0a5 makes the hosted profile
+the SDK's default, so `NEST_PROFILE=hosted` is no longer needed. It stays valid,
+so you can keep it or remove it.

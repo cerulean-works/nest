@@ -19,11 +19,14 @@ In another terminal, clear any shared-Controller settings and call it:
 ```bash
 unset NEST_PROFILE NEST_CONTROLLER_ADDRESS NEST_CONTROLLER_TLS NEST_CONTROLLER_TLS_CA_FILE \
       NEST_AUTH_URL NEST_HOSTED_SESSION_ADDRESS NEST_PROJECT_ID
+export NEST_PROFILE=local   # the local Controller, not the hosted default
 uv run python main.py
 ```
 
-The SDK's default address is `127.0.0.1:50051`; set
-`NEST_CONTROLLER_ADDRESS="127.0.0.1:50051"` explicitly if you prefer. No
+`NEST_PROFILE=local` uses `127.0.0.1:50051`; set
+`NEST_CONTROLLER_ADDRESS="127.0.0.1:50051"` instead if you prefer. Without either,
+the SDK uses the hosted profile, its default since v0.1.0a5. SDKs before
+v0.1.0a5 use the loopback address without a setting. No
 `nest login` or `NEST_PROJECT_ID` is needed, and the SDK sends no session when
 `NEST_AUTH_URL` is unset, even if you signed in to hosted Nest: only the hosted
 Controller receives the hosted session.

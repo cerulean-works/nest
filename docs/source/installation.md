@@ -51,6 +51,8 @@ runs a new one. Then follow the [Quickstart](quickstart) from step 2.
 `.remote()` call. It predates [detached executions](detached-executions):
 `.submit()`, execution handles and SDK cancellation are not in it. The Release
 Controller supports them, but they have not been validated on the live deployment.
+It also predates the hosted default, so set `NEST_PROFILE=hosted` in each
+terminal, as [Quickstart](quickstart) step 2 shows.
 
 ## Install with uv
 
@@ -93,6 +95,16 @@ uv run nest --help
 uv run python main.py
 ```
 
+**No connection setting is needed.** From `v0.1.0a5`, the hosted profile is the
+SDK's default. In a terminal with no `NEST_*` settings, `uv run nest login` and
+`.remote()` use Cerulean-hosted Nest: `grpc.nest.cerulean.works:443` over verified
+TLS, with the session from `https://nest.cerulean.works`. No Tailscale,
+certificate file or Controller address is needed. To use a local or private
+Controller instead, set `NEST_PROFILE=local` or name it with
+`NEST_CONTROLLER_ADDRESS` (see
+[Connection precedence](configuration#connection-precedence)). Earlier SDKs keep
+the local default and need `NEST_PROFILE=hosted`.
+
 A tag never moves, so `uv lock --upgrade-package nest` keeps a tag pin on the same
 commit. To move to a later release, change `@v0.1.0a5` in `pyproject.toml`. The
 release still has to be compatible with the Controller you call: keep the SDK at
@@ -133,7 +145,9 @@ source = { git = "https://github.com/cerulean-works/nest?rev=main#<commit>" }
 
 An SDK from `@main` can be newer than, and incompatible with, the Controller of
 the Release deployment, so do not use it there once the release is published.
-Choosing the Main deployment's endpoint stays an explicit setting. To pin a
+Choosing the Main deployment's endpoint stays an explicit setting. Without it,
+`@main`, like `v0.1.0a5`, uses the hosted profile, which is the Release
+deployment. To pin a
 specific commit, replace `@main` with `@<commit>`.
 
 **Older tags.** `v0.1.0a1` to `v0.1.0a4` predate sign-in: an SDK installed from one

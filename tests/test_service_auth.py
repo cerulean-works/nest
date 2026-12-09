@@ -17,7 +17,7 @@ from typing import Any
 from unittest import mock
 
 from nest import client, service_auth
-from nest.config import ClientConfig, ConfigError, load_client_config
+from nest.config import HOSTED_AUTH_URL, ClientConfig, ConfigError, load_client_config
 from nest.errors import AuthenticationRequiredError, ProjectSelectionError
 from nest.project_selection import EligibleProject, select_project
 
@@ -32,7 +32,8 @@ GITHUB = {
 
 class SettingsTests(unittest.TestCase):
     def load(self, **env: str) -> ClientConfig:
-        return load_client_config({"NEST_AUTH_URL": AUTH, **env})
+        # A self-hosted Controller's own sign-in origin, so not the hosted default.
+        return load_client_config({"NEST_PROFILE": "local", "NEST_AUTH_URL": AUTH, **env})
 
     def problem(self, **env: str) -> str:
         with self.assertRaises(ConfigError) as caught:
@@ -58,12 +59,29 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(config.workload_audience, "aud-1")
         self.assertNotIn("gh-request-secret", repr(config))
 
+    def test_the_hosted_default_needs_the_hosted_nest_named(self):
+        with self.assertRaisesRegex(ConfigError, "never to the default one"):
+            load_client_config({"NEST_SERVICE_TOKEN": TOKEN})
+        for named in ({"NEST_PROFILE": "hosted"}, {"NEST_AUTH_URL": HOSTED_AUTH_URL}):
+            with self.subTest(named=named):
+                config = load_client_config({"NEST_SERVICE_TOKEN": TOKEN, **named})
+                self.assertEqual(
+                    (config.profile, config.auth_url, config.service_token),
+                    ("hosted", HOSTED_AUTH_URL, TOKEN),
+                )
+
     def test_invalid_settings_never_echo_a_token(self):
         bad = "nest_svc_short"
         cases = {
             "malformed token": {"NEST_AUTH_URL": AUTH, "NEST_SERVICE_TOKEN": bad},
             "a User's token": {"NEST_AUTH_URL": AUTH, "NEST_SERVICE_TOKEN": "x" * 43},
+            # The hosted default is not a Nest the job named.
             "no Nest to send it to": {"NEST_SERVICE_TOKEN": TOKEN},
+            "no Nest to exchange with": {
+                "NEST_SERVICE_PRINCIPAL_ID": PRINCIPAL,
+                "NEST_WORKLOAD_AUDIENCE": "aud",
+                **GITHUB,
+            },
             "both ways": {
                 "NEST_AUTH_URL": AUTH,
                 "NEST_SERVICE_TOKEN": TOKEN,

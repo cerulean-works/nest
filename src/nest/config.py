@@ -202,18 +202,20 @@ def hosted_session_refusal(origin: str, address: str, tls: bool) -> str | None:
 
 HOSTED_GRPC_ADDRESS = "grpc.nest.cerulean.works:443"
 """Public gRPC address of Cerulean-hosted Nest (H08): the Envoy gateway, reached over
-verified TLS with the system's public roots. The SDK uses it only under the hosted
-connection profile (see [`config.HostedProfile`]); it is not a default until
-[`config.HOSTED_PROFILE_DEFAULT`] is switched on after the H09 production sign-off."""
+verified TLS with the system's public roots. The SDK uses it under the hosted
+connection profile (see [`config.HostedProfile`]), which is the default when nothing
+names a Controller ([`config.HOSTED_PROFILE_DEFAULT`])."""
 
-HOSTED_PROFILE_DEFAULT = False
+HOSTED_PROFILE_DEFAULT = True
 """Whether the hosted connection profile applies when nothing names a Controller.
 
-`False` until H09 (production rollout and security sign-off) approves the public
-endpoint: until then the SDK's default stays the local Controller
-([`config.DEFAULT_CONTROLLER_ADDRESS`]) and the hosted profile applies only with
-`NEST_PROFILE=hosted`. Switching it on is the one change that activates the hosted
-default; rolling it back is switching it off."""
+`True` since v0.1.0a5, after the H09 approval for the trusted Early Access pilot
+(#90): a client with no `NEST_PROFILE`, `NEST_CONTROLLER_ADDRESS`,
+`NEST_CONTROLLER_TLS` or `NEST_CONTROLLER_TLS_CA_FILE` connects to
+[`config.HOSTED_GRPC_ADDRESS`] over verified TLS and signs in at
+[`config.HOSTED_AUTH_URL`]. `NEST_PROFILE=local` or a `NEST_CONTROLLER_ADDRESS` keeps
+the local ([`config.DEFAULT_CONTROLLER_ADDRESS`]) or a private Controller. Earlier
+SDKs default to the local Controller. Rolling the default back is switching this off."""
 
 CONNECTION_PROFILES = ("hosted", "local")
 """`NEST_PROFILE` values: `hosted` (Cerulean-hosted Nest over its public gateway) or
@@ -426,7 +428,8 @@ profiles and the caller's Projects with their compute eligibility."""
 
 CONSOLE_HOSTED_PROFILES = ("off", "pilot")
 """`NEST_CONSOLE_HOSTED_PROFILE` values: whether the Console offers the hosted
-connection profile (`NEST_PROFILE=hosted`), and only as a pilot until H09."""
+connection profile: as the SDK's default while [`config.HOSTED_PROFILE_DEFAULT`] is
+on, else as a pilot (`NEST_PROFILE=hosted`) for approved Users."""
 
 CONSOLE_SETTINGS = (
     "NEST_CONSOLE_CONTROLLER_ADDRESS",
@@ -1190,10 +1193,12 @@ class ConsoleConnectConfig:
             address serves TLS. Required with a non-loopback address; `false` only for
             an encrypted, access-controlled private network such as a Tailnet.
         hosted_profile (`str`): `NEST_CONSOLE_HOSTED_PROFILE`: `off` (the default) or
-            `pilot`, which also offers `NEST_PROFILE=hosted`, labelled as a pilot. Only
-            for the hosted sign-in origin, and only once the operator has approved the
-            gateway pilot; the hosted profile becomes a default only with
-            [`config.HOSTED_PROFILE_DEFAULT`] (H09), which this setting never changes.
+            `pilot`, which also offers the hosted profile. Only for the hosted sign-in
+            origin, and only once the operator has approved the gateway. While
+            [`config.HOSTED_PROFILE_DEFAULT`] (H09) is on, the profile is shown to
+            every signed-in caller as the SDK's default, with nothing to set; with it
+            off, only to approved pilot Users, as `NEST_PROFILE=hosted`. This setting
+            never changes the SDK's default.
         install_ref (`str`): `NEST_CONSOLE_INSTALL_REF`, the Git ref of the install
             command the panel shows: `main` (the default, for a Main deployment) or a
             release tag such as `v0.1.0a5` (for a Release deployment).
@@ -1959,8 +1964,9 @@ def _service_identity(
     The CI service identity settings (D10): `NEST_SERVICE_TOKEN`, or
     `NEST_SERVICE_PRINCIPAL_ID` with `NEST_WORKLOAD_AUDIENCE` for the SDK's own
     GitHub Actions exchange. Either needs a sign-in origin (`auth_url`), the Nest
-    that issues and accepts the token, exactly as a User session does. No message
-    ever repeats a token.
+    that issues and accepts the token, named by the job (`NEST_AUTH_URL`,
+    `NEST_PROFILE` or an endpoint setting), not the hosted default. No message ever
+    repeats a token.
     """
     token = reader.get("NEST_SERVICE_TOKEN")
     principal = reader.get("NEST_SERVICE_PRINCIPAL_ID")
@@ -1977,7 +1983,7 @@ def _service_identity(
         reader.fail(
             "A CI service identity needs NEST_AUTH_URL naming the Nest that issues its "
             "service sessions (or NEST_PROFILE=hosted); the token is sent only to that "
-            "Nest's Controller"
+            "Nest's Controller, never to the default one"
         )
     if token is not None:
         if not SERVICE_TOKEN_PATTERN.fullmatch(token):
@@ -4090,8 +4096,8 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
        before. A non-loopback address needs an explicit `NEST_CONTROLLER_TLS` or
        CA file. Naming the hosted gateway's address applies the hosted profile's
        rules: TLS with public roots only, and only the hosted session.
-    3. Otherwise the hosted profile when [`config.HOSTED_PROFILE_DEFAULT`] is on
-       (after H09) and `NEST_PROFILE` is not `local`, else
+    3. Otherwise the hosted profile while [`config.HOSTED_PROFILE_DEFAULT`] is on
+       (the default since v0.1.0a5), unless `NEST_PROFILE=local`, which keeps
        [`config.DEFAULT_CONTROLLER_ADDRESS`].
 
     Args:
@@ -4229,7 +4235,12 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
             f"with NEST_AUTH_URL={HOSTED_AUTH_URL}; unset it"
         )
     keepalive = _keepalive(reader, hosted.keepalive if profile == "hosted" else 0.0)
-    service_token, service_principal, audience, github_oidc = _service_identity(reader, auth_url)
+    # A CI token is sent only to a Nest its job names: never by default to the hosted
+    # Controller, which may not be the Nest that issued it.
+    implicit = profile_choice is None and not endpoint_settings and not reader.get("NEST_AUTH_URL")
+    service_token, service_principal, audience, github_oidc = _service_identity(
+        reader, None if implicit else auth_url
+    )
     if reader.problems:
         raise ConfigError(reader.problems)
     return ClientConfig(

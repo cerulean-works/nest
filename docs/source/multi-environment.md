@@ -18,7 +18,7 @@ Release deployment, and the reverse holds too.
 | Web and sign-in | `https://main.nest.cerulean.works`                    | `https://nest.cerulean.works`                          |
 | gRPC           | `grpc.main.nest.cerulean.works:443`                    | `grpc.nest.cerulean.works:443`                         |
 | Audience       | authorized developers and operators                    | approved hosted users                                  |
-| SDK selection  | explicit endpoint and origin with verified TLS ([below](#connect-the-sdk-to-main)) | the opt-in hosted profile (`NEST_PROFILE=hosted`); it is not the default |
+| SDK selection  | explicit endpoint and origin with verified TLS ([below](#connect-the-sdk-to-main)) | the hosted profile: the SDK's default from v0.1.0a5, `NEST_PROFILE=hosted` before |
 | Template       | [`deploy/environments/main.env.example`](https://github.com/cerulean-works/nest/blob/main/deploy/environments/main.env.example) | [`deploy/environments/release.env.example`](https://github.com/cerulean-works/nest/blob/main/deploy/environments/release.env.example) |
 
 Web and sign-in go through the existing Cloudflare Tunnel HTTP ingress to Dokploy's
@@ -221,9 +221,9 @@ python3 scripts/nest-deploy-doctor.py gateway-runtime --project <release appName
 - Both applications currently share one Google OAuth client, each with its own
   callback URI, sessions and database. This is an accepted, temporary arrangement;
   see [Shared Google OAuth client](origin-migration#shared-google-oauth-client) for
-  the rotation risk. Keep `NEST_CONSOLE_HOSTED_PROFILE=off` and
-  `HOSTED_PROFILE_DEFAULT=False`: the hosted profile stays opt-in until it is
-  approved as the default.
+  the rotation risk. Main keeps `NEST_CONSOLE_HOSTED_PROFILE=off`: the hosted
+  profile is Release's. The SDK's `HOSTED_PROFILE_DEFAULT` (on since v0.1.0a5)
+  only ever names Release, so Main is always named explicitly.
 
 ## Current Main layout
 
@@ -406,7 +406,7 @@ needed. Only while Main serves a Let's Encrypt staging certificate, add
   `NEST_HOSTED_SESSION_ADDRESS` names one. The same holds for a Main session and
   Release's Controllers (`nest.config.HOSTED_DEPLOYMENTS`). Without `NEST_AUTH_URL`,
   calls to Main carry no session at all.
-- The hosted profile (`NEST_PROFILE=hosted`; `HOSTED_PROFILE_DEFAULT` is `False`)
+- The hosted profile (`NEST_PROFILE=hosted`, and the SDK's default since v0.1.0a5)
   only ever names the Release gateway. `tests/test_multi_environment.py` checks
   these rules.
 

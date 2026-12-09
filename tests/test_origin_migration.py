@@ -34,10 +34,11 @@ from test_google_auth import free_port
 
 from nest import config as nest_config
 from nest.audit import AuditLog
-from nest.auth.console import connect_payload, connection_profiles
+from nest.auth.console import connect_payload, connection_profiles, missing_profile
 from nest.config import (
     HOSTED_AUTH_URL,
     LEGACY_HOSTED_AUTH_URLS,
+    MAIN_AUTH_URL,
     MAIN_TAILNET_ADDRESS,
     RELEASE_TAILNET_ADDRESS,
     ConfigError,
@@ -373,28 +374,52 @@ class ConsoleOriginCopyTests(unittest.TestCase):
                 }
             )
 
-    def test_pilot_profile_is_default_deny(self):
+    def test_pilot_profile_is_default_deny_with_the_default_off(self):
+        # The pilot rules, which hold again if the H09 default is rolled back.
         connect = ConsoleConnectConfig(TAILNET, False, hosted_profile="pilot")
-        ids = [p["id"] for p in connection_profiles(connect, HOSTED_AUTH_URL)]
-        self.assertEqual(ids, ["private"])
-        _, hosted = connection_profiles(connect, HOSTED_AUTH_URL, pilot_approved=True)
+        with mock.patch.object(nest_config, "HOSTED_PROFILE_DEFAULT", False):
+            ids = [p["id"] for p in connection_profiles(connect, HOSTED_AUTH_URL)]
+            self.assertEqual(ids, ["private"])
+            _, hosted = connection_profiles(connect, HOSTED_AUTH_URL, pilot_approved=True)
         self.assertEqual(
             (hosted["status"], hosted["exports"]), ("pilot", ["export NEST_PROFILE=hosted"])
         )
-        # Off: never offered, approved or not.
+
+    def test_hosted_profile_is_the_default_for_every_caller(self):
+        # H09 (#221): the SDK's default, so it needs no setting and no pilot approval.
+        connect = ConsoleConnectConfig(TAILNET, False, hosted_profile="pilot")
+        for approved in (False, None, True):
+            with self.subTest(approved=approved):
+                _, hosted = connection_profiles(
+                    connect, HOSTED_AUTH_URL, pilot_approved=bool(approved)
+                )
+                self.assertEqual(
+                    (hosted["status"], hosted["settings"], hosted["exports"]), ("default", [], [])
+                )
+                self.assertIn("SDK's default", str(hosted["summary"]))
+                self.assertIsNone(
+                    missing_profile(connect, HOSTED_AUTH_URL, pilot_approved=approved)
+                )
+        # Off: never offered, approved or not; another origin never gets it.
         off = ConsoleConnectConfig(TAILNET, False)
         self.assertEqual(
             [p["id"] for p in connection_profiles(off, HOSTED_AUTH_URL, pilot_approved=True)],
             ["private"],
         )
-        # After H09 (isolated here) it is the public default for every caller.
-        with mock.patch.object(nest_config, "HOSTED_PROFILE_DEFAULT", True):
-            _, hosted = connection_profiles(connect, HOSTED_AUTH_URL)
-        self.assertEqual((hosted["status"], hosted["exports"]), ("default", []))
+        self.assertEqual(
+            [p["id"] for p in connection_profiles(connect, MAIN_AUTH_URL, pilot_approved=True)],
+            ["private"],
+        )
 
 
 class PilotCohortAPITests(_ConsoleBase):
-    """C. `/api/connect` offers the hosted pilot only to approved Users."""
+    """C. `/api/connect` offers the hosted pilot only to approved Users.
+
+    These are the pilot rules, which hold while the H09 default is off (its rollback);
+    `HostedDefaultAPITests` covers the default.
+    """
+
+    hosted_default: ClassVar[bool] = False
 
     console_env: ClassVar[dict[str, str]] = {
         "NEST_CONSOLE_CONTROLLER_ADDRESS": TAILNET,
@@ -409,6 +434,7 @@ class PilotCohortAPITests(_ConsoleBase):
         base = f"http://127.0.0.1:{port}"
         release = HostedDeployment("Release", (base,), (TAILNET,), ())
         for target, value in (
+            ("nest.config.HOSTED_PROFILE_DEFAULT", self.hosted_default),
             ("nest.config.HOSTED_AUTH_URL", base),
             ("nest.config.HOSTED_DEPLOYMENTS", (release,)),
             ("nest.config.HOSTED_SESSION_ORIGINS", (base,)),
@@ -456,6 +482,29 @@ class PilotCohortAPITests(_ConsoleBase):
         with mock.patch.object(HostedPilotStore, "is_approved") as asked:
             self.assertEqual(self.profiles(user), ["private"])
         asked.assert_not_called()
+
+
+class HostedDefaultAPITests(PilotCohortAPITests):
+    """`/api/connect` once the hosted profile is the SDK's default (H09, #221)."""
+
+    hosted_default: ClassVar[bool] = True
+
+    def test_only_approved_active_users_see_the_pilot_and_revocation_applies_now(self):
+        self.skipTest("the pilot rules; covered by PilotCohortAPITests")
+
+    def test_every_signed_in_user_sees_the_default_without_a_pilot_check(self):
+        user = self.user("anyone")
+        with mock.patch.object(
+            HostedPilotStore, "is_approved", side_effect=DatabaseError("down")
+        ) as asked:
+            status, body = self.call("GET", "/api/connect", self.token(user))
+        self.assertEqual(status, 200, body)
+        asked.assert_not_called()
+        self.assertEqual([p["id"] for p in body["profiles"]], ["private", "hosted"])
+        hosted = body["profiles"][1]
+        self.assertEqual((hosted["status"], hosted["exports"]), ("default", []))
+        self.assertIsNone(body["missing_profile"])
+        self.assertIsNone(body["auth_export"])
 
 
 class PilotOnlyAPITests(PilotCohortAPITests):

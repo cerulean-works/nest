@@ -119,8 +119,15 @@ class QuickstartTests(unittest.TestCase):
         self.assertEqual(readme, quickstart)
 
     def test_log_in_opts_in_to_the_hosted_profile_and_nothing_else(self):
+        # The opt-in is kept, and labelled, only for the pinned Early Access commit,
+        # which predates the hosted default (#221).
         login = blocks(section(QUICKSTART.read_text(), "## 2. Log in"), "bash")[0]
-        self.assertEqual(login.splitlines(), ["export NEST_PROFILE=hosted", "uv run nest login"])
+        lines = login.splitlines()
+        self.assertEqual(
+            [line.split("#")[0].strip() for line in lines],
+            ["export NEST_PROFILE=hosted", "uv run nest login"],
+        )
+        self.assertIn("v0.1.0a5 needs no setting", lines[0])
         config = load_client_config(exports(login))
         self.assertEqual(config.profile, "hosted")
         self.assertEqual(config.address, HOSTED_GRPC_ADDRESS)
@@ -128,6 +135,22 @@ class QuickstartTests(unittest.TestCase):
         self.assertIsNone(config.tls_ca_file)
         self.assertEqual(config.auth_url, HOSTED_AUTH_URL)
         self.assertIsNone(config.project_id)
+
+    def test_the_zero_env_path_is_the_same_hosted_connection(self):
+        # From v0.1.0a5, `uv run nest login` alone: no NEST_* setting at all.
+        login = blocks(section(QUICKSTART.read_text(), "## 2. Log in"), "bash")[0]
+        self.assertEqual(load_client_config({}), load_client_config(exports(login)))
+        for page in (
+            README,
+            QUICKSTART,
+            DOCS / "installation.md",
+            DOCS / "index.md",
+            HOSTED_CONNECTION,
+        ):
+            with self.subTest(page=page.name):
+                text = " ".join(page.read_text().split())
+                self.assertIn("v0.1.0a5", text)
+                self.assertRegex(text, r"SDK's default|needs no setting")
 
     def test_documented_endpoints_are_the_sdks(self):
         for page in (README, QUICKSTART, EARLY_ACCESS, HOSTED_CONNECTION):

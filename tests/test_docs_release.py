@@ -223,7 +223,8 @@ class EarlyAccessPinTests(unittest.TestCase):
         status = section((DOCS / "early-access.md").read_text(), "## What is available today")
         self.assertIn("2026-11-29", status)
         self.assertIn("historical", status)
-        self.assertIn("not the SDK's default", status)
+        self.assertIn("the SDK's default", status)
+        self.assertIn("predates", status)
         self.assertIn("H09", status)
 
     def test_gate_records_agree_that_the_gateway_serves_the_cohort(self):
@@ -240,9 +241,15 @@ class EarlyAccessPinTests(unittest.TestCase):
         (c1,) = [line for line in runbook.splitlines() if line.startswith("| C1.")]
         self.assertIn("historical operator report", c1)
         self.assertIn("**PENDING**", c1)
+        # H09 approved the default for the trusted cohort (#90); #221 switches it.
+        # Wider access stays blocked.
         (d3,) = [line for line in runbook.splitlines() if line.startswith("| D3.")]
         self.assertIn("HOSTED_PROFILE_DEFAULT=True", d3)
-        self.assertIn("**BLOCKED**", d3)
+        self.assertIn("**Approved**", d3)
+        self.assertIn("#221", d3)
+        self.assertIn("G1 to G4, G6 and G7", d3)
+        (d4,) = [line for line in runbook.splitlines() if line.startswith("| D4.")]
+        self.assertIn("**BLOCKED**", d4)
         (d2,) = [line for line in runbook.splitlines() if line.startswith("| D2.")]
         self.assertIn("**PENDING**", d2)
         self.assertNotIn("Create\n   the production DNS record", runbook)

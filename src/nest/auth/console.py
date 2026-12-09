@@ -318,7 +318,7 @@ def connection_profiles(
                     "Connect through the Cerulean-hosted public gateway over verified TLS, "
                     "without a private network. "
                     + (
-                        "It is the SDK's default."
+                        "It is the SDK's default: nothing to set."
                         if default
                         else "It is a pilot your operator approved you for."
                     )
@@ -366,8 +366,8 @@ def missing_profile(
             ["NEST_CONSOLE_CONTROLLER_TLS", "true"],
         ]
     else:
-        # Release included: its hosted pilot stays off until H09, so only a private
-        # address the operator chooses can be suggested.
+        # Release included: the hosted profile is offered only once its operator sets
+        # NEST_CONSOLE_HOSTED_PROFILE, so only a private address can be suggested.
         settings = [
             ["NEST_CONSOLE_CONTROLLER_ADDRESS", None],
             ["NEST_CONSOLE_CONTROLLER_TLS", None],

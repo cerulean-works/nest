@@ -7,28 +7,36 @@ hosted Web Console and sign-in origin.
 It needs no VPN or Tailnet.
 
 > [!IMPORTANT]
-> The hosted profile is **not a default yet**. Without `NEST_PROFILE=hosted`,
-> `.remote()` uses the local Controller (`127.0.0.1:50051`), as before. Members of
-> the approved [hosted Early Access pilot](early-access) opt in explicitly with
-> `NEST_PROFILE=hosted`; that is the path the [Quickstart](quickstart) follows. Early
-> Access is a trusted pilot by invitation, not general availability, and grants no
-> compute by itself.
+> From Nest **v0.1.0a5**, the hosted profile is **the SDK's default**
+> (`nest.config.HOSTED_PROFILE_DEFAULT`, switched on after the H09 approval for
+> the trusted Early Access pilot). With no `NEST_*` setting and no Tailnet,
+> `.remote()` and `nest login` use Cerulean-hosted Nest. `NEST_PROFILE=local` or
+> an explicit `NEST_CONTROLLER_ADDRESS` keeps a local or private Controller (see
+> [Other Controllers keep working](#other-controllers-keep-working)).
 >
-> Making the profile the default is a separate, reviewed change of
-> `nest.config.HOSTED_PROFILE_DEFAULT` (now `False`) that needs a production
-> rollout and security review first; turning it back off is the rollback. Operators
-> find the procedure in the [rollout runbook](hosted-rollout).
+> **Earlier SDKs keep the local default**, including the Early Access commit the
+> [Quickstart](quickstart) pins today. With them, opt in with
+> `NEST_PROFILE=hosted`. That setting stays valid with v0.1.0a5, so it is harmless
+> after an upgrade.
+>
+> Early Access is a trusted pilot by invitation, not general availability. It
+> grants no compute by itself. Turning the default back off is the rollback; see
+> the [rollout runbook](hosted-rollout).
 
 ## The flow
 
 Install the SDK at the Early Access commit (see
-[Install for the hosted Early Access pilot](installation#install-for-the-hosted-early-access-pilot)),
-and opt in:
+[Install for the hosted Early Access pilot](installation#install-for-the-hosted-early-access-pilot)).
+That commit predates the hosted default, so it also needs the opt-in:
 
 ```bash
 uv add "nest @ git+https://github.com/cerulean-works/nest@5aeb74acf464f80ad6da9433dfad79c9b64af486"
-export NEST_PROFILE=hosted   # explicit opt-in; the hosted profile is not the default
+export NEST_PROFILE=hosted   # needed with this commit; v0.1.0a5 and later need no setting
 ```
+
+With v0.1.0a5 or later, the canonical path needs **no setting** at all: install
+it, then run `uv run nest login` and your program in a terminal without `NEST_*`
+settings.
 
 Do not install the development build (`@main`) for this profile: it can be newer
 than, and incompatible with, the Release deployment this profile connects to; see
@@ -78,11 +86,14 @@ instead of guessing. Naming the gateway explicitly
 | You use | Set | The hosted session |
 | --- | --- | --- |
 | A self-hosted Nest | `NEST_CONTROLLER_ADDRESS`, `NEST_CONTROLLER_TLS` (or a CA file) and `NEST_AUTH_URL` for its sign-in | Never sent: only that Nest's session is |
-| A local or stateless Controller | Nothing (loopback default), or `NEST_PROFILE=local` once the hosted default is on | Never sent; no sign-in starts |
+| A local or stateless Controller | `NEST_PROFILE=local` (or `NEST_CONTROLLER_ADDRESS=127.0.0.1:50051`); with an SDK before v0.1.0a5, nothing | Never sent; no sign-in starts |
 | The hosted Controller over the Tailnet (rollback, existing users) | The settings in [Private Tailnet path](#private-tailnet-path) | Sent, over the Tailnet only |
 
-An explicit `NEST_CONTROLLER_ADDRESS` always overrides the hosted default, also
-once the hosted profile becomes the default. A session is only ever sent to the Controllers its sign-in origin
+An explicit `NEST_CONTROLLER_ADDRESS`, `NEST_CONTROLLER_TLS` or
+`NEST_CONTROLLER_TLS_CA_FILE` always overrides the hosted default, and so does
+`NEST_PROFILE=local`. Settings that conflict are refused, never guessed: for
+example, a `NEST_AUTH_URL` for another Nest without a Controller address of that
+Nest. A session is only ever sent to the Controllers its sign-in origin
 applies to: a lookalike such as `grpc.nest.cerulean.works.example.org` or another
 port is a custom Controller and gets nothing.
 

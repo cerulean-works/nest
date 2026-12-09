@@ -142,6 +142,9 @@
 										<span class="font-medium">{p.label}</span>
 										{#if p.status === 'pilot'}<span class="ml-1 text-xs text-state-preempting"
 												>Pilot</span
+											>{:else if p.status === 'default'}<span
+												id="connect-default"
+												class="ml-1 text-xs text-muted-foreground">Default</span
 											>{/if}
 										<span class="block text-muted-foreground">{p.summary}</span>
 									</span>
@@ -152,6 +155,8 @@
 						<p class="text-[13px] text-muted-foreground">
 							<span class="font-medium text-foreground">{profiles[0].label}:</span>
 							{#if profiles[0].status === 'pilot'}<span class="text-state-preempting">Pilot.</span
+								>{:else if profiles[0].status === 'default'}<span id="connect-default"
+									>Default.</span
 								>{/if}
 							{profiles[0].summary}
 						</p>
@@ -207,12 +212,19 @@
 					</li>
 					<li class="grid gap-2">
 						<h3 class="text-[13px] font-medium">
-							2. {profile
-								? 'Connect and sign in (each new terminal)'
-								: 'Sign in (each new terminal)'}
+							2. {!profile
+								? 'Sign in (each new terminal)'
+								: exports.length
+									? 'Connect and sign in (each new terminal)'
+									: 'Sign in'}
 						</h3>
 						<p class="text-[13px] text-muted-foreground">
-							{#if !profile}
+							{#if profile && profile.status === 'default' && !exports.length}
+								<span id="connect-zero-env"
+									>Nothing to set: Nest connects to this hosted gateway by default. Sign-in opens a
+									browser approval page; no password is typed in the terminal.</span
+								>
+							{:else if !profile}
 								This names the Nest you sign in to. Sign-in opens a browser approval page; no
 								password is typed in the terminal.
 							{:else if profile.transport === 'private-network'}

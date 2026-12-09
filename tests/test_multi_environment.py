@@ -1504,7 +1504,9 @@ class MainClientConfigTests(unittest.TestCase):
     def test_defaults_never_name_main(self):
         from nest import config
 
-        self.assertFalse(config.HOSTED_PROFILE_DEFAULT)
+        # The hosted default (H09) is Release; Main is only ever named explicitly.
+        self.assertTrue(config.HOSTED_PROFILE_DEFAULT)
+        self.assertEqual(config.load_client_config({}).auth_url, config.HOSTED_AUTH_URL)
         for value in (
             config.HOSTED_AUTH_URL,
             config.HOSTED_GRPC_ADDRESS,

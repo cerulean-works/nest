@@ -54,7 +54,7 @@ The SDK binds each origin's session to its own deployment's Controllers only
 | Client settings | Result |
 | --- | --- |
 | `NEST_AUTH_URL=https://nest.cerulean.works`, `NEST_CONTROLLER_ADDRESS=nest-controller-release.tail8e5ba1.ts.net:50051`, `NEST_CONTROLLER_TLS=false` | Release, private path (verified end to end) |
-| `NEST_PROFILE=hosted` (opt-in; the hosted profile is not the default) | Release, public gateway |
+| No setting (the SDK's default from v0.1.0a5), or `NEST_PROFILE=hosted` | Release, public gateway |
 | `NEST_AUTH_URL=https://main.nest.cerulean.works`, `NEST_CONTROLLER_ADDRESS=nest-controller.tail8e5ba1.ts.net:50051`, `NEST_CONTROLLER_TLS=false` | Main, private path |
 | `NEST_AUTH_URL=https://main.nest.cerulean.works`, `NEST_CONTROLLER_ADDRESS=grpc.main.nest.cerulean.works:443`, `NEST_CONTROLLER_TLS=true` | Main, public gateway |
 | Release's origin with Main's node or gateway, or Main's origin with Release's | Configuration error, before any credential is read |
@@ -271,10 +271,11 @@ Find a User ID with `nest-db admin find-user --email ADDRESS`.
   `NEST_PROFILE=hosted` by hand gains nothing they were not already authorized
   for.
 - **Not activation.** With `NEST_CONSOLE_HOSTED_PROFILE=off`, no one is shown
-  the profile, approved or not. `HOSTED_PROFILE_DEFAULT` is `False`, so the
-  hosted profile stays opt-in. If it is ever switched on, the hosted profile
-  becomes the SDK's default and needs no setting; the Console then shows it to
-  every signed-in user, and per-User approval no longer applies.
+  the profile, approved or not. Since v0.1.0a5 the SDK's `HOSTED_PROFILE_DEFAULT`
+  is on (H09, #90), so the hosted profile is the SDK's default and needs no
+  setting. With `pilot`, the Console shows it to every signed-in user, and
+  per-User approval is not read. Approval applies again only if the default is
+  rolled back.
 - Private profiles (`NEST_CONSOLE_CONTROLLER_ADDRESS`) are shown as before,
   whatever the approval.
 

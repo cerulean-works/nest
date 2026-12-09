@@ -55,14 +55,17 @@ uv add "nest @ git+https://github.com/cerulean-works/nest@5aeb74acf464f80ad6da94
 your Project:
 
 ```bash
-export NEST_PROFILE=hosted    # explicit opt-in, in every new terminal
+export NEST_PROFILE=hosted    # only for the Early Access commit; v0.1.0a5 needs no setting
 uv run nest login
 uv run nest projects current    # "<project-id> (only eligible)": no Project ID needed
 ```
 
-`NEST_PROFILE=hosted` connects to `grpc.nest.cerulean.works:443` over verified TLS
-with the session from `https://nest.cerulean.works`. The hosted profile is opt-in,
-not the SDK's default, so set it in every new terminal.
+Calls go to `grpc.nest.cerulean.works:443` over verified TLS with the session from
+`https://nest.cerulean.works`. From `v0.1.0a5` this hosted profile is the SDK's
+default, so a terminal with no `NEST_*` setting needs nothing more. The Early
+Access commit above predates that default, so with it, set `NEST_PROFILE=hosted`
+in every new terminal. To use a local or private Controller with `v0.1.0a5` or
+later, set `NEST_PROFILE=local` or `NEST_CONTROLLER_ADDRESS`.
 
 **3. Create `main.py`:**
 
@@ -254,11 +257,12 @@ See [Security and limitations](docs/source/security.md).
 - Users cannot create Projects themselves: a platform administrator or operator
   creates them for a named Owner.
 - The public gateway (`grpc.nest.cerulean.works:443`) is offered only to the
-  approved, trusted Early Access cohort, by explicit `NEST_PROFILE=hosted` opt-in.
-  The cohort is operator policy, enforced through Project membership, Provider
-  approval and Platform grants; there is no separate per-user allowlist. Making
-  the hosted profile the default, and any broader access, need a separate
-  production rollout and security review (H09).
+  approved, trusted Early Access cohort. From `v0.1.0a5` it is the SDK's default connection
+  (H09, approved for this cohort). Earlier SDKs reach it only with
+  `NEST_PROFILE=hosted`. The cohort is operator policy, enforced through Project
+  membership, Provider approval and Platform grants. There is no separate
+  per-user allowlist. Broader or untrusted access needs further work first (C03/C04,
+  D02/D05/D06, H05).
 - Controller and backend deployment are managed by the host.
 
 ## Development

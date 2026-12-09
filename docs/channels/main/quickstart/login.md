@@ -1,5 +1,6 @@
 Point this terminal at the Main deployment, then sign in. Do not set
-`NEST_PROFILE`: the hosted profile is Release's.
+`NEST_PROFILE`: the hosted profile is Release's. Without these settings, this
+build would use that hosted profile, its default.
 
 ```bash
 unset NEST_PROFILE NEST_CONTROLLER_TLS_CA_FILE NEST_HOSTED_SESSION_ADDRESS NEST_PROJECT_ID

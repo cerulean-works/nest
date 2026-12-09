@@ -139,7 +139,11 @@ class SecureTransportConfigTests(unittest.TestCase):
     def test_client_project_and_auth_url(self):
         project = uuid.uuid4()
         config = load_client_config(
-            {"NEST_PROJECT_ID": str(project).upper(), "NEST_AUTH_URL": "https://nest.example.com/"}
+            {
+                "NEST_PROFILE": "local",
+                "NEST_PROJECT_ID": str(project).upper(),
+                "NEST_AUTH_URL": "https://nest.example.com/",
+            }
         )
         self.assertEqual(config.project_id, str(project))
         self.assertEqual(config.auth_url, "https://nest.example.com")

@@ -34,7 +34,7 @@ requires_checkout = unittest.skipUnless(
 
 MAIN_ONLY = re.compile(r"main\.nest\.cerulean\.works|grpc\.main\.nest")
 EARLY_ACCESS_PIN = "5aeb74acf464f80ad6da9433dfad79c9b64af486"
-HOSTED_LOGIN = "\nexport NEST_PROFILE=hosted\nuv run nest login\n"
+HOSTED_LOGIN = "\nexport NEST_PROFILE=hosted   # only for the Early Access commit; v0.1.0a5 needs no setting\nuv run nest login\n"
 
 
 @requires_checkout
