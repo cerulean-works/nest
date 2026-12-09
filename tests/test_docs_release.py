@@ -394,6 +394,22 @@ class ReleaseGateTests(unittest.TestCase):
             with self.subTest(page=page.name):
                 self.assertIn(".submit()", text)
 
+    def test_operator_steps_match_the_release_template(self):
+        # Review of #232: the upgrade path must not set a Release Console value that
+        # contradicts deploy/environments/release.env.example.
+        template = {}
+        env_file = ROOT / "deploy" / "environments" / "release.env.example"
+        for line in env_file.read_text().splitlines():
+            name, sep, value = line.partition("=")
+            if sep and not line.startswith("#"):
+                template[name.strip()] = value.strip().strip("'\"")
+        steps = section(self.notes(), "## Operator upgrade path")
+        for name in ("NEST_CONSOLE_HOSTED_PROFILE", "NEST_CONSOLE_INSTALL_REF"):
+            stated = set(re.findall(rf"`{name}=([^`]+)`", steps))
+            with self.subTest(setting=name):
+                self.assertTrue(stated, f"the upgrade path names {name}")
+                self.assertEqual(stated, {template[name]})
+
     def test_r0_provenance_stays_in_the_notes(self):
         # Review of #153: R0 of 2026-12-05 stays recorded as provenance in the notes;
         # the pin replacement rests on the pre-tag check of the candidate (M3, G6(f)).
