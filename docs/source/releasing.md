@@ -232,8 +232,8 @@ order below follows from that.
    - **Drain or reconcile** running and unknown attempts, then take a backup and
      verify that it restores, before any migration runs. Keep Release jobs drained
      or quiesced through the worker checkout and Deploy until the first-job checks
-     pass: the required worker-first order (#228) does not protect calls already
-     queued in the mixed window.
+     pass, and keep the time between the two short: the required worker-first
+     order (#228) does not protect calls already queued in the mixed window.
    - **Run the deployment preflight** in
      [Preflight and recover a Dokploy deployment](deployment-recovery), and record
      the operator's explicit approval of the rollout **naming the exact `release`
@@ -312,7 +312,10 @@ For `v0.1.0a5`, the tag waits for all of these:
   Platform: the worker's `HOME`, working directory, uv and XDG caches and other
   deployment-specific binds (not the normal site and system mounts) are under
   the Release deployment's `NEST_SLURM_WORKDIR` and the host home directory is
-  not visible (#224, #228; hardening, not a sandbox or
+  not visible, the job log has no Apptainer `--home` or `--pwd` warning and GPU
+  jobs still see their GPUs (`--nv`), and each Platform's site `apptainer.conf`
+  has `user bind control = yes` (#224, #228, whose first-job checks 0 to 4 run on
+  each Platform; hardening, not a sandbox or
   tenant-isolation guarantee; the worker checkout must be updated to the release
   SHA before Deploy, with Release jobs drained or quiesced until these checks
   pass);
