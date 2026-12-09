@@ -195,6 +195,7 @@ from .cli import (
 from .console import (
     CONSOLE_HEADERS,
     CONSOLE_INDEX_PATHS,
+    CONSOLE_STYLESHEET,
     IMMUTABLE,
     PAGE_CSP,
     connect_payload,
@@ -308,22 +309,24 @@ _FORM_PAGE_HEADERS = {"Referrer-Policy": "same-origin", "Content-Security-Policy
 def _frame(title: str, body: str, *, root: str = "") -> str:
     """
     A `str.format` template of one of the listener's own pages: the Console's
-    stylesheet and mark around a card holding `title` (a `{title}` field or text
-    without braces) and `body`. No script and no inline style, for `PAGE_CSP`.
+    sign-in card, with its mark, around `title` (a `{title}` field or text without
+    braces) and `body`. It links the Console's own stylesheet, whose
+    `listener.css` styles these classes, and `scheme-auto` follows the operating
+    system's light or dark appearance. No script and no inline style, for `PAGE_CSP`.
     """
     return (
-        f'<!doctype html><html lang="en"{root}><head><meta charset="utf-8">'
+        f'<!doctype html><html lang="en" class="scheme-auto"{root}><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<meta name="color-scheme" content="light dark">'
         f"<title>{title} · Nest</title>"
-        f'<link rel="stylesheet" href="{CONSOLE_PATH}/console.css"></head>'
-        '<body class="page"><header class="page-bar">'
-        f'<a class="brand" href="{CONSOLE_PATH}">'
-        f'<img class="brand-mark" src="{CONSOLE_PATH}/cerulean-mark.png" alt="" width="28" height="28">'
-        '<span class="brand-name">Nest</span></a></header>'
-        '<main class="page-main"><div class="card page-card">'
-        f"<h1>{title}</h1>{body}</div>"
+        f'<link rel="icon" href="{CONSOLE_PATH}/cerulean-mark.png" type="image/png">'
+        f'<link rel="stylesheet" href="{CONSOLE_STYLESHEET}"></head>'
+        '<body class="listener-page"><main class="page-main"><div class="page-card">'
+        f'<a class="page-brand" href="{CONSOLE_PATH}" aria-label="Nest Console">'
+        f'<img src="{CONSOLE_PATH}/cerulean-mark.png" alt="" width="32" height="32"></a>'
+        f"<h1>{title}</h1>{body}"
         '<p class="page-foot">Nest never asks for your HPC password or one-time code.</p>'
-        "</main></body></html>"
+        "</div></main></body></html>"
     )
 
 

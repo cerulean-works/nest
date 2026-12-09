@@ -307,7 +307,7 @@ policy in the server's answer, never from the click alone.
 ```text
 browser ──HTTPS──▶ TLS reverse proxy ──HTTP──▶ Controller auth listener (NEST_AUTH_HTTP_BIND)
                                                 ├─ GET /console, /console/_app/* (the built app)
-                                                ├─ GET /console/console.css, cerulean-mark.png (listener pages)
+                                                ├─ GET /console/cerulean-mark.png (the mark)
                                                 ├─ /auth/google/login, callback, /auth/session*
                                                 └─ /api/projects, /api/invitations, /api/connect, /api/admin
 ```
@@ -360,10 +360,11 @@ browser ──HTTPS──▶ TLS reverse proxy ──HTTP──▶ Controller au
   same-origin`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and
   `Cache-Control: no-store`. Every other route keeps its own policy:
   `default-src 'none'; frame-ancestors 'none'` for the JSON API. The sign-in
-  result, CLI approval and invitation pages load the Console's stylesheet and mark
-  under `default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none';
-  form-action 'self'; frame-ancestors 'none'` (the invitation page adds the hash of
-  its one script); none of them runs a same-origin script.
+  result, CLI approval and invitation pages load the Console's own built
+  stylesheet, its self-hosted fonts and the mark under `default-src 'none';
+  style-src 'self'; font-src 'self'; img-src 'self'; base-uri 'none'; form-action
+  'self'; frame-ancestors 'none'` (the invitation page adds the hash of its one
+  script); none of them runs a same-origin script.
   `Referrer-Policy: same-origin` is needed because a same-origin `fetch` POST from
   a `no-referrer` page sends `Origin: null`, which the CSRF check refuses.
 - **No secrets in the browser.** The Console holds no client secret, database URL,

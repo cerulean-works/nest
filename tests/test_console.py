@@ -43,6 +43,7 @@ from nest import project_selection
 from nest.auth import INSECURE_SESSION_COOKIE, LOGIN_PATH, GoogleSignIn, start_auth_service
 from nest.auth.console import (
     CONSOLE_CSP,
+    CONSOLE_STYLESHEET,
     PAGE_CSP,
     connect_payload,
     connection_profiles,
@@ -232,11 +233,10 @@ class ConsoleHTTPTests(_ConsoleBase):
             self.assertEqual(raw.read(), built.joinpath(fonts[0]).read_bytes())
         status, headers, _ = self.request("GET", "/console/_app/version.json")
         self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
-        # The listener pages' stylesheet and the mark, byte for byte (the mark is a PNG).
-        for name, kind in (
-            ("console.css", "text/css; charset=utf-8"),
-            ("cerulean-mark.png", "image/png"),
-        ):
+        # The mark, byte for byte (a PNG). The listener's pages link the Console's own
+        # stylesheet; there is no second one.
+        self.assertEqual(self.request("GET", "/console/console.css")[0], 404)
+        for name, kind in (("cerulean-mark.png", "image/png"),):
             with urllib.request.urlopen(f"{self.base}/console/{name}") as raw:
                 self.assertEqual(raw.status, 200, name)
                 self.assertEqual(raw.headers["Content-Type"], kind)
@@ -283,7 +283,7 @@ class ConsoleHTTPTests(_ConsoleBase):
         csp = headers["Content-Security-Policy"]
         self.assertTrue(csp.startswith(PAGE_CSP), csp)
         self.assertNotIn("script-src 'self'", csp)
-        self.assertIn('href="/console/console.css"', page)
+        self.assertIn(f'href="{CONSOLE_STYLESHEET}"', page)
         self.assertNotIn("style=", page)
 
     def test_the_mark_is_a_plain_image(self):
