@@ -1211,7 +1211,7 @@ class EnvoyGatewayTests(_Base):
     @_gateway_deadline_max(3)
     def test_a_deadline_above_the_gateway_limit_ends_there_as_an_rpc_timeout(self):
         # A gateway the SDK does not know as one (its config check passes 10 s),
-        # honoring deadlines up to 3 s: it resets the call at 3 s with time left.
+        # honoring deadlines up to 3 s: it ends the call at 3 s with time left.
         self.hpc.hold_jobs("RUNNING")
         started = time.monotonic()
         with (
@@ -1221,10 +1221,17 @@ class EnvoyGatewayTests(_Base):
             self.run_hosted(NEST_RPC_TIMEOUT="10")
         elapsed = time.monotonic() - started
         self.assertLess(elapsed, 8, "the gateway's limit, not the client's deadline, ended it")
-        self.assertIn("was reset after 3 seconds", str(caught.exception))
+        self.assertIn("was ended after 3 seconds", str(caught.exception))
         self.assertIn("NEST_RPC_TIMEOUT (10 seconds)", str(caught.exception))
+        # The limit reaches the client one of two ways, depending on which side's
+        # 3 s timer fires first: Envoy's NO_ERROR stream reset (the Controller has
+        # sent its headers), or DEADLINE_EXCEEDED from a peer. Nothing else.
         cause = cast(grpc.Call, caught.exception.__cause__)
-        self.assertEqual(cause.code(), grpc.StatusCode.INTERNAL)
+        if cause.code() == grpc.StatusCode.INTERNAL:
+            self.assertRegex(cause.details() or "", r"\bRST_STREAM with error code 0\b")
+        else:
+            self.assertEqual(cause.code(), grpc.StatusCode.DEADLINE_EXCEEDED)
+            self.assertEqual(cause.details(), "Deadline Exceeded")
         self.assertEqual(len(self.sbatch_calls()), 1)
 
     def test_the_controller_is_reached_only_through_the_edge_proxy(self):

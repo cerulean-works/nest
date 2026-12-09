@@ -176,7 +176,7 @@ _RESET_CODE = re.compile(r"\bRST_STREAM with error code (\d+)\b")
 GATEWAY_CAP_WINDOW = 2.0
 """
 Seconds after [`config.PUBLIC_GATEWAY_DEADLINE_MAX`] within which a stream reset
-still counts as the gateway's limit (see [`client._reset_at_gateway_cap`]): the
+still counts as the gateway's limit (see [`client._ended_at_gateway_cap`]): the
 gateway starts its timer when the call reaches it and the reset takes a trip back.
 """
 
@@ -210,7 +210,7 @@ def _reset_at_deadline(call: grpc.Call, timeout: float, elapsed: float | None) -
 
     Both are required. Any other `INTERNAL`, such as an error the Controller itself
     returned, stays as it came even at the deadline, and so does a reset with time
-    left (except at the gateway's own limit, see [`client._reset_at_gateway_cap`]).
+    left (except at the gateway's own limit, see [`client._ended_at_gateway_cap`]).
     `elapsed` is the time since the call was sent, measured by the caller on the
     monotonic clock: grpc's own `time_remaining()` follows the wall clock, which can
     step. With no `elapsed`, it is not a timeout.
@@ -220,19 +220,27 @@ def _reset_at_deadline(call: grpc.Call, timeout: float, elapsed: float | None) -
     return elapsed >= timeout - DEADLINE_RESET_SLACK
 
 
-def _reset_at_gateway_cap(call: grpc.Call, timeout: float, elapsed: float | None) -> bool:
+def _ended_at_gateway_cap(call: grpc.Call, timeout: float, elapsed: float | None) -> bool:
     """
-    Whether `call` is a peer's stream reset at the public gateway's deadline limit,
+    Whether `call` ended at the public gateway's deadline limit,
     [`config.PUBLIC_GATEWAY_DEADLINE_MAX`], while `timeout` had time left.
 
     The gateway honors `grpc-timeout` only up to that limit, so a longer deadline
-    still ends there, with the same `NO_ERROR` reset as at the call's own deadline
-    (see [`client._reset_at_deadline`]). The SDK refuses such a `NEST_RPC_TIMEOUT`
-    for the gateways it knows ([`config.is_public_gateway`]); this covers a custom
-    address behind one. The reset must arrive from the limit to
-    [`client.GATEWAY_CAP_WINDOW`] after it.
+    still ends there. It ends either as the peer's `NO_ERROR` stream reset (see
+    [`client._reset_at_deadline`]) or as `DEADLINE_EXCEEDED` from a peer: the
+    gateway's own reply, or the Controller's when the capped deadline reaches it
+    first. Either one well before `timeout` cannot be the client's own deadline.
+    The SDK refuses such a `NEST_RPC_TIMEOUT` for the gateways it knows
+    ([`config.is_public_gateway`]); this covers a custom address behind one. The
+    call must end from the limit to [`client.GATEWAY_CAP_WINDOW`] after it, and
+    before its own deadline (within [`client.DEADLINE_RESET_SLACK`]), which is
+    otherwise reported as itself.
     """
-    if elapsed is None or timeout <= PUBLIC_GATEWAY_DEADLINE_MAX or not _peer_reset(call):
+    if elapsed is None or timeout <= PUBLIC_GATEWAY_DEADLINE_MAX:
+        return False
+    if call.code() != grpc.StatusCode.DEADLINE_EXCEEDED and not _peer_reset(call):
+        return False
+    if elapsed >= timeout - DEADLINE_RESET_SLACK:
         return False
     cap = PUBLIC_GATEWAY_DEADLINE_MAX
     return cap - DEADLINE_RESET_SLACK <= elapsed < cap + GATEWAY_CAP_WINDOW
@@ -298,7 +306,7 @@ def _controller_error(
             its error, when the caller measured it; a gateway's stream reset after
             `timeout`, or at the gateway's own limit below it, is then reported as
             the timeout (see [`client._reset_at_deadline`] and
-            [`client._reset_at_gateway_cap`]).
+            [`client._ended_at_gateway_cap`]).
 
     Returns:
         `Exception | None`: The exception to raise, or `None` to re-raise `exc`.
@@ -336,20 +344,20 @@ def _controller_error(
             "Check NEST_PROJECT_ID and your role in that Project. Nothing was run."
         )
 
-    if status == grpc.StatusCode.DEADLINE_EXCEEDED or _reset_at_deadline(call, timeout, elapsed):
+    if _ended_at_gateway_cap(call, timeout, elapsed):
         return RpcTimeoutError(
-            f"Nest Controller at {address} did not reply within {timeout:g} seconds. "
-            "Any Slurm job it submitted was not cancelled. Set NEST_RPC_TIMEOUT to "
-            "allow longer calls."
-        )
-    if _reset_at_gateway_cap(call, timeout, elapsed):
-        return RpcTimeoutError(
-            f"The call to Nest Controller at {address} was reset after "
+            f"The call to Nest Controller at {address} was ended after "
             f"{PUBLIC_GATEWAY_DEADLINE_MAX:g} seconds while NEST_RPC_TIMEOUT ({timeout:g} "
             f"seconds) still had time left. That is the public gateway's longest deadline, "
             f"so a gateway in front of this Controller likely ended it. Any Slurm job it "
             f"submitted was not cancelled. Set NEST_RPC_TIMEOUT to at most "
             f"{PUBLIC_GATEWAY_DEADLINE_MAX:g} seconds for this Controller."
+        )
+    if status == grpc.StatusCode.DEADLINE_EXCEEDED or _reset_at_deadline(call, timeout, elapsed):
+        return RpcTimeoutError(
+            f"Nest Controller at {address} did not reply within {timeout:g} seconds. "
+            "Any Slurm job it submitted was not cancelled. Set NEST_RPC_TIMEOUT to "
+            "allow longer calls."
         )
     _log_unmatched_internal(call, timeout, elapsed)
 
