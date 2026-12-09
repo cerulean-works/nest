@@ -132,5 +132,5 @@ address.
 address. `NEST_CONTROLLER_TLS=false` is safe only because the Tailnet encrypts and
 access-controls the connection; never set it for a Controller on the public
 Internet. Install the SDK commit your operator names, then follow steps 2 to 4 of
-the [Quickstart](quickstart) without `export NEST_PROFILE=hosted`. See
+the [Quickstart](quickstart). See
 [Why these settings are explicit](configuration#why-the-hosted-controller-is-not-a-default).

@@ -259,8 +259,7 @@ export NEST_CONTROLLER_TLS=true                   # false only on a trusted priv
 ```
 
 For a private CA, also set `NEST_CONTROLLER_TLS_CA_FILE=/path/to/ca.pem`. Then
-follow steps 1 to 4 without `export NEST_PROFILE=hosted`, installing the SDK
-version your operator names. With `NEST_AUTH_URL` set, `nest login`, `nest auth status`,
+follow steps 1 to 4, installing the SDK version your operator names. With `NEST_AUTH_URL` set, `nest login`, `nest auth status`,
 `nest logout` and `.remote()` all use that Nest, and the Cerulean-hosted sign-in
 is never contacted. Without it, a Controller other than the hosted one receives
 no session at all. See [Sign-in origin](configuration#sign-in-origin).
