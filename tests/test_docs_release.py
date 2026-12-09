@@ -426,7 +426,11 @@ class QuickstartGpuWordingTests(unittest.TestCase):
 
 @requires_docs
 class ReleaseSourceTests(unittest.TestCase):
-    """Every page names the same Release rollout source: an approved `v*` tag (#207 review)."""
+    """Every page names the same Release source (#207 review).
+
+    Release is deployed from the head of the `release` branch, only when the operator
+    presses Deploy in Dokploy. Neither a merge into `release` nor a tag deploys it.
+    """
 
     @classmethod
     def setUpClass(cls):
@@ -443,20 +447,28 @@ class ReleaseSourceTests(unittest.TestCase):
                 flags=re.MULTILINE,
             ),
             "docs.yml": (ROOT / ".github" / "workflows" / "docs.yml").read_text(),
+            "README.md": README.read_text(),
+            "v0.1.0a5.md": (ROOT / "docs" / "release-notes" / "v0.1.0a5.md").read_text(),
         }
+        cls.flat = {name: " ".join(text.split()) for name, text in cls.pages.items()}
 
-    def test_no_page_says_release_runs_or_follows_the_branch(self):
-        branch_source = re.compile(
-            r"release` branch, which the Release deployment runs"
-            r"|Release deployment can run a commit of the `release` branch"
-            r"|what the Release deployment runs\)",
+    def test_no_page_says_a_tag_deploys_release(self):
+        tag_source = re.compile(
+            r"approved,? immutable `v\*` tag"
+            r"|Pushing the tag \*\*is\*\* the rollout trigger"
+            r"|Pushing the tag is itself the Dokploy production rollout"
+            r"|tag-triggered deployment"
+            r"|configured it to follow tags"
+            r"|If the Release application follows tags"
+            r"|Release from its tag"
+            r"|source is the approved tag",
+            re.IGNORECASE,
         )
-        for name, text in self.pages.items():
+        for name, text in self.flat.items():
             with self.subTest(page=name):
-                self.assertIsNone(branch_source.search(" ".join(text.split())))
+                self.assertIsNone(tag_source.search(text))
 
-    def test_every_source_statement_names_an_approved_tag(self):
-        tag_source = re.compile(r"approved,? immutable `v\*`\s+tag|approved `v\*` tag")
+    def test_every_source_statement_names_the_release_head_and_a_manual_deploy(self):
         for name in (
             "releasing.md",
             "developing.md",
@@ -464,15 +476,22 @@ class ReleaseSourceTests(unittest.TestCase):
             "release.env.example",
         ):
             with self.subTest(page=name):
-                self.assertRegex(" ".join(self.pages[name].split()), tag_source)
+                text = self.flat[name]
+                self.assertRegex(text, r"head of the `release`\s+branch|`release` branch head")
+                self.assertRegex(text, r"(presses|pressing) \*{0,2}Deploy")
 
-    def test_a_release_push_is_docs_only_and_an_untagged_rollout_is_gated(self):
+    def test_a_merge_does_not_deploy_and_deploy_is_gated(self):
         branch_docs = " ".join(
             section(self.pages["releasing.md"], "## Release branch docs").split()
         )
-        self.assertIn("is **not** a rollout trigger", branch_docs)
-        self.assertIn("must not follow the `release` branch with automatic deploys", branch_docs)
-        self.assertIn("same preflight, backup and recorded approval as a tag", branch_docs)
+        self.assertIn("merging into `release` does not deploy by itself", branch_docs)
+        self.assertIn("A `v*` tag is a label for a release, not the deploy source", branch_docs)
+        for step in ("rollback target", "preflight", "backup", "restores", "approval"):
+            with self.subTest(step=step):
+                self.assertIn(step, branch_docs)
+        # The running revision is recorded from Dokploy, not hard-coded: the SDK pin
+        # is not what the Release Controller runs (#209 review).
+        self.assertNotIn(EARLY_ACCESS_PIN[:7], branch_docs)
 
 
 @requires_docs

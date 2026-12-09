@@ -203,8 +203,9 @@ lists every runbook.
   account, with `nest-db`, the privileged API or the Console's administration
   pages.
 - [Release checklist](docs/source/releasing.md) before tagging a
-  pre-release: a `v*` tag publishes docs and runtime image tags and is followed by
-  the operator's tag-triggered deployment.
+  pre-release: a `v*` tag publishes docs and runtime image tags. The Release
+  deployment runs the head of `release`, deployed only when the operator presses
+  Deploy.
 
 Requirements: Python 3.14+ (or the Controller image), SSH access to the HPC login
 node, a Slurm account, and the Nest runtime and Apptainer image deployed in the

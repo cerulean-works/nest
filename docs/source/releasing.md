@@ -89,21 +89,21 @@ The tag's own docs keep the conditional wording, which stays true after the tag.
 
 ## Release branch docs
 
-The Release deployment rolls out from one approved, immutable `v*` tag (see
-[Run Main and Release side by side](multi-environment) and step 5 below). A push
-to `release` is **not** a rollout trigger: the Release application must not follow
-the `release` branch with automatic deploys, and the operator records, read-only,
-that it does not before anything is pushed to `release`. Until the first such tag
-exists, the deployment may still run an untagged commit (today the Early Access
-commit `5aeb74a`, the #124 merge on `release`), so no tag's docs describe it.
-Deploying any untagged `release` commit is a production rollout that needs the
-same preflight, backup and recorded approval as a tag (steps 5 and 6).
+The Release deployment is deployed from the current head of the `release`
+branch, and only when the operator presses **Deploy** on the Release application
+in Dokploy (see [Run Main and Release side by side](multi-environment)). It has no
+automatic deploys: merging into `release` does not deploy by itself, and neither
+does pushing a tag. A `v*` tag is a label for a release, not the deploy source.
+Before pressing Deploy, the operator records, read-only from Dokploy, the commit
+the Release deployment runs now (the rollback target), runs the preflight, takes
+a backup and verifies that it restores (before any migration runs), and records
+the approval of the rollout (step 5).
 
 Every push to `release` publishes that branch's own `docs/source` **publicly** at
 [docs.cerulean.works/nest/release/guide/](https://docs.cerulean.works/nest/release/guide/).
 This channel moves: each push replaces it, and it shows the branch head, which may
-be ahead of what the Release deployment currently runs until the operator rolls it
-out. Treat a push to `release` as publishing docs, never as deploying.
+be ahead of what the Release deployment currently runs until the operator presses
+Deploy. Treat a push to `release` as publishing docs, not as deploying.
 
 GitHub runs the `Docs` workflow file of the pushed commit, so the channel starts
 only once a push to `release` contains the workflow change that adds the `release`
@@ -143,14 +143,15 @@ To turn it off again, delete the variable and rebuild `main`.
 | --- | --- |
 | `Docs` (`.github/workflows/docs.yml`) | Builds and publishes a separate docs version for the tag |
 | `HPC runtime image` (`.github/workflows/hpc-runtime-image.yml`) | Adds the tag to the digest `main` already published for that commit; fails if the commit is not on `main` or its `sha-` image is missing (see [Published images](runtime-image#published-images)) |
-| Dokploy (configured outside this repository) | The Release application, if the operator configured it to follow tags. It is a separate Compose application from the Main deployment, which follows `main`. Verify the actual trigger behavior; treat the tag as a production rollout decision |
+| Dokploy (configured outside this repository) | Nothing. The Release application deploys the head of the `release` branch, only when the operator presses Deploy (see [Release branch docs](#release-branch-docs)). It is a separate Compose application from the Main deployment, which follows `main` |
 | `Tests` (`.github/workflows/tests.yml`) | Runs the test suite again on the tagged commit |
 | `Controller container`, `Code Quality` | Not triggered by tags; they run on `main` and pull requests |
 
 ## Release-prep checklist
 
-A tag publishes the tagged commit's **own, immutable** documentation, and pushing
-it also starts the operator's Dokploy deployment. Everything the tagged release
+A tag publishes the tagged commit's **own, immutable** documentation. It does not
+deploy anything: the Release deployment changes only when the operator presses
+Deploy on the head of `release`. Everything the tagged release
 should say, including its pinned install command, must therefore be on `main`
 **before** the tag: a later commit to `main` cannot change the tag's docs. The
 order below follows from that.
@@ -182,7 +183,7 @@ order below follows from that.
      (`5aeb74acf464f80ad6da9433dfad79c9b64af486` today, which the Quickstart,
      README, landing page, [Hosted Early Access pilot](early-access) and
      `examples/hosted_remote.py` install until a tag is published), replaced by
-     the release pin once the Release deployment runs the tag, keeping the
+     the release pin once the Release deployment runs the tagged commit, keeping the
      `NEST_PROFILE=hosted` opt-in until the hosted profile is the default. That
      pin has no `.submit()`.
      A replacement commit pin before the tag needs recorded evidence of the
@@ -200,9 +201,12 @@ order below follows from that.
    *SDK at or after the Controller's commit*. Mark Early Access, and state which
    live validations are still outstanding, such as the hosted profile default.
 5. **Runs the deployment preflight** in
-   [Preflight and recover a Dokploy deployment](deployment-recovery) and records
-   the operator's explicit approval of the rollout. Pushing the tag **is** the
-   rollout trigger, so this approval comes before step 6, never after.
+   [Preflight and recover a Dokploy deployment](deployment-recovery), takes a
+   backup and verifies that it restores before any migration runs, and records
+   the operator's explicit approval of the rollout. The rollout is the operator
+   pressing Deploy on the Release application, which deploys the current head of
+   `release`; merging into `release` or pushing the tag does not deploy by
+   itself. All of this comes before that Deploy, never after.
 
 **Release-specific gates.** The maintainer can set additional gates for a
 release. They are listed in that release's draft notes in `docs/release-notes/`,
