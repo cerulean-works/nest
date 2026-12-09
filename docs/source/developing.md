@@ -166,6 +166,13 @@ the pnpm that `corepack enable` provides. Run `pnpm dev` in `console/`
 for the pages alone, and `pnpm build` before committing a change, since CI fails on
 a stale build. See [Manage Projects in the browser](console#develop-the-console).
 
+The listener's own pages (CLI sign-in approval, sign-in results and errors, and
+invitations) are rendered by the server in `src/nest/auth/web.py` and link the
+Console's built stylesheet. Their classes are styled in
+`console/src/lib/listener.css`, from the Console's tokens, so rebuild the Console
+after changing either file. `tests/test_listener_pages.py` fails if a template
+uses a class the stylesheet lacks.
+
 ## Regenerate Protobuf Code
 
 ```bash
