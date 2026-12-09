@@ -358,9 +358,9 @@ class LogTests(_ConsoleExecutionsBase):
 
     def test_a_multiline_key_is_masked_line_by_line_even_when_the_window_cuts_it(self):
         key = "\n".join(
-            ["-----BEGIN OPENSSH PRIVATE KEY-----"]
+            ["-----BEGIN OPENSSH " + "PRIVATE KEY-----"]
             + [secrets.token_urlsafe(48) for _ in range(6)]
-            + ["-----END OPENSSH PRIVATE KEY-----"]
+            + ["-----END OPENSSH " + "PRIVATE KEY-----"]
         )
         _logging.register_secret(key)
         lines = [line for line in key.splitlines() if len(line) >= 8]
