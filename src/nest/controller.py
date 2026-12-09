@@ -68,6 +68,7 @@ from .backends.slurm import (
     worker_shape,
 )
 from .config import (
+    AUTO_PARTITION,
     ConfigError,
     ControllerConfig,
     JobShapePolicy,
@@ -1184,8 +1185,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         Refuses empty environment files, negative resource counts, a time limit
         that is not a bounded, positive Slurm time (`invalid_time`: unparsable, `0`
         or `UNLIMITED`), a memory size that is not a bounded, positive Slurm size
-        (`invalid_memory`), a partition that is not one Slurm partition name
-        (`invalid_partition`) and a job name that is not 1-64 letters, digits, `.`,
+        (`invalid_memory`), the reserved partition `auto`
+        (`partition_auto_unavailable`, `FAILED_PRECONDITION`), a partition that is
+        not one Slurm partition name (`invalid_partition`) and a job name that is not 1-64 letters, digits, `.`,
         `_` or `-` after the `nest-` prefix (`invalid_job_name`), and any explicit
         GPU type (see `_refuse_gpu_type`), before anything is authorized or
         recorded.
@@ -1208,6 +1210,21 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     grpc.StatusCode.INVALID_ARGUMENT,
                     _status_details(f"{exc}; nothing was submitted [invalid_time]"),
                 )
+        if request.partition == AUTO_PARTITION:
+            # `auto` is the reserved automatic-placement request (partition_auto),
+            # which this Controller does not advertise. Never read it as a literal
+            # name, which would run the call on a partition that happens to be
+            # called `auto` (a default may be). An unset partition still runs on
+            # the default, whatever its name.
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "partition_auto_unavailable"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                _status_details(
+                    "partition='auto' asks the Controller to place the call itself, which "
+                    "this Controller does not do; name a partition or leave it unset; "
+                    "nothing was submitted [partition_auto_unavailable]"
+                ),
+            )
         if request.partition:
             try:
                 check_call_partition(request.partition)

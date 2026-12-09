@@ -8,9 +8,11 @@ Controller's Platform, else the Platform's default (nothing sent). The decorator
 Controller that lists `partition_auto`, which none does yet.
 """
 
+import dataclasses
 import json
 import logging
 import os
+import uuid
 from concurrent import futures
 from contextlib import ExitStack
 
@@ -19,10 +21,12 @@ import grpc
 import pytest
 from test_admission_limits import _LimitsBase
 from test_call_partition import PARTITION_LIMITS, _PartitionMixin
+from test_detached import _Limited, payload
 
 import nest
 from nest import cli
 from nest import execution as execution_module
+from nest.backends.slurm import SlurmBackend
 from nest.client import ControllerFeatures, required_features
 from nest.config import (
     AUTO_PARTITION,
@@ -30,7 +34,12 @@ from nest.config import (
     ConfigError,
     load_client_config,
 )
-from nest.errors import REQUEST_FEATURES, RESERVED_FEATURES, UnsupportedFeatureError
+from nest.errors import (
+    ERROR_KIND_METADATA,
+    REQUEST_FEATURES,
+    RESERVED_FEATURES,
+    UnsupportedFeatureError,
+)
 from nest.partition_selection import (
     PARTITIONS_FILE,
     origin_of,
@@ -642,3 +651,104 @@ class ListPartitionsTests(_PartitionMixin, _LimitsBase):
             execution_pb2.CapabilitiesRequest(), timeout=30, metadata=self.metadata()
         )
         self.assertEqual(reply.platform, "")
+
+
+def _on_a_default_named_auto(case) -> None:
+    """Makes `auto` the Platform's literal default partition: the case where a raw
+    `partition: "auto"` could otherwise be admitted as a name."""
+    case.use_partitions()
+    case.profile = dataclasses.replace(case.profile, partition=AUTO_PARTITION)
+    case.backend = SlurmBackend(dataclasses.replace(case.backend.config, partition=AUTO_PARTITION))
+
+
+def _assert_auto_refused(case, error) -> None:
+    case.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
+    case.assertEqual(
+        dict(error.trailing_metadata() or ())[ERROR_KIND_METADATA], "partition_auto_unavailable"
+    )
+    case.assertIn("nothing was submitted", error.details() or "")
+
+
+class RawAutoPartitionTests(_PartitionMixin, _LimitsBase):
+    """A client that skips the SDK's partition_auto gating sends `partition: "auto"`
+    straight to the Controller. It is the reserved automatic-placement request,
+    never a literal name, even when the default partition is called `auto`."""
+
+    limits = PARTITION_LIMITS
+
+    def setUp(self):
+        super().setUp()
+        _on_a_default_named_auto(self)
+        self.stub = self.serve(self.limited_admission())
+
+    def request(self, partition, **fields):
+        return execution_pb2.ExecuteRequest(
+            payload=cloudpickle.dumps((lambda: 42, (), {})), partition=partition, **fields
+        )
+
+    def test_execute_and_execute_distributed_refuse_auto_before_anything_is_recorded(self):
+        sends = {
+            "Execute": lambda: self.stub.Execute(
+                self.request(AUTO_PARTITION), timeout=60, metadata=self.metadata()
+            ),
+            "ExecuteDistributed": lambda: self.stub.ExecuteDistributed(
+                self.request(AUTO_PARTITION, nodes=1, memory="1G"),
+                timeout=60,
+                metadata=self.metadata(),
+            ),
+        }
+        for rpc, send in sends.items():
+            with self.subTest(rpc):
+                _assert_auto_refused(self, self.refused(send))
+        self.assert_nothing_sent()  # no SSH, no sbatch
+        self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
+        self.assertEqual(self.attempts(), [])
+        self.assertEqual(self.audit.events(event="execution.admit"), [])
+
+    def test_an_unset_partition_still_runs_on_a_default_named_auto(self):
+        response = self.stub.Execute(self.request(""), timeout=60, metadata=self.metadata())
+        self.assertEqual(cloudpickle.loads(response.result), 42)
+        [worker] = [c for c in self.sbatch_calls() if "--partition=auto" in c["flags"]]
+        self.assertEqual([f for f in worker["flags"] if "partition" in f], ["--partition=auto"])
+
+
+class DetachedRawAutoPartitionTests(_PartitionMixin, _Limited):
+    limits = PARTITION_LIMITS
+
+    def setUp(self):
+        super().setUp()
+        _on_a_default_named_auto(self)
+        self.stub = self.serve(None)
+
+    def submit_raw(self, partition, **fields):
+        return self.stub.SubmitExecution(
+            execution_pb2.ExecuteRequest(payload=payload(), partition=partition, **fields),
+            timeout=30,
+            metadata=self.metadata(x_nest_idempotency_key=uuid.uuid4().hex),
+        )
+
+    def test_submit_and_submit_distributed_refuse_auto_before_it_is_accepted(self):
+        sends = {
+            "SubmitExecution": lambda: self.submit_raw(AUTO_PARTITION),
+            "SubmitDistributed": lambda: self.stub.SubmitDistributed(
+                execution_pb2.ExecuteRequest(
+                    payload=payload(), partition=AUTO_PARTITION, nodes=1, memory="1G"
+                ),
+                timeout=30,
+                metadata=self.metadata(x_nest_idempotency_key=uuid.uuid4().hex),
+            ),
+        }
+        for rpc, send in sends.items():
+            with self.subTest(rpc):
+                _assert_auto_refused(self, self.refused(send))
+        self.idle()
+        self.assertEqual(self.attempts(), [])
+        self.assertEqual(self.sbatch_calls(), [])
+        self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
+
+    def test_an_unset_partition_is_accepted_and_runs_on_a_default_named_auto(self):
+        status = self.submit_raw("")
+        self.idle()
+        [worker] = self.sbatch_calls()
+        self.assertIn("--partition=auto", worker["flags"])
+        self.assertEqual(self.get(status.execution_id).state, "SUCCEEDED")

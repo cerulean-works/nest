@@ -57,7 +57,13 @@ Platform the Controller admits calls on through the Execution Registry (empty
 without the registry, where no call can select a partition); the SDK keys a saved
 partition choice by it. A new optional request field adds its own feature name.
 `partition_auto` (`partition: "auto"`, automatic placement) is reserved: no
-Controller lists it yet, so the SDK refuses such a call before sending it.
+Controller lists it yet, so the SDK refuses such a call before sending it. A
+client that sends `partition: "auto"` anyway is refused by `Execute`,
+`ExecuteDistributed`, `SubmitExecution` and `SubmitDistributed` before anything
+is authorized or recorded (`FAILED_PRECONDITION`, `partition_auto_unavailable`).
+`auto` is never read as a literal partition name, even on a Platform whose
+default partition is called `auto`; an unset partition still runs there.
+`SubmitJob` keeps passing its `partition` to `sbatch` as written.
 `gpu_type/v1` (`gpu_type`, field 10) is listed only by a Controller that enforces
 GPU types against its operator's verified capability inventory. None does yet:
 `Execute`, `ExecuteDistributed`, `SubmitExecution` and `SubmitDistributed` refuse
