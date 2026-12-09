@@ -214,7 +214,11 @@ class SuggestionTests(_InvitationBase):
         shared = self.project_with(self.users["owner"], colleague, gone, name="other")
         # The stranger is in a Project the owner is not in.
         self.project_with(self.users["outsider"], stranger, name="elsewhere")
-        self.conn.execute("UPDATE users SET status = 'deleted' WHERE id = %s", (gone,))
+        self.conn.execute(
+            "UPDATE users SET status = 'deleted', disabled_at = now(), deleted_at = now() "
+            "WHERE id = %s",
+            (gone,),
+        )
         self.assertEqual(self.found(self.owner, "grace"), ["grace@example.org"])
         self.assertEqual(self.found(self.owner, "COLLEAGUE"), ["grace@example.org"])
         # Outside the caller's scope, an exact address and a partial one find nothing,
@@ -223,7 +227,10 @@ class SuggestionTests(_InvitationBase):
             with self.subTest(query=query):
                 self.assertEqual(self.found(self.owner, query), [])
         # A deleted Project no longer counts as shared.
-        self.conn.execute("UPDATE projects SET deleted_at = now() WHERE id = %s", (shared,))
+        self.conn.execute(
+            "UPDATE projects SET deleted_at = now(), deleted_by_user_id = %s WHERE id = %s",
+            (self.users["owner"], shared),
+        )
         self.assertEqual(self.found(self.owner, "grace"), [])
 
     def test_members_of_the_project_are_not_offered(self):
@@ -265,7 +272,8 @@ class SuggestionTests(_InvitationBase):
 
     def test_at_most_ten_and_rate_limited(self):
         people = [self.person(f"Ann {i:02}", f"ann{i:02}@example.org") for i in range(12)]
-        self.project_with(self.users["owner"], *people)
+        # The Admin shares that Project too, so they may be offered the same people.
+        self.project_with(self.users["owner"], self.users["admin"], *people)
         found = self.found(self.owner, "ann")
         self.assertEqual(found, [f"ann{i:02}@example.org" for i in range(10)])
         limited = InvitationService(
