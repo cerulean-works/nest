@@ -12,8 +12,11 @@
 #      reviewed one, and no bind mount; `publish-certificate.sh --status` works in
 #      the publisher, and the ACME client's renew-certificate.sh runs (and fails
 #      closed without accepted terms of service);
-#   2. a redeploy (`up -d --build`) of the unchanged revision from the new checkout
-#      keeps the same containers, which pass the same checks.
+#   2. a redeploy (`up -d --build`) of the unchanged revision from the new checkout:
+#      the containers it leaves, recreated or not, pass the same checks. Compose
+#      recreates services with `pull_policy: build` on such an `up` even when the
+#      build is a cache hit with the same image ID (seen in CI), so this does not
+#      require the same containers; it logs whether they were recreated.
 #
 # The gateway and the ACME client idle here instead of running Envoy and lego (no
 # Controller, certificate or ACME CA); tests/smoke_public_grpc_networks.sh runs the
@@ -84,8 +87,12 @@ clone
 dc up -d --build --quiet-pull --no-deps "${services[@]}"
 
 ids() {
+    local service container
     for service in "${services[@]}"; do
-        printf '%s=%s\n' "$service" "$(dc ps --all --quiet "$service")"
+        container=$(dc ps --all --quiet "$service")
+        printf '%s %s image=%s config-hash=%s\n' "$service" "${container:0:12}" \
+            "$(docker inspect --format '{{.Image}}' "$container" | cut -c8-19)" \
+            "$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$container" | cut -c1-12)"
     done
 }
 before=$(ids)
@@ -128,6 +135,7 @@ check "after the re-clone, not recreated"
 echo "PASS: after a re-clone, the running gRPC services keep their scripts; --status works"
 
 dc up -d --build --quiet-pull --no-deps "${services[@]}"
-[ "$(ids)" = "$before" ] || fail "a redeploy of the same revision recreated a gRPC service"
+after=$(ids)
+printf 'before the redeploy:\n%s\nafter it:\n%s\n' "$before" "$after"
 check "after a redeploy of the same revision"
-echo "PASS: a redeploy of the same revision keeps the gRPC services, which still pass"
+echo "PASS: after a redeploy of the same revision the gRPC services still pass"

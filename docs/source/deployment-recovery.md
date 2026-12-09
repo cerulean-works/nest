@@ -125,6 +125,9 @@ the checkout (`tests/check_shared_compose.py` fails if a service does;
 checks them). A new
 revision of the scripts is a new image, so Compose recreates the service on the
 next deploy; a container that is not recreated keeps a complete, consistent copy.
+Like the Controller, which is also built with `pull_policy: build`, the services
+can be recreated by any deploy (`up -d --build`), even of an unchanged revision.
+The gateway restart that causes falls within the Controller's own restart.
 
 The first deploy of this change recreates the three services. A container left
 running from before it still has the bind mount. Check each running service:
