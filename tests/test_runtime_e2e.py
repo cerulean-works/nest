@@ -284,6 +284,147 @@ def test_slurm_environment_runs_in_user_venv_with_traceback(slurm_controller, hp
     _assert_meaningful_traceback(caught.value, "fail")
 
 
+def test_every_script_starts_containers_through_container_exec():
+    # A raw `apptainer exec` would skip --home and could mount the submitting
+    # account's host HOME, so only the container_exec helper may call it.
+    scripts = sorted((Path(__file__).resolve().parents[1] / "scripts").glob("*.sbatch"))
+    assert scripts
+    for script in scripts:
+        lines = script.read_text().splitlines()
+        calls = [
+            n
+            for n, line in enumerate(lines)
+            if not line.lstrip().startswith("#") and re.search(r"\bapptainer\s+exec\b", line)
+        ]
+        for n in calls:
+            assert lines[n - 1].strip() == "container_exec() {", (
+                f"{script.name}:{n + 1} runs apptainer exec outside container_exec"
+            )
+        assert len(calls) <= 1, f"{script.name} defines container_exec more than once"
+
+
+def test_containers_never_mount_the_host_home(slurm_controller, hpc, project):
+    @nest.remote(project=project)
+    def home():
+        import os
+
+        return os.environ["HOME"], os.environ["UV_CACHE_DIR"], os.environ["XDG_CACHE_HOME"]
+
+    assert home.remote() == (
+        str(hpc.base / "home"),
+        str(hpc.base / "cache" / "uv"),
+        str(hpc.base / "cache"),
+    )
+    # The scripts create the deployment's home and caches before any container starts.
+    assert (hpc.base / "home").is_dir()
+    assert (hpc.base / "cache" / "uv").is_dir()
+
+    # Every container, of the build and of the worker, has the same home control and
+    # caches; the fake Apptainer refuses one that would mount the host home.
+    isolation = [
+        "exec",
+        "--cleanenv",
+        "--home",
+        str(hpc.base / "home"),
+        "--pwd",
+        "/workspace",
+        "--env",
+        "UV_CACHE_DIR=/workspace/cache/uv",
+        "--env",
+        "XDG_CACHE_HOME=/workspace/cache",
+        "--bind",
+        f"{hpc.base}:/workspace",
+    ]
+    calls = hpc.calls("apptainer")
+    assert len(calls) >= 3
+    for call in calls:
+        assert call["argv"][: len(isolation)] == isolation
+        assert call["home"] == str(hpc.base / "home")
+    for call in hpc.calls("uv"):
+        assert call["env"]["HOME"] in (
+            str(hpc.base / "home"),
+            *[str(runtime / ".build-home") for runtime in _runtimes(hpc)],
+        )
+        assert call["env"]["UV_CACHE_DIR"] == str(hpc.base / "cache" / "uv")
+
+    # Apart from the isolation, run_worker runs the staged worker bundle's code.
+    [build] = _build_jobs(hpc)
+    [job] = _worker_jobs(hpc)
+    [run] = [call for call in calls if "NEST_GPU_REQUESTED" in call["env"]]
+    environment_id, runtime = build["args"][0], _runtimes(hpc)[0].name
+    request_id, gpus = job["args"][3], job["args"][5]
+    python = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    job_dir = f"/workspace/jobs/{job['args'][0]}"
+    assert run["argv"][len(isolation) :] == [
+        "--env",
+        "CUDA_VISIBLE_DEVICES=",
+        "--env",
+        f"NEST_GPU_REQUESTED={gpus}",
+        "--env",
+        f"NEST_REQUEST_ID={request_id}",
+        "--env",
+        "NEST_LOG_LEVEL=INFO",
+        "--env",
+        f"PYTHONPATH=/workspace/releases/{hpc.bundle_id}/site",
+        "--env",
+        "PYTHONNOUSERSITE=1",
+        "--env",
+        "PYTHONDONTWRITEBYTECODE=1",
+        "--env",
+        "PYTHONSAFEPATH=1",
+        str(hpc.image),
+        "sh",
+        "-c",
+        'cd /workspace && exec "$@"',
+        "sh",
+        python,
+        "-m",
+        "nest.worker",
+        f"{job_dir}/input.pkl",
+        f"{job_dir}/output.pkl",
+        f"/workspace/environments/{environment_id}/runtimes/{runtime}/.venv/bin/python",
+    ]
+
+
+def test_runtime_built_with_the_host_home_is_checked_then_kept_or_rebuilt(
+    slurm_controller, hpc, project
+):
+    @nest.remote(project=project)
+    def ping():
+        return "pong"
+
+    def syncs():
+        return [c for c in hpc.calls("uv") if c["argv"][0] == "sync"]
+
+    assert ping.remote() == "pong"
+    [runtime] = _runtimes(hpc)
+    assert (runtime / ".ready").read_text() == "nest-runtime-home: workdir\n"
+
+    # A runtime from before the deployment's own home has an empty .ready. The
+    # Controller has it checked; its Python still runs, so it is kept and marked.
+    (runtime / ".ready").write_text("")
+    assert ping.remote() == "pong"
+    assert len(_build_jobs(hpc)) == 2
+    assert len(syncs()) == 1
+    assert (runtime / ".ready").read_text() == "nest-runtime-home: workdir\n"
+
+    # One whose Python links into the host home, which containers no longer see, is
+    # rebuilt instead of failing every call.
+    (runtime / ".ready").write_text("")
+    python = runtime / ".venv" / "bin" / "python"
+    python.unlink()
+    python.symlink_to(hpc.base.parent / "host-home" / "python" / "bin" / "python3.12")
+    assert ping.remote() == "pong"
+    assert len(_build_jobs(hpc)) == 3
+    assert len(syncs()) == 2
+    assert python.resolve().exists()
+    assert (runtime / ".ready").read_text() == "nest-runtime-home: workdir\n"
+
+    # A marked runtime is a cache hit: no build job.
+    assert ping.remote() == "pong"
+    assert len(_build_jobs(hpc)) == 3
+
+
 def test_environment_cache_miss_then_hit(slurm_controller, hpc, project):
     @nest.remote(project=project)
     def ping():
@@ -390,9 +531,8 @@ def test_environment_build_isolates_git_from_operator_credentials(slurm_controll
     # An empty per-build home hides ~/.netrc, ~/.gitconfig and stored credentials.
     assert env["HOME"] == str(runtime / ".build-home")
     assert not (runtime / ".build-home").exists()
-    # uv keeps its usual cache and Python installations under the real home.
-    assert env["UV_CACHE_DIR"].endswith("/.cache/uv")
-    assert not env["UV_CACHE_DIR"].startswith(str(runtime))
+    # uv keeps its cache in the deployment's own directory, not the host home.
+    assert env["UV_CACHE_DIR"] == str(hpc.base / "cache" / "uv")
     assert env["GIT_CONFIG_GLOBAL"] == "/dev/null"
     assert env["GIT_CONFIG_NOSYSTEM"] == "1"
     assert env["GIT_TERMINAL_PROMPT"] == "0"

@@ -85,9 +85,11 @@ are validated at startup, and pass through every Compose file. The `--time` opti
 overrides the `#SBATCH --time` line in `scripts/worker.sbatch`. Environment builds
 receive no `--time` and keep the limit in `scripts/environment-smoke.sbatch`.
 
-The SDK connects to `127.0.0.1:50051` by default. To connect to a non-loopback
-Controller, set `NEST_CONTROLLER_ADDRESS` and select the transport with
-`NEST_CONTROLLER_TLS` or `NEST_CONTROLLER_TLS_CA_FILE`. The [quickstart](quickstart)
+Since `v0.1.0a5` the SDK connects to Cerulean-hosted Nest by default (the
+[hosted profile](hosted-connection)); earlier SDKs connect to `127.0.0.1:50051`.
+To connect to your own Controller, set `NEST_CONTROLLER_ADDRESS` and select the
+transport with `NEST_CONTROLLER_TLS` or `NEST_CONTROLLER_TLS_CA_FILE`; for one on
+loopback, `NEST_PROFILE=local` is enough. The [quickstart](quickstart)
 shows the team deployment settings.
 
 ### SSH settings

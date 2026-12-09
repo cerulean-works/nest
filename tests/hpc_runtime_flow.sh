@@ -4,9 +4,11 @@
 # tests/smoke_hpc_runtime.sh runs this in a fresh container of the image, so the uv
 # and Git caches start empty. A small `apptainer exec` emulator stands in for
 # Apptainer: the container already is the image, `--bind SRC:/workspace` becomes a
-# symlink, and `--cleanenv` keeps only PATH, HOME and the names listed in
-# RUNTIME_KEEP_ENV. Needs network access to PyPI and github.com. This is container
-# validation only; it does not exercise Slurm or a real Apptainer.
+# symlink, `--home DIR` sets HOME (an exec without it fails, as it would mount the
+# host home), `--pwd` the working directory, and `--cleanenv` keeps only PATH, HOME
+# and the names listed in RUNTIME_KEEP_ENV. Needs network access to PyPI and
+# github.com. This is container validation only; it does not exercise Slurm or a
+# real Apptainer.
 #
 # Usage: bash tests/hpc_runtime_flow.sh [REPOSITORY]
 #   EXPECT=ready (default): Git dependency installs, imports in the user runtime,
@@ -38,9 +40,13 @@ set -euo pipefail
 shift
 clean=0
 extra=()
+home=""
+pwd=""
 while [[ "$1" == --* ]]; do
     case "$1" in
         --cleanenv) clean=1; shift ;;
+        --home) home=$2; shift 2 ;;
+        --pwd) pwd=$2; shift 2 ;;
         --env) extra+=("$2"); shift 2 ;;
         --bind)
             source=${2%%:*} target=${2#*:}
@@ -51,6 +57,9 @@ while [[ "$1" == --* ]]; do
     esac
 done
 shift  # The image: this container.
+[[ -d "$home" ]] || { echo "refusing to mount the host home directory" >&2; exit 2; }
+HOME=$home
+[[ -z "$pwd" ]] || cd "$pwd"
 if (( clean )); then
     keep=("PATH=$PATH" "HOME=$HOME")
     for name in ${RUNTIME_KEEP_ENV:-}; do
@@ -122,7 +131,7 @@ EOF
 printf 'machine github.com login operator password operator-secret\n' > "$HOME/.netrc"
 
 echo "=== Cold build: PyPI and Git dependencies from empty caches ==="
-[[ ! -e "$HOME/.cache/uv" ]] || fail "uv cache is not empty"
+[[ ! -e "$HOME/.cache/uv" && ! -e "$base/cache/uv" ]] || fail "uv cache is not empty"
 build "$env_id" "$work/cold.log" || fail "cold build failed"
 grep -q "Environment cache miss" "$work/cold.log" || fail "expected a cache miss"
 grep -q "Environment ready" "$work/cold.log" || fail "expected a ready runtime"
@@ -132,7 +141,8 @@ runtime="$base/environments/$env_id/runtimes/$first_runtime"
 [[ ! -e "$runtime/.build-home" ]] || fail "per-build home was not removed"
 "$runtime/.venv/bin/python" -c 'import iniconfig, six; assert six.__version__ == "1.17.0"' ||
     fail "dependencies are not importable"
-[[ -d "$HOME/.cache/uv" ]] || fail "uv did not use its usual cache directory"
+[[ -n "$(ls -A "$base/cache/uv")" ]] || fail "uv did not use the deployment's cache"
+[[ ! -e "$HOME/.cache/uv" ]] || fail "uv used the host home's cache"
 
 echo "=== Nest runtime from a worker bundle: user environment and no-project calls ==="
 # The bundle a Controller image carries, staged as the Controller stages it: no Nest

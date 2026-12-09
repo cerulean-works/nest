@@ -51,8 +51,10 @@ install=(
 # platform always give the same bundle ID.
 rm -rf "$out/site/bin" "$out/site/.lock"
 find "$out/site" -path '*.dist-info/*' \( -name direct_url.json -o -name uv_cache.json \) -delete
+# RECORD also hashes the removed console scripts, whose shebang names the build
+# interpreter: drop those lines too, so the interpreter does not change the ID.
 find "$out/site" -path '*.dist-info/RECORD' \
-    -exec sed -i -E '/\.dist-info\/(direct_url|uv_cache)\.json,/d' {} +
+    -exec sed -i -E -e '/\.dist-info\/(direct_url|uv_cache)\.json,/d' -e '/^\.\.\/\.\.\/bin\/|^bin\//d' {} +
 
 mkdir -p "$out/scripts"
 cp scripts/worker.sbatch scripts/environment-smoke.sbatch "$out/scripts/"

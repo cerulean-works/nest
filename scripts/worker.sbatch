@@ -100,6 +100,23 @@ if [[ ! -d "$BASE" ]]; then
     exit 1
 fi
 
+# Every container runs through container_exec: a clean environment, the work directory
+# at /workspace, and none of the host home directory. HOME, the uv cache and the XDG
+# cache are this deployment's own, under its work directory. Apptainer does not let
+# --env set HOME, so --home names it; the job's host working directory is not in the
+# container, so --pwd starts it in /workspace. srun tasks get it with `declare -f`.
+mkdir -p "$BASE/home" "$BASE/cache/uv"
+container_exec() {
+    apptainer exec \
+        --cleanenv \
+        --home "$BASE/home" \
+        --pwd /workspace \
+        --env "UV_CACHE_DIR=/workspace/cache/uv" \
+        --env "XDG_CACHE_HOME=/workspace/cache" \
+        --bind "$BASE:/workspace" \
+        "$@"
+}
+
 # Worker bundle: verified before any of its code runs, so a copy that was changed,
 # or is incomplete, is never used.
 BUNDLE="${12-}"
@@ -289,23 +306,19 @@ nest_python() {
     (( $# )) && shift
 
     if [[ -n "$BUNDLE" ]]; then
-        apptainer exec \
-            --cleanenv \
+        container_exec \
             "${container[@]}" \
             --env "PYTHONPATH=/workspace/releases/$BUNDLE/site" \
             --env PYTHONNOUSERSITE=1 \
             --env PYTHONDONTWRITEBYTECODE=1 \
             --env PYTHONSAFEPATH=1 \
-            --bind "$BASE:/workspace" \
             "$IMAGE" \
             sh -c 'cd /workspace && exec "$@"' sh "$BUNDLE_PY" "$@"
     else
         local -a uv=(--frozen --no-dev)
         [[ "$sync" == no-sync ]] && uv+=(--no-sync)
-        apptainer exec \
-            --cleanenv \
+        container_exec \
             "${container[@]}" \
-            --bind "$BASE:/workspace" \
             "$IMAGE" \
             sh -c 'cd /workspace/project && exec uv run "$@"' sh "${uv[@]}" python "$@"
     fi
@@ -313,7 +326,7 @@ nest_python() {
 
 # Runs `nest.worker` once in the container, writing the result to jobs/<path>/<$1>.
 # The second argument is `sync` or `no-sync` (see nest_python); further arguments are
-# extra `apptainer exec` options.
+# extra `container_exec` options.
 run_worker() {
     local output="$1" sync="$2"
     shift 2
@@ -438,7 +451,7 @@ else
         PROBE_STATUS=0
         timeout --kill-after=10 "$PREFLIGHT_TIMEOUT" \
             srun --ntasks="$NEST_NNODES" --ntasks-per-node=1 --cpus-per-task=1 \
-            bash -c "set -euo pipefail; $(declare -f nest_python probe_node); probe_node" ||
+            bash -c "set -euo pipefail; $(declare -f container_exec nest_python probe_node); probe_node" ||
             PROBE_STATUS=$?
         # The image's identity: reuse the hash computed for the environment, if any.
         IMAGE_SHA256="${IMAGE_HASH:-$(sha256sum "$IMAGE" | cut -d' ' -f1 || true)}"
@@ -479,7 +492,7 @@ else
     srun --kill-on-bad-exit=1 \
         --ntasks-per-node="$NEST_TASKS_PER_NODE" \
         --cpus-per-task="${SLURM_CPUS_PER_TASK:-1}" \
-        bash -c "set -euo pipefail; $(declare -f gpu_error gpu_setup nest_python run_worker run_rank); run_rank" ||
+        bash -c "set -euo pipefail; $(declare -f container_exec gpu_error gpu_setup nest_python run_worker run_rank); run_rank" ||
         SRUN_STATUS=$?
     echo "Ranks finished srun_status=$SRUN_STATUS"
 

@@ -203,18 +203,20 @@ def hosted_session_refusal(origin: str, address: str, tls: bool) -> str | None:
 
 HOSTED_GRPC_ADDRESS = "grpc.nest.cerulean.works:443"
 """Public gRPC address of Cerulean-hosted Nest (H08): the Envoy gateway, reached over
-verified TLS with the system's public roots. The SDK uses it only under the hosted
-connection profile (see [`config.HostedProfile`]); it is not a default until
-[`config.HOSTED_PROFILE_DEFAULT`] is switched on after the H09 production sign-off."""
+verified TLS with the system's public roots. The SDK uses it under the hosted
+connection profile (see [`config.HostedProfile`]), which is the default when nothing
+names a Controller ([`config.HOSTED_PROFILE_DEFAULT`])."""
 
-HOSTED_PROFILE_DEFAULT = False
+HOSTED_PROFILE_DEFAULT = True
 """Whether the hosted connection profile applies when nothing names a Controller.
 
-`False` until H09 (production rollout and security sign-off) approves the public
-endpoint: until then the SDK's default stays the local Controller
-([`config.DEFAULT_CONTROLLER_ADDRESS`]) and the hosted profile applies only with
-`NEST_PROFILE=hosted`. Switching it on is the one change that activates the hosted
-default; rolling it back is switching it off."""
+`True` since v0.1.0a5 (H09, approved for the trusted Early Access pilot in #90): with
+no `NEST_PROFILE`, `NEST_CONTROLLER_ADDRESS`, `NEST_CONTROLLER_TLS` or
+`NEST_CONTROLLER_TLS_CA_FILE`, the SDK connects to [`config.HOSTED_GRPC_ADDRESS`]
+over verified TLS with the session of [`config.HOSTED_AUTH_URL`]. `NEST_PROFILE=local`
+or an explicit `NEST_CONTROLLER_ADDRESS` selects the local or a private Controller
+instead. Earlier SDKs keep the local default and need `NEST_PROFILE=hosted`. Rolling
+the switch back is setting it to `False`."""
 
 CONNECTION_PROFILES = ("hosted", "local")
 """`NEST_PROFILE` values: `hosted` (Cerulean-hosted Nest over its public gateway) or
@@ -1193,8 +1195,10 @@ class ConsoleConnectConfig:
         hosted_profile (`str`): `NEST_CONSOLE_HOSTED_PROFILE`: `off` (the default) or
             `pilot`, which also offers `NEST_PROFILE=hosted`, labelled as a pilot. Only
             for the hosted sign-in origin, and only once the operator has approved the
-            gateway pilot; the hosted profile becomes a default only with
-            [`config.HOSTED_PROFILE_DEFAULT`] (H09), which this setting never changes.
+            gateway pilot, and only to Users it approved (`nest-db pilot`). With
+            [`config.HOSTED_PROFILE_DEFAULT`] on (since v0.1.0a5) it is labelled as
+            the SDK's default, which needs no setting; this setting never changes
+            the SDK.
         install_ref (`str`): `NEST_CONSOLE_INSTALL_REF`, the Git ref of the install
             command the panel shows: `main` (the default, for a Main deployment) or a
             release tag such as `v0.1.0a5` (for a Release deployment).
@@ -4197,8 +4201,11 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
        CA file. Naming the hosted gateway's address applies the hosted profile's
        rules: TLS with public roots only, and only the hosted session.
     3. Otherwise the hosted profile when [`config.HOSTED_PROFILE_DEFAULT`] is on
-       (after H09) and `NEST_PROFILE` is not `local`, else
-       [`config.DEFAULT_CONTROLLER_ADDRESS`].
+       (since v0.1.0a5, H09) and `NEST_PROFILE` is not `local`, else
+       [`config.DEFAULT_CONTROLLER_ADDRESS`]. Under that default a `NEST_AUTH_URL`
+       other than [`config.HOSTED_AUTH_URL`] is refused, never redirected to another
+       Controller, and a CI service identity still needs `NEST_PROFILE=hosted` or
+       `NEST_AUTH_URL` naming the hosted origin: its token is never sent by default.
 
     Args:
         environ (`Mapping[str, str]`, *optional*): Environment. Defaults to `os.environ`.
@@ -4253,9 +4260,8 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
             reader.fail(f"NEST_GPU_TYPE: {exc}")
             gpu_type = None
 
-    use_hosted = profile_choice == "hosted" or (
-        HOSTED_PROFILE_DEFAULT and profile_choice is None and not endpoint_settings
-    )
+    by_default = HOSTED_PROFILE_DEFAULT and profile_choice is None and not endpoint_settings
+    use_hosted = profile_choice == "hosted" or by_default
     if use_hosted:
         if profile_choice == "hosted" and endpoint_settings:
             reader.fail(
@@ -4314,18 +4320,25 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
             try:
                 normalized = normalize_auth_url(explicit)
                 other = hosted_deployment(origin=normalized)
+                # Under the zero-env default, say how to reach the Nest the user named.
+                elsewhere = (
+                    f" Cerulean-hosted Nest is the SDK's default: to use {normalized}, name "
+                    "its Controller with NEST_CONTROLLER_ADDRESS and NEST_CONTROLLER_TLS"
+                    if by_default
+                    else ""
+                )
                 if other is not None and normalized != hosted.auth_url:
                     reader.fail(
                         f"NEST_AUTH_URL {normalized} signs in to the {other.name} deployment, "
                         "which has its own database; Cerulean-hosted Nest's profile sends only "
                         f"the session of {hosted.auth_url}. Unset NEST_AUTH_URL and run "
-                        "`nest login` again"
+                        "`nest login` again." + elsewhere
                     )
                 elif normalized != hosted.auth_url:
                     reader.fail(
                         f"The hosted Controller accepts only sessions from {hosted.auth_url}; "
                         "unset NEST_AUTH_URL, or name your own Controller with "
-                        "NEST_CONTROLLER_ADDRESS"
+                        "NEST_CONTROLLER_ADDRESS (NEST_PROFILE=local for the local one)"
                     )
             except ValueError as exc:
                 reader.fail(f"NEST_AUTH_URL {exc}; got {explicit!r}")
@@ -4350,9 +4363,19 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
             f"NEST_RPC_TIMEOUT must be at most {PUBLIC_GATEWAY_DEADLINE_MAX:g} seconds with "
             f"{address}, a Cerulean-hosted public gateway, which ends every call after "
             f"{PUBLIC_GATEWAY_DEADLINE_MAX:g} seconds even with time left (got {timeout:g})"
+            + (
+                "; Cerulean-hosted Nest is the SDK's default: set NEST_PROFILE=local "
+                "for the local Controller"
+                if by_default
+                else ""
+            )
         )
     keepalive = _keepalive(reader, hosted.keepalive if profile == "hosted" else 0.0)
-    service_token, service_principal, audience, github_oidc = _service_identity(reader, auth_url)
+    # A CI token goes only to a Nest named explicitly, never to the zero-env default.
+    service_origin = None if by_default and reader.get("NEST_AUTH_URL") is None else auth_url
+    service_token, service_principal, audience, github_oidc = _service_identity(
+        reader, service_origin
+    )
     if reader.problems:
         raise ConfigError(reader.problems)
     return ClientConfig(

@@ -207,6 +207,8 @@ def test_cache_not_ready_names_the_build_partition(partition):
     ):
         backend.prepare_environment_bytes(pyproject_toml=b"", uv_lock=b"")
     assert "cache is not ready" in str(caught.value)
+    # A checkout older than the Controller writes no ready mark: the error says so.
+    assert "update each Platform's checkout before the Controller" in str(caught.value)
     assert ("ENV_BUILD_PARTITION 'cpu'" in str(caught.value)) == (partition is not None)
 
 

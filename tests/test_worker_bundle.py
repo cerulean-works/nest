@@ -190,6 +190,14 @@ def test_the_first_submission_stages_the_bundle_and_the_job_runs_from_it(hpc, tm
     [run] = [c for c in hpc.calls("python") if c["argv"][:2] == ["-m", "nest.worker"]]
     assert run["env"]["PYTHONPATH"] == f"{staged}/site"
     assert run["env"]["PYTHONDONTWRITEBYTECODE"] == "1"
+    # The worker home isolation (#224) holds for bundle jobs: every container gets
+    # the deployment's own home and caches, never the host home directory.
+    containers = hpc.calls("apptainer")
+    assert containers
+    for call in containers:
+        assert call["home"] == str(hpc.base / "home")
+        assert call["env"]["UV_CACHE_DIR"] == "/workspace/cache/uv"
+        assert call["env"]["XDG_CACHE_HOME"] == "/workspace/cache"
     # A second call stages nothing and runs no check.
     calls = len(hpc.calls("ssh"))
     _run(backend, hpc)

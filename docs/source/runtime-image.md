@@ -312,7 +312,10 @@ Each build runs Git with no operator credentials:
 
 - `HOME` is an empty per-build directory, removed after the build, so `~/.netrc`,
   `~/.gitconfig`, `~/.git-credentials` and uv's credential store are not read.
-  uv keeps its usual cache and Python installations under the real home directory.
+  uv keeps its cache and Python installations in the deployment's own `cache/`
+  and `home/` directories under the HPC work directory, never in the host home
+  directory, which containers do not see (see
+  [Container isolation](deploy#container-isolation)).
 - Git ignores system and global configuration and never prompts
   (`GIT_TERMINAL_PROMPT=0`).
 - SSH reads no `ssh_config` and offers no keys, agent, host-based or Kerberos

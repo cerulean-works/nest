@@ -92,7 +92,6 @@ WORKER_SCRIPT = "project/scripts/worker.sbatch"
 """The worker script of a legacy Nest checkout, used when no worker bundle is set."""
 ENVIRONMENT_SCRIPT = "project/scripts/environment-smoke.sbatch"
 """The environment build script of a legacy Nest checkout."""
-"""The deployed worker batch script, relative to `worker_workdir`."""
 
 _SUBMIT_MARKER = "nest-sbatch-started"
 """Printed before `sbatch` so an SSH failure can show whether submission began."""
@@ -114,6 +113,10 @@ instead, so `NEST_LIMIT_MEMORY_PER_NODE` bounds what Slurm is asked for even if 
 deployed script was edited."""
 ENVIRONMENT_BUILD_TIME = _ENVIRONMENT_BUILD_TIME
 """Time limit of the environment build (`scripts/environment-smoke.sbatch`)."""
+
+RUNTIME_READY_MARK = "nest-runtime-home: workdir"
+"""The line `scripts/environment-smoke.sbatch` writes to a runtime's `.ready`: the
+runtime was built with the deployment's own home directory, not the host home."""
 
 PENDING_QUEUED = "queued"
 """Pending reason category: normal queue congestion that clears on its own."""
@@ -2645,9 +2648,11 @@ class SlurmBackend:
                 `worker_workdir/environments`, named with its 64-character hash.
 
         Returns:
-            `bool`: Whether `.ready` exists and `.venv/bin/python` is a file or symlink
-                under the environment's current runtime directory. A symlink can
-                resolve only inside the container.
+            `bool`: Whether `.ready` holds `RUNTIME_READY_MARK` and
+                `.venv/bin/python` is a file or symlink under the environment's
+                current runtime directory. A symlink can resolve only inside the
+                container. A runtime built before the mark is rebuilt, or checked
+                and marked, by `scripts/environment-smoke.sbatch`.
 
         Raises:
             `ValueError`: If `worker_workdir` is missing or the directory or ID is invalid.
@@ -2673,7 +2678,7 @@ class SlurmBackend:
         python = f"{runtime_dir}/.venv/bin/python"
 
         command = (
-            f"if test -f {shlex.quote(ready)} && "
+            f"if grep -qxF {shlex.quote(RUNTIME_READY_MARK)} {shlex.quote(ready)} && "
             f"( test -L {shlex.quote(python)} || "
             f"test -f {shlex.quote(python)} ); then "
             "printf ready; "
@@ -2797,6 +2802,11 @@ class SlurmBackend:
                     "must have the same CPU architecture, work directory and image as the "
                     "login and worker nodes"
                 )
+            message += (
+                "; a Platform's Nest checkout older than this Controller also causes this "
+                f"(its build script must write {RUNTIME_READY_MARK!r} to .ready): update "
+                "each Platform's checkout before the Controller"
+            )
             raise InfrastructureError(message, job_id=job_id)
 
         return env_dir

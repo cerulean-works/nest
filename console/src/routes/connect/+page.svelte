@@ -207,12 +207,17 @@
 					</li>
 					<li class="grid gap-2">
 						<h3 class="text-[13px] font-medium">
-							2. {profile
-								? 'Connect and sign in (each new terminal)'
-								: 'Sign in (each new terminal)'}
+							2. {profile?.status === 'default'
+								? 'Sign in'
+								: profile
+									? 'Connect and sign in (each new terminal)'
+									: 'Sign in (each new terminal)'}
 						</h3>
 						<p class="text-[13px] text-muted-foreground">
-							{#if !profile}
+							{#if profile?.status === 'default'}
+								Nest connects to Cerulean-hosted Nest by default, so no setting is needed. Sign-in
+								opens a browser approval page; no password is typed in the terminal.
+							{:else if !profile}
 								This names the Nest you sign in to. Sign-in opens a browser approval page; no
 								password is typed in the terminal.
 							{:else if profile.transport === 'private-network'}
