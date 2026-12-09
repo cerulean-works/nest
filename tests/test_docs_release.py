@@ -527,6 +527,29 @@ class ReleaseSourceTests(unittest.TestCase):
         self.assertIn("cannot bring back the previous commit", rollback)
         self.assertIn("stopping is the only rollback", rollback)
 
+    def test_stop_only_rollback_is_accepted_and_recorded_before_the_first_deploy(self):
+        # Maintainer decision on #209's review: the first Release Deploy may go
+        # ahead with a stop-only code rollback once the operator accepts and records
+        # it (G7); a verified exact-commit rollback is a follow-up, not a gate.
+        checklist = self.flat["releasing.md"]
+        self.assertIn("No verified exact-commit rollback exists", checklist)
+        self.assertIn("explicitly accepts and records that risk", checklist)
+        self.assertIn("recommended follow-up, not a gate", checklist)
+        self.assertIn("recorded acceptance that the code rollback is stop-only", checklist)
+        self.assertNotIn("Until that is recorded, there is no verified way", checklist)
+        rollback = " ".join(
+            section(self.pages["multi-environment.md"], "## Roll back one environment").split()
+        )
+        self.assertIn("recommended follow-up, not a gate", rollback)
+        notes = self.flat["v0.1.0a5.md"]
+        g7 = notes[notes.index("| G7 |") :]
+        g7 = g7[: g7.index("**pending**")]
+        self.assertIn("accepts and records that the code rollback is stop-only", g7)
+        self.assertIn("restoring the pre-upgrade backup before any older code runs", g7)
+        self.assertIn("not part of this gate", g7)
+        upgrade = " ".join(section(self.pages["v0.1.0a5.md"], "## Operator upgrade path").split())
+        self.assertIn("acceptance of the stop-only code rollback (gate G7)", upgrade)
+
     def test_the_upgrade_path_records_the_walltime_policy(self):
         upgrade = " ".join(section(self.pages["v0.1.0a5.md"], "## Operator upgrade path").split())
         self.assertIn("Choose and record the walltime policy before Deploy", upgrade)
