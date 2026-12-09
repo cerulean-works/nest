@@ -97,6 +97,22 @@ if [[ ! -d "$BASE" ]]; then
     exit 1
 fi
 
+# Containers never see the host home directory, which Apptainer mounts by default.
+# HOME, the uv cache and other XDG caches live under this deployment's work
+# directory, so deployments that run as one account share none of them. `--home`
+# rather than `--no-home`: Apptainer does not let `--env` override HOME, and
+# `--no-home` alone leaves HOME pointing at a directory that is not mounted.
+# A function, so the srun tasks of a distributed call can set the same options.
+container_isolation() {
+    ISOLATION_ARGS=(
+        --home "$BASE/home:/workspace/home"
+        --env "UV_CACHE_DIR=/workspace/cache/uv"
+        --env "XDG_CACHE_HOME=/workspace/cache"
+    )
+}
+mkdir -p "$BASE/home" "$BASE/cache/uv"
+container_isolation
+
 # Resolve user Python environment
 IMAGE="$BASE/images/uv-python314.sif"
 
@@ -248,9 +264,11 @@ run_worker() {
     while (( $# )) && [[ "$1" != -- ]]; do container+=("$1"); shift; done
     (( $# )) && shift
     uv=("$@")
+    container_isolation
 
     apptainer exec \
         --cleanenv \
+        "${ISOLATION_ARGS[@]}" \
         "${GPU_ARGS[@]}" \
         "${container[@]}" \
         --env "NEST_GPU_REQUESTED=$GPU_REQUEST" \
@@ -311,7 +329,8 @@ skip_preflight() {
 # Run by srun once per node: records what the ranks' container sees of the node's
 # high-speed network (see nest.interconnect). Reads only; opens no device.
 probe_node() {
-    apptainer exec --cleanenv --env "CUDA_VISIBLE_DEVICES=" --bind "$BASE:/workspace" "$IMAGE" \
+    container_isolation
+    apptainer exec --cleanenv "${ISOLATION_ARGS[@]}" --env "CUDA_VISIBLE_DEVICES=" --bind "$BASE:/workspace" "$IMAGE" \
         sh -c 'cd /workspace/project && uv run --frozen --no-dev --no-sync python -m nest.interconnect probe "$1"' \
         sh "/workspace/jobs/$JOB_PATH/interconnect/node-${SLURM_NODEID:?}.json"
 }
@@ -319,7 +338,7 @@ probe_node() {
 # Protocol 4: verify and extract the caller's source archive, once per job, before the
 # call or any rank starts; the worker puts it on sys.path. Jobs without source skip it.
 if [[ -f "$BASE/jobs/$JOB_PATH/source.json" ]]; then
-    apptainer exec --cleanenv --env "CUDA_VISIBLE_DEVICES=" --env "NEST_LOG_LEVEL=$LOG_LEVEL" \
+    apptainer exec --cleanenv "${ISOLATION_ARGS[@]}" --env "CUDA_VISIBLE_DEVICES=" --env "NEST_LOG_LEVEL=$LOG_LEVEL" \
         --bind "$BASE:/workspace" "$IMAGE" \
         sh -c 'cd /workspace/project && uv run --frozen --no-dev python -m nest.worker --extract-source "/workspace/jobs/$1"' \
         sh "$JOB_PATH"
@@ -350,7 +369,7 @@ else
 
     # Sync the project environment once, here, so the ranks never write it at once.
     GPU_ARGS=(--env "CUDA_VISIBLE_DEVICES=")
-    apptainer exec --cleanenv "${GPU_ARGS[@]}" --bind "$BASE:/workspace" "$IMAGE" \
+    apptainer exec --cleanenv "${ISOLATION_ARGS[@]}" "${GPU_ARGS[@]}" --bind "$BASE:/workspace" "$IMAGE" \
         sh -c 'cd /workspace/project && uv run --frozen --no-dev python -c ""'
 
     export BASE IMAGE JOB_PATH USER_PYTHON_CONTAINER GPU_REQUEST REQUEST_ID LOG_LEVEL \
@@ -378,11 +397,11 @@ else
         PROBE_STATUS=0
         timeout --kill-after=10 "$PREFLIGHT_TIMEOUT" \
             srun --ntasks="$NEST_NNODES" --ntasks-per-node=1 --cpus-per-task=1 \
-            bash -c "set -euo pipefail; $(declare -f probe_node); probe_node" ||
+            bash -c "set -euo pipefail; $(declare -f container_isolation probe_node); probe_node" ||
             PROBE_STATUS=$?
         # The image's identity: reuse the hash computed for the environment, if any.
         IMAGE_SHA256="${IMAGE_HASH:-$(sha256sum "$IMAGE" | cut -d' ' -f1 || true)}"
-        apptainer exec --cleanenv --env "CUDA_VISIBLE_DEVICES=" --env "NEST_LOG_LEVEL=$LOG_LEVEL" \
+        apptainer exec --cleanenv "${ISOLATION_ARGS[@]}" --env "CUDA_VISIBLE_DEVICES=" --env "NEST_LOG_LEVEL=$LOG_LEVEL" \
             --env "NEST_PREFLIGHT_PLATFORM=$PLATFORM_ID" \
             --env "NEST_PREFLIGHT_SLURM_JOB=${SLURM_JOB_ID:-}" \
             --env "NEST_PREFLIGHT_IMAGE=$IMAGE" \
@@ -420,7 +439,7 @@ else
     srun --kill-on-bad-exit=1 \
         --ntasks-per-node="$NEST_TASKS_PER_NODE" \
         --cpus-per-task="${SLURM_CPUS_PER_TASK:-1}" \
-        bash -c "set -euo pipefail; $(declare -f gpu_error gpu_setup run_worker run_rank); run_rank" ||
+        bash -c "set -euo pipefail; $(declare -f container_isolation gpu_error gpu_setup run_worker run_rank); run_rank" ||
         SRUN_STATUS=$?
     echo "Ranks finished srun_status=$SRUN_STATUS"
 
@@ -428,7 +447,7 @@ else
     # completes the job as an application error. With a lost rank and no raised one,
     # the merge fails and so does the job.
     GPU_ARGS=(--env "CUDA_VISIBLE_DEVICES=")
-    apptainer exec --cleanenv "${GPU_ARGS[@]}" --env "NEST_LOG_LEVEL=$LOG_LEVEL" \
+    apptainer exec --cleanenv "${ISOLATION_ARGS[@]}" "${GPU_ARGS[@]}" --env "NEST_LOG_LEVEL=$LOG_LEVEL" \
         --bind "$BASE:/workspace" "$IMAGE" \
         sh -c 'cd /workspace/project && uv run --frozen --no-dev --no-sync python -m nest.worker --merge-ranks "/workspace/jobs/$1" "$2"' \
         sh "$JOB_PATH" "$NEST_WORLD_SIZE"

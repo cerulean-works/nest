@@ -35,6 +35,18 @@ fi
 IMAGE="$BASE/images/uv-python314.sif"
 ENV_DIR="$BASE/environments/$ENV_ID"
 
+# Containers never see the host home directory, which Apptainer mounts by default.
+# HOME, the uv cache and Python installations, and other XDG caches live under this
+# deployment's work directory, so deployments that run as one account share none of
+# them. `--home` rather than `--no-home`: Apptainer does not let `--env` override
+# HOME, and `--no-home` alone leaves HOME pointing at a directory that is not mounted.
+ISOLATION_ARGS=(
+    --home "$BASE/home:/workspace/home"
+    --env "UV_CACHE_DIR=/workspace/cache/uv"
+    --env "XDG_CACHE_HOME=/workspace/cache"
+)
+mkdir -p "$BASE/home" "$BASE/cache/uv"
+
 # Masks credentials that uv, Git or SSH may echo back from a URL, such as
 # https://user:token@host/... or a GitHub token, before they reach the job log.
 redact() {
@@ -74,7 +86,8 @@ else
     rm -f "$READY"
     rm -rf "$RUNTIME_DIR/.venv"
 
-    if uses_git && ! apptainer exec --cleanenv "$IMAGE" git --version >/dev/null 2>&1; then
+    if uses_git && ! apptainer exec --cleanenv "${ISOLATION_ARGS[@]}" --bind "$BASE:/workspace" "$IMAGE" \
+        git --version >/dev/null 2>&1; then
         echo "error: uv.lock pins Git dependencies, but $IMAGE has no git executable." >&2
         echo "hint: rebuild the image from the Dockerfile's hpc-runtime target; see the" >&2
         echo "hint: Nest documentation, 'Build and roll out the HPC runtime image'." >&2
@@ -86,8 +99,8 @@ else
     # (no ~/.netrc, ~/.gitconfig, ~/.git-credentials or uv credential store), Git
     # ignores user and system configuration and never prompts, and SSH reads no
     # ssh_config, offers no keys, agent or Kerberos ticket, and keeps strict
-    # host-key checking. TLS verification stays on. uv keeps its usual cache and
-    # Python installations under the real home directory.
+    # host-key checking. TLS verification stays on. uv keeps its cache and Python
+    # installations in the deployment's own directories, set before HOME changes.
     BUILD_HOME="$RUNTIME_DIR/.build-home"
     rm -rf "$BUILD_HOME"
     mkdir -m 700 "$BUILD_HOME"
@@ -95,6 +108,7 @@ else
     status=0
     apptainer exec \
         --cleanenv \
+        "${ISOLATION_ARGS[@]}" \
         --bind "$BASE:/workspace" \
         "$IMAGE" \
         sh -c '
@@ -145,6 +159,7 @@ flock -u 9
 # Verify environment
 apptainer exec \
     --cleanenv \
+    "${ISOLATION_ARGS[@]}" \
     --bind "$BASE:/workspace" \
     "$IMAGE" \
     sh -c '

@@ -352,8 +352,11 @@ admits up to its own limits, so the cluster sees the sum. Two deployments with
 `NEST_LIMIT_ACTIVE_PER_PLATFORM=4` can hold 8 jobs. The policy:
 
 1. **Separate workdirs, always.** Each deployment deploys its own runtime version
-   into `<workdir>/project`. It also keeps its own `environments/` cache and
-   `jobs/` inputs, outputs and worker state. Use distinct paths such as
+   into `<workdir>/project`. It also keeps its own `environments/` cache,
+   `jobs/` inputs, outputs and worker state, and the containers' `home/` and uv
+   cache (`cache/uv`); no Nest container mounts the account's home directory, so
+   two deployments that run as one account share neither. Never put one
+   deployment's workdir inside another's tree. Use distinct paths such as
    `<cluster path>/nest-main` and `<cluster path>/nest-release` on every Platform.
    `preflight` fails when another deployment on the host uses the same workdir or a
    nested one, **whatever login hosts each names**. One Slurm cluster often has
@@ -495,7 +498,7 @@ cluster).
 | PostgreSQL | `postgres-data` volume, `postgres` on the project's `tailnet` only | password (`NEST_DATABASE_PASSWORD`); with verified TLS, its own CA and server name (`nest-postgres-main` / `nest-postgres-release`, [database TLS](database-tls)) | `preflight` `database_host` (no other container on the edge answers to `postgres`), `database_tls` |
 | Tailnet node | `tailscale-state` volume | `NEST_TAILSCALE_HOSTNAME`; its own enrollment key | `preflight` `tailnet_hostname` |
 | Web origin, OAuth callback, cookies | Dokploy Domain per application; host-only `__Host-` cookies | `NEST_GOOGLE_REDIRECT_URL`, `NEST_PUBLIC_URL`, Google client secret where practical | manual |
-| HPC workdir (runtime, environments, jobs) | settings | `NEST_SLURM_WORKDIR` or each `NEST_PLATFORM_<ID>_WORKDIR` | `preflight` `hpc_workdir` |
+| HPC workdir (runtime, environments, jobs, container home and uv cache) | settings | `NEST_SLURM_WORKDIR` or each `NEST_PLATFORM_<ID>_WORKDIR` | `preflight` `hpc_workdir` |
 | HPC capacity | **not isolated by separate databases** | an operator-approved split, see [HPC capacity](#hpc-capacity) | `preflight` `hpc_account` (warning) |
 
 Why the edge alias matters: if every gateway joined `dokploy-network` as

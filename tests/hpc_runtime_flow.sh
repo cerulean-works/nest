@@ -4,8 +4,9 @@
 # tests/smoke_hpc_runtime.sh runs this in a fresh container of the image, so the uv
 # and Git caches start empty. A small `apptainer exec` emulator stands in for
 # Apptainer: the container already is the image, `--bind SRC:/workspace` becomes a
-# symlink, and `--cleanenv` keeps only PATH, HOME and the names listed in
-# RUNTIME_KEEP_ENV. Needs network access to PyPI and github.com. This is container
+# symlink, `--home SRC:DEST` sets HOME to DEST in place of the host home (and is
+# required, as a real container would otherwise see the host home), and `--cleanenv`
+# keeps only PATH, HOME and the names listed in RUNTIME_KEEP_ENV. Needs network access to PyPI and github.com. This is container
 # validation only; it does not exercise Slurm or a real Apptainer.
 #
 # Usage: bash tests/hpc_runtime_flow.sh [REPOSITORY]
@@ -38,10 +39,16 @@ set -euo pipefail
 shift
 clean=0
 extra=()
+home=
 while [[ "$1" == --* ]]; do
     case "$1" in
         --cleanenv) clean=1; shift ;;
-        --env) extra+=("$2"); shift 2 ;;
+        --env)
+            [[ "$2" != HOME=* ]] || { echo "--env cannot override HOME" >&2; exit 2; }
+            extra+=("$2"); shift 2 ;;
+        --home)
+            [[ -d "${2%%:*}" ]] || { echo "home source ${2%%:*} does not exist" >&2; exit 2; }
+            home=${2#*:}; shift 2 ;;
         --bind)
             source=${2%%:*} target=${2#*:}
             [[ -e "$target" ]] || ln -s "$source" "$target"
@@ -51,6 +58,8 @@ while [[ "$1" == --* ]]; do
     esac
 done
 shift  # The image: this container.
+[[ -n "$home" ]] || { echo "refusing a container that mounts the host home" >&2; exit 2; }
+HOME=$home
 if (( clean )); then
     keep=("PATH=$PATH" "HOME=$HOME")
     for name in ${RUNTIME_KEEP_ENV:-}; do
@@ -132,7 +141,9 @@ runtime="$base/environments/$env_id/runtimes/$first_runtime"
 [[ ! -e "$runtime/.build-home" ]] || fail "per-build home was not removed"
 "$runtime/.venv/bin/python" -c 'import iniconfig, six; assert six.__version__ == "1.17.0"' ||
     fail "dependencies are not importable"
-[[ -d "$HOME/.cache/uv" ]] || fail "uv did not use its usual cache directory"
+[[ -d "$base/cache/uv" ]] || fail "uv did not use the deployment's cache directory"
+[[ -d "$base/home" ]] || fail "the deployment's home directory was not created"
+[[ ! -e "$HOME/.cache" && ! -e "$HOME/.local" ]] || fail "a container wrote to the host home"
 
 echo "=== Nest runtime: user environment and no-project calls ==="
 cp -r "$repo/pyproject.toml" "$repo/uv.lock" "$repo/README.md" "$repo/LICENSE" "$repo/src" \

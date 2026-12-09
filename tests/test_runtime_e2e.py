@@ -379,9 +379,11 @@ def test_environment_build_isolates_git_from_operator_credentials(slurm_controll
     # An empty per-build home hides ~/.netrc, ~/.gitconfig and stored credentials.
     assert env["HOME"] == str(runtime / ".build-home")
     assert not (runtime / ".build-home").exists()
-    # uv keeps its usual cache and Python installations under the real home.
-    assert env["UV_CACHE_DIR"].endswith("/.cache/uv")
-    assert not env["UV_CACHE_DIR"].startswith(str(runtime))
+    # uv keeps its cache and Python installations in the deployment's directories,
+    # outside the per-build home and never under the host home.
+    assert env["UV_CACHE_DIR"] == str(hpc.base / "cache" / "uv")
+    assert env["UV_PYTHON_INSTALL_DIR"] == str(hpc.base / "home" / ".local/share/uv/python")
+    assert env["XDG_CACHE_HOME"] == str(hpc.base / "cache")
     assert env["GIT_CONFIG_GLOBAL"] == "/dev/null"
     assert env["GIT_CONFIG_NOSYSTEM"] == "1"
     assert env["GIT_TERMINAL_PROMPT"] == "0"

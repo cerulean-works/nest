@@ -76,7 +76,10 @@ nest/
 │   └── src/
 │       └── nest/
 ├── environments/
-└── jobs/
+├── jobs/
+├── home/
+└── cache/
+    └── uv/
 ```
 
 Directory purposes:
@@ -85,6 +88,12 @@ Directory purposes:
 - `project/`: The deployed Nest runtime and Slurm scripts.
 - `environments/`: Cached Python environments for user projects.
 - `jobs/`: Execution inputs, outputs, and temporary files.
+- `home/`: `HOME` inside every Nest container. uv keeps any Python it downloads
+  under `home/.local/share/uv/python`.
+- `cache/`: `XDG_CACHE_HOME` inside every Nest container; `cache/uv` is the uv
+  cache (`UV_CACHE_DIR`).
+
+The batch scripts create `home/` and `cache/uv/` before they start a container.
 
 The Nest runtime, Slurm scripts, and Apptainer image must be deployed by the host before starting remote executions.
 
@@ -94,6 +103,41 @@ The Nest runtime, Slurm scripts, and Apptainer image must be deployed by the hos
 [Build and roll out the HPC runtime image](runtime-image).
 
 The Controller passes the configured working directory to Slurm jobs. Inside Apptainer, this directory is mounted at `/workspace`.
+
+### Containers do not see the host home directory
+
+Apptainer mounts the submitting account's home directory into a container by
+default. Nest's batch scripts (`worker.sbatch`, `environment-smoke.sbatch` and
+`apptainer-smoke.sbatch`) replace it in every `apptainer exec`: they pass
+`--home <workdir>/home:/workspace/home`, `UV_CACHE_DIR=/workspace/cache/uv` and
+`XDG_CACHE_HOME=/workspace/cache`. Code in a worker can therefore no longer read or
+write the account's home directory, and deployments that run as the same account
+no longer share one uv cache. Everything else is unchanged: `--cleanenv`, GPU
+passthrough, the `/workspace` bind and the frozen `uv run`.
+
+`--home` is used rather than `--no-home`, because Apptainer does not let `--env`
+set `HOME`, and `--no-home` alone leaves `HOME` pointing at a directory that is
+not mounted. `--contain` and `--containall` are not used; `/tmp`, IPC and GPU
+access are as before.
+
+What this means for operators:
+
+- **Give each deployment its own `NEST_SLURM_WORKDIR`,** never one inside another
+  deployment's tree. The work directory now holds the deployment's home and caches
+  as well as its runtime, environments and jobs.
+- **The first job after the rollout runs with a cold cache.** Each deployment
+  starts an empty uv cache under its work directory, so the first worker and
+  environment build download and unpack their packages again and are slower.
+  Later jobs use the new cache. The old cache under the account's home is no
+  longer used; remove it only when no other tool needs it.
+- A user environment whose interpreter uv downloaded into the old home directory
+  (a project pinning a Python that the image does not provide) no longer finds it.
+  Remove that environment's `environments/<id>/runtimes/<runtime>` directory, when
+  no job uses it, so the next call rebuilds it. Environments that use the image's
+  Python, the usual case, are unaffected.
+- Site-wide Apptainer settings (`apptainer.conf`) are not changed. If a site's
+  configuration refuses `--home`, containers fail to start with Apptainer's error
+  and the site administrator decides whether to allow it.
 
 Changing `NEST_SLURM_WORKDIR` does not automatically migrate existing files or deploy the runtime to the new location.
 
