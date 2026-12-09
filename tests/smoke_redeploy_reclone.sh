@@ -27,8 +27,11 @@ cd "$(dirname "$0")/.."
 source_dir=$PWD
 work=$(mktemp -d)
 checkout=$work/checkout
-project=nest-reclone-smoke
-edge_network=nest-reclone-smoke-edge
+# Unique per run, so concurrent local runs never share a project or network. The
+# fixed subnets below make an overlapping run fail at network creation instead.
+run_id=$(basename "$work" | tr -cd 'a-z0-9' | tail -c 8)$$
+project=nest-reclone-smoke-$run_id
+edge_network=nest-reclone-smoke-edge-$run_id
 services=(grpc-gateway grpc-certificate-publisher grpc-certificates)
 
 dc() {
@@ -82,6 +85,9 @@ services:
     entrypoint: ["/bin/sh", "-c", "exec sleep 86400"]
 EOF
 
+if docker compose -p "$project" ps --all --quiet 2>/dev/null | grep -q .; then
+    fail "Compose project $project already exists"
+fi
 docker network create --subnet 10.231.9.0/24 "$edge_network" >/dev/null
 clone
 dc up -d --build --quiet-pull --no-deps "${services[@]}"
