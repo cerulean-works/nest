@@ -58,6 +58,7 @@ Controller :50051 (NEST_PUBLIC_PILOT=true; publishes no port)
 
 | File | Purpose |
 | --- | --- |
+| `deploy/public-grpc/Dockerfile` | Bakes the three scripts and the Envoy template into `/opt/nest-grpc` of the image each service runs, so nothing is read from the checkout at run time (a redeploy replaces the checkout under running containers) |
 | `deploy/public-grpc/envoy.yaml.template` | The gateway's Envoy configuration, with placeholders only for deployment values |
 | `deploy/public-grpc/gateway-entrypoint.sh` | Validates those values (refusing a wide or default-route edge address, an edge proxy name that does not resolve to exactly one address, and malformed names), renders the configuration and the edge RBAC filter (`edge/edge-rbac.yaml`), runs Envoy and, when following the edge proxy by name, re-resolves it while Envoy runs. `--render DIR` only renders, for review and `envoy --mode validate`; `--health` is the container's health check |
 | `deploy/public-grpc/renew-certificate.sh` | Obtains and renews the certificate with lego (DNS-01 through Cloudflare) and hands a newly issued pair to the publisher's inbox; never writes the live pair |
@@ -68,10 +69,11 @@ Controller :50051 (NEST_PUBLIC_PILOT=true; publishes no port)
 | `deploy/environments/main.env.example`, `release.env.example` | The settings that keep two deployments on one host apart ([Run Main and Release side by side](multi-environment)) |
 | `deploy/public-grpc/staging.env.example` | Every staging setting, with placeholders, for the Dokploy Environment panel |
 | `scripts/nest-deploy-doctor.py` | `preflight`: before a deploy, checks the origin subnet against Docker networks and host routes and checks the gateway settings against the running Traefik and Tailnet bridge (see [Preflight and recover a Dokploy deployment](deployment-recovery)). `gateway-runtime`: after a deploy, checks what the running gateway resolves and which address the Controller actually sees (see [The upstream name and the private path](#the-upstream-name-and-the-private-path)) |
-| `compose.dokploy.yaml` profiles `public-grpc` and `public-grpc-acme` | The `grpc-gateway` (Envoy `v1.36.2`), `grpc-certificate-publisher` (the same Envoy image) and `grpc-certificates` (lego) services, the internal `grpc-origin` network, and the external edge network |
+| `compose.dokploy.yaml` profiles `public-grpc` and `public-grpc-acme` | The `grpc-gateway` (Envoy `v1.36.2`), `grpc-certificate-publisher` (the same Envoy image) and `grpc-certificates` (lego) services, each built from `deploy/public-grpc/Dockerfile` on that base image (`NEST_ENVOY_IMAGE`, `NEST_LEGO_IMAGE`) under a name of the Compose project's own, the internal `grpc-origin` network, and the external edge network |
 | `scripts/verify-public-grpc.py` | The live validation checks below |
 | `tests/check_traefik_passthrough.sh` | Runs a Traefik image with the rendered route and checks that it delivers a PROXY v2 header on SNI passthrough |
 | `tests/smoke_two_environments.sh` | Two deployments on one edge network with one real Traefik: reproduces the shared-alias collision, then checks per-deployment routing, certificates, attribution, and redeploy and rollback of one without disturbing the other |
+| `tests/smoke_redeploy_reclone.sh` | Runs the gateway, publisher and ACME services from a disposable checkout, replaces it as a re-clone does, and checks that the running containers keep their scripts (byte for byte), have no bind mount, and that `publish-certificate.sh --status` works, and again after a redeploy of the same revision |
 | `tests/smoke_public_grpc_networks.sh` | Rebuilds the Dokploy staging topology (Controller and gateway on both the edge network and grpc-origin) and runs real gRPC through Envoy and the origin guard with the old and the current configuration |
 
 ## Deploy to staging

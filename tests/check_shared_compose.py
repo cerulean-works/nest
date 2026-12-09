@@ -138,6 +138,31 @@ SIDECAR_ONLY = {"NEST_TAILSCALE_AUTHKEY", "NEST_TAILSCALE_SERVE_CONFIG"}
 COMMAND = shlex.split(os.environ.get("NEST_COMPOSE_COMMAND", "docker compose"))
 
 
+# Every profile of compose.dokploy.yaml, for checks that must see every service.
+DOKPLOY_PROFILES = ("local-db", "migrate", "public-grpc", "public-grpc-acme")
+
+
+def checkout_mounts(rendered):
+    """What in a rendered Compose project reads a host path at run time (#246).
+
+    A redeploy re-clones the code checkout, which replaces every directory in it. A
+    container the redeploy does not recreate keeps a bind mount of the old, deleted
+    directory and sees it empty. Outside Swarm, Compose also bind-mounts a config or
+    secret that names a `file`. Returns one description per such mount."""
+    problems = []
+    for name, service in sorted(rendered.get("services", {}).items()):
+        for volume in service.get("volumes") or []:
+            if volume.get("type") == "bind":
+                problems.append(
+                    f"service {name} bind-mounts {volume.get('source')} at {volume.get('target')}"
+                )
+    for kind in ("configs", "secrets"):
+        for name, definition in sorted((rendered.get(kind) or {}).items()):
+            if definition.get("file"):
+                problems.append(f"{kind[:-1]} {name} is read from the file {definition['file']}")
+    return problems
+
+
 def render(filename, directory=ROOT, *, overrides=(), profiles=(), **settings):
     env = os.environ.copy()
     env.update(
@@ -381,9 +406,11 @@ def check_dokploy(dokploy):
     assert {"--shields-up=false", "--ssh=false"} <= set(
         sidecar["environment"]["TS_EXTRA_ARGS"].split()
     )
-    [state, serve] = sidecar["volumes"]
+    [state] = sidecar["volumes"]
     assert (state["type"], state["source"]) == ("volume", "tailscale-state")
-    assert serve["source"] == str(ROOT / "docker/tailscale-serve") and serve["read_only"]
+    # #246: the reviewed Serve default is written by the entrypoint, not mounted.
+    assert "TS_SERVE_CONFIG" not in sidecar["environment"]
+    check_no_checkout_mounts()
     assert controller["read_only"]
     assert {t.split(":")[0] for t in controller["tmpfs"]} == {"/tmp", "/home/nest/.ssh"}
     # Google sign-in works without a port: the listener binds all interfaces only
@@ -451,6 +478,32 @@ def check_service_execution():
             assert enabled["environment"][key] == value, (name, key)
 
 
+def check_no_checkout_mounts():
+    """#246: no service of the redeployed file, in any profile, reads the checkout."""
+    rendered = render(
+        "compose.dokploy.yaml",
+        profiles=DOKPLOY_PROFILES,
+        NEST_TAILSCALE_AUTHKEY="",
+        NEST_GRPC_CLOUDFLARE_DNS_API_TOKEN="",
+        NEST_DATABASE_PASSWORD="p",
+    )
+    assert set(rendered["services"]) == {
+        "controller",
+        "migrate",
+        "postgres",
+        "tailscale",
+        "grpc-gateway",
+        "grpc-certificate-publisher",
+        "grpc-certificates",
+    }
+    problems = checkout_mounts(rendered)
+    assert not problems, (
+        "compose.dokploy.yaml must not mount files from the code checkout, which a "
+        "redeploy replaces under running containers; bake them into an image instead: "
+        + "; ".join(problems)
+    )
+
+
 def check_public_gateway():
     """The public-grpc profiles (H08): the gateway publishes nothing, reaches the
     Controller only on an internal network, and only the ACME client gets the
@@ -477,15 +530,21 @@ def check_public_gateway():
     assert publisher["network_mode"] == "none" and not publisher.get("networks")
     assert not publisher.get("secrets")
     assert publisher["cap_drop"] == ["ALL"] and publisher["cap_add"] == ["CHOWN"]
-    assert publisher["read_only"] and publisher["image"] == services["grpc-gateway"]["image"]
+    # #246: the scripts come from an image built for this project, never a bind of
+    # the checkout; the publisher is the gateway's build (same base, same files).
+    assert publisher["read_only"] and publisher["build"] == services["grpc-gateway"]["build"]
+    for name in ("grpc-gateway", "grpc-certificate-publisher", "grpc-certificates"):
+        service = services[name]
+        assert "image" not in service, f"{name}: a fixed tag would be shared by every project"
+        assert service["pull_policy"] == "build", name
+        assert service["build"]["context"] == str(ROOT / "deploy/public-grpc"), name
+    assert services["grpc-gateway"]["build"]["args"] == {"BASE_IMAGE": "envoyproxy/envoy:v1.36.2"}
+    assert services["grpc-certificates"]["build"]["args"] == {"BASE_IMAGE": "goacme/lego:v4.25.2"}
     assert publisher["entrypoint"] == ["/bin/sh", "/opt/nest-grpc/publish-certificate.sh"]
     assert publisher["command"] == ["--watch"]
     assert publisher["environment"]["NEST_GRPC_GATEWAY_GID"] == "101"
     assert publisher["environment"]["NEST_GRPC_CERT_TRUST"] == "chain"
-    assert [v["source"] for v in publisher["volumes"]] == [
-        str(ROOT / "deploy/public-grpc"),
-        "grpc-certificates",
-    ]
+    assert [v["source"] for v in publisher["volumes"]] == ["grpc-certificates"]
     assert "grpc-acme-state" not in [v["source"] for v in publisher["volumes"]]
     gateway, acme, controller = (
         services["grpc-gateway"],
@@ -508,9 +567,9 @@ def check_public_gateway():
     assert public["secrets"]["cloudflare_dns_api_token"]["environment"] == (
         "NEST_GRPC_CLOUDFLARE_DNS_API_TOKEN"
     )
-    config, certificates = gateway["volumes"]
-    assert config["source"] == str(ROOT / "deploy/public-grpc") and config["read_only"]
+    [certificates] = gateway["volumes"]
     assert certificates["source"] == "grpc-certificates" and certificates["read_only"]
+    assert [v["source"] for v in acme["volumes"]] == ["grpc-certificates", "grpc-acme-state"]
     assert gateway["environment"]["NEST_GRPC_EDGE_PROXY"] == "10.0.1.7/32"
     # Unpinned, the gateway follows Dokploy's Traefik by name (2026-12-06 outage), and
     # its health check reports whether Envoy enforces the edge proxy's current peer.
