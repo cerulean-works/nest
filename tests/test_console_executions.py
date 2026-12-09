@@ -572,6 +572,9 @@ class ExecutionsBrowserTests(_ConsoleExecutionsBase):
         page.on("request", lambda r: self.requests.append(r.url.removeprefix(self.base)))
         return page
 
+    def posted_cancels(self) -> list[str]:
+        return [r for r in self.requests if r.endswith("/cancel")]
+
     def browser_dialog(self, dialog) -> None:
         self.problems.append(f"dialog: {dialog.message}")
         dialog.dismiss()
@@ -751,6 +754,44 @@ class ExecutionsBrowserTests(_ConsoleExecutionsBase):
         self.assertIn("Succeeded", summary.inner_text())
         self.assertEqual(self.page.get_by_role("button", name="Cancel run").count(), 0)
         self.assertIn("the second run", self.page.get_by_label("Execution log").inner_text())
+        self.assertEqual(self.problems, [])
+
+    def test_a_late_answer_for_the_last_run_never_shows_in_the_next(self):
+        second = self.submit_as(self.member, say("the second run"))
+        first, _ = self.held_job()
+        self.detail(first)
+        held = []
+        route = f"**/api/projects/{self.project}/executions/{first}"
+        self.page.route(route, lambda r: held.append(r))  # answered only when released
+        self.page.get_by_role("button", name="Refresh").click()
+        for _ in range(50):
+            if held:
+                break
+            self.page.wait_for_timeout(100)
+        self.assertEqual(len(held), 1)
+        self.page.evaluate(f"location.hash = '#/projects/{self.project}/executions/{second}'")
+        self.page.get_by_role("heading", name=f"Execution {second[:12]}", level=1).wait_for()
+        # The first run's answer arrives now, after the second run is shown.
+        held[0].continue_()
+        self.page.wait_for_timeout(500)
+        summary = self.page.get_by_label("Execution summary")
+        self.assertIn(second, summary.inner_text())
+        self.assertNotIn(first, summary.inner_text())
+        self.assertIn("Succeeded", summary.inner_text())
+        self.assertEqual(self.page.get_by_role("button", name="Cancel run").count(), 0)
+        self.assertEqual(self.problems, [])
+
+    def test_leaving_a_run_with_the_cancel_dialog_open_cancels_nothing(self):
+        second = self.submit_as(self.member, say("the second run"))
+        first, _ = self.held_job()
+        self.detail(first)
+        self.page.get_by_role("button", name="Cancel run").click()
+        self.page.get_by_role("alertdialog").get_by_text("Cancel this run?").wait_for()
+        self.page.evaluate(f"location.hash = '#/projects/{self.project}/executions/{second}'")
+        self.page.get_by_role("heading", name=f"Execution {second[:12]}", level=1).wait_for()
+        self.assertEqual(self.page.get_by_role("alertdialog").count(), 0)
+        self.assertEqual(self.hpc.calls("scancel"), [])
+        self.assertEqual(self.posted_cancels(), [])
         self.assertEqual(self.problems, [])
 
     def test_the_submitter_cancels_a_running_run(self):

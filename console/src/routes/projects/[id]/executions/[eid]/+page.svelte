@@ -43,7 +43,10 @@
 		{ label, href: resolve('/projects/[id]', { id: data.id }) },
 		{ label: 'Executions', href: resolve('/projects/[id]/executions', { id: data.id }) }
 	]);
-	const path = $derived(`/api/projects/${q(data.id)}/executions/${q(data.eid)}`);
+	// Fixed for this page: the layout gives each run its own page, so an answer that arrives
+	// after leaving it (`gone`) is dropped and never shows in, or acts on, another run.
+	const path = untrack(() => `/api/projects/${q(data.id)}/executions/${q(data.eid)}`);
+	let gone = false;
 	// A refresh is read in place: a failed one (a 429, Nest unreachable) keeps the run last
 	// shown and its polling, and says why beside it.
 	let fresh = $state<ExecutionDetail | null>(null);
@@ -57,17 +60,6 @@
 	// The log: read on its own, so the page shows even when the HPC system can't be reached.
 	let log = $state<ExecutionLog | null>(null);
 	let logError = $state<string | null>(null);
-
-	// Another run opened in this tab reuses the page: nothing read for the last one stays.
-	$effect(() => {
-		void data.eid;
-		untrack(() => {
-			fresh = null;
-			refreshError = null;
-			log = null;
-			logError = null;
-		});
-	});
 	let logLoading = $state(false);
 	const readsLog = $derived(
 		!!detail && detail.permissions.read_output && detail.output.log === 'available'
@@ -76,9 +68,12 @@
 	async function readLog() {
 		logLoading = true;
 		try {
-			log = await get<ExecutionLog>(`${path}/logs`);
+			const read = await get<ExecutionLog>(`${path}/logs`);
+			if (gone) return;
+			log = read;
 			logError = null;
 		} catch (error) {
+			if (gone) return;
 			logError = describe(error);
 		} finally {
 			logLoading = false;
@@ -89,9 +84,12 @@
 		refreshing = true;
 		try {
 			try {
-				fresh = await get<ExecutionDetail>(path);
+				const read = await get<ExecutionDetail>(path);
+				if (gone) return;
+				fresh = read;
 				refreshError = null;
 			} catch (error) {
+				if (gone) return;
 				// Only a passing failure keeps the run last read. A session that ended
 				// reads the shell again (sign-in); lost access reads the page again, which
 				// then shows it as private or gone.
@@ -107,7 +105,7 @@
 				}
 				refreshError = describe(error);
 			}
-			if (readsLog) await readLog();
+			if (readsLog && !gone) await readLog();
 		} finally {
 			refreshing = false;
 		}
@@ -127,7 +125,10 @@
 			}, 10_000);
 		return () => clearInterval(timer);
 	});
-	onDestroy(() => clearInterval(timer));
+	onDestroy(() => {
+		gone = true;
+		clearInterval(timer);
+	});
 
 	const CANCELLED: Record<string, string> = {
 		CANCELLED: 'Cancelled before it reached Slurm.',
