@@ -29,6 +29,7 @@ COMMIT_INSTALL = re.compile(r"cerulean-works/nest(?:\.git)?@([0-9a-f]{40})\b")
 # (#133). Replaced by the release install (maintainer decision M3, 2026-12-09): it may
 # be named as history, never installed.
 EARLY_ACCESS_PIN = "5aeb74acf464f80ad6da9433dfad79c9b64af486"
+M3_DECISION = "https://github.com/cerulean-works/nest/issues/116#issuecomment-7549776267"
 
 requires_docs = unittest.skipUnless(DOCS.is_dir(), "requires the repository's docs/source")
 
@@ -403,8 +404,11 @@ class ReleaseGateTests(unittest.TestCase):
             for line in section(notes, "## Release status: BLOCKED").splitlines()
             if line.startswith("| G6 |")
         ]
-        self.assertIn("M3", g6)
         self.assertIn("@<candidate SHA>", g6)
+        # The maintainer's M3 record is linked wherever M3 is cited (review of #232).
+        self.assertIn(f"[M3]({M3_DECISION})", g6)
+        self.assertIn(f"[M3]({M3_DECISION})", section(notes, "## Evidence and outstanding gates"))
+        self.assertIn(M3_DECISION, RELEASING.read_text())
 
     def test_draft_notes_do_not_exclude_h09_from_the_release(self):
         notes = self.notes()

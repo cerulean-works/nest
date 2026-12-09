@@ -190,7 +190,8 @@ order below follows from that.
      checked against it, with that evidence in the GitHub Release text. The
      release pin needs no `NEST_PROFILE=hosted`, since `v0.1.0a5` makes the hosted
      profile the default (#221). For `v0.1.0a5` this replaces the Early Access
-     commit `5aeb74a` (maintainer decision, 2026-12-09).
+     commit `5aeb74a` (maintainer decision
+     [M3](https://github.com/cerulean-works/nest/issues/116#issuecomment-7549776267), 2026-12-09).
      A replacement commit pin before the tag needs recorded evidence of the
      Release deployment's actual Controller revision and image, applied
      migrations and HPC runtime, and a check that the new SDK commit works with
