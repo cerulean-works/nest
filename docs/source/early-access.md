@@ -21,8 +21,8 @@ themselves are in the [Quickstart](quickstart).
 | gRPC endpoint | `grpc.nest.cerulean.works:443`, verified TLS against public roots |
 | Connection setting | None: `v0.1.0a5` makes the hosted profile the SDK's default (H09, #90). The Early Access commit `5aeb74a` predates the hosted default and needs `export NEST_PROFILE=hosted` in each terminal |
 
-**Why this release.** Before the tag, the SDK installed from the exact commit
-that `v0.1.0a5` names was checked against the Release deployment running that same
+**Why this release.** `v0.1.0a5` is tagged only after the SDK installed from the
+exact commit it names is checked against the Release deployment running that same
 commit; the [release notes](https://github.com/cerulean-works/nest/releases) record
 that check. It is a check made before the release, not a live one made when you
 read this page. Do not install `v0.1.0a5` until it is listed on the Releases page:
@@ -114,8 +114,9 @@ isolation is not yet established there.
 ### Settings left over from another connection
 
 With no `NEST_*` settings the SDK uses the hosted profile, but explicit settings
-left in a terminal still win: a leftover `NEST_CONTROLLER_ADDRESS` or
-`NEST_AUTH_URL` silently points your calls at that other Controller. If calls go
+left in a terminal still win: a leftover `NEST_CONTROLLER_ADDRESS` silently points
+your calls at that other Controller, and a leftover `NEST_AUTH_URL` for another
+Nest is refused with a `ConfigError` that names it. If calls go
 somewhere unexpected, check the target with `uv run nest auth status` and
 `env | grep '^NEST_'`, and clear the leftovers as below.
 

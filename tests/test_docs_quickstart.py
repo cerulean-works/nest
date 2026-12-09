@@ -285,6 +285,13 @@ class ConnectionSwitchTests(unittest.TestCase):
             EARLY_ACCESS.read_text(), "### Settings left over from another connection"
         )
         self.assertIn("explicit settings\nleft in a terminal still win", documented)
+        # A lone leftover NEST_AUTH_URL for another Nest is refused, not followed.
+        self.assertIn("leftover `NEST_AUTH_URL` for another\nNest is refused", documented)
+        lone = config_after(
+            "uv run nest login", {"NEST_AUTH_URL": "https://main.nest.cerulean.works"}
+        )
+        self.assertNotEqual(lone.returncode, 0)
+        self.assertIn("NEST_AUTH_URL", lone.stderr)
         self.assertIn("NEST_PROFILE=hosted fixes the Controller", documented)
         cleanup = blocks(documented, "bash")[0]
         self.assertEqual(exports(cleanup), {"NEST_PROFILE": "hosted"})
