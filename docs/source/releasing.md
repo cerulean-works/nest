@@ -188,7 +188,8 @@ order below follows from that.
    that exact commit (Tests, Code Quality, Controller container, HPC runtime
    image, Docs), and the HPC runtime image's `sha-<commit>` tag is published.
 4. **Writes the release notes:** the changes since the last tag, the minimum
-   Controller schema, the HPC runtime image digest, and the compatibility rule
+   Controller schema, the HPC runtime image digest, the worker bundle ID of the
+   Controller image built from the commit, and the compatibility rule
    *SDK at or after the Controller's commit*. Mark Early Access, and state which
    live validations are still outstanding, such as the hosted profile default.
 5. **Runs the deployment preflight** in
@@ -256,7 +257,11 @@ For `v0.1.0a5`, the tag waits for all of these:
    that matches the tag, and `uv run nest --help` works; the same install from a
    clean client completes the hosted run checked before the tag; the runtime image
    tag points at the reviewed digest; and the operator confirms the deployed
-   checkout SHA, a healthy Controller and a migration success. A failure here is
+   Controller revision, its staged worker bundle ID
+   (`python -m nest.worker_bundle status`), a healthy Controller and a migration
+   success. The worker bundle comes with the Controller image, so there is no
+   HPC checkout to update first and no rollout order between the cluster and the
+   Controller. A failure here is
    fixed forward (step 8), not by moving the tag.
 8. **Fixes forward, never by moving the tag.** If the tagged docs or release are
    wrong, publish a corrected follow-up tag through the same steps; published tags

@@ -251,12 +251,17 @@ apptainer exec --cleanenv images/uv-python314.sif.new python --version
 apptainer exec --cleanenv images/uv-python314.sif.new cc --version
 ```
 
-Then check it on a compute node, where jobs actually run. Adjust the partition
-and account lines in the script for your cluster:
+Then check it on a compute node, where jobs actually run. Copy
+`scripts/apptainer-smoke.sbatch` from the commit you built to the work directory
+(it is an operator check, not part of the [worker bundle](deploy#worker-bundle)),
+and adjust its partition and account lines for your cluster:
 
 ```bash
-sbatch project/scripts/apptainer-smoke.sbatch "$PWD" "$PWD/images/uv-python314.sif.new"
+sbatch apptainer-smoke.sbatch "$PWD" "$PWD/images/uv-python314.sif.new"
 ```
+
+The worker bundle's Python must match the image's: a bundle built for Python 3.14
+runs only on an image whose interpreter is `python3.14`.
 
 The job prints the image's SHA-256 and checks Python, uv, Git, the SSH client,
 the CA bundle and the C compiler, which must build and import a CPython extension

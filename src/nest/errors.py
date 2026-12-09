@@ -274,6 +274,18 @@ class WorkerProtocolError(InfrastructureError):
     status = grpc.StatusCode.FAILED_PRECONDITION
 
 
+class WorkerBundleError(InfrastructureError):
+    """
+    The Controller cannot deliver its worker bundle to the Platform: a staged copy
+    with the bundle's ID does not match its checksums, or the uploaded copy did not
+    verify on the cluster. Raised before anything is submitted; the message says how
+    to fix it.
+    """
+
+    kind = "worker_bundle_unavailable"
+    status = grpc.StatusCode.FAILED_PRECONDITION
+
+
 class SharedArtifactsRetryError(InfrastructureError):
     """
     A retry under the same idempotency key would run on a legacy worker (protocol
@@ -747,6 +759,7 @@ INFRASTRUCTURE_ERRORS: dict[str, type[InfrastructureError]] = {
         SSHTimeoutError,
         SubmissionUnknownError,
         WorkerProtocolError,
+        WorkerBundleError,
         SharedArtifactsRetryError,
         QueueTimeoutError,
         JobBlockedError,

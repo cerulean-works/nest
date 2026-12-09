@@ -1844,6 +1844,11 @@ class ControllerConfig:
             configuration then fails unless every pilot requirement holds (see
             [`config.PUBLIC_PILOT_REQUIREMENTS`]).
 
+        worker_bundle (`str | None`): `NEST_WORKER_BUNDLE`: the worker bundle
+            directory the Controller delivers to its Platforms (see
+            [`worker_bundle.WorkerBundle`]). Unset runs the Platforms' legacy
+            `project/` checkouts.
+
     `providers`, `default_provider`, and `provider` are deprecated read-only aliases
     of `platforms`, `default_platform`, and `platform`.
     """
@@ -1878,6 +1883,7 @@ class ControllerConfig:
     limits: AdmissionLimits = field(default_factory=AdmissionLimits)
     execution_authorities: tuple[str, ...] = ("controller_owned",)
     public_pilot: bool = False
+    worker_bundle: str | None = None
     warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -3460,6 +3466,11 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
     rpc = _rpc_policy(reader, bind, auth, executor)
     limits = _admission_limits(reader, execution_registry)
     public_pilot = reader.boolean("NEST_PUBLIC_PILOT")
+    worker_bundle = reader.get("NEST_WORKER_BUNDLE")
+    if worker_bundle is not None and not (
+        os.path.isabs(worker_bundle) and os.path.isdir(worker_bundle)
+    ):
+        reader.fail(f"NEST_WORKER_BUNDLE must name an existing directory, got {worker_bundle!r}")
     if public_pilot and not reader.problems:
         _check_public_pilot(
             reader,
@@ -3504,6 +3515,7 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         limits=limits,
         execution_authorities=execution_authorities,
         public_pilot=public_pilot,
+        worker_bundle=worker_bundle,
         **timeouts,
     )
 

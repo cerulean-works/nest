@@ -51,7 +51,6 @@ from nest.source import (
     verify,
 )
 
-WORKER_SCRIPT = "project/scripts/worker.sbatch"
 _SEND = multinode._SEND
 # The scripted Controller of the capability tests.
 scripted_controller = multinode.stub_controller
@@ -752,7 +751,9 @@ def tasks(tmp_path, load, monkeypatch):
 
 
 def _workers(hpc):
-    return [call for call in hpc.calls("sbatch") if call["script"] == WORKER_SCRIPT]
+    return [
+        call for call in hpc.calls("sbatch") if call["script"].endswith("scripts/worker.sbatch")
+    ]
 
 
 def _job_dir(hpc, job) -> Path:
@@ -774,7 +775,7 @@ def test_a_remote_call_imports_a_local_helper_module(start, hpc, tasks):
     assert manifest["digest"].startswith("sha256:")
     assert not (job_dir / "source" / ".env").exists()
     assert not (job_dir / "source" / "data").exists()
-    extractions = [c for c in hpc.calls("uv") if "--extract-source" in c["argv"]]
+    extractions = [c for c in hpc.calls("python") if "--extract-source" in c["argv"]]
     assert len(extractions) == 1
 
 
@@ -797,7 +798,7 @@ def test_ranks_of_a_distributed_call_share_one_extraction(start, hpc, tasks):
     assert (value, rank) == (10, "0")
     [job] = _workers(hpc)
     assert Path(helper_file) == _job_dir(hpc, job) / "source" / "helpers.py"
-    extractions = [c for c in hpc.calls("uv") if "--extract-source" in c["argv"]]
+    extractions = [c for c in hpc.calls("python") if "--extract-source" in c["argv"]]
     assert len(extractions) == 1
 
 
@@ -857,6 +858,7 @@ def test_source_false_needs_no_capability(scripted_controller, tasks, features):
 
 
 def test_an_older_worker_script_is_refused_before_staging(start, hpc, tasks):
+    hpc.use_legacy_checkout()
     script = hpc.base / "project" / "scripts" / "worker.sbatch"
     script.write_text(
         script.read_text().replace(
@@ -894,7 +896,7 @@ def test_the_controller_refuses_an_unsafe_archive_before_anything_runs(start, hp
     assert dict(_call(caught.value).trailing_metadata() or ())[ERROR_KIND_METADATA] == (
         "invalid_source"
     )
-    assert hpc.calls("ssh") == []
+    assert hpc.request_ssh_calls() == []
 
 
 def test_the_local_executor_ignores_the_source(tmp_path):

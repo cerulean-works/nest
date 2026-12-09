@@ -28,6 +28,8 @@ what each error means and when it is safe to call again.
 
 [[autodoc]] errors.SessionUnavailableError
 
+[[autodoc]] errors.WorkerBundleError
+
 ## Detached executions
 
 `nest.Execution.result()` raises these when the execution ended without a result

@@ -5,8 +5,10 @@ a minimal native configuration, the HPC work directory every deployment needs, a
 how to verify the deployment.
 
 For a container deployment, start with [Deploy on Dokploy from environment
-variables](dokploy) or [Deploy with Docker Compose](docker-compose). The HPC work
-directory and runtime described below are required for every method.
+variables](dokploy) or [Deploy with Docker Compose](docker-compose). The one-time
+HPC Platform setup described below is required for every method. After it, a
+Controller deploy alone upgrades the HPC side: the Controller delivers its own
+worker code to the cluster (see [Worker bundle](#worker-bundle)).
 
 A shared Controller also needs PostgreSQL ([Store Controller records in
 PostgreSQL](database)) and Google sign-in ([Sign in with Google](authentication)):
@@ -20,7 +22,8 @@ the unauthenticated mode; restrict it to trusted networks.
 - Python 3.14+
 - Access to the target HPC Login Node via SSH
 - A configured Slurm backend
-- A working Nest runtime and Apptainer environment on HPC
+- Apptainer on the HPC nodes and the Nest runtime image (see
+  [One-time Platform setup](#one-time-platform-setup))
 
 ## Configuration
 
@@ -41,6 +44,11 @@ Start the Controller:
 ```bash
 uv run python -m nest.controller
 ```
+
+The Controller image sets `NEST_WORKER_BUNDLE` to the worker bundle it carries.
+A Controller run from a source checkout, as above, has no bundle unless you build
+one and point `NEST_WORKER_BUNDLE` at it (see [Worker bundle](#worker-bundle));
+without one, jobs run a legacy `project/` checkout on the cluster.
 
 The Controller listens on the configured network address.
 
@@ -63,30 +71,32 @@ export NEST_SLURM_WORKDIR="/home/your-user/nest"
 
 The path must be absolute and accessible from both the HPC Login Node and Compute Nodes.
 
-Nest expects the following directory structure:
+Nest uses the following directory structure:
 
 ```text
 nest/
 ├── images/
-│   └── uv-python314.sif
-├── project/
-│   ├── pyproject.toml
-│   ├── uv.lock
-│   ├── scripts/
-│   └── src/
-│       └── nest/
-├── environments/
-└── jobs/
+│   └── uv-python314.sif        # the runtime image (operator)
+├── releases/                   # worker bundles (the Controller)
+│   ├── .lock
+│   ├── .used/
+│   └── <bundle ID>/
+│       ├── SHA256SUMS
+│       ├── bundle.json
+│       ├── platform
+│       ├── scripts/
+│       └── site/
+├── environments/               # cached user environments (jobs)
+└── jobs/                       # execution inputs and outputs (the Controller)
 ```
 
 Directory purposes:
 
 - `images/`: Apptainer images used for remote execution.
-- `project/`: The deployed Nest runtime and Slurm scripts.
+- `releases/`: The Nest code and Slurm scripts jobs run, one directory per
+  worker bundle. The Controller creates and maintains it; never edit it.
 - `environments/`: Cached Python environments for user projects.
 - `jobs/`: Execution inputs, outputs, and temporary files.
-
-The Nest runtime, Slurm scripts, and Apptainer image must be deployed by the host before starting remote executions.
 
 `images/uv-python314.sif` is built from the `hpc-runtime` target of the repository's
 `Dockerfile`, which adds Git, CA certificates and the OpenSSH client so that
@@ -95,15 +105,105 @@ The Nest runtime, Slurm scripts, and Apptainer image must be deployed by the hos
 
 The Controller passes the configured working directory to Slurm jobs. Inside Apptainer, this directory is mounted at `/workspace`.
 
-Changing `NEST_SLURM_WORKDIR` does not automatically migrate existing files or deploy the runtime to the new location.
+Changing `NEST_SLURM_WORKDIR` does not automatically migrate existing files or deploy the runtime image to the new location.
 
 Users do not need to configure this directory. It is managed entirely by the host.
+
+### One-time Platform setup
+
+Once per Platform (each deployment's work directory), on the login node:
+
+1. Create the work directory, readable and writable only by the Controller's
+   Slurm account, on a filesystem the compute nodes mount at the same path:
+
+   ```bash
+   mkdir -p -m 700 "$NEST_SLURM_WORKDIR"/{images,jobs,environments}
+   ```
+
+2. Install the runtime image at `images/uv-python314.sif`; see
+   [Build and roll out the HPC runtime image](runtime-image).
+3. Give the Controller noninteractive SSH access to the login node as that
+   account (see [SSH modes](configuration#ssh-modes)).
+
+Nothing else is installed on the cluster: no Nest checkout, and no access to
+GitHub or PyPI for Nest's own code. User environments still resolve their own
+dependencies as before.
+
+### Worker bundle
+
+The Controller image carries a *worker bundle* for its own version, at
+`/opt/nest/worker-bundle` (`NEST_WORKER_BUNDLE`): the Slurm scripts the Controller
+submits, and `nest` with its locked runtime dependencies, installed for the
+compute nodes' machine and the runtime image's Python. `SHA256SUMS` lists every
+file; the bundle ID is the sha256 of `SHA256SUMS`.
+
+- **Staging.** At startup, and before its first submission if that did not
+  succeed, the Controller checks `releases/<bundle ID>/` over its SSH connection.
+  If it is absent, it uploads the bundle into `releases/.incoming-<bundle ID>.*`
+  under an `flock` on `releases/.lock`, verifies every checksum and the ID on the
+  cluster, makes the files read-only and renames the directory into place. An
+  interrupted upload is never used, and the next staging removes it. Concurrent
+  Controllers that share a work directory serialize on the lock; deployments with
+  separate work directories (Main and Release) never touch each other's bundles,
+  even when they share the account.
+- **Integrity.** A directory named for the bundle that does not match its
+  checksums, has unlisted files or symlinks, or anything world-writable, is
+  refused: submissions fail with `FAILED_PRECONDITION`
+  (`worker_bundle_unavailable`) before anything is staged or submitted, and the
+  Controller does not replace it. Inspect it, remove it, and the Controller stages
+  a fresh copy before the next submission. Every job verifies its bundle again
+  before running any of its code, and refuses one for another machine
+  (`platform`).
+- **Pinning.** Jobs are submitted from `releases/<bundle ID>/scripts/` with the
+  bundle ID as an argument, and run `python -m nest.worker` from
+  `releases/<bundle ID>/site` in the runtime image. A job queued before a new
+  Controller rolls out keeps its bundle, so old and new versions run side by
+  side, and there is no rollout order between the cluster and the Controller.
+- **Environments.** User environments are keyed by their `pyproject.toml` and
+  `uv.lock` and by the runtime image (`environments/<environment ID>/runtimes/<runtime
+  ID>`), not by the bundle: a new bundle never rebuilds them.
+- **Garbage collection.** After staging, the Controller records the bundle's use
+  in `releases/.used/` and removes bundles other than the current one and the
+  three most recently used before it, unless `squeue` shows a queued or running job
+  of the account whose script is in that bundle. If `squeue` fails, nothing is
+  removed. A rollback to one of the kept versions reuses its bundle without an
+  upload.
+
+Check a Platform's copy from where the Controller runs, for example
+`docker compose exec controller python -m nest.worker_bundle status`. It prints the
+bundle ID, its directory and its state: `staged` (verified), `absent` (staged at
+the next startup or submission; `status --stage` stages it now), `mismatch`
+(refused, with what to do), or `legacy` (no bundle set). The Controller logs
+`Worker bundle ready` with the ID once staged.
+
+A bundle is built with `scripts/build-worker-bundle.sh OUTPUT_DIR`, which the
+Controller image runs at build time for `NEST_WORKER_MACHINE` (default `x86_64`;
+pass `--build-arg NEST_WORKER_MACHINE=aarch64` for ARM compute nodes). The
+bundle's Python must match the runtime image's (3.14).
+
+### Migrating from a Nest checkout
+
+Before worker bundles, each Platform needed an operator-maintained checkout at
+`NEST_SLURM_WORKDIR/project`, updated to the Controller's commit before each
+deploy. A Controller with a worker bundle never reads it: after the upgrade, and
+once no job submitted by an older Controller is queued or running
+(`squeue --me`), remove it:
+
+```bash
+rm -rf "$NEST_SLURM_WORKDIR/project"
+```
+
+A Controller without `NEST_WORKER_BUNDLE` (a source checkout) still submits
+`project/scripts/worker.sbatch` and logs a warning at startup. Rolling back to a
+Controller release from before worker bundles needs that checkout again.
 
 ## Verify the deployment
 
 The Controller host must be able to run noninteractive SSH commands against
-`NEST_SLURM_HOST`. The runtime, image, scripts, and shared directories above must
-already exist; starting the Controller does not deploy them.
+`NEST_SLURM_HOST`. The work directory and runtime image from the
+[one-time setup](#one-time-platform-setup) must already exist; the Controller
+stages its worker bundle itself. `python -m nest.worker_bundle status` reports
+`state: staged` once it has.
 
 Review the batch scripts for your cluster's partition, account, time, memory,
 and container requirements before use. [Onboard a Project](project-onboarding)
@@ -116,5 +216,7 @@ The Controller defaults to the team's `h200_256gpu` partition and a `00:05:00`
 time limit. For other accounts, set `NEST_SLURM_PARTITION` to a partition the
 account can use. Set `NEST_SLURM_TIME` to change the worker time limit.
 Environment builds keep the `00:10:00` limit in `scripts/environment-smoke.sbatch`.
+Site changes to the batch scripts belong in the repository: the worker bundle
+carries the scripts, and a changed copy on the cluster is refused.
 See [Environment variables and defaults](configuration) for all settings and
 [Slurm backend](api/slurm) for direct backend configuration.

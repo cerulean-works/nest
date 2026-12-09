@@ -160,7 +160,9 @@ the Controller's own state, so the local executor never does.
   `scripts/worker.sbatch` to declare `# nest-worker-protocol: 4`. On an older
   script the Controller refuses such a call with `WorkerProtocolError`
   (`FAILED_PRECONDITION`) before staging anything; ask the operator to update the
-  Platform's Nest checkout, or pass `source=False`. Calls without source run on
+  Platform's legacy Nest checkout (Controllers with a
+  [worker bundle](deploy#worker-bundle) deliver protocol 4 themselves), or pass
+  `source=False`. Calls without source run on
   older scripts as before.
 - **Older Controllers** would drop the new request field and run the call against
   their own installed code, so the SDK never sends source to one. Before a call
