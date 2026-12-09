@@ -166,8 +166,11 @@ class BatchInvitationTests(_InvitationBase):
             ),
             3,
         )
+        # One refusal audited per refused address: two from the batch, one single.
         refusals = [e for e in self.audit("invitation.create") if e[1] == "denied"]
-        self.assertEqual([e[4] for e in refusals], ["rate_limited", "rate_limited"])
+        self.assertEqual([e[4] for e in refusals], ["rate_limited"] * 3)
+        for event in refusals:
+            self.assertNotIn("@", str(event))
         # Another inviter has their own allowance; an hour later the owner has theirs back.
         admin = browser(users["admin"])
         self.assertEqual(

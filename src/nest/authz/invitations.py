@@ -344,13 +344,12 @@ class InvitationService:
     def _rate_limited(
         self, principal: Principal, project_id: UUID | str, refused: int, retry_after: int
     ) -> None:
-        self.authorizer.denied(
-            principal,
-            "invitation.create",
-            as_uuid(project_id, "project_id"),
-            "rate_limited",
-            {"refused": refused},
-        )
+        """Audits each of `refused` invitations the hourly limit refused, one event each."""
+        pid = as_uuid(project_id, "project_id")
+        for _ in range(refused):
+            self.authorizer.denied(
+                principal, "invitation.create", pid, "rate_limited", {"retry_after": retry_after}
+            )
         logger.warning(
             "Invitations refused by the hourly limit user_id=%s project_id=%s refused=%s "
             "retry_after=%s",
