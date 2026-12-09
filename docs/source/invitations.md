@@ -95,6 +95,33 @@ The invitation field never looks anyone up: it offers no suggestions, and no
 invitation route returns another User's address or identity beyond what the
 caller typed.
 
+### Email delivery
+
+With email enabled (see [Send email with SMTP](email)), issuing an invitation
+queues its email in the delivery outbox in the same transaction. Delivery never
+changes the invitation: one whose email failed stays `pending`, and its delivery
+state is shown next to it to the Project's Owner and Admins:
+
+```json
+{"status": "failed", "attempts": 1, "max_attempts": 5,
+ "last_error": "SMTPRecipientsRefused code=550", "last_error_kind": "permanent"}
+```
+
+**Resend** issues a new link (the previous one stops working) and, with email
+enabled, queues a new message. Use it to retry a failed delivery, or to give the
+recipient a fresh link by hand. The expiry stays the same.
+
+With email disabled, nothing changes except that no message is sent: issuing and
+resending return the recipient-bound link, which the issuer copies and sends
+themselves. The link is useless to anyone else, because redeeming it needs the
+invited verified address. Either way the link is returned once, when it is issued,
+and never stored: only its SHA-256 is.
+
+Links have the form `https://nest.example.com/invitations/accept#token=...`. The
+token is in the URL fragment, which browsers never send to a server, so it stays
+out of proxy and access logs. The base is `NEST_PUBLIC_URL` with email enabled,
+and the origin of `NEST_GOOGLE_REDIRECT_URL` otherwise.
+
 ## Invite Links
 
 An Invite Link grants one role to up to `max_uses` Users (1 by default, at most
