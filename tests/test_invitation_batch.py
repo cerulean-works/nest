@@ -32,7 +32,9 @@ class SplitAddressesTests(_InvitationBase):
             split_addresses(" A@x.org, b@x.org;c@x.org\n\nd@x.org\tA@X.ORG  b@x.org "),
             ["A@x.org", "b@x.org", "c@x.org", "d@x.org"],
         )
-        self.assertEqual(split_addresses(["a@x.org b@x.org", "B@x.org", ""]), ["a@x.org", "b@x.org"])
+        self.assertEqual(
+            split_addresses(["a@x.org b@x.org", "B@x.org", ""]), ["a@x.org", "b@x.org"]
+        )
         # Invalid entries are kept (trimmed), once, for the caller to report.
         self.assertEqual(split_addresses("nope, NOPE, a@x.org"), ["nope", "a@x.org"])
         self.assertEqual(split_addresses(" ,; \n"), [])
@@ -70,7 +72,9 @@ class BatchInvitationTests(_InvitationBase):
         created = [o.issued for o in outcomes if o.issued is not None]
         self.assertEqual(len(created), 2)
         for issued in created:
-            self.assertEqual((issued.invitation.role, issued.invitation.status), ("member", "pending"))
+            self.assertEqual(
+                (issued.invitation.role, issued.invitation.status), ("member", "pending")
+            )
             self.assertFalse(issued.emailed)
             self.assertEqual(self.inv.token_kind(hash_token(token_of(issued.link))), "email")
         # Partial success: the refusals changed nothing, the two new invitations stand.
@@ -124,10 +128,19 @@ class BatchInvitationTests(_InvitationBase):
         outcomes = self.invitations.invite_many(owner, pid, exactly, "viewer")
         self.assertEqual(len(outcomes), MAX_BATCH)
         self.assertEqual({o.status for o in outcomes}, {"created"})
-        # Only invalid addresses: nothing is locked or issued, each is reported.
+        # Only invalid addresses: nothing is issued, each is reported.
         self.assertEqual(
             [o.status for o in self.invitations.invite_many(owner, pid, "x, y", "viewer")],
             ["invalid", "invalid"],
+        )
+        # ...but only to a manager: anyone else is refused before seeing outcomes.
+        self.denied(
+            lambda: self.invitations.invite_many(browser(users["member"]), pid, "x", "viewer"),
+            "role",
+        )
+        self.denied(
+            lambda: self.invitations.invite_many(browser(users["outsider"]), pid, "x", "viewer"),
+            "not_a_member",
         )
 
     def test_hourly_limit_counts_every_address(self):
@@ -258,10 +271,12 @@ class SuggestionTests(_InvitationBase):
         limited = InvitationService(
             self.db, self.service, link_base_url="https://nest.test", suggestions_per_minute=1
         )
-        with self.assertLogs("nest", logging.WARNING):
-            with self.assertRaises(InvitationRateLimitError) as caught:
-                for _ in range(10):
-                    limited.suggest(self.owner, self.pid, "ann")
+        with (
+            self.assertLogs("nest", logging.WARNING),
+            self.assertRaises(InvitationRateLimitError) as caught,
+        ):
+            for _ in range(10):
+                limited.suggest(self.owner, self.pid, "ann")
         self.assertEqual(caught.exception.scope, "suggestions")
         # Another User has their own allowance.
         self.assertEqual(len(limited.suggest(browser(self.users["admin"]), self.pid, "ann")), 10)

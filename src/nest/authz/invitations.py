@@ -507,14 +507,15 @@ class InvitationService:
             outcomes.append(None)
         created: list[tuple[int, str, EmailInvitation, str, bool]] = []
         limited = retry_after = 0
-        if wanted:
-            with self.projects._authorized(
-                principal,
-                project_id,
-                Action.MEMBER_INVITE,
-                "issue email invitations",
-                new_role=role,
-            ) as conn:
+        # Authorized even when every entry is invalid, so only managers get an answer.
+        with self.projects._authorized(
+            principal,
+            project_id,
+            Action.MEMBER_INVITE,
+            "issue email invitations",
+            new_role=role,
+        ) as conn:
+            if wanted:
                 left, retry_after = self._budget(conn, principal.user_id)
                 for index, address in wanted:
                     if left < 1:
@@ -589,9 +590,7 @@ class InvitationService:
             raise TypeError("q must be a string")
         term = query.strip().lower()
         if len(term.replace(" ", "")) < MIN_SUGGESTION_QUERY or len(term) > MAX_SUGGESTION_QUERY:
-            raise ValueError(
-                f"q needs {MIN_SUGGESTION_QUERY} to {MAX_SUGGESTION_QUERY} characters"
-            )
+            raise ValueError(f"q needs {MIN_SUGGESTION_QUERY} to {MAX_SUGGESTION_QUERY} characters")
         pid = as_uuid(project_id, "project_id")
         wait = self.suggestion_buckets.allow(str(principal.user_id))
         if wait is not None:
