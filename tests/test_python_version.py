@@ -28,8 +28,9 @@ from nest.proto import execution_pb2
 
 CLIENT = f"{sys.version_info.major}.{sys.version_info.minor}"
 OTHER = f"{sys.version_info.major}.{sys.version_info.minor - 1}"
-BUILD_SCRIPT = "project/scripts/environment-smoke.sbatch"
-WORKER_SCRIPT = "project/scripts/worker.sbatch"
+# Matched by name: the worker bundle's absolute path, or the legacy checkout's.
+BUILD_SCRIPT = "scripts/environment-smoke.sbatch"
+WORKER_SCRIPT = "scripts/worker.sbatch"
 
 PYPROJECT = '[project]\nname = "demo"\nversion = "0"\nrequires-python = "{spec}"\n'
 LOCK = 'version = 1\nrequires-python = "{spec}"\n'
@@ -56,7 +57,7 @@ def _project(tmp_path: Path, pyproject: str, lock: str) -> Path:
 
 
 def _jobs(hpc, script):
-    return [call for call in hpc.calls("sbatch") if call["script"] == script]
+    return [call for call in hpc.calls("sbatch") if call["script"].endswith(script)]
 
 
 # Client side
