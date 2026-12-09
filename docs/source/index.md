@@ -36,8 +36,9 @@ uv run python main.py
 
 You need uv, a Google account and an eligible Project; no Tailscale, Controller
 address or Project ID. The commit is the Early Access commit the operator confirmed
-on the hosted Release deployment (it has `.remote()` but not `.submit()`); the
-planned release `v0.1.0a5` is not published yet (see
+on the hosted Release deployment (it has `.remote()` but not `.submit()`). Do not
+install the planned release `v0.1.0a5` until it is listed on the
+[Releases page](https://github.com/cerulean-works/nest/releases) (see
 [Install Nest](installation)).
 
 No access yet? See [Who can join](early-access#who-can-join). Something wrong? See
