@@ -111,6 +111,8 @@ write_env() {
 
 # Networks first, so the Tailnet bridge's subnet can go into the allowlist.
 write_env "$gateway_origin/32"
+# The gRPC services' images: the pinned Envoy with deploy/public-grpc baked in (#246).
+"${compose[@]}" build --quiet grpc-gateway grpc-certificate-publisher
 "${compose[@]}" up --no-start --no-build --pull missing --no-deps postgres controller grpc-gateway edge-proxy >/dev/null 2>&1
 tailnet_subnet=$(docker network inspect --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "${project}_tailnet")
 [ -n "$tailnet_subnet" ] || fail "no Tailnet bridge subnet"
@@ -378,6 +380,33 @@ grep -qx "status=ok" <<<"$state" && grep -qx "peer=$edge_proxy/32" <<<"$state" \
 "${compose[@]}" exec -T grpc-gateway /bin/sh /opt/nest-grpc/gateway-entrypoint.sh --health \
     || fail "the gateway's health check failed after following the edge proxy"
 echo "PASS: the running gateway followed the edge proxy from $old_edge_proxy to $edge_proxy"
+
+# --- #246: nothing a gRPC service runs comes from the checkout ----------------------
+# A redeploy re-clones the checkout. With a bind mount, a service it did not recreate
+# was left with an empty /opt/nest-grpc. Now the files are in the image: no mount
+# targets /opt/nest-grpc, and a redeploy of unchanged files rebuilds the same image
+# and leaves the running containers alone.
+"${compose[@]}" up -d --no-build --pull never --no-deps grpc-certificate-publisher
+gateway=$("${compose[@]}" ps --quiet grpc-gateway)
+publisher=$("${compose[@]}" ps --quiet grpc-certificate-publisher)
+for container in "$gateway" "$publisher"; do
+    mounts=$(docker inspect --format '{{range .Mounts}}{{.Type}}:{{.Destination}} {{end}}' "$container")
+    case " $mounts" in
+        *" bind:"*) fail "a gRPC service bind-mounts a host path: $mounts" ;;
+    esac
+    docker exec "$container" test -s /opt/nest-grpc/gateway-entrypoint.sh \
+        || fail "/opt/nest-grpc is not populated from the image"
+done
+"${compose[@]}" up -d --pull never --no-deps grpc-gateway grpc-certificate-publisher 2>/dev/null
+[ "$("${compose[@]}" ps --quiet grpc-gateway)" = "$gateway" ] \
+    || fail "a redeploy of unchanged files recreated the gateway"
+[ "$("${compose[@]}" ps --quiet grpc-certificate-publisher)" = "$publisher" ] \
+    || fail "a redeploy of unchanged files recreated the publisher"
+"${compose[@]}" exec -T grpc-gateway /bin/sh /opt/nest-grpc/gateway-entrypoint.sh --health \
+    || fail "the gateway's health check failed after a redeploy"
+"${compose[@]}" exec -T grpc-certificate-publisher /bin/sh /opt/nest-grpc/publish-certificate.sh --status \
+    > "$fixture/status.txt" || { cat "$fixture/status.txt"; fail "publish-certificate.sh --status failed"; }
+echo "PASS: the gRPC services run their files from the image, and survive a redeploy unchanged"
 # A container on the old address is refused at the gateway's RBAC, before TLS.
 stray=$(docker run -d --label "nest-smoke=$project" --network "$edge_network" --ip "$old_edge_proxy" \
     --entrypoint sleep "$NEST_CONTROLLER_IMAGE" 600)

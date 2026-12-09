@@ -108,6 +108,17 @@ while the Tailnet path keeps working. `gateway-runtime` reports it as
   Have its owner remove that name, then recreate the gateway. Until then,
   set `NEST_GRPC_EDGE_PROXY` to Traefik's address as a /32 and recreate the gateway.
 
+### A gRPC service sees an empty `/opt/nest-grpc` after a redeploy
+
+The gateway is unhealthy with `cannot open /opt/nest-grpc/gateway-entrypoint.sh`,
+or `publish-certificate.sh --status` is not found in the publisher. The container
+was created before the gRPC services baked their files into their images, bind
+mounts the checkout's `deploy/public-grpc`, and a redeploy re-cloned the checkout
+without recreating it. Check and recreate it as
+[Redeploys: the files come from the image](public-grpc-gateway#redeploys-the-files-come-from-the-image)
+describes. Envoy keeps serving with the configuration it already loaded until
+then, but a certificate renewal or gateway restart would fail.
+
 ## During or after a deploy: the migration
 
 The Controller starts only after `migrate` (`nest-db upgrade`) exits 0. Nothing on

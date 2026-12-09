@@ -1,0 +1,7 @@
+# Only the files the Dockerfile bakes into the image.
+**
+!Dockerfile
+!envoy.yaml.template
+!gateway-entrypoint.sh
+!publish-certificate.sh
+!renew-certificate.sh

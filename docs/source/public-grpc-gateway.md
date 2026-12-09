@@ -62,13 +62,14 @@ Controller :50051 (NEST_PUBLIC_PILOT=true; publishes no port)
 | `deploy/public-grpc/gateway-entrypoint.sh` | Validates those values (refusing a wide or default-route edge address, an edge proxy name that does not resolve to exactly one address, and malformed names), renders the configuration and the edge RBAC filter (`edge/edge-rbac.yaml`), runs Envoy and, when following the edge proxy by name, re-resolves it while Envoy runs. `--render DIR` only renders, for review and `envoy --mode validate`; `--health` is the container's health check |
 | `deploy/public-grpc/renew-certificate.sh` | Obtains and renews the certificate with lego (DNS-01 through Cloudflare) and hands a newly issued pair to the publisher's inbox; never writes the live pair |
 | `deploy/public-grpc/publish-certificate.sh` | Validates a candidate pair and makes it live atomically, keeps the previous pair on any failure, adopts a volume from the earlier layout, rolls back ([Certificate publication](#certificate-publication)) |
+| `deploy/public-grpc/Dockerfile` | Bakes the three scripts and the Envoy template into each gRPC service's image at `/opt/nest-grpc`, on the pinned Envoy or lego image ([Redeploys](#redeploys-the-files-come-from-the-image)) |
 | `deploy/public-grpc/traefik/nest-grpc.yml` | The Traefik TCP passthrough router for Traefik v2.x to v3.4 (`proxyProtocol` on the load balancer), for `/etc/dokploy/traefik/dynamic/` |
 | `deploy/public-grpc/traefik/nest-grpc.servers-transport.yml` | The same router for Traefik v3.5 and later (`proxyProtocol` on a TCP `serversTransport`) |
 | `deploy/public-grpc/traefik/render.sh` | Prints the right one of the two for a name and a Traefik version; `--instance ID` gives one deployment's file its own router, service, transport and target alias (`--edge-alias`) |
 | `deploy/environments/main.env.example`, `release.env.example` | The settings that keep two deployments on one host apart ([Run Main and Release side by side](multi-environment)) |
 | `deploy/public-grpc/staging.env.example` | Every staging setting, with placeholders, for the Dokploy Environment panel |
 | `scripts/nest-deploy-doctor.py` | `preflight`: before a deploy, checks the origin subnet against Docker networks and host routes and checks the gateway settings against the running Traefik and Tailnet bridge (see [Preflight and recover a Dokploy deployment](deployment-recovery)). `gateway-runtime`: after a deploy, checks what the running gateway resolves and which address the Controller actually sees (see [The upstream name and the private path](#the-upstream-name-and-the-private-path)) |
-| `compose.dokploy.yaml` profiles `public-grpc` and `public-grpc-acme` | The `grpc-gateway` (Envoy `v1.36.2`), `grpc-certificate-publisher` (the same Envoy image) and `grpc-certificates` (lego) services, the internal `grpc-origin` network, and the external edge network |
+| `compose.dokploy.yaml` profiles `public-grpc` and `public-grpc-acme` | The `grpc-gateway` (Envoy `v1.36.2`), `grpc-certificate-publisher` (the same Envoy image) and `grpc-certificates` (lego) services, each built from `deploy/public-grpc/Dockerfile`, the internal `grpc-origin` network, and the external edge network |
 | `scripts/verify-public-grpc.py` | The live validation checks below |
 | `tests/check_traefik_passthrough.sh` | Runs a Traefik image with the rendered route and checks that it delivers a PROXY v2 header on SNI passthrough |
 | `tests/smoke_two_environments.sh` | Two deployments on one edge network with one real Traefik: reproduces the shared-alias collision, then checks per-deployment routing, certificates, attribution, and redeploy and rollback of one without disturbing the other |
@@ -301,6 +302,53 @@ upstream, and on a host where Dokploy attaches the edge network the gateway path
 fails closed again (`PERMISSION_DENIED`); the Tailnet path is unaffected either
 way. To stop public traffic instead, follow [Roll back](#roll-back). No data or
 volume changes in either direction.
+
+## Redeploys: the files come from the image
+
+A Dokploy redeploy re-clones the checkout. The gRPC services used to bind-mount
+`deploy/public-grpc` from it at `/opt/nest-grpc`. A service the redeploy did not
+recreate kept the deleted directory and saw an empty `/opt/nest-grpc`: its health
+check failed with `cannot open /opt/nest-grpc/gateway-entrypoint.sh` (although
+Envoy kept serving), `publish-certificate.sh --status` was gone, and the next
+certificate renewal or gateway reload would have run against nothing.
+
+Now `grpc-gateway`, `grpc-certificate-publisher` and `grpc-certificates` run
+images built from `deploy/public-grpc/Dockerfile` on every deploy
+(`pull_policy: build`): the pinned `NEST_ENVOY_IMAGE` or `NEST_LEGO_IMAGE` with the
+scripts and the Envoy template copied to `/opt/nest-grpc`. Nothing they run is
+read from the checkout. A deploy that changes those files builds a new image, and
+Compose recreates the services that use it. A deploy that does not change them
+rebuilds the same image and leaves the running containers alone, still complete.
+Compose names each image after the project (`<appName>-grpc-gateway`), so Main
+and Release never share one. The `tailscale` sidecar likewise writes its default Serve
+configuration from its entrypoint instead of mounting `docker/tailscale-serve`. `tests/check_shared_compose.py` fails if any service
+in `compose.dokploy.yaml` bind-mounts, or reads a config or secret file from, the
+checkout.
+
+**Check a running deployment** after a redeploy, with `dc` the Dokploy invocation
+of the [rollout runbook](hosted-rollout#runbook):
+
+```bash
+dc exec -T grpc-gateway ls /opt/nest-grpc
+dc exec -T grpc-certificate-publisher ls /opt/nest-grpc
+dc exec -T grpc-certificates ls /opt/nest-grpc   # with the public-grpc-acme profile
+docker inspect --format '{{.Name}}: {{range .Mounts}}{{.Type}}:{{.Destination}} {{end}}' $(dc ps -q)
+```
+
+Each service must list `envoy.yaml.template gateway-entrypoint.sh
+publish-certificate.sh renew-certificate.sh`, and no `bind:/opt/nest-grpc` mount.
+An empty listing, or a `bind:/opt/nest-grpc` mount, is a container created before
+this change that the redeploy left running. The first deploy of this revision
+recreates all three, because their configuration changes. If one was skipped,
+recreate it. That is a deploy step: do it only in an approved window, and expect
+the gateway's public path to drop for the few seconds Envoy takes to start:
+
+```bash
+dc up -d --no-deps --force-recreate grpc-gateway grpc-certificate-publisher grpc-certificates
+```
+
+Leave out `grpc-certificates` when the `public-grpc-acme` profile is not enabled.
+Then run `gateway-runtime` and the checks in [Validate](#validate).
 
 ## Follow the edge proxy
 

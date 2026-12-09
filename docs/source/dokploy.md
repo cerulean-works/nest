@@ -141,9 +141,10 @@ passed through.
 The Tailscale policy, tags, sharing and verification steps are the same as for the
 file-based shared deployment: follow
 [Share a Controller over Tailscale](tailscale-shared) from *Sharing eligibility and
-quarantine* onwards, using `-f compose.dokploy.yaml` in its commands. The reviewed
-`docker/tailscale-serve/serve.json` from the checkout is used unless you set
-`NEST_TAILSCALE_SERVE_CONFIG` to a replacement JSON document. Use single quotes,
+quarantine* onwards, using `-f compose.dokploy.yaml` in its commands. The sidecar's entrypoint
+writes the reviewed default, the content of `docker/tailscale-serve/serve.json`,
+unless you set `NEST_TAILSCALE_SERVE_CONFIG` to a replacement JSON document. It
+does not mount the file from the checkout, which a redeploy re-clones. Use single quotes,
 so Compose leaves `${TS_CERT_DOMAIN}` for the sidecar to expand.
 
 ## Change a setting such as Provider approval
@@ -193,7 +194,7 @@ redeploy at all. See
 | SSH configuration (Mode A) | `NEST_SSH_CONFIG` | `config` in `NEST_SSH_DIR` | Controller | `~/.ssh/config` (`0600`). |
 | HPC Platform Profiles | `NEST_PLATFORMS_ENV` | `NEST_PLATFORMS_ENV_FILE` (Compose `env_file`), or the variables themselves | Controller | None. |
 | Tailscale Auth Key | `NEST_TAILSCALE_AUTHKEY` | `NEST_TAILSCALE_AUTHKEY_FILE` (other Compose files) | Sidecar only, as a Compose secret file | `/run/secrets/tailscale_authkey`. |
-| Tailscale Serve JSON | `NEST_TAILSCALE_SERVE_CONFIG` | `NEST_TAILSCALE_SERVE_DIR` (other Compose files), or the checkout's `serve.json` | Sidecar only | `/run/nest-serve/serve.json` (`0600`, tmpfs). |
+| Tailscale Serve JSON | `NEST_TAILSCALE_SERVE_CONFIG` | `NEST_TAILSCALE_SERVE_DIR` (other Compose files); unset in this file, the reviewed default | Sidecar only | `/run/nest-serve/serve.json` (`0600`, tmpfs). |
 
 The generated files are written by Nest itself, byte for byte, with no shell, so
 `$`, quotes and backticks are never interpreted. Each file is created exclusively

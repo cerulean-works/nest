@@ -153,6 +153,8 @@ declare -A peers alias
 alias=([main]="" [release]="")
 for name in main release; do
     write_env "$name" "" "${gateway_ip[$name]}/32"
+    # The gateway's image, built per project (#246): neither deployment shares it.
+    compose "$name" build --quiet grpc-gateway
     compose "$name" up --no-start --no-build --pull missing --no-deps postgres controller grpc-gateway tailscale >/dev/null 2>&1
     tailnet=$(docker network inspect --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "${project[$name]}_tailnet")
     [ -n "$tailnet" ] || fail "no Tailnet bridge for $name"

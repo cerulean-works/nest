@@ -339,10 +339,59 @@ def main():
         )
     check_dokploy(dokploy)
     check_local_db_tls_configs()
+    check_no_checkout_mounts()
     print(
         "PASS: rendered Compose isolation, Controller and Platform settings, default and local-db "
         "databases, state reuse, and Dokploy paths"
     )
+
+
+def checkout_paths(rendered, directory):
+    """Every bind mount, file config and file secret that resolves inside the
+    project directory, as (owner, path)."""
+    found = []
+    for name, service in rendered["services"].items():
+        for volume in service.get("volumes") or []:
+            if volume["type"] == "bind":
+                found.append((name, volume["source"]))
+    for kind in ("configs", "secrets"):
+        for name, item in (rendered.get(kind) or {}).items():
+            if "file" in item:
+                found.append((f"{kind}.{name}", item["file"]))
+    return [(o, p) for o, p in found if Path(p).resolve().is_relative_to(directory.resolve())]
+
+
+def check_no_checkout_mounts():
+    """#246: a Dokploy redeploy re-clones the checkout (the project directory). A
+    container the redeploy does not recreate keeps a bind to the deleted copy and
+    sees an empty directory, so no service, in any profile, may mount or read a
+    file from it. What a service needs is baked into its image or written from the
+    environment at start."""
+    rendered = render(
+        "compose.dokploy.yaml",
+        profiles=("*",),
+        NEST_TAILSCALE_AUTHKEY="",
+        NEST_GRPC_CLOUDFLARE_DNS_API_TOKEN="",
+    )
+    assert {"grpc-gateway", "grpc-certificate-publisher", "grpc-certificates"} <= set(
+        rendered["services"]
+    )
+    offending = checkout_paths(rendered, ROOT)
+    assert not offending, f"compose.dokploy.yaml mounts files from the checkout: {offending}"
+    # The check itself: the bind the gateway had before #246 is caught.
+    with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+        override = Path(temporary) / "bind.yaml"
+        override.write_text(
+            "services:\n  grpc-gateway:\n    volumes:\n"
+            "      - ./deploy/public-grpc:/opt/nest-grpc:ro\n"
+        )
+        bound = render(
+            "compose.dokploy.yaml",
+            overrides=(str(override.relative_to(ROOT)),),
+            profiles=("public-grpc",),
+            NEST_TAILSCALE_AUTHKEY="",
+        )
+    assert checkout_paths(bound, ROOT) == [("grpc-gateway", str(ROOT / "deploy/public-grpc"))]
 
 
 def check_local_db_tls_configs():
@@ -381,9 +430,17 @@ def check_dokploy(dokploy):
     assert {"--shields-up=false", "--ssh=false"} <= set(
         sidecar["environment"]["TS_EXTRA_ARGS"].split()
     )
-    [state, serve] = sidecar["volumes"]
+    [state] = sidecar["volumes"]
     assert (state["type"], state["source"]) == ("volume", "tailscale-state")
-    assert serve["source"] == str(ROOT / "docker/tailscale-serve") and serve["read_only"]
+    # #246: the default Serve configuration is written by the entrypoint, not read
+    # from the checkout, and it is the reviewed serve.json.
+    assert "TS_SERVE_CONFIG" not in sidecar["environment"]
+    [default] = re.findall(
+        r"printf '%s\\n' '(\{.*\})' > /run/nest-serve/serve.json", "\n".join(sidecar["entrypoint"])
+    )
+    assert json.loads(default) == json.loads(
+        (ROOT / "docker/tailscale-serve/serve.json").read_text()
+    )
     assert controller["read_only"]
     assert {t.split(":")[0] for t in controller["tmpfs"]} == {"/tmp", "/home/nest/.ssh"}
     # Google sign-in works without a port: the listener binds all interfaces only
@@ -477,15 +534,12 @@ def check_public_gateway():
     assert publisher["network_mode"] == "none" and not publisher.get("networks")
     assert not publisher.get("secrets")
     assert publisher["cap_drop"] == ["ALL"] and publisher["cap_add"] == ["CHOWN"]
-    assert publisher["read_only"] and publisher["image"] == services["grpc-gateway"]["image"]
+    assert publisher["read_only"] and publisher["build"] == services["grpc-gateway"]["build"]
     assert publisher["entrypoint"] == ["/bin/sh", "/opt/nest-grpc/publish-certificate.sh"]
     assert publisher["command"] == ["--watch"]
     assert publisher["environment"]["NEST_GRPC_GATEWAY_GID"] == "101"
     assert publisher["environment"]["NEST_GRPC_CERT_TRUST"] == "chain"
-    assert [v["source"] for v in publisher["volumes"]] == [
-        str(ROOT / "deploy/public-grpc"),
-        "grpc-certificates",
-    ]
+    assert [v["source"] for v in publisher["volumes"]] == ["grpc-certificates"]
     assert "grpc-acme-state" not in [v["source"] for v in publisher["volumes"]]
     gateway, acme, controller = (
         services["grpc-gateway"],
@@ -508,9 +562,22 @@ def check_public_gateway():
     assert public["secrets"]["cloudflare_dns_api_token"]["environment"] == (
         "NEST_GRPC_CLOUDFLARE_DNS_API_TOKEN"
     )
-    config, certificates = gateway["volumes"]
-    assert config["source"] == str(ROOT / "deploy/public-grpc") and config["read_only"]
+    [certificates] = gateway["volumes"]
     assert certificates["source"] == "grpc-certificates" and certificates["read_only"]
+    # #246: the scripts and Envoy template are baked into images built from the
+    # pinned base on every deploy, never read from the checkout at run time.
+    for name, base in (
+        ("grpc-gateway", "envoyproxy/envoy:v1.36.2"),
+        ("grpc-certificate-publisher", "envoyproxy/envoy:v1.36.2"),
+        ("grpc-certificates", "goacme/lego:v4.25.2"),
+    ):
+        service = services[name]
+        assert service["build"]["context"] == str(ROOT / "deploy/public-grpc"), name
+        assert service["build"]["args"] == {"NEST_GRPC_BASE_IMAGE": base}, name
+        assert service["pull_policy"] == "build", name
+        # Unset, Compose names the image after the project: Main's build never
+        # retags Release's (multi-environment.md).
+        assert "image" not in service, name
     assert gateway["environment"]["NEST_GRPC_EDGE_PROXY"] == "10.0.1.7/32"
     # Unpinned, the gateway follows Dokploy's Traefik by name (2026-12-06 outage), and
     # its health check reports whether Envoy enforces the edge proxy's current peer.
