@@ -328,7 +328,8 @@ For `v0.1.0a5`, the tag waits for all of these:
 **After the tag.**
 
 7. **Verifies the published release:** the tag's docs version exists and its
-   Install page shows the pinned command for this tag; a fresh
+   Install page shows the pinned command for this tag (the docs site is behind
+   Cloudflare Access, so a signed-in operator makes this check); a fresh
    `uv add "nest @ git+https://github.com/cerulean-works/nest@<tag>"` resolves in
    `uv.lock` to the commit verified before the tag, installs the package version
    that matches the tag, and `uv run nest --help` works; the same install from a
