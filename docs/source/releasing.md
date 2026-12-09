@@ -309,9 +309,10 @@ For `v0.1.0a5`, the tag waits for all of these:
   operator-approved aggregate capacity policy if both use the same HPC account;
   a redeploy of one that leaves the other's routes and state untouched;
   runtime-state isolation, checked on the first Release job after Deploy on each
-  Platform: the worker's `HOME`, working directory and site binds, and uv and XDG
-  caches are under the Release deployment's `NEST_SLURM_WORKDIR` and the host home
-  directory is not visible (#224, #228; hardening, not a sandbox or
+  Platform: the worker's `HOME`, working directory, uv and XDG caches and other
+  deployment-specific binds (not the normal site and system mounts) are under
+  the Release deployment's `NEST_SLURM_WORKDIR` and the host home directory is
+  not visible (#224, #228; hardening, not a sandbox or
   tenant-isolation guarantee; the worker checkout must be updated to the release
   SHA before Deploy, with Release jobs drained or quiesced until these checks
   pass);
