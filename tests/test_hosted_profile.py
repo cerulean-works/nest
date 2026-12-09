@@ -170,6 +170,7 @@ class HostedSettingsTests(HostedCase):
         longer = str(cap + 1)
         staging = "staging.example.org:443"
         gateways = {
+            "hosted default": {},
             "hosted profile": {"NEST_PROFILE": "hosted"},
             "hosted gateway by address": {
                 "NEST_CONTROLLER_ADDRESS": HOSTED_GRPC_ADDRESS,
@@ -203,6 +204,12 @@ class HostedSettingsTests(HostedCase):
                     rf".*\(got {cap + 1:g}\)",
                 ):
                     load_client_config({**environ, "NEST_RPC_TIMEOUT": longer})
+        # Only the hosted default points at the local Controller's opt-out.
+        with self.assertRaisesRegex(ConfigError, "set NEST_PROFILE=local"):
+            load_client_config({"NEST_RPC_TIMEOUT": longer})
+        with self.assertRaises(ConfigError) as refused:
+            load_client_config({"NEST_PROFILE": "hosted", "NEST_RPC_TIMEOUT": longer})
+        self.assertNotIn("NEST_PROFILE=local", str(refused.exception))
         # Direct connections are not capped: a Tailnet name reaches its Controller
         # without the gateway, and the SDK cannot know what is behind other addresses.
         direct = {
@@ -215,7 +222,7 @@ class HostedSettingsTests(HostedCase):
                 "NEST_CONTROLLER_ADDRESS": "controller.example.org:50051",
                 "NEST_CONTROLLER_TLS": "true",
             },
-            "loopback": {},
+            "loopback": {"NEST_PROFILE": "local"},
         }
         for name, environ in direct.items():
             with self.subTest(name):
