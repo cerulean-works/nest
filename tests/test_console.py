@@ -747,7 +747,7 @@ class ShellBrowserTests(_BrowserBase):
         pages = self.nav.get_by_role("group", name="Project pages")
         self.assertEqual(
             pages.get_by_role("link").all_inner_texts(),
-            ["Members", "Usage limits", "Invitations", "Activity", "CI access"],
+            ["Members", "Executions", "Usage limits", "Invitations", "Activity", "CI access"],
         )
         self.assertEqual(
             pages.get_by_role("link", name="Members").get_attribute("aria-current"), "page"
@@ -768,7 +768,9 @@ class ShellBrowserTests(_BrowserBase):
         self.service.add_member(browser(users["owner"]), pid, me, "viewer")
         self.go(f"/projects/{pid}", "Members")
         pages = self.nav.get_by_role("group", name="Project pages")
-        self.assertEqual(pages.get_by_role("link").all_inner_texts(), ["Members", "Usage limits"])
+        self.assertEqual(
+            pages.get_by_role("link").all_inner_texts(), ["Members", "Executions", "Usage limits"]
+        )
         # Not a platform administrator: no Platform section.
         self.assertEqual(self.nav.get_by_text("Platform", exact=True).count(), 0)
         # Opened by address, the pages the sidebar hides say so.
