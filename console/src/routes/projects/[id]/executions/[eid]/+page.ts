@@ -5,11 +5,10 @@ import type { ExecutionDetail } from '#lib/executions.ts';
 import type { PageLoad } from './$types';
 
 /** One Execution: its state (refreshed from Slurm), attempts and what the caller may do. */
-export const load: PageLoad = async ({ fetch, params, depends }) => {
+export const load: PageLoad = async ({ fetch, params }) => {
 	const id = params.id.toLowerCase();
 	const eid = params.eid.toLowerCase();
 	if (!/^[0-9a-f]{32}$/.test(eid)) error(404, 'Not found');
-	depends('nest:execution');
 	try {
 		const detail = await attempt(
 			get<ExecutionDetail>(`/api/projects/${q(id)}/executions/${q(eid)}`, fetch)

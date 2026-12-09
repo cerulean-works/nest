@@ -698,6 +698,29 @@ class ExecutionsBrowserTests(_ConsoleExecutionsBase):
         self.assertLessEqual(len(text), LOG_VIEW_BYTES)
         self.assertEqual(self.problems, [])
 
+    def test_a_refused_refresh_keeps_the_run_and_its_polling(self):
+        execution_id, _ = self.held_job()
+        self.detail(execution_id)
+        route = f"**/api/projects/{self.project}/executions/{execution_id}"
+        self.page.route(
+            route,
+            lambda r: r.fulfill(
+                status=429,
+                headers={"Retry-After": "10"},
+                content_type="application/json",
+                body=json.dumps({"error": "rate_limited", "limit": "user", "retry_after": 10}),
+            ),
+        )
+        self.page.get_by_role("button", name="Refresh").click()
+        self.page.get_by_text("Too many requests for now").wait_for()
+        # The run last read stays, with its actions.
+        self.assertIn("Running", self.page.get_by_label("Execution summary").inner_text())
+        self.page.get_by_role("button", name="Cancel run").wait_for()
+        self.page.unroute(route)
+        self.page.get_by_role("button", name="Refresh").click()
+        self.page.get_by_text("Too many requests for now").wait_for(state="detached")
+        self.assertEqual(self.problems, [])
+
     def test_the_submitter_cancels_a_running_run(self):
         execution_id, _ = self.held_job()
         self.detail(execution_id)

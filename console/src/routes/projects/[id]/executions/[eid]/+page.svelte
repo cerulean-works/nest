@@ -2,7 +2,6 @@
 	import DownloadIcon from '@lucide/svelte/icons/download';
 	import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
 	import { onDestroy } from 'svelte';
-	import { invalidate } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { get, post, q, type Shell } from '#lib/api.ts';
 	import { change } from '#lib/change.ts';
@@ -27,6 +26,7 @@
 		toneOf,
 		type Attempt,
 		type CancelOutcome,
+		type ExecutionDetail,
 		type ExecutionLog
 	} from '#lib/executions.ts';
 	import { describe, when } from '#lib/messages.ts';
@@ -43,7 +43,11 @@
 		{ label: 'Executions', href: resolve('/projects/[id]/executions', { id: data.id }) }
 	]);
 	const path = $derived(`/api/projects/${q(data.id)}/executions/${q(data.eid)}`);
-	const detail = $derived(data.detail?.ok ? data.detail.value : null);
+	// A refresh is read in place: a failed one (a 429, Nest unreachable) keeps the run last
+	// shown and its polling, and says why beside it.
+	let fresh = $state<ExecutionDetail | null>(null);
+	let refreshError = $state<string | null>(null);
+	const detail = $derived(fresh ?? (data.detail?.ok ? data.detail.value : null));
 	const run = $derived(detail?.execution ?? null);
 
 	let cancelOpen = $state(false);
@@ -72,7 +76,12 @@
 	async function refresh() {
 		refreshing = true;
 		try {
-			await invalidate('nest:execution');
+			try {
+				fresh = await get<ExecutionDetail>(path);
+				refreshError = null;
+			} catch (error) {
+				refreshError = describe(error);
+			}
 			if (readsLog) await readLog();
 		} finally {
 			refreshing = false;
@@ -195,6 +204,11 @@
 			{/if}
 		{/snippet}
 
+		{#if refreshError}
+			<div class="mb-5">
+				<Callout tone="warn">{refreshError} Showing the state last read.</Callout>
+			</div>
+		{/if}
 		{#if run.state === 'UNKNOWN'}
 			<div class="mb-5">
 				<Callout tone="warn">
@@ -441,7 +455,11 @@
 		confirm="Cancel run"
 		run={() =>
 			change(
-				() => post<CancelOutcome>(`${path}/cancel`),
+				async () => {
+					const outcome = await post<CancelOutcome>(`${path}/cancel`);
+					fresh = null; // The page is read again with the run's new state.
+					return outcome;
+				},
 				(r) => CANCELLED[r.outcome] ?? 'Cancellation requested.'
 			)}
 	/>
