@@ -24,7 +24,7 @@
 		type ExecutionRow
 	} from '#lib/executions.ts';
 	import { describe, title, when } from '#lib/messages.ts';
-	import { labelOf } from '#lib/projects.ts';
+	import { labelOf, MANAGERS } from '#lib/projects.ts';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -34,6 +34,8 @@
 	const label = $derived(project ? labelOf(project, shell.projects) : 'Project');
 	const trail = $derived([{ label, href: resolve('/projects/[id]', { id: data.id }) }]);
 	const path = $derived(`/api/projects/${q(data.id)}/executions`);
+	// Managers list every run; a member's listing is always their own (the server decides).
+	const manager = $derived(!!project && MANAGERS.includes(project.role));
 
 	// The first page comes with the page; filters and further pages are read in place.
 	const first = $derived(data.first?.ok ? data.first.value : null);
@@ -92,7 +94,16 @@
 	};
 </script>
 
-{#if data.first && !data.first.ok}
+{#if data.first && !data.first.ok && data.first.why === 'refused'}
+	<Page title="Executions" {trail}>
+		<EmptyState variant="onboarding" title="Runs are private">
+			{#snippet lead()}
+				A Project’s Owner and Admins see all of its runs, and each member sees their own. A viewer
+				sees none.
+			{/snippet}
+		</EmptyState>
+	</Page>
+{:else if data.first && !data.first.ok}
 	<Unavailable why={data.first.why} title="Executions" {trail} />
 {:else if data.unavailable}
 	<Page title="Executions" {trail}>
@@ -106,8 +117,10 @@
 {:else}
 	<Page title="Executions" {trail}>
 		<p class="mb-4 text-[13px] text-muted-foreground">
-			Runs in this Project{#if served}&nbsp;on <span class="font-medium">{served}</span>{/if},
-			newest first. The list shows Nest’s records; open a run to ask Slurm for its current state.
+			{manager ? 'Every run in this Project' : 'Your runs in this Project'}{#if served}&nbsp;on <span
+					class="font-medium">{served}</span
+				>{/if}, newest first. The list shows Nest’s records; open a run to ask Slurm for its current
+			state.
 		</p>
 
 		<form
@@ -136,15 +149,17 @@
 					onchange={() => read(null)}
 				/>
 			</label>
-			<label class="flex h-8 items-center gap-2 text-[13px]">
-				<input
-					type="checkbox"
-					class="size-4 accent-nest"
-					bind:checked={mine}
-					onchange={() => read(null)}
-				/>
-				Only mine
-			</label>
+			{#if manager}
+				<label class="flex h-8 items-center gap-2 text-[13px]">
+					<input
+						type="checkbox"
+						class="size-4 accent-nest"
+						bind:checked={mine}
+						onchange={() => read(null)}
+					/>
+					Only mine
+				</label>
+			{/if}
 		</form>
 
 		{#if failure}

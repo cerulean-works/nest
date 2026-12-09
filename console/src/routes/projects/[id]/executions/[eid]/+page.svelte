@@ -161,7 +161,15 @@
 	};
 </script>
 
-{#if data.detail && !data.detail.ok}
+{#if data.detail && !data.detail.ok && data.detail.why === 'refused'}
+	<Page title="Execution" {trail}>
+		<EmptyState variant="onboarding" title="This run is private">
+			{#snippet lead()}
+				Only the member who submitted it and the Project’s Owner and Admins can see it.
+			{/snippet}
+		</EmptyState>
+	</Page>
+{:else if data.detail && !data.detail.ok}
 	<Unavailable why={data.detail.why} title="Execution" trail={trail.slice(0, 1)} />
 {:else if data.unavailable || !detail || !run}
 	<Page title="Execution" {trail}>

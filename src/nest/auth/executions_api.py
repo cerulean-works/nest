@@ -8,17 +8,22 @@ The Console's Executions routes (G01/G02b), served by the auth listener.
 | `GET` | `/api/projects/<id>/executions/<eid>/logs` | The end of its worker job log, redacted (`?download=1`: as a text file) |
 | `POST` | `/api/projects/<id>/executions/<eid>/cancel` | Cancels it, as `CancelExecution` does |
 
-They are the Controller's own execution RPCs seen from the browser, decided by
-the same checks on the same records (see [`authz.ExecutionAccess`]), never a
-second rule set:
+They use the Controller's own execution checks on the same records (see
+[`authz.ExecutionAccess`]), never a second rule set, with one boundary for every
+route (#238): a caller sees exactly the runs whose output they may read
+(`artifact.read_sensitive`). An Owner or Admin sees every run of the Project, a
+member only their own, and a viewer none (`403` `forbidden`, `role`). This is
+narrower than the `ListExecutions` and `GetExecution` RPCs, which show every
+role the Project's runs (see the permission matrix in [`authz.decide`]).
 
 - The listing needs `run.read` in the Project and the served Platform's grant,
-  exactly as `ListExecutions` (every role may read the Project's Runs; see the
-  permission matrix in [`authz.decide`]). `mine=1` lists only the caller's own.
-  Rows come from the registry only; nothing is asked of Slurm.
-- One execution needs `run.read` on it, as `GetExecution`, and its state is
-  refreshed from Slurm the same way ([`detached.observed_status`]). An
-  execution of another Project, or one the caller may not see, is `404`: the
+  as `ListExecutions`, then the boundary above: a member's listing is always
+  their own runs, and `mine=1` narrows an Owner's or Admin's. Rows come from the
+  registry only; nothing is asked of Slurm.
+- One execution needs `run.read` and `artifact.read_sensitive` on it, as
+  `GetExecutionResult`; another member's run is `403`. Its state is refreshed
+  from Slurm as `GetExecution` does ([`detached.observed_status`]). An execution
+  of another Project, or one in a Project the caller is not in, is `404`: the
   record's Project must be the route's, so no ID leaks across Projects.
 - Its log is a sensitive artifact, as for `GetExecutionLog`: an Owner or Admin
   reads any execution's, a member only their own, and a viewer none (`403`
@@ -26,7 +31,8 @@ second rule set:
   `read: logs`) before anything is read. The bytes are decoded as UTF-8 with
   replacement and every secret the Controller registered for masking is
   replaced with `***` (see [`_logging.register_secret`]); the Console renders
-  them as text, never markup. At most [`auth.executions_api.LOG_VIEW_BYTES`] are
+  them as text, never markup. While the job is live, a last line without its
+  newline is held back until it is complete. At most [`auth.executions_api.LOG_VIEW_BYTES`] are
   answered from the log's end (`truncated` says when more came before), and a
   download at most [`backends.slurm.SlurmBackend.MAX_LOG_BYTES`].
 - A result is never read, downloaded or unpickled here: the page says whether
@@ -54,7 +60,15 @@ from uuid import UUID
 
 from .._logging import get_logger, redact
 from ..admission import REMOTE_APPLICATION_ERROR
-from ..authz import Action, Authorizer, Target, decide, session_allows
+from ..authz import (
+    AccessDeniedError,
+    Action,
+    Authorizer,
+    Decision,
+    Target,
+    decide,
+    session_allows,
+)
 from ..backends.slurm import SlurmBackend
 from ..db._transaction import transaction
 from ..db.executions import Attempt, Execution, ListingTimeoutError
@@ -87,6 +101,9 @@ MAX_LIST_LIMIT = 200
 
 LOG_VIEW_BYTES = 256 * 1024
 """Most bytes of a log's end the Console shows; the download gives up to 1 MiB."""
+
+MANAGERS = ("owner", "admin")
+"""Roles that read every run of their Project."""
 
 _EXECUTION_ID = re.compile(r"[0-9a-f]{32}")
 
@@ -178,11 +195,17 @@ class ExecutionConsole:
         mine: bool = False,
     ) -> dict[str, object]:
         """
-        A page of the Project's executions on the served Platform, newest first,
-        as `ListExecutions` lists them.
+        A page of the Project's executions on the served Platform, newest first.
+
+        Narrower than `ListExecutions` (#238): an Owner or Admin lists every run, a
+        member only their own (whatever `mine` says), and a viewer none. These are
+        exactly the runs whose output the caller may read
+        (`artifact.read_sensitive`), so nothing listed here is a run the caller
+        could not open.
 
         Raises:
-            [`authz.AccessDeniedError`]: Without `run.read` or the Platform's grant.
+            [`authz.AccessDeniedError`]: Without `run.read` or the Platform's grant,
+                or `role` for a viewer.
             `ValueError`: For an invalid filter or page token.
         """
         admission = self._admission()
@@ -191,6 +214,23 @@ class ExecutionConsole:
         statuses = attempt_statuses(states)
         older_than = page_position(page) if page else None
         self.access.authorize_list(who, project_id)
+        role = self._role(who, project_id)
+        if role in MANAGERS:
+            everyone = True
+        elif decide(
+            who, role, Action.ARTIFACT_READ_SENSITIVE, Target(run_submitted_by=who.user_id)
+        ):
+            everyone = False  # A member: their own runs only.
+        else:
+            decision = Decision(False, "role")
+            self.access.authorizer.denied(
+                who,
+                str(Action.ARTIFACT_READ_SENSITIVE),
+                project_id,
+                decision.reason,
+                {"provider": self.access.provider_id, "read": "list", "via": "console"},
+            )
+            raise AccessDeniedError(Action.ARTIFACT_READ_SENSITIVE, decision)
         platform_id = self.access.platform_id
         assert platform_id is not None
         listed = admission.registry.list_latest(
@@ -201,7 +241,7 @@ class ExecutionConsole:
             created_after=created_after,
             created_before=created_before,
             older_than=older_than,
-            owner_user_id=who.user_id if mine else None,
+            owner_user_id=who.user_id if mine or not everyone else None,
         )
         truncated = len(listed) > limit
         owners = bool(session_allows(who, Action.MEMBER_LIST))
@@ -238,11 +278,17 @@ class ExecutionConsole:
         One execution: its state refreshed from Slurm as `GetExecution` does, every
         attempt's recorded evidence, and what the caller may do with it.
 
+        Needs what reading its output needs (#238): `run.read` and
+        `artifact.read_sensitive`, so an Owner or Admin opens any run, a member
+        only their own, and a viewer none. Its error message, attempts and result
+        availability are therefore never shown to anyone who may not read its log.
+
         Raises:
-            [`authz.AccessDeniedError`]: If the caller may not read it (not found).
+            [`authz.AccessDeniedError`]: Not found, or `403` for a caller who may
+                see the Project's runs but not this one's output.
         """
         admission = self._admission()
-        record = self._record(who, project_id, execution_id, Action.RUN_READ)
+        record = self._record(who, project_id, execution_id, Action.RUN_READ, output=True)
         status = observed_status(admission, record)
         execution = admission.registry.get(execution_id, project_id=project_id)
         attempts = admission.registry.attempts(execution_id, project_id=project_id)
@@ -347,6 +393,11 @@ class ExecutionConsole:
             offset = window.offset + skipped
         else:
             offset = 0
+        if not state.terminal and data and not data.endswith(b"\n"):
+            # A live job may be mid-write: its last line (perhaps part of a secret)
+            # waits for the next read.
+            cut = data.rfind(b"\n")
+            data = data[: cut + 1] if cut >= 0 else b""
         text = redact(data.decode("utf-8", errors="replace"))
         return LogView(
             "available",

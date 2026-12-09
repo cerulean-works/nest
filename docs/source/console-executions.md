@@ -11,25 +11,30 @@ Open a Project in the Console and choose **Executions** in the sidebar
 
 ## Who sees what
 
-The page uses the same checks as the Controller's execution RPCs. Nothing is
-decided in the browser:
+You see exactly the runs whose output you may read. The server decides on every
+route, using the Controller's own checks:
 
 | | Owner | Admin | Member | Viewer |
 | --- | --- | --- | --- | --- |
-| List the Project's runs and open one (`run.read`) | yes | yes | yes | yes |
-| Read a run's log, and see whether it has a result (`artifact.read_sensitive`) | every run | every run | own runs | no |
+| List runs and open one, with its log and whether it has a result | every run | every run | own runs | no |
 | Cancel a run (`run.cancel`) | own runs | own runs | own runs | no |
 
-This is the [Project role matrix](projects#roles) that `ListExecutions`,
-`GetExecution`, `GetExecutionLog` and `CancelExecution` already apply. Every role
-can list the Project's runs, as with `ListExecutions`. **Only mine** narrows the
-list to your own. A run's output (its log and its result) is a sensitive artifact.
-If you can't read it, the page says so and never requests it. Admins can read
-other members' output, but they can't cancel other members' runs.
+A member's list always shows only their own runs. **Only mine**, offered to
+Owners and Admins, narrows their list to the runs they submitted. Opening
+another member's run is refused as private, and so is any run for a viewer.
+The Executions entry isn't shown to viewers. Admins can read other members'
+runs, but they can't cancel them.
+
+This boundary is narrower than the gRPC `ListExecutions` and `GetExecution`,
+which show every role the Project's run metadata (the
+[Project role matrix](projects#roles): "Read ... Runs"). In the Console, a run's
+details (its error message, its attempts and whether it has a result) are
+treated as part of its output (`artifact.read_sensitive`), as for
+`GetExecutionLog` and `GetExecutionResult`.
 
 The page lists only the runs whose latest attempt is on the Controller's own HPC
-Platform. A run in another Project, or one you aren't allowed to see, is "not
-available", in the same way as a run that doesn't exist.
+Platform. A run in another Project returns "not available", in the same way as a
+run that doesn't exist.
 
 ## The list
 
@@ -81,9 +86,14 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   first whole line. The page says when earlier output was left out.
   **Download log** gives up to the last 1 MiB as a text file, and
   `nest execution logs <ID>` reads all of it. The log is shown as text, never as
-  markup. Every secret the Controller has registered for masking (its SSH key,
-  TLS key, database and OAuth secrets, SMTP password) is replaced with `***`.
-  Anything else your code printed is shown as printed, so don't print secrets.
+  markup. Every secret the Controller has registered for masking is replaced
+  with `***`: its SSH key line by line, its TLS key, its database and OAuth
+  secrets, and its SMTP password. This is the masking Nest's own log output
+  already uses. The worker doesn't redact anything itself. Anything else your
+  code printed, such as a token from your own environment, is shown as printed,
+  so don't print secrets. While a run is live, a last line without its newline
+  is held back until it is complete, so a secret being written is never shown
+  in part.
 - While a run is live, the page reads its state and log again every 10 seconds.
   Use **Refresh** to read them sooner. Logs aren't streamed live.
 - **Cancel run** works only on your own run. It has the effect of `job.cancel()`:
