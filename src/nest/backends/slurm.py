@@ -2419,6 +2419,11 @@ class SlurmBackend:
                     "must have the same CPU architecture, work directory and image as the "
                     "login and worker nodes"
                 )
+            message += (
+                "; a Platform's Nest checkout older than this Controller also causes this "
+                f"(its build script must write {RUNTIME_READY_MARK!r} to .ready): update "
+                "each Platform's checkout before the Controller"
+            )
             raise InfrastructureError(message, job_id=job_id)
 
         return env_dir

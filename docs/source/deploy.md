@@ -115,8 +115,13 @@ configuration binds by default.
   the host home directory, which containers no longer see. On the first call that
   uses each such environment, the Controller submits an environment build job. That
   job keeps the environment if its Python still runs in the container, and rebuilds
-  it otherwise. No manual cleanup is needed. Deploy the Controller and the Slurm
-  scripts of the same release together.
+  it otherwise. No manual cleanup is needed.
+- **Roll out in this order:** update each Platform's Nest checkout (its
+  `project/scripts`) first, then the Controller. The older Controller accepts
+  runtimes from the new scripts. A Controller updated first rejects every runtime
+  that an older checkout builds, and every call that uses a Python environment
+  fails with `Environment build completed but cache is not ready`. If that
+  happens, update the checkout; no runtime needs to be removed.
 - Give each deployment, and each Platform of a deployment, its own
   `NEST_SLURM_WORKDIR` (or `NEST_PLATFORM_<ID>_WORKDIR`). Never place one inside
   another deployment's work directory: its containers would see that deployment's
