@@ -33,10 +33,11 @@ the Quickstart keeps this commit, which still has the blocking `.remote()` call 
 uses. The pin changes only after the maintainer approves a new compatible commit
 and the operator announces it.
 
-**Why a commit and not a tag.** Until the planned pre-release `v0.1.0a5` is
-listed on the [Releases page](https://github.com/cerulean-works/nest/releases), its
-tag does not exist, and once it is, the pin changes only when the maintainer
-approves and the operator announces it. The development build `@main`
+**Why a commit and not a tag.** Do not install the planned pre-release
+`v0.1.0a5` until it is listed on the
+[Releases page](https://github.com/cerulean-works/nest/releases): until then it is
+only planned, and the install may fail. Once it is listed, the pin changes only
+when the maintainer approves and the operator announces it. The development build `@main`
 moves with every merge and can be incompatible with the Release deployment, so it
 is no substitute. A full commit hash names exactly one tree, which is what the
 Quickstart installs. See [Install Nest](installation#install-for-the-hosted-early-access-pilot).
