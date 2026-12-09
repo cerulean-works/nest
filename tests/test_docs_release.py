@@ -425,6 +425,57 @@ class QuickstartGpuWordingTests(unittest.TestCase):
 
 
 @requires_docs
+class ReleaseSourceTests(unittest.TestCase):
+    """Every page names the same Release rollout source: an approved `v*` tag (#207 review)."""
+
+    @classmethod
+    def setUpClass(cls):
+        # Read in setUpClass: the Controller image has no docs (see below).
+        cls.pages = {
+            "releasing.md": RELEASING.read_text(),
+            "developing.md": (DOCS / "developing.md").read_text(),
+            "multi-environment.md": (DOCS / "multi-environment.md").read_text(),
+            # Comment markers removed, so a sentence wrapped across comment lines matches.
+            "release.env.example": re.sub(
+                r"^#\s?",
+                "",
+                (ROOT / "deploy" / "environments" / "release.env.example").read_text(),
+                flags=re.MULTILINE,
+            ),
+            "docs.yml": (ROOT / ".github" / "workflows" / "docs.yml").read_text(),
+        }
+
+    def test_no_page_says_release_runs_or_follows_the_branch(self):
+        branch_source = re.compile(
+            r"release` branch, which the Release deployment runs"
+            r"|Release deployment can run a commit of the `release` branch"
+            r"|what the Release deployment runs\)",
+        )
+        for name, text in self.pages.items():
+            with self.subTest(page=name):
+                self.assertIsNone(branch_source.search(" ".join(text.split())))
+
+    def test_every_source_statement_names_an_approved_tag(self):
+        tag_source = re.compile(r"approved,? immutable `v\*`\s+tag|approved `v\*` tag")
+        for name in (
+            "releasing.md",
+            "developing.md",
+            "multi-environment.md",
+            "release.env.example",
+        ):
+            with self.subTest(page=name):
+                self.assertRegex(" ".join(self.pages[name].split()), tag_source)
+
+    def test_a_release_push_is_docs_only_and_an_untagged_rollout_is_gated(self):
+        branch_docs = " ".join(
+            section(self.pages["releasing.md"], "## Release branch docs").split()
+        )
+        self.assertIn("is **not** a rollout trigger", branch_docs)
+        self.assertIn("must not follow the `release` branch with automatic deploys", branch_docs)
+        self.assertIn("same preflight, backup and recorded approval as a tag", branch_docs)
+
+
+@requires_docs
 class HostedRolloutApprovalTests(unittest.TestCase):
     """The hosted-default gate and its rollback (review of the docs cleanup, #188)."""
 
