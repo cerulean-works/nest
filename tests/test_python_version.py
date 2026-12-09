@@ -9,6 +9,7 @@ interpreter that would unpickle the call, reporting
 uses the image's own Python, and environment IDs do not change.
 """
 
+import pickle
 import sys
 from pathlib import Path
 from typing import cast
@@ -20,7 +21,7 @@ from fake_hpc import FakeHpc
 from test_controller import controller_at_free_port
 
 import nest
-from nest import python_version
+from nest import outcome, python_version, worker
 from nest.backends.slurm import environment_id
 from nest.errors import ERROR_KIND_METADATA, PythonVersionMismatchError, RemoteExecutionError
 from nest.proto import execution_pb2
@@ -104,8 +105,12 @@ def test_project_allowing_the_client_python_passes(pyproject, lock):
 def test_check_interpreter():
     python_version.check_interpreter(None, OTHER)  # nothing recorded: older client
     python_version.check_interpreter(CLIENT, CLIENT)
-    with pytest.raises(PythonVersionMismatchError, match=f"pickled by Python {CLIENT}"):
+    with pytest.raises(PythonVersionMismatchError, match=f"pickled by Python {CLIENT}") as caught:
         python_version.check_interpreter(CLIENT, OTHER)
+    assert "uv lock" in str(caught.value)
+    with pytest.raises(PythonVersionMismatchError, match="Platform's Nest worker") as caught:
+        python_version.check_interpreter(CLIENT, OTHER, user_environment=False)
+    assert "requires-python" not in str(caught.value)
 
 
 def test_build_request_records_the_client_version(tmp_path):
@@ -191,9 +196,14 @@ def test_worker_reports_a_mismatch_before_unpickling(
     assert f"pickled by Python {OTHER}" in error.remote_message
     assert f"runs Python {CLIENT}" in error.remote_message
     assert "did not run" in error.remote_message
-    # The remedy is the project's requires-python, never another client Python.
-    assert "requires-python" in error.remote_message
-    assert "call from" not in error.remote_message
+    if with_project:
+        # The remedy is the project's requires-python, never another client Python.
+        assert "requires-python" in error.remote_message
+        assert "call from" not in error.remote_message
+    else:
+        # Without a project there is no requires-python to change.
+        assert "requires-python" not in error.remote_message
+        assert f"call from a Python {CLIENT} client" in error.remote_message
     assert not marker.exists()
     assert len(_jobs(hpc, WORKER_SCRIPT)) == 1
 
@@ -220,3 +230,85 @@ def test_a_request_without_a_version_still_runs(slurm_controller, hpc):
     )
     assert cloudpickle.loads(response.result) == 7
     assert list(hpc.base.rglob(python_version.VERSION_FILE)) == []
+
+
+# Worker side: an unverifiable version fails closed
+
+
+def _interpreter(tmp_path: Path, body: str) -> str:
+    """A fake user interpreter: a shell script that ignores its arguments."""
+    path = tmp_path / "bin" / "python"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("#!/bin/sh\n" + body + "\n")
+    path.chmod(0o755)
+    return str(path)
+
+
+def _job(tmp_path: Path, staged: str | None) -> Path:
+    job = tmp_path / "job"
+    job.mkdir(parents=True)
+    if staged is not None:
+        (job / python_version.VERSION_FILE).write_text(staged)
+    return job
+
+
+def test_absent_version_checks_nothing(tmp_path):
+    # Legacy client or Controller: not even the interpreter is asked.
+    worker.check_python_version(_job(tmp_path, None), str(tmp_path / "missing-python"))
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        ("exit 1", "exited with status 1"),
+        ("echo not-a-version", "exited with status 0 without reporting it"),
+        ("true", "without reporting it"),
+        ("exec sleep 30", "did not report it within"),
+    ],
+)
+def test_unverifiable_interpreter_fails_closed(tmp_path, monkeypatch, body, reason):
+    monkeypatch.setattr(worker, "PYTHON_PROBE_TIMEOUT", 0.5)
+    with pytest.raises(PythonVersionMismatchError, match=reason):
+        worker.check_python_version(_job(tmp_path, CLIENT), _interpreter(tmp_path, body))
+
+
+def test_missing_interpreter_fails_closed(tmp_path):
+    with pytest.raises(PythonVersionMismatchError, match="could not be started"):
+        worker.check_python_version(_job(tmp_path, CLIENT), str(tmp_path / "missing-python"))
+
+
+def test_malformed_staged_version_fails_closed(tmp_path):
+    with pytest.raises(PythonVersionMismatchError, match="not a major.minor"):
+        worker.check_python_version(_job(tmp_path, "3.14; id"), None)
+
+
+def test_probe_tolerates_a_startup_line(tmp_path):
+    interpreter = _interpreter(tmp_path, f"echo 'site banner'; echo {CLIENT}")
+    worker.check_python_version(_job(tmp_path, CLIENT), interpreter)
+    with pytest.raises(PythonVersionMismatchError, match=f"runs Python {CLIENT}"):
+        worker.check_python_version(_job(tmp_path / "other", OTHER), interpreter)
+
+
+@pytest.mark.parametrize("body", ["exit 1", "echo garbage", f"echo {OTHER}"])
+def test_worker_never_runs_the_call_when_the_check_fails(tmp_path, monkeypatch, body):
+    job = _job(tmp_path, CLIENT)
+    marker = tmp_path / "ran"
+    # The fake interpreter records whether the runner was ever launched.
+    interpreter = _interpreter(
+        tmp_path,
+        f'case "$2" in -c) {body};; *) touch {marker};; esac',
+    )
+    (job / "input.pkl").write_bytes(cloudpickle.dumps((marker.touch, (), {})))
+    output = job / "output.pkl"
+    monkeypatch.delenv("NEST_GPU_REQUESTED", raising=False)
+    monkeypatch.setattr(
+        sys, "argv", ["nest.worker", str(job / "input.pkl"), str(output), interpreter]
+    )
+    monkeypatch.chdir(tmp_path)
+
+    assert worker.main() == 0
+    assert not marker.exists()
+    record = pickle.loads(output.read_bytes())
+    assert record["type"] == "nest.errors.PythonVersionMismatchError"
+    assert "did not run" in record["message"]
+    assert outcome.parse((job / outcome.OUTCOME_FILE).read_bytes()).status == outcome.RAISED

@@ -48,10 +48,18 @@ unpickling or bytecode error:
   `RemoteExecutionError` with `remote_type`
   `nest.errors.PythonVersionMismatchError`. The message names both versions. The
   Controller records it as an application failure, like any other remote
-  exception.
+  exception. The check fails closed: if the environment's interpreter cannot be
+  started, times out or does not report its version, the call also does not run
+  and raises the same error, naming the reason. Calling again is safe.
 
-To fix either case, set the project's `requires-python` to allow your client's
-Python minor version (for example `requires-python = ">=3.14"`), then run `uv lock`.
+A call without `project=` runs in the Platform's Nest worker, which has no
+`requires-python` of yours to change. For a mismatch there, call from a client on
+the Python minor version the message names, or ask the Platform operator to update
+the worker.
+
+To fix a mismatch in a project environment, set the project's `requires-python` to
+allow your client's Python minor version (for example `requires-python = ">=3.14"`),
+then run `uv lock`.
 The changed lock gives the environment a new ID, so the environment is rebuilt with
 the runtime image's Python. This also fixes an environment that an earlier Nest
 release built with another Python. That environment keeps its ID, and Nest reuses

@@ -92,7 +92,7 @@ _PATCH_RELEASES = 100
 """Patch releases of a minor version tried against `requires-python`."""
 
 
-def check_interpreter(expected: str | None, actual: str) -> None:
+def check_interpreter(expected: str | None, actual: str, *, user_environment: bool = True) -> None:
     """
     Refuses to unpickle a call with an interpreter of another major.minor version
     than the client that pickled it.
@@ -101,6 +101,10 @@ def check_interpreter(expected: str | None, actual: str) -> None:
         expected (`str | None`): The client's major.minor recorded at submission;
             `None` (an older client or Controller) checks nothing.
         actual (`str`): The major.minor of the interpreter that would run the call.
+        user_environment (`bool`, *optional*, defaults to `True`): Whether that
+            interpreter is the call's project environment (`project=`), whose
+            `requires-python` the caller can change, rather than the Platform's
+            Nest worker.
 
     Raises:
         [`errors.PythonVersionMismatchError`]: If the versions differ. The call
@@ -108,11 +112,20 @@ def check_interpreter(expected: str | None, actual: str) -> None:
     """
     if expected is None or expected == actual:
         return
+    if user_environment:
+        remedy = (
+            f"Set the project's requires-python to select Python {expected} (for example "
+            f"'>={expected}') and run `uv lock`: the changed lock gives the environment a "
+            f"new ID, so it is rebuilt with the runtime image's Python"
+        )
+    else:
+        remedy = (
+            f"Without project=, the call runs in the Platform's Nest worker, which runs "
+            f"Python {actual}: call from a Python {actual} client, or ask the Platform "
+            f"operator to update its worker"
+        )
     raise PythonVersionMismatchError(
         f"The call was pickled by Python {expected}, but its remote environment runs "
         f"Python {actual}; Nest unpickles a call only with the same Python minor "
-        f"version, so it did not run. Set the project's requires-python to select "
-        f"Python {expected} (for example '>={expected}') and run `uv lock`: the "
-        f"changed lock gives the environment a new ID, so it is rebuilt with the "
-        f"runtime image's Python"
+        f"version, so it did not run. {remedy}"
     )

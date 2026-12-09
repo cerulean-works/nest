@@ -75,7 +75,7 @@ class PythonVersionMismatchError(ValueError):
     records it, as a `RemoteExecutionError` with `remote_type`
     `nest.errors.PythonVersionMismatchError`, when the interpreter that would
     run the call has another minor version than the client recorded at
-    submission.
+    submission, or when it cannot verify that version (fails closed).
     """
 
 
