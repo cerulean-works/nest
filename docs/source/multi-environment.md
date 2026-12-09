@@ -6,17 +6,19 @@ application, routing each name, separating data and HPC capacity, monitoring,
 verification and rollback.
 
 Both deployments use the same reviewed `compose.dokploy.yaml`. Main is deployed
-from the `main` branch and Release from one approved, immutable `v*` tag. A Main
+from the `main` branch. Release is deployed from the current head of the `release`
+branch, only when the operator presses Deploy in Dokploy: merging into `release`
+does not deploy by itself, and a `v*` tag only labels a release. A Main
 deploy must never replace, route to, migrate, overwrite or use the state of the
 Release deployment, and the reverse holds too.
 
 |                | Main / development                                     | Release / Early Access                                 |
 | -------------- | ------------------------------------------------------ | ------------------------------------------------------ |
-| Source         | `main` branch                                          | one approved immutable `v*` tag                        |
+| Source         | `main` branch                                          | head of the `release` branch, manual Deploy only       |
 | Web and sign-in | `https://main.nest.cerulean.works`                    | `https://nest.cerulean.works`                          |
 | gRPC           | `grpc.main.nest.cerulean.works:443`                    | `grpc.nest.cerulean.works:443`                         |
 | Audience       | authorized developers and operators                    | approved hosted users                                  |
-| SDK selection  | explicit endpoint and origin with verified TLS ([below](#connect-the-sdk-to-main)) | the opt-in hosted profile (`NEST_PROFILE=hosted`); it is not the default |
+| SDK selection  | explicit endpoint and origin with verified TLS ([below](#connect-the-sdk-to-main)) | the hosted profile: the SDK's default from `v0.1.0a5`, `NEST_PROFILE=hosted` with earlier SDKs |
 | Template       | [`deploy/environments/main.env.example`](https://github.com/cerulean-works/nest/blob/main/deploy/environments/main.env.example) | [`deploy/environments/release.env.example`](https://github.com/cerulean-works/nest/blob/main/deploy/environments/release.env.example) |
 
 Web and sign-in go through the existing Cloudflare Tunnel HTTP ingress to Dokploy's
@@ -45,11 +47,11 @@ multi-environment rollout before anyone takes the step that depends on it.
 2. **Release's starting data:** see [options](#starting-data-for-release).
 3. **The HPC capacity split,** or separate Slurm accounts: see
    [HPC capacity](#hpc-capacity).
-4. **Which Dokploy trigger the Release application uses** (a fixed tag, or a tag
-   pattern). Verify what your Dokploy version actually does before you rely on it:
-   see [Create the Release application](#create-the-release-application).
 
-Already settled: Main serves `grpc.main.nest.cerulean.works`, and the earlier
+Already settled: the Release application deploys the head of the `release`
+branch, with automatic deploys off, so it deploys only when the operator presses
+Deploy (see [Create the Release application](#create-the-release-application)).
+Main serves `grpc.main.nest.cerulean.works`, and the earlier
 staging name no longer exists. The route file `nest-grpc.yml` was edited in place
 and is now Main's live route, so it is **not** removed: see
 [Current Main layout](#current-main-layout).
@@ -115,14 +117,15 @@ more and inspects each container on its own:
 ## Create the Release application
 
 1. Create a **new** Dokploy Compose application. Use the same repository and
-   `compose.dokploy.yaml`, and the source is the approved tag. Do not reuse the
+   `compose.dokploy.yaml`, and the source is the `release` branch. Do not reuse the
    stopped legacy application or its volumes.
-2. **Verify the trigger.** Confirm in Dokploy what deploys this application, and
-   record your answers. Find out whether a push to `main` can trigger it (it must
-   not). Find out whether a new `v*` tag deploys automatically or only the
-   configured tag does, and whether a manual Deploy uses the configured tag. With
-   automatic deploys, pushing a tag becomes a production rollout, which is a
-   separate decision. Prefer a fixed tag with manual deploys until that is settled.
+2. **Turn automatic deploys off, and record it.** The Release application deploys
+   only when the operator presses Deploy, which deploys the current head of
+   `release`. Confirm in Dokploy, read-only, that neither a push to `release` nor a
+   push to `main` or a `v*` tag deploys it, and record that. Before every Deploy,
+   run the preflight, take a backup and verify that it restores (before any
+   migration runs), and record the approval of the rollout (see
+   [Release checklist](releasing)).
 3. Fill in its Environment panel from
    [`release.env.example`](https://github.com/cerulean-works/nest/blob/main/deploy/environments/release.env.example)
    and the settings in [Deploy on Dokploy](dokploy). Use new secrets throughout: a
@@ -141,7 +144,7 @@ more and inspects each container on its own:
 ## Keep each application's revision
 
 Both applications build the Controller image from their own checkout, Main from
-`main` and Release from its tag. The `controller` and `migrate` services use the
+`main` and Release from `release`. The `controller` and `migrate` services use the
 same `NEST_CONTROLLER_IMAGE`, so within one application they always agree. An image
 tag, however, belongs to the whole Docker daemon, not to a Compose project. If both
 applications used the same tag (`nest-controller:local`, the default), Main's next
@@ -218,9 +221,9 @@ python3 scripts/nest-deploy-doctor.py gateway-runtime --project <release appName
 - Both applications currently share one Google OAuth client, each with its own
   callback URI, sessions and database. This is an accepted, temporary arrangement;
   see [Shared Google OAuth client](origin-migration#shared-google-oauth-client) for
-  the rotation risk. Keep `NEST_CONSOLE_HOSTED_PROFILE=off` and
-  `HOSTED_PROFILE_DEFAULT=False`: the hosted profile stays opt-in until it is
-  approved as the default.
+  the rotation risk. Keep `NEST_CONSOLE_HOSTED_PROFILE=off` on Main: the hosted
+  profile is Release's. The SDK's hosted default (`HOSTED_PROFILE_DEFAULT`, `True`
+  from `v0.1.0a5`) always names Release's gateway, never Main's.
 
 ## Current Main layout
 
@@ -275,7 +278,7 @@ then.
 | B. Copy | Quiesce Main, `pg_dump` it, restore into Release's own volume before Release's Controller first serves, then run the two check and revoke scripts below. | Keeps Projects and users, but also copies Main's test data, and the two copies diverge from then on. The dump holds personal data and must be handled as a secret. |
 | C. Move | As B, but Main is then reset to a new database. | Main loses its history. It needs a Main backup and an explicit decision, and is rarely worth it. |
 
-Whichever option you pick, the schema must match the Release tag's minimum: the
+Whichever option you pick, the schema must match the minimum of the `release` head being deployed: the
 `migrate` profile runs `nest-db upgrade`, and `nest-db verify` checks the result.
 The rollback for B or C is the backup taken first. Restore it only into the
 application it came from.
@@ -312,7 +315,7 @@ checkout):
    dc exec -T postgres psql -v ON_ERROR_STOP=1 -U nest -d postgres \
      -c 'DROP DATABASE nest' -c 'CREATE DATABASE nest OWNER nest'
    dc exec -T postgres pg_restore -U nest --no-owner --role=nest --exit-on-error -d nest < main-<time>.dump
-   dc run --rm migrate          # nest-db upgrade to the Release tag's schema
+   dc run --rm migrate          # nest-db upgrade to the release head's schema
    ```
 3. **Check:** `dc exec -T postgres psql -v ON_ERROR_STOP=1 -U nest -d nest < deploy/environments/release-copy-check.sql`.
    It fails while the copy holds a live attempt or a held reservation; then go back
@@ -403,8 +406,8 @@ needed. Only while Main serves a Let's Encrypt staging certificate, add
   `NEST_HOSTED_SESSION_ADDRESS` names one. The same holds for a Main session and
   Release's Controllers (`nest.config.HOSTED_DEPLOYMENTS`). Without `NEST_AUTH_URL`,
   calls to Main carry no session at all.
-- The hosted profile (`NEST_PROFILE=hosted`; `HOSTED_PROFILE_DEFAULT` is `False`)
-  only ever names the Release gateway. `tests/test_multi_environment.py` checks
+- The hosted profile (`NEST_PROFILE=hosted`, or the default from `v0.1.0a5`:
+  `HOSTED_PROFILE_DEFAULT` is `True`) only ever names the Release gateway. `tests/test_multi_environment.py` checks
   these rules.
 
 ## Monitoring
@@ -454,9 +457,17 @@ unchanged.
 
 ## Roll back one environment
 
-- **Release:** remove `nest-grpc-release.yml` (gRPC stops for that name only), stop
-  or redeploy the Release application at its previous tag, and restore its own
-  backup if needed. Main's containers, route and volumes are not touched.
+- **Release:** remove `nest-grpc-release.yml` (gRPC stops for that name only) or
+  stop the Release application. Pressing Deploy deploys the current head of
+  `release`, so it cannot bring back the previous commit, and `release` is never
+  force-pushed. No verified exact-commit rollback exists yet, so stopping is the
+  only rollback; the operator accepts and records that before the first Deploy
+  (see [Release checklist](releasing#release-prep-checklist), step 5, and gate
+  G7). After a migration, restore Release's own pre-upgrade backup before any
+  older code starts, then reconcile jobs and put the recorded worker script and
+  HPC runtime back. Verifying an exact-commit rollback in Dokploy is a
+  recommended follow-up, not a gate. Main's containers, route and
+  volumes are not touched.
 - **Main:** redeploy the previous `main` commit, or restore its previous
   Environment values. Its route file, if changed, goes back to the kept copy.
 - Never run `docker compose down --volumes` on either application, never
@@ -513,7 +524,7 @@ and PostgreSQL containers, and `tests/test_multi_environment.py`) cover the
 doctor's checks, routing isolation, per-application image tags, the copy scripts
 and monitoring output. They do not cover:
 
-- Real Dokploy: application creation, trigger behavior and whether it rewrites the
+- Real Dokploy: application creation, that automatic deploys are off, and whether it rewrites the
   file (the smoke test runs Compose directly, as Dokploy does).
 - Cloudflare Tunnel and DNS records, Google OAuth on the new origins, Let's
   Encrypt issuance for the new names, and Tailnet enrollment of a second node.

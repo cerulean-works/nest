@@ -77,17 +77,17 @@ environment. Prefer the file form where a secret-file mount is available; see
 
 | Variable | Default | Behavior |
 | --- | --- | --- |
-| `NEST_CONTROLLER_ADDRESS` | `127.0.0.1:50051` | Controller `host:port` for each remote call. No remote Controller is ever a default. Release's verified private address is its Tailscale MagicDNS name, `nest-controller-release.tail8e5ba1.ts.net:50051` (Main's is `nest-controller.tail8e5ba1.ts.net:50051`, with Main's origin only); see [below](#why-the-hosted-controller-is-not-a-default). |
+| `NEST_CONTROLLER_ADDRESS` | Unset: the [hosted gateway](hosted-connection) since v0.1.0a5 (`127.0.0.1:50051` with `NEST_PROFILE=local` or a TLS setting) | Controller `host:port` for each remote call. Setting it always overrides the hosted default. The only remote default is the hosted gateway over verified TLS; no plaintext or Tailnet address is ever a default. Release's verified private address is its Tailscale MagicDNS name, `nest-controller-release.tail8e5ba1.ts.net:50051` (Main's is `nest-controller.tail8e5ba1.ts.net:50051`, with Main's origin only); see [below](#why-the-hosted-controller-is-not-a-default). |
 | `NEST_RPC_TIMEOUT` | `900` | Seconds allowed for each `Execute` RPC. Must be a positive number. When it expires, the call raises `RpcTimeoutError`. At most 1200 through a Cerulean-hosted public gateway (`NEST_PROFILE=hosted`, `grpc.nest.cerulean.works:443`, Main's `grpc.main.nest.cerulean.works:443`, or a staging gateway named in `NEST_HOSTED_SESSION_ADDRESS`): the gateway ends every call after 1200 s (`grpc_timeout_header_max`), even with time left, so the SDK refuses a longer value there. Direct connections, such as a Tailnet name, have no such limit. |
 | `NEST_CONTROLLER_TLS` | `false` for loopback, `true` when a CA file is set | Use a TLS channel with server certificate verification. Accepts `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`. |
 | `NEST_CONTROLLER_TLS_CA_FILE` | Unset | Absolute path to PEM roots for the Controller's certificate. With TLS enabled, an unset file uses gRPC's default trust roots. |
 | `NEST_PROJECT_ID` | Unset | ID of the Project your calls run in, sent as `x-nest-project-id` metadata. Always wins. When unset, a Controller with session authentication is asked which Projects you may run in, and the SDK uses your saved choice, the only eligible Project, or asks on a terminal; see [Choose the Project your calls run in](project-selection). |
-| `NEST_PROFILE` | Unset (`local`) | `hosted` uses the [hosted connection profile](hosted-connection): verified TLS to `grpc.nest.cerulean.works:443` with the hosted session. It cannot be combined with `NEST_CONTROLLER_ADDRESS`, `NEST_CONTROLLER_TLS`, `NEST_CONTROLLER_TLS_CA_FILE` or another `NEST_AUTH_URL`. `local` keeps the local default. The hosted profile is opt-in: it is not the default. |
+| `NEST_PROFILE` | Unset: `hosted` when no Controller setting is set (v0.1.0a5 and later) | `hosted` uses the [hosted connection profile](hosted-connection): verified TLS to `grpc.nest.cerulean.works:443` with the hosted session. It cannot be combined with `NEST_CONTROLLER_ADDRESS`, `NEST_CONTROLLER_TLS`, `NEST_CONTROLLER_TLS_CA_FILE` or another `NEST_AUTH_URL`. `local` uses the local Controller (`127.0.0.1:50051`) or the one `NEST_CONTROLLER_ADDRESS` names: the one-line way back for private and self-hosted users. Unset, the hosted profile is the default (`nest.config.HOSTED_PROFILE_DEFAULT`) unless `NEST_CONTROLLER_ADDRESS`, `NEST_CONTROLLER_TLS` or `NEST_CONTROLLER_TLS_CA_FILE` is set. SDKs before v0.1.0a5 default to `local` and need `hosted` explicitly. |
 | `NEST_CONTROLLER_KEEPALIVE` | `30` with the hosted profile, else `0` | Seconds between HTTP/2 keepalive PINGs during a call, `0` (off) or 20 to 300. The Controller refuses PINGs more often than every 20 seconds, and an older Controller without that 20-second floor refuses them more often than every 5 minutes, so leave it off for those. |
 | `NEST_PREFERENCES_FILE` | `$XDG_CONFIG_HOME/nest/preferences.json`, or `~/.config/nest/preferences.json` | Absolute path where saved Project choices are kept, mode `0600`, one per sign-in origin, Controller and Nest User. Partition choices (`nest partitions use`) are kept beside it in `partitions.json`, and GPU type choices (`nest gpu-types use`) in `gpu-types.json`, one per sign-in origin, Nest User and HPC Platform. None holds a secret. |
 | `NEST_PARTITION` | Unset | The Slurm partition calls run on when `@nest.remote` names none, overriding the choice saved with `nest partitions use`; `auto` asks the Controller to place calls, which none does yet (refused before anything is sent). One partition name: 1 to 64 ASCII letters, digits, `_`, `.` or `-`. See [Select a Slurm partition](partitions#where-the-partition-comes-from). |
 | `NEST_GPU_TYPE` | Unset | The GPU type, such as `h200`, that calls require when `@nest.remote` names none, overriding the choice saved with `nest gpu-types use`. It is a hard requirement, sent only to a Controller that enforces GPU types (`gpu_type/v1`). None does yet, so calls that require a type are refused before anything is sent. A lowercase name of letters, digits, `_`, `.` or `-`, at most 32 characters. See [Explicit GPU types](gpu-types#where-the-gpu-type-comes-from). |
-| `NEST_SERVICE_TOKEN` | Unset | A CI service session token (`nest_svc_...`) from the [workload exchange](workload-identity). Calls authenticate as that service principal instead of a User, with no browser. Needs `NEST_AUTH_URL` (or the hosted profile), and is sent only to the Controller that origin pairs with. Never written to disk or logged. Can't be combined with `NEST_SERVICE_PRINCIPAL_ID`. |
+| `NEST_SERVICE_TOKEN` | Unset | A CI service session token (`nest_svc_...`) from the [workload exchange](workload-identity). Calls authenticate as that service principal instead of a User, with no browser. Needs `NEST_AUTH_URL` (or `NEST_PROFILE=hosted`), and is sent only to the Controller that origin pairs with; the hosted default alone never sends it. Never written to disk or logged. Can't be combined with `NEST_SERVICE_PRINCIPAL_ID`. |
 | `NEST_SERVICE_PRINCIPAL_ID` | Unset | With `NEST_WORKLOAD_AUDIENCE`, the SDK requests the GitHub Actions job's OIDC token (the job needs `permissions: id-token: write`) and exchanges it at `NEST_AUTH_URL` for a service session, held in memory only. A UUID; not a secret. |
 | `NEST_WORKLOAD_AUDIENCE` | Unset | The audience of that OIDC token: the Controller's `NEST_WORKLOAD_OIDC_AUDIENCE`. |
 
@@ -99,7 +99,7 @@ where the Controller listens. Invalid client settings raise `nest.config.ConfigE
 
 | Variable | Default | Behavior |
 | --- | --- | --- |
-| `NEST_AUTH_URL` | Unset: the CLI uses `https://nest.cerulean.works`, and `.remote()` uses it only for the hosted gateway (the hosted profile) | Origin of your Nest's sign-in, such as `https://nest.example.com` (the origin of `NEST_GOOGLE_REDIRECT_URL`). Must be `https://` (`http://` only for localhost), with no path, credentials, query or fragment. Read by `nest login`, `nest auth`, `nest logout`, `nest platforms` and [`login.ensure_session`]; `--url` overrides it. When set, `.remote()` sends that Nest's stored session to the Controller, whatever its address, as a bearer token. |
+| `NEST_AUTH_URL` | Unset: the CLI uses `https://nest.cerulean.works`, and `.remote()` uses it only for the hosted gateway (the hosted profile, the default since v0.1.0a5) | Origin of your Nest's sign-in, such as `https://nest.example.com` (the origin of `NEST_GOOGLE_REDIRECT_URL`). Must be `https://` (`http://` only for localhost), with no path, credentials, query or fragment. Read by `nest login`, `nest auth`, `nest logout`, `nest platforms` and [`login.ensure_session`]; `--url` overrides it. When set, `.remote()` sends that Nest's stored session to the Controller, whatever its address, as a bearer token. |
 | `NEST_CLI_CREDENTIALS_FILE` | `$XDG_CONFIG_HOME/nest/credentials.json`, or `~/.config/nest/credentials.json` | Absolute path where CLI sessions are kept, one per sign-in origin, mode `0600`. A file other users can read is refused. Holds Nest sessions only, never HPC credentials. |
 
 See [Sign in from the command line](cli-login).
@@ -149,7 +149,8 @@ To opt out of hosted sign-in:
   origin. Nothing contacts the hosted origin.
 - **Local or stateless Controller** (`NEST_CONTROLLER_AUTH=none`): leave
   `NEST_AUTH_URL` unset and point `NEST_CONTROLLER_ADDRESS` anywhere but the hosted
-  Controller, or leave it at its loopback default. The SDK sends no session and
+  Controller, or set `NEST_PROFILE=local` for the loopback address (with SDKs
+  before v0.1.0a5, leave it unset). The SDK sends no session and
   never starts a sign-in, even if you signed in to hosted Nest.
 
 Controller deployment settings never depend on these defaults: the Controller's
@@ -157,7 +158,9 @@ own sign-in origin comes only from `NEST_GOOGLE_REDIRECT_URL`.
 
 ### Why the hosted Controller is not a default
 
-The hosted Controller serves plaintext gRPC on port 50051; only the
+The SDK's default since v0.1.0a5 is the hosted *gateway* over verified TLS (see
+[Connect to Cerulean-hosted Nest](hosted-connection)), never the Controller's
+private address below. The hosted Controller serves plaintext gRPC on port 50051; only the
 access-controlled Tailnet encrypts it (see
 [Share a Controller over Tailscale](tailscale-shared)), and every call carries a
 bearer token. The SDK cannot tell whether a machine is on that Tailnet, and
@@ -191,8 +194,8 @@ set it to pin a Project, as before.
 
 The Tailnet path stays supported for existing users and as the rollback of the
 [hosted connection profile](hosted-connection), which reaches the same Controller
-through its public gateway with verified TLS. The hosted profile is opt-in; set
-`NEST_PROFILE=hosted` to use it.
+through its public gateway with verified TLS. The hosted profile is the SDK's
+default since v0.1.0a5; with earlier SDKs set `NEST_PROFILE=hosted` to use it.
 
 For a non-loopback address, set `NEST_CONTROLLER_TLS=true` or provide a CA file
 to use TLS. Set `NEST_CONTROLLER_TLS=false` explicitly for a plaintext deployment
@@ -629,7 +632,7 @@ without them Main's Connect page offers no Project selection or run commands.
 | --- | --- | --- |
 | `NEST_CONSOLE_CONTROLLER_ADDRESS` | Unset | The Controller's `host:port` as its users reach it, such as `nest-controller-release.tail8e5ba1.ts.net:50051` (Release's Tailnet) or `grpc.main.nest.cerulean.works:443` (Main's public gateway, with `NEST_CONSOLE_CONTROLLER_TLS=true`, labelled *Public gateway*). Shown first. Only a plain `host:port` is accepted, so nothing in it can change the copied shell commands. The hosted public gateway is refused here: offer it with `NEST_CONSOLE_HOSTED_PROFILE`. |
 | `NEST_CONSOLE_CONTROLLER_TLS` | Unset | Required with a non-loopback address: `true` when that address serves TLS, `false` only for an encrypted, access-controlled private network such as an authorized Tailnet. With the hosted sign-in origin, a non-hosted address must be `true`, because the SDK sends the hosted session to it only over TLS (the copied settings then also name it in `NEST_HOSTED_SESSION_ADDRESS`). |
-| `NEST_CONSOLE_HOSTED_PROFILE` | `off` | `pilot` also offers the hosted connection profile (`NEST_PROFILE=hosted`), labelled as a pilot. Offered only on the canonical hosted sign-in origin (`https://nest.cerulean.works`), and only to Users an operator approved with `nest-db pilot approve` (default deny; see [Hosted pilot visibility](origin-migration#hosted-pilot-visibility)). On the earlier origin it is accepted, so an upgrade before the origin move still starts, but not offered; set it only once the operator has approved the [gateway pilot](public-grpc-gateway) and announced it to its cohort. It never changes the SDK's default: the hosted profile is opt-in (`nest.config.HOSTED_PROFILE_DEFAULT` is `False`). If that default is ever turned on, the Console shows the profile as needing no setting. |
+| `NEST_CONSOLE_HOSTED_PROFILE` | `off` | `pilot` also offers the hosted connection profile (`NEST_PROFILE=hosted`), labelled as a pilot. Offered only on the canonical hosted sign-in origin (`https://nest.cerulean.works`), and only to Users an operator approved with `nest-db pilot approve` (default deny; see [Hosted pilot visibility](origin-migration#hosted-pilot-visibility)). On the earlier origin it is accepted, so an upgrade before the origin move still starts, but not offered; set it only once the operator has approved the [gateway pilot](public-grpc-gateway) and announced it to its cohort. It never changes the SDK's default. Since v0.1.0a5 the hosted profile is the SDK's default (`nest.config.HOSTED_PROFILE_DEFAULT` is `True`), so a Controller of v0.1.0a5 or later labels it, for approved Users only, as the default that needs no setting. Users not in the pilot are shown no hosted profile either way. |
 | `NEST_CONSOLE_INSTALL_REF` | `main` | The Git ref of the one-time install command the *Connect* panel shows: `main` for a Main deployment, or the release tag, such as `v0.1.0a5`, for a Release deployment. Only `main` or a `vX.Y.Z[aN|bN|rcN]` tag is accepted. |
 
 ### Platform administrator bootstrap

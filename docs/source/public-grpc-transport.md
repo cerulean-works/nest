@@ -404,8 +404,11 @@ of the keepalive, message-size, origin and header-trust points is described in
 - **Observability:** The gateway logs method, gRPC status, sizes and duration,
   but never headers or bodies. The Controller records the client address from
   `x-forwarded-for` as `client_address`.
-- **SDK default:** The SDK connects to the public gateway only with the opt-in
-  hosted profile (`NEST_PROFILE=hosted`). It is not the default.
+- **SDK default:** From `v0.1.0a5` the hosted profile is the SDK's default: with
+  no Controller setting it connects to the public gateway over verified TLS with
+  the hosted session only. Earlier SDKs need `NEST_PROFILE=hosted`.
+  `NEST_PROFILE=local` or an explicit `NEST_CONTROLLER_ADDRESS` selects another
+  Controller.
 
 ## Staging checks
 
