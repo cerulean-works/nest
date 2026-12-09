@@ -1389,6 +1389,13 @@ COMPUTE_QUOTA_SETTINGS = (
 PUBLIC_GATEWAY_IDLE_TIMEOUT = 1200.0
 """Seconds the public gateway (`deploy/public-grpc/envoy.yaml`, `stream_idle_timeout`)
 lets a call send nothing. A pilot `Execute` must answer before it (H06)."""
+
+PUBLIC_GATEWAY_DEADLINE_MAX = 1200.0
+"""The longest deadline, in seconds, the public gateway honors
+(`deploy/public-grpc/envoy.yaml`, `max_stream_duration.grpc_timeout_header_max`).
+A call with a longer `grpc-timeout` is still ended at this limit, with time left,
+so the SDK refuses a longer `NEST_RPC_TIMEOUT` for the Cerulean-hosted gateways
+(see [`config.is_public_gateway`])."""
 """`NEST_LIMIT_BATCH_SCRIPTS`: how admission treats `SubmitJob` scripts, whose own
 `#SBATCH` directives Nest cannot bound."""
 
@@ -4311,11 +4318,6 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
             except ValueError as exc:
                 reader.fail(f"NEST_AUTH_URL {exc}; got {explicit!r}")
         auth_url, source = hosted.auth_url, "hosted profile"
-        if timeout > PUBLIC_GATEWAY_IDLE_TIMEOUT:
-            reader.fail(
-                f"NEST_RPC_TIMEOUT must be at most {PUBLIC_GATEWAY_IDLE_TIMEOUT:g} seconds with "
-                "the hosted Controller, whose gateway ends a call that is silent for longer"
-            )
     else:
         auth_url, source = resolve_auth_url(
             reader, hosted=address_is_valid and is_hosted_controller(address)
@@ -4328,6 +4330,14 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
         reader.fail(
             "NEST_HOSTED_SESSION_ADDRESS applies only to a custom NEST_CONTROLLER_ADDRESS "
             f"with NEST_AUTH_URL={HOSTED_AUTH_URL}; unset it"
+        )
+    if timeout > PUBLIC_GATEWAY_DEADLINE_MAX and (
+        profile == "hosted" or (address_is_valid and _through_public_gateway(reader, address))
+    ):
+        reader.fail(
+            f"NEST_RPC_TIMEOUT must be at most {PUBLIC_GATEWAY_DEADLINE_MAX:g} seconds with "
+            f"{address}, a Cerulean-hosted public gateway, which ends every call after "
+            f"{PUBLIC_GATEWAY_DEADLINE_MAX:g} seconds even with time left (got {timeout:g})"
         )
     keepalive = _keepalive(reader, hosted.keepalive if profile == "hosted" else 0.0)
     service_token, service_principal, audience, github_oidc = _service_identity(reader, auth_url)
@@ -4379,6 +4389,28 @@ def is_hosted_gateway(address: str) -> bool:
     """Whether `address` (`host:port`) names the hosted public gateway of
     [`config.HostedProfile`]."""
     return _same_address(address, HOSTED_PROFILE.address)
+
+
+def is_public_gateway(address: str) -> bool:
+    """Whether `address` (`host:port`) names a Cerulean-hosted public gateway: the
+    hosted profile's, or one of [`config.HOSTED_DEPLOYMENTS`]' `tls_addresses`.
+    Each ends a call after [`config.PUBLIC_GATEWAY_DEADLINE_MAX`]. A Tailnet name
+    reaches its Controller directly, and the SDK cannot tell whether any other
+    address is behind such a gateway."""
+    return is_hosted_gateway(address) or any(
+        _same_address(address, known) for d in HOSTED_DEPLOYMENTS for known in d.tls_addresses
+    )
+
+
+def _through_public_gateway(reader: _Reader, address: str) -> bool:
+    """Whether calls to the custom `address` go through a Cerulean-hosted public
+    gateway: one [`config.is_public_gateway`] names, or the hosted staging gateway
+    `NEST_HOSTED_SESSION_ADDRESS` names (see
+    [`config._require_hosted_session_binding`])."""
+    if is_public_gateway(address):
+        return True
+    bound = reader.get("NEST_HOSTED_SESSION_ADDRESS")
+    return bound is not None and _same_address(address, bound.lower().removesuffix("."))
 
 
 def _same_address(address: str, expected: str) -> bool:

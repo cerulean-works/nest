@@ -273,7 +273,7 @@ A gateway in between therefore has to meet all of these conditions:
 
 1. **Allow more than 900 s of silence on one stream.** The Envoy configuration
    allows 1200 s (`stream_idle_timeout`) and is bounded by the client's
-   `grpc-timeout`, capped at 3600 s. Cloudflare's proxy on non-Enterprise plans
+   `grpc-timeout`, capped at 1200 s. Cloudflare's proxy on non-Enterprise plans
    allows about 100–125 s, so this condition rules it out.
 2. **Survive idle timeouts in NAT and firewalls on the client's network.** gRPC
    keepalive PINGs (`grpc.keepalive_time_ms`) refresh the client-to-gateway hop.
@@ -379,10 +379,14 @@ of the keepalive, message-size, origin and header-trust points is described in
   `nest-error-kind` trailer pass through unchanged.
 - **Deadlines:**
   - The client always sends `grpc-timeout`.
-  - The gateway honors it up to 3600 s (`grpc_timeout_header_max`) and has no
-    route timeout of its own.
-  - The stream idle timeout is at least the SDK's `NEST_RPC_TIMEOUT` plus a
-    margin: 1200 s.
+  - The gateway honors it up to 1200 s (`grpc_timeout_header_max`) and has no
+    route timeout of its own. A longer deadline still ends at 1200 s, so the SDK
+    refuses `NEST_RPC_TIMEOUT` above 1200 for the Cerulean-hosted gateways, and
+    reports a reset at that limit as `RpcTimeoutError`.
+  - The stream idle timeout is 1200 s, the same as the longest deadline. With
+    the SDK's default `NEST_RPC_TIMEOUT` (900 s) that leaves a 300 s margin; at
+    the 1200 s maximum there is none, and either limit ends a silent call at
+    1200 s.
 - **Keepalive:**
   - The gateway PINGs clients every 30 s.
   - The SDK's hosted profile sets `grpc.keepalive_time_ms` to 30 s with
