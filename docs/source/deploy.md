@@ -168,6 +168,14 @@ file; the bundle ID is the sha256 of `SHA256SUMS`.
   of the account whose script is in that bundle. If `squeue` fails, nothing is
   removed. A rollback to one of the kept versions reuses its bundle without an
   upload.
+- **Submission lease.** Every submission holds a shared `flock` on
+  `releases/.lock` from a check that its bundle is still there until `sbatch`
+  returns (the remote shell keeps it even if the SSH client times out), and marks
+  the bundle used. Garbage collection takes the lock exclusively across its queue
+  snapshot and deletions, so a job is either already queued, and its bundle kept,
+  or refused before `sbatch` because its bundle is gone. A Controller whose bundle
+  was collected therefore stages it again and submits; no job is ever queued
+  against a missing bundle.
 
 Check a Platform's copy from where the Controller runs, for example
 `docker compose exec controller python -m nest.worker_bundle status`. It prints the

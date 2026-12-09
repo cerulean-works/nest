@@ -703,6 +703,7 @@ _BUNDLE_UPLOAD_MISMATCH = "nest-bundle: upload-mismatch"
 _BUNDLE_REMOVED = "nest-bundle: removed "
 _EXIT_MISMATCH = 65
 _EXIT_UPLOAD_MISMATCH = 66
+_EXIT_GUARD = 67
 
 
 @dataclass
@@ -1079,6 +1080,60 @@ class SlurmBackend:
             if line.startswith(_BUNDLE_REMOVED):
                 logger.info("Worker bundle removed bundle_id=%s", line[len(_BUNDLE_REMOVED) :])
 
+    def _bundle_guard(self, bundle: WorkerBundle, script: str) -> str:
+        """
+        The lease a submission holds on its bundle until `sbatch` returns.
+
+        A shared `flock` on `releases/.lock` (garbage collection takes it exclusively
+        across its queue snapshot and deletions), a fresh use mark, and a check that
+        the script is still there. A job is therefore either queued before the
+        collector reads the queue, so it is kept, or refused here, before `sbatch`,
+        once its bundle is gone. The remote shell keeps the lock even if the SSH
+        client gives up, so an uncertain submission is covered too.
+        """
+        releases, staged = self._bundle_dirs(bundle)
+        rel = shlex.quote(releases)
+        return (
+            f"exec 9>{rel}/.lock && flock -s 9 && touch {rel}/.used/{bundle.bundle_id} && "
+            f"test -f {shlex.quote(f'{staged}/scripts/{script}')} || exit {_EXIT_GUARD}"
+        )
+
+    def _submit_pinned(self, name: str, **kwargs) -> int:
+        """
+        Submits a bundle script under its lease (see `_bundle_guard`).
+
+        Without a bundle, a plain `submit` of the legacy checkout's script. If the
+        lease shows the bundle gone (nothing was submitted), stages it again and
+        submits once more; if Slurm refuses the job, the next submission checks the
+        bundle again.
+        """
+        bundle = self.config.worker_bundle
+        if bundle is None:
+            return self.submit(script=self.worker_script(name), **kwargs)
+        for attempt in (1, 2):
+            self.ensure_worker_bundle()
+            try:
+                return self.submit(
+                    script=self.worker_script(name),
+                    guard=self._bundle_guard(bundle, name),
+                    **kwargs,
+                )
+            except RemoteCommandError as exc:
+                self._bundle.staged = False
+                if exc.returncode != _EXIT_GUARD:
+                    raise
+                if attempt == 2:
+                    raise WorkerBundleError(
+                        f"Worker bundle {bundle.bundle_id} disappeared from the Platform again "
+                        "right after staging; nothing was submitted. Check what removes "
+                        "releases/ on the login node."
+                    ) from exc
+                logger.warning(
+                    "Worker bundle gone before submission bundle_id=%s; staging it again",
+                    bundle.bundle_id,
+                )
+        raise AssertionError("unreachable")
+
     def _ssh_bounded(self, command: str, limit: int) -> bytes:
         """
         Runs a command and returns its standard output, reading at most `limit`
@@ -1146,6 +1201,7 @@ class SlurmBackend:
         tasks_per_node: int | None = None,
         memory_mb: int | None = None,
         job_name: str | None = None,
+        guard: str | None = None,
     ) -> int:
         """
         Submits a batch script from a remote working directory exactly once.
@@ -1185,6 +1241,10 @@ class SlurmBackend:
                 overrides the script's `#SBATCH --job-name`. It always carries the
                 `nest-` prefix (see [`config.slurm_job_name`]). Omits the flag when
                 unset, so the script's name applies.
+            guard (`str`, *optional*): Shell commands run in the same remote shell
+                before `sbatch`. When they fail, the shell exits before reaching
+                `sbatch`, so nothing was submitted. Used to hold the worker bundle's
+                lease across the submission.
 
         Returns:
             `int`: Job ID parsed from the last line of `sbatch --parsable` output.
@@ -1249,7 +1309,11 @@ class SlurmBackend:
         args.extend(script_args)
 
         # The marker shows whether the remote shell reached sbatch if SSH later fails.
-        command = f"cd {shlex.quote(workdir)} && echo {_SUBMIT_MARKER} && {shlex.join(args)}"
+        # A guard runs before the marker: if it fails, sbatch provably never ran.
+        prelude = f"{{ {guard}; }} && " if guard is not None else ""
+        command = (
+            f"cd {shlex.quote(workdir)} && {prelude}echo {_SUBMIT_MARKER} && {shlex.join(args)}"
+        )
         unknown = (
             f"The Slurm submission status of {script} is unknown and Nest will not resubmit "
             "it. Check the queue (for example `squeue --me`) before submitting again."
@@ -1969,9 +2033,9 @@ class SlurmBackend:
         # Submit Slurm job exactly once; an ambiguous outcome is reported, not retried.
         try:
             if shape.distributed:
-                job_id = self.submit(
+                job_id = self._submit_pinned(
+                    "worker.sbatch",
                     workdir=self.config.worker_workdir,
-                    script=self.worker_script(),
                     gpu=shape.gpus_per_node,
                     cpu=shape.cpus_per_task,
                     account=account,
@@ -1984,9 +2048,9 @@ class SlurmBackend:
                     job_name=job_name,
                 )
             else:
-                job_id = self.submit(
+                job_id = self._submit_pinned(
+                    "worker.sbatch",
                     workdir=self.config.worker_workdir,
-                    script=self.worker_script(),
                     gpu=gpu,
                     cpu=(shape.cpus_per_task if bounded else cpu),
                     account=account,
@@ -1997,11 +2061,6 @@ class SlurmBackend:
                     memory_mb=shape.memory_mb,
                     job_name=job_name,
                 )
-        except RemoteCommandError:
-            # Slurm refused the job, perhaps because its script is gone: check the
-            # staged bundle again before the next submission.
-            self._bundle.staged = False
-            raise
         except SubmissionUnknownError as exc:
             logger.error(
                 "Worker submission status unknown execution_id=%s job_dir=%s",
@@ -2504,23 +2563,17 @@ class SlurmBackend:
             raise ValueError("Resource counts cannot be negative")
 
         gpu, cpu, partition = environment_build_allocation(self.config.shape, gpu, cpu, partition)
-        self.ensure_worker_bundle()
-        try:
-            return self.submit(
-                workdir=self.config.worker_workdir,
-                script=self.worker_script("environment-smoke.sbatch"),
-                gpu=gpu,
-                cpu=cpu,
-                account=account,
-                partition=partition,
-                # The build script sets its own limit; the worker job default is often
-                # too short.
-                inherit_time=False,
-                script_args=(env_id, self.config.worker_workdir),
-            )
-        except RemoteCommandError:
-            self._bundle.staged = False
-            raise
+        return self._submit_pinned(
+            "environment-smoke.sbatch",
+            workdir=self.config.worker_workdir,
+            gpu=gpu,
+            cpu=cpu,
+            account=account,
+            partition=partition,
+            # The build script sets its own limit; the worker job default is often too short.
+            inherit_time=False,
+            script_args=(env_id, self.config.worker_workdir),
+        )
 
     @operation(logger, "Slurm wait_environment")
     def wait_environment(

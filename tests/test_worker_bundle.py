@@ -6,6 +6,7 @@ deploy, a redeploy while a job of the old bundle is queued, an interrupted uploa
 checksum mismatch, concurrent Controllers, garbage collection and a rollback.
 """
 
+import fcntl
 import os
 import re
 import shutil
@@ -27,7 +28,6 @@ from nest.backends.slurm import _BUNDLE_VERIFY, SlurmBackend, SlurmConfig
 from nest.config import ConfigError, load_controller_config
 from nest.errors import (
     ERROR_KIND_METADATA,
-    RemoteCommandError,
     SSHError,
     SSHTimeoutError,
     WorkerBundleError,
@@ -199,15 +199,57 @@ def test_the_first_submission_stages_the_bundle_and_the_job_runs_from_it(hpc, tm
     WorkerBundle.load(staged)
 
 
-def test_a_removed_copy_is_staged_again_after_slurm_refuses_its_script(hpc, tmp_path):
+def test_a_controller_whose_bundle_was_collected_stages_it_again_before_sbatch(hpc, tmp_path):
+    """An older Controller still believes its bundle is staged, but a newer one
+    collected it: the submission's lease finds it gone before sbatch, so nothing is
+    queued against a missing bundle; it is staged again and the call runs."""
     bundle = _sealed(tmp_path)
     backend = _backend(hpc, bundle)
     _run(backend, hpc)
     shutil.rmtree(hpc.base / "releases" / bundle.bundle_id)
-    with pytest.raises(RemoteCommandError):
-        backend.submit_payload(_payload(), gpu=0)
-    _run(backend, hpc)
+    job_id = _run(backend, hpc)
     assert len(_uploads(hpc)) == 2
+    assert len(hpc.calls("sbatch")) == 2
+    assert f"Worker bundle: [{bundle.bundle_id}]" in hpc.job_output(job_id)
+
+
+def test_garbage_collection_waits_for_a_submission_in_flight(hpc, tmp_path):
+    """The collector's queue snapshot and deletions exclude every submission's lease,
+    so a job of an aged-out bundle submitted meanwhile is seen and its bundle kept."""
+    bundles = [_sealed(tmp_path, f"v{i}", marker=f"v{i}") for i in range(KEEP_PREVIOUS + 2)]
+    old_backend = _backend(hpc, bundles[0])
+    old_backend.ensure_worker_bundle()
+    for index, bundle in enumerate(bundles[1:], start=1):
+        _backend(hpc, bundle).ensure_worker_bundle()
+        os.utime(
+            hpc.base / "releases" / ".used" / bundle.bundle_id,
+            (2_000_000 + index, 2_000_000 + index),
+        )
+    os.utime(hpc.base / "releases" / ".used" / bundles[0].bundle_id, (1_000_000, 1_000_000))
+    assert bundles[0].bundle_id in _staged(hpc)  # nothing collected it yet
+
+    # A submission of the old Controller is in flight: it holds the shared lease.
+    lock = open(hpc.base / "releases" / ".lock", "a")  # noqa: SIM115 - held across steps
+    fcntl.flock(lock, fcntl.LOCK_SH)
+    newest = _sealed(tmp_path, "newest", marker="newest")
+    collector = threading.Thread(target=_backend(hpc, newest).ensure_worker_bundle)
+    collector.start()
+    collector.join(timeout=2)
+    assert collector.is_alive(), "the collector must wait for the lease"
+    assert bundles[0].bundle_id in _staged(hpc)
+
+    # That submission queues its job, then lets go of the lease.
+    hpc.hold_jobs("PENDING", "Priority")
+    old_backend.submit_payload(_payload(), gpu=0)
+    fcntl.flock(lock, fcntl.LOCK_UN)
+    lock.close()
+    collector.join(timeout=60)
+    assert not collector.is_alive()
+    # The queued job's bundle survives; an unreferenced aged-out one would not.
+    assert bundles[0].bundle_id in _staged(hpc)
+    assert bundles[1].bundle_id not in _staged(hpc)
+    assert newest.bundle_id in _staged(hpc)
+    assert any(c["mode"] == "-s" for c in hpc.calls("flock"))
 
 
 def test_endpoint_copies_share_one_staging(hpc, tmp_path):

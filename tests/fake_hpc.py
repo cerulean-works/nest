@@ -537,13 +537,15 @@ sys.exit(f"unsupported uv command {args[0]}")
 """,
     "flock": """
 import fcntl
-# `flock -x FD` and `flock -u FD` act on the descriptor inherited from the calling
-# shell, as util-linux flock(1) does: the lock stays held after this process exits,
-# until the shell unlocks or closes the descriptor.
+# `flock -x FD`, `flock -s FD` and `flock -u FD` act on the descriptor inherited from
+# the calling shell, as util-linux flock(1) does: the lock stays held after this
+# process exits, until the shell unlocks or closes the descriptor.
 args = sys.argv[1:]
-if len(args) != 2 or args[0] not in ("-x", "-u") or not args[1].isdigit():
-    sys.exit(f"fake flock supports only -x FD and -u FD, got {args}")
-fcntl.flock(int(args[1]), fcntl.LOCK_EX if args[0] == "-x" else fcntl.LOCK_UN)
+modes = {"-x": fcntl.LOCK_EX, "-s": fcntl.LOCK_SH, "-u": fcntl.LOCK_UN}
+if len(args) != 2 or args[0] not in modes or not args[1].isdigit():
+    sys.exit(f"fake flock supports only -x, -s and -u with an FD, got {args}")
+log("flock", mode=args[0])
+fcntl.flock(int(args[1]), modes[args[0]])
 """,
 }
 
