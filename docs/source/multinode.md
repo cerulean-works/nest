@@ -253,8 +253,9 @@ Other refusals:
   `memory=` on the call, or the operator sets the memory per GPU; single-process
   calls are not affected.
 - `nodes` against a deployed worker script older than protocol 3:
-  `WorkerProtocolError`, before anything is staged. Update `scripts/worker.sbatch`
-  in the Platform's `project/` checkout.
+  `WorkerProtocolError`, before anything is staged. Only a Controller without a
+  [worker bundle](deploy#worker-bundle) can hit this: update `scripts/worker.sbatch`
+  in the Platform's legacy `project/` checkout.
 - A multi-node GPU call when the Platform sets `INTERCONNECT_PREFLIGHT=fail` but
   the deployed worker script does not run the preflight: `WorkerProtocolError`,
   before anything is staged.

@@ -327,7 +327,9 @@ def start(monkeypatch, hpc):
 
 
 def _workers(hpc):
-    return [call for call in hpc.calls("sbatch") if call["script"] == WORKER_SCRIPT]
+    return [
+        call for call in hpc.calls("sbatch") if call["script"].endswith("scripts/worker.sbatch")
+    ]
 
 
 def _names(flags):

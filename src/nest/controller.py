@@ -1,6 +1,7 @@
 import json
 import re
 import signal
+import threading
 import time
 from concurrent import futures
 from datetime import UTC, datetime, timedelta
@@ -126,6 +127,7 @@ from .proto import execution_pb2, execution_pb2_grpc
 from .rpc_guard import RpcGuard, current_client, server_options
 from .source import InvalidSourceError
 from .source import verify as verify_source
+from .worker_bundle import BundleError, WorkerBundle
 
 logger = get_logger("nest.controller")
 
@@ -2750,6 +2752,15 @@ def build_backend(config: ControllerConfig) -> SlurmBackend | None:
         identity, known_hosts = materialize_ssh_credentials(config.ssh)
     node = profile.login_nodes[0]
     workdir = profile.workdir
+    bundle = WorkerBundle.load(config.worker_bundle) if config.worker_bundle else None
+    if bundle is not None:
+        logger.info("Worker bundle loaded %s path=%s", bundle.describe(), bundle.path)
+    else:
+        logger.warning(
+            "No worker bundle is set (NEST_WORKER_BUNDLE); jobs run the Platform's legacy "
+            "project/ checkout at %s/project",
+            (workdir or "").rstrip("/"),
+        )
     return SlurmBackend(
         SlurmConfig(
             ssh_host=node.host,
@@ -2775,8 +2786,37 @@ def build_backend(config: ControllerConfig) -> SlurmBackend | None:
             cancel_blocked=config.cancel_blocked_jobs,
             # Room for the ExecuteResponse envelope (a tag and a length varint).
             max_result_bytes=config.rpc.max_message_bytes - 16,
+            worker_bundle=bundle,
         )
     )
+
+
+def stage_worker_bundle(backend: SlurmBackend | None) -> threading.Thread | None:
+    """
+    Stages the Controller's worker bundle on its Platform in the background.
+
+    Best effort: a failure is logged, and the first submission tries again (see
+    [`backends.slurm.SlurmBackend.ensure_worker_bundle`]), so a cluster that is
+    unreachable at startup never stops the Controller from serving.
+
+    Returns:
+        `threading.Thread` or `None`: The staging thread, or `None` without a bundle.
+    """
+    if backend is None or backend.config.worker_bundle is None:
+        return None
+
+    def stage() -> None:
+        try:
+            backend.ensure_worker_bundle()
+        except (InfrastructureError, ValueError) as exc:
+            logger.warning(
+                "Worker bundle not staged at startup; the first submission tries again: %s",
+                exc,
+            )
+
+    thread = threading.Thread(target=stage, name="nest-worker-bundle", daemon=True)
+    thread.start()
+    return thread
 
 
 def _log_bootstrap(database: Database, config: ControllerConfig) -> None:
@@ -3126,7 +3166,12 @@ def main():
     guard = RpcGuard(config.rpc)
     server = build_server(config, guard)
 
-    slurm_backend = build_backend(config)
+    try:
+        slurm_backend = build_backend(config)
+    except BundleError as exc:
+        logger.error("NEST_WORKER_BUNDLE is unusable: %s", exc)
+        raise SystemExit(3) from None
+    stage_worker_bundle(slurm_backend)
     access = build_access(config, database)
     try:
         admission = build_admission(config, database, slurm_backend, access)

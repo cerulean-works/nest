@@ -35,6 +35,8 @@ See [Python version mismatch](../remote-errors#python-version-mismatch).
 
 [[autodoc]] errors.SessionUnavailableError
 
+[[autodoc]] errors.WorkerBundleError
+
 ## Detached executions
 
 `nest.Execution.result()` raises these when the execution ended without a result

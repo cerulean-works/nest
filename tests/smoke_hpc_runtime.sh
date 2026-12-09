@@ -4,7 +4,9 @@
 # Builds the image, checks Git, uv, Python, SSH and the CA bundle inside it, then
 # runs tests/hpc_runtime_flow.sh in a fresh container: a frozen project with a PyPI
 # dependency and a commit-pinned public GitHub dependency builds from empty caches
-# through scripts/environment-smoke.sbatch and is imported by scripts/worker.sbatch.
+# through scripts/environment-smoke.sbatch and is imported by scripts/worker.sbatch,
+# which runs from a worker bundle (scripts/build-worker-bundle.sh) staged under
+# releases/, with no Nest checkout.
 # Also confirms that an image without Git, like the original runtime, fails with
 # the build script's diagnostic. Needs Docker and access to PyPI and github.com.
 # Real Slurm and Apptainer are not exercised; see docs/source/runtime-image.md.
