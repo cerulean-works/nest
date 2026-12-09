@@ -1,0 +1,158 @@
+/*
+ * The listener's own pages: CLI sign-in approval and code entry, sign-in results and errors,
+ * and Project invitations (`_frame()` in src/nest/auth/web.py). The server renders them with no
+ * script and no inline style, and links this same stylesheet, so they take the Console's tokens,
+ * type and components from one build.
+ *
+ * Each rule mirrors a Console component: the card is SignIn.svelte's, the buttons are Button's
+ * `default` and `outline` variants at the sign-in card's 40px height, the callout is Callout's,
+ * and fields are Input and Label. Change them together. tests/test_listener_pages.py fails if a
+ * class the templates use is missing here, or if the pages stop linking the Console's stylesheet.
+ *
+ * Everything is scoped under `body.listener-page`, a class the Console never uses.
+ */
+@layer components {
+	/* The base plane, as behind the sign-in card. html and body never scroll (the Console's base
+	   layer); the page's main does. */
+	.listener-page {
+		@apply bg-sidebar;
+	}
+
+	.listener-page .page-main {
+		@apply flex h-full flex-col overflow-y-auto px-4 py-10 sm:py-16;
+	}
+
+	.listener-page .page-card {
+		@apply m-auto w-full max-w-100 rounded-2xl bg-background px-6 pt-10 pb-8 text-[14px] leading-[1.45] shadow-[0_1px_2px_rgb(0_0_0/0.06),0_16px_48px_-12px_rgb(0_0_0/0.18)] ring-1 ring-foreground/8 sm:px-8;
+	}
+
+	.listener-page .page-brand {
+		@apply mx-auto flex w-fit rounded-full outline-none focus-visible:ring-3 focus-visible:ring-ring/50;
+	}
+
+	.listener-page .page-brand img {
+		@apply size-8 flex-none rounded-full;
+	}
+
+	.listener-page h1 {
+		@apply mt-5 text-center text-[22px] leading-7 font-medium tracking-[-0.015em] text-balance;
+	}
+
+	.listener-page p {
+		@apply mt-4;
+	}
+
+	.listener-page .lead {
+		@apply mt-2 text-center text-muted-foreground;
+	}
+
+	.listener-page .lead strong {
+		@apply font-medium text-foreground;
+	}
+
+	.listener-page a:not(.btn, .page-brand) {
+		@apply rounded-sm text-link underline-offset-4 outline-none hover:underline focus-visible:ring-3 focus-visible:ring-ring/50;
+	}
+
+	.listener-page code,
+	.listener-page .mono {
+		@apply font-mono;
+	}
+
+	.listener-page code {
+		@apply rounded-sm bg-foreground/6 px-1 py-px text-[0.92em];
+	}
+
+	.listener-page .page-foot {
+		@apply mt-6 text-center text-xs text-balance text-muted-foreground;
+	}
+
+	/* The code the terminal shows, to compare: a panel, as the Console's chart and log panels. */
+	.listener-page .code-check {
+		@apply mt-6 flex flex-col items-center gap-1 rounded-lg bg-card px-4 py-4 ring-1 ring-divider;
+	}
+
+	.listener-page .code-check-label {
+		@apply text-xs font-medium tracking-[0.08em] text-muted-foreground uppercase;
+	}
+
+	.listener-page .code-check-value {
+		@apply font-mono text-[26px] leading-8 font-semibold tracking-[0.12em] break-all;
+	}
+
+	/* Label and value pairs, as the Console's detail rows. */
+	.listener-page .facts {
+		@apply mt-4 grid grid-cols-[max-content_minmax(0,1fr)] gap-x-5 gap-y-1.5 text-[13px];
+	}
+
+	.listener-page .facts dt {
+		@apply text-muted-foreground;
+	}
+
+	.listener-page .facts dd {
+		@apply m-0 wrap-anywhere;
+	}
+
+	.listener-page .checklist {
+		@apply mt-2 flex flex-col gap-1.5;
+	}
+
+	.listener-page .checklist li {
+		@apply relative pl-6;
+	}
+
+	.listener-page .checklist li::before {
+		@apply absolute left-0 font-semibold text-state-finished content-['✓'];
+	}
+
+	/* Callout.svelte: `plain`, and `warn` for the approval page's caution. */
+	.listener-page .callout {
+		@apply mt-5 rounded-md border border-divider bg-muted/50 px-3 py-2.5 text-[13px] leading-[1.45];
+	}
+
+	.listener-page .callout.warn {
+		@apply border-state-preempting/40 bg-state-preempting/8;
+	}
+
+	.listener-page .callout p {
+		@apply m-0;
+	}
+
+	/* Input and Label, at the card's 40px control height. */
+	.listener-page .stack {
+		@apply mt-6;
+	}
+
+	.listener-page .field {
+		@apply flex flex-col gap-2;
+	}
+
+	.listener-page .field label {
+		@apply text-sm leading-none font-medium;
+	}
+
+	.listener-page .field input {
+		@apply h-10 w-full min-w-0 rounded-lg border border-input bg-transparent px-2.5 py-1 text-base transition-colors outline-none placeholder:text-faint focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 md:text-sm dark:bg-input/30;
+	}
+
+	.listener-page .hint {
+		@apply text-xs text-muted-foreground;
+	}
+
+	/* Buttons: one per line fills the card, as on the sign-in card; two share it. */
+	.listener-page .actions-row {
+		@apply mt-6 flex gap-2;
+	}
+
+	.listener-page .btn {
+		@apply inline-flex h-10 min-w-0 flex-1 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-transparent bg-clip-padding px-2.5 text-sm font-medium whitespace-nowrap no-underline transition-all outline-none select-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 active:translate-y-px;
+	}
+
+	.listener-page .btn.primary {
+		@apply bg-primary text-primary-foreground hover:bg-primary/80;
+	}
+
+	.listener-page .btn.secondary {
+		@apply border-border bg-background hover:bg-muted hover:text-foreground dark:border-input dark:bg-input/30 dark:hover:bg-input/50;
+	}
+}

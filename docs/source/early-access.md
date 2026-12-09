@@ -19,7 +19,7 @@ themselves are in the [Quickstart](quickstart).
 | SDK to install | Early Access commit `5aeb74acf464f80ad6da9433dfad79c9b64af486` of `cerulean-works/nest` (package version `0.1.0a5`), with Python 3.14 and uv. Blocking `.remote()` only: it has no `.submit()` |
 | Sign-in and Console | `https://nest.cerulean.works` |
 | gRPC endpoint | `grpc.nest.cerulean.works:443`, verified TLS against public roots |
-| Connection setting | `export NEST_PROFILE=hosted`, one explicit opt-in per terminal |
+| Connection setting | With this commit, `export NEST_PROFILE=hosted` in each terminal: it predates the hosted default. None with the `v0.1.0a5` release or later |
 
 **Why this commit.** On 2026-11-29 the operator confirmed that the Release
 deployment ran this exact commit, that its public gateway served verified TLS on
@@ -33,18 +33,22 @@ the Quickstart keeps this commit, which still has the blocking `.remote()` call 
 uses. The pin changes only after the maintainer approves a new compatible commit
 and the operator announces it.
 
-**Why a commit and not a tag.** The planned pre-release tag `v0.1.0a5` is not
-published yet, so its tag does not exist. The development build `@main`
+**Why a commit and not a tag.** Do not install the planned pre-release
+`v0.1.0a5` until it is listed on the
+[Releases page](https://github.com/cerulean-works/nest/releases): until then it is
+only planned, and the install may fail. Once it is listed, the pin changes only
+when the maintainer approves and the operator announces it. The development build `@main`
 moves with every merge and can be incompatible with the Release deployment, so it
 is no substitute. A full commit hash names exactly one tree, which is what the
 Quickstart installs. See [Install Nest](installation#install-for-the-hosted-early-access-pilot).
 
 **Not part of Early Access yet:**
 
-- The hosted profile is **not the SDK's default**. Without `NEST_PROFILE=hosted`,
-  `.remote()` still calls a local Controller at `127.0.0.1:50051`. Making it the
-  default needs a separate production rollout and security review (tracked as
-  H09).
+- The **zero-env hosted default**. H09 approved it for this pilot (#90), and the
+  `v0.1.0a5` release makes the hosted profile the SDK's default, so no setting is
+  needed. The pinned commit predates that change, although it reports package
+  version `0.1.0a5`: with it, `.remote()` without `NEST_PROFILE=hosted` still calls
+  a local Controller at `127.0.0.1:50051`.
 - Detached execution (submit now, collect later), cancellation from the SDK and
   lifecycle reconciliation ([Submit detached executions](detached-executions))
   came after this commit. The Release Controller includes them, but the pinned SDK
@@ -131,8 +135,11 @@ nest.config.ConfigError: Invalid Nest configuration:
 ```
 
 This happens after a private Tailnet connection, a staging pilot, a self-hosted Nest
-or an old shell profile. Open a new terminal, or clear those settings and set the
-profile again:
+or an old shell profile. Without `NEST_PROFILE` (the `v0.1.0a5` release and later),
+such leftovers are not refused: an explicit Controller setting always wins over the
+hosted default, so calls go to the Controller it names. Either way, open a new
+terminal, or clear those settings and set the profile again (harmless with
+`v0.1.0a5`, needed with the pinned commit):
 
 ```bash
 unset NEST_AUTH_URL NEST_CONTROLLER_ADDRESS NEST_CONTROLLER_TLS NEST_CONTROLLER_TLS_CA_FILE \
@@ -246,5 +253,6 @@ When `v0.1.0a5` is listed on the
 [Releases page](https://github.com/cerulean-works/nest/releases) and the operator
 announces that the Release deployment runs it, change the commit in
 `pyproject.toml` to `v0.1.0a5` as described in
-[Install with uv](installation#install-with-uv). Keep `NEST_PROFILE=hosted` until
-the operator announces that the hosted profile is the default.
+[Install with uv](installation#install-with-uv). That release makes the hosted
+profile the SDK's default, so `NEST_PROFILE=hosted` is no longer needed; keeping it
+is harmless.
