@@ -273,6 +273,25 @@ def test_slurm_environment_runs_in_user_venv_with_traceback(slurm_controller, hp
     _assert_meaningful_traceback(caught.value, "fail")
 
 
+def test_every_script_starts_containers_through_container_exec():
+    # A raw `apptainer exec` would skip --home and could mount the submitting
+    # account's host HOME, so only the container_exec helper may call it.
+    scripts = sorted((Path(__file__).resolve().parents[1] / "scripts").glob("*.sbatch"))
+    assert scripts
+    for script in scripts:
+        lines = script.read_text().splitlines()
+        calls = [
+            n
+            for n, line in enumerate(lines)
+            if not line.lstrip().startswith("#") and re.search(r"\bapptainer\s+exec\b", line)
+        ]
+        for n in calls:
+            assert lines[n - 1].strip() == "container_exec() {", (
+                f"{script.name}:{n + 1} runs apptainer exec outside container_exec"
+            )
+        assert len(calls) <= 1, f"{script.name} defines container_exec more than once"
+
+
 def test_containers_never_mount_the_host_home(slurm_controller, hpc, project):
     @nest.remote(project=project)
     def home():

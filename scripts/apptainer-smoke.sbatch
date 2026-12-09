@@ -76,8 +76,8 @@ suffix=$(python -c "import sysconfig; print(sysconfig.get_config_var(\"EXT_SUFFI
 cc -O1 -shared -fPIC -I"$include" "$dir/m.c" -o "$dir/nest_cc_check$suffix"
 cd "$dir" && python -c "import nest_cc_check" && echo "C compiler: builds and loads a CPython extension"
 '
-apptainer exec --cleanenv "$IMAGE" cc --version
-apptainer exec --cleanenv "$IMAGE" sh -c "$cc_check"
+container_exec "$IMAGE" cc --version
+container_exec "$IMAGE" sh -c "$cc_check"
 
 echo "=== Container Python ==="
 container_exec "$IMAGE" \
