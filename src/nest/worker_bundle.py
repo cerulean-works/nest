@@ -36,6 +36,7 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
 import sys
 import tarfile
@@ -187,6 +188,12 @@ class WorkerBundle:
             raise ValueError(f"Unknown worker bundle script {name!r}")
         return (self.path / "scripts" / name).read_text(encoding="utf-8")
 
+    def file_sha256(self, name: str) -> str:
+        """The sha256 of one of the bundle's files, from the Controller's copy."""
+        if name not in self.files:
+            raise ValueError(f"{name!r} is not in the worker bundle")
+        return _sha256(self.path / name)
+
     def archive(self) -> bytes:
         """
         A reproducible gzip tar of the bundle, as staging uploads it.
@@ -282,7 +289,8 @@ def status(*, stage: bool = False) -> int:
     from .errors import InfrastructureError
 
     try:
-        backend = build_backend(load_controller_config())
+        config = load_controller_config()
+        backend = build_backend(config)
     except (ConfigError, BundleError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -297,6 +305,12 @@ def status(*, stage: bool = False) -> int:
     except InfrastructureError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    finally:
+        # Inline Mode B credentials were written to a private directory for this run.
+        if config.ssh.private_key is not None or config.ssh.known_hosts_data is not None:
+            for path in (backend.config.identity_file, backend.config.known_hosts_file):
+                if path and Path(path).parent.name.startswith("nest-ssh-"):
+                    shutil.rmtree(Path(path).parent, ignore_errors=True)
     print(f"platform: {backend.config.platform_id or 'default'}")
     print(f"bundle: {bundle.describe() if bundle else 'none'}")
     print(f"directory: {state.directory}")

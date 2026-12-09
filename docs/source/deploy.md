@@ -203,13 +203,21 @@ file; the bundle ID is the sha256 of `SHA256SUMS`.
   removed. A rollback to one of the kept versions reuses its bundle without an
   upload.
 - **Submission lease.** Every submission holds a shared `flock` on
-  `releases/.lock` from a check that its bundle is still there until `sbatch`
-  returns (the remote shell keeps it even if the SSH client times out), and marks
-  the bundle used. Garbage collection takes the lock exclusively across its queue
-  snapshot and deletions, so a job is either already queued, and its bundle kept,
-  or refused before `sbatch` because its bundle is gone. A Controller whose bundle
-  was collected therefore stages it again and submits; no job is ever queued
-  against a missing bundle.
+  `releases/.lock` until `sbatch` returns (the remote shell keeps it even if the
+  SSH client times out). Under it, before `sbatch`, it checks that the bundle
+  directory exists, that `SHA256SUMS` still hashes to the bundle ID and that the
+  script to submit matches its checksum, and marks the bundle used. Garbage
+  collection takes the lock exclusively across its queue snapshot and deletions,
+  so a job is either already queued, and its bundle kept, or stopped before
+  `sbatch`. A bundle that is gone is staged again and the call submitted; a script
+  that was changed is refused like any other mismatch, so Slurm only ever runs a
+  verified script. If another Controller holds the lock for longer than half of
+  `NEST_SSH_TIMEOUT` (at most 30 seconds), the call fails as a plain
+  infrastructure error, never as an unknown submission.
+- **Timeouts.** An upload may take up to 600 seconds (or `NEST_SSH_TIMEOUT`, if
+  longer); the Controller logs its size and duration. After an upload fails, submissions
+  fail at once with the same error for 60 seconds instead of each waiting for its
+  own upload, then try again.
 
 Check a Platform's copy from where the Controller runs, for example
 `docker compose exec controller python -m nest.worker_bundle status`. It prints the

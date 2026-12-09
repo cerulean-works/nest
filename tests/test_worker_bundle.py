@@ -20,16 +20,20 @@ import cloudpickle
 import grpc
 import pytest
 from fake_hpc import REPOSITORY, FakeHpc, build_worker_bundle
+from test_config import PRIVATE_KEY
 from test_controller import controller_at_free_port
 
 import nest
 from nest import worker_bundle
+from nest.backends import slurm
 from nest.backends.slurm import _BUNDLE_VERIFY, SlurmBackend, SlurmConfig
 from nest.config import ConfigError, load_controller_config
 from nest.errors import (
     ERROR_KIND_METADATA,
+    InfrastructureError,
     SSHError,
     SSHTimeoutError,
+    SubmissionUnknownError,
     WorkerBundleError,
 )
 from nest.worker_bundle import KEEP_PREVIOUS, BundleError, WorkerBundle, seal
@@ -124,6 +128,9 @@ def test_the_setting_must_name_a_directory(tmp_path):
 
 @pytest.fixture
 def hpc(tmp_path, monkeypatch):
+    # Hung uploads in these tests give up quickly, and may be retried at once.
+    monkeypatch.setattr(slurm, "BUNDLE_UPLOAD_TIMEOUT", 5)
+    monkeypatch.setattr(slurm, "BUNDLE_RETRY_AFTER", 0)
     hpc = FakeHpc(tmp_path / "cluster", project_checkout=False)
     for key, value in hpc.controller_settings().items():
         if not key.startswith("NEST_"):
@@ -258,6 +265,100 @@ def test_garbage_collection_waits_for_a_submission_in_flight(hpc, tmp_path):
     assert bundles[1].bundle_id not in _staged(hpc)
     assert newest.bundle_id in _staged(hpc)
     assert any(c["mode"] == "-s" for c in hpc.calls("flock"))
+
+
+@pytest.mark.parametrize("script", ["worker.sbatch", "environment-smoke.sbatch"])
+def test_a_script_changed_after_staging_is_refused_before_sbatch(hpc, tmp_path, script):
+    """The lease verifies the script Slurm will run, also when the Controller
+    already staged the bundle and trusts its cache."""
+    bundle = _sealed(tmp_path)
+    backend = _backend(hpc, bundle)
+    _run(backend, hpc)
+    env_dir = backend.stage_environment_bytes(
+        pyproject_toml=b'[project]\nname = "demo"\nversion = "0"\n', uv_lock=b"version = 1\n"
+    )
+    submitted = len(hpc.calls("sbatch"))
+    target = hpc.base / "releases" / bundle.bundle_id / "scripts" / script
+    target.chmod(0o644)
+    target.write_text("#!/bin/bash\necho tampered > tampered.out\n")
+
+    with pytest.raises(WorkerBundleError) as caught:
+        if script == "worker.sbatch":
+            backend.submit_payload(_payload(), gpu=0)
+        else:
+            backend.build_environment(env_dir)
+    assert caught.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+    assert "remove the directory" in str(caught.value)
+    # Refused, not replaced, and nothing reached Slurm.
+    assert len(hpc.calls("sbatch")) == submitted
+    assert not (hpc.base / "tampered.out").exists()
+    assert "tampered" in target.read_text()
+    assert len(_uploads(hpc)) == 1
+
+
+def test_a_busy_lease_fails_cleanly_without_sbatch(hpc, tmp_path):
+    """Another Controller holding the bundles locked too long is a plain, retryable
+    failure: sbatch never ran, so it is not reported as an unknown submission."""
+    bundle = _sealed(tmp_path)
+    backend = _backend(hpc, bundle)
+    _run(backend, hpc)
+    lock = open(hpc.base / "releases" / ".lock", "a")  # noqa: SIM115 - held across steps
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        with pytest.raises(InfrastructureError) as caught:
+            backend.submit_payload(_payload(), gpu=0)
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+    assert not isinstance(caught.value, SubmissionUnknownError)
+    assert "held the Platform's worker bundles locked" in str(caught.value)
+    assert len(hpc.calls("sbatch")) == 1
+    assert [c["wait"] for c in hpc.calls("flock") if c["mode"] == "-s"][-1] == 2
+    _run(backend, hpc)
+
+
+def test_a_failed_staging_is_not_retried_by_every_submission(hpc, tmp_path, monkeypatch):
+    monkeypatch.setattr(slurm, "BUNDLE_RETRY_AFTER", 3600)
+    bundle = _sealed(tmp_path)
+    hpc.drop_ssh("tar -xzf")
+    backend = _backend(hpc, bundle)
+    with pytest.raises(SSHError):
+        backend.ensure_worker_bundle()
+    (hpc.state / "ssh-fault.json").unlink()
+    uploads = len(_uploads(hpc))
+    # The same error at once, without another upload.
+    with pytest.raises(SSHError):
+        backend.submit_payload(_payload(), gpu=0)
+    assert len(_uploads(hpc)) == uploads
+    assert hpc.calls("sbatch") == []
+    monkeypatch.setattr(slurm, "BUNDLE_RETRY_AFTER", 0)
+    _run(backend, hpc)
+
+
+def test_status_removes_its_inline_ssh_credentials(hpc, monkeypatch, tmp_path):
+    from nest import config as nest_config
+
+    written = []
+    real = nest_config.materialize_ssh_credentials
+
+    def materialize(policy):
+        identity, known_hosts = real(policy)
+        assert identity is not None
+        written.append(Path(identity).parent)
+        return identity, known_hosts
+
+    monkeypatch.setattr("nest.controller.materialize_ssh_credentials", materialize)
+    for key, value in hpc.controller_settings().items():
+        monkeypatch.setenv(key, value)
+    known_hosts = tmp_path / "known_hosts"
+    known_hosts.write_text(f"{hpc.host} ssh-ed25519 AAAA\n")
+    monkeypatch.setenv("NEST_SLURM_SSH_MODE", "B")
+    monkeypatch.setenv("NEST_SLURM_SSH_USER", "nest")
+    monkeypatch.setenv("NEST_SSH_PRIVATE_KEY", PRIVATE_KEY)
+    monkeypatch.setenv("NEST_SSH_KNOWN_HOSTS", str(known_hosts))
+    worker_bundle.main(["status"])
+    assert written
+    assert all(not directory.exists() for directory in written)
 
 
 def test_endpoint_copies_share_one_staging(hpc, tmp_path):

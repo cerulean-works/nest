@@ -566,12 +566,28 @@ import fcntl
 # `flock -x FD`, `flock -s FD` and `flock -u FD` act on the descriptor inherited from
 # the calling shell, as util-linux flock(1) does: the lock stays held after this
 # process exits, until the shell unlocks or closes the descriptor.
+# `-w SECONDS` gives up with status 1 after that long, as flock(1) does.
 args = sys.argv[1:]
 modes = {"-x": fcntl.LOCK_EX, "-s": fcntl.LOCK_SH, "-u": fcntl.LOCK_UN}
+wait = None
+if len(args) == 4 and args[1] == "-w":
+    wait = float(args[2])
+    args = [args[0], args[3]]
 if len(args) != 2 or args[0] not in modes or not args[1].isdigit():
-    sys.exit(f"fake flock supports only -x, -s and -u with an FD, got {args}")
-log("flock", mode=args[0])
-fcntl.flock(int(args[1]), modes[args[0]])
+    sys.exit(f"fake flock supports only -x, -s and -u [-w N] with an FD, got {sys.argv[1:]}")
+log("flock", mode=args[0], wait=wait)
+if wait is None:
+    fcntl.flock(int(args[1]), modes[args[0]])
+else:
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(int(args[1]), modes[args[0]] | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() > deadline:
+                sys.exit(1)
+            time.sleep(0.05)
 """,
 }
 

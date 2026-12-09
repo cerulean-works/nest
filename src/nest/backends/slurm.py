@@ -707,6 +707,12 @@ _BUNDLE_REMOVED = "nest-bundle: removed "
 _EXIT_MISMATCH = 65
 _EXIT_UPLOAD_MISMATCH = 66
 _EXIT_GUARD = 67
+_EXIT_LEASE_BUSY = 68
+BUNDLE_UPLOAD_TIMEOUT = 600
+"""Seconds allowed for a bundle upload (at least `ssh_timeout`): it moves ~20 MB."""
+BUNDLE_RETRY_AFTER = 60
+"""Seconds after a failed staging before submissions try it again, instead of each
+waiting for its own upload."""
 
 
 @dataclass
@@ -716,6 +722,8 @@ class _BundleStaging:
     lock: threading.Lock = field(default_factory=threading.Lock)
     staged: bool = False
     archive: bytes | None = None
+    failed_at: float | None = None
+    failure: InfrastructureError | None = None
 
 
 @dataclass(frozen=True)
@@ -991,21 +999,47 @@ class SlurmBackend:
         with self._bundle.lock:
             if self._bundle.staged:
                 return None
-            status = self.bundle_status()
-            if status.state == "mismatch":
-                raise WorkerBundleError(status.detail)
-            if status.state == "absent":
+            failed_at, failure = self._bundle.failed_at, self._bundle.failure
+            if (
+                failed_at is not None
+                and failure is not None
+                and time.monotonic() - failed_at < BUNDLE_RETRY_AFTER
+            ):
+                # The same error, at once, rather than another full upload.
+                logger.warning(
+                    "Worker bundle upload failed %.0f s ago; not retried before %s s bundle_id=%s",
+                    time.monotonic() - failed_at,
+                    BUNDLE_RETRY_AFTER,
+                    bundle.bundle_id,
+                )
+                raise failure.with_traceback(None)
+            return self._stage(bundle)
+
+    def _stage(self, bundle: WorkerBundle) -> BundleStatus:
+        """`ensure_worker_bundle`'s work, under its lock."""
+        status = self.bundle_status()
+        if status.state == "mismatch":
+            raise WorkerBundleError(status.detail)
+        if status.state == "absent":
+            try:
                 self._upload_bundle(bundle)
-            self._collect_bundles(bundle)
-            self._bundle.staged = True
-            self._bundle.archive = None
-            logger.info(
-                "Worker bundle ready bundle_id=%s directory=%s uploaded=%s",
-                bundle.bundle_id,
-                status.directory,
-                status.state == "absent",
-            )
-            return BundleStatus(bundle.bundle_id, status.directory, "staged", "Verified.")
+            except WorkerBundleError:
+                # Refused uploads are reported as they are, every time.
+                raise
+            except InfrastructureError as exc:
+                self._bundle.failed_at, self._bundle.failure = time.monotonic(), exc
+                raise
+        self._collect_bundles(bundle)
+        self._bundle.staged = True
+        self._bundle.archive = None
+        self._bundle.failed_at = None
+        logger.info(
+            "Worker bundle ready bundle_id=%s directory=%s uploaded=%s",
+            bundle.bundle_id,
+            status.directory,
+            status.state == "absent",
+        )
+        return BundleStatus(bundle.bundle_id, status.directory, "staged", "Verified.")
 
     def _upload_bundle(self, bundle: WorkerBundle) -> None:
         """Uploads, verifies and atomically publishes the bundle; see `ensure_worker_bundle`."""
@@ -1034,8 +1068,14 @@ class SlurmBackend:
             'mv -T "$tmp" "$dst"\n'
             f'echo "{_BUNDLE_STAGED}"\n'
         )
+        # A longer deadline than other commands: the archive is ~20 MB.
+        transport = self.transport
+        if isinstance(transport, ControllerSSHTransport):
+            timeout = max(self.config.ssh_timeout, BUNDLE_UPLOAD_TIMEOUT)
+            transport = ControllerSSHTransport(replace(self.config, ssh_timeout=timeout))
+        started = time.monotonic()
         try:
-            output = self._ssh(script, input=self._bundle.archive).decode(errors="replace")
+            output = transport.check(script, self._bundle.archive).decode(errors="replace")
         except RemoteCommandError as exc:
             if exc.returncode == _EXIT_MISMATCH:
                 raise WorkerBundleError(self._mismatch_hint(staged)) from exc
@@ -1050,7 +1090,13 @@ class SlurmBackend:
             raise WorkerBundleError(
                 f"Staging worker bundle {bundle.bundle_id} gave no confirmation: {output!r}"
             )
-        logger.info("Worker bundle uploaded bundle_id=%s directory=%s", bundle.bundle_id, staged)
+        logger.info(
+            "Worker bundle uploaded bundle_id=%s directory=%s bytes=%s elapsed_s=%.1f",
+            bundle.bundle_id,
+            staged,
+            len(self._bundle.archive),
+            time.monotonic() - started,
+        )
 
     def _collect_bundles(self, bundle: WorkerBundle) -> None:
         """Records the bundle's use and removes unreferenced old bundles; never fails."""
@@ -1088,17 +1134,25 @@ class SlurmBackend:
         The lease a submission holds on its bundle until `sbatch` returns.
 
         A shared `flock` on `releases/.lock` (garbage collection takes it exclusively
-        across its queue snapshot and deletions), a fresh use mark, and a check that
-        the script is still there. A job is therefore either queued before the
-        collector reads the queue, so it is kept, or refused here, before `sbatch`,
-        once its bundle is gone. The remote shell keeps the lock even if the SSH
-        client gives up, so an uncertain submission is covered too.
+        across its queue snapshot and deletions), waited for at most half the SSH
+        timeout. Then: the bundle directory exists (else exit 67: stage it again),
+        `SHA256SUMS` still hashes to the bundle ID and the script to submit to its
+        checksum in the Controller's copy (else exit 65: refused), and a fresh use
+        mark. A job is therefore either queued before the collector reads the queue,
+        so its bundle is kept, or refused before `sbatch`; and Slurm only ever runs
+        a verified script. The remote shell keeps the lock even if the SSH client
+        gives up, so an uncertain submission is covered too.
         """
         releases, staged = self._bundle_dirs(bundle)
-        rel = shlex.quote(releases)
+        rel, dst = shlex.quote(releases), shlex.quote(staged)
+        wait = max(1, min(30, int(self.config.ssh_timeout / 2)))
         return (
-            f"exec 9>{rel}/.lock && flock -s 9 && touch {rel}/.used/{bundle.bundle_id} && "
-            f"test -f {shlex.quote(f'{staged}/scripts/{script}')} || exit {_EXIT_GUARD}"
+            f"exec 9>{rel}/.lock && flock -s -w {wait} 9 || exit {_EXIT_LEASE_BUSY}; "
+            f"test -d {dst} || exit {_EXIT_GUARD}; "
+            f'test "$(sha256sum < {dst}/SHA256SUMS | cut -d" " -f1)" = {bundle.bundle_id} '
+            f'&& test "$(sha256sum < {dst}/scripts/{script} | cut -d" " -f1)" = '
+            f"{bundle.file_sha256(f'scripts/{script}')} || exit {_EXIT_MISMATCH}; "
+            f"mkdir -p {rel}/.used && touch {rel}/.used/{bundle.bundle_id}"
         )
 
     def _submit_pinned(self, name: str, **kwargs) -> int:
@@ -1123,6 +1177,14 @@ class SlurmBackend:
                 )
             except RemoteCommandError as exc:
                 self._bundle.staged = False
+                if exc.returncode == _EXIT_MISMATCH:
+                    _, staged = self._bundle_dirs(bundle)
+                    raise WorkerBundleError(self._mismatch_hint(staged)) from exc
+                if exc.returncode == _EXIT_LEASE_BUSY:
+                    raise InfrastructureError(
+                        "Another Controller has held the Platform's worker bundles locked "
+                        "(staging or cleanup) for too long; nothing was submitted. Try again."
+                    ) from exc
                 if exc.returncode != _EXIT_GUARD:
                     raise
                 if attempt == 2:
