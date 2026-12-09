@@ -229,7 +229,10 @@ order below follows from that.
      (see the release notes' *Operator upgrade path*). Do not change a policy
      silently, and do not weaken a public-pilot requirement to make startup pass.
    - **Drain or reconcile** running and unknown attempts, then take a backup and
-     verify that it restores, before any migration runs.
+     verify that it restores, before any migration runs. Keep Release jobs drained
+     or quiesced through the worker checkout and Deploy until the first-job checks
+     pass: the required worker-first order (#228) does not protect calls already
+     queued in the mixed window.
    - **Run the deployment preflight** in
      [Preflight and recover a Dokploy deployment](deployment-recovery), and record
      the operator's explicit approval of the rollout **naming the exact `release`
@@ -304,10 +307,13 @@ For `v0.1.0a5`, the tag waits for all of these:
   databases and volumes, Tailnet identity, and HPC workdirs and runtime state; an
   operator-approved aggregate capacity policy if both use the same HPC account;
   a redeploy of one that leaves the other's routes and state untouched;
-  runtime-state isolation, checked on the first Release job after Deploy: the
-  worker's `HOME` and uv cache are under the Release deployment's
-  `NEST_SLURM_WORKDIR` and the host home directory is not visible (#224, #228;
-  the worker checkout must be updated to the release SHA before Deploy);
+  runtime-state isolation, checked on the first Release job after Deploy on each
+  Platform: the worker's `HOME`, working directory and site binds, and uv and XDG
+  caches are under the Release deployment's `NEST_SLURM_WORKDIR` and the host home
+  directory is not visible (#224, #228; hardening, not a sandbox or
+  tenant-isolation guarantee; the worker checkout must be updated to the release
+  SHA before Deploy, with Release jobs drained or quiesced until these checks
+  pass);
   and,
   before the first Release Deploy, the operator's recorded acceptance that the
   code rollback is stop-only (step 5).
