@@ -255,8 +255,7 @@
 				</DataTable>
 				{#if results.some((r) => r.status === 'invalid' || r.status === 'rate_limited')}
 					<p class="mt-2 text-xs text-muted-foreground" role="status">
-						The addresses not invited are back in the field: fix or remove them, then invite
-						again.
+						The addresses not invited are back in the field: fix or remove them, then invite again.
 					</p>
 				{/if}
 			{/if}

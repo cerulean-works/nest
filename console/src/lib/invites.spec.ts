@@ -76,9 +76,9 @@ describe('summarize', () => {
 				outcome('c@x.org', 'already_member')
 			])
 		).toBe('2 invitations sent. 1 not invited: see below.');
-		expect(
-			summarize([outcome('a@x.org', 'created', true), outcome('b@x.org', 'created')])
-		).toBe('2 invitations created.');
+		expect(summarize([outcome('a@x.org', 'created', true), outcome('b@x.org', 'created')])).toBe(
+			'2 invitations created.'
+		);
 		expect(summarize([outcome('a@x.org', 'created'), outcome('nope', 'invalid')])).toBe(
 			'1 invitation created. 1 not invited: see below.'
 		);

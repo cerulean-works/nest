@@ -32,9 +32,7 @@
 		if (term.replace(/\s/g, '').length < MIN_SUGGEST) return;
 		timer = setTimeout(async () => {
 			try {
-				const r = await get<{ users: InviteSuggestion[] }>(
-					`${path}/suggestions?q=${q(term)}`
-				);
+				const r = await get<{ users: InviteSuggestion[] }>(`${path}/suggestions?q=${q(term)}`);
 				if (mine !== asked) return;
 				// People already chosen aren't offered again.
 				const taken = new Set(chips.map((c) => c.toLowerCase()));
@@ -113,8 +111,7 @@
 			bind:value={text}
 			oninput={suggest}
 			{onkeydown}
-			onblur={() => setTimeout(() => (open = false), 150)}
-		></textarea>
+			onblur={() => setTimeout(() => (open = false), 150)}></textarea>
 		{#if showing}
 			<ul
 				id="{id}-list"
