@@ -597,6 +597,66 @@ class ServicePrincipalStore:
         except DatabaseError as exc:
             raise change_refusal(exc) from None
 
+    def set_limits(
+        self,
+        principal: UUID | str,
+        *,
+        max_active_sessions: int | None = None,
+        max_exchanges_per_hour: int | None = None,
+        operator: str,
+        reason: str,
+    ) -> ServicePrincipal:
+        """
+        Changes an active principal's quotas in place, recorded in the security
+        audit log as `service_principal.limits_changed`. A limit left as `None`
+        keeps its value. Applies from the next exchange: a lower limit ends no
+        live service session.
+
+        Raises:
+            `ValueError`: If neither limit is given or one is out of bounds.
+            [`db.ServicePrincipalNotFoundError`]: If the principal is unknown.
+            [`db.ServicePrincipalError`]: If it is revoked.
+        """
+        if max_active_sessions is None and max_exchanges_per_hour is None:
+            raise ValueError("give max_active_sessions, max_exchanges_per_hour or both")
+        with transaction(self.database, None, "change a service principal's limits") as cursor:
+            found = self._lock_principal(cursor, principal)
+            if not found.active:
+                raise ServicePrincipalError("The service principal is revoked")
+            spec = validate_principal(
+                found.name,
+                max_active_sessions=(
+                    found.max_active_sessions
+                    if max_active_sessions is None
+                    else max_active_sessions
+                ),
+                max_exchanges_per_hour=(
+                    found.max_exchanges_per_hour
+                    if max_exchanges_per_hour is None
+                    else max_exchanges_per_hour
+                ),
+            )
+            if (spec.max_active_sessions, spec.max_exchanges_per_hour) == (
+                found.max_active_sessions,
+                found.max_exchanges_per_hour,
+            ):
+                return found
+            with audit_context(cursor, operator=operator, reason=reason):
+                row = cursor.execute(
+                    "UPDATE service_principals SET max_active_sessions = %s, "
+                    f"max_exchanges_per_hour = %s WHERE id = %s RETURNING {_PRINCIPAL_COLUMNS}",
+                    (spec.max_active_sessions, spec.max_exchanges_per_hour, found.id),
+                ).fetchone()
+        assert row is not None
+        logger.info(
+            "Service principal limits changed id=%s max_active_sessions=%d "
+            "max_exchanges_per_hour=%d",
+            found.id,
+            spec.max_active_sessions,
+            spec.max_exchanges_per_hour,
+        )
+        return _principal(row)
+
     # The writes every operator change shares ---------------------------------
     #
     # `nest-db service-principal create`, `trust` and `grant` above and the
