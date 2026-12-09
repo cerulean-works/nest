@@ -72,6 +72,7 @@ Controller :50051 (NEST_PUBLIC_PILOT=true; publishes no port)
 | `scripts/verify-public-grpc.py` | The live validation checks below |
 | `tests/check_traefik_passthrough.sh` | Runs a Traefik image with the rendered route and checks that it delivers a PROXY v2 header on SNI passthrough |
 | `tests/smoke_two_environments.sh` | Two deployments on one edge network with one real Traefik: reproduces the shared-alias collision, then checks per-deployment routing, certificates, attribution, and redeploy and rollback of one without disturbing the other |
+| `tests/smoke_redeploy_reclone.sh` | Runs the gateway, publisher and ACME services from a disposable checkout, replaces it as a re-clone does, and checks that the running containers keep their scripts (byte for byte), have no bind mount, and that `publish-certificate.sh --status` works, before and after a redeploy of the same revision |
 | `tests/smoke_public_grpc_networks.sh` | Rebuilds the Dokploy staging topology (Controller and gateway on both the edge network and grpc-origin) and runs real gRPC through Envoy and the origin guard with the old and the current configuration |
 
 ## Deploy to staging

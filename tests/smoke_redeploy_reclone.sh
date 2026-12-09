@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# A redeploy that re-clones the checkout leaves the gRPC services intact (#246).
+#
+# Dokploy deletes and re-clones the deployment's checkout on every deploy. Before
+# #246 the gateway, the certificate publisher and the ACME client bind-mounted
+# deploy/public-grpc from it, so any of them the deploy did not recreate kept a bind
+# of the deleted directory and saw an empty /opt/nest-grpc. This test runs those
+# three services of compose.dokploy.yaml from a disposable copy of the checkout,
+# replaces that copy the way a re-clone does, and checks the running containers:
+#
+#   1. not recreated at all: each still has every script, byte for byte the
+#      reviewed one, and no bind mount; `publish-certificate.sh --status` works in
+#      the publisher, and the ACME client's renew-certificate.sh runs (and fails
+#      closed without accepted terms of service);
+#   2. a redeploy (`up -d --build`) of the unchanged revision from the new checkout
+#      keeps the same containers, which pass the same checks.
+#
+# The gateway and the ACME client idle here instead of running Envoy and lego (no
+# Controller, certificate or ACME CA); tests/smoke_public_grpc_networks.sh runs the
+# real gateway and its health check. Needs Docker. Contacts no real host or CA.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+source_dir=$PWD
+work=$(mktemp -d)
+checkout=$work/checkout
+project=nest-reclone-smoke
+edge_network=nest-reclone-smoke-edge
+services=(grpc-gateway grpc-certificate-publisher grpc-certificates)
+
+dc() {
+    docker compose -p "$project" --project-directory "$checkout" \
+        -f "$checkout/compose.dokploy.yaml" -f "$work/idle.yaml" \
+        --env-file "$work/.env" --profile public-grpc --profile public-grpc-acme "$@"
+}
+
+cleanup() {
+    status=$?
+    if [ "$status" -ne 0 ] && [ -d "$checkout" ]; then
+        dc ps --all || true
+        dc logs --no-color --tail 40 "${services[@]}" || true
+    fi
+    if [ -d "$checkout" ]; then
+        dc down --timeout 5 --volumes --remove-orphans >/dev/null 2>&1 || true
+    fi
+    docker network rm "$edge_network" >/dev/null 2>&1 || true
+    rm -rf -- "${work:?}"
+}
+trap cleanup EXIT
+
+fail() {
+    echo "FAIL: $*" >&2
+    exit 1
+}
+
+# What a clone contains: the committed files the Compose file and its builds use.
+clone() {
+    mkdir "$checkout"
+    git -C "$source_dir" ls-files -z compose.dokploy.yaml deploy docker \
+        | tar -C "$source_dir" --null -T - -cf - | tar -C "$checkout" -xf -
+}
+
+# Outside the checkout, as Dokploy's Environment panel is to the clone.
+cat > "$work/.env" <<EOF
+NEST_TAILSCALE_AUTHKEY=''
+NEST_GRPC_CLOUDFLARE_DNS_API_TOKEN='smoke-not-a-token'
+NEST_GRPC_EDGE_NETWORK='$edge_network'
+NEST_GRPC_ORIGIN_SUBNET='10.253.249.0/28'
+NEST_GRPC_GATEWAY_ADDRESS='10.253.249.2'
+NEST_GRPC_EDGE_PROXY='10.231.9.7/32'
+EOF
+cat > "$work/idle.yaml" <<'EOF'
+services:
+  grpc-gateway:
+    entrypoint: ["/bin/sh", "-c", "exec sleep 86400"]
+    healthcheck:
+      disable: true
+  grpc-certificates:
+    entrypoint: ["/bin/sh", "-c", "exec sleep 86400"]
+EOF
+
+docker network create --subnet 10.231.9.0/24 "$edge_network" >/dev/null
+clone
+dc up -d --build --quiet-pull --no-deps "${services[@]}"
+
+ids() {
+    for service in "${services[@]}"; do
+        printf '%s=%s\n' "$service" "$(dc ps --all --quiet "$service")"
+    done
+}
+before=$(ids)
+
+check() { # label
+    local service container binds expected actual
+    for service in "${services[@]}"; do
+        container=$(dc ps --quiet "$service")
+        [ -n "$container" ] || fail "$1: $service is not running"
+        binds=$(docker inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}} {{end}}{{end}}' "$container")
+        [ -z "$binds" ] || fail "$1: $service bind-mounts $binds"
+        expected=$(cd "$checkout/deploy/public-grpc" \
+            && sha256sum envoy.yaml.template gateway-entrypoint.sh publish-certificate.sh renew-certificate.sh)
+        actual=$(docker exec -w /opt/nest-grpc "$container" sh -c \
+            'ls -A | tr "\n" " "; echo; sha256sum envoy.yaml.template gateway-entrypoint.sh publish-certificate.sh renew-certificate.sh')
+        [ "$(head -n 1 <<<"$actual")" = "envoy.yaml.template gateway-entrypoint.sh publish-certificate.sh renew-certificate.sh " ] \
+            || fail "$1: $service has /opt/nest-grpc: $(head -n 1 <<<"$actual")"
+        [ "$(tail -n +2 <<<"$actual")" = "$expected" ] || fail "$1: $service runs scripts other than the checkout's"
+        docker exec "$container" sh -n /opt/nest-grpc/gateway-entrypoint.sh \
+            || fail "$1: $service cannot parse gateway-entrypoint.sh"
+    done
+    dc exec -T grpc-certificate-publisher /bin/sh /opt/nest-grpc/publish-certificate.sh --status \
+        > "$work/status.txt" || { cat "$work/status.txt"; fail "$1: publish-certificate.sh --status failed"; }
+    grep -q '^active generation: ' "$work/status.txt" || fail "$1: --status printed no generation"
+    set +e
+    dc exec -T grpc-certificates /bin/sh /opt/nest-grpc/renew-certificate.sh > "$work/renew.txt" 2>&1
+    local renew=$?
+    set -e
+    [ "$renew" -eq 2 ] && grep -q "terms of service" "$work/renew.txt" \
+        || { cat "$work/renew.txt"; fail "$1: renew-certificate.sh did not run from the image (exit $renew)"; }
+}
+check "before the re-clone"
+
+# The re-clone: the old checkout directory is deleted and a new one takes its path.
+mv "$checkout" "$work/old-checkout"
+clone
+rm -rf -- "${work:?}/old-checkout"
+
+check "after the re-clone, not recreated"
+echo "PASS: after a re-clone, the running gRPC services keep their scripts; --status works"
+
+dc up -d --build --quiet-pull --no-deps "${services[@]}"
+[ "$(ids)" = "$before" ] || fail "a redeploy of the same revision recreated a gRPC service"
+check "after a redeploy of the same revision"
+echo "PASS: a redeploy of the same revision keeps the gRPC services, which still pass"

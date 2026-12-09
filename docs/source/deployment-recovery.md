@@ -120,7 +120,9 @@ did not recreate keeps the old, deleted directory and sees an empty
 
 The services now run images with these files baked in, built from
 `deploy/public-grpc/Dockerfile`, and nothing in `compose.dokploy.yaml` bind-mounts
-the checkout (`tests/check_shared_compose.py` fails if a service does). A new
+the checkout (`tests/check_shared_compose.py` fails if a service does;
+`tests/smoke_redeploy_reclone.sh` replaces a checkout under running services and
+checks them). A new
 revision of the scripts is a new image, so Compose recreates the service on the
 next deploy; a container that is not recreated keeps a complete, consistent copy.
 
