@@ -534,6 +534,17 @@ class ReleaseSourceTests(unittest.TestCase):
         self.assertIn("unless the policy is `bounded`", upgrade)
         self.assertIn("verify that the backup restores", upgrade)
 
+    def test_the_upgrade_path_names_the_worker_script_protocol(self):
+        # Review of #209: the worker step said "protocol 2", the outcome record
+        # protocol, not the protocol the promoted worker script declares.
+        from nest.outcome import SCRIPT_PROTOCOL, WORKER_PROTOCOL
+
+        upgrade = " ".join(section(self.pages["v0.1.0a5.md"], "## Operator upgrade path").split())
+        step = upgrade[upgrade.index("2. Update each Platform") : upgrade.index("3. **Choose")]
+        self.assertNotIn("worker, protocol 2", step)
+        self.assertIn(f"declares protocol {SCRIPT_PROTOCOL}", step)
+        self.assertIn(f"`nest.outcome.WORKER_PROTOCOL`, stays {WORKER_PROTOCOL}", step)
+
 
 @requires_docs
 class HostedRolloutApprovalTests(unittest.TestCase):
