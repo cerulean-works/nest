@@ -721,6 +721,38 @@ class ExecutionsBrowserTests(_ConsoleExecutionsBase):
         self.page.get_by_text("Too many requests for now").wait_for(state="detached")
         self.assertEqual(self.problems, [])
 
+    def test_a_refresh_that_finds_access_gone_shows_the_run_as_private(self):
+        execution_id, _ = self.held_job()
+        self.detail(execution_id)
+        self.page.route(
+            f"**/api/projects/{self.project}/executions/{execution_id}",
+            lambda r: r.fulfill(
+                status=403,
+                content_type="application/json",
+                body=json.dumps({"error": "forbidden", "reason": "role"}),
+            ),
+        )
+        self.page.get_by_role("button", name="Refresh").click()
+        self.page.get_by_role("heading", name="This run is private").wait_for()
+        self.assertEqual(self.page.get_by_label("Execution summary").count(), 0)
+        self.assertEqual(self.page.get_by_role("button", name="Cancel run").count(), 0)
+        self.assertEqual(self.problems, [])
+
+    def test_opening_another_run_in_the_same_tab_shows_that_run(self):
+        second = self.submit_as(self.member, say("the second run"))
+        first, _ = self.held_job()
+        self.detail(first)
+        self.page.get_by_role("button", name="Refresh").click()  # a run read in place
+        self.page.get_by_role("button", name="Cancel run").wait_for()
+        self.page.evaluate(f"location.hash = '#/projects/{self.project}/executions/{second}'")
+        self.page.get_by_role("heading", name=f"Execution {second[:12]}", level=1).wait_for()
+        summary = self.page.get_by_label("Execution summary")
+        summary.get_by_text(second).wait_for()
+        self.assertIn("Succeeded", summary.inner_text())
+        self.assertEqual(self.page.get_by_role("button", name="Cancel run").count(), 0)
+        self.assertIn("the second run", self.page.get_by_label("Execution log").inner_text())
+        self.assertEqual(self.problems, [])
+
     def test_the_submitter_cancels_a_running_run(self):
         execution_id, _ = self.held_job()
         self.detail(execution_id)

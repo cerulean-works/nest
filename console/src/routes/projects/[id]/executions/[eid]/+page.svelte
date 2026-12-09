@@ -1,9 +1,10 @@
 <script lang="ts">
 	import DownloadIcon from '@lucide/svelte/icons/download';
 	import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
-	import { onDestroy } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
+	import { invalidate, invalidateAll } from '$app/navigation';
 	import { resolve } from '$app/paths';
-	import { get, post, q, type Shell } from '#lib/api.ts';
+	import { ApiError, get, post, q, SHELL, SignedOut, type Shell } from '#lib/api.ts';
 	import { change } from '#lib/change.ts';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
 	import CopyBlock from '#lib/components/CopyBlock.svelte';
@@ -56,6 +57,17 @@
 	// The log: read on its own, so the page shows even when the HPC system can't be reached.
 	let log = $state<ExecutionLog | null>(null);
 	let logError = $state<string | null>(null);
+
+	// Another run opened in this tab reuses the page: nothing read for the last one stays.
+	$effect(() => {
+		void data.eid;
+		untrack(() => {
+			fresh = null;
+			refreshError = null;
+			log = null;
+			logError = null;
+		});
+	});
 	let logLoading = $state(false);
 	const readsLog = $derived(
 		!!detail && detail.permissions.read_output && detail.output.log === 'available'
@@ -80,6 +92,19 @@
 				fresh = await get<ExecutionDetail>(path);
 				refreshError = null;
 			} catch (error) {
+				// Only a passing failure keeps the run last read. A session that ended
+				// reads the shell again (sign-in); lost access reads the page again, which
+				// then shows it as private or gone.
+				if (error instanceof SignedOut) {
+					await invalidate(SHELL);
+					return;
+				}
+				if (error instanceof ApiError && [403, 404, 410].includes(error.status)) {
+					fresh = null;
+					log = null;
+					await invalidateAll();
+					return;
+				}
 				refreshError = describe(error);
 			}
 			if (readsLog) await readLog();
