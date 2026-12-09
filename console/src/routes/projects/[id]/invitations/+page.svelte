@@ -49,15 +49,13 @@
 	let made = $state<{ id: string; label: string; link: string; lead?: string } | null>(null);
 	const shown = $derived(made?.id === data.id ? made : null);
 
-	// Email invitations: any number of addresses typed or pasted, and people chosen from the
-	// suggestions, all with one role.
+	// Email invitations: any number of addresses typed or pasted, all with one role.
 	let email = $state('');
-	let chips = $state<string[]>([]);
 	let role = $state('member');
 	let send = $state(true);
 	let inviting = $state(false);
 	let inviteError = $state<string | null>(null);
-	const addresses = $derived(mergeAddresses(chips, splitAddresses(email)));
+	const addresses = $derived(mergeAddresses(splitAddresses(email)));
 
 	// A batch's outcome per address, kept with the Project it was for, like `made`.
 	let outcome = $state<{ id: string; results: InviteOutcome[] } | null>(null);
@@ -104,7 +102,6 @@
 				outcome = { id: forId, results: r.results };
 			}
 			// What's worth fixing or retrying stays in the field; the rest is done.
-			chips = [];
 			email = toRetry(r.results).join('\n');
 		} catch (failure) {
 			inviteError = (failure as Error).message;
@@ -207,7 +204,7 @@
 		>
 			<form class="grid gap-3" onsubmit={invite}>
 				<div class="grid gap-3 sm:grid-cols-[1fr_10rem]">
-					<InviteeField id="inv-email" path="{path}/invitations" bind:chips bind:text={email} />
+					<InviteeField id="inv-email" bind:text={email} />
 					<div class="grid content-start gap-1.5">
 						<label for="inv-role" class="text-[13px] font-medium">Role</label>
 						<NativeSelect id="inv-role" bind:value={role} options={ROLE_OPTIONS} />

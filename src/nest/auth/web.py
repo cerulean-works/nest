@@ -2097,7 +2097,7 @@ class _Handler(BaseHTTPRequestHandler):
     def _project_invitations_api(self, method: str, parts: list[str], who: Principal, body: dict):
         """`/api/projects/<id>/invitations` and `/invite-links`, for Owners and Admins."""
         pid = _parse_uuid(parts[0])
-        # `invitations/batch` and `invitations/suggestions` are named routes, not IDs.
+        # `invitations/batch` is a named route, not an ID.
         named = len(parts) == 3 and parts[1] == "invitations" and parts[2] in _NAMED_INVITATIONS
         item = _parse_int_id(parts[2]) if len(parts) > 2 and not named else None
         if pid is None or (len(parts) > 2 and not named and item is None):
@@ -2125,12 +2125,6 @@ class _Handler(BaseHTTPRequestHandler):
                 send_email=_optional_bool(body, "send_email", True),
             )
             self._json(HTTPStatus.OK, _batch_json(outcomes))
-        elif shape == ("invitations", "suggestions"):
-            found = service.suggest(who, pid, self._query_value("q") or "")
-            self._json(
-                HTTPStatus.OK,
-                {"users": [{"display_name": s.display_name, "email": s.email} for s in found]},
-            )
         elif shape == ("invitations",) and method == "GET":
             found = service.invitations(who, pid, include_closed=include_closed)
             self._json(HTTPStatus.OK, {"invitations": [_invitation_json(i) for i in found]})
@@ -2251,13 +2245,12 @@ _ORGANIZATION_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
 """Organizations API routes under `ORGANIZATIONS_API_PATH` and their methods."""
 
 
-_NAMED_INVITATIONS = ("batch", "suggestions")
+_NAMED_INVITATIONS = ("batch",)
 """Routes under `<id>/invitations/` that are names, not invitation IDs."""
 
 _INVITATION_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("invitations",): ("GET", "POST"),
     ("invitations", "batch"): ("POST",),
-    ("invitations", "suggestions"): ("GET",),
     ("invitations", "{n}", "resend"): ("POST",),
     ("invitations", "{n}", "revoke"): ("POST",),
     ("invite-links",): ("GET", "POST"),

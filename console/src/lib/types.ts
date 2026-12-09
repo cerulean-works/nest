@@ -45,12 +45,6 @@ export interface InviteOutcome {
 	retry_after?: number;
 }
 
-/** A person a manager may invite, offered while they type. */
-export interface InviteSuggestion {
-	display_name: string | null;
-	email: string;
-}
-
 export interface InviteLink {
 	id: number;
 	role: string;

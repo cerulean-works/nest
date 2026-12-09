@@ -846,53 +846,16 @@ class InvitationHTTPTests(_InvitationBase):
             self.call("POST", batch, cookie=outsider, body=one), (404, {"error": "not_found"})
         )
         self.assertEqual(self.call("GET", batch, cookie=owner)[0], 405)
+        # No lookup of other Users comes with it (#218): there is no suggestions route.
+        self.assertEqual(
+            self.call("GET", f"/api/projects/{pid}/invitations/suggestions?q=ann", cookie=owner)[0],
+            404,
+        )
         # The single route is unchanged, and an invitation ID is still parsed as one.
         self.assertEqual(
             self.call("POST", f"/api/projects/{pid}/invitations/batch2/revoke", cookie=owner)[0],
             404,
         )
-
-    def test_suggestions_over_the_api_stay_in_scope(self):
-        pid, users = self.team()
-        owner, member = self.token(users["owner"]), self.token(users["member"])
-        outsider = self.token(users["outsider"])
-        colleague = self.identities.create_user(display_name="Grace", email="grace@example.org")
-        stranger = self.identities.create_user(display_name="Grace S", email="grace.s@example.org")
-        shared = owned_project(self.service, users["owner"], "other")
-        self.service.add_member(browser(users["owner"]), shared.id, colleague.id, "viewer")
-        elsewhere = owned_project(self.service, users["outsider"], "elsewhere")
-        self.service.add_member(browser(users["outsider"]), elsewhere.id, stranger.id, "viewer")
-        path = f"/api/projects/{pid}/invitations/suggestions"
-        # Only the name and address: no IDs, and nobody outside the caller's scope.
-        self.assertEqual(
-            self.call("GET", f"{path}?q=grace", cookie=owner),
-            (200, {"users": [{"display_name": "Grace", "email": "grace@example.org"}]}),
-        )
-        self.assertEqual(
-            self.call("GET", f"{path}?q=grace.s%40example.org", cookie=owner),
-            self.call("GET", f"{path}?q=nobody%40example.org", cookie=owner),
-        )
-        self.assertEqual(
-            self.call("GET", f"{path}?q=gr", cookie=owner), (400, {"error": "invalid_request"})
-        )
-        self.assertEqual(
-            self.call("GET", f"{path}?q=grace", cookie=member),
-            (403, {"error": "forbidden", "reason": "role"}),
-        )
-        self.assertEqual(
-            self.call("GET", f"{path}?q=grace", cookie=outsider), (404, {"error": "not_found"})
-        )
-        self.assertEqual(self.call("POST", path, cookie=owner)[0], 405)
-        # Past the lookup limit: 429 with Retry-After.
-        status, headers, text = 0, None, ""
-        for _ in range(60):
-            status, headers, text = self.request("GET", f"{path}?q=grace", cookie=owner)
-            if status == 429:
-                break
-        self.assertEqual(status, 429)
-        assert headers is not None
-        self.assertEqual(json.loads(text)["error"], "rate_limited")
-        self.assertGreaterEqual(int(headers["Retry-After"]), 1)
 
     def test_own_invitations_do_not_reveal_others(self):
         pid, users = self.team()

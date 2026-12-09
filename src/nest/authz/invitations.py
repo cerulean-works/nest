@@ -22,10 +22,6 @@ Many addresses can be invited at once ([`authz.InvitationService.invite_many`]),
 up to [`authz.MAX_BATCH`]: each is checked and recorded exactly as a single
 invitation, with its own outcome. Every inviter may issue at most
 [`authz.INVITATIONS_PER_HOUR`] invitations an hour, whichever way they are sent.
-
-While typing, a manager is offered people to invite
-([`authz.InvitationService.suggest`]): only those who already share a live Project
-with them, or anyone when they are an active `platform_admin`.
 """
 
 from __future__ import annotations
@@ -58,11 +54,10 @@ from ..db.invitations import (
     PendingInvitation,
     normalize_invited_email,
 )
-from ..db.projects import DuplicateMemberError, like_pattern
+from ..db.projects import DuplicateMemberError
 from ..mail import INVITATION_KIND, EmailService, invitation_link, render_invitation
-from ..rpc_guard import TokenBuckets
 from .policy import Action, Decision, Principal, session_allows
-from .service import AccessDeniedError, Authorizer, ProjectService, is_platform_admin
+from .service import AccessDeniedError, Authorizer, ProjectService
 
 logger = get_logger("nest.authz.invitations")
 
@@ -81,19 +76,6 @@ MAX_BATCH = 50
 INVITATIONS_PER_HOUR = 200
 """Most email invitations one User may issue in any hour, across all Projects and
 both the single and batch routes. Each address counts once."""
-
-SUGGESTIONS_PER_MINUTE = 120
-"""Suggestion lookups one User may make a minute (in this process), with a burst of
-a tenth of that. Typing with the Console's debounce stays well inside it."""
-
-MIN_SUGGESTION_QUERY = 3
-"""Fewest non-space characters a suggestion lookup takes."""
-
-MAX_SUGGESTION_QUERY = 200
-"""Most characters a suggestion lookup takes."""
-
-MAX_SUGGESTIONS = 10
-"""Most people one suggestion lookup returns."""
 
 _RATE_LOCK = 0x6E657374  # "nest": the namespace of the per-inviter advisory lock.
 
@@ -136,11 +118,11 @@ def split_addresses(entries: str | Iterable[str]) -> list[str]:
 
 class InvitationRateLimitError(Exception):
     """
-    The caller has issued, or looked up, as much as their limit allows for now.
+    The caller has issued as many invitations as their limit allows for now.
 
     Attributes:
-        scope (`str`): `invitations` ([`authz.INVITATIONS_PER_HOUR`]) or
-            `suggestions` ([`authz.SUGGESTIONS_PER_MINUTE`]).
+        scope (`str`): The limit reached: `invitations`
+            ([`authz.INVITATIONS_PER_HOUR`]).
         retry_after (`int`): Seconds until the limit allows another.
     """
 
@@ -185,23 +167,6 @@ class BatchOutcome:
 
     def __repr__(self) -> str:
         return f"BatchOutcome(status={self.status!r}, invitation_id={self.invitation_id})"
-
-
-@dataclass(frozen=True)
-class Suggestion:
-    """
-    A person the caller may invite, offered while they type.
-
-    Attributes:
-        display_name (`str | None`): Their name.
-        email (`str`): Their last verified address, to invite.
-    """
-
-    display_name: str | None
-    email: str
-
-    def __repr__(self) -> str:
-        return "Suggestion()"
 
 
 @dataclass(frozen=True)
@@ -263,8 +228,6 @@ class InvitationService:
             `NEST_PUBLIC_URL` is used.
         invitations_per_hour (`int`, *optional*): Each inviter's hourly limit,
             [`authz.INVITATIONS_PER_HOUR`] by default.
-        suggestions_per_minute (`int`, *optional*): Each User's suggestion lookup
-            rate, [`authz.SUGGESTIONS_PER_MINUTE`] by default.
     """
 
     def __init__(
@@ -275,17 +238,15 @@ class InvitationService:
         *,
         link_base_url: str | None = None,
         invitations_per_hour: int = INVITATIONS_PER_HOUR,
-        suggestions_per_minute: int = SUGGESTIONS_PER_MINUTE,
     ):
-        if invitations_per_hour < 1 or suggestions_per_minute < 1:
-            raise ValueError("The invitation and suggestion limits must be at least 1")
+        if invitations_per_hour < 1:
+            raise ValueError("The hourly invitation limit must be at least 1")
         self.database = database
         self.projects = projects or ProjectService(database)
         self.authorizer: Authorizer = self.projects.authorizer
         self.email = email or EmailService()
         self.store = InvitationStore(database)
         self.invitations_per_hour = invitations_per_hour
-        self.suggestion_buckets = TokenBuckets(suggestions_per_minute)
         if self.email.enabled and self.email.config is not None:
             self.link_base_url = self.email.config.public_url
         elif link_base_url:
@@ -565,74 +526,6 @@ class InvitationService:
             limited,
         )
         return [outcome for outcome in outcomes if outcome is not None]
-
-    def suggest(self, principal: Principal, project_id: UUID | str, query: str) -> list[Suggestion]:
-        """
-        People to offer while a manager types whom to invite: active Users whose
-        name or last verified address contains `query` (ignoring case), who are not
-        already members of the Project, at most [`authz.MAX_SUGGESTIONS`].
-
-        Authorized like managing the Project's invitations (Owners and Admins). An
-        ordinary manager is offered only people who already share at least one live
-        Project with them, never the whole directory; an active `platform_admin`
-        is offered anyone, as the admin directory search would find them. The
-        answer is the same shape whether or not other Users match, so it never
-        tells whether an address exists outside the caller's scope.
-
-        Raises:
-            [`authz.AccessDeniedError`]: If not allowed.
-            [`authz.InvitationRateLimitError`]: Past
-                [`authz.SUGGESTIONS_PER_MINUTE`].
-            `ValueError`: If `query` has fewer than [`authz.MIN_SUGGESTION_QUERY`]
-                non-space characters, or more than [`authz.MAX_SUGGESTION_QUERY`].
-        """
-        if not isinstance(query, str):
-            raise TypeError("q must be a string")
-        term = query.strip().lower()
-        if len(term.replace(" ", "")) < MIN_SUGGESTION_QUERY or len(term) > MAX_SUGGESTION_QUERY:
-            raise ValueError(f"q needs {MIN_SUGGESTION_QUERY} to {MAX_SUGGESTION_QUERY} characters")
-        pid = as_uuid(project_id, "project_id")
-        wait = self.suggestion_buckets.allow(str(principal.user_id))
-        if wait is not None:
-            logger.warning("Invitation suggestions rate-limited user_id=%s", principal.user_id)
-            raise InvitationRateLimitError("suggestions", max(1, math.ceil(wait)))
-        self.authorizer.require(principal, Action.INVITATION_MANAGE, pid)
-        with transaction(self.database, None, "suggest people to invite") as cursor:
-            everyone = is_platform_admin(cursor, principal.user_id)
-            rows = cursor.execute(
-                # `users.email` is not unique: each address is offered once, under one
-                # of its Users' names, chosen the same way every time.
-                "SELECT display_name, email FROM ("
-                "SELECT DISTINCT ON (lower(btrim(u.email))) "
-                "u.display_name, lower(btrim(u.email)) AS email FROM users u "
-                "WHERE u.status = 'active' AND u.email IS NOT NULL AND btrim(u.email) <> '' "
-                "AND (lower(coalesce(u.display_name, '')) LIKE %(like)s ESCAPE '\\' "
-                "     OR lower(u.email) LIKE %(like)s ESCAPE '\\') "
-                "AND NOT EXISTS (SELECT 1 FROM project_memberships m "
-                "     WHERE m.project_id = %(pid)s AND m.user_id = u.id) "
-                "AND (%(everyone)s OR EXISTS ("
-                "     SELECT 1 FROM project_memberships mine "
-                "     JOIN projects p ON p.id = mine.project_id AND p.deleted_at IS NULL "
-                "     JOIN project_memberships theirs ON theirs.project_id = mine.project_id "
-                "     WHERE mine.user_id = %(caller)s AND theirs.user_id = u.id)) "
-                "ORDER BY lower(btrim(u.email)), u.display_name NULLS LAST, u.created_at, u.id"
-                ") found ORDER BY lower(coalesce(display_name, email)), email LIMIT %(limit)s",
-                {
-                    "like": like_pattern(term),
-                    "pid": pid,
-                    "everyone": everyone,
-                    "caller": principal.user_id,
-                    "limit": MAX_SUGGESTIONS,
-                },
-            ).fetchall()
-        logger.info(
-            "Invitation suggestions project_id=%s user_id=%s scope=%s found=%s",
-            pid,
-            principal.user_id,
-            "all" if everyone else "shared",
-            len(rows),
-        )
-        return [Suggestion(row["display_name"], row["email"]) for row in rows]
 
     def resend(
         self,

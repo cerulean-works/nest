@@ -80,8 +80,6 @@ invitations.pending(invitee)  # the invitee's own pending invitations
 invitations.accept(invitee, issued.invitation.id)
 # Many at once: one outcome per distinct address, partial success allowed.
 outcomes = invitations.invite_many(principal, project_id, "ada@example.org, bo@x.org", "viewer")
-# People the manager may invite, offered while they type (shared Projects only).
-invitations.suggest(principal, project_id, "ada")
 ```
 
 [[autodoc]] authz.InvitationService
@@ -91,8 +89,6 @@ invitations.suggest(principal, project_id, "ada")
 [[autodoc]] authz.IssuedInviteLink
 
 [[autodoc]] authz.BatchOutcome
-
-[[autodoc]] authz.Suggestion
 
 [[autodoc]] authz.split_addresses
 

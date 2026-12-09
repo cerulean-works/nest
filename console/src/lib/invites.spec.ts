@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import {
-	currentTerm,
 	mergeAddresses,
 	normalize,
 	OUTCOME,
@@ -42,23 +41,6 @@ describe('mergeAddresses', () => {
 
 	it('compares as the server does', () => {
 		expect(normalize('  Ada@Example.ORG ')).toBe('ada@example.org');
-	});
-});
-
-describe('currentTerm', () => {
-	it('is the text after the last separator', () => {
-		expect(currentTerm('a@x.org, b@x.org\nann')).toEqual({
-			before: 'a@x.org, b@x.org\n',
-			term: 'ann'
-		});
-	});
-
-	it('is the whole text when nothing separates it', () => {
-		expect(currentTerm('ann')).toEqual({ before: '', term: 'ann' });
-	});
-
-	it('is empty right after a separator', () => {
-		expect(currentTerm('a@x.org, ')).toEqual({ before: 'a@x.org, ', term: '' });
 	});
 });
 

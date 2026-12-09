@@ -1,18 +1,12 @@
 /**
- * Several email invitations at once: the addresses typed or pasted, the people picked from the
- * suggestions, and what the server did with each. The server splits, checks and de-duplicates
- * again; this only lets the page count and show them first.
+ * Several email invitations at once: the addresses typed or pasted, and what the server did
+ * with each. The server splits, checks and de-duplicates again; this only lets the page count
+ * and show them first.
  */
 import type { InviteOutcome } from './types.ts';
 
 /** Most addresses one batch takes (the server's `MAX_BATCH`). */
 export const MAX_BATCH = 50;
-
-/** Fewest characters before the page asks for suggestions (the server's minimum). */
-export const MIN_SUGGEST = 3;
-
-/** How long typing must pause before suggestions are asked for. */
-export const SUGGEST_DELAY_MS = 250;
 
 const SEPARATORS = /[\s,;]+/;
 
@@ -35,17 +29,6 @@ export function mergeAddresses(...lists: string[][]): string[] {
 		merged.push(address.trim());
 	}
 	return merged;
-}
-
-/**
- * The part of `text` being typed now: what follows the last separator. Suggestions are for it,
- * and choosing one replaces it.
- */
-export function currentTerm(text: string): { before: string; term: string } {
-	const match = /[\s,;]+(?=[^\s,;]*$)/.exec(text);
-	if (!match) return { before: '', term: text };
-	const cut = match.index + match[0].length;
-	return { before: text.slice(0, cut), term: text.slice(cut) };
 }
 
 /** The outcomes worth fixing and sending again: kept in the field for that. */

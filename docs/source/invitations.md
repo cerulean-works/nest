@@ -19,7 +19,6 @@ happens on the Controller in [`authz.InvitationService`]; see
 | Action | Owner | Admin | Member | Viewer | Invitee |
 | --- | --- | --- | --- | --- | --- |
 | Issue an email invitation (one or a batch) or Invite Link for `admin`, `member`, `viewer` | yes | yes | no | no | |
-| See suggested people to invite while typing | yes | yes | no | no | |
 | List, resend and revoke the Project's invitations and Invite Links | yes | yes | no | no | |
 | See, accept or decline their own pending email invitations | | | | | yes |
 | Accept an Invite Link | | | | | any signed-in User |
@@ -91,55 +90,9 @@ header; a batch issues what the remaining allowance covers and reports the rest
 holds across replicas and concurrent requests. Refusals are audited as
 `invitation.create`, outcome `denied`, reason `rate_limited`.
 
-### Suggestions while typing
-
-As a manager types an address (3 characters or more), the Console asks
-`GET /api/projects/<id>/invitations/suggestions?q=` for up to 10 people whose name
-or last verified address contains the text, and shows them by name and address;
-choosing one adds their address to the invitation. The suggestions are scoped so
-the field never becomes a way to search the user directory:
-
-- An ordinary Owner or Admin is offered only people who already share at least one
-  live (not deleted) Project with them.
-- An active `platform_admin` who manages the Project is offered any User, as the
-  admin directory search would find them.
-- Deleted, disabled and pending-deletion Users, Users with no verified address, and
-  the Project's current members are never offered.
-- The answer has the same shape whether or not someone outside the caller's scope
-  matches, so it never tells whether an address has a Nest account.
-
-Only Owners and Admins may ask (the same rule as managing invitations), from a
-browser session. Lookups are limited to 120 a minute per User on each Controller
-replica (`429 rate_limited` past it); the Console waits 250 ms after typing stops
-before asking. A full address can always be typed instead, including for people
-who have never signed in to Nest.
-
-### Email delivery
-
-With email enabled (see [Send email with SMTP](email)), issuing an invitation
-queues its email in the delivery outbox in the same transaction. Delivery never
-changes the invitation: one whose email failed stays `pending`, and its delivery
-state is shown next to it to the Project's Owner and Admins:
-
-```json
-{"status": "failed", "attempts": 1, "max_attempts": 5,
- "last_error": "SMTPRecipientsRefused code=550", "last_error_kind": "permanent"}
-```
-
-**Resend** issues a new link (the previous one stops working) and, with email
-enabled, queues a new message. Use it to retry a failed delivery, or to give the
-recipient a fresh link by hand. The expiry stays the same.
-
-With email disabled, nothing changes except that no message is sent: issuing and
-resending return the recipient-bound link, which the issuer copies and sends
-themselves. The link is useless to anyone else, because redeeming it needs the
-invited verified address. Either way the link is returned once, when it is issued,
-and never stored: only its SHA-256 is.
-
-Links have the form `https://nest.example.com/invitations/accept#token=...`. The
-token is in the URL fragment, which browsers never send to a server, so it stays
-out of proxy and access logs. The base is `NEST_PUBLIC_URL` with email enabled,
-and the origin of `NEST_GOOGLE_REDIRECT_URL` otherwise.
+The invitation field never looks anyone up: it offers no suggestions, and no
+invitation route returns another User's address or identity beyond what the
+caller typed.
 
 ## Invite Links
 
@@ -205,7 +158,6 @@ and error rules. `POST` bodies are JSON.
 | `GET /api/projects/<id>/invitations?include_closed=true` | | Lists email invitations with delivery state |
 | `POST /api/projects/<id>/invitations` | `email`, `role`, optional `ttl_seconds`, `send_email` | Issues an invitation; returns it and its `link` |
 | `POST /api/projects/<id>/invitations/batch` | `emails` (list of strings, each one or more addresses), `role`, optional `ttl_seconds`, `send_email` | Issues up to 50; returns each address's outcome in `results` and how many had each in `counts` |
-| `GET /api/projects/<id>/invitations/suggestions?q=` | | Up to 10 people to invite (`display_name`, `email`), within the caller's scope |
 | `POST /api/projects/<id>/invitations/<n>/resend` | optional `send_email` | Issues a new link, queues a new email |
 | `POST /api/projects/<id>/invitations/<n>/revoke` | | Revokes it |
 | `GET /api/projects/<id>/invite-links?include_closed=true` | | Lists Invite Links |
@@ -232,7 +184,7 @@ Besides the Projects API's errors:
 | `409` | `already_invited`, with `invitation_id` | The address already has a pending invitation |
 | `409` | `already_member` | The User is already a member |
 | `400` | `batch_too_large`, with `max_batch` and `count` | A batch named more than 50 distinct addresses |
-| `429` | `rate_limited`, with `limit` (`invitations` or `suggestions`) and `retry_after` | Over the hourly invitation limit or the suggestion lookup rate; also sent as `Retry-After` |
+| `429` | `rate_limited`, with `limit` (`invitations`) and `retry_after` | Over the hourly invitation limit; also sent as `Retry-After` |
 | `410` | `invitation_unavailable`, with a `reason` | `expired`, `revoked`, `accepted`, `declined`, `exhausted`, `already_redeemed`, `issuer_not_authorized`, `project_deleted` or `user_disabled` |
 
 ## Test invitations
@@ -248,10 +200,7 @@ invitation page and Google sign-in over real HTTP.
 
 `tests/test_invitation_batch.py` covers batch invitations (per-address outcomes,
 partial success, de-duplication, the size cap, the role and session rules, the
-hourly limit across routes and Projects, per-invitation audit events) and
-suggestions (only people sharing a live Project, never deleted Users or current
-members, everyone for a `platform_admin`, the query bounds, the lookup limit, and
-no addresses in logs or audit records).
+hourly limit across routes and Projects, per-invitation audit events).
 
 ```bash
 export NEST_TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/postgres
