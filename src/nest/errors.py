@@ -63,6 +63,22 @@ class RemoteExecutionError(RuntimeError):
         )
 
 
+class PythonVersionMismatchError(ValueError):
+    """
+    The call's function would be unpickled by a Python of another major.minor
+    version than the client that pickled it, so it was not run.
+
+    Nest ships the function with cloudpickle, whose bytecode and pickled code
+    objects only load in the same Python minor version. The client raises it
+    before anything is sent when the project's `requires-python` (in
+    `pyproject.toml` or `uv.lock`) excludes the client's Python. The worker
+    records it, as a `RemoteExecutionError` with `remote_type`
+    `nest.errors.PythonVersionMismatchError`, when the interpreter that would
+    run the call has another minor version than the client recorded at
+    submission, or when it cannot verify that version (fails closed).
+    """
+
+
 class InfrastructureError(RuntimeError, grpc.RpcError):
     """
     A failure of SSH, Slurm, or the RPC itself rather than of the user's function.
