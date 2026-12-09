@@ -2,20 +2,30 @@
 	import { resolve } from '$app/paths';
 	import { post, q, type Shell } from '#lib/api.ts';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+	import CopyButton from '#lib/components/CopyButton.svelte';
 	import DataTable, { type Column } from '#lib/components/DataTable.svelte';
 	import FormError from '#lib/components/FormError.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import Section from '#lib/components/Section.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
+	import InviteeField from '#lib/components/project/InviteeField.svelte';
 	import NativeSelect from '#lib/components/project/NativeSelect.svelte';
 	import { ROLE_HINT, ROLE_OPTIONS } from '#lib/components/project/roles.ts';
 	import ShownOnce from '#lib/components/project/ShownOnce.svelte';
 	import Unavailable from '#lib/components/project/Unavailable.svelte';
 	import { change } from '#lib/change.ts';
+	import {
+		MAX_BATCH,
+		mergeAddresses,
+		OUTCOME,
+		splitAddresses,
+		summarize,
+		toRetry
+	} from '#lib/invites.ts';
 	import { day, title } from '#lib/messages.ts';
 	import { labelOf, MANAGERS } from '#lib/projects.ts';
-	import type { InviteLink, ProjectInvitation } from '#lib/types.ts';
+	import type { InviteLink, InviteOutcome, ProjectInvitation } from '#lib/types.ts';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -39,36 +49,63 @@
 	let made = $state<{ id: string; label: string; link: string; lead?: string } | null>(null);
 	const shown = $derived(made?.id === data.id ? made : null);
 
-	// Email invitations.
+	// Email invitations: any number of addresses typed or pasted, and people chosen from the
+	// suggestions, all with one role.
 	let email = $state('');
+	let chips = $state<string[]>([]);
 	let role = $state('member');
 	let send = $state(true);
 	let inviting = $state(false);
 	let inviteError = $state<string | null>(null);
+	const addresses = $derived(mergeAddresses(chips, splitAddresses(email)));
+
+	// A batch's outcome per address, kept with the Project it was for, like `made`.
+	let outcome = $state<{ id: string; results: InviteOutcome[] } | null>(null);
+	const results = $derived(outcome?.id === data.id ? outcome.results : null);
 
 	async function invite(ev: SubmitEvent) {
 		const forId = data.id;
 		ev.preventDefault();
-		const address = email.trim();
-		inviting = true;
+		const batch = addresses;
 		inviteError = null;
+		if (!batch.length) {
+			inviteError = 'Enter at least one email address.';
+			return;
+		}
+		if (batch.length > MAX_BATCH) {
+			inviteError = `Invite at most ${MAX_BATCH} addresses at a time; this has ${batch.length}.`;
+			return;
+		}
+		inviting = true;
 		try {
 			const r = await change(
 				() =>
-					post<{ link: string; emailed: boolean }>(`${path}/invitations`, {
-						email: address,
+					post<{ results: InviteOutcome[] }>(`${path}/invitations/batch`, {
+						emails: batch,
 						role,
 						send_email: send
 					}),
-				(r) => (r.emailed ? 'Invitation sent.' : 'Invitation created.')
+				(r) => summarize(r.results)
 			);
-			made = {
-				id: forId,
-				label: 'Invitation link',
-				link: r.link,
-				lead: r.emailed ? `Invitation emailed to ${address}.` : `Invitation created for ${address}.`
-			};
-			email = '';
+			const [only] = r.results;
+			if (r.results.length === 1 && only.status === 'created' && only.link) {
+				// One address: its link, shown once, as a single invitation always was.
+				outcome = null;
+				made = {
+					id: forId,
+					label: 'Invitation link',
+					link: only.link,
+					lead: only.emailed
+						? `Invitation emailed to ${only.email}.`
+						: `Invitation created for ${only.email}.`
+				};
+			} else {
+				made = null;
+				outcome = { id: forId, results: r.results };
+			}
+			// What's worth fixing or retrying stays in the field; the rest is done.
+			chips = [];
+			email = toRetry(r.results).join('\n');
 		} catch (failure) {
 			inviteError = (failure as Error).message;
 		} finally {
@@ -135,6 +172,11 @@
 		{ id: 'expires', label: 'Expires', align: 'end', from: 'md' },
 		{ id: 'actions', label: 'Actions', quiet: true, align: 'end' }
 	];
+	const RESULTS: Column[] = [
+		{ id: 'email', label: 'Email', fill: true },
+		{ id: 'outcome', label: 'Outcome' },
+		{ id: 'link', label: 'Link', quiet: true, align: 'end' }
+	];
 	const LINKS: Column[] = [
 		{ id: 'role', label: 'Role', fill: true },
 		{ id: 'used', label: 'Used', align: 'end' },
@@ -165,31 +207,59 @@
 		>
 			<form class="grid gap-3" onsubmit={invite}>
 				<div class="grid gap-3 sm:grid-cols-[1fr_10rem]">
-					<div class="grid gap-1.5">
-						<label for="inv-email" class="text-[13px] font-medium">Email</label>
-						<Input
-							id="inv-email"
-							type="email"
-							required
-							autocomplete="off"
-							spellcheck="false"
-							placeholder="ada@example.org"
-							bind:value={email}
-						/>
-					</div>
-					<div class="grid gap-1.5">
+					<InviteeField id="inv-email" path="{path}/invitations" bind:chips bind:text={email} />
+					<div class="grid content-start gap-1.5">
 						<label for="inv-role" class="text-[13px] font-medium">Role</label>
 						<NativeSelect id="inv-role" bind:value={role} options={ROLE_OPTIONS} />
 					</div>
 				</div>
-				<p class="text-xs text-muted-foreground">{ROLE_HINT}</p>
+				<p class="text-xs text-muted-foreground">
+					{ROLE_HINT} One role applies to everyone in this invitation, up to {MAX_BATCH} addresses.
+				</p>
 				<label class="flex items-center gap-2 text-[13px]">
 					<input type="checkbox" bind:checked={send} />
-					Email the invitation (otherwise copy the link and send it yourself)
+					Email the invitations (otherwise copy the links and send them yourself)
 				</label>
 				<FormError error={inviteError} />
-				<div><Button type="submit" pending={inviting}>Invite</Button></div>
+				<div>
+					<Button type="submit" pending={inviting}>
+						{addresses.length > 1 ? `Invite ${addresses.length} people` : 'Invite'}
+					</Button>
+				</div>
 			</form>
+
+			{#if results}
+				<h3 class="mt-6 mb-1 text-[13px] font-medium">Results</h3>
+				{#if results.some((r) => r.status === 'created')}
+					<p class="mb-2 text-xs text-muted-foreground">
+						Each link is shown only once: copy the ones you’ll send yourself now.
+					</p>
+				{/if}
+				<DataTable
+					label="Invitation results"
+					columns={RESULTS}
+					rows={results}
+					key={(r: InviteOutcome) => r.email}
+				>
+					{#snippet cell(r: InviteOutcome, col: string)}
+						{#if col === 'email'}
+							{r.email}
+						{:else if col === 'outcome'}
+							<span class={r.status === 'created' ? '' : 'text-muted-foreground'}>
+								{r.status === 'created' && r.emailed ? 'Invited, email queued' : OUTCOME[r.status]}
+							</span>
+						{:else if r.link}
+							<CopyButton text={r.link} label="Copy invitation link for {r.email}" />
+						{/if}
+					{/snippet}
+				</DataTable>
+				{#if results.some((r) => r.status === 'invalid' || r.status === 'rate_limited')}
+					<p class="mt-2 text-xs text-muted-foreground" role="status">
+						The addresses not invited are back in the field: fix or remove them, then invite
+						again.
+					</p>
+				{/if}
+			{/if}
 
 			<h3 class="mt-6 mb-1 text-[13px] font-medium">Pending</h3>
 			<DataTable

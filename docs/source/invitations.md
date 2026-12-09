@@ -18,7 +18,8 @@ happens on the Controller in [`authz.InvitationService`]; see
 
 | Action | Owner | Admin | Member | Viewer | Invitee |
 | --- | --- | --- | --- | --- | --- |
-| Issue an email invitation or Invite Link for `admin`, `member`, `viewer` | yes | yes | no | no | |
+| Issue an email invitation (one or a batch) or Invite Link for `admin`, `member`, `viewer` | yes | yes | no | no | |
+| See suggested people to invite while typing | yes | yes | no | no | |
 | List, resend and revoke the Project's invitations and Invite Links | yes | yes | no | no | |
 | See, accept or decline their own pending email invitations | | | | | yes |
 | Accept an Invite Link | | | | | any signed-in User |
@@ -56,6 +57,62 @@ An invitation is honored only while it is pending and unexpired, its Project sti
 exists, and its issuer is still an active Owner or Admin of the Project. Demoting
 or removing the issuer therefore stops their outstanding invitations and Invite
 Links from working; another Owner or Admin can issue new ones.
+
+### Invite many addresses at once
+
+The Console's invitation field takes any number of addresses, separated by commas,
+semicolons, spaces or line breaks, so a pasted list works. One role applies to the
+whole batch. `POST /api/projects/<id>/invitations/batch` trims, lowercases and
+de-duplicates the addresses, then checks the caller and role once under the
+Project lock and issues each address exactly as a single invitation would, in its
+own savepoint. Partial success is normal: nothing is rolled back because another
+address was refused. Each address gets its own outcome:
+
+| `status` | Meaning |
+| --- | --- |
+| `created` | Invited; with its `invitation`, its `link` (shown once) and `emailed` |
+| `already_invited` | A pending invitation exists, with its `invitation_id`; resend or revoke it instead |
+| `already_member` | A member already signs in with this address |
+| `invalid` | Not one valid address; `email` is the entry as given |
+| `rate_limited` | Not issued: over the hourly limit, with `retry_after` in seconds |
+
+A batch takes at most 50 distinct addresses (`400 batch_too_large` otherwise). Each
+created invitation, and each email queued, is audited on its own, exactly as a
+single one. The Console lists every outcome, offers each new link to copy, and
+leaves the `invalid` and `rate_limited` addresses in the field to fix or retry.
+
+### Invitation limits
+
+Each User may issue at most 200 email invitations an hour, across all Projects and
+both the single and the batch route: every address counts once. A single
+invitation past the limit is refused with `429 rate_limited` and a `Retry-After`
+header; a batch issues what the remaining allowance covers and reports the rest
+`rate_limited`. The count is kept in the database under a per-inviter lock, so it
+holds across replicas and concurrent requests. Refusals are audited as
+`invitation.create`, outcome `denied`, reason `rate_limited`.
+
+### Suggestions while typing
+
+As a manager types an address (3 characters or more), the Console asks
+`GET /api/projects/<id>/invitations/suggestions?q=` for up to 10 people whose name
+or last verified address contains the text, and shows them by name and address;
+choosing one adds their address to the invitation. The suggestions are scoped so
+the field never becomes a way to search the user directory:
+
+- An ordinary Owner or Admin is offered only people who already share at least one
+  live (not deleted) Project with them.
+- An active `platform_admin` who manages the Project is offered any User, as the
+  admin directory search would find them.
+- Deleted, disabled and pending-deletion Users, Users with no verified address, and
+  the Project's current members are never offered.
+- The answer has the same shape whether or not someone outside the caller's scope
+  matches, so it never tells whether an address has a Nest account.
+
+Only Owners and Admins may ask (the same rule as managing invitations), from a
+browser session. Lookups are limited to 120 a minute per User on each Controller
+replica (`429 rate_limited` past it); the Console waits 250 ms after typing stops
+before asking. A full address can always be typed instead, including for people
+who have never signed in to Nest.
 
 ### Email delivery
 
@@ -147,6 +204,8 @@ and error rules. `POST` bodies are JSON.
 | --- | --- | --- |
 | `GET /api/projects/<id>/invitations?include_closed=true` | | Lists email invitations with delivery state |
 | `POST /api/projects/<id>/invitations` | `email`, `role`, optional `ttl_seconds`, `send_email` | Issues an invitation; returns it and its `link` |
+| `POST /api/projects/<id>/invitations/batch` | `emails` (list of strings, each one or more addresses), `role`, optional `ttl_seconds`, `send_email` | Issues up to 50; returns each address's outcome in `results` and how many had each in `counts` |
+| `GET /api/projects/<id>/invitations/suggestions?q=` | | Up to 10 people to invite (`display_name`, `email`), within the caller's scope |
 | `POST /api/projects/<id>/invitations/<n>/resend` | optional `send_email` | Issues a new link, queues a new email |
 | `POST /api/projects/<id>/invitations/<n>/revoke` | | Revokes it |
 | `GET /api/projects/<id>/invite-links?include_closed=true` | | Lists Invite Links |
@@ -172,6 +231,8 @@ Besides the Projects API's errors:
 | `403` | `email_mismatch` | The invitation is for another address, or yours is not verified |
 | `409` | `already_invited`, with `invitation_id` | The address already has a pending invitation |
 | `409` | `already_member` | The User is already a member |
+| `400` | `batch_too_large`, with `max_batch` and `count` | A batch named more than 50 distinct addresses |
+| `429` | `rate_limited`, with `limit` (`invitations` or `suggestions`) and `retry_after` | Over the hourly invitation limit or the suggestion lookup rate; also sent as `Retry-After` |
 | `410` | `invitation_unavailable`, with a `reason` | `expired`, `revoked`, `accepted`, `declined`, `exhausted`, `already_redeemed`, `issuer_not_authorized`, `project_deleted` or `user_disabled` |
 
 ## Test invitations
@@ -185,7 +246,14 @@ invalid and failing, resend, tenant isolation, enumeration, and the absence of
 addresses and tokens from logs and audit records. It drives the API, the
 invitation page and Google sign-in over real HTTP.
 
+`tests/test_invitation_batch.py` covers batch invitations (per-address outcomes,
+partial success, de-duplication, the size cap, the role and session rules, the
+hourly limit across routes and Projects, per-invitation audit events) and
+suggestions (only people sharing a live Project, never deleted Users or current
+members, everyone for a `platform_admin`, the query bounds, the lookup limit, and
+no addresses in logs or audit records).
+
 ```bash
 export NEST_TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/postgres
-uv run pytest tests/test_invitations.py
+uv run pytest tests/test_invitations.py tests/test_invitation_batch.py
 ```

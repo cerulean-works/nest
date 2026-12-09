@@ -27,7 +27,7 @@ from test_google_auth import Browser, free_port
 
 from nest.audit import AuditLog
 from nest.auth import INSECURE_SESSION_COOKIE, LOGIN_PATH, GoogleSignIn, start_auth_service
-from nest.authz import Action, InvitationService
+from nest.authz import MAX_BATCH, Action, InvitationService
 from nest.config import ConfigError, load_controller_config
 from nest.db import (
     Acceptance,
@@ -781,6 +781,102 @@ class InvitationHTTPTests(_InvitationBase):
             "POST", f"{links}/{created['invite_link']['id']}/revoke", cookie=owner
         )
         self.assertEqual((status, body["invite_link"]["status"]), (200, "revoked"))
+
+    def test_batch_invitations_over_the_api(self):
+        pid, users = self.team()
+        owner, member = self.token(users["owner"]), self.token(users["member"])
+        outsider = self.token(users["outsider"])
+        batch = f"/api/projects/{pid}/invitations/batch"
+        status, body = self.call(
+            "POST",
+            batch,
+            cookie=owner,
+            body={"emails": [f"{INVITEE}, x@example.org", "bad"], "role": "member"},
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(
+            [(r["email"], r["status"]) for r in body["results"]],
+            [(NORMALIZED, "created"), ("x@example.org", "created"), ("bad", "invalid")],
+        )
+        self.assertEqual(body["counts"], {"created": 2, "invalid": 1})
+        first = body["results"][0]
+        self.assertTrue(first["link"].startswith(self.base + "/invitations/accept#token="))
+        self.assertEqual((first["invitation"]["status"], first["emailed"]), ("pending", False))
+        status, body = self.call(
+            "POST", batch, cookie=owner, body={"emails": "x@example.org", "role": "member"}
+        )
+        self.assertEqual(body["results"][0]["status"], "already_invited")
+        self.assertIsInstance(body["results"][0]["invitation_id"], int)
+        too_many = [f"u{i}@example.org" for i in range(MAX_BATCH + 1)]
+        status, body = self.call(
+            "POST", batch, cookie=owner, body={"emails": too_many, "role": "viewer"}
+        )
+        self.assertEqual(
+            (status, body),
+            (400, {"error": "batch_too_large", "max_batch": MAX_BATCH, "count": MAX_BATCH + 1}),
+        )
+        for bad in ({"emails": [1], "role": "viewer"}, {"emails": [], "role": "viewer"}, {}):
+            with self.subTest(body=bad):
+                self.assertEqual(
+                    self.call("POST", batch, cookie=owner, body=bad),
+                    (400, {"error": "invalid_request"}),
+                )
+        one = {"emails": ["a@example.org"], "role": "viewer"}
+        self.assertEqual(
+            self.call("POST", batch, cookie=member, body=one),
+            (403, {"error": "forbidden", "reason": "role"}),
+        )
+        self.assertEqual(
+            self.call("POST", batch, cookie=outsider, body=one), (404, {"error": "not_found"})
+        )
+        self.assertEqual(self.call("GET", batch, cookie=owner)[0], 405)
+        # The single route is unchanged, and an invitation ID is still parsed as one.
+        self.assertEqual(
+            self.call("POST", f"/api/projects/{pid}/invitations/batch2/revoke", cookie=owner)[0],
+            404,
+        )
+
+    def test_suggestions_over_the_api_stay_in_scope(self):
+        pid, users = self.team()
+        owner, member = self.token(users["owner"]), self.token(users["member"])
+        outsider = self.token(users["outsider"])
+        colleague = self.identities.create_user(display_name="Grace", email="grace@example.org")
+        stranger = self.identities.create_user(display_name="Grace S", email="grace.s@example.org")
+        shared = owned_project(self.service, users["owner"], "other")
+        self.service.add_member(browser(users["owner"]), shared.id, colleague.id, "viewer")
+        elsewhere = owned_project(self.service, users["outsider"], "elsewhere")
+        self.service.add_member(browser(users["outsider"]), elsewhere.id, stranger.id, "viewer")
+        path = f"/api/projects/{pid}/invitations/suggestions"
+        # Only the name and address: no IDs, and nobody outside the caller's scope.
+        self.assertEqual(
+            self.call("GET", f"{path}?q=grace", cookie=owner),
+            (200, {"users": [{"display_name": "Grace", "email": "grace@example.org"}]}),
+        )
+        self.assertEqual(
+            self.call("GET", f"{path}?q=grace.s%40example.org", cookie=owner),
+            self.call("GET", f"{path}?q=nobody%40example.org", cookie=owner),
+        )
+        self.assertEqual(
+            self.call("GET", f"{path}?q=gr", cookie=owner), (400, {"error": "invalid_request"})
+        )
+        self.assertEqual(
+            self.call("GET", f"{path}?q=grace", cookie=member),
+            (403, {"error": "forbidden", "reason": "role"}),
+        )
+        self.assertEqual(
+            self.call("GET", f"{path}?q=grace", cookie=outsider), (404, {"error": "not_found"})
+        )
+        self.assertEqual(self.call("POST", path, cookie=owner)[0], 405)
+        # Past the lookup limit: 429 with Retry-After.
+        status, headers, text = 0, None, ""
+        for _ in range(60):
+            status, headers, text = self.request("GET", f"{path}?q=grace", cookie=owner)
+            if status == 429:
+                break
+        self.assertEqual(status, 429)
+        assert headers is not None
+        self.assertEqual(json.loads(text)["error"], "rate_limited")
+        self.assertGreaterEqual(int(headers["Retry-After"]), 1)
 
     def test_own_invitations_do_not_reveal_others(self):
         pid, users = self.team()

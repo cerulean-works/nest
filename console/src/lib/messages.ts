@@ -28,7 +28,8 @@ export const ERRORS: Record<string, string> = {
 	email_disabled: 'Email delivery is off on this Nest, so nothing was sent.',
 	request_id_reused:
 		'That send was already used, so nothing was sent. Send again for a new message.',
-	rate_limited: 'Too many test emails for now. Try again later.',
+	rate_limited: 'Too many requests for now. Try again later.',
+	batch_too_large: 'Invite at most 50 addresses at a time.',
 	version_conflict:
 		'Someone changed this limit after you opened the page. The page now shows the current value: check it, then try again.',
 	above_platform_ceiling:
