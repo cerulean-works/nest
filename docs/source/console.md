@@ -306,7 +306,7 @@ policy in the server's answer, never from the click alone.
 ```text
 browser ──HTTPS──▶ TLS reverse proxy ──HTTP──▶ Controller auth listener (NEST_AUTH_HTTP_BIND)
                                                 ├─ GET /console, /console/_app/* (the built app)
-                                                ├─ GET /console/console.css, cerulean-mark.png (listener pages)
+                                                ├─ GET /console/pages/pages.css, cerulean-mark.png (listener pages)
                                                 ├─ /auth/google/login, callback, /auth/session*
                                                 └─ /api/projects, /api/invitations, /api/connect, /api/admin
 ```
@@ -359,10 +359,11 @@ browser ──HTTPS──▶ TLS reverse proxy ──HTTP──▶ Controller au
   same-origin`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and
   `Cache-Control: no-store`. Every other route keeps its own policy:
   `default-src 'none'; frame-ancestors 'none'` for the JSON API. The sign-in
-  result, CLI approval and invitation pages load the Console's stylesheet and mark
-  under `default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none';
-  form-action 'self'; frame-ancestors 'none'` (the invitation page adds the hash of
-  its one script); none of them runs a same-origin script.
+  result, CLI approval and invitation pages load their stylesheet, its font and
+  the mark under `default-src 'none'; style-src 'self'; font-src 'self';
+  img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`
+  (the invitation page adds the hash of its one script); none of them runs a
+  same-origin script.
   `Referrer-Policy: same-origin` is needed because a same-origin `fetch` POST from
   a `no-referrer` page sends `Origin: null`, which the CSRF check refuses.
 - **No secrets in the browser.** The Console holds no client secret, database URL,
@@ -373,7 +374,7 @@ browser ──HTTPS──▶ TLS reverse proxy ──HTTP──▶ Controller au
 
 ## Design system
 
-The Console uses Flock's design system unchanged (`console/src/routes/layout.css`
+The Console uses Flock's design system unchanged (`console/src/lib/tokens.css`
 is Flock's token file), with Nest's accent: Nest blue `#8db8e4` as the wash on the
 current row. Links and focus keep Flock's blues. The shell is Flock's: a resizable
 sidebar, a 40px breadcrumb header, Light, Dark and System themes.
@@ -394,6 +395,17 @@ sidebar, a 40px breadcrumb header, Light, Dark and System themes.
 When adding a page, build it from these components, and never insert markup from
 data.
 
+The auth listener's own pages (CLI sign-in approval and code entry, the sign-in
+result and error pages, invitations) are rendered on the server with no script,
+so they can't be Svelte components. They wear the Console's signed-out card
+instead, styled by `console/src/pages/pages.css`: Tailwind compiles it from the
+same `tokens.css` and the same utilities as the Console's button, input, callout
+and focus ring, into `src/nest/auth/console_assets/pages/`. `pnpm build` writes
+both, CI fails if either committed copy is stale, and a test checks that the
+pages stylesheet carries every Console token. Those pages follow the operating
+system's light or dark appearance: the Console's theme cookie is scoped to
+`/console`.
+
 ## Develop the Console
 
 ```bash
@@ -408,7 +420,7 @@ which serves the committed build at `/console`:
 
 ```bash
 pnpm check && pnpm lint && pnpm test   # types, Prettier and ESLint, unit tests
-pnpm build                             # writes src/nest/auth/console_assets/app/
+pnpm build                             # writes src/nest/auth/console_assets/app/ and pages/
 ```
 
 Commit the build with the source change. CI (`.github/workflows/console.yml`)

@@ -42,6 +42,7 @@ from test_google_auth import Browser, free_port
 from nest import project_selection
 from nest.auth import INSECURE_SESSION_COOKIE, LOGIN_PATH, GoogleSignIn, start_auth_service
 from nest.auth.console import (
+    CONSOLE_ASSETS,
     CONSOLE_CSP,
     PAGE_CSP,
     connect_payload,
@@ -232,11 +233,10 @@ class ConsoleHTTPTests(_ConsoleBase):
             self.assertEqual(raw.read(), built.joinpath(fonts[0]).read_bytes())
         status, headers, _ = self.request("GET", "/console/_app/version.json")
         self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
-        # The listener pages' stylesheet and the mark, byte for byte (the mark is a PNG).
-        for name, kind in (
-            ("console.css", "text/css; charset=utf-8"),
-            ("cerulean-mark.png", "image/png"),
-        ):
+        # The listener pages' stylesheet, its fonts and the mark, byte for byte.
+        self.assertIn("pages/pages.css", CONSOLE_ASSETS)
+        self.assertTrue(any(name.endswith(".woff2") for name in CONSOLE_ASSETS))
+        for name, kind in CONSOLE_ASSETS.items():
             with urllib.request.urlopen(f"{self.base}/console/{name}") as raw:
                 self.assertEqual(raw.status, 200, name)
                 self.assertEqual(raw.headers["Content-Type"], kind)
@@ -252,6 +252,10 @@ class ConsoleHTTPTests(_ConsoleBase):
             "/console/_app/immutable/../../legacy.html",
             "/console/console.js",
             "/console/x/console.css",
+            "/console/console.css",
+            "/console/pages",
+            "/console/pages/../web.py",
+            "/console/pages/pages.js",
             "/console/legacy/console.js",
         ):
             self.assertEqual(self.request("GET", path)[0], 404, path)
@@ -283,7 +287,7 @@ class ConsoleHTTPTests(_ConsoleBase):
         csp = headers["Content-Security-Policy"]
         self.assertTrue(csp.startswith(PAGE_CSP), csp)
         self.assertNotIn("script-src 'self'", csp)
-        self.assertIn('href="/console/console.css"', page)
+        self.assertIn('href="/console/pages/pages.css"', page)
         self.assertNotIn("style=", page)
 
     def test_the_mark_is_a_plain_image(self):

@@ -45,15 +45,16 @@ jobs:
       - name: Unit tests
         run: pnpm test
 
-      # The listener serves the build committed in src/nest/auth/console_assets/app; a change
-      # to the source must come with its rebuilt output.
+      # The listener serves the build committed in src/nest/auth/console_assets/app, and the
+      # stylesheet of its own pages, built from the same tokens, in .../pages; a change to the
+      # source must come with its rebuilt output.
       - name: Build and compare with the committed build
         run: |
           pnpm run build
-          changed="$(git status --porcelain -- ../src/nest/auth/console_assets/app)"
+          changed="$(git status --porcelain -- ../src/nest/auth/console_assets/app ../src/nest/auth/console_assets/pages)"
           if [ -n "$changed" ]; then
             echo "::error::The committed Console build is stale. Run 'pnpm run build' in console/ and commit it."
             echo "$changed"
-            git diff --stat -- ../src/nest/auth/console_assets/app
+            git diff --stat -- ../src/nest/auth/console_assets/app ../src/nest/auth/console_assets/pages
             exit 1
           fi

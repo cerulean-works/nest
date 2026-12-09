@@ -1,0 +1,192 @@
+/*
+ * The auth listener's own pages (src/nest/auth/web.py `_frame()`: CLI sign-in approval, the code
+ * entry, sign-in results and errors, invitations), built by `pnpm run build` from the Console's
+ * tokens and the same utilities as its components, into src/nest/auth/console_assets/pages/.
+ *
+ * Those pages run no script and get no inline style (their CSP), so everything is a class here.
+ * They follow the operating system's appearance: the Console's `.dark` token block is rewritten
+ * into a `prefers-color-scheme` query at build time (vite.pages.config.ts), since the theme
+ * cookie is scoped to /console and the pages can't set a class.
+ */
+@import 'tailwindcss' source(none);
+/* The interface face only: these pages have no reading text set in Geist. */
+@import '@fontsource-variable/host-grotesk';
+@import '../lib/tokens.css';
+
+@custom-variant dark (@media (prefers-color-scheme: dark));
+
+@layer base {
+	* {
+		@apply border-border outline-ring/50;
+	}
+
+	body {
+		@apply bg-background font-sans text-sm/[1.45] text-foreground antialiased;
+	}
+
+	::selection {
+		@apply bg-selection;
+	}
+
+	a {
+		@apply text-link underline-offset-4 hover:underline;
+	}
+
+	code,
+	.mono {
+		@apply font-mono text-[0.92em];
+	}
+
+	.mono {
+		overflow-wrap: anywhere;
+	}
+
+	strong {
+		@apply font-semibold;
+	}
+}
+
+@layer components {
+	/* Signed out in the Console: its sign-in card (SignIn.svelte) on the base plane. */
+	body.page {
+		@apply flex min-h-screen flex-col items-center justify-center bg-sidebar px-4 py-12;
+	}
+
+	.page-main {
+		@apply w-full max-w-110;
+	}
+
+	.page-card {
+		@apply w-full rounded-2xl bg-background px-8 pt-8 pb-7 shadow-[0_1px_2px_rgb(0_0_0/0.06),0_16px_48px_-12px_rgb(0_0_0/0.18)] ring-1 ring-foreground/8 max-sm:px-5;
+	}
+
+	.page-card > * + * {
+		@apply mt-4;
+	}
+
+	/* The Console sidebar's brand: the mark and the name, centred at the card's head. */
+	.page-bar {
+		@apply flex justify-center;
+	}
+
+	.brand {
+		@apply inline-flex items-center gap-2 rounded-md px-1 text-foreground no-underline hover:no-underline focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none;
+	}
+
+	.brand-mark {
+		@apply size-7 flex-none rounded-full;
+	}
+
+	.brand-name {
+		@apply text-[16px] font-semibold tracking-[-0.015em];
+	}
+
+	.page-card h1 {
+		@apply mt-5 text-center text-[22px] leading-7 font-medium tracking-[-0.015em] text-balance;
+	}
+
+	.page-card .lead {
+		@apply mt-2 text-center text-[14px] leading-[1.45] text-balance text-muted-foreground;
+	}
+
+	.page-foot {
+		@apply border-t border-divider pt-4 text-center text-xs text-balance text-muted-foreground;
+	}
+
+	/* The code the terminal shows, to compare: a panel, as the Console's command blocks. */
+	.code-check {
+		@apply flex flex-col items-center gap-1 rounded-lg bg-card px-4 py-4 ring-1 ring-divider;
+	}
+
+	.code-check-label {
+		@apply text-xs font-medium tracking-[0.06em] text-muted-foreground uppercase;
+	}
+
+	.code-check-value {
+		@apply font-mono text-[26px] leading-8 font-semibold tracking-[0.12em];
+	}
+
+	.facts {
+		@apply grid grid-cols-[max-content_minmax(0,1fr)] gap-x-5 gap-y-1.5 text-[13px] max-sm:grid-cols-1 max-sm:gap-y-0;
+	}
+
+	.facts dt {
+		@apply text-muted-foreground;
+	}
+
+	.facts dd {
+		@apply m-0 [overflow-wrap:anywhere] max-sm:mb-2;
+	}
+
+	.checklist {
+		@apply list-none space-y-1.5 p-0;
+	}
+
+	.page-card > p + .checklist {
+		@apply mt-2;
+	}
+
+	.checklist li {
+		@apply relative pl-6;
+	}
+
+	.checklist li::before {
+		@apply absolute left-0 font-semibold text-state-finished content-['✓'];
+	}
+
+	/* The Console's Callout (project/Callout.svelte): plain, and the warn tone. */
+	.callout {
+		@apply rounded-md border border-divider bg-muted/50 px-3 py-2.5 text-[13px] leading-[1.45];
+	}
+
+	.callout.warn {
+		@apply border-state-preempting/40 bg-state-preempting/8;
+	}
+
+	.callout > * {
+		@apply m-0;
+	}
+
+	.hint {
+		@apply text-xs text-muted-foreground;
+	}
+
+	.stack > * + * {
+		@apply mt-4;
+	}
+
+	.field {
+		@apply flex flex-col gap-1.5;
+	}
+
+	.field label {
+		@apply text-[13px] font-medium;
+	}
+
+	/* The Console's Input (ui/input), a step taller for a code typed by hand. */
+	.field input {
+		@apply h-10 w-full min-w-0 rounded-lg border border-input bg-transparent px-3 py-1 text-base transition-colors outline-none placeholder:text-faint focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 aria-invalid:border-destructive md:text-sm dark:bg-input/30;
+	}
+
+	.actions-row {
+		@apply flex flex-wrap items-center gap-2;
+	}
+
+	/* The Console's Button (ui/button): `default` for .primary, `outline` for .secondary, at the
+	   sign-in card's 40px height. */
+	.btn {
+		@apply inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-transparent bg-clip-padding px-4 text-sm font-medium whitespace-nowrap no-underline transition-all outline-none select-none hover:no-underline focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 active:translate-y-px max-sm:flex-1;
+	}
+
+	.btn.primary {
+		@apply bg-primary text-primary-foreground hover:bg-primary/80;
+	}
+
+	.btn.secondary {
+		@apply border-border bg-background text-foreground hover:bg-muted dark:border-input dark:bg-input/30 dark:hover:bg-input/50;
+	}
+
+	button.btn {
+		@apply cursor-pointer;
+	}
+}

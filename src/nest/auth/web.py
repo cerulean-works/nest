@@ -295,22 +295,25 @@ _FORM_PAGE_HEADERS = {"Referrer-Policy": "same-origin", "Content-Security-Policy
 def _frame(title: str, body: str, *, root: str = "") -> str:
     """
     A `str.format` template of one of the listener's own pages: the Console's
-    stylesheet and mark around a card holding `title` (a `{title}` field or text
-    without braces) and `body`. No script and no inline style, for `PAGE_CSP`.
+    signed-out card (its brand, `title` as a `{title}` field or text without
+    braces, then `body`) on its base plane, styled by `pages/pages.css`, which
+    the Console build makes from its own tokens. No script and no inline style,
+    for `PAGE_CSP`.
     """
     return (
         f'<!doctype html><html lang="en"{root}><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<meta name="color-scheme" content="light dark">'
         f"<title>{title} · Nest</title>"
-        f'<link rel="stylesheet" href="{CONSOLE_PATH}/console.css"></head>'
-        '<body class="page"><header class="page-bar">'
+        f'<link rel="stylesheet" href="{CONSOLE_PATH}/pages/pages.css"></head>'
+        '<body class="page"><main class="page-main"><div class="page-card">'
+        '<header class="page-bar">'
         f'<a class="brand" href="{CONSOLE_PATH}">'
         f'<img class="brand-mark" src="{CONSOLE_PATH}/cerulean-mark.png" alt="" width="28" height="28">'
         '<span class="brand-name">Nest</span></a></header>'
-        '<main class="page-main"><div class="card page-card">'
-        f"<h1>{title}</h1>{body}</div>"
+        f"<h1>{title}</h1>{body}"
         '<p class="page-foot">Nest never asks for your HPC password or one-time code.</p>'
-        "</main></body></html>"
+        "</div></main></body></html>"
     )
 
 

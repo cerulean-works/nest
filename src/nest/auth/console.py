@@ -13,7 +13,7 @@ answered by the server.
 | --- | --- |
 | `GET /console` | The Console page |
 | `GET /console/_app/...` | Its script, stylesheet and fonts (hashed, cached for good) |
-| `GET /console/console.css` | The listener pages' stylesheet |
+| `GET /console/pages/...` | The listener pages' stylesheet and its fonts |
 | `GET /console/cerulean-mark.png` | The mark (Cerulean's, until Nest has its own) |
 | `GET /api/connect` | Connection profiles and the caller's Project eligibility (G02c) |
 
@@ -22,7 +22,9 @@ JSON routes (`'self'`) plus, by their hashes, the page's two inline scripts (the
 before the first paint, and SvelteKit's start) and the one fixed `style` attribute in its
 templates (SvelteKit's route announcer), so no other inline script or style, no framing and
 no cross-origin request; the other routes keep their own stricter policy. The sign-in, CLI
-approval and invitation pages keep their own stylesheet, `console.css`, and the Nest mark.
+approval and invitation pages are rendered by the listener, with no script, and styled by
+`pages/pages.css`: a second output of the Console build, from the same tokens
+(`console/src/lib/tokens.css`) and the same component utilities, so the two can't drift apart.
 
 The *Connect to Project* commands are built here, on the server, from the
 operator's [`config.ConsoleConnectConfig`] and this listener's own origin, every
@@ -79,13 +81,6 @@ __all__ = [
 CONSOLE_INDEX_PATHS = (CONSOLE_PATH, CONSOLE_PATH + "/")
 """Paths that serve the Console page."""
 
-CONSOLE_ASSETS = {
-    "console.css": "text/css; charset=utf-8",
-    "cerulean-mark.png": "image/png",
-}
-"""The listener pages' static files under `CONSOLE_PATH/` (their stylesheet and the mark), with
-their content types."""
-
 _PACKAGE = files(__package__).joinpath("console_assets")
 _APP = _PACKAGE.joinpath("app")
 
@@ -106,6 +101,18 @@ def _walk(folder: Traversable, prefix: str) -> Iterator[tuple[str, Traversable]]
         else:
             yield f"{prefix}{entry.name}", entry
 
+
+CONSOLE_ASSETS = {
+    "cerulean-mark.png": "image/png",
+    **{
+        name: _TYPES[entry.name[entry.name.rfind(".") :]]
+        for name, entry in _walk(_PACKAGE.joinpath("pages"), "pages/")
+        if entry.name[entry.name.rfind(".") :] in (".css", ".woff2")
+    },
+}
+"""The listener pages' static files under `CONSOLE_PATH/`, with their content types: the mark,
+and `pages/`, their stylesheet and its fonts, built by the Console from its own tokens
+(`console/src/pages/pages.css`)."""
 
 _APP_FILES = {
     name: entry
@@ -148,12 +155,12 @@ CONSOLE_CSP = (
 the page's own inline scripts and fixed style attributes by their hashes."""
 
 PAGE_CSP = (
-    "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; "
+    "default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self'; base-uri 'none'; "
     "form-action 'self'; frame-ancestors 'none'"
 )
 """The Content Security Policy of the listener's own HTML pages (sign-in results, CLI
-approval, invitations): their stylesheet and the mark, and no script at all
-(the invitation page adds the hash of its one script)."""
+approval, invitations): their stylesheet, its self-hosted font (the Console's) and the mark,
+and no script at all (the invitation page adds the hash of its one script)."""
 
 
 def install_command(ref: str = "main") -> str:

@@ -17,10 +17,12 @@ import re
 import threading
 from typing import NoReturn
 
+from page_look import assert_console_look_everywhere
 from test_cli_login import _Flow
 
 from nest import login as nest_login
 from nest.auth import CLI_APPROVE_PATH, CLI_SESSION_PATH, LOGIN_PATH
+from nest.config import INVITATION_PAGE_PATH
 from nest.login import LoginDeniedError, NestSession
 
 try:
@@ -135,6 +137,42 @@ class BrowserApprovalTests(_Flow):
         self.assertEqual(status, 200, page)
         self.assertIn("CLI sign-in approved", page)
         self.assert_same_origin_post()
+
+    def test_pages_wear_the_console_look(self):
+        # Every page `_frame()` builds, as the listener serves it (its CSP included): the
+        # Console's tokens, font, card, contrast and focus rings, at desktop and phone widths,
+        # light and dark.
+        def opened(path: str, title: str) -> None:
+            response = self.page.goto(self.base + path)
+            assert response is not None
+            self.assertEqual(response.headers["x-frame-options"], "DENY")
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            self.assertEqual(self.page.locator("h1").inner_text(), title)
+            self.assertNotIn("style=", self.page.content())
+            assert_console_look_everywhere(self, self.page)
+
+        problems: list[str] = []
+        self.page.on(
+            "console",
+            lambda m: (
+                problems.append(m.text)
+                if m.type == "error" and "Failed to load resource" not in m.text
+                else None
+            ),
+        )
+        code = self.start()["user_code"]
+        opened(LOGIN_PATH, "Signed in")
+        opened(CLI_APPROVE_PATH, "CLI sign-in")
+        opened(f"{CLI_APPROVE_PATH}?code={code}", "Approve CLI sign-in")
+        self.page.goto(f"{self.base}{CLI_APPROVE_PATH}?code={code}")
+        status, _ = self.click("approve")
+        self.assertEqual(status, 200)
+        self.assertEqual(self.page.locator("h1").inner_text(), "CLI sign-in approved")
+        assert_console_look_everywhere(self, self.page)
+        opened("/auth/google/callback?state=forged&code=forged", "Sign-in failed")
+        opened(INVITATION_PAGE_PATH, "Nest invitation")
+        # No CSP refusal: the stylesheet, its font and the mark are all the pages load.
+        self.assertEqual(problems, [])
 
     def test_form_posted_from_another_site_is_refused(self):
         started = self.start()
