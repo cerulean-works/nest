@@ -603,7 +603,7 @@ class ClientClassificationTests(unittest.TestCase):
             with self.subTest(elapsed=elapsed):
                 error = _controller_error(reset, "addr", 1800, elapsed=elapsed)
                 self.assertIsInstance(error, RpcTimeoutError)
-                self.assertIn(f"was reset after {cap:g} seconds", str(error))
+                self.assertIn(f"was ended after {cap:g} seconds", str(error))
                 self.assertIn("NEST_RPC_TIMEOUT (1800 seconds) still had time left", str(error))
                 self.assertIn("a gateway in front of this Controller likely ended it", str(error))
                 self.assertIn(f"at most {cap:g} seconds", str(error))
@@ -629,7 +629,7 @@ class ClientClassificationTests(unittest.TestCase):
             with self.subTest(elapsed=elapsed):
                 error = _controller_error(expired, "addr", 1800, elapsed=elapsed)
                 self.assertIsInstance(error, RpcTimeoutError)
-                self.assertIn(f"was reset after {cap:g} seconds", str(error))
+                self.assertIn(f"was ended after {cap:g} seconds", str(error))
                 self.assertIn("NEST_RPC_TIMEOUT (1800 seconds) still had time left", str(error))
         # Away from the limit or untimed, it is still the client's deadline message.
         for elapsed in (cap - 50, cap + GATEWAY_CAP_WINDOW, 1799.95, None):

@@ -346,7 +346,7 @@ def _controller_error(
 
     if _ended_at_gateway_cap(call, timeout, elapsed):
         return RpcTimeoutError(
-            f"The call to Nest Controller at {address} was reset after "
+            f"The call to Nest Controller at {address} was ended after "
             f"{PUBLIC_GATEWAY_DEADLINE_MAX:g} seconds while NEST_RPC_TIMEOUT ({timeout:g} "
             f"seconds) still had time left. That is the public gateway's longest deadline, "
             f"so a gateway in front of this Controller likely ended it. Any Slurm job it "

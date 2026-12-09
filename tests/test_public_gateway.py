@@ -1221,7 +1221,7 @@ class EnvoyGatewayTests(_Base):
             self.run_hosted(NEST_RPC_TIMEOUT="10")
         elapsed = time.monotonic() - started
         self.assertLess(elapsed, 8, "the gateway's limit, not the client's deadline, ended it")
-        self.assertIn("was reset after 3 seconds", str(caught.exception))
+        self.assertIn("was ended after 3 seconds", str(caught.exception))
         self.assertIn("NEST_RPC_TIMEOUT (10 seconds)", str(caught.exception))
         cause = cast(grpc.Call, caught.exception.__cause__)
         self.assertEqual(cause.code(), grpc.StatusCode.INTERNAL)
