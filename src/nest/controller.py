@@ -13,6 +13,7 @@ import cloudpickle
 import grpc
 import psycopg
 
+from . import python_version as nest_python
 from ._logging import (
     configure_logging,
     current_request_id,
@@ -325,6 +326,14 @@ def _staged_source(request) -> StagedSource | None:
         digest=request.source.digest,
         python_paths=tuple(request.source.python_paths),
     )
+
+
+def _python_version(request) -> str | None:
+    """
+    The client's Python major.minor (`ExecuteRequest.python_version`), which
+    `_validate_execute` already checked, or `None` from a client older than the field.
+    """
+    return request.python_version or None
 
 
 def _single_metadata(context, key: str) -> str | None:
@@ -856,6 +865,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             nodes=request.nodes,
             worker_protocol=protocol,
             source=_staged_source(request),
+            python_version=_python_version(request),
         )
         logger.info("Worker submitted job_id=%s job_dir=%s", job_id, job_dir)
         return job_id, job_dir, protocol
@@ -1190,8 +1200,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         (`invalid_memory`), the reserved partition `auto`
         (`partition_auto_unavailable`, `FAILED_PRECONDITION`), a partition that is
         not one Slurm partition name (`invalid_partition`) and a job name that is not 1-64 letters, digits, `.`,
-        `_` or `-` after the `nest-` prefix (`invalid_job_name`), and any explicit
-        GPU type (see `_refuse_gpu_type`), before anything is authorized or
+        `_` or `-` after the `nest-` prefix (`invalid_job_name`), a Python version
+        that is not a major.minor such as `3.14` (`invalid_python_version`), and any
+        explicit GPU type (see `_refuse_gpu_type`), before anything is authorized or
         recorded.
         """
         if request.memory:
@@ -1245,6 +1256,15 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     grpc.StatusCode.INVALID_ARGUMENT,
                     _status_details(f"{exc}; nothing was submitted [invalid_job_name]"),
                 )
+        if request.python_version and not nest_python.is_version(request.python_version):
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "invalid_python_version"),))
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                _status_details(
+                    f"Invalid Python version {request.python_version!r}, expected a "
+                    "major.minor such as 3.14; nothing was submitted [invalid_python_version]"
+                ),
+            )
         if request.gpu_type:
             ExecutionService._refuse_gpu_type(request, context)
         if request.HasField("environment"):
@@ -1593,6 +1613,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     nodes=request.nodes,
                     worker_protocol=protocol,
                     source=_staged_source(request),
+                    python_version=_python_version(request),
                 )
 
                 logger.info("Worker submitted job_id=%s job_dir=%s", job_id, job_dir)

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from .. import outcome
+from .. import python_version as nest_python
 from .. import source as nest_source
 from .._logging import current_request_id, get_logger, operation
 from ..config import DEFAULT_PARTITION, JobShapePolicy, load_log_level, slurm_job_name
@@ -1846,12 +1847,20 @@ class SlurmBackend:
 
     @operation(logger, "Slurm stage_payload")
     def stage_payload(
-        self, payload: bytes, execution_id: str | None = None, *, attempt: int | None = None
+        self,
+        payload: bytes,
+        execution_id: str | None = None,
+        *,
+        attempt: int | None = None,
+        python_version: str | None = None,
     ) -> str:
         """
         Uploads a payload as `input.pkl` in the attempt's artifact directory (see
         [`backends.slurm.SlurmBackend.attempt_dir`]), and removes any outcome
-        record already there, so it is never read as this attempt's.
+        record already there, so it is never read as this attempt's. With
+        `python_version`, writes it beside the payload as
+        [`python_version.VERSION_FILE`] in the same command, for the worker to
+        check before unpickling; without, removes any such file there.
 
         Args:
             payload (`bytes`): Serialized function and arguments.
@@ -1859,15 +1868,20 @@ class SlurmBackend:
                 Controller passes the ID it already recorded; omitted, a new one is
                 generated.
             attempt (`int`, *optional*): Attempt number, for a protocol 2 worker.
+            python_version (`str`, *optional*): The client's Python major.minor
+                (`ExecuteRequest.python_version`), such as `3.14`.
 
         Returns:
             `str`: The artifact directory under `work_root`.
 
         Raises:
-            `ValueError`: If the ID is malformed, or `work_root` is missing or relative.
+            `ValueError`: If the ID or `python_version` is malformed, or `work_root`
+                is missing or relative.
             [`errors.SSHError`] or [`errors.RemoteCommandError`]: If the upload fails.
             [`errors.SSHTimeoutError`]: If the upload exceeds `ssh_timeout`.
         """
+        if python_version is not None and not nest_python.is_version(python_version):
+            raise ValueError(f"Invalid Python version {python_version!r}")
         job_dir = self.attempt_dir(execution_id or new_execution_id(), attempt)
         self._require_session(Operation.SUBMIT)
         input_path = f"{job_dir}/input.pkl"
@@ -1879,9 +1893,15 @@ class SlurmBackend:
         )
 
         outcome_path = f"{job_dir}/{outcome.OUTCOME_FILE}"
+        version_path = shlex.quote(f"{job_dir}/{nest_python.VERSION_FILE}")
+        record_version = (
+            f"printf %s {shlex.quote(python_version)} > {version_path}"
+            if python_version is not None
+            else f"rm -f {version_path}"
+        )
         command = (
             f"mkdir -p {shlex.quote(job_dir)} && rm -f {shlex.quote(outcome_path)} && "
-            f"cat > {shlex.quote(input_path)}"
+            f"{record_version} && cat > {shlex.quote(input_path)}"
         )
         self._ssh(command, input=payload)
         return job_dir
@@ -1944,6 +1964,7 @@ class SlurmBackend:
         partition_shape: JobShapePolicy | None = None,
         memory_mb: int | None = None,
         job_name: str | None = None,
+        python_version: str | None = None,
     ) -> tuple[int, str]:
         """
         Stages a serialized call and submits the deployed worker batch script once.
@@ -2005,6 +2026,10 @@ class SlurmBackend:
                 (`@nest.remote(job_name=...)`), passed as `--job-name` with the
                 `nest-` prefix (see [`config.slurm_job_name`]). Unset keeps the worker
                 script's `nest-worker`.
+            python_version (`str`, *optional*): The client's Python major.minor
+                (`ExecuteRequest.python_version`), staged beside the payload (see
+                [`backends.slurm.SlurmBackend.stage_payload`]) so the worker refuses
+                to unpickle the call with another version. Unset checks nothing.
 
         Every worker job also requests `--mem` per node when the call sets
         `memory_mb` or the Platform (or the selected partition) sets
@@ -2016,7 +2041,7 @@ class SlurmBackend:
         Raises:
             `ValueError`: If required working paths are missing or invalid, the
                 environment ID is invalid, a resource count is negative, or the job
-                name is invalid.
+                name or Python version is invalid.
             [`errors.WorkerProtocolError`]: If the call is distributed, or carries
                 source, and the deployed worker predates it; nothing was staged.
             [`errors.SubmissionUnknownError`]: If a worker job may have been
@@ -2035,6 +2060,8 @@ class SlurmBackend:
         # Validate before any SSH command.
         if job_name is not None:
             job_name = slurm_job_name(job_name)
+        if python_version is not None and not nest_python.is_version(python_version):
+            raise ValueError(f"Invalid Python version {python_version!r}")
         execution_id = execution_id or new_execution_id()
         self.attempt_dir(execution_id, attempt)
         shape = worker_shape(gpu, cpu, nodes, partition_shape or self.config.shape, memory_mb)
@@ -2062,7 +2089,9 @@ class SlurmBackend:
         # Upload the source, then the payload, into the attempt's directory
         if source is not None:
             self.stage_source(source, execution_id, attempt=attempt)
-        job_dir = self.stage_payload(payload, execution_id, attempt=attempt)
+        job_dir = self.stage_payload(
+            payload, execution_id, attempt=attempt, python_version=python_version
+        )
         if attempt is None:
             execution_id = job_dir.rsplit("/", 1)[-1]
 
