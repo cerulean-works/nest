@@ -13,7 +13,6 @@ answered by the server.
 | --- | --- |
 | `GET /console` | The Console page |
 | `GET /console/_app/...` | Its script, stylesheet and fonts (hashed, cached for good) |
-| `GET /console/console.css` | The listener pages' stylesheet |
 | `GET /console/cerulean-mark.png` | The mark (Cerulean's, until Nest has its own) |
 | `GET /api/connect` | Connection profiles and the caller's Project eligibility (G02c) |
 
@@ -22,7 +21,8 @@ JSON routes (`'self'`) plus, by their hashes, the page's two inline scripts (the
 before the first paint, and SvelteKit's start) and the one fixed `style` attribute in its
 templates (SvelteKit's route announcer), so no other inline script or style, no framing and
 no cross-origin request; the other routes keep their own stricter policy. The sign-in, CLI
-approval and invitation pages keep their own stylesheet, `console.css`, and the Nest mark.
+approval and invitation pages link the Console's own stylesheet ([`CONSOLE_STYLESHEET`]),
+under [`PAGE_CSP`], which runs no script.
 
 The *Connect to Project* commands are built here, on the server, from the
 operator's [`config.ConsoleConnectConfig`] and this listener's own origin, every
@@ -65,6 +65,7 @@ __all__ = [
     "CONSOLE_CSP",
     "CONSOLE_HEADERS",
     "CONSOLE_INDEX_PATHS",
+    "CONSOLE_STYLESHEET",
     "INSTALL_COMMAND",
     "PAGE_CSP",
     "ConsoleAsset",
@@ -80,11 +81,10 @@ CONSOLE_INDEX_PATHS = (CONSOLE_PATH, CONSOLE_PATH + "/")
 """Paths that serve the Console page."""
 
 CONSOLE_ASSETS = {
-    "console.css": "text/css; charset=utf-8",
     "cerulean-mark.png": "image/png",
 }
-"""The listener pages' static files under `CONSOLE_PATH/` (their stylesheet and the mark), with
-their content types."""
+"""The static files under `CONSOLE_PATH/` outside the built app (the mark, which the listener's
+pages and the Console's icon use), with their content types."""
 
 _PACKAGE = files(__package__).joinpath("console_assets")
 _APP = _PACKAGE.joinpath("app")
@@ -122,6 +122,19 @@ def _source(text: str) -> str:
     return f"'sha256-{base64.b64encode(hashlib.sha256(text.encode()).digest()).decode()}'"
 
 
+def _stylesheet(index: str) -> str:
+    links = re.findall(r'<link href="([^"]+)" rel="stylesheet">', index)
+    if len(links) != 1 or not re.fullmatch(
+        r"/console/_app/immutable/assets/[\w.-]+\.css", links[0]
+    ):
+        raise RuntimeError(f"the built Console must link one hashed stylesheet, not {links}")
+    return links[0]
+
+
+CONSOLE_STYLESHEET = _stylesheet(_INDEX)
+"""The Console's one stylesheet, by its hashed path: the listener's own pages link it too, so they
+take the Console's tokens and components from the same build."""
+
 _SCRIPTS = re.findall(r"<script>(.*?)</script>", _INDEX, flags=re.DOTALL)
 """The page's inline scripts: the theme, applied before the first paint, and SvelteKit's start."""
 
@@ -148,12 +161,12 @@ CONSOLE_CSP = (
 the page's own inline scripts and fixed style attributes by their hashes."""
 
 PAGE_CSP = (
-    "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; "
+    "default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self'; base-uri 'none'; "
     "form-action 'self'; frame-ancestors 'none'"
 )
 """The Content Security Policy of the listener's own HTML pages (sign-in results, CLI
-approval, invitations): their stylesheet and the mark, and no script at all
-(the invitation page adds the hash of its one script)."""
+approval, invitations): the Console's stylesheet, its self-hosted fonts and the mark, and no
+script at all (the invitation page adds the hash of its one script)."""
 
 
 def install_command(ref: str = "main") -> str:

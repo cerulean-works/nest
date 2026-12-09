@@ -5,8 +5,35 @@
    reading text, as in Flock. */
 @import '@fontsource-variable/host-grotesk';
 @import '@fontsource-variable/geist';
+/* The listener's own pages (CLI approval, sign-in results, invitations): their components, from
+   the tokens below, built into this same stylesheet so the two cannot drift apart. */
+@import '../lib/listener.css';
 
-@custom-variant dark (&:is(.dark *));
+/*
+ * Dark: the Console sets `.dark` on <html> from the account menu's choice (#lib/theme.ts). The
+ * listener's own pages (CLI approval, sign-in results, invitations) run no script, so they set
+ * `.scheme-auto` instead and follow the operating system. The Console never sets it.
+ */
+@custom-variant dark {
+	&:is(.dark *) {
+		@slot;
+	}
+	@media (prefers-color-scheme: dark) {
+		&:is(.scheme-auto *) {
+			@slot;
+		}
+	}
+}
+@custom-variant theme-dark {
+	&.dark {
+		@slot;
+	}
+	@media (prefers-color-scheme: dark) {
+		&.scheme-auto {
+			@slot;
+		}
+	}
+}
 
 /*
  * Flock's system, copied from flock/app/web/src/routes/layout.css: the same tokens, planes, type
@@ -92,68 +119,70 @@
 	--hl-addition: #087a39;
 }
 
-.dark {
-	/*
+:root {
+	@variant theme-dark {
+		/*
 	 * Neutral near-black, in the manner of Linear: graphite surfaces with no blue cast, lifted
 	 * a step for each layer (canvas, panel, hover, popover), and the reading blue lightened so
 	 * links and focus stay the only saturated thing on the page.
 	 */
-	color-scheme: dark;
+		color-scheme: dark;
 
-	--background: #17181b; /* Content plane, a step above the sidebar */
-	--foreground: #eceef1;
-	--card: #1e1f23; /* Panel */
-	--card-foreground: #eceef1;
-	--popover: #232428; /* Menus and dialogs sit a step above the page */
-	--popover-foreground: #eceef1;
-	--primary: #7ab4f5;
-	--primary-foreground: #0f1012;
-	--secondary: #27292d; /* Panel hover */
-	--secondary-foreground: #eceef1;
-	--muted: #27292d;
-	--muted-foreground: #a3a8b0;
-	--accent: #27292d;
-	--accent-foreground: #eceef1;
-	--destructive: #f07167;
-	--border: #33363c;
-	--input: #33363c;
-	--ring: #7ab4f5;
-	--sidebar: #0e0f11; /* Base plane */
-	--sidebar-foreground: #eceef1;
-	--sidebar-primary: #7ab4f5;
-	--sidebar-primary-foreground: #0f1012;
-	--sidebar-accent: #1d1e22;
-	--sidebar-accent-foreground: #eceef1;
-	--sidebar-border: #33363c;
-	--sidebar-ring: #7ab4f5;
-	--nest: #8db8e4;
-	--nest-wash: #252d37; /* 18% over the base plane */
-	--subtle: #c8cbd1;
-	--faint: #6e747e;
-	--divider: #2a2c30;
-	--selection: #1e3a5f;
-	--link: #85bcf7;
-	--deep: #24406f;
-	--state-running: #5ea2ec;
-	--state-finished: #45b87f;
-	--state-preempting: #e3a33c;
-	--state-failed: #f07167;
-	--ansi-red: #f07167;
-	--ansi-green: #6fcf97;
-	--ansi-yellow: #e6c271;
-	--ansi-blue: #7ab4f5;
-	--ansi-magenta: #d9a2dd;
-	--ansi-cyan: #6fd0d6;
-	--hl-comment: #7d838d;
-	--hl-keyword: #f472d0;
-	--hl-string: #4ade80;
-	--hl-number: #fb923c;
-	--hl-title: #60a5fa;
-	--hl-type: #a78bfa;
-	--hl-attr: #22d3ee;
-	--hl-meta: #94a3b8;
-	--hl-deletion: #fb7185;
-	--hl-addition: #4ade80;
+		--background: #17181b; /* Content plane, a step above the sidebar */
+		--foreground: #eceef1;
+		--card: #1e1f23; /* Panel */
+		--card-foreground: #eceef1;
+		--popover: #232428; /* Menus and dialogs sit a step above the page */
+		--popover-foreground: #eceef1;
+		--primary: #7ab4f5;
+		--primary-foreground: #0f1012;
+		--secondary: #27292d; /* Panel hover */
+		--secondary-foreground: #eceef1;
+		--muted: #27292d;
+		--muted-foreground: #a3a8b0;
+		--accent: #27292d;
+		--accent-foreground: #eceef1;
+		--destructive: #f07167;
+		--border: #33363c;
+		--input: #33363c;
+		--ring: #7ab4f5;
+		--sidebar: #0e0f11; /* Base plane */
+		--sidebar-foreground: #eceef1;
+		--sidebar-primary: #7ab4f5;
+		--sidebar-primary-foreground: #0f1012;
+		--sidebar-accent: #1d1e22;
+		--sidebar-accent-foreground: #eceef1;
+		--sidebar-border: #33363c;
+		--sidebar-ring: #7ab4f5;
+		--nest: #8db8e4;
+		--nest-wash: #252d37; /* 18% over the base plane */
+		--subtle: #c8cbd1;
+		--faint: #6e747e;
+		--divider: #2a2c30;
+		--selection: #1e3a5f;
+		--link: #85bcf7;
+		--deep: #24406f;
+		--state-running: #5ea2ec;
+		--state-finished: #45b87f;
+		--state-preempting: #e3a33c;
+		--state-failed: #f07167;
+		--ansi-red: #f07167;
+		--ansi-green: #6fcf97;
+		--ansi-yellow: #e6c271;
+		--ansi-blue: #7ab4f5;
+		--ansi-magenta: #d9a2dd;
+		--ansi-cyan: #6fd0d6;
+		--hl-comment: #7d838d;
+		--hl-keyword: #f472d0;
+		--hl-string: #4ade80;
+		--hl-number: #fb923c;
+		--hl-title: #60a5fa;
+		--hl-type: #a78bfa;
+		--hl-attr: #22d3ee;
+		--hl-meta: #94a3b8;
+		--hl-deletion: #fb7185;
+		--hl-addition: #4ade80;
+	}
 }
 
 @theme inline {
