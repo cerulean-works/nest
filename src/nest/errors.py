@@ -706,8 +706,9 @@ def connection_error(
             job,
             "Check:",
             (
-                "  - The Controller is running here, or set NEST_PROFILE=hosted, or "
-                "NEST_CONTROLLER_ADDRESS to name another Controller."
+                "  - The Controller is running here, or unset NEST_PROFILE (or set it to "
+                "hosted) for Cerulean-hosted Nest, or set NEST_CONTROLLER_ADDRESS to name "
+                "another Controller."
             ),
             "  - NEST_CONTROLLER_TLS matches the Controller's TLS setting.",
         ]

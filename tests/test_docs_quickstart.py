@@ -260,6 +260,29 @@ class ConnectionSwitchTests(unittest.TestCase):
         )
         self.assertIn("NEST_PROFILE=hosted fixes the Controller", documented)
 
+    def test_zero_env_terminal_reaches_the_hosted_gateway(self):
+        # v0.1.0a5 (#221): a fresh terminal with no NEST_* setting is the hosted path.
+        result = config_after("uv run nest login", {})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = json.loads(result.stdout)
+        self.assertEqual(
+            (config["profile"], config["address"], config["tls"], config["auth_url"]),
+            ("hosted", HOSTED_GRPC_ADDRESS, True, HOSTED_AUTH_URL),
+        )
+        # Without NEST_PROFILE, leftover explicit settings win over the default, as
+        # the troubleshooting section says; they are never merged with it.
+        result = config_after("uv run nest login", self.leftovers)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["address"], "grpc.staging.example.org:443")
+        documented = " ".join(
+            section(
+                EARLY_ACCESS.read_text(), "### Settings left over from another connection"
+            ).split()
+        )
+        self.assertIn(
+            "an explicit Controller setting always wins over the hosted default", documented
+        )
+
     def test_troubleshooting_cleanup_after_r5(self):
         config = self.load(
             EARLY_ACCESS, "### Settings left over from another connection", self.leftovers

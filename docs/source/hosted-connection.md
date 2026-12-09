@@ -7,27 +7,30 @@ hosted Web Console and sign-in origin.
 It needs no VPN or Tailnet.
 
 > [!IMPORTANT]
-> The hosted profile is **not a default yet**. Without `NEST_PROFILE=hosted`,
-> `.remote()` uses the local Controller (`127.0.0.1:50051`), as before. Members of
-> the approved [hosted Early Access pilot](early-access) opt in explicitly with
-> `NEST_PROFILE=hosted`; that is the path the [Quickstart](quickstart) follows. Early
-> Access is a trusted pilot by invitation, not general availability, and grants no
-> compute by itself.
+> Since **v0.1.0a5**, the hosted profile is the SDK's default: with no `NEST_*`
+> setting, `.remote()` and `nest login` use Cerulean-hosted Nest, with no Tailnet,
+> Controller address or certificate file. It is approved (H09, #90) for the trusted
+> [hosted Early Access pilot](early-access): a pilot by invitation, not general
+> availability. The profile grants no compute by itself.
 >
-> Making the profile the default is a separate, reviewed change of
-> `nest.config.HOSTED_PROFILE_DEFAULT` (now `False`) that needs a production
-> rollout and security review first; turning it back off is the rollback. Operators
-> find the procedure in the [rollout runbook](hosted-rollout).
+> **Mixed versions.** Earlier SDKs keep the local default (`127.0.0.1:50051`) and
+> need `export NEST_PROFILE=hosted`. That includes the Early Access commit `5aeb74a`
+> the [Quickstart](quickstart) pins until v0.1.0a5 is announced, although it reports
+> package version `0.1.0a5`. The setting is harmless with v0.1.0a5 and later.
+>
+> The default is `nest.config.HOSTED_PROFILE_DEFAULT` (`True`). Setting it back to
+> `False` in a later SDK is the rollback. Operators find the procedure in the
+> [rollout runbook](hosted-rollout).
 
 ## The flow
 
-Install the SDK at the Early Access commit (see
-[Install for the hosted Early Access pilot](installation#install-for-the-hosted-early-access-pilot)),
-and opt in:
+Install the SDK (see [Install Nest](installation)). With v0.1.0a5 or later nothing
+else is needed. With the Early Access commit the operator pinned before v0.1.0a5,
+also opt in:
 
 ```bash
 uv add "nest @ git+https://github.com/cerulean-works/nest@5aeb74acf464f80ad6da9433dfad79c9b64af486"
-export NEST_PROFILE=hosted   # explicit opt-in; the hosted profile is not the default
+export NEST_PROFILE=hosted   # only for SDKs before v0.1.0a5, such as this commit
 ```
 
 Do not install the development build (`@main`) for this profile: it can be newer
@@ -78,11 +81,16 @@ instead of guessing. Naming the gateway explicitly
 | You use | Set | The hosted session |
 | --- | --- | --- |
 | A self-hosted Nest | `NEST_CONTROLLER_ADDRESS`, `NEST_CONTROLLER_TLS` (or a CA file) and `NEST_AUTH_URL` for its sign-in | Never sent: only that Nest's session is |
-| A local or stateless Controller | Nothing (loopback default), or `NEST_PROFILE=local` once the hosted default is on | Never sent; no sign-in starts |
+| A local or stateless Controller | `NEST_PROFILE=local` (v0.1.0a5 and later); nothing with earlier SDKs | Never sent; no sign-in starts |
 | The hosted Controller over the Tailnet (rollback, existing users) | The settings in [Private Tailnet path](#private-tailnet-path) | Sent, over the Tailnet only |
 
-An explicit `NEST_CONTROLLER_ADDRESS` always overrides the hosted default, also
-once the hosted profile becomes the default. A session is only ever sent to the Controllers its sign-in origin
+The hosted default applies only when nothing names a Controller. `NEST_PROFILE=local`,
+an explicit `NEST_CONTROLLER_ADDRESS`, `NEST_CONTROLLER_TLS` or
+`NEST_CONTROLLER_TLS_CA_FILE` always win over it. A `NEST_AUTH_URL` naming another
+Nest, without its Controller, is refused rather than sent to the hosted gateway: name
+that Nest's Controller too. A CI service identity is never sent by default: it needs
+`NEST_PROFILE=hosted` or `NEST_AUTH_URL=https://nest.cerulean.works` (see
+[GitHub Actions](github-actions)). A session is only ever sent to the Controllers its sign-in origin
 applies to: a lookalike such as `grpc.nest.cerulean.works.example.org` or another
 port is a custom Controller and gets nothing.
 
