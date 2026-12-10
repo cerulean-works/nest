@@ -1363,7 +1363,7 @@ class RegistryAdmission:
             **(
                 {
                     "placement_mode": placement.mode,
-                    "placement_candidates": [c.partition for c in placement.candidates],
+                    "placement_candidates": ",".join(c.partition for c in placement.candidates),
                     "placement_observed_at": placement.observation.observed_at.isoformat(),
                 }
                 if placement is not None
@@ -1531,19 +1531,77 @@ class RegistryAdmission:
                 "or name a partition",
                 grpc.StatusCode.UNAVAILABLE,
             ) from None
-        shape = worker_shape(request.gpu, request.cpu, request.nodes, self.profile.shape)
-        seconds = slurm_time_seconds(time_limit) if time_limit else None
+        seconds = (slurm_time_seconds(time_limit) or None) if time_limit else None
+        # `UNLIMITED` or `0`: only a partition without a finite MaxTime grants it.
+        unlimited = bool(time_limit) and seconds is None
         effective_type = request.gpu_type or inventory.default_gpu_type
+        account = resolution.account_name or ""
+        qos = slurm.value(SBATCH, "qos") if slurm is not None else None
+
+        def allocation(policy: JobShapePolicy, fixed: SubmissionRequest) -> PlacementRequest:
+            # What the worker job asks a partition for, with that partition's
+            # defaults, exactly as `_reservation` and the submission lay it out; no
+            # `--mem` leaves the worker script's own default, which Slurm allocates.
+            shape = worker_shape(
+                request.gpu,
+                request.cpu,
+                request.nodes,
+                policy,
+                self.worker_memory_mb(fixed, policy),
+            )
+            return PlacementRequest(
+                nodes=shape.nodes,
+                gpus_per_node=shape.gpus_per_node,
+                gpu_type=request.gpu_type,
+                cpus=shape.tasks_per_node * shape.cpus_per_task,
+                memory_mb=shape.memory_mb or WORKER_DEFAULT_MEMORY_MB,
+                time_seconds=seconds,
+                time_unlimited=unlimited,
+                account=account,
+                qos=qos,
+                runtime_digest=runtime_digest,
+                architecture=architecture,
+            )
+
+        def fixed_call(partition: str) -> SubmissionRequest:
+            return replace(request, partition=partition, gpu_type=effective_type)
+
+        def shape_for(partition: str) -> PlacementRequest | Exclusion:
+            policy = self.profile.partition_policy(partition)
+            try:
+                return allocation(
+                    policy.shape if policy is not None else self.profile.shape,
+                    fixed_call(partition),
+                )
+            except ValueError as exc:
+                return Exclusion(partition, "shape", str(exc))
 
         def admit(candidate: Candidate) -> Exclusion | None:
-            fixed = replace(request, partition=candidate.partition, gpu_type=effective_type)
+            # Every check a fixed call naming this partition would meet before
+            # registration (F02a request limits, F02c per-type caps, exclusive node
+            # size, environment build); live usage is still counted only under the
+            # admission lock, for the one partition chosen, never reserved here.
+            name = candidate.partition
+            fixed = fixed_call(name)
             try:
-                self._partition(service, project_id, platform, fixed, resolution, time_limit)
-                self._gpu_type(
-                    service, project_id, platform, fixed, resolution, candidate.partition
+                selected = self._partition(
+                    service, project_id, platform, fixed, resolution, time_limit
                 )
+                gpu = self._gpu_type(service, project_id, platform, fixed, resolution, name)
+                policy = selected.shape if selected is not None else self.profile.shape
+                reservation = self._reservation(fixed, time_limit, policy, name)
+                if slurm is not None and slurm.exclusive:
+                    reservation = self._exclusive_reservation(
+                        slurm, reservation, name, typed=gpu is not None
+                    )
+                reservation, _ = self._gpu_type_usage(fixed, reservation, name, gpu)
+                if self.limits is not None:
+                    try:
+                        check_request_limits(self.limits, reservation)
+                    except AdmissionLimitError as exc:
+                        raise _limit_refusal(exc) from None
             except AdmissionRefusedError as exc:
-                return Exclusion(candidate.partition, f"admission:{exc.reason}", str(exc))
+                return Exclusion(name, f"admission:{exc.reason}", str(exc))
             return None
 
         def native_key(candidate: Candidate) -> object:
@@ -1551,18 +1609,12 @@ class RegistryAdmission:
             return (policy.shape, policy.max_time_seconds) if policy is not None else None
 
         try:
-            placement_request = PlacementRequest(
-                nodes=shape.nodes,
-                gpus_per_node=shape.gpus_per_node,
-                gpu_type=request.gpu_type,
-                cpus=shape.tasks_per_node * shape.cpus_per_task,
-                memory_mb=_memory_mb(request) or 0,
-                time_seconds=seconds or None,
-                account=resolution.account_name or "",
-                qos=slurm.value(SBATCH, "qos") if slurm is not None else None,
-                runtime_digest=runtime_digest,
-                architecture=architecture,
-            )
+            # The call as asked on the Platform's own shape; each partition is
+            # checked with its own defaults (`shape_for`).
+            try:
+                placement_request = allocation(self.profile.shape, request)
+            except ValueError as exc:
+                raise PlacementRefusedError("invalid", str(exc)) from None
             link_partitions = frozenset(link.partitions)
             entitled = [
                 p.name
@@ -1587,6 +1639,7 @@ class RegistryAdmission:
                 )
                 and not (slurm is not None and slurm.exclusive),
                 native_key=native_key,
+                shape_for=shape_for,
             )
         except PlacementRefusedError as exc:
             kind, status = PLACEMENT_REFUSALS[exc.code]

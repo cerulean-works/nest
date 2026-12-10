@@ -669,3 +669,74 @@ def test_native_needs_permission_and_a_shared_extra_contract():
     assert _with(native=False).partition_list == "h200_32gpu"
     assert _with(native_key=lambda c: c.partition).mode == "single"
     assert _with(native_key=lambda c: "same").mode == "native"
+
+
+def test_each_partition_is_checked_with_its_own_allocation():
+    # `h200_32gpu`'s own default memory exceeds its nodes; `h200_long`'s fits.
+    def shape_for(name):
+        return request(memory_mb=4_000_000 if name == "h200_32gpu" else 100_000)
+
+    decision = _with(shape_for=shape_for)
+    assert decision.partition_list == "h200_long"
+    assert reasons(decision)["h200_32gpu"] == "nodes"
+    assert decision.record()["allocations"]["h200_long"]["memory_mb"] == 100_000
+
+
+def test_partitions_with_different_allocations_never_share_a_native_list():
+    assert _with(shape_for=lambda name: request(cpus=8)).mode == "native"
+    split = _with(shape_for=lambda name: request(cpus=8 if name == "h200_32gpu" else 16))
+    assert split.mode == "single" and split.partition_list == "h200_32gpu"
+
+
+def test_a_per_partition_allocation_never_changes_the_contract():
+    with pytest.raises(PlacementRefusedError) as error:
+        _with(shape_for=lambda name: request(gpus_per_node=4))
+    assert error.value.code == "invalid"
+    with pytest.raises(PlacementRefusedError) as error:
+        _with(shape_for=lambda name: Exclusion(name, "shape", "no"))
+    assert "h200_32gpu: shape" in str(error.value)
+
+
+def test_unknown_default_qos_is_refused_where_qos_is_restricted():
+    scontrol = SCONTROL.replace(
+        "PartitionName=h200_32gpu AllowAccounts=ALL DenyAccounts= AllowQos=ALL",
+        "PartitionName=h200_32gpu AllowAccounts=ALL DenyAccounts= AllowQos=gold",
+    )
+    decision = place(
+        obs=observation(scontrol=scontrol), inventory=inventory("h200_32gpu", "h200_long")
+    )
+    assert reasons(decision)["h200_32gpu"] == "qos"
+    assert decision.partition_list == "h200_long"
+    assert (
+        "h200_32gpu"
+        in place(
+            req=request(qos="gold"),
+            obs=observation(scontrol=scontrol),
+            inventory=inventory("h200_32gpu", "h200_long"),
+        ).partition_list
+    )
+
+
+def test_an_unlimited_time_needs_a_partition_without_a_finite_limit():
+    with pytest.raises(PlacementRefusedError) as error:
+        place(req=request(time_seconds=None, time_unlimited=True))
+    assert "h200_32gpu: time" in str(error.value)
+    cpu = place(req=request(gpus_per_node=0, gpu_type=None, time_seconds=None, time_unlimited=True))
+    assert cpu.partition_list == "cpu"
+    with pytest.raises(PlacementRefusedError):
+        request(time_seconds=60, time_unlimited=True)
+
+
+@pytest.mark.parametrize("field", ["MaxTime", "MaxNodes", "AllowAccounts", "AllowQos"])
+def test_missing_scontrol_limits_are_unknown_never_unlimited(field):
+    scontrol = "\n".join(
+        " ".join(t for t in line.split() if not t.startswith(f"{field}="))
+        if line.startswith("PartitionName=h200_32gpu ")
+        else line
+        for line in SCONTROL.splitlines()
+    )
+    obs = observation(scontrol=scontrol)
+    assert not obs.partitions["h200_32gpu"].limits_known
+    assert obs.partitions["h200_long"].limits_known
+    decision = place(obs=obs, inventory=inventory("h200_32gpu", "h200_long"))
+    assert reasons(decision)["h200_32gpu"] == "limits_unknown"

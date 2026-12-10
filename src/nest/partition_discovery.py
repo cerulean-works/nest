@@ -243,9 +243,13 @@ class PlacementRequest:
         cpus (`int`): CPUs per node the call needs; `0` for no requirement.
         memory_mb (`int`): Memory per node in megabytes; `0` for no requirement.
         time_seconds (`int | None`): Walltime; `None` uses the partition default.
+        time_unlimited (`bool`): The call asks for no time limit (`UNLIMITED` or `0`),
+            which only a partition without a finite `MaxTime` grants.
         account (`str`): The Slurm account the Controller already resolved for the
             Project on this Platform. Never changed by placement.
-        qos (`str | None`): The resolved QoS, if any. Never changed by placement.
+        qos (`str | None`): The resolved QoS; `None` is the account's default QoS,
+            which Nest cannot see, so a partition restricting QoS is never eligible.
+            Never changed by placement.
         runtime_digest (`str`): Digest of the worker runtime image the call will use.
         architecture (`str`): CPU architecture of that runtime image.
     """
@@ -260,6 +264,7 @@ class PlacementRequest:
     memory_mb: int = 0
     time_seconds: int | None = None
     qos: str | None = None
+    time_unlimited: bool = False
 
     def __post_init__(self) -> None:
         for name in ("nodes", "gpus_per_node", "cpus", "memory_mb"):
@@ -274,6 +279,8 @@ class PlacementRequest:
             or self.time_seconds <= 0
         ):
             raise PlacementRefusedError("invalid", "time must be a positive integer of seconds")
+        if self.time_unlimited and self.time_seconds is not None:
+            raise PlacementRefusedError("invalid", "an unlimited time has no seconds")
         if self.gpu_type is not None:
             try:
                 parse_gpu_type(self.gpu_type)
@@ -300,20 +307,27 @@ class Candidate:
             GPU type on this partition, or `None` for CPU-only.
         workdir (`str`): Verified shared work directory identity; empty is unverified.
         priority (`int`): Operator preference.
+        request (`PlacementRequest` or `None`): The allocation the job would actually
+            ask this partition for, as evaluated against its nodes (see `shape_for`
+            of [`partition_discovery.select_placement`]); `None` is the call's own.
     """
 
     partition: str
     capability: GpuTypeCapability | None
     workdir: str
     priority: int
+    request: PlacementRequest | None = None
 
-    def contract(self) -> tuple[str | None, str | None, str]:
-        """What must match for candidates to share one native submission."""
+    def contract(self) -> tuple[object, ...]:
+        """What must match for candidates to share one native submission: GPU
+        enforcement, work directory and the effective allocation."""
         rule = self.capability
+        shape = self.request
         return (
             rule.gres_type if rule else None,
             rule.constraint if rule else None,
             self.workdir,
+            (shape.cpus, shape.memory_mb, shape.time_seconds) if shape else None,
         )
 
 
@@ -324,8 +338,9 @@ class Exclusion:
 
     Attributes:
         partition (`str`): Partition name.
-        reason (`str`): Stable code: `not_allowlisted`, `not_entitled`, `unavailable`,
-            `limits_unknown`, `account`, `qos`, `architecture`, `runtime`, `gpu_type`,
+        reason (`str`): Stable code: `not_allowlisted`, `not_entitled`, `shape`,
+            `unavailable`, `limits_unknown`, `account`, `qos`, `architecture`,
+            `runtime`, `gpu_type`,
             `unenforced`, `limit`, `time`, `max_nodes`, `nodes`, or `admission:<kind>`
             when the Controller's own admission checks refuse the partition (see
             `admit` of [`partition_discovery.select_placement`]).
@@ -403,6 +418,7 @@ class PlacementDecision:
                 "cpus": request.cpus,
                 "memory_mb": request.memory_mb,
                 "time_seconds": request.time_seconds,
+                "time_unlimited": request.time_unlimited,
                 "account": request.account,
                 "qos": request.qos,
                 "runtime_digest": request.runtime_digest,
@@ -430,6 +446,18 @@ class PlacementDecision:
                 "digest": self.observation.digest,
             },
             "candidates": [c.partition for c in self.candidates],
+            # What each candidate's job would ask for, as checked against its nodes.
+            "allocations": {
+                c.partition: {
+                    "nodes": c.request.nodes,
+                    "gpus_per_node": c.request.gpus_per_node,
+                    "cpus": c.request.cpus,
+                    "memory_mb": c.request.memory_mb,
+                    "time_seconds": c.request.time_seconds,
+                }
+                for c in self.candidates
+                if c.request is not None
+            },
             "exclusions": [
                 {"partition": e.partition, "reason": e.reason, "detail": e.detail}
                 for e in self.exclusions
@@ -606,8 +634,11 @@ def build_observation(
     """
     Combines parsed `sinfo` and `scontrol` output into one observation.
 
-    A partition both commands report up is available. One missing from `scontrol` keeps
-    `limits_known=False` and can never be a candidate.
+    A partition both commands report up is available. One missing from `scontrol`, or
+    whose `scontrol` line lacks any of `MaxTime`, `MaxNodes`, a nonempty account list
+    (`AllowAccounts` or `DenyAccounts`) or QoS list (`AllowQos` or `DenyQos`),
+    keeps `limits_known=False` and can never be a candidate: a missing field is
+    unknown, never `ALL` or `UNLIMITED`.
 
     Raises:
         [`partition_discovery.DiscoveryUnavailableError`]: If either output is
@@ -633,6 +664,13 @@ def build_observation(
                 max_time_seconds=max_time,
             )
             continue
+        complete = (
+            "MaxTime" in fields
+            and "MaxNodes" in fields
+            # `scontrol` prints a Deny list instead of the Allow list only when set.
+            and bool(fields.get("AllowAccounts") or fields.get("DenyAccounts"))
+            and bool(fields.get("AllowQos") or fields.get("DenyQos"))
+        )
         max_nodes_text = fields.get("MaxNodes", "UNLIMITED")
         try:
             if "MaxTime" in fields:
@@ -654,7 +692,7 @@ def build_observation(
             deny_accounts=_optional_set(fields.get("DenyAccounts")),
             allow_qos=_name_set(fields.get("AllowQos")),
             deny_qos=_optional_set(fields.get("DenyQos")),
-            limits_known=True,
+            limits_known=complete,
         )
     digest = hashlib.sha256(
         b"\0".join(
@@ -725,9 +763,13 @@ def _evaluate(
         state.allow_accounts is not None and request.account not in state.allow_accounts
     ):
         return exclude("account", f"account {request.account!r} is not allowed")
-    if request.qos is not None and (
-        request.qos in state.deny_qos
-        or (state.allow_qos is not None and request.qos not in state.allow_qos)
+    if request.qos is None:
+        if state.allow_qos is not None or state.deny_qos:
+            return exclude(
+                "qos", "the partition restricts QoS and the account's default QoS is unknown"
+            )
+    elif request.qos in state.deny_qos or (
+        state.allow_qos is not None and request.qos not in state.allow_qos
     ):
         return exclude("qos", f"QoS {request.qos!r} is not allowed")
     if capability.architecture != request.architecture:
@@ -751,8 +793,9 @@ def _evaluate(
             return exclude(
                 "limit", f"{rule.max_gpus_per_node} {gpu_type!r} GPUs per node on this partition"
             )
-    if request.time_seconds is not None and (
-        state.max_time_seconds is not None and request.time_seconds > state.max_time_seconds
+    if state.max_time_seconds is not None and (
+        request.time_unlimited
+        or (request.time_seconds is not None and request.time_seconds > state.max_time_seconds)
     ):
         return exclude("time", f"time exceeds the partition limit of {state.max_time_seconds}s")
     if state.max_nodes is not None and request.nodes > state.max_nodes:
@@ -774,7 +817,7 @@ def _evaluate(
             "nodes",
             f"{capacity} usable node(s) match the per-node shape; {request.nodes} needed",
         )
-    return Candidate(name, rule, capability.workdir, capability.priority)
+    return Candidate(name, rule, capability.workdir, capability.priority, request)
 
 
 def select_placement(
@@ -790,6 +833,7 @@ def select_placement(
     admit: Callable[[Candidate], Exclusion | None] | None = None,
     native: bool = True,
     native_key: Callable[[Candidate], Hashable] | None = None,
+    shape_for: Callable[[str], PlacementRequest | Exclusion] | None = None,
 ) -> PlacementDecision:
     """
     Chooses the partitions of the one submission for a `partition="auto"` call.
@@ -824,6 +868,13 @@ def select_placement(
         native_key (`Callable[[Candidate], Hashable]`, *optional*): More of the
             contract every partition of a native submission must share, such as the
             Controller's per-partition job shape policy.
+        shape_for (`Callable[[str], PlacementRequest | Exclusion]`, *optional*): The
+            allocation the job would actually ask one partition for, with that
+            partition's own defaults (CPUs, memory, time) filled in; checked
+            against the partition's nodes in place of `request`. The GPU count,
+            nodes, GPU type, account, QoS, runtime and time asked must stay those of
+            `request`. An [`partition_discovery.Exclusion`] it returns removes the
+            partition (reason `shape`).
 
     Returns:
         [`partition_discovery.PlacementDecision`]: A native multi-partition list when the
@@ -892,7 +943,38 @@ def select_placement(
                 Exclusion(name, "not_entitled", "the Project has no grant for this GPU type here")
             )
             continue
-        result = _evaluate(observation.partitions.get(name), capability, request, gpu_type)
+        effective = request
+        if shape_for is not None:
+            shaped = shape_for(name)
+            if isinstance(shaped, Exclusion):
+                exclusions.append(shaped)
+                continue
+            if (
+                shaped.nodes,
+                shaped.gpus_per_node,
+                shaped.gpu_type,
+                shaped.account,
+                shaped.qos,
+                shaped.runtime_digest,
+                shaped.architecture,
+                shaped.time_seconds,
+                shaped.time_unlimited,
+            ) != (
+                request.nodes,
+                request.gpus_per_node,
+                request.gpu_type,
+                request.account,
+                request.qos,
+                request.runtime_digest,
+                request.architecture,
+                request.time_seconds,
+                request.time_unlimited,
+            ):
+                raise PlacementRefusedError(
+                    "invalid", f"the allocation for {name!r} changes the call's contract"
+                )
+            effective = shaped
+        result = _evaluate(observation.partitions.get(name), capability, effective, gpu_type)
         if isinstance(result, Candidate):
             candidates.append(result)
         else:

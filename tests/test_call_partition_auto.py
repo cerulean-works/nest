@@ -31,7 +31,6 @@ from test_detached import _Limited, payload
 from nest.admission import PARTITION_AUTO_GRANT, RegistryAdmission
 from nest.config import AUTO_PARTITION, PartitionPolicy
 from nest.db.executions import ResolvedOption
-from nest.errors import ERROR_KIND_METADATA
 from nest.gpu_types import parse_inventory
 from nest.proto import execution_pb2
 
@@ -82,10 +81,10 @@ SINFO = {
     "other": "other|up|9|64|512000|infinite|gpu:nvidia_h200:16|(null)|idle",
 }
 SCONTROL = (
-    "PartitionName=dev State=UP MaxNodes=UNLIMITED MaxTime=1-00:00:00 AllowAccounts=ALL\n"
-    "PartitionName=16gpus State=UP MaxNodes=2 MaxTime=02:00:00 AllowAccounts=ALL\n"
-    "PartitionName=h200b State=UP MaxNodes=2 MaxTime=02:00:00 AllowAccounts=ALL\n"
-    "PartitionName=other State=UP MaxNodes=UNLIMITED MaxTime=UNLIMITED AllowAccounts=ALL\n"
+    "PartitionName=dev State=UP MaxNodes=UNLIMITED MaxTime=1-00:00:00 AllowAccounts=ALL AllowQos=ALL\n"
+    "PartitionName=16gpus State=UP MaxNodes=2 MaxTime=02:00:00 AllowAccounts=ALL AllowQos=ALL\n"
+    "PartitionName=h200b State=UP MaxNodes=2 MaxTime=02:00:00 AllowAccounts=ALL AllowQos=ALL\n"
+    "PartitionName=other State=UP MaxNodes=UNLIMITED MaxTime=UNLIMITED AllowAccounts=ALL AllowQos=ALL\n"
 )
 
 
@@ -179,7 +178,7 @@ class RegistryAutoPlacementTests(_AutoMixin, _LimitsBase):
     def assert_refused_before_registration(self, call, code, kind):
         error = self.refused(call)
         self.assertEqual(error.code(), code, error.details())
-        self.assertEqual(dict(error.trailing_metadata() or ())[ERROR_KIND_METADATA], kind)
+        self.assertIn(f"[{kind}]", error.details())
         self.assertIn("othing was submitted", error.details())
         self.assertEqual(self.sbatch_calls(), [])
         self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
@@ -236,7 +235,7 @@ class RegistryAutoPlacementTests(_AutoMixin, _LimitsBase):
             e for e in self.audit.events(event="execution.admit") if e.outcome == "succeeded"
         ]
         self.assertEqual(admitted.details["partition_origin"], "auto")
-        self.assertEqual(admitted.details["placement_candidates"], ["16gpus", "h200b"])
+        self.assertEqual(admitted.details["placement_candidates"], "16gpus,h200b")
 
     def test_a_native_list_is_one_submission_holding_every_entitlement(self):
         self.use_auto(_document(native_multi_partition=True))
@@ -272,6 +271,53 @@ class RegistryAutoPlacementTests(_AutoMixin, _LimitsBase):
         [excluded] = [e for e in placement["exclusions"] if e["partition"] == "h200b"]
         self.assertTrue(excluded["reason"].startswith("admission:"), excluded)
 
+    def _sixteen_with(self, **shape):
+        """`16gpus` with its own job shape defaults; `h200b` keeps `SIXTEEN`'s."""
+        partitions = (
+            PartitionPolicy("16gpus", dataclasses.replace(SIXTEEN, **shape), max_time="2:00:00"),
+            *AUTO_PARTITIONS[1:],
+        )
+        self.profile = dataclasses.replace(self.profile, partitions=partitions)
+
+    def test_each_partition_is_checked_with_the_allocation_it_would_get(self):
+        # 8 x 100000M of `16gpus`'s own default memory exceeds its 512000M nodes.
+        self._sixteen_with(memory_per_gpu_mb=100_000)
+        self.restart()
+        self.assertEqual(self.call(), 42)
+        [worker] = self.workers()
+        self.assertIn("--partition=h200b", worker["flags"])
+        placement = self.recorded().options["partition_placement"].value
+        self.assertEqual(placement["candidates"], ["h200b"])
+        self.assertEqual(placement["allocations"]["h200b"]["memory_mb"], 8 * 1024)
+        [excluded] = [e for e in placement["exclusions"] if e["partition"] == "16gpus"]
+        self.assertEqual(excluded["reason"], "nodes")
+
+    def test_a_request_limit_one_partition_breaks_falls_back_to_another(self):
+        # `16gpus`'s default memory fits its nodes but not NEST_LIMIT_MEMORY_PER_NODE.
+        self._sixteen_with(memory_per_gpu_mb=20_000)
+        self.limits = dataclasses.replace(PARTITION_LIMITS, memory_per_node_mb=100_000)
+        self.restart()
+        self.assertEqual(self.call(), 42)
+        [worker] = self.workers()
+        self.assertIn("--partition=h200b", worker["flags"])
+        placement = self.recorded().options["partition_placement"].value
+        [excluded] = [e for e in placement["exclusions"] if e["partition"] == "16gpus"]
+        self.assertTrue(excluded["reason"].startswith("admission:limit_"), excluded)
+
+    def test_an_unknown_default_qos_never_lands_on_a_restricted_partition(self):
+        self.hpc.partitions(
+            "\n".join(SINFO.values()) + "\n",
+            SCONTROL.replace(
+                "PartitionName=16gpus State=UP MaxNodes=2 MaxTime=02:00:00 AllowAccounts=ALL "
+                "AllowQos=ALL",
+                "PartitionName=16gpus State=UP MaxNodes=2 MaxTime=02:00:00 AllowAccounts=ALL "
+                "AllowQos=gold",
+            ),
+        )
+        self.assertEqual(self.call(), 42)
+        [worker] = self.workers()
+        self.assertIn("--partition=h200b", worker["flags"])
+
     def test_drained_nodes_do_not_count(self):
         self.slurm_view(**{"16gpus": SINFO["16gpus"].replace("|mixed", "|idle+drain")})
         self.assertEqual(self.call(), 42)
@@ -303,9 +349,10 @@ class RegistryAutoPlacementTests(_AutoMixin, _LimitsBase):
         self.assertIn("16gpus: time", error.details())
 
     def test_a_type_no_partition_offers_is_never_substituted(self):
-        self.grant_gpu_type("proj", "16gpus", "h100")  # granted, but not offered there
+        # Granted on `16gpus` but not offered there; `dev` offers h100 but at most 8.
+        self.grant_gpu_type("proj", "16gpus", "h100")
         self.assert_refused_before_registration(
-            lambda: self.call(gpu_type="h100", gpu=8),
+            lambda: self.call(gpu_type="h100", gpu=16),
             grpc.StatusCode.FAILED_PRECONDITION,
             "partition_auto_no_candidates",
         )
@@ -341,10 +388,7 @@ class RegistryAutoPlacementTests(_AutoMixin, _LimitsBase):
         with mock.patch.object(RegistryAdmission, "_place", revoke_after_placement):
             error = self.refused(self.call)
         self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
-        self.assertEqual(
-            dict(error.trailing_metadata() or ())[ERROR_KIND_METADATA],
-            "slurm_option_not_permitted",
-        )
+        self.assertIn("[slurm_option_not_permitted]", error.details())
         self.assertEqual(self.sbatch_calls(), [])
 
     def test_a_revoked_partition_entitlement_is_never_a_candidate(self):

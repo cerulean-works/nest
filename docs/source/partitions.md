@@ -89,8 +89,7 @@ names no partition keeps running on the default, as before.
 
 ```python
 @nest.remote(gpu=8, gpu_type="h200", partition="auto", nodes=2, time="02:00:00")
-def train():
-    ...
+def train(): ...
 ```
 
 The SDK sends `auto` only to a Controller whose `GetCapabilities` lists
@@ -112,14 +111,23 @@ For an enabled Project the Controller:
    granted the call's GPU type on (`allow-gpu-type`); whose Slurm limits allow the
    account, QoS, node count and time; that verify the runtime image; whose usable
    nodes (down, drained, maintenance or reserved nodes never count, nor nodes
-   without the GPU type's feature) fit the per-node GPUs, CPUs and memory; and
-   that this Controller's own admission checks accept (the partition's job shape
-   and time limit, environment build, GPU type grant). The GPU type is the call's
+   without the GPU type's feature) fit the per-node GPUs, CPUs and memory the job
+   would actually ask that partition for (its own job shape defaults filled in);
+   and that this Controller's own admission checks accept (the partition's job
+   shape and time limit, environment build, GPU type grant, exclusive node size,
+   per-request admission limits and per-type caps). The GPU type is the call's
    `gpu_type`, else the inventory's `default_gpu_type`; it is never substituted.
+   What cannot be proven excludes a partition: a `scontrol` line missing
+   `MaxTime`, `MaxNodes` or its account or QoS list (`limits_unknown`), a QoS
+   restriction when the call uses the account's default QoS, which Nest cannot
+   see (`qos`), and a finite `MaxTime` for an unbounded time (`time`). Live usage
+   (active jobs, Project quotas, live per-type use) is still counted only once,
+   for the chosen partition, when the call is admitted.
 3. Submits **once**: a native `--partition=p1,p2` list when the inventory verifies
    that the site places such a job in one listed partition
    (`native_multi_partition`) and every candidate shares one contract (GPU
-   enforcement, work directory, job shape and time limit; with an environment,
+   enforcement, work directory, job shape, time limit and the allocation each
+   partition would get; with an environment,
    only when the Platform builds on `ENV_BUILD_PARTITION`), otherwise the single
    preferred candidate (the inventory's `priority`, then name). Slurm stays the
    scheduler: candidates are eligible partitions, never a start-time promise.
