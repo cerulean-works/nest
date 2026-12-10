@@ -633,3 +633,16 @@ def test_an_unreachable_controller_prints_no_progress(monkeypatch, capfd):
     out, err = capfd.readouterr()
     assert out == ""
     assert err.splitlines() == ["nest: Failed after 0s."]
+
+
+def test_the_stage_field_keeps_its_number_beside_accounting():
+    # Field numbers are wire format: `stage` (#289) must never reuse #271's 22.
+    fields = execution_pb2.ExecutionStatus.DESCRIPTOR.fields_by_name
+    assert (fields["accounting"].number, fields["stage"].number) == (22, 23)
+    # An older SDK's ExecutionStatus (without field 23) still reads every other
+    # field of a new answer, and keeps the stage as an unknown field.
+    new = execution_pb2.ExecutionStatus(
+        execution_id=EXECUTION_ID, state="PREPARING", stage="staging"
+    )
+    old = execution_pb2.ExecutionStatus.FromString(new.SerializeToString())
+    assert (old.execution_id, old.state, old.stage) == (EXECUTION_ID, "PREPARING", "staging")

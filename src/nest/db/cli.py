@@ -120,6 +120,7 @@ from ..config import ConfigError, load_database_config
 from ..errors import DatabaseUnavailableError
 from . import service_cli
 from ._transaction import audit_context, transaction
+from .accounting import AccountingQueue
 from .accounts import ProjectAccountLink, SlurmAccount, SlurmAccountStore
 from .approvals import ProviderApprovalStore, parse_project_ids
 from .bootstrap import audit_events, bootstrap_state
@@ -507,6 +508,10 @@ def _execution_parser(commands) -> None:
     reconcile.add_argument(
         "--reason", required=True, help="the evidence checked, such as an sacct query"
     )
+    accounting = actions.add_parser(
+        "accounting", help="show an execution's stored Slurm accounting, with raw sacct records"
+    )
+    accounting.add_argument("execution_id", metavar="EXECUTION_ID")
 
 
 def _print_attempt(attempt: Attempt) -> None:
@@ -533,6 +538,8 @@ def _execution(database: Database, args: argparse.Namespace) -> int:
         for attempt in registry.live_attempts(platform_id):
             _print_attempt(attempt)
         return 0
+    if args.action == "accounting":
+        return _print_accounting(database, args.execution_id)
     if args.slurm_job_id is not None and args.slurm_job_id <= 0:
         print("--slurm-job-id must be positive", file=sys.stderr)
         return 2
@@ -555,6 +562,24 @@ def _execution(database: Database, args: argparse.Namespace) -> int:
         print(f"Reconciled, but the audit record was not written: {exc}", file=sys.stderr)
         return 3
     _print_attempt(attempt)
+    return 0
+
+
+def _print_accounting(database: Database, execution_id: str) -> int:
+    """Prints every attempt's stored Slurm accounting of one execution, raw record too."""
+    stored = AccountingQueue(database).for_execution(execution_id)
+    if not stored:
+        print("No Slurm accounting is stored or queued for that execution", file=sys.stderr)
+        return 1
+    for number, record in sorted(stored.items()):
+        print(
+            f"attempt {number} status={record.status} tries={record.tries} "
+            f"enqueued_at={record.enqueued_at.isoformat()} "
+            f"settled_at={record.settled_at.isoformat() if record.settled_at else '-'} "
+            f"last_error={record.last_error or '-'}"
+        )
+        if record.raw_record:
+            print(record.raw_record)
     return 0
 
 

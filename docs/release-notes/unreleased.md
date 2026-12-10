@@ -50,7 +50,7 @@
   outside the image's environment to run the test suite (#264).
 - **`GetExecution` now reports `stage`** for a `PREPARING` execution, as
   `ListExecutions` already does: `preparing`, `environment_build`, `staging` or
-  `submitting`. The field is additive (`ExecutionStatus.stage = 22`). Older SDKs
+  `submitting`. The field is additive (`ExecutionStatus.stage = 23`). Older SDKs
   ignore it, and newer SDKs show "Preparing" when an older Controller leaves it
   empty (#289).
 - A waiting call from this SDK adds `GetExecution` polls until its job runs:
