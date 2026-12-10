@@ -320,13 +320,24 @@ else:
     sys.exit(1)
 """,
     "sacct": """
-job_id = job_flag(sys.argv[1:])
-path = state_file(job_id)
-fmt = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--format=")), "State")
-if path.exists():
+args = sys.argv[1:]
+jobs = [j for j in job_flag(args).split(",") if j]
+fmt = next((a.split("=", 1)[1] for a in args if a.startswith("--format=")), "State")
+allocations_only = "-X" in args
+log("sacct", jobs=jobs, allocations_only=allocations_only)
+epoch = os.environ.get("SLURM_TIME_FORMAT") == "%s"
+for job_id in jobs:
+    path = state_file(job_id)
+    if not path.exists() or (STATE / f"job-{job_id}.no-accounting").exists():
+        continue  # Unknown to accounting (or slurmdbd has not caught up): no line.
     info = meta(job_id)
     state = path.read_text()
     exit_file = STATE / f"job-{job_id}.exit"
+    override = STATE / f"job-{job_id}.accounting.json"
+    extra = json.loads(override.read_text()) if override.exists() else {}
+    submit, start, end = 1_800_000_000, 1_800_000_030, 1_800_000_031
+    def stamp(value):
+        return str(value) if epoch else time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(value))
     fields = {
         "JobID": job_id,
         "State": state,
@@ -334,13 +345,25 @@ if path.exists():
             exit_file.read_text() if exit_file.exists()
             else "0:0" if state == "COMPLETED" else "1:0"
         ),
+        "Submit": stamp(submit),
+        "Start": stamp(start),
+        "End": stamp(end) if state not in ("PENDING", "RUNNING") else "Unknown",
         "Elapsed": "00:00:01",
+        "ElapsedRaw": "1",
         "Account": info.get("account", ""),
         "User": os.environ.get("USER", "nest"),
         "NodeList": "fake-node1",
         "AllocTRES": f"cpu=1,gres/gpu={info.get('gpus', '0')},node=1",
+        "TotalCPU": "00:00.500",
+        "MaxRSS": "",
+        **extra.get("allocation", {}),
     }
-    print("|".join(fields[field] for field in fmt.split(",")))
+    print("|".join(fields.get(field, "") for field in fmt.split(",")))
+    if allocations_only:
+        continue
+    for step, step_fields in extra.get("steps", {"batch": {"MaxRSS": "2048K"}}).items():
+        line = {**fields, "JobID": f"{job_id}.{step}", "AllocTRES": "", **step_fields}
+        print("|".join(line.get(field, "") for field in fmt.split(",")))
 """,
     "scancel": """
 job_id = sys.argv[1]
@@ -964,6 +987,26 @@ class FakeHpc:
     def set_exit_code(self, job_id: int, exit_code: str) -> None:
         """Records the `ExitCode` `sacct` reports for a job, such as `"0:15"`."""
         (self.state / f"job-{job_id}.exit").write_text(exit_code)
+
+    def set_accounting(
+        self, job_id: int, allocation: dict | None = None, steps: dict | None = None
+    ) -> None:
+        """
+        Overrides the fields `sacct` reports for a job's allocation line and, without
+        `-X`, its step lines (by step name, such as `{"batch": {"MaxRSS": "1G"}}`).
+        """
+        record: dict = {"allocation": allocation or {}}
+        if steps is not None:
+            record["steps"] = steps
+        (self.state / f"job-{job_id}.accounting.json").write_text(json.dumps(record))
+
+    def hide_accounting(self, job_id: int, hidden: bool = True) -> None:
+        """Makes `sacct` report no line for a job, as before slurmdbd records it."""
+        path = self.state / f"job-{job_id}.no-accounting"
+        if hidden:
+            path.write_text("")
+        else:
+            path.unlink(missing_ok=True)
 
     def write_log(self, job_id: int, data: bytes) -> Path:
         """Writes a worker job's Slurm output file, as Slurm would; returns its path."""

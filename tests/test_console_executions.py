@@ -28,10 +28,11 @@ from test_google_auth import free_port
 from test_registry_admission import browser
 
 from nest import _logging
+from nest.accounting import AccountingCollector
 from nest.auth import INSECURE_SESSION_COOKIE, GoogleSignIn, start_auth_service
 from nest.auth.executions_api import LOG_VIEW_BYTES
 from nest.backends.slurm import SlurmBackend
-from nest.config import load_controller_config
+from nest.config import AccountingPolicy, load_controller_config
 from nest.db.identity import hash_token
 from nest.proto import execution_pb2
 from nest.rpc_guard import TokenBuckets
@@ -691,6 +692,40 @@ class ExecutionsBrowserTests(_ConsoleExecutionsBase):
         self.shoot("executions-detail")
         self.listing()
         self.shoot("executions-list")
+        self.assertEqual(self.problems, [])
+
+    def test_a_finished_run_shows_its_slurm_accounting(self):
+        execution_id = self.submit_as(self.member)
+        self.detail(execution_id)
+        self.page.get_by_role("heading", name="Slurm accounting").wait_for()
+        self.page.get_by_text("Not collected yet.").wait_for()
+        job_id = self.get(execution_id).slurm_job_id
+        self.hpc.set_accounting(
+            job_id,
+            {
+                "AllocTRES": "cpu=4,gres/gpu=2,gres/gpu:h100=2,mem=16G,node=1",
+                "TotalCPU": "00:02.000",
+                "ElapsedRaw": "1",
+                "User": "hpc-user-canary",
+            },
+            {"batch": {"MaxRSS": "1G"}},
+        )
+        AccountingCollector(self.admission, AccountingPolicy()).collect()
+        self.detail(execution_id)
+        table = self.page.get_by_role("region", name="Slurm accounting")
+        table.wait_for()
+        text = table.inner_text()
+        for expected in (
+            "COMPLETED",
+            "30 s",
+            "4 allocated · 2.0 used on average (50%)",
+            "2 × h100",
+            "16.0 GiB allocated · 1.0 GiB peak (MaxRSS)",
+            "fake-node1",
+        ):
+            self.assertIn(expected, text)
+        self.assertNotIn("hpc-user-canary", self.page.content())
+        self.shoot("executions-accounting")
         self.assertEqual(self.problems, [])
 
     def test_a_run_shows_what_it_ran_and_an_older_run_says_not_recorded(self):

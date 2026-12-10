@@ -269,6 +269,10 @@ DEFAULT_SSH_TIMEOUT = 60.0
 DEFAULT_RESULT_TIMEOUT = 600.0
 DEFAULT_ENVIRONMENT_TIMEOUT = 1800.0
 DEFAULT_POLL_INTERVAL = 5.0
+DEFAULT_ACCOUNTING_INTERVAL = 60.0
+DEFAULT_ACCOUNTING_BATCH = 100
+MAX_ACCOUNTING_BATCH = 1000
+DEFAULT_ACCOUNTING_DEADLINE = 86400.0
 DEFAULT_PENDING_BLOCKED_TIMEOUT = 120.0
 DEFAULT_PARTITION = "h200_256gpu"
 ENVIRONMENT_BUILD_TIME = "00:10:00"
@@ -1777,6 +1781,48 @@ class AdmissionLimits:
 
 
 @dataclass(frozen=True)
+class AccountingPolicy:
+    """
+    How the Controller collects Slurm accounting for final attempts (#263).
+
+    Attributes:
+        interval (`float`): `NEST_ACCOUNTING_INTERVAL`: seconds between collector
+            runs; each run makes at most one `sacct` call.
+        batch (`int`): `NEST_ACCOUNTING_BATCH`: most jobs one `sacct` call reads.
+        deadline (`float`): `NEST_ACCOUNTING_DEADLINE`: seconds after a job became
+            final until a record Slurm accounting still does not report as final is
+            stored as `unavailable`.
+    """
+
+    interval: float = DEFAULT_ACCOUNTING_INTERVAL
+    batch: int = DEFAULT_ACCOUNTING_BATCH
+    deadline: float = DEFAULT_ACCOUNTING_DEADLINE
+
+    def summary(self) -> dict[str, object]:
+        return {"interval": self.interval, "batch": self.batch, "deadline": self.deadline}
+
+
+def _accounting_policy(reader: _Reader) -> AccountingPolicy:
+    """Reads the `NEST_ACCOUNTING_*` settings."""
+    batch = reader.integer("NEST_ACCOUNTING_BATCH", DEFAULT_ACCOUNTING_BATCH, 1)
+    if batch > MAX_ACCOUNTING_BATCH:
+        reader.fail(f"NEST_ACCOUNTING_BATCH must be at most {MAX_ACCOUNTING_BATCH}, got {batch}")
+        batch = DEFAULT_ACCOUNTING_BATCH
+    interval = reader.seconds("NEST_ACCOUNTING_INTERVAL", DEFAULT_ACCOUNTING_INTERVAL)
+    if interval < 1:
+        reader.fail(f"NEST_ACCOUNTING_INTERVAL must be at least 1 second, got {interval:g}")
+        interval = DEFAULT_ACCOUNTING_INTERVAL
+    deadline = reader.seconds("NEST_ACCOUNTING_DEADLINE", DEFAULT_ACCOUNTING_DEADLINE)
+    if deadline < interval:
+        reader.fail(
+            f"NEST_ACCOUNTING_DEADLINE ({deadline:g}) must be at least "
+            f"NEST_ACCOUNTING_INTERVAL ({interval:g})"
+        )
+        deadline = max(DEFAULT_ACCOUNTING_DEADLINE, interval)
+    return AccountingPolicy(interval=interval, batch=batch, deadline=deadline)
+
+
+@dataclass(frozen=True)
 class ControllerConfig:
     """
     Validated Controller configuration.
@@ -1885,6 +1931,7 @@ class ControllerConfig:
     legacy_workers: str = "refuse"
     rpc: RpcPolicy = field(default_factory=RpcPolicy)
     limits: AdmissionLimits = field(default_factory=AdmissionLimits)
+    accounting: AccountingPolicy = field(default_factory=AccountingPolicy)
     execution_authorities: tuple[str, ...] = ("controller_owned",)
     public_pilot: bool = False
     worker_bundle: str | None = None
@@ -1963,6 +2010,7 @@ class ControllerConfig:
             "execution_authorities": list(self.execution_authorities),
             "rpc": self.rpc.summary(),
             "limits": self.limits.summary(),
+            "accounting": self.accounting.summary(),
             "public_pilot": self.public_pilot,
         }
 
@@ -3469,6 +3517,7 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
     legacy_workers = reader.choice("NEST_LEGACY_WORKERS", LEGACY_WORKER_POLICIES, "refuse")
     rpc = _rpc_policy(reader, bind, auth, executor)
     limits = _admission_limits(reader, execution_registry)
+    accounting = _accounting_policy(reader)
     public_pilot = reader.boolean("NEST_PUBLIC_PILOT")
     worker_bundle = reader.get("NEST_WORKER_BUNDLE")
     if worker_bundle is not None and not (
@@ -3517,6 +3566,7 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         legacy_workers=legacy_workers,
         rpc=rpc,
         limits=limits,
+        accounting=accounting,
         execution_authorities=execution_authorities,
         public_pilot=public_pilot,
         worker_bundle=worker_bundle,

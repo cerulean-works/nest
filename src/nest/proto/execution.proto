@@ -316,6 +316,48 @@ message ExecutionStatus {
     string python_version = 19;
     FunctionName function = 20;
     string runtime_digest = 21;
+    // The latest attempt's Slurm accounting record, collected in batches after
+    // it became final (see SlurmAccounting); unset while none is stored yet (not
+    // final, still queued, or an attempt from before the Controller recorded
+    // accounting).
+    SlurmAccounting accounting = 22;
+}
+
+// What Slurm accounting (sacct) recorded for an attempt's job, stored once.
+// A value Slurm did not report is unset or empty, never zero. The Slurm account,
+// the HPC UNIX user and the raw sacct lines are kept for operators only and
+// never sent.
+message SlurmAccounting {
+    // "available" (a final record), or "unavailable" (with reason: "deadline"
+    // when Slurm accounting reported no final record in time, or
+    // "user_session_required" / "other_platform" when this Controller may not
+    // query the attempt). An unavailable record has no other values.
+    string status = 1;
+    string reason = 2;
+    // Slurm's State, such as COMPLETED or "CANCELLED by 1000".
+    string state = 3;
+    bool exit_code_known = 4;
+    int32 exit_code = 5;
+    int32 exit_signal = 6;
+    // RFC 3339 UTC times; empty when Slurm did not record them.
+    string submit_time = 7;
+    string start_time = 8;
+    string end_time = 9;
+    optional int64 queue_wait_seconds = 10;
+    optional int64 elapsed_seconds = 11;
+    // AllocTRES as Slurm wrote it, such as "cpu=4,gres/gpu=1,mem=16G,node=1",
+    // and the values read from it.
+    string alloc_tres = 12;
+    optional int32 alloc_cpus = 13;
+    optional int32 alloc_gpus = 14;
+    string gpu_type = 15;
+    optional int64 alloc_memory_bytes = 16;
+    optional int32 alloc_nodes = 17;
+    string node_list = 18;
+    // TotalCPU of the allocation and the largest MaxRSS of its steps.
+    optional double total_cpu_seconds = 19;
+    optional int64 max_rss_bytes = 20;
+    string recorded_at = 21;
 }
 
 message ExecutionLogRequest {

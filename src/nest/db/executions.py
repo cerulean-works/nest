@@ -58,6 +58,7 @@ from .._logging import get_logger
 from ..backends.slurm import new_execution_id
 from ..config import AdmissionLimits
 from ._transaction import as_uuid, transaction
+from .accounting import enqueue as enqueue_accounting
 from .connection import Database
 from .hpc_access import AuthorityPin, effective_policy
 from .identity import lock_session_family
@@ -2062,6 +2063,9 @@ class ExecutionRegistry:
                     "finished_at = CASE WHEN %s THEN now() END WHERE execution_id = %s",
                     (final, final in ("succeeded", "cancelled"), current["execution_id"]),
                 )
+                # Its Slurm accounting is collected later, in batches (#263); queued
+                # here so no final job is missed across a Controller restart.
+                enqueue_accounting(cursor, row["id"])
             attempt = self._load(cursor, row["id"])
         return attempt
 

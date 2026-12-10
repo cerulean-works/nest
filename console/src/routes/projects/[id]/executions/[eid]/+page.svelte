@@ -17,10 +17,15 @@
 	import Status from '#lib/components/Status.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import {
+		ACCOUNTING_UNAVAILABLE,
 		bytes,
+		cpuUse,
 		elapsed,
 		EVIDENCE,
+		gpuUse,
+		memoryUse,
 		NO_LOG,
+		seconds,
 		shape,
 		STAGES,
 		stateLabel,
@@ -53,6 +58,8 @@
 	let refreshError = $state<string | null>(null);
 	const detail = $derived(fresh ?? (data.detail?.ok ? data.detail.value : null));
 	const run = $derived(detail?.execution ?? null);
+	// The latest attempt's Slurm accounting, once its job ended (see `Accounting`).
+	const accounting = $derived(detail?.attempts.at(-1)?.accounting ?? null);
 
 	let cancelOpen = $state(false);
 	let refreshing = $state(false);
@@ -372,6 +379,65 @@
 				<p class="text-[13px] text-muted-foreground">No attempt recorded yet.</p>
 			{/each}
 		</Section>
+
+		{#if accounting}
+			{@const acct = accounting}
+			<Section
+				title="Slurm accounting"
+				lead="What Slurm accounting recorded for the latest attempt’s job after it ended. Values Slurm didn’t report are shown as not reported."
+				id="accounting-h"
+			>
+				{#if acct.status === 'pending'}
+					<p class="text-[13px] text-muted-foreground" aria-live="polite">
+						Not collected yet. Nest reads it from Slurm shortly after the job ends; Slurm may take a
+						few minutes to record it.
+					</p>
+				{:else if acct.status === 'unavailable'}
+					<p class="text-[13px] text-muted-foreground">
+						Not available. {ACCOUNTING_UNAVAILABLE[acct.reason ?? ''] ?? ''}
+					</p>
+				{:else}
+					<dl class="grid grid-cols-1 gap-x-4 gap-y-2 text-[13px] sm:grid-cols-[10rem_1fr]">
+						<dt class="text-muted-foreground">Slurm state</dt>
+						<dd class="font-mono text-[12.5px] break-all">{acct.state}</dd>
+						<dt class="text-muted-foreground">Exit code</dt>
+						<dd class="tabular-nums">
+							{#if acct.exit_code !== null && acct.exit_code !== undefined}
+								{acct.exit_code}{#if acct.exit_signal}, signal {acct.exit_signal}{/if}
+							{:else}<span class="text-muted-foreground">Not reported</span>{/if}
+						</dd>
+						<dt class="text-muted-foreground">Queue wait</dt>
+						<dd class="tabular-nums">{seconds(acct.queue_wait_seconds)}</dd>
+						<dt class="text-muted-foreground">Run time</dt>
+						<dd class="tabular-nums">{seconds(acct.elapsed_seconds)}</dd>
+						<dt class="text-muted-foreground">CPUs</dt>
+						<dd>{cpuUse(acct)}</dd>
+						<dt class="text-muted-foreground">GPUs</dt>
+						<dd>
+							{gpuUse(acct)}
+							{#if acct.alloc_gpus}<span class="block text-xs text-muted-foreground"
+									>Allocated. Slurm accounting doesn’t report GPU use.</span
+								>{/if}
+						</dd>
+						<dt class="text-muted-foreground">Memory</dt>
+						<dd>{memoryUse(acct)}</dd>
+						<dt class="text-muted-foreground">Nodes</dt>
+						<dd class="min-w-0">
+							{#if acct.node_list}
+								<span class="font-mono text-[12.5px] break-all">{acct.node_list}</span
+								>{#if acct.alloc_nodes}<span class="text-muted-foreground"
+										>{` · ${acct.alloc_nodes} ${acct.alloc_nodes === 1 ? 'node' : 'nodes'}`}</span
+									>{/if}
+							{:else}<span class="text-muted-foreground">Not reported</span>{/if}
+						</dd>
+						<dt class="text-muted-foreground">Started</dt>
+						<dd>{when(acct.start_time)}</dd>
+						<dt class="text-muted-foreground">Ended</dt>
+						<dd>{when(acct.end_time)}</dd>
+					</dl>
+				{/if}
+			</Section>
+		{/if}
 
 		{#if detail.attempts.length}
 			{@const a = detail.attempts[detail.attempts.length - 1]}

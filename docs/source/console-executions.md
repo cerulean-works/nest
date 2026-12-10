@@ -77,6 +77,17 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   recorded**. It also lists the worker protocol and the compute nodes. If the
   Controller can't read the image, the run still goes ahead without a recorded
   digest.
+- **Slurm accounting**: what Slurm accounting (`sacct`) recorded for the latest
+  attempt's job after it ended. That's the Slurm state and exit code, the time
+  in the queue and the run time, and the CPUs, GPUs and memory allocated. Where
+  Slurm reports use, the page shows it beside the allocation: average CPUs busy
+  (`TotalCPU` divided by run time) and peak memory (`MaxRSS`). Slurm doesn't
+  report GPU use. It also lists the nodes. Nest reads it in batches shortly after
+  the job ends, so the section says **Not collected yet** for up to about a
+  minute, plus however long Slurm takes to record the job. If Slurm doesn't
+  record it within a day, it says **Not available**. A value Slurm didn't report
+  shows as **Not reported**. The Slurm account and the HPC user name are never
+  shown. See [Slurm accounting](execution-registry#slurm-accounting).
 - **Result**: the page says whether the function returned a value or raised.
   It never opens the result: a result is a pickled Python object, and unpickling
   one can run code. Neither the Controller nor the browser unpickles it. Read it

@@ -251,6 +251,56 @@ idempotency key may start a new attempt. Only an `unknown` attempt can be
 reconciled, and the operator and evidence are recorded as an
 `execution.reconciled` event in the security audit log.
 
+## Slurm accounting
+
+When an attempt with a Slurm job ID ends (`succeeded`, `failed` or `cancelled`),
+the transaction that records it also queues the job for accounting (migration
+`0031_attempt_accounting`). The queue is in the database, so a Controller restart
+loses nothing. Each Controller runs one collector for the Platform it serves.
+Every `NEST_ACCOUNTING_INTERVAL` seconds (default 60) it makes at most one `sacct`
+call, for at most `NEST_ACCOUNTING_BATCH` due jobs (default 100):
+
+```bash
+SLURM_TIME_FORMAT=%s sacct -n -P --jobs=<id>,<id>,... \
+  --format=JobID,State,ExitCode,Submit,Start,End,ElapsedRaw,Account,User,NodeList,AllocTRES,TotalCPU,MaxRSS
+```
+
+The allocation and step lines come back together, so `MaxRSS` needs no second
+query. However many jobs end at once, Slurm sees at most one accounting query per
+interval from each Controller. The collector uses the same SSH transport and
+login node as status queries.
+
+| `sacct` answered | Then |
+| --- | --- |
+| A final record | Stored as `available` |
+| No record, or one not final yet (slurmdbd lag, or a cancellation Slurm hasn't applied) | Retried with backoff, doubling from the interval up to an hour |
+| The same, `NEST_ACCOUNTING_DEADLINE` after the job ended (default 24 hours) | Stored as `unavailable` (`deadline`) |
+| Nothing: the SSH or `sacct` call failed | Due again at the next run; no try is counted and no deadline applies |
+
+An attempt the Controller may not query with its own credentials (Mode B or
+`user_owned`) is never queried; it is stored as `unavailable` with that reason.
+Nest never fills in a value: a field Slurm left empty stays empty. A stored
+record never changes.
+
+Each record holds the Slurm state and exit code; the submit, start and end times
+with the queue wait and run time; `AllocTRES` with the CPU, GPU (count and type),
+memory and node counts read from it; the node list; `TotalCPU` and the largest
+`MaxRSS` of the job's steps, when Slurm reports them; and the raw `sacct` lines.
+
+`GetExecution` returns the latest attempt's record as `accounting`, and the
+Console shows it on the run's page (see
+[See your Executions in the browser](console-executions#a-run)). Neither ever
+sends the Slurm account, the HPC UNIX user or the raw lines. Operators read them
+with:
+
+```bash
+nest-db execution accounting ATTEMPT_ID
+```
+
+Attempts that ended before the upgrade aren't queued and show no accounting.
+Each run logs the jobs read, stored, deferred and marked unavailable, the call's
+duration, and the queue's size and oldest age (`Slurm accounting backlog`).
+
 ## Job status and cancellation
 
 `GetJobStatus` and `CancelJob` find a job by its Slurm job ID on the served

@@ -22,6 +22,7 @@ from ._logging import (
     register_secret,
     request_context,
 )
+from .accounting import AccountingCollector
 from .admission import (
     REMOTE_APPLICATION_ERROR,
     AdmissionRefusedError,
@@ -3141,6 +3142,8 @@ def main():
         else None
     )
 
+    collector = AccountingCollector(admission, config.accounting) if admission is not None else None
+
     detached = DetachedRunner(DETACHED_PREPARATIONS) if admission is not None else None
     execution_pb2_grpc.add_ExecutionServiceServicer_to_server(
         ExecutionService(
@@ -3176,6 +3179,9 @@ def main():
             # Attempts a stopped Controller left without a Slurm job ID become
             # unknown before any new submission is admitted.
             sweeper.start()
+        if collector is not None:
+            # Slurm accounting of final attempts, at most one sacct call per interval.
+            collector.start()
         server.start()
         record_start(config, database)
         auth = start_auth_service(
@@ -3237,6 +3243,8 @@ def main():
             detached.shutdown(wait=False)
         if sweeper is not None:
             sweeper.stop()
+        if collector is not None:
+            collector.stop()
         if auth is not None:
             auth.stop()
         if email.worker is not None:

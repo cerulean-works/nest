@@ -51,6 +51,7 @@ from typing import TYPE_CHECKING, Any
 from ._logging import get_logger
 from .admission import REMOTE_APPLICATION_ERROR
 from .backends.slurm import FINAL_JOB_STATES, parse_exit_code
+from .db.accounting import AccountingStore, AttemptAccounting
 from .db.executions import FINAL_ATTEMPT_STATUSES, Attempt, Execution, ListedExecution
 from .errors import InfrastructureError
 from .outcome import RAISED, RETURNED, WORKER_PROTOCOL
@@ -67,12 +68,14 @@ __all__ = [
     "STAGES",
     "STATES",
     "DetachedRunner",
+    "accounting_message",
     "attempt_statuses",
     "execution_status",
     "execution_summary",
     "observed_status",
     "preparation_stage",
     "remote_outcome",
+    "stored_accounting",
 ]
 
 STATES = ("PREPARING", "QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED", "UNKNOWN")
@@ -218,6 +221,7 @@ def execution_status(
     attempt: Attempt | None,
     evidence: str,
     exit_code: tuple[int, int] | None = None,
+    accounting: AttemptAccounting | None = None,
 ) -> execution_pb2.ExecutionStatus:
     """
     The client's view of an execution and its latest attempt. See the module table.
@@ -229,6 +233,9 @@ def execution_status(
         exit_code (`tuple[int, int]`, *optional*): The job's `(exit status,
             signal)` as Slurm accounting reported it for the final attempt (see
             [`backends.slurm.parse_exit_code`]); `None` leaves it unknown.
+        accounting ([`db.accounting.AttemptAccounting`], *optional*): The latest
+            attempt's stored accounting record; sent without the Slurm account,
+            the HPC UNIX user or the raw lines.
     """
     if evidence not in EVIDENCE:
         raise ValueError(f"Unknown evidence {evidence!r}")
@@ -278,7 +285,60 @@ def execution_status(
             else None
         ),
         runtime_digest=attempt.runtime_digest or "",
+        accounting=(
+            accounting_message(accounting)
+            if accounting is not None and accounting.attempt_id == attempt.id
+            else None
+        ),
     )
+
+
+def accounting_message(record: AttemptAccounting) -> execution_pb2.SlurmAccounting:
+    """
+    A stored accounting record as `ExecutionStatus.accounting`: what Project members
+    may see ([`db.accounting.AttemptAccounting.public`]), never the Slurm account,
+    the HPC UNIX user or the raw `sacct` lines.
+    """
+    public = record.public()
+    optional = {
+        name: public[name]
+        for name in (
+            "queue_wait_seconds",
+            "elapsed_seconds",
+            "alloc_cpus",
+            "alloc_gpus",
+            "alloc_memory_bytes",
+            "alloc_nodes",
+            "total_cpu_seconds",
+            "max_rss_bytes",
+        )
+        if public[name] is not None
+    }
+    return execution_pb2.SlurmAccounting(
+        status=record.status,
+        reason=record.reason or "",
+        state=record.state or "",
+        exit_code_known=record.exit_code is not None,
+        exit_code=record.exit_status or 0,
+        exit_signal=record.exit_signal or 0,
+        submit_time=public["submit_time"] or "",
+        start_time=public["start_time"] or "",
+        end_time=public["end_time"] or "",
+        alloc_tres=record.alloc_tres or "",
+        gpu_type=record.gpu_type or "",
+        node_list=record.node_list or "",
+        recorded_at=public["recorded_at"] or "",
+        **optional,
+    )
+
+
+def stored_accounting(
+    admission: RegistryAdmission, attempt: Attempt | None
+) -> AttemptAccounting | None:
+    """The attempt's stored accounting record, or `None` (none yet, or no attempt)."""
+    if attempt is None or attempt.slurm_job_id is None:
+        return None
+    return AccountingStore(admission.registry.database).get(attempt.id)
 
 
 def latest_attempt(admission: RegistryAdmission, record: Mapping[str, Any]):
@@ -351,16 +411,24 @@ def observed_status(
     elif attempt is not None and attempt.status == "unknown":
         evidence = admission.operable(attempt) or "recorded"
     assert execution is not None
+    accounting = stored_accounting(admission, attempt)
     return execution_status(
-        execution, attempt, evidence, final_exit_code(admission, attempt) if exit_code else None
+        execution,
+        attempt,
+        evidence,
+        final_exit_code(admission, attempt, accounting) if exit_code else None,
+        accounting,
     )
 
 
 def final_exit_code(
-    admission: RegistryAdmission, attempt: Attempt | None
+    admission: RegistryAdmission,
+    attempt: Attempt | None,
+    accounting: AttemptAccounting | None = None,
 ) -> tuple[int, int] | None:
     """
-    A final attempt's `(exit status, signal)` from Slurm accounting, read now
+    A final attempt's `(exit status, signal)` from Slurm accounting: from its
+    stored record when the collector has one (no `sacct` call), else read now
     through the Controller's own channel; `None` when it is not final, has no job,
     may not be operated here, or accounting does not report a final state with a
     well-formed `ExitCode`. Never fails the status it is part of.
@@ -372,6 +440,12 @@ def final_exit_code(
         or admission.operable(attempt) is not None
     ):
         return None
+    if (
+        accounting is not None
+        and accounting.attempt_id == attempt.id
+        and accounting.status == "available"
+    ):
+        return accounting.exit_code
     try:
         record = admission.backend.accounting(attempt.slurm_job_id)
     except InfrastructureError as exc:

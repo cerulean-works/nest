@@ -120,6 +120,7 @@ from ..config import ConfigError, load_database_config
 from ..errors import DatabaseUnavailableError
 from . import service_cli
 from ._transaction import audit_context, transaction
+from .accounting import AccountingStore
 from .accounts import ProjectAccountLink, SlurmAccount, SlurmAccountStore
 from .approvals import ProviderApprovalStore, parse_project_ids
 from .bootstrap import audit_events, bootstrap_state
@@ -490,6 +491,11 @@ def _execution_parser(commands) -> None:
     actions = execution.add_subparsers(dest="action", required=True)
     listing = actions.add_parser("list", help="list attempts still in flight, oldest first")
     listing.add_argument("--platform", metavar="PLATFORM", help="only this Platform's")
+    accounting = actions.add_parser(
+        "accounting",
+        help="show an attempt's stored Slurm accounting record, with its raw sacct lines",
+    )
+    accounting.add_argument("attempt_id", type=int, metavar="ATTEMPT_ID")
     reconcile = actions.add_parser("reconcile", help="resolve an unknown attempt from evidence")
     reconcile.add_argument("attempt_id", type=int, metavar="ATTEMPT_ID")
     outcome = reconcile.add_mutually_exclusive_group(required=True)
@@ -533,6 +539,8 @@ def _execution(database: Database, args: argparse.Namespace) -> int:
         for attempt in registry.live_attempts(platform_id):
             _print_attempt(attempt)
         return 0
+    if args.action == "accounting":
+        return _print_accounting(database, args.attempt_id)
     if args.slurm_job_id is not None and args.slurm_job_id <= 0:
         print("--slurm-job-id must be positive", file=sys.stderr)
         return 2
@@ -555,6 +563,35 @@ def _execution(database: Database, args: argparse.Namespace) -> int:
         print(f"Reconciled, but the audit record was not written: {exc}", file=sys.stderr)
         return 3
     _print_attempt(attempt)
+    return 0
+
+
+def _print_accounting(database: Database, attempt_id: int) -> int:
+    """Prints an attempt's stored accounting record, or where it is in the queue."""
+    store = AccountingStore(database)
+    record = store.get(attempt_id)
+    if record is None:
+        queued = store.queued(attempt_id)
+        if queued is None:
+            print("No accounting record or queue entry for this attempt", file=sys.stderr)
+            return 1
+        print(
+            f"attempt {attempt_id} queued slurm_job_id={queued.slurm_job_id} "
+            f"enqueued_at={queued.enqueued_at.isoformat()} tries={queued.tries}"
+        )
+        return 0
+    fields = record.public()
+    # Operators only: the Slurm account and HPC UNIX user never reach a browser.
+    fields["slurm_job_id"] = record.slurm_job_id
+    fields["slurm_account"] = record.slurm_account
+    fields["slurm_user"] = record.slurm_user
+    print(f"attempt {attempt_id}")
+    for name, value in fields.items():
+        print(f"  {name}: {'-' if value is None else value}")
+    if record.raw:
+        print("  raw:")
+        for line in record.raw.splitlines():
+            print(f"    {line}")
     return 0
 
 

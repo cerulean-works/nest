@@ -4,7 +4,7 @@ The Console's Executions routes (G01/G02b), served by the auth listener.
 | Method | Route | Does |
 | --- | --- | --- |
 | `GET` | `/api/projects/<id>/executions` | A page of the Project's executions on this Controller's Platform |
-| `GET` | `/api/projects/<id>/executions/<eid>` | One execution: its state, attempts, identity digests and what the caller may do |
+| `GET` | `/api/projects/<id>/executions/<eid>` | One execution: its state, attempts (each with its Slurm accounting, without the account or HPC user), identity digests and what the caller may do |
 | `GET` | `/api/projects/<id>/executions/<eid>/logs` | The end of its worker job log, redacted (`?download=1`: as a text file) |
 | `POST` | `/api/projects/<id>/executions/<eid>/cancel` | Cancels it, as `CancelExecution` does |
 
@@ -73,6 +73,7 @@ from ..authz import (
 )
 from ..backends.slurm import SlurmBackend
 from ..db._transaction import transaction
+from ..db.accounting import AccountingStore, AttemptAccounting
 from ..db.executions import Attempt, Execution, ListingTimeoutError
 from ..detached import (
     STATES,
@@ -358,9 +359,14 @@ class ExecutionConsole:
                 "updated_at": status.updated_at or None,
             }
         )
+        store = AccountingStore(admission.registry.database)
+        recorded = store.for_attempts(a.id for a in attempts)
+        queued = store.queued_among(a.id for a in attempts if a.id not in recorded)
         return {
             "execution": row,
-            "attempts": [_attempt(execution, a) for a in attempts],
+            "attempts": [
+                _attempt(execution, a, _accounting(a, recorded, queued)) for a in attempts
+            ],
             "permissions": {"read_output": read_output, "cancel": cancel},
             "output": {
                 "log": "available" if execution.kind == "execution" else "batch",
@@ -558,7 +564,25 @@ def _row(
     }
 
 
-def _attempt(execution: Execution, attempt: Attempt) -> dict[str, object]:
+def _accounting(
+    attempt: Attempt, recorded: dict[int, AttemptAccounting], queued: set[int]
+) -> dict[str, object] | None:
+    """
+    The attempt's Slurm accounting as members may see it (never the Slurm account,
+    the HPC UNIX user or the raw lines): its stored record, `pending` while it is
+    queued, or `None` (no Slurm job, not final, or from before it was collected).
+    """
+    record = recorded.get(attempt.id)
+    if record is not None:
+        return record.public()
+    if attempt.id in queued:
+        return {"status": "pending"}
+    return None
+
+
+def _attempt(
+    execution: Execution, attempt: Attempt, accounting: dict[str, object] | None = None
+) -> dict[str, object]:
     status = execution_status(execution, attempt, "recorded")
     return {
         "attempt": attempt.attempt_number,
@@ -582,6 +606,7 @@ def _attempt(execution: Execution, attempt: Attempt) -> dict[str, object]:
         "function": _function(attempt),
         "python_version": attempt.call.python_version,
         "resources": _resources(execution, attempt),
+        "accounting": accounting,
     }
 
 

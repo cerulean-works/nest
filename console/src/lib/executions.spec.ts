@@ -1,5 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { bytes, elapsed, listQuery, shape, since, span, stateLabel, toneOf } from './executions.ts';
+import {
+	bytes,
+	cpuUse,
+	elapsed,
+	gpuUse,
+	listQuery,
+	memoryUse,
+	seconds,
+	shape,
+	since,
+	span,
+	stateLabel,
+	toneOf
+} from './executions.ts';
 
 describe('executions', () => {
 	it('says states plainly and never guesses an unknown one', () => {
@@ -46,5 +59,32 @@ describe('executions', () => {
 		const now = new Date('2026-12-09T12:00:00Z').getTime();
 		expect(since('0', now)).toBeUndefined();
 		expect(since('24', now)).toBe('2026-12-08T12:00:00.000Z');
+	});
+
+	it('says Slurm accounting as reported, never guessing a missing value', () => {
+		expect(bytes(16 * 1024 ** 3)).toBe('16.0 GiB');
+		expect(seconds(null)).toBe('—');
+		expect(seconds(90)).toBe('1 min 30 s');
+		const full = {
+			status: 'available' as const,
+			alloc_cpus: 4,
+			total_cpu_seconds: 250,
+			elapsed_seconds: 100,
+			alloc_gpus: 2,
+			gpu_type: 'h100',
+			alloc_memory_bytes: 16 * 1024 ** 3,
+			max_rss_bytes: 1024 ** 3
+		};
+		expect(cpuUse(full)).toBe('4 allocated · 2.5 used on average (63%)');
+		expect(gpuUse(full)).toBe('2 × h100');
+		expect(memoryUse(full)).toBe('16.0 GiB allocated · 1.0 GiB peak (MaxRSS)');
+		const bare = { status: 'available' as const };
+		expect(cpuUse(bare)).toBe('Allocation not reported');
+		expect(gpuUse(bare)).toBe('Not reported');
+		expect(gpuUse({ ...bare, alloc_gpus: 0 })).toBe('None');
+		expect(memoryUse(bare)).toBe('Allocation not reported');
+		expect(cpuUse({ ...bare, alloc_cpus: 2, total_cpu_seconds: 5, elapsed_seconds: 0 })).toBe(
+			'2 allocated'
+		);
 	});
 });

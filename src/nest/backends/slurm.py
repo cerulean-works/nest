@@ -4,7 +4,7 @@ import shlex
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import ClassVar
@@ -315,6 +315,207 @@ class SlurmAccounting:
 
 FINAL_JOB_STATES = frozenset({*_FAILED_STATES, "COMPLETED", "TIMEOUT"})
 """Slurm states after which a job's `ExitCode` no longer changes."""
+
+
+ACCOUNTING_BATCH_FIELDS = (
+    "JobID",
+    "State",
+    "ExitCode",
+    "Submit",
+    "Start",
+    "End",
+    "ElapsedRaw",
+    "Account",
+    "User",
+    "NodeList",
+    "AllocTRES",
+    "TotalCPU",
+    "MaxRSS",
+)
+"""The `sacct` fields [`backends.slurm.SlurmBackend.accounting_batch`] reads, in order."""
+
+MAX_ACCOUNTING_RAW = 16000
+"""Most characters of a job's `sacct` lines kept as its raw record."""
+
+_UNSET = ("", "None", "(null)", "n/a", "Unknown", "INVALID")
+_SIZE = re.compile(r"([0-9]+(?:\.[0-9]+)?)([KMGTP]?)")
+_SIZE_UNITS = {"": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40, "P": 1 << 50}
+_CPU_TIME = re.compile(r"(?:(?:([0-9]+)-)?([0-9]+):)?([0-9]+):([0-9]+)(?:\.([0-9]+))?")
+_TYPED_GPU = re.compile(r"gres/gpu:([A-Za-z0-9_.-]+)=([0-9]+)")
+
+
+@dataclass(frozen=True)
+class JobAccounting:
+    """
+    One job's record from a batched `sacct` query: its allocation line, with
+    `MaxRSS` taken from its steps. Values Slurm left empty are `None`, never zero.
+
+    Attributes:
+        job_id (`int`): Slurm job ID.
+        state (`str`): Slurm state of the allocation, such as `COMPLETED` or
+            `CANCELLED by 1000`.
+        exit_code (`tuple[int, int]`, *optional*): `(exit status, signal)`.
+        submit_time, start_time, end_time (`int`, *optional*): Unix times.
+        elapsed_seconds (`int`, *optional*): `ElapsedRaw`.
+        account (`str`, *optional*): Slurm account charged (operator-only).
+        user (`str`, *optional*): HPC UNIX user that ran it (operator-only).
+        node_list (`str`, *optional*): Allocated nodes, as Slurm writes them.
+        alloc_tres (`str`, *optional*): Allocated trackable resources.
+        total_cpu_seconds (`float`, *optional*): `TotalCPU` of the allocation.
+        max_rss_bytes (`int`, *optional*): Largest `MaxRSS` of its steps.
+        raw (`str`): Every `sacct` line of the job, as returned.
+    """
+
+    job_id: int
+    state: str
+    exit_code: tuple[int, int] | None = None
+    submit_time: int | None = None
+    start_time: int | None = None
+    end_time: int | None = None
+    elapsed_seconds: int | None = None
+    account: str | None = None
+    user: str | None = None
+    node_list: str | None = None
+    alloc_tres: str | None = None
+    total_cpu_seconds: float | None = None
+    max_rss_bytes: int | None = None
+    raw: str = ""
+
+    @property
+    def final(self) -> bool:
+        """Whether Slurm reports a final state, after which the record no longer changes."""
+        return (self.state.split() or [""])[0] in FINAL_JOB_STATES
+
+    @property
+    def queue_wait_seconds(self) -> int | None:
+        """From submission to start, when Slurm recorded both."""
+        if self.submit_time is None or self.start_time is None:
+            return None
+        wait = self.start_time - self.submit_time
+        return wait if wait >= 0 else None
+
+    def tres(self) -> dict[str, str]:
+        """`alloc_tres` as `{name: value}`, such as `{"cpu": "4", "gres/gpu": "1"}`."""
+        out: dict[str, str] = {}
+        for item in (self.alloc_tres or "").split(","):
+            name, sep, value = item.partition("=")
+            if sep and name.strip():
+                out[name.strip()] = value.strip()
+        return out
+
+    @property
+    def alloc_cpus(self) -> int | None:
+        value = self.tres().get("cpu")
+        return int(value) if value is not None and value.isdigit() else None
+
+    @property
+    def alloc_nodes(self) -> int | None:
+        value = self.tres().get("node")
+        return int(value) if value is not None and value.isdigit() else None
+
+    @property
+    def alloc_gpus(self) -> int | None:
+        value = self.tres().get("gres/gpu")
+        return int(value) if value is not None and value.isdigit() else None
+
+    @property
+    def gpu_type(self) -> str | None:
+        """The one GPU type Slurm allocated, or `None` (untyped, or several)."""
+        types = {match.group(1) for match in _TYPED_GPU.finditer(self.alloc_tres or "")}
+        return types.pop() if len(types) == 1 else None
+
+    @property
+    def alloc_memory_bytes(self) -> int | None:
+        value = self.tres().get("mem")
+        return parse_size(value) if value is not None else None
+
+
+def _accounting_field(value: str | None) -> str | None:
+    value = (value or "").strip()
+    return None if value in _UNSET else value
+
+
+def _unix_time(value: str | None) -> int | None:
+    """A time `sacct` printed with `SLURM_TIME_FORMAT=%s`; `None` when unset or not that."""
+    value = _accounting_field(value)
+    return int(value) if value is not None and value.isdigit() and int(value) > 0 else None
+
+
+def parse_size(value: str | None) -> int | None:
+    """
+    Parses a Slurm size, such as `MaxRSS`'s `"1024K"` or `AllocTRES`'s `mem=16G`,
+    into bytes (powers of 1024). A bare number is bytes only when it is `0`; any
+    other value without a unit, or anything malformed, is `None`, never a guess.
+    """
+    value = _accounting_field(value)
+    match = _SIZE.fullmatch(value) if value is not None else None
+    if match is None:
+        return None
+    number, unit = float(match.group(1)), match.group(2)
+    if not unit and number != 0:
+        return None
+    return int(number * _SIZE_UNITS[unit])
+
+
+def parse_cpu_time(value: str | None) -> float | None:
+    """Parses `TotalCPU` (`[DD-[HH:]]MM:SS[.mmm]`) into seconds; `None` when malformed."""
+    value = _accounting_field(value)
+    match = _CPU_TIME.fullmatch(value) if value is not None else None
+    if match is None:
+        return None
+    days, hours, minutes, seconds, fraction = match.groups()
+    total = int(days or 0) * 86400 + int(hours or 0) * 3600 + int(minutes) * 60 + int(seconds)
+    return total + (float(f"0.{fraction}") if fraction else 0.0)
+
+
+def parse_accounting(output: str, job_ids: Collection[int]) -> dict[int, JobAccounting]:
+    """
+    Parses `sacct -n -P --format=<ACCOUNTING_BATCH_FIELDS>` output for `job_ids`.
+
+    A job is in the result only when its allocation line (`JobID` exactly the job
+    ID) is; its step lines (`<id>.batch`, `<id>.0`, ...) contribute `MaxRSS` and the
+    raw record. Lines of jobs not asked for are ignored.
+    """
+    wanted = {str(int(job_id)) for job_id in job_ids}
+    width = len(ACCOUNTING_BATCH_FIELDS)
+    allocations: dict[str, list[str]] = {}
+    rss: dict[str, list[int]] = {}
+    raw: dict[str, list[str]] = {}
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        fields = [*line.split("|"), *[""] * width][:width]
+        job = fields[0].strip()
+        base = job.split(".", 1)[0]
+        if base not in wanted:
+            continue
+        raw.setdefault(base, []).append(line)
+        if job == base:
+            allocations[base] = fields
+        size = parse_size(fields[12])
+        if size is not None:
+            rss.setdefault(base, []).append(size)
+    records: dict[int, JobAccounting] = {}
+    for base, fields in allocations.items():
+        text = "\n".join(raw[base])[:MAX_ACCOUNTING_RAW]
+        records[int(base)] = JobAccounting(
+            job_id=int(base),
+            state=fields[1].strip() or "UNKNOWN",
+            exit_code=parse_exit_code(fields[2]),
+            submit_time=_unix_time(fields[3]),
+            start_time=_unix_time(fields[4]),
+            end_time=_unix_time(fields[5]),
+            elapsed_seconds=(int(fields[6].strip()) if fields[6].strip().isdigit() else None),
+            account=_accounting_field(fields[7]),
+            user=_accounting_field(fields[8]),
+            node_list=_accounting_field(fields[9]),
+            alloc_tres=_accounting_field(fields[10]),
+            total_cpu_seconds=parse_cpu_time(fields[11]),
+            max_rss_bytes=max(rss[base]) if base in rss else None,
+            raw=text,
+        )
+    return records
+
 
 # Runtime image digests by (login node host, port, image path): the image's stat
 # key and its digest (see `SlurmBackend.runtime_digest`).
@@ -1706,6 +1907,44 @@ class SlurmBackend:
             node_list=_field(fields[6]),
             alloc_tres=_field(fields[7]),
         )
+
+    MAX_ACCOUNTING_BATCH: ClassVar[int] = 1000
+    """Most job IDs one [`backends.slurm.SlurmBackend.accounting_batch`] call takes."""
+
+    @operation(logger, "Slurm accounting batch")
+    def accounting_batch(self, job_ids: Collection[int]) -> dict[int, JobAccounting]:
+        """
+        Reads several jobs' records from Slurm accounting with one `sacct` call.
+        Read-only.
+
+        The allocation and step lines come back together (no `-X`), so `MaxRSS`
+        needs no second query. Times are asked for as Unix times
+        (`SLURM_TIME_FORMAT=%s`), so they never depend on the login node's time
+        zone. A job accounting does not report is absent from the result; it is
+        never reported as zero usage.
+
+        Args:
+            job_ids (`Collection[int]`): 1 to `MAX_ACCOUNTING_BATCH` Slurm job IDs.
+
+        Returns:
+            `dict[int, JobAccounting]`: The records found, by job ID.
+
+        Raises:
+            `ValueError`: If `job_ids` is empty, too long, or not positive.
+            [`errors.SessionUnavailableError`]: If the transport cannot read now.
+            [`errors.InfrastructureError`]: If the remote query fails.
+        """
+        ids = sorted({int(job_id) for job_id in job_ids})
+        if not ids or len(ids) > self.MAX_ACCOUNTING_BATCH or ids[0] <= 0:
+            raise ValueError(
+                f"accounting_batch takes 1 to {self.MAX_ACCOUNTING_BATCH} positive job IDs"
+            )
+        self._require_session(Operation.ACCOUNTING)
+        output = self._run_remote(
+            f"SLURM_TIME_FORMAT=%s sacct -n -P --jobs={','.join(map(str, ids))} "
+            f"--format={','.join(ACCOUNTING_BATCH_FIELDS)}"
+        )
+        return parse_accounting(output, ids)
 
     def execution_dir(self, execution_id: str) -> str:
         """

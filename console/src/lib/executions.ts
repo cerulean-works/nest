@@ -68,6 +68,34 @@ export interface ExecutionList {
 	next_page_token: string | null;
 }
 
+/**
+ * What Slurm accounting (sacct) recorded for an attempt's job, collected after it ended. A value
+ * Slurm didn't report is `null`, never zero. The server never sends the Slurm account or the HPC
+ * user.
+ */
+export interface Accounting {
+	status: 'available' | 'unavailable' | 'pending';
+	reason?: string | null;
+	state?: string | null;
+	exit_code?: number | null;
+	exit_signal?: number | null;
+	submit_time?: string | null;
+	start_time?: string | null;
+	end_time?: string | null;
+	queue_wait_seconds?: number | null;
+	elapsed_seconds?: number | null;
+	alloc_tres?: string | null;
+	alloc_cpus?: number | null;
+	alloc_gpus?: number | null;
+	gpu_type?: string | null;
+	alloc_memory_bytes?: number | null;
+	alloc_nodes?: number | null;
+	node_list?: string | null;
+	total_cpu_seconds?: number | null;
+	max_rss_bytes?: number | null;
+	recorded_at?: string | null;
+}
+
 export interface Attempt {
 	attempt: number;
 	state: State;
@@ -90,6 +118,7 @@ export interface Attempt {
 	function: FunctionName | null;
 	python_version: string | null;
 	resources: Resources;
+	accounting: Accounting | null;
 }
 
 export interface ExecutionDetail {
@@ -205,11 +234,66 @@ export function shape(r: Resources): string {
 	return parts.join(' · ') || '—';
 }
 
-/** A byte count, as "812 B", "64.0 KiB" or "1.5 MiB". */
+/** A byte count, as "812 B", "64.0 KiB", "1.5 MiB" or "16.0 GiB". */
 export function bytes(n: number): string {
 	if (n < 1024) return `${n} B`;
-	if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
-	return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+	if (n < 1024 ** 2) return `${(n / 1024).toFixed(1)} KiB`;
+	if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(1)} MiB`;
+	if (n < 1024 ** 4) return `${(n / 1024 ** 3).toFixed(1)} GiB`;
+	return `${(n / 1024 ** 4).toFixed(1)} TiB`;
+}
+
+/** Why a job's accounting is unavailable (`Accounting.reason`). */
+export const ACCOUNTING_UNAVAILABLE: Record<string, string> = {
+	deadline: 'Slurm accounting didn’t report a final record for this job in time.',
+	user_session_required:
+		'It ran under the submitter’s own HPC session, so this Nest doesn’t read its accounting.',
+	other_platform: 'It ran on another Platform, so this Nest doesn’t read its accounting.',
+	attempt_missing: 'Nest no longer has this attempt’s record.'
+};
+
+/** A number of seconds as a span (see `span`), or "—" when Slurm didn't report it. */
+export function seconds(n: number | null | undefined): string {
+	return n === null || n === undefined ? '—' : span(n * 1000);
+}
+
+/**
+ * CPUs allocated, and how busy they were on average (TotalCPU over run time), such as
+ * "4 allocated · 2.5 used on average (62%)". Only what Slurm reported.
+ */
+export function cpuUse(a: Accounting): string {
+	const allocated = a.alloc_cpus ?? null;
+	const parts: string[] = [
+		allocated !== null ? `${allocated} allocated` : 'Allocation not reported'
+	];
+	if (
+		a.total_cpu_seconds !== null &&
+		a.total_cpu_seconds !== undefined &&
+		a.elapsed_seconds &&
+		a.elapsed_seconds > 0
+	) {
+		const used = a.total_cpu_seconds / a.elapsed_seconds;
+		const share = allocated ? ` (${Math.round((100 * used) / allocated)}%)` : '';
+		parts.push(`${used.toFixed(1)} used on average${share}`);
+	}
+	return parts.join(' · ');
+}
+
+/** GPUs allocated, such as "2 × h100". Slurm accounting doesn't report GPU use. */
+export function gpuUse(a: Accounting): string {
+	if (a.alloc_gpus === null || a.alloc_gpus === undefined) return 'Not reported';
+	if (a.alloc_gpus === 0) return 'None';
+	return a.gpu_type ? `${a.alloc_gpus} × ${a.gpu_type}` : `${a.alloc_gpus} GPU`;
+}
+
+/** Memory allocated, and the largest resident set a step reached (MaxRSS). */
+export function memoryUse(a: Accounting): string {
+	const allocated =
+		a.alloc_memory_bytes !== null && a.alloc_memory_bytes !== undefined
+			? `${bytes(a.alloc_memory_bytes)} allocated`
+			: 'Allocation not reported';
+	if (a.max_rss_bytes === null || a.max_rss_bytes === undefined) return allocated;
+	return `${allocated} · ${bytes(a.max_rss_bytes)} peak (MaxRSS)`;
 }
 
 /** Why there is no log text to show. */
