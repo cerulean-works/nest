@@ -11,7 +11,9 @@ def main():
 
     Uses the SDK's Controller address and TLS settings, and sends the Nest session
     and `NEST_PROJECT_ID` when the Controller requires them. Reads the remote work
-    directory from `NEST_SLURM_WORKDIR` and requests cancellation in a `finally`
+    directory from `NEST_SLURM_WORKDIR`, charges the Slurm account named by
+    `NEST_SLURM_ACCOUNT` when it is set (it must be linked to the Project) and
+    the Project's default account otherwise, and requests cancellation in a `finally`
     block after querying the submitted job.
     """
     config = load_client_config()
@@ -25,7 +27,7 @@ def main():
                 workdir=os.environ["NEST_SLURM_WORKDIR"],
                 script="cancel-test.sbatch",
                 gpu=1,
-                account="ACD115198",
+                account=os.environ.get("NEST_SLURM_ACCOUNT", ""),
                 time="00:02:00",
             ),
             timeout=30,
