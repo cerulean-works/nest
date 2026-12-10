@@ -97,8 +97,9 @@ Check what is still missing:
   `NEST_PROJECT_ID` is your own override and is printed without checking it.
 
 Run the CLI with the same connection settings as your program (for the hosted
-Early Access pilot, none from `v0.1.0a5`, or `export NEST_PROFILE=hosted` with the
-pinned commit; see the [Quickstart](quickstart)):
+Early Access pilot, none from `v0.1.0a5`, or `export NEST_PROFILE=hosted` with SDKs
+before `v0.1.0a5`, such as the Early Access commit `5aeb74a` (no `.submit()`); see the
+[Quickstart](quickstart)):
 Project eligibility is decided by the Controller you name.
 
 ## Find and choose your Projects

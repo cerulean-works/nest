@@ -13,8 +13,9 @@ the design, see [Public gRPC transport](public-grpc-transport).
 >   H09 for the trusted Early Access cohort in
 >   [#90](https://github.com/cerulean-works/nest/issues/90#issuecomment-7548063534), accepting that the staging evidence below is incomplete, and
 >   #221 sets `nest.config.HOSTED_PROFILE_DEFAULT = True` for `v0.1.0a5`. Earlier
->   SDKs, including the pinned Early Access commit, use the public endpoint only
->   with `NEST_PROFILE=hosted`. The SDK switch deploys nothing: the `v0.1.0a5`
+>   SDKs, including the Early Access commit `5aeb74a` (no `.submit()`) that the
+>   pilot installed before `v0.1.0a5`, use the public endpoint only with
+>   `NEST_PROFILE=hosted`. The SDK switch deploys nothing: the `v0.1.0a5`
 >   operator gates still apply before the tag and before any Release Deploy.
 > - **Trusted Early Access pilot only.** The Release deployment's gateway already
 >   answers on `grpc.nest.cerulean.works:443` for an approved, trusted cohort (see
@@ -46,7 +47,7 @@ the design, see [Public gRPC transport](public-grpc-transport).
 | --- | --- |
 | C1. Hosted opt-in without Tailscale from an external client, with verified TLS and no plaintext or insecure fallback | On the production name with `NEST_PROFILE=hosted`: verified TLS against public roots and a signed-in remote result, from a historical operator report, not independently observed. A check from an independent client proven to be off the Tailnet, and the approved-partner [clean-client check](early-access#clean-client-check-for-an-approved-partner): **PENDING** |
 | D2. Approved cohort, HPC workload policy and public ingress | Operator approval: **PENDING** |
-| D3. `HOSTED_PROFILE_DEFAULT=True` (default activation) and access beyond the approved cohort | Default activation for the trusted cohort: **APPROVED** by the maintainer in [#90](https://github.com/cerulean-works/nest/issues/90#issuecomment-7548063534) with the staging evidence accepted as incomplete; the switch is #221, for `v0.1.0a5`; it reaches users with an SDK that contains it (`@main` builds once it merges, the `v0.1.0a5` release once published), not the pinned Early Access commit. Access beyond the approved cohort, and broad or untrusted use: **BLOCKED** until every step below has passed on the live deployment and the approval above is given |
+| D3. `HOSTED_PROFILE_DEFAULT=True` (default activation) and access beyond the approved cohort | Default activation for the trusted cohort: **APPROVED** by the maintainer in [#90](https://github.com/cerulean-works/nest/issues/90#issuecomment-7548063534) with the staging evidence accepted as incomplete; the switch is #221, for `v0.1.0a5`; it reaches users with an SDK that contains it (`@main` builds once it merges, the `v0.1.0a5` release once published), not the Early Access commit `5aeb74a` the pilot installed before `v0.1.0a5`. Access beyond the approved cohort, and broad or untrusted use: **BLOCKED** until every step below has passed on the live deployment and the approval above is given |
 
 Not yet validated on a live deployment: the deployment preflight (R1), the edge
 route and certificate renewal (R2, R3), the check from a cloud network (R4), the
