@@ -18,8 +18,9 @@
 -- that attempt finished, not an estimate. updated_at is left as it is, and no row
 -- is inserted or deleted.
 --
--- The 0014 lifecycle trigger is deferred to commit; it is checked as each row is
--- updated instead, so the new check can be added in the same transaction.
+-- The 0014 lifecycle trigger is deferred until the transaction ends; here it
+-- runs as each row is updated instead, so the new check can be added in the same
+-- transaction.
 
 ALTER TABLE executions DROP CONSTRAINT executions_check;
 
