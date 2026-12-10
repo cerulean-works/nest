@@ -159,7 +159,7 @@ nest: Finished in 41s
 ```
 
 A call that first builds a Python environment also shows
-`Building Python environment…` and `Environment built in …`. In a terminal the
+`Building Python environment…` and `Environment built (about …)`. In a terminal the
 current phase is one updating line with a spinner and the elapsed time; in CI or
 a pipe each phase is a plain line. If the call fails, the last line names the phase
 it failed in and links to its page in the Console. `NEST_PROGRESS=off` turns this

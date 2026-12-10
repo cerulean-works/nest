@@ -8,7 +8,7 @@ reports each phase the Controller records, so a slow first run is visibly alive:
 ```text
 nest: Submitted to Nest (execution 7d0c…)
 nest: Building Python environment… (first run for this lockfile; this can take a few minutes)
-nest: Environment built in 3m 02s
+nest: Environment built (about 3m 02s)
 nest: Queued on Slurm (job 12345)
 nest: Running (job 12345)
 nest: Finished in 4m 31s
@@ -34,6 +34,7 @@ Progress never writes to stdout.
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import threading
 import time
@@ -76,6 +77,13 @@ FRAME = 0.1
 """Seconds between spinner frames on a terminal."""
 
 _RETRIED = frozenset({grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED})
+
+_TERMINAL = threading.RLock()
+"""Held for every write: concurrent calls share stderr."""
+
+_owner: list[Progress | None] = [None]
+"""The one call whose spinner line is on the terminal; other calls print their
+phase lines above it."""
 
 _SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 _ASCII_SPINNER = "|/-\\"
@@ -136,12 +144,24 @@ def _is_terminal(stream: TextIO, environ: Mapping[str, str]) -> bool:
         return False
 
 
-def _spinner(stream: TextIO) -> str:
+def _encodes(stream: TextIO, text: str) -> bool:
+    encoding = getattr(stream, "encoding", None)
+    if encoding is None:
+        # An in-memory text stream, such as io.StringIO, takes any text.
+        return True
     try:
-        _SPINNER.encode(getattr(stream, "encoding", None) or "ascii")
+        text.encode(encoding)
     except LookupError, UnicodeEncodeError:
-        return _ASCII_SPINNER
-    return _SPINNER
+        return False
+    return True
+
+
+def _spinner(stream: TextIO) -> str:
+    return _SPINNER if _encodes(stream, _SPINNER) else _ASCII_SPINNER
+
+
+def _columns() -> int:
+    return shutil.get_terminal_size((80, 24)).columns
 
 
 class Progress:
@@ -149,7 +169,10 @@ class Progress:
     Reports the phases of one blocking remote call on `stream` (stderr).
 
     Thread-safe: a poller thread feeds it `GetExecution` answers and, on a
-    terminal, a spinner thread redraws the current line. Every method is a no-op
+    terminal, a spinner thread redraws the current line, cut to the terminal's
+    width. Calls that wait at once share the terminal: the first one draws the
+    spinner line, and the others print their phase lines above it. A stream that
+    cannot encode `…` gets `...` and an ASCII spinner. Every method is a no-op
     when the mode is `off`, and writing never raises: a closed or broken stream
     silences progress.
 
@@ -177,7 +200,8 @@ class Progress:
             and _is_terminal(self.stream, os.environ if environ is None else environ)
         )
         self._clock = clock
-        self._lock = threading.RLock()
+        self._lock = _TERMINAL
+        self._unicode = _encodes(self.stream, "…")
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._frames = _spinner(self.stream) if self.tty else ""
@@ -208,7 +232,12 @@ class Progress:
             self._started = self._clock()
             self._reset()
         if self.tty:
-            self._spawn(self._spin, "nest-progress-spinner")
+            with self._lock:
+                spins = _owner[0] is None
+                if spins:
+                    _owner[0] = self
+            if spins:
+                self._spawn(self._spin, "nest-progress-spinner")
 
     def accepted(
         self,
@@ -314,7 +343,7 @@ class Progress:
             return
         self._halt()
         with self._lock:
-            self._clear()
+            self._release()
             self._flush()
 
     # Internals.
@@ -328,6 +357,7 @@ class Progress:
             self._stop.set()
             self._emit(line(duration(self._clock() - self._started)), redraw=False)
             self._started = None
+            self._release()
         self._halt()
 
     def _enter(self, phase: str, text: str) -> None:
@@ -336,7 +366,8 @@ class Progress:
     def _environment_line(self) -> str:
         if self._built_since is None:
             return "Environment ready"
-        return f"Environment built in {duration(self._clock() - self._built_since)}"
+        # Measured from the first poll that saw the build, so it is approximate.
+        return f"Environment built (about {duration(self._clock() - self._built_since)})"
 
     def _spawn(self, target: Callable[[], None], name: str) -> None:
         thread = threading.Thread(target=target, name=name, daemon=True)
@@ -407,12 +438,15 @@ class Progress:
                 self._draw()
 
     def _draw(self) -> None:
-        if self._started is None:
+        if self._started is None or _owner[0] is not self:
             return
         frame = self._frames[self._frame % len(self._frames)]
         self._frame += 1
         elapsed = duration(self._clock() - self._started)
-        self._write(f"{_CLEAR}{frame} {self._text}  {elapsed}")
+        # One line only: a wrapped line could not be cleared with a carriage return.
+        room = max(0, _columns() - len(elapsed) - 5)
+        text = self._text if len(self._text) <= room else self._text[: max(0, room - 3)] + "..."
+        self._write(f"{_CLEAR}{frame} {text}  {elapsed}")
         self._drawn = True
         self._flush()
 
@@ -421,10 +455,25 @@ class Progress:
             self._write(_CLEAR)
             self._drawn = False
 
+    def _release(self) -> None:
+        """Clears this call's spinner line and gives up the terminal."""
+        self._clear()
+        if _owner[0] is self:
+            _owner[0] = None
+
     def _emit(self, text: str, *, redraw: bool = True) -> None:
+        owner = _owner[0]
+        # Another call's spinner on the same terminal: print above it, then redraw it.
+        other = owner if owner is not None and owner is not self else None
+        if other is not None and other.stream is self.stream:
+            other._clear()
+        else:
+            other = None
         self._clear()
         self._write(f"nest: {text}\n")
-        if self.tty and redraw:
+        if other is not None:
+            other._draw()
+        elif owner is self and redraw:
             self._draw()
         else:
             self._flush()
@@ -432,6 +481,10 @@ class Progress:
     def _write(self, text: str) -> None:
         if not self.enabled:
             return
+        if not self._unicode:
+            text = text.replace("…", "...")
+            encoding = getattr(self.stream, "encoding", None) or "ascii"
+            text = text.encode(encoding, "replace").decode(encoding)
         try:
             self.stream.write(text)
         except OSError, ValueError:

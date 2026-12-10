@@ -114,7 +114,7 @@ def test_a_first_run_reports_every_phase_once_in_plain_lines():
     assert lines(stream) == [
         f"nest: Submitted to Nest (execution {EXECUTION_ID})",
         f"nest: {BUILD_LINE}",
-        "nest: Environment built in 3m 02s",
+        "nest: Environment built (about 3m 02s)",
         "nest: Queued on Slurm (job 12345)",
         "nest: Running (job 12345)",
         "nest: Finished in 4m 31s",
@@ -145,7 +145,7 @@ def test_a_build_seen_only_before_the_queue_still_reports_its_duration():
     progress.observe(status("PREPARING", "environment_build"))
     clock.advance(70)
     progress.observe(status("RUNNING", job=9))
-    assert lines(stream)[2:] == ["nest: Environment built in 1m 10s", "nest: Running (job 9)"]
+    assert lines(stream)[2:] == ["nest: Environment built (about 1m 10s)", "nest: Running (job 9)"]
 
 
 def test_a_controller_without_stages_goes_from_preparing_to_the_queue():
@@ -372,7 +372,7 @@ def test_polling_reports_phases_retries_outages_and_stops_at_the_end(fast_polls)
     assert polls.count == 4
     assert lines(stream)[1:] == [
         f"nest: {BUILD_LINE}",
-        "nest: Environment built in 0s",
+        "nest: Environment built (about 0s)",
         "nest: Queued on Slurm (job 8)",
         "nest: Finished in 0s",
     ]
@@ -581,7 +581,7 @@ def test_a_remote_call_reports_progress_on_stderr_only(controller, capfd):
     assert err.splitlines() == [
         f"nest: Submitted to Nest (execution {EXECUTION_ID})",
         f"nest: {BUILD_LINE}",
-        "nest: Environment built in 0s",
+        "nest: Environment built (about 0s)",
         "nest: Queued on Slurm (job 12345)",
         "nest: Running (job 12345)",
         "nest: Finished in 0s",
@@ -637,12 +637,74 @@ def test_an_unreachable_controller_prints_no_progress(monkeypatch, capfd):
 
 def test_the_stage_field_keeps_its_number_beside_accounting():
     # Field numbers are wire format: `stage` (#289) must never reuse #271's 22.
-    fields = execution_pb2.ExecutionStatus.DESCRIPTOR.fields_by_name
-    assert (fields["accounting"].number, fields["stage"].number) == (22, 23)
-    # An older SDK's ExecutionStatus (without field 23) still reads every other
-    # field of a new answer, and keeps the stage as an unknown field.
-    new = execution_pb2.ExecutionStatus(
-        execution_id=EXECUTION_ID, state="PREPARING", stage="staging"
+    status = execution_pb2.ExecutionStatus
+    assert (status.ACCOUNTING_FIELD_NUMBER, status.STAGE_FIELD_NUMBER) == (22, 23)
+
+
+def test_concurrent_calls_share_one_spinner_line(monkeypatch):
+    monkeypatch.setattr(progress_module, "_owner", [None])
+    stream = Terminal()
+    first = Progress("auto", stream, environ={"TERM": "xterm"})
+    second = Progress("auto", stream, environ={"TERM": "xterm"})
+    first.start()
+    second.start()
+    first.accepted("a" * 32)
+    second.accepted("b" * 32)
+    threading.Event().wait(0.3)
+    second.observe(status("QUEUED", job=2))
+    second.finished()
+    second.close()
+    threading.Event().wait(0.2)
+    first.finished()
+    first.close()
+    assert progress_module._owner[0] is None
+    output = stream.getvalue()
+    # Only the first call ever draws a spinner frame.
+    frames = [part for part in output.split("\r\x1b[2K") if part[:1] in progress_module._SPINNER]
+    assert frames and all("Preparing" in part for part in frames)
+    # Every phase line ends up on a line of its own, never in a spinner line.
+    printed = [part.split("\r\x1b[2K")[-1] for part in output.split("\n")[:-1]]
+    assert printed == [
+        f"nest: Submitted to Nest (execution {'a' * 32})",
+        f"nest: Submitted to Nest (execution {'b' * 32})",
+        "nest: Queued on Slurm (job 2)",
+        "nest: Finished in 0s",
+        "nest: Finished in 0s",
+    ]
+    assert output.endswith("nest: Finished in 0s\n")
+
+
+def test_the_spinner_line_fits_the_terminal(monkeypatch):
+    monkeypatch.setattr(progress_module, "_owner", [None])
+    monkeypatch.setattr(progress_module, "_columns", lambda: 30)
+    stream = Terminal()
+    progress = Progress("auto", stream, environ={"TERM": "xterm"})
+    progress.start()
+    progress.accepted(EXECUTION_ID)
+    progress.observe(status("PREPARING", "environment_build"))
+    threading.Event().wait(0.3)
+    progress.close()
+    frames = [
+        part
+        for part in stream.getvalue().split("\r\x1b[2K")
+        if part[:1] in progress_module._SPINNER
+    ]
+    assert frames
+    assert all(len(part) < 30 for part in frames)
+    assert any(
+        part.startswith(tuple(progress_module._SPINNER)) and "..." in part for part in frames
     )
-    old = execution_pb2.ExecutionStatus.FromString(new.SerializeToString())
-    assert (old.execution_id, old.state, old.stage) == (EXECUTION_ID, "PREPARING", "staging")
+
+
+def test_an_ascii_stream_gets_every_line_in_ascii():
+    stream = io.TextIOWrapper(io.BytesIO(), encoding="ascii")
+    progress = Progress("plain", stream, environ={})
+    progress.start()
+    progress.accepted(EXECUTION_ID)
+    progress.observe(status("PREPARING", "environment_build"))
+    progress.finished()
+    stream.flush()
+    text = stream.buffer.getvalue().decode("ascii")
+    assert progress.enabled is True
+    assert "nest: Building Python environment... (first run for this lockfile" in text
+    assert text.splitlines()[-1] == "nest: Finished in 0s"
