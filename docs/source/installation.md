@@ -52,6 +52,10 @@ uv run nest --help
 uv run python main.py
 ```
 
+`uv run nest --version` (or `uv run nest version`) prints the installed SDK
+version, such as `nest 0.1.0a5`; in Python it is `nest.__version__`. Both read
+the installed package's metadata.
+
 From `v0.1.0a5` on, the hosted profile is the SDK's default: with no `NEST_*`
 setting, Nest connects to Cerulean-hosted Nest (`grpc.nest.cerulean.works:443`,
 sign-in at `https://nest.cerulean.works`) over verified TLS. For a private,
@@ -158,7 +162,7 @@ Three separately deployed pieces must be compatible:
 
 | Piece | Who updates it | How to see its version |
 | --- | --- | --- |
-| **SDK** (`nest` package in your environment, including the `nest` command) | You, with `uv lock --upgrade-package nest` | The commit in `uv.lock`, as above |
+| **SDK** (`nest` package in your environment, including the `nest` command) | You, with `uv lock --upgrade-package nest` | `uv run nest --version` for the version, and the commit in `uv.lock`, as above |
 | **Controller** (the gRPC service, sign-in listener and database schema) | The operator, by redeploying the Controller and running `nest-db upgrade` | Ask the operator; `nest-db status` shows the schema |
 | **HPC runtime** (`NEST_SLURM_WORKDIR/project`, its Slurm scripts and `images/uv-python314.sif`) | The operator, on the cluster | [Build and roll out the HPC runtime image](runtime-image) |
 

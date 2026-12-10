@@ -51,7 +51,7 @@ uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
 ```
 
 `uv.lock` now pins the commit of the release. Run every command below from this
-directory with `uv run`. Install the release, not `main`: the development build
+directory with `uv run`. `uv run nest --version` prints `nest 0.1.0a5`. Install the release, not `main`: the development build
 `@main` can be incompatible with the hosted deployment. See
 [Install with uv](installation#install-with-uv).
 
@@ -97,7 +97,22 @@ uv run nest projects current
 ```
 
 `only eligible` means the Controller just listed exactly one Project you may run
-in, so Nest uses it: you need no Project ID. `saved` is a choice you made earlier
+in, so Nest uses it: you need no Project ID.
+
+If you may run in **several** Projects, the command instead exits with an error
+that lists them. Save the one to run in, by ID or by a name only it has, and check
+again:
+
+```bash
+uv run nest projects use 3f0c1a2b-4d5e-4f60-8a7b-9c0d1e2f3a4b
+uv run nest projects current
+```
+
+```text
+3f0c1a2b-4d5e-4f60-8a7b-9c0d1e2f3a4b (saved)
+```
+
+In a terminal, `uv run nest projects select` asks you by name instead. `saved` is a choice you made earlier
 that the Controller still lists. If the line ends in `(NEST_PROJECT_ID)` instead,
 it is your own override, printed without asking the Controller: use
 `uv run nest projects list` to see the Projects you may actually run in. Either way

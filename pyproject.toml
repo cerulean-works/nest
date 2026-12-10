@@ -13,8 +13,6 @@ dependencies = [
     "psycopg-pool>=3.2",
     "psycopg[binary]>=3.2",
     "pyjwt[crypto]>=2.10",
-    "pytest>=9.2.0",
-    "pytest-cov>=7.1.0",
 ]
 
 [project.scripts]
@@ -29,6 +27,8 @@ build-backend = "uv_build"
 dev = [
     "grpcio-tools>=1.84.0",
     "playwright>=1.65.2",
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
     "pytest-xdist>=3.8.0",
     "ruff>=0.17.1",
     "ty>=0.0.89",
