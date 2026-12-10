@@ -1988,6 +1988,7 @@ class ControllerConfig:
     accounting_interval: float = DEFAULT_ACCOUNTING_INTERVAL
     accounting_batch: int = DEFAULT_ACCOUNTING_BATCH
     accounting_deadline: float = DEFAULT_ACCOUNTING_DEADLINE
+    submission_reconcile: bool = True
     warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -2061,6 +2062,7 @@ class ControllerConfig:
             "accounting_interval": self.accounting_interval,
             "accounting_batch": self.accounting_batch,
             "accounting_deadline": self.accounting_deadline,
+            "submission_reconcile": self.submission_reconcile,
             "execution_registry": self.execution_registry,
             "legacy_workers": self.legacy_workers,
             "execution_authorities": list(self.execution_authorities),
@@ -3741,6 +3743,7 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
             f"NEST_ACCOUNTING_BATCH must be at most {MAX_ACCOUNTING_BATCH}, got {accounting_batch}"
         )
     accounting_deadline = reader.seconds("NEST_ACCOUNTING_DEADLINE", DEFAULT_ACCOUNTING_DEADLINE)
+    submission_reconcile = reader.boolean("NEST_SUBMISSION_RECONCILE", True)
 
     platforms, default_platform, platform_warnings = _platforms(reader, executor)
 
@@ -3859,6 +3862,7 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         accounting_interval=accounting_interval,
         accounting_batch=accounting_batch,
         accounting_deadline=accounting_deadline,
+        submission_reconcile=submission_reconcile,
         **timeouts,
     )
 

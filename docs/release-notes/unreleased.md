@@ -140,6 +140,20 @@
   `--gpus-per-node=0` there (`ReqTRES` without `gres/gpu`). Rollback: unset the
   settings (or deploy the previous Controller); nothing is stored that an older
   Controller cannot read.
+- **Unknown submissions are matched from `sacct` (#314).** For a
+  `submission_unknown` attempt (its `sbatch` SSH call timed out), the Controller
+  now records the job when exactly one job in Slurm accounting carries the
+  attempt's Nest identifier and nothing else mentions the execution. Anything
+  else, including no job at all, stays `unknown` for an operator: absence is
+  never taken as proof that nothing was submitted. Read-only on the cluster (one
+  bounded `sacct` search per attempt), audited as `execution.reconciled` with
+  `via: automatic` and allowlisted evidence only; `NEST_SUBMISSION_RECONCILE=false`
+  turns it off. `nest-db execution reconcile` stays the override and now records
+  `via: manual`. Every attempt's `sbatch` now also carries
+  `--comment=nest-attempt:<execution ID>:<attempt number>`; a site whose
+  `job_submit` plugin rejects or rewrites `--comment` should check this before
+  upgrading
+  ([Reconcile an unknown attempt](https://docs.cerulean.works/nest/main/guide/execution-registry#reconcile-an-unknown-attempt)).
 - **Public gateway address clash (#111).** The Controller's dynamic `grpc-origin`
   address could be the gateway's fixed one (default `.2`), and the gateway then
   failed to start. New optional `NEST_GRPC_ORIGIN_IP_RANGE` keeps dynamic
