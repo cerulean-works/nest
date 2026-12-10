@@ -97,3 +97,152 @@ def test_separates_output_by_protocol():
     assert not outcome.separates_output(outcome.SOURCE_PROTOCOL)
     assert outcome.separates_output(outcome.USER_OUTPUT_PROTOCOL)
     assert outcome.SCRIPT_PROTOCOL >= outcome.USER_OUTPUT_PROTOCOL
+
+
+# What the user sees of a traceback (#327).
+
+BOOM = """\
+import json
+
+
+def helper():
+    return 1 / 0
+
+
+def explode():
+    print("about to fail")
+    return helper()
+
+
+def parse():
+    return json.loads("not json")
+
+
+def chained():
+    try:
+        helper()
+    except ZeroDivisionError as exc:
+        raise ValueError("wrapped") from exc
+"""
+
+CLIENT_FILE = "/Users/someone/work/proj/pkg/boom.py"
+"""Where the function was defined on the caller's machine; not a path on the worker."""
+
+
+def _client_function(name: str, filename: str = CLIENT_FILE):
+    """A function as cloudpickle sends one defined in the caller's `__main__` script."""
+    namespace = {"__name__": "__main__"}
+    exec(compile(BOOM, filename, "exec"), namespace)  # noqa: S102 - A script, as defined
+    return namespace[name]
+
+
+def _ship_source(job_dir) -> None:
+    """The caller's project as the worker extracts it: `<job>/source/pkg/boom.py`."""
+    (job_dir / "source" / "pkg").mkdir(parents=True)
+    (job_dir / "source" / "pkg" / "boom.py").write_text(BOOM)
+
+
+def _shown(tmp_path, func, *, user_python: bool) -> tuple[str, str, str]:
+    """The Console Output, the traceback the SDK raises with, and the worker log."""
+    job = run_worker(tmp_path, func, user_python=user_python)
+    record = cloudpickle.loads((tmp_path / "output.pkl").read_bytes())
+    log = (job.stdout + job.stderr).decode()
+    return (tmp_path / "user.out").read_text(), record["traceback"], log
+
+
+def _assert_no_host_path(text: str, tmp_path) -> None:
+    for host in (str(tmp_path), sys.prefix, os.path.dirname(os.__file__), "/Users/someone"):
+        assert host not in text
+    for internal in ("nest/worker.py", "user_output.py", "user_runner.py", "cloudpickle"):
+        assert internal not in text
+
+
+@pytest.mark.parametrize("user_python", [False, True])
+def test_a_traceback_shows_the_users_frames_with_project_paths_and_lines(tmp_path, user_python):
+    _ship_source(tmp_path)
+    output, traceback_text, log = _shown(
+        tmp_path, _client_function("explode"), user_python=user_python
+    )
+    expected = (
+        "Traceback (most recent call last):\n"
+        '  File "pkg/boom.py", line 10, in explode\n'
+        "    return helper()\n"
+        '  File "pkg/boom.py", line 5, in helper\n'
+        "    return 1 / 0\n"
+        "           ~~^~~\n"
+        "ZeroDivisionError: division by zero\n"
+    )
+    assert traceback_text == expected
+    assert output == "about to fail\n" + expected
+    _assert_no_host_path(output, tmp_path)
+    # The admin-only worker log keeps the complete traceback, the worker's frames too.
+    assert "User function failed" in log
+    assert "worker.py" in log or "user_runner.py" in log
+    assert "ZeroDivisionError: division by zero" in log
+
+
+@pytest.mark.parametrize("user_python", [False, True])
+def test_a_file_outside_the_project_shows_no_host_directory(tmp_path, user_python):
+    _ship_source(tmp_path)
+    output, traceback_text, _ = _shown(tmp_path, _client_function("parse"), user_python=user_python)
+    # The standard library's own frames, relative to it; the user's, to the project.
+    assert '  File "pkg/boom.py", line 14, in parse\n' in traceback_text
+    assert '  File "json/__init__.py", line ' in traceback_text
+    assert "json.decoder.JSONDecodeError" in traceback_text or "JSONDecodeError" in traceback_text
+    for text in (output, traceback_text):
+        _assert_no_host_path(text, tmp_path)
+
+
+@pytest.mark.parametrize("user_python", [False, True])
+def test_chained_exceptions_lose_the_worker_frames_too(tmp_path, user_python):
+    _ship_source(tmp_path)
+    _, traceback_text, _ = _shown(tmp_path, _client_function("chained"), user_python=user_python)
+    assert traceback_text.count("Traceback (most recent call last):") == 2
+    assert "The above exception was the direct cause" in traceback_text
+    assert '  File "pkg/boom.py", line 19, in chained\n' in traceback_text
+    assert '  File "pkg/boom.py", line 21, in chained\n' in traceback_text
+    assert traceback_text.rstrip().endswith("ValueError: wrapped")
+    _assert_no_host_path(traceback_text, tmp_path)
+
+
+def test_without_the_projects_file_only_its_name_is_shown(tmp_path):
+    # No source shipped: the caller's path is not shown, the line number is.
+    _, traceback_text, _ = _shown(tmp_path, _client_function("explode"), user_python=False)
+    assert '  File "boom.py", line 10, in explode\n' in traceback_text
+    assert '  File "boom.py", line 5, in helper\n' in traceback_text
+    _assert_no_host_path(traceback_text, tmp_path)
+
+
+def test_a_name_that_is_not_a_file_is_kept(tmp_path):
+    _, traceback_text, _ = _shown(
+        tmp_path, _client_function("explode", "<dynamic-code>"), user_python=False
+    )
+    assert '  File "<dynamic-code>", line 10, in explode\n' in traceback_text
+    _assert_no_host_path(traceback_text, tmp_path)
+
+
+def test_format_exception_leaves_out_only_the_leading_internal_frames():
+    namespace = {}
+    source = "def user(callback):\n    return callback()\n"
+    exec(compile(source, CLIENT_FILE, "exec"), namespace)  # noqa: S102 - The user's code
+
+    def callback():
+        raise KeyError("in a callback")
+
+    try:
+        namespace["user"](callback)  # This file stands in for the worker.
+    except KeyError as exc:
+        text = user_output.format_exception(exc, internal=[__file__])
+    this_file = os.path.basename(__file__)
+    # This file's first frame goes; its later one, called by the user's code, stays.
+    assert text.count(f'File "{this_file}"') == 1
+    assert text.index('File "boom.py", line 2, in user') < text.index(", in callback")
+    assert "test_format_exception_leaves_out" not in text
+
+
+def test_format_exception_never_raises(monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("formatting failed")
+
+    monkeypatch.setattr(user_output.traceback.TracebackException, "from_exception", broken)
+    assert user_output.format_exception(KeyError("k")) == "KeyError: 'k'\n"

@@ -51,6 +51,13 @@ class RemoteExecutionError(RuntimeError):
         """
         Stores remote exception details and formats the local exception message.
 
+        The traceback keeps only the function's own frames: the leading frames of
+        Nest's worker are left out, and a file outside the caller's project shows
+        only its name, never a path of the HPC host (#327). A current worker already
+        sends it so; this also applies to one that does not. The message shows the
+        traceback, or its last [`errors.REMOTE_TRACEBACK_LINES`] lines after a line
+        saying how many were left out; `remote_traceback` keeps it all.
+
         Args:
             remote_type (`str`): Fully qualified remote exception type.
             remote_message (`str`): Remote exception message.
@@ -58,11 +65,74 @@ class RemoteExecutionError(RuntimeError):
         """
         self.remote_type = remote_type
         self.remote_message = remote_message
-        self.remote_traceback = remote_traceback
+        self.remote_traceback = user_traceback(remote_traceback)
 
         super().__init__(
-            f"{remote_type}: {remote_message}\n\nRemote traceback:\n{remote_traceback}"
+            f"{remote_type}: {remote_message}\n\nRemote traceback:\n"
+            f"{_traceback_tail(self.remote_traceback)}"
         )
+
+
+REMOTE_TRACEBACK_LINES = 60
+"""Most lines of a remote traceback that a `RemoteExecutionError` message shows."""
+
+# A frame's first line; inside an exception group it follows a `|` margin.
+_FRAME = re.compile(r'[ \t|]*File "(?P<file>[^"\n]*)", line (?:\d+|None)')
+_HOST_PATH = re.compile(r"(?:[A-Za-z]:)?[\\/]")
+_WORKER_FILES = re.compile(
+    r"(?:^|[\\/])(?:nest[\\/](?:worker|user_output|user_runner)\.py|nest_user_output\.py"
+    r"|cloudpickle[\\/][^\\/]+\.py)$"
+)
+_PACKAGE_ROOT = re.compile(r"(?<=[\\/])(?:(?:site|dist)-packages|lib[\\/]python[0-9.]+)[\\/]")
+
+
+def user_traceback(text: str) -> str:
+    """
+    A remote traceback without the leading frames of Nest's worker (and the
+    cloudpickle it unpickles with), and with each absolute path shortened: below
+    an environment's packages or the standard library, to the path there; any
+    other, to the file's name. A traceback a current worker formatted is returned
+    unchanged.
+    """
+    out: list[str] = []
+    leading = False  # Inside a traceback, before its first frame that is kept.
+    skipping = False  # Inside a frame that is left out: its source lines go too.
+    for line in text.splitlines(keepends=True):
+        frame = _FRAME.match(line)
+        if frame is None:
+            if skipping and line.startswith(" " * 4):
+                continue
+            skipping = False
+            leading = line.startswith("Traceback (most recent call last)") or (
+                leading and not line.strip()
+            )
+            out.append(line)
+            continue
+        path = frame["file"]
+        if leading and _WORKER_FILES.search(path):
+            skipping = True
+            continue
+        leading = skipping = False
+        if _HOST_PATH.match(path):
+            roots = list(_PACKAGE_ROOT.finditer(path))
+            shown = path[roots[-1].end() :] if roots else re.split(r"[\\/]", path)[-1]
+            line = (
+                line[: frame.start("file")] + shown.replace("\\", "/") + line[frame.end("file") :]
+            )
+        out.append(line)
+    return "".join(out)
+
+
+def _traceback_tail(text: str) -> str:
+    lines = text.splitlines(keepends=True)
+    if len(lines) <= REMOTE_TRACEBACK_LINES:
+        return text
+    omitted = len(lines) - REMOTE_TRACEBACK_LINES
+    return (
+        f"[... {omitted} earlier lines of the remote traceback omitted; "
+        "the exception's remote_traceback has them all ...]\n"
+        + "".join(lines[-REMOTE_TRACEBACK_LINES:])
+    )
 
 
 class PythonVersionMismatchError(ValueError):

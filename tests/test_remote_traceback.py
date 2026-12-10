@@ -1,0 +1,165 @@
+"""The remote traceback a `RemoteExecutionError` shows its user (#327)."""
+
+import subprocess
+import sys
+import textwrap
+
+import cloudpickle
+
+from nest import errors
+from nest.client import _decode_remote_result
+from nest.errors import REMOTE_TRACEBACK_LINES, RemoteExecutionError, user_traceback
+
+# As a worker before #327 recorded it: its own frames first, then host paths.
+OLD_WORKER_TRACEBACK = """\
+Traceback (most recent call last):
+  File "/work/nest/bundles/0123abcd/nest/user_output.py", line 58, in captured
+    yield
+  File "/work/nest/bundles/0123abcd/nest/worker.py", line 187, in main
+    result = func(*args, **kwargs)
+             ~~~~^^^^^^^^^^^^^^^^^
+  File "/home/someone/proj/boom.py", line 7, in explode
+    return helper()
+  File "/work/nest/envs/0a1b/.venv/lib/python3.14/site-packages/numpy/_core/fromnumeric.py", \
+line 3, in sum
+    return _wrapreduction(a)
+  File "/opt/python/lib/python3.14/json/decoder.py", line 345, in decode
+ZeroDivisionError: division by zero
+"""
+
+OLD_RUNNER_TRACEBACK = """\
+Traceback (most recent call last):
+  File "/work/nest/bundles/0123abcd/nest/user_runner.py", line 74, in _execute
+    result = func(*args, **kwargs)
+  File "/work/jobs/f00d/.nest-bootstrap/nest_user_output.py", line 58, in captured
+    yield
+  File "/work/jobs/f00d/.nest-bootstrap/cloudpickle/cloudpickle.py", line 9, in subimport
+  File "C:\\\\Users\\\\someone\\\\proj\\\\boom.py", line 7, in explode
+KeyError: 'k'
+"""
+
+HOST_PATHS = ("/work/", "/home/someone", "/opt/python", "C:\\\\", "Users")
+
+
+def test_the_worker_frames_and_host_paths_of_an_older_worker_are_left_out():
+    shown = user_traceback(OLD_WORKER_TRACEBACK)
+    assert shown == (
+        "Traceback (most recent call last):\n"
+        '  File "boom.py", line 7, in explode\n'
+        "    return helper()\n"
+        '  File "numpy/_core/fromnumeric.py", line 3, in sum\n'
+        "    return _wrapreduction(a)\n"
+        '  File "json/decoder.py", line 345, in decode\n'
+        "ZeroDivisionError: division by zero\n"
+    )
+    runner = user_traceback(OLD_RUNNER_TRACEBACK)
+    assert runner == (
+        "Traceback (most recent call last):\n  File \"boom.py\", line 7, in explode\nKeyError: 'k'\n"
+    )
+    for text in (shown, runner):
+        for host in HOST_PATHS:
+            assert host not in text
+
+
+def test_a_current_workers_traceback_is_kept_as_is():
+    current = (
+        "Traceback (most recent call last):\n"
+        '  File "pkg/boom.py", line 10, in explode\n'
+        "    return helper()\n"
+        '  File "<dynamic-code>", line 5, in helper\n'
+        "ZeroDivisionError: division by zero\n"
+    )
+    assert user_traceback(current) == current
+    assert user_traceback(user_traceback(OLD_WORKER_TRACEBACK)) == user_traceback(
+        OLD_WORKER_TRACEBACK
+    )
+
+
+def test_only_leading_worker_frames_are_left_out_in_each_chained_traceback():
+    text = textwrap.dedent("""\
+        Traceback (most recent call last):
+          File "/b/nest/worker.py", line 1, in main
+          File "/home/u/p/a.py", line 2, in f
+          File "/b/nest/worker.py", line 3, in callback
+        KeyError: 'x'
+
+        During handling of the above exception, another exception occurred:
+
+        Traceback (most recent call last):
+          File "/b/nest/worker.py", line 4, in main
+          File "/home/u/p/a.py", line 5, in g
+        ValueError: y
+        """)
+    shown = user_traceback(text)
+    assert shown.count("in main") == 0
+    # Once the user's code is running, a worker file it calls is its business.
+    assert '  File "worker.py", line 3, in callback\n' in shown
+    assert '  File "a.py", line 5, in g\n' in shown
+    assert "/home/u" not in shown and "/b/" not in shown
+
+
+def test_the_message_shows_the_traceback_or_a_marked_tail():
+    error = RemoteExecutionError("builtins.KeyError", "'k'", OLD_RUNNER_TRACEBACK)
+    assert error.remote_traceback == user_traceback(OLD_RUNNER_TRACEBACK)
+    assert str(error).endswith("Remote traceback:\n" + error.remote_traceback)
+
+    frames = "".join(f'  File "deep.py", line {n}, in f{n}\n' for n in range(200))
+    long = "Traceback (most recent call last):\n" + frames + "RecursionError: deep\n"
+    error = RemoteExecutionError("builtins.RecursionError", "deep", long)
+    assert error.remote_traceback == long
+    message = str(error).split("Remote traceback:\n", 1)[1]
+    lines = message.splitlines()
+    assert lines[0] == (
+        f"[... {201 - REMOTE_TRACEBACK_LINES + 1} earlier lines of the remote traceback "
+        "omitted; the exception's remote_traceback has them all ...]"
+    )
+    assert len(lines) == REMOTE_TRACEBACK_LINES + 1
+    assert lines[-2:] == ['  File "deep.py", line 199, in f199', "RecursionError: deep"]
+
+
+def test_an_uncaught_remote_error_prints_the_users_frames(tmp_path):
+    """What a script that lets `.remote()` raise prints on the terminal."""
+    record = {
+        "__nest_remote_error_v1__": True,
+        "type": "builtins.ZeroDivisionError",
+        "message": "division by zero",
+        "traceback": OLD_WORKER_TRACEBACK,
+    }
+    (tmp_path / "result.pkl").write_bytes(cloudpickle.dumps(record))
+    script = (
+        "import pathlib, sys\n"
+        "from nest.client import _decode_remote_result\n"
+        "_decode_remote_result(pathlib.Path(sys.argv[1]).read_bytes())\n"
+    )
+    run = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path / "result.pkl")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run.returncode == 1
+    remote = run.stderr.split("Remote traceback:\n", 1)[1]
+    assert remote.startswith(
+        "Traceback (most recent call last):\n"
+        '  File "boom.py", line 7, in explode\n'
+        "    return helper()\n"
+    )
+    assert remote.rstrip().endswith("ZeroDivisionError: division by zero")
+    for host in HOST_PATHS:
+        assert host not in remote
+    assert "nest/worker.py" not in remote
+
+
+def test_the_decoded_record_is_shown_the_same_way():
+    record = {
+        "__nest_remote_error_v1__": True,
+        "type": "builtins.KeyError",
+        "message": "'k'",
+        "traceback": OLD_RUNNER_TRACEBACK,
+    }
+    try:
+        _decode_remote_result(cloudpickle.dumps(record))
+    except errors.RemoteExecutionError as exc:
+        assert exc.remote_traceback == user_traceback(OLD_RUNNER_TRACEBACK)
+    else:
+        raise AssertionError("no RemoteExecutionError")

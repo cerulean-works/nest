@@ -2,7 +2,6 @@ import os
 import shutil
 import subprocess
 import sys
-import traceback
 from pathlib import Path
 
 import cloudpickle
@@ -71,6 +70,7 @@ def main() -> int:
     input_path = Path(sys.argv[1])
     output_path = Path(sys.argv[2])
     user_python = sys.argv[3] if len(sys.argv) == 4 else None
+    source_dir = input_path.parent / source.SOURCE_DIR
     logger.info("Worker input job_dir=%s user_environment=%s", input_path.parent, bool(user_python))
     # A retry runs in the same directory: never report an earlier attempt's outcome.
     outcome.clear(output_path.parent)
@@ -80,7 +80,7 @@ def main() -> int:
         check_python_version(input_path.parent, user_python or None)
     except PythonVersionMismatchError as exc:
         logger.error("Python version check failed job_dir=%s: %s", input_path.parent, exc)
-        _write_error(output_path, exc)
+        _write_error(output_path, exc, source_dir)
         return _raised_status()
 
     # The caller's source, extracted once per job by the worker script, is importable
@@ -89,7 +89,7 @@ def main() -> int:
         paths = source.python_paths(input_path.parent)
     except source.InvalidSourceError as exc:
         logger.error("Source unavailable job_dir=%s: %s", input_path.parent, exc)
-        _write_error(output_path, exc)
+        _write_error(output_path, exc, source_dir)
         return _raised_status()
     if paths is not None:
         logger.info("Source ready job_dir=%s python_paths=%s", input_path.parent, len(paths))
@@ -100,7 +100,7 @@ def main() -> int:
         gpus = check_gpu_access()
     except GpuUnavailableError as exc:
         logger.error("GPU check failed job_dir=%s: %s", input_path.parent, exc)
-        _write_error(output_path, exc)
+        _write_error(output_path, exc, source_dir)
         return _raised_status()
 
     if gpus is not None:
@@ -183,7 +183,7 @@ def main() -> int:
             func, args, kwargs = cloudpickle.load(f)
 
         # Execute function; its stdout and stderr go to its own file (#287).
-        with user_output.captured(output_path.parent):
+        with user_output.captured(output_path.parent, source_dir=source_dir, internal=_INTERNAL):
             result = func(*args, **kwargs)
         if os.environ.get("NEST_DISCARD_RESULT") == "1":
             result = None
@@ -194,7 +194,7 @@ def main() -> int:
 
     except Exception as exc:
         logger.exception("User function failed job_dir=%s", input_path.parent)
-        _write_error(output_path, exc)
+        _write_error(output_path, exc, source_dir)
         return _raised_status()
 
     outcome.write(output_path.parent, outcome.RETURNED)
@@ -367,17 +367,23 @@ def merge_ranks(job_dir: Path, world_size: int) -> None:
     )
 
 
-def _write_error(output_path: Path, exc: BaseException) -> None:
+_INTERNAL = (str(Path(__file__).parent), str(Path(cloudpickle.__file__).parent))
+"""Nest's and cloudpickle's files: the frames that lead to the user's own (#327)."""
+
+
+def _write_error(output_path: Path, exc: BaseException, source_dir: Path | None = None) -> None:
     """
-    Writes the remote error record for `exc`, with its traceback, as the result,
-    then the `raised` outcome sidecar. A rank of a distributed call names itself in
-    the message.
+    Writes the remote error record for `exc`, with its traceback as its user sees
+    it ([`user_output.format_exception`]: without the worker's frames or host
+    paths), as the result, then the `raised` outcome sidecar. A rank of a
+    distributed call names itself in the message. The worker log keeps the
+    complete traceback.
     """
     error = {
         "__nest_remote_error_v1__": True,
         "type": outcome.error_type_of(exc),
         "message": _rank_prefix() + str(exc),
-        "traceback": "".join(traceback.format_exception(exc)),
+        "traceback": user_output.format_exception(exc, source_dir=source_dir, internal=_INTERNAL),
     }
 
     with outcome.publish(output_path) as f:
