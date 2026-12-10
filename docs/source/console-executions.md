@@ -138,7 +138,11 @@ When no log can be shown, the page says why:
 ## For operators: Slurm accounting
 
 When an attempt with a Slurm job ID ends, the same database transaction queues
-it for accounting, so a Controller restart never loses one. A collector thread
+it for accounting, so a Controller restart never loses one. Only attempts the
+Controller may query with its own credentials are queued: Mode A, the
+Controller's own HPC identity, `controller_owned`. A Mode B or `user_owned`
+attempt is never named in a `sacct` call, and its page shows accounting as not
+collected. A collector thread
 in the Controller drains its Platform's queue: at most one `sacct` call per
 `NEST_ACCOUNTING_INTERVAL` for the whole Platform, shared through the database
 by every replica, naming at most `NEST_ACCOUNTING_BATCH` jobs (100 by default).
@@ -151,8 +155,10 @@ stored, its exit code is read from it instead of a per-job `sacct` call.
 A job that `sacct` doesn't report yet, or reports without a final state, stays
 queued and is asked again after the interval, doubling per try up to an hour.
 At `NEST_ACCOUNTING_DEADLINE` (24 hours by default) after the job ended, it is
-asked one last time and then stored as `unavailable`. A failed query counts as a
-try. Each batch logs its size, duration and the backlog (`Slurm accounting
+asked one last time and then stored as `unavailable`. A failed query never gives
+a row up: only a query Slurm answers without a final record does, so one SSH
+failure at the deadline doesn't. Only the base state is stored (`CANCELLED`,
+never `CANCELLED by <uid>`); the full line stays in the raw record. Each batch logs its size, duration and the backlog (`Slurm accounting
 batch ... backlog=... oldest_enqueued_at=...`).
 
 `nest-db execution accounting <execution ID>` prints each attempt's stored

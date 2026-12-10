@@ -395,6 +395,29 @@ class DetailTests(_ConsoleExecutionsBase):
         self.assertEqual(len(sacct("--format=JobID,")), per_job)
         self.assertEqual(len(sacct("TZ=UTC sacct")), 1)
 
+    def test_a_cancelling_uid_never_reaches_members(self):
+        execution_id = self.submit_as(self.member)
+        job_id = self.get(execution_id).slurm_job_id
+        # As sacct reports a job someone cancelled: the state names their UID.
+        self.hpc.set_job_state(job_id, "CANCELLED by 51234")
+        AccountingCollector(
+            AccountingQueue(self.db),
+            self.admission.backend,
+            self.admission.platform_id,
+            interval=60,
+            batch=100,
+            deadline=86400,
+        ).collect()
+        status, _, body = self.raw("GET", self.path(execution_id), self.member)
+        self.assertEqual(status, 200)
+        accounting = json.loads(body)["attempts"][0]["accounting"]
+        self.assertEqual(
+            (accounting["status"], accounting["slurm_state"]), ("recorded", "CANCELLED")
+        )
+        self.assertNotIn(b"51234", body)
+        wire = self.get(execution_id, token=self.token(self.viewer)).SerializeToString()
+        self.assertNotIn(b"51234", wire)
+
     def test_a_raised_function_has_a_result_and_a_live_run_may_be_cancelled_by_its_submitter(self):
         failed = self.submit_as(self.member, raises)
         answer = self.ok("GET", self.path(failed), self.member)

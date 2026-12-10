@@ -129,16 +129,28 @@ def queue_exists(cursor: Any) -> bool:
     return bool(row and row["present"])
 
 
+# Attempts the Controller may query with its own credentials, as
+# `RegistryAdmission.operable` decides (the Platform is the collector's): Mode A,
+# no HPC binding, and not `user_owned`. Any other attempt is never queued or named
+# in a `sacct` call.
+_CONTROLLER_OPERABLE = (
+    "a.transport_mode = 'A' AND a.hpc_binding_id IS NULL "
+    "AND a.execution_authority IS DISTINCT FROM 'user_owned'"
+)
+
+
 def enqueue(cursor: Any, attempt_id: int, platform_id: UUID | str, slurm_job_id: int) -> None:
     """
     Queues a final attempt's Slurm job for accounting, in the caller's transaction,
     so the attempt is never final without its queue row. Queuing it twice keeps the
-    first row.
+    first row. An attempt the Controller may not query with its own credentials (a
+    Mode B, bound or `user_owned` one) is not queued.
     """
     cursor.execute(
         "INSERT INTO execution_attempt_accounting (attempt_id, platform_id, slurm_job_id) "
-        "VALUES (%s, %s, %s) ON CONFLICT (attempt_id) DO NOTHING",
-        (attempt_id, platform_id, slurm_job_id),
+        f"SELECT a.id, %s, %s FROM execution_attempts a WHERE a.id = %s AND {_CONTROLLER_OPERABLE} "
+        "ON CONFLICT (attempt_id) DO NOTHING",
+        (platform_id, slurm_job_id, attempt_id),
     )
 
 
@@ -169,10 +181,12 @@ class AccountingQueue:
             raise ValueError("limit must be at least 1")
         with transaction(self.database, None, "claim Slurm accounting jobs") as cursor:
             rows = cursor.execute(
-                "SELECT attempt_id, slurm_job_id, enqueued_at, tries "
-                "FROM execution_attempt_accounting "
-                "WHERE platform_id = %s AND status = 'pending' AND next_attempt_at <= now() "
-                "ORDER BY next_attempt_at, attempt_id LIMIT %s FOR UPDATE SKIP LOCKED",
+                "SELECT q.attempt_id, q.slurm_job_id, q.enqueued_at, q.tries "
+                "FROM execution_attempt_accounting q "
+                "JOIN execution_attempts a ON a.id = q.attempt_id "
+                "WHERE q.platform_id = %s AND q.status = 'pending' AND q.next_attempt_at <= now() "
+                f"AND {_CONTROLLER_OPERABLE} "
+                "ORDER BY q.next_attempt_at, q.attempt_id LIMIT %s FOR UPDATE OF q SKIP LOCKED",
                 (platform_id, limit),
             ).fetchall()
             if not rows:
@@ -207,7 +221,9 @@ class AccountingQueue:
                 "raw_record = %s "
                 "WHERE attempt_id = %s AND status = 'pending' RETURNING attempt_id",
                 (
-                    record.state[:100],
+                    # Only the base state: "CANCELLED by <uid>" names an HPC UID, which
+                    # stays in raw_record for operators.
+                    record.state.split()[0][:100] if record.state.split() else "UNKNOWN",
                     record.exit_code if parse_exit_code(record.exit_code) else None,
                     record.submit_time,
                     record.start_time,
@@ -235,14 +251,17 @@ class AccountingQueue:
         backoff: timedelta,
         max_backoff: timedelta,
         deadline: timedelta,
+        query_failed: bool = False,
     ) -> str | None:
         """
         Records a query that did not settle a pending row.
 
-        Past `deadline` from when it was queued, the row becomes `unavailable`.
+        Past `deadline` from when it was queued, the row becomes `unavailable`,
+        but only after a query Slurm answered (`query_failed` false): a failed
+        query never gives a row up, so one SSH failure at the deadline does not.
         Otherwise it is due again after `backoff` doubled per earlier try, at most
-        `max_backoff`, and never later than the deadline, so the last try happens
-        when the deadline passes.
+        `max_backoff`, and before the deadline never later than it, so a try
+        happens when the deadline passes.
 
         Returns:
             `str | None`: The row's status now (`pending` or `unavailable`), or
@@ -250,23 +269,25 @@ class AccountingQueue:
         """
         with transaction(self.database, None, "retry Slurm accounting") as cursor:
             row = cursor.execute(
-                "UPDATE execution_attempt_accounting SET tries = tries + 1, last_error = %s, "
-                "status = CASE WHEN now() >= enqueued_at + %s THEN 'unavailable' "
-                "ELSE 'pending' END, "
-                "settled_at = CASE WHEN now() >= enqueued_at + %s THEN now() END, "
-                "next_attempt_at = LEAST(now() + LEAST(%s * power(2, LEAST(tries, %s)), %s), "
-                "enqueued_at + %s) "
-                "WHERE attempt_id = %s AND status = 'pending' RETURNING status",
-                (
-                    error[:_MAX_ERROR],
-                    deadline,
-                    deadline,
-                    backoff,
-                    _MAX_BACKOFF_DOUBLINGS,
-                    max_backoff,
-                    deadline,
-                    attempt_id,
-                ),
+                "UPDATE execution_attempt_accounting SET tries = tries + 1, last_error = %(error)s, "
+                "status = CASE WHEN now() >= enqueued_at + %(deadline)s AND NOT %(failed)s "
+                "THEN 'unavailable' ELSE 'pending' END, "
+                "settled_at = CASE WHEN now() >= enqueued_at + %(deadline)s AND NOT %(failed)s "
+                "THEN now() END, "
+                "next_attempt_at = CASE WHEN now() >= enqueued_at + %(deadline)s "
+                "THEN now() + LEAST(%(backoff)s * power(2, LEAST(tries, %(doublings)s)), %(cap)s) "
+                "ELSE LEAST(now() + LEAST(%(backoff)s * power(2, LEAST(tries, %(doublings)s)), "
+                "%(cap)s), enqueued_at + %(deadline)s) END "
+                "WHERE attempt_id = %(attempt)s AND status = 'pending' RETURNING status",
+                {
+                    "error": error[:_MAX_ERROR],
+                    "deadline": deadline,
+                    "failed": query_failed,
+                    "backoff": backoff,
+                    "doublings": _MAX_BACKOFF_DOUBLINGS,
+                    "cap": max_backoff,
+                    "attempt": attempt_id,
+                },
             ).fetchone()
         return row["status"] if row else None
 

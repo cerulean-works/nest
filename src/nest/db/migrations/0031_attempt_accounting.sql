@@ -6,13 +6,18 @@
 -- execution_attempt_accounting is both the collector's durable queue and the
 -- stored record. The transaction that makes an attempt with a Slurm job ID final
 -- (succeeded, failed or cancelled) inserts its row as 'pending', so a Controller
--- restart never loses one. The collector of the attempt's Platform asks Slurm
--- (`sacct`) for due rows in batches and moves each to:
+-- restart never loses one. Only an attempt the Controller may query with its own
+-- credentials is queued: Mode A, no HPC binding, not user_owned. The collector
+-- of the attempt's Platform asks Slurm (`sacct`) for due rows in batches and
+-- moves each to:
 --
 --   recorded     Slurm reported a final record; the fields below hold what it
 --                reported. A field Slurm left empty stays NULL, never zero.
+--                slurm_state is the base state only ("CANCELLED", never
+--                "CANCELLED by <uid>").
 --   unavailable  no final record arrived by the deadline (slurmdbd lag, purged
---                accounting, or a job Slurm never recorded). No value is assumed.
+--                accounting, or a job Slurm never recorded), as a query Slurm
+--                answered showed; a failed query never gives a row up.
 --
 -- A pending row is retried with backoff: next_attempt_at is when it is next due
 -- (the collector also leases claimed rows by moving it forward), tries counts the

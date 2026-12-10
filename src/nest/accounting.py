@@ -125,6 +125,7 @@ class AccountingCollector:
                 backoff=self.interval,
                 max_backoff=max(MAX_BACKOFF, self.interval),
                 deadline=self.deadline,
+                query_failed=error is not None,
             )
             if status == "unavailable":
                 unavailable += 1

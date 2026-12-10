@@ -12,7 +12,7 @@ import unittest
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
-from test_executions import _Base
+from test_executions import USER_OWNED, _Base
 from test_transport import FakeTransport, _config
 
 from nest.accounting import AccountingCollector
@@ -25,10 +25,15 @@ from nest.backends.slurm import (
     parse_tres,
 )
 from nest.backends.transport import CommandResult
+from nest.db import AuthorityPin, HPCPrincipal
 from nest.db.accounting import AccountingQueue
 from nest.errors import SSHTimeoutError
 
 FINISHED = datetime(2026, 1, 1, 0, 0, 6, tzinfo=UTC)
+# What the Controller may query with its own credentials: Mode A, its own UNIX
+# identity (no binding), controller_owned (see RegistryAdmission.operable).
+CONTROLLER_OWNED = AuthorityPin("controller_owned", 1, 1)
+NESTOP = HPCPrincipal("nestop")
 
 
 class ParseTests(unittest.TestCase):
@@ -185,9 +190,11 @@ class QueueTests(_Base):
         assert stored is not None
         return stored.status
 
-    def finished(self, status="succeeded", *, job=True):
+    def finished(self, status="succeeded", *, job=True, controller=True, **kw):
         execution, _ = self.register()
-        attempt = self.begin(execution.execution_id)
+        if controller:
+            kw = {"authority": CONTROLLER_OWNED, "principal": NESTOP, **kw}
+        attempt = self.begin(execution.execution_id, **kw)
         if job:
             self.next_job += 1
             self.registry.record_submission(attempt.id, self.next_job)
@@ -222,6 +229,45 @@ class QueueTests(_Base):
         self.assertIsNotNone(self.queue.get(failed.id))
         never, _ = self.finished("failed", job=False)
         self.assertIsNone(self.queue.get(never.id))
+
+    def test_attempts_the_controller_may_not_operate_are_never_queried(self):
+        # user_owned under the owner's verified binding, and Mode B with the
+        # Controller's own identity: neither may be read with the Controller's
+        # credentials, so neither is queued nor named in a sacct call.
+        user_owned, _ = self.finished(controller=False, authority=USER_OWNED)
+        mode_b, _ = self.finished(endpoint=self.A2, account_fields=self.account(self.A2))
+        operable, job = self.finished()
+        for attempt in (user_owned, mode_b):
+            self.assertIsNone(self.queue.get(attempt.id))
+        # A row that reached the queue anyway (as by hand) is never claimed.
+        self.conn.execute(
+            "INSERT INTO execution_attempt_accounting (attempt_id, platform_id, slurm_job_id) "
+            "VALUES (%s, %s, %s)",
+            (user_owned.id, self.alpha.id, user_owned.slurm_job_id),
+        )
+        self.collector().collect()
+        self.assertEqual(self.slurm.calls, [[job]])
+        self.assertEqual(self.status(operable.id), "recorded")
+        self.assertEqual(self.status(user_owned.id), "pending")
+
+    def test_only_the_base_state_is_stored_never_the_cancelling_uid(self):
+        attempt, job = self.finished("cancelled")
+        original = self.slurm.accounting_batch
+
+        def cancelled_by_uid(job_ids):
+            return {
+                j: replace(r, state="CANCELLED by 51234", raw=r.raw + "|CANCELLED by 51234")
+                for j, r in original(job_ids).items()
+            }
+
+        self.slurm.accounting_batch = cancelled_by_uid
+        self.collector().collect()
+        stored = self.queue.get(attempt.id)
+        assert stored is not None
+        self.assertEqual(stored.slurm_state, "CANCELLED")
+        # The operator's raw record keeps the full text.
+        self.assertIn("51234", stored.raw_record or "")
+        self.assertEqual(self.slurm.calls[-1], [job])
 
     def test_calls_are_bounded_by_interval_and_batch_under_load(self):
         jobs = 120
@@ -358,14 +404,33 @@ class QueueTests(_Base):
         self.assertEqual(len(self.slurm.calls), 2)
         self.assertFalse(self.queue.record(attempt.id, self.slurm.accounting_batch([job])[job]))
 
-    def test_a_failed_query_is_retried_and_counts_toward_the_deadline(self):
-        attempt, _ = self.finished()
+    def test_a_failed_query_is_retried_and_never_gives_a_row_up(self):
+        attempt, job = self.finished()
         self.slurm.fail = True
         self.collector().collect()
         stored = self.queue.get(attempt.id)
         assert stored is not None
         self.assertEqual((stored.status, stored.tries), ("pending", 1))
         self.assertEqual(stored.last_error, "sacct query failed (ssh_timeout)")
+        # Past the deadline, a failed query still leaves it pending and due again
+        # later; only a query Slurm answers without the record gives it up.
+        self.conn.execute(
+            "UPDATE execution_attempt_accounting SET enqueued_at = now() - interval '25 hours'"
+        )
+        self.open_window()
+        self.due_now()
+        self.collector().collect()
+        self.assertEqual(self.status(attempt.id), "pending")
+        [(wait,)] = self.conn.execute(
+            "SELECT next_attempt_at - now() FROM execution_attempt_accounting"
+        ).fetchall()
+        self.assertGreater(wait, timedelta(seconds=50))
+        self.slurm.fail = False
+        self.slurm.hidden.add(job)
+        self.open_window()
+        self.due_now()
+        self.collector().collect()
+        self.assertEqual(self.status(attempt.id), "unavailable")
 
     def test_queued_and_claimed_rows_survive_a_restart(self):
         leased, _ = self.finished()
