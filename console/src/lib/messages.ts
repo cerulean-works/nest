@@ -109,6 +109,15 @@ export function day(iso: string | null | undefined): string {
 		: d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
 }
 
+/** A moment's time of day, as "14:05": shown under its `day` where a column is narrow. */
+export function clock(iso: string | null | undefined): string {
+	if (!iso) return '';
+	const d = new Date(iso);
+	return Number.isNaN(d.getTime())
+		? ''
+		: d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+}
+
 /** A moment, as "2 Dec 2026, 14:05". */
 export function when(iso: string | null | undefined): string {
 	if (!iso) return '—';
