@@ -50,6 +50,7 @@ from .client import (
     _channel,
     _controller_error,
     _decode_remote_result,
+    _may_have_arrived,
     _session,
     build_request,
     call_metadata,
@@ -65,6 +66,9 @@ from .errors import (
     ExecutionOutcomeUnknownError,
     RemoteAccessDeniedError,
     SubmissionNotAcknowledgedError,
+    check_executions_hint,
+    failed_rpc,
+    rpc_context,
     unsupported_features,
 )
 from .gpu_type_selection import GpuTypeChoice
@@ -307,6 +311,7 @@ def _connected[T](
                 session = _session(config, interactive=True)
                 return call(stub, session)
     except grpc.RpcError as exc:
+        chosen = project()
         error = _controller_error(
             exc,
             config.address,
@@ -314,10 +319,10 @@ def _connected[T](
             auth_url=config.auth_url,
             hosted=config.profile == "hosted",
             tls=config.tls,
+            project_id=chosen.project_id if chosen is not None else None,
         )
         if error is None:
             raise
-        chosen = project()
         if (
             isinstance(error, RemoteAccessDeniedError)
             and chosen is not None
@@ -499,7 +504,8 @@ def _send_submission(
         send = stub.SubmitDistributed if distributed else stub.SubmitExecution
         for retry in range(SUBMIT_RETRIES + 1):
             try:
-                return send(request, timeout=timeout, metadata=metadata)
+                with rpc_context("the submission", timeout, submits=True):
+                    return send(request, timeout=timeout, metadata=metadata)
             except grpc.RpcError as exc:
                 code = cast(grpc.Call, exc).code()
                 if distributed and code == grpc.StatusCode.UNIMPLEMENTED:
@@ -540,6 +546,17 @@ def _send_submission(
             status = ExecutionStatus.from_proto(_connected(config, submit, project=lambda: choice))
         except Exception as exc:
             if not unacknowledged:
+                failed = failed_rpc(exc)
+                if (
+                    failed is not None
+                    and failed.submits
+                    and _may_have_arrived(cast(grpc.Call, exc))
+                ):
+                    exc.add_note(
+                        "Nest: no execution ID was received, so the Controller may or may not "
+                        "have received this submission. "
+                        + check_executions_hint(choice.project_id if choice else project_id)
+                    )
                 raise
             sent_to = project_id or (choice.project_id if choice is not None else None)
             sent_as = pinned
@@ -568,6 +585,36 @@ def _send_submission(
         status.acknowledgement,
     )
     return Execution(status.execution_id, _last=status)
+
+
+def list_executions(limit: int = 0) -> execution_pb2.ListExecutionsResponse:
+    """
+    The newest executions of the selected Project on the Controller's Platform, as
+    the registry records them (`ListExecutions`): how to find a call whose
+    execution ID never arrived.
+
+    Args:
+        limit (`int`): Most executions to return; `0` is the Controller's default.
+    """
+    config = load_client_config()
+    choice: ProjectChoice | None = None
+
+    def listing(stub, session):
+        nonlocal choice
+        token = session.access_token if session is not None else None
+        user_id = session.user_id if session is not None else None
+        with _channel(config) as channel:
+            choice = select_project(config, channel, token, user_id)
+        project = choice.project_id if choice is not None else None
+        with rpc_context("the execution listing (ListExecutions)", STATUS_TIMEOUT):
+            return stub.ListExecutions(
+                execution_pb2.ListExecutionsRequest(limit=limit),
+                timeout=STATUS_TIMEOUT,
+                metadata=call_metadata(config, token, project),
+            )
+
+    with request_context():
+        return _connected(config, listing, project=lambda: choice)
 
 
 class Execution:
@@ -620,11 +667,12 @@ class Execution:
                     )
                 chosen = choice.project_id if choice is not None else None
             try:
-                return stub.GetExecution(
-                    execution_pb2.ExecutionRef(idempotency_key=idempotency_key),
-                    timeout=STATUS_TIMEOUT,
-                    metadata=call_metadata(config, token, chosen),
-                )
+                with rpc_context("the status read (GetExecution)", STATUS_TIMEOUT):
+                    return stub.GetExecution(
+                        execution_pb2.ExecutionRef(idempotency_key=idempotency_key),
+                        timeout=STATUS_TIMEOUT,
+                        metadata=call_metadata(config, token, chosen),
+                    )
             except grpc.RpcError as exc:
                 if cast(grpc.Call, exc).code() == grpc.StatusCode.NOT_FOUND:
                     return None
@@ -654,9 +702,10 @@ class Execution:
 
         def get(stub, session):
             token = session.access_token if session is not None else None
-            return stub.GetExecution(
-                self._ref(), timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
-            )
+            with rpc_context("the status read (GetExecution)", STATUS_TIMEOUT):
+                return stub.GetExecution(
+                    self._ref(), timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
+                )
 
         with request_context():
             self._last = ExecutionStatus.from_proto(_connected(config, get))
@@ -726,9 +775,10 @@ class Execution:
 
         def read(stub, session):
             token = session.access_token if session is not None else None
-            return stub.GetExecutionLog(
-                request, timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
-            )
+            with rpc_context("the log read (GetExecutionLog)", STATUS_TIMEOUT):
+                return stub.GetExecutionLog(
+                    request, timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
+                )
 
         with request_context():
             log = ExecutionLog.from_proto(_connected(config, read))
@@ -803,9 +853,10 @@ class Execution:
 
         def fetch(stub, session):
             token = session.access_token if session is not None else None
-            return stub.GetExecutionResult(
-                self._ref(), timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
-            )
+            with rpc_context("the result read (GetExecutionResult)", STATUS_TIMEOUT):
+                return stub.GetExecutionResult(
+                    self._ref(), timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
+                )
 
         with request_context():
             response = _connected(config, fetch)
@@ -824,9 +875,10 @@ class Execution:
 
         def cancel(stub, session):
             token = session.access_token if session is not None else None
-            return stub.CancelExecution(
-                self._ref(), timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
-            )
+            with rpc_context("the cancellation request", STATUS_TIMEOUT):
+                return stub.CancelExecution(
+                    self._ref(), timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
+                )
 
         with request_context():
             response = _connected(config, cancel)

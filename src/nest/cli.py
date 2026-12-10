@@ -278,12 +278,20 @@ def _parser() -> argparse.ArgumentParser:
     )
     limits.add_argument("--json", action="store_true", help="print JSON")
     execution = commands.add_parser(
-        "execution", help="read a detached execution's status or log by its ID"
+        "execution", help="list executions, or read one's status or log by its ID"
     )
     execution_actions = execution.add_subparsers(dest="action", required=True)
     target = argparse.ArgumentParser(add_help=False)
     target.add_argument("execution_id", metavar="ID", help="the Nest execution ID")
     target.add_argument("--json", action="store_true", help="print JSON")
+    list_runs = execution_actions.add_parser(
+        "list",
+        help="list your Project's newest executions on this Controller, with their IDs",
+    )
+    list_runs.add_argument(
+        "--limit", type=int, default=20, metavar="N", help="most executions (default 20, max 200)"
+    )
+    list_runs.add_argument("--json", action="store_true", help="print JSON")
     show_execution = execution_actions.add_parser(
         "status",
         parents=[target],
@@ -1231,12 +1239,38 @@ def _limits(args) -> int:
     return 0
 
 
+def _list_executions(args) -> int:
+    """`nest execution list`: the Project's newest executions and their IDs."""
+    from .execution import ExecutionStatus, list_executions
+
+    if not 1 <= args.limit <= 200:
+        raise ValueError("--limit must be between 1 and 200")
+    response = list_executions(args.limit)
+    rows = [(row, ExecutionStatus.from_proto(row.status)) for row in response.executions]
+    if response.next_page_token:
+        print("More executions matched; raise --limit to see more.", file=sys.stderr)
+    if args.json:
+        listed = [{**state.as_dict(), "kind": row.kind, "stage": row.stage} for row, state in rows]
+        print(json.dumps(listed, indent=2))
+        return 0
+    if not rows:
+        print("No executions.")
+        return 0
+    for row, state in rows:
+        job = f"  job {state.slurm_job_id}" if state.slurm_job_id is not None else ""
+        stage = f" ({row.stage})" if row.stage else ""
+        print(f"{state.execution_id}  {state.state}{stage}{job}")
+    return 0
+
+
 def _execution(args) -> int:
-    """`nest execution status|logs ID`: one detached execution, for scripts and CI."""
+    """`nest execution list|status|logs`: detached executions, for scripts and CI."""
     import time
 
     from .execution import Execution
 
+    if args.action == "list":
+        return _list_executions(args)
     job = Execution.attach(args.execution_id)
     if args.action == "status":
         if args.wait:
