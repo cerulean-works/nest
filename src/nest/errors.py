@@ -63,6 +63,47 @@ class RemoteExecutionError(RuntimeError):
         )
 
 
+class ResultLoadError(RuntimeError):
+    """
+    The remote function returned, but its result could not be loaded (unpickled)
+    in this Python (#320). Nothing failed remotely: the call succeeded, and only
+    deserializing its return value here failed, most often because the value
+    refers to a module that is not installed locally (such as a `torch` type).
+    The original error is chained as `__cause__`.
+
+    Attributes:
+        module (`str | None`): The missing module, when the cause is a
+            `ModuleNotFoundError` that names it.
+    """
+
+    def __init__(self, cause: BaseException):
+        """
+        Formats the message from the error unpickling raised.
+
+        Args:
+            cause (`BaseException`): The error raised while unpickling the result.
+        """
+        self.module = cause.name if isinstance(cause, ModuleNotFoundError) else None
+        detail = f"{type(cause).__name__}: {cause}"
+        if self.module:
+            package = self.module.split(".", 1)[0]
+            advice = (
+                f"The result refers to the module {self.module!r}, which this Python "
+                f"cannot import: return plain Python types (str, int, float, list, "
+                f"dict) from the remote function, or install {package!r} here."
+            )
+        else:
+            advice = (
+                "Return plain Python types (str, int, float, list, dict) from the remote "
+                "function, or install the packages its result refers to here, at "
+                "versions that match the remote environment."
+            )
+        super().__init__(
+            "The remote call succeeded, but its result could not be loaded in this "
+            f"Python ({detail}). {advice}"
+        )
+
+
 class PythonVersionMismatchError(ValueError):
     """
     The call's function would be unpickled by a Python of another major.minor

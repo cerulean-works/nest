@@ -34,6 +34,7 @@ from .errors import (
     QueueTimeoutError,
     RemoteAccessDeniedError,
     RemoteExecutionError,
+    ResultLoadError,
     RpcTimeoutError,
     UnsupportedFeatureError,
     connection_error,
@@ -1049,6 +1050,17 @@ def execute_remote(
                     session = _session(config, interactive=True)
                     response = attempt(stub, session)
 
+                logger.debug("Result received result_bytes=%s", len(response.result))
+                # Deserialize the result or raise the remote exception
+                try:
+                    return _decode_remote_result(response.result)
+                except (RemoteExecutionError, ResultLoadError) as exc:
+                    _attach_execution_id(exc, execution_id)
+                    # The worker ran: report the phases the polls missed before how
+                    # the call ended, while the channel is still open (#320).
+                    progress.catch_up()
+                    raise
+
         except grpc.RpcError as exc:
             elapsed = time.monotonic() - sent_at if sent_at is not None else None
             # Errors raised by stub calls are also `grpc.Call`s, which carry the status.
@@ -1090,15 +1102,6 @@ def execute_remote(
             _attach_execution_id(error, execution_id)
             raise error from exc
 
-        logger.debug("Result received result_bytes=%s", len(response.result))
-
-        # Deserialze result or raise a remote exception
-        try:
-            return _decode_remote_result(response.result)
-        except RemoteExecutionError as exc:
-            _attach_execution_id(exc, execution_id)
-            raise
-
     # Progress (on stderr, see `progress`) ends with how the call ended.
     try:
         result = call()
@@ -1124,8 +1127,14 @@ def _decode_remote_result(data: bytes) -> Any:
     Raises:
         [`errors.RemoteExecutionError`]: If the value has the remote error marker and
             string values for its type, message, and traceback.
+        [`errors.ResultLoadError`]: If the value cannot be unpickled here, such as
+            a return value that refers to a module this Python lacks (#320).
     """
-    result = cloudpickle.loads(data)
+    try:
+        result = cloudpickle.loads(data)
+    except Exception as exc:
+        # Any error unpickling is local: the worker already returned this value.
+        raise ResultLoadError(exc) from exc
 
     if (
         isinstance(result, dict)

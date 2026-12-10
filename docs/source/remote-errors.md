@@ -32,6 +32,27 @@ A `gpu=` function whose allocated GPUs are unusable does not run; it raises
 `RemoteExecutionError` with `remote_type` `nest.gpu.GpuUnavailableError`. See
 [GPU errors](gpus#gpu-errors).
 
+## Results that cannot be loaded locally
+
+`.remote()` and `job.result()` unpickle the function's return value in your
+Python. A value that refers to a module your Python lacks cannot be loaded, even
+though the remote call succeeded: for example, `torch.__version__` is a
+`TorchVersion` (a `str` subclass), so returning it to a client without torch fails.
+Nest raises `nest.errors.ResultLoadError` then, with the unpickling error as
+`exc.__cause__` and the missing module, if any, as `exc.module`:
+
+```text
+nest.errors.ResultLoadError: The remote call succeeded, but its result could not be
+loaded in this Python (ModuleNotFoundError: No module named 'torch'). The result
+refers to the module 'torch', which this Python cannot import: return plain Python
+types (str, int, float, list, dict) from the remote function, or install 'torch' here.
+```
+
+Nothing failed remotely: the execution is `SUCCEEDED`, and progress shows the
+phases it passed before `The remote call succeeded after …, but its result could
+not be loaded here.` Return plain types (such as `str(torch.__version__)`), or
+install the package, at the remote environment's version, where you call from.
+
 ## Python version mismatch
 
 Nest unpickles a call only with the Python minor version of the client that
@@ -89,6 +110,7 @@ Controller:
 | Exception | What to inspect |
 | --- | --- |
 | `RemoteExecutionError` | The function's remote type, message, and traceback. |
+| `ResultLoadError` | The call succeeded, but its result could not be unpickled here; see [Results that cannot be loaded locally](#results-that-cannot-be-loaded-locally). |
 | `AuthenticationRequiredError` | The Controller needs a Nest session and none was accepted (`UNAUTHENTICATED`). See [Access and onboarding errors](#access-and-onboarding-errors). |
 | `RemoteAccessDeniedError` | The Controller's Project, Provider, Platform or Slurm account policy refused the call (`PERMISSION_DENIED` or `NOT_FOUND`). Nothing ran. |
 | `ConnectionError` | The connection to the Controller failed (`UNAVAILABLE`). The message is worded for your connection; see [Connection failures](#connection-failures). |

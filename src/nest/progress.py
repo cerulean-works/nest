@@ -20,7 +20,9 @@ first sight of how the environment became ready) and backing off to every 30
 seconds while nothing changes (every 10 seconds while the environment builds, so
 the worker job that follows is seen), at most once every 5 seconds per process,
 and never again once the call is running. A worker job that queued and finished
-between two polls is still named once ("Ran on Slurm (job N)"). Polls count against the Controller's
+between two polls is still named once ("Ran on Slurm (job N)"), and when the
+call ends with the function's exception or a result that cannot be loaded here
+(#320), one last poll first reports the phases the polls missed. Polls count against the Controller's
 rate limits, so any refusal (`RESOURCE_EXHAUSTED` included) ends them. A
 Controller that sends no execution ID, or refuses `GetExecution`, gets no polls;
 the call itself is never affected by progress. The environment build shows only on a Controller whose
@@ -56,7 +58,7 @@ import grpc
 
 from ._logging import get_logger
 from .config import CONSOLE_PATH
-from .errors import RemoteExecutionError
+from .errors import RemoteExecutionError, ResultLoadError
 
 logger = get_logger("nest.progress")
 
@@ -263,6 +265,7 @@ class Progress:
         self._environment_reported = False
         self._execution_id: str | None = None
         self._url: str | None = None
+        self._poller: Callable[[], Any] | None = None
         # Polling stopped before the call ran: the phase is only the last one seen.
         self._lost = False
 
@@ -307,7 +310,7 @@ class Progress:
         with self._lock:
             if self._stop.is_set() or self._execution_id is not None:
                 return
-            self._execution_id, self._url = execution_id, url
+            self._execution_id, self._url, self._poller = execution_id, url, poll
             self._enter("preparing", "Preparing")
             self._emit(f"Submitted to Nest (execution {execution_id})")
         if poll is not None:
@@ -369,6 +372,36 @@ class Progress:
                 self._enter(phase, text)
             return True
 
+    def catch_up(self) -> None:
+        """
+        The worker ran and returned (the function's exception, or a result that
+        cannot be loaded here) before the polls saw its job: polls once more, in
+        this process's poll slot, so how the environment became ready and the
+        Slurm job are reported before how the call ended (#320). Nothing is polled
+        once the job was seen or after polling was refused, and an error leaves
+        progress as it was.
+        """
+        if not self.enabled or self._poller is None:
+            return
+        with self._lock:
+            if self._started is None or self._stop.is_set() or self._lost:
+                return
+            if _RANK[self._phase] >= _RANK["queued"]:
+                return
+        if not self._turn(self._stop):
+            return
+        try:
+            status = self._poller()
+        except Exception:
+            logger.debug("Progress catch-up poll failed", exc_info=True)
+            return
+        # The poller may still answer meanwhile: phases never move backwards and
+        # each line is printed once, so the two cannot repeat or reorder one.
+        if status.terminal:
+            self._ended(status)
+        else:
+            self.observe(status)
+
     def finished(self) -> None:
         """The call returned its result."""
         self._end(lambda elapsed: f"Finished in {elapsed}")
@@ -386,6 +419,12 @@ class Progress:
             doing = _DOING[self._phase]
             if isinstance(error, RemoteExecutionError):
                 message = f"The remote function raised after {elapsed}."
+            elif isinstance(error, ResultLoadError):
+                # Not a remote phase: only loading the returned value here failed.
+                message = (
+                    f"The remote call succeeded after {elapsed}, "
+                    "but its result could not be loaded here."
+                )
             elif self._execution_id is None:
                 # No admission seen (or a Controller that never says): no phase is known.
                 message = f"{ended} after {elapsed}."
