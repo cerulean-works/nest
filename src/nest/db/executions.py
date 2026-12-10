@@ -301,6 +301,27 @@ class Reservation:
 
 
 @dataclass(frozen=True)
+class GpuTypeCap:
+    """
+    The operator's cap on one logical GPU type, with what admission counts against
+    it (0034): live reservations attributed to the type, and conservatively every
+    live GPU reservation attributed to no type whose attempt's partition offers
+    the type, isn't described by the inventory, or isn't recorded. That covers
+    attempts admitted before 0034, before the inventory or its limits, so a cap
+    never undercounts what Slurm may already have allocated.
+
+    Attributes:
+        limit ([`gpu_types.GpuTypeLimit`]): The bounds.
+        offered_on (`tuple[str, ...]`): Partitions the inventory offers the type on.
+        described (`tuple[str, ...]`): Every partition the inventory describes.
+    """
+
+    limit: GpuTypeLimit
+    offered_on: tuple[str, ...] = ()
+    described: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class Submitter:
     """
     Who is submitting, rechecked when the attempt is recorded: a Nest User or a
@@ -617,16 +638,17 @@ def _reserve(
     platform_id: UUID,
     reservation: Reservation,
     limits: AdmissionLimits,
-    gpu_type_limit: GpuTypeLimit | None = None,
+    gpu_type_cap: GpuTypeCap | None = None,
 ) -> None:
     """
     Counts held reservations under the admission lock and records this attempt's,
     or raises [`db.AdmissionLimitError`] (rolling the attempt back).
 
-    With `gpu_type_limit`, the GPUs of live reservations attributed to the
-    reservation's `gpu_type` on this Platform are counted too: the Project's
-    (`gpu_type_per_project`) and everyone's (`gpu_type_per_platform`). These caps
-    come from the operator's inventory and apply under either admission policy.
+    With `gpu_type_cap`, the GPUs of live reservations on this Platform that may
+    hold the reservation's `gpu_type` are counted too (see [`db.GpuTypeCap`]):
+    the Project's (`gpu_type_per_project`) and everyone's
+    (`gpu_type_per_platform`). These caps come from the operator's inventory and
+    apply under either admission policy.
 
     The CPU, GPU, node, walltime and per-Project limits are the effective ones
     (F02c, [`db.limits.effective_limits`]): the smallest of the Project's own
@@ -730,17 +752,25 @@ def _reserve(
         checks.append(
             (limit.name, limit.value, current, requested, what, limit.source, limit.scope)
         )
-    if gpu_type_limit is not None and reservation.gpu_type is not None:
+    if gpu_type_cap is not None and reservation.gpu_type is not None:
+        gpu_type_limit = gpu_type_cap.limit
         typed = cursor.execute(
             "SELECT COALESCE(sum(r.gpu) FILTER (WHERE r.project_id = %(project)s), 0) "
             "AS project_gpu, COALESCE(sum(r.gpu), 0) AS gpu "
             "FROM execution_reservations r JOIN execution_attempts a ON a.id = r.attempt_id "
-            "WHERE r.platform_id = %(platform)s AND r.gpu_type = %(gpu_type)s "
-            "AND a.status = ANY(%(live)s) AND a.id <> %(attempt)s",
+            "LEFT JOIN execution_attempt_options o ON o.attempt_id = a.id "
+            "AND o.name = 'partition' "
+            "WHERE r.platform_id = %(platform)s AND r.gpu > 0 "
+            "AND a.status = ANY(%(live)s) AND a.id <> %(attempt)s "
+            "AND (r.gpu_type = %(gpu_type)s OR (r.gpu_type IS NULL AND ("
+            "o.value IS NULL OR o.value #>> '{}' = ANY(%(offered)s) "
+            "OR NOT o.value #>> '{}' = ANY(%(described)s))))",
             {
                 "project": execution["project_id"],
                 "platform": platform_id,
                 "gpu_type": reservation.gpu_type,
+                "offered": list(gpu_type_cap.offered_on),
+                "described": list(gpu_type_cap.described),
                 "live": list(LIVE_ATTEMPT_STATUSES),
                 "attempt": attempt_id,
             },
@@ -786,11 +816,11 @@ def _reserve(
         "owner_user_id" if owner["service"] is None else "owner_service_principal_id"
     )
     recorded = {**limits.summary(), "effective": [limit.summary() for limit in effective]}
-    if gpu_type_limit is not None and reservation.gpu_type is not None:
+    if gpu_type_cap is not None and reservation.gpu_type is not None:
         recorded["gpu_type"] = {
             "gpu_type": reservation.gpu_type,
-            "max_gpus_per_project": gpu_type_limit.max_gpus_per_project,
-            "max_gpus": gpu_type_limit.max_gpus,
+            "max_gpus_per_project": gpu_type_cap.limit.max_gpus_per_project,
+            "max_gpus": gpu_type_cap.limit.max_gpus,
         }
     # The 0034 column only when there is a type, so an untyped reservation still
     # records on a schema before it (upgrade tests).
@@ -1537,7 +1567,7 @@ class ExecutionRegistry:
         authority: AuthorityPin | None = None,
         partition_entitlement: str | None = None,
         gpu_type_entitlement: tuple[str, str] | None = None,
-        gpu_type_limit: GpuTypeLimit | None = None,
+        gpu_type_cap: GpuTypeCap | None = None,
     ) -> Attempt:
         """
         Durably records a new `submitting` attempt before anything is submitted.
@@ -1633,11 +1663,10 @@ class ExecutionRegistry:
                 gpu_type)` an explicit GPU type was admitted under. The charged
                 account must still be entitled to it (0033), share-locked the same
                 way ([`db.executions.GpuTypeNotPermittedError`]).
-            gpu_type_limit ([`gpu_types.GpuTypeLimit`], *optional*): The operator's
-                cap on the reservation's `gpu_type`, counted under the admission
-                lock with the other limits ([`db.AdmissionLimitError`]
-                `gpu_type_per_project` or `gpu_type_per_platform`). Needs
-                `reservation`.
+            gpu_type_cap ([`db.GpuTypeCap`], *optional*): The operator's cap on
+                the reservation's `gpu_type`, counted under the admission lock with
+                the other limits ([`db.AdmissionLimitError`] `gpu_type_per_project`
+                or `gpu_type_per_platform`). Needs `reservation`.
         """
         if (principal.binding_id is None) != (principal.binding_version is None):
             raise ValueError("binding_id and binding_version must be given together")
@@ -1836,7 +1865,7 @@ class ExecutionRegistry:
                     endpoint.platform_id,
                     reservation,
                     limits,
-                    gpu_type_limit,
+                    gpu_type_cap,
                 )
             cursor.execute(
                 "UPDATE executions SET status = 'active', updated_at = now() "

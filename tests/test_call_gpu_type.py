@@ -318,6 +318,25 @@ def test_an_inventory_partition_calls_cannot_run_on_fails_at_startup():
     assert "describes partition(s) elsewhere" in problems
 
 
+def test_limits_need_every_selectable_partition_described():
+    # The document describes `dev` and `16gpus`, not `cpu`.
+    partitions = {"NEST_PLATFORM_BIG_PARTITIONS": "16gpus,cpu"}
+    document = json.dumps(_document(gpu_type_limits=LIMITS))
+    problems = _problems(_settings(**partitions, NEST_PLATFORM_BIG_GPU_TYPES=document))
+    assert "doesn't describe partition(s) cpu" in problems
+    # Without limits, an undescribed partition is fine: it just takes no type.
+    load_controller_config(
+        _settings(**partitions, NEST_PLATFORM_BIG_GPU_TYPES=json.dumps(_document()))
+    )
+    covered = _document(gpu_type_limits=LIMITS)
+    covered["partitions"]["cpu"] = {"architecture": "x86_64", "gpu_types": {}}
+    config = load_controller_config(
+        _settings(**partitions, NEST_PLATFORM_BIG_GPU_TYPES=json.dumps(covered))
+    )
+    inventory = config.platforms["big"].gpu_types
+    assert inventory is not None and inventory.limit("h200") is not None
+
+
 def test_an_inventory_mixing_architectures_fails_at_startup():
     document = _document()
     document["partitions"]["16gpus"]["architecture"] = "aarch64"
@@ -1013,7 +1032,7 @@ class GpuTypeLimitTests(_GpuTypeMixin, _LimitsBase):
             {"gpu_type": "h200", "max_gpus_per_project": 16, "max_gpus": 24},
         )
         # Another type is not counted against it.
-        self.admit(gpu=2, partition="16gpus")
+        self.admit(gpu=2, partition="16gpus", gpu_type="a100")
 
     def test_every_projects_live_gpus_of_a_type_are_capped_together(self):
         self.admit(gpu=16, partition="16gpus", gpu_type="h200")
@@ -1032,13 +1051,63 @@ class GpuTypeLimitTests(_GpuTypeMixin, _LimitsBase):
         refused = self.refusal(gpu=1)
         self.assertEqual(refused.reason, "limit_gpu_type_per_project")
 
-    def test_an_untyped_call_on_a_mixed_partition_is_attributed_to_no_type(self):
-        # The documented caveat: Slurm may place it on any of 16gpus' types, so no
-        # per-type limit counts it.
-        for _ in range(3):
-            self.admit(gpu=16, partition="16gpus")
-            self.assertIsNone(self.reservation_of_latest()["gpu_type"])
+    def test_an_untyped_call_that_could_get_a_capped_type_is_refused(self):
+        # 16gpus offers capped h200 among other types: leaving the type out must not
+        # bypass the cap, even once it is saturated.
         self.admit(gpu=16, partition="16gpus", gpu_type="h200")
+        attempts = len(self.attempts())
+        for gpu in (16, 1, 0):  # even a CPU-only call holds the worker's default GPU
+            with self.subTest(gpu=gpu):
+                refused = self.refusal(gpu=gpu, partition="16gpus")
+                self.assertEqual(refused.reason, "gpu_type_required")
+                self.assertEqual(refused.code, grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertEqual(len(self.attempts()), attempts)
+        # Another, uncapped type on the same partition is still admitted.
+        self.admit(gpu=4, partition="16gpus", gpu_type="a100")
+
+    def test_an_untyped_call_where_no_cap_applies_is_unchanged(self):
+        # Only h100 is capped now, and 16gpus offers no h100.
+        limits = {"h100": {"max_gpus_per_project": 4}}
+        self.use_gpu_types(_document(gpu_type_limits=limits))
+        self.admission = self.limited_admission()
+        self.admit(gpu=16, partition="16gpus")
+        self.assertIsNone(self.reservation_of_latest()["gpu_type"])
+
+    def test_an_undescribed_partition_is_refused_while_caps_apply(self):
+        # `cpu` is selectable but not in the inventory: it could allocate a capped type.
+        self.entitle("proj", "cpu")
+        refused = self.refusal(gpu=1, partition="cpu")
+        self.assertEqual(refused.reason, "gpu_type_required")
+
+    def test_a_batch_script_on_a_capped_partition_is_refused(self):
+        refused = self.refusal(script="hello.sbatch", gpu=1)
+        self.assertEqual(refused.reason, "gpu_type_limit_unbounded")
+
+    def test_live_reservations_without_a_type_count_conservatively(self):
+        # As across the 0034 upgrade, or before the operator set the limits: live
+        # GPUs on 16gpus attributed to no type may be h200, so they count.
+        self.use_gpu_types(_document())
+        self.admission = self.limited_admission()
+        self.admit(gpu=12, partition="16gpus")
+        self.assertIsNone(self.reservation_of_latest()["gpu_type"])
+        self.use_gpu_types(_document(gpu_type_limits=LIMITS))
+        self.admission = self.limited_admission()
+        self.admit(gpu=4, partition="16gpus", gpu_type="h200")
+        refused = self.refusal(gpu=1, partition="16gpus", gpu_type="h200")
+        self.assertEqual(refused.reason, "limit_gpu_type_per_project")
+        self.assertEqual(refused.details["current"], 16)
+        # GPUs on dev, which offers no h200, never count against it.
+        self.admit(gpu=2)
+
+    def test_caps_apply_under_the_slurm_admission_policy_too(self):
+        self.admission = self.limited_admission(
+            limits=dataclasses.replace(PARTITION_LIMITS, policy="slurm")
+        )
+        self.admit(gpu=16, partition="16gpus", gpu_type="h200")
+        refused = self.refusal(gpu=1, partition="16gpus", gpu_type="h200")
+        self.assertEqual(refused.reason, "limit_gpu_type_per_project")
+        refused = self.refusal(gpu=1, partition="16gpus")
+        self.assertEqual(refused.reason, "gpu_type_required")
 
     def test_finished_attempts_release_their_gpus(self):
         first = self.admit(gpu=16, partition="16gpus", gpu_type="h200")

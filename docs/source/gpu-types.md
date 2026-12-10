@@ -171,14 +171,28 @@ limit applies only to new admissions.
 
 An attempt's GPUs count against a type when admission knows the type
 (`gpu_types.attributed_gpu_type`): the call's explicit `gpu_type`, or, for an
-untyped call, the only type the inventory lists for its partition. **Caveat: an
-untyped call on a partition with several types is attributed to no type, so no
-per-type limit counts it**, because Slurm may place it on any of them. On a mixed
-partition, a type's cap therefore bounds only calls that require the type. Where
-a cap must bound every use of a type, put the type on partitions of its own, or
-bound the mixed partition with the Project limits and Platform ceilings of
-[Admission limits](admission-limits). The attribution is recorded with each
-reservation (`execution_reservations.gpu_type`, migration 0034).
+untyped call, the only type the inventory lists for its partition. The attribution
+is recorded with each reservation (`execution_reservations.gpu_type`, migration
+0034). So that no cap is bypassed by leaving the type out, once the inventory sets
+any `gpu_type_limits`:
+
+- Every partition calls can select (`PARTITION` and `PARTITIONS`) must be described
+  in the inventory, or the Controller doesn't start; describe one without GPUs of a
+  listed type with `"gpu_types": {}`.
+- An untyped call on a partition with several types, one of them capped, is refused
+  as `gpu_type_required` (`FAILED_PRECONDITION`): Slurm could place it on the capped
+  type. The caller requires a type (`gpu_type=`, `NEST_GPU_TYPE` or `nest gpu-types
+  use`). A CPU-only call counts too, as it holds the worker's default GPU. Untyped
+  calls where no cap applies (a single-type partition, or one without capped types)
+  are admitted exactly as before.
+- A batch script (`SubmitJob`) on a partition offering a capped type is refused as
+  `gpu_type_limit_unbounded`, since its own `#SBATCH` directives could allocate the
+  type beyond any count.
+- A live GPU reservation attributed to no type counts against every capped type its
+  attempt's partition offers (or any, when its partition isn't described or
+  recorded). This covers attempts admitted before the 0034 upgrade or before the
+  limits were set, so a cap never undercounts at cutover; it may overcount until
+  they finish.
 
 Another deployment that shares the HPC account (Main and Release) counts its own
 reservations only. Slurm's own limits stay authoritative.
@@ -255,8 +269,9 @@ the typed GRES `sacct` reports in `AllocTRES` (the site name, such as
 maps to on the attempt's partition as the attempt's **observed GPU type**
 (`execution_attempt_accounting.observed_gpu_type`, migration 0034;
 `gpu_types.observed_gpu_type`). It is mapped with the inventory in force when the
-record arrives; `gpu_type_resolution` keeps the version the attempt was admitted
-under. No typed GRES, more than one type, or a GRES the inventory doesn't map
+record arrives, whose version is stored with it (`observed_inventory_version`, also
+when the type stays unknown); `gpu_type_resolution` keeps the version the attempt
+was admitted under. No typed GRES, more than one type, or a GRES the inventory doesn't map
 leaves it unknown rather than guessed from the request. `GetExecution` returns it
 as `ExecutionStatus.observed_gpu_type` (field 25) and the Console's executions API
 as `accounting.observed_gpu_type`, so a type requested and a type observed can be
@@ -268,7 +283,7 @@ event carries the type and inventory version.
 `nest gpu-types list` asks the Controller (`ListGpuTypes`, in the Project the SDK
 would use) for the types the Project may require: each granted `(partition,
 type)` pair with the partition's architecture, GPUs per node, the per-type limits
-and the GPUs of the type the Project's live attempts hold now, plus the inventory's
+and the GPUs the Project's live attempts hold that are attributed to the type, plus the inventory's
 version and whether it is stale. Only granted pairs are listed; nothing else about
 the inventory is revealed. `--json` prints the same. It needs `run.read` in the
 Project; a service principal is refused, and a Controller without an inventory

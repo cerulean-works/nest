@@ -2506,6 +2506,17 @@ def _gpu_type_inventory(
             f"{prefix}PARTITION, {prefix}ENV_BUILD_PARTITION nor listed in {prefix}PARTITIONS"
         )
         return None
+    selectable = [default, *(p.name for p in partitions)]
+    uncovered = [p for p in selectable if inventory.partition(p) is None]
+    if inventory.limits and uncovered:
+        # A cap is enforced only where admission knows which types a partition can
+        # allocate: one that isn't described could hand out a capped type uncounted.
+        reader.fail(
+            f"{name} sets gpu_type_limits but doesn't describe partition(s) "
+            f"{', '.join(uncovered)} that calls can select; describe each (with "
+            '"gpu_types": {} for one without GPUs of a listed type)'
+        )
+        return None
     architectures = sorted({p.architecture for p in inventory.partitions})
     if len(architectures) > 1:
         # One Platform has one worker runtime image and one environment cache, so

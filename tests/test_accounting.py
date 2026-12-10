@@ -618,6 +618,7 @@ class QueueTests(_Base):
         self.slurm.tres[job] = "cpu=8,gres/gpu=1"
         self.collector(inventory=inventory).collect()
         observed = {}
+        versions = set()
         for name, attempt in (
             ("typed", typed),
             ("unmapped", unmapped),
@@ -627,10 +628,13 @@ class QueueTests(_Base):
             stored = self.queue.get(attempt.id)
             assert stored is not None and stored.status == "recorded"
             observed[name] = stored.observed_gpu_type
+            versions.add(stored.observed_inventory_version)
         # Unknown stays unknown: never guessed from what was requested.
         self.assertEqual(
             observed, {"typed": "h200", "unmapped": None, "mixed": None, "untyped": None}
         )
+        # The version that mapped it, even where the type stayed unknown.
+        self.assertEqual(versions, {2})
 
     def test_without_an_inventory_nothing_is_observed(self):
         attempt, job = self.finished()
@@ -640,6 +644,7 @@ class QueueTests(_Base):
         assert stored is not None
         self.assertEqual(stored.status, "recorded")
         self.assertIsNone(stored.observed_gpu_type)
+        self.assertIsNone(stored.observed_inventory_version)
 
     def test_partial_and_late_records_are_retried_with_backoff(self):
         done, _ = self.finished()

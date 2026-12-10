@@ -989,6 +989,7 @@ def _accounting(accounting: AttemptAccounting | None) -> dict[str, object] | Non
         "max_rss_bytes": accounting.max_rss_bytes,
         # The logical type gpu_type maps to in the operator's inventory (#192).
         "observed_gpu_type": accounting.observed_gpu_type,
+        "observed_inventory_version": accounting.observed_inventory_version,
     }
 
 

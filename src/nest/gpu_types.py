@@ -640,7 +640,8 @@ def attributed_gpu_type(
     The logical GPU type a call's GPUs are counted against at admission: its explicit
     type, else the only type the inventory lists for its partition. An untyped call
     on a partition with several types (or none in the inventory) is attributed to no
-    type, so per-type limits do not count it: Slurm may place it on any of them.
+    type: Slurm may place it on any of them. Where such a type is capped, admission
+    refuses the call rather than leave it uncounted (`gpu_type_required`).
     """
     if explicit is not None:
         return explicit

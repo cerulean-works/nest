@@ -50,6 +50,7 @@ _FIELDS = (
 _QUALIFIED = ", ".join(f"q.{name.strip()}" for name in _FIELDS.split(",")) + (
     # Read through to_jsonb so a schema before 0034 reads it as NULL.
     ", to_jsonb(q) ->> 'observed_gpu_type' AS observed_gpu_type"
+    ", (to_jsonb(q) ->> 'observed_inventory_version')::integer AS observed_inventory_version"
 )
 
 
@@ -113,6 +114,8 @@ class AttemptAccounting:
         observed_gpu_type (`str`, *optional*): The logical GPU type Slurm allocated,
             mapped from `gpu_type` through the operator's inventory when recorded
             (0034); `None` when unknown or before 0034.
+        observed_inventory_version (`int`, *optional*): The inventory version that
+            mapping used; `None` when no inventory was consulted.
     """
 
     status: str
@@ -136,6 +139,7 @@ class AttemptAccounting:
     max_rss_bytes: int | None = None
     raw_record: str | None = None
     observed_gpu_type: str | None = None
+    observed_inventory_version: int | None = None
 
     @property
     def queue_wait_seconds(self) -> int | None:
@@ -271,14 +275,23 @@ class AccountingQueue:
         record: SlurmJobAccounting,
         *,
         observed_gpu_type: str | None = None,
+        observed_inventory_version: int | None = None,
     ) -> bool:
         """
         Stores Slurm's final record for a pending row; returns whether it did.
-        `observed_gpu_type` is the logical type its typed GRES maps to (0034).
+        `observed_gpu_type` is the logical type its typed GRES maps to, through
+        inventory version `observed_inventory_version` (0034).
         """
-        # The 0034 column only with a value, so a schema before it still records.
+        if observed_gpu_type is not None and observed_inventory_version is None:
+            raise ValueError("An observed GPU type needs the inventory version that mapped it")
+        # The 0034 columns only with a value, so a schema before it still records.
         observed: LiteralString = (
-            "observed_gpu_type = %s, " if observed_gpu_type is not None else ""
+            "observed_inventory_version = %s, " if observed_inventory_version is not None else ""
+        )
+        if observed_gpu_type is not None:
+            observed = observed + "observed_gpu_type = %s, "
+        observed_values = tuple(
+            value for value in (observed_inventory_version, observed_gpu_type) if value is not None
         )
         with transaction(self.database, None, "record Slurm accounting") as cursor:
             row = cursor.execute(
@@ -291,7 +304,7 @@ class AccountingQueue:
                 "raw_record = %s "
                 "WHERE attempt_id = %s AND status = 'pending' RETURNING attempt_id",
                 (
-                    *((observed_gpu_type,) if observed_gpu_type is not None else ()),
+                    *observed_values,
                     # Only the base state: "CANCELLED by <uid>" names an HPC UID, which
                     # stays in raw_record for operators.
                     record.state.split()[0][:100] if record.state.split() else "UNKNOWN",

@@ -274,7 +274,12 @@ class AccountingCollector:
             if record is not None and record.final:
                 try:
                     recorded += self.queue.record(
-                        job.attempt_id, record, observed_gpu_type=self.observed(job, record)
+                        job.attempt_id,
+                        record,
+                        observed_gpu_type=self.observed(job, record),
+                        observed_inventory_version=(
+                            self.inventory.version if self.inventory is not None else None
+                        ),
                     )
                     continue
                 except DatabaseError as exc:

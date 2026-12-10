@@ -16,8 +16,15 @@
 -- actually allocated, mapped from the record's typed GRES (gpu_type, as Slurm
 -- named it) through the inventory partition the attempt ran on, when the
 -- collector recorded it. NULL when Slurm recorded no typed GRES, more than one
--- type, or one the inventory does not map: unknown is never guessed. Set only
--- together with a recorded row.
+-- type, or one the inventory does not map: unknown is never guessed.
+-- observed_inventory_version is the inventory version that mapping used (set
+-- whenever the collector had an inventory, even when the type stayed unknown),
+-- since the inventory may change between admission and the record; NULL means
+-- no inventory was consulted. Both are set only together with a recorded row.
+--
+-- Admission counts a cap conservatively across the cutover: a live GPU
+-- reservation attributed to no type (any from before this migration) counts
+-- against every capped type its attempt's partition offers (see GpuTypeCap).
 --
 -- Additive: existing rows keep NULL, the same as unattributed.
 
@@ -30,5 +37,10 @@ CREATE INDEX execution_reservations_gpu_type
 ALTER TABLE execution_attempt_accounting
     ADD COLUMN observed_gpu_type text
         CHECK (observed_gpu_type ~ '^[a-z0-9][a-z0-9_.-]{0,31}$'),
+    ADD COLUMN observed_inventory_version integer
+        CHECK (observed_inventory_version >= 0),
     ADD CONSTRAINT execution_attempt_accounting_observed_recorded
-        CHECK (status = 'recorded' OR observed_gpu_type IS NULL);
+        CHECK (status = 'recorded'
+               OR (observed_gpu_type IS NULL AND observed_inventory_version IS NULL)),
+    ADD CONSTRAINT execution_attempt_accounting_observed_inventory
+        CHECK (observed_gpu_type IS NULL OR observed_inventory_version IS NOT NULL);
