@@ -367,7 +367,19 @@ R4 and R5 with `NEST_PROFILE=hosted` and none of the variables above, against
 With a non-member, a revoked member, and a member who names a wrong
 `NEST_PROJECT_ID`, run the same small call, then send one call without a session,
 one with a forged `x-forwarded-for`, and one `SubmitJob` batch script
-(`examples/grpc_slurm_jobs.py` with the R5 settings). Expected:
+(`examples/grpc_slurm_jobs.py` with the R5 settings plus `NEST_SLURM_WORKDIR`,
+which it reads; a placeholder path is enough, because the batch-script check
+refuses the call before anything reaches Slurm). Do not set `NEST_SLURM_ACCOUNT`,
+so that the Project's default account is used: a named account that is not linked
+to the Project is refused earlier, as `not_permitted`, and never reaches the
+batch-script check:
+
+```bash
+export NEST_SLURM_WORKDIR=/placeholder/workdir
+uv run examples/grpc_slurm_jobs.py
+```
+
+Expected:
 `RemoteAccessDeniedError` or `UNAUTHENTICATED`, and `FAILED_PRECONDITION`
 (`limit_batch_scripts_unbounded`) for the batch script. Each audit record names
 the real client address, never the forged one. Then check that nothing reached
