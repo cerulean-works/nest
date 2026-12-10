@@ -89,7 +89,8 @@ Slurm size in whole MiB with an optional `M`, `G` or `T` suffix (either case),
 such as `"32G"`, `"4096M"` or `"1T"`; no suffix means MiB, as in `sbatch --mem`.
 `0` (all of a node's memory in Slurm), `K` sizes, fractions and Slurm's
 per-CPU/per-GPU forms are refused. It replaces the Platform's memory, which is
-the GPUs per node times `NEST_SLURM_MEMORY_PER_GPU` when that is set and
+the GPUs per node times `NEST_SLURM_MEMORY_PER_GPU` when that is set (for a
+CPU-only call, its CPUs times `NEST_SLURM_MEMORY_PER_CPU` when that is set) and
 otherwise the worker script's `#SBATCH --mem=1G`, so a CPU-only call can ask for
 memory too. Unset, nothing changes. For a distributed call it is the memory of
 each node, shared by that node's ranks, and it lets the call run on a Platform

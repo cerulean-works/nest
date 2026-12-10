@@ -200,7 +200,7 @@ Reading needs `run.read` in the execution's Project; cancelling needs
 | `SUCCEEDED` | The function returned. `result()` returns its value. |
 | `FAILED` | The function raised (`error_kind` `remote_application_error`: `result()` raises [`errors.RemoteExecutionError`] with its traceback), or something outside it failed (`result()` raises [`errors.ExecutionFailedError`]). |
 | `CANCELLED` | Cancelled. `result()` raises [`errors.ExecutionCancelledError`]. |
-| `UNKNOWN` | `sbatch` may have run, but no Slurm job ID arrived (for example SSH timed out during `sbatch`). Nest never resubmits it; an operator reconciles it from Slurm's records. `result()` raises [`errors.ExecutionOutcomeUnknownError`]. |
+| `UNKNOWN` | `sbatch` may have run, but no Slurm job ID arrived (for example SSH timed out during `sbatch`). Nest never resubmits it. The Controller records its job from Slurm accounting when exactly one job carries the attempt's Nest identifier; otherwise, including when no job is found, an operator reconciles it (see [Reconcile an unknown attempt](execution-registry#reconcile-an-unknown-attempt)). `result()` raises [`errors.ExecutionOutcomeUnknownError`]. |
 
 `status().acknowledgement` tells how far the submission got: `ACCEPTED` (Nest
 recorded it, no Slurm job yet), `CONFIRMED` (Slurm accepted it, and
@@ -418,8 +418,10 @@ credentials. Such executions are refused at admission today.
 
 ## Operator notes
 
-- `nest-db execution list` shows live attempts. An `unknown` attempt is
-  resolved with `nest-db execution reconcile` (see
+- `nest-db execution list` shows live attempts. A `submission_unknown`
+  attempt whose job `sacct` shows unambiguously is recorded by the Controller;
+  any `unknown` attempt can be resolved with
+  `nest-db execution reconcile`, which stays the override (see
   [Reconcile an unknown attempt](execution-registry#reconcile-an-unknown-attempt)).
   If its cancellation had been requested and the operator confirms that Slurm
   has no job (`--not-submitted`), it becomes `cancelled`.

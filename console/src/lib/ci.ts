@@ -67,6 +67,21 @@ export interface CIProjectView {
 	request_ttl_days: number;
 	gh_command: string;
 	requests: CIRequest[];
+	service_principals: CIPrincipal[];
+	/** `NEST_SERVICE_SESSION_LIMIT_MAX`: the most a Project may set. */
+	session_limit_max: number;
+}
+
+/** A service principal holding an active grant on the Project. */
+export interface CIPrincipal {
+	id: string;
+	name: string;
+	description: string | null;
+	/** Of the Console request that created it, if one of this Project's did. */
+	repository: string | null;
+	max_active_sessions: number;
+	/** It also acts in another Project, so only the operator changes its limit. */
+	shared: boolean;
 }
 
 export interface CIExchange {
