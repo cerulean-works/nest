@@ -135,6 +135,7 @@ CONTROLLER_SETTINGS = {
     "NEST_WORKLOAD_OIDC_AUDIENCE",
     "NEST_WORKLOAD_TOKEN_TTL",
     "NEST_SERVICE_EXECUTION",
+    "NEST_SERVICE_SESSION_LIMIT_MAX",
     "NEST_PLATFORMS_ENV",
 }
 # Variables that only the Dokploy file's sidecar or PostgreSQL may see.
@@ -425,7 +426,7 @@ def check_dokploy(dokploy):
     ]["controller"]["environment"]
     assert google["NEST_AUTH_HTTP_BIND"] == "0.0.0.0:8080"
     # CI workload identity stays off unless its audience is set, service execution
-    # (D10) stays disabled unless the operator enables it, and all three settings
+    # (D10) stays disabled unless the operator enables it, and all four settings
     # reach the Controller unchanged when they are set.
     assert controller["environment"]["NEST_WORKLOAD_OIDC_AUDIENCE"] == ""
     assert controller["environment"]["NEST_WORKLOAD_TOKEN_TTL"] == ""
@@ -467,6 +468,7 @@ def check_service_execution():
         "NEST_WORKLOAD_OIDC_AUDIENCE": "https://auth.nest.example.org/workload",
         "NEST_WORKLOAD_TOKEN_TTL": "300",
         "NEST_SERVICE_EXECUTION": "enabled",
+        "NEST_SERVICE_SESSION_LIMIT_MAX": "8",
     }
     for name in (
         "compose.yaml",

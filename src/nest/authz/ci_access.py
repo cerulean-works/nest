@@ -34,6 +34,7 @@ from uuid import UUID
 import psycopg
 
 from .._logging import get_logger
+from ..config import DEFAULT_SERVICE_SESSION_LIMIT_MAX
 from ..db._transaction import as_uuid, transaction
 from ..db.ci_access import (
     CIAccessError,
@@ -46,7 +47,12 @@ from ..db.ci_access import (
     validate_request,
 )
 from ..db.connection import Database, DatabaseError
-from ..db.service_principals import change_refusal, validate_repository
+from ..db.service_principals import (
+    ProjectPrincipal,
+    ServicePrincipalStore,
+    change_refusal,
+    validate_repository,
+)
 from .policy import Action, Decision, Principal, decide
 from .service import (
     AccessDeniedError,
@@ -76,10 +82,12 @@ class CIAccessSettings:
     Attributes:
         audience (`str | None`): `NEST_WORKLOAD_OIDC_AUDIENCE`; `None` when unset.
         service_execution (`bool`): `NEST_SERVICE_EXECUTION=enabled`.
+        session_limit_max (`int`): `NEST_SERVICE_SESSION_LIMIT_MAX`.
     """
 
     audience: str | None = None
     service_execution: bool = False
+    session_limit_max: int = DEFAULT_SERVICE_SESSION_LIMIT_MAX
 
     @property
     def missing(self) -> list[str]:
@@ -127,6 +135,7 @@ class CIProjectView:
     platforms: list[dict[str, Any]]
     access: dict[UUID, str] = field(default_factory=dict)
     names: dict[UUID, str] = field(default_factory=dict)
+    principals: list[ProjectPrincipal] = field(default_factory=list)
 
 
 def _strings(value: object, name: str) -> list[str]:
@@ -305,7 +314,55 @@ class CIAccessService:
                     [u for r in requests for u in (r.requested_by_user_id, r.decided_by_user_id)],
                     members_of=pid,
                 ),
+                ServicePrincipalStore.project_principals(cursor, pid),
             )
+
+    def set_session_limit(
+        self,
+        principal: Principal,
+        project_id: UUID | str,
+        service_principal_id: UUID | str,
+        max_active_sessions: object,
+        reason: str | None = None,
+    ) -> ProjectPrincipal:
+        """
+        Sets how many service sessions one of the Project's principals may hold at
+        once, from the next exchange. No live session ends.
+
+        Raises:
+            [`authz.AccessDeniedError`]: For anyone but an Owner or Admin.
+            [`db.ServicePrincipalNotFoundError`]: If the Project has no such principal.
+            [`db.ServicePrincipalError`]: If it also acts in another Project.
+            `ValueError`: For a value that is no integer or is out of bounds.
+        """
+        pid = as_uuid(project_id, "project_id")
+        spid = as_uuid(service_principal_id, "service_principal_id")
+        why = require_reason(reason) if reason else None
+        with self._manager(
+            principal,
+            pid,
+            "service_principal.limits_change",
+            {"service_principal_id": str(spid)},
+        ) as (cursor, _):
+            # Checked after the role, so a refused caller learns nothing about bounds.
+            if not isinstance(max_active_sessions, int) or isinstance(max_active_sessions, bool):
+                raise ValueError("max_active_sessions must be a whole number")  # noqa: TRY004
+            changed = self.store.principals.set_session_limit_in(
+                cursor,
+                pid,
+                spid,
+                max_active_sessions,
+                ceiling=self.settings.session_limit_max,
+                user_id=principal.user_id,
+                reason=why,
+            )
+        logger.info(
+            "Service principal session limit set id=%s project_id=%s max_active_sessions=%d",
+            spid,
+            pid,
+            changed.principal.max_active_sessions,
+        )
+        return changed
 
     def lookup(
         self, principal: Principal, project_id: UUID | str, repository: object

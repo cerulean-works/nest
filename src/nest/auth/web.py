@@ -132,6 +132,7 @@ from ..config import (
     CLI_SCOPES,
     CONNECT_API_PATH,
     CONSOLE_PATH,
+    DEFAULT_SERVICE_SESSION_LIMIT_MAX,
     INVITATION_PAGE_PATH,
     INVITATIONS_API_PATH,
     ORGANIZATIONS_API_PATH,
@@ -2712,6 +2713,9 @@ class AuthHTTPServer(ThreadingHTTPServer):
             settings=CIAccessSettings(
                 workload.config.audience if workload is not None else None,
                 workload is not None and workload.config.service_execution,
+                workload.config.session_limit_max
+                if workload is not None
+                else DEFAULT_SERVICE_SESSION_LIMIT_MAX,
             ),
             lookup=GitHubRepositoryLookup(),
         )

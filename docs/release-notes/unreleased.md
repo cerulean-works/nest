@@ -47,6 +47,11 @@
 
 ## Console
 
+- **A Project's Owners and Admins set how many sessions a CI service principal
+  holds at once** (`max_active_sessions`) on the *CI access* page, or with
+  `POST /api/projects/<id>/ci-access/principals/<id>/limits`, up to the new
+  `NEST_SERVICE_SESSION_LIMIT_MAX` (default 20). A principal that also acts in
+  another Project stays the operator's (#235).
 - **A run's Output shows only what the function printed.** The worker writes the
   function's stdout and stderr, with an uncaught exception's traceback, to its
   own file per attempt (per rank for a distributed call), and Nest's own lines

@@ -14,6 +14,7 @@
 		eventRefWarning,
 		WORKFLOW,
 		type CILookup,
+		type CIPrincipal,
 		type CIRequest
 	} from '#lib/ci.ts';
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
@@ -168,6 +169,33 @@
 	let acting = $state<CIRequest | null>(null);
 	let withdrawOpen = $state(false);
 	let revokeOpen = $state(false);
+
+	// ---- Session limits --------------------------------------------------------------------
+
+	const PRINCIPALS: Column[] = [
+		{ id: 'principal', label: 'Service principal', fill: true },
+		{ id: 'sessions', label: 'Sessions at once', align: 'end' },
+		{ id: 'actions', label: 'Actions', quiet: true, align: 'end' }
+	];
+
+	let limiting = $state<CIPrincipal | null>(null);
+	let limitOpen = $state(false);
+	let limit = $state('');
+	/** A raise stops at the operator's maximum; a limit set above it can stay or come down. */
+	const limitTop = $derived(
+		Math.max(view?.session_limit_max ?? 1, limiting?.max_active_sessions ?? 1)
+	);
+	const limitValid = $derived(
+		/^\d+$/.test(limit.trim()) && Number(limit) >= 1 && Number(limit) <= limitTop
+	);
+
+	async function saveLimit(reason: string) {
+		const target = `${path}/principals/${q(limiting!.id)}/limits`;
+		await change(
+			() => post(target, { max_active_sessions: Number(limit), reason }),
+			'Session limit changed.'
+		);
+	}
 </script>
 
 {#if !data.ci.ok || !view}
@@ -392,6 +420,42 @@
 				{#snippet empty()}No CI access requests yet.{/snippet}
 			</DataTable>
 		</Section>
+
+		<Section
+			title="Service principals"
+			lead="Each workflow run holds a session until it expires, ten minutes unless the operator changed it. A run that signs in while all are held is refused."
+			id="ci-principals-h"
+		>
+			<DataTable
+				label="Service principals"
+				columns={PRINCIPALS}
+				rows={view.service_principals}
+				key={(p: CIPrincipal) => p.id}
+			>
+				{#snippet cell(p: CIPrincipal, col: string)}
+					{#if col === 'principal'}
+						{p.repository ?? p.name}
+						<span class="block truncate text-xs text-muted-foreground">
+							{p.shared ? 'Also in another Project: the operator changes its limit' : p.name}
+						</span>
+					{:else if col === 'sessions'}
+						{p.max_active_sessions}
+					{:else if !p.shared}
+						<Button
+							size="xs"
+							variant="ghost"
+							aria-label="Change the session limit of {p.repository ?? p.name}"
+							onclick={() => {
+								limiting = p;
+								limit = String(p.max_active_sessions);
+								limitOpen = true;
+							}}>Change</Button
+						>
+					{/if}
+				{/snippet}
+				{#snippet empty()}No service principal can act in this Project yet.{/snippet}
+			</DataTable>
+		</Section>
 	</Page>
 
 	<ActionDialog
@@ -411,4 +475,21 @@
 		run={(reason) =>
 			change(() => post(`${path}/requests/${acting!.id}/revoke`, { reason }), 'CI access revoked.')}
 	/>
+	<ActionDialog
+		bind:open={limitOpen}
+		title="Change the session limit of {limiting?.repository ??
+			limiting?.name ??
+			'this principal'}?"
+		description="It applies from the next sign-in. Sessions already open are not ended."
+		submit="Save limit"
+		reason="Concurrent workflow runs"
+		ready={limitValid}
+		run={saveLimit}
+	>
+		<div class="grid gap-1.5">
+			<label for="ci-limit" class="text-[13px] font-medium">Sessions at once</label>
+			<Input id="ci-limit" inputmode="numeric" autocomplete="off" bind:value={limit} />
+			<p class="text-xs text-muted-foreground">1 to {limitTop}.</p>
+		</div>
+	</ActionDialog>
 {/if}
