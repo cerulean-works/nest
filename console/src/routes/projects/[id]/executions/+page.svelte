@@ -221,16 +221,18 @@
 								{#if r.error_kind}<span class="sr-only">({r.error_kind})</span>{/if}
 							</span>
 						{:else if col === 'owner'}
+							{@const who = submitter(r)}
 							{#if !r.mine && r.owner?.ci?.request_id}
 								<a
-									class="relative z-10 underline-offset-4 hover:underline"
+									class="relative z-10 block max-w-[10rem] truncate underline-offset-4 hover:underline"
+									title={who}
 									href={resolve('/projects/[id]/ci-access/[rid]', {
 										id: data.id,
 										rid: r.owner.ci.request_id
-									})}>{submitter(r)}</a
+									})}>{who}</a
 								>
 							{:else}
-								{submitter(r)}
+								<span class="block max-w-[10rem] truncate" title={who}>{who}</span>
 							{/if}
 						{:else if col === 'created'}
 							<time datetime={r.created_at ?? undefined} title={when(r.created_at)}
@@ -242,7 +244,7 @@
 							{@const core = shapeCore(r.resources)}
 							{@const part = r.resources.partition}
 							<span class="flex items-baseline gap-1 whitespace-nowrap" title={shape(r.resources)}>
-								{#if core}<span>{core}</span>{/if}
+								{#if core}<span class="max-w-[12rem] truncate">{core}</span>{/if}
 								{#if core && part}<span aria-hidden="true">·</span>{/if}
 								{#if part}<span class="max-w-[8rem] truncate">{part}</span>{/if}
 								{#if !core && !part}—{/if}
