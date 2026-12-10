@@ -22,6 +22,7 @@ from ._logging import (
     register_secret,
     request_context,
 )
+from .accounting import AccountingCollector
 from .admission import (
     REMOTE_APPLICATION_ERROR,
     AdmissionRefusedError,
@@ -92,6 +93,7 @@ from .db import (
     sync_platforms,
     verify,
 )
+from .db.accounting import AccountingQueue
 from .db.executions import ListingTimeoutError, request_digest
 from .detached import (
     STATES,
@@ -2999,6 +3001,36 @@ def settle_threshold(config: ControllerConfig) -> timedelta:
     return timedelta(seconds=config.result_timeout + 2 * config.ssh_timeout + 60)
 
 
+def build_collector(
+    config: ControllerConfig, database: Database | None, admission: RegistryAdmission | None
+) -> AccountingCollector | None:
+    """
+    The served Platform's Slurm accounting collector (#263), or `None` without the
+    Execution Registry. It shares the admission's backend, and so its SSH
+    transport, with every other Slurm query of this Controller.
+    """
+    if admission is None or database is None:
+        return None
+    logger.info(
+        "Slurm accounting collector platform_id=%s interval=%g batch=%s deadline=%g",
+        admission.platform_id,
+        config.accounting_interval,
+        config.accounting_batch,
+        config.accounting_deadline,
+    )
+    return AccountingCollector(
+        AccountingQueue(database),
+        admission.backend,
+        admission.platform_id,
+        interval=config.accounting_interval,
+        batch=config.accounting_batch,
+        deadline=config.accounting_deadline,
+        # The whole submission, environment build included, as restart recovery
+        # bounds it: an attempt's worker sbatch never starts later than this.
+        submission_limit=recovery_threshold(config).total_seconds(),
+    )
+
+
 def build_server(config: ControllerConfig, guard: RpcGuard | None = None) -> grpc.Server:
     """
     The bounded gRPC server (H07): `max_workers` threads, at most
@@ -3141,6 +3173,8 @@ def main():
         else None
     )
 
+    collector = build_collector(config, database, admission)
+
     detached = DetachedRunner(DETACHED_PREPARATIONS) if admission is not None else None
     execution_pb2_grpc.add_ExecutionServiceServicer_to_server(
         ExecutionService(
@@ -3176,6 +3210,8 @@ def main():
             # Attempts a stopped Controller left without a Slurm job ID become
             # unknown before any new submission is admitted.
             sweeper.start()
+        if collector is not None:
+            collector.start()
         server.start()
         record_start(config, database)
         auth = start_auth_service(
@@ -3237,6 +3273,8 @@ def main():
             detached.shutdown(wait=False)
         if sweeper is not None:
             sweeper.stop()
+        if collector is not None:
+            collector.stop()
         if auth is not None:
             auth.stop()
         if email.worker is not None:
