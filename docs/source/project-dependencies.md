@@ -74,3 +74,26 @@ dependencies.
 
 Environment creation and queueing count toward the client's RPC deadline. See
 [Environment variables and defaults](configuration) for the current limits.
+
+## Python version
+
+Nest ships the function and its arguments with cloudpickle, which only loads in
+the Python minor version that pickled them. The remote environment must therefore
+run the same Python minor version as your client (Python 3.14 today):
+
+- The HPC backend builds the environment with the runtime image's own Python. It
+  never uses a Python that uv would download or one installed earlier under the
+  HPC account's home directory.
+- The project's `requires-python`, in `pyproject.toml` and in `uv.lock`, must
+  allow your client's Python version. Otherwise `.remote()` and `.submit()` raise
+  `nest.errors.PythonVersionMismatchError`, a `ValueError`, before anything is
+  sent. Allow the version (for example `requires-python = ">=3.14"`), run
+  `uv lock`, and call again.
+- Before the function is unpickled, the worker compares the remote interpreter's
+  version with the one your client recorded when it submitted the call. If they
+  differ, the call does not run and raises `RemoteExecutionError` with
+  `remote_type` `nest.errors.PythonVersionMismatchError`. See
+  [Handle remote errors](remote-errors#python-version-mismatch).
+
+This check does not change environment IDs, so an existing environment is not
+rebuilt.

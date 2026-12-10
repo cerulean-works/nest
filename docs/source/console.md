@@ -23,6 +23,7 @@ use, but hiding a control changes nothing on the server.
 | Your projects | `/console#/projects` | Any signed-in User | Searchable list with a role filter, your role and whether each Project can run here; platform administrators also get *New project* |
 | New project | `/console#/projects/new` | `platform_admin` | A name and an Owner found by searching names and email addresses. The old address `#/admin/new` opens this page |
 | Project: members | `/console#/projects/<id>` | Every role | Members by name; Owner and Admin add members by email, change roles and remove; non-Owners leave |
+| Project: executions | `/console#/projects/<id>/executions`, `…/executions/<execution ID>` | Owner, Admin (every run); a member (own runs); the submitter cancels | The Project's runs on this Controller's Platform with filters and pages; one run's state, attempt timeline, environment digests, log and result status; cancel your own live run (see [See your Executions in the browser](console-executions)) |
 | Project: invitations | `/console#/projects/<id>/invitations` | Owner, Admin | Email invitations (invite, resend, revoke) and Invite Links (create, revoke) |
 | Project: activity | `/console#/projects/<id>/activity` | Owner, Admin | Recent membership changes (Project audit) |
 | Project: usage limits | `/console#/projects/<id>/limits` | Every role reads; Owner, Admin change | The Project's own limits, on every Platform and per Platform, beside the limit that applies and where it comes from, and what the Project's live work holds now; set, change and clear (see [Usage limits](#usage-limits)) |
@@ -306,7 +307,7 @@ policy in the server's answer, never from the click alone.
 ```text
 browser ──HTTPS──▶ TLS reverse proxy ──HTTP──▶ Controller auth listener (NEST_AUTH_HTTP_BIND)
                                                 ├─ GET /console, /console/_app/* (the built app)
-                                                ├─ GET /console/console.css, cerulean-mark.png (listener pages)
+                                                ├─ GET /console/cerulean-mark.png (the mark)
                                                 ├─ /auth/google/login, callback, /auth/session*
                                                 └─ /api/projects, /api/invitations, /api/connect, /api/admin
 ```
@@ -359,10 +360,11 @@ browser ──HTTPS──▶ TLS reverse proxy ──HTTP──▶ Controller au
   same-origin`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and
   `Cache-Control: no-store`. Every other route keeps its own policy:
   `default-src 'none'; frame-ancestors 'none'` for the JSON API. The sign-in
-  result, CLI approval and invitation pages load the Console's stylesheet and mark
-  under `default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none';
-  form-action 'self'; frame-ancestors 'none'` (the invitation page adds the hash of
-  its one script); none of them runs a same-origin script.
+  result, CLI approval and invitation pages load the Console's own built
+  stylesheet, its self-hosted fonts and the mark under `default-src 'none';
+  style-src 'self'; font-src 'self'; img-src 'self'; base-uri 'none'; form-action
+  'self'; frame-ancestors 'none'` (the invitation page adds the hash of its one
+  script); none of them runs a same-origin script.
   `Referrer-Policy: same-origin` is needed because a same-origin `fetch` POST from
   a `no-referrer` page sends `Origin: null`, which the CSRF check refuses.
 - **No secrets in the browser.** The Console holds no client secret, database URL,
@@ -395,6 +397,10 @@ When adding a page, build it from these components, and never insert markup from
 data.
 
 ## Develop the Console
+
+The Console builds with Node.js 24, the version CI uses. pnpm comes from Node's
+corepack at the version `packageManager` names in `console/package.json`: run
+`corepack enable` once.
 
 ```bash
 cd console

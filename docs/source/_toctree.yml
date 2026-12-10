@@ -41,6 +41,8 @@ guide:
         title: Invite people to a Project
       - local: console
         title: Manage Projects in the browser
+      - local: console-executions
+        title: See your Executions in the browser
       - local: ci-access
         title: Request CI access for a Project
       - local: hosted-connection

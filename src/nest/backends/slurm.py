@@ -1,6 +1,7 @@
 import hashlib
 import re
 import shlex
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -9,9 +10,10 @@ from pathlib import Path
 from typing import ClassVar
 
 from .. import outcome
+from .. import python_version as nest_python
 from .. import source as nest_source
 from .._logging import current_request_id, get_logger, operation
-from ..config import DEFAULT_PARTITION, JobShapePolicy, load_log_level
+from ..config import DEFAULT_PARTITION, JobShapePolicy, load_log_level, slurm_job_name
 from ..config import ENVIRONMENT_BUILD_TIME as _ENVIRONMENT_BUILD_TIME
 from ..errors import (
     ExecutionTimeoutError,
@@ -24,8 +26,10 @@ from ..errors import (
     SSHError,
     SSHTimeoutError,
     SubmissionUnknownError,
+    WorkerBundleError,
     WorkerProtocolError,
 )
+from ..worker_bundle import KEEP_PREVIOUS, RELEASES, WorkerBundle
 from .transport import (
     ControllerSSHTransport,
     ExecutionAuthority,
@@ -86,7 +90,9 @@ def new_execution_id() -> str:
 
 
 WORKER_SCRIPT = "project/scripts/worker.sbatch"
-"""The deployed worker batch script, relative to `worker_workdir`."""
+"""The worker script of a legacy Nest checkout, used when no worker bundle is set."""
+ENVIRONMENT_SCRIPT = "project/scripts/environment-smoke.sbatch"
+"""The environment build script of a legacy Nest checkout."""
 
 _SUBMIT_MARKER = "nest-sbatch-started"
 """Printed before `sbatch` so an SSH failure can show whether submission began."""
@@ -310,6 +316,10 @@ class SlurmAccounting:
 FINAL_JOB_STATES = frozenset({*_FAILED_STATES, "COMPLETED", "TIMEOUT"})
 """Slurm states after which a job's `ExitCode` no longer changes."""
 
+# Runtime image digests by (login node host, port, image path): the image's stat
+# key and its digest (see `SlurmBackend.runtime_digest`).
+_RUNTIME_DIGESTS: dict[tuple[str, int | None, str], tuple[str, str]] = {}
+
 _EXIT_CODE = re.compile(r"([0-9]{1,3}):([0-9]{1,3})")
 
 
@@ -401,7 +411,12 @@ class SlurmConfig:
         time (`str`, *optional*): Default `sbatch --time` value. Omits the flag if unset.
         work_root (`str`, *optional*): Absolute directory for staged execution payloads.
         worker_workdir (`str`, *optional*): Remote Nest directory containing the
-            deployed `project`, `images`, and `environments` directories.
+            `images` and `environments` directories, the staged worker bundles under
+            `releases`, and, without a worker bundle, a legacy `project` checkout.
+        worker_bundle ([`worker_bundle.WorkerBundle`], *optional*): The worker bundle
+            this Controller delivers. Jobs then run scripts and code from
+            `worker_workdir/releases/<bundle ID>/`, staged before the first
+            submission. Unset uses the legacy `worker_workdir/project` checkout.
         ssh_timeout (`float`, *optional*, defaults to `60`): Seconds allowed for each
             SSH command or file transfer.
         result_timeout (`float`, *optional*, defaults to `600`): Default polling
@@ -463,6 +478,7 @@ class SlurmConfig:
     max_result_bytes: int | None = None
     shape: JobShapePolicy = field(default_factory=JobShapePolicy)
     platform_id: str = ""
+    worker_bundle: WorkerBundle | None = None
 
     def __post_init__(self):
         if not re.fullmatch(r"[a-z0-9_-]{0,64}", self.platform_id):
@@ -673,6 +689,66 @@ def check_worker_shape(shape: WorkerShape, policy: JobShapePolicy) -> None:
         )
 
 
+_BUNDLE_VERIFY = r"""
+verify_bundle() {
+    # $1: directory, $2: bundle ID. Succeeds only for an exact, complete copy.
+    [ -f "$1/SHA256SUMS" ] && [ ! -L "$1" ] || return 1
+    [ "$(sha256sum < "$1/SHA256SUMS" | cut -d' ' -f1)" = "$2" ] || return 1
+    (cd "$1" && sha256sum --quiet --strict --check SHA256SUMS) >/dev/null 2>&1 || return 1
+    [ -z "$(find "$1" ! -type f ! -type d -print -quit)" ] || return 1
+    [ -z "$(find "$1" -perm -0002 -print -quit)" ] || return 1
+    [ "$(find "$1" -type f | wc -l)" -eq "$(( $(wc -l < "$1/SHA256SUMS") + 1 ))" ] || return 1
+}
+"""
+"""Shell function the Controller and the worker use to verify a staged bundle: the
+ID, every checksum, no symlinks or special files, nothing world-writable, and no file
+`SHA256SUMS` does not list."""
+
+_BUNDLE_STAGED = "nest-bundle: staged"
+_BUNDLE_ABSENT = "nest-bundle: absent"
+_BUNDLE_MISMATCH = "nest-bundle: mismatch"
+_BUNDLE_UPLOAD_MISMATCH = "nest-bundle: upload-mismatch"
+_BUNDLE_REMOVED = "nest-bundle: removed "
+_EXIT_MISMATCH = 65
+_EXIT_UPLOAD_MISMATCH = 66
+_EXIT_GUARD = 67
+_EXIT_LEASE_BUSY = 68
+BUNDLE_UPLOAD_TIMEOUT = 600
+"""Seconds allowed for a bundle upload (at least `ssh_timeout`): it moves ~20 MB."""
+BUNDLE_RETRY_AFTER = 60
+"""Seconds after a failed staging before submissions try it again, instead of each
+waiting for its own upload."""
+
+
+@dataclass
+class _BundleStaging:
+    """Whether a backend's worker bundle is staged; shared by its endpoint copies."""
+
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    staged: bool = False
+    archive: bytes | None = None
+    failed_at: float | None = None
+    failure: InfrastructureError | None = None
+
+
+@dataclass(frozen=True)
+class BundleStatus:
+    """
+    The state of a Platform's staged worker bundle, as diagnostics report it.
+
+    Attributes:
+        bundle_id (`str`): The Controller's bundle ID; empty without a bundle.
+        directory (`str`): Where jobs run it from (or the legacy checkout).
+        state (`str`): `staged`, `absent`, `mismatch`, or `legacy` (no bundle set).
+        detail (`str`): What to do about it, in one sentence.
+    """
+
+    bundle_id: str
+    directory: str
+    state: str
+    detail: str
+
+
 class BuildProgress:
     """
     Follows one environment build for [`backends.slurm.SlurmBackend.prepare_environment_bytes`].
@@ -748,6 +824,7 @@ class SlurmBackend:
             )
         self.config = config
         self.transport = transport
+        self._bundle = _BundleStaging()
 
     @property
     def capabilities(self) -> TransportCapabilities:
@@ -770,10 +847,13 @@ class SlurmBackend:
             raise ValueError(f"SSH host {host!r} is not an approved login node")
         if (host, port) == (self.config.ssh_host, self.config.ssh_port):
             return self
-        return SlurmBackend(
+        backend = SlurmBackend(
             replace(self.config, ssh_host=host, ssh_port=port),
             self.transport.for_endpoint(host, port),
         )
+        # Login nodes share the work directory: one staging serves every endpoint.
+        backend._bundle = self._bundle
+        return backend
 
     def _require_session(self, operation: Operation, job_id: int | None = None) -> None:
         """
@@ -801,6 +881,328 @@ class SlurmBackend:
             interactive_required=capabilities.interactive_required,
             operation=str(operation),
         )
+
+    def worker_script(self, name: str = "worker.sbatch") -> str:
+        """
+        The path of a batch script the Controller submits. Runs no command.
+
+        Args:
+            name (`str`, *optional*, defaults to `"worker.sbatch"`): `worker.sbatch`
+                or `environment-smoke.sbatch`.
+
+        Returns:
+            `str`: The absolute script path in the staged worker bundle
+                (`<worker_workdir>/releases/<bundle ID>/scripts/<name>`), or, without a
+                bundle, the legacy checkout's path relative to `worker_workdir`.
+        """
+        bundle = self.config.worker_bundle
+        if bundle is None:
+            return WORKER_SCRIPT if name == "worker.sbatch" else ENVIRONMENT_SCRIPT
+        if not self.config.worker_workdir:
+            raise ValueError("worker_workdir is not configured")
+        return f"{self.config.worker_workdir.rstrip('/')}/{bundle.script(name)}"
+
+    def _bundle_dirs(self, bundle: WorkerBundle) -> tuple[str, str]:
+        if not self.config.worker_workdir or not self.config.worker_workdir.startswith("/"):
+            raise ValueError("worker_workdir must be an absolute path")
+        releases = f"{self.config.worker_workdir.rstrip('/')}/{RELEASES}"
+        return releases, f"{releases}/{bundle.bundle_id}"
+
+    def _bundle_preamble(self, bundle: WorkerBundle) -> str:
+        releases, staged = self._bundle_dirs(bundle)
+        return (
+            f"set -eu\numask 022\nrel={shlex.quote(releases)}\nid={bundle.bundle_id}\n"
+            f"dst={shlex.quote(staged)}\n{_BUNDLE_VERIFY}"
+        )
+
+    def bundle_status(self) -> BundleStatus:
+        """
+        Checks the Platform's copy of this Controller's worker bundle. Changes nothing.
+
+        Returns:
+            [`backends.slurm.BundleStatus`]: `staged` when the copy verifies,
+                `absent` when the next submission stages it, `mismatch` when a
+                directory with the bundle's ID does not verify, `legacy` without a
+                bundle.
+
+        Raises:
+            [`errors.InfrastructureError`]: If the check cannot run over SSH.
+        """
+        bundle = self.config.worker_bundle
+        workdir = (self.config.worker_workdir or "").rstrip("/")
+        if bundle is None:
+            return BundleStatus(
+                "",
+                f"{workdir}/project",
+                "legacy",
+                "No worker bundle is set (NEST_WORKER_BUNDLE); jobs run the Platform's "
+                "legacy project/ checkout.",
+            )
+        _, staged = self._bundle_dirs(bundle)
+        self._require_session(Operation.SUBMIT)
+        output = self._run_remote(
+            self._bundle_preamble(bundle)
+            + 'if [ ! -e "$dst" ]; then echo "'
+            + _BUNDLE_ABSENT
+            + '"; '
+            + 'elif verify_bundle "$dst" "$id"; then echo "'
+            + _BUNDLE_STAGED
+            + '"; '
+            + 'else echo "'
+            + _BUNDLE_MISMATCH
+            + '"; fi'
+        )
+        if _BUNDLE_STAGED in output:
+            return BundleStatus(bundle.bundle_id, staged, "staged", "Verified.")
+        if _BUNDLE_ABSENT in output:
+            return BundleStatus(
+                bundle.bundle_id,
+                staged,
+                "absent",
+                "The Controller stages it at startup and before the next submission.",
+            )
+        return BundleStatus(bundle.bundle_id, staged, "mismatch", self._mismatch_hint(staged))
+
+    @staticmethod
+    def _mismatch_hint(staged: str) -> str:
+        return (
+            f"{staged} exists but does not match its checksums, so Nest will not run it. "
+            "Something other than the Controller changed it. Inspect it, then remove the "
+            "directory on the login node; the Controller stages a fresh copy before the "
+            "next submission."
+        )
+
+    @operation(logger, "Slurm ensure_worker_bundle")
+    def ensure_worker_bundle(self) -> BundleStatus | None:
+        """
+        Makes sure the Platform holds a verified copy of this Controller's worker bundle.
+
+        Checks `releases/<bundle ID>/` first. If it is absent, uploads the bundle to
+        `releases/.incoming-<bundle ID>.*` under an `flock` on `releases/.lock`,
+        verifies every checksum and the ID on the cluster, makes the files read-only
+        and renames the directory into place atomically, so concurrent Controllers
+        never see a partial copy and an interrupted upload is never used (the next
+        staging removes it). Then records the bundle as used and removes staged
+        bundles beyond the current one and the [`worker_bundle.KEEP_PREVIOUS`] most
+        recently used, unless a queued or running job of this account refers to them
+        (garbage collection is skipped when `squeue` fails). Runs once per Controller
+        process; later calls return at once.
+
+        Returns:
+            [`backends.slurm.BundleStatus`] or `None`: `None` without a bundle, or
+                when an earlier call already staged it.
+
+        Raises:
+            [`errors.WorkerBundleError`]: If a directory with the bundle's ID exists
+                and does not verify, or the uploaded copy does not verify.
+            [`errors.InfrastructureError`]: If staging fails over SSH; nothing is
+                used then, and the next call tries again.
+        """
+        bundle = self.config.worker_bundle
+        if bundle is None or self._bundle.staged:
+            return None
+        with self._bundle.lock:
+            if self._bundle.staged:
+                return None
+            failed_at, failure = self._bundle.failed_at, self._bundle.failure
+            if (
+                failed_at is not None
+                and failure is not None
+                and time.monotonic() - failed_at < BUNDLE_RETRY_AFTER
+            ):
+                # The same error, at once, rather than another full upload.
+                logger.warning(
+                    "Worker bundle upload failed %.0f s ago; not retried before %s s bundle_id=%s",
+                    time.monotonic() - failed_at,
+                    BUNDLE_RETRY_AFTER,
+                    bundle.bundle_id,
+                )
+                raise failure.with_traceback(None)
+            return self._stage(bundle)
+
+    def _stage(self, bundle: WorkerBundle) -> BundleStatus:
+        """`ensure_worker_bundle`'s work, under its lock."""
+        status = self.bundle_status()
+        if status.state == "mismatch":
+            raise WorkerBundleError(status.detail)
+        if status.state == "absent":
+            try:
+                self._upload_bundle(bundle)
+            except WorkerBundleError:
+                # Refused uploads are reported as they are, every time.
+                raise
+            except InfrastructureError as exc:
+                self._bundle.failed_at, self._bundle.failure = time.monotonic(), exc
+                raise
+        self._collect_bundles(bundle)
+        self._bundle.staged = True
+        self._bundle.archive = None
+        self._bundle.failed_at = None
+        logger.info(
+            "Worker bundle ready bundle_id=%s directory=%s uploaded=%s",
+            bundle.bundle_id,
+            status.directory,
+            status.state == "absent",
+        )
+        return BundleStatus(bundle.bundle_id, status.directory, "staged", "Verified.")
+
+    def _upload_bundle(self, bundle: WorkerBundle) -> None:
+        """Uploads, verifies and atomically publishes the bundle; see `ensure_worker_bundle`."""
+        _, staged = self._bundle_dirs(bundle)
+        if self._bundle.archive is None:
+            self._bundle.archive = bundle.archive()
+        script = self._bundle_preamble(bundle) + (
+            'mkdir -p "$rel"\n'
+            'exec 9>"$rel/.lock"\n'
+            "flock -x 9\n"
+            'if [ -e "$dst" ]; then\n'
+            "    cat > /dev/null\n"
+            f'    if verify_bundle "$dst" "$id"; then echo "{_BUNDLE_STAGED}"; exit 0; fi\n'
+            f'    echo "{_BUNDLE_MISMATCH}" >&2; exit {_EXIT_MISMATCH}\n'
+            "fi\n"
+            # Leftovers of interrupted uploads: only ever created under this lock.
+            'rm -rf "$rel"/.incoming-*\n'
+            'tmp=$(mktemp -d "$rel/.incoming-$id.XXXXXX")\n'
+            'tar -xzf - -C "$tmp" --no-same-owner --no-same-permissions\n'
+            'chmod 755 "$tmp"\n'
+            'find "$tmp" -type f -exec chmod a-w {} +\n'
+            'if ! verify_bundle "$tmp" "$id"; then\n'
+            '    rm -rf "$tmp"\n'
+            f'    echo "{_BUNDLE_UPLOAD_MISMATCH}" >&2; exit {_EXIT_UPLOAD_MISMATCH}\n'
+            "fi\n"
+            'mv -T "$tmp" "$dst"\n'
+            f'echo "{_BUNDLE_STAGED}"\n'
+        )
+        # A longer deadline than other commands: the archive is ~20 MB.
+        transport = self.transport
+        if isinstance(transport, ControllerSSHTransport):
+            timeout = max(self.config.ssh_timeout, BUNDLE_UPLOAD_TIMEOUT)
+            transport = ControllerSSHTransport(replace(self.config, ssh_timeout=timeout))
+        started = time.monotonic()
+        try:
+            output = transport.check(script, self._bundle.archive).decode(errors="replace")
+        except RemoteCommandError as exc:
+            if exc.returncode == _EXIT_MISMATCH:
+                raise WorkerBundleError(self._mismatch_hint(staged)) from exc
+            if exc.returncode == _EXIT_UPLOAD_MISMATCH:
+                raise WorkerBundleError(
+                    f"The uploaded worker bundle {bundle.bundle_id} did not match its "
+                    "checksums on the cluster and was removed; nothing was used. Check the "
+                    "login node's disk space and quota, then try again."
+                ) from exc
+            raise
+        if _BUNDLE_STAGED not in output:
+            raise WorkerBundleError(
+                f"Staging worker bundle {bundle.bundle_id} gave no confirmation: {output!r}"
+            )
+        logger.info(
+            "Worker bundle uploaded bundle_id=%s directory=%s bytes=%s elapsed_s=%.1f",
+            bundle.bundle_id,
+            staged,
+            len(self._bundle.archive),
+            time.monotonic() - started,
+        )
+
+    def _collect_bundles(self, bundle: WorkerBundle) -> None:
+        """Records the bundle's use and removes unreferenced old bundles; never fails."""
+        script = self._bundle_preamble(bundle) + (
+            'mkdir -p "$rel/.used"\n'
+            'touch "$rel/.used/$id"\n'
+            'exec 9>"$rel/.lock"\n'
+            "flock -x 9\n"
+            f'keep=$(ls -t "$rel/.used" | head -n {KEEP_PREVIOUS + 1})\n'
+            # Queued and running jobs of this account, by the script they run.
+            'active=$(squeue --noheader --user="$(id -un)" --format=%o) || exit 0\n'
+            'for dir in "$rel"/*; do\n'
+            "    old=${dir##*/}\n"
+            '    case "$old" in *[!0-9a-f]*) continue ;; esac\n'
+            '    [ ${#old} -eq 64 ] && [ "$old" != "$id" ] || continue\n'
+            '    printf "%s\\n" "$keep" | grep -qx "$old" && continue\n'
+            '    printf "%s\\n" "$active" | grep -qF "$rel/$old/" && continue\n'
+            '    rm -rf "$dir" "$rel/.used/$old"\n'
+            f'    echo "{_BUNDLE_REMOVED}$old"\n'
+            "done\n"
+        )
+        try:
+            output = self._run_remote(script)
+        except InfrastructureError as exc:
+            logger.warning(
+                "Worker bundle cleanup skipped bundle_id=%s error=%s", bundle.bundle_id, exc
+            )
+            return
+        for line in output.splitlines():
+            if line.startswith(_BUNDLE_REMOVED):
+                logger.info("Worker bundle removed bundle_id=%s", line[len(_BUNDLE_REMOVED) :])
+
+    def _bundle_guard(self, bundle: WorkerBundle, script: str) -> str:
+        """
+        The lease a submission holds on its bundle until `sbatch` returns.
+
+        A shared `flock` on `releases/.lock` (garbage collection takes it exclusively
+        across its queue snapshot and deletions), waited for at most half the SSH
+        timeout. Then: the bundle directory exists (else exit 67: stage it again),
+        `SHA256SUMS` still hashes to the bundle ID and the script to submit to its
+        checksum in the Controller's copy (else exit 65: refused), and a fresh use
+        mark. A job is therefore either queued before the collector reads the queue,
+        so its bundle is kept, or refused before `sbatch`; and Slurm only ever runs
+        a verified script. The remote shell keeps the lock even if the SSH client
+        gives up, so an uncertain submission is covered too.
+        """
+        releases, staged = self._bundle_dirs(bundle)
+        rel, dst = shlex.quote(releases), shlex.quote(staged)
+        wait = max(1, min(30, int(self.config.ssh_timeout / 2)))
+        return (
+            f"exec 9>{rel}/.lock && flock -s -w {wait} 9 || exit {_EXIT_LEASE_BUSY}; "
+            f"test -d {dst} || exit {_EXIT_GUARD}; "
+            f'test "$(sha256sum < {dst}/SHA256SUMS | cut -d" " -f1)" = {bundle.bundle_id} '
+            f'&& test "$(sha256sum < {dst}/scripts/{script} | cut -d" " -f1)" = '
+            f"{bundle.file_sha256(f'scripts/{script}')} || exit {_EXIT_MISMATCH}; "
+            f"mkdir -p {rel}/.used && touch {rel}/.used/{bundle.bundle_id}"
+        )
+
+    def _submit_pinned(self, name: str, **kwargs) -> int:
+        """
+        Submits a bundle script under its lease (see `_bundle_guard`).
+
+        Without a bundle, a plain `submit` of the legacy checkout's script. If the
+        lease shows the bundle gone (nothing was submitted), stages it again and
+        submits once more; if Slurm refuses the job, the next submission checks the
+        bundle again.
+        """
+        bundle = self.config.worker_bundle
+        if bundle is None:
+            return self.submit(script=self.worker_script(name), **kwargs)
+        for attempt in (1, 2):
+            self.ensure_worker_bundle()
+            try:
+                return self.submit(
+                    script=self.worker_script(name),
+                    guard=self._bundle_guard(bundle, name),
+                    **kwargs,
+                )
+            except RemoteCommandError as exc:
+                self._bundle.staged = False
+                if exc.returncode == _EXIT_MISMATCH:
+                    _, staged = self._bundle_dirs(bundle)
+                    raise WorkerBundleError(self._mismatch_hint(staged)) from exc
+                if exc.returncode == _EXIT_LEASE_BUSY:
+                    raise InfrastructureError(
+                        "Another Controller has held the Platform's worker bundles locked "
+                        "(staging or cleanup) for too long; nothing was submitted. Try again."
+                    ) from exc
+                if exc.returncode != _EXIT_GUARD:
+                    raise
+                if attempt == 2:
+                    raise WorkerBundleError(
+                        f"Worker bundle {bundle.bundle_id} disappeared from the Platform again "
+                        "right after staging; nothing was submitted. Check what removes "
+                        "releases/ on the login node."
+                    ) from exc
+                logger.warning(
+                    "Worker bundle gone before submission bundle_id=%s; staging it again",
+                    bundle.bundle_id,
+                )
+        raise AssertionError("unreachable")
 
     def _ssh_bounded(self, command: str, limit: int) -> bytes:
         """
@@ -868,6 +1270,8 @@ class SlurmBackend:
         nodes: int | None = None,
         tasks_per_node: int | None = None,
         memory_mb: int | None = None,
+        job_name: str | None = None,
+        guard: str | None = None,
     ) -> int:
         """
         Submits a batch script from a remote working directory exactly once.
@@ -903,13 +1307,22 @@ class SlurmBackend:
                 with `ConstrainDevices` a per-task binding hides the other GPUs of the
                 node from each rank and breaks NCCL peer-to-peer transfers.
             memory_mb (`int`, *optional*): Memory per node, passed as `--mem`.
+            job_name (`str`, *optional*): Job name, passed as `--job-name`, which
+                overrides the script's `#SBATCH --job-name`. It always carries the
+                `nest-` prefix (see [`config.slurm_job_name`]). Omits the flag when
+                unset, so the script's name applies.
+            guard (`str`, *optional*): Shell commands run in the same remote shell
+                before `sbatch`. When they fail, the shell exits before reaching
+                `sbatch`, so nothing was submitted. Used to hold the worker bundle's
+                lease across the submission.
 
         Returns:
             `int`: Job ID parsed from the last line of `sbatch --parsable` output.
 
         Raises:
             `TypeError`: If `script_args` is a string.
-            `ValueError`: If the GPU or CPU count is negative.
+            `ValueError`: If the GPU or CPU count is negative, or `job_name` is not a
+                valid job name.
             [`errors.SubmissionUnknownError`]: If SSH times out during submission,
                 disconnects after `sbatch` started, or `sbatch` succeeds without a
                 decimal job ID. A job may exist.
@@ -932,6 +1345,10 @@ class SlurmBackend:
             f"--account={account or self.config.account}",
             f"--partition={partition or self.config.partition}",
         ]
+
+        if job_name is not None:
+            # Always nest-prefixed, so operators can tell Nest jobs apart in squeue.
+            args.append(f"--job-name={slurm_job_name(job_name)}")
 
         if nodes is not None:
             if nodes < 1 or (tasks_per_node is not None and tasks_per_node < 1):
@@ -962,7 +1379,11 @@ class SlurmBackend:
         args.extend(script_args)
 
         # The marker shows whether the remote shell reached sbatch if SSH later fails.
-        command = f"cd {shlex.quote(workdir)} && echo {_SUBMIT_MARKER} && {shlex.join(args)}"
+        # A guard runs before the marker: if it fails, sbatch provably never ran.
+        prelude = f"{{ {guard}; }} && " if guard is not None else ""
+        command = (
+            f"cd {shlex.quote(workdir)} && {prelude}echo {_SUBMIT_MARKER} && {shlex.join(args)}"
+        )
         unknown = (
             f"The Slurm submission status of {script} is unknown and Nest will not resubmit "
             "it. Check the queue (for example `squeue --me`) before submitting again."
@@ -1347,6 +1768,14 @@ class SlurmBackend:
         """
         if not self.config.worker_workdir:
             raise ValueError("worker_workdir is not configured")
+        if self.config.worker_bundle is not None:
+            # The bundle's own script: what every job of this Controller runs.
+            match = re.search(
+                r"^# nest-worker-protocol: ([1-9][0-9]{0,2})$",
+                self.config.worker_bundle.read_script("worker.sbatch"),
+                re.MULTILINE,
+            )
+            return int(match.group(1)) if match else 1
         self._require_session(Operation.SUBMIT)
         script = shlex.quote(f"{self.config.worker_workdir.rstrip('/')}/{WORKER_SCRIPT}")
         output = self._run_remote(
@@ -1410,6 +1839,9 @@ class SlurmBackend:
         """
         if not self.config.worker_workdir:
             raise ValueError("worker_workdir is not configured")
+        if self.config.worker_bundle is not None:
+            text = self.config.worker_bundle.read_script("worker.sbatch")
+            return "\n# nest-worker-interconnect-preflight: 1\n" in f"\n{text}"
         self._require_session(Operation.SUBMIT)
         script = shlex.quote(f"{self.config.worker_workdir.rstrip('/')}/{WORKER_SCRIPT}")
         output = self._run_remote(
@@ -1419,12 +1851,20 @@ class SlurmBackend:
 
     @operation(logger, "Slurm stage_payload")
     def stage_payload(
-        self, payload: bytes, execution_id: str | None = None, *, attempt: int | None = None
+        self,
+        payload: bytes,
+        execution_id: str | None = None,
+        *,
+        attempt: int | None = None,
+        python_version: str | None = None,
     ) -> str:
         """
         Uploads a payload as `input.pkl` in the attempt's artifact directory (see
         [`backends.slurm.SlurmBackend.attempt_dir`]), and removes any outcome
-        record already there, so it is never read as this attempt's.
+        record already there, so it is never read as this attempt's. With
+        `python_version`, writes it beside the payload as
+        [`python_version.VERSION_FILE`] in the same command, for the worker to
+        check before unpickling; without, removes any such file there.
 
         Args:
             payload (`bytes`): Serialized function and arguments.
@@ -1432,15 +1872,20 @@ class SlurmBackend:
                 Controller passes the ID it already recorded; omitted, a new one is
                 generated.
             attempt (`int`, *optional*): Attempt number, for a protocol 2 worker.
+            python_version (`str`, *optional*): The client's Python major.minor
+                (`ExecuteRequest.python_version`), such as `3.14`.
 
         Returns:
             `str`: The artifact directory under `work_root`.
 
         Raises:
-            `ValueError`: If the ID is malformed, or `work_root` is missing or relative.
+            `ValueError`: If the ID or `python_version` is malformed, or `work_root`
+                is missing or relative.
             [`errors.SSHError`] or [`errors.RemoteCommandError`]: If the upload fails.
             [`errors.SSHTimeoutError`]: If the upload exceeds `ssh_timeout`.
         """
+        if python_version is not None and not nest_python.is_version(python_version):
+            raise ValueError(f"Invalid Python version {python_version!r}")
         job_dir = self.attempt_dir(execution_id or new_execution_id(), attempt)
         self._require_session(Operation.SUBMIT)
         input_path = f"{job_dir}/input.pkl"
@@ -1452,9 +1897,15 @@ class SlurmBackend:
         )
 
         outcome_path = f"{job_dir}/{outcome.OUTCOME_FILE}"
+        version_path = shlex.quote(f"{job_dir}/{nest_python.VERSION_FILE}")
+        record_version = (
+            f"printf %s {shlex.quote(python_version)} > {version_path}"
+            if python_version is not None
+            else f"rm -f {version_path}"
+        )
         command = (
             f"mkdir -p {shlex.quote(job_dir)} && rm -f {shlex.quote(outcome_path)} && "
-            f"cat > {shlex.quote(input_path)}"
+            f"{record_version} && cat > {shlex.quote(input_path)}"
         )
         self._ssh(command, input=payload)
         return job_dir
@@ -1516,6 +1967,8 @@ class SlurmBackend:
         source: StagedSource | None = None,
         partition_shape: JobShapePolicy | None = None,
         memory_mb: int | None = None,
+        job_name: str | None = None,
+        python_version: str | None = None,
     ) -> tuple[int, str]:
         """
         Stages a serialized call and submits the deployed worker batch script once.
@@ -1573,6 +2026,14 @@ class SlurmBackend:
                 passes explicitly), passed as `--mem`. It takes precedence over the
                 `MEMORY_PER_GPU` of the Platform or the selected partition; see
                 [`backends.slurm.worker_shape`].
+            job_name (`str`, *optional*): The call's job name
+                (`@nest.remote(job_name=...)`), passed as `--job-name` with the
+                `nest-` prefix (see [`config.slurm_job_name`]). Unset keeps the worker
+                script's `nest-worker`.
+            python_version (`str`, *optional*): The client's Python major.minor
+                (`ExecuteRequest.python_version`), staged beside the payload (see
+                [`backends.slurm.SlurmBackend.stage_payload`]) so the worker refuses
+                to unpickle the call with another version. Unset checks nothing.
 
         Every worker job also requests `--mem` per node when the call sets
         `memory_mb` or the Platform (or the selected partition) sets
@@ -1583,7 +2044,8 @@ class SlurmBackend:
 
         Raises:
             `ValueError`: If required working paths are missing or invalid, the
-                environment ID is invalid, or a resource count is negative.
+                environment ID is invalid, a resource count is negative, or the job
+                name or Python version is invalid.
             [`errors.WorkerProtocolError`]: If the call is distributed, or carries
                 source, and the deployed worker predates it; nothing was staged.
             [`errors.SubmissionUnknownError`]: If a worker job may have been
@@ -1600,6 +2062,10 @@ class SlurmBackend:
             raise ValueError("Resource counts cannot be negative")
 
         # Validate before any SSH command.
+        if job_name is not None:
+            job_name = slurm_job_name(job_name)
+        if python_version is not None and not nest_python.is_version(python_version):
+            raise ValueError(f"Invalid Python version {python_version!r}")
         execution_id = execution_id or new_execution_id()
         self.attempt_dir(execution_id, attempt)
         shape = worker_shape(gpu, cpu, nodes, partition_shape or self.config.shape, memory_mb)
@@ -1620,10 +2086,16 @@ class SlurmBackend:
                     "Nothing was staged or submitted"
                 )
 
+        # The worker bundle the job runs, before anything of the call is staged.
+        self.ensure_worker_bundle()
+        bundle = self.config.worker_bundle
+
         # Upload the source, then the payload, into the attempt's directory
         if source is not None:
             self.stage_source(source, execution_id, attempt=attempt)
-        job_dir = self.stage_payload(payload, execution_id, attempt=attempt)
+        job_dir = self.stage_payload(
+            payload, execution_id, attempt=attempt, python_version=python_version
+        )
         if attempt is None:
             execution_id = job_dir.rsplit("/", 1)[-1]
 
@@ -1648,6 +2120,10 @@ class SlurmBackend:
                 str(self.config.shape.interconnect_preflight_timeout),
                 self.config.platform_id,
             )
+        if bundle is not None:
+            # The twelfth argument pins the job to its bundle; a single-process call
+            # leaves the distributed arguments empty, which the script reads as unset.
+            script_args += ("",) * (11 - len(script_args)) + (bundle.bundle_id,)
 
         if before_submit is not None:
             before_submit()
@@ -1655,9 +2131,9 @@ class SlurmBackend:
         # Submit Slurm job exactly once; an ambiguous outcome is reported, not retried.
         try:
             if shape.distributed:
-                job_id = self.submit(
+                job_id = self._submit_pinned(
+                    "worker.sbatch",
                     workdir=self.config.worker_workdir,
-                    script=WORKER_SCRIPT,
                     gpu=shape.gpus_per_node,
                     cpu=shape.cpus_per_task,
                     account=account,
@@ -1667,11 +2143,12 @@ class SlurmBackend:
                     nodes=shape.nodes,
                     tasks_per_node=shape.tasks_per_node,
                     memory_mb=shape.memory_mb,
+                    job_name=job_name,
                 )
             else:
-                job_id = self.submit(
+                job_id = self._submit_pinned(
+                    "worker.sbatch",
                     workdir=self.config.worker_workdir,
-                    script=WORKER_SCRIPT,
                     gpu=gpu,
                     cpu=(shape.cpus_per_task if bounded else cpu),
                     account=account,
@@ -1680,6 +2157,7 @@ class SlurmBackend:
                     script_args=script_args,
                     single_task=bounded,
                     memory_mb=shape.memory_mb,
+                    job_name=job_name,
                 )
         except SubmissionUnknownError as exc:
             logger.error(
@@ -2183,9 +2661,9 @@ class SlurmBackend:
             raise ValueError("Resource counts cannot be negative")
 
         gpu, cpu, partition = environment_build_allocation(self.config.shape, gpu, cpu, partition)
-        return self.submit(
+        return self._submit_pinned(
+            "environment-smoke.sbatch",
             workdir=self.config.worker_workdir,
-            script="project/scripts/environment-smoke.sbatch",
             gpu=gpu,
             cpu=cpu,
             account=account,
@@ -2255,6 +2733,46 @@ class SlurmBackend:
         )
 
         return self._run_remote(command)
+
+    def runtime_digest(self) -> str:
+        """
+        The `sha256:` digest of the deployed worker runtime image
+        (`images/uv-python314.sif`), the value `gpu_types.RuntimeArtifact` and the
+        image manifest's `sif_sha256` name.
+
+        Hashing the image takes a while, so the digest is remembered per login node
+        and image path with the file's device, inode, size, modification and change
+        times: a replaced image (a new inode) or a rewrite (a new change time) is
+        hashed again, all in the same single SSH command.
+
+        Raises:
+            `ValueError`: If `worker_workdir` is missing or the output is malformed.
+            [`errors.InfrastructureError`]: If the image cannot be read.
+            [`errors.SSHTimeoutError`]: If the SSH command exceeds `ssh_timeout`.
+        """
+        if not self.config.worker_workdir:
+            raise ValueError("worker_workdir is not configured")
+        self._require_session(Operation.SUBMIT)
+        image = f"{self.config.worker_workdir.rstrip('/')}/images/uv-python314.sif"
+        cache_key = (self.config.ssh_host, self.config.ssh_port, image)
+        cached = _RUNTIME_DIGESTS.get(cache_key)
+        quoted = shlex.quote(image)
+        known = shlex.quote(cached[0]) if cached is not None else "''"
+        output = self._run_remote(
+            f"test -r {quoted} && key=$(stat -L -c '%d:%i:%s:%.9Y:%.9Z' {quoted}) && "
+            """printf '%s\\n' "$key" && """
+            f'if [ "$key" != {known} ]; then sha256sum {quoted} | cut -d" " -f1; fi'
+        )
+        lines = output.split()
+        if not lines or not re.fullmatch(r"[0-9]+:[0-9]+:[0-9]+:[0-9.]+:[0-9.]+", lines[0]):
+            raise ValueError("Malformed runtime image identity")
+        if len(lines) == 1 and cached is not None and cached[0] == lines[0]:
+            return cached[1]
+        if len(lines) != 2 or not re.fullmatch(r"[0-9a-f]{64}", lines[1]):
+            raise ValueError("Malformed runtime image digest")
+        digest = f"sha256:{lines[1]}"
+        _RUNTIME_DIGESTS[cache_key] = (lines[0], digest)
+        return digest
 
     def environment_ready(self, env_dir: str) -> bool:
         """

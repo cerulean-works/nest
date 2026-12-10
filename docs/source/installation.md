@@ -160,12 +160,17 @@ Three separately deployed pieces must be compatible:
 | --- | --- | --- |
 | **SDK** (`nest` package in your environment, including the `nest` command) | You, with `uv lock --upgrade-package nest` | The commit in `uv.lock`, as above |
 | **Controller** (the gRPC service, sign-in listener and database schema) | The operator, by redeploying the Controller and running `nest-db upgrade` | Ask the operator; `nest-db status` shows the schema |
-| **HPC runtime** (`NEST_SLURM_WORKDIR/project`, its Slurm scripts and `images/uv-python314.sif`) | The operator, on the cluster | [Build and roll out the HPC runtime image](runtime-image) |
+| **HPC runtime image** (`images/uv-python314.sif`) | The operator, on the cluster | [Build and roll out the HPC runtime image](runtime-image) |
+
+The Nest code and Slurm scripts that jobs run on the cluster are not a separate
+piece: each Controller delivers its own (its [worker bundle](deploy#worker-bundle)),
+so redeploying the Controller upgrades them too, and no Nest checkout is
+installed on the cluster.
 
 Keep your SDK at or after the commit the Controller was deployed from. Your own
 `uv.lock` only describes the environment on your machine and, with
 `project=`, the dependencies installed for your function on HPC; it never
-updates the Controller or the HPC runtime.
+updates the Controller or the HPC runtime image.
 
 ## Next steps
 

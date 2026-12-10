@@ -32,6 +32,44 @@ A `gpu=` function whose allocated GPUs are unusable does not run; it raises
 `RemoteExecutionError` with `remote_type` `nest.gpu.GpuUnavailableError`. See
 [GPU errors](gpus#gpu-errors).
 
+## Python version mismatch
+
+Nest unpickles a call only with the Python minor version of the client that
+pickled it (see [Python version](project-dependencies#python-version)). A mismatch
+fails early, as `nest.errors.PythonVersionMismatchError`, instead of as an
+unpickling or bytecode error:
+
+- **Before submission.** The project's `requires-python` in `pyproject.toml` or
+  `uv.lock` excludes your client's Python. `.remote()` and `.submit()` raise
+  `PythonVersionMismatchError`, a `ValueError`, and nothing is sent. The message
+  names the file and the specifier.
+- **On the worker.** The remote interpreter's major.minor differs from the one
+  your client recorded at submission. The call does not run and raises
+  `RemoteExecutionError` with `remote_type`
+  `nest.errors.PythonVersionMismatchError`. The message names both versions. The
+  Controller records it as an application failure, like any other remote
+  exception. The check fails closed: if the environment's interpreter cannot be
+  started, times out or does not report its version, the call also does not run
+  and raises the same error, naming the reason. Calling again is safe.
+
+A call without `project=` runs in the Platform's Nest worker, which has no
+`requires-python` of yours to change. For a mismatch there, call from a client on
+the Python minor version the message names, or ask the Platform operator to update
+the worker.
+
+To fix a mismatch in a project environment, set the project's `requires-python` to
+allow your client's Python minor version (for example `requires-python = ">=3.14"`),
+then run `uv lock`.
+The changed lock gives the environment a new ID, so the environment is rebuilt with
+the runtime image's Python. This also fixes an environment that an earlier Nest
+release built with another Python. That environment keeps its ID, and Nest reuses
+it until the lock changes. A patch-level bound such as `>=3.14.2` is accepted from
+any 3.14 client, because pickles are compatible within a minor version.
+
+A Controller refuses a request whose `python_version` field is not a major.minor
+such as `3.14` with `INVALID_ARGUMENT` (`nest-error-kind` `invalid_python_version`).
+The SDK always sends a valid one.
+
 ## Connection and Controller failures
 
 A remote Python exception is different from a failure to reach or run the
@@ -46,6 +84,7 @@ Controller:
 | `InfrastructureError` subclasses | SSH, Slurm, or deadline failures; see the table below. |
 | `grpc.RpcError` | `exc.code()` and `exc.details()` for any other Controller failure. |
 | `OSError` | Whether the local project's `pyproject.toml` and `uv.lock` can be read. |
+| `PythonVersionMismatchError` | The project's `requires-python` excludes your client's Python; see [Python version mismatch](#python-version-mismatch). Nothing was sent. |
 | `ValueError` | Negative `gpu` or `cpu` counts, or an invalid client setting (`nest.config.ConfigError`), such as `NEST_RPC_TIMEOUT` or a `NEST_PROJECT_ID` that is not a UUID. |
 
 Both access errors are `PermissionError`s. Every access refusal happens before
@@ -137,7 +176,7 @@ are also `TimeoutError`s.
 | `QueueTimeoutError` | `queue_timeout` | `DEADLINE_EXCEEDED` | The job (`exc.job_id`) never started before the polling deadline. The message and `exc.pending_reason` give Slurm's last pending reason. | Check or cancel `exc.job_id` first. It is still queued. |
 | `JobBlockedError` | `job_blocked` | `FAILED_PRECONDITION` | The job stayed pending for a reason it cannot outwait, such as `PartitionConfig`, so Nest stopped waiting early. A `QueueTimeoutError` subclass. See [Pending jobs](#pending-jobs). | Fix the cause first. The job is still queued unless the message says Nest cancelled it. |
 | `ExecutionTimeoutError` | `execution_timeout` | `DEADLINE_EXCEEDED` | The job started but did not finish before the polling deadline, or Slurm ended it with `TIMEOUT`. | Check `exc.job_id` first. It may still be running. |
-| `RpcTimeoutError` | (client-side) | `DEADLINE_EXCEEDED` | The client's `Execute` deadline (`NEST_RPC_TIMEOUT`, 900 s) expired. | Not blindly. The Controller may still have submitted or be waiting for a job. |
+| `RpcTimeoutError` | (client-side) | `DEADLINE_EXCEEDED`, or an `INTERNAL` stream reset with HTTP/2 code 0 (`RST_STREAM with error code 0`), at the deadline or at the gateway's 1200 s limit | The client's `Execute` deadline (`NEST_RPC_TIMEOUT`, 900 s) expired. Through the public gateway, the gateway can end the call at that same deadline by resetting the stream with code 0, which grpc reports as `INTERNAL`; the SDK reports that reset as this error too. The gateway also ends every call after 1200 s; a reset or `DEADLINE_EXCEEDED` there while `NEST_RPC_TIMEOUT` was longer is this error too, and its message says to set `NEST_RPC_TIMEOUT` to at most 1200 s. Any other `INTERNAL`, including a reset with another code or one whose details grpc words differently, stays a plain `grpc.RpcError`, even at the deadline. | Not blindly. The Controller may still have submitted or be waiting for a job. |
 | `SubmissionUnknownError` | `submission_unknown` | `UNKNOWN` | `sbatch` may have submitted a job, but Nest got no job ID: SSH timed out or dropped after `sbatch` started, or `sbatch` printed no ID. | Not blindly. See below. |
 | `SSHError` | `ssh_error` | `UNAVAILABLE` | SSH could not reach or log in to the login node before running the command. | Yes, after fixing connectivity, unless `exc.job_id` names a job that was already submitted. |
 | `RemoteCommandError` | `remote_command_error` | `INTERNAL` (`FAILED_PRECONDITION` for `SubmitJob` and `CancelJob`) | A remote command, such as a rejected `sbatch`, exited unsuccessfully. | Yes, after fixing the cause. |

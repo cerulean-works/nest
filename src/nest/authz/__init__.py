@@ -68,9 +68,15 @@ from .hpc_access import (
 from .invitations import (
     DEFAULT_INVITATION_TTL,
     DEFAULT_LINK_MAX_USES,
+    INVITATIONS_PER_HOUR,
+    MAX_BATCH,
+    BatchOutcome,
+    BatchTooLargeError,
+    InvitationRateLimitError,
     InvitationService,
     IssuedInvitation,
     IssuedInviteLink,
+    split_addresses,
 )
 from .limits import AdminLimitsView, LimitChange, LimitService, ProjectLimitsView
 from .organizations import (
@@ -130,6 +136,8 @@ __all__ = [
     "EMAIL_LOOKUP_EVENT",
     "HPC_AUTHORITY_REASON",
     "HUMAN_SESSION_KINDS",
+    "INVITATIONS_PER_HOUR",
+    "MAX_BATCH",
     "MAX_ELIGIBLE_PROJECTS",
     "MIN_SEARCH",
     "ORGANIZATION_READ_ACTIONS",
@@ -152,6 +160,8 @@ __all__ = [
     "AuthorityRefusedError",
     "AuthorityResolver",
     "Authorizer",
+    "BatchOutcome",
+    "BatchTooLargeError",
     "DatabaseProviderApprovals",
     "Decision",
     "DeletionImpact",
@@ -165,6 +175,7 @@ __all__ = [
     "EmailTestSettings",
     "ExecutionAccess",
     "HPCIdentity",
+    "InvitationRateLimitError",
     "InvitationService",
     "IssuedInvitation",
     "IssuedInviteLink",
@@ -211,4 +222,5 @@ __all__ = [
     "resolve_account",
     "select_endpoint",
     "session_allows",
+    "split_addresses",
 ]

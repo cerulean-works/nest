@@ -95,8 +95,11 @@ python3 scripts/nest-deploy-doctor.py migrate-status --project "$APP"
 
 Write these down once per deployment (Main or Release), sanitized, together with
 the applied migration head (`nest-db status` in the Controller image) and the HPC
-runtime: the Platform checkout's commit and the SIF or image digest (see
-[Build and roll out the HPC runtime image](runtime-image)). This record, not the
+runtime: the staged worker bundle ID (`python -m nest.worker_bundle status` in the
+Controller image, which comes with the Controller revision; see
+[Worker bundle](deploy#worker-bundle)) and the SIF or image digest (see
+[Build and roll out the HPC runtime image](runtime-image)). There is no separate
+HPC checkout to update or record. This record, not the
 Console bundle, a branch head or a docs page, is what establishes what is
 deployed, for example before you pin a new SDK commit. The rollback point is the
 previous Dokploy deployment of the same application. Its volumes (`postgres-data`,
@@ -367,7 +370,19 @@ R4 and R5 with `NEST_PROFILE=hosted` and none of the variables above, against
 With a non-member, a revoked member, and a member who names a wrong
 `NEST_PROJECT_ID`, run the same small call, then send one call without a session,
 one with a forged `x-forwarded-for`, and one `SubmitJob` batch script
-(`examples/grpc_slurm_jobs.py` with the R5 settings). Expected:
+(`examples/grpc_slurm_jobs.py` with the R5 settings plus `NEST_SLURM_WORKDIR`,
+which it reads; a placeholder path is enough, because the batch-script check
+refuses the call before anything reaches Slurm). Do not set `NEST_SLURM_ACCOUNT`,
+so that the Project's default account is used: a named account that is not linked
+to the Project is refused earlier, as `not_permitted`, and never reaches the
+batch-script check:
+
+```bash
+export NEST_SLURM_WORKDIR=/placeholder/workdir
+uv run examples/grpc_slurm_jobs.py
+```
+
+Expected:
 `RemoteAccessDeniedError` or `UNAUTHENTICATED`, and `FAILED_PRECONDITION`
 (`limit_batch_scripts_unbounded`) for the batch script. Each audit record names
 the real client address, never the forged one. Then check that nothing reached
