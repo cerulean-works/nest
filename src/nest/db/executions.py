@@ -3140,9 +3140,12 @@ class ExecutionRegistry:
         Exactly one of `owner_user_id` and `owner_service_principal_id` names the
         caller, whose own live attempts count against `active_per_user`. The
         per-Platform cap on active Runs (`active_per_platform`) counts other
-        Projects, so it is not reported, nor is the submission rate. A deployment
-        limit left at its maximum is no cap and has no entry. Without `limits`
-        the Controller enforces none, and only the use is reported.
+        Projects, so it is not reported, nor are the submission rate and the
+        per-node memory limit. A deployment count limit left at its maximum is no
+        cap and has no entry. The deployment's walltime bound is reported whatever
+        its value: while enforced, it also refuses a submission with no bounded
+        time, so no value of it means uncapped. Without `limits` the Controller
+        enforces none, and only the use is reported.
         """
         if (owner_user_id is None) == (owner_service_principal_id is None):
             raise ValueError("Name one owner")
@@ -3173,7 +3176,11 @@ class ExecutionRegistry:
                 )
                 entries.append((own, int(held["n"])))
             for limit in effective_limits(cursor, project, platform, limits):
-                if limit.source == "deployment" and limit.value >= max_value(limit.name):
+                if (
+                    limit.source == "deployment"
+                    and limit.name != "walltime_seconds"
+                    and limit.value >= max_value(limit.name)
+                ):
                     continue
                 in_use = None
                 if limit.scope != "request":

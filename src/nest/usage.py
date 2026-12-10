@@ -78,9 +78,13 @@ class ProjectLimits:
         platform (`str`): The Platform's slug.
         admission_policy (`str`): The Controller's `NEST_ADMISSION_POLICY`, or `""`
             when it enforces no admission limits.
-        limits (`tuple[Limit, ...]`): Every limit Nest enforces. One that is not
-            listed is not capped by Nest; Slurm's own limits still apply. A name
-            appears twice when a Project-wide and a Platform bound both apply.
+        limits (`tuple[Limit, ...]`): The enforced limits of the names
+            [`usage.Limit`] lists. One of those names with no entry is not capped
+            by Nest; Slurm's own limits still apply. A name appears twice when a
+            Project-wide and a Platform bound both apply. Nest's other limits
+            (active Runs of the whole Platform, submissions per minute, memory
+            per node, environment builds, per-GPU-type caps) are not reported.
+            A `walltime_seconds` entry also means a call needs a bounded time.
         usage (`ResourceUsage`): The Project's live use on every Platform.
         platform_usage (`ResourceUsage`): Its live use on this Platform.
     """
@@ -94,7 +98,8 @@ class ProjectLimits:
     def remaining(self, name: str) -> int | None:
         """
         What is left under limit `name`, over every scope it applies in; for a
-        per-request limit, the bound itself. `None` when Nest does not cap it.
+        per-request limit, the bound itself. `None` when there is no entry: Nest
+        does not cap a name [`usage.Limit`] lists, and reports no other.
         """
         left = [
             entry.limit if entry.remaining is None else entry.remaining

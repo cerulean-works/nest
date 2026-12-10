@@ -296,7 +296,12 @@ that predates it is reported as unable to report limits. A User needs
 | `usage`, `platform_usage` | the Project's live active Runs, CPUs and GPUs, on every Platform and on this one |
 
 A name with both a Project-wide and a Platform bound has an entry for each, and
-`remaining()` takes the tighter one. A limit with no entry is not capped by Nest.
+`remaining()` takes the tighter one. The reported names are
+`active_per_user`, `active_per_project`, `cpu_per_project`, `gpu_per_project`,
+`cpu_per_request`, `gpu_per_request`, `nodes_per_request` and
+`walltime_seconds`; one of these with no entry is not capped by Nest. While Nest
+enforces a walltime bound it is always listed, even at its largest value, because
+a call must then have a bounded time.
 The counts are admission's own: an attempt counts until the Controller records it
 final, which for a job nothing asks about can lag Slurm until the settle sweep.
 They are advisory, since other members submit too, so every call is still

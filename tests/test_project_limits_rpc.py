@@ -23,6 +23,7 @@ from test_service_execution import OPS, _ServiceBase
 import nest
 from nest import cli
 from nest.authz import LimitService
+from nest.db.limits import MAX_WALLTIME_SECONDS
 from nest.errors import UnsupportedFeatureError
 from nest.proto import execution_pb2, execution_pb2_grpc
 
@@ -139,6 +140,35 @@ class ProjectLimitsRpcTests(_Reader, _LimitsBase):
             )
         )
         self.assertEqual(error.code(), grpc.StatusCode.INVALID_ARGUMENT)
+
+    def test_the_largest_walltime_bound_is_still_reported_and_enforced(self):
+        longest = replace(LIMITS, walltime_seconds=MAX_WALLTIME_SECONDS)
+        self.stub = self.serve(self.limited_admission(limits=longest))
+        self.assertEqual(
+            entries(self.read())[("walltime_seconds", "request")],
+            (MAX_WALLTIME_SECONDS, "deployment", None),
+        )
+        for time, reason in (
+            ("UNLIMITED", "limit_walltime_unbounded"),
+            ("2000-00:00:00", "limit_walltime"),
+        ):
+            error = self.refused(lambda time=time: self.batch(time=time))
+            self.assertIn(f"[{reason}]", error.details())
+
+    def test_a_stored_walltime_ceiling_applies_where_slurm_decides_the_rest(self):
+        self.stub = self.serve(self.limited_admission(limits=replace(LIMITS, policy="slurm")))
+        self.sql(
+            "INSERT INTO platform_limit_ceilings (platform_id, limit_name, value, "
+            "updated_by_user_id) VALUES (%s, 'walltime_seconds', 60, %s) RETURNING 1",
+            self.platform_id,
+            self.owner,
+        )
+        self.assertEqual(
+            entries(self.read()),
+            {("walltime_seconds", "request"): (60, "platform_ceiling", None)},
+        )
+        error = self.refused(lambda: self.batch(time="00:02:00"))
+        self.assertIn("[limit_walltime]", error.details())
 
     def test_a_deployment_left_to_slurm_reports_no_compute_quota(self):
         self.stub = self.serve(self.limited_admission(limits=replace(LIMITS, policy="slurm")))
