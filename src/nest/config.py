@@ -220,14 +220,15 @@ instead. Earlier SDKs keep the local default and need `NEST_PROFILE=hosted`. Rol
 the switch back is setting it to `False`."""
 
 CONNECTION_PROFILES = ("hosted", "local")
+"""`NEST_PROFILE` values: `hosted` (Cerulean-hosted Nest over its public gateway) or
+`local` (the local Controller, or the one `NEST_CONTROLLER_ADDRESS` names)."""
 
 PROGRESS_MODES = ("auto", "plain", "off")
 """`NEST_PROGRESS` values: how a blocking remote call reports its progress on
 stderr (see [`progress`]). `auto` (the default) draws one updating line on a
 terminal and prints plain lines elsewhere, `plain` always prints plain lines, and
 `off` prints nothing."""
-"""`NEST_PROFILE` values: `hosted` (Cerulean-hosted Nest over its public gateway) or
-`local` (the local Controller, or the one `NEST_CONTROLLER_ADDRESS` names)."""
+
 
 DEFAULT_HOSTED_KEEPALIVE = 30.0
 """Seconds between HTTP/2 keepalive PINGs on a hosted connection, within a call

@@ -193,6 +193,8 @@ class Progress:
         self._built_since: float | None = None
         self._execution_id: str | None = None
         self._url: str | None = None
+        # Polling stopped before the call ran: the phase is only the last one seen.
+        self._lost = False
 
     # Lifecycle, called by the client.
 
@@ -281,16 +283,23 @@ class Progress:
     def failed(self, error: BaseException | None = None) -> None:
         """
         The call ended with `error`: reports the phase it ended in and where to
-        look. Nothing is printed when the call was never sent.
+        look. Only a phase the polls still followed is named as the one it ended in;
+        after polling stopped early it is the last one seen, and before admission
+        none is named. Nothing is printed when the call was never sent.
         """
 
         def line(elapsed: str) -> str:
+            ended = "Interrupted" if isinstance(error, KeyboardInterrupt) else "Failed"
+            doing = _DOING[self._phase]
             if isinstance(error, RemoteExecutionError):
                 message = f"The remote function raised after {elapsed}."
-            elif isinstance(error, KeyboardInterrupt):
-                message = f"Interrupted while {_DOING[self._phase]} after {elapsed}."
+            elif self._execution_id is None:
+                # No admission seen (or a Controller that never says): no phase is known.
+                message = f"{ended} after {elapsed}."
+            elif self._lost:
+                message = f"{ended} after {elapsed} (last seen: {doing})."
             else:
-                message = f"Failed while {_DOING[self._phase]} after {elapsed}."
+                message = f"{ended} while {doing} after {elapsed}."
             if self._url is not None:
                 return f"{message} See {self._url}"
             if self._execution_id is not None:
@@ -364,12 +373,14 @@ class Progress:
                 code = exc.code() if isinstance(exc, grpc.Call) else None
                 if code not in _RETRIED:
                     logger.debug("Progress polling stopped status=%s", getattr(code, "name", code))
+                    self._lose()
                     return
                 interval = min(interval * POLL_BACKOFF, MAX_POLL)
                 continue
             except Exception:
                 # Progress is advisory: a closed channel or anything else ends it.
                 logger.debug("Progress polling stopped", exc_info=True)
+                self._lose()
                 return
             if status.terminal:
                 return
@@ -378,6 +389,14 @@ class Progress:
                 # Nothing is reported after this until the call itself ends.
                 return
             interval = FIRST_POLL if changed else min(interval * POLL_BACKOFF, MAX_POLL)
+
+    def _lose(self) -> None:
+        """Polling stopped before the call ran: say so instead of a stale phase."""
+        with self._lock:
+            if self._stop.is_set():
+                return
+            self._lost = True
+            self._text = f"Waiting (last seen: {_DOING[self._phase]})"
 
     def _spin(self) -> None:
         stop = self._stop

@@ -402,6 +402,35 @@ def _access_token(config: ClientConfig, *, interactive: bool) -> str | None:
     return session.access_token if session is not None else None
 
 
+def poll_metadata(
+    config: ClientConfig,
+    metadata: tuple[tuple[str, str], ...],
+    session: NestSession | ServiceCredential | None,
+) -> tuple[tuple[str, str], ...]:
+    """
+    The metadata of one progress poll during a call sent with `metadata` and
+    `session`: the same request ID and Project, with the session's current access
+    token. A call can outlive its access token (15 minutes), so the stored session
+    is read again, and refreshed when needed, before every poll; never interactively.
+
+    Raises:
+        [`errors.AuthenticationRequiredError`]: If the session ended, or now
+            belongs to another User than the one who sent the call. No poll is sent
+            then.
+    """
+    if session is None:
+        return metadata
+    current = _session(config, interactive=False)
+    if current is None or current.user_id != session.user_id:
+        raise AuthenticationRequiredError(
+            "The Nest session that sent this call ended or changed; progress stops"
+        )
+    return tuple(
+        (key, f"Bearer {current.access_token}") if key == AUTHORIZATION_METADATA else (key, value)
+        for key, value in metadata
+    )
+
+
 def call_metadata(
     config: ClientConfig, token: str | None, project_id: str | None = None
 ) -> tuple[tuple[str, str], ...]:
@@ -968,7 +997,9 @@ def execute_remote(
             progress.accepted(
                 execution_id,
                 run_url(config.auth_url, project, execution_id),
-                poll=lambda: stub.GetExecution(ref, timeout=POLL_TIMEOUT, metadata=metadata),
+                poll=lambda: stub.GetExecution(
+                    ref, timeout=POLL_TIMEOUT, metadata=poll_metadata(config, metadata, session)
+                ),
             )
         # Raises the call (a grpc.RpcError) when it ends with an error status.
         responses = list(call)

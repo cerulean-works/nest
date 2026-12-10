@@ -14,15 +14,21 @@ import socket
 import threading
 import time
 from concurrent import futures
+from typing import Any
 
 import cloudpickle
 import grpc
 import pytest
 
+from nest import client as client_module
 from nest import progress as progress_module
-from nest.client import execute_remote, source_setting
+from nest.client import execute_remote, poll_metadata, source_setting
 from nest.config import load_client_config
-from nest.errors import EXECUTION_ID_METADATA, RemoteExecutionError
+from nest.errors import (
+    EXECUTION_ID_METADATA,
+    AuthenticationRequiredError,
+    RemoteExecutionError,
+)
 from nest.progress import BUILD_LINE, Progress, duration, run_url
 from nest.proto import execution_pb2, execution_pb2_grpc
 from nest.remote import Resources
@@ -198,7 +204,8 @@ def test_a_remote_exception_and_an_interrupt_are_named_as_such():
     assert lines(stream)[-1].startswith("nest: The remote function raised after 0s.")
     progress.start()
     progress.failed(KeyboardInterrupt())
-    assert lines(stream)[-1] == "nest: Interrupted while submitting to Nest after 0s."
+    # Before admission no phase is known: an older Controller may wait for hours.
+    assert lines(stream)[-1] == "nest: Interrupted after 0s."
 
 
 def test_a_call_that_was_never_sent_prints_nothing():
@@ -393,6 +400,26 @@ def test_a_refused_poll_stops_polling_without_affecting_the_call(fast_polls, cod
     assert lines(stream)[1:] == ["nest: Finished in 0s"]
 
 
+def test_a_failure_after_polling_stopped_names_only_the_last_phase_seen(fast_polls):
+    # Polling followed the call into the queue, then lost it (an ended session).
+    polls = Polls(status("QUEUED", job=4), _Rpc(grpc.StatusCode.UNAUTHENTICATED))
+    clock = Clock()
+    progress, stream = plain(clock)
+    progress.start()
+    progress.accepted(EXECUTION_ID, poll=polls)
+    for _ in range(100):
+        if progress._lost:
+            break
+        threading.Event().wait(0.01)
+    assert progress._text == "Waiting (last seen: queued on Slurm)"
+    clock.advance(3720)
+    progress.failed(ConnectionError("gone"))
+    assert lines(stream)[-1] == (
+        "nest: Failed after 1h 02m (last seen: queued on Slurm). "
+        f"See `nest execution status {EXECUTION_ID}`."
+    )
+
+
 def test_polling_ends_once_the_call_runs(fast_polls):
     polls = Polls(status("QUEUED", job=2), status("RUNNING", job=2), status("RUNNING", job=2))
     progress, stream = plain()
@@ -441,6 +468,45 @@ def test_no_poll_runs_after_the_call_ended(fast_polls):
     count = polls.count
     threading.Event().wait(0.1)
     assert polls.count == count
+
+
+class _FakeSession:
+    def __init__(self, token, user_id):
+        self.access_token, self.user_id = token, user_id
+
+
+def _Session(token, user_id="u1") -> Any:
+    """A stored session's two fields a poll reads."""
+    return _FakeSession(token, user_id)
+
+
+def test_each_poll_carries_the_sessions_current_access_token(monkeypatch):
+    sent = (("x-nest-request-id", "r1"), ("x-nest-project-id", PROJECT))
+    sent += (("authorization", "Bearer old"),)
+    config = load_client_config({"NEST_PROFILE": "local"})
+    current = [_Session("refreshed")]
+    monkeypatch.setattr(client_module, "_session", lambda config, interactive: current[0])
+    # The call outlived its token: the poll sends the refreshed one, nothing else changes.
+    assert poll_metadata(config, sent, _Session("old")) == (
+        ("x-nest-request-id", "r1"),
+        ("x-nest-project-id", PROJECT),
+        ("authorization", "Bearer refreshed"),
+    )
+    # A call without a session polls with its own metadata, and reads no session.
+    current[0] = None
+    assert poll_metadata(config, sent[:2], None) == sent[:2]
+    # Signed out, or now another User: no poll is sent with someone else's token.
+    with pytest.raises(AuthenticationRequiredError):
+        poll_metadata(config, sent, _Session("old"))
+    current[0] = _Session("other", user_id="u2")
+    with pytest.raises(AuthenticationRequiredError):
+        poll_metadata(config, sent, _Session("old"))
+    # A CI service credential has no User and is refreshed the same way.
+    current[0] = _Session("svc2", user_id=None)
+    assert poll_metadata(config, sent, _Session("svc1", user_id=None))[-1] == (
+        "authorization",
+        "Bearer svc2",
+    )
 
 
 def test_the_progress_setting_is_validated(monkeypatch):
@@ -566,4 +632,4 @@ def test_an_unreachable_controller_prints_no_progress(monkeypatch, capfd):
         call()
     out, err = capfd.readouterr()
     assert out == ""
-    assert err.splitlines() == ["nest: Failed while submitting to Nest after 0s."]
+    assert err.splitlines() == ["nest: Failed after 0s."]
