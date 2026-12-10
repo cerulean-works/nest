@@ -250,12 +250,20 @@ H200 and GB200 nodes may need different runtime images. GB200 nodes have Grace
 with the partition's architecture, and a partition whose verified image is for
 another architecture is refused rather than given the closest match.
 
-The backend still derives its environment cache ID from the login node's
-`uname -m`, so one Platform supports one architecture: configuration refuses an
-inventory that mixes them, and the deployed runtime image must be the one verified
-for the call's partition. Run GB200 (`aarch64`) partitions as their own Platform,
-with their own work directory, runtime image and login node of that architecture,
-until the cache is keyed by the worker partition's architecture.
+The environment build and the worker name a runtime on the compute node they run
+on, from the image checksum and that node's `uname -m`. With an inventory, the
+Controller checks the cache under the inventory's architecture too, so a login
+node of another architecture (an `x86_64` login node in front of GB200 nodes, for
+example) neither misses a ready environment nor rebuilds it on every call. Without
+an inventory it falls back to the login node's `uname -m`, and a build whose
+runtime the Controller can't then find says so.
+
+One Platform still supports one architecture: configuration refuses an inventory
+that mixes them, and the deployed runtime image must be the one verified for the
+call's partition. The Platform has one runtime image, one sealed worker bundle
+(built for one machine) and one work directory, so run GB200 (`aarch64`)
+partitions as their own Platform, with their own work directory, runtime image and
+worker bundle of that architecture.
 
 ## Records
 

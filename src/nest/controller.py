@@ -865,6 +865,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     # this attempt, never the Profile's defaults.
                     account=admission.account,
                     partition=admission.partition,
+                    # Name the runtime after the compute nodes' architecture, as the
+                    # build and the worker do there, not the login node's.
+                    architecture=admission_service.architecture,
                 )
             except (InfrastructureError, RuntimeError, ValueError) as exc:
                 if build.may_be_running and not isinstance(exc, SlurmJobError):

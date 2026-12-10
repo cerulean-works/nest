@@ -825,6 +825,15 @@ class RegistryAdmission:
         self._unrecorded: dict[int, int] = {}
         self._unrecorded_lock = threading.Lock()
 
+    @property
+    def architecture(self) -> str | None:
+        """
+        The Platform's compute-node CPU architecture from its GPU type inventory,
+        which names its runtime and environment cache, or `None` without one.
+        """
+        inventory = self.profile.gpu_types
+        return inventory.architecture if inventory is not None else None
+
     # Admission ----------------------------------------------------------------
 
     def admit(

@@ -46,6 +46,7 @@ from nest.gpu_types import (
     PROTOCOL_CAPABILITY,
     GpuTypeCapability,
     GpuTypeLimit,
+    PlatformCapabilities,
     attributed_gpu_type,
     gpu_flags,
     parse_inventory,
@@ -337,6 +338,17 @@ def test_limits_need_every_selectable_partition_described():
     assert inventory is not None and inventory.limit("h200") is not None
 
 
+def test_the_inventory_names_the_platform_architecture():
+    assert parse_inventory(_document(), "nano").architecture == "x86_64"
+    document = _document()
+    for partition in document["partitions"].values():
+        partition["architecture"] = "aarch64"
+    assert parse_inventory(document, "nano").architecture == "aarch64"
+    # No partitions, no architecture: the backend falls back to the login node's.
+    empty = PlatformCapabilities("nano", 1, datetime.now(UTC))
+    assert empty.architecture is None
+
+
 def test_an_inventory_mixing_architectures_fails_at_startup():
     document = _document()
     document["partitions"]["16gpus"]["architecture"] = "aarch64"
@@ -541,6 +553,30 @@ class RegistryGpuTypeTests(_GpuTypeMixin, _LimitsBase):
         self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
         self.assertEqual(self.sql("SELECT count(*) AS n FROM execution_reservations"), [{"n": 0}])
         return error
+
+    def test_the_environment_is_named_after_the_inventory_architecture(self):
+        # The build and the worker name the runtime on a compute node, so the
+        # Controller checks the cache with that architecture, not its login node's.
+        self.assertEqual(self.admission.architecture, "x86_64")
+        with mock.patch.object(
+            self.backend, "prepare_environment_bytes", side_effect=RuntimeError("stop")
+        ) as prepare:
+            self.refused(
+                lambda: self.stub.Execute(
+                    execution_pb2.ExecuteRequest(
+                        payload=cloudpickle.dumps((lambda: 42, (), {})),
+                        gpu=1,
+                        partition="16gpus",
+                        environment=execution_pb2.EnvironmentFiles(
+                            pyproject_toml=b"[project]\nname='x'\n", uv_lock=b"version = 1\n"
+                        ),
+                    ),
+                    timeout=30,
+                    metadata=self.metadata(),
+                )
+            )
+        prepare.assert_called_once()
+        self.assertEqual(prepare.call_args.kwargs["architecture"], "x86_64")
 
     def test_the_controller_lists_the_capability_with_an_inventory(self):
         reply = self.stub.GetCapabilities(

@@ -7,6 +7,7 @@ transport covers error classification and the offline/interactive limitations a
 user-owned session advertises.
 """
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -160,6 +161,22 @@ class _FakeHpcContract(_ContractBase):
 
     def test_prepare_reads_the_runtime(self):
         self.assertRegex(self.backend.runtime_id(), r"^[0-9a-f]{64}$")
+
+    def test_runtime_is_named_after_the_compute_nodes_architecture(self):
+        # The build and the worker hash `image:$(uname -m)` on the compute node, so a
+        # Controller whose login node differs must name the runtime the same way.
+        image = hashlib.sha256(self.hpc.image.read_bytes()).hexdigest()
+        for architecture in ("x86_64", "aarch64"):
+            with self.subTest(architecture=architecture):
+                expected = hashlib.sha256(f"{image}:{architecture}".encode()).hexdigest()
+                self.assertEqual(self.backend.runtime_id(architecture), expected)
+        login = hashlib.sha256(f"{image}:{os.uname().machine}".encode()).hexdigest()
+        self.assertEqual(self.backend.runtime_id(), login)
+
+    def test_runtime_refuses_an_unknown_architecture(self):
+        for architecture in ("arm64", "x86_64; touch /tmp/pwned", ""):
+            with self.subTest(architecture=architecture), self.assertRaises(ValueError):
+                self.backend.runtime_id(architecture)
 
 
 class ControllerSSHContractTests(_FakeHpcContract, unittest.TestCase):
