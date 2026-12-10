@@ -464,12 +464,6 @@ def test_the_controller_refuses_options_before_anything_is_sent(
 # Registry-backed Controller ----------------------------------------------------------
 
 
-def _ranks():
-    import os
-
-    return os.environ["RANK"], os.environ["WORLD_SIZE"]
-
-
 class RegistrySlurmOptionsTests(_LimitsBase):
     def setUp(self):
         super().setUp()
@@ -480,13 +474,23 @@ class RegistrySlurmOptionsTests(_LimitsBase):
         self.stub = self.serve(self.limited_admission())
 
     def call(self, slurm=None):
+        def ranks():
+            # Defined here so cloudpickle sends it by value: the worker cannot import
+            # this test module.
+            import os
+
+            return os.environ["RANK"], os.environ["WORLD_SIZE"]
+
         request = execution_pb2.ExecuteRequest(
-            payload=cloudpickle.dumps((_ranks, (), {})), gpu=1, nodes=2
+            payload=cloudpickle.dumps((ranks, (), {})), gpu=1, nodes=2
         )
         for section, options in (slurm or {}).items():
             getattr(request.slurm, section).update(options)
         response = self.stub.ExecuteDistributed(request, timeout=60, metadata=self.metadata())
-        return cloudpickle.loads(response.result)
+        result = cloudpickle.loads(response.result)
+        # A raised call comes back as a remote error record; show it, not just a mismatch.
+        self.assertNotIsInstance(result, dict, result)
+        return result
 
     def recorded_options(self):
         [attempt] = self.attempts()
@@ -530,12 +534,17 @@ class RegistrySlurmOptionsTests(_LimitsBase):
     def test_a_refused_option_never_reaches_sbatch(self):
         for slurm, kind in (
             ({"srun": {"cpu_bind": "cores;id"}}, "invalid_slurm_option"),
-            ({"srun": {"cpu_bind": "cores", "hint": "nomultithread"}}, "invalid_slurm_option"),
             ({"sbatch": {"qos": "high"}}, "slurm_option_unsupported"),
         ):
             with self.subTest(slurm):
                 error = self.refused(lambda slurm=slurm: self.call(slurm))
                 self.assertEqual(dict(error.trailing_metadata())[ERROR_KIND_METADATA], kind)
+        # Refused by admission's resolver, which names the reason in the details.
+        error = self.refused(
+            lambda: self.call({"srun": {"cpu_bind": "cores", "hint": "nomultithread"}})
+        )
+        self.assertEqual(error.code(), grpc.StatusCode.INVALID_ARGUMENT)
+        self.assertIn("[invalid_slurm_option]", error.details())
         self.assert_nothing_sent()
         self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
 
