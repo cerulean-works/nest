@@ -59,8 +59,8 @@ Approval runs in one database transaction, through the same code as
 `nest-db service-principal`, and either all of it happens or none of it does:
 
 1. A service principal named `ci-` and the request ID without dashes (such as
-   `ci-0f8c…`), with the default session limits. The request's page in the
-   Console shows its ID.
+   `ci-0f8c…`), with the default [session limit](#session-limit). The request's
+   page in the Console shows its ID.
 2. A trust policy for this deployment's audience, the repository's IDs, the one
    ref, the one workflow file and the events requested.
 3. One grant on the Project with the capabilities requested, on the Platform
@@ -99,6 +99,33 @@ shows the request as *Approved, not active* and says which. A request also shows
 
 Rejection, revocation and expiry are final: to allow the workflow again, the
 Project makes a new request.
+
+## Session limit
+
+A service principal holds at most `max_active_sessions` unexpired sessions at
+once (default 4). A session lasts `NEST_WORKLOAD_TOKEN_TTL` (ten minutes by
+default), so a sign-in beyond the limit is refused with `session_quota`.
+
+The Project's Owners and Admins change it under **Service principals** on their
+*CI access* page, or with `POST
+/api/projects/<id>/ci-access/principals/<principal id>/limits` and
+`{"max_active_sessions": 8, "reason": "..."}` (a browser session, `reason`
+optional). `GET /api/projects/<id>/ci-access` lists the principals, their limits
+and `session_limit_max`.
+
+- The value is 1 to `NEST_SERVICE_SESSION_LIMIT_MAX` (default 20, at most 100). A
+  limit the operator set higher can be kept or lowered, not raised.
+- A principal that also holds an active grant on another live Project is shown,
+  but only the operator changes it, with
+  `nest-db service-principal set-limits`.
+- It applies from the next exchange. No live session ends.
+- `max_exchanges_per_hour` (default 60) stays the operator's.
+
+Each change is in the [security audit log](audit-log) as
+`service_principal.limits_changed`, with the old and new values, the User, the
+operator `console:<their user ID>` and the reason in `note`. A Member, Viewer or
+non-member is refused, and the refusal is recorded as
+`service_principal.limits_change`.
 
 ## Audit and API
 

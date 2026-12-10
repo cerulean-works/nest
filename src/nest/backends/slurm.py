@@ -766,10 +766,11 @@ class ShapeMemoryUnsetError(InvalidShapeError):
         super().__init__(
             "shape_memory_unset",
             "Distributed calls (nodes=) need a deliberate memory request per node: "
-            "memory= on the call, or the Platform's memory per GPU, which is not "
-            "configured; without either every node would get the worker script's default "
-            "memory. Set memory= (for example memory='64G'), or the operator must set "
-            "NEST_SLURM_MEMORY_PER_GPU (or NEST_PLATFORM_<ID>_MEMORY_PER_GPU)",
+            "memory= on the call, or the Platform's memory per GPU (per CPU for a "
+            "CPU-only call), which is not configured; without either every node would get "
+            "the worker script's default memory. Set memory= (for example memory='64G'), "
+            "or the operator must set NEST_SLURM_MEMORY_PER_GPU or _MEMORY_PER_CPU (or "
+            "NEST_PLATFORM_<ID>_MEMORY_PER_GPU or _MEMORY_PER_CPU)",
         )
 
 
@@ -781,19 +782,22 @@ def worker_shape(
     single process, not distributed) and `memory_mb` under the Platform's site
     values.
 
-    `0` GPUs or CPUs take the worker script's default (one each); a distributed rank
-    with `0` CPUs takes the Platform's `DISTRIBUTED_CPUS`. Memory per node is, in
-    order: the call's own `memory_mb` (`@nest.remote(memory=...)`), else the node's
-    GPU count times the Platform's `MEMORY_PER_GPU`, when set; otherwise no `--mem`
-    is passed and the worker script's `#SBATCH --mem` applies, which
-    [`backends.slurm.check_worker_shape`] refuses for a distributed call.
+    `0` GPUs or CPUs take the worker script's default (one each), except that a
+    CPU-only call (`gpu=0`) on the Platform's CPU partition (`policy.gpu_free`) holds
+    no GPU; a distributed rank with `0` CPUs takes the Platform's
+    `DISTRIBUTED_CPUS`. Memory per node is, in order: the call's own `memory_mb`
+    (`@nest.remote(memory=...)`); for a CPU-only call, the node's CPUs times
+    `MEMORY_PER_CPU`, when set; else the node's requested GPUs (the worker's default
+    one for a CPU-only call, held or not) times `MEMORY_PER_GPU`, when set;
+    otherwise no `--mem` is passed and the worker script's `#SBATCH --mem` applies,
+    which [`backends.slurm.check_worker_shape`] refuses for a distributed call.
     """
     if gpu < 0 or cpu < 0 or nodes < 0:
         raise ValueError("Resource counts cannot be negative")
     if memory_mb is not None and memory_mb < 1:
         raise ValueError("Memory must be positive")
     distributed = nodes > 0
-    gpus_per_node = gpu or WORKER_DEFAULT_GPUS
+    gpus_per_node = gpu or (0 if policy.gpu_free else WORKER_DEFAULT_GPUS)
     if distributed:
         tasks_per_node = gpu or 1
         cpus_per_task = cpu or policy.distributed_cpus
@@ -802,8 +806,11 @@ def worker_shape(
         cpus_per_task = cpu or WORKER_DEFAULT_CPUS
     if memory_mb is not None:
         memory = memory_mb
+    elif gpu == 0 and policy.memory_per_cpu_mb is not None:
+        memory = tasks_per_node * cpus_per_task * policy.memory_per_cpu_mb
     elif policy.memory_per_gpu_mb is not None:
-        memory = gpus_per_node * policy.memory_per_gpu_mb
+        # A CPU-only call keeps the default GPU's memory even where it holds no GPU.
+        memory = (gpu or WORKER_DEFAULT_GPUS) * policy.memory_per_gpu_mb
     else:
         memory = None
     return WorkerShape(
@@ -1604,6 +1611,7 @@ class SlurmBackend:
         guard: str | None = None,
         gpu_enforcement: GpuTypeCapability | None = None,
         allocation_options: tuple[str, ...] = (),
+        no_gpu: bool = False,
     ) -> int:
         """
         Submits a batch script from a remote working directory exactly once.
@@ -1657,6 +1665,10 @@ class SlurmBackend:
                 [`slurm_options.ResolvedSlurmOptions.sbatch_args`] (`--qos=<name>`,
                 `--exclusive`). Each must be one [`slurm_options.is_allocation_flag`]
                 accepts. Empty passes nothing, as before.
+            no_gpu (`bool`, *optional*, defaults to `False`): Pass
+                `--gpus-per-node=0`, which overrides the script's own GPU directive,
+                so the job holds no GPU: a CPU-only call on the Platform's CPU
+                partition. Needs `gpu` of `0`.
 
         Returns:
             `int`: Job ID parsed from the last line of `sbatch --parsable` output.
@@ -1706,6 +1718,9 @@ class SlurmBackend:
         elif single_task:
             args.extend(("--nodes=1", "--ntasks=1"))
 
+        if no_gpu and (gpu > 0 or gpu_enforcement is not None):
+            raise ValueError("A job without GPUs cannot request GPUs or a GPU type")
+
         if gpu_enforcement is not None:
             if gpu < 1 or not gpu_enforcement.enforced:
                 raise ValueError("A GPU type needs GPUs and a scheduler-enforced capability")
@@ -1713,6 +1728,9 @@ class SlurmBackend:
             args.extend(gpu_flags(gpu, gpu_enforcement))
         elif gpu > 0:
             args.append(f"--gpus-per-node={gpu}")
+        elif no_gpu:
+            # Overrides the worker script's `#SBATCH --gpus-per-node` default.
+            args.append("--gpus-per-node=0")
 
         if cpu > 0:
             args.append(f"--cpus-per-task={cpu}")
@@ -2662,7 +2680,9 @@ class SlurmBackend:
 
         Every worker job also requests `--mem` per node when the call sets
         `memory_mb` or the Platform (or the selected partition) sets
-        `MEMORY_PER_GPU`.
+        `MEMORY_PER_GPU` (or, for a CPU-only call, `MEMORY_PER_CPU`). A CPU-only
+        call on the Platform's CPU partition (its shape's `gpu_free`) is submitted
+        with `--gpus-per-node=0`, so it holds no GPU.
 
         Returns:
             `tuple[int, str]`: Submitted job ID and the attempt's artifact directory.
@@ -2770,6 +2790,8 @@ class SlurmBackend:
         if before_submit is not None:
             before_submit()
 
+        # Only passed when set: a CPU-only job on the CPU partition holds no GPU.
+        no_gpu = {"no_gpu": True} if shape.gpus_per_node == 0 else {}
         # Submit Slurm job exactly once; an ambiguous outcome is reported, not retried.
         try:
             if shape.distributed:
@@ -2788,6 +2810,7 @@ class SlurmBackend:
                     job_name=job_name,
                     gpu_enforcement=gpu_enforcement,
                     allocation_options=allocation_options,
+                    **no_gpu,
                 )
             else:
                 job_id = self._submit_pinned(
@@ -2804,6 +2827,7 @@ class SlurmBackend:
                     job_name=job_name,
                     gpu_enforcement=gpu_enforcement,
                     allocation_options=allocation_options,
+                    **no_gpu,
                 )
         except SubmissionUnknownError as exc:
             logger.error(

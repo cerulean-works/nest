@@ -285,7 +285,8 @@ These are kept apart on purpose:
 | `NEST_PLATFORM_<ID>_SLURM_PROFILES`, `NEST_PLATFORM_<ID>_SLURM_PROFILES_FILE` | Unset | The Platform's versioned Slurm profiles, inline JSON or a JSON file, read once at startup; set only one. Unset leaves only the `native` profile, which sets nothing and permits no `sbatch` option. See [Structured Slurm options](slurm-options#platform-slurm-profiles). |
 | `NEST_PLATFORM_<ID>_PARTITION_<KEY>_*` | Unset | A listed partition's own job shape and maximum time; see [Selectable partitions](#selectable-partitions). |
 | `NEST_PLATFORM_<ID>_TIME` | `00:05:00` | Default `sbatch --time`. |
-| `NEST_PLATFORM_<ID>_CPUS_PER_NODE`, `_MEMORY_PER_GPU`, `_DISTRIBUTED_CPUS`, `_MAX_GPUS`, `_MAX_NODES` | Unset | The Platform's job shape; see [Job shape](#job-shape). |
+| `NEST_PLATFORM_<ID>_CPUS_PER_NODE`, `_MEMORY_PER_GPU`, `_MEMORY_PER_CPU`, `_DISTRIBUTED_CPUS`, `_MAX_GPUS`, `_MAX_NODES` | Unset | The Platform's job shape; see [Job shape](#job-shape). |
+| `NEST_PLATFORM_<ID>_CPU_PARTITION`, `_CPU_ONLY_ON_GPU_PARTITION` | Unset, `hold_gpu` | Where CPU-only calls run and what they hold elsewhere; see [CPU-only calls](#cpu-only-calls). |
 | `NEST_PLATFORM_<ID>_INTERCONNECT_PREFLIGHT`, `_INTERCONNECT_PREFLIGHT_TIMEOUT` | `warn`, `60` | See [Interconnect preflight](#interconnect-preflight). |
 | `NEST_PLATFORM_<ID>_ENV_BUILD_GPUS`, `_ENV_BUILD_CPUS`, `_ENV_BUILD_PARTITION` | `0`, `4`, unset | The environment build job's allocation; see [Environment build](#environment-build). |
 | `NEST_PLATFORM_<ID>_ENV_LINK_MODE` | `hardlink` | `hardlink` or `copy`; see [Environment build](#environment-build). |
@@ -361,7 +362,8 @@ earlier behavior for single-process calls; distributed calls (`nodes=`) need
 | Variable | Behavior | NCHC Nano4 `h200_256gpu` |
 | --- | --- | --- |
 | `NEST_SLURM_CPUS_PER_NODE` | Usable CPUs of one node (Slurm's `CPUEfctv`). A request whose `gpu × cpu` (distributed) or `cpu` exceeds it is refused (`shape_cpus_per_node`). | `104` |
-| `NEST_SLURM_MEMORY_PER_GPU` | Slurm memory size (`200G`, `204800M`, ...). Each worker job asks for `--mem=` this times its GPUs per node, unless the call sets `@nest.remote(memory=...)`, which replaces it. Unset, a single-process worker job without `memory=` gets the worker script's `#SBATCH --mem=1G`, and distributed calls without `memory=` are refused with `FAILED_PRECONDITION` (`shape_memory_unset`) before anything is registered or submitted. | `200G` |
+| `NEST_SLURM_MEMORY_PER_GPU` | Slurm memory size (`200G`, `204800M`, ...). Each worker job asks for `--mem=` this times its GPUs per node, unless the call sets `@nest.remote(memory=...)`, which replaces it. A CPU-only call counts the worker's default GPU (one per node), held or not, unless `MEMORY_PER_CPU` is set. Unset, a single-process worker job without `memory=` gets the worker script's `#SBATCH --mem=1G`, and distributed calls without `memory=` are refused with `FAILED_PRECONDITION` (`shape_memory_unset`) before anything is registered or submitted. | `200G` |
+| `NEST_SLURM_MEMORY_PER_CPU` | Slurm memory size (`4G`, `4096M`, ...). A CPU-only call (`gpu=0`) without `memory=` asks for `--mem=` this times its CPUs per node (tasks × `cpu`), in place of `MEMORY_PER_GPU`, on any partition. GPU calls keep `MEMORY_PER_GPU`. Unset, CPU-only calls keep `MEMORY_PER_GPU` as above (and the Controller warns at startup). | Site value |
 | `NEST_SLURM_DISTRIBUTED_CPUS` | CPUs per rank when a distributed call asks for `cpu=0`. Default `1`; at most `CPUS_PER_NODE`. | `12` |
 | `NEST_SLURM_MAX_GPUS` | Most GPUs one job could ever start with, such as the account's QoS `MaxTRESPA=gres/gpu`. Larger requests are refused (`shape_gpus`). | `256` |
 | `NEST_SLURM_MAX_NODES` | Nodes in the partition. Larger `nodes` are refused (`shape_nodes`). | `151` |
@@ -383,7 +385,7 @@ allow-partition`). See [Select a Slurm partition](partitions).
 | Variable | Default | Behavior |
 | --- | --- | --- |
 | `NEST_SLURM_PARTITIONS` | Unset | Comma-separated partition names, each 1 to 64 ASCII letters, digits, `_`, `.` or `-`, starting with a letter or digit. The default partition is always selectable and must not be listed. Unset, no other partition is selectable. |
-| `NEST_SLURM_PARTITION_<KEY>_CPUS_PER_NODE`, `_MEMORY_PER_GPU`, `_DISTRIBUTED_CPUS`, `_MAX_GPUS`, `_MAX_NODES` | The Platform's | The listed partition's [job shape](#job-shape), used for shape checks, reservations and the worker's `--mem`. Each setting left unset is the Platform's. |
+| `NEST_SLURM_PARTITION_<KEY>_CPUS_PER_NODE`, `_MEMORY_PER_GPU`, `_MEMORY_PER_CPU`, `_DISTRIBUTED_CPUS`, `_MAX_GPUS`, `_MAX_NODES` | The Platform's | The listed partition's [job shape](#job-shape), used for shape checks, reservations and the worker's `--mem`. Each setting left unset is the Platform's. |
 | `NEST_SLURM_PARTITION_<KEY>_MAX_TIME` | Unset | The longest time limit a call may have on the partition, as a bounded Slurm time. A longer one, including the Platform's `TIME` when the call sets none, is refused (`partition_walltime`), never shortened. The environment build (limit `00:10:00`) runs on `ENV_BUILD_PARTITION`, or on the call's partition without it; when that partition is the default or a listed one, a `MAX_TIME` shorter than the build is refused at startup. Unset checks nothing, and Slurm's own limit still applies. |
 
 `<KEY>` is the partition name in upper case with `-` and `.` written as `_`: the
@@ -396,6 +398,32 @@ and the interconnect preflight are always the Platform's.
 Only list partitions whose nodes share the Platform's CPU architecture, shared
 work directory and runtime image: every partition uses the Platform's worker
 runtime and environment cache.
+
+#### CPU-only calls
+
+`scripts/worker.sbatch` asks Slurm for one GPU by default (`#SBATCH
+--gpus-per-node=1`), so a CPU-only call (`gpu=0`, the SDK default, as in
+`@nest.remote(cpu=1)`) holds a GPU unless the Platform has a CPU partition.
+
+| Variable | Default | Behavior |
+| --- | --- | --- |
+| `NEST_SLURM_CPU_PARTITION` | Unset | The partition for CPU-only calls: the default partition, or one listed in `PARTITIONS` (startup refuses any other). A CPU-only call that names no partition runs there, and its worker job is submitted with `--gpus-per-node=0`, which overrides the script's GPU default, so it holds and is charged no GPU. Every Project may use it for CPU-only calls without `nest-db account allow-partition`, as it may use the default partition; a GPU call naming it still needs the entitlement. Size it with its own `PARTITION_<KEY>_CPUS_PER_NODE`, `_MEMORY_PER_CPU` and `_MAX_TIME`. A CPU partition other than the default needs the Execution Registry; the legacy path keeps the default partition. |
+| `NEST_SLURM_CPU_ONLY_ON_GPU_PARTITION` | `hold_gpu` | What a CPU-only call gets on any other partition (the default partition when it isn't the CPU partition, or a partition the call names): `hold_gpu` submits it as before, holding the worker's default GPU, which admission reserves and counts against GPU limits and per-type caps, and Slurm accounting charges; `refuse` refuses it with `FAILED_PRECONDITION` (`cpu_only_on_gpu_partition`) before anything is registered or submitted, naming the CPU partition when there is one. |
+
+Admission records what a CPU-only call holds with the attempt (the resolved
+option `cpu_only`: `rule` `cpu_partition` or `hold_gpu`, the partition and
+`gpus_held`), and the `execution.admit` audit record carries `cpu_only` and
+`partition_origin` `cpu_partition` for a routed call. The Controller warns at
+startup when CPU-only calls will hold a GPU (no `CPU_PARTITION` under `hold_gpu`)
+or take their memory from `MEMORY_PER_GPU` (no `MEMORY_PER_CPU`).
+
+`partition="auto"` still places only GPU calls (`partition_auto_invalid`): leave
+`partition` unset for a CPU-only call. Distributed CPU-only calls (`nodes=`)
+follow the same rules, one rank per node.
+
+Before `--gpus-per-node=0` is relied on, check with a small approved job that the
+site accepts it on the CPU partition (`scontrol show job <id>` shows no
+`gres/gpu` in `ReqTRES`).
 
 #### GPU type inventory
 
@@ -646,6 +674,7 @@ Service principals get no Controller HPC authority unless the operator sets
 | `NEST_WORKLOAD_OIDC_AUDIENCE` | Unset (disabled) | The exact `aud` a workload token must carry, and every trust policy must name, such as `https://auth.nest.example.org/workload`. 1 to 255 printable ASCII characters. Choose one unique to this deployment. |
 | `NEST_WORKLOAD_TOKEN_TTL` | `600` | Seconds a service session is accepted. 60 to 3600. Never refreshed: the job exchanges a new OIDC token instead. |
 | `NEST_SERVICE_EXECUTION` | `disabled` | `enabled` lets granted service principals run CI Executions on this Controller: `Execute`, `SubmitExecution`, `GetExecution`, `GetExecutionResult`, `GetExecutionLog`, `CancelExecution`, `ListEligibleProjects` and `ListExecutions`, each still checked against the principal's `run.*` grants, and `GetCapabilities`, which needs no grant. `disabled` refuses them all with `noninteractive_auth_unavailable`, whatever is granted. `enabled` needs `NEST_WORKLOAD_OIDC_AUDIENCE`; `disabled` needs nothing. Review existing `run.*` grants before enabling it (see [Upgrade and rollback](workload-identity#upgrade-and-rollback)). Every supported Compose file forwards it, `disabled` by default; see [Run Nest from GitHub Actions](github-actions#for-operators-enable-ci-executions). |
+| `NEST_SERVICE_SESSION_LIMIT_MAX` | `20` | The most `max_active_sessions` a Project's Owners and Admins may give a service principal in the Console (see [Session limit](ci-access-approval#session-limit)). 1 to 100. Needs `NEST_WORKLOAD_OIDC_AUDIENCE`. `nest-db service-principal set-limits` isn't bound by it. |
 
 ### Console connection profiles
 
@@ -805,12 +834,14 @@ Under `NEST_ADMISSION_POLICY=slurm`, `NEST_LIMIT_WALLTIME` itself is not
 enforced, and on the legacy path (`NEST_EXECUTION_REGISTRY=legacy`) Nest sets no
 ceiling at all: Slurm's partition and QoS limits decide. `cpu=0` asks for one CPU (a distributed call asks
 for `NEST_SLURM_DISTRIBUTED_CPUS` per rank); `gpu=0` uses the worker script's
-`#SBATCH` GPU directive. `nodes` makes the call distributed; see
+`#SBATCH` GPU directive, except on the Platform's
+[CPU partition](#cpu-only-calls), where the job holds no GPU. `nodes` makes the call distributed; see
 [Run distributed functions on several nodes](multinode) and
 [Job shape](#job-shape). `memory` is the worker job's `--mem` per node, a Slurm
 size such as `"32G"` or `"4096M"` (no suffix: MiB). Memory per node is chosen in
-this order: the call's `memory`; else the GPUs per node times the Platform's
-`MEMORY_PER_GPU`; else no `--mem`, so the worker script's `#SBATCH --mem=1G`
+this order: the call's `memory`; for a CPU-only call, its CPUs per node times
+`MEMORY_PER_CPU`; else the GPUs per node (the default one for a CPU-only call)
+times the Platform's `MEMORY_PER_GPU`; else no `--mem`, so the worker script's `#SBATCH --mem=1G`
 applies (under `NEST_ADMISSION_POLICY=bounded` the Controller passes that default
 explicitly, `--mem=1024M`, and bounds it like any other). `0`, `K` sizes and fractions are refused (`INVALID_ARGUMENT`,
 `invalid_memory`). Under `NEST_ADMISSION_POLICY=bounded` a memory per node above

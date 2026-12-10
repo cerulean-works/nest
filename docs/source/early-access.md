@@ -99,9 +99,10 @@ isolation is not yet established there.
   with the time of the call and any job ID in the error before retrying. See
   [Infrastructure failures and timeouts](remote-errors#infrastructure-failures-and-timeouts).
 - **A CPU-only call may still reserve a GPU.** `@nest.remote(cpu=1)` hides GPUs
-  from your function, but the platform's default worker script asks Slurm for one
-  GPU per job, so the job normally still holds one. Nest counts it against your
-  Project's GPU limit and the cluster's accounting may charge it. See
+  from your function, but unless the platform has a CPU partition the default
+  worker script asks Slurm for one GPU per job, so the job still holds one. Nest
+  counts it against your Project's GPU limit and the cluster's accounting may
+  charge it. The run's `cpu_only` option shows what it held. See
   [Run functions on GPUs](gpus#limitations).
 - **Limits.** The pilot limits how many calls each User and Project may have in
   flight and how often you may submit; a refusal names the limit and nothing runs.
