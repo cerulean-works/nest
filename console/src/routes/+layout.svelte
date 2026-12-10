@@ -8,7 +8,7 @@
 	import { afterNavigate, goto, invalidate } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
-	import { RETURN_KEY, SHELL, SIGN_OUT, signOut } from '#lib/api.ts';
+	import { read, RETURN_KEY, SHELL, SIGN_OUT, signOut, type Session } from '#lib/api.ts';
 	import HintLayer from '#lib/components/HintLayer.svelte';
 	import Mark from '#lib/components/Mark.svelte';
 	import Notes from '#lib/components/Notes.svelte';
@@ -113,11 +113,32 @@
 		await invalidate(SHELL);
 	}
 
-	/** The session may have ended elsewhere: read the shell again, as a navigation does. */
+	/** When the server last answered an unprompted check; a check that failed doesn't count. */
+	let checked = 0;
+	const RECHECK_MS = 15_000;
+
+	/**
+	 * The session may have ended elsewhere (another tab or window, the CLI, a revocation). A check
+	 * nobody asked for only reads `/auth/session`, and changes the page only on the server's own
+	 * answer: signed out, or signed in as someone else. Unreachable, it keeps the page and whatever
+	 * was typed on it; a navigation or Try again reads the whole shell as before.
+	 */
 	async function recheck(why: string | null = null) {
-		if (!data.shell) return;
+		const shell = data.shell;
+		if (!shell || signedOut) return;
+		let session: Session | null;
+		try {
+			session = await read<Session>(fetch, '/auth/session');
+		} catch {
+			return;
+		}
+		checked = Date.now();
+		if (session?.user_id === shell.session.user_id) return;
+		if (!session) {
+			notice = why;
+			signedOut = true;
+		}
 		await invalidate(SHELL);
-		if (why && !data.shell) notice = why;
 	}
 
 	$effect(() => {
@@ -125,6 +146,11 @@
 		tabs.onmessage = () => void recheck('You have signed out.');
 		return () => tabs.close();
 	});
+
+	function onvisibilitychange() {
+		if (document.visibilityState === 'visible' && Date.now() - checked >= RECHECK_MS)
+			void recheck();
+	}
 
 	/** `[` hides or shows the sidebar, as in Flock, unless someone is typing. */
 	function onkeydown(e: KeyboardEvent) {
@@ -150,11 +176,7 @@
 </script>
 
 <svelte:window {onkeydown} />
-<svelte:document
-	onvisibilitychange={() => {
-		if (document.visibilityState === 'visible') void recheck();
-	}}
-/>
+<svelte:document {onvisibilitychange} />
 
 {#if stuck}
 	<SignIn

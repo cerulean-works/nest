@@ -727,6 +727,27 @@ class EmailTestBrowserTests(_EmailBrowserBase):
         self.assertTrue(header.is_visible())
         self.assert_clean()
 
+    def test_a_refocus_check_keeps_the_page_unless_the_session_ended(self):
+        me = self.open_email()
+        page = self.page
+        recipient = page.get_by_label("Recipient")
+        recipient.fill("draft@example.org")
+        visible = "document.dispatchEvent(new Event('visibilitychange'))"
+        # Back to the tab while Nest can't be reached (a laptop waking): the page and the draft
+        # stay, with no "Nest is unavailable".
+        self.context.set_offline(True)
+        page.evaluate(visible)
+        page.wait_for_timeout(500)
+        self.context.set_offline(False)
+        self.assertEqual(page.get_by_text("Nest is unavailable").count(), 0)
+        page.get_by_role("heading", name="Email", level=1).wait_for()
+        self.assertEqual(recipient.input_value(), "draft@example.org")
+        # The session ended elsewhere: the next refocus drops to the sign-in view.
+        self.identities.revoke_user_sessions(me)
+        page.evaluate(visible)
+        page.get_by_role("heading", name="Sign in to Nest").wait_for()
+        self.assertEqual(page.get_by_role("button", name=re.compile("^Account: ")).count(), 0)
+
     def test_failures_and_refusals_are_explained(self):
         self.open_email()
         page = self.page
