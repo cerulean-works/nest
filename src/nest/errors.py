@@ -397,6 +397,10 @@ REQUEST_FEATURES = {
         "slurm=",
         "a Nest Controller with structured Slurm options and the Execution Registry",
     ),
+    "slurm_profile": (
+        "slurm={'profile': ...}",
+        "a Nest Controller with Platform Slurm profiles and the Execution Registry",
+    ),
 }
 """
 Each request feature an older Controller would silently drop, as `GetCapabilities`

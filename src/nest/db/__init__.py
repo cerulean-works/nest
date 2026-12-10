@@ -74,6 +74,8 @@ from .executions import (
     ProviderNotApprovedError,
     Reservation,
     ResolvedOption,
+    SlurmGrantNotPermittedError,
+    SlurmObservation,
     Submitter,
     SubmitterNotAuthorizedError,
 )
@@ -310,6 +312,8 @@ __all__ = [
     "SlurmAccountError",
     "SlurmAccountNotFoundError",
     "SlurmAccountStore",
+    "SlurmGrantNotPermittedError",
+    "SlurmObservation",
     "Submitter",
     "SubmitterNotAuthorizedError",
     "TooManyPendingCLILoginsError",

@@ -24,6 +24,7 @@ from uuid import UUID
 
 from ._logging import get_logger
 from .db.connection import DatabaseError
+from .db.executions import record_slurm_observation
 from .errors import InfrastructureError
 from .gpu_types import PlatformCapabilities, observed_gpu_type
 
@@ -215,6 +216,25 @@ class AccountingCollector:
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="nest-accounting", daemon=True)
 
+    def _observe(self, attempt_id: int, record: SlurmJobAccounting) -> None:
+        """
+        Records the final allocation Slurm accounting reported (partition, QoS,
+        account, nodes) as the attempt's Slurm observation; it replaces what `squeue`
+        showed. Never fails the batch.
+        """
+        try:
+            record_slurm_observation(
+                self.queue.database,
+                attempt_id,
+                "sacct",
+                partition=record.partition,
+                qos=record.qos,
+                account=record.account,
+                node_list=record.node_list,
+            )
+        except (DatabaseError, ValueError) as exc:
+            logger.warning("Slurm observation not recorded attempt_id=%s: %s", attempt_id, exc)
+
     def observed(self, job: QueuedJob, record: SlurmJobAccounting) -> str | None:
         """The logical GPU type Slurm allocated to `job`, or `None` when unknown."""
         if self.inventory is None or job.partition is None or not record.alloc_tres:
@@ -281,7 +301,6 @@ class AccountingCollector:
                             self.inventory.version if self.inventory is not None else None
                         ),
                     )
-                    continue
                 except DatabaseError as exc:
                     # Such as a value outside a column's CHECK; the rest of the
                     # batch is still stored or retried.
@@ -292,6 +311,9 @@ class AccountingCollector:
                         exc,
                     )
                     reason = "accounting record not storable"
+                else:
+                    self._observe(job.attempt_id, record)
+                    continue
             reason = reason or (
                 "no accounting record yet"
                 if record is None

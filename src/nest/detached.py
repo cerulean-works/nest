@@ -59,6 +59,7 @@ from .db.executions import (
     EnvironmentBuild,
     Execution,
     ListedExecution,
+    SlurmObservation,
 )
 from .errors import InfrastructureError
 from .outcome import RAISED, RETURNED, WORKER_PROTOCOL
@@ -228,6 +229,7 @@ def execution_status(
     exit_code: tuple[int, int] | None = None,
     accounting: AttemptAccounting | None = None,
     build: EnvironmentBuild | None = None,
+    observation: SlurmObservation | None = None,
 ) -> execution_pb2.ExecutionStatus:
     """
     The client's view of an execution and its latest attempt. See the module table.
@@ -244,6 +246,9 @@ def execution_status(
             part of the reply.
         build ([`db.executions.EnvironmentBuild`], *optional*): The latest
             attempt's environment build, when one is recorded.
+        observation ([`db.SlurmObservation`], *optional*): What Slurm last
+            reported about the latest attempt's allocation; its account name is never
+            part of the reply, only whether it matches.
     """
     if evidence not in EVIDENCE:
         raise ValueError(f"Unknown evidence {evidence!r}")
@@ -297,6 +302,47 @@ def execution_status(
         stage=preparation_stage(execution.kind, attempt),
         environment_build=environment_build_message(build) if build is not None else None,
         observed_gpu_type=(accounting.observed_gpu_type or "") if accounting is not None else "",
+        observed_slurm=(
+            observed_slurm_message(attempt, observation)
+            if observation is not None and observation.attempt_id == attempt.id
+            else None
+        ),
+    )
+
+
+def observed_slurm_message(
+    attempt: Attempt, observation: SlurmObservation
+) -> execution_pb2.ObservedSlurm:
+    """
+    What Slurm reported about an attempt's allocation, compared with what was
+    submitted: the recorded partition, QoS (`sbatch.qos`, else none asked for) and
+    account. A value Slurm did not report is never a mismatch. The account is
+    compared, never named.
+    """
+    mismatches = []
+    partition = attempt.options.get("partition")
+    if (
+        observation.partition is not None
+        and partition is not None
+        and observation.partition not in str(partition.value).split(",")
+    ):
+        mismatches.append("partition")
+    qos = attempt.options.get("sbatch.qos")
+    if observation.qos is not None and qos is not None and observation.qos != qos.value:
+        mismatches.append("qos")
+    account_matches = None
+    if observation.account is not None and attempt.slurm_account is not None:
+        account_matches = observation.account.lower() == attempt.slurm_account.lower()
+        if not account_matches:
+            mismatches.append("account")
+    return execution_pb2.ObservedSlurm(
+        source=observation.source,
+        observed_at=_timestamp(observation.observed_at),
+        partition=observation.partition or "",
+        qos=observation.qos or "",
+        node_list=observation.node_list or "",
+        account_matches=account_matches,
+        mismatches=mismatches,
     )
 
 
@@ -393,7 +439,7 @@ def observed_status(
             evidence = refusal
         else:
             try:
-                state = admission.backend.status(attempt.slurm_job_id)
+                info = admission.backend.job_info(attempt.slurm_job_id)
             except InfrastructureError as exc:
                 logger.warning(
                     "Execution status not refreshed execution_id=%s job_id=%s kind=%s",
@@ -403,6 +449,9 @@ def observed_status(
                 )
                 evidence = "unavailable"
             else:
+                state = info.state
+                # The same squeue answer: where Slurm put the job, as it says.
+                admission.observe_allocation(attempt.id, info)
                 base = state.split()[0] if state else ""
                 # A job Slurm no longer reports is not evidence of anything.
                 evidence = "unavailable" if base in ("", "UNKNOWN") else "current"
@@ -427,6 +476,7 @@ def observed_status(
         final_exit_code(admission, attempt, accounting) if exit_code else None,
         accounting,
         admission.registry.environment_build(attempt.id) if attempt is not None else None,
+        admission.registry.slurm_observation(attempt.id) if attempt is not None else None,
     )
 
 

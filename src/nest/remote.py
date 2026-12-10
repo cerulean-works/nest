@@ -346,7 +346,7 @@ def remote(
     partition: str | None = None,
     job_name: str | None = None,
     gpu_type: str | None = None,
-    slurm: Mapping[str, Mapping[str, str]] | None = None,
+    slurm: Mapping[str, Any] | None = None,
     project: str | Path | None = None,
     source: SourceSetting = None,
 ):
@@ -409,10 +409,12 @@ def remote(
             refused before anything is sent, never run on another type. See
             [`gpu_types`].
         slurm (`dict`, *optional*): Structured Slurm options for experienced users,
-            such as `{"srun": {"cpu_bind": "cores", "mem_bind": "local"}}`. Only
-            `srun` step options of a distributed call (`nodes=`) are honored today:
-            `cpu_bind`, `mem_bind`, `distribution` (node level `block` or `*`),
-            `hint` and `gpu_bind` (`none` only). Values come from a closed
+            such as `{"srun": {"cpu_bind": "cores", "mem_bind": "local"}}`.
+            `srun` step options of a distributed call (`nodes=`): `cpu_bind`,
+            `mem_bind`, `distribution` (node level `block` or `*`), `hint` and
+            `gpu_bind` (`none` only). `sbatch` allocation options: `qos`,
+            `account` and `exclusive`, each subject to the Project's grants.
+            `profile` selects a Platform Slurm profile. Values come from a closed
             vocabulary; raw flags, unknown options and options Nest manages are
             refused here, before anything is sent. Omit it to keep the Platform's
             behavior, as before. Sent only to a Controller that supports it, which

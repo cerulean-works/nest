@@ -48,6 +48,9 @@ Usage:
                              --project-id UUID
     nest-db account allow-gpu-type | forbid-gpu-type PLATFORM NAME PARTITION GPU_TYPE
                              --project-id UUID
+    nest-db account allow-slurm-grant | forbid-slurm-grant PLATFORM NAME
+                             qos QOS | exclusive | profile PROFILE --project-id UUID
+    nest-db account slurm-defaults PLATFORM --project-id UUID --set JSON | --clear
     (every change also takes --operator NAME --reason TEXT)
 
     # Execution authority policies and HPC account bindings (see "HPC access"):
@@ -123,7 +126,7 @@ from ..errors import DatabaseUnavailableError
 from . import service_cli
 from ._transaction import audit_context, transaction
 from .accounting import AccountingQueue
-from .accounts import ProjectAccountLink, SlurmAccount, SlurmAccountStore
+from .accounts import SLURM_GRANT_OPTIONS, ProjectAccountLink, SlurmAccount, SlurmAccountStore
 from .approvals import ProviderApprovalStore, parse_project_ids
 from .bootstrap import audit_events, bootstrap_state
 from .connection import Database, DatabaseError
@@ -925,6 +928,37 @@ def _account_parser(commands) -> None:
             metavar="GPU_TYPE",
             help="a GPU type the Platform's GPU_TYPES inventory offers on that partition",
         )
+    for name, verb in (
+        (
+            "allow-slurm-grant",
+            "let calls charging an account use a QoS, exclusive nodes or a restricted profile",
+        ),
+        ("forbid-slurm-grant", "remove a Slurm grant of an account"),
+    ):
+        grant = actions.add_parser(name, parents=[change, project], help=verb)
+        grant.add_argument("platform", metavar="PLATFORM")
+        grant.add_argument("name", metavar="NAME")
+        grant.add_argument("option", choices=SLURM_GRANT_OPTIONS)
+        grant.add_argument(
+            "value",
+            metavar="VALUE",
+            nargs="?",
+            default="",
+            help="the QoS name or profile ID (none for exclusive)",
+        )
+    defaults = actions.add_parser(
+        "slurm-defaults",
+        parents=[change, project],
+        help="set or clear the Project's default Slurm options on a Platform",
+    )
+    defaults.add_argument("platform", metavar="PLATFORM")
+    choice = defaults.add_mutually_exclusive_group(required=True)
+    choice.add_argument(
+        "--set",
+        metavar="JSON",
+        help='options such as \'{"srun": {"cpu_bind": "cores"}}\', validated on every call',
+    )
+    choice.add_argument("--clear", action="store_true")
 
 
 def _print_account(account: SlurmAccount) -> None:
@@ -943,6 +977,7 @@ def _print_link(link: ProjectAccountLink) -> None:
         f"status={link.account.status} kind={link.account.kind}"
         f" partitions={','.join(link.partitions) or '-'}"
         f" gpu_types={','.join(f'{p}:{t}' for p, t in link.gpu_types) or '-'}"
+        f" slurm_grants={','.join(f'{o}:{v}' for o, v in link.slurm_grants) or '-'}"
     )
 
 
@@ -966,6 +1001,8 @@ def _account(database: Database, args: argparse.Namespace) -> int:
             )
             for link in mapping.links:
                 _print_link(link)
+            if mapping.slurm_defaults:
+                print(f"  slurm_defaults {json.dumps(mapping.slurm_defaults, sort_keys=True)}")
         elif args.action == "register":
             _print_account(
                 store.register_account(
@@ -1037,6 +1074,36 @@ def _account(database: Database, args: argparse.Namespace) -> int:
                 f"{'may now' if allow else 'may no longer'} require GPU type {args.gpu_type} "
                 f"on partition {args.partition}"
             )
+        elif args.action in ("allow-slurm-grant", "forbid-slurm-grant"):
+            allow = args.action == "allow-slurm-grant"
+            change = store.allow_slurm_grant if allow else store.forbid_slurm_grant
+            label = args.option if args.option == "exclusive" else f"{args.option} {args.value}"
+            if not change(
+                args.project_id, args.platform, args.name, args.option, args.value, **audit
+            ):
+                print(
+                    f"No change: {args.name} {'already had' if allow else 'did not have'} the "
+                    f"Slurm grant {label}",
+                    file=sys.stderr,
+                )
+                return 1
+            print(
+                f"Calls of Project {args.project_id} charging {args.name} on {args.platform} "
+                f"{'may now' if allow else 'may no longer'} use {label}"
+            )
+        elif args.action == "slurm-defaults":
+            if args.clear:
+                if not store.clear_slurm_defaults(args.project_id, args.platform, **audit):
+                    print("No change: the Project has no default Slurm options", file=sys.stderr)
+                    return 1
+                print(f"Project {args.project_id} has no default Slurm options on {args.platform}")
+            else:
+                try:
+                    options = json.loads(args.set)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"--set is not valid JSON: {exc}") from None
+                store.set_slurm_defaults(args.project_id, args.platform, options, **audit)
+                print(f"Project {args.project_id} default Slurm options on {args.platform} set")
         else:
             store.set_native_default(args.project_id, args.platform, args.allow, **audit)
             print(

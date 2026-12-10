@@ -130,6 +130,7 @@ from .backends.slurm import (
     BuildEvent,
     InvalidShapeError,
     SlurmBackend,
+    SlurmJobInfo,
     check_worker_shape,
     environment_build_allocation,
     worker_shape,
@@ -170,6 +171,7 @@ from .db.executions import (
     ProviderNotApprovedError,
     Reservation,
     ResolvedOption,
+    SlurmGrantNotPermittedError,
     Submitter,
     SubmitterNotAuthorizedError,
     check_request_limits,
@@ -206,8 +208,9 @@ from .outcome import (
     RemoteOutcome,
 )
 from .slurm_options import (
-    NATIVE_PROFILE,
+    SBATCH,
     ResolvedSlurmOptions,
+    SlurmEntitlement,
     SlurmOptionError,
     SlurmOptions,
     requested_digest_options,
@@ -502,8 +505,11 @@ def _slurm_attempt_options(slurm: ResolvedSlurmOptions) -> dict[str, ResolvedOpt
         )
         for option in slurm.options
     }
-    options["slurm.profile"] = ResolvedOption.defaulted(
-        {"id": slurm.profile_id, "version": slurm.profile_version}, "platform"
+    profile = {"id": slurm.profile_id, "version": slurm.profile_version}
+    options["slurm.profile"] = (
+        ResolvedOption.requested(profile)
+        if slurm.profile_origin == "request"
+        else ResolvedOption.defaulted(profile, "platform")
     )
     return options
 
@@ -1078,7 +1084,7 @@ class RegistryAdmission:
                     HPCPrincipal(unix_user=self.profile.ssh_user),
                 )
                 resolution = self._service_account(
-                    service, project_id, platform, trusted.identity, request.account
+                    service, project_id, platform, trusted.identity, self._explicit_account(request)
                 )
             else:
                 assert isinstance(principal, Principal)
@@ -1089,7 +1095,7 @@ class RegistryAdmission:
                     mode=mode,
                     identity=trusted.identity,
                     platform=platform.id,
-                    account=request.account,
+                    account=self._explicit_account(request),
                 )
         except AccountResolutionError as exc:
             raise AdmissionRefusedError(
@@ -1125,7 +1131,14 @@ class RegistryAdmission:
         )
         shape = selected.shape if selected is not None else self.profile.shape
         gpu = self._gpu_type(service, project_id, platform, request, resolution, partition)
+        slurm, slurm_grants = self._slurm(project_id, platform, request, resolution)
         reservation = self._reservation(request, time_limit, shape, partition)
+        if slurm is not None and slurm.exclusive:
+            # Whole nodes before GPU type attribution and caps, so every GPU an
+            # exclusive job holds is attributed and counted under the admission lock.
+            reservation = self._exclusive_reservation(
+                slurm, reservation, partition, typed=gpu is not None
+            )
         reservation, gpu_type_cap = self._gpu_type_usage(request, reservation, partition, gpu)
         if (
             self.limits is not None
@@ -1144,7 +1157,6 @@ class RegistryAdmission:
                 check_request_limits(self.limits, reservation)
             except AdmissionLimitError as exc:
                 raise _limit_refusal(exc) from None
-        slurm = self._slurm(request)
         options = self._options(request, selection, resolution, partition, time_limit, shape)
         if gpu is not None:
             # The enforced type is shown with the execution; its provenance
@@ -1198,6 +1210,7 @@ class RegistryAdmission:
                     if gpu is not None and gpu.gpu_type is not None
                     else None
                 ),
+                slurm_grants=slurm_grants,
                 gpu_type_cap=gpu_type_cap if self.limits is not None else None,
             )
         except AuthorityNotPermittedError as exc:
@@ -1249,6 +1262,12 @@ class RegistryAdmission:
                 grpc.StatusCode.PERMISSION_DENIED,
                 {"partition": partition, "gpu_type": request.gpu_type},
             ) from None
+        except SlurmGrantNotPermittedError as exc:
+            raise AdmissionRefusedError(
+                "slurm_option_not_permitted",
+                f"{exc}; nothing was submitted",
+                grpc.StatusCode.PERMISSION_DENIED,
+            ) from None
         details = {
             "execution_id": execution.execution_id,
             "attempt": attempt.attempt_number,
@@ -1264,6 +1283,20 @@ class RegistryAdmission:
             **(
                 {"gpu_type": gpu.gpu_type, "gpu_type_inventory_version": gpu.inventory[1]}
                 if gpu is not None and gpu.inventory is not None
+                else {}
+            ),
+            **(
+                {
+                    "slurm_profile": f"{slurm.profile_id}@v{slurm.profile_version}",
+                    "slurm_profile_origin": slurm.profile_origin,
+                    **({"exclusive": True} if slurm.exclusive else {}),
+                    **(
+                        {"qos": slurm.value(SBATCH, "qos")}
+                        if slurm.value(SBATCH, "qos") is not None
+                        else {}
+                    ),
+                }
+                if slurm is not None
                 else {}
             ),
             "cpu": reservation.cpu,
@@ -1317,35 +1350,180 @@ class RegistryAdmission:
         )
 
     @staticmethod
-    def _slurm(request: SubmissionRequest) -> ResolvedSlurmOptions | None:
+    def _explicit_account(request: SubmissionRequest) -> str | None:
         """
-        Resolves the call's structured Slurm options against the Platform's profile,
-        before anything is registered; `None` when the call asked for none, so such
-        a call resolves and records exactly what it did before.
+        The account a request names: `SubmitJob`'s `account`, or an execution's
+        `slurm={"sbatch": {"account": ...}}`. The Slurm Account Registry authorizes
+        it as an explicit account (D08); whether the Platform's profile permits
+        naming one is checked with the rest of the options.
+        """
+        if request.account is not None:
+            return request.account
+        if request.kind == "execution":
+            return request.slurm.get(SBATCH, "account")
+        return None
 
-        Only the native profile exists yet (no tuned Platform profiles or Project
-        defaults), so each option is the caller's own, or omitted.
+    def _slurm(
+        self,
+        project_id: UUID,
+        platform: Platform,
+        request: SubmissionRequest,
+        resolution: AccountResolution,
+    ) -> tuple[ResolvedSlurmOptions | None, tuple[tuple[str, str], ...]]:
+        """
+        Resolves the call's structured Slurm options before anything is registered:
+        the request, then the Project's default on the Platform, then the selected
+        (or default) Platform Slurm profile, each option checked against what the
+        profile permits and what the Project's resolved account is granted. Returns
+        the resolution (`None` when the call asks for nothing and neither a Project
+        default nor a tuned default profile applies, so such a call resolves and
+        records exactly what it did before) and the Slurm grants the attempt must
+        still hold when it is recorded.
 
         Raises:
             [`admission.AdmissionRefusedError`]: `invalid_slurm_option`
-                (`INVALID_ARGUMENT`) for an option the resolver refuses, or
-                `slurm_option_not_permitted` (`PERMISSION_DENIED`) for one the
-                Platform does not permit or grant.
+                (`INVALID_ARGUMENT`) for an option the resolver refuses,
+                `slurm_profile_unknown` (`INVALID_ARGUMENT`) for a profile the
+                Platform does not define, `slurm_option_not_permitted`
+                (`PERMISSION_DENIED`) for an option or profile the Platform does not
+                permit or the Project is not granted, and `slurm_defaults_invalid`
+                (`FAILED_PRECONDITION`) for a stored Project default that is not
+                valid any more.
         """
-        if request.kind != "execution" or not request.slurm:
-            return None
+        if request.kind != "execution":
+            return None, ()
+        profiles = self.profile.slurm_profiles
+        mapping = self.accounts.store.mapping(project_id, platform.id)
+        stored = mapping.slurm_defaults
+        default = profiles.get(profiles.default)
+        assert default is not None
+        if not request.slurm and not stored and not default.defaults:
+            return None, ()
+        link = (
+            mapping.link(resolution.account_name) if resolution.account_name is not None else None
+        )
+        requested_account = request.slurm.get(SBATCH, "account")
+        entitlement = SlurmEntitlement(
+            qos=link.slurm_granted("qos") if link is not None else frozenset(),
+            # The registry accepted the named account as an explicit choice.
+            accounts=(
+                frozenset({resolution.account_name})
+                if requested_account is not None
+                and resolution.origin == "explicit"
+                and resolution.account_name == requested_account
+                else frozenset()
+            ),
+            exclusive=link is not None and "true" in link.slurm_granted("exclusive"),
+            profiles=link.slurm_granted("profile") if link is not None else frozenset(),
+        )
         try:
-            return resolve_slurm_options(
-                request.slurm, distributed=request.nodes > 0, profile=NATIVE_PROFILE
+            project = SlurmOptions.parse(stored)
+        except SlurmOptionError as exc:
+            raise AdmissionRefusedError(
+                "slurm_defaults_invalid",
+                f"The Project's default Slurm options on {platform.slug!r} are not valid ({exc}); "
+                "an operator must correct them. Nothing was submitted",
+                grpc.StatusCode.FAILED_PRECONDITION,
+            ) from None
+        try:
+            profile = profiles.select(request.slurm.profile, entitlement)
+            resolved = resolve_slurm_options(
+                request.slurm,
+                distributed=request.nodes > 0,
+                profile=profile,
+                project=project,
+                entitlement=entitlement,
             )
         except SlurmOptionError as exc:
+            if exc.code == "unknown_profile":
+                raise AdmissionRefusedError(
+                    "slurm_profile_unknown",
+                    f"{exc}; nothing was submitted",
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                ) from None
             if exc.code in ("not_permitted", "not_entitled"):
                 raise AdmissionRefusedError(
-                    "slurm_option_not_permitted", str(exc), grpc.StatusCode.PERMISSION_DENIED
+                    "slurm_option_not_permitted",
+                    f"{exc}; nothing was submitted",
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    {"option": exc.option} if exc.option else None,
                 ) from None
             raise AdmissionRefusedError(
-                "invalid_slurm_option", str(exc), grpc.StatusCode.INVALID_ARGUMENT
+                "invalid_slurm_option",
+                f"{exc}; nothing was submitted",
+                grpc.StatusCode.INVALID_ARGUMENT,
             ) from None
+        grants: list[tuple[str, str]] = []
+        qos = resolved.value(SBATCH, "qos")
+        if qos is not None:
+            grants.append(("qos", qos))
+        if resolved.exclusive:
+            grants.append(("exclusive", "true"))
+        if profile.restricted:
+            grants.append(("profile", profile.id))
+        return resolved, tuple(grants)
+
+    def _exclusive_reservation(
+        self,
+        slurm: ResolvedSlurmOptions,
+        reservation: Reservation,
+        partition: str,
+        *,
+        typed: bool = False,
+    ) -> Reservation:
+        """
+        The reservation of an exclusive job: Slurm allocates every CPU and GPU (GRES)
+        of each of its nodes, and as much memory as requested, so whole nodes are
+        reserved, from the node size the profile declares for the partition, with
+        at least the GPUs per node the GPU type inventory verifies for its types.
+
+        The node size is an aggregate GPU count, not a per-type node composition, so
+        it cannot prove that every GPU an exclusive node holds is of an explicit
+        `gpu_type` the call is entitled to. An exclusive call with an explicit type
+        (`typed`) is refused rather than reserved by count alone.
+
+        Raises:
+            [`admission.AdmissionRefusedError`]: `slurm_exclusive_gpu_type_unproven`
+                (`FAILED_PRECONDITION`) for an exclusive call with an explicit GPU
+                type; `slurm_exclusive_unaccounted` (`FAILED_PRECONDITION`) when the
+                profile declares no node size for the partition, so the allocation
+                cannot be represented.
+        """
+        if typed:
+            raise AdmissionRefusedError(
+                "slurm_exclusive_gpu_type_unproven",
+                "sbatch.exclusive would hold every GPU of whole nodes of partition "
+                f"{partition!r}, and Nest cannot prove they are all of the requested "
+                "gpu_type and entitled to it; nothing was submitted. Drop "
+                "sbatch.exclusive or gpu_type",
+                grpc.StatusCode.FAILED_PRECONDITION,
+                {"option": f"{SBATCH}.exclusive", "partition": partition},
+            )
+        profile = self.profile.slurm_profiles.get(slurm.profile_id)
+        size = profile.node_size(partition) if profile is not None else None
+        if size is None:
+            raise AdmissionRefusedError(
+                "slurm_exclusive_unaccounted",
+                f"sbatch.exclusive would hold whole nodes of partition {partition!r}, whose "
+                f"node size Slurm profile {slurm.profile_id!r} does not declare, so the "
+                "allocation cannot be reserved or accounted for; nothing was submitted",
+                grpc.StatusCode.FAILED_PRECONDITION,
+                {"option": f"{SBATCH}.exclusive", "partition": partition},
+            )
+        # Never fewer GPUs per node than the inventory verifies for the partition's
+        # types (startup refuses such a profile; this keeps admission conservative).
+        inventory = self.profile.gpu_types
+        capability = inventory.partition(partition) if inventory is not None else None
+        gpus = max(
+            [size.gpus]
+            + [rule.max_gpus_per_node for _, rule in (capability.gpu_types if capability else ())]
+        )
+        nodes = max(reservation.nodes, 1)
+        return replace(
+            reservation,
+            cpu=max(reservation.cpu, size.cpus * nodes),
+            gpu=max(reservation.gpu, gpus * nodes),
+        )
 
     def worker_memory_mb(
         self, request: SubmissionRequest, shape: JobShapePolicy | None = None
@@ -2564,6 +2742,24 @@ class RegistryAdmission:
     def job_record(self, slurm_job_id: int) -> dict[str, Any] | None:
         """The owner of the served Platform's latest attempt with `slurm_job_id`."""
         return self.registry.job_owner(self.platform_id, slurm_job_id)
+
+    def observe_allocation(self, attempt_id: int, info: SlurmJobInfo) -> None:
+        """
+        Records what Slurm reported about an attempt's allocation (its partition,
+        QoS, account and nodes), from the `squeue` the Controller ran anyway. Never
+        raises: a lost observation only leaves the previous one.
+        """
+        try:
+            self.registry.record_slurm_observation(
+                attempt_id,
+                "squeue",
+                partition=info.partition,
+                qos=info.qos,
+                account=info.account,
+                node_list=info.node_list,
+            )
+        except (DatabaseError, ValueError) as exc:
+            logger.warning("Slurm observation not recorded attempt_id=%s: %s", attempt_id, exc)
 
     def observe(
         self, record: Mapping[str, Any], state: str, *, pending_grace: timedelta | None = None

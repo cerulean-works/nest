@@ -74,6 +74,9 @@ from .runtime_files import (
     private_directory,
     write_private_file,
 )
+from .slurm_options import DEFAULT_PROFILES as DEFAULT_SLURM_PROFILES
+from .slurm_options import NodeSize, SlurmProfiles
+from .slurm_options import parse_profiles as parse_slurm_profiles
 
 DEFAULT_CONTROLLER_BIND = "127.0.0.1:50051"
 """Listener address used when `NEST_CONTROLLER_BIND` is unset."""
@@ -313,6 +316,8 @@ PLATFORM_FIELDS = (
     "PARTITIONS",
     "GPU_TYPES",
     "GPU_TYPES_FILE",
+    "SLURM_PROFILES",
+    "SLURM_PROFILES_FILE",
     *SHAPE_FIELDS,
 )
 """Suffixes of the `NEST_PLATFORM_<ID>_*` settings that define one HPC Platform. A
@@ -894,6 +899,11 @@ class PlatformProfile:
             `<prefix>GPU_TYPES_FILE`. `None` (the default) refuses every explicit
             `gpu_type`, as before. Listing a type entitles no Project to it: each
             needs a grant in the database (`nest-db account allow-gpu-type`).
+        slurm_profiles ([`slurm_options.SlurmProfiles`]): The Platform's versioned
+            Slurm profiles, from `<prefix>SLURM_PROFILES` (inline JSON) or
+            `<prefix>SLURM_PROFILES_FILE` (see [`slurm_options.parse_profiles`]).
+            Unset leaves only the `native` profile, which sets nothing and permits no
+            allocation option, as before.
     """
 
     id: str
@@ -909,6 +919,7 @@ class PlatformProfile:
     shape: JobShapePolicy = field(default_factory=JobShapePolicy)
     partitions: tuple[PartitionPolicy, ...] = ()
     gpu_types: PlatformCapabilities | None = None
+    slurm_profiles: SlurmProfiles = DEFAULT_SLURM_PROFILES
 
     def partition_policy(self, name: str) -> PartitionPolicy | None:
         """
@@ -2393,6 +2404,7 @@ def _profile(
     gpu_types = _gpu_type_inventory(
         reader, prefix, provider_id, partition, partitions, shape.env_build_partition
     )
+    slurm_profiles = _slurm_profiles(reader, prefix, partition, partitions, gpu_types)
 
     if legacy and executor != "slurm" and (nodes_raw is None or account is None):
         # Without both a host and an account there is no backend, as before.
@@ -2457,7 +2469,88 @@ def _profile(
         shape=shape,
         partitions=partitions,
         gpu_types=gpu_types,
+        slurm_profiles=slurm_profiles,
     )
+
+
+def _slurm_profiles(
+    reader: _Reader,
+    prefix: str,
+    default: str,
+    partitions: tuple[PartitionPolicy, ...],
+    gpu_types: PlatformCapabilities | None = None,
+) -> SlurmProfiles:
+    """
+    Reads the Platform's Slurm profiles from `<prefix>SLURM_PROFILES` (inline JSON) or
+    the JSON file named by `<prefix>SLURM_PROFILES_FILE`; see
+    [`slurm_options.parse_profiles`]. A profile's exclusive node sizes may describe
+    only partitions a call can run on (the default or one in `<prefix>PARTITIONS`).
+    Read once at startup: restart the Controller after a change. Unset leaves only
+    the `native` profile.
+
+    An exclusive node size bounds what admission reserves and counts for a whole
+    node, so it must be one physical fact: every profile declaring a partition's
+    node size declares the same one, and, where the GPU type inventory describes
+    the partition, its GPUs are at least the largest `max_gpus_per_node` of the
+    partition's types. Otherwise startup fails rather than undercount.
+    """
+    inline, file = prefix + "SLURM_PROFILES", prefix + "SLURM_PROFILES_FILE"
+    raw, path = reader.get(inline), reader.get(file)
+    if raw is not None and path is not None:
+        reader.fail(f"Set only one of {inline} and {file}")
+        return DEFAULT_SLURM_PROFILES
+    name = inline
+    if path is not None:
+        name = file
+        raw = reader._file_text(file, path)
+    if raw is None:
+        return DEFAULT_SLURM_PROFILES
+    try:
+        profiles = parse_slurm_profiles(json.loads(raw))
+    except json.JSONDecodeError as exc:
+        reader.fail(f"{name} is not valid JSON (line {exc.lineno}, column {exc.colno})")
+        return DEFAULT_SLURM_PROFILES
+    except (ValueError, TypeError) as exc:
+        reader.fail(f"{name}: {exc}")
+        return DEFAULT_SLURM_PROFILES
+    known = {default, *(p.name for p in partitions)}
+    unknown = sorted(
+        {
+            partition
+            for profile in profiles.profiles
+            for partition, _ in profile.exclusive_nodes
+            if partition not in known
+        }
+    )
+    if unknown:
+        reader.fail(
+            f"{name} declares exclusive node sizes for partition(s) {', '.join(unknown)}, "
+            f"which are neither {prefix}PARTITION nor listed in {prefix}PARTITIONS"
+        )
+        return DEFAULT_SLURM_PROFILES
+    sizes: dict[str, set[NodeSize]] = {}
+    for profile in profiles.profiles:
+        for partition, size in profile.exclusive_nodes:
+            sizes.setdefault(partition, set()).add(size)
+    problems = [
+        f"profiles declare different exclusive node sizes for partition {partition!r}"
+        for partition, declared in sorted(sizes.items())
+        if len(declared) > 1
+    ]
+    for partition, declared in sorted(sizes.items()):
+        capability = gpu_types.partition(partition) if gpu_types is not None else None
+        if capability is None or not capability.gpu_types:
+            continue
+        verified = max(rule.max_gpus_per_node for _, rule in capability.gpu_types)
+        if any(size.gpus < verified for size in declared):
+            problems.append(
+                f"the exclusive node size for partition {partition!r} declares fewer GPUs "
+                f"than the GPU type inventory's {verified} per node"
+            )
+    if problems:
+        reader.fail(f"{name}: {'; '.join(problems)}")
+        return DEFAULT_SLURM_PROFILES
+    return profiles
 
 
 def _gpu_type_inventory(

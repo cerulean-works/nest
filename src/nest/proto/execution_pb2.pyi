@@ -51,7 +51,7 @@ class ExecuteRequest(_message.Message):
     def __init__(self, payload: _Optional[bytes] = ..., gpu: _Optional[int] = ..., cpu: _Optional[int] = ..., environment: _Optional[_Union[EnvironmentFiles, _Mapping]] = ..., nodes: _Optional[int] = ..., source: _Optional[_Union[SourceArchive, _Mapping]] = ..., time: _Optional[str] = ..., slurm: _Optional[_Union[SlurmOptions, _Mapping]] = ..., partition: _Optional[str] = ..., gpu_type: _Optional[str] = ..., memory: _Optional[str] = ..., job_name: _Optional[str] = ..., python_version: _Optional[str] = ..., function: _Optional[_Union[FunctionName, _Mapping]] = ...) -> None: ...
 
 class SlurmOptions(_message.Message):
-    __slots__ = ("sbatch", "srun")
+    __slots__ = ("sbatch", "srun", "profile")
     class SbatchEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -68,9 +68,11 @@ class SlurmOptions(_message.Message):
         def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
     SBATCH_FIELD_NUMBER: _ClassVar[int]
     SRUN_FIELD_NUMBER: _ClassVar[int]
+    PROFILE_FIELD_NUMBER: _ClassVar[int]
     sbatch: _containers.ScalarMap[str, str]
     srun: _containers.ScalarMap[str, str]
-    def __init__(self, sbatch: _Optional[_Mapping[str, str]] = ..., srun: _Optional[_Mapping[str, str]] = ...) -> None: ...
+    profile: str
+    def __init__(self, sbatch: _Optional[_Mapping[str, str]] = ..., srun: _Optional[_Mapping[str, str]] = ..., profile: _Optional[str] = ...) -> None: ...
 
 class FunctionName(_message.Message):
     __slots__ = ("module", "qualname")
@@ -183,7 +185,7 @@ class ExecutionRef(_message.Message):
     def __init__(self, execution_id: _Optional[str] = ..., idempotency_key: _Optional[str] = ...) -> None: ...
 
 class ExecutionStatus(_message.Message):
-    __slots__ = ("execution_id", "state", "acknowledgement", "attempt", "slurm_job_id", "slurm_state", "platform", "error_kind", "error_message", "cancel_requested", "evidence", "terminal", "created_at", "updated_at", "exit_code_known", "exit_code", "exit_signal", "outcome", "python_version", "function", "runtime_digest", "accounting", "stage", "environment_build", "observed_gpu_type")
+    __slots__ = ("execution_id", "state", "acknowledgement", "attempt", "slurm_job_id", "slurm_state", "platform", "error_kind", "error_message", "cancel_requested", "evidence", "terminal", "created_at", "updated_at", "exit_code_known", "exit_code", "exit_signal", "outcome", "python_version", "function", "runtime_digest", "accounting", "stage", "environment_build", "observed_gpu_type", "observed_slurm")
     EXECUTION_ID_FIELD_NUMBER: _ClassVar[int]
     STATE_FIELD_NUMBER: _ClassVar[int]
     ACKNOWLEDGEMENT_FIELD_NUMBER: _ClassVar[int]
@@ -209,6 +211,7 @@ class ExecutionStatus(_message.Message):
     STAGE_FIELD_NUMBER: _ClassVar[int]
     ENVIRONMENT_BUILD_FIELD_NUMBER: _ClassVar[int]
     OBSERVED_GPU_TYPE_FIELD_NUMBER: _ClassVar[int]
+    OBSERVED_SLURM_FIELD_NUMBER: _ClassVar[int]
     execution_id: str
     state: str
     acknowledgement: str
@@ -234,7 +237,26 @@ class ExecutionStatus(_message.Message):
     stage: str
     environment_build: EnvironmentBuild
     observed_gpu_type: str
-    def __init__(self, execution_id: _Optional[str] = ..., state: _Optional[str] = ..., acknowledgement: _Optional[str] = ..., attempt: _Optional[int] = ..., slurm_job_id: _Optional[int] = ..., slurm_state: _Optional[str] = ..., platform: _Optional[str] = ..., error_kind: _Optional[str] = ..., error_message: _Optional[str] = ..., cancel_requested: _Optional[bool] = ..., evidence: _Optional[str] = ..., terminal: _Optional[bool] = ..., created_at: _Optional[str] = ..., updated_at: _Optional[str] = ..., exit_code_known: _Optional[bool] = ..., exit_code: _Optional[int] = ..., exit_signal: _Optional[int] = ..., outcome: _Optional[str] = ..., python_version: _Optional[str] = ..., function: _Optional[_Union[FunctionName, _Mapping]] = ..., runtime_digest: _Optional[str] = ..., accounting: _Optional[_Union[AttemptAccounting, _Mapping]] = ..., stage: _Optional[str] = ..., environment_build: _Optional[_Union[EnvironmentBuild, _Mapping]] = ..., observed_gpu_type: _Optional[str] = ...) -> None: ...
+    observed_slurm: ObservedSlurm
+    def __init__(self, execution_id: _Optional[str] = ..., state: _Optional[str] = ..., acknowledgement: _Optional[str] = ..., attempt: _Optional[int] = ..., slurm_job_id: _Optional[int] = ..., slurm_state: _Optional[str] = ..., platform: _Optional[str] = ..., error_kind: _Optional[str] = ..., error_message: _Optional[str] = ..., cancel_requested: _Optional[bool] = ..., evidence: _Optional[str] = ..., terminal: _Optional[bool] = ..., created_at: _Optional[str] = ..., updated_at: _Optional[str] = ..., exit_code_known: _Optional[bool] = ..., exit_code: _Optional[int] = ..., exit_signal: _Optional[int] = ..., outcome: _Optional[str] = ..., python_version: _Optional[str] = ..., function: _Optional[_Union[FunctionName, _Mapping]] = ..., runtime_digest: _Optional[str] = ..., accounting: _Optional[_Union[AttemptAccounting, _Mapping]] = ..., stage: _Optional[str] = ..., environment_build: _Optional[_Union[EnvironmentBuild, _Mapping]] = ..., observed_gpu_type: _Optional[str] = ..., observed_slurm: _Optional[_Union[ObservedSlurm, _Mapping]] = ...) -> None: ...
+
+class ObservedSlurm(_message.Message):
+    __slots__ = ("source", "observed_at", "partition", "qos", "node_list", "account_matches", "mismatches")
+    SOURCE_FIELD_NUMBER: _ClassVar[int]
+    OBSERVED_AT_FIELD_NUMBER: _ClassVar[int]
+    PARTITION_FIELD_NUMBER: _ClassVar[int]
+    QOS_FIELD_NUMBER: _ClassVar[int]
+    NODE_LIST_FIELD_NUMBER: _ClassVar[int]
+    ACCOUNT_MATCHES_FIELD_NUMBER: _ClassVar[int]
+    MISMATCHES_FIELD_NUMBER: _ClassVar[int]
+    source: str
+    observed_at: str
+    partition: str
+    qos: str
+    node_list: str
+    account_matches: bool
+    mismatches: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, source: _Optional[str] = ..., observed_at: _Optional[str] = ..., partition: _Optional[str] = ..., qos: _Optional[str] = ..., node_list: _Optional[str] = ..., account_matches: _Optional[bool] = ..., mismatches: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class EnvironmentBuild(_message.Message):
     __slots__ = ("source", "state", "slurm_job_id", "environment_id", "queued_at", "started_at", "finished_at", "failure_reason")

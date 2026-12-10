@@ -6,7 +6,7 @@ import time
 from concurrent import futures
 from datetime import UTC, datetime, timedelta
 from functools import wraps
-from typing import NoReturn
+from typing import Any, NoReturn
 from uuid import UUID
 
 import cloudpickle
@@ -127,7 +127,7 @@ from .mail import start_email_service
 from .outcome import MAX_RANK, WORKER_PROTOCOL, InvalidOutcomeError, separates_output
 from .proto import execution_pb2, execution_pb2_grpc
 from .rpc_guard import RpcGuard, current_client, server_options
-from .slurm_options import SBATCH, SlurmOptionError, SlurmOptions
+from .slurm_options import SlurmOptionError, SlurmOptions
 from .source import InvalidSourceError
 from .source import verify as verify_source
 from .worker_bundle import BundleError, WorkerBundle
@@ -349,13 +349,14 @@ def _request_slurm(request) -> SlurmOptions:
     """
     if not request.HasField("slurm"):
         return SlurmOptions()
-    return SlurmOptions.parse(
-        {
-            section: dict(getattr(request.slurm, section))
-            for section in ("sbatch", "srun")
-            if getattr(request.slurm, section)
-        }
-    )
+    value: dict[str, Any] = {
+        section: dict(getattr(request.slurm, section))
+        for section in ("sbatch", "srun")
+        if getattr(request.slurm, section)
+    }
+    if request.slurm.profile:
+        value["profile"] = request.slurm.profile
+    return SlurmOptions.parse(value)
 
 
 def _single_metadata(context, key: str) -> str | None:
@@ -922,6 +923,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             gpu_enforcement=admission.gpu.capability if admission.gpu is not None else None,
             # Resolved and recorded with the attempt; empty passes nothing.
             step_options=step_options,
+            allocation_options=(
+                admission.slurm.sbatch_args() if admission.slurm is not None else ()
+            ),
         )
         logger.info("Worker submitted job_id=%s job_dir=%s", job_id, job_dir)
         return job_id, job_dir, protocol
@@ -967,7 +971,13 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             if not admission_service.submitted(admission, job_id):
                 self._abort_unrecorded(context, admission, job_id)
             admission_service.after_submission(admission)
-            result_bytes = admission.backend.wait_result(job_id, job_dir)
+            result_bytes = admission.backend.wait_result(
+                job_id,
+                job_dir,
+                on_observed=lambda info: admission_service.observe_allocation(
+                    admission.attempt.id, info
+                ),
+            )
             try:
                 remote = admission_service.read_outcome(admission.backend, job_dir)
             except InfrastructureError as exc:
@@ -1251,10 +1261,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
     def _validate_slurm(request, context) -> None:
         """
         Refuses structured Slurm options outside the closed vocabulary
-        (`invalid_slurm_option`, `INVALID_ARGUMENT`), step options of a
-        single-process call (the same), and any allocation (`sbatch`) option, which
-        this Controller does not enforce yet (`slurm_option_unsupported`,
-        `FAILED_PRECONDITION`): never dropped, never passed through.
+        (`invalid_slurm_option`, `INVALID_ARGUMENT`) and step options of a
+        single-process call (the same): never dropped, never passed through.
+        Whether the Platform's profile permits an option and the Project is granted
+        it is decided at admission (see [`admission.RegistryAdmission`]).
         """
         try:
             options = _request_slurm(request)
@@ -1272,16 +1282,6 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 _status_details(f"{exc}; nothing was submitted [invalid_slurm_option]"),
             )
             raise AssertionError("context.abort raises") from None
-        if options.sbatch:
-            first = f"{SBATCH}.{options.sbatch[0][0]}"
-            context.set_trailing_metadata(((ERROR_KIND_METADATA, "slurm_option_unsupported"),))
-            context.abort(
-                grpc.StatusCode.FAILED_PRECONDITION,
-                _status_details(
-                    f"{first}: this Controller does not enforce allocation (sbatch) options "
-                    "yet; nothing was submitted [slurm_option_unsupported]"
-                ),
-            )
 
     def _validate_execute(self, request, context) -> None:
         """

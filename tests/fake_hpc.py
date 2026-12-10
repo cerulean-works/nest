@@ -276,6 +276,9 @@ spool.write_bytes(Path(script).read_bytes())
 info = {
     "partition": options.get("partition", ""),
     "account": options.get("account", ""),
+    # Slurm's QoS: the requested one, else the association's default ("normal").
+    "qos": options.get("qos", "normal"),
+    "exclusive": "--exclusive" in flags,
     "reason": hold_reason.read_text() if hold_reason.exists() else "None",
     "gpus": options.get("gpus-per-node", "0"),
     # squeue's %o: the batch script's path.
@@ -318,8 +321,10 @@ if state in ("PENDING", "RUNNING", "CONFIGURING", "COMPLETING"):
         "%T": state,
         "%r": reason,
         "%P": info.get("partition", ""),
-        "%q": "normal",
+        "%q": info.get("qos", "normal"),
         "%a": info.get("account", ""),
+        # Allocated nodes once started; empty while pending, as in Slurm.
+        "%N": "fake-node1" if state != "PENDING" else "",
     }
     print("|".join(fields[field] for field in fmt.split("|")))
 else:
@@ -368,6 +373,8 @@ for job_id in job_flag(sys.argv[1:]).split(","):
         "AllocTRES": f"cpu=1,gres/gpu={info.get('gpus', '0')},mem=1G,node=1",
         "TotalCPU": "00:00.500",
         "MaxRSS": "",
+        "Partition": info.get("partition", ""),
+        "QOS": info.get("qos", "normal"),
     }
     requeued = STATE / f"job-{job_id}.requeued"
     if requeued.exists():

@@ -31,7 +31,7 @@ from ..errors import (
     WorkerProtocolError,
 )
 from ..gpu_types import ARCHITECTURES, GpuTypeCapability, gpu_flags
-from ..slurm_options import is_step_flag
+from ..slurm_options import is_allocation_flag, is_step_flag
 from ..worker_bundle import KEEP_PREVIOUS, RELEASES, WorkerBundle
 from .transport import (
     ControllerSSHTransport,
@@ -100,8 +100,9 @@ ENVIRONMENT_SCRIPT = "project/scripts/environment-smoke.sbatch"
 _SUBMIT_MARKER = "nest-sbatch-started"
 """Printed before `sbatch` so an SSH failure can show whether submission began."""
 
-_SQUEUE_FORMAT = "%T|%r|%P|%q|%a"
-"""`squeue` fields: state, reason, partition, QoS, and account, separated by `|`."""
+_SQUEUE_FORMAT = "%T|%r|%P|%q|%a|%N"
+"""`squeue` fields: state, reason, partition, QoS, account, and allocated nodes
+(empty while pending), separated by `|`."""
 
 _REQ_TRES = re.compile(r"(?:^|\s)ReqTRES=(\S+)")
 """Requested trackable resources in `scontrol show job --oneliner` output."""
@@ -235,6 +236,8 @@ class SlurmJobInfo:
         account (`str`, *optional*): Slurm account.
         requested (`str`, *optional*): Requested resources (`ReqTRES` from
             `scontrol show job`), when Nest looked them up.
+        node_list (`str`, *optional*): Allocated nodes (`squeue %N`), once the job
+            has started.
     """
 
     job_id: int
@@ -244,6 +247,7 @@ class SlurmJobInfo:
     qos: str | None = None
     account: str | None = None
     requested: str | None = None
+    node_list: str | None = None
 
     @property
     def pending_category(self) -> str | None:
@@ -340,6 +344,7 @@ class SlurmJobAccounting:
         gpu_type (`str`, *optional*): The typed GPU GRES in `AllocTRES`, such as `a100`.
         total_cpu_seconds (`float`, *optional*): `TotalCPU` of the allocation.
         max_rss_bytes (`int`, *optional*): The largest `MaxRSS` of its steps.
+        partition, qos (`str`, *optional*): The allocation's `Partition` and `QOS`.
         raw (`str`): The job's lines exactly as `sacct` printed them.
     """
 
@@ -360,6 +365,8 @@ class SlurmJobAccounting:
     gpu_type: str | None = None
     total_cpu_seconds: float | None = None
     max_rss_bytes: int | None = None
+    partition: str | None = None
+    qos: str | None = None
     raw: str = ""
 
     @property
@@ -1488,6 +1495,7 @@ class SlurmBackend:
         job_name: str | None = None,
         guard: str | None = None,
         gpu_enforcement: GpuTypeCapability | None = None,
+        allocation_options: tuple[str, ...] = (),
     ) -> int:
         """
         Submits a batch script from a remote working directory exactly once.
@@ -1536,6 +1544,11 @@ class SlurmBackend:
                 before `sbatch`. When they fail, the shell exits before reaching
                 `sbatch`, so nothing was submitted. Used to hold the worker bundle's
                 lease across the submission.
+            allocation_options (`tuple[str, ...]`, *optional*): `sbatch` flags of the
+                call's structured allocation options, as lowered by
+                [`slurm_options.ResolvedSlurmOptions.sbatch_args`] (`--qos=<name>`,
+                `--exclusive`). Each must be one [`slurm_options.is_allocation_flag`]
+                accepts. Empty passes nothing, as before.
 
         Returns:
             `int`: Job ID parsed from the last line of `sbatch --parsable` output.
@@ -1559,6 +1572,11 @@ class SlurmBackend:
 
         if cpu < 0:
             raise ValueError("CPU count cannot be negative")
+
+        if isinstance(allocation_options, str) or not all(
+            map(is_allocation_flag, allocation_options)
+        ):
+            raise ValueError("Invalid sbatch allocation options")
 
         args = [
             "sbatch",
@@ -1600,6 +1618,8 @@ class SlurmBackend:
 
         if time_limit:
             args.append(f"--time={time_limit}")
+
+        args.extend(allocation_options)
 
         args.append(script)
         args.extend(script_args)
@@ -1701,7 +1721,7 @@ class SlurmBackend:
             output = ""
 
         if output:
-            fields = [*output.splitlines()[0].split("|"), "", "", "", ""]
+            fields = [*output.splitlines()[0].split("|"), "", "", "", "", ""]
             return SlurmJobInfo(
                 job_id=job_id,
                 state=fields[0].strip(),
@@ -1709,6 +1729,7 @@ class SlurmBackend:
                 partition=_field(fields[2]),
                 qos=_field(fields[3]),
                 account=_field(fields[4]),
+                node_list=_field(fields[5]),
             )
 
         # Check job accounting history
@@ -2060,6 +2081,9 @@ class SlurmBackend:
         "AllocTRES",
         "TotalCPU",
         "MaxRSS",
+        # Last, so the positions above never move.
+        "Partition",
+        "QOS",
     )
 
     @operation(logger, "Slurm accounting batch")
@@ -2145,6 +2169,8 @@ class SlurmBackend:
                     alloc_memory_mb=tres.memory_mb,
                     alloc_gpus=tres.gpus,
                     gpu_type=tres.gpu_type,
+                    partition=_field(allocation[13]),
+                    qos=_field(allocation[14]),
                     raw="\n".join(lines)[: self._RAW_RECORD_BYTES],
                 )
             )
@@ -2442,6 +2468,7 @@ class SlurmBackend:
         python_version: str | None = None,
         gpu_enforcement: GpuTypeCapability | None = None,
         step_options: tuple[str, ...] = (),
+        allocation_options: tuple[str, ...] = (),
     ) -> tuple[int, str]:
         """
         Stages a serialized call and submits the deployed worker batch script once.
@@ -2519,6 +2546,11 @@ class SlurmBackend:
                 a step, and the worker must declare the thirteenth argument (see
                 [`backends.slurm.SlurmBackend.worker_step_options`]). Empty passes
                 nothing, as before.
+            allocation_options (`tuple[str, ...]`, *optional*): `sbatch` flags of the
+                call's allocation options (see
+                [`backends.slurm.SlurmBackend.submit`]), checked before anything is
+                staged. They reach only the worker's `sbatch`, never an environment
+                build's.
 
         Every worker job also requests `--mem` per node when the call sets
         `memory_mb` or the Platform (or the selected partition) sets
@@ -2557,6 +2589,10 @@ class SlurmBackend:
             raise ValueError("Invalid srun step options")
         if step_options and nodes <= 0:
             raise ValueError("srun step options need a distributed call")
+        if isinstance(allocation_options, str) or not all(
+            map(is_allocation_flag, allocation_options)
+        ):
+            raise ValueError("Invalid sbatch allocation options")
         execution_id = execution_id or new_execution_id()
         self.attempt_dir(execution_id, attempt)
         shape = worker_shape(gpu, cpu, nodes, partition_shape or self.config.shape, memory_mb)
@@ -2643,6 +2679,7 @@ class SlurmBackend:
                     memory_mb=shape.memory_mb,
                     job_name=job_name,
                     gpu_enforcement=gpu_enforcement,
+                    allocation_options=allocation_options,
                 )
             else:
                 job_id = self._submit_pinned(
@@ -2658,6 +2695,7 @@ class SlurmBackend:
                     memory_mb=shape.memory_mb,
                     job_name=job_name,
                     gpu_enforcement=gpu_enforcement,
+                    allocation_options=allocation_options,
                 )
         except SubmissionUnknownError as exc:
             logger.error(
@@ -2687,6 +2725,7 @@ class SlurmBackend:
         poll_interval: float,
         *,
         on_started: Callable[[], None] | None = None,
+        on_observed: Callable[[SlurmJobInfo], None] | None = None,
     ) -> None:
         """
         Polls a job until it completes, classifying failures, timeouts, and blockers.
@@ -2706,6 +2745,10 @@ class SlurmBackend:
             on_started (`Callable[[], None]`, *optional*): Called once, when Slurm
                 first reports the job in a started state (not for a job first seen
                 already final). An exception it raises is logged and ignored.
+            on_observed (`Callable[[SlurmJobInfo], None]`, *optional*): Called with
+                what `squeue` reported whenever the job's partition, QoS, account or
+                nodes change, so the caller can record them. An exception it raises
+                is logged and ignored.
 
         Raises:
             `ValueError`: If `timeout` is negative or `poll_interval` is not positive.
@@ -2730,6 +2773,7 @@ class SlurmBackend:
         reasons: list[str] = []
         category: str | None = None
         category_since = 0.0
+        observed: tuple[str | None, ...] = (None, None, None, None)
         logger.info("Waiting for Slurm job job_id=%s timeout_s=%s", job_id, timeout)
 
         while True:
@@ -2741,6 +2785,13 @@ class SlurmBackend:
                 raise
 
             state = info.state
+            allocation = (info.partition, info.qos, info.account, info.node_list)
+            if on_observed is not None and any(allocation) and allocation != observed:
+                observed = allocation
+                try:
+                    on_observed(info)
+                except Exception:
+                    logger.exception("Job observation callback failed job_id=%s", job_id)
             actionable = info.pending_category in (PENDING_LIMIT, PENDING_BLOCKED)
             if (state, info.reason) != previous:
                 previous = (state, info.reason)
@@ -2861,6 +2912,7 @@ class SlurmBackend:
         job_dir: str,
         timeout: float | None = None,
         poll_interval: float | None = None,
+        on_observed: Callable[[SlurmJobInfo], None] | None = None,
     ) -> bytes:
         """
         Waits for a job to complete and downloads its serialized result over SSH.
@@ -2873,6 +2925,8 @@ class SlurmBackend:
                 can extend the total duration.
             poll_interval (`float`, *optional*): Seconds between queries. Defaults to
                 `poll_interval` (5 seconds).
+            on_observed (`Callable[[SlurmJobInfo], None]`, *optional*): See
+                `_wait_job`: called with the allocation `squeue` reports.
 
         Returns:
             `bytes`: Nonempty contents of the completed job's `output.pkl`.
@@ -2892,6 +2946,7 @@ class SlurmBackend:
             "Slurm job",
             self.config.result_timeout if timeout is None else timeout,
             self.config.poll_interval if poll_interval is None else poll_interval,
+            on_observed=on_observed,
         )
 
         return self.download_result(job_id, job_dir)
