@@ -285,6 +285,11 @@ class Reservation:
         gpu_type (`str | None`): The logical GPU type its GPUs count against
             ([`gpu_types.attributed_gpu_type`], 0034); `None` attributes them to
             no type. Needs `gpu`.
+        build_partition (`str | None`), build_gpus (`int | None`): For a call with
+            an environment, the partition and GPUs per node of its environment
+            build as admitted, recorded with the reservation's limits (`build`) so
+            a per-type cap enabled later knows where a still-running build may
+            hold GPUs. `None` without an environment.
     """
 
     cpu: int = 0
@@ -294,10 +299,14 @@ class Reservation:
     nodes: int = 1
     memory_mb: int | None = None
     gpu_type: str | None = None
+    build_partition: str | None = None
+    build_gpus: int | None = None
 
     def __post_init__(self) -> None:
         if self.gpu_type is not None and self.gpu < 1:
             raise ValueError("A reservation attributed to a GPU type needs GPUs")
+        if self.build_gpus is not None and self.build_gpus < 0:
+            raise ValueError("build_gpus must not be negative")
 
 
 @dataclass(frozen=True)
@@ -646,19 +655,34 @@ def _gpu_type_occupancy(
     unattributed on a partition that offers it, isn't described or isn't
     recorded; and `unbounded`, how many of those are batch scripts, which may hold
     more than they declared.
+
+    Whatever their attribution, the GPUs of a live attempt whose environment
+    build may still hold an allocation (a call with an environment whose build
+    isn't recorded as finished) count too, when the build's recorded partition
+    may allocate the type with GPUs, or when no build was recorded with the
+    reservation (admitted before builds were). Attribution covers only the
+    worker's partition, and the reservation holds `max(worker, build)` GPUs.
     """
     return cursor.execute(
         "SELECT COALESCE(sum(r.gpu) FILTER (WHERE r.project_id = %(project)s), 0) "
         "AS project_gpu, COALESCE(sum(r.gpu), 0) AS gpu, "
         "count(*) FILTER (WHERE NOT r.bounded) AS unbounded "
         "FROM execution_reservations r JOIN execution_attempts a ON a.id = r.attempt_id "
+        "JOIN executions e ON e.execution_id = a.execution_id "
         "LEFT JOIN execution_attempt_options o ON o.attempt_id = a.id "
         "AND o.name = 'partition' "
+        "LEFT JOIN attempt_environment_builds b ON b.attempt_id = a.id "
         "WHERE r.platform_id = %(platform)s AND (r.gpu > 0 OR NOT r.bounded) "
         "AND a.status = ANY(%(live)s) AND a.id IS DISTINCT FROM %(attempt)s "
         "AND (r.gpu_type = %(gpu_type)s OR (r.gpu_type IS NULL AND ("
         "o.value IS NULL OR o.value #>> '{}' = ANY(%(offered)s) "
-        "OR NOT o.value #>> '{}' = ANY(%(described)s))))",
+        "OR NOT o.value #>> '{}' = ANY(%(described)s))) "
+        "OR (e.requested_options ? 'environment_digest' "
+        "AND (b.state IS NULL OR b.state NOT IN ('succeeded', 'failed')) "
+        "AND (NOT r.limits ? 'build' OR ((r.limits #>> '{build,gpus}')::int > 0 AND ("
+        "r.limits #>> '{build,partition}' IS NULL "
+        "OR r.limits #>> '{build,partition}' = ANY(%(offered)s) "
+        "OR NOT r.limits #>> '{build,partition}' = ANY(%(described)s))))))",
         {
             "project": project_id,
             "platform": platform_id,
@@ -858,6 +882,11 @@ def _reserve(
         "owner_user_id" if owner["service"] is None else "owner_service_principal_id"
     )
     recorded = {**limits.summary(), "effective": [limit.summary() for limit in effective]}
+    if reservation.build_gpus is not None:
+        recorded["build"] = {
+            "partition": reservation.build_partition,
+            "gpus": reservation.build_gpus,
+        }
     if gpu_type_cap is not None and reservation.gpu_type is not None:
         recorded["gpu_type"] = {
             "gpu_type": reservation.gpu_type,
