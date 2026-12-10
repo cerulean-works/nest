@@ -455,6 +455,7 @@ and a database upgraded release by release end with the same schema.
 | 0029 | `service_principal_limits` | **Service principal quotas:** an operator may change an active principal's `max_active_sessions` and `max_exchanges_per_hour` in place (`nest-db service-principal set-limits`); its name, description and ID stay immutable and a revoked principal's quotas can't change; each change in the security audit log (`service_principal.limits_changed`). Changes no row |
 | 0030 | `attempt_call_identity` | **What each attempt ran:** `execution_attempts.python_version`, `function_module` and `function_name`, recorded at admission from `ExecuteRequest.python_version` and `ExecuteRequest.function` and never changed; `runtime_digest` (the worker image's `sha256:` digest) becomes set once while the attempt is `submitting` instead of immutable from insert. Labels for the Console and `GetExecution`, outside the request digest. Additive: earlier attempts keep NULL |
 | 0031 | `attempt_accounting` | **Slurm accounting per attempt:** `execution_attempt_accounting`, queued in the transaction that makes an attempt with a Slurm job ID final, then `recorded` with what `sacct` reported (state, exit code, times, `AllocTRES` and its CPU, memory and GPU counts, nodes, `TotalCPU`, `MaxRSS` and the raw lines) or `unavailable` after the deadline; `accounting_collectors`, each Platform's last `sacct` call, which bounds the calls across replicas. Additive: earlier attempts are not queued |
+| 0032 | `attempt_environment_builds` | **Environment build per attempt:** `attempt_environment_builds`, one row per attempt with an environment: its environment ID, `cache_hit` or `build`, the build's Slurm job ID, state (`pending`, `running`, `succeeded`, `failed`, enforced by a trigger), queued, started and finished times and the failure reason. Written best effort by the Controller for the Console and `GetExecution`; never decides whether the worker runs. Additive: earlier attempts have no row |
 
 The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
 login nodes and its Project grants. The Slurm Account Registry (0013) owns Slurm
@@ -463,6 +464,19 @@ links, which reference the catalog's grant. Later
 migrations only reference these tables. Composite foreign keys keep every
 account link, job and execution attempt on its account's own Platform, and
 revoking a Project's grant removes its account links and default Platform.
+
+#### 0032: Attempt environment builds
+
+**Upgrade.** `nest-db upgrade` adds the empty `attempt_environment_builds` table and
+its transition trigger. No existing row changes. Attempts recorded before the
+upgrade show no environment build step in the Console and leave
+`ExecutionStatus.environment_build` unset. Once 0032 is applied, the previous version
+refuses to start, so deploy the new version right after the upgrade.
+
+**Rollback.** As with 0031, restore the backup taken before the upgrade and deploy
+the older version. The build records written after the upgrade are lost with the
+restore. They are display-only: no admission, idempotency or settlement decision
+reads them.
 
 #### 0031: Attempt accounting
 

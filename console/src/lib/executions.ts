@@ -84,6 +84,22 @@ export interface ExecutionList {
 	next_page_token: string | null;
 }
 
+/**
+ * An attempt's environment build step, as Nest recorded it: a cache hit (no build job), or a
+ * build job of its own (`env-<job>.out`). `null` on an attempt without an environment, or
+ * one from before Nest recorded builds.
+ */
+export interface EnvironmentBuild {
+	source: 'cache_hit' | 'build';
+	state: 'pending' | 'running' | 'succeeded' | 'failed';
+	slurm_job_id: number | null;
+	environment_id: string;
+	queued_at: string | null;
+	started_at: string | null;
+	finished_at: string | null;
+	failure_reason: string | null;
+}
+
 export interface Attempt {
 	attempt: number;
 	state: State;
@@ -106,6 +122,7 @@ export interface Attempt {
 	function: FunctionName | null;
 	python_version: string | null;
 	resources: Resources;
+	environment_build: EnvironmentBuild | null;
 	accounting: Accounting | null;
 }
 
@@ -174,7 +191,13 @@ export interface ExecutionDetail {
 		updated_at: string | null;
 	};
 	attempts: Attempt[];
-	permissions: { read_output: boolean; read_worker_log: boolean; cancel: boolean };
+	/** `build_log`: a platform administrator may read the environment build log. */
+	permissions: {
+		read_output: boolean;
+		read_worker_log: boolean;
+		cancel: boolean;
+		build_log: boolean;
+	};
 	output: {
 		log: 'available' | 'batch';
 		/** Whether the latest attempt keeps the function's output apart from the worker log. */
@@ -188,15 +211,18 @@ export interface ExecutionDetail {
 export type LogStream = 'output' | 'worker';
 
 export interface ExecutionLog {
-	status: 'available' | 'not_started' | 'not_yet_written' | 'missing' | 'not_separated';
-	stream: LogStream;
+	status:
+		'available' | 'not_started' | 'cache_hit' | 'not_yet_written' | 'missing' | 'not_separated';
+	/** `build` for an environment build's log (#288). */
+	stream: LogStream | 'build';
 	rank: number | null;
 	text: string;
 	offset: number;
 	size: number;
 	truncated: boolean;
 	limit: number;
-	state: State;
+	/** The run's state; for the build log, the build's (`EnvironmentBuild.state`). */
+	state: string;
 	terminal: boolean;
 	slurm_job_id: number | null;
 }
@@ -334,6 +360,9 @@ export function bytes(n: number): string {
  * ended leaves no file when the job never wrote one or the file was removed since.
  */
 export function noLog(log: Pick<ExecutionLog, 'status' | 'terminal'>, workerLog = false): string {
+	if (log.status === 'cache_hit') {
+		return 'The environment was ready already (cache hit), so no build job ran and there is no build log.';
+	}
 	if (log.status === 'not_separated') {
 		return workerLog
 			? 'This run started before Nest kept a function’s output apart from the worker’s own lines. Its output is only in the Worker log.'
@@ -348,6 +377,48 @@ export function noLog(log: Pick<ExecutionLog, 'status' | 'terminal'>, workerLog 
 		return 'The job hasn’t written any output yet.';
 	}
 	return 'The Slurm job left no log file on the HPC system. It wrote none, or the file was removed or purged since. Nest keeps no copy.';
+}
+
+/**
+ * The environment build as one timeline step: a cache hit, built in N, failed with its reason,
+ * or still queued or running. A build whose attempt ended without its outcome (`ended`) is said
+ * to be unknown, never guessed.
+ */
+export function buildStep(
+	b: EnvironmentBuild,
+	ended: boolean,
+	now = Date.now()
+): { at: string | null; text: string; tone: 'ok' | 'bad' | 'warn' | 'info' } {
+	const job = b.slurm_job_id ? ` (job ${b.slurm_job_id})` : '';
+	if (b.source === 'cache_hit')
+		return { at: b.queued_at, text: 'Environment ready: cache hit, no build', tone: 'ok' };
+	const from = b.started_at ?? b.queued_at;
+	const took = (end: number) => (from ? span(end - new Date(from).getTime()) : '—');
+	if (b.state === 'succeeded')
+		return {
+			at: b.finished_at,
+			text: `Environment built in ${b.finished_at ? took(new Date(b.finished_at).getTime()) : '—'}${job}`,
+			tone: 'ok'
+		};
+	if (b.state === 'failed')
+		return {
+			at: b.finished_at,
+			text: `Environment build failed${job}${b.failure_reason ? `: ${b.failure_reason}` : ''}`,
+			tone: 'bad'
+		};
+	if (ended)
+		return {
+			at: null,
+			text: `Environment build${job}: last seen ${b.state === 'running' ? 'running' : 'queued'}, outcome not recorded`,
+			tone: 'warn'
+		};
+	if (b.state === 'running')
+		return {
+			at: b.started_at,
+			text: `Environment build running for ${took(now)}${job}`,
+			tone: 'info'
+		};
+	return { at: b.queued_at, text: `Environment build queued${job}`, tone: 'info' };
 }
 
 /** Builds the listing's query: only what is set. */

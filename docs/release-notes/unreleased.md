@@ -62,12 +62,30 @@
   GitHub run and commit it came from and who requested and approved the access. A
   service principal an operator created is shown by its name (#286).
 
+- **The run page shows the environment build as its own step** (#288): a cache
+  hit, a build queued or running (with its Slurm job ID), built in N minutes, or
+  failed with the reason. Platform administrators get an **Environment build
+  log** tab (`env-<job>.out`, masked and audited like the worker log); other
+  roles see only the state and reason.
+
 ## Documentation
 
 - The Quickstart shows the `nest projects use` step inline for users with several
   Projects (#262, #264).
 
+## gRPC
+
+- **`ExecutionStatus.environment_build`** (field 24, message `EnvironmentBuild`)
+  carries the latest attempt's environment build: source (`cache_hit` or
+  `build`), state, build job ID, environment ID, queued, started and finished
+  times and the failure reason. Unset for calls without environment files and
+  attempts recorded before migration 0032 (#288).
+
 ## Operators
+
+- **Migration `0032_attempt_environment_builds`** adds the
+  `attempt_environment_builds` table (additive; no existing row changes). Run
+  `nest-db upgrade` before deploying a Controller with it (#288).
 
 - **Worker protocol 5** (`scripts/worker.sbatch`). Controllers with a worker
   bundle deliver it themselves. A Platform on the legacy `project/` checkout

@@ -330,7 +330,33 @@ message ExecutionStatus {
     // "submitting". Empty in every other state, when nothing is known, and from a
     // Controller older than this field. The SDK shows it as progress.
     string stage = 23;
+    // The latest attempt's environment build step (#288), as the Controller
+    // recorded it; unset for an attempt without an environment or one recorded
+    // before the Controller kept build records. Field 23 is taken by `stage` (#289).
+    EnvironmentBuild environment_build = 24;
 }
+
+// One attempt's environment build. The build is a Slurm job of its own, submitted
+// before the worker when the environment is not ready on the HPC system yet.
+message EnvironmentBuild {
+    // cache_hit (ready already; no build job) or build.
+    string source = 1;
+    // pending (submitted, not seen running), running, succeeded or failed. A
+    // build whose outcome the Controller lost keeps its last state while the
+    // attempt is UNKNOWN.
+    string state = 2;
+    // The build's Slurm job ID on the attempt's Platform; 0 when there is none.
+    int64 slurm_job_id = 3;
+    // The environment's 64-hex cache key.
+    string environment_id = 4;
+    // RFC 3339; empty when not reached.
+    string queued_at = 5;
+    string started_at = 6;
+    string finished_at = 7;
+    // Why it failed, for failed only (redacted; never the build log itself).
+    string failure_reason = 8;
+}
+
 
 // One attempt's Slurm accounting (sacct). Every field Slurm did not report is
 // empty or unset; nothing is filled in or assumed zero.
