@@ -53,7 +53,7 @@ from ..db._transaction import as_uuid, audit_context, transaction
 from ..db.accounts import ProjectAccountLink, SlurmAccount, SlurmAccountStore
 from ..db.approvals import ProviderApproval, ProviderApprovalStore, normalize_provider
 from ..db.bootstrap import AuditEvent, audit_events
-from ..db.connection import Database
+from ..db.connection import Database, DatabaseError
 from ..db.identity import IdentityStore, UserNotActiveError
 from ..db.platforms import Platform, PlatformStore
 from ..db.projects import (
@@ -105,6 +105,13 @@ _ACTIVE_ADMINS_QUERY = (
     "JOIN users u ON u.id = r.user_id AND u.status = 'active' "
     "WHERE r.role = 'platform_admin' FOR UPDATE OF r FOR SHARE OF u"
 )
+
+
+_DELETE_ATTEMPTS = 3
+"""How many times a User deletion runs when PostgreSQL aborts it with a deadlock or a
+serialization failure, which roll the whole transaction back."""
+
+_RETRYABLE = frozenset({"40P01", "40001"})
 
 
 class LastPlatformAdminError(Exception):
@@ -856,6 +863,10 @@ class AdminService:
         every audit record. No Project is deleted or transferred, and no Platform grant,
         Slurm account, Provider approval or service principal changes.
 
+        If PostgreSQL aborts the transaction with a deadlock or a serialization
+        failure, the whole deletion runs again, up to three times in all. Nothing
+        is kept from an aborted attempt.
+
         Returns:
             [`authz.UserDeletion`]: `changed` is `False` when the User was already
             deleted.
@@ -874,94 +885,111 @@ class AdminService:
         action = "admin.user.delete"
         if principal.session_kind != "browser":
             raise self._deny(principal, action, "browser_only", details={"target": str(uid)})
-        refused: str | None = None
-        changed = False
-        revoked = 0
-        invitations = 0
-        row: dict[str, Any] | None = None
-        with (
-            self.database.connection() as conn,
-            transaction(self.database, conn, "delete a User") as cursor,
-        ):
-            cursor.execute("SELECT pg_advisory_xact_lock(%s)", (ROLE_CHANGE_LOCK,))
-            if not is_platform_admin(cursor, principal.user_id):
-                refused = "platform_admin_required"
-            elif uid == principal.user_id:
-                refused = "self_deletion"
-            if refused is None:
-                why = _reason(reason)
-                # Lock order: Projects, then invitations, then the User, the order
-                # every Project change and redemption already takes.
-                #
-                # First the live Projects they own or administer, the row every
-                # membership change, invitation and redemption in them locks first.
-                # A concurrent demotion or removal of another Admin either commits
-                # first, and last_project_admin below sees it, or waits for this
-                # deletion. They can't issue an invitation in any other Project, so
-                # none is created and redeemed between the next two steps.
-                self._lock_managed_projects(cursor, uid)
-                # Then the open invitations and invite links they issued. A
-                # redemption locks the invitation or link first and then needs a
-                # key-share lock on the issuer's row (the membership's
-                # added_by_user_id), so locking the User first would deadlock.
-                self._lock_issued_invitations(cursor, uid)
-                # Then lock the User: a concurrent sign-in, refresh, admission,
-                # membership or ownership transfer to them either committed before
-                # this lock, and is seen by the checks below (READ COMMITTED: each is
-                # a new statement), or waits and then finds them deleted (0024).
-                target = cursor.execute(
-                    "SELECT status FROM users WHERE id = %s FOR UPDATE", (uid,)
-                ).fetchone()
-                if target is None:
-                    raise UserNotFoundError("No such User")
-                if target["status"] != "deleted":
-                    owned, sole_projects, sole = self._deletion_blockers(cursor, uid)
-                    if owned:
-                        raise UserDeletionBlockedError("project_owner", owned)
-                    if sole_projects:
-                        raise UserDeletionBlockedError("last_project_admin", sole_projects)
-                    if sole:
-                        raise UserDeletionBlockedError("last_org_admin", sole)
-                    roles = cursor.execute(
-                        "SELECT role FROM platform_role_assignments WHERE user_id = %s",
-                        (uid,),
-                    ).fetchall()
-                    if any(r["role"] == "platform_admin" for r in roles):
-                        admins = {
-                            a["user_id"] for a in cursor.execute(_ACTIVE_ADMINS_QUERY).fetchall()
-                        }
-                        if not admins - {uid}:
-                            raise LastPlatformAdminError(
-                                "At least one active platform administrator must remain"
-                            )
-                    live = cursor.execute(
-                        "SELECT count(*) AS n FROM user_sessions "
-                        "WHERE user_id = %s AND revoked_at IS NULL AND expires_at > now()",
-                        (uid,),
-                    ).fetchone()
-                    revoked = live["n"] if live else 0
-                    # The 0024 trigger records user.deleted in the security audit log,
-                    # and the 0005 trigger each ended role in the platform audit log,
-                    # both with the caller as actor and the reason, in this transaction.
-                    with audit_context(cursor, actor_user_id=principal.user_id, reason=why):
-                        changed = self.identities.delete_user(uid, conn=conn)
-                        invitations = self._revoke_issued_invitations(
-                            cursor, uid, principal.user_id
-                        )
-                    for r in roles:
-                        self.identities.revoke_platform_role(
-                            uid,
-                            r["role"],
-                            revoked_by_user_id=principal.user_id,
-                            reason=why,
-                            conn=conn,
-                        )
-                row = cursor.execute(
-                    f"SELECT {_USER_COLUMNS} FROM users u "
-                    "LEFT JOIN platform_role_assignments r ON r.user_id = u.id "
-                    "WHERE u.id = %s GROUP BY u.id",
-                    (uid,),
-                ).fetchone()
+        for attempt in range(1, _DELETE_ATTEMPTS + 1):
+            try:
+                refused: str | None = None
+                changed = False
+                revoked = 0
+                invitations = 0
+                row: dict[str, Any] | None = None
+                with (
+                    self.database.connection() as conn,
+                    transaction(self.database, conn, "delete a User") as cursor,
+                ):
+                    cursor.execute("SELECT pg_advisory_xact_lock(%s)", (ROLE_CHANGE_LOCK,))
+                    if not is_platform_admin(cursor, principal.user_id):
+                        refused = "platform_admin_required"
+                    elif uid == principal.user_id:
+                        refused = "self_deletion"
+                    if refused is None:
+                        why = _reason(reason)
+                        # Lock order: Projects, then invitations, then the User, the order
+                        # every Project change and redemption already takes.
+                        #
+                        # First the live Projects they own or administer, the row every
+                        # membership change, invitation and redemption in them locks first.
+                        # A concurrent demotion or removal of another Admin either commits
+                        # first, and last_project_admin below sees it, or waits for this
+                        # deletion. They can't issue an invitation in any other Project, so
+                        # none is created and redeemed between the next two steps.
+                        self._lock_managed_projects(cursor, uid)
+                        # Then the open invitations and invite links they issued. A
+                        # redemption locks the invitation or link first and then needs a
+                        # key-share lock on the issuer's row (the membership's
+                        # added_by_user_id), so locking the User first would deadlock.
+                        self._lock_issued_invitations(cursor, uid)
+                        # Then lock the User: a concurrent sign-in, refresh, admission,
+                        # membership or ownership transfer to them either committed before
+                        # this lock, and is seen by the checks below (READ COMMITTED: each is
+                        # a new statement), or waits and then finds them deleted (0024).
+                        target = cursor.execute(
+                            "SELECT status FROM users WHERE id = %s FOR UPDATE", (uid,)
+                        ).fetchone()
+                        if target is None:
+                            raise UserNotFoundError("No such User")
+                        if target["status"] != "deleted":
+                            owned, sole_projects, sole = self._deletion_blockers(cursor, uid)
+                            if owned:
+                                raise UserDeletionBlockedError("project_owner", owned)
+                            if sole_projects:
+                                raise UserDeletionBlockedError("last_project_admin", sole_projects)
+                            if sole:
+                                raise UserDeletionBlockedError("last_org_admin", sole)
+                            roles = cursor.execute(
+                                "SELECT role FROM platform_role_assignments WHERE user_id = %s",
+                                (uid,),
+                            ).fetchall()
+                            if any(r["role"] == "platform_admin" for r in roles):
+                                admins = {
+                                    a["user_id"]
+                                    for a in cursor.execute(_ACTIVE_ADMINS_QUERY).fetchall()
+                                }
+                                if not admins - {uid}:
+                                    raise LastPlatformAdminError(
+                                        "At least one active platform administrator must remain"
+                                    )
+                            live = cursor.execute(
+                                "SELECT count(*) AS n FROM user_sessions "
+                                "WHERE user_id = %s AND revoked_at IS NULL AND expires_at > now()",
+                                (uid,),
+                            ).fetchone()
+                            revoked = live["n"] if live else 0
+                            # The 0024 trigger records user.deleted in the security audit log,
+                            # and the 0005 trigger each ended role in the platform audit log,
+                            # both with the caller as actor and the reason, in this transaction.
+                            with audit_context(cursor, actor_user_id=principal.user_id, reason=why):
+                                changed = self.identities.delete_user(uid, conn=conn)
+                                invitations = self._revoke_issued_invitations(
+                                    cursor, uid, principal.user_id
+                                )
+                            for r in roles:
+                                self.identities.revoke_platform_role(
+                                    uid,
+                                    r["role"],
+                                    revoked_by_user_id=principal.user_id,
+                                    reason=why,
+                                    conn=conn,
+                                )
+                        row = cursor.execute(
+                            f"SELECT {_USER_COLUMNS} FROM users u "
+                            "LEFT JOIN platform_role_assignments r ON r.user_id = u.id "
+                            "WHERE u.id = %s GROUP BY u.id",
+                            (uid,),
+                        ).fetchone()
+                break
+            except DatabaseError as exc:
+                # A deadlock or serialization failure rolled the whole transaction
+                # back, so nothing was changed: run it again from the start. Every
+                # check and lock is taken again, and a deletion that committed in
+                # between is found as already deleted.
+                if exc.sqlstate not in _RETRYABLE or attempt == _DELETE_ATTEMPTS:
+                    raise
+                logger.warning(
+                    "User deletion retried user_id=%s attempt=%s sqlstate=%s",
+                    uid,
+                    attempt,
+                    exc.sqlstate,
+                )
         if refused is not None:
             raise self._deny(principal, action, refused, details={"target": str(uid)})
         if changed:

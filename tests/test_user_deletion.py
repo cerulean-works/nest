@@ -917,6 +917,98 @@ class DeletionConcurrencyTests(_DeletionBase):
         # The link still has uses left, so the deletion revokes it after the redemption.
         self.assertEqual(self.redemption_racing_a_deletion(False).revoked_invitations, 1)
 
+    def test_a_former_admins_link_redeemed_in_flight_and_a_deletion_both_finish(self):
+        """An invite link issued by someone who is no longer an Admin there: the
+        deletion doesn't lock that Project, but it still locks the link by issuer.
+        The redemption, holding the link, refuses it without ever locking the
+        issuer's row, so the deletion waits for it, then revokes the link."""
+        owner = self.user("owner")
+        bob = self.user("bob")
+        carol = self.user("carol")
+        pid = owned_project(self.projects, owner, "lab").id
+        self.projects.add_member(browser(owner), pid, bob, "admin")
+        store = InvitationStore(self.db)
+        token = hash_token(uuid.uuid4().hex)
+        link = store.create_invite_link(
+            pid, "viewer", created_by_user_id=bob, token_hash=token, ttl_seconds=3600, max_uses=5
+        )
+        self.projects.change_role(browser(owner), pid, bob, "member")
+        reached, go = threading.Event(), threading.Event()
+        original = InvitationStore._issuer_may_invite
+
+        def paused(*args, **kwargs):
+            reached.set()  # the link is locked until this transaction ends
+            go.wait(30)
+            return original(*args, **kwargs)
+
+        with mock.patch.object(InvitationStore, "_issuer_may_invite", staticmethod(paused)):
+            redemption, r = self.in_background(
+                lambda: store.redeem_invite_link(carol, token_hash=token)
+            )
+            self.assertTrue(reached.wait(30))
+            deletion, d = self.in_background(lambda: self.delete(bob))
+            self.wait_for_lock_waiters(1)
+            self.assertTrue(deletion.is_alive())
+            go.set()
+            redemption.join(30)
+            deletion.join(30)
+        error = r.get("error")
+        self.assertIsInstance(error, InvitationUnavailableError)
+        self.assertEqual(getattr(error, "reason", None), "issuer_not_authorized")
+        self.assertNotIn("error", d)
+        self.assertEqual(getattr(d["result"], "revoked_invitations", None), 1)
+        self.assertIsNotNone(
+            self.sql("SELECT revoked_at FROM project_invite_links WHERE id = %s", link.id)[0][0]
+        )
+
+    def test_a_deadlocked_deletion_is_retried_from_the_start(self):
+        bob = self.user("bob")
+        original = AdminService._lock_issued_invitations
+        calls = []
+
+        def deadlock_once(cursor, uid):
+            calls.append(uid)
+            if len(calls) == 1:
+                raise psycopg.errors.DeadlockDetected()
+            return original(cursor, uid)
+
+        with mock.patch.object(
+            AdminService, "_lock_issued_invitations", staticmethod(deadlock_once)
+        ):
+            self.assertTrue(self.delete(bob).changed)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.status(bob), "deleted")
+
+    def test_a_deletion_that_keeps_deadlocking_gives_up_and_changes_nothing(self):
+        bob = self.user("bob")
+        self.session(bob)
+        calls = []
+
+        def always(cursor, uid):
+            calls.append(uid)
+            raise psycopg.errors.DeadlockDetected()
+
+        with (
+            mock.patch.object(AdminService, "_lock_issued_invitations", staticmethod(always)),
+            self.assertRaises(DatabaseError) as caught,
+        ):
+            self.delete(bob)
+        self.assertEqual(caught.exception.sqlstate, "40P01")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual((self.status(bob), self.live_sessions(bob)), ("active", 1))
+        # Any other database error is not retried.
+        calls.clear()
+        with (
+            mock.patch.object(
+                AdminService,
+                "_lock_issued_invitations",
+                staticmethod(lambda c, u: calls.append(u) or c.execute("SELECT 1/0")),
+            ),
+            self.assertRaises(DatabaseError),
+        ):
+            self.delete(bob)
+        self.assertEqual(len(calls), 1)
+
     def test_an_email_acceptance_in_flight_and_a_deletion_both_finish(self):
         # The invitation was accepted first, so there is nothing left to revoke.
         self.assertEqual(self.redemption_racing_a_deletion(True).revoked_invitations, 0)
