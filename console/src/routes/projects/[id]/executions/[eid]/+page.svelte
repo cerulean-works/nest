@@ -23,7 +23,7 @@
 		EVIDENCE,
 		gpuUse,
 		memoryUse,
-		NO_LOG,
+		noLog,
 		shape,
 		span,
 		STAGES,
@@ -526,7 +526,7 @@
 				{:else if !log}
 					<p class="text-[13px] text-muted-foreground" aria-live="polite">Reading the log…</p>
 				{:else if log.status !== 'available'}
-					<p class="text-[13px] text-muted-foreground">{NO_LOG[log.status]}</p>
+					<p class="text-[13px] text-muted-foreground">{noLog(log)}</p>
 				{:else}
 					{#if log.truncated}
 						<p class="mb-2 text-xs text-muted-foreground">
