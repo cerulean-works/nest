@@ -15,13 +15,23 @@ import nest
 from nest import cli as nest_cli
 
 ROOT = Path(__file__).resolve().parent.parent
+PYPROJECT = ROOT / "pyproject.toml"
+
+
+def _pyproject(case: unittest.TestCase) -> dict:
+    # The Controller image's own test run mounts only tests/, without the repository.
+    if not PYPROJECT.exists():
+        case.skipTest("needs the repository's pyproject.toml")
+    with open(PYPROJECT, "rb") as handle:
+        return tomllib.load(handle)
 
 
 class VersionTests(unittest.TestCase):
     def test_dunder_version_reads_package_metadata(self):
         self.assertEqual(nest.__version__, version("nest"))
-        with open(ROOT / "pyproject.toml", "rb") as handle:
-            self.assertEqual(nest.__version__, tomllib.load(handle)["project"]["version"])
+
+    def test_dunder_version_matches_the_source_tree(self):
+        self.assertEqual(nest.__version__, _pyproject(self)["project"]["version"])
 
     def test_unknown_attribute_still_raises(self):
         with self.assertRaises(AttributeError):
@@ -44,8 +54,7 @@ class VersionTests(unittest.TestCase):
 
 class RuntimeDependencyTests(unittest.TestCase):
     def test_test_tools_are_development_dependencies_only(self):
-        with open(ROOT / "pyproject.toml", "rb") as handle:
-            project = tomllib.load(handle)
+        project = _pyproject(self)
         runtime = " ".join(project["project"]["dependencies"])
         self.assertNotIn("pytest", runtime)
         groups = project["dependency-groups"]
