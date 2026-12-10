@@ -49,6 +49,7 @@ Profiles and job records in an externally managed PostgreSQL database (see
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -61,10 +62,11 @@ from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 from types import MappingProxyType
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import interconnect
 from ._logging import LOG_LEVELS, parse_log_level
-from .gpu_types import parse_gpu_type
+from .gpu_types import PlatformCapabilities, parse_gpu_type, parse_inventory
 from .runtime_files import (
     RuntimeFileError,
     check_ssh_config,
@@ -72,6 +74,9 @@ from .runtime_files import (
     private_directory,
     write_private_file,
 )
+from .slurm_options import DEFAULT_PROFILES as DEFAULT_SLURM_PROFILES
+from .slurm_options import NodeSize, SlurmProfiles
+from .slurm_options import parse_profiles as parse_slurm_profiles
 
 DEFAULT_CONTROLLER_BIND = "127.0.0.1:50051"
 """Listener address used when `NEST_CONTROLLER_BIND` is unset."""
@@ -222,6 +227,13 @@ CONNECTION_PROFILES = ("hosted", "local")
 """`NEST_PROFILE` values: `hosted` (Cerulean-hosted Nest over its public gateway) or
 `local` (the local Controller, or the one `NEST_CONTROLLER_ADDRESS` names)."""
 
+PROGRESS_MODES = ("auto", "plain", "off")
+"""`NEST_PROGRESS` values: how a blocking remote call reports its progress on
+stderr (see [`progress`]). `auto` (the default) draws one updating line on a
+terminal and prints plain lines elsewhere, `plain` always prints plain lines, and
+`off` prints nothing."""
+
+
 DEFAULT_HOSTED_KEEPALIVE = 30.0
 """Seconds between HTTP/2 keepalive PINGs on a hosted connection, within a call
 (H06 contract: 30 to 60 seconds; the Controller accepts one every 20 seconds)."""
@@ -302,6 +314,10 @@ PLATFORM_FIELDS = (
     "OPERATOR",
     "NAME",
     "PARTITIONS",
+    "GPU_TYPES",
+    "GPU_TYPES_FILE",
+    "SLURM_PROFILES",
+    "SLURM_PROFILES_FILE",
     *SHAPE_FIELDS,
 )
 """Suffixes of the `NEST_PLATFORM_<ID>_*` settings that define one HPC Platform. A
@@ -357,6 +373,7 @@ DEFAULT_EMAIL_MAX_ATTEMPTS = 5
 DEFAULT_EMAIL_RETRY_DELAY = 60.0
 DEFAULT_EMAIL_RETRY_MAX_DELAY = 3600.0
 DEFAULT_EMAIL_POLL_INTERVAL = 15.0
+DEFAULT_EMAIL_TIMEZONE = "UTC"
 
 EMAIL_SETTINGS = (
     "NEST_EMAIL_ENABLED",
@@ -366,6 +383,7 @@ EMAIL_SETTINGS = (
     "NEST_EMAIL_RETRY_DELAY",
     "NEST_EMAIL_RETRY_MAX_DELAY",
     "NEST_EMAIL_POLL_INTERVAL",
+    "NEST_EMAIL_TIMEZONE",
     "NEST_SMTP_HOST",
     "NEST_SMTP_PORT",
     "NEST_SMTP_STARTTLS",
@@ -876,6 +894,16 @@ class PlatformProfile:
         partitions (`tuple[config.PartitionPolicy, ...]`): `<prefix>PARTITIONS`:
             the partitions besides `partition` that a call may select explicitly.
             Empty (the default) means a call can only name the default partition.
+        gpu_types ([`gpu_types.PlatformCapabilities`] or `None`): The operator's
+            verified GPU type inventory, from `<prefix>GPU_TYPES` (inline JSON) or
+            `<prefix>GPU_TYPES_FILE`. `None` (the default) refuses every explicit
+            `gpu_type`, as before. Listing a type entitles no Project to it: each
+            needs a grant in the database (`nest-db account allow-gpu-type`).
+        slurm_profiles ([`slurm_options.SlurmProfiles`]): The Platform's versioned
+            Slurm profiles, from `<prefix>SLURM_PROFILES` (inline JSON) or
+            `<prefix>SLURM_PROFILES_FILE` (see [`slurm_options.parse_profiles`]).
+            Unset leaves only the `native` profile, which sets nothing and permits no
+            allocation option, as before.
     """
 
     id: str
@@ -890,6 +918,8 @@ class PlatformProfile:
     display_name: str | None = None
     shape: JobShapePolicy = field(default_factory=JobShapePolicy)
     partitions: tuple[PartitionPolicy, ...] = ()
+    gpu_types: PlatformCapabilities | None = None
+    slurm_profiles: SlurmProfiles = DEFAULT_SLURM_PROFILES
 
     def partition_policy(self, name: str) -> PartitionPolicy | None:
         """
@@ -1107,6 +1137,8 @@ class EmailConfig:
         retry_delay (`float`): Seconds before the first retry; doubles per attempt.
         retry_max_delay (`float`): Longest wait between attempts.
         poll_interval (`float`): Seconds between outbox scans.
+        timezone (`ZoneInfo`): `NEST_EMAIL_TIMEZONE`, the IANA zone every time in a
+            message is printed in, next to UTC ([`mail.email_time`]).
     """
 
     sender: str
@@ -1118,6 +1150,7 @@ class EmailConfig:
     retry_delay: float = DEFAULT_EMAIL_RETRY_DELAY
     retry_max_delay: float = DEFAULT_EMAIL_RETRY_MAX_DELAY
     poll_interval: float = DEFAULT_EMAIL_POLL_INTERVAL
+    timezone: ZoneInfo = field(default_factory=lambda: ZoneInfo(DEFAULT_EMAIL_TIMEZONE))
 
     def summary(self) -> dict[str, object]:
         """
@@ -1138,6 +1171,7 @@ class EmailConfig:
             "smtp_password_file": self.smtp.password_file,
             "smtp_ca_file": "inline" if self.smtp.ca_data else self.smtp.ca_file,
             "max_attempts": self.max_attempts,
+            "timezone": self.timezone.key,
         }
 
 
@@ -1776,6 +1810,15 @@ class AdmissionLimits:
         }
 
 
+DEFAULT_ACCOUNTING_INTERVAL = 60.0
+"""Seconds between a Platform's Slurm accounting (`sacct`) batch queries (#263)."""
+DEFAULT_ACCOUNTING_BATCH = 100
+"""Most jobs one Slurm accounting batch query names."""
+MAX_ACCOUNTING_BATCH = 500
+DEFAULT_ACCOUNTING_DEADLINE = 86400.0
+"""Seconds after a job ends that its accounting is retried before it is `unavailable`."""
+
+
 @dataclass(frozen=True)
 class ControllerConfig:
     """
@@ -1888,6 +1931,9 @@ class ControllerConfig:
     execution_authorities: tuple[str, ...] = ("controller_owned",)
     public_pilot: bool = False
     worker_bundle: str | None = None
+    accounting_interval: float = DEFAULT_ACCOUNTING_INTERVAL
+    accounting_batch: int = DEFAULT_ACCOUNTING_BATCH
+    accounting_deadline: float = DEFAULT_ACCOUNTING_DEADLINE
     warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -1958,6 +2004,9 @@ class ControllerConfig:
             "allow_plaintext": self.allow_plaintext,
             "allowed_projects": sorted(self.allowed_projects),
             "provider_approvals": self.provider_approvals,
+            "accounting_interval": self.accounting_interval,
+            "accounting_batch": self.accounting_batch,
+            "accounting_deadline": self.accounting_deadline,
             "execution_registry": self.execution_registry,
             "legacy_workers": self.legacy_workers,
             "execution_authorities": list(self.execution_authorities),
@@ -2015,6 +2064,8 @@ class ClientConfig:
         github_oidc (`tuple[str, str] | None`): The GitHub Actions runtime's
             `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, read
             only for the exchange.
+        progress (`str`): `NEST_PROGRESS`, one of [`config.PROGRESS_MODES`]: how a
+            blocking remote call reports its progress on stderr.
     """
 
     address: str = DEFAULT_CONTROLLER_ADDRESS
@@ -2034,6 +2085,7 @@ class ClientConfig:
     service_principal_id: str | None = None
     workload_audience: str | None = None
     github_oidc: tuple[str, str] | None = field(default=None, repr=False)
+    progress: str = "auto"
 
     @property
     def service_identity(self) -> bool:
@@ -2349,6 +2401,10 @@ def _profile(
     user = reader.get(prefix + "SSH_USER")
     shape = _shape_policy(reader, prefix)
     partitions = _partition_policies(reader, prefix, partition, shape)
+    gpu_types = _gpu_type_inventory(
+        reader, prefix, provider_id, partition, partitions, shape.env_build_partition
+    )
+    slurm_profiles = _slurm_profiles(reader, prefix, partition, partitions, gpu_types)
 
     if legacy and executor != "slurm" and (nodes_raw is None or account is None):
         # Without both a host and an account there is no backend, as before.
@@ -2412,7 +2468,159 @@ def _profile(
         display_name=display_name,
         shape=shape,
         partitions=partitions,
+        gpu_types=gpu_types,
+        slurm_profiles=slurm_profiles,
     )
+
+
+def _slurm_profiles(
+    reader: _Reader,
+    prefix: str,
+    default: str,
+    partitions: tuple[PartitionPolicy, ...],
+    gpu_types: PlatformCapabilities | None = None,
+) -> SlurmProfiles:
+    """
+    Reads the Platform's Slurm profiles from `<prefix>SLURM_PROFILES` (inline JSON) or
+    the JSON file named by `<prefix>SLURM_PROFILES_FILE`; see
+    [`slurm_options.parse_profiles`]. A profile's exclusive node sizes may describe
+    only partitions a call can run on (the default or one in `<prefix>PARTITIONS`).
+    Read once at startup: restart the Controller after a change. Unset leaves only
+    the `native` profile.
+
+    An exclusive node size bounds what admission reserves and counts for a whole
+    node, so it must be one physical fact: every profile declaring a partition's
+    node size declares the same one, and, where the GPU type inventory describes
+    the partition, its GPUs are at least the largest `max_gpus_per_node` of the
+    partition's types. Otherwise startup fails rather than undercount.
+    """
+    inline, file = prefix + "SLURM_PROFILES", prefix + "SLURM_PROFILES_FILE"
+    raw, path = reader.get(inline), reader.get(file)
+    if raw is not None and path is not None:
+        reader.fail(f"Set only one of {inline} and {file}")
+        return DEFAULT_SLURM_PROFILES
+    name = inline
+    if path is not None:
+        name = file
+        raw = reader._file_text(file, path)
+    if raw is None:
+        return DEFAULT_SLURM_PROFILES
+    try:
+        profiles = parse_slurm_profiles(json.loads(raw))
+    except json.JSONDecodeError as exc:
+        reader.fail(f"{name} is not valid JSON (line {exc.lineno}, column {exc.colno})")
+        return DEFAULT_SLURM_PROFILES
+    except (ValueError, TypeError) as exc:
+        reader.fail(f"{name}: {exc}")
+        return DEFAULT_SLURM_PROFILES
+    known = {default, *(p.name for p in partitions)}
+    unknown = sorted(
+        {
+            partition
+            for profile in profiles.profiles
+            for partition, _ in profile.exclusive_nodes
+            if partition not in known
+        }
+    )
+    if unknown:
+        reader.fail(
+            f"{name} declares exclusive node sizes for partition(s) {', '.join(unknown)}, "
+            f"which are neither {prefix}PARTITION nor listed in {prefix}PARTITIONS"
+        )
+        return DEFAULT_SLURM_PROFILES
+    sizes: dict[str, set[NodeSize]] = {}
+    for profile in profiles.profiles:
+        for partition, size in profile.exclusive_nodes:
+            sizes.setdefault(partition, set()).add(size)
+    problems = [
+        f"profiles declare different exclusive node sizes for partition {partition!r}"
+        for partition, declared in sorted(sizes.items())
+        if len(declared) > 1
+    ]
+    for partition, declared in sorted(sizes.items()):
+        capability = gpu_types.partition(partition) if gpu_types is not None else None
+        if capability is None or not capability.gpu_types:
+            continue
+        verified = max(rule.max_gpus_per_node for _, rule in capability.gpu_types)
+        if any(size.gpus < verified for size in declared):
+            problems.append(
+                f"the exclusive node size for partition {partition!r} declares fewer GPUs "
+                f"than the GPU type inventory's {verified} per node"
+            )
+    if problems:
+        reader.fail(f"{name}: {'; '.join(problems)}")
+        return DEFAULT_SLURM_PROFILES
+    return profiles
+
+
+def _gpu_type_inventory(
+    reader: _Reader,
+    prefix: str,
+    platform_id: str,
+    default: str,
+    partitions: tuple[PartitionPolicy, ...],
+    build_partition: str | None = None,
+) -> PlatformCapabilities | None:
+    """
+    Reads the Platform's GPU type inventory from `<prefix>GPU_TYPES` (inline JSON) or
+    the JSON file named by `<prefix>GPU_TYPES_FILE`; see [`gpu_types.parse_inventory`].
+    It may also describe the Platform's `<prefix>ENV_BUILD_PARTITION`, so a typed
+    call's build there can be verified; describing it doesn't make it selectable.
+    Every other partition it describes must be one a call can run on (the default or one in
+    `<prefix>PARTITIONS`). Read once at startup: restart the Controller after a change.
+    Unset means no inventory, so explicit GPU types stay refused.
+    """
+    inline, file = prefix + "GPU_TYPES", prefix + "GPU_TYPES_FILE"
+    raw, path = reader.get(inline), reader.get(file)
+    if raw is not None and path is not None:
+        reader.fail(f"Set only one of {inline} and {file}")
+        return None
+    name = inline
+    if path is not None:
+        name = file
+        raw = reader._file_text(file, path)
+    if raw is None:
+        return None
+    try:
+        inventory = parse_inventory(json.loads(raw), platform_id)
+    except json.JSONDecodeError as exc:
+        reader.fail(f"{name} is not valid JSON (line {exc.lineno}, column {exc.colno})")
+        return None
+    except ValueError as exc:
+        reader.fail(f"{name}: {exc}")
+        return None
+    known = {default, *(p.name for p in partitions)}
+    if build_partition is not None:
+        known.add(build_partition)
+    unknown = [p.name for p in inventory.partitions if p.name not in known]
+    if unknown:
+        reader.fail(
+            f"{name} describes partition(s) {', '.join(unknown)}, which are neither "
+            f"{prefix}PARTITION, {prefix}ENV_BUILD_PARTITION nor listed in {prefix}PARTITIONS"
+        )
+        return None
+    selectable = [default, *(p.name for p in partitions)]
+    uncovered = [p for p in selectable if inventory.partition(p) is None]
+    if inventory.limits and uncovered:
+        # A cap is enforced only where admission knows which types a partition can
+        # allocate: one that isn't described could hand out a capped type uncounted.
+        reader.fail(
+            f"{name} sets gpu_type_limits but doesn't describe partition(s) "
+            f"{', '.join(uncovered)} that calls can select; describe each (with "
+            '"gpu_types": {} for one without GPUs of a listed type)'
+        )
+        return None
+    architectures = sorted({p.architecture for p in inventory.partitions})
+    if len(architectures) > 1:
+        # One Platform has one worker runtime image and one environment cache, so
+        # its partitions can't span CPU architectures; never let one share them.
+        reader.fail(
+            f"{name} mixes CPU architectures ({', '.join(architectures)}); a Platform has "
+            "one runtime image and environment cache, so describe each architecture's "
+            "partitions on their own Platform"
+        )
+        return None
+    return inventory
 
 
 _SLURM_SIZE = re.compile(r"([1-9][0-9]{0,9})([KMGT]?)", re.IGNORECASE)
@@ -2978,6 +3186,7 @@ def _email(reader: _Reader, database: DatabaseConfig | None) -> EmailConfig | No
     if retry_max_delay < retry_delay:
         reader.fail("NEST_EMAIL_RETRY_MAX_DELAY must be at least NEST_EMAIL_RETRY_DELAY")
     poll_interval = reader.seconds("NEST_EMAIL_POLL_INTERVAL", DEFAULT_EMAIL_POLL_INTERVAL)
+    timezone = _email_timezone(reader)
 
     if len(reader.problems) > before or sender is None or public_url is None or host is None:
         return None
@@ -3001,7 +3210,22 @@ def _email(reader: _Reader, database: DatabaseConfig | None) -> EmailConfig | No
         retry_delay=retry_delay,
         retry_max_delay=retry_max_delay,
         poll_interval=poll_interval,
+        timezone=timezone,
     )
+
+
+def _email_timezone(reader: _Reader) -> ZoneInfo:
+    """`NEST_EMAIL_TIMEZONE`: an IANA zone name such as `Asia/Taipei`, `UTC` by default."""
+    raw = reader.get("NEST_EMAIL_TIMEZONE")
+    try:
+        # ZoneInfo refuses absolute and escaping paths; a non-TZif file is a ValueError.
+        return ZoneInfo(raw or DEFAULT_EMAIL_TIMEZONE)
+    except ValueError, OSError, ZoneInfoNotFoundError:
+        reader.fail(
+            f"NEST_EMAIL_TIMEZONE must be an IANA time zone name such as Asia/Taipei or "
+            f"UTC, got {raw!r}"
+        )
+        return ZoneInfo(DEFAULT_EMAIL_TIMEZONE)
 
 
 _REDIRECT_EXAMPLE = "https://nest.example.com/auth/google/callback"
@@ -3418,6 +3642,13 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         ),
         "cancel_blocked_jobs": reader.boolean("NEST_CANCEL_BLOCKED_JOBS"),
     }
+    accounting_interval = reader.seconds("NEST_ACCOUNTING_INTERVAL", DEFAULT_ACCOUNTING_INTERVAL)
+    accounting_batch = reader.integer("NEST_ACCOUNTING_BATCH", DEFAULT_ACCOUNTING_BATCH, 1)
+    if accounting_batch > MAX_ACCOUNTING_BATCH:
+        reader.fail(
+            f"NEST_ACCOUNTING_BATCH must be at most {MAX_ACCOUNTING_BATCH}, got {accounting_batch}"
+        )
+    accounting_deadline = reader.seconds("NEST_ACCOUNTING_DEADLINE", DEFAULT_ACCOUNTING_DEADLINE)
 
     platforms, default_platform, platform_warnings = _platforms(reader, executor)
 
@@ -3469,6 +3700,19 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
     legacy_workers = reader.choice("NEST_LEGACY_WORKERS", LEGACY_WORKER_POLICIES, "refuse")
     rpc = _rpc_policy(reader, bind, auth, executor)
     limits = _admission_limits(reader, execution_registry)
+    capped = sorted(
+        platform.id
+        for platform in platforms.values()
+        if platform.gpu_types is not None and platform.gpu_types.limits
+    )
+    if capped and execution_registry != "required":
+        # Per-type caps are counted only from the registry's reservations: the
+        # legacy path would run every untyped call (and batch script) uncounted.
+        reader.fail(
+            f"gpu_type_limits in the GPU type inventory of {', '.join(capped)} need "
+            "NEST_EXECUTION_REGISTRY=required: only registry-backed admission counts them, "
+            "and the legacy path would run calls past them"
+        )
     public_pilot = reader.boolean("NEST_PUBLIC_PILOT")
     worker_bundle = reader.get("NEST_WORKER_BUNDLE")
     if worker_bundle is not None and not (
@@ -3520,6 +3764,9 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         execution_authorities=execution_authorities,
         public_pilot=public_pilot,
         worker_bundle=worker_bundle,
+        accounting_interval=accounting_interval,
+        accounting_batch=accounting_batch,
+        accounting_deadline=accounting_deadline,
         **timeouts,
     )
 
@@ -4259,6 +4506,7 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
         except ValueError as exc:
             reader.fail(f"NEST_GPU_TYPE: {exc}")
             gpu_type = None
+    progress = reader.choice("NEST_PROGRESS", PROGRESS_MODES, "auto", lower=True)
 
     by_default = HOSTED_PROFILE_DEFAULT and profile_choice is None and not endpoint_settings
     use_hosted = profile_choice == "hosted" or by_default
@@ -4396,6 +4644,7 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
         service_principal_id=service_principal,
         workload_audience=audience,
         github_oidc=github_oidc,
+        progress=progress,
     )
 
 

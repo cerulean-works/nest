@@ -285,13 +285,13 @@ class WaitTests(Polling, unittest.TestCase):
         slurm = backend(result_timeout=11, environment_timeout=22, poll_interval=0.5)
         with mock.patch.object(slurm, "_wait_job") as wait:
             slurm.wait_environment(3)
-        wait.assert_called_once_with(3, "Environment build", 22, 0.5)
+        wait.assert_called_once_with(3, "Environment build", 22, 0.5, on_started=None)
         with (
             mock.patch.object(slurm, "_wait_job") as wait,
             mock.patch.object(slurm, "_ssh", return_value=b"result"),
         ):
             self.assertEqual(slurm.wait_result(4, "/nest/jobs/x"), b"result")
-        wait.assert_called_once_with(4, "Slurm job", 11, 0.5)
+        wait.assert_called_once_with(4, "Slurm job", 11, 0.5, on_observed=None)
 
 
 class PendingReasonTests(unittest.TestCase):
@@ -325,7 +325,7 @@ class PendingReasonTests(unittest.TestCase):
         self.assertEqual(
             info, job("PENDING", "MaxGRESPerAccount", partition="gpu", qos="normal", account="acct")
         )
-        self.assertIn("--format='%T|%r|%P|%q|%a'", remote.call_args.args[0])
+        self.assertIn("--format='%T|%r|%P|%q|%a|%N'", remote.call_args.args[0])
         self.assertEqual(info.pending_category, PENDING_LIMIT)
 
     def test_job_info_treats_none_as_no_reason(self):

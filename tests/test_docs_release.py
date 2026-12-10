@@ -628,7 +628,9 @@ class ReleaseSourceTests(unittest.TestCase):
         upgrade = " ".join(section(self.pages["v0.1.0a5.md"], "## Operator upgrade path").split())
         step = upgrade[upgrade.index("2. Update each Platform") : upgrade.index("3. **Choose")]
         self.assertNotIn("worker, protocol 2", step)
-        self.assertIn(f"declares protocol {SCRIPT_PROTOCOL}", step)
+        # v0.1.0a5 promoted the protocol 4 script; later scripts declare more.
+        self.assertIn(f"declares protocol {SOURCE_PROTOCOL}", step)
+        self.assertGreaterEqual(SCRIPT_PROTOCOL, SOURCE_PROTOCOL)
         self.assertIn(f"calls carrying source need {SOURCE_PROTOCOL}", step)
         self.assertIn(f"distributed calls need at least {DISTRIBUTED_PROTOCOL}", step)
         self.assertIn(f"`nest.outcome.WORKER_PROTOCOL`, stays {WORKER_PROTOCOL}", step)

@@ -61,8 +61,8 @@ nest-db account native-default nano4 --project-id "$PROJECT" --allow "${ops[@]}"
 
 nest-db account show nano4 --project-id "$PROJECT"
 # project=... platform=nano4 granted=yes native_default=allowed
-#   link chem id=1 modes=A,B default=yes status=active kind=standard partitions=-
-#   link nchc-ops id=3 modes=A default=no status=active kind=chargeback partitions=-
+#   link chem id=1 modes=A,B default=yes status=active kind=standard partitions=- gpu_types=- slurm_grants=-
+#   link nchc-ops id=3 modes=A default=no status=active kind=chargeback partitions=- gpu_types=- slurm_grants=-
 ```
 
 `nest-db account list PLATFORM` lists a Platform's accounts. `disable` and `enable`
@@ -70,7 +70,14 @@ change an account's status; `unlink` and `clear-default` undo a link or a Projec
 default; `native-default --forbid` withdraws the native-default permission.
 `allow-partition` and `forbid-partition` decide which partitions, besides the
 Platform's default, calls charging a linked account may select (see
-[Select a Slurm partition](partitions)).
+[Select a Slurm partition](partitions)). `allow-gpu-type` and `forbid-gpu-type`
+decide which GPU types, per partition, those calls may require (see
+[Explicit GPU types](gpu-types#configure-the-inventory)).
+`allow-slurm-grant` and `forbid-slurm-grant` grant or remove a QoS
+(`qos NAME`), exclusive nodes (`exclusive`) or a restricted Slurm profile
+(`profile ID`) for calls charging the account, and `slurm-defaults --set JSON |
+--clear` sets the Project's default Slurm options on the Platform (see
+[Structured Slurm options](slurm-options)).
 
 ## How the account is chosen
 

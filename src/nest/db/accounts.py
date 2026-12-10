@@ -25,9 +25,12 @@ from uuid import UUID
 
 import psycopg
 from psycopg import errors as pg_errors
+from psycopg.types.json import Jsonb
 
 from .._logging import get_logger
 from ..config import check_call_partition
+from ..gpu_types import parse_gpu_type
+from ..slurm_options import SBATCH, SPECS, SlurmOptionError, SlurmOptions
 from ._transaction import as_uuid, audit_context, transaction
 from .connection import Database
 from .platforms import Platform, PlatformError, PlatformStore
@@ -131,6 +134,11 @@ class ProjectAccountLink:
         is_default (`bool`): The Project x Platform default.
         partitions (`tuple[str, ...]`): Partitions besides the Platform's default
             that calls charging this account may select (migration 0028), by name.
+        gpu_types (`tuple[tuple[str, str], ...]`): `(partition, gpu_type)` pairs that
+            calls charging this account may require (migration 0033).
+        slurm_grants (`tuple[tuple[str, str], ...]`): `(option, value)` Slurm grants
+            of calls charging this account (migration 0035): `("qos", name)`,
+            `("exclusive", "true")` or `("profile", id)`.
     """
 
     project_id: UUID
@@ -139,6 +147,12 @@ class ProjectAccountLink:
     modes: tuple[str, ...]
     is_default: bool
     partitions: tuple[str, ...] = ()
+    gpu_types: tuple[tuple[str, str], ...] = ()
+    slurm_grants: tuple[tuple[str, str], ...] = ()
+
+    def slurm_granted(self, option: str) -> frozenset[str]:
+        """The values of Slurm grant `option` (`qos`, `exclusive`, `profile`)."""
+        return frozenset(value for name, value in self.slurm_grants if name == option)
 
 
 @dataclass(frozen=True)
@@ -155,6 +169,9 @@ class ProjectAccountMapping:
         links (`tuple[ProjectAccountLink, ...]`): Linked accounts, by name.
         allow_native_default (`bool`): Whether a Mode B job may leave the account
             to Slurm's default for the User's HPC identity.
+        slurm_defaults (`Mapping[str, Any] | None`): The Project's default Slurm
+            options on the Platform (migration 0035), as stored: untrusted until
+            parsed with [`slurm_options.SlurmOptions.parse`]. `None` without one.
     """
 
     project_id: UUID
@@ -162,6 +179,7 @@ class ProjectAccountMapping:
     granted: bool
     links: tuple[ProjectAccountLink, ...]
     allow_native_default: bool
+    slurm_defaults: Mapping[str, Any] | None = None
 
     def link(self, account_name: str) -> ProjectAccountLink | None:
         """The link of the account named `account_name`, or `None`."""
@@ -342,6 +360,37 @@ class SlurmAccountStore:
                 partitions.setdefault((r["project_id"], r["slurm_account_id"]), []).append(
                     r["partition"]
                 )
+        gpu_types: dict[tuple[UUID, int], list[tuple[str, str]]] = {}
+        if _has_gpu_types(cursor):
+            for r in cursor.execute(
+                "SELECT project_id, slurm_account_id, partition, gpu_type "
+                "FROM project_platform_account_gpu_types "
+                "WHERE project_id = ANY(%s) AND platform_id = %s "
+                "ORDER BY project_id, slurm_account_id, partition, gpu_type",
+                (project_ids, platform.id),
+            ).fetchall():
+                gpu_types.setdefault((r["project_id"], r["slurm_account_id"]), []).append(
+                    (r["partition"], r["gpu_type"])
+                )
+        slurm_grants: dict[tuple[UUID, int], list[tuple[str, str]]] = {}
+        slurm_defaults: dict[UUID, Mapping[str, Any]] = {}
+        if _has_slurm_policy(cursor):
+            for r in cursor.execute(
+                "SELECT project_id, slurm_account_id, option, value "
+                "FROM project_platform_account_slurm_grants "
+                "WHERE project_id = ANY(%s) AND platform_id = %s "
+                "ORDER BY project_id, slurm_account_id, option, value",
+                (project_ids, platform.id),
+            ).fetchall():
+                slurm_grants.setdefault((r["project_id"], r["slurm_account_id"]), []).append(
+                    (r["option"], r["value"])
+                )
+            for r in cursor.execute(
+                "SELECT project_id, options FROM project_platform_slurm_defaults "
+                "WHERE project_id = ANY(%s) AND platform_id = %s",
+                (project_ids, platform.id),
+            ).fetchall():
+                slurm_defaults[r["project_id"]] = r["options"]
         links: dict[UUID, list[ProjectAccountLink]] = {pid: [] for pid in project_ids}
         for row in rows:
             data = dict(row)
@@ -357,6 +406,8 @@ class SlurmAccountStore:
                     modes,
                     is_default,
                     tuple(partitions.get((pid, account.id), ())),
+                    tuple(gpu_types.get((pid, account.id), ())),
+                    tuple(slurm_grants.get((pid, account.id), ())),
                 )
             )
         native = {
@@ -374,6 +425,7 @@ class SlurmAccountStore:
                 pid in granted,
                 tuple(links[pid]),
                 native.get(pid, False),
+                slurm_defaults.get(pid),
             )
             for pid in project_ids
         }
@@ -705,6 +757,258 @@ class SlurmAccountStore:
                 ).fetchone()
         return row is not None
 
+    def allow_gpu_type(
+        self,
+        project_id: UUID | str,
+        platform: UUID | str,
+        name: str,
+        partition: str,
+        gpu_type: str,
+        *,
+        operator: str,
+        reason: str,
+    ) -> bool:
+        """
+        Lets calls of a Project that charge one of its linked accounts on a Platform
+        require `gpu_type` on `partition` (`@nest.remote(gpu_type=...)`). The
+        Controller also needs the type in its Platform's GPU type inventory for that
+        partition, and a non-default partition still needs `allow_partition`.
+
+        Returns:
+            `bool`: `False` when the account was already entitled to it.
+
+        Raises:
+            [`db.AccountLinkNotFoundError`]: If the account is not linked to the Project.
+            [`db.SlurmAccountNotFoundError`]: If the Platform has no such account.
+            `ValueError`: If `partition` or `gpu_type` is not a valid name.
+        """
+        pid = as_uuid(project_id, "project_id")
+        partition = check_call_partition(partition)
+        gpu_type = _check_gpu_type(gpu_type)
+        with transaction(self.database, None, "allow a GPU type") as cursor:
+            found = PlatformStore._find(cursor, platform, lock=True)
+            account = self._find(cursor, found, name)
+            link = cursor.execute(
+                "SELECT 1 FROM project_platform_accounts WHERE project_id = %s "
+                "AND platform_id = %s AND slurm_account_id = %s FOR KEY SHARE",
+                (pid, found.id, account.id),
+            ).fetchone()
+            if link is None:
+                raise AccountLinkNotFoundError(
+                    f"{account.account_name!r} is not linked to the Project on {found.slug!r}; "
+                    "link it first"
+                )
+            with audit_context(cursor, operator=operator, reason=reason):
+                row = cursor.execute(
+                    "INSERT INTO project_platform_account_gpu_types (project_id, platform_id, "
+                    "slurm_account_id, partition, gpu_type) VALUES (%s, %s, %s, %s, %s) "
+                    "ON CONFLICT DO NOTHING RETURNING gpu_type",
+                    (pid, found.id, account.id, partition, gpu_type),
+                ).fetchone()
+        logger.info(
+            "GPU type allowed project_id=%s platform_id=%s account_id=%s partition=%s "
+            "gpu_type=%s changed=%s",
+            pid,
+            found.id,
+            account.id,
+            partition,
+            gpu_type,
+            row is not None,
+        )
+        return row is not None
+
+    def forbid_gpu_type(
+        self,
+        project_id: UUID | str,
+        platform: UUID | str,
+        name: str,
+        partition: str,
+        gpu_type: str,
+        *,
+        operator: str,
+        reason: str,
+    ) -> bool:
+        """
+        Stops calls charging the account from requiring `gpu_type` on `partition`.
+        Attempts that are already recorded keep it, and Slurm decides what happens to
+        their jobs.
+
+        Returns:
+            `bool`: `False` when the account was not entitled to it.
+        """
+        pid = as_uuid(project_id, "project_id")
+        partition = check_call_partition(partition)
+        gpu_type = _check_gpu_type(gpu_type)
+        with transaction(self.database, None, "forbid a GPU type") as cursor:
+            found = PlatformStore._find(cursor, platform, lock=True)
+            account = self._find(cursor, found, name)
+            with audit_context(cursor, operator=operator, reason=reason):
+                row = cursor.execute(
+                    "DELETE FROM project_platform_account_gpu_types WHERE project_id = %s "
+                    "AND platform_id = %s AND slurm_account_id = %s AND partition = %s "
+                    "AND gpu_type = %s RETURNING gpu_type",
+                    (pid, found.id, account.id, partition, gpu_type),
+                ).fetchone()
+        return row is not None
+
+    def allow_slurm_grant(
+        self,
+        project_id: UUID | str,
+        platform: UUID | str,
+        name: str,
+        option: str,
+        value: str,
+        *,
+        operator: str,
+        reason: str,
+    ) -> bool:
+        """
+        Lets calls of a Project that charge one of its linked accounts on a Platform
+        use a Slurm grant: a QoS (`qos`, its name), exclusive nodes (`exclusive`), or
+        a restricted profile (`profile`, its ID). The Platform's Slurm profile must
+        also permit the option; a grant alone permits nothing.
+
+        Returns:
+            `bool`: `False` when the account already had it.
+
+        Raises:
+            [`db.AccountLinkNotFoundError`]: If the account is not linked to the Project.
+            [`db.SlurmAccountNotFoundError`]: If the Platform has no such account.
+            `ValueError`: If `option` or `value` is invalid.
+        """
+        pid = as_uuid(project_id, "project_id")
+        option, value = _check_slurm_grant(option, value)
+        with transaction(self.database, None, "allow a Slurm grant") as cursor:
+            found = PlatformStore._find(cursor, platform, lock=True)
+            account = self._find(cursor, found, name)
+            link = cursor.execute(
+                "SELECT 1 FROM project_platform_accounts WHERE project_id = %s "
+                "AND platform_id = %s AND slurm_account_id = %s FOR KEY SHARE",
+                (pid, found.id, account.id),
+            ).fetchone()
+            if link is None:
+                raise AccountLinkNotFoundError(
+                    f"{account.account_name!r} is not linked to the Project on {found.slug!r}; "
+                    "link it first"
+                )
+            with audit_context(cursor, operator=operator, reason=reason):
+                row = cursor.execute(
+                    "INSERT INTO project_platform_account_slurm_grants (project_id, platform_id, "
+                    "slurm_account_id, option, value) VALUES (%s, %s, %s, %s, %s) "
+                    "ON CONFLICT DO NOTHING RETURNING value",
+                    (pid, found.id, account.id, option, value),
+                ).fetchone()
+        logger.info(
+            "Slurm grant allowed project_id=%s platform_id=%s account_id=%s option=%s value=%s "
+            "changed=%s",
+            pid,
+            found.id,
+            account.id,
+            option,
+            value,
+            row is not None,
+        )
+        return row is not None
+
+    def forbid_slurm_grant(
+        self,
+        project_id: UUID | str,
+        platform: UUID | str,
+        name: str,
+        option: str,
+        value: str,
+        *,
+        operator: str,
+        reason: str,
+    ) -> bool:
+        """
+        Removes a Slurm grant. Attempts already recorded keep what they resolved, and
+        Slurm decides what happens to their jobs.
+
+        Returns:
+            `bool`: `False` when the account did not have it.
+        """
+        pid = as_uuid(project_id, "project_id")
+        option, value = _check_slurm_grant(option, value)
+        with transaction(self.database, None, "forbid a Slurm grant") as cursor:
+            found = PlatformStore._find(cursor, platform, lock=True)
+            account = self._find(cursor, found, name)
+            with audit_context(cursor, operator=operator, reason=reason):
+                row = cursor.execute(
+                    "DELETE FROM project_platform_account_slurm_grants WHERE project_id = %s "
+                    "AND platform_id = %s AND slurm_account_id = %s AND option = %s "
+                    "AND value = %s RETURNING value",
+                    (pid, found.id, account.id, option, value),
+                ).fetchone()
+        return row is not None
+
+    def set_slurm_defaults(
+        self,
+        project_id: UUID | str,
+        platform: UUID | str,
+        options: Mapping[str, Any],
+        *,
+        operator: str,
+        reason: str,
+    ) -> None:
+        """
+        Sets the Project's default Slurm options on a Platform, such as
+        `{"srun": {"cpu_bind": "cores"}}`. They are validated with the closed
+        vocabulary now, and again on every call against the Platform's profile and
+        the account's grants then in force.
+
+        Raises:
+            `ValueError`: If the options are
+                invalid, select a profile or set an account, or the Project is not
+                granted the Platform.
+        """
+        pid = as_uuid(project_id, "project_id")
+        try:
+            parsed = SlurmOptions.parse(options)
+        except SlurmOptionError as exc:
+            raise ValueError(str(exc)) from None
+        if parsed.profile is not None:
+            raise ValueError("A Project default cannot select a Slurm profile")
+        for section, option, _ in parsed.items():
+            if SPECS[section][option].request_only:
+                raise ValueError(
+                    f"A Project default cannot set {SBATCH}.{option}: the Project's default "
+                    "account comes from its Slurm account mapping (nest-db account link "
+                    "--default)"
+                )
+        with transaction(self.database, None, "set Project Slurm defaults") as cursor:
+            found = PlatformStore._find(cursor, platform, lock=True)
+            granted = cursor.execute(
+                "SELECT 1 FROM hpc_platform_project_grants WHERE platform_id = %s "
+                "AND project_id = %s FOR KEY SHARE",
+                (found.id, pid),
+            ).fetchone()
+            if granted is None:
+                raise ValueError(f"The Project is not granted Platform {found.slug!r}")
+            with audit_context(cursor, operator=operator, reason=reason):
+                cursor.execute(
+                    "INSERT INTO project_platform_slurm_defaults (project_id, platform_id, "
+                    "options) VALUES (%s, %s, %s) ON CONFLICT (project_id, platform_id) DO "
+                    "UPDATE SET options = EXCLUDED.options, updated_at = now()",
+                    (pid, found.id, Jsonb(parsed.to_dict())),
+                )
+        logger.info("Project Slurm defaults set project_id=%s platform_id=%s", pid, found.id)
+
+    def clear_slurm_defaults(
+        self, project_id: UUID | str, platform: UUID | str, *, operator: str, reason: str
+    ) -> bool:
+        """Clears the Project's default Slurm options. `False` when it had none."""
+        pid = as_uuid(project_id, "project_id")
+        with transaction(self.database, None, "clear Project Slurm defaults") as cursor:
+            found = PlatformStore._find(cursor, platform, lock=True)
+            with audit_context(cursor, operator=operator, reason=reason):
+                row = cursor.execute(
+                    "DELETE FROM project_platform_slurm_defaults WHERE project_id = %s "
+                    "AND platform_id = %s RETURNING project_id",
+                    (pid, found.id),
+                ).fetchone()
+        return row is not None
+
     def clear_project_default(
         self, project_id: UUID | str, platform: UUID | str, *, operator: str, reason: str
     ) -> bool:
@@ -767,6 +1071,47 @@ class SlurmAccountStore:
             raise PlatformNotGrantedError(
                 f"The Project is not granted Platform {platform.slug!r}; grant it first"
             )
+
+
+def _check_gpu_type(value: str) -> str:
+    gpu_type = parse_gpu_type(value)
+    if gpu_type is None:
+        raise ValueError("A GPU type is required")
+    return gpu_type
+
+
+def _has_gpu_types(cursor: psycopg.Cursor[dict[str, Any]]) -> bool:
+    """Whether the database has migration 0033's GPU type entitlements."""
+    row = cursor.execute(
+        "SELECT to_regclass('project_platform_account_gpu_types') IS NOT NULL AS present"
+    ).fetchone()
+    return bool(row and row["present"])
+
+
+def _has_slurm_policy(cursor: psycopg.Cursor[dict[str, Any]]) -> bool:
+    """Whether the database has migration 0035's Slurm grants and Project defaults."""
+    row = cursor.execute(
+        "SELECT to_regclass('project_platform_account_slurm_grants') IS NOT NULL AS present"
+    ).fetchone()
+    return bool(row and row["present"])
+
+
+SLURM_GRANT_OPTIONS = ("qos", "exclusive", "profile")
+"""The options a Slurm grant (migration 0035) may name."""
+
+_SLURM_GRANT_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+
+
+def _check_slurm_grant(option: str, value: str) -> tuple[str, str]:
+    if option not in SLURM_GRANT_OPTIONS:
+        raise ValueError(f"A Slurm grant is one of {', '.join(SLURM_GRANT_OPTIONS)}")
+    if option == "exclusive":
+        if value not in ("true", ""):
+            raise ValueError("An exclusive grant takes no value")
+        return option, "true"
+    if not isinstance(value, str) or not _SLURM_GRANT_VALUE.fullmatch(value):
+        raise ValueError(f"Invalid {option} name {value!r}")
+    return option, value
 
 
 def _has_partitions(cursor: psycopg.Cursor[dict[str, Any]]) -> bool:

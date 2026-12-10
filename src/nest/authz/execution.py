@@ -18,6 +18,7 @@ cancelled only by someone the Project policy and the Provider allow:
 | `CancelExecution` | `run.cancel` (own Runs only) | the execution's recorded Project |
 | `ListExecutions` | `run.read` | `x-nest-project-id` metadata |
 | `ListPartitions` | `run.read` | `x-nest-project-id` metadata |
+| `ListGpuTypes` | `run.read` | `x-nest-project-id` metadata |
 | `GetCapabilities` | A session only: it lists the Controller's request features and served Platform | None |
 
 Every operation that reaches the HPC Platform (a Slurm submission on the
@@ -45,7 +46,7 @@ authorized by its grants instead of a role (D10):
 | `GetCapabilities` | None: the session alone | None |
 
 Every other RPC (`SubmitJob`, `GetJobStatus`, `CancelJob`, `ExecuteDistributed`,
-`SubmitDistributed`, `ListPartitions`, and `Execute` off the Execution Registry) refuses a service session with `PERMISSION_DENIED` and
+`SubmitDistributed`, `ListPartitions`, `ListGpuTypes`, and `Execute` off the Execution Registry) refuses a service session with `PERMISSION_DENIED` and
 `nest-error-kind: noninteractive_auth_unavailable`, recorded in the audit log,
 whatever it was granted.
 
@@ -64,6 +65,7 @@ from uuid import UUID
 from .._logging import get_logger
 from ..audit import AuditLog
 from ..config import ALL_PROJECTS
+from ..db._transaction import transaction
 from ..db.accounts import SlurmAccountStore
 from ..db.approvals import ProviderApprovalStore
 from ..db.connection import Database
@@ -75,7 +77,7 @@ from .accounts import AccountResolutionError, HPCIdentity, resolve_account
 from .hpc_access import AuthorityRefusedError
 from .platforms import PlatformCatalog
 from .policy import Action, Decision, Principal, Target, decide
-from .service import AccessDeniedError, Authorizer, ProviderAuthority
+from .service import AccessDeniedError, Authorizer, ProviderAuthority, is_platform_admin
 from .workload import ServiceAccess, ServiceCaller, ServiceDeniedError, is_service_token
 
 logger = get_logger("nest.authz.execution")
@@ -139,6 +141,7 @@ SERVICE_RPC_ACTIONS = {
     "GetCapabilities": "run.read",
     "ListExecutions": "run.read",
     "ListPartitions": "run.read",
+    "ListGpuTypes": "run.read",
 }
 """The audit event recorded when a service principal calls each RPC."""
 
@@ -349,6 +352,7 @@ class ExecutionAccess:
         service_execution: bool = False,
     ):
         self.service_execution = workload and service_execution
+        self.database = database
         self.audit = audit or AuditLog(database)
         self.authorizer = Authorizer(database, providers, self.audit)
         self.platforms = PlatformCatalog(database, self.audit)
@@ -359,6 +363,36 @@ class ExecutionAccess:
         self.services = ServiceAccess(database, self.audit) if workload else None
         self.provider_id = provider_id
         self._log_only = AuditLog(None)
+
+    def require_platform_admin(
+        self, principal: Principal, project_id: UUID, *, execution_id: str, read: str
+    ) -> None:
+        """
+        Refuses a read reserved for Platform administrators, such as an execution's
+        whole worker job log (#287), unless `principal` is an active
+        `platform_admin` now, read from the database. Being one grants nothing
+        else: the caller must also be allowed the execution's output
+        ([`authz.ExecutionAccess.authorize_execution`] with `output`), checked
+        separately. A refusal is `platform_admin_required`, recorded in the security
+        audit log.
+
+        Raises:
+            [`authz.AccessDeniedError`]: `platform_admin_required`.
+            [`errors.DatabaseUnavailableError`]: If the role cannot be read.
+        """
+        with transaction(self.database, None, "read the platform_admin role") as cursor:
+            allowed = is_platform_admin(cursor, principal.user_id)
+        if allowed:
+            return
+        decision = Decision(False, "platform_admin_required")
+        self.authorizer.denied(
+            principal,
+            str(Action.ARTIFACT_READ_SENSITIVE),
+            project_id,
+            decision.reason,
+            {"provider": self.provider_id, "execution_id": execution_id, "read": read},
+        )
+        raise AccessDeniedError(Action.ARTIFACT_READ_SENSITIVE, decision)
 
     def require_legacy_authority(
         self, principal: Principal, project_id: UUID, *, execution_id: str
@@ -955,7 +989,8 @@ class ExecutionAccess:
         Platform (`ListExecutions`): the same role, scope and Platform eligibility
         as reading any one of them with [`authz.ExecutionAccess.authorize_execution`],
         so the list holds exactly the executions the caller could read one by one.
-        `ListPartitions` uses the same check with `read` `partitions`. Refusals are
+        `ListPartitions` uses the same check with `read` `partitions`, and
+        `ListGpuTypes` with `gpu_types`. Refusals are
         recorded, with `read`; an allowed listing is not, as a single read is not.
 
         Raises:

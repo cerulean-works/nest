@@ -208,7 +208,7 @@ only the function's value. Use the ID with the
 ```bash
 nest execution status 4795d3a88c544e069e0be05db9626b03         # state, Slurm job, exit code
 nest execution status 4795d3a88c544e069e0be05db9626b03 --wait  # until it is final
-nest execution logs 4795d3a88c544e069e0be05db9626b03 --follow  # the worker job's log
+nest execution logs 4795d3a88c544e069e0be05db9626b03 --follow  # what the function printed
 ```
 
 ```python

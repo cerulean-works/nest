@@ -224,7 +224,10 @@ Check a Platform's copy from where the Controller runs, for example
 `docker compose exec controller python -m nest.worker_bundle status`. It prints the
 bundle ID, its directory and its state: `staged` (verified), `absent` (staged at
 the next startup or submission; `status --stage` stages it now), `mismatch`
-(refused, with what to do), or `legacy` (no bundle set). The Controller logs
+(refused, with what to do), or `legacy` (no bundle set). Started as root, as
+`docker compose exec` does, the command runs itself as the Controller's `nest`
+user, so it uses the same SSH configuration (for example the `hpc` alias from
+`NEST_SSH_CONFIG`) and Platform settings as the Controller. The Controller logs
 `Worker bundle ready` with the ID once staged.
 
 A bundle is built with `scripts/build-worker-bundle.sh OUTPUT_DIR`, which the

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import cloudpickle
 
-from . import outcome, python_version, source
+from . import outcome, python_version, source, user_output
 from ._logging import configure_logging, get_logger, operation, request_context
 from .errors import PythonVersionMismatchError
 from .gpu import GpuUnavailableError, check_gpu_access
@@ -25,7 +25,9 @@ def main() -> int:
     call in this process. Writes the return value or a remote error record to the
     output file with cloudpickle, then the plain-JSON outcome sidecar
     (`outcome.json`, see [`outcome`]) saying whether the call returned or raised,
-    so the Controller can tell without unpickling the result.
+    so the Controller can tell without unpickling the result. The function's own
+    stdout and stderr go to [`user_output.USER_OUTPUT_FILE`] beside the result, not
+    to the job's log (see [`user_output`]).
 
     When the Controller staged the client's Python version beside the input
     ([`python_version.VERSION_FILE`]), first compares it with the interpreter that
@@ -128,6 +130,10 @@ def main() -> int:
             Path(__file__).with_name("outcome.py"),
             bootstrap_dir / "nest_outcome.py",
         )
+        shutil.copyfile(
+            Path(__file__).with_name("user_output.py"),
+            bootstrap_dir / "nest_user_output.py",
+        )
         runner_path = Path(__file__).with_name("user_runner.py")
         logger.info(
             "User interpreter starting python=%s job_dir=%s", user_python, input_path.parent
@@ -175,8 +181,9 @@ def main() -> int:
         with input_path.open("rb") as f:
             func, args, kwargs = cloudpickle.load(f)
 
-        # Execute function
-        result = func(*args, **kwargs)
+        # Execute function; its stdout and stderr go to its own file (#287).
+        with user_output.captured(output_path.parent):
+            result = func(*args, **kwargs)
         if os.environ.get("NEST_DISCARD_RESULT") == "1":
             result = None
 

@@ -90,6 +90,7 @@ environment. Prefer the file form where a secret-file mount is available; see
 | `NEST_SERVICE_TOKEN` | Unset | A CI service session token (`nest_svc_...`) from the [workload exchange](workload-identity). Calls authenticate as that service principal instead of a User, with no browser. Needs `NEST_AUTH_URL` (or `NEST_PROFILE=hosted`), and is sent only to the Controller that origin pairs with; the hosted default alone never sends it. Never written to disk or logged. Can't be combined with `NEST_SERVICE_PRINCIPAL_ID`. |
 | `NEST_SERVICE_PRINCIPAL_ID` | Unset | With `NEST_WORKLOAD_AUDIENCE`, the SDK requests the GitHub Actions job's OIDC token (the job needs `permissions: id-token: write`) and exchanges it at `NEST_AUTH_URL` for a service session, held in memory only. A UUID; not a secret. |
 | `NEST_WORKLOAD_AUDIENCE` | Unset | The audience of that OIDC token: the Controller's `NEST_WORKLOAD_OIDC_AUDIENCE`. |
+| `NEST_PROGRESS` | `auto` | How a blocking `.remote()` call reports its progress (submitted, environment build, queued on Slurm, running, finished or failed) while it waits. Always on stderr, never stdout. `auto`: one updating line with a spinner and the elapsed time when stderr is a terminal (and `TERM` is not `dumb`), else plain lines. `plain`: always plain lines without control codes. `off`: quiet, nothing is printed and no status polls are sent. The phases come from `GetExecution`, polled with the call's own session and Project once the Controller admits the call: every 5 to 30 seconds, at most once every 5 seconds per process, and no more once the call is running. Polls count against the Controller's `NEST_GRPC_RATE_LIMIT_PER_USER` and `NEST_GRPC_RATE_LIMIT_PER_PEER`, and any refusal ends them. Each poll of a queued call asks Slurm for the job's state through the Controller. A Controller that sends no execution ID, or refuses `GetExecution`, gets no polls, and the call is unaffected. The environment build shows only on a Controller whose `GetExecution` reports `stage`. `Environment ready (cached)` and `Environment built in …` (the recorded time of the build job) come from the Controller's build record (`environment_build`); without it the lines are `Environment ready` and `Environment built (about …)`, timed by the polls. |
 
 Set these in the process running your Nest application. They do not configure
 where the Controller listens. Invalid client settings raise `nest.config.ConfigError`
@@ -212,6 +213,9 @@ on a trusted private network such as an authorized Tailnet.
 | `NEST_RESULT_TIMEOUT` | `600` | Seconds the Controller polls a worker job for a blocking `.remote()` call. When it expires, the call raises `QueueTimeoutError` or `ExecutionTimeoutError`; the job keeps running to its own time limit. Detached `.submit()` calls do not wait on it. |
 | `NEST_ENVIRONMENT_TIMEOUT` | `1800` | Seconds the Controller polls an environment build job. When it expires, the same timeout classes are raised. |
 | `NEST_POLL_INTERVAL` | `5` | Seconds between Slurm status queries. |
+| `NEST_ACCOUNTING_INTERVAL` | `60` | Seconds between Slurm accounting (`sacct`) batch queries of the served Platform, shared by all of its Controller replicas. Each finished run's accounting is stored and shown in the Console (see [Executions in the browser](console-executions#for-operators-slurm-accounting)). Needs the Execution Registry. |
+| `NEST_ACCOUNTING_BATCH` | `100` | Most jobs one accounting query names, 1 to 500. |
+| `NEST_ACCOUNTING_DEADLINE` | `86400` | Seconds after a job ends that a missing or not yet final accounting record is retried before it is stored as `unavailable`. Nothing is assumed in its place. |
 | `NEST_PENDING_BLOCKED_TIMEOUT` | `120` | Seconds a job may stay pending for a reason it cannot outwait, such as `PartitionConfig`, `InvalidQOS`, a per-job limit, or a hold, before the call raises `JobBlockedError`. `0` stops at the first such observation. Set it above `NEST_RESULT_TIMEOUT` to wait for the full deadline instead. |
 | `NEST_PENDING_LIMIT_TIMEOUT` | Unset | Seconds a job may stay pending on a QoS or association usage limit, such as `MaxGRESPerAccount`, before the call raises `JobBlockedError`. `0` stops at the first such observation. Unset waits until `NEST_RESULT_TIMEOUT`, since such limits clear as the account's other jobs finish. |
 | `NEST_CANCEL_BLOCKED_JOBS` | `false` | Whether to `scancel` a job when the call raises `JobBlockedError`. The job is never resubmitted. |
@@ -277,6 +281,8 @@ These are kept apart on purpose:
 | `NEST_PLATFORM_<ID>_SSH_USER` | Unset | Remote user. Required in Mode B. |
 | `NEST_PLATFORM_<ID>_PARTITION` | `h200_256gpu` | Default Slurm partition. |
 | `NEST_PLATFORM_<ID>_PARTITIONS` | Unset | Other partitions calls may select with `partition=`; see [Selectable partitions](#selectable-partitions). |
+| `NEST_PLATFORM_<ID>_GPU_TYPES`, `NEST_PLATFORM_<ID>_GPU_TYPES_FILE` | Unset | The Platform's GPU type inventory, inline JSON or a JSON file; see [GPU type inventory](#gpu-type-inventory). |
+| `NEST_PLATFORM_<ID>_SLURM_PROFILES`, `NEST_PLATFORM_<ID>_SLURM_PROFILES_FILE` | Unset | The Platform's versioned Slurm profiles, inline JSON or a JSON file, read once at startup; set only one. Unset leaves only the `native` profile, which sets nothing and permits no `sbatch` option. See [Structured Slurm options](slurm-options#platform-slurm-profiles). |
 | `NEST_PLATFORM_<ID>_PARTITION_<KEY>_*` | Unset | A listed partition's own job shape and maximum time; see [Selectable partitions](#selectable-partitions). |
 | `NEST_PLATFORM_<ID>_TIME` | `00:05:00` | Default `sbatch --time`. |
 | `NEST_PLATFORM_<ID>_CPUS_PER_NODE`, `_MEMORY_PER_GPU`, `_DISTRIBUTED_CPUS`, `_MAX_GPUS`, `_MAX_NODES` | Unset | The Platform's job shape; see [Job shape](#job-shape). |
@@ -389,6 +395,30 @@ and the interconnect preflight are always the Platform's.
 Only list partitions whose nodes share the Platform's CPU architecture, shared
 work directory and runtime image: every partition uses the Platform's worker
 runtime and environment cache.
+
+#### GPU type inventory
+
+A call may require a GPU type (`@nest.remote(gpu_type="h200")`) only on a Platform
+whose operator configured this inventory, and only when the Project's Slurm account
+is granted that type on the call's partition (`nest-db account allow-gpu-type`).
+See [Explicit GPU types](gpu-types#configure-the-inventory) for the format. Its
+optional `gpu_type_limits` caps live GPUs of a type per Project and in total, and
+needs `NEST_EXECUTION_REGISTRY=required` (the Controller refuses to start without
+it); see [Per-type limits](gpu-types#per-type-limits).
+
+| Variable | Default | Behavior |
+| --- | --- | --- |
+| `NEST_SLURM_GPU_TYPES` | Unset | The inventory as inline JSON. |
+| `NEST_SLURM_GPU_TYPES_FILE` | Unset | Path to a JSON file holding the inventory, read once at startup; restart after a change. Set only one of the two. Unset, every explicit `gpu_type` is refused (`gpu_type_unsupported`) and the Controller doesn't list `gpu_type/v1`. |
+
+Startup refuses invalid JSON, unknown keys, a partition that is neither
+`PARTITION`, `ENV_BUILD_PARTITION` nor in `PARTITIONS`, and partitions of more than
+one CPU architecture. Describing `ENV_BUILD_PARTITION` doesn't make it selectable.
+The inventory holds no secrets, but it does describe the site's GPU nodes: keep the
+file readable by the Controller only, as with other deployment configuration. An
+inventory older than its `max_age_days` refuses explicit types
+(`gpu_type_stale`) until it is re-verified; calls without a type are never
+affected.
 
 #### Environment build
 
@@ -574,6 +604,7 @@ TLS, credential rotation, the outbox and retries.
 | `NEST_EMAIL_RETRY_DELAY` | `60` | Seconds before the first retry after a transient failure; doubles per attempt. |
 | `NEST_EMAIL_RETRY_MAX_DELAY` | `3600` | Longest wait between attempts. At least `NEST_EMAIL_RETRY_DELAY`. |
 | `NEST_EMAIL_POLL_INTERVAL` | `15` | Seconds between outbox scans. Newly queued messages are sent without waiting. |
+| `NEST_EMAIL_TIMEZONE` | `UTC` | IANA time zone name, such as `Asia/Taipei`, that times in messages (the test email's request time, an invitation's expiry) are printed in. Other zones print the local time with the zone and its offset, then UTC: `2026-12-10 11:35:31 (Asia/Taipei, UTC+08:00) · 03:35:31 UTC`. With `UTC` the output is UTC alone. An unknown name is a configuration error. The Console is unaffected: it shows times in the browser's zone. |
 
 ### Google sign-in
 

@@ -66,6 +66,8 @@ export const REASONS: Record<string, string> = {
 	self_deletion: 'You can’t delete yourself. Another platform administrator can.',
 	project_owner:
 		'They still own a Project. Only its current Owner can transfer it to another member, so a disabled Owner has to be re-enabled to do that first.',
+	last_project_admin:
+		'They are the only active Owner or Admin of a Project. Make another member an Admin there, or re-enable its Owner, first.',
 	last_org_admin:
 		'They are the only active admin of an Organization. Add another org admin there first.'
 };
@@ -105,6 +107,15 @@ export function day(iso: string | null | undefined): string {
 	return Number.isNaN(d.getTime())
 		? '—'
 		: d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+/** A moment's time of day, as "14:05": shown under its `day` where a column is narrow. */
+export function clock(iso: string | null | undefined): string {
+	if (!iso) return '';
+	const d = new Date(iso);
+	return Number.isNaN(d.getTime())
+		? ''
+		: d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
 }
 
 /** A moment, as "2 Dec 2026, 14:05". */

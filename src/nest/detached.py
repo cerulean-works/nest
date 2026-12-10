@@ -26,8 +26,9 @@ state a client sees, from the per-attempt evidence only:
 A state is never inferred from missing evidence: a scheduler that cannot be asked
 leaves the recorded state, reported with `evidence` `unavailable`.
 
-`ListExecutions` adds, for a `PREPARING` execution, the stage its attempt's
-durable records show ([`detached.preparation_stage`]); nothing else is guessed:
+`ListExecutions` and `GetExecution` add, for a `PREPARING` execution, the stage
+its attempt's durable records show ([`detached.preparation_stage`]); nothing else
+is guessed:
 
 | `submitting` attempt | Stage |
 | --- | --- |
@@ -51,7 +52,15 @@ from typing import TYPE_CHECKING, Any
 from ._logging import get_logger
 from .admission import REMOTE_APPLICATION_ERROR
 from .backends.slurm import FINAL_JOB_STATES, parse_exit_code
-from .db.executions import FINAL_ATTEMPT_STATUSES, Attempt, Execution, ListedExecution
+from .db.accounting import AccountingQueue, AttemptAccounting
+from .db.executions import (
+    FINAL_ATTEMPT_STATUSES,
+    Attempt,
+    EnvironmentBuild,
+    Execution,
+    ListedExecution,
+    SlurmObservation,
+)
 from .errors import InfrastructureError
 from .outcome import RAISED, RETURNED, WORKER_PROTOCOL
 from .proto import execution_pb2
@@ -218,6 +227,9 @@ def execution_status(
     attempt: Attempt | None,
     evidence: str,
     exit_code: tuple[int, int] | None = None,
+    accounting: AttemptAccounting | None = None,
+    build: EnvironmentBuild | None = None,
+    observation: SlurmObservation | None = None,
 ) -> execution_pb2.ExecutionStatus:
     """
     The client's view of an execution and its latest attempt. See the module table.
@@ -229,6 +241,14 @@ def execution_status(
         exit_code (`tuple[int, int]`, *optional*): The job's `(exit status,
             signal)` as Slurm accounting reported it for the final attempt (see
             [`backends.slurm.parse_exit_code`]); `None` leaves it unknown.
+        accounting ([`db.accounting.AttemptAccounting`], *optional*): The latest
+            attempt's stored Slurm accounting; its account and HPC user are never
+            part of the reply.
+        build ([`db.executions.EnvironmentBuild`], *optional*): The latest
+            attempt's environment build, when one is recorded.
+        observation ([`db.SlurmObservation`], *optional*): What Slurm last
+            reported about the latest attempt's allocation; its account name is never
+            part of the reply, only whether it matches.
     """
     if evidence not in EVIDENCE:
         raise ValueError(f"Unknown evidence {evidence!r}")
@@ -278,7 +298,101 @@ def execution_status(
             else None
         ),
         runtime_digest=attempt.runtime_digest or "",
+        accounting=accounting_message(accounting) if accounting is not None else None,
+        stage=preparation_stage(execution.kind, attempt),
+        environment_build=environment_build_message(build) if build is not None else None,
+        observed_gpu_type=(accounting.observed_gpu_type or "") if accounting is not None else "",
+        observed_slurm=(
+            observed_slurm_message(attempt, observation)
+            if observation is not None and observation.attempt_id == attempt.id
+            else None
+        ),
     )
+
+
+def observed_slurm_message(
+    attempt: Attempt, observation: SlurmObservation
+) -> execution_pb2.ObservedSlurm:
+    """
+    What Slurm reported about an attempt's allocation, compared with what was
+    submitted: the recorded partition, QoS (`sbatch.qos`, else none asked for) and
+    account. A value Slurm did not report is never a mismatch. The account is
+    compared, never named.
+    """
+    mismatches = []
+    partition = attempt.options.get("partition")
+    if (
+        observation.partition is not None
+        and partition is not None
+        and observation.partition not in str(partition.value).split(",")
+    ):
+        mismatches.append("partition")
+    qos = attempt.options.get("sbatch.qos")
+    if observation.qos is not None and qos is not None and observation.qos != qos.value:
+        mismatches.append("qos")
+    account_matches = None
+    if observation.account is not None and attempt.slurm_account is not None:
+        account_matches = observation.account.lower() == attempt.slurm_account.lower()
+        if not account_matches:
+            mismatches.append("account")
+    return execution_pb2.ObservedSlurm(
+        source=observation.source,
+        observed_at=_timestamp(observation.observed_at),
+        partition=observation.partition or "",
+        qos=observation.qos or "",
+        node_list=observation.node_list or "",
+        account_matches=account_matches,
+        mismatches=mismatches,
+    )
+
+
+def environment_build_message(build: EnvironmentBuild) -> execution_pb2.EnvironmentBuild:
+    """An attempt's recorded environment build, as `ExecutionStatus.environment_build`."""
+    return execution_pb2.EnvironmentBuild(
+        source=build.source,
+        state=build.state,
+        slurm_job_id=build.slurm_job_id or 0,
+        environment_id=build.environment_id,
+        queued_at=_timestamp(build.queued_at),
+        started_at=_timestamp(build.started_at),
+        finished_at=_timestamp(build.finished_at),
+        failure_reason=build.failure_reason or "",
+    )
+
+
+def accounting_message(accounting: AttemptAccounting) -> execution_pb2.AttemptAccounting:
+    """
+    The `GetExecution` view of stored accounting: what Slurm reported about the
+    job's time and resources. The raw record, which names the Slurm account and
+    the HPC user, is never included.
+    """
+    return execution_pb2.AttemptAccounting(
+        status=accounting.status,
+        slurm_state=accounting.slurm_state or "",
+        exit_code=accounting.exit_code or "",
+        submit_time=_timestamp(accounting.submit_time),
+        start_time=_timestamp(accounting.start_time),
+        end_time=_timestamp(accounting.end_time),
+        queue_wait_seconds=accounting.queue_wait_seconds,
+        elapsed_seconds=accounting.elapsed_seconds,
+        alloc_tres=accounting.alloc_tres or "",
+        alloc_cpus=accounting.alloc_cpus,
+        alloc_memory_mb=accounting.alloc_memory_mb,
+        alloc_gpus=accounting.alloc_gpus,
+        gpu_type=accounting.gpu_type or "",
+        node_list=accounting.node_list or "",
+        total_cpu_seconds=accounting.total_cpu_seconds,
+        max_rss_bytes=accounting.max_rss_bytes,
+    )
+
+
+def stored_accounting(
+    admission: RegistryAdmission, attempt: Attempt | None
+) -> AttemptAccounting | None:
+    """An attempt's stored Slurm accounting, or `None` when it was never queued."""
+    if attempt is None or attempt.slurm_job_id is None:
+        return None
+    return AccountingQueue(admission.registry.database).get(attempt.id)
 
 
 def latest_attempt(admission: RegistryAdmission, record: Mapping[str, Any]):
@@ -325,7 +439,7 @@ def observed_status(
             evidence = refusal
         else:
             try:
-                state = admission.backend.status(attempt.slurm_job_id)
+                info = admission.backend.job_info(attempt.slurm_job_id)
             except InfrastructureError as exc:
                 logger.warning(
                     "Execution status not refreshed execution_id=%s job_id=%s kind=%s",
@@ -335,6 +449,9 @@ def observed_status(
                 )
                 evidence = "unavailable"
             else:
+                state = info.state
+                # The same squeue answer: where Slurm put the job, as it says.
+                admission.observe_allocation(attempt.id, info)
                 base = state.split()[0] if state else ""
                 # A job Slurm no longer reports is not evidence of anything.
                 evidence = "unavailable" if base in ("", "UNKNOWN") else "current"
@@ -351,27 +468,52 @@ def observed_status(
     elif attempt is not None and attempt.status == "unknown":
         evidence = admission.operable(attempt) or "recorded"
     assert execution is not None
+    accounting = stored_accounting(admission, attempt)
     return execution_status(
-        execution, attempt, evidence, final_exit_code(admission, attempt) if exit_code else None
+        execution,
+        attempt,
+        evidence,
+        final_exit_code(admission, attempt, accounting) if exit_code else None,
+        accounting,
+        admission.registry.environment_build(attempt.id) if attempt is not None else None,
+        admission.registry.slurm_observation(attempt.id) if attempt is not None else None,
     )
 
 
 def final_exit_code(
-    admission: RegistryAdmission, attempt: Attempt | None
+    admission: RegistryAdmission,
+    attempt: Attempt | None,
+    accounting: AttemptAccounting | None = None,
 ) -> tuple[int, int] | None:
     """
-    A final attempt's `(exit status, signal)` from Slurm accounting, read now
-    through the Controller's own channel; `None` when it is not final, has no job,
-    may not be operated here, or accounting does not report a final state with a
-    well-formed `ExitCode`. Never fails the status it is part of.
+    A final attempt's `(exit status, signal)` from Slurm accounting; `None` when it
+    is not final, has no job, may not be operated here, or accounting does not
+    report a final state with a well-formed `ExitCode`. Never fails the status it
+    is part of.
+
+    Only for an attempt the Controller may operate. A queued attempt (#263) is
+    answered from the collector's stored record alone, and is unknown while that
+    is pending or unavailable, so status polls never add `sacct` calls. Only an
+    attempt that ended before the queue existed is asked now, through the
+    Controller's own channel.
     """
     if (
         attempt is None
         or attempt.status not in ("succeeded", "failed", "cancelled")
         or attempt.slurm_job_id is None
-        or admission.operable(attempt) is not None
     ):
         return None
+    # The same boundary as a query: the stored record exists only for attempts the
+    # Controller may operate, and is read only for them.
+    if admission.operable(attempt) is not None:
+        return None
+    if accounting is not None:
+        # Queued: only the collector asks Slurm, in its bounded batches. While the
+        # record is pending, or after it is unavailable, the exit code is unknown;
+        # polling never adds a query of its own.
+        return parse_exit_code(accounting.exit_code) if accounting.status == "recorded" else None
+    # Never queued: an attempt that ended before migration 0031. Asked now, as
+    # before #263, within the caller's per-User RPC budget.
     try:
         record = admission.backend.accounting(attempt.slurm_job_id)
     except InfrastructureError as exc:

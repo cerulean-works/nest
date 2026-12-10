@@ -19,7 +19,7 @@ class Capabilities(_message.Message):
     def __init__(self, features: _Optional[_Iterable[str]] = ..., platform: _Optional[str] = ...) -> None: ...
 
 class ExecuteRequest(_message.Message):
-    __slots__ = ("payload", "gpu", "cpu", "environment", "nodes", "source", "time", "partition", "gpu_type", "memory", "job_name", "python_version", "function")
+    __slots__ = ("payload", "gpu", "cpu", "environment", "nodes", "source", "time", "slurm", "partition", "gpu_type", "memory", "job_name", "python_version", "function")
     PAYLOAD_FIELD_NUMBER: _ClassVar[int]
     GPU_FIELD_NUMBER: _ClassVar[int]
     CPU_FIELD_NUMBER: _ClassVar[int]
@@ -27,6 +27,7 @@ class ExecuteRequest(_message.Message):
     NODES_FIELD_NUMBER: _ClassVar[int]
     SOURCE_FIELD_NUMBER: _ClassVar[int]
     TIME_FIELD_NUMBER: _ClassVar[int]
+    SLURM_FIELD_NUMBER: _ClassVar[int]
     PARTITION_FIELD_NUMBER: _ClassVar[int]
     GPU_TYPE_FIELD_NUMBER: _ClassVar[int]
     MEMORY_FIELD_NUMBER: _ClassVar[int]
@@ -40,13 +41,38 @@ class ExecuteRequest(_message.Message):
     nodes: int
     source: SourceArchive
     time: str
+    slurm: SlurmOptions
     partition: str
     gpu_type: str
     memory: str
     job_name: str
     python_version: str
     function: FunctionName
-    def __init__(self, payload: _Optional[bytes] = ..., gpu: _Optional[int] = ..., cpu: _Optional[int] = ..., environment: _Optional[_Union[EnvironmentFiles, _Mapping]] = ..., nodes: _Optional[int] = ..., source: _Optional[_Union[SourceArchive, _Mapping]] = ..., time: _Optional[str] = ..., partition: _Optional[str] = ..., gpu_type: _Optional[str] = ..., memory: _Optional[str] = ..., job_name: _Optional[str] = ..., python_version: _Optional[str] = ..., function: _Optional[_Union[FunctionName, _Mapping]] = ...) -> None: ...
+    def __init__(self, payload: _Optional[bytes] = ..., gpu: _Optional[int] = ..., cpu: _Optional[int] = ..., environment: _Optional[_Union[EnvironmentFiles, _Mapping]] = ..., nodes: _Optional[int] = ..., source: _Optional[_Union[SourceArchive, _Mapping]] = ..., time: _Optional[str] = ..., slurm: _Optional[_Union[SlurmOptions, _Mapping]] = ..., partition: _Optional[str] = ..., gpu_type: _Optional[str] = ..., memory: _Optional[str] = ..., job_name: _Optional[str] = ..., python_version: _Optional[str] = ..., function: _Optional[_Union[FunctionName, _Mapping]] = ...) -> None: ...
+
+class SlurmOptions(_message.Message):
+    __slots__ = ("sbatch", "srun", "profile")
+    class SbatchEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    class SrunEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    SBATCH_FIELD_NUMBER: _ClassVar[int]
+    SRUN_FIELD_NUMBER: _ClassVar[int]
+    PROFILE_FIELD_NUMBER: _ClassVar[int]
+    sbatch: _containers.ScalarMap[str, str]
+    srun: _containers.ScalarMap[str, str]
+    profile: str
+    def __init__(self, sbatch: _Optional[_Mapping[str, str]] = ..., srun: _Optional[_Mapping[str, str]] = ..., profile: _Optional[str] = ...) -> None: ...
 
 class FunctionName(_message.Message):
     __slots__ = ("module", "qualname")
@@ -159,7 +185,7 @@ class ExecutionRef(_message.Message):
     def __init__(self, execution_id: _Optional[str] = ..., idempotency_key: _Optional[str] = ...) -> None: ...
 
 class ExecutionStatus(_message.Message):
-    __slots__ = ("execution_id", "state", "acknowledgement", "attempt", "slurm_job_id", "slurm_state", "platform", "error_kind", "error_message", "cancel_requested", "evidence", "terminal", "created_at", "updated_at", "exit_code_known", "exit_code", "exit_signal", "outcome", "python_version", "function", "runtime_digest")
+    __slots__ = ("execution_id", "state", "acknowledgement", "attempt", "slurm_job_id", "slurm_state", "platform", "error_kind", "error_message", "cancel_requested", "evidence", "terminal", "created_at", "updated_at", "exit_code_known", "exit_code", "exit_signal", "outcome", "python_version", "function", "runtime_digest", "accounting", "stage", "environment_build", "observed_gpu_type", "observed_slurm")
     EXECUTION_ID_FIELD_NUMBER: _ClassVar[int]
     STATE_FIELD_NUMBER: _ClassVar[int]
     ACKNOWLEDGEMENT_FIELD_NUMBER: _ClassVar[int]
@@ -181,6 +207,11 @@ class ExecutionStatus(_message.Message):
     PYTHON_VERSION_FIELD_NUMBER: _ClassVar[int]
     FUNCTION_FIELD_NUMBER: _ClassVar[int]
     RUNTIME_DIGEST_FIELD_NUMBER: _ClassVar[int]
+    ACCOUNTING_FIELD_NUMBER: _ClassVar[int]
+    STAGE_FIELD_NUMBER: _ClassVar[int]
+    ENVIRONMENT_BUILD_FIELD_NUMBER: _ClassVar[int]
+    OBSERVED_GPU_TYPE_FIELD_NUMBER: _ClassVar[int]
+    OBSERVED_SLURM_FIELD_NUMBER: _ClassVar[int]
     execution_id: str
     state: str
     acknowledgement: str
@@ -202,20 +233,103 @@ class ExecutionStatus(_message.Message):
     python_version: str
     function: FunctionName
     runtime_digest: str
-    def __init__(self, execution_id: _Optional[str] = ..., state: _Optional[str] = ..., acknowledgement: _Optional[str] = ..., attempt: _Optional[int] = ..., slurm_job_id: _Optional[int] = ..., slurm_state: _Optional[str] = ..., platform: _Optional[str] = ..., error_kind: _Optional[str] = ..., error_message: _Optional[str] = ..., cancel_requested: _Optional[bool] = ..., evidence: _Optional[str] = ..., terminal: _Optional[bool] = ..., created_at: _Optional[str] = ..., updated_at: _Optional[str] = ..., exit_code_known: _Optional[bool] = ..., exit_code: _Optional[int] = ..., exit_signal: _Optional[int] = ..., outcome: _Optional[str] = ..., python_version: _Optional[str] = ..., function: _Optional[_Union[FunctionName, _Mapping]] = ..., runtime_digest: _Optional[str] = ...) -> None: ...
+    accounting: AttemptAccounting
+    stage: str
+    environment_build: EnvironmentBuild
+    observed_gpu_type: str
+    observed_slurm: ObservedSlurm
+    def __init__(self, execution_id: _Optional[str] = ..., state: _Optional[str] = ..., acknowledgement: _Optional[str] = ..., attempt: _Optional[int] = ..., slurm_job_id: _Optional[int] = ..., slurm_state: _Optional[str] = ..., platform: _Optional[str] = ..., error_kind: _Optional[str] = ..., error_message: _Optional[str] = ..., cancel_requested: _Optional[bool] = ..., evidence: _Optional[str] = ..., terminal: _Optional[bool] = ..., created_at: _Optional[str] = ..., updated_at: _Optional[str] = ..., exit_code_known: _Optional[bool] = ..., exit_code: _Optional[int] = ..., exit_signal: _Optional[int] = ..., outcome: _Optional[str] = ..., python_version: _Optional[str] = ..., function: _Optional[_Union[FunctionName, _Mapping]] = ..., runtime_digest: _Optional[str] = ..., accounting: _Optional[_Union[AttemptAccounting, _Mapping]] = ..., stage: _Optional[str] = ..., environment_build: _Optional[_Union[EnvironmentBuild, _Mapping]] = ..., observed_gpu_type: _Optional[str] = ..., observed_slurm: _Optional[_Union[ObservedSlurm, _Mapping]] = ...) -> None: ...
+
+class ObservedSlurm(_message.Message):
+    __slots__ = ("source", "observed_at", "partition", "qos", "node_list", "account_matches", "mismatches")
+    SOURCE_FIELD_NUMBER: _ClassVar[int]
+    OBSERVED_AT_FIELD_NUMBER: _ClassVar[int]
+    PARTITION_FIELD_NUMBER: _ClassVar[int]
+    QOS_FIELD_NUMBER: _ClassVar[int]
+    NODE_LIST_FIELD_NUMBER: _ClassVar[int]
+    ACCOUNT_MATCHES_FIELD_NUMBER: _ClassVar[int]
+    MISMATCHES_FIELD_NUMBER: _ClassVar[int]
+    source: str
+    observed_at: str
+    partition: str
+    qos: str
+    node_list: str
+    account_matches: bool
+    mismatches: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, source: _Optional[str] = ..., observed_at: _Optional[str] = ..., partition: _Optional[str] = ..., qos: _Optional[str] = ..., node_list: _Optional[str] = ..., account_matches: _Optional[bool] = ..., mismatches: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class EnvironmentBuild(_message.Message):
+    __slots__ = ("source", "state", "slurm_job_id", "environment_id", "queued_at", "started_at", "finished_at", "failure_reason")
+    SOURCE_FIELD_NUMBER: _ClassVar[int]
+    STATE_FIELD_NUMBER: _ClassVar[int]
+    SLURM_JOB_ID_FIELD_NUMBER: _ClassVar[int]
+    ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    QUEUED_AT_FIELD_NUMBER: _ClassVar[int]
+    STARTED_AT_FIELD_NUMBER: _ClassVar[int]
+    FINISHED_AT_FIELD_NUMBER: _ClassVar[int]
+    FAILURE_REASON_FIELD_NUMBER: _ClassVar[int]
+    source: str
+    state: str
+    slurm_job_id: int
+    environment_id: str
+    queued_at: str
+    started_at: str
+    finished_at: str
+    failure_reason: str
+    def __init__(self, source: _Optional[str] = ..., state: _Optional[str] = ..., slurm_job_id: _Optional[int] = ..., environment_id: _Optional[str] = ..., queued_at: _Optional[str] = ..., started_at: _Optional[str] = ..., finished_at: _Optional[str] = ..., failure_reason: _Optional[str] = ...) -> None: ...
+
+class AttemptAccounting(_message.Message):
+    __slots__ = ("status", "slurm_state", "exit_code", "submit_time", "start_time", "end_time", "queue_wait_seconds", "elapsed_seconds", "alloc_tres", "alloc_cpus", "alloc_memory_mb", "alloc_gpus", "gpu_type", "node_list", "total_cpu_seconds", "max_rss_bytes")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    SLURM_STATE_FIELD_NUMBER: _ClassVar[int]
+    EXIT_CODE_FIELD_NUMBER: _ClassVar[int]
+    SUBMIT_TIME_FIELD_NUMBER: _ClassVar[int]
+    START_TIME_FIELD_NUMBER: _ClassVar[int]
+    END_TIME_FIELD_NUMBER: _ClassVar[int]
+    QUEUE_WAIT_SECONDS_FIELD_NUMBER: _ClassVar[int]
+    ELAPSED_SECONDS_FIELD_NUMBER: _ClassVar[int]
+    ALLOC_TRES_FIELD_NUMBER: _ClassVar[int]
+    ALLOC_CPUS_FIELD_NUMBER: _ClassVar[int]
+    ALLOC_MEMORY_MB_FIELD_NUMBER: _ClassVar[int]
+    ALLOC_GPUS_FIELD_NUMBER: _ClassVar[int]
+    GPU_TYPE_FIELD_NUMBER: _ClassVar[int]
+    NODE_LIST_FIELD_NUMBER: _ClassVar[int]
+    TOTAL_CPU_SECONDS_FIELD_NUMBER: _ClassVar[int]
+    MAX_RSS_BYTES_FIELD_NUMBER: _ClassVar[int]
+    status: str
+    slurm_state: str
+    exit_code: str
+    submit_time: str
+    start_time: str
+    end_time: str
+    queue_wait_seconds: int
+    elapsed_seconds: int
+    alloc_tres: str
+    alloc_cpus: int
+    alloc_memory_mb: int
+    alloc_gpus: int
+    gpu_type: str
+    node_list: str
+    total_cpu_seconds: float
+    max_rss_bytes: int
+    def __init__(self, status: _Optional[str] = ..., slurm_state: _Optional[str] = ..., exit_code: _Optional[str] = ..., submit_time: _Optional[str] = ..., start_time: _Optional[str] = ..., end_time: _Optional[str] = ..., queue_wait_seconds: _Optional[int] = ..., elapsed_seconds: _Optional[int] = ..., alloc_tres: _Optional[str] = ..., alloc_cpus: _Optional[int] = ..., alloc_memory_mb: _Optional[int] = ..., alloc_gpus: _Optional[int] = ..., gpu_type: _Optional[str] = ..., node_list: _Optional[str] = ..., total_cpu_seconds: _Optional[float] = ..., max_rss_bytes: _Optional[int] = ...) -> None: ...
 
 class ExecutionLogRequest(_message.Message):
-    __slots__ = ("execution_id", "offset", "limit")
+    __slots__ = ("execution_id", "offset", "limit", "stream", "rank")
     EXECUTION_ID_FIELD_NUMBER: _ClassVar[int]
     OFFSET_FIELD_NUMBER: _ClassVar[int]
     LIMIT_FIELD_NUMBER: _ClassVar[int]
+    STREAM_FIELD_NUMBER: _ClassVar[int]
+    RANK_FIELD_NUMBER: _ClassVar[int]
     execution_id: str
     offset: int
     limit: int
-    def __init__(self, execution_id: _Optional[str] = ..., offset: _Optional[int] = ..., limit: _Optional[int] = ...) -> None: ...
+    stream: str
+    rank: int
+    def __init__(self, execution_id: _Optional[str] = ..., offset: _Optional[int] = ..., limit: _Optional[int] = ..., stream: _Optional[str] = ..., rank: _Optional[int] = ...) -> None: ...
 
 class ExecutionLog(_message.Message):
-    __slots__ = ("execution_id", "exists", "data", "offset", "next_offset", "size", "slurm_job_id", "state", "terminal")
+    __slots__ = ("execution_id", "exists", "data", "offset", "next_offset", "size", "slurm_job_id", "state", "terminal", "stream")
     EXECUTION_ID_FIELD_NUMBER: _ClassVar[int]
     EXISTS_FIELD_NUMBER: _ClassVar[int]
     DATA_FIELD_NUMBER: _ClassVar[int]
@@ -225,6 +339,7 @@ class ExecutionLog(_message.Message):
     SLURM_JOB_ID_FIELD_NUMBER: _ClassVar[int]
     STATE_FIELD_NUMBER: _ClassVar[int]
     TERMINAL_FIELD_NUMBER: _ClassVar[int]
+    STREAM_FIELD_NUMBER: _ClassVar[int]
     execution_id: str
     exists: bool
     data: bytes
@@ -234,7 +349,8 @@ class ExecutionLog(_message.Message):
     slurm_job_id: int
     state: str
     terminal: bool
-    def __init__(self, execution_id: _Optional[str] = ..., exists: _Optional[bool] = ..., data: _Optional[bytes] = ..., offset: _Optional[int] = ..., next_offset: _Optional[int] = ..., size: _Optional[int] = ..., slurm_job_id: _Optional[int] = ..., state: _Optional[str] = ..., terminal: _Optional[bool] = ...) -> None: ...
+    stream: str
+    def __init__(self, execution_id: _Optional[str] = ..., exists: _Optional[bool] = ..., data: _Optional[bytes] = ..., offset: _Optional[int] = ..., next_offset: _Optional[int] = ..., size: _Optional[int] = ..., slurm_job_id: _Optional[int] = ..., state: _Optional[str] = ..., terminal: _Optional[bool] = ..., stream: _Optional[str] = ...) -> None: ...
 
 class CancelExecutionResponse(_message.Message):
     __slots__ = ("outcome", "signalled", "execution")
@@ -317,3 +433,41 @@ class ListPartitionsResponse(_message.Message):
     platform: str
     partitions: _containers.RepeatedCompositeFieldContainer[PartitionInfo]
     def __init__(self, platform: _Optional[str] = ..., partitions: _Optional[_Iterable[_Union[PartitionInfo, _Mapping]]] = ...) -> None: ...
+
+class ListGpuTypesRequest(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
+class GpuTypeInfo(_message.Message):
+    __slots__ = ("gpu_type", "partition", "default_partition", "architecture", "max_gpus_per_node", "max_gpus_per_project", "max_gpus", "project_gpus_in_use", "project_gpus_counted")
+    GPU_TYPE_FIELD_NUMBER: _ClassVar[int]
+    PARTITION_FIELD_NUMBER: _ClassVar[int]
+    DEFAULT_PARTITION_FIELD_NUMBER: _ClassVar[int]
+    ARCHITECTURE_FIELD_NUMBER: _ClassVar[int]
+    MAX_GPUS_PER_NODE_FIELD_NUMBER: _ClassVar[int]
+    MAX_GPUS_PER_PROJECT_FIELD_NUMBER: _ClassVar[int]
+    MAX_GPUS_FIELD_NUMBER: _ClassVar[int]
+    PROJECT_GPUS_IN_USE_FIELD_NUMBER: _ClassVar[int]
+    PROJECT_GPUS_COUNTED_FIELD_NUMBER: _ClassVar[int]
+    gpu_type: str
+    partition: str
+    default_partition: bool
+    architecture: str
+    max_gpus_per_node: int
+    max_gpus_per_project: int
+    max_gpus: int
+    project_gpus_in_use: int
+    project_gpus_counted: int
+    def __init__(self, gpu_type: _Optional[str] = ..., partition: _Optional[str] = ..., default_partition: _Optional[bool] = ..., architecture: _Optional[str] = ..., max_gpus_per_node: _Optional[int] = ..., max_gpus_per_project: _Optional[int] = ..., max_gpus: _Optional[int] = ..., project_gpus_in_use: _Optional[int] = ..., project_gpus_counted: _Optional[int] = ...) -> None: ...
+
+class ListGpuTypesResponse(_message.Message):
+    __slots__ = ("platform", "inventory_version", "inventory_stale", "gpu_types")
+    PLATFORM_FIELD_NUMBER: _ClassVar[int]
+    INVENTORY_VERSION_FIELD_NUMBER: _ClassVar[int]
+    INVENTORY_STALE_FIELD_NUMBER: _ClassVar[int]
+    GPU_TYPES_FIELD_NUMBER: _ClassVar[int]
+    platform: str
+    inventory_version: int
+    inventory_stale: bool
+    gpu_types: _containers.RepeatedCompositeFieldContainer[GpuTypeInfo]
+    def __init__(self, platform: _Optional[str] = ..., inventory_version: _Optional[int] = ..., inventory_stale: _Optional[bool] = ..., gpu_types: _Optional[_Iterable[_Union[GpuTypeInfo, _Mapping]]] = ...) -> None: ...

@@ -53,6 +53,13 @@ All settings are listed in [Environment variables and defaults](configuration#em
   `https://nest.example.com/invitations/accept#token=...`: the token is in the URL
   fragment, which browsers never send to a server, so it stays out of proxy and
   access logs.
+- `NEST_EMAIL_TIMEZONE` (default `UTC`) is the IANA zone, such as `Asia/Taipei`,
+  that times in messages are printed in. Email clients cannot localize plain text,
+  so pick your users' zone. Outside UTC each time names the zone and its offset and
+  keeps UTC alongside, for example
+  `Requested: 2026-12-10 11:35:31 (Asia/Taipei, UTC+08:00) · 03:35:31 UTC`; the
+  offset follows daylight saving time. An unknown name stops the Controller at
+  startup.
 
 ### Deliverability
 

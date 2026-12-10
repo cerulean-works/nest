@@ -6,7 +6,7 @@ import time
 from concurrent import futures
 from datetime import UTC, datetime, timedelta
 from functools import wraps
-from typing import NoReturn
+from typing import Any, NoReturn
 from uuid import UUID
 
 import cloudpickle
@@ -22,6 +22,7 @@ from ._logging import (
     register_secret,
     request_context,
 )
+from .accounting import AccountingCollector
 from .admission import (
     REMOTE_APPLICATION_ERROR,
     AdmissionRefusedError,
@@ -65,7 +66,6 @@ from .backends.slurm import (
     check_worker_shape,
     environment_id,
     new_execution_id,
-    worker_allocation,
     worker_shape,
 )
 from .config import (
@@ -92,6 +92,7 @@ from .db import (
     sync_platforms,
     verify,
 )
+from .db.accounting import AccountingQueue
 from .db.executions import ListingTimeoutError, request_digest
 from .detached import (
     STATES,
@@ -120,11 +121,13 @@ from .errors import (
     SubmissionUnknownError,
 )
 from .executor import execute
-from .gpu_types import GpuTypeError, resolve_gpu_type
+from .gpu_types import PROTOCOL_CAPABILITY as GPU_TYPE_CAPABILITY
+from .gpu_types import GpuTypeError, PlatformCapabilities, parse_gpu_type
 from .mail import start_email_service
-from .outcome import WORKER_PROTOCOL, InvalidOutcomeError
+from .outcome import MAX_RANK, WORKER_PROTOCOL, InvalidOutcomeError, separates_output
 from .proto import execution_pb2, execution_pb2_grpc
 from .rpc_guard import RpcGuard, current_client, server_options
+from .slurm_options import SlurmOptionError, SlurmOptions
 from .source import InvalidSourceError
 from .source import verify as verify_source
 from .worker_bundle import BundleError, WorkerBundle
@@ -334,6 +337,26 @@ def _python_version(request) -> str | None:
     `_validate_execute` already checked, or `None` from a client older than the field.
     """
     return request.python_version or None
+
+
+def _request_slurm(request) -> SlurmOptions:
+    """
+    The call's structured Slurm options (`ExecuteRequest.slurm`), parsed again with
+    the closed vocabulary of [`slurm_options`]; empty when unset or empty.
+
+    Raises:
+        [`slurm_options.SlurmOptionError`]: If an option is refused.
+    """
+    if not request.HasField("slurm"):
+        return SlurmOptions()
+    value: dict[str, Any] = {
+        section: dict(getattr(request.slurm, section))
+        for section in ("sbatch", "srun")
+        if getattr(request.slurm, section)
+    }
+    if request.slurm.profile:
+        value["profile"] = request.slurm.profile
+    return SlurmOptions.parse(value)
 
 
 def _single_metadata(context, key: str) -> str | None:
@@ -743,6 +766,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             memory=request.memory or None,
             partition=request.partition or None,
             job_name=request.job_name or None,
+            gpu_type=request.gpu_type or None,
+            slurm=_request_slurm(request),
             source_digest=digest(request.payload),
             environment_digest=environment_digest,
             # The source changes what runs, so a retry under the same key with
@@ -813,18 +838,34 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
 
             return hook
 
-        build = BuildProgress(before_submit=before("the environment build's sbatch"))
+        build = BuildProgress(
+            before_submit=before("the environment build's sbatch"),
+            observer=lambda event: admission_service.record_build(admission, event),
+        )
+        # A typed call never builds or runs on a runtime its partition did not verify.
+        admission_service.check_gpu_runtime(admission, backend)
+        step_options = admission.slurm.srun_args() if admission.slurm is not None else ()
         environment = None
         if request.HasField("environment"):
             env = request.environment
             check("the environment build")
             # A worker that cannot run this call refuses it before the build, not after.
-            if request.nodes > 0 or request.HasField("source"):
+            if request.nodes > 0 or request.HasField("source") or step_options:
                 backend.require_worker_features(
-                    distributed=request.nodes > 0, source=request.HasField("source")
+                    distributed=request.nodes > 0,
+                    source=request.HasField("source"),
+                    step_options=bool(step_options),
                 )
             logger.info("Preparing Python environment")
             try:
+                architecture = admission_service.cache_architecture(admission.partition)
+                if architecture is None and admission_service.profile.gpu_types is not None:
+                    logger.warning(
+                        "Partition %r or its build partition is not described in the GPU "
+                        "type inventory: its runtime is named after the login node's CPU "
+                        "architecture",
+                        admission.partition,
+                    )
                 env_dir = backend.prepare_environment_bytes(
                     pyproject_toml=env.pyproject_toml,
                     uv_lock=env.uv_lock,
@@ -833,6 +874,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     # this attempt, never the Profile's defaults.
                     account=admission.account,
                     partition=admission.partition,
+                    # Name the runtime after the compute nodes' architecture, as the
+                    # build and the worker do there, not the login node's, where the
+                    # inventory verifies it for this partition and its build's.
+                    architecture=architecture,
                 )
             except (InfrastructureError, RuntimeError, ValueError) as exc:
                 if build.may_be_running and not isinstance(exc, SlurmJobError):
@@ -874,6 +919,13 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             worker_protocol=protocol,
             source=_staged_source(request),
             python_version=_python_version(request),
+            # The admitted GPU type's typed GRES or enforced constraint; None is untyped.
+            gpu_enforcement=admission.gpu.capability if admission.gpu is not None else None,
+            # Resolved and recorded with the attempt; empty passes nothing.
+            step_options=step_options,
+            allocation_options=(
+                admission.slurm.sbatch_args() if admission.slurm is not None else ()
+            ),
         )
         logger.info("Worker submitted job_id=%s job_dir=%s", job_id, job_dir)
         return job_id, job_dir, protocol
@@ -919,7 +971,13 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             if not admission_service.submitted(admission, job_id):
                 self._abort_unrecorded(context, admission, job_id)
             admission_service.after_submission(admission)
-            result_bytes = admission.backend.wait_result(job_id, job_dir)
+            result_bytes = admission.backend.wait_result(
+                job_id,
+                job_dir,
+                on_observed=lambda info: admission_service.observe_allocation(
+                    admission.attempt.id, info
+                ),
+            )
             try:
                 remote = admission_service.read_outcome(admission.backend, job_dir)
             except InfrastructureError as exc:
@@ -1200,7 +1258,32 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         return self.slurm_backend
 
     @staticmethod
-    def _validate_execute(request, context) -> None:
+    def _validate_slurm(request, context) -> None:
+        """
+        Refuses structured Slurm options outside the closed vocabulary
+        (`invalid_slurm_option`, `INVALID_ARGUMENT`) and step options of a
+        single-process call (the same): never dropped, never passed through.
+        Whether the Platform's profile permits an option and the Project is granted
+        it is decided at admission (see [`admission.RegistryAdmission`]).
+        """
+        try:
+            options = _request_slurm(request)
+            if options.srun and request.nodes <= 0:
+                first = f"srun.{options.srun[0][0]}"
+                raise SlurmOptionError(
+                    "no_step",
+                    f"{first} needs an srun step, which only a distributed call (nodes) has",
+                    first,
+                )
+        except SlurmOptionError as exc:
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "invalid_slurm_option"),))
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                _status_details(f"{exc}; nothing was submitted [invalid_slurm_option]"),
+            )
+            raise AssertionError("context.abort raises") from None
+
+    def _validate_execute(self, request, context) -> None:
         """
         Refuses empty environment files, negative resource counts, a time limit
         that is not a bounded, positive Slurm time (`invalid_time`: unparsable, `0`
@@ -1210,9 +1293,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         not one Slurm partition name (`invalid_partition`) and a job name that is not 1-64 letters, digits, `.`,
         `_` or `-` after the `nest-` prefix (`invalid_job_name`), a Python version
         that is not a major.minor such as `3.14` (`invalid_python_version`), a
-        malformed function name (`invalid_function_name`, see [`function_name`]), and any
-        explicit GPU type (see `_refuse_gpu_type`), before anything is authorized or
-        recorded.
+        malformed function name (`invalid_function_name`, see [`function_name`]), and an
+        explicit GPU type this Controller cannot enforce (see `_check_gpu_type`), before
+        anything is authorized or recorded.
         """
         if request.memory:
             try:
@@ -1288,7 +1371,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 ),
             )
         if request.gpu_type:
-            ExecutionService._refuse_gpu_type(request, context)
+            self._check_gpu_type(request, context)
+        ExecutionService._validate_slurm(request, context)
         if request.HasField("environment"):
             env = request.environment
 
@@ -1332,40 +1416,48 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 len(request.source.archive),
             )
 
-    @staticmethod
-    def _refuse_gpu_type(request, context) -> None:
+    def _gpu_type_inventory(self) -> PlatformCapabilities | None:
         """
-        Refuses an explicit GPU type (`ExecuteRequest.gpu_type`) before anything is
+        The served Platform's GPU type inventory when explicit GPU types can be
+        enforced: calls are admitted through the Execution Registry on Slurm and the
+        operator configured `<prefix>GPU_TYPES` (or `_FILE`). `None` otherwise.
+        """
+        if not self._registry_platform():
+            return None
+        assert self.admission is not None
+        return self.admission.profile.gpu_types
+
+    def _check_gpu_type(self, request, context) -> None:
+        """
+        Checks an explicit GPU type (`ExecuteRequest.gpu_type`) before anything is
         authorized or recorded: `invalid_gpu_type` (`INVALID_ARGUMENT`) for a value
-        that is not a GPU type name, else `gpu_type_unsupported`
-        (`FAILED_PRECONDITION`). This Controller has no operator GPU capability
-        inventory to validate a type against and lower it to a typed GRES or an
-        enforced `--constraint` (see [`gpu_types.resolve_gpu_type`]), so it never
-        lists `gpu_type/v1` and fails closed rather than run the call on untyped
-        GPUs. A Platform-wide refusal, so it reveals nothing about grants.
+        that is not a GPU type name, and `gpu_type_unsupported`
+        (`FAILED_PRECONDITION`) when this Controller has no inventory to enforce it
+        against (see `_gpu_type_inventory`), so it fails closed rather than run the
+        call on untyped GPUs. Both are Platform-wide, so they reveal nothing about
+        grants. Admission checks the rest against the inventory and the Project's
+        grants (see [`admission.RegistryAdmission`]).
         """
         try:
-            resolve_gpu_type(
-                request.gpu_type,
-                gpus_per_node=worker_allocation(request.gpu, request.cpu)[0],
-                partition=request.partition or "default",
-                inventory=None,
-                entitlement=None,
-                now=datetime.now(UTC),
-            )
+            gpu_type = parse_gpu_type(request.gpu_type)
         except GpuTypeError as exc:
-            kind = "invalid_gpu_type" if exc.code == "invalid" else "gpu_type_unsupported"
-            code = (
-                grpc.StatusCode.INVALID_ARGUMENT
-                if exc.code == "invalid"
-                else grpc.StatusCode.FAILED_PRECONDITION
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "invalid_gpu_type"),))
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                _status_details(f"{exc}; nothing was submitted [invalid_gpu_type]"),
             )
-            context.set_trailing_metadata(((ERROR_KIND_METADATA, kind),))
-            reason = str(exc).rstrip(".")
-            context.abort(code, _status_details(f"{reason}; nothing was submitted [{kind}]"))
             raise AssertionError("context.abort raises") from None
-        # Unreachable without an inventory; refuse rather than drop the type.
-        raise AssertionError("an explicit GPU type resolved without an inventory")
+        if self._gpu_type_inventory() is None:
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "gpu_type_unsupported"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                _status_details(
+                    f"gpu_type={gpu_type!r} cannot be honored: this Controller has no verified "
+                    "GPU capability inventory for its Platform. Omit gpu_type or ask the "
+                    "operator to publish one; nothing was submitted [gpu_type_unsupported]"
+                ),
+            )
+            raise AssertionError("context.abort raises")
 
     def _check_shape(self, request, context, mode: str) -> None:
         """
@@ -1525,6 +1617,16 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 "This Controller selects partitions only with the Execution Registry "
                 "(NEST_EXECUTOR=slurm with a database); nothing was run [partition_unavailable]",
             )
+        if _request_slurm(request) and not registry:
+            # Only registry admission resolves, records and enforces them; never
+            # silently dropped on the legacy path or the local executor.
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "slurm_options_unavailable"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "This Controller applies structured Slurm options only with the Execution "
+                "Registry (NEST_EXECUTOR=slurm with a database); nothing was run "
+                "[slurm_options_unavailable]",
+            )
         if isinstance(principal, ServiceCaller) and not registry:
             # D10: a service principal runs only through registry admission, which
             # rechecks its grant with the attempt; never the legacy path or the
@@ -1565,6 +1667,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 **({"memory": request.memory} if request.memory else {}),
                 **({"partition": request.partition} if request.partition else {}),
                 **({"job_name": request.job_name} if request.job_name else {}),
+                **({"slurm": _request_slurm(request).to_dict()} if _request_slurm(request) else {}),
             },
             # The registry's admission selects and authorizes the Platform itself.
             platform_bound=mode == "slurm" and self.admission is None,
@@ -1966,6 +2069,34 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         assert record is not None
         return record
 
+    def _require_platform_admin(
+        self, context, principal: Principal | ServiceCaller | None, record: dict, execution_id: str
+    ) -> None:
+        """
+        Refuses a read reserved for Platform administrators (the worker job log,
+        #287) unless the caller is an active `platform_admin`: `PERMISSION_DENIED`
+        `platform_admin_required`. A service principal is never one.
+        """
+        access = self.access
+        assert access is not None and principal is not None
+        message = "Only a Platform administrator reads an execution's worker job log"
+        if isinstance(principal, ServiceCaller):
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "platform_admin_required"),))
+            context.abort(grpc.StatusCode.PERMISSION_DENIED, f"{message} [platform_admin_required]")
+            raise AssertionError("context.abort raises")  # noqa: TRY004
+        user = principal
+
+        def check() -> None:
+            access.require_platform_admin(
+                user, record["project_id"], execution_id=execution_id, read="worker_log"
+            )
+
+        try:
+            self._guarded(context, check)
+        except AccessDeniedError:
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "platform_admin_required"),))
+            context.abort(grpc.StatusCode.PERMISSION_DENIED, f"{message} [platform_admin_required]")
+
     @staticmethod
     def _owner(principal: Principal | ServiceCaller) -> dict:
         """The registry owner arguments of a caller: a User or a service principal."""
@@ -2120,6 +2251,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 **({"memory": request.memory} if request.memory else {}),
                 **({"partition": request.partition} if request.partition else {}),
                 **({"job_name": request.job_name} if request.job_name else {}),
+                **({"slurm": _request_slurm(request).to_dict()} if _request_slurm(request) else {}),
             },
         )
         # A repeat of an accepted submission is answered before any capacity check:
@@ -2192,7 +2324,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         Lists the request features this Controller honors
         ([`errors.REQUEST_FEATURES`]), so the SDK never sends a field such as
         `time` or `nodes` to a Controller that would silently drop it. A Controller
-        older than this RPC answers `UNIMPLEMENTED`.
+        older than this RPC answers `UNIMPLEMENTED`. `gpu_type/v1` is listed only
+        when explicit GPU types can be enforced (see `_gpu_type_inventory`).
 
         `platform` names the Platform calls run on when they are admitted through
         the Execution Registry (the SDK keys a saved partition choice by it), and
@@ -2204,8 +2337,11 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         is refused as on every other RPC.
         """
         self._authenticate(context, "GetCapabilities")
+        features = set(REQUEST_FEATURES)
+        if self._gpu_type_inventory() is not None:
+            features.add(GPU_TYPE_CAPABILITY)
         return execution_pb2.Capabilities(
-            features=sorted(REQUEST_FEATURES), platform=self._registry_platform()
+            features=sorted(features), platform=self._registry_platform()
         )
 
     def _registry_platform(self) -> str:
@@ -2283,6 +2419,107 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             sum(p.entitled for p in partitions),
         )
         return execution_pb2.ListPartitionsResponse(platform=profile.id, partitions=partitions)
+
+    @_logged_rpc
+    def ListGpuTypes(self, request, context):
+        """
+        Lists the GPU types the `x-nest-project-id` Project may require on this
+        Controller's Platform: each `(partition, type)` pair the operator's
+        inventory offers and one of the Project's active Slurm accounts on the
+        Platform, usable in its SSH mode, is granted (`nest-db account
+        allow-gpu-type`), with the partition's architecture, the type's GPUs per
+        node, the operator's per-type caps and the Project's live use. For `nest
+        gpu-types list`.
+
+        Deny by default, like admission: types or partitions the Project is not
+        granted are never listed, so it learns nothing else about the inventory.
+        Read-only and advisory: a call is admitted again from scratch. Authorized
+        like `ListPartitions` (`run.read` in the Project and the Platform's grant;
+        a service principal is refused). Without an inventory it is
+        `FAILED_PRECONDITION` (`gpu_type_unsupported`).
+        """
+        principal = self._authenticate_user(context, "ListGpuTypes")
+        admission = self._require_registry(context, "ListGpuTypes")
+        access = self.access
+        assert access is not None and principal is not None
+        try:
+            project_id = access.project_of(context.invocation_metadata())
+        except ProjectRequiredError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+            raise AssertionError("context.abort raises") from None
+        try:
+            self._guarded(
+                context, lambda: access.authorize_list(principal, project_id, read="gpu_types")
+            )
+        except AccessDeniedError as exc:
+            _abort_denied(context, exc, "Project")
+        inventory = self._gpu_type_inventory()
+        if inventory is None:
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "gpu_type_unsupported"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                _status_details(
+                    "This Controller enforces no GPU types: its Platform has no verified GPU "
+                    "capability inventory [gpu_type_unsupported]"
+                ),
+            )
+            raise AssertionError("context.abort raises")
+        assert access.platform_id is not None
+        platform_id = access.platform_id
+        profile = admission.profile
+        mapping = self._guarded(
+            context, lambda: admission.accounts.store.mapping(project_id, platform_id)
+        )
+        granted = {
+            pair
+            for link in mapping.links
+            if link.account.active and profile.ssh_mode in link.modes
+            for pair in link.gpu_types
+        }
+        usage = self._guarded(
+            context, lambda: admission.registry.gpu_type_usage(project_id, platform_id)
+        )
+        listed_types = {name for p in inventory.partitions for name, _ in p.gpu_types}
+        caps = {
+            name: cap
+            for name in sorted(listed_types)
+            if (cap := admission.gpu_type_cap(name)) is not None
+        }
+        # What admission counts against each cap, unattributed GPUs included.
+        counted = self._guarded(
+            context, lambda: admission.registry.gpu_type_occupancy(project_id, platform_id, caps)
+        )
+        listed = []
+        for partition in inventory.partitions:
+            for name, rule in sorted(partition.gpu_types):
+                if (partition.name, name) not in granted:
+                    continue
+                limit = inventory.limit(name)
+                listed.append(
+                    execution_pb2.GpuTypeInfo(
+                        gpu_type=name,
+                        partition=partition.name,
+                        default_partition=partition.name == profile.partition,
+                        architecture=partition.architecture,
+                        max_gpus_per_node=rule.max_gpus_per_node,
+                        max_gpus_per_project=(limit.max_gpus_per_project or 0) if limit else 0,
+                        max_gpus=(limit.max_gpus or 0) if limit else 0,
+                        project_gpus_in_use=usage.get(name, 0),
+                        project_gpus_counted=counted.get(name, 0),
+                    )
+                )
+        logger.info(
+            "GPU types listed project_id=%s inventory_version=%s granted=%s",
+            project_id,
+            inventory.version,
+            len(listed),
+        )
+        return execution_pb2.ListGpuTypesResponse(
+            platform=profile.id,
+            inventory_version=inventory.version,
+            inventory_stale=inventory.stale(datetime.now(UTC)),
+            gpu_types=listed,
+        )
 
     @_logged_rpc
     def GetExecution(self, request, context):
@@ -2416,9 +2653,18 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
     @_logged_rpc
     def GetExecutionLog(self, request, context):
         """
-        Returns a bounded part of an execution's worker job log (C05/C06 subset):
-        the Slurm output file of its latest attempt's job, read through this
-        Controller's own channel, as the job wrote it.
+        Returns a bounded part of one of an execution's logs (C05/C06 subset), of
+        its latest attempt, read through this Controller's own channel, as written
+        (#287):
+
+        - `stream` `""` or `output`: what the function wrote to stdout and stderr
+          (`user.out` of the attempt; rank 0's, or `rank`'s, for a distributed
+          call). An attempt whose worker predates protocol 5 has none:
+          `FAILED_PRECONDITION` with `nest-error-kind` `output_not_separated`.
+        - `worker`: the job's whole Slurm output file, with the platform's own
+          lines. Needs an active `platform_admin` besides the checks below
+          (`PERMISSION_DENIED` `platform_admin_required`); a service principal is
+          never one.
 
         Without `offset` it answers the log's last `limit` bytes; with one, at most
         `limit` bytes from there, so a client follows a live log by passing back
@@ -2431,8 +2677,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         `NOT_FOUND`) and, as for the result, `artifact.read_sensitive` (an Owner or
         Admin reads any execution's log, a member only their own, and a viewer none:
         `PERMISSION_DENIED`), and every allowed read that is not refused below is
-        recorded in the audit log (`run.read` with `read: logs`) before anything
-        is read. `state` and
+        recorded in the audit log (`run.read` with `read: output` or `read:
+        worker_log`) before anything is read. `state` and
         `terminal` are refreshed from Slurm first, as `GetExecution` does, so a
         client that only follows the log still sees it end. An execution with
         no Slurm job yet, or whose output file does not exist, answers
@@ -2454,11 +2700,27 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         offset = request.offset if request.HasField("offset") else None
         if offset is not None and offset < 0:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "offset must not be negative")
+        stream = request.stream or "output"
+        if stream not in ("output", "worker"):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "stream must be output or worker")
+        rank = request.rank if request.HasField("rank") else None
+        if rank is not None and (not 0 <= rank <= MAX_RANK or stream != "output"):
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"rank must be from 0 to {MAX_RANK}, for the output stream",
+            )
         record = self._authorize_execution(
             context, principal, Action.RUN_READ, execution_id, output=True
         )
         execution, attempt = self._latest(context, record)
         assert execution is not None
+        distributed = bool(execution.requested_options.get("nodes"))
+        if rank is not None and not distributed:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT, "rank applies to a distributed call only"
+            )
+        if stream == "output" and distributed:
+            rank = rank or 0
         if execution.kind != "execution":
             context.set_trailing_metadata(((ERROR_KIND_METADATA, "execution_no_log"),))
             context.abort(
@@ -2480,16 +2742,20 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 )
 
         refuse_inoperable(attempt)
+        if stream == "worker":
+            self._require_platform_admin(context, principal, record, execution_id)
         # Only a read that can go ahead is recorded, before anything is read (no
         # SSH call yet), and it is refused if it cannot be recorded. Authorizing
         # again here also covers access revoked since the check above.
+        audited: dict[str, object] = {
+            "read": "worker_log" if stream == "worker" else "output",
+            "offset": offset,
+            "limit": limit,
+        }
+        if rank is not None:
+            audited["rank"] = rank
         record = self._authorize_execution(
-            context,
-            principal,
-            Action.RUN_READ,
-            execution_id,
-            audited={"read": "logs", "offset": offset, "limit": limit},
-            output=True,
+            context, principal, Action.RUN_READ, execution_id, audited=audited, output=True
         )
         # The state is refreshed from Slurm before the log is read, so once it is
         # final, the bytes read include everything the job wrote.
@@ -2502,11 +2768,30 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             slurm_job_id=job_id or 0,
             state=state.state,
             terminal=state.terminal,
+            stream=stream,
         )
-        if job_id is None:
+        if job_id is None or attempt is None:
             return answer
+        if stream == "output" and not separates_output(attempt.worker_protocol):
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "output_not_separated"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"Execution {execution_id} ran on a worker that predates separate output "
+                "(worker protocol 5): its output is only in the worker job log, which only a "
+                "Platform administrator reads [output_not_separated]",
+            )
         try:
-            window = admission.backend.read_log_window(job_id, offset=offset, limit=limit)
+            if stream == "worker":
+                window = admission.backend.read_log_window(job_id, offset=offset, limit=limit)
+            else:
+                window = admission.backend.read_output_window(
+                    execution_id,
+                    attempt.attempt_number,
+                    rank=rank,
+                    job_id=job_id,
+                    offset=offset,
+                    limit=limit,
+                )
         except InfrastructureError as exc:
             logger.warning("Execution log not read execution_id=%s kind=%s", execution_id, exc.kind)
             _abort_infrastructure(context, exc, execution_id=execution_id)
@@ -2928,6 +3213,13 @@ def build_admission(
         [`db.DatabaseError`]: If the served Platform is not in the catalog.
     """
     if config.execution_registry != "required":
+        inventory = config.platform.gpu_types if config.platform is not None else None
+        if inventory is not None and inventory.limits:
+            # load_controller_config refuses this; never serve the legacy path past caps.
+            raise ValueError(
+                "gpu_type_limits need NEST_EXECUTION_REGISTRY=required: the legacy path "
+                "would run calls without counting them"
+            )
         if config.auth == "session" and config.platform is not None:
             logger.warning(
                 "NEST_EXECUTION_REGISTRY=legacy: Slurm submissions to %r are recorded only in "
@@ -2997,6 +3289,37 @@ def settle_threshold(config: ControllerConfig) -> timedelta:
     call still waiting on another replica records the outcome itself.
     """
     return timedelta(seconds=config.result_timeout + 2 * config.ssh_timeout + 60)
+
+
+def build_collector(
+    config: ControllerConfig, database: Database | None, admission: RegistryAdmission | None
+) -> AccountingCollector | None:
+    """
+    The served Platform's Slurm accounting collector (#263), or `None` without the
+    Execution Registry. It shares the admission's backend, and so its SSH
+    transport, with every other Slurm query of this Controller.
+    """
+    if admission is None or database is None:
+        return None
+    logger.info(
+        "Slurm accounting collector platform_id=%s interval=%g batch=%s deadline=%g",
+        admission.platform_id,
+        config.accounting_interval,
+        config.accounting_batch,
+        config.accounting_deadline,
+    )
+    return AccountingCollector(
+        AccountingQueue(database),
+        admission.backend,
+        admission.platform_id,
+        interval=config.accounting_interval,
+        batch=config.accounting_batch,
+        deadline=config.accounting_deadline,
+        # The whole submission, environment build included, as restart recovery
+        # bounds it: an attempt's worker sbatch never starts later than this.
+        submission_limit=recovery_threshold(config).total_seconds(),
+        inventory=admission.profile.gpu_types,
+    )
 
 
 def build_server(config: ControllerConfig, guard: RpcGuard | None = None) -> grpc.Server:
@@ -3141,6 +3464,8 @@ def main():
         else None
     )
 
+    collector = build_collector(config, database, admission)
+
     detached = DetachedRunner(DETACHED_PREPARATIONS) if admission is not None else None
     execution_pb2_grpc.add_ExecutionServiceServicer_to_server(
         ExecutionService(
@@ -3176,6 +3501,8 @@ def main():
             # Attempts a stopped Controller left without a Slurm job ID become
             # unknown before any new submission is admitted.
             sweeper.start()
+        if collector is not None:
+            collector.start()
         server.start()
         record_start(config, database)
         auth = start_auth_service(
@@ -3237,6 +3564,8 @@ def main():
             detached.shutdown(wait=False)
         if sweeper is not None:
             sweeper.stop()
+        if collector is not None:
+            collector.stop()
         if auth is not None:
             auth.stop()
         if email.worker is not None:

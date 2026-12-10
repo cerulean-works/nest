@@ -269,6 +269,30 @@ class ProjectsCommandTests(_Selection):
         code, out, _ = self.nest("current")
         self.assertEqual(out.strip(), f"{self.alpha} (NEST_PROJECT_ID)")
 
+    def test_current_on_a_terminal_says_how_to_choose(self):
+        self.controller((self.alpha, "alpha"), (self.beta, "beta"))
+        with mock.patch.object(selection, "is_interactive", return_value=True):
+            code, out, err = self.nest("current")
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertNotIn("no terminal", err)
+        self.assertIn("nest projects select", err)
+        self.assertIn(self.alpha, err)
+        self.assertIn(self.beta, err)
+        self.assertIsNone(self.saved())
+
+    def test_current_on_a_terminal_keeps_the_service_principal_advice(self):
+        # A CI service identity is never prompted, so the terminal guidance does not apply.
+        self.controller((self.alpha, "alpha"), (self.beta, "beta"))
+        self.env["NEST_SERVICE_TOKEN"] = "nest_svc_" + "a" * 32
+        with mock.patch.object(selection, "is_interactive", return_value=True):
+            code, out, err = self.nest("current")
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("This service principal may run in several Nest Projects", err)
+        self.assertIn("NEST_PROJECT_ID", err)
+        self.assertNotIn("nest projects select", err)
+
     def pick(self, *answers, interactive=True, env=None):
         """`nest projects select` with `answers` typed at the prompt (EOF after them)."""
         replies = iter(answers)

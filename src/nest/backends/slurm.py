@@ -6,10 +6,11 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import ClassVar
 
-from .. import outcome
+from .. import outcome, user_output
 from .. import python_version as nest_python
 from .. import source as nest_source
 from .._logging import current_request_id, get_logger, operation
@@ -29,6 +30,8 @@ from ..errors import (
     WorkerBundleError,
     WorkerProtocolError,
 )
+from ..gpu_types import ARCHITECTURES, GpuTypeCapability, gpu_flags
+from ..slurm_options import is_allocation_flag, is_step_flag
 from ..worker_bundle import KEEP_PREVIOUS, RELEASES, WorkerBundle
 from .transport import (
     ControllerSSHTransport,
@@ -97,8 +100,9 @@ ENVIRONMENT_SCRIPT = "project/scripts/environment-smoke.sbatch"
 _SUBMIT_MARKER = "nest-sbatch-started"
 """Printed before `sbatch` so an SSH failure can show whether submission began."""
 
-_SQUEUE_FORMAT = "%T|%r|%P|%q|%a"
-"""`squeue` fields: state, reason, partition, QoS, and account, separated by `|`."""
+_SQUEUE_FORMAT = "%T|%r|%P|%q|%a|%N"
+"""`squeue` fields: state, reason, partition, QoS, account, and allocated nodes
+(empty while pending), separated by `|`."""
 
 _REQ_TRES = re.compile(r"(?:^|\s)ReqTRES=(\S+)")
 """Requested trackable resources in `scontrol show job --oneliner` output."""
@@ -232,6 +236,8 @@ class SlurmJobInfo:
         account (`str`, *optional*): Slurm account.
         requested (`str`, *optional*): Requested resources (`ReqTRES` from
             `scontrol show job`), when Nest looked them up.
+        node_list (`str`, *optional*): Allocated nodes (`squeue %N`), once the job
+            has started.
     """
 
     job_id: int
@@ -241,6 +247,7 @@ class SlurmJobInfo:
     qos: str | None = None
     account: str | None = None
     requested: str | None = None
+    node_list: str | None = None
 
     @property
     def pending_category(self) -> str | None:
@@ -311,6 +318,163 @@ class SlurmAccounting:
     user: str | None = None
     node_list: str | None = None
     alloc_tres: str | None = None
+
+
+@dataclass(frozen=True)
+class SlurmJobAccounting:
+    """
+    One job's `sacct` record with its steps, parsed for storage
+    ([`backends.slurm.SlurmBackend.accounting_batch`]).
+
+    Fields Slurm left empty, or reported in a form Nest does not parse, are
+    `None`; nothing is filled in or assumed zero.
+
+    Attributes:
+        job_id (`int`): Slurm job ID.
+        state (`str`): Slurm state of the allocation, such as `COMPLETED` or
+            `CANCELLED by 1000`.
+        exit_code (`str`, *optional*): `<exit status>:<signal>`.
+        submit_time, start_time, end_time (`datetime`, *optional*): In UTC.
+        elapsed_seconds (`int`, *optional*): `ElapsedRaw`.
+        account (`str`, *optional*): Slurm account charged.
+        user (`str`, *optional*): HPC UNIX user that ran the job.
+        node_list (`str`, *optional*): Allocated nodes.
+        alloc_tres (`str`, *optional*): `AllocTRES` as reported.
+        alloc_cpus, alloc_memory_mb, alloc_gpus (`int`, *optional*): From `AllocTRES`.
+        gpu_type (`str`, *optional*): The typed GPU GRES in `AllocTRES`, such as `a100`.
+        total_cpu_seconds (`float`, *optional*): `TotalCPU` of the allocation.
+        max_rss_bytes (`int`, *optional*): The largest `MaxRSS` of its steps.
+        partition, qos (`str`, *optional*): The allocation's `Partition` and `QOS`.
+        raw (`str`): The job's lines exactly as `sacct` printed them.
+    """
+
+    job_id: int
+    state: str
+    exit_code: str | None = None
+    submit_time: datetime | None = None
+    start_time: datetime | None = None
+    end_time: datetime | None = None
+    elapsed_seconds: int | None = None
+    account: str | None = None
+    user: str | None = None
+    node_list: str | None = None
+    alloc_tres: str | None = None
+    alloc_cpus: int | None = None
+    alloc_memory_mb: int | None = None
+    alloc_gpus: int | None = None
+    gpu_type: str | None = None
+    total_cpu_seconds: float | None = None
+    max_rss_bytes: int | None = None
+    partition: str | None = None
+    qos: str | None = None
+    raw: str = ""
+
+    @property
+    def final(self) -> bool:
+        """Whether Slurm reports a final state with an end time, so nothing more changes."""
+        base = self.state.split()[0] if self.state else ""
+        return base in FINAL_JOB_STATES and self.end_time is not None
+
+
+_SIZE_UNITS = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4, "P": 1024**5}
+_SIZE = re.compile(r"([0-9]+(?:\.[0-9]+)?)([KMGTP]?)")
+_CPU_TIME = re.compile(r"(?:(?:([0-9]+)-)?([0-9]+):)?([0-9]+):([0-9]+(?:\.[0-9]+)?)")
+_GPU_TYPE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+def parse_size(value: str | None, default_unit: str = "") -> int | None:
+    """
+    Parses a Slurm size such as `MaxRSS` (`"1234K"`, `"1.5G"`) or a TRES `mem`
+    value (`"16G"`) to bytes.
+
+    Args:
+        value (`str`, *optional*): The field.
+        default_unit (`str`, *optional*, defaults to `""`): The unit of a bare
+            number: `""` for bytes, `"M"` for TRES memory.
+
+    Returns:
+        `int | None`: Bytes, or `None` when unset or malformed; never a guess.
+    """
+    match = _SIZE.fullmatch((value or "").strip())
+    if match is None:
+        return None
+    return int(float(match.group(1)) * _SIZE_UNITS[match.group(2) or default_unit])
+
+
+def parse_cpu_time(value: str | None) -> float | None:
+    """
+    Parses Slurm's `TotalCPU` (`[DD-[HH:]]MM:SS[.mmm]`) to seconds.
+
+    Returns:
+        `float | None`: Seconds, or `None` when unset or malformed.
+    """
+    match = _CPU_TIME.fullmatch((value or "").strip())
+    if match is None:
+        return None
+    days, hours, minutes, seconds = match.groups()
+    return int(days or 0) * 86400 + int(hours or 0) * 3600 + int(minutes) * 60 + float(seconds)
+
+
+def parse_slurm_time(value: str | None) -> datetime | None:
+    """
+    Parses a `sacct` timestamp printed under `TZ=UTC` (`2026-12-10T01:02:03`).
+
+    Returns:
+        `datetime | None`: An aware UTC time, or `None` for `Unknown`, `None` or
+            anything malformed.
+    """
+    try:
+        parsed = datetime.fromisoformat((value or "").strip())
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+@dataclass(frozen=True)
+class AllocatedTres:
+    """
+    The counts Nest reads from an `AllocTRES`, each `None` when not reported.
+
+    Attributes:
+        cpus (`int`, *optional*): `cpu`.
+        memory_mb (`int`, *optional*): `mem`, in MiB.
+        gpus (`int`, *optional*): `gres/gpu`, or the sum of its typed entries.
+        gpu_type (`str`, *optional*): The first typed GPU GRES, such as `a100`.
+    """
+
+    cpus: int | None = None
+    memory_mb: int | None = None
+    gpus: int | None = None
+    gpu_type: str | None = None
+
+
+def parse_tres(value: str | None) -> AllocatedTres:
+    """
+    Reads the CPU, memory and GPU counts and the GPU type from an `AllocTRES` such
+    as `billing=4,cpu=4,gres/gpu:a100=1,gres/gpu=1,mem=16G,node=1`. An entry in a
+    form Nest does not parse stays `None`.
+    """
+    cpus = memory_mb = gpus = typed = None
+    gpu_type = None
+    for item in (value or "").split(","):
+        name, _, amount = item.strip().partition("=")
+        if name == "cpu" and amount.isdigit():
+            cpus = int(amount)
+        elif name == "mem":
+            size = parse_size(amount, "M")
+            if size is not None:
+                memory_mb = size // 1024**2
+        elif name == "gres/gpu" and amount.isdigit():
+            gpus = int(amount)
+        elif name.startswith("gres/gpu:") and amount.isdigit():
+            kind = name.removeprefix("gres/gpu:")
+            if _GPU_TYPE.fullmatch(kind):
+                # A job with GPUs of two types reports both; the first is shown.
+                gpu_type = gpu_type or kind
+                typed = (typed or 0) + int(amount)
+    return AllocatedTres(cpus, memory_mb, gpus if gpus is not None else typed, gpu_type)
 
 
 FINAL_JOB_STATES = frozenset({*_FAILED_STATES, "COMPLETED", "TIMEOUT"})
@@ -749,6 +913,29 @@ class BundleStatus:
     detail: str
 
 
+@dataclass(frozen=True)
+class BuildEvent:
+    """
+    One step of an environment build, as [`backends.slurm.BuildProgress`] reports it.
+
+    Attributes:
+        kind (`str`): `cache_hit` (ready already; no job), `submitting` (the
+            build's `sbatch` is about to run), `submitted` (it returned
+            `job_id`), `running` (Slurm first reported the job started),
+            `succeeded` (it finished and the environment is ready) or `failed`
+            (Slurm reported a failure state, or it finished without a ready
+            environment). A build whose outcome is lost reports nothing more.
+        environment_id (`str`): The environment's 64-hex directory name.
+        job_id (`int | None`): The build job, once known.
+        reason (`str | None`): Why it failed, for `failed`.
+    """
+
+    kind: str
+    environment_id: str
+    job_id: int | None = None
+    reason: str | None = None
+
+
 class BuildProgress:
     """
     Follows one environment build for [`backends.slurm.SlurmBackend.prepare_environment_bytes`].
@@ -757,29 +944,64 @@ class BuildProgress:
         before_submit (`Callable[[], None]`, *optional*): Called after staging and
             the readiness check, immediately before the build's `sbatch`. An
             exception it raises propagates with no build job submitted.
+        observer (`Callable[[BuildEvent], None]`, *optional*): Told each
+            [`backends.slurm.BuildEvent`]. It only observes: an exception it
+            raises is logged and never changes the build.
 
     Attributes:
         started (`bool`): A build submission began, so a build job may exist.
         job_id (`int | None`): The build's Slurm job ID, once `sbatch` returned it.
         done (`bool`): The build job reached a final state Slurm reported.
+        environment_id (`str | None`): The environment checked or built.
     """
 
-    def __init__(self, before_submit: Callable[[], None] | None = None) -> None:
+    def __init__(
+        self,
+        before_submit: Callable[[], None] | None = None,
+        observer: Callable[[BuildEvent], None] | None = None,
+    ) -> None:
         self.before_submit = before_submit
+        self.observer = observer
         self.started = False
         self.job_id: int | None = None
         self.done = False
+        self.environment_id: str | None = None
 
-    def submitting(self) -> None:
+    def _notify(self, kind: str, reason: str | None = None) -> None:
+        if self.observer is None or self.environment_id is None:
+            return
+        try:
+            self.observer(BuildEvent(kind, self.environment_id, self.job_id, reason))
+        except Exception:
+            logger.exception("Environment build observer failed event=%s", kind)
+
+    def cache_hit(self, environment_id: str) -> None:
+        self.environment_id = environment_id
+        self._notify("cache_hit")
+
+    def submitting(self, environment_id: str | None = None) -> None:
+        if environment_id is not None:
+            self.environment_id = environment_id
         if self.before_submit is not None:
             self.before_submit()
         self.started = True
+        self._notify("submitting")
 
     def submitted(self, job_id: int) -> None:
         self.job_id = job_id
+        self._notify("submitted")
+
+    def running(self) -> None:
+        self._notify("running")
 
     def finished(self) -> None:
         self.done = True
+
+    def succeeded(self) -> None:
+        self._notify("succeeded")
+
+    def failed(self, reason: str) -> None:
+        self._notify("failed", reason)
 
     @property
     def may_be_running(self) -> bool:
@@ -1272,6 +1494,8 @@ class SlurmBackend:
         memory_mb: int | None = None,
         job_name: str | None = None,
         guard: str | None = None,
+        gpu_enforcement: GpuTypeCapability | None = None,
+        allocation_options: tuple[str, ...] = (),
     ) -> int:
         """
         Submits a batch script from a remote working directory exactly once.
@@ -1311,10 +1535,20 @@ class SlurmBackend:
                 overrides the script's `#SBATCH --job-name`. It always carries the
                 `nest-` prefix (see [`config.slurm_job_name`]). Omits the flag when
                 unset, so the script's name applies.
+            gpu_enforcement ([`gpu_types.GpuTypeCapability`], *optional*): How Slurm
+                enforces the call's admitted GPU type: a typed GRES
+                (`--gpus-per-node=<gres_type>:<gpu>`) or an enforced node feature
+                (`--gpus-per-node=<gpu> --constraint=<feature>`). Needs `gpu` of at
+                least 1. Unset keeps the untyped `--gpus-per-node=<gpu>`.
             guard (`str`, *optional*): Shell commands run in the same remote shell
                 before `sbatch`. When they fail, the shell exits before reaching
                 `sbatch`, so nothing was submitted. Used to hold the worker bundle's
                 lease across the submission.
+            allocation_options (`tuple[str, ...]`, *optional*): `sbatch` flags of the
+                call's structured allocation options, as lowered by
+                [`slurm_options.ResolvedSlurmOptions.sbatch_args`] (`--qos=<name>`,
+                `--exclusive`). Each must be one [`slurm_options.is_allocation_flag`]
+                accepts. Empty passes nothing, as before.
 
         Returns:
             `int`: Job ID parsed from the last line of `sbatch --parsable` output.
@@ -1339,6 +1573,11 @@ class SlurmBackend:
         if cpu < 0:
             raise ValueError("CPU count cannot be negative")
 
+        if isinstance(allocation_options, str) or not all(
+            map(is_allocation_flag, allocation_options)
+        ):
+            raise ValueError("Invalid sbatch allocation options")
+
         args = [
             "sbatch",
             "--parsable",
@@ -1359,7 +1598,12 @@ class SlurmBackend:
         elif single_task:
             args.extend(("--nodes=1", "--ntasks=1"))
 
-        if gpu > 0:
+        if gpu_enforcement is not None:
+            if gpu < 1 or not gpu_enforcement.enforced:
+                raise ValueError("A GPU type needs GPUs and a scheduler-enforced capability")
+            # The capability's names were validated when the inventory was read.
+            args.extend(gpu_flags(gpu, gpu_enforcement))
+        elif gpu > 0:
             args.append(f"--gpus-per-node={gpu}")
 
         if cpu > 0:
@@ -1374,6 +1618,8 @@ class SlurmBackend:
 
         if time_limit:
             args.append(f"--time={time_limit}")
+
+        args.extend(allocation_options)
 
         args.append(script)
         args.extend(script_args)
@@ -1475,7 +1721,7 @@ class SlurmBackend:
             output = ""
 
         if output:
-            fields = [*output.splitlines()[0].split("|"), "", "", "", ""]
+            fields = [*output.splitlines()[0].split("|"), "", "", "", "", ""]
             return SlurmJobInfo(
                 job_id=job_id,
                 state=fields[0].strip(),
@@ -1483,6 +1729,7 @@ class SlurmBackend:
                 partition=_field(fields[2]),
                 qos=_field(fields[3]),
                 account=_field(fields[4]),
+                node_list=_field(fields[5]),
             )
 
         # Check job accounting history
@@ -1591,19 +1838,27 @@ class SlurmBackend:
 
     @operation(logger, "Slurm read_log_window")
     def read_log_window(
-        self, job_id: int, *, offset: int | None = None, limit: int = DEFAULT_LOG_BYTES
+        self,
+        job_id: int,
+        *,
+        offset: int | None = None,
+        limit: int = DEFAULT_LOG_BYTES,
+        job: str = "worker",
     ) -> LogWindow | None:
         """
         Reads a bounded part of a worker job's Slurm output file. Read-only.
 
         The path is fixed by this backend: `<worker_workdir>/worker-<job_id>.out`,
-        the worker script's `#SBATCH --output`, from an integer job ID. Nothing a
-        client sends becomes part of it. A path that is not a regular file, or is a
-        symbolic link, is reported as no log and never followed. All of a
-        distributed call's ranks write to this one file.
+        the worker script's `#SBATCH --output`, from an integer job ID (for an
+        environment build, `env-<job_id>.out`). Nothing a client sends becomes part
+        of it. A path that is not a regular file, or is a symbolic link, is
+        reported as no log and never followed. All of a distributed call's ranks
+        write to this one file.
 
         Args:
-            job_id (`int`): Slurm job ID of a worker job.
+            job_id (`int`): Slurm job ID of a worker job (or a build job).
+            job (`str`, *optional*, defaults to `"worker"`): `"worker"`, or
+                `"environment"` for an environment build's log.
             offset (`int`, *optional*): Where to start reading. `None` reads the
                 last `limit` bytes.
             limit (`int`, *optional*): Most bytes returned, 1 to
@@ -1626,16 +1881,117 @@ class SlurmBackend:
             raise ValueError("offset must be a non-negative integer")
         if type(limit) is not int or not 1 <= limit <= self.MAX_LOG_BYTES:
             raise ValueError(f"limit must be between 1 and {self.MAX_LOG_BYTES}")
+        prefix = self._LOG_PREFIXES.get(job)
+        if prefix is None:
+            raise ValueError(f"Unknown job kind {job!r}")
         if not self.config.worker_workdir:
             raise ValueError("worker_workdir is not configured")
         self._require_session(Operation.LOGS, job_id)
-        path = shlex.quote(f"{self.config.worker_workdir.rstrip('/')}/worker-{job_id}.out")
+        return self._read_window(
+            self.config.worker_workdir,
+            f"{prefix}-{job_id}.out",
+            offset=offset,
+            limit=limit,
+            job_id=job_id,
+        )
+
+    @operation(logger, "Slurm read_output_window")
+    def read_output_window(
+        self,
+        execution_id: str,
+        attempt: int,
+        *,
+        rank: int | None = None,
+        job_id: int | None = None,
+        offset: int | None = None,
+        limit: int = DEFAULT_LOG_BYTES,
+    ) -> LogWindow | None:
+        """
+        Reads a bounded part of the user function's own output file (#287): what it
+        wrote to stdout and stderr, kept out of the job's log by a worker of
+        protocol [`outcome.USER_OUTPUT_PROTOCOL`]. Read-only.
+
+        The path is fixed by this backend from the attempt's artifact directory
+        ([`backends.slurm.SlurmBackend.attempt_dir`]): `<attempt>/user.out`, or
+        `<attempt>/ranks/<rank>/user.out` for a rank of a distributed call. Only a
+        validated execution ID and integers become part of it. A path that is not a
+        regular file, or is a symbolic link, is reported as no output and never
+        followed.
+
+        Args:
+            execution_id (`str`): ID from [`backends.slurm.new_execution_id`].
+            attempt (`int`): Attempt number.
+            rank (`int`, *optional*): The rank of a distributed call; `None` for a
+                single process.
+            job_id (`int`, *optional*): The attempt's Slurm job ID, for errors.
+            offset (`int`, *optional*): Where to start reading. `None` reads the
+                last `limit` bytes.
+            limit (`int`, *optional*): Most bytes returned, 1 to
+                [`backends.slurm.SlurmBackend.MAX_LOG_BYTES`].
+
+        Returns:
+            [`backends.slurm.LogWindow`] or `None`: As
+                [`backends.slurm.SlurmBackend.read_log_window`].
+
+        Raises:
+            `ValueError`: If an argument is invalid or `work_root` is missing.
+            [`errors.SessionUnavailableError`]: If the transport cannot read now.
+            [`errors.InfrastructureError`]: If the remote read fails or answers
+                something other than a log window.
+        """
+        if rank is not None and (type(rank) is not int or not 0 <= rank <= outcome.MAX_RANK):
+            raise ValueError(f"rank must be an integer from 0 to {outcome.MAX_RANK}")
+        if offset is not None and (type(offset) is not int or offset < 0):
+            raise ValueError("offset must be a non-negative integer")
+        if type(limit) is not int or not 1 <= limit <= self.MAX_LOG_BYTES:
+            raise ValueError(f"limit must be between 1 and {self.MAX_LOG_BYTES}")
+        if type(attempt) is not int:
+            raise ValueError("Invalid attempt number")
+        self.attempt_dir(execution_id, attempt)  # Validates both, and work_root.
+        assert self.config.work_root is not None
+        relative = f"{execution_id}/attempts/{attempt}"
+        if rank is not None:
+            relative = f"{relative}/ranks/{rank}"
+        self._require_session(Operation.LOGS, job_id)
+        return self._read_window(
+            self.config.work_root,
+            f"{relative}/{user_output.USER_OUTPUT_FILE}",
+            offset=offset,
+            limit=limit,
+            job_id=job_id,
+        )
+
+    _RELATIVE_LOG_PATH = re.compile(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*")
+
+    def _read_window(
+        self, root: str, relative: str, *, offset: int | None, limit: int, job_id: int | None
+    ) -> LogWindow | None:
+        """
+        Reads `limit` bytes of `<root>/<relative>` from `offset` (or its end); see the
+        callers. `root` is operator configuration; `relative` is built by the caller
+        from validated IDs and integers only.
+
+        The file is opened once, on a descriptor, and everything is read from that
+        descriptor. It is read only when what was opened is a regular file whose
+        resolved path is exactly `<root, resolved>/<relative>`: a symbolic link in
+        any component below `root` (the file, its attempt or rank directory), or one
+        swapped in between the check and the open, changes the resolved path and is
+        reported as no log. Opening a FIFO put in its place blocks only until the
+        transport's timeout.
+        """
+        if not self._RELATIVE_LOG_PATH.fullmatch(relative) or ".." in relative.split("/"):
+            raise ValueError("Invalid log path")
         start = str(offset) if offset is not None else f"$(( s > {limit} ? s - {limit} : 0 ))"
+        fd = "/proc/$$/fd/3"
         command = (
-            f"test -f {path} && test ! -h {path} || exit 0; "
-            f"s=$(wc -c < {path}) || exit 1; s=$((s)); st={start}; "
+            f"r=$(cd -P -- {shlex.quote(root)} 2>/dev/null && pwd -P) || exit 0; "
+            f'p="$r/{relative}"; '
+            'test -f "$p" || exit 0; '
+            'exec 3<"$p" 2>/dev/null || exit 0; '
+            f'test -f {fd} && [ "$(readlink {fd})" = "$p" ] || exit 0; '
+            f"s=$(stat -L -c %s {fd}) || exit 1; s=$((s)); st={start}; "
             'printf \'nest-log %s %s\\n\' "$s" "$st"; '
-            f'if [ "$st" -lt "$s" ]; then tail -c +$((st + 1)) {path} | head -c {limit}; fi'
+            f'if [ "$st" -lt "$s" ]; then tail -c +$((st + 1)) <&3 | head -c {limit}; fi'
         )
         try:
             output = self._ssh_bounded(command, limit + 64)
@@ -1706,6 +2062,119 @@ class SlurmBackend:
             node_list=_field(fields[6]),
             alloc_tres=_field(fields[7]),
         )
+
+    ACCOUNTING_BATCH_LIMIT = 500
+    """Most jobs one [`backends.slurm.SlurmBackend.accounting_batch`] call names."""
+    _ACCOUNTING_BATCH_BYTES = 8 * 1024 * 1024
+    _RAW_RECORD_BYTES = 16384
+    _BATCH_FIELDS: ClassVar[tuple[str, ...]] = (
+        "JobIDRaw",
+        "State",
+        "ExitCode",
+        "Submit",
+        "Start",
+        "End",
+        "ElapsedRaw",
+        "Account",
+        "User",
+        "NodeList",
+        "AllocTRES",
+        "TotalCPU",
+        "MaxRSS",
+        # Last, so the positions above never move.
+        "Partition",
+        "QOS",
+    )
+
+    @operation(logger, "Slurm accounting batch")
+    def accounting_batch(self, job_ids: list[int]) -> dict[int, list[SlurmJobAccounting]]:
+        """
+        Reads several jobs' accounting records, with their steps, in one `sacct`
+        call. Read-only.
+
+        With `-D`, every record Slurm keeps under a job ID is returned, oldest
+        first: a job ID Slurm reused (after its counter wrapped, or a reset
+        accounting database) or a requeued job has several. Which one belongs to
+        an attempt is the caller's decision (see [`accounting.matching_record`]);
+        none is chosen here.
+
+        The allocation line gives the state, exit code, times, `AllocTRES`, nodes
+        and `TotalCPU` (summed over its steps); the step lines give `MaxRSS`, of
+        which the largest is kept. Times are printed under `TZ=UTC`. A job
+        accounting does not report is absent from the result, never zero usage.
+
+        Args:
+            job_ids (`list[int]`): Slurm job IDs, at most
+                [`backends.slurm.SlurmBackend.ACCOUNTING_BATCH_LIMIT`].
+
+        Returns:
+            `dict[int, list[SlurmJobAccounting]]`: The records Slurm reported, by
+                job ID, in the order Slurm printed them.
+
+        Raises:
+            `ValueError`: If no job, or too many, are named, or one is not positive.
+            [`errors.SessionUnavailableError`]: If the transport cannot read now.
+            [`errors.InfrastructureError`]: If the remote query fails.
+        """
+        ids = sorted({int(job_id) for job_id in job_ids})
+        if not ids or len(ids) > self.ACCOUNTING_BATCH_LIMIT or ids[0] <= 0:
+            raise ValueError(f"Name 1 to {self.ACCOUNTING_BATCH_LIMIT} positive Slurm job IDs")
+        self._require_session(Operation.ACCOUNTING)
+        output = self._ssh_bounded(
+            f"TZ=UTC sacct -n -P -D --jobs={','.join(map(str, ids))} "
+            f"--format={','.join(self._BATCH_FIELDS)}",
+            self._ACCOUNTING_BATCH_BYTES,
+        ).decode(errors="replace")
+        wanted = set(ids)
+        # Each allocation line starts a record; the step lines that follow it
+        # belong to it. With -D a reused or requeued job ID has several records.
+        groups: list[tuple[int, list[str], list[list[str]], list[str]]] = []
+        last: dict[int, int] = {}
+        for line in output.splitlines():
+            if not line.strip():
+                continue
+            fields = [*line.split("|"), *[""] * len(self._BATCH_FIELDS)]
+            job = fields[0].strip()
+            head = job.split(".", 1)[0]
+            if not head.isdigit() or int(head) not in wanted:
+                continue
+            if job == head:
+                last[int(head)] = len(groups)
+                groups.append((int(head), fields, [fields], [line]))
+            elif int(head) in last:
+                _, _, rows, lines = groups[last[int(head)]]
+                rows.append(fields)
+                lines.append(line)
+        records: dict[int, list[SlurmJobAccounting]] = {}
+        for job_id, allocation, rows, lines in groups:
+            reported = [v for v in (parse_size(r[12]) for r in rows) if v is not None]
+            elapsed = allocation[6].strip()
+            tres = parse_tres(allocation[10])
+            records.setdefault(job_id, []).append(
+                SlurmJobAccounting(
+                    job_id=job_id,
+                    state=allocation[1].strip() or "UNKNOWN",
+                    exit_code=_field(allocation[2]),
+                    submit_time=parse_slurm_time(allocation[3]),
+                    start_time=parse_slurm_time(allocation[4]),
+                    end_time=parse_slurm_time(allocation[5]),
+                    elapsed_seconds=int(elapsed) if elapsed.isdigit() else None,
+                    account=_field(allocation[7]),
+                    user=_field(allocation[8]),
+                    node_list=_field(allocation[9]),
+                    alloc_tres=_field(allocation[10]),
+                    total_cpu_seconds=parse_cpu_time(allocation[11]),
+                    max_rss_bytes=max(reported) if reported else None,
+                    alloc_cpus=tres.cpus,
+                    alloc_memory_mb=tres.memory_mb,
+                    alloc_gpus=tres.gpus,
+                    gpu_type=tres.gpu_type,
+                    partition=_field(allocation[13]),
+                    qos=_field(allocation[14]),
+                    raw="\n".join(lines)[: self._RAW_RECORD_BYTES],
+                )
+            )
+        return records
 
     def execution_dir(self, execution_id: str) -> str:
         """
@@ -1785,7 +2254,12 @@ class SlurmBackend:
         return int(output) if output.isdigit() else 1
 
     def require_worker_features(
-        self, *, distributed: bool, source: bool, worker_protocol: int | None = None
+        self,
+        *,
+        distributed: bool,
+        source: bool,
+        worker_protocol: int | None = None,
+        step_options: bool = False,
     ) -> int | None:
         """
         Refuses a call the deployed worker script cannot run: a distributed call
@@ -1799,6 +2273,10 @@ class SlurmBackend:
             worker_protocol (`int`, *optional*): The protocol, when the caller
                 already read it; read here otherwise (only when either feature is
                 asked for).
+            step_options (`bool`, *optional*, defaults to `False`): The call sets
+                structured `srun` step options, which need a worker script that
+                declares them (see
+                [`backends.slurm.SlurmBackend.worker_step_options`]).
 
         Returns:
             `int` | `None`: The protocol read or given, or `None` when neither
@@ -1809,6 +2287,12 @@ class SlurmBackend:
                 call needs; nothing was staged or submitted.
             [`errors.InfrastructureError`]: If the script cannot be read.
         """
+        if step_options and not self.worker_step_options():
+            raise WorkerProtocolError(
+                "The call sets structured Slurm step options (slurm={'srun': ...}), but the "
+                "deployed worker script does not apply them; update the Platform's Nest "
+                "checkout. Nothing was staged or submitted"
+            )
         if not (distributed or source):
             return worker_protocol
         protocol = worker_protocol if worker_protocol is not None else self.worker_protocol()
@@ -1837,16 +2321,29 @@ class SlurmBackend:
         Raises:
             Like [`backends.slurm.SlurmBackend.worker_protocol`].
         """
+        return self._worker_declares("nest-worker-interconnect-preflight")
+
+    def worker_step_options(self) -> bool:
+        """
+        Whether the deployed worker script applies structured `srun` step options
+        (`# nest-worker-srun-options: 1`, its thirteenth argument), read before a
+        call that sets any. A script without the line would ignore them.
+
+        Raises:
+            Like [`backends.slurm.SlurmBackend.worker_protocol`].
+        """
+        return self._worker_declares("nest-worker-srun-options")
+
+    def _worker_declares(self, marker: str) -> bool:
+        """Whether the deployed worker script has the line `# <marker>: 1`."""
         if not self.config.worker_workdir:
             raise ValueError("worker_workdir is not configured")
         if self.config.worker_bundle is not None:
             text = self.config.worker_bundle.read_script("worker.sbatch")
-            return "\n# nest-worker-interconnect-preflight: 1\n" in f"\n{text}"
+            return f"\n# {marker}: 1\n" in f"\n{text}"
         self._require_session(Operation.SUBMIT)
         script = shlex.quote(f"{self.config.worker_workdir.rstrip('/')}/{WORKER_SCRIPT}")
-        output = self._run_remote(
-            f"grep -c '^# nest-worker-interconnect-preflight: 1$' {script} || true"
-        )
+        output = self._run_remote(f"grep -c '^# {marker}: 1$' {script} || true")
         return output.strip() not in ("", "0")
 
     @operation(logger, "Slurm stage_payload")
@@ -1969,6 +2466,9 @@ class SlurmBackend:
         memory_mb: int | None = None,
         job_name: str | None = None,
         python_version: str | None = None,
+        gpu_enforcement: GpuTypeCapability | None = None,
+        step_options: tuple[str, ...] = (),
+        allocation_options: tuple[str, ...] = (),
     ) -> tuple[int, str]:
         """
         Stages a serialized call and submits the deployed worker batch script once.
@@ -2034,6 +2534,23 @@ class SlurmBackend:
                 (`ExecuteRequest.python_version`), staged beside the payload (see
                 [`backends.slurm.SlurmBackend.stage_payload`]) so the worker refuses
                 to unpickle the call with another version. Unset checks nothing.
+            gpu_enforcement ([`gpu_types.GpuTypeCapability`], *optional*): How Slurm
+                enforces the GPU type admission resolved for the call, passed to
+                [`backends.slurm.SlurmBackend.submit`]. Needs `gpu` of at least 1;
+                checked before anything is staged. Unset keeps untyped GPUs.
+            step_options (`tuple[str, ...]`, *optional*): `srun` flags of the
+                ranks' step, as lowered by
+                [`slurm_options.ResolvedSlurmOptions.srun_args`] (such as
+                `--cpu-bind=cores`). Each must be one
+                [`slurm_options.is_step_flag`] accepts. Only a distributed call has
+                a step, and the worker must declare the thirteenth argument (see
+                [`backends.slurm.SlurmBackend.worker_step_options`]). Empty passes
+                nothing, as before.
+            allocation_options (`tuple[str, ...]`, *optional*): `sbatch` flags of the
+                call's allocation options (see
+                [`backends.slurm.SlurmBackend.submit`]), checked before anything is
+                staged. They reach only the worker's `sbatch`, never an environment
+                build's.
 
         Every worker job also requests `--mem` per node when the call sets
         `memory_mb` or the Platform (or the selected partition) sets
@@ -2060,12 +2577,22 @@ class SlurmBackend:
 
         if gpu < 0 or cpu < 0 or nodes < 0:
             raise ValueError("Resource counts cannot be negative")
+        if gpu_enforcement is not None and (gpu < 1 or not gpu_enforcement.enforced):
+            raise ValueError("A GPU type needs GPUs and a scheduler-enforced capability")
 
         # Validate before any SSH command.
         if job_name is not None:
             job_name = slurm_job_name(job_name)
         if python_version is not None and not nest_python.is_version(python_version):
             raise ValueError(f"Invalid Python version {python_version!r}")
+        if isinstance(step_options, str) or not all(map(is_step_flag, step_options)):
+            raise ValueError("Invalid srun step options")
+        if step_options and nodes <= 0:
+            raise ValueError("srun step options need a distributed call")
+        if isinstance(allocation_options, str) or not all(
+            map(is_allocation_flag, allocation_options)
+        ):
+            raise ValueError("Invalid sbatch allocation options")
         execution_id = execution_id or new_execution_id()
         self.attempt_dir(execution_id, attempt)
         shape = worker_shape(gpu, cpu, nodes, partition_shape or self.config.shape, memory_mb)
@@ -2074,6 +2601,7 @@ class SlurmBackend:
             distributed=shape.distributed,
             source=source is not None,
             worker_protocol=worker_protocol,
+            step_options=bool(step_options),
         )
         preflight = self.config.shape.interconnect_preflight
         if shape.distributed:
@@ -2120,10 +2648,16 @@ class SlurmBackend:
                 str(self.config.shape.interconnect_preflight_timeout),
                 self.config.platform_id,
             )
-        if bundle is not None:
+        if bundle is not None or step_options:
             # The twelfth argument pins the job to its bundle; a single-process call
             # leaves the distributed arguments empty, which the script reads as unset.
-            script_args += ("",) * (11 - len(script_args)) + (bundle.bundle_id,)
+            script_args += ("",) * (11 - len(script_args)) + (
+                bundle.bundle_id if bundle is not None else "",
+            )
+        if step_options:
+            # The thirteenth: the ranks' srun flags, one word each, which the script
+            # checks against the same closed vocabulary before using them.
+            script_args += (" ".join(step_options),)
 
         if before_submit is not None:
             before_submit()
@@ -2144,6 +2678,8 @@ class SlurmBackend:
                     tasks_per_node=shape.tasks_per_node,
                     memory_mb=shape.memory_mb,
                     job_name=job_name,
+                    gpu_enforcement=gpu_enforcement,
+                    allocation_options=allocation_options,
                 )
             else:
                 job_id = self._submit_pinned(
@@ -2158,6 +2694,8 @@ class SlurmBackend:
                     single_task=bounded,
                     memory_mb=shape.memory_mb,
                     job_name=job_name,
+                    gpu_enforcement=gpu_enforcement,
+                    allocation_options=allocation_options,
                 )
         except SubmissionUnknownError as exc:
             logger.error(
@@ -2179,7 +2717,16 @@ class SlurmBackend:
         )
         return job_id, job_dir
 
-    def _wait_job(self, job_id: int, label: str, timeout: float, poll_interval: float) -> None:
+    def _wait_job(
+        self,
+        job_id: int,
+        label: str,
+        timeout: float,
+        poll_interval: float,
+        *,
+        on_started: Callable[[], None] | None = None,
+        on_observed: Callable[[SlurmJobInfo], None] | None = None,
+    ) -> None:
         """
         Polls a job until it completes, classifying failures, timeouts, and blockers.
 
@@ -2195,6 +2742,13 @@ class SlurmBackend:
             label (`str`): Job description used in messages, such as `"Slurm job"`.
             timeout (`float`): Nonnegative polling deadline in seconds. `0` checks once.
             poll_interval (`float`): Positive interval between status queries.
+            on_started (`Callable[[], None]`, *optional*): Called once, when Slurm
+                first reports the job in a started state (not for a job first seen
+                already final). An exception it raises is logged and ignored.
+            on_observed (`Callable[[SlurmJobInfo], None]`, *optional*): Called with
+                what `squeue` reported whenever the job's partition, QoS, account or
+                nodes change, so the caller can record them. An exception it raises
+                is logged and ignored.
 
         Raises:
             `ValueError`: If `timeout` is negative or `poll_interval` is not positive.
@@ -2219,6 +2773,7 @@ class SlurmBackend:
         reasons: list[str] = []
         category: str | None = None
         category_since = 0.0
+        observed: tuple[str | None, ...] = (None, None, None, None)
         logger.info("Waiting for Slurm job job_id=%s timeout_s=%s", job_id, timeout)
 
         while True:
@@ -2230,6 +2785,13 @@ class SlurmBackend:
                 raise
 
             state = info.state
+            allocation = (info.partition, info.qos, info.account, info.node_list)
+            if on_observed is not None and any(allocation) and allocation != observed:
+                observed = allocation
+                try:
+                    on_observed(info)
+                except Exception:
+                    logger.exception("Job observation callback failed job_id=%s", job_id)
             actionable = info.pending_category in (PENDING_LIMIT, PENDING_BLOCKED)
             if (state, info.reason) != previous:
                 previous = (state, info.reason)
@@ -2269,7 +2831,13 @@ class SlurmBackend:
                 error.slurm_state = state.split()[0]
                 raise error
 
-            started = started or state.startswith(_STARTED_STATES)
+            if not started and state.startswith(_STARTED_STATES):
+                started = True
+                if on_started is not None:
+                    try:
+                        on_started()
+                    except Exception:
+                        logger.exception("Job start callback failed job_id=%s", job_id)
             now = time.monotonic()
 
             if pending_category != category:
@@ -2344,6 +2912,7 @@ class SlurmBackend:
         job_dir: str,
         timeout: float | None = None,
         poll_interval: float | None = None,
+        on_observed: Callable[[SlurmJobInfo], None] | None = None,
     ) -> bytes:
         """
         Waits for a job to complete and downloads its serialized result over SSH.
@@ -2356,6 +2925,8 @@ class SlurmBackend:
                 can extend the total duration.
             poll_interval (`float`, *optional*): Seconds between queries. Defaults to
                 `poll_interval` (5 seconds).
+            on_observed (`Callable[[SlurmJobInfo], None]`, *optional*): See
+                `_wait_job`: called with the allocation `squeue` reports.
 
         Returns:
             `bytes`: Nonempty contents of the completed job's `output.pkl`.
@@ -2375,6 +2946,7 @@ class SlurmBackend:
             "Slurm job",
             self.config.result_timeout if timeout is None else timeout,
             self.config.poll_interval if poll_interval is None else poll_interval,
+            on_observed=on_observed,
         )
 
         return self.download_result(job_id, job_dir)
@@ -2675,7 +3247,12 @@ class SlurmBackend:
 
     @operation(logger, "Slurm wait_environment")
     def wait_environment(
-        self, job_id: int, timeout: float | None = None, poll_interval: float | None = None
+        self,
+        job_id: int,
+        timeout: float | None = None,
+        poll_interval: float | None = None,
+        *,
+        on_started: Callable[[], None] | None = None,
     ) -> None:
         """
         Polls an environment build job until it completes or fails.
@@ -2687,6 +3264,8 @@ class SlurmBackend:
                 extend the total duration.
             poll_interval (`float`, *optional*): Positive interval between status
                 queries, in seconds. Defaults to `poll_interval` (5 seconds).
+            on_started (`Callable[[], None]`, *optional*): Called once, when Slurm
+                first reports the job started.
 
         Raises:
             `ValueError`: If `timeout` or `poll_interval` is not positive.
@@ -2702,32 +3281,44 @@ class SlurmBackend:
         if timeout <= 0 or poll_interval <= 0:
             raise ValueError("Timeout and poll interval must be positive")
 
-        self._wait_job(job_id, "Environment build", timeout, poll_interval)
+        self._wait_job(job_id, "Environment build", timeout, poll_interval, on_started=on_started)
 
-    def runtime_id(self) -> str:
+    def runtime_id(self, architecture: str | None = None) -> str:
         """
-        Hashes the remote container image checksum and host architecture.
+        Hashes the remote container image checksum and the compute nodes' CPU
+        architecture, exactly as `environment-smoke.sbatch` and `worker.sbatch`
+        name a runtime on the node they run on.
+
+        Args:
+            architecture (`str`, *optional*): The compute nodes' architecture as
+                `uname -m` reports it there (one of `gpu_types.ARCHITECTURES`), such
+                as the Platform inventory's. Unset uses the login node's `uname -m`,
+                right only when the login and compute nodes share it.
 
         Returns:
-            `str`: SHA-256 runtime ID for `images/uv-python314.sif` and `uname -m`.
+            `str`: SHA-256 runtime ID for `images/uv-python314.sif` and the
+                architecture.
 
         Raises:
-            `ValueError`: If `worker_workdir` is missing.
+            `ValueError`: If `worker_workdir` is missing or `architecture` is unknown.
             [`errors.InfrastructureError`]: If the remote runtime identity command fails.
             [`errors.SSHTimeoutError`]: If the SSH command exceeds `ssh_timeout`.
         """
         if not self.config.worker_workdir:
             raise ValueError("worker_workdir is not configured")
+        if architecture is not None and architecture not in ARCHITECTURES:
+            raise ValueError(f"Unknown CPU architecture {architecture!r}")
 
         self._require_session(Operation.PREPARE)
         image = f"{self.config.worker_workdir.rstrip('/')}/images/uv-python314.sif"
 
         quoted = shlex.quote(image)
+        arch = "arch=$(uname -m)" if architecture is None else f"arch={architecture}"
 
         command = (
             f"test -r {quoted} && "
             f"image_hash=$(sha256sum {quoted} | cut -d' ' -f1) && "
-            "arch=$(uname -m) && "
+            f"{arch} && "
             """printf '%s:%s' "$image_hash" "$arch" | """
             "sha256sum | cut -d' ' -f1"
         )
@@ -2774,13 +3365,15 @@ class SlurmBackend:
         _RUNTIME_DIGESTS[cache_key] = (lines[0], digest)
         return digest
 
-    def environment_ready(self, env_dir: str) -> bool:
+    def environment_ready(self, env_dir: str, *, architecture: str | None = None) -> bool:
         """
         Checks the readiness marker and Python path for the current runtime.
 
         Args:
             env_dir (`str`): Staged environment directory under
                 `worker_workdir/environments`, named with its 64-character hash.
+            architecture (`str`, *optional*): The compute nodes' CPU architecture;
+                see [`backends.slurm.SlurmBackend.runtime_id`].
 
         Returns:
             `bool`: Whether `.ready` holds `RUNTIME_READY_MARK` and
@@ -2807,7 +3400,7 @@ class SlurmBackend:
         if Path(env_dir) != expected_dir:
             raise ValueError("Invalid environment directory")
 
-        runtime_id = self.runtime_id()
+        runtime_id = self.runtime_id(architecture)
         runtime_dir = f"{env_dir}/runtimes/{runtime_id}"
         ready = f"{runtime_dir}/.ready"
         python = f"{runtime_dir}/.venv/bin/python"
@@ -2870,6 +3463,7 @@ class SlurmBackend:
         progress: BuildProgress | None = None,
         account: str | None = None,
         partition: str | None = None,
+        architecture: str | None = None,
     ) -> str:
         """
         Stages dependency files and reuses or builds their runtime environment.
@@ -2889,7 +3483,13 @@ class SlurmBackend:
                 [`backends.slurm.SlurmBackend.build_environment`].
             progress ([`backends.slurm.BuildProgress`], *optional*): Told when a
                 build job may exist and when it has finished, so a caller can tell a
-                build that may still be running from one that is over.
+                build that may still be running from one that is over, and each
+                [`backends.slurm.BuildEvent`] (cache hit, submitted, running,
+                succeeded or failed).
+            architecture (`str`, *optional*): The CPU architecture of the compute
+                nodes the build and the worker run on, whose runtime is checked
+                (see [`backends.slurm.SlurmBackend.runtime_id`]). Unset uses the
+                login node's.
 
         Returns:
             `str`: Remote environment directory after its runtime is ready.
@@ -2906,13 +3506,15 @@ class SlurmBackend:
             uv_lock=uv_lock,
         )
 
-        if self.environment_ready(env_dir):
+        if self.environment_ready(env_dir, architecture=architecture):
             logger.info("Runtime cache hit environment_id=%s", Path(env_dir).name)
+            if progress is not None:
+                progress.cache_hit(Path(env_dir).name)
             return env_dir
 
         logger.info("Runtime cache miss environment_id=%s", Path(env_dir).name)
         if progress is not None:
-            progress.submitting()
+            progress.submitting(Path(env_dir).name)
         job_id = self.build_environment(
             env_dir, gpu=gpu, cpu=cpu, account=account, partition=partition
         )
@@ -2925,12 +3527,27 @@ class SlurmBackend:
             Path(env_dir).name,
             build_partition or partition or self.config.partition,
         )
-        self.wait_environment(job_id)
+        try:
+            self.wait_environment(
+                job_id, on_started=progress.running if progress is not None else None
+            )
+        except SlurmJobError as exc:
+            # Slurm reported a final failure state; any other error leaves the
+            # build's outcome unknown, so nothing more is reported.
+            if progress is not None:
+                progress.failed(str(exc))
+            raise
         if progress is not None:
             progress.finished()
 
-        if not self.environment_ready(env_dir):
+        if not self.environment_ready(env_dir, architecture=architecture):
             message = "Environment build completed but cache is not ready"
+            if architecture is None:
+                message += (
+                    "; the runtime is named after the login node's CPU architecture, so if "
+                    "the compute nodes have another, describe the Platform's architecture "
+                    "in its GPU type inventory (GPU_TYPES)"
+                )
             if build_partition:
                 message += (
                     f"; the build ran on ENV_BUILD_PARTITION {build_partition!r}, whose nodes "
@@ -2942,6 +3559,10 @@ class SlurmBackend:
                 f"(its build script must write {RUNTIME_READY_MARK!r} to .ready): update "
                 "each Platform's checkout before the Controller"
             )
+            if progress is not None:
+                progress.failed(message)
             raise InfrastructureError(message, job_id=job_id)
 
+        if progress is not None:
+            progress.succeeded()
         return env_dir

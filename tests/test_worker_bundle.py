@@ -648,6 +648,104 @@ def test_status_reports_and_stages_the_platforms_copy(hpc, monkeypatch, capsys):
     assert "remove the directory" in out
 
 
+def test_status_reaches_a_platform_from_platforms_env(hpc, monkeypatch, capsys):
+    # As a compose Controller whose Platform comes from platforms.env: the login
+    # node is a plain host, with no NEST_SLURM_HOST and no `hpc` SSH alias.
+    settings = hpc.controller_settings()
+    for key in ("NEST_EXECUTOR", "NEST_WORKER_BUNDLE", "NEST_LOG_LEVEL"):
+        monkeypatch.setenv(key, settings[key])
+    for key in ("NEST_SLURM_HOST", "NEST_SLURM_ACCOUNT", "NEST_SLURM_WORKDIR"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(
+        "NEST_PLATFORMS_ENV",
+        "NEST_PLATFORMS=fake\n"
+        "NEST_DEFAULT_PLATFORM=fake\n"
+        f"NEST_PLATFORM_FAKE_LOGIN_NODES={hpc.host}\n"
+        "NEST_PLATFORM_FAKE_ACCOUNT=test-account\n"
+        f"NEST_PLATFORM_FAKE_WORKDIR={hpc.base}\n",
+    )
+    assert worker_bundle.main(["status", "--stage"]) == 0
+    out = capsys.readouterr().out
+    assert "platform: fake" in out
+    assert f"bundle: worker bundle {hpc.bundle_id[:12]}" in out
+    assert "state: staged" in out
+    assert hpc.calls("ssh")
+    assert all(hpc.host in call["argv"] for call in hpc.calls("ssh"))
+    assert worker_bundle.main(["status"]) == 0
+
+
+class _Exec(Exception):
+    pass
+
+
+def _as_root(monkeypatch, *, user: bool = True, gosu: str | None = "/usr/sbin/gosu"):
+    """Makes `status` start as root in an image with or without a `nest` user and gosu."""
+    import pwd
+
+    calls: list[tuple[str, list[str]]] = []
+
+    def getpwnam(name):
+        if not user:
+            raise KeyError(name)
+        assert name == "nest"
+        return pwd.struct_passwd(("nest", "x", 10001, 10001, "", "/home/nest", "/bin/sh"))
+
+    def execv(path, args):
+        calls.append((path, list(args)))
+        raise _Exec
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(pwd, "getpwnam", getpwnam)
+    monkeypatch.setattr(
+        worker_bundle.shutil, "which", lambda name: gosu if name == "gosu" else None
+    )
+    monkeypatch.setattr(os, "execv", execv)
+    return calls
+
+
+def test_status_started_as_root_runs_as_the_controller_user(monkeypatch):
+    # `docker compose exec` runs as root, without the SSH settings the entrypoint
+    # gave the Controller's user; the command runs itself as that user instead.
+    calls = _as_root(monkeypatch)
+    with pytest.raises(_Exec):
+        worker_bundle.main(["status", "--stage"])
+    assert calls == [
+        (
+            "/usr/sbin/gosu",
+            [
+                "/usr/sbin/gosu",
+                "nest",
+                sys.executable,
+                "-m",
+                "nest.worker_bundle",
+                "status",
+                "--stage",
+            ],
+        )
+    ]
+
+
+@pytest.mark.parametrize("image", ["no user", "no gosu"])
+def test_status_as_root_outside_the_image_runs_in_place(hpc, monkeypatch, capsys, image):
+    calls = _as_root(
+        monkeypatch, user=image != "no user", gosu=None if image == "no gosu" else "/x"
+    )
+    for key, value in hpc.controller_settings().items():
+        monkeypatch.setenv(key, value)
+    assert worker_bundle.main(["status", "--stage"]) == 0
+    assert "state: staged" in capsys.readouterr().out
+    assert calls == []
+
+
+def test_status_not_root_runs_in_place(hpc, monkeypatch, capsys):
+    calls = _as_root(monkeypatch)
+    monkeypatch.setattr(os, "geteuid", lambda: 10001)
+    for key, value in hpc.controller_settings().items():
+        monkeypatch.setenv(key, value)
+    assert worker_bundle.main(["status", "--stage"]) == 0
+    assert calls == []
+
+
 # The Controller
 
 

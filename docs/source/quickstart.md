@@ -97,7 +97,22 @@ uv run nest projects current
 ```
 
 `only eligible` means the Controller just listed exactly one Project you may run
-in, so Nest uses it: you need no Project ID. `saved` is a choice you made earlier
+in, so Nest uses it: you need no Project ID.
+
+If you may run in **several** Projects, the command instead exits with an error
+that lists them. Save the one to run in, by ID or by a name only it has, and check
+again:
+
+```bash
+uv run nest projects use 3f0c1a2b-4d5e-4f60-8a7b-9c0d1e2f3a4b
+uv run nest projects current
+```
+
+```text
+3f0c1a2b-4d5e-4f60-8a7b-9c0d1e2f3a4b (saved)
+```
+
+In a terminal, `uv run nest projects select` asks you by name instead. `saved` is a choice you made earlier
 that the Controller still lists. If the line ends in `(NEST_PROJECT_ID)` instead,
 it is your own override, printed without asking the Controller: use
 `uv run nest projects list` to see the Projects you may actually run in. Either way
@@ -132,6 +147,24 @@ uv run python main.py
 42
 42
 ```
+
+While `.remote()` waits, Nest reports each phase of the call on **stderr**, so
+your program's own output on stdout stays as it was:
+
+```text
+nest: Submitted to Nest (execution 4795d3a88c544e069e0be05db9626b03)
+nest: Queued on Slurm (job 12345)
+nest: Running (job 12345)
+nest: Finished in 41s
+```
+
+A call with a Python environment also shows how it became ready: `Environment ready
+(cached)`, or on a first run `Building Python environment…` and
+`Environment built in …` (the recorded time of the build job). In a terminal the
+current phase is one updating line with a spinner and the elapsed time; in CI or
+a pipe each phase is a plain line. If the call fails, the last line names the phase
+it failed in and links to its page in the Console. To run quietly, set
+`NEST_PROGRESS=off`: nothing is printed (see [Configuration](configuration#client)).
 
 The first `42` was computed on your machine, the second on the cluster:
 

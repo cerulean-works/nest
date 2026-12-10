@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -249,6 +249,41 @@ class PartitionCapability:
 
 
 @dataclass(frozen=True)
+class GpuTypeLimit:
+    """
+    The operator's cap on one logical GPU type's live use on a Platform, enforced at
+    admission against the GPUs that live attempts attributed to the type reserve
+    (see [`gpu_types.attributed_gpu_type`]). Unset bounds nothing.
+
+    Attributes:
+        max_gpus_per_project (`int | None`): GPUs of the type one Project's live
+            attempts may hold together on the Platform.
+        max_gpus (`int | None`): GPUs of the type every Project's live attempts on
+            this deployment may hold together on the Platform. Another deployment
+            sharing the HPC account keeps its own count.
+    """
+
+    max_gpus_per_project: int | None = None
+    max_gpus: int | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("max_gpus_per_project", "max_gpus"):
+            value = getattr(self, name)
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 100_000
+            ):
+                raise ValueError(f"{name} must be a whole number from 1 to 100000, not {value!r}")
+        if self.max_gpus_per_project is None and self.max_gpus is None:
+            raise ValueError("Set max_gpus_per_project, max_gpus or both")
+        if (
+            self.max_gpus_per_project is not None
+            and self.max_gpus is not None
+            and self.max_gpus_per_project > self.max_gpus
+        ):
+            raise ValueError("max_gpus_per_project cannot be above max_gpus")
+
+
+@dataclass(frozen=True)
 class PlatformCapabilities:
     """
     A Platform's versioned, operator-controlled capability inventory. Never built
@@ -270,6 +305,8 @@ class PlatformCapabilities:
             untyped request.
         native_multi_partition (`bool`, *optional*): Whether the operator verified
             that `sbatch --partition=p1,p2` places one job in one listed partition.
+        limits (`tuple[tuple[str, GpuTypeLimit], ...]`, *optional*): Per-type caps
+            on live use, each for a type offered on some partition.
     """
 
     platform_id: str
@@ -280,9 +317,11 @@ class PlatformCapabilities:
     source: str = "operator"
     default_gpu_type: str | None = None
     native_multi_partition: bool = False
+    limits: tuple[tuple[str, GpuTypeLimit], ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "partitions", tuple(self.partitions))
+        object.__setattr__(self, "limits", tuple(tuple(pair) for pair in self.limits))
         _check(_IDENTIFIER, self.platform_id, "Platform ID")
         _count(self.version, "Inventory version")
         _aware(self.verified_at, "verified_at")
@@ -302,6 +341,14 @@ class PlatformCapabilities:
             _check(_GPU_TYPE, self.default_gpu_type, "default GPU type")
         ):
             raise ValueError(f"default_gpu_type {self.default_gpu_type!r} is not offered")
+        limited = [name for name, _ in self.limits]
+        if len(set(limited)) != len(limited):
+            raise ValueError("The inventory limits a GPU type twice")
+        for name, limit in self.limits:
+            if not isinstance(limit, GpuTypeLimit):
+                raise ValueError("limits must map to GpuTypeLimit")  # noqa: TRY004
+            if not self.known_type(_check(_GPU_TYPE, name, "GPU type")):
+                raise ValueError(f"A limit names GPU type {name!r}, which no partition offers")
 
     def partition(self, name: str) -> PartitionCapability | None:
         for partition in self.partitions:
@@ -311,6 +358,21 @@ class PlatformCapabilities:
 
     def known_type(self, gpu_type: str) -> bool:
         return any(partition.capability(gpu_type) for partition in self.partitions)
+
+    @property
+    def architecture(self) -> str | None:
+        """
+        The compute nodes' CPU architecture when every described partition shares
+        one (configuration refuses a Platform that mixes them), else `None`.
+        """
+        architectures = {partition.architecture for partition in self.partitions}
+        return architectures.pop() if len(architectures) == 1 else None
+
+    def limit(self, gpu_type: str) -> GpuTypeLimit | None:
+        for name, limit in self.limits:
+            if name == gpu_type:
+                return limit
+        return None
 
     def stale(self, now: datetime) -> bool:
         age = _aware(now, "now") - self.verified_at
@@ -386,12 +448,7 @@ class ResolvedGpuType:
         """
         if self.gpus_per_node == 0:
             return ()
-        rule = self.capability
-        if rule is None:
-            return (f"--gpus-per-node={self.gpus_per_node}",)
-        if rule.gres_type is not None:
-            return (f"--gpus-per-node={rule.gres_type}:{self.gpus_per_node}",)
-        return (f"--gpus-per-node={self.gpus_per_node}", f"--constraint={rule.constraint}")
+        return gpu_flags(self.gpus_per_node, self.capability)
 
     def record(self, observed: str | None = None) -> dict[str, Any]:
         """
@@ -422,6 +479,20 @@ class ResolvedGpuType:
                 else {"platform_id": self.inventory[0], "version": self.inventory[1]}
             ),
         }
+
+
+def gpu_flags(gpus_per_node: int, capability: GpuTypeCapability | None) -> tuple[str, ...]:
+    """
+    The `sbatch` GPU flags for `gpus_per_node` (at least 1) GPUs: untyped
+    `--gpus-per-node=<n>` without a capability, a typed
+    `--gpus-per-node=<gres_type>:<n>`, or `--gpus-per-node=<n>` with
+    `--constraint=<feature>`. Every name comes from a validated capability.
+    """
+    if capability is None:
+        return (f"--gpus-per-node={gpus_per_node}",)
+    if capability.gres_type is not None:
+        return (f"--gpus-per-node={capability.gres_type}:{gpus_per_node}",)
+    return (f"--gpus-per-node={gpus_per_node}", f"--constraint={capability.constraint}")
 
 
 def requested_digest_gpu_type(gpu_type: str | None) -> dict[str, Any]:
@@ -571,6 +642,24 @@ def resolve_gpu_type(
     )
 
 
+def attributed_gpu_type(
+    inventory: PlatformCapabilities | None, partition: str, explicit: str | None
+) -> str | None:
+    """
+    The logical GPU type a call's GPUs are counted against at admission: its explicit
+    type, else the only type the inventory lists for its partition. An untyped call
+    on a partition with several types (or none in the inventory) is attributed to no
+    type: Slurm may place it on any of them. Where such a type is capped, admission
+    refuses the call rather than leave it uncounted (`gpu_type_required`).
+    """
+    if explicit is not None:
+        return explicit
+    capability = inventory.partition(partition) if inventory is not None else None
+    if capability is None or len(capability.gpu_types) != 1:
+        return None
+    return capability.gpu_types[0][0]
+
+
 _ALLOCATED_GPU = re.compile(r"gres/gpu:([A-Za-z0-9_.-]+)=([0-9]+)")
 
 
@@ -594,3 +683,145 @@ def observed_gpu_type(alloc_tres: str, capability: PartitionCapability) -> str |
     (gres_type,) = allocated
     names = [name for name, rule in capability.gpu_types if rule.gres_type == gres_type]
     return names[0] if len(names) == 1 else None
+
+
+_INVENTORY_KEYS = frozenset(
+    {
+        "version",
+        "verified_at",
+        "max_age_days",
+        "source",
+        "default_gpu_type",
+        "native_multi_partition",
+        "partitions",
+        "gpu_type_limits",
+    }
+)
+_PARTITION_KEYS = frozenset({"architecture", "gpu_types", "runtimes", "workdir", "priority"})
+_TYPE_KEYS = frozenset({"gres_type", "constraint", "scheduler_enforced", "max_gpus_per_node"})
+_LIMIT_KEYS = frozenset({"max_gpus_per_project", "max_gpus"})
+
+
+def _mapping(value: object, what: str, keys: frozenset[str]) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{what} must be a JSON object")  # noqa: TRY004
+    unknown = sorted(str(key) for key in value if key not in keys)
+    if unknown:
+        raise ValueError(f"{what} has unknown key(s) {', '.join(unknown)}")
+    return value
+
+
+def parse_inventory(data: object, platform_id: str) -> PlatformCapabilities:
+    """
+    Builds a Platform's inventory from the operator's JSON document (the Controller's
+    `<prefix>GPU_TYPES` or `<prefix>GPU_TYPES_FILE`). Every field is checked and an
+    unknown key is an error, so a typo never silently loosens a constraint.
+
+    ```json
+    {
+      "version": 3,
+      "verified_at": "2026-12-01T00:00:00Z",
+      "max_age_days": 30,
+      "source": "change-1234",
+      "partitions": {
+        "h200_32gpu": {
+          "architecture": "x86_64",
+          "workdir": "scratch-a",
+          "runtimes": ["sha256:<64 hex>"],
+          "gpu_types": {"h200": {"gres_type": "nvidia_h200", "max_gpus_per_node": 8}}
+        }
+      },
+      "gpu_type_limits": {"h200": {"max_gpus_per_project": 16, "max_gpus": 32}}
+    }
+    ```
+
+    A partition's `runtimes` are the SIF digests verified on its nodes, all built for
+    its `architecture`. A GPU type sets exactly one of `gres_type` and `constraint`;
+    a constraint also needs `"scheduler_enforced": true` to be accepted.
+
+    Raises:
+        `ValueError`: If the document is not a valid inventory.
+    """
+    top = _mapping(data, "The GPU type inventory", _INVENTORY_KEYS)
+    for key in ("version", "verified_at", "partitions"):
+        if key not in top:
+            raise ValueError(f"The GPU type inventory needs {key!r}")
+    verified_raw = top["verified_at"]
+    if not isinstance(verified_raw, str):
+        raise ValueError("verified_at must be an ISO 8601 time such as 2026-12-01T00:00:00Z")  # noqa: TRY004
+    try:
+        verified_at = datetime.fromisoformat(verified_raw)
+    except ValueError:
+        raise ValueError(
+            f"verified_at must be an ISO 8601 time such as 2026-12-01T00:00:00Z, got "
+            f"{verified_raw[:40]!r}"
+        ) from None
+    if verified_at.tzinfo is None:
+        raise ValueError("verified_at needs a time zone, such as a trailing Z")
+    max_age_days = top.get("max_age_days", DEFAULT_MAX_AGE.days)
+    if (
+        isinstance(max_age_days, bool)
+        or not isinstance(max_age_days, int)
+        or not 1 <= max_age_days <= MAX_MAX_AGE.days
+    ):
+        raise ValueError(
+            f"max_age_days must be a whole number from 1 to {MAX_MAX_AGE.days}, got "
+            f"{max_age_days!r}"
+        )
+    partitions_raw = top["partitions"]
+    if not isinstance(partitions_raw, Mapping) or not partitions_raw:
+        raise ValueError("partitions must be a non-empty JSON object keyed by partition name")
+    partitions = []
+    for name, raw in partitions_raw.items():
+        entry = _mapping(raw, f"Partition {name!r}", _PARTITION_KEYS)
+        architecture = entry.get("architecture")
+        if architecture not in ARCHITECTURES:
+            raise ValueError(
+                f"Partition {name!r} needs an architecture, one of {sorted(ARCHITECTURES)}"
+            )
+        types_raw = entry.get("gpu_types", {})
+        if not isinstance(types_raw, Mapping):
+            raise ValueError(f"Partition {name!r}: gpu_types must be a JSON object")  # noqa: TRY004
+        types = []
+        for gpu_type, rule in types_raw.items():
+            fields = dict(_mapping(rule, f"GPU type {gpu_type!r} of {name!r}", _TYPE_KEYS))
+            if "max_gpus_per_node" not in fields:
+                raise ValueError(f"GPU type {gpu_type!r} of {name!r} needs max_gpus_per_node")
+            try:
+                types.append((gpu_type, GpuTypeCapability(**fields)))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"GPU type {gpu_type!r} of {name!r}: {exc}") from None
+        digests = entry.get("runtimes", [])
+        if not isinstance(digests, list):
+            raise ValueError(f"Partition {name!r}: runtimes must be a list of sha256 digests")  # noqa: TRY004
+        partitions.append(
+            PartitionCapability(
+                name=name,
+                architecture=architecture,
+                gpu_types=tuple(types),
+                runtimes=tuple(RuntimeArtifact(digest, architecture) for digest in digests),
+                workdir=entry.get("workdir", ""),
+                priority=entry.get("priority", 100),
+            )
+        )
+    limits_raw = top.get("gpu_type_limits", {})
+    if not isinstance(limits_raw, Mapping):
+        raise ValueError("gpu_type_limits must be a JSON object keyed by GPU type")  # noqa: TRY004
+    limits = []
+    for gpu_type, raw in limits_raw.items():
+        fields = dict(_mapping(raw, f"The limit of GPU type {gpu_type!r}", _LIMIT_KEYS))
+        try:
+            limits.append((gpu_type, GpuTypeLimit(**fields)))
+        except ValueError as exc:
+            raise ValueError(f"The limit of GPU type {gpu_type!r}: {exc}") from None
+    return PlatformCapabilities(
+        platform_id=platform_id,
+        version=top["version"],
+        verified_at=verified_at,
+        partitions=tuple(partitions),
+        max_age=timedelta(days=max_age_days),
+        source=top.get("source", "operator"),
+        default_gpu_type=top.get("default_gpu_type"),
+        native_multi_partition=top.get("native_multi_partition", False),
+        limits=tuple(limits),
+    )

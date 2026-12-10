@@ -17,10 +17,26 @@ export type State = (typeof STATES)[number];
 /** Rows a listing page asks for. */
 export const PAGE_SIZE = 50;
 
+/**
+ * The CI access a service principal's run came from. `request_id` (for the link) and, on one
+ * run, `run_id` and `sha` are given only to those who may see the Project's CI access.
+ */
+export interface CISubmitter {
+	repository: string;
+	workflow: string;
+	ref: string;
+	request_id: string | null;
+	requested_by?: string | null;
+	approved_by?: string | null;
+	run_id?: string | null;
+	sha?: string | null;
+}
+
 export interface Owner {
 	kind: 'user' | 'service';
 	user_id: string | null;
 	name: string | null;
+	ci?: CISubmitter | null;
 }
 
 /** The job's shape as resolved (or requested): only what the server shows. */
@@ -68,6 +84,22 @@ export interface ExecutionList {
 	next_page_token: string | null;
 }
 
+/**
+ * An attempt's environment build step, as Nest recorded it: a cache hit (no build job), or a
+ * build job of its own (`env-<job>.out`). `null` on an attempt without an environment, or
+ * one from before Nest recorded builds.
+ */
+export interface EnvironmentBuild {
+	source: 'cache_hit' | 'build';
+	state: 'pending' | 'running' | 'succeeded' | 'failed';
+	slurm_job_id: number | null;
+	environment_id: string;
+	queued_at: string | null;
+	started_at: string | null;
+	finished_at: string | null;
+	failure_reason: string | null;
+}
+
 export interface Attempt {
 	attempt: number;
 	state: State;
@@ -90,6 +122,61 @@ export interface Attempt {
 	function: FunctionName | null;
 	python_version: string | null;
 	resources: Resources;
+	environment_build: EnvironmentBuild | null;
+	accounting: Accounting | null;
+}
+
+/**
+ * An attempt's Slurm accounting, as Nest's collector stored it after the job ended. Every value
+ * Slurm didn't report is null, never zero. The Slurm account and HPC user are never sent.
+ */
+export interface Accounting {
+	status: 'pending' | 'recorded' | 'unavailable';
+	slurm_state: string | null;
+	exit_code: string | null;
+	submit_time: string | null;
+	start_time: string | null;
+	end_time: string | null;
+	queue_wait_seconds: number | null;
+	elapsed_seconds: number | null;
+	alloc_tres: string | null;
+	alloc_cpus: number | null;
+	alloc_memory_mb: number | null;
+	alloc_gpus: number | null;
+	gpu_type: string | null;
+	node_list: string | null;
+	total_cpu_seconds: number | null;
+	max_rss_bytes: number | null;
+}
+
+/** CPUs allocated, and how many were busy on average (TotalCPU ÷ run time) when both are known. */
+export function cpuUse(a: Accounting): string {
+	if (a.alloc_cpus === null) return 'Not reported';
+	const allocated = `${a.alloc_cpus} allocated`;
+	if (a.total_cpu_seconds === null || !a.elapsed_seconds) return allocated;
+	const busy = a.total_cpu_seconds / a.elapsed_seconds;
+	const share = a.alloc_cpus ? ` (${Math.round((100 * busy) / a.alloc_cpus)}%)` : '';
+	return `${allocated} · ${busy.toFixed(1)} busy on average${share}`;
+}
+
+/** Memory allocated, and the largest resident set Slurm measured (MaxRSS) when reported. */
+export function memoryUse(a: Accounting): string {
+	const allocated =
+		a.alloc_memory_mb === null ? null : `${memory(a.alloc_memory_mb * 1024 * 1024)} allocated`;
+	const peak = a.max_rss_bytes === null ? null : `${memory(a.max_rss_bytes)} peak`;
+	return [allocated, peak].filter(Boolean).join(' · ') || 'Not reported';
+}
+
+/** GPUs allocated, such as "2 × a100", from AllocTRES. */
+export function gpuUse(a: Accounting): string {
+	if (a.alloc_gpus === null) return 'None reported';
+	return a.gpu_type ? `${a.alloc_gpus} × ${a.gpu_type}` : `${a.alloc_gpus}`;
+}
+
+/** A memory size, as "512 MiB" or "1.5 GiB". */
+export function memory(n: number): string {
+	if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(1)} GiB`;
+	return bytes(n);
 }
 
 export interface ExecutionDetail {
@@ -104,18 +191,38 @@ export interface ExecutionDetail {
 		updated_at: string | null;
 	};
 	attempts: Attempt[];
-	permissions: { read_output: boolean; cancel: boolean };
-	output: { log: 'available' | 'batch'; result: 'available' | 'pending' | 'none' };
+	/** `build_log`: a platform administrator may read the environment build log. */
+	permissions: {
+		read_output: boolean;
+		read_worker_log: boolean;
+		cancel: boolean;
+		build_log: boolean;
+	};
+	output: {
+		log: 'available' | 'batch';
+		/** Whether the latest attempt keeps the function's output apart from the worker log. */
+		separated: boolean;
+		distributed: boolean;
+		result: 'available' | 'pending' | 'none';
+	};
 }
 
+/** `output`: what the function wrote to stdout and stderr. `worker`: the whole worker job log. */
+export type LogStream = 'output' | 'worker';
+
 export interface ExecutionLog {
-	status: 'available' | 'not_started' | 'not_yet_written' | 'missing';
+	status:
+		'available' | 'not_started' | 'cache_hit' | 'not_yet_written' | 'missing' | 'not_separated';
+	/** `build` for an environment build's log (#288). */
+	stream: LogStream | 'build';
+	rank: number | null;
 	text: string;
 	offset: number;
 	size: number;
 	truncated: boolean;
 	limit: number;
-	state: State;
+	/** The run's state; for the build log, the build's (`EnvironmentBuild.state`). */
+	state: string;
 	terminal: boolean;
 	slurm_job_id: number | null;
 }
@@ -125,6 +232,41 @@ export interface CancelOutcome {
 	signalled: boolean;
 	state: State;
 	terminal: boolean;
+}
+
+/**
+ * Who submitted a run, in words: "You", a member's name, "CI · owner/name (workflow.yml)" for
+ * approved CI access, or a service principal's operator-given name ("Service" without one).
+ */
+export function submitter(row: Pick<ExecutionRow, 'mine' | 'owner'>): string {
+	if (row.mine) return 'You';
+	const owner = row.owner;
+	if (!owner) return '—';
+	if (owner.kind === 'service') {
+		if (owner.ci) return `CI · ${owner.ci.repository} (${owner.ci.workflow})`;
+		return owner.name || 'Service';
+	}
+	return owner.name || 'Former member';
+}
+
+/**
+ * Who requested and approved CI access, as far as the server names them. A name it doesn't give
+ * (no longer a member, or no display name) is said as not shown, never guessed.
+ */
+export function accessPeople(ci: Pick<CISubmitter, 'requested_by' | 'approved_by'>): string {
+	const requested = ci.requested_by;
+	const approved = ci.approved_by;
+	if (requested && approved) return `Access requested by ${requested}, approved by ${approved}`;
+	if (requested) return `Access requested by ${requested}; approver not shown`;
+	if (approved) return `Access approved by ${approved}; requester not shown`;
+	return '';
+}
+
+/** The pinned branch or tag of CI access, as "main" or "tag v1.2". */
+export function refLabel(ref: string): string {
+	if (ref.startsWith('refs/heads/')) return ref.slice('refs/heads/'.length);
+	if (ref.startsWith('refs/tags/')) return `tag ${ref.slice('refs/tags/'.length)}`;
+	return ref;
 }
 
 /** A state's dot (see `Status`): finished, failed, in progress, or not known. */
@@ -212,13 +354,72 @@ export function bytes(n: number): string {
 	return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
-/** Why there is no log text to show. */
-export const NO_LOG: Record<string, string> = {
-	not_started: 'No Slurm job yet, so there is no log. It appears once the job starts writing.',
-	not_yet_written: 'The job hasn’t written any output yet.',
-	missing:
-		'The log file no longer exists on the HPC system. It was removed, or the site purged it. Nest keeps no copy.'
-};
+/**
+ * Why there is no log text to show. A run that ended is never told its log is still
+ * coming: one that ended before Slurm had a job never gets a log, and one whose job
+ * ended leaves no file when the job never wrote one or the file was removed since.
+ */
+export function noLog(log: Pick<ExecutionLog, 'status' | 'terminal'>, workerLog = false): string {
+	if (log.status === 'cache_hit') {
+		return 'The environment was ready already (cache hit), so no build job ran and there is no build log.';
+	}
+	if (log.status === 'not_separated') {
+		return workerLog
+			? 'This run started before Nest kept a function’s output apart from the worker’s own lines. Its output is only in the Worker log.'
+			: 'This run started before Nest kept a function’s output apart from the worker’s own lines, so its output isn’t available here.';
+	}
+	if (log.status === 'not_started') {
+		return log.terminal
+			? 'This run ended before a Slurm job started, so there is no log.'
+			: 'No Slurm job yet, so there is no log. It appears once the job starts writing.';
+	}
+	if (log.status === 'not_yet_written' && !log.terminal) {
+		return 'The job hasn’t written any output yet.';
+	}
+	return 'The Slurm job left no log file on the HPC system. It wrote none, or the file was removed or purged since. Nest keeps no copy.';
+}
+
+/**
+ * The environment build as one timeline step: a cache hit, built in N, failed with its reason,
+ * or still queued or running. A build whose attempt ended without its outcome (`ended`) is said
+ * to be unknown, never guessed.
+ */
+export function buildStep(
+	b: EnvironmentBuild,
+	ended: boolean,
+	now = Date.now()
+): { at: string | null; text: string; tone: 'ok' | 'bad' | 'warn' | 'info' } {
+	const job = b.slurm_job_id ? ` (job ${b.slurm_job_id})` : '';
+	if (b.source === 'cache_hit')
+		return { at: b.queued_at, text: 'Environment ready: cache hit, no build', tone: 'ok' };
+	const from = b.started_at ?? b.queued_at;
+	const took = (end: number) => (from ? span(end - new Date(from).getTime()) : '—');
+	if (b.state === 'succeeded')
+		return {
+			at: b.finished_at,
+			text: `Environment built in ${b.finished_at ? took(new Date(b.finished_at).getTime()) : '—'}${job}`,
+			tone: 'ok'
+		};
+	if (b.state === 'failed')
+		return {
+			at: b.finished_at,
+			text: `Environment build failed${job}${b.failure_reason ? `: ${b.failure_reason}` : ''}`,
+			tone: 'bad'
+		};
+	if (ended)
+		return {
+			at: null,
+			text: `Environment build${job}: last seen ${b.state === 'running' ? 'running' : 'queued'}, outcome not recorded`,
+			tone: 'warn'
+		};
+	if (b.state === 'running')
+		return {
+			at: b.started_at,
+			text: `Environment build running for ${took(now)}${job}`,
+			tone: 'info'
+		};
+	return { at: b.queued_at, text: `Environment build queued${job}`, tone: 'info' };
+}
 
 /** Builds the listing's query: only what is set. */
 export function listQuery(f: {

@@ -65,6 +65,16 @@ service ExecutionService {
     // advisory: every call is admitted again. Needs run.read in the Project and
     // the Execution Registry; a service principal is refused.
     rpc ListPartitions(ListPartitionsRequest) returns (ListPartitionsResponse);
+
+    // Lists the GPU types the x-nest-project-id Project may require
+    // (ExecuteRequest.gpu_type) on this Controller's Platform, from the
+    // operator's capability inventory and the Project's current per-account
+    // grants: only granted (partition, type) pairs, never the rest of the
+    // inventory. Read-only and advisory: every call is admitted again. Needs
+    // run.read in the Project and the Execution Registry; a service principal is
+    // refused. A Controller without "gpu_type/v1" answers UNIMPLEMENTED or
+    // FAILED_PRECONDITION.
+    rpc ListGpuTypes(ListGpuTypesRequest) returns (ListGpuTypesResponse);
 }
 
 message CapabilitiesRequest {}
@@ -80,7 +90,7 @@ message Capabilities {
     // (ExecuteRequest.partition "auto": the Controller places the call) is
     // reserved: no Controller lists it yet. "gpu_type/v1" (ExecuteRequest.gpu_type)
     // is listed only by a Controller that enforces GPU types against a verified
-    // operator capability inventory; none does yet.
+    // operator capability inventory (<prefix>GPU_TYPES).
     repeated string features = 1;
 
     // The slug of the HPC Platform this Controller runs calls on, when it admits
@@ -120,7 +130,21 @@ message ExecuteRequest {
     // GetCapabilities lists "walltime".
     string time = 7;
 
-    // Field 8 is left for the structured Slurm options of #166.
+    // Structured Slurm options (E04, #166): typed `sbatch` allocation options
+    // (qos, account, exclusive) and `srun` step options of a distributed call, such
+    // as {"srun": {"cpu_bind": "cores"}}, and an optional Platform Slurm profile. Each value comes
+    // from a closed vocabulary (see nest.slurm_options) and never reaches a command
+    // line as a raw flag. Unset (or empty) sends nothing, as before this field
+    // existed, and leaves the request digest unchanged. The Controller admits it
+    // only through the Execution Registry and refuses (never drops) an option it
+    // cannot enforce: unknown, unsupported, not permitted on the Platform, or a
+    // step option of a single-process call (INVALID_ARGUMENT or
+    // FAILED_PRECONDITION, invalid_slurm_option or slurm_options_unavailable). An
+    // older Controller would drop it, so the SDK sends it only to a Controller
+    // whose GetCapabilities lists "slurm" (and "slurm_profile" for a profile).
+    // Allocation options and profiles need a Controller with Platform profiles; an
+    // older one refuses sbatch options (slurm_option_unsupported).
+    SlurmOptions slurm = 8;
 
     // The one Slurm partition (`sbatch --partition`) the call selects, such as
     // "16gpus". Empty (unset) runs on the Platform's default partition, as before
@@ -190,6 +214,20 @@ message ExecuteRequest {
     // (INVALID_ARGUMENT, invalid_function_name). A Controller older than this
     // field drops it, which is harmless, so the SDK always sends it.
     FunctionName function = 14;
+}
+
+// Typed Slurm options of one call, by section, keyed by option name (such as
+// "cpu_bind") with string values. `sbatch` holds allocation options and `srun`
+// step options; see nest.slurm_options for the vocabulary.
+message SlurmOptions {
+    map<string, string> sbatch = 1;
+    map<string, string> srun = 2;
+    // The Platform Slurm profile to resolve defaults from, by ID (such as
+    // "throughput"); empty (unset) uses the Platform's default profile. Choosing a
+    // profile never grants anything: a restricted profile needs a grant. A
+    // Controller older than this field would drop it, so the SDK sends it only to
+    // one whose GetCapabilities lists "slurm_profile".
+    string profile = 3;
 }
 
 // A Python function's name: `module` is its `__module__` (such as "train" or
@@ -297,7 +335,11 @@ message ExecutionStatus {
     string created_at = 13;
     string updated_at = 14;
     // Whether exit_code and exit_signal hold Slurm's ExitCode of the job: set only
-    // once the attempt is final and Slurm accounting reported a final state now.
+    // once the attempt is final and Slurm accounting reported a final state. For
+    // an attempt queued for accounting (see accounting), it is the collector's
+    // stored record, known within about one collector interval plus Slurm's
+    // accounting lag; it is never queried per call. An attempt that ended before
+    // the Controller collected accounting is asked now.
     bool exit_code_known = 15;
     // The job's exit status and the signal that ended it (0 when none), from
     // Slurm's ExitCode "<status>:<signal>". A function that raised normally still
@@ -316,6 +358,103 @@ message ExecutionStatus {
     string python_version = 19;
     FunctionName function = 20;
     string runtime_digest = 21;
+    // The latest attempt's Slurm accounting, as the Controller's collector stored
+    // it after the job ended (#263); unset when the attempt was never queued (it
+    // is not final, has no Slurm job, or ended before the Controller collected
+    // accounting). Never names the Slurm account or the HPC UNIX user.
+    AttemptAccounting accounting = 22;
+    // Where a PREPARING execution is, from the latest attempt's durable records,
+    // as ExecutionSummary.stage: "preparing", "environment_build", "staging" or
+    // "submitting". Empty in every other state, when nothing is known, and from a
+    // Controller older than this field. The SDK shows it as progress.
+    string stage = 23;
+    // The latest attempt's environment build step (#288), as the Controller
+    // recorded it; unset for an attempt without an environment or one recorded
+    // before the Controller kept build records. Field 23 is taken by `stage` (#289).
+    EnvironmentBuild environment_build = 24;
+    // The logical GPU type Slurm allocated to the latest attempt, mapped from its
+    // accounting record's typed GRES through the operator's inventory (#192).
+    // Empty while unknown: before the record arrives, when Slurm recorded no
+    // typed GPU or the inventory does not map it, and from a Controller older
+    // than this field. Never guessed from the requested type.
+    string observed_gpu_type = 25;
+    // What Slurm itself reported about the latest attempt's allocation (#166):
+    // where it ran and under which QoS, compared with what the Controller
+    // submitted. Unset when nothing was observed yet (no Slurm job, a job never
+    // seen through the Controller's own channel, or an attempt recorded before
+    // this field).
+    ObservedSlurm observed_slurm = 26;
+}
+
+// One attempt's allocation as Slurm reported it, never filled in from what was
+// requested. An empty field is one Slurm did not report.
+message ObservedSlurm {
+    // squeue (while queued or running) or sacct (Slurm accounting, after the job
+    // ended; it replaces a squeue observation).
+    string source = 1;
+    // RFC 3339, UTC: when the Controller read it.
+    string observed_at = 2;
+    string partition = 3;
+    string qos = 4;
+    // Slurm's NodeList of the allocation, such as "gn[01-02]"; empty while pending.
+    string node_list = 5;
+    // Whether the account Slurm reports is the attempt's recorded account; unset
+    // when Slurm reported none. The account name itself is never in the reply.
+    optional bool account_matches = 6;
+    // What Slurm reports differently from what was submitted, by name:
+    // "partition", "qos" or "account". Empty when everything reported matches.
+    repeated string mismatches = 7;
+}
+
+// One attempt's environment build. The build is a Slurm job of its own, submitted
+// before the worker when the environment is not ready on the HPC system yet.
+message EnvironmentBuild {
+    // cache_hit (ready already; no build job) or build.
+    string source = 1;
+    // pending (submitted, not seen running), running, succeeded or failed. A
+    // build whose outcome the Controller lost keeps its last state while the
+    // attempt is UNKNOWN.
+    string state = 2;
+    // The build's Slurm job ID on the attempt's Platform; 0 when there is none.
+    int64 slurm_job_id = 3;
+    // The environment's 64-hex cache key.
+    string environment_id = 4;
+    // RFC 3339; empty when not reached.
+    string queued_at = 5;
+    string started_at = 6;
+    string finished_at = 7;
+    // Why it failed, for failed only (redacted; never the build log itself).
+    string failure_reason = 8;
+}
+
+
+// One attempt's Slurm accounting (sacct). Every field Slurm did not report is
+// empty or unset; nothing is filled in or assumed zero.
+message AttemptAccounting {
+    // pending (queued, or retried while Slurm's accounting database catches up),
+    // recorded (Slurm's final record is stored), or unavailable (none arrived by
+    // the Controller's deadline).
+    string status = 1;
+    // Slurm's State and ExitCode ("<status>:<signal>") of the allocation.
+    string slurm_state = 2;
+    string exit_code = 3;
+    // RFC 3339, UTC.
+    string submit_time = 4;
+    string start_time = 5;
+    string end_time = 6;
+    // Start minus submit, and ElapsedRaw.
+    optional int64 queue_wait_seconds = 7;
+    optional int64 elapsed_seconds = 8;
+    // AllocTRES as reported, and the counts read from it.
+    string alloc_tres = 9;
+    optional int32 alloc_cpus = 10;
+    optional int64 alloc_memory_mb = 11;
+    optional int32 alloc_gpus = 12;
+    string gpu_type = 13;
+    string node_list = 14;
+    // TotalCPU of the allocation, and the largest MaxRSS of its steps.
+    optional double total_cpu_seconds = 15;
+    optional int64 max_rss_bytes = 16;
 }
 
 message ExecutionLogRequest {
@@ -324,10 +463,16 @@ message ExecutionLogRequest {
     optional int64 offset = 2;
     // Most bytes to return: 0 (unset) means 64 KiB; at most 1 MiB.
     int64 limit = 3;
+    // Which log: "" or "output", what the function wrote to stdout and stderr
+    // (worker protocol 5 and later); "worker", the whole worker job log, which
+    // also holds the platform's own lines and needs an active platform_admin.
+    string stream = 4;
+    // The rank whose output to read, for a distributed call; unset reads rank 0.
+    optional int32 rank = 5;
 }
 
-// A part of an execution's worker job log. The bytes are the job's output as
-// written, neither redacted nor annotated by Nest.
+// A part of one of an execution's logs (see ExecutionLogRequest.stream). The
+// bytes are as written, neither redacted nor annotated by Nest.
 message ExecutionLog {
     string execution_id = 1;
     // False when the job has no log: no Slurm job yet, or its output file does
@@ -347,6 +492,8 @@ message ExecutionLog {
     // next_offset reaches size, no more output follows.
     string state = 8;
     bool terminal = 9;
+    // The log read: "output" or "worker".
+    string stream = 10;
 }
 
 message CancelExecutionResponse {
@@ -440,4 +587,42 @@ message ListPartitionsResponse {
     string platform = 1;
     // The default first, then the listed partitions in the operator's order.
     repeated PartitionInfo partitions = 2;
+}
+
+message ListGpuTypesRequest {}
+
+// One GPU type the Project may require on one partition.
+message GpuTypeInfo {
+    // The logical type, as ExecuteRequest.gpu_type takes it.
+    string gpu_type = 1;
+    // The partition it is granted on, as ExecuteRequest.partition takes it.
+    string partition = 2;
+    // Whether the partition is the Platform's default (a call that names no
+    // partition runs there).
+    bool default_partition = 3;
+    // The partition's CPU architecture, as `uname -m` reports it.
+    string architecture = 4;
+    // GPUs of the type on each node: the most gpu= may ask for.
+    int32 max_gpus_per_node = 5;
+    // The operator's caps on live use of the type, 0 when unset: GPUs one
+    // Project may hold together on the Platform, and GPUs all Projects may.
+    int32 max_gpus_per_project = 6;
+    int32 max_gpus = 7;
+    // GPUs of the type the Project's live attempts hold now on the Platform.
+    int32 project_gpus_in_use = 8;
+    // GPUs counted against max_gpus_per_project now: project_gpus_in_use plus
+    // the Project's live GPUs attributed to no type that may be of this one.
+    // 0 when the type has no cap.
+    int32 project_gpus_counted = 9;
+}
+
+message ListGpuTypesResponse {
+    // The Platform's slug, as Capabilities.platform.
+    string platform = 1;
+    // The inventory's version, and whether it is past its verification age
+    // (every explicit type is then refused until the operator re-verifies it).
+    int32 inventory_version = 2;
+    bool inventory_stale = 3;
+    // Granted pairs, in the inventory's partition order, then by type.
+    repeated GpuTypeInfo gpu_types = 4;
 }

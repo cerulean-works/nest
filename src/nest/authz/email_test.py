@@ -26,7 +26,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, tzinfo
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -36,7 +36,13 @@ from psycopg.types.json import Jsonb
 from .._logging import get_logger
 from ..db._transaction import as_uuid, transaction
 from ..db.outbox import normalize_recipient
-from ..mail import TEST_EMAIL_KIND, TEST_EMAIL_RETENTION_DAYS, EmailService, RenderedEmail
+from ..mail import (
+    TEST_EMAIL_KIND,
+    TEST_EMAIL_RETENTION_DAYS,
+    EmailService,
+    RenderedEmail,
+    email_time,
+)
 from .admin import AdminService
 from .policy import Principal
 
@@ -191,11 +197,12 @@ def mask_recipient(address: str) -> str:
 
 
 def render_test_email(
-    public_url: str, sender: str, request_id: UUID, when: datetime
+    public_url: str, sender: str, request_id: UUID, when: datetime, zone: tzinfo = UTC
 ) -> RenderedEmail:
     """
     The fixed test message: subject and plain-text body. It holds no link to act
-    on, no token and nothing the requester typed.
+    on, no token and nothing the requester typed. `when` is printed in `zone`
+    (`NEST_EMAIL_TIMEZONE`) with [`mail.email_time`].
     """
     host = urlsplit(public_url).hostname or public_url
     lines = [
@@ -203,7 +210,7 @@ def render_test_email(
         "that this deployment can deliver email.",
         "",
         f"Deployment: {public_url}",
-        f"Requested: {when.astimezone(UTC):%Y-%m-%d %H:%M:%S} UTC",
+        f"Requested: {email_time(when, zone)}",
         f"Reference: {request_id}",
         "",
         "No action is needed and there is nothing to reply to. If you did not expect",
@@ -410,7 +417,11 @@ class EmailTestService:
             self._admit(cursor, principal)
             config = self.email.config
             rendered = render_test_email(
-                config.public_url, config.sender_address, request, datetime.now(UTC)
+                config.public_url,
+                config.sender_address,
+                request,
+                datetime.now(UTC),
+                config.timezone,
             )
             status = self.email.outbox.enqueue(
                 message_key=key,

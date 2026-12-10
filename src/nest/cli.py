@@ -18,12 +18,12 @@ Usage:
     nest partitions current [--platform SLUG] [--json]
     nest partitions use NAME|auto [--platform SLUG]   # save the partition calls run on
     nest partitions forget [--platform SLUG]          # back to the Platform's default
-    nest gpu-types list [--platform SLUG] [--json]    # whether the Platform enforces types
+    nest gpu-types list [--platform SLUG] [--json]    # GPU types your Project may require
     nest gpu-types current [--platform SLUG] [--json]
     nest gpu-types use TYPE [--platform SLUG]         # save the GPU type calls require
     nest gpu-types forget [--platform SLUG]           # back to untyped GPUs
     nest execution status ID [--wait [--timeout S]] [--json]
-    nest execution logs ID [--tail BYTES] [--offset N] [--follow [--timeout S]] [--json]
+    nest execution logs ID [--worker | --rank N] [--tail BYTES] [--offset N] [--follow [--timeout S]] [--json]
 
 Every command talks to the Nest named by `--url`, else `NEST_AUTH_URL`, else the
 Cerulean-hosted Nest at `https://nest.cerulean.works`. Its earlier origin,
@@ -58,14 +58,17 @@ are refused. `nest partition` is the same command.
 `nest gpu-types` likewise saves, per Platform and account, the GPU type (such as
 `h200`) a call that names none in `@nest.remote(gpu_type=...)` requires.
 `NEST_GPU_TYPE` overrides it, and the decorator's `gpu_type=` overrides both. A
-type is sent only to a Controller that enforces GPU types (`gpu_type/v1`); none
-does yet, so calls that require one are refused until then. `nest gpu-type` is the
-same command.
+type is sent only to a Controller that enforces GPU types (`gpu_type/v1`), against
+its operator's inventory; any other Controller refuses calls that require one.
+`list` shows the types your Project is granted there. `nest gpu-type` is the same
+command.
 
 `nest execution` reads a detached execution by its ID from the same Controller, for
 example in a CI step: `status` prints its state, the Slurm job's exit code and the
-function's outcome, and `--wait` polls until it is final; `logs` prints its worker
-job log (the last 64 KiB by default), and `--follow` keeps printing new output
+function's outcome, and `--wait` polls until it is final; `logs` prints what its
+function wrote to stdout and stderr (the last 64 KiB by default; `--rank N` for
+a rank of a distributed call), or with `--worker` the whole worker job log, which
+only a Platform administrator may read; `--follow` keeps printing new output
 until the execution is final or `UNKNOWN`. `--json` prints machine-readable JSON (one object per
 read with `logs --follow`).
 
@@ -118,9 +121,18 @@ from .platforms import (
 )
 
 
+def _version_line() -> str:
+    from . import __version__
+
+    return f"nest {__version__}"
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="nest", description="Sign in to Nest and discover HPC Platforms."
+    )
+    parser.add_argument(
+        "--version", action="version", version=_version_line(), help="show the SDK version"
     )
     url = argparse.ArgumentParser(add_help=False)
     url.add_argument(
@@ -132,6 +144,7 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("version", help="show the SDK version, as nest --version")
     signin = commands.add_parser(
         "login", parents=[url], help="sign in by approving this CLI in a browser"
     )
@@ -238,7 +251,7 @@ def _parser() -> argparse.ArgumentParser:
     gpu_type_actions.add_parser(
         "list",
         parents=[on_platform, as_json],
-        help="show whether the Platform's Controller enforces GPU types, and your choice",
+        help="list the GPU types your Project may require on the Platform, and your choice",
     )
     gpu_type_actions.add_parser(
         "current",
@@ -273,7 +286,15 @@ def _parser() -> argparse.ArgumentParser:
         "--timeout", type=float, metavar="SECONDS", help="with --wait, give up after this long"
     )
     read_log = execution_actions.add_parser(
-        "logs", parents=[target], help="print its worker job log"
+        "logs", parents=[target], help="print its function's output (stdout and stderr)"
+    )
+    read_log.add_argument(
+        "--worker",
+        action="store_true",
+        help="print the whole worker job log instead (Platform administrators only)",
+    )
+    read_log.add_argument(
+        "--rank", type=int, metavar="N", help="a distributed call's rank to read (default 0)"
     )
     read_log.add_argument(
         "--tail",
@@ -453,9 +474,27 @@ def _projects(args) -> int:
     try:
         with _channel(client) as channel:
             if args.action == "current":
-                choice = selection.select_project(
-                    client, channel, session.access_token, session.user_id, interactive=False
-                )
+                try:
+                    choice = selection.select_project(
+                        client, channel, session.access_token, session.user_id, interactive=False
+                    )
+                except ProjectSelectionError as exc:
+                    if (
+                        exc.reason != "ambiguous"
+                        or client.service_identity  # never prompts: keep NEST_PROJECT_ID advice
+                        or not selection.is_interactive()
+                    ):
+                        raise
+                    # `current` never prompts, but this terminal could: say how to choose.
+                    listed = str(exc).partition("\n")[2]
+                    print(
+                        "nest: you can run in several Nest Projects and none is chosen here. "
+                        "Choose one with `nest projects select`, or `nest projects use <ID>`; "
+                        "the first call from this terminal would also ask. Nothing was "
+                        "saved.\n" + listed,
+                        file=sys.stderr,
+                    )
+                    return 1
                 if choice is None:
                     print("This Controller needs no Project.")
                     return 0
@@ -864,9 +903,9 @@ def _gpu_types(args) -> int:
 
     The Platform is `--platform`, else the one the SDK's Controller reports in
     `GetCapabilities`, so a type saved for one Platform never applies on another.
-    `list` reports whether that Controller enforces GPU types (`gpu_type/v1`); the
-    types themselves come from its operator's inventory, which no Controller
-    publishes yet, so it lists none.
+    `list` reports whether that Controller enforces GPU types (`gpu_type/v1`) and,
+    when it does, asks it (`ListGpuTypes`) for the types the Project the SDK would
+    use is granted, from its operator's inventory.
     """
     from . import gpu_type_selection as gpu_types
     from . import partition_selection as partitions
@@ -895,12 +934,22 @@ def _gpu_types(args) -> int:
         session = ensure_session(load_cli_auth_config(url=client.auth_url))
         token, user_id = session.access_token, session.user_id
     enforced: bool | None = None  # Unknown when the Controller was not asked.
+    listing = None
     if platform is None or args.action in ("list", "use"):
         try:
             with _channel(client) as channel:
                 served, features = partitions.controller_capabilities(
                     channel, _cli_metadata(client, token)
                 )
+                if (
+                    args.action == "list"
+                    and PROTOCOL_CAPABILITY in features
+                    and platform in (None, served)
+                ):
+                    listing = _gpu_listing(client, channel, token, user_id)
+        except ProjectSelectionError as exc:
+            print(f"nest: {exc}", file=sys.stderr)
+            return 1
         except grpc.RpcError as exc:
             error = _controller_error(
                 exc,
@@ -940,7 +989,7 @@ def _gpu_types(args) -> int:
     key = partitions.partition_key(client, user_id, platform)
     saved = store.get(key) if store is not None else None
     if args.action == "list":
-        return _print_gpu_types(client, platform, bool(enforced), saved, args.json)
+        return _print_gpu_types(client, platform, bool(enforced), listing, saved, args.json)
     if args.action == "current":
         return _current_gpu_type(client, platform, saved, args.json)
     if store is None:
@@ -982,14 +1031,29 @@ def _gpu_types(args) -> int:
     return 0
 
 
-def _print_gpu_types(client, platform: str, enforced: bool, saved: str | None, as_json: bool):
+def _gpu_listing(client, channel, token, user_id):
+    """`ListGpuTypes` in the Project the SDK would use, or `None` where it is unavailable."""
+    from . import gpu_type_selection as gpu_types
+    from . import project_selection as selection
+
+    choice = selection.select_project(client, channel, token, user_id, interactive=False)
+    project = choice.project_id if choice is not None else None
+    return gpu_types.list_gpu_types(channel, _cli_metadata(client, token, project))
+
+
+def _print_gpu_types(
+    client, platform: str, enforced: bool, listing, saved: str | None, as_json: bool
+) -> int:
+    listed = list(listing.gpu_types) if listing is not None else []
     if as_json:
         payload = {
             "platform": platform,
             "enforced": enforced,
+            "inventory_version": listing.inventory_version if listing is not None else None,
+            "inventory_stale": listing.inventory_stale if listing is not None else None,
             "saved_gpu_type": saved,
             "env_gpu_type": client.gpu_type,
-            "gpu_types": [],
+            "gpu_types": [g.as_dict() for g in listed],
         }
         print(json.dumps(payload, indent=2))
         return 0
@@ -999,11 +1063,45 @@ def _print_gpu_types(client, platform: str, enforced: bool, saved: str | None, a
             "so it offers none; calls with a GPU type are refused there and calls without "
             "one ask for untyped GPUs."
         )
-    else:
+    elif listing is None:
         print(
             f"{platform}: the Controller enforces GPU types against its operator's "
-            "inventory, but this version of nest cannot list them; ask the operator."
+            "inventory but cannot list them (it predates ListGpuTypes); ask the operator."
         )
+    else:
+        stale = (
+            "; it is past its verification age, so every GPU type is refused until the "
+            "operator re-verifies it"
+            if listing.inventory_stale
+            else ""
+        )
+        print(f"{platform}: GPU type inventory v{listing.inventory_version}{stale}")
+        if not listed:
+            print(
+                "  Your Project is granted no GPU type here; calls without one ask for "
+                "untyped GPUs. Ask the operator (nest-db account allow-gpu-type)."
+            )
+        for g in listed:
+            where = f"{g.partition} (default)" if g.default_partition else g.partition
+            caps = ", ".join(
+                f"{label} {value}"
+                for label, value in (
+                    ("per Project", g.max_gpus_per_project),
+                    ("in total", g.max_gpus),
+                )
+                if value is not None
+            )
+            usage = f"; {g.project_gpus_in_use} in use by your Project" if caps else ""
+            if caps and g.project_gpus_counted > g.project_gpus_in_use:
+                usage += (
+                    f", {g.project_gpus_counted} counted against the limit with GPUs of "
+                    "no recorded type that may be this one"
+                )
+            limit = f"; limit {caps}{usage}" if caps else ""
+            print(
+                f"  {g.gpu_type:<12} {where}: {g.architecture}, up to "
+                f"{g.max_gpus_per_node} per node{limit}"
+            )
     for label, value in (("saved", saved), ("NEST_GPU_TYPE", client.gpu_type)):
         if value is not None:
             print(f"  {label}: {value}")
@@ -1070,6 +1168,7 @@ def _log_json(log) -> str:
             "slurm_job_id": log.slurm_job_id,
             "state": log.state,
             "terminal": log.terminal,
+            "stream": log.stream,
             "text": log.text,
             "data_base64": base64.b64encode(log.data).decode(),
         }
@@ -1100,7 +1199,10 @@ def _execution(args) -> int:
     if args.timeout is not None and args.timeout < 0:
         raise ValueError("--timeout must not be negative")
     deadline = None if args.timeout is None else time.monotonic() + args.timeout
-    log = job.logs(args.tail, offset=args.offset)
+    stream = "worker" if args.worker else "output"
+    if args.worker and args.rank is not None:
+        raise ValueError("--rank reads the output stream; it does not apply with --worker")
+    log = job.logs(args.tail, offset=args.offset, stream=stream, rank=args.rank)
     interval = max(args.interval, 0.5)
     first = True
     while True:
@@ -1127,13 +1229,21 @@ def _execution(args) -> int:
             # Caught up: wait for more output.
             time.sleep(interval if remaining is None else min(interval, remaining))
         # A log that did not exist yet is read from its start once it does.
-        log = job.logs(args.tail, offset=log.next_offset if log.exists else 0)
+        log = job.logs(
+            args.tail,
+            offset=log.next_offset if log.exists else 0,
+            stream=stream,
+            rank=args.rank,
+        )
     return _outcome_status(job.status())
 
 
 def main(argv: list[str] | None = None) -> int:
     """Runs `nest`. Returns the exit status."""
     args = _parser().parse_args(argv)
+    if args.command == "version":
+        print(_version_line())
+        return 0
     if args.command == "execution":
         try:
             return _execution(args)
