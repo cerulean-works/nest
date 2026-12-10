@@ -29,12 +29,30 @@
   that ended before Slurm had a job says it never had a log; an ended job with no
   log file says the job wrote none or the file was removed since (#278, #281).
 
+- **The run page shows the environment build as its own step** (#288): a cache
+  hit, a build queued or running (with its Slurm job ID), built in N minutes, or
+  failed with the reason. Platform administrators get an **Environment build
+  log** tab (`env-<job>.out`, masked and audited like the worker log); other
+  roles see only the state and reason.
+
 ## Documentation
 
 - The Quickstart shows the `nest projects use` step inline for users with several
   Projects (#262, #264).
 
+## gRPC
+
+- **`ExecutionStatus.environment_build`** (field 23, message `EnvironmentBuild`)
+  carries the latest attempt's environment build: source (`cache_hit` or
+  `build`), state, build job ID, environment ID, queued, started and finished
+  times and the failure reason. Unset for calls without environment files and
+  attempts recorded before migration 0031 (#288).
+
 ## Operators
+
+- **Migration `0031_attempt_environment_builds`** adds the
+  `attempt_environment_builds` table (additive; no existing row changes). Run
+  `nest-db upgrade` before deploying a Controller with it (#288).
 
 - The Controller image is unchanged in behavior and no longer contains pytest.
   The `smoke (controller)` CI job installs the locked `test` group, hash-checked,

@@ -6,6 +6,7 @@ The Console's Executions routes (G01/G02b), served by the auth listener.
 | `GET` | `/api/projects/<id>/executions` | A page of the Project's executions on this Controller's Platform |
 | `GET` | `/api/projects/<id>/executions/<eid>` | One execution: its state, attempts, identity digests and what the caller may do |
 | `GET` | `/api/projects/<id>/executions/<eid>/logs` | The end of its worker job log, redacted (`?download=1`: as a text file) |
+| `GET` | `/api/projects/<id>/executions/<eid>/build-log` | The end of its latest attempt's environment build log, redacted, for platform administrators only (`?download=1` too) |
 | `POST` | `/api/projects/<id>/executions/<eid>/cancel` | Cancels it, as `CancelExecution` does |
 
 They use the Controller's own execution checks on the same records (see
@@ -35,6 +36,13 @@ role the Project's runs (see the permission matrix in [`authz.decide`]).
   newline is held back until it is complete. At most [`auth.executions_api.LOG_VIEW_BYTES`] are
   answered from the log's end (`truncated` says when more came before), and a
   download at most [`backends.slurm.SlurmBackend.MAX_LOG_BYTES`].
+- Each attempt shows its environment build step (#288): a cache hit, or the
+  build job's state, times and failure reason, to everyone who may open the run.
+  The build log itself (`<worker_workdir>/env-<job_id>.out`, the same fixed
+  path, redaction and windowing as the worker log) is read only by an active
+  `platform_admin` in a browser session who may also open the run; a refusal is
+  `403 forbidden` (`platform_admin_required`) and recorded, and every allowed
+  read is audited (`run.read`, `read: build_log`) before anything is read.
 - A result is never read, downloaded or unpickled here: the page says whether
   one exists, and the SDK fetches it.
 - Cancellation is `run.cancel` on the caller's own execution, recorded in the
@@ -71,9 +79,10 @@ from ..authz import (
     decide,
     session_allows,
 )
+from ..authz.service import is_platform_admin
 from ..backends.slurm import SlurmBackend
 from ..db._transaction import transaction
-from ..db.executions import Attempt, Execution, ListingTimeoutError
+from ..db.executions import Attempt, EnvironmentBuild, Execution, ListingTimeoutError
 from ..detached import (
     STATES,
     attempt_statuses,
@@ -114,6 +123,7 @@ _ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("executions",): ("GET",),
     ("executions", "{eid}"): ("GET",),
     ("executions", "{eid}", "logs"): ("GET",),
+    ("executions", "{eid}", "build-log"): ("GET",),
     ("executions", "{eid}", "cancel"): ("POST",),
 }
 
@@ -324,6 +334,7 @@ class ExecutionConsole:
         status = observed_status(admission, record)
         execution = admission.registry.get(execution_id, project_id=project_id)
         attempts = admission.registry.attempts(execution_id, project_id=project_id)
+        builds = admission.registry.environment_builds(execution_id, project_id=project_id)
         assert execution is not None
         latest = attempts[-1] if attempts else None
         role = self._role(who, project_id)
@@ -331,6 +342,9 @@ class ExecutionConsole:
         # What the page offers. Each route decides again, from the role read then.
         read_output = bool(decide(who, role, Action.ARTIFACT_READ_SENSITIVE, target))
         cancel = bool(decide(who, role, Action.RUN_CANCEL, target)) and not status.terminal
+        # The build log is for platform administrators only (#288); members see
+        # the build's state and failure reason.
+        build_log = read_output and execution.kind == "execution" and self._platform_admin(who)
         owners = bool(session_allows(who, Action.MEMBER_LIST))
         name = self._owner_name(execution) if owners else None
         row = _row(
@@ -360,8 +374,8 @@ class ExecutionConsole:
         )
         return {
             "execution": row,
-            "attempts": [_attempt(execution, a) for a in attempts],
-            "permissions": {"read_output": read_output, "cancel": cancel},
+            "attempts": [_attempt(execution, a, builds.get(a.id)) for a in attempts],
+            "permissions": {"read_output": read_output, "cancel": cancel, "build_log": build_log},
             "output": {
                 "log": "available" if execution.kind == "execution" else "batch",
                 "result": (
@@ -408,39 +422,77 @@ class ExecutionConsole:
         job_id = attempt.slurm_job_id if attempt is not None else None
         if job_id is None:
             return LogView("not_started", state=state.state, terminal=state.terminal)
-        window = admission.backend.read_log_window(job_id, limit=limit)
-        if window is None:
-            return LogView(
-                "missing" if state.terminal else "not_yet_written",
-                state=state.state,
-                terminal=state.terminal,
-                slurm_job_id=job_id,
+        return _log_view(admission, job_id, limit=limit, state=state.state, live=not state.terminal)
+
+    def build_log(
+        self, who: Principal, project_id: UUID, execution_id: str, *, limit: int
+    ) -> LogView:
+        """
+        The end of the latest attempt's environment build log (`env-<job>.out`), at
+        most `limit` bytes, redacted: for platform administrators only (#288).
+
+        The caller needs what reading the run's own log needs, and to be an active
+        `platform_admin` through a browser session, read from the database now.
+        Every allowed read is audited (`run.read`, `read: build_log`) before
+        anything is read; a refusal is recorded too.
+
+        Raises:
+            [`authz.AccessDeniedError`]: Not found, `403` for a caller who may not
+                read the run's output, or `403 platform_admin_required`.
+            LogRefusedError: A batch job, or an attempt this Controller cannot read.
+            [`errors.InfrastructureError`]: The login node could not be asked.
+        """
+        admission = self._admission()
+        self._limit(who)
+        self._record(who, project_id, execution_id, Action.RUN_READ, output=True)
+        if not self._platform_admin(who):
+            decision = Decision(False, "platform_admin_required")
+            self.access.authorizer.denied(
+                who,
+                str(Action.RUN_READ),
+                project_id,
+                decision.reason,
+                {"read": "build_log", "execution_id": execution_id, "via": "console"},
             )
-        data = window.data
-        if window.offset > 0:
-            # Shown from the first whole line, so no part of a line (or of a secret
-            # registered line by line) starts the text.
-            cut = data.find(b"\n")
-            skipped = cut + 1 if cut >= 0 else len(data)
-            data = data[skipped:]
-            offset = window.offset + skipped
-        else:
-            offset = 0
-        if not state.terminal and data and not data.endswith(b"\n"):
-            # A live job may be mid-write: its last line (perhaps part of a secret)
-            # waits for the next read.
-            cut = data.rfind(b"\n")
-            data = data[: cut + 1] if cut >= 0 else b""
-        text = redact(data.decode("utf-8", errors="replace"))
-        return LogView(
-            "available",
-            text,
-            offset,
-            window.size,
-            state=state.state,
-            terminal=state.terminal,
-            slurm_job_id=job_id,
+            raise AccessDeniedError(Action.RUN_READ, decision)
+        record = self._record(
+            who,
+            project_id,
+            execution_id,
+            Action.RUN_READ,
+            audited={"read": "build_log", "offset": None, "limit": limit, "via": "console"},
+            output=True,
         )
+        execution, attempt = latest_attempt(admission, record)
+        assert execution is not None
+        if execution.kind != "execution":
+            raise LogRefusedError(
+                "execution_no_log", "A batch job's output is wherever its own script writes it."
+            )
+        build = admission.registry.environment_build(attempt.id) if attempt is not None else None
+        job_id = build.slurm_job_id if build is not None else None
+        if build is None or job_id is None:
+            return LogView("not_started", state=build.state if build else "", terminal=False)
+        refusal = admission.operable(attempt) if attempt is not None else None
+        if refusal is not None:
+            raise LogRefusedError(
+                refusal, "This Controller cannot read this execution's log through its own channel."
+            )
+        return _log_view(
+            admission,
+            job_id,
+            limit=limit,
+            state=build.state,
+            live=not build.final,
+            job="environment",
+        )
+
+    def _platform_admin(self, who: Principal) -> bool:
+        """Whether the caller is an active `platform_admin` in a browser session now."""
+        if who.session_kind != "browser":
+            return False
+        with transaction(self.access.authorizer.database, None, "read a platform role") as cursor:
+            return is_platform_admin(cursor, who.user_id)
 
     @staticmethod
     def _refuse_inoperable(admission: RegistryAdmission, attempt: Attempt | None) -> None:
@@ -501,6 +553,54 @@ class ExecutionConsole:
         return row["name"] if row else None
 
 
+def _log_view(
+    admission: RegistryAdmission,
+    job_id: int,
+    *,
+    limit: int,
+    state: str,
+    live: bool,
+    job: str = "worker",
+) -> LogView:
+    """
+    The redacted end of a job's log as the Console shows it: from its first whole
+    line, and while `live`, without a last line still being written.
+    """
+    window = admission.backend.read_log_window(job_id, limit=limit, job=job)
+    if window is None:
+        return LogView(
+            "not_yet_written" if live else "missing",
+            state=state,
+            terminal=not live,
+            slurm_job_id=job_id,
+        )
+    data = window.data
+    if window.offset > 0:
+        # Shown from the first whole line, so no part of a line (or of a secret
+        # registered line by line) starts the text.
+        cut = data.find(b"\n")
+        skipped = cut + 1 if cut >= 0 else len(data)
+        data = data[skipped:]
+        offset = window.offset + skipped
+    else:
+        offset = 0
+    if live and data and not data.endswith(b"\n"):
+        # A live job may be mid-write: its last line (perhaps part of a secret)
+        # waits for the next read.
+        cut = data.rfind(b"\n")
+        data = data[: cut + 1] if cut >= 0 else b""
+    text = redact(data.decode("utf-8", errors="replace"))
+    return LogView(
+        "available",
+        text,
+        offset,
+        window.size,
+        state=state,
+        terminal=not live,
+        slurm_job_id=job_id,
+    )
+
+
 def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
 
@@ -558,7 +658,9 @@ def _row(
     }
 
 
-def _attempt(execution: Execution, attempt: Attempt) -> dict[str, object]:
+def _attempt(
+    execution: Execution, attempt: Attempt, build: EnvironmentBuild | None = None
+) -> dict[str, object]:
     status = execution_status(execution, attempt, "recorded")
     return {
         "attempt": attempt.attempt_number,
@@ -582,6 +684,23 @@ def _attempt(execution: Execution, attempt: Attempt) -> dict[str, object]:
         "function": _function(attempt),
         "python_version": attempt.call.python_version,
         "resources": _resources(execution, attempt),
+        "environment_build": _build(build),
+    }
+
+
+def _build(build: EnvironmentBuild | None) -> dict[str, object] | None:
+    """An attempt's environment build step; `None` when none is recorded."""
+    if build is None:
+        return None
+    return {
+        "source": build.source,
+        "state": build.state,
+        "slurm_job_id": build.slurm_job_id,
+        "environment_id": build.environment_id,
+        "queued_at": _iso(build.queued_at),
+        "started_at": _iso(build.started_at),
+        "finished_at": _iso(build.finished_at),
+        "failure_reason": build.failure_reason,
     }
 
 
@@ -638,6 +757,9 @@ def project_executions_api(handler: _Handler, method: str, parts: list[str], who
         elif shape == ("executions", "{eid}", "logs"):
             assert eid is not None
             _log(handler, service, who, pid, eid)
+        elif shape == ("executions", "{eid}", "build-log"):
+            assert eid is not None
+            _log(handler, service, who, pid, eid, build=True)
         else:
             assert eid is not None
             handler._json(HTTPStatus.OK, service.cancel(who, pid, eid))
@@ -701,10 +823,19 @@ def _list(handler: _Handler, service: ExecutionConsole, who: Principal, pid: UUI
     handler._json(HTTPStatus.OK, answer)
 
 
-def _log(handler: _Handler, service: ExecutionConsole, who: Principal, pid: UUID, eid: str) -> None:
+def _log(
+    handler: _Handler,
+    service: ExecutionConsole,
+    who: Principal,
+    pid: UUID,
+    eid: str,
+    *,
+    build: bool = False,
+) -> None:
     download = handler._query_value("download") in ("1", "true")
     limit = SlurmBackend.MAX_LOG_BYTES if download else LOG_VIEW_BYTES
-    view = service.log(who, pid, eid, limit=limit)
+    read = service.build_log if build else service.log
+    view = read(who, pid, eid, limit=limit)
     if download:
         if view.status != "available":
             handler._json(HTTPStatus.NOT_FOUND, {"error": "log_unavailable", "status": view.status})
@@ -717,7 +848,11 @@ def _log(handler: _Handler, service: ExecutionConsole, who: Principal, pid: UUID
         handler._send(
             HTTPStatus.OK,
             head + view.text,
-            {"Content-Disposition": f'attachment; filename="execution-{eid}.log"'},
+            {
+                "Content-Disposition": (
+                    f'attachment; filename="execution-{eid}{"-build" if build else ""}.log"'
+                )
+            },
             content_type="text/plain; charset=utf-8",
         )
         return

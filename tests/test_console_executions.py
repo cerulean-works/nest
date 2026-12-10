@@ -295,11 +295,17 @@ class DetailTests(_ConsoleExecutionsBase):
         self.assertIsNotNone(attempt["finished_at"])
         self.assertEqual(answer["output"], {"log": "available", "result": "available"})
         # Final: nobody may cancel; its submitter reads its output.
-        self.assertEqual(answer["permissions"], {"read_output": True, "cancel": False})
+        self.assertEqual(
+            answer["permissions"], {"read_output": True, "cancel": False, "build_log": False}
+        )
+        # No environment files: no environment build step.
+        self.assertIsNone(attempt["environment_build"])
         for user in (self.owner, self.admin):
             with self.subTest(user=user):
                 seen = self.ok("GET", self.path(execution_id), user)
-                self.assertEqual(seen["permissions"], {"read_output": True, "cancel": False})
+                self.assertEqual(
+                    seen["permissions"], {"read_output": True, "cancel": False, "build_log": False}
+                )
         # A viewer, and a member who didn't submit it, open nothing: not its error
         # message, attempts or whether it has a result. The refusal says why.
         other = self.identities.create_user(display_name="other").id

@@ -66,8 +66,17 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
 [Reconcile an unknown attempt](execution-registry#reconcile-an-unknown-attempt)).
 
 - **Timeline**: what Nest recorded for each attempt, in order. That includes
-  acceptance, the `sbatch`, Slurm's job ID, any cancellation request and when
-  `scancel` was sent, and the final state as Slurm reported it.
+  acceptance, the environment build, the `sbatch`, Slurm's job ID, any
+  cancellation request and when `scancel` was sent, and the final state as
+  Slurm reported it.
+- **Environment build**: a call that ships environment files either finds its
+  environment ready on the HPC system or runs a separate Slurm build job first.
+  The timeline says which: **cache hit, no build**, **queued** or **running**
+  (with the build's job ID and how long it has run), **built in N min**, or
+  **failed** with the reason. A build whose outcome Nest lost (the attempt is
+  **Unknown**) says it was last seen queued or running; Nest never guesses its
+  outcome. Runs from before Nest recorded builds, and calls without environment
+  files, show no build step.
 - **Function** and **Python**: the called function's qualname and module, and
   the client's Python version, or **Not recorded** for an older run.
 - **Environment and runtime**: the attempt's environment digest (or "None sent"
@@ -100,6 +109,13 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   so don't print secrets. While a run is live, a last line without its newline
   is held back until it is complete, so a secret being written is never shown
   in part.
+- **Environment build log** (a tab beside **Log**, for platform administrators
+  only): the end of the latest attempt's build job log,
+  `<NEST_SLURM_WORKDIR>/env-<build job ID>.out`, read, windowed and masked
+  exactly as the worker log. Members, Owners and Admins see the build's state
+  and failure reason, never the log. The tab is offered to an active platform
+  administrator who may also open the run; the server checks the role again
+  on every read.
 - While a run is live, the page reads its state and log again every 10 seconds.
   Use **Refresh** to read them sooner. Logs aren't streamed live.
 - **Cancel run** works only on your own run. It has the effect of `job.cancel()`:
@@ -108,8 +124,9 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   Nest never treats a cancellation request as proof that Slurm cancelled the run.
 
 Every log read from the Console is recorded in the security audit log as
-`run.read` with `read: logs` and `via: console` before anything is read. Every
-cancellation is recorded as `run.cancel`.
+`run.read` with `read: logs` (or `read: build_log`) and `via: console` before
+anything is read. A refused build log read is recorded as denied
+(`platform_admin_required`). Every cancellation is recorded as `run.cancel`.
 
 When no log can be shown, the page says why:
 
@@ -137,12 +154,15 @@ policy for the work directory's file system. After that, the run's page shows
 "The log file no longer exists" and keeps every other recorded detail of the run.
 The registry records stay until the operator removes them. To keep logs for a
 fixed time, run your own cleanup of `worker-*.out` files older than that time.
+Environment build logs (`env-*.out`) follow the same rules.
 
 The routes behind the page are `GET /api/projects/<id>/executions` (with
 `state`, `created_after`, `created_before`, `mine`, `limit` and `page_token`),
 `GET .../executions/<execution ID>`, `GET .../executions/<execution ID>/logs`
-(with `download=1` for the file) and `POST .../executions/<execution ID>/cancel`.
-They are served by the auth listener inside the Controller process. The routes that reach the HPC system (one run, its log and its cancellation)
+(with `download=1` for the file), `GET .../executions/<execution ID>/build-log`
+(platform administrators; `download=1` too; `403 platform_admin_required`
+otherwise) and `POST .../executions/<execution ID>/cancel`.
+They are served by the auth listener inside the Controller process. The routes that reach the HPC system (one run, its logs and its cancellation)
 take a token from the same per-User budget as the gRPC calls,
 `NEST_GRPC_RATE_LIMIT_PER_USER`. When it is spent, they answer `429
 rate_limited` with `Retry-After`, and nothing reaches the login node. A

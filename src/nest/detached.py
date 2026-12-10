@@ -51,7 +51,13 @@ from typing import TYPE_CHECKING, Any
 from ._logging import get_logger
 from .admission import REMOTE_APPLICATION_ERROR
 from .backends.slurm import FINAL_JOB_STATES, parse_exit_code
-from .db.executions import FINAL_ATTEMPT_STATUSES, Attempt, Execution, ListedExecution
+from .db.executions import (
+    FINAL_ATTEMPT_STATUSES,
+    Attempt,
+    EnvironmentBuild,
+    Execution,
+    ListedExecution,
+)
 from .errors import InfrastructureError
 from .outcome import RAISED, RETURNED, WORKER_PROTOCOL
 from .proto import execution_pb2
@@ -218,6 +224,7 @@ def execution_status(
     attempt: Attempt | None,
     evidence: str,
     exit_code: tuple[int, int] | None = None,
+    build: EnvironmentBuild | None = None,
 ) -> execution_pb2.ExecutionStatus:
     """
     The client's view of an execution and its latest attempt. See the module table.
@@ -229,6 +236,8 @@ def execution_status(
         exit_code (`tuple[int, int]`, *optional*): The job's `(exit status,
             signal)` as Slurm accounting reported it for the final attempt (see
             [`backends.slurm.parse_exit_code`]); `None` leaves it unknown.
+        build ([`db.executions.EnvironmentBuild`], *optional*): The latest
+            attempt's environment build, when one is recorded.
     """
     if evidence not in EVIDENCE:
         raise ValueError(f"Unknown evidence {evidence!r}")
@@ -278,6 +287,21 @@ def execution_status(
             else None
         ),
         runtime_digest=attempt.runtime_digest or "",
+        environment_build=environment_build_message(build) if build is not None else None,
+    )
+
+
+def environment_build_message(build: EnvironmentBuild) -> execution_pb2.EnvironmentBuild:
+    """An attempt's recorded environment build, as `ExecutionStatus.environment_build`."""
+    return execution_pb2.EnvironmentBuild(
+        source=build.source,
+        state=build.state,
+        slurm_job_id=build.slurm_job_id or 0,
+        environment_id=build.environment_id,
+        queued_at=_timestamp(build.queued_at),
+        started_at=_timestamp(build.started_at),
+        finished_at=_timestamp(build.finished_at),
+        failure_reason=build.failure_reason or "",
     )
 
 
@@ -352,7 +376,11 @@ def observed_status(
         evidence = admission.operable(attempt) or "recorded"
     assert execution is not None
     return execution_status(
-        execution, attempt, evidence, final_exit_code(admission, attempt) if exit_code else None
+        execution,
+        attempt,
+        evidence,
+        final_exit_code(admission, attempt) if exit_code else None,
+        admission.registry.environment_build(attempt.id) if attempt is not None else None,
     )
 
 

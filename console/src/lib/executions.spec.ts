@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+	buildStep,
 	bytes,
 	elapsed,
 	listQuery,
@@ -76,5 +77,61 @@ describe('executions', () => {
 		const now = new Date('2026-12-09T12:00:00Z').getTime();
 		expect(since('0', now)).toBeUndefined();
 		expect(since('24', now)).toBe('2026-12-08T12:00:00.000Z');
+	});
+
+	it('says the environment build step plainly', () => {
+		const base = {
+			environment_id: 'a'.repeat(64),
+			queued_at: '2026-12-10T00:00:00+00:00',
+			started_at: null,
+			finished_at: null,
+			failure_reason: null,
+			slurm_job_id: null
+		};
+		expect(
+			buildStep(
+				{ ...base, source: 'cache_hit', state: 'succeeded', finished_at: base.queued_at },
+				true
+			)
+		).toEqual({
+			at: base.queued_at,
+			text: 'Environment ready: cache hit, no build',
+			tone: 'ok'
+		});
+		const built = {
+			...base,
+			source: 'build' as const,
+			slurm_job_id: 41,
+			started_at: '2026-12-10T00:01:00+00:00'
+		};
+		expect(
+			buildStep({ ...built, state: 'succeeded', finished_at: '2026-12-10T00:04:30+00:00' }, true)
+				.text
+		).toBe('Environment built in 3 min 30 s (job 41)');
+		const failed = buildStep(
+			{
+				...built,
+				state: 'failed',
+				finished_at: '2026-12-10T00:02:00+00:00',
+				failure_reason: 'Environment build 41 failed: FAILED'
+			},
+			true
+		);
+		expect(failed).toMatchObject({
+			text: 'Environment build failed (job 41): Environment build 41 failed: FAILED',
+			tone: 'bad'
+		});
+		const now = new Date('2026-12-10T00:03:05+00:00').getTime();
+		expect(buildStep({ ...built, state: 'running' }, false, now).text).toBe(
+			'Environment build running for 2 min 05 s (job 41)'
+		);
+		expect(buildStep({ ...base, source: 'build', state: 'pending' }, false).text).toBe(
+			'Environment build queued'
+		);
+		// An attempt that ended without the build's outcome: unknown, never guessed.
+		expect(buildStep({ ...built, state: 'running' }, true)).toMatchObject({
+			text: 'Environment build (job 41): last seen running, outcome not recorded',
+			tone: 'warn'
+		});
 	});
 });
