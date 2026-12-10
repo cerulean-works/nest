@@ -297,7 +297,11 @@ message ExecutionStatus {
     string created_at = 13;
     string updated_at = 14;
     // Whether exit_code and exit_signal hold Slurm's ExitCode of the job: set only
-    // once the attempt is final and Slurm accounting reported a final state now.
+    // once the attempt is final and Slurm accounting reported a final state. For
+    // an attempt queued for accounting (see accounting), it is the collector's
+    // stored record, known within about one collector interval plus Slurm's
+    // accounting lag; it is never queried per call. An attempt that ended before
+    // the Controller collected accounting is asked now.
     bool exit_code_known = 15;
     // The job's exit status and the signal that ended it (0 when none), from
     // Slurm's ExitCode "<status>:<signal>". A function that raised normally still
@@ -316,6 +320,40 @@ message ExecutionStatus {
     string python_version = 19;
     FunctionName function = 20;
     string runtime_digest = 21;
+    // The latest attempt's Slurm accounting, as the Controller's collector stored
+    // it after the job ended (#263); unset when the attempt was never queued (it
+    // is not final, has no Slurm job, or ended before the Controller collected
+    // accounting). Never names the Slurm account or the HPC UNIX user.
+    AttemptAccounting accounting = 22;
+}
+
+// One attempt's Slurm accounting (sacct). Every field Slurm did not report is
+// empty or unset; nothing is filled in or assumed zero.
+message AttemptAccounting {
+    // pending (queued, or retried while Slurm's accounting database catches up),
+    // recorded (Slurm's final record is stored), or unavailable (none arrived by
+    // the Controller's deadline).
+    string status = 1;
+    // Slurm's State and ExitCode ("<status>:<signal>") of the allocation.
+    string slurm_state = 2;
+    string exit_code = 3;
+    // RFC 3339, UTC.
+    string submit_time = 4;
+    string start_time = 5;
+    string end_time = 6;
+    // Start minus submit, and ElapsedRaw.
+    optional int64 queue_wait_seconds = 7;
+    optional int64 elapsed_seconds = 8;
+    // AllocTRES as reported, and the counts read from it.
+    string alloc_tres = 9;
+    optional int32 alloc_cpus = 10;
+    optional int64 alloc_memory_mb = 11;
+    optional int32 alloc_gpus = 12;
+    string gpu_type = 13;
+    string node_list = 14;
+    // TotalCPU of the allocation, and the largest MaxRSS of its steps.
+    optional double total_cpu_seconds = 15;
+    optional int64 max_rss_bytes = 16;
 }
 
 message ExecutionLogRequest {
