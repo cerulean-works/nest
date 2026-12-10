@@ -37,37 +37,57 @@ logger = get_logger("nest.accounting")
 MAX_BACKOFF = timedelta(hours=1)
 """The longest wait between two queries of one queued job."""
 
-SUBMIT_SKEW = timedelta(minutes=15)
+SUBMIT_SKEW = timedelta(minutes=5)
 """Clock difference allowed between the database and the Slurm controller when
-matching a record's `Submit` to an attempt's window."""
+matching a record's `Submit` to an attempt's `sbatch`."""
 
 
 def matching_record(
     job: QueuedJob, candidates: list[SlurmJobAccounting]
 ) -> tuple[SlurmJobAccounting | None, str | None]:
     """
-    The record of `job`'s own Slurm job among those Slurm keeps under its job ID.
+    The record of `job`'s own Slurm job among those Slurm keeps under its job ID,
+    or none when that cannot be told.
 
     A job ID is unique only while the job exists: Slurm may hand it out again
-    after its counter wraps, or after the accounting database is reset. So a
-    record counts only when its `Submit` falls in the attempt's own window (from
-    when it was recorded to when it became final, give or take
-    [`accounting.SUBMIT_SKEW`]); a record without a `Submit` cannot be matched.
-    Several matching records are the same job requeued, whose latest submission
-    is its final run.
+    after its counter wraps or its state is lost. A record is a candidate only
+    when all of these hold:
+
+    - its `Submit` falls within the attempt's own `sbatch`: after it started (or
+      the attempt was recorded) and before Nest received the job ID, give or
+      take [`accounting.SUBMIT_SKEW`]. Slurm sets `Submit` while `sbatch` runs,
+      so this window is that call's duration, typically seconds;
+    - it names the Slurm account and the HPC user the attempt pinned, when Slurm
+      reports them;
+    - it is not a `REQUEUED` record (an earlier run of a requeued job).
+
+    A record is attached only when exactly one candidate remains. Several
+    candidates are ambiguous and none is attached; nothing is chosen by time.
+    What remains assumed is that Slurm does not issue the same job ID twice, to
+    the same account and user, during one `sbatch` call.
 
     Returns:
-        `tuple`: The record, or `None` with why none matches.
+        `tuple`: The record, or `None` with why none is attached.
     """
     if not candidates:
         return None, "no accounting record yet"
     if job.submitted_after is None or job.submitted_before is None:
         return None, "attempt has no submission window to match"
     low, high = job.submitted_after - SUBMIT_SKEW, job.submitted_before + SUBMIT_SKEW
-    matching = [c for c in candidates if c.submit_time is not None and low <= c.submit_time <= high]
+    matching = [
+        c
+        for c in candidates
+        if c.submit_time is not None
+        and low <= c.submit_time <= high
+        and (c.account is None or job.slurm_account is None or c.account == job.slurm_account)
+        and (c.user is None or job.unix_user is None or c.user == job.unix_user)
+        and (c.state.split() or [""])[0] != "REQUEUED"
+    ]
     if not matching:
-        return None, "no accounting record submitted by this attempt (job ID reused?)"
-    return max(matching, key=lambda c: c.submit_time or low), None
+        return None, "no accounting record from this attempt's submission (job ID reused?)"
+    if len(matching) > 1:
+        return None, f"{len(matching)} accounting records match this attempt; none is attached"
+    return matching[0], None
 
 
 class AccountingCollector:

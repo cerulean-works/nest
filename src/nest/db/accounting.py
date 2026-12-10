@@ -61,9 +61,11 @@ class QueuedJob:
         enqueued_at (`datetime`): When its attempt became final.
         tries (`int`): Queries that did not settle it yet.
         submitted_after, submitted_before (`datetime`, *optional*): The attempt's
-            own window, by the database clock: from when it was recorded (or its
-            `sbatch` started) to when it became final. Slurm's `Submit` of the
-            job's record must fall in it, give or take clock skew.
+            own `sbatch`, by the database clock: from when it started (or the
+            attempt was recorded) to when Nest received the job ID. Slurm's
+            `Submit` of the job's record must fall in it, give or take clock skew.
+        slurm_account, unix_user (`str`, *optional*): The account and HPC user
+            the attempt pinned; a record must name the same ones.
     """
 
     attempt_id: int
@@ -72,6 +74,8 @@ class QueuedJob:
     tries: int
     submitted_after: datetime | None = None
     submitted_before: datetime | None = None
+    slurm_account: str | None = None
+    unix_user: str | None = None
 
 
 @dataclass(frozen=True)
@@ -202,7 +206,8 @@ class AccountingQueue:
             rows = cursor.execute(
                 "SELECT q.attempt_id, q.slurm_job_id, q.enqueued_at, q.tries, "
                 "COALESCE(a.sbatch_started_at, a.created_at) AS submitted_after, "
-                "COALESCE(a.finished_at, q.enqueued_at) AS submitted_before "
+                "COALESCE(a.submitted_at, a.finished_at, q.enqueued_at) AS submitted_before, "
+                "a.slurm_account, a.unix_user "
                 "FROM execution_attempt_accounting q "
                 "JOIN execution_attempts a ON a.id = q.attempt_id "
                 "WHERE q.platform_id = %s AND q.status = 'pending' AND q.next_attempt_at <= now() "

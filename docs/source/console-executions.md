@@ -159,12 +159,22 @@ per read, as before; those reads take tokens from the caller's
 
 The collector runs `sacct` with `-D`, so every record Slurm keeps under a job ID
 is returned. A job ID is unique only while the job exists: Slurm may reuse it
-after its counter wraps or its accounting database is reset. A record is
-attached to an attempt only when its `Submit` time falls between when the
-attempt was recorded (or its `sbatch` started) and when it became final, with
-15 minutes allowed for clock differences. A record outside that window is never
-attached, and the run's accounting ends `unavailable` at the deadline. Several
-records inside it are the same job requeued, and the latest is kept.
+after its counter wraps or its state is lost. A record is a candidate for an
+attempt only when all of these hold:
+
+- its `Submit` falls within the attempt's own `sbatch` call, from when the call
+  started to when the Controller received the job ID, with 5 minutes allowed for
+  clock differences. Slurm sets `Submit` during that call, so the window is
+  typically seconds wide;
+- it names the Slurm account and the HPC user the attempt pinned;
+- it is not a `REQUEUED` record (an earlier run of a requeued job).
+
+The record is attached only when exactly one candidate remains. Several
+candidates are ambiguous: none is attached, nothing is chosen by time, and the
+run's accounting ends `unavailable` at the deadline. The one assumption left is
+that Slurm doesn't issue the same job ID twice, to the same account and user,
+within a single `sbatch` call. A requeued job whose final run has a new `Submit`
+outside the window also ends `unavailable`; nothing is guessed.
 
 A job that `sacct` doesn't report yet, or reports without a final state, stays
 queued and is asked again after the interval, doubling per try up to an hour.

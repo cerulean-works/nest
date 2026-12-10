@@ -142,6 +142,8 @@ while args and args[0] in ("-o", "-F", "-i", "-p", "-l"):
     args = args[2:]
 if len(args) != 2:
     sys.exit("fake ssh expects exactly one host and one command")
+# The login user (`-l`), whose jobs sacct reports under `User`.
+os.environ["FAKE_HPC_LOGIN_USER"] = dict(options).get("-l", os.environ.get("USER", "nest"))
 host, command = args
 if host != os.environ["FAKE_HPC_HOST"]:
     print(f"ssh: Could not resolve hostname {host}", file=sys.stderr)
@@ -357,7 +359,7 @@ for job_id in job_flag(sys.argv[1:]).split(","):
         "Elapsed": "00:00:01",
         "ElapsedRaw": "1",
         "Account": info.get("account", ""),
-        "User": os.environ.get("USER", "nest"),
+        "User": os.environ.get("FAKE_HPC_LOGIN_USER", os.environ.get("USER", "nest")),
         "NodeList": "fake-node1",
         "AllocTRES": f"cpu=1,gres/gpu={info.get('gpus', '0')},mem=1G,node=1",
         "TotalCPU": "00:00.500",

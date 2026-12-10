@@ -144,38 +144,77 @@ class BatchQueryTests(unittest.TestCase):
 class MatchingTests(unittest.TestCase):
     """Which of the records Slurm keeps under a job ID is the attempt's own."""
 
-    def job(self, after, before):
-        return QueuedJob(1, 7, before, 0, submitted_after=after, submitted_before=before)
+    AFTER = FINISHED - timedelta(seconds=2)  # sbatch started
+    BEFORE = FINISHED  # Nest received the job ID
 
-    def record(self, submitted, node="n"):
-        return SlurmJobAccounting(
-            job_id=7, state="COMPLETED", submit_time=submitted, node_list=node
+    def job(self, account="proj", user="nestop"):
+        return QueuedJob(
+            1,
+            7,
+            self.BEFORE,
+            0,
+            submitted_after=self.AFTER,
+            submitted_before=self.BEFORE,
+            slurm_account=account,
+            unix_user=user,
         )
 
-    def test_only_a_record_submitted_in_the_attempts_window_counts(self):
-        after, before = FINISHED - timedelta(hours=1), FINISHED
-        job = self.job(after, before)
-        reused_long_ago = self.record(after - timedelta(days=400), "old")
-        reused_later = self.record(before + SUBMIT_SKEW + timedelta(seconds=1), "later")
-        own = self.record(after + timedelta(seconds=3), "own")
-        self.assertEqual(matching_record(job, [reused_long_ago, own, reused_later]), (own, None))
-        record, reason = matching_record(job, [reused_long_ago, reused_later])
+    def record(self, submitted, *, state="COMPLETED", account="proj", user="nestop", node="n"):
+        return SlurmJobAccounting(
+            job_id=7,
+            state=state,
+            submit_time=submitted,
+            account=account,
+            user=user,
+            node_list=node,
+        )
+
+    def test_only_a_record_submitted_during_the_attempts_sbatch_counts(self):
+        own = self.record(self.AFTER + timedelta(seconds=1), node="own")
+        reused_long_ago = self.record(self.AFTER - timedelta(days=400), node="old")
+        # Reused after the original ended (controller state lost): submitted well
+        # after Nest received the job ID, so outside the sbatch window.
+        reused_minutes_later = self.record(self.BEFORE + SUBMIT_SKEW + timedelta(seconds=1))
+        job = self.job()
+        self.assertEqual(
+            matching_record(job, [reused_long_ago, own, reused_minutes_later]), (own, None)
+        )
+        record, reason = matching_record(job, [reused_long_ago, reused_minutes_later])
         self.assertIsNone(record)
         self.assertIn("job ID reused", reason or "")
         # Clock skew within SUBMIT_SKEW is tolerated.
-        skewed = self.record(after - SUBMIT_SKEW + timedelta(seconds=1))
+        skewed = self.record(self.AFTER - SUBMIT_SKEW + timedelta(seconds=1))
         self.assertIs(matching_record(job, [skewed])[0], skewed)
 
-    def test_a_requeued_job_is_its_latest_submission_and_unknown_submit_never_matches(self):
-        after, before = FINISHED - timedelta(hours=1), FINISHED
-        job = self.job(after, before)
-        first, requeued = (
-            self.record(after + timedelta(minutes=1)),
-            self.record(after + timedelta(minutes=30)),
-        )
-        self.assertIs(matching_record(job, [requeued, first])[0], requeued)
-        self.assertIsNone(matching_record(job, [self.record(None)])[0])
-        self.assertEqual(matching_record(job, []), (None, "no accounting record yet"))
+    def test_two_records_in_the_window_are_ambiguous_and_none_is_attached(self):
+        # The original and an allocation that reused its ID, both final and both
+        # in the window: neither is chosen by time.
+        original = self.record(self.AFTER + timedelta(seconds=1), node="own")
+        reused = self.record(self.BEFORE + timedelta(seconds=30), node="other")
+        record, reason = matching_record(self.job(), [original, reused])
+        self.assertIsNone(record)
+        self.assertIn("2 accounting records match", reason or "")
+
+    def test_a_record_of_another_account_or_user_is_never_attached(self):
+        submitted = self.AFTER + timedelta(seconds=1)
+        for other in (
+            self.record(submitted, account="someone-else"),
+            self.record(submitted, user="alice"),
+        ):
+            with self.subTest(account=other.account, user=other.user):
+                self.assertIsNone(matching_record(self.job(), [other])[0])
+        # An attempt with no account pinned (Slurm's own default) checks the user only.
+        native = self.record(submitted, account="whatever")
+        self.assertIs(matching_record(self.job(account=None), [native])[0], native)
+
+    def test_a_requeued_jobs_earlier_runs_are_not_candidates(self):
+        submitted = self.AFTER + timedelta(seconds=1)
+        earlier, final = self.record(submitted, state="REQUEUED"), self.record(submitted)
+        self.assertIs(matching_record(self.job(), [earlier, final])[0], final)
+
+    def test_unknown_submit_never_matches(self):
+        self.assertIsNone(matching_record(self.job(), [self.record(None)])[0])
+        self.assertEqual(matching_record(self.job(), []), (None, "no accounting record yet"))
 
 
 class RecordingBackend:
@@ -211,15 +250,16 @@ class RecordingBackend:
                     start_time=ended - timedelta(seconds=4),
                     end_time=None if running else ended,
                     elapsed_seconds=4,
-                    account="secret-acct",
-                    user="secret-user",
+                    # What the attempts pin: account "proj", HPC user "nestop".
+                    account="proj",
+                    user="nestop",
                     node_list="gpu01",
                     alloc_tres="cpu=2,mem=4G,node=1",
                     alloc_cpus=2,
                     alloc_memory_mb=4096,
                     total_cpu_seconds=6.5,
                     max_rss_bytes=1 << 20,
-                    raw=f"{job_id}|COMPLETED|0:0|secret-acct|secret-user",
+                    raw=f"{job_id}|COMPLETED|0:0|proj|nestop",
                 )
             ]
         return records
@@ -387,7 +427,7 @@ class QueueTests(_Base):
         self.assertEqual((stored.alloc_cpus, stored.alloc_memory_mb), (2, 4096))
         self.assertIsNone(stored.alloc_gpus)  # not reported, not zero
         self.assertEqual((stored.total_cpu_seconds, stored.max_rss_bytes), (6.5, 1 << 20))
-        self.assertIn("secret-acct", stored.raw_record or "")
+        self.assertIn("|proj|nestop", stored.raw_record or "")
         self.assertIsNotNone(stored.settled_at)
 
     def test_partial_and_late_records_are_retried_with_backoff(self):
