@@ -341,6 +341,10 @@ values. A session quota bounds concurrent CI sessions only; what those sessions
 may run on Slurm is still bounded by the Project's usage limits and the Platform's
 ceilings.
 
+A Project's Owners and Admins can also change `max_active_sessions`, up to
+`NEST_SERVICE_SESSION_LIMIT_MAX`, in the Console for a principal that acts only in
+their Project (see [Session limit](ci-access-approval#session-limit)).
+
 The security audit log records each principal, policy and grant change
 (`service_principal.*`, `workload_policy.*`, `service_grant.*`), each session
 issued and revoked (`service_session.*`), each refused exchange of a token from a
