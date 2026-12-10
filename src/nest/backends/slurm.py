@@ -972,7 +972,10 @@ def build_log_excerpt(
     Returns:
         `str | None`: At most [`backends.slurm.BUILD_LOG_TAIL_LINES`] whole lines
             and [`backends.slurm.BUILD_LOG_TAIL_CHARS`] characters, or `None` when
-            nothing is left.
+            nothing is left. When even the last line is longer than
+            `BUILD_LOG_TAIL_CHARS`, the excerpt is instead that line's last
+            `BUILD_LOG_TAIL_CHARS` characters (the end, where a command usually
+            prints its error), so it may start mid-line; masking has already run.
     """
     text = data.decode("utf-8", errors="replace")
     if truncated:

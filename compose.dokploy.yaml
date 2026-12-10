@@ -150,6 +150,7 @@ services:
       NEST_WORKLOAD_TOKEN_TTL: ${NEST_WORKLOAD_TOKEN_TTL:-}
       # CI Executions by granted service principals (D10): needs the audience above.
       NEST_SERVICE_EXECUTION: ${NEST_SERVICE_EXECUTION:-disabled}
+      NEST_SERVICE_SESSION_LIMIT_MAX: ${NEST_SERVICE_SESSION_LIMIT_MAX:-}
       NEST_BOOTSTRAP_ADMIN_GOOGLE_EMAIL: ${NEST_BOOTSTRAP_ADMIN_GOOGLE_EMAIL:-}
       # The Console's Connect to Project profiles (G02c); none by default.
       NEST_CONSOLE_CONTROLLER_ADDRESS: ${NEST_CONSOLE_CONTROLLER_ADDRESS:-}

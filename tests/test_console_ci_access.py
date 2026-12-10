@@ -14,7 +14,7 @@ import json
 import secrets
 from datetime import UTC, datetime, timedelta
 
-from test_authz import browser
+from test_authz import browser, owned_project
 from test_ci_access import AUDIENCE, FakeLookup, body
 from test_console import EVIL, OPS, _BrowserBase, _ConsoleBase
 
@@ -297,6 +297,124 @@ class CIAccessHTTPTests(_CIBase):
         self.assertEqual(self.count("ci_access_requests"), 0)
 
 
+class SessionLimitHTTPTests(_CIBase):
+    """Owners and Admins set a principal's `max_active_sessions` (#235)."""
+
+    def setUp(self):
+        super().setUp()
+        self.pid, self.users = self.team()
+        self.tokens = {role: self.token(user) for role, user in self.users.items()}
+        self.path = f"/api/projects/{self.pid}/ci-access"
+        self.principal = self.principals.create_principal("nest-ci", **OPS)
+        self.principals.grant(self.principal.id, self.pid, ["project.read"], **OPS)
+
+    def set_limit(self, value, role="admin", *, principal=None, path=None, **extra):
+        return self.call(
+            "POST",
+            f"{path or self.path}/principals/{principal or self.principal.id}/limits",
+            self.tokens[role],
+            {"max_active_sessions": value, **extra},
+        )
+
+    def limit(self) -> int:
+        row = self.conn.execute(
+            "SELECT max_active_sessions FROM service_principals WHERE id = %s",
+            (self.principal.id,),
+        ).fetchone()
+        assert row is not None
+        return row[0]
+
+    def changes(self) -> list:
+        return self.conn.execute(
+            "SELECT actor_user_id, actor_operator, note, "
+            "details ->> 'old_max_active_sessions', details ->> 'max_active_sessions' "
+            "FROM security_audit_events WHERE event = 'service_principal.limits_changed' "
+            "ORDER BY id"
+        ).fetchall()
+
+    def test_owners_and_admins_read_and_set_it_with_an_audit_record(self):
+        status, view = self.call("GET", self.path, self.tokens["owner"])
+        self.assertEqual((status, view["session_limit_max"]), (200, 20))
+        self.assertEqual(
+            view["service_principals"],
+            [
+                {
+                    "id": str(self.principal.id),
+                    "name": "nest-ci",
+                    "description": None,
+                    "repository": None,
+                    "max_active_sessions": 4,
+                    "shared": False,
+                }
+            ],
+        )
+        status, changed = self.set_limit(8, reason="overlapping runs")
+        self.assertEqual((status, changed["max_active_sessions"]), (200, 8))
+        self.assertEqual(self.set_limit(1, "owner")[0], 200)
+        # The same value again is accepted and records nothing.
+        self.assertEqual(self.set_limit(1, "owner")[0], 200)
+        admin, owner = self.users["admin"], self.users["owner"]
+        self.assertEqual(
+            self.changes(),
+            [
+                (admin, f"console:{admin}", "overlapping runs", "4", "8"),
+                (owner, f"console:{owner}", None, "8", "1"),
+            ],
+        )
+
+    def test_nobody_else_can_read_or_set_it(self):
+        for role in ("viewer", "member"):
+            self.assertEqual(
+                self.set_limit(8, role),
+                (403, {"error": "forbidden", "reason": "not_project_admin"}),
+            )
+            # A refused caller learns nothing about the bounds either.
+            self.assertEqual(self.set_limit(1000, role)[0], 403)
+        self.assertEqual(self.set_limit(8, "outsider"), (404, {"error": "not_found"}))
+        self.assertEqual((self.limit(), self.changes()), (4, []))
+
+    def test_only_this_projects_own_principals(self):
+        rival = self.user("rival")
+        other = owned_project(self.service, rival, "other").id
+        self.tokens["theirs"] = self.token(rival)
+        not_found = (404, {"error": "not_found"})
+        # Another Project's manager, naming this principal under their own Project.
+        theirs = f"/api/projects/{other}/ci-access"
+        self.assertEqual(self.set_limit(8, "theirs", path=theirs), not_found)
+        self.assertEqual(self.set_limit(8, "theirs"), not_found)
+        self.assertEqual(self.set_limit(8, principal="nest-ci"), not_found)
+        self.assertEqual(self.set_limit(8, principal=other), not_found)
+        # A principal the operator also granted another Project is only theirs to change.
+        grant = self.principals.grant(self.principal.id, other, ["project.read"], **OPS)
+        status, view = self.call("GET", self.path, self.tokens["admin"])
+        self.assertTrue(view["service_principals"][0]["shared"])
+        status, answer = self.set_limit(8)
+        self.assertEqual((status, answer["error"]), (409, "service_principal_rule"))
+        self.assertEqual((self.limit(), self.changes()), (4, []))
+        self.principals.revoke_grant(grant.id, **OPS)
+        self.assertEqual(self.set_limit(8)[0], 200)
+        # Revoked: no longer listed, and its limit can't change.
+        self.principals.revoke_principal(self.principal.id, **OPS)
+        self.assertEqual(self.set_limit(2), not_found)
+        self.assertEqual(
+            self.call("GET", self.path, self.tokens["admin"])[1]["service_principals"], []
+        )
+
+    def test_bounds_are_checked_on_the_server(self):
+        for value in (0, 21, 101, -1, "8", 8.0, True, None):
+            status, answer = self.set_limit(value)
+            self.assertEqual((status, answer["error"]), (400, "invalid_ci_request"), value)
+        self.ci.settings = CIAccessSettings(AUDIENCE, True, session_limit_max=6)
+        self.assertEqual(self.set_limit(7)[0], 400)
+        self.assertEqual(self.set_limit(6)[0], 200)
+        # Set higher by the operator: it can stay or come down, never go up.
+        self.principals.set_limits(self.principal.id, max_active_sessions=50, **OPS)
+        self.assertEqual(self.set_limit(51)[0], 400)
+        self.assertEqual(self.set_limit(50)[0], 200)
+        self.assertEqual(self.set_limit(30)[0], 200)
+        self.assertEqual(self.limit(), 30)
+
+
 class CIAccessDisabledHTTPTests(_CIBase):
     enabled = False
 
@@ -397,6 +515,28 @@ class CIAccessBrowserTests(_BrowserBase, _CIBase):
         self.note("CI access revoked.")
         self.assertIsNone(self.principals.authenticate(token))
         self.page.get_by_text("Revoked").first.wait_for()
+        self.assert_clean()
+
+    def test_an_admin_raises_the_session_limit(self):
+        _, pid, _ = self.manager("admin")
+        principal = self.principals.create_principal("nest-ci", **OPS)
+        self.principals.grant(principal.id, pid, ["project.read"], **OPS)
+        self.go(f"/projects/{pid}/ci-access", "CI access")
+        self.page.get_by_role("button", name="Change the session limit of nest-ci").click()
+        dialog = self.dialog()
+        field = dialog.get_by_label("Sessions at once")
+        save = dialog.get_by_role("button", name="Save limit")
+        self.assertEqual(field.input_value(), "4")
+        field.fill("21")
+        self.assertTrue(save.is_disabled())
+        field.fill("9")
+        save.click()
+        self.note("Session limit changed.")
+        table = self.page.get_by_role("table", name="Service principals")
+        table.get_by_role("cell", name="9", exact=True).wait_for()
+        self.assertEqual(
+            self.conn.execute("SELECT max_active_sessions FROM service_principals").fetchone(), (9,)
+        )
         self.assert_clean()
 
     def test_a_platform_administrator_rejects(self):

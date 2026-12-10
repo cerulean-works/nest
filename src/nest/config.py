@@ -535,6 +535,7 @@ WORKLOAD_SETTINGS = (
     "NEST_WORKLOAD_OIDC_AUDIENCE",
     "NEST_WORKLOAD_TOKEN_TTL",
     "NEST_SERVICE_EXECUTION",
+    "NEST_SERVICE_SESSION_LIMIT_MAX",
 )
 """CI workload identity settings (B09, D10), read by [`config.load_controller_config`].
 `NEST_WORKLOAD_OIDC_AUDIENCE` enables the exchange; it needs Google sign-in (the
@@ -550,6 +551,12 @@ DEFAULT_WORKLOAD_TOKEN_TTL = 600.0
 
 MAX_WORKLOAD_TOKEN_TTL = 3600.0
 """Longest service session `NEST_WORKLOAD_TOKEN_TTL` may set: an hour."""
+
+DEFAULT_SERVICE_SESSION_LIMIT_MAX = 20
+"""Default of `NEST_SERVICE_SESSION_LIMIT_MAX`."""
+
+MAX_SERVICE_SESSION_LIMIT = 100
+"""Largest `max_active_sessions` a service principal may have (the schema's bound)."""
 
 BOOTSTRAP_SETTINGS = ("NEST_BOOTSTRAP_ADMIN_GOOGLE_EMAIL",)
 """The one-time platform administrator bootstrap, read by
@@ -1388,11 +1395,15 @@ class WorkloadIdentityConfig:
             Off by default, so grants recorded before an operator opts in (B09 took
             `run.*` as "recorded only") give no HPC authority; every execution RPC
             then refuses a service session with `noninteractive_auth_unavailable`.
+        session_limit_max (`int`): `NEST_SERVICE_SESSION_LIMIT_MAX`: the most
+            `max_active_sessions` a Project's Owners and Admins may give a service
+            principal from the Console, 1 to 100. `nest-db` is not bound by it.
     """
 
     audience: str
     token_ttl: float = DEFAULT_WORKLOAD_TOKEN_TTL
     service_execution: bool = False
+    session_limit_max: int = DEFAULT_SERVICE_SESSION_LIMIT_MAX
 
     def summary(self) -> dict[str, object]:
         """Returns a log-safe description; nothing here is secret."""
@@ -1400,6 +1411,7 @@ class WorkloadIdentityConfig:
             "audience": self.audience,
             "token_ttl": self.token_ttl,
             "service_execution": self.service_execution,
+            "session_limit_max": self.session_limit_max,
         }
 
 
@@ -4105,7 +4117,7 @@ def _workload(
 ) -> WorkloadIdentityConfig | None:
     """
     Reads `NEST_WORKLOAD_OIDC_AUDIENCE`, `NEST_WORKLOAD_TOKEN_TTL` (B09) and
-    `NEST_SERVICE_EXECUTION` (D10).
+    `NEST_SERVICE_EXECUTION` (D10) and `NEST_SERVICE_SESSION_LIMIT_MAX`.
 
     The exchange is served by the auth listener, stores principals and sessions in
     the database, and is meaningless without session authentication, so each is
@@ -4122,6 +4134,8 @@ def _workload(
             reader.fail("NEST_WORKLOAD_TOKEN_TTL needs NEST_WORKLOAD_OIDC_AUDIENCE")
         if service_execution:
             reader.fail("NEST_SERVICE_EXECUTION=enabled needs NEST_WORKLOAD_OIDC_AUDIENCE")
+        if reader.get("NEST_SERVICE_SESSION_LIMIT_MAX"):
+            reader.fail("NEST_SERVICE_SESSION_LIMIT_MAX needs NEST_WORKLOAD_OIDC_AUDIENCE")
         return None
     before = len(reader.problems)
     if not re.fullmatch(r"[\x21-\x7e]{1,255}", audience):
@@ -4129,6 +4143,14 @@ def _workload(
     ttl = reader.seconds("NEST_WORKLOAD_TOKEN_TTL", DEFAULT_WORKLOAD_TOKEN_TTL)
     if not 60 <= ttl <= MAX_WORKLOAD_TOKEN_TTL:
         reader.fail(f"NEST_WORKLOAD_TOKEN_TTL must be between 60 and 3600 seconds, got {ttl:g}")
+    session_limit_max = reader.integer(
+        "NEST_SERVICE_SESSION_LIMIT_MAX", DEFAULT_SERVICE_SESSION_LIMIT_MAX, 1
+    )
+    if session_limit_max > MAX_SERVICE_SESSION_LIMIT:
+        reader.fail(
+            f"NEST_SERVICE_SESSION_LIMIT_MAX must be at most {MAX_SERVICE_SESSION_LIMIT}, "
+            f"got {session_limit_max}"
+        )
     if database is None and reader.get("NEST_DATABASE_URL") is None:
         reader.fail(
             "NEST_WORKLOAD_OIDC_AUDIENCE needs NEST_DATABASE_URL: service principals and "
@@ -4144,7 +4166,10 @@ def _workload(
     if len(reader.problems) > before:
         return None
     return WorkloadIdentityConfig(
-        audience=audience, token_ttl=ttl, service_execution=service_execution
+        audience=audience,
+        token_ttl=ttl,
+        service_execution=service_execution,
+        session_limit_max=session_limit_max,
     )
 
 

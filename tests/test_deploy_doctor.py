@@ -978,6 +978,7 @@ class ServiceExecutionCheckTests(unittest.TestCase):
             "enabled without audience": ({"NEST_SERVICE_EXECUTION": "enabled"}, "FAIL"),
             "misspelt": ({"NEST_SERVICE_EXECUTION": "on"}, "FAIL"),
             "ttl without audience": ({"NEST_WORKLOAD_TOKEN_TTL": "300"}, "FAIL"),
+            "session limit without audience": ({"NEST_SERVICE_SESSION_LIMIT_MAX": "8"}, "FAIL"),
         }
         for name, (values, status) in cases.items():
             with self.subTest(name):
@@ -997,6 +998,7 @@ class ServiceExecutionCheckTests(unittest.TestCase):
             "ttl too long": ({"NEST_WORKLOAD_TOKEN_TTL": "7200"}, "60 and 3600"),
             "ttl too short": ({"NEST_WORKLOAD_TOKEN_TTL": "10"}, "60 and 3600"),
             "ttl not a number": ({"NEST_WORKLOAD_TOKEN_TTL": "ten"}, "60 and 3600"),
+            "session limit too high": ({"NEST_SERVICE_SESSION_LIMIT_MAX": "101"}, "1 to 100"),
             "no database": ({"NEST_DATABASE_URL": ""}, "NEST_DATABASE_URL"),
             "no google": ({"NEST_GOOGLE_CLIENT_ID": ""}, "NEST_GOOGLE_CLIENT_ID"),
             "auth none": ({"NEST_CONTROLLER_AUTH": "none"}, "NEST_CONTROLLER_AUTH=session"),

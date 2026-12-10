@@ -160,7 +160,9 @@ nest: Finished in 41s
 
 A call with a Python environment also shows how it became ready: `Environment ready
 (cached)`, or on a first run `Building Python environment…` and
-`Environment built in …` (the recorded time of the build job). In a terminal the
+`Environment built in …` (the recorded time of the build job), then its worker
+job queued and running like any other call. A job so short that it queued and
+finished between two checks is named once as `Ran on Slurm (job N)`. In a terminal the
 current phase is one updating line with a spinner and the elapsed time; in CI or
 a pipe each phase is a plain line. If the call fails, the last line names the phase
 it failed in and links to its page in the Console. To run quietly, set
