@@ -9,8 +9,6 @@
 		 * resized or hidden) leaves the page column narrower than the window.
 		 */
 		from?: 'sm' | 'md' | 'lg';
-		/** Its text may wrap onto a second line rather than widen the table. */
-		wrap?: boolean;
 		/** The header says nothing (an actions column). */
 		quiet?: boolean;
 		/** Takes the spare width (names). */
@@ -50,7 +48,7 @@
 		'px-2 first:pl-0 last:pr-0',
 		c.from && SHOWN[c.from],
 		c.align === 'end' && 'text-right tabular-nums',
-		c.fill ? 'w-full' : !c.wrap && 'whitespace-nowrap'
+		c.fill ? 'w-full' : 'whitespace-nowrap'
 	];
 </script>
 

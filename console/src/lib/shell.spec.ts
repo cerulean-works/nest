@@ -7,7 +7,7 @@ vi.mock('./api.ts', async (actual) => ({
 	loadShell: (...args: unknown[]) => loadShell(...args)
 }));
 
-const { dropShell, refreshShell, takeShell } = await import('./shell.ts');
+const { dropShell, refreshShell, supersedeShell, takeShell } = await import('./shell.ts');
 
 const SOMEONE: Shell = {
 	session: { user_id: 'u-1', display_name: 'Ada', email: null },
@@ -72,6 +72,33 @@ describe('refreshShell', () => {
 			taken = takeShell();
 		});
 		expect(await taken).toBeNull();
+	});
+});
+
+describe('supersedeShell', () => {
+	beforeEach(() => {
+		loadShell.mockReset();
+		dropShell();
+	});
+
+	it('never hands on a background read older than a read the layout made itself', async () => {
+		// A change took Platform away; the layout read the shell itself and shows that answer.
+		const admin: Shell = { ...SOMEONE, admin: true };
+		const answers: ((shell: Shell) => void)[] = [];
+		loadShell.mockImplementation(() => new Promise<Shell>((resolve) => answers.push(resolve)));
+		const invalidate = vi.fn(async () => void takeShell());
+		const refreshing = refreshShell(fetch, false, invalidate);
+		expect(takeShell()).toBeNull(); // The layout's own load finds nothing ahead...
+		supersedeShell(); // ...and reads for itself, newer than the background read.
+		answers[0](admin); // The background read, started before the change, answers last.
+		await refreshing;
+		expect(invalidate).not.toHaveBeenCalled();
+		expect(takeShell()).toBeNull();
+		// The next navigation reads afresh.
+		const next = refreshShell(fetch, false, invalidate);
+		answers[1](SOMEONE);
+		await next;
+		expect(invalidate).toHaveBeenCalledOnce();
 	});
 });
 

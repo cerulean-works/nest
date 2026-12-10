@@ -36,6 +36,19 @@ export function takeShell(): Promise<Shell | null> | null {
 export function dropShell() {
 	epoch += 1;
 	ahead = null;
+	forget();
+}
+
+/**
+ * The layout is reading the shell itself (a change, Try again, a page that found the session
+ * ended): a background read started before it is older, so it is cancelled rather than handed
+ * on after the newer answer. That read also covers any navigation the background read owed.
+ */
+export function supersedeShell() {
+	forget();
+}
+
+function forget() {
 	current?.stop.abort();
 	current = null;
 }
@@ -72,11 +85,11 @@ export function refreshShell(
 			run.again = false;
 			const read = loadShell(signed, privileged);
 			await read.catch(() => undefined);
-			// A sign-out or another user meanwhile: this answer is the old session's.
-			if (run.epoch !== epoch) return;
+			// A sign-out, another user or a newer read by the layout meanwhile: this answer is old.
+			if (run.epoch !== epoch || current !== run) return;
 			ahead = read;
 			await invalidate(SHELL);
-		} while (run.again && run.epoch === epoch);
+		} while (run.again && run.epoch === epoch && current === run);
 	})().finally(() => {
 		if (current === run) current = null;
 	});
