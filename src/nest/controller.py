@@ -3025,6 +3025,9 @@ def build_collector(
         interval=config.accounting_interval,
         batch=config.accounting_batch,
         deadline=config.accounting_deadline,
+        # The whole submission, environment build included, as restart recovery
+        # bounds it: an attempt's worker sbatch never starts later than this.
+        submission_limit=recovery_threshold(config).total_seconds(),
     )
 
 

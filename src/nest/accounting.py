@@ -80,8 +80,8 @@ def matching_record(
 
     A job ID is unique only while the job exists: Slurm may hand it out again
     after its counter wraps or its state is lost. Only records naming the
-    Slurm account and HPC user the attempt pinned (when Slurm reports them) are
-    considered, and nothing is ever chosen by time alone:
+    Slurm account and HPC user the attempt pinned are considered (a record
+    leaving either empty is not), and nothing is ever chosen by time alone:
 
     - the anchor is the record whose `Submit` falls within the attempt's own
       `sbatch` call: after it started (or the attempt was recorded) and before
@@ -114,8 +114,11 @@ def matching_record(
         c
         for c in candidates
         if c.submit_time is not None
-        and (c.account is None or job.slurm_account is None or c.account == job.slurm_account)
-        and (c.user is None or job.unix_user is None or c.user == job.unix_user)
+        # A pinned identity must be reported and equal: a record that leaves the
+        # account or user empty is not verified. An attempt that pinned no
+        # account (Slurm's own default) checks the user only.
+        and (job.slurm_account is None or c.account == job.slurm_account)
+        and (job.unix_user is None or c.user == job.unix_user)
     ]
     low, high = job.submitted_after - SUBMIT_SKEW, job.submitted_before + SUBMIT_SKEW
     anchors = sorted(
@@ -169,6 +172,11 @@ class AccountingCollector:
         lease (`float`, *optional*): Seconds a claimed batch stays reserved for
             this collector; defaults to twice the backend's SSH timeout plus the
             interval, so a batch in progress is never claimed twice.
+        submission_limit (`float`, *optional*): The longest an attempt's
+            submission may take from its first `sbatch` (an environment build's,
+            when it has one) to the worker's `sbatch` returning; the Controller
+            passes its restart-recovery budget. Bounds the match window of an
+            attempt reconciled later; `None` leaves it unbounded.
     """
 
     def __init__(
@@ -181,6 +189,7 @@ class AccountingCollector:
         batch: int,
         deadline: float,
         lease: float | None = None,
+        submission_limit: float | None = None,
     ):
         if interval <= 0 or batch < 1 or deadline <= 0:
             raise ValueError("interval, batch and deadline must be positive")
@@ -190,6 +199,9 @@ class AccountingCollector:
         self.interval = timedelta(seconds=interval)
         self.batch = min(batch, backend.ACCOUNTING_BATCH_LIMIT)
         self.deadline = timedelta(seconds=deadline)
+        self.submission_limit = (
+            timedelta(seconds=submission_limit) if submission_limit is not None else None
+        )
         self.lease = timedelta(
             seconds=lease if lease is not None else 2 * backend.config.ssh_timeout + interval
         )
@@ -210,8 +222,7 @@ class AccountingCollector:
             interval=self.interval,
             limit=self.batch,
             lease=self.lease,
-            # The sbatch call runs over one SSH command, bounded by its timeout.
-            sbatch_limit=timedelta(seconds=self.backend.config.ssh_timeout),
+            sbatch_limit=self.submission_limit,
         )
         if not jobs:
             return 0

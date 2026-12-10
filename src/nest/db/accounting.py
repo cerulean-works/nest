@@ -204,8 +204,9 @@ class AccountingQueue:
         leased for `lease` (their next attempt moves forward), so a Controller that
         stops mid-batch leaves them due again, never lost. Rows another replica is
         claiming are skipped. With `sbatch_limit`, an attempt's `submitted_before`
-        is at most its `sbatch_started_at` plus that limit (how long its `sbatch`
-        call could run), so a later reconciliation never widens its window.
+        is at most its `sbatch_started_at` (its first `sbatch`, an environment
+        build's when it had one) plus that limit (how long its whole submission
+        could take), so a later reconciliation never widens its window.
 
         Returns:
             `list[QueuedJob]`: The claimed rows, oldest due first; empty when none
@@ -218,7 +219,7 @@ class AccountingQueue:
                 "SELECT q.attempt_id, q.slurm_job_id, q.enqueued_at, q.tries, "
                 "COALESCE(a.sbatch_started_at, a.created_at) AS submitted_after, "
                 # An attempt reconciled later got its submitted_at then, not at
-                # sbatch: the window ends when its sbatch call had to end.
+                # sbatch: the window ends when its submission had to end.
                 "CASE WHEN a.sbatch_started_at IS NOT NULL AND %(cap)s::interval IS NOT NULL "
                 "THEN LEAST(COALESCE(a.submitted_at, a.finished_at, q.enqueued_at), "
                 "a.sbatch_started_at + %(cap)s::interval) "

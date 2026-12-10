@@ -160,15 +160,18 @@ per read, as before; those reads take tokens from the caller's
 The collector runs `sacct` with `-D`, so every record Slurm keeps under a job ID
 is returned. A job ID is unique only while the job exists: Slurm may reuse it
 after its counter wraps or its state is lost. Only records that name the Slurm
-account and HPC user the attempt pinned are considered, and none is chosen by
-time alone:
+account and HPC user the attempt pinned are considered (a record that leaves
+either empty is not), and none is chosen by time alone:
 
 - The anchor is the one record whose `Submit` falls within the attempt's own
   `sbatch` call, from when the call started to when the Controller received the
   job ID, with 5 minutes allowed for clock differences. Slurm sets `Submit`
-  during that call. The window never extends past the start plus
-  `NEST_SSH_TIMEOUT`, how long that call could run, so an attempt reconciled
-  later (whose job ID was recorded then) keeps the same narrow window.
+  during that call. When the attempt built its environment first, the window
+  starts at the build's `sbatch`. It never extends past that start plus the
+  Controller's restart-recovery budget (`NEST_ENVIRONMENT_TIMEOUT` + 4 ×
+  `NEST_SSH_TIMEOUT` + 300 s), the longest a whole submission may take, so an
+  attempt reconciled later (whose job ID was recorded then) keeps a bounded
+  window.
 - A run Slurm requeued is logged `REQUEUED` (`scontrol requeue`), or
   `PREEMPTED` or `NODE_FAIL` (a preemption or node failure under the cluster's
   `JobRequeue`), and Slurm gives its next run a new `Submit` at the moment it

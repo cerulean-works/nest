@@ -34,6 +34,7 @@ FINISHED = datetime(2026, 1, 1, 0, 0, 6, tzinfo=UTC)
 # identity (no binding), controller_owned (see RegistryAdmission.operable).
 CONTROLLER_OWNED = AuthorityPin("controller_owned", 1, 1)
 NESTOP = HPCPrincipal("nestop")
+SUBMISSION_LIMIT = timedelta(seconds=1800 + 4 * 60 + 300)
 
 
 class ParseTests(unittest.TestCase):
@@ -244,6 +245,10 @@ class MatchingTests(unittest.TestCase):
         ):
             with self.subTest(account=other.account, user=other.user):
                 self.assertIsNone(matching_record(self.job(), [other])[0])
+        # A record that leaves a pinned account or user empty is not verified.
+        for empty in (self.record(submitted, account=None), self.record(submitted, user=None)):
+            with self.subTest(account=empty.account, user=empty.user):
+                self.assertIsNone(matching_record(self.job(), [empty])[0])
         # An attempt with no account pinned (Slurm's own default) checks the user only.
         native = self.record(submitted, account="whatever")
         self.assertIs(matching_record(self.job(account=None), [native])[0], native)
@@ -384,7 +389,22 @@ class QueueTests(_Base):
             interval=interval,
             batch=batch,
             deadline=deadline,
+            # The Controller's default restart-recovery budget:
+            # NEST_ENVIRONMENT_TIMEOUT + 4 x NEST_SSH_TIMEOUT + 300.
+            submission_limit=SUBMISSION_LIMIT.total_seconds(),
         )
+
+    def started_sbatch_before(self, attempt, gap: str):
+        """As if the attempt's first sbatch (its fence pass) ran `gap` before its job ID."""
+        self.conn.execute("ALTER TABLE execution_attempts DISABLE TRIGGER USER")
+        try:
+            self.conn.execute(
+                "UPDATE execution_attempts SET sbatch_fence = 'passed', "
+                "sbatch_started_at = submitted_at - %s::interval WHERE id = %s",
+                (gap, attempt.id),
+            )
+        finally:
+            self.conn.execute("ALTER TABLE execution_attempts ENABLE TRIGGER USER")
 
     def status(self, attempt_id, queue=None) -> str:
         stored = (queue or self.queue).get(attempt_id)
@@ -488,31 +508,30 @@ class QueueTests(_Base):
         self.collector().collect()
         self.assertEqual(self.status(attempt.id), "unavailable")
 
-    def test_a_reconciled_attempts_window_ends_with_its_sbatch_call(self):
+    def test_an_environment_build_before_the_workers_sbatch_keeps_its_record(self):
+        attempt, _ = self.finished()
+        # The fence passed for the environment build's sbatch; the build and its
+        # queue took 20 minutes before the worker's sbatch returned the job ID.
+        self.started_sbatch_before(attempt, "20 minutes")
+        self.collector().collect()
+        self.assertEqual(self.status(attempt.id), "recorded")
+
+    def test_a_reconciled_attempts_window_ends_with_its_submission(self):
         attempt, _ = self.finished()
         # As when sbatch's reply was lost and the attempt was reconciled two hours
         # later: submitted_at is the reconcile time, not when sbatch ran.
-        self.conn.execute("ALTER TABLE execution_attempts DISABLE TRIGGER USER")
-        try:
-            self.conn.execute(
-                "UPDATE execution_attempts SET sbatch_fence = 'passed', "
-                "sbatch_started_at = submitted_at - interval '2 hours' "
-                "WHERE id = %s",
-                (attempt.id,),
-            )
-        finally:
-            self.conn.execute("ALTER TABLE execution_attempts ENABLE TRIGGER USER")
+        self.started_sbatch_before(attempt, "2 hours")
         [claimed] = self.queue.claim(
             self.alpha.id,
             interval=timedelta(0),
             limit=1,
             lease=timedelta(0),
-            sbatch_limit=timedelta(seconds=60),
+            sbatch_limit=SUBMISSION_LIMIT,
         )
         assert claimed.submitted_after is not None and claimed.submitted_before is not None
-        self.assertEqual(claimed.submitted_before - claimed.submitted_after, timedelta(seconds=60))
-        # A record submitted just now (near the reconcile time, two hours after the
-        # sbatch call) is not the attempt's.
+        self.assertEqual(claimed.submitted_before - claimed.submitted_after, SUBMISSION_LIMIT)
+        # A record submitted near the reconcile time, two hours after the first
+        # sbatch and past the whole submission budget, is not the attempt's.
         self.open_window()
         self.due_now()
         self.collector().collect()
