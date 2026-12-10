@@ -30,7 +30,7 @@ from ..errors import (
     WorkerBundleError,
     WorkerProtocolError,
 )
-from ..gpu_types import GpuTypeCapability, gpu_flags
+from ..gpu_types import ARCHITECTURES, GpuTypeCapability, gpu_flags
 from ..slurm_options import is_step_flag
 from ..worker_bundle import KEEP_PREVIOUS, RELEASES, WorkerBundle
 from .transport import (
@@ -3228,30 +3228,42 @@ class SlurmBackend:
 
         self._wait_job(job_id, "Environment build", timeout, poll_interval, on_started=on_started)
 
-    def runtime_id(self) -> str:
+    def runtime_id(self, architecture: str | None = None) -> str:
         """
-        Hashes the remote container image checksum and host architecture.
+        Hashes the remote container image checksum and the compute nodes' CPU
+        architecture, exactly as `environment-smoke.sbatch` and `worker.sbatch`
+        name a runtime on the node they run on.
+
+        Args:
+            architecture (`str`, *optional*): The compute nodes' architecture as
+                `uname -m` reports it there (one of `gpu_types.ARCHITECTURES`), such
+                as the Platform inventory's. Unset uses the login node's `uname -m`,
+                right only when the login and compute nodes share it.
 
         Returns:
-            `str`: SHA-256 runtime ID for `images/uv-python314.sif` and `uname -m`.
+            `str`: SHA-256 runtime ID for `images/uv-python314.sif` and the
+                architecture.
 
         Raises:
-            `ValueError`: If `worker_workdir` is missing.
+            `ValueError`: If `worker_workdir` is missing or `architecture` is unknown.
             [`errors.InfrastructureError`]: If the remote runtime identity command fails.
             [`errors.SSHTimeoutError`]: If the SSH command exceeds `ssh_timeout`.
         """
         if not self.config.worker_workdir:
             raise ValueError("worker_workdir is not configured")
+        if architecture is not None and architecture not in ARCHITECTURES:
+            raise ValueError(f"Unknown CPU architecture {architecture!r}")
 
         self._require_session(Operation.PREPARE)
         image = f"{self.config.worker_workdir.rstrip('/')}/images/uv-python314.sif"
 
         quoted = shlex.quote(image)
+        arch = "arch=$(uname -m)" if architecture is None else f"arch={architecture}"
 
         command = (
             f"test -r {quoted} && "
             f"image_hash=$(sha256sum {quoted} | cut -d' ' -f1) && "
-            "arch=$(uname -m) && "
+            f"{arch} && "
             """printf '%s:%s' "$image_hash" "$arch" | """
             "sha256sum | cut -d' ' -f1"
         )
@@ -3298,13 +3310,15 @@ class SlurmBackend:
         _RUNTIME_DIGESTS[cache_key] = (lines[0], digest)
         return digest
 
-    def environment_ready(self, env_dir: str) -> bool:
+    def environment_ready(self, env_dir: str, *, architecture: str | None = None) -> bool:
         """
         Checks the readiness marker and Python path for the current runtime.
 
         Args:
             env_dir (`str`): Staged environment directory under
                 `worker_workdir/environments`, named with its 64-character hash.
+            architecture (`str`, *optional*): The compute nodes' CPU architecture;
+                see [`backends.slurm.SlurmBackend.runtime_id`].
 
         Returns:
             `bool`: Whether `.ready` holds `RUNTIME_READY_MARK` and
@@ -3331,7 +3345,7 @@ class SlurmBackend:
         if Path(env_dir) != expected_dir:
             raise ValueError("Invalid environment directory")
 
-        runtime_id = self.runtime_id()
+        runtime_id = self.runtime_id(architecture)
         runtime_dir = f"{env_dir}/runtimes/{runtime_id}"
         ready = f"{runtime_dir}/.ready"
         python = f"{runtime_dir}/.venv/bin/python"
@@ -3394,6 +3408,7 @@ class SlurmBackend:
         progress: BuildProgress | None = None,
         account: str | None = None,
         partition: str | None = None,
+        architecture: str | None = None,
     ) -> str:
         """
         Stages dependency files and reuses or builds their runtime environment.
@@ -3416,6 +3431,10 @@ class SlurmBackend:
                 build that may still be running from one that is over, and each
                 [`backends.slurm.BuildEvent`] (cache hit, submitted, running,
                 succeeded or failed).
+            architecture (`str`, *optional*): The CPU architecture of the compute
+                nodes the build and the worker run on, whose runtime is checked
+                (see [`backends.slurm.SlurmBackend.runtime_id`]). Unset uses the
+                login node's.
 
         Returns:
             `str`: Remote environment directory after its runtime is ready.
@@ -3432,7 +3451,7 @@ class SlurmBackend:
             uv_lock=uv_lock,
         )
 
-        if self.environment_ready(env_dir):
+        if self.environment_ready(env_dir, architecture=architecture):
             logger.info("Runtime cache hit environment_id=%s", Path(env_dir).name)
             if progress is not None:
                 progress.cache_hit(Path(env_dir).name)
@@ -3466,8 +3485,14 @@ class SlurmBackend:
         if progress is not None:
             progress.finished()
 
-        if not self.environment_ready(env_dir):
+        if not self.environment_ready(env_dir, architecture=architecture):
             message = "Environment build completed but cache is not ready"
+            if architecture is None:
+                message += (
+                    "; the runtime is named after the login node's CPU architecture, so if "
+                    "the compute nodes have another, describe the Platform's architecture "
+                    "in its GPU type inventory (GPU_TYPES)"
+                )
             if build_partition:
                 message += (
                     f"; the build ran on ENV_BUILD_PARTITION {build_partition!r}, whose nodes "
