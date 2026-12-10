@@ -30,10 +30,12 @@ from test_registry_admission import browser
 from test_service_execution import _ServiceBase
 
 from nest import _logging
+from nest.accounting import AccountingCollector
 from nest.auth import INSECURE_SESSION_COOKIE, GoogleSignIn, executions_api, start_auth_service
 from nest.auth.executions_api import LOG_VIEW_BYTES
 from nest.backends.slurm import SlurmBackend
 from nest.config import load_controller_config
+from nest.db.accounting import AccountingQueue
 from nest.db.identity import hash_token
 from nest.proto import execution_pb2
 from nest.rpc_guard import TokenBuckets
@@ -276,6 +278,7 @@ class ListingTests(_ConsoleExecutionsBase):
 class DetailTests(_ConsoleExecutionsBase):
     def test_a_run_shows_its_attempts_identity_and_what_the_caller_may_do(self):
         execution_id = self.submit_as(self.member)
+        self.collect()
         answer = self.ok("GET", self.path(execution_id), self.member)
         execution = answer["execution"]
         self.assertEqual(execution["execution_id"], execution_id)
@@ -328,6 +331,134 @@ class DetailTests(_ConsoleExecutionsBase):
         # Authorization is unchanged: who may not open the run sees none of it.
         code, refused = self.api("GET", self.path(execution_id), self.viewer)
         self.assertEqual((code, refused), (403, {"error": "forbidden", "reason": "role"}))
+
+    def test_slurm_accounting_shows_after_collection_without_account_or_unix_user(self):
+        execution_id = self.submit_as(self.member)
+
+        def accounting_calls():
+            return [c for c in self.hpc.calls("ssh") if "sacct" in c["argv"][-1]]
+
+        # Not collected yet: queued, nothing reported. Polling the page and
+        # GetExecution while it is pending asks Slurm nothing: only the collector's
+        # bounded batches do.
+        before = len(accounting_calls())
+        for _ in range(10):
+            [attempt] = self.ok("GET", self.path(execution_id), self.member)["attempts"]
+            self.assertEqual(attempt["accounting"]["status"], "pending")
+            self.assertIsNone(attempt["accounting"]["exit_code"])
+            self.assertFalse(self.get(execution_id).exit_code_known)
+        self.assertEqual(len(accounting_calls()), before)
+        AccountingCollector(
+            AccountingQueue(self.db),
+            self.admission.backend,
+            self.admission.platform_id,
+            interval=60,
+            batch=100,
+            deadline=86400,
+        ).collect()
+
+        def sacct(marker):
+            return [c for c in self.hpc.calls("ssh") if marker in c["argv"][-1]]
+
+        self.assertEqual(len(sacct("TZ=UTC sacct")), 1)
+        per_job = len(sacct("--format=JobID,"))
+        [recorded] = self.admission.registry.attempts(execution_id, project_id=self.project)
+        stored = AccountingQueue(self.db).get(recorded.id)
+        assert stored is not None and stored.raw_record
+        # The account and user as sacct printed them (fields 8 and 9), and as the
+        # attempt recorded them.
+        reported = stored.raw_record.splitlines()[0].split("|")[7:9]
+        named = [recorded.slurm_account, recorded.principal.unix_user, *reported]
+        secrets_ = {name for name in named if name}
+        self.assertEqual(len(secrets_), len(set(named)), named)
+        secrets_ |= {stored.raw_record.splitlines()[0], "raw_record"}
+        for user in (self.member, self.owner, self.admin):
+            with self.subTest(user=user):
+                status, _, body = self.raw("GET", self.path(execution_id), user)
+                self.assertEqual(status, 200)
+                accounting = json.loads(body)["attempts"][0]["accounting"]
+                self.assertEqual(
+                    (accounting["status"], accounting["slurm_state"], accounting["exit_code"]),
+                    ("recorded", "COMPLETED", "0:0"),
+                )
+                self.assertEqual(accounting["queue_wait_seconds"], 5)
+                self.assertEqual(accounting["elapsed_seconds"], 1)
+                self.assertEqual(
+                    (accounting["alloc_cpus"], accounting["alloc_memory_mb"]), (1, 1024)
+                )
+                self.assertEqual(accounting["total_cpu_seconds"], 0.5)
+                self.assertEqual(accounting["max_rss_bytes"], 2048 * 1024)
+                self.assertEqual(accounting["node_list"], "fake-node1")
+                # The Slurm account and HPC UNIX user never reach the browser,
+                # whatever the role, nor does the raw record that names them.
+                for secret in secrets_:
+                    self.assertNotIn(secret.encode(), body)
+        # GetExecution: the same fields, with the same omission, for every role
+        # that may read the run.
+        for user in (self.member, self.viewer):
+            with self.subTest(rpc=user):
+                status = self.get(execution_id, token=self.token(user))
+                self.assertEqual(status.accounting.status, "recorded")
+                self.assertEqual(status.accounting.queue_wait_seconds, 5)
+                self.assertEqual((status.exit_code_known, status.exit_code), (True, 0))
+                wire = status.SerializeToString()
+                for secret in secrets_:
+                    self.assertNotIn(secret.encode(), wire)
+        # The exit code now comes from the stored record: no per-job sacct call.
+        self.assertEqual(len(sacct("--format=JobID,")), per_job)
+        self.assertEqual(len(sacct("TZ=UTC sacct")), 1)
+
+    def test_a_requeued_runs_accounting_is_its_final_run(self):
+        execution_id = self.submit_as(self.member)
+        job_id = self.get(execution_id).slurm_job_id
+        # Slurm requeued it after an hour, for each way Slurm logs that: the final
+        # run has a new Submit, outside the attempt's sbatch window, and is the one
+        # attached, never the earlier run (fake-node2).
+        for state in ("REQUEUED", "PREEMPTED", "NODE_FAIL"):
+            with self.subTest(state):
+                self.sql(
+                    "DELETE FROM execution_attempt_accounting q USING execution_attempts a "
+                    "WHERE a.id = q.attempt_id AND a.execution_id = %s",
+                    execution_id,
+                )
+                self.sql(
+                    "INSERT INTO execution_attempt_accounting (attempt_id, platform_id, "
+                    "slurm_job_id) SELECT id, platform_id, slurm_job_id FROM execution_attempts "
+                    "WHERE execution_id = %s",
+                    execution_id,
+                )
+                self.hpc.requeue(job_id, after_seconds=3600, state=state)
+                self.collect()
+                [attempt] = self.ok("GET", self.path(execution_id), self.member)["attempts"]
+                accounting = attempt["accounting"]
+                self.assertEqual(
+                    (accounting["status"], accounting["slurm_state"], accounting["node_list"]),
+                    ("recorded", "COMPLETED", "fake-node1"),
+                )
+                self.assertEqual(accounting["queue_wait_seconds"], 5)
+
+    def test_a_cancelling_uid_never_reaches_members(self):
+        execution_id = self.submit_as(self.member)
+        job_id = self.get(execution_id).slurm_job_id
+        # As sacct reports a job someone cancelled: the state names their UID.
+        self.hpc.set_job_state(job_id, "CANCELLED by 51234")
+        AccountingCollector(
+            AccountingQueue(self.db),
+            self.admission.backend,
+            self.admission.platform_id,
+            interval=60,
+            batch=100,
+            deadline=86400,
+        ).collect()
+        status, _, body = self.raw("GET", self.path(execution_id), self.member)
+        self.assertEqual(status, 200)
+        accounting = json.loads(body)["attempts"][0]["accounting"]
+        self.assertEqual(
+            (accounting["status"], accounting["slurm_state"]), ("recorded", "CANCELLED")
+        )
+        self.assertNotIn(b"51234", body)
+        wire = self.get(execution_id, token=self.token(self.viewer)).SerializeToString()
+        self.assertNotIn(b"51234", wire)
 
     def test_a_raised_function_has_a_result_and_a_live_run_may_be_cancelled_by_its_submitter(self):
         failed = self.submit_as(self.member, raises)
@@ -728,6 +859,29 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         self.listing()
         table = self.page.get_by_role("table", name="Executions")
         table.get_by_text("Model.fit").wait_for()
+        self.assertEqual(self.problems, [])
+
+    def test_a_finished_run_shows_its_slurm_accounting_once_collected(self):
+        execution_id = self.submit_as(self.member)
+        self.detail(execution_id)
+        section = self.page.get_by_role("region", name="Slurm accounting")
+        section.get_by_text("Waiting for Slurm’s accounting record").wait_for()
+        AccountingCollector(
+            AccountingQueue(self.db),
+            self.admission.backend,
+            self.admission.platform_id,
+            interval=60,
+            batch=100,
+            deadline=86400,
+        ).collect()
+        self.detail(execution_id)
+        section = self.page.get_by_role("region", name="Slurm accounting")
+        section.get_by_text("fake-node1").wait_for()
+        text = section.inner_text()
+        for shown in ("Queue wait", "5 s", "Run time", "1 s", "0:0", "COMPLETED", "1 allocated"):
+            self.assertIn(shown, text)
+        self.assertIn("1.0 GiB allocated · 2.0 MiB peak", text)
+        self.shoot("executions-detail-accounting")
         self.assertEqual(self.problems, [])
 
     def test_a_viewer_sees_no_runs_and_another_member_not_this_one(self):
