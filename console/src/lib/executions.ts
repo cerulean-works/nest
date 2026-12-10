@@ -98,6 +98,8 @@ export interface EnvironmentBuild {
 	started_at: string | null;
 	finished_at: string | null;
 	failure_reason: string | null;
+	/** A failed build's last log lines, sanitized by the Controller (#234); null when not read. */
+	log_tail?: string | null;
 }
 
 export interface Attempt {

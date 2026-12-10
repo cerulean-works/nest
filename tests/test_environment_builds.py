@@ -110,8 +110,59 @@ class BuildStepTests(_BuildBase):
         self.assertEqual(status.state, "FAILED")
         self.assertEqual(status.environment_build.state, "failed")
         self.assertIn("FAILED", status.environment_build.failure_reason)
-        # The worker was never submitted.
+        # The worker was never submitted, and the build job is not the attempt's (#298).
         self.assertEqual(len(self.sbatch_calls()), 1)
+        [attempt] = self.ok("GET", self.path(execution_id), self.member)["attempts"]
+        self.assertEqual((attempt["slurm_job_id"], attempt["slurm_state"]), (None, None))
+        self.assertEqual(status.slurm_job_id, 0)
+        # Slurm never ran the held script, so there is no log to explain it.
+        self.assertIsNone(build["log_tail"])
+        self.assertEqual(status.environment_build.log_tail, "")
+
+    def test_a_failed_build_explains_itself_to_who_may_read_the_output(self):
+        # #234: the end of the build log, sanitized, kept with the build.
+        (self.hpc.bin / "uv").write_text(
+            "#!/bin/sh\n"
+            'echo "error: no solution for demo==9 from $UV_PROJECT_ENVIRONMENT" >&2\n'
+            "echo 'fatal: https://nest:hunter2@git.example/x' >&2\n"
+            "exit 2\n"
+        )
+        execution_id = self.submit_env(self.member)
+        self.finish(execution_id)
+        build = self.build_of(execution_id)
+        self.assertEqual((build["source"], build["state"]), ("build", "failed"))
+        self.assertIsInstance(build["slurm_job_id"], int)
+        tail = build["log_tail"]
+        self.assertIn("error: no solution for demo==9", tail)
+        self.assertIn("uv sync failed with exit status 2", tail)
+        self.assertNotIn(str(self.hpc.base), tail)
+        self.assertNotIn("hunter2", tail)
+        # #298: the attempt never names the build job as its own.
+        [attempt] = self.ok("GET", self.path(execution_id), self.member)["attempts"]
+        self.assertEqual(attempt["state"], "FAILED")
+        self.assertEqual((attempt["slurm_job_id"], attempt["slurm_state"]), (None, None))
+        self.assertIsNone(attempt["submitted_at"])
+        # The recorded error is the message alone: GetExecution shows it to anyone
+        # who may see the run.
+        self.assertNotIn("no solution", attempt["error_message"])
+        self.assertEqual(
+            self.sql(
+                "SELECT count(*) AS n FROM execution_attempt_accounting c "
+                "JOIN execution_attempts a ON a.id = c.attempt_id WHERE a.execution_id = %s",
+                execution_id,
+            )[0]["n"],
+            0,
+        )
+        mine = self.get(execution_id)
+        self.assertEqual(mine.slurm_job_id, 0)
+        self.assertEqual(mine.environment_build.log_tail, tail)
+        self.assertEqual(
+            self.get(execution_id, self.token(self.admin)).environment_build.log_tail, tail
+        )
+        # A viewer may see the run, not its output: the build's state, not its log.
+        seen = self.get(execution_id, self.token(self.viewer)).environment_build
+        self.assertEqual((seen.state, seen.slurm_job_id), ("failed", build["slurm_job_id"]))
+        self.assertEqual(seen.log_tail, "")
 
     def test_a_build_seen_running_records_when_it_started(self):
         self.hpc.hold_jobs("RUNNING")
@@ -169,7 +220,11 @@ class TransitionTests(_BuildBase):
         self.assertFalse(registry.record_build_submitted(attempt, 78))  # set once
         self.assertTrue(registry.record_build_running(attempt))
         self.assertFalse(registry.record_build_running(attempt))
-        self.assertTrue(registry.record_build_finished(attempt, succeeded=False, reason="x" * 5000))
+        self.assertTrue(
+            registry.record_build_finished(
+                attempt, succeeded=False, reason="x" * 5000, log_tail="a" + "y" * 5000
+            )
+        )
         # Final: nothing changes it any more.
         self.assertFalse(registry.record_build_finished(attempt, succeeded=True))
         self.assertFalse(registry.record_build_running(attempt))
@@ -178,9 +233,13 @@ class TransitionTests(_BuildBase):
         self.assertEqual(
             (build.state, build.slurm_job_id, len(build.failure_reason or "")), ("failed", 77, 2000)
         )
+        # The log's end keeps its last 4,000 characters.
+        self.assertEqual(build.log_tail, "y" * 4000)
         for statement in (
             "UPDATE attempt_environment_builds SET state = 'running' WHERE attempt_id = %s",
             "UPDATE attempt_environment_builds SET failure_reason = 'other' WHERE attempt_id = %s",
+            "UPDATE attempt_environment_builds SET log_tail = 'other' WHERE attempt_id = %s",
+            "UPDATE attempt_environment_builds SET log_tail = NULL WHERE attempt_id = %s",
             "UPDATE attempt_environment_builds SET slurm_job_id = 79 WHERE attempt_id = %s",
             "UPDATE attempt_environment_builds SET source = 'cache_hit' WHERE attempt_id = %s",
         ):
@@ -189,6 +248,25 @@ class TransitionTests(_BuildBase):
                 self.assertRaises(psycopg.errors.CheckViolation),
             ):
                 self.sql(statement, attempt)
+
+    def test_only_a_failed_build_keeps_a_log_tail(self):
+        registry = self.admission.registry
+        attempt = self.attempt_id()
+        self.assertTrue(registry.record_build_submitting(attempt, "f" * 64))
+        self.assertTrue(registry.record_build_submitted(attempt, 83))
+        with self.assertRaises(psycopg.errors.CheckViolation) as raised:
+            self.sql(
+                "UPDATE attempt_environment_builds SET log_tail = 'x' WHERE attempt_id = %s",
+                attempt,
+            )
+        self.assertEqual(
+            raised.exception.diag.constraint_name, "attempt_environment_builds_log_tail"
+        )
+        # A success never keeps one.
+        self.assertTrue(registry.record_build_finished(attempt, succeeded=True, log_tail="x"))
+        build = registry.environment_build(attempt)
+        assert build is not None
+        self.assertIsNone(build.log_tail)
 
     def test_a_build_final_without_a_start_keeps_no_start_time(self):
         registry = self.admission.registry
@@ -365,6 +443,20 @@ class BuildBrowserTests(_BuildBase, _ExecutionsBrowserBase):
         log.wait_for()
         self.assertIn("error: no solution found", log.inner_text())
         self.shoot("executions-build-log", admin)
+        self.assertEqual(self.problems, [])
+
+    def test_members_see_the_end_of_their_failed_builds_log(self):
+        (self.hpc.bin / "uv").write_text(
+            "#!/bin/sh\necho 'error: no solution for demo==9' >&2\nexit 2\n"
+        )
+        execution_id = self.submit_env(self.member)
+        self.finish(execution_id)
+        member = self.open_as(self.member)
+        self.detail(execution_id, member)
+        tail = member.locator("pre[aria-label='Last lines of the environment build log']")
+        tail.wait_for()
+        self.assertIn("error: no solution for demo==9", tail.inner_text())
+        self.assertNotIn(str(self.hpc.base), tail.inner_text())
         self.assertEqual(self.problems, [])
 
 

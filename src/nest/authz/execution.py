@@ -983,6 +983,25 @@ class ExecutionAccess:
             output=output,
         )
 
+    def reads_output(self, principal: Principal, record: Mapping[str, Any]) -> bool:
+        """
+        Whether a caller already allowed `run.read` on an execution
+        ([`authz.ExecutionAccess.authorize_execution`]) may also read its output
+        (`artifact.read_sensitive`: an Owner or Admin every execution's, a member
+        only their own, a viewer none), decided from their current role. For
+        withholding a sensitive part of an answer the caller may otherwise see, so
+        a `False` is not recorded as a refusal.
+        """
+        project_id = record.get("project_id")
+        if project_id is None:
+            return False
+        target = Target(
+            run_submitted_by=record.get("submitted_by_user_id"), provider=self.provider_id
+        )
+        with transaction(self.authorizer.database, None, "read a Project role") as cursor:
+            role = self.authorizer.role_in(cursor, project_id, principal.user_id)
+        return bool(decide(principal, role, Action.ARTIFACT_READ_SENSITIVE, target))
+
     def authorize_list(self, principal: Principal, project_id: UUID, *, read: str = "list") -> None:
         """
         Checks `run.read` on a Project for listing its executions on the served

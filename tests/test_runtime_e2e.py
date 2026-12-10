@@ -491,7 +491,12 @@ def test_failed_environment_build_aborts_without_running_worker(slurm_controller
         ping.remote()
     error = cast(grpc.Call, caught.value)
     assert error.code() == grpc.StatusCode.INTERNAL
-    assert re.fullmatch(r"Environment build \d+ failed: FAILED", error.details())
+    # The caller also gets the end of the build log, which the service user owns (#234).
+    message, _, tail = error.details().partition("\nLast lines of the environment build log:\n")
+    assert re.fullmatch(r"Environment build \d+ failed: FAILED", message)
+    assert "resolution failed" in tail
+    assert "uv sync failed with exit status 1." in tail
+    assert str(hpc.base) not in tail
     assert _worker_jobs(hpc) == []
 
 
@@ -561,7 +566,10 @@ def test_git_dependency_without_git_in_image_fails_with_diagnostic(slurm_control
         ping.remote()
     error = cast(grpc.Call, caught.value)
     assert error.code() == grpc.StatusCode.INTERNAL
-    assert re.fullmatch(r"Environment build \d+ failed: FAILED", error.details())
+    message, _, tail = error.details().partition("\nLast lines of the environment build log:\n")
+    assert re.fullmatch(r"Environment build \d+ failed: FAILED", message)
+    assert "has no git executable" in tail
+    assert f"{hpc.base}/images" not in tail and "<workdir>/images" in tail
     [build] = _build_jobs(hpc)
     output = hpc.job_output(build["job_id"])
     assert "uv.lock pins Git dependencies, but" in output
@@ -601,7 +609,9 @@ def test_failed_git_build_is_sanitized_and_not_ready(slurm_controller, hpc, proj
 
     with pytest.raises(grpc.RpcError) as caught:
         ping.remote()
-    assert "hunter2" not in cast(grpc.Call, caught.value).details()
+    details = cast(grpc.Call, caught.value).details()
+    assert "hunter2" not in details and "abcdefghijklmnop" not in details
+    assert "https://***@git.example/six/" in details
     output = hpc.job_output(_build_jobs(hpc)[0]["job_id"])
     assert "hunter2" not in output
     assert "abcdefghijklmnop" not in output

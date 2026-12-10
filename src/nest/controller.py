@@ -240,7 +240,8 @@ _METADATA_VALUE = re.compile(r"[\x21-\x7e]{1,200}")
 
 def _abort_infrastructure(context, exc: InfrastructureError, status=None, execution_id=None):
     """
-    Aborts an RPC with an infrastructure error's status, kind, job ID, and pending reason.
+    Aborts an RPC with an infrastructure error's status, kind, job ID, and pending reason,
+    and for a failed environment build the sanitized end of its log (#234).
 
     Args:
         context (`grpc.ServicerContext`): RPC context to abort.
@@ -258,7 +259,12 @@ def _abort_infrastructure(context, exc: InfrastructureError, status=None, execut
     if reason and _METADATA_VALUE.fullmatch(reason):
         metadata.append((PENDING_REASON_METADATA, reason))
     context.set_trailing_metadata(tuple(metadata))
-    context.abort(status or exc.status, _status_details(str(exc)))
+    details = str(exc)
+    tail = exc.log_tail if isinstance(exc, SlurmJobError) else None
+    if tail:
+        # Only to this caller, whose call it was: the attempt records the message alone.
+        details += f"\nLast lines of the environment build log:\n{tail}"
+    context.abort(status or exc.status, _status_details(details))
 
 
 def _abort_denied(context, exc: AccessDeniedError | ServiceDeniedError, what: str):
@@ -2181,7 +2187,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             return None  # Registered without an attempt: admission continues it.
         logger.info("Detached submission repeated execution_id=%s", existing.execution_id)
         context.set_trailing_metadata(((EXECUTION_ID_METADATA, existing.execution_id),))
-        return self._observed_status(context, record)
+        return self._status_for(context, principal, record)
 
     @_logged_rpc
     def SubmitExecution(self, request, context):
@@ -2291,7 +2297,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 record = self._guarded(
                     context, lambda: admission_service.registry.execution_owner(repeated)
                 )
-                return self._observed_status(context, record)
+                return self._status_for(context, principal, record)
             except _ConcurrentRepeatError:
                 repeated_status = self._repeated_submission(
                     context, principal, attribution, submission
@@ -2549,6 +2555,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         submitted under that key in the `x-nest-project-id` Project, so a client
         whose every `SubmitExecution` reply was lost recovers it (and never needs
         to submit again under a new key).
+
+        A failed environment build's `log_tail` is returned only to a caller who
+        may also read the execution's output (`artifact.read_sensitive`).
         """
         principal = self._authenticate(context, "GetExecution")
         admission = self._require_registry(context, "GetExecution")
@@ -2557,7 +2566,32 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         else:
             execution_id = self._execution_ref(request, context)
         record = self._authorize_execution(context, principal, Action.RUN_READ, execution_id)
-        return self._observed_status(context, record)
+        return self._status_for(context, principal, record)
+
+    def _status_for(
+        self, context, principal: Principal | ServiceCaller | None, record: dict
+    ) -> execution_pb2.ExecutionStatus:
+        """
+        [`controller.ExecutionService._observed_status`] as `principal` may see it:
+        a failed build's `log_tail` is part of the run's output (#234).
+        """
+        status = self._observed_status(context, record)
+        if status.environment_build.log_tail and not self._reads_output(context, principal, record):
+            status.environment_build.ClearField("log_tail")
+        return status
+
+    def _reads_output(
+        self, context, principal: Principal | ServiceCaller | None, record: dict
+    ) -> bool:
+        """
+        Whether a caller allowed `run.read` on an execution may also read its
+        output; a service principal reads only its own executions, so it may.
+        """
+        if not isinstance(principal, Principal):
+            return True
+        access = self.access
+        assert access is not None
+        return self._guarded(context, lambda: access.reads_output(principal, record))
 
     def _execution_by_key(self, context, principal, admission, request) -> str:
         """

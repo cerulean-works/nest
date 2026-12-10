@@ -211,6 +211,29 @@ def test_status_wait_polls_until_final(controller, capsys):
     assert "outcome:    raised" in out
 
 
+def test_status_shows_a_failed_builds_log_tail(controller, capsys):
+    tail = "error: no solution for demo==9\nEnvironment build failed; the runtime was not marked ready."
+    controller.states = [
+        status(
+            "FAILED",
+            error_kind="slurm_job_failed",
+            error_message="Environment build 41 failed: FAILED",
+            environment_build=execution_pb2.EnvironmentBuild(
+                source="build", state="failed", slurm_job_id=41, log_tail=tail
+            ),
+        )
+    ]
+    assert Execution.attach(EXECUTION_ID).status().build_log_tail == tail
+    code, out, _ = run(capsys, "status", EXECUTION_ID)
+    assert code == cli.EXIT_NOT_SUCCEEDED
+    assert "  build log (last lines):\n    error: no solution for demo==9\n" in out
+    code, out, _ = run(capsys, "status", EXECUTION_ID, "--json")
+    assert json.loads(out)["build_log_tail"] == tail
+    controller.states = [status("FAILED", error_kind="x")]
+    code, out, _ = run(capsys, "status", EXECUTION_ID)
+    assert "build log" not in out
+
+
 def test_status_wait_timeout_is_not_a_pass(controller, capsys):
     controller.states = [status("RUNNING")]
     code, _, err = run(capsys, "status", EXECUTION_ID, "--wait", "--timeout", "0")

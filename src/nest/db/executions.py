@@ -1050,6 +1050,7 @@ ENVIRONMENT_BUILD_STATES = ("pending", "running", "succeeded", "failed")
 """States of an attempt's environment build (0032); the last two are final."""
 
 _FAILURE_REASON_LIMIT = 2000
+_LOG_TAIL_LIMIT = 4000
 
 
 @dataclass(frozen=True)
@@ -1067,6 +1068,9 @@ class EnvironmentBuild:
         queued_at, started_at, finished_at: When it was submitted (or the cache
             was checked), first seen running, and finished.
         failure_reason (`str | None`): Why it failed, for `failed` only.
+        log_tail (`str | None`): The sanitized last lines of a failed build's log
+            (0037, #234); `None` when none were read. Shown only to callers who may
+            read the execution's output.
     """
 
     attempt_id: int
@@ -1078,6 +1082,7 @@ class EnvironmentBuild:
     started_at: datetime | None
     finished_at: datetime | None
     failure_reason: str | None
+    log_tail: str | None = None
 
     @property
     def final(self) -> bool:
@@ -1086,7 +1091,7 @@ class EnvironmentBuild:
 
 _BUILD_COLUMNS = (
     "b.attempt_id, b.environment_id, b.source, b.state, b.slurm_job_id, b.queued_at, "
-    "b.started_at, b.finished_at, b.failure_reason"
+    "b.started_at, b.finished_at, b.failure_reason, b.log_tail"
 )
 
 
@@ -2277,23 +2282,31 @@ class ExecutionRegistry:
         return row is not None
 
     def record_build_finished(
-        self, attempt_id: int, *, succeeded: bool, reason: str | None = None
+        self,
+        attempt_id: int,
+        *,
+        succeeded: bool,
+        reason: str | None = None,
+        log_tail: str | None = None,
     ) -> bool:
         """
         Records the build's final state: `succeeded`, or `failed` with `reason`
-        (truncated to 2,000 characters). A final build never changes again.
+        (truncated to 2,000 characters) and, when it was read, the sanitized end
+        of its log, `log_tail` (its last 4,000 characters; 0037). A final build
+        never changes again.
         """
         if succeeded:
-            reason = None
+            reason = log_tail = None
         else:
             reason = (reason or "").strip()[:_FAILURE_REASON_LIMIT] or "The build failed"
+            log_tail = (log_tail or "").strip()[-_LOG_TAIL_LIMIT:] or None
         with transaction(self.database, None, "record an environment build outcome") as cursor:
             row = cursor.execute(
                 "UPDATE attempt_environment_builds SET state = %s, failure_reason = %s, "
-                "finished_at = now(), updated_at = now() "
+                "log_tail = %s, finished_at = now(), updated_at = now() "
                 "WHERE attempt_id = %s AND source = 'build' AND state IN ('pending', 'running') "
                 "RETURNING attempt_id",
-                ("succeeded" if succeeded else "failed", reason, attempt_id),
+                ("succeeded" if succeeded else "failed", reason, log_tail, attempt_id),
             ).fetchone()
         return row is not None
 

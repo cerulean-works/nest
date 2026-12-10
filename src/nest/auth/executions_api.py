@@ -959,6 +959,8 @@ def _build(build: EnvironmentBuild | None) -> dict[str, object] | None:
         "started_at": _iso(build.started_at),
         "finished_at": _iso(build.finished_at),
         "failure_reason": build.failure_reason,
+        # Shown with the run's detail, which needs its output (#238, #234).
+        "log_tail": build.log_tail,
     }
 
 

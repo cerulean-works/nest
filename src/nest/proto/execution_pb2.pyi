@@ -291,7 +291,7 @@ class ObservedSlurm(_message.Message):
     def __init__(self, source: _Optional[str] = ..., observed_at: _Optional[str] = ..., partition: _Optional[str] = ..., qos: _Optional[str] = ..., node_list: _Optional[str] = ..., account_matches: _Optional[bool] = ..., mismatches: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class EnvironmentBuild(_message.Message):
-    __slots__ = ("source", "state", "slurm_job_id", "environment_id", "queued_at", "started_at", "finished_at", "failure_reason")
+    __slots__ = ("source", "state", "slurm_job_id", "environment_id", "queued_at", "started_at", "finished_at", "failure_reason", "log_tail")
     SOURCE_FIELD_NUMBER: _ClassVar[int]
     STATE_FIELD_NUMBER: _ClassVar[int]
     SLURM_JOB_ID_FIELD_NUMBER: _ClassVar[int]
@@ -300,6 +300,7 @@ class EnvironmentBuild(_message.Message):
     STARTED_AT_FIELD_NUMBER: _ClassVar[int]
     FINISHED_AT_FIELD_NUMBER: _ClassVar[int]
     FAILURE_REASON_FIELD_NUMBER: _ClassVar[int]
+    LOG_TAIL_FIELD_NUMBER: _ClassVar[int]
     source: str
     state: str
     slurm_job_id: int
@@ -308,7 +309,8 @@ class EnvironmentBuild(_message.Message):
     started_at: str
     finished_at: str
     failure_reason: str
-    def __init__(self, source: _Optional[str] = ..., state: _Optional[str] = ..., slurm_job_id: _Optional[int] = ..., environment_id: _Optional[str] = ..., queued_at: _Optional[str] = ..., started_at: _Optional[str] = ..., finished_at: _Optional[str] = ..., failure_reason: _Optional[str] = ...) -> None: ...
+    log_tail: str
+    def __init__(self, source: _Optional[str] = ..., state: _Optional[str] = ..., slurm_job_id: _Optional[int] = ..., environment_id: _Optional[str] = ..., queued_at: _Optional[str] = ..., started_at: _Optional[str] = ..., finished_at: _Optional[str] = ..., failure_reason: _Optional[str] = ..., log_tail: _Optional[str] = ...) -> None: ...
 
 class AttemptAccounting(_message.Message):
     __slots__ = ("status", "slurm_state", "exit_code", "submit_time", "start_time", "end_time", "queue_wait_seconds", "elapsed_seconds", "alloc_tres", "alloc_cpus", "alloc_memory_mb", "alloc_gpus", "gpu_type", "node_list", "total_cpu_seconds", "max_rss_bytes")

@@ -346,8 +346,16 @@ bypassed:
 ## Diagnostics
 
 The build log `env-<job>.out` is in the HPC work directory. The Controller reports
-`Environment build <job> failed: FAILED` to the caller, and the runtime is never
-marked ready after a failed build. A partial `.venv` is removed.
+`Environment build <job> failed: FAILED` to the caller, followed by the last lines
+of that log (at most 40), and the runtime is never marked ready after a failed
+build. A partial `.venv` is removed. The log belongs to the Controller's HPC
+account, so the excerpt hides the work directory (shown as `<workdir>`), home
+directories (`/home/<user>`), the Slurm accounts and the HPC user (`<hidden>`), and
+masks URL credentials, GitHub tokens and the secrets the Controller knows of. The
+excerpt is kept with the build: `nest execution status`, `GetExecution`
+(`EnvironmentBuild.log_tail`) and the Console show it to whoever may read the
+run's output. The attempt itself records no Slurm job for a failed build; the
+build job's ID stays with the build.
 
 | Message | Cause | Fix |
 | --- | --- | --- |
@@ -384,8 +392,8 @@ Deploying a new Controller, or new `scripts/*.sbatch` in the work directory, doe
 `hpc-runtime` target keeps an image without Git until the operator replaces the
 file. Symptoms:
 
-- the caller sees `Environment build <job> failed: FAILED`;
-- `env-<job>.out` in the HPC work directory ends with
+- the caller sees `Environment build <job> failed: FAILED`, and the build log's
+  last lines it receives, like `env-<job>.out` in the HPC work directory, end with
   `uv.lock pins Git dependencies, but … has no git executable` and
   `Environment build failed; the runtime was not marked ready.`;
 - `sacct -j <job>` shows the build job exited with status 3, which

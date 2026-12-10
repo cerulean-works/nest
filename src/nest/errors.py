@@ -159,10 +159,16 @@ class SlurmJobError(InfrastructureError):
 
     Attributes:
         slurm_state (`str | None`): The final state Slurm reported, when known.
+        log_tail (`str | None`): For an environment build, the sanitized last
+            lines of its log (see [`backends.slurm.build_log_excerpt`]). The
+            Controller adds them to the status it returns to the caller; they are
+            not part of the message, so the attempt's recorded error never holds
+            them.
     """
 
     kind = "slurm_job_failed"
     slurm_state: str | None = None
+    log_tail: str | None = None
 
 
 class SubmissionUnknownError(InfrastructureError):
