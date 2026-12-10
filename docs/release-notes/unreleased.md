@@ -30,6 +30,15 @@
   protocol 5, the default read fails with `FAILED_PRECONDITION`
   (`output_not_separated`). Older SDKs, which send no `stream`, get the output
   too (#287).
+- **A blocking `.remote()` call reports its progress on stderr** while it waits:
+  submitted (with the execution ID), building the Python environment or ready,
+  queued on Slurm (with the job ID), running, and finished with the elapsed time.
+  A failure names the phase it failed in and links to the Console run page.
+  Terminals get one updating spinner line; CI and pipes get plain lines.
+  `NEST_PROGRESS=auto|plain|off` (default `auto`). Nothing is written to stdout.
+  The SDK polls `GetExecution` (every 5 to 30 seconds, at most once every 5 seconds
+  per process, and not once the call runs) only on a Controller that sent the
+  execution ID (#289).
 
 ## Console
 
@@ -61,3 +70,13 @@
 - The Controller image is unchanged in behavior and no longer contains pytest.
   The `smoke (controller)` CI job installs the locked `test` group, hash-checked,
   outside the image's environment to run the test suite (#264).
+- **`GetExecution` now reports `stage`** for a `PREPARING` execution, as
+  `ListExecutions` already does: `preparing`, `environment_build`, `staging` or
+  `submitting`. The field is additive (`ExecutionStatus.stage = 23`). Older SDKs
+  ignore it, and newer SDKs show "Preparing" when an older Controller leaves it
+  empty (#289).
+- A waiting call from this SDK adds `GetExecution` polls until its job runs:
+  every 5 s after a phase change, backing off to every 30 s, and at most one every
+  5 s per client process. They count against `NEST_GRPC_RATE_LIMIT_PER_USER`/`_PER_PEER`.
+  While the job is queued, each poll is one Slurm status query through the
+  Controller (#289).
