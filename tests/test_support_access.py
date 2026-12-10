@@ -20,6 +20,8 @@ from unittest import mock
 
 import psycopg
 from admin_fixture import owned_project
+from postgres_fixture import connect
+from psycopg.rows import dict_row
 from test_admin_lookup import _HTTP
 from test_email import email_config
 from test_privileged_api import _Base, browser
@@ -32,6 +34,7 @@ from nest.db import (
     OwnerRuleError,
     SupportAccessExistsError,
 )
+from nest.db.executions import Submitter, SubmitterNotAuthorizedError, _check_submitter
 from nest.mail import SUPPORT_ACCESS_KIND, EmailService, render_support_access
 
 
@@ -273,6 +276,42 @@ class ExpiryTests(_Support):
         self.assertEqual(self.store.projects_for_user(self.helper), [])
         self.denied(
             lambda: self.projects.members(browser(self.helper), self.project), "not_a_member"
+        )
+
+    def test_an_expired_grant_unlocks_no_platform_submission_or_listing(self):
+        # Every read path checks the expiry itself; nothing waits for the sweep.
+        platform = self.platforms.create_platform("nano", "Nano", operator="t", reason="t")
+        self.platforms.grant_project(platform.id, self.project, operator="t", reason="t")
+        self.join(role="member", elevated=True)
+        self.assertEqual(
+            [p.id for p in self.platforms.authorized_platforms(self.helper)], [platform.id]
+        )
+        submitter = Submitter(self.helper)
+        with connect(self.url) as conn, conn.cursor(row_factory=dict_row) as cursor:
+            _check_submitter(cursor, submitter, self.project)  # allowed while it lasts
+        self.expire_now(self.helper)
+        self.assertEqual(self.platforms.authorized_platforms(self.helper), [])
+        self.assertEqual(self.platforms.project_platforms(self.helper, self.project)[0], [])
+        with (
+            connect(self.url) as conn,
+            conn.cursor(row_factory=dict_row) as cursor,
+            self.assertRaises(SubmitterNotAuthorizedError),
+        ):
+            _check_submitter(cursor, submitter, self.project)
+        access = self.admin_service.project_access(browser(self.root), self.project)
+        self.assertNotIn(self.helper, [m.user_id for m in access.members])
+        self.assertEqual(self.store.user_memberships(self.helper), [])
+        self.assertFalse(
+            self.projects.authorizer.check(browser(self.helper), "project.read", self.project)
+        )
+        # The row is still there until the sweep runs.
+        self.assertEqual(
+            self.sql(
+                "SELECT count(*) FROM project_memberships WHERE project_id = %s AND user_id = %s",
+                self.project,
+                self.helper,
+            ),
+            [(1,)],
         )
 
     def test_the_sweep_removes_expired_grants_with_an_audit_entry(self):

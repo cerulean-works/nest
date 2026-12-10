@@ -161,10 +161,12 @@ projects** in the [Console](console) and use **Join as support**, or
   168). The database refuses a later expiry from any writer, and the expiry and
   reason can't be changed afterwards. From the moment it expires the access confers
   nothing: every authorization check compares the expiry with the database clock.
-  The Controller's periodic recovery sweep (every five minutes, where the execution
-  registry is enabled) then removes the membership and records its end. Where the
-  sweep doesn't run, an expired grant stays as a row that grants nothing until the
-  next Controller with the registry runs it.
+  Deleting the row is the job of the Controller's recovery sweep
+  ([`admission.RecoverySweeper`]), which runs at start and every five minutes on
+  every Controller with `NEST_EXECUTION_REGISTRY=required` (Main and Release run
+  with it) and records the end. A Controller without the registry runs no sweep: an
+  expired grant then stays as a row that grants nothing until a registry-backed
+  Controller on the same database sweeps it.
 - **Visible.** The Project's active Owner and Admins are emailed when email
   delivery is enabled (the message is queued in the same transaction as the grant).
   Their member list shows the grant as *Support access (expires …)*, and its
