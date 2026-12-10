@@ -133,7 +133,7 @@ class ProjectAccountLink:
         partitions (`tuple[str, ...]`): Partitions besides the Platform's default
             that calls charging this account may select (migration 0028), by name.
         gpu_types (`tuple[tuple[str, str], ...]`): `(partition, gpu_type)` pairs that
-            calls charging this account may require (migration 0032).
+            calls charging this account may require (migration 0033).
     """
 
     project_id: UUID
@@ -888,7 +888,7 @@ def _check_gpu_type(value: str) -> str:
 
 
 def _has_gpu_types(cursor: psycopg.Cursor[dict[str, Any]]) -> bool:
-    """Whether the database has migration 0032's GPU type entitlements."""
+    """Whether the database has migration 0033's GPU type entitlements."""
     row = cursor.execute(
         "SELECT to_regclass('project_platform_account_gpu_types') IS NOT NULL AS present"
     ).fetchone()

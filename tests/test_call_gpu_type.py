@@ -2,7 +2,7 @@
 
 The operator describes the Platform's GPU types in `<prefix>GPU_TYPES` (or
 `_FILE`), and grants a Project's Slurm account each `(partition, gpu_type)` pair
-(migration 0032, `nest-db account allow-gpu-type`). Only then does the Controller
+(migration 0033, `nest-db account allow-gpu-type`). Only then does the Controller
 list `gpu_type/v1` and admit a call that requires a type, lowering it to a typed GRES
 or an enforced `--constraint`, recording its provenance, and re-checking the grant
 with the attempt. Everything else is refused before `sbatch`, and nothing is

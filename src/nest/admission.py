@@ -105,7 +105,7 @@ from uuid import UUID
 
 import grpc
 
-from ._logging import get_logger
+from ._logging import get_logger, redact
 from .audit import AuditLog
 from .authz.accounts import (
     AccountResolution,
@@ -126,6 +126,7 @@ from .authz.workload import ServiceCaller, actor_fields
 from .backends.slurm import (
     ENVIRONMENT_BUILD_TIME,
     WORKER_DEFAULT_MEMORY_MB,
+    BuildEvent,
     InvalidShapeError,
     SlurmBackend,
     check_worker_shape,
@@ -1392,7 +1393,7 @@ class RegistryAdmission:
         """
         The GPU type a call (`kind` `execution`) requires, checked against the
         operator's inventory for the call's partition (`<prefix>GPU_TYPES`) and the
-        resolved account's grants (0032; re-checked with the attempt), after the
+        resolved account's grants (0033; re-checked with the attempt), after the
         partition itself was authorized. Returns `None` without a type: untyped
         GPUs, as before.
 
@@ -1888,6 +1889,45 @@ class RegistryAdmission:
             runtime,
         )
         return runtime
+
+    def record_build(self, admission: Admission, event: BuildEvent) -> None:
+        """
+        Records one step of the attempt's environment build (0032) for the Console
+        and `GetExecution`: a [`backends.slurm.BuildProgress`] observer.
+
+        Best effort, like [`admission.RegistryAdmission.record_runtime_digest`]: the
+        record describes the build and never decides whether it or the worker runs,
+        so a write that fails is logged and the submission goes on. A failure reason
+        is redacted before it is stored. Never raises.
+        """
+        attempt_id = admission.attempt.id
+        registry = self.registry
+        try:
+            if event.kind == "cache_hit":
+                registry.record_build_cache_hit(attempt_id, event.environment_id)
+            elif event.kind == "submitting":
+                registry.record_build_submitting(attempt_id, event.environment_id)
+            elif event.kind == "submitted" and event.job_id is not None:
+                registry.record_build_submitted(attempt_id, event.job_id)
+            elif event.kind == "running":
+                registry.record_build_running(attempt_id)
+            elif event.kind in ("succeeded", "failed"):
+                if event.job_id is not None:
+                    # Recorded even if the submitted step's write was lost.
+                    registry.record_build_submitted(attempt_id, event.job_id)
+                registry.record_build_finished(
+                    attempt_id,
+                    succeeded=event.kind == "succeeded",
+                    reason=redact(event.reason) if event.reason else None,
+                )
+        except (DatabaseError, ExecutionRegistryError, ValueError) as exc:
+            logger.warning(
+                "Environment build step not recorded execution_id=%s attempt=%s step=%s error=%s",
+                admission.execution_id,
+                admission.attempt.attempt_number,
+                event.kind,
+                type(exc).__name__,
+            )
 
     def _shares_artifacts(self, admission: Admission) -> bool:
         """

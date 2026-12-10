@@ -285,7 +285,7 @@ class WaitTests(Polling, unittest.TestCase):
         slurm = backend(result_timeout=11, environment_timeout=22, poll_interval=0.5)
         with mock.patch.object(slurm, "_wait_job") as wait:
             slurm.wait_environment(3)
-        wait.assert_called_once_with(3, "Environment build", 22, 0.5)
+        wait.assert_called_once_with(3, "Environment build", 22, 0.5, on_started=None)
         with (
             mock.patch.object(slurm, "_wait_job") as wait,
             mock.patch.object(slurm, "_ssh", return_value=b"result"),

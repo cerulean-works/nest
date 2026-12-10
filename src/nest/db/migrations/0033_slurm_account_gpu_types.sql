@@ -1,4 +1,4 @@
--- 0032: GPU types a Project's Slurm account may request per call (E04, #192).
+-- 0033: GPU types a Project's Slurm account may request per call (E04, #192).
 --
 -- Applied migrations are immutable: never edit this file. Change the schema by
 -- adding the next numbered file (see "Database migrations" in the docs).

@@ -816,7 +816,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
 
             return hook
 
-        build = BuildProgress(before_submit=before("the environment build's sbatch"))
+        build = BuildProgress(
+            before_submit=before("the environment build's sbatch"),
+            observer=lambda event: admission_service.record_build(admission, event),
+        )
         # A typed call never builds or runs on a runtime its partition did not verify.
         admission_service.check_gpu_runtime(admission, backend)
         environment = None

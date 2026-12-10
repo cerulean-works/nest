@@ -905,6 +905,29 @@ class BundleStatus:
     detail: str
 
 
+@dataclass(frozen=True)
+class BuildEvent:
+    """
+    One step of an environment build, as [`backends.slurm.BuildProgress`] reports it.
+
+    Attributes:
+        kind (`str`): `cache_hit` (ready already; no job), `submitting` (the
+            build's `sbatch` is about to run), `submitted` (it returned
+            `job_id`), `running` (Slurm first reported the job started),
+            `succeeded` (it finished and the environment is ready) or `failed`
+            (Slurm reported a failure state, or it finished without a ready
+            environment). A build whose outcome is lost reports nothing more.
+        environment_id (`str`): The environment's 64-hex directory name.
+        job_id (`int | None`): The build job, once known.
+        reason (`str | None`): Why it failed, for `failed`.
+    """
+
+    kind: str
+    environment_id: str
+    job_id: int | None = None
+    reason: str | None = None
+
+
 class BuildProgress:
     """
     Follows one environment build for [`backends.slurm.SlurmBackend.prepare_environment_bytes`].
@@ -913,29 +936,64 @@ class BuildProgress:
         before_submit (`Callable[[], None]`, *optional*): Called after staging and
             the readiness check, immediately before the build's `sbatch`. An
             exception it raises propagates with no build job submitted.
+        observer (`Callable[[BuildEvent], None]`, *optional*): Told each
+            [`backends.slurm.BuildEvent`]. It only observes: an exception it
+            raises is logged and never changes the build.
 
     Attributes:
         started (`bool`): A build submission began, so a build job may exist.
         job_id (`int | None`): The build's Slurm job ID, once `sbatch` returned it.
         done (`bool`): The build job reached a final state Slurm reported.
+        environment_id (`str | None`): The environment checked or built.
     """
 
-    def __init__(self, before_submit: Callable[[], None] | None = None) -> None:
+    def __init__(
+        self,
+        before_submit: Callable[[], None] | None = None,
+        observer: Callable[[BuildEvent], None] | None = None,
+    ) -> None:
         self.before_submit = before_submit
+        self.observer = observer
         self.started = False
         self.job_id: int | None = None
         self.done = False
+        self.environment_id: str | None = None
 
-    def submitting(self) -> None:
+    def _notify(self, kind: str, reason: str | None = None) -> None:
+        if self.observer is None or self.environment_id is None:
+            return
+        try:
+            self.observer(BuildEvent(kind, self.environment_id, self.job_id, reason))
+        except Exception:
+            logger.exception("Environment build observer failed event=%s", kind)
+
+    def cache_hit(self, environment_id: str) -> None:
+        self.environment_id = environment_id
+        self._notify("cache_hit")
+
+    def submitting(self, environment_id: str | None = None) -> None:
+        if environment_id is not None:
+            self.environment_id = environment_id
         if self.before_submit is not None:
             self.before_submit()
         self.started = True
+        self._notify("submitting")
 
     def submitted(self, job_id: int) -> None:
         self.job_id = job_id
+        self._notify("submitted")
+
+    def running(self) -> None:
+        self._notify("running")
 
     def finished(self) -> None:
         self.done = True
+
+    def succeeded(self) -> None:
+        self._notify("succeeded")
+
+    def failed(self, reason: str) -> None:
+        self._notify("failed", reason)
 
     @property
     def may_be_running(self) -> bool:
@@ -1758,19 +1816,27 @@ class SlurmBackend:
 
     @operation(logger, "Slurm read_log_window")
     def read_log_window(
-        self, job_id: int, *, offset: int | None = None, limit: int = DEFAULT_LOG_BYTES
+        self,
+        job_id: int,
+        *,
+        offset: int | None = None,
+        limit: int = DEFAULT_LOG_BYTES,
+        job: str = "worker",
     ) -> LogWindow | None:
         """
         Reads a bounded part of a worker job's Slurm output file. Read-only.
 
         The path is fixed by this backend: `<worker_workdir>/worker-<job_id>.out`,
-        the worker script's `#SBATCH --output`, from an integer job ID. Nothing a
-        client sends becomes part of it. A path that is not a regular file, or is a
-        symbolic link, is reported as no log and never followed. All of a
-        distributed call's ranks write to this one file.
+        the worker script's `#SBATCH --output`, from an integer job ID (for an
+        environment build, `env-<job_id>.out`). Nothing a client sends becomes part
+        of it. A path that is not a regular file, or is a symbolic link, is
+        reported as no log and never followed. All of a distributed call's ranks
+        write to this one file.
 
         Args:
-            job_id (`int`): Slurm job ID of a worker job.
+            job_id (`int`): Slurm job ID of a worker job (or a build job).
+            job (`str`, *optional*, defaults to `"worker"`): `"worker"`, or
+                `"environment"` for an environment build's log.
             offset (`int`, *optional*): Where to start reading. `None` reads the
                 last `limit` bytes.
             limit (`int`, *optional*): Most bytes returned, 1 to
@@ -1793,12 +1859,15 @@ class SlurmBackend:
             raise ValueError("offset must be a non-negative integer")
         if type(limit) is not int or not 1 <= limit <= self.MAX_LOG_BYTES:
             raise ValueError(f"limit must be between 1 and {self.MAX_LOG_BYTES}")
+        prefix = self._LOG_PREFIXES.get(job)
+        if prefix is None:
+            raise ValueError(f"Unknown job kind {job!r}")
         if not self.config.worker_workdir:
             raise ValueError("worker_workdir is not configured")
         self._require_session(Operation.LOGS, job_id)
         return self._read_window(
             self.config.worker_workdir,
-            f"worker-{job_id}.out",
+            f"{prefix}-{job_id}.out",
             offset=offset,
             limit=limit,
             job_id=job_id,
@@ -2561,7 +2630,15 @@ class SlurmBackend:
         )
         return job_id, job_dir
 
-    def _wait_job(self, job_id: int, label: str, timeout: float, poll_interval: float) -> None:
+    def _wait_job(
+        self,
+        job_id: int,
+        label: str,
+        timeout: float,
+        poll_interval: float,
+        *,
+        on_started: Callable[[], None] | None = None,
+    ) -> None:
         """
         Polls a job until it completes, classifying failures, timeouts, and blockers.
 
@@ -2577,6 +2654,9 @@ class SlurmBackend:
             label (`str`): Job description used in messages, such as `"Slurm job"`.
             timeout (`float`): Nonnegative polling deadline in seconds. `0` checks once.
             poll_interval (`float`): Positive interval between status queries.
+            on_started (`Callable[[], None]`, *optional*): Called once, when Slurm
+                first reports the job in a started state (not for a job first seen
+                already final). An exception it raises is logged and ignored.
 
         Raises:
             `ValueError`: If `timeout` is negative or `poll_interval` is not positive.
@@ -2651,7 +2731,13 @@ class SlurmBackend:
                 error.slurm_state = state.split()[0]
                 raise error
 
-            started = started or state.startswith(_STARTED_STATES)
+            if not started and state.startswith(_STARTED_STATES):
+                started = True
+                if on_started is not None:
+                    try:
+                        on_started()
+                    except Exception:
+                        logger.exception("Job start callback failed job_id=%s", job_id)
             now = time.monotonic()
 
             if pending_category != category:
@@ -3057,7 +3143,12 @@ class SlurmBackend:
 
     @operation(logger, "Slurm wait_environment")
     def wait_environment(
-        self, job_id: int, timeout: float | None = None, poll_interval: float | None = None
+        self,
+        job_id: int,
+        timeout: float | None = None,
+        poll_interval: float | None = None,
+        *,
+        on_started: Callable[[], None] | None = None,
     ) -> None:
         """
         Polls an environment build job until it completes or fails.
@@ -3069,6 +3160,8 @@ class SlurmBackend:
                 extend the total duration.
             poll_interval (`float`, *optional*): Positive interval between status
                 queries, in seconds. Defaults to `poll_interval` (5 seconds).
+            on_started (`Callable[[], None]`, *optional*): Called once, when Slurm
+                first reports the job started.
 
         Raises:
             `ValueError`: If `timeout` or `poll_interval` is not positive.
@@ -3084,7 +3177,7 @@ class SlurmBackend:
         if timeout <= 0 or poll_interval <= 0:
             raise ValueError("Timeout and poll interval must be positive")
 
-        self._wait_job(job_id, "Environment build", timeout, poll_interval)
+        self._wait_job(job_id, "Environment build", timeout, poll_interval, on_started=on_started)
 
     def runtime_id(self) -> str:
         """
@@ -3271,7 +3364,9 @@ class SlurmBackend:
                 [`backends.slurm.SlurmBackend.build_environment`].
             progress ([`backends.slurm.BuildProgress`], *optional*): Told when a
                 build job may exist and when it has finished, so a caller can tell a
-                build that may still be running from one that is over.
+                build that may still be running from one that is over, and each
+                [`backends.slurm.BuildEvent`] (cache hit, submitted, running,
+                succeeded or failed).
 
         Returns:
             `str`: Remote environment directory after its runtime is ready.
@@ -3290,11 +3385,13 @@ class SlurmBackend:
 
         if self.environment_ready(env_dir):
             logger.info("Runtime cache hit environment_id=%s", Path(env_dir).name)
+            if progress is not None:
+                progress.cache_hit(Path(env_dir).name)
             return env_dir
 
         logger.info("Runtime cache miss environment_id=%s", Path(env_dir).name)
         if progress is not None:
-            progress.submitting()
+            progress.submitting(Path(env_dir).name)
         job_id = self.build_environment(
             env_dir, gpu=gpu, cpu=cpu, account=account, partition=partition
         )
@@ -3307,7 +3404,16 @@ class SlurmBackend:
             Path(env_dir).name,
             build_partition or partition or self.config.partition,
         )
-        self.wait_environment(job_id)
+        try:
+            self.wait_environment(
+                job_id, on_started=progress.running if progress is not None else None
+            )
+        except SlurmJobError as exc:
+            # Slurm reported a final failure state; any other error leaves the
+            # build's outcome unknown, so nothing more is reported.
+            if progress is not None:
+                progress.failed(str(exc))
+            raise
         if progress is not None:
             progress.finished()
 
@@ -3324,6 +3430,10 @@ class SlurmBackend:
                 f"(its build script must write {RUNTIME_READY_MARK!r} to .ready): update "
                 "each Platform's checkout before the Controller"
             )
+            if progress is not None:
+                progress.failed(message)
             raise InfrastructureError(message, job_id=job_id)
 
+        if progress is not None:
+            progress.succeeded()
         return env_dir

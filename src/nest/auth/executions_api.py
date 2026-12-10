@@ -6,6 +6,7 @@ The Console's Executions routes (G01/G02b), served by the auth listener.
 | `GET` | `/api/projects/<id>/executions` | A page of the Project's executions on this Controller's Platform |
 | `GET` | `/api/projects/<id>/executions/<eid>` | One execution: its state, attempts (with their stored Slurm accounting), identity digests and what the caller may do |
 | `GET` | `/api/projects/<id>/executions/<eid>/logs` | The end of its function's output (`?stream=output`, the default) or, for a Platform administrator, its whole worker job log (`?stream=worker`), redacted (`?download=1`: as a text file) |
+| `GET` | `/api/projects/<id>/executions/<eid>/build-log` | The end of its latest attempt's environment build log, redacted, for platform administrators only (`?download=1` too) |
 | `POST` | `/api/projects/<id>/executions/<eid>/cancel` | Cancels it, as `CancelExecution` does |
 
 They use the Controller's own execution checks on the same records (see
@@ -42,6 +43,15 @@ role the Project's runs (see the permission matrix in [`authz.decide`]).
   newline is held back until it is complete. At most [`auth.executions_api.LOG_VIEW_BYTES`] are
   answered from the log's end (`truncated` says when more came before), and a
   download at most [`backends.slurm.SlurmBackend.MAX_LOG_BYTES`].
+- Each attempt shows its environment build step (#288): a cache hit, or the
+  build job's state, times and failure reason, to everyone who may open the run.
+  The build log itself (`<worker_workdir>/env-<job_id>.out`, the same fixed
+  path, redaction and windowing as the worker log) is read only by an active
+  `platform_admin` (browser or CLI session, read from the database per request)
+  who may also open the run, through the same
+  [`authz.ExecutionAccess.require_platform_admin`] as the worker log; a refusal is
+  `403 forbidden` (`platform_admin_required`) and recorded, and every allowed
+  read is audited (`run.read`, `read: build_log`) before anything is read.
 - A run a service principal submitted names its submitter by the approved CI
   access request that created the principal: its repository, workflow file and
   ref; one an operator created (`nest-db service-principal`), by its name. The
@@ -90,9 +100,10 @@ from ..authz.service import is_platform_admin
 from ..backends.slurm import SlurmBackend
 from ..db._transaction import transaction
 from ..db.accounting import AccountingQueue, AttemptAccounting
-from ..db.executions import Attempt, Execution, ListingTimeoutError
+from ..db.executions import Attempt, EnvironmentBuild, Execution, ListingTimeoutError
 from ..detached import (
     STATES,
+    TERMINAL_STATES,
     attempt_statuses,
     execution_status,
     latest_attempt,
@@ -135,6 +146,7 @@ _ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("executions",): ("GET",),
     ("executions", "{eid}"): ("GET",),
     ("executions", "{eid}", "logs"): ("GET",),
+    ("executions", "{eid}", "build-log"): ("GET",),
     ("executions", "{eid}", "cancel"): ("POST",),
 }
 
@@ -163,7 +175,8 @@ class LogView:
 
     Attributes:
         status (`str`): `available`, `not_started` (no Slurm job yet),
-            `not_yet_written` (the file does not exist yet), `missing` (it ended
+            `cache_hit` (build log only: the environment was ready, so no build
+            job ran), `not_yet_written` (the file does not exist yet), `missing` (it ended
             and its file does not exist: never written, or removed since) or,
             for the `output` stream, `not_separated` (an attempt whose worker
             predates [`outcome.USER_OUTPUT_PROTOCOL`]: its output is only in the
@@ -172,8 +185,8 @@ class LogView:
         offset (`int`): Where the text starts in the log.
         size (`int`): The log's size when it was read.
         state (`str`), terminal (`bool`): The execution's state, refreshed first.
-        stream (`str`): `output` (the function's stdout and stderr) or `worker`
-            (the whole worker job log).
+        stream (`str`): `output` (the function's stdout and stderr), `worker`
+            (the whole worker job log) or `build` (an environment build's log).
         rank (`int`, *optional*): The rank whose output this is, for a
             distributed call.
     """
@@ -366,6 +379,7 @@ class ExecutionConsole:
         status = observed_status(admission, record)
         execution = admission.registry.get(execution_id, project_id=project_id)
         attempts = admission.registry.attempts(execution_id, project_id=project_id)
+        builds = admission.registry.environment_builds(execution_id, project_id=project_id)
         assert execution is not None
         latest = attempts[-1] if attempts else None
         accounting = AccountingQueue(admission.registry.database).for_execution(execution_id)
@@ -376,6 +390,9 @@ class ExecutionConsole:
         # Offered, not granted: the worker log route checks the role again.
         read_worker_log = read_output and self._platform_admin(who)
         cancel = bool(decide(who, role, Action.RUN_CANCEL, target)) and not status.terminal
+        # The build log is for platform administrators only (#288); members see
+        # the build's state and failure reason.
+        build_log = read_output and execution.kind == "execution" and self._platform_admin(who)
         owners = bool(session_allows(who, Action.MEMBER_LIST))
         name = self._owner_name(execution) if owners else None
         services = (
@@ -419,12 +436,14 @@ class ExecutionConsole:
         return {
             "execution": row,
             "attempts": [
-                _attempt(execution, a, accounting.get(a.attempt_number)) for a in attempts
+                _attempt(execution, a, accounting.get(a.attempt_number), builds.get(a.id))
+                for a in attempts
             ],
             "permissions": {
                 "read_output": read_output,
                 "read_worker_log": read_worker_log,
                 "cancel": cancel,
+                "build_log": build_log,
             },
             "output": {
                 "log": "available" if execution.kind == "execution" else "batch",
@@ -551,6 +570,69 @@ class ExecutionConsole:
             data = data[: cut + 1] if cut >= 0 else b""
         text = redact(data.decode("utf-8", errors="replace"))
         return shown("available", text, offset, window.size)
+
+    def build_log(
+        self, who: Principal, project_id: UUID, execution_id: str, *, limit: int
+    ) -> LogView:
+        """
+        The end of the latest attempt's environment build log (`env-<job>.out`), at
+        most `limit` bytes, redacted: for platform administrators only (#288).
+
+        The caller needs what reading the run's own log needs, and to be an active
+        `platform_admin` (browser or CLI session), read from the database now
+        ([`authz.ExecutionAccess.require_platform_admin`]).
+        Every allowed read is audited (`run.read`, `read: build_log`) before
+        anything is read; a refusal is recorded too.
+
+        Raises:
+            [`authz.AccessDeniedError`]: Not found, `403` for a caller who may not
+                read the run's output, or `403 platform_admin_required`.
+            LogRefusedError: A batch job, or an attempt this Controller cannot read.
+            [`errors.InfrastructureError`]: The login node could not be asked.
+        """
+        admission = self._admission()
+        self._limit(who)
+        self._record(who, project_id, execution_id, Action.RUN_READ, output=True)
+        self.access.require_platform_admin(
+            who, project_id, execution_id=execution_id, read="build_log"
+        )
+        record = self._record(
+            who,
+            project_id,
+            execution_id,
+            Action.RUN_READ,
+            audited={"read": "build_log", "offset": None, "limit": limit, "via": "console"},
+            output=True,
+        )
+        execution, attempt = latest_attempt(admission, record)
+        assert execution is not None
+        if execution.kind != "execution":
+            raise LogRefusedError(
+                "execution_no_log", "A batch job's output is wherever its own script writes it."
+            )
+        build = admission.registry.environment_build(attempt.id) if attempt is not None else None
+        if build is not None and build.source == "cache_hit":
+            # Final: the environment was ready, so no build job ever ran.
+            return LogView("cache_hit", state=build.state, terminal=True, stream="build")
+        job_id = build.slurm_job_id if build is not None else None
+        if build is None or job_id is None:
+            # No build job (yet): it can still come only while the run has not ended.
+            ended = execution.status.upper() in TERMINAL_STATES
+            return LogView(
+                "not_started", state=build.state if build else "", terminal=ended, stream="build"
+            )
+        refusal = admission.operable(attempt) if attempt is not None else None
+        if refusal is not None:
+            raise LogRefusedError(
+                refusal, "This Controller cannot read this execution's log through its own channel."
+            )
+        return _build_log_view(
+            admission,
+            job_id,
+            limit=limit,
+            state=build.state,
+            live=not build.final,
+        )
 
     @staticmethod
     def _refuse_inoperable(admission: RegistryAdmission, attempt: Attempt | None) -> None:
@@ -710,6 +792,56 @@ def _ci_run(cursor: Any, execution: Execution) -> dict[str, Any] | None:
     ).fetchone()
 
 
+def _build_log_view(
+    admission: RegistryAdmission,
+    job_id: int,
+    *,
+    limit: int,
+    state: str,
+    live: bool,
+) -> LogView:
+    """
+    The redacted end of an environment build's log as the Console shows it (#288):
+    from its first whole line, and while `live`, without a last line still being
+    written.
+    """
+    window = admission.backend.read_log_window(job_id, limit=limit, job="environment")
+    if window is None:
+        return LogView(
+            "not_yet_written" if live else "missing",
+            state=state,
+            terminal=not live,
+            slurm_job_id=job_id,
+            stream="build",
+        )
+    data = window.data
+    if window.offset > 0:
+        # Shown from the first whole line, so no part of a line (or of a secret
+        # registered line by line) starts the text.
+        cut = data.find(b"\n")
+        skipped = cut + 1 if cut >= 0 else len(data)
+        data = data[skipped:]
+        offset = window.offset + skipped
+    else:
+        offset = 0
+    if live and data and not data.endswith(b"\n"):
+        # A live job may be mid-write: its last line (perhaps part of a secret)
+        # waits for the next read.
+        cut = data.rfind(b"\n")
+        data = data[: cut + 1] if cut >= 0 else b""
+    text = redact(data.decode("utf-8", errors="replace"))
+    return LogView(
+        "available",
+        text,
+        offset,
+        window.size,
+        state=state,
+        terminal=not live,
+        slurm_job_id=job_id,
+        stream="build",
+    )
+
+
 def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
 
@@ -781,7 +913,10 @@ def _row(
 
 
 def _attempt(
-    execution: Execution, attempt: Attempt, accounting: AttemptAccounting | None = None
+    execution: Execution,
+    attempt: Attempt,
+    accounting: AttemptAccounting | None = None,
+    build: EnvironmentBuild | None = None,
 ) -> dict[str, object]:
     status = execution_status(execution, attempt, "recorded")
     return {
@@ -807,6 +942,23 @@ def _attempt(
         "python_version": attempt.call.python_version,
         "resources": _resources(execution, attempt),
         "accounting": _accounting(accounting),
+        "environment_build": _build(build),
+    }
+
+
+def _build(build: EnvironmentBuild | None) -> dict[str, object] | None:
+    """An attempt's environment build step; `None` when none is recorded."""
+    if build is None:
+        return None
+    return {
+        "source": build.source,
+        "state": build.state,
+        "slurm_job_id": build.slurm_job_id,
+        "environment_id": build.environment_id,
+        "queued_at": _iso(build.queued_at),
+        "started_at": _iso(build.started_at),
+        "finished_at": _iso(build.finished_at),
+        "failure_reason": build.failure_reason,
     }
 
 
@@ -891,6 +1043,9 @@ def project_executions_api(handler: _Handler, method: str, parts: list[str], who
         elif shape == ("executions", "{eid}", "logs"):
             assert eid is not None
             _log(handler, service, who, pid, eid)
+        elif shape == ("executions", "{eid}", "build-log"):
+            assert eid is not None
+            _log(handler, service, who, pid, eid, build=True)
         else:
             assert eid is not None
             handler._json(HTTPStatus.OK, service.cancel(who, pid, eid))
@@ -954,25 +1109,37 @@ def _list(handler: _Handler, service: ExecutionConsole, who: Principal, pid: UUI
     handler._json(HTTPStatus.OK, answer)
 
 
-def _log(handler: _Handler, service: ExecutionConsole, who: Principal, pid: UUID, eid: str) -> None:
+def _log(
+    handler: _Handler,
+    service: ExecutionConsole,
+    who: Principal,
+    pid: UUID,
+    eid: str,
+    *,
+    build: bool = False,
+) -> None:
     download = handler._query_value("download") in ("1", "true")
     limit = SlurmBackend.MAX_LOG_BYTES if download else LOG_VIEW_BYTES
-    stream = handler._query_value("stream") or "output"
-    raw_rank = handler._query_value("rank")
-    try:
-        if stream not in LOG_STREAMS:
-            raise ValueError(f"stream must be one of {', '.join(LOG_STREAMS)}")
-        rank = None
-        if raw_rank:
-            if not raw_rank.isascii() or not raw_rank.isdigit() or len(raw_rank) > 7:
-                raise ValueError(f"rank must be an integer from 0 to {MAX_RANK}")
-            rank = int(raw_rank)
-            if rank > MAX_RANK:
-                raise ValueError(f"rank must be an integer from 0 to {MAX_RANK}")
-        view = service.log(who, pid, eid, limit=limit, stream=stream, rank=rank)
-    except ValueError as exc:
-        handler._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_request", "message": str(exc)})
-        return
+    if build:
+        view = service.build_log(who, pid, eid, limit=limit)
+        stream = "build"
+    else:
+        stream = handler._query_value("stream") or "output"
+        raw_rank = handler._query_value("rank")
+        try:
+            if stream not in LOG_STREAMS:
+                raise ValueError(f"stream must be one of {', '.join(LOG_STREAMS)}")
+            rank = None
+            if raw_rank:
+                if not raw_rank.isascii() or not raw_rank.isdigit() or len(raw_rank) > 7:
+                    raise ValueError(f"rank must be an integer from 0 to {MAX_RANK}")
+                rank = int(raw_rank)
+                if rank > MAX_RANK:
+                    raise ValueError(f"rank must be an integer from 0 to {MAX_RANK}")
+            view = service.log(who, pid, eid, limit=limit, stream=stream, rank=rank)
+        except ValueError as exc:
+            handler._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_request", "message": str(exc)})
+            return
     if download:
         if view.status != "available":
             handler._json(HTTPStatus.NOT_FOUND, {"error": "log_unavailable", "status": view.status})

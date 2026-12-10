@@ -184,7 +184,7 @@ class PartitionNotPermittedError(ExecutionRegistryError):
 class GpuTypeNotPermittedError(ExecutionRegistryError):
     """
     The GPU type the call requires on its partition is no longer one the Project's
-    account is entitled to on the Platform (migration 0032).
+    account is entitled to on the Platform (migration 0033).
     """
 
 
@@ -772,6 +772,56 @@ class CallIdentity:
     def __post_init__(self) -> None:
         if (self.function_module is None) != (self.function_name is None):
             raise ValueError("A function's module and name are recorded together")
+
+
+ENVIRONMENT_BUILD_STATES = ("pending", "running", "succeeded", "failed")
+"""States of an attempt's environment build (0032); the last two are final."""
+
+_FAILURE_REASON_LIMIT = 2000
+
+
+@dataclass(frozen=True)
+class EnvironmentBuild:
+    """
+    An attempt's environment build step (0032), for display only.
+
+    Attributes:
+        attempt_id (`int`): The attempt.
+        environment_id (`str`): The environment's 64-hex directory name.
+        source (`str`): `cache_hit` (ready already, no job) or `build`.
+        state (`str`): One of [`db.executions.ENVIRONMENT_BUILD_STATES`].
+        slurm_job_id (`int | None`): The build job; `None` for a cache hit or
+            before `sbatch` answered.
+        queued_at, started_at, finished_at: When it was submitted (or the cache
+            was checked), first seen running, and finished.
+        failure_reason (`str | None`): Why it failed, for `failed` only.
+    """
+
+    attempt_id: int
+    environment_id: str
+    source: str
+    state: str
+    slurm_job_id: int | None
+    queued_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+    failure_reason: str | None
+
+    @property
+    def final(self) -> bool:
+        return self.state in ("succeeded", "failed")
+
+
+_BUILD_COLUMNS = (
+    "b.attempt_id, b.environment_id, b.source, b.state, b.slurm_job_id, b.queued_at, "
+    "b.started_at, b.finished_at, b.failure_reason"
+)
+
+
+def _environment_id(value: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ValueError("Invalid environment ID")
+    return value
 
 
 @dataclass(frozen=True)
@@ -1512,7 +1562,7 @@ class ExecutionRegistry:
                 ([`db.executions.PartitionNotPermittedError`]).
             gpu_type_entitlement (`tuple[str, str]`, *optional*): The `(partition,
                 gpu_type)` an explicit GPU type was admitted under. The charged
-                account must still be entitled to it (0032), share-locked the same
+                account must still be entitled to it (0033), share-locked the same
                 way ([`db.executions.GpuTypeNotPermittedError`]).
         """
         if (principal.binding_id is None) != (principal.binding_version is None):
@@ -1776,6 +1826,110 @@ class ExecutionRegistry:
                 (runtime_digest, attempt_id),
             ).fetchone()
         return row is not None
+
+    # Environment builds (0032) ---------------------------------------------------
+    #
+    # Display-only records of an attempt's environment build. Each write is
+    # conditional, so a repeated or late one changes nothing and returns `False`.
+
+    def record_build_cache_hit(self, attempt_id: int, environment_id: str) -> bool:
+        """Records that the attempt's environment was ready already: no build job."""
+        environment = _environment_id(environment_id)
+        with transaction(self.database, None, "record an environment cache hit") as cursor:
+            row = cursor.execute(
+                "INSERT INTO attempt_environment_builds "
+                "(attempt_id, environment_id, source, state, finished_at) "
+                "VALUES (%s, %s, 'cache_hit', 'succeeded', now()) "
+                "ON CONFLICT (attempt_id) DO NOTHING RETURNING attempt_id",
+                (attempt_id, environment),
+            ).fetchone()
+        return row is not None
+
+    def record_build_submitting(self, attempt_id: int, environment_id: str) -> bool:
+        """Records that a build job's `sbatch` is about to run (`pending`, no job ID)."""
+        environment = _environment_id(environment_id)
+        with transaction(self.database, None, "record an environment build") as cursor:
+            row = cursor.execute(
+                "INSERT INTO attempt_environment_builds "
+                "(attempt_id, environment_id, source, state) "
+                "VALUES (%s, %s, 'build', 'pending') "
+                "ON CONFLICT (attempt_id) DO NOTHING RETURNING attempt_id",
+                (attempt_id, environment),
+            ).fetchone()
+        return row is not None
+
+    def record_build_submitted(self, attempt_id: int, slurm_job_id: int) -> bool:
+        """Records the build job's Slurm job ID, once."""
+        if type(slurm_job_id) is not int or slurm_job_id < 1:
+            raise ValueError("slurm_job_id must be a positive integer")
+        with transaction(self.database, None, "record an environment build job") as cursor:
+            row = cursor.execute(
+                "UPDATE attempt_environment_builds SET slurm_job_id = %s, updated_at = now() "
+                "WHERE attempt_id = %s AND source = 'build' AND slurm_job_id IS NULL "
+                "AND state IN ('pending', 'running') RETURNING attempt_id",
+                (slurm_job_id, attempt_id),
+            ).fetchone()
+        return row is not None
+
+    def record_build_running(self, attempt_id: int) -> bool:
+        """Records that the build job was first seen running."""
+        with transaction(self.database, None, "record an environment build start") as cursor:
+            row = cursor.execute(
+                "UPDATE attempt_environment_builds SET state = 'running', started_at = now(), "
+                "updated_at = now() WHERE attempt_id = %s AND state = 'pending' "
+                "RETURNING attempt_id",
+                (attempt_id,),
+            ).fetchone()
+        return row is not None
+
+    def record_build_finished(
+        self, attempt_id: int, *, succeeded: bool, reason: str | None = None
+    ) -> bool:
+        """
+        Records the build's final state: `succeeded`, or `failed` with `reason`
+        (truncated to 2,000 characters). A final build never changes again.
+        """
+        if succeeded:
+            reason = None
+        else:
+            reason = (reason or "").strip()[:_FAILURE_REASON_LIMIT] or "The build failed"
+        with transaction(self.database, None, "record an environment build outcome") as cursor:
+            row = cursor.execute(
+                "UPDATE attempt_environment_builds SET state = %s, failure_reason = %s, "
+                "finished_at = now(), updated_at = now() "
+                "WHERE attempt_id = %s AND source = 'build' AND state IN ('pending', 'running') "
+                "RETURNING attempt_id",
+                ("succeeded" if succeeded else "failed", reason, attempt_id),
+            ).fetchone()
+        return row is not None
+
+    def environment_build(self, attempt_id: int) -> EnvironmentBuild | None:
+        """
+        One attempt's environment build, or `None`. Controller-internal: the caller
+        has already authorized the attempt's execution.
+        """
+        with transaction(self.database, None, "read an environment build") as cursor:
+            row = cursor.execute(
+                f"SELECT {_BUILD_COLUMNS} FROM attempt_environment_builds b "
+                "WHERE b.attempt_id = %s",
+                (attempt_id,),
+            ).fetchone()
+        return EnvironmentBuild(**row) if row else None
+
+    def environment_builds(
+        self, execution_id: str, *, project_id: UUID | str
+    ) -> dict[int, EnvironmentBuild]:
+        """The execution's environment builds by attempt ID; `{}` outside `project_id`."""
+        project = as_uuid(project_id, "project_id")
+        with transaction(self.database, None, "read environment builds") as cursor:
+            rows = cursor.execute(
+                f"SELECT {_BUILD_COLUMNS} FROM attempt_environment_builds b "
+                "JOIN execution_attempts a ON a.id = b.attempt_id "
+                "JOIN executions e ON e.execution_id = a.execution_id "
+                "WHERE a.execution_id = %s AND e.project_id = %s",
+                (execution_id, project),
+            ).fetchall()
+        return {row["attempt_id"]: EnvironmentBuild(**row) for row in rows}
 
     def pass_sbatch_fence(self, attempt_id: int) -> bool:
         """
