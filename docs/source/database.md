@@ -460,7 +460,8 @@ and a database upgraded release by release end with the same schema.
 | 0034 | `gpu_type_usage` | **GPU usage by type:** `execution_reservations.gpu_type`, the logical GPU type each reservation's GPUs count against at admission (the explicit type, or the only one the inventory lists for the partition), which per-type limits count; `execution_attempt_accounting.observed_gpu_type` and `observed_inventory_version`, the logical type Slurm's typed GRES maps to through the inventory when the record arrives and that inventory's version (only on a `recorded` row). Additive: existing rows keep NULL (unattributed, unknown) |
 | 0035 | `slurm_allocation_policy` | **Slurm allocation policy (#166):** `project_platform_account_slurm_grants`, a linked account's grants of a QoS, exclusive nodes or a restricted Slurm profile (`nest-db account allow-slurm-grant`), hung off the account link, added or removed but never changed (`slurm_account.slurm_grant.*`); `project_platform_slurm_defaults`, a Project's default Slurm options on a Platform (`nest-db account slurm-defaults`, `project.slurm_defaults.*`), hung off the Platform grant; `execution_attempt_slurm_observations`, what `squeue`/`sacct` last reported about an attempt's partition, QoS, account and nodes. All operator managed and audited. Additive: no grant or default exists after the upgrade |
 | 0036 | `partition_auto_grant` | **Automatic partition placement grant (#193):** `project_platform_account_slurm_grants` may also hold `partition_auto` (value `true`), which lets calls charging the linked account ask for `partition="auto"` (`nest-db account allow-slurm-grant PLATFORM NAME partition_auto`). Operator managed, re-checked with every attempt and audited like the other Slurm grants. Additive: no grant exists after the upgrade |
-| 0037 | `environment_build_log_tail` | **Why a build failed (#234):** `attempt_environment_builds.log_tail`, the sanitized last lines (at most 40 lines and 2,000 characters as written; 4,000 allowed) of a build job's log that Slurm reported failed, read once by the Controller and written with the final state; only for `failed`, never changed afterwards (the 0032 trigger now also freezes it). Shown by `GetExecution` and the Console only to callers who may read the run's output. Additive: earlier builds keep NULL |
+| 0037 | `invitation_budget` | `project_invitation_resends`, one row per resent email invitation, so resends count against the hourly invitation limit; an index on `project_email_invitations (invited_by_user_id, created_at)` for that limit's count. Additive: earlier resends are not counted |
+| 0038 | `environment_build_log_tail` | **Why a build failed (#234):** `attempt_environment_builds.log_tail`, the sanitized last lines (at most 40 lines and 2,000 characters as written; 4,000 allowed) of a build job's log that Slurm reported failed, read once by the Controller and written with the final state; only for `failed`, never changed afterwards (the 0032 trigger now also freezes it). Shown by `GetExecution` and the Console only to callers who may read the run's output. Additive: earlier builds keep NULL |
 
 The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
 login nodes and its Project grants. The Slurm Account Registry (0013) owns Slurm
@@ -470,12 +471,12 @@ migrations only reference these tables. Composite foreign keys keep every
 account link, job and execution attempt on its account's own Platform, and
 revoking a Project's grant removes its account links and default Platform.
 
-#### 0037: Environment build log tail
+#### 0038: Environment build log tail
 
 **Upgrade.** `nest-db upgrade` adds the nullable `log_tail` column (with a check
 that only a `failed` build has one) to `attempt_environment_builds` and replaces
 the 0032 transition trigger function so a final build's `log_tail` never changes.
-It changes no existing row. Once 0037 is applied, the previous version refuses to
+It changes no existing row. Once 0038 is applied, the previous version refuses to
 start, so deploy the new version right after the upgrade.
 
 From this version on, an attempt whose environment build Slurm reported failed
@@ -488,6 +489,18 @@ equals its build row's `slurm_job_id`.
 
 **Rollback.** Restore the backup taken before the upgrade and deploy the older
 version. Log tails written after the upgrade are lost with the restore.
+
+#### 0037: invitation budget
+
+**Upgrade.** `nest-db upgrade` adds the empty `project_invitation_resends` table
+and builds the index on `project_email_invitations`. It changes no existing row.
+Migrations run in a transaction, so the index is not built `CONCURRENTLY`:
+creating, resending, accepting and revoking invitations wait while it builds,
+which is short for this table. Once 0037 is applied, the previous version refuses
+to start, so deploy the new version right after the upgrade.
+
+**Rollback.** As with 0033, restore the backup taken before the upgrade and deploy
+the older version. Recorded resends are lost with the restore.
 
 #### 0036: Automatic partition placement grant
 

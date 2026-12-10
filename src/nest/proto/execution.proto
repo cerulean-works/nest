@@ -477,7 +477,7 @@ message EnvironmentBuild {
     // The last lines of a failed build's log, sanitized (the Platform's work and
     // home directories, Slurm accounts and HPC user hidden; credentials and known
     // secrets masked; at most 40 lines). Empty when they could not be read, for
-    // builds recorded before schema 0037, and for a caller who may not read the
+    // builds recorded before schema 0038, and for a caller who may not read the
     // execution's output.
     string log_tail = 9;
 }

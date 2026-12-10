@@ -1,4 +1,4 @@
--- 0037: Keep the end of a failed environment build's log (#234).
+-- 0038: Keep the end of a failed environment build's log (#234).
 --
 -- Applied migrations are immutable: never edit this file. Change the schema by
 -- adding the next numbered file (see "Database migrations" in the docs).

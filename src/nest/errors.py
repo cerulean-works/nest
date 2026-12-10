@@ -75,7 +75,21 @@ class PythonVersionMismatchError(ValueError):
     records it, as a `RemoteExecutionError` with `remote_type`
     `nest.errors.PythonVersionMismatchError`, when the interpreter that would
     run the call has another minor version than the client recorded at
-    submission, or when it cannot verify that version (fails closed).
+    submission. When it cannot verify the version, it records the subclass
+    [`errors.PythonVersionUnverifiedError`] instead.
+    """
+
+
+class PythonVersionUnverifiedError(PythonVersionMismatchError):
+    """
+    The worker could not verify the Python version of the interpreter that would
+    unpickle the call, so it was not run (fails closed). No mismatch was
+    observed: calling again is safe.
+
+    The worker records it, as a `RemoteExecutionError` with `remote_type`
+    `nest.errors.PythonVersionUnverifiedError`, when the interpreter cannot be
+    started, times out, fails or reports no major.minor, or when the client's
+    staged version cannot be read or is malformed.
     """
 
 

@@ -536,8 +536,15 @@ class CancellationTests(_Limited):
         # Still live until Slurm reports it: the reservation is kept.
         self.assertEqual(requested.execution.state, "RUNNING")
         self.assertEqual(len(self.held()), 1)
-        done = self.get(status.execution_id)
+        with self.assertLogs("nest.admission", "INFO") as logs:
+            done = self.get(status.execution_id)
         self.assertEqual((done.state, done.slurm_state), ("CANCELLED", "CANCELLED"))
+        self.assertEqual(done.error_kind, "")
+        self.assertIn(
+            f"Execution cancelled execution_id={status.execution_id} attempt=1 "
+            f"job_id={running.slurm_job_id} slurm_state=CANCELLED",
+            "\n".join(logs.output),
+        )
         self.assertEqual(self.held(), [])
         again = self.cancel(status.execution_id)
         self.assertEqual(again.outcome, "ALREADY_FINAL")

@@ -1069,7 +1069,7 @@ class EnvironmentBuild:
             was checked), first seen running, and finished.
         failure_reason (`str | None`): Why it failed, for `failed` only.
         log_tail (`str | None`): The sanitized last lines of a failed build's log
-            (0037, #234); `None` when none were read. Shown only to callers who may
+            (0038, #234); `None` when none were read. Shown only to callers who may
             read the execution's output.
     """
 
@@ -2292,7 +2292,7 @@ class ExecutionRegistry:
         """
         Records the build's final state: `succeeded`, or `failed` with `reason`
         (truncated to 2,000 characters) and, when it was read, the sanitized end
-        of its log, `log_tail` (its last 4,000 characters; 0037). A final build
+        of its log, `log_tail` (its last 4,000 characters; 0038). A final build
         never changes again.
         """
         if succeeded:
