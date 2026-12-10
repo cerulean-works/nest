@@ -63,7 +63,13 @@ from .accounting import enqueue, queue_exists
 from .connection import Database
 from .hpc_access import AuthorityPin, effective_policy
 from .identity import lock_session_family
-from .limits import EffectiveLimit, effective_limits
+from .limits import (
+    EffectiveLimit,
+    UsageTotals,
+    effective_limits,
+    max_value,
+    project_usage,
+)
 from .platforms import DEFAULT_SSH_PORT, EndpointNotApprovedError, LoginEndpoint
 
 logger = get_logger("nest.db.executions")
@@ -304,6 +310,19 @@ class AdmissionLimitError(ExecutionRegistryError):
         self.source = source
         self.scope = scope
         super().__init__(message)
+
+
+@dataclass(frozen=True)
+class LimitUsage:
+    """
+    [`db.ExecutionRegistry.limit_usage`]: each enforced limit with what counts
+    against it (`None` for a per-request limit), and the Project's live use on
+    every Platform and on the asked one.
+    """
+
+    limits: tuple[tuple[EffectiveLimit, int | None], ...]
+    usage: UsageTotals
+    platform_usage: UsageTotals
 
 
 @dataclass(frozen=True)
@@ -1050,6 +1069,7 @@ ENVIRONMENT_BUILD_STATES = ("pending", "running", "succeeded", "failed")
 """States of an attempt's environment build (0032); the last two are final."""
 
 _FAILURE_REASON_LIMIT = 2000
+_LOG_TAIL_LIMIT = 4000
 
 
 @dataclass(frozen=True)
@@ -1067,6 +1087,9 @@ class EnvironmentBuild:
         queued_at, started_at, finished_at: When it was submitted (or the cache
             was checked), first seen running, and finished.
         failure_reason (`str | None`): Why it failed, for `failed` only.
+        log_tail (`str | None`): The sanitized last lines of a failed build's log
+            (0038, #234); `None` when none were read. Shown only to callers who may
+            read the execution's output.
     """
 
     attempt_id: int
@@ -1078,6 +1101,7 @@ class EnvironmentBuild:
     started_at: datetime | None
     finished_at: datetime | None
     failure_reason: str | None
+    log_tail: str | None = None
 
     @property
     def final(self) -> bool:
@@ -1086,7 +1110,7 @@ class EnvironmentBuild:
 
 _BUILD_COLUMNS = (
     "b.attempt_id, b.environment_id, b.source, b.state, b.slurm_job_id, b.queued_at, "
-    "b.started_at, b.finished_at, b.failure_reason"
+    "b.started_at, b.finished_at, b.failure_reason, b.log_tail"
 )
 
 
@@ -2277,23 +2301,31 @@ class ExecutionRegistry:
         return row is not None
 
     def record_build_finished(
-        self, attempt_id: int, *, succeeded: bool, reason: str | None = None
+        self,
+        attempt_id: int,
+        *,
+        succeeded: bool,
+        reason: str | None = None,
+        log_tail: str | None = None,
     ) -> bool:
         """
         Records the build's final state: `succeeded`, or `failed` with `reason`
-        (truncated to 2,000 characters). A final build never changes again.
+        (truncated to 2,000 characters) and, when it was read, the sanitized end
+        of its log, `log_tail` (its last 4,000 characters; 0038). A final build
+        never changes again.
         """
         if succeeded:
-            reason = None
+            reason = log_tail = None
         else:
             reason = (reason or "").strip()[:_FAILURE_REASON_LIMIT] or "The build failed"
+            log_tail = (log_tail or "").strip()[-_LOG_TAIL_LIMIT:] or None
         with transaction(self.database, None, "record an environment build outcome") as cursor:
             row = cursor.execute(
                 "UPDATE attempt_environment_builds SET state = %s, failure_reason = %s, "
-                "finished_at = now(), updated_at = now() "
+                "log_tail = %s, finished_at = now(), updated_at = now() "
                 "WHERE attempt_id = %s AND source = 'build' AND state IN ('pending', 'running') "
                 "RETURNING attempt_id",
-                ("succeeded" if succeeded else "failed", reason, attempt_id),
+                ("succeeded" if succeeded else "failed", reason, log_tail, attempt_id),
             ).fetchone()
         return row is not None
 
@@ -3102,6 +3134,77 @@ class ExecutionRegistry:
                 name: int(_gpu_type_occupancy(cursor, project, platform, name, cap)["project_gpu"])
                 for name, cap in caps.items()
             }
+
+    def limit_usage(
+        self,
+        project_id: UUID | str,
+        platform_id: UUID | str,
+        limits: AdmissionLimits | None,
+        *,
+        owner_user_id: UUID | str | None = None,
+        owner_service_principal_id: UUID | str | None = None,
+    ) -> LimitUsage:
+        """
+        The limits admission enforces for the Project on the Platform, each with
+        what counts against it now, and the Project's live use. Read in one
+        transaction with the same functions admission uses
+        ([`db.limits.effective_limits`], [`db.limits.project_usage`]).
+
+        Exactly one of `owner_user_id` and `owner_service_principal_id` names the
+        caller, whose own live attempts count against `active_per_user`. The
+        per-Platform cap on active Runs (`active_per_platform`) counts other
+        Projects, so it is not reported, nor are the submission rate and the
+        per-node memory limit. A deployment count limit left at its maximum is no
+        cap and has no entry. The deployment's walltime bound is reported whatever
+        its value: while enforced, it also refuses a submission with no bounded
+        time, so no value of it means uncapped. Without `limits` the Controller
+        enforces none, and only the use is reported.
+        """
+        if (owner_user_id is None) == (owner_service_principal_id is None):
+            raise ValueError("Name one owner")
+        project = as_uuid(project_id, "project_id")
+        platform = as_uuid(platform_id, "platform_id")
+        entries: list[tuple[EffectiveLimit, int | None]] = []
+        with transaction(self.database, None, "read a Project's limits and use") as cursor:
+            total, by_platform = project_usage(cursor, project)
+            here = by_platform.get(platform, UsageTotals())
+            if limits is None:
+                return LimitUsage((), total, here)
+            if limits.compute_quotas and limits.active_per_user < max_value("active_per_user"):
+                # As `_reserve` counts an owner's own live attempts.
+                column: LiteralString = (
+                    "r.owner_user_id"
+                    if owner_service_principal_id is None
+                    else "r.owner_service_principal_id"
+                )
+                held = cursor.execute(
+                    "SELECT count(*) AS n FROM execution_reservations r "
+                    "JOIN execution_attempts a ON a.id = r.attempt_id "
+                    f"WHERE {column} = %s AND a.status = ANY(%s)",
+                    (owner_user_id or owner_service_principal_id, list(LIVE_ATTEMPT_STATUSES)),
+                ).fetchone()
+                assert held is not None  # count(*) always answers one row
+                own = EffectiveLimit(
+                    "active_per_user", limits.active_per_user, "deployment", "caller"
+                )
+                entries.append((own, int(held["n"])))
+            for limit in effective_limits(cursor, project, platform, limits):
+                if (
+                    limit.source == "deployment"
+                    and limit.name != "walltime_seconds"
+                    and limit.value >= max_value(limit.name)
+                ):
+                    continue
+                in_use = None
+                if limit.scope != "request":
+                    usage = here if limit.scope == "platform" else total
+                    in_use = {
+                        "active_per_project": usage.active,
+                        "cpu_per_project": usage.cpu,
+                        "gpu_per_project": usage.gpu,
+                    }[limit.name]
+                entries.append((limit, in_use))
+        return LimitUsage(tuple(entries), total, here)
 
     def list_for_project(self, project_id: UUID | str, *, limit: int = 100) -> list[Execution]:
         """Returns a Project's executions, newest first."""

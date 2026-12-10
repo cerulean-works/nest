@@ -134,7 +134,8 @@ workflow that runs only reviewed code.
 - **Admission counts per principal.** The per-owner limits count the principal's
   Runs on their own, apart from every person's. The Project and Platform limits
   count everyone's Runs together, so a busy Project can still make a pipeline
-  wait or be refused.
+  wait or be refused. `nest limits` (with the `run.read` grant) shows both
+  before the pipeline submits.
 - **Own Executions only.** The principal reads and cancels only the Executions it
   submitted itself.
 - **Sessions are short.** A service session lasts the deployment's

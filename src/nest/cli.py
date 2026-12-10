@@ -22,6 +22,7 @@ Usage:
     nest gpu-types current [--platform SLUG] [--json]
     nest gpu-types use TYPE [--platform SLUG]         # save the GPU type calls require
     nest gpu-types forget [--platform SLUG]           # back to untyped GPUs
+    nest limits [--json]                     # your Project's usage limits and current use
     nest execution status ID [--wait [--timeout S]] [--json]
     nest execution logs ID [--worker | --rank N] [--tail BYTES] [--offset N] [--follow [--timeout S]] [--json]
 
@@ -54,6 +55,11 @@ so a name meant for one cluster never reaches another. `NEST_PARTITION` override
 it, and the decorator's `partition=` overrides both. `use auto` saves automatic
 placement, which calls get only from a Controller that offers it; until then they
 are refused. `nest partition` is the same command.
+
+`nest limits` asks the Controller the SDK is configured for what it enforces for
+your Project (chosen as the SDK chooses it) and what the Project's live Runs hold
+now; [`nest.project_limits`] is the same in Python. It works with a CI service
+identity too.
 
 `nest gpu-types` likewise saves, per Platform and account, the GPU type (such as
 `h200`) a call that names none in `@nest.remote(gpu_type=...)` requires.
@@ -267,6 +273,10 @@ def _parser() -> argparse.ArgumentParser:
         parents=[on_platform],
         help="forget the saved GPU type: calls ask for untyped GPUs again",
     )
+    limits = commands.add_parser(
+        "limits", help="show your Project's usage limits and what its live Runs hold"
+    )
+    limits.add_argument("--json", action="store_true", help="print JSON")
     execution = commands.add_parser(
         "execution", help="read a detached execution's status or log by its ID"
     )
@@ -1153,6 +1163,10 @@ def _print_status(status) -> None:
         print(f"  outcome:    {status.outcome}")
     if status.error_kind is not None:
         print(f"  error:      {status.error_kind}: {status.error_message or ''}".rstrip())
+    if status.build_log_tail:
+        print("  build log (last lines):")
+        for line in status.build_log_tail.splitlines():
+            print(f"    {line}".rstrip())
     print(f"  evidence:   {status.evidence}")
 
 
@@ -1174,6 +1188,47 @@ def _log_json(log) -> str:
             "data_base64": base64.b64encode(log.data).decode(),
         }
     )
+
+
+_LIMIT_LABELS = {
+    "active_per_user": "your active Runs",
+    "active_per_project": "active Runs",
+    "cpu_per_project": "CPUs",
+    "gpu_per_project": "GPUs",
+    "cpu_per_request": "CPUs per call",
+    "gpu_per_request": "GPUs per call",
+    "nodes_per_request": "nodes per call",
+    "walltime_seconds": "walltime seconds per call",
+}
+
+
+def _limits(args) -> int:
+    """`nest limits`: the Project's usage limits and current use (see [`nest.project_limits`])."""
+    from .usage import project_limits
+
+    view = project_limits()
+    if args.json:
+        print(json.dumps(view.as_dict(), indent=2))
+        return 0
+    used = view.usage
+    here = view.platform_usage
+    print(
+        f"{view.platform}: the Project's live Runs hold {used.gpus} GPUs and {used.cpus} CPUs "
+        f"in {used.active_runs} active Runs on every Platform ({here.gpus}, {here.cpus} and "
+        f"{here.active_runs} here)"
+    )
+    if not view.limits:
+        print("  Nest caps nothing here; Slurm's own limits still apply.")
+    for entry in view.limits:
+        label = _LIMIT_LABELS.get(entry.name, entry.name)
+        if entry.scope == "platform":
+            label += " on this Platform"
+        if entry.in_use is None:
+            amount = f"at most {entry.limit}"
+        else:
+            amount = f"{entry.in_use} of {entry.limit} in use, {entry.remaining} left"
+        print(f"  {label:<36} {amount}  [{entry.source}]")
+    return 0
 
 
 def _execution(args) -> int:
@@ -1245,9 +1300,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "version":
         print(_version_line())
         return 0
-    if args.command == "execution":
+    if args.command in ("execution", "limits"):
         try:
-            return _execution(args)
+            return _limits(args) if args.command == "limits" else _execution(args)
         except (ConfigError, ValueError) as exc:
             print(f"nest: {exc}", file=sys.stderr)
             return 2

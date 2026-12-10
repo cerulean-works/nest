@@ -133,6 +133,9 @@ class ExecutionStatus:
             known together with `exit_code`.
         outcome (`str | None`): `returned` or `raised`, from the worker's outcome
             record; `None` when unknown.
+        build_log_tail (`str | None`): When the call's environment build failed,
+            the sanitized last lines of its log, for a caller who may read the
+            execution's output; `None` otherwise.
     """
 
     execution_id: str
@@ -150,6 +153,7 @@ class ExecutionStatus:
     exit_code: int | None = None
     exit_signal: int | None = None
     outcome: str | None = None
+    build_log_tail: str | None = None
 
     @property
     def succeeded(self) -> bool:
@@ -179,6 +183,7 @@ class ExecutionStatus:
             exit_code=status.exit_code if known else None,
             exit_signal=status.exit_signal if known else None,
             outcome=status.outcome or None,
+            build_log_tail=status.environment_build.log_tail or None,
         )
 
 

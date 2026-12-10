@@ -20,7 +20,9 @@ manages that choice (see [Choose the Project your calls run in](project-selectio
 Likewise, `nest partitions list|current|use|forget` chooses the Slurm partition
 calls run on, per HPC Platform (see [Select a Slurm partition](partitions)), and
 `nest gpu-types list|current|use|forget` the GPU type they require (see
-[Explicit GPU types](gpu-types)).
+[Explicit GPU types](gpu-types)). `nest limits` shows your Project's usage limits
+and what its live Runs hold (see
+[Read the limits and current use](admission-limits#read-the-limits-and-current-use)).
 
 A Nest session identifies you to Nest only. It is **not** an NCHC SSH password,
 one-time code (MFA) or key, Nest never sends it to an HPC login node, and the

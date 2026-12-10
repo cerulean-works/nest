@@ -312,7 +312,7 @@ exit $status
 
 | Command | Prints | Exit status |
 | --- | --- | --- |
-| `nest execution status ID [--json]` | State, Slurm job, exit code and signal, outcome, error | `0` `SUCCEEDED`; `4` `FAILED`, `CANCELLED` or `UNKNOWN`; `5` not final yet |
+| `nest execution status ID [--json]` | State, Slurm job, exit code and signal, outcome, error, and a failed environment build's last log lines (for who may read the output) | `0` `SUCCEEDED`; `4` `FAILED`, `CANCELLED` or `UNKNOWN`; `5` not final yet |
 | `nest execution status ID --wait [--timeout S]` | The same, once final (or `UNKNOWN`) | As above; `5` if the timeout passed first (nothing is cancelled) |
 | `nest execution logs ID [--rank N] [--tail BYTES] [--offset N] [--json]` | What the function printed, as raw bytes, or one JSON object with `text`, `data_base64`, `stream` and the offsets | `0` once read |
 | `nest execution logs ID --worker [...]` | The whole worker job log (Platform administrators only) | `0` once read |

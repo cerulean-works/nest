@@ -266,6 +266,53 @@ them under either policy. A Project with a wall-time limit (its own or a
 ceiling) refuses requests with no bounded time even under `slurm`. Slurm's
 associations, QoS and partition limits apply on top as always.
 
+### Read the limits and current use
+
+A client that queues work can read what admission enforces for its Project, on
+the Controller's Platform, instead of learning a limit from a refusal:
+
+```bash
+nest limits          # or: nest limits --json
+```
+
+```python
+import nest
+
+view = nest.project_limits()  # the Project .remote() would use
+view.remaining("gpu_per_project")  # GPUs left now; None if Nest sets no cap
+view.usage.gpus, view.usage.active_runs  # what the Project's live attempts hold
+```
+
+Both call `GetProjectLimits`. It needs the Execution Registry, and a Controller
+that predates it is reported as unable to report limits. A User needs
+`run.read` in the Project (every role has it); a
+[CI service principal](workload-identity) needs its `run.read` grant.
+
+| Field | Meaning |
+| --- | --- |
+| `limits[].name`, `limit`, `source` | each enforced limit and where it comes from: `project`, `platform_ceiling` or `deployment` |
+| `limits[].scope` | `request` (one call), `project` (the Project's live attempts on every Platform), `platform` (those on this Platform) or `caller` (your own, in every Project) |
+| `limits[].in_use` | what counts against it now; unset for a per-request limit |
+| `usage`, `platform_usage` | the Project's live active Runs, CPUs and GPUs, on every Platform and on this one |
+
+A name with both a Project-wide and a Platform bound has an entry for each, and
+`remaining()` takes the tighter one. The reported names are
+`active_per_user`, `active_per_project`, `cpu_per_project`, `gpu_per_project`,
+`cpu_per_request`, `gpu_per_request`, `nodes_per_request` and
+`walltime_seconds`; one of these with no entry is not capped by Nest. While Nest
+enforces a walltime bound it is always listed, even at its largest value, because
+a call must then have a bounded time.
+The counts are admission's own: an attempt counts until the Controller records it
+final, which for a job nothing asks about can lag Slurm until the settle sweep.
+They are advisory, since other members submit too, so every call is still
+admitted again.
+
+Only your Project's totals are reported: no execution, member, other Project or
+Slurm account. `NEST_LIMIT_ACTIVE_PER_PLATFORM`, which counts every Project's
+Runs, the submission rate and the per-node memory limit are not reported. The
+per-GPU-type caps are in
+[`nest gpu-types list`](gpu-types), which service principals can't call.
+
 ### What these limits are not
 
 They are Nest admission limits, not Slurm policy. Slurm may still queue or

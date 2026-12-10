@@ -94,6 +94,7 @@ from .db import (
 )
 from .db.accounting import AccountingQueue
 from .db.executions import ListingTimeoutError, request_digest
+from .db.limits import UsageTotals
 from .detached import (
     STATES,
     DetachedRunner,
@@ -240,7 +241,8 @@ _METADATA_VALUE = re.compile(r"[\x21-\x7e]{1,200}")
 
 def _abort_infrastructure(context, exc: InfrastructureError, status=None, execution_id=None):
     """
-    Aborts an RPC with an infrastructure error's status, kind, job ID, and pending reason.
+    Aborts an RPC with an infrastructure error's status, kind, job ID, and pending reason,
+    and for a failed environment build the sanitized end of its log (#234).
 
     Args:
         context (`grpc.ServicerContext`): RPC context to abort.
@@ -258,7 +260,12 @@ def _abort_infrastructure(context, exc: InfrastructureError, status=None, execut
     if reason and _METADATA_VALUE.fullmatch(reason):
         metadata.append((PENDING_REASON_METADATA, reason))
     context.set_trailing_metadata(tuple(metadata))
-    context.abort(status or exc.status, _status_details(str(exc)))
+    details = str(exc)
+    tail = exc.log_tail if isinstance(exc, SlurmJobError) else None
+    if tail:
+        # Only to this caller, whose call it was: the attempt records the message alone.
+        details += f"\nLast lines of the environment build log:\n{tail}"
+    context.abort(status or exc.status, _status_details(details))
 
 
 def _abort_denied(context, exc: AccessDeniedError | ServiceDeniedError, what: str):
@@ -357,6 +364,10 @@ def _request_slurm(request) -> SlurmOptions:
     if request.slurm.profile:
         value["profile"] = request.slurm.profile
     return SlurmOptions.parse(value)
+
+
+def _resource_usage(totals: UsageTotals) -> execution_pb2.ResourceUsage:
+    return execution_pb2.ResourceUsage(active_runs=totals.active, cpus=totals.cpu, gpus=totals.gpu)
 
 
 def _single_metadata(context, key: str) -> str | None:
@@ -505,8 +516,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 f"Service principals cannot call {rpc} on this Controller: only "
                 "registry-backed Execute, SubmitExecution, GetExecution, GetExecutionResult, "
                 "GetExecutionLog, "
-                "CancelExecution, ListEligibleProjects, ListExecutions and GetCapabilities "
-                "are available "
+                "CancelExecution, ListEligibleProjects, ListExecutions, GetProjectLimits and "
+                "GetCapabilities are available "
                 "to CI workloads, "
                 "and only where the operator enabled service execution "
                 f"[{HPC_AUTHORITY_REASON}]",
@@ -2181,7 +2192,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             return None  # Registered without an attempt: admission continues it.
         logger.info("Detached submission repeated execution_id=%s", existing.execution_id)
         context.set_trailing_metadata(((EXECUTION_ID_METADATA, existing.execution_id),))
-        return self._observed_status(context, record)
+        return self._status_for(context, principal, record)
 
     @_logged_rpc
     def SubmitExecution(self, request, context):
@@ -2291,7 +2302,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 record = self._guarded(
                     context, lambda: admission_service.registry.execution_owner(repeated)
                 )
-                return self._observed_status(context, record)
+                return self._status_for(context, principal, record)
             except _ConcurrentRepeatError:
                 repeated_status = self._repeated_submission(
                     context, principal, attribution, submission
@@ -2537,6 +2548,78 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         )
 
     @_logged_rpc
+    def GetProjectLimits(self, request, context):
+        """
+        Reports the limits admission enforces for the `x-nest-project-id` Project
+        on this Controller's Platform and what its live attempts hold now (see
+        [`db.ExecutionRegistry.limit_usage`]). For `nest limits` and
+        [`nest.project_limits`].
+
+        Counts and bounds only: no execution, owner, other Project or Slurm
+        account is named. A User needs `run.read` in the Project and the
+        Platform's grant, which every member has, as for the Console's *Usage
+        limits* page; a service principal needs its `run.read` grant. Read-only
+        and advisory: a call is admitted again from scratch.
+        """
+        principal = self._authenticate(context, "GetProjectLimits")
+        admission = self._require_registry(context, "GetProjectLimits")
+        access = self.access
+        assert access is not None and principal is not None
+        try:
+            project_id = access.project_of(context.invocation_metadata())
+        except ProjectRequiredError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+            raise AssertionError("context.abort raises") from None
+        service = principal if isinstance(principal, ServiceCaller) else None
+        user = principal if isinstance(principal, Principal) else None
+        try:
+            if service is not None:
+                self._guarded(
+                    context,
+                    lambda: access.authorize_service_list(service, project_id, read="limits"),
+                )
+            else:
+                assert user is not None
+                self._guarded(
+                    context, lambda: access.authorize_list(user, project_id, read="limits")
+                )
+        except ServiceDeniedError as exc:
+            _abort_denied(context, exc, "Project")
+        except AccessDeniedError as exc:
+            _abort_denied(context, exc, "Project")
+        assert access.platform_id is not None
+        platform_id = access.platform_id
+        found = self._guarded(
+            context,
+            lambda: admission.registry.limit_usage(
+                project_id,
+                platform_id,
+                admission.limits,
+                owner_user_id=user.user_id if user is not None else None,
+                owner_service_principal_id=(
+                    service.service_principal_id if service is not None else None
+                ),
+            ),
+        )
+        logger.info("Project limits read project_id=%s limits=%s", project_id, len(found.limits))
+        return execution_pb2.GetProjectLimitsResponse(
+            platform=admission.profile.id,
+            admission_policy=admission.limits.policy if admission.limits is not None else "",
+            limits=[
+                execution_pb2.ProjectLimit(
+                    name=limit.name,
+                    limit=limit.value,
+                    scope=limit.scope,
+                    source=limit.source,
+                    in_use=in_use,
+                )
+                for limit, in_use in found.limits
+            ],
+            usage=_resource_usage(found.usage),
+            platform_usage=_resource_usage(found.platform_usage),
+        )
+
+    @_logged_rpc
     def GetExecution(self, request, context):
         """
         Returns an execution's lifecycle state from its per-attempt evidence (C04),
@@ -2549,6 +2632,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         submitted under that key in the `x-nest-project-id` Project, so a client
         whose every `SubmitExecution` reply was lost recovers it (and never needs
         to submit again under a new key).
+
+        A failed environment build's `log_tail` is returned only to a caller who
+        may also read the execution's output (`artifact.read_sensitive`).
         """
         principal = self._authenticate(context, "GetExecution")
         admission = self._require_registry(context, "GetExecution")
@@ -2557,7 +2643,32 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         else:
             execution_id = self._execution_ref(request, context)
         record = self._authorize_execution(context, principal, Action.RUN_READ, execution_id)
-        return self._observed_status(context, record)
+        return self._status_for(context, principal, record)
+
+    def _status_for(
+        self, context, principal: Principal | ServiceCaller | None, record: dict
+    ) -> execution_pb2.ExecutionStatus:
+        """
+        [`controller.ExecutionService._observed_status`] as `principal` may see it:
+        a failed build's `log_tail` is part of the run's output (#234).
+        """
+        status = self._observed_status(context, record)
+        if status.environment_build.log_tail and not self._reads_output(context, principal, record):
+            status.environment_build.ClearField("log_tail")
+        return status
+
+    def _reads_output(
+        self, context, principal: Principal | ServiceCaller | None, record: dict
+    ) -> bool:
+        """
+        Whether a caller allowed `run.read` on an execution may also read its
+        output; a service principal reads only its own executions, so it may.
+        """
+        if not isinstance(principal, Principal):
+            return True
+        access = self.access
+        assert access is not None
+        return self._guarded(context, lambda: access.reads_output(principal, record))
 
     def _execution_by_key(self, context, principal, admission, request) -> str:
         """

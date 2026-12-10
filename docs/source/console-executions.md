@@ -83,7 +83,16 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   **failed** with the reason. A build whose outcome Nest lost (the attempt is
   **Unknown**) says it was last seen queued or running; Nest never guesses its
   outcome. Runs from before Nest recorded builds, and calls without environment
-  files, show no build step.
+  files, show no build step. A failed build is not the run's Slurm job: the
+  attempt shows no "Slurm accepted job" step and no accounting for it, since the
+  worker never ran (runs recorded before this change still show the build job
+  there).
+- **Build log** (under **Error**, when Slurm reported the build failed): the last
+  lines of the build job's log, as the Controller read them once when the build
+  failed, with the HPC system's work and home directories, Slurm accounts and
+  HPC user hidden and URL credentials, tokens and secrets Nest knows of masked
+  (at most 40 lines). Shown to whoever may open the run; empty when the log
+  could not be read, and for builds from before this change.
 - **Function** and **Python**: the called function's qualname and module, and
   the client's Python version, or **Not recorded** for an older run.
 - **Slurm accounting**: for a finished run, what Slurm's accounting (`sacct`)
@@ -142,8 +151,8 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
 - **Environment build log** (a tab beside **Output** and **Worker log**, for
   platform administrators only): the end of the latest attempt's build job log,
   `<NEST_SLURM_WORKDIR>/env-<build job ID>.out`, read, windowed and masked
-  exactly as the worker log. Members, Owners and Admins see the build's state
-  and failure reason, never the log. The tab is offered to an active platform
+  exactly as the worker log. Members, Owners and Admins see the build's state,
+  failure reason and the sanitized last lines above, never the whole log. The tab is offered to an active platform
   administrator who may also open the run; the server checks the role again
   on every read.
 - While a run is live, the page reads its state and log again every 10 seconds.

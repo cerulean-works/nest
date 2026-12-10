@@ -33,6 +33,19 @@ stub.SubmitJob(request, timeout=30, metadata=session_metadata())
 
 [[autodoc]] client.build_request
 
+## Usage limits
+
+[Read the limits and current use](../admission-limits#read-the-limits-and-current-use)
+explains the values.
+
+[[autodoc]] usage.project_limits
+
+[[autodoc]] usage.ProjectLimits
+
+[[autodoc]] usage.Limit
+
+[[autodoc]] usage.ResourceUsage
+
 ## Source packaging
 
 Remote calls send the caller's local source project; see
