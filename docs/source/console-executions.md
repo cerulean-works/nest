@@ -142,7 +142,7 @@ Nest never deletes these files. `NEST_RETENTION_DAYS` is still reserved and has
 no effect (see [Configuration](configuration)). A log therefore stays readable
 until something else removes it: an operator's cleanup, or the HPC site's purge
 policy for the work directory's file system. After that, the run's page shows
-"The log file no longer exists" and keeps every other recorded detail of the run.
+"The Slurm job left no log file" and keeps every other recorded detail of the run.
 The registry records stay until the operator removes them. To keep logs for a
 fixed time, run your own cleanup of `worker-*.out` files older than that time.
 
