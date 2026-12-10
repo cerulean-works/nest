@@ -305,7 +305,7 @@ class InvitationService:
             project_name=row["name"],
             role=_ROLE_NAMES.get(invitation.role, invitation.role),
             inviter_name=row["display_name"],
-            expires=invitation.expires_at.strftime("on %Y-%m-%d at %H:%M UTC"),
+            expires=invitation.expires_at,
         )
         self.email.queue(
             message_key=f"invitation:{invitation.id}:send:{row['sent'] + 1}",

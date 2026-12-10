@@ -61,6 +61,7 @@ from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 from types import MappingProxyType
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import interconnect
 from ._logging import LOG_LEVELS, parse_log_level
@@ -357,6 +358,7 @@ DEFAULT_EMAIL_MAX_ATTEMPTS = 5
 DEFAULT_EMAIL_RETRY_DELAY = 60.0
 DEFAULT_EMAIL_RETRY_MAX_DELAY = 3600.0
 DEFAULT_EMAIL_POLL_INTERVAL = 15.0
+DEFAULT_EMAIL_TIMEZONE = "UTC"
 
 EMAIL_SETTINGS = (
     "NEST_EMAIL_ENABLED",
@@ -366,6 +368,7 @@ EMAIL_SETTINGS = (
     "NEST_EMAIL_RETRY_DELAY",
     "NEST_EMAIL_RETRY_MAX_DELAY",
     "NEST_EMAIL_POLL_INTERVAL",
+    "NEST_EMAIL_TIMEZONE",
     "NEST_SMTP_HOST",
     "NEST_SMTP_PORT",
     "NEST_SMTP_STARTTLS",
@@ -1107,6 +1110,8 @@ class EmailConfig:
         retry_delay (`float`): Seconds before the first retry; doubles per attempt.
         retry_max_delay (`float`): Longest wait between attempts.
         poll_interval (`float`): Seconds between outbox scans.
+        timezone (`ZoneInfo`): `NEST_EMAIL_TIMEZONE`, the IANA zone every time in a
+            message is printed in, next to UTC ([`mail.email_time`]).
     """
 
     sender: str
@@ -1118,6 +1123,7 @@ class EmailConfig:
     retry_delay: float = DEFAULT_EMAIL_RETRY_DELAY
     retry_max_delay: float = DEFAULT_EMAIL_RETRY_MAX_DELAY
     poll_interval: float = DEFAULT_EMAIL_POLL_INTERVAL
+    timezone: ZoneInfo = field(default_factory=lambda: ZoneInfo(DEFAULT_EMAIL_TIMEZONE))
 
     def summary(self) -> dict[str, object]:
         """
@@ -1138,6 +1144,7 @@ class EmailConfig:
             "smtp_password_file": self.smtp.password_file,
             "smtp_ca_file": "inline" if self.smtp.ca_data else self.smtp.ca_file,
             "max_attempts": self.max_attempts,
+            "timezone": self.timezone.key,
         }
 
 
@@ -2978,6 +2985,7 @@ def _email(reader: _Reader, database: DatabaseConfig | None) -> EmailConfig | No
     if retry_max_delay < retry_delay:
         reader.fail("NEST_EMAIL_RETRY_MAX_DELAY must be at least NEST_EMAIL_RETRY_DELAY")
     poll_interval = reader.seconds("NEST_EMAIL_POLL_INTERVAL", DEFAULT_EMAIL_POLL_INTERVAL)
+    timezone = _email_timezone(reader)
 
     if len(reader.problems) > before or sender is None or public_url is None or host is None:
         return None
@@ -3001,7 +3009,22 @@ def _email(reader: _Reader, database: DatabaseConfig | None) -> EmailConfig | No
         retry_delay=retry_delay,
         retry_max_delay=retry_max_delay,
         poll_interval=poll_interval,
+        timezone=timezone,
     )
+
+
+def _email_timezone(reader: _Reader) -> ZoneInfo:
+    """`NEST_EMAIL_TIMEZONE`: an IANA zone name such as `Asia/Taipei`, `UTC` by default."""
+    raw = reader.get("NEST_EMAIL_TIMEZONE")
+    try:
+        # ZoneInfo refuses absolute and escaping paths; a non-TZif file is a ValueError.
+        return ZoneInfo(raw or DEFAULT_EMAIL_TIMEZONE)
+    except ValueError, OSError, ZoneInfoNotFoundError:
+        reader.fail(
+            f"NEST_EMAIL_TIMEZONE must be an IANA time zone name such as Asia/Taipei or "
+            f"UTC, got {raw!r}"
+        )
+        return ZoneInfo(DEFAULT_EMAIL_TIMEZONE)
 
 
 _REDIRECT_EXAMPLE = "https://nest.example.com/auth/google/callback"
