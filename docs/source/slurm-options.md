@@ -141,8 +141,9 @@ The operator defines a Platform's profiles in `NEST_PLATFORM_<ID>_SLURM_PROFILES
   node. It is one physical fact: the Controller refuses to start when two
   profiles declare different node sizes for a partition, or when a node size
   declares fewer GPUs than the GPU type inventory's largest `max_gpus_per_node`
-  on that partition. Admission reserves at least the inventory's GPUs per node. `sbatch.exclusive` is admitted only on such a partition, and admission
-  reserves every CPU and GPU of each node, because Slurm allocates all CPUs and
+  on that partition. Admission reserves at least the inventory's GPUs per node.
+  `sbatch.exclusive` is admitted only on such a partition, and admission reserves
+  every CPU and GPU of each node, because Slurm allocates all CPUs and
   GRES of an exclusive job's nodes (and only the memory it requested). The
   reservation is checked against the admission limits like any other. Elsewhere it
   is refused (`slurm_exclusive_unaccounted`). The node size is an aggregate GPU
