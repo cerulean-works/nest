@@ -144,7 +144,8 @@ class LogView:
     Attributes:
         status (`str`): `available`, `not_started` (no Slurm job yet),
             `not_yet_written` (the job's output file does not exist yet) or
-            `missing` (it ended and its output file no longer exists).
+            `missing` (it ended and its output file does not exist: never written,
+            or removed since).
         text (`str`): The redacted text shown.
         offset (`int`): Where the text starts in the log.
         size (`int`): The log's size when it was read.

@@ -138,7 +138,6 @@ def test_mismatched_project_is_refused_before_anything_is_sent(slurm_controller,
 
     with pytest.raises(PythonVersionMismatchError):
         ping.remote()
-    # The Controller stages its worker bundle on its own at startup; nothing else.
     assert hpc.request_ssh_calls() == []
     assert hpc.calls("sbatch") == []
 
