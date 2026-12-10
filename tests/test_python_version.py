@@ -23,7 +23,12 @@ from test_controller import controller_at_free_port
 import nest
 from nest import outcome, python_version, worker
 from nest.backends.slurm import environment_id
-from nest.errors import ERROR_KIND_METADATA, PythonVersionMismatchError, RemoteExecutionError
+from nest.errors import (
+    ERROR_KIND_METADATA,
+    PythonVersionMismatchError,
+    PythonVersionUnverifiedError,
+    RemoteExecutionError,
+)
 from nest.proto import execution_pb2
 
 CLIENT = f"{sys.version_info.major}.{sys.version_info.minor}"
@@ -269,18 +274,42 @@ def test_absent_version_checks_nothing(tmp_path):
 )
 def test_unverifiable_interpreter_fails_closed(tmp_path, monkeypatch, body, reason):
     monkeypatch.setattr(worker, "PYTHON_PROBE_TIMEOUT", 0.5)
-    with pytest.raises(PythonVersionMismatchError, match=reason):
+    with pytest.raises(PythonVersionUnverifiedError, match=reason):
         worker.check_python_version(_job(tmp_path, CLIENT), _interpreter(tmp_path, body))
 
 
 def test_missing_interpreter_fails_closed(tmp_path):
-    with pytest.raises(PythonVersionMismatchError, match="could not be started"):
+    with pytest.raises(PythonVersionUnverifiedError, match="could not be started"):
         worker.check_python_version(_job(tmp_path, CLIENT), str(tmp_path / "missing-python"))
 
 
 def test_malformed_staged_version_fails_closed(tmp_path):
-    with pytest.raises(PythonVersionMismatchError, match="not a major.minor"):
+    with pytest.raises(PythonVersionUnverifiedError, match="not a major.minor"):
         worker.check_python_version(_job(tmp_path, "3.14; id"), None)
+
+
+@pytest.mark.parametrize("sidecar", ["not utf-8", "unreadable"])
+def test_unreadable_staged_version_is_unverified(tmp_path, sidecar):
+    job = _job(tmp_path, None)
+    path = job / python_version.VERSION_FILE
+    if sidecar == "unreadable":
+        path.mkdir()  # An OSError other than FileNotFoundError, whoever runs the test.
+    else:
+        path.write_bytes(b"\xff\xfe")
+    with pytest.raises(PythonVersionUnverifiedError, match="could not be read"):
+        worker.check_python_version(job, None)
+
+
+def test_probe_output_that_is_not_utf8_is_unverified(tmp_path):
+    interpreter = _interpreter(tmp_path, r"printf '\377\376'")
+    with pytest.raises(PythonVersionUnverifiedError, match="without reporting it"):
+        worker.check_python_version(_job(tmp_path, CLIENT), interpreter)
+
+
+def test_a_mismatch_is_not_reported_as_unverified(tmp_path):
+    with pytest.raises(PythonVersionMismatchError) as caught:
+        worker.check_python_version(_job(tmp_path, OTHER), None)
+    assert type(caught.value) is PythonVersionMismatchError
 
 
 def test_probe_tolerates_a_startup_line(tmp_path):
@@ -310,6 +339,7 @@ def test_worker_never_runs_the_call_when_the_check_fails(tmp_path, monkeypatch, 
     assert worker.main() == 0
     assert not marker.exists()
     record = pickle.loads(output.read_bytes())
-    assert record["type"] == "nest.errors.PythonVersionMismatchError"
+    kind = "Mismatch" if body == f"echo {OTHER}" else "Unverified"
+    assert record["type"] == f"nest.errors.PythonVersion{kind}Error"
     assert "did not run" in record["message"]
     assert outcome.parse((job / outcome.OUTCOME_FILE).read_bytes()).status == outcome.RAISED
