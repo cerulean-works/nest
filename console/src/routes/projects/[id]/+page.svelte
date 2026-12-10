@@ -13,6 +13,7 @@
 	import { Input } from '#lib/components/ui/input/index.js';
 	import Callout from '#lib/components/project/Callout.svelte';
 	import { eligibility } from '#lib/components/project/eligibility.ts';
+	import { rememberProject } from '#lib/components/project/load.ts';
 	import NativeSelect from '#lib/components/project/NativeSelect.svelte';
 	import { ROLE_HINT, ROLE_OPTIONS } from '#lib/components/project/roles.ts';
 	import ShownOnce from '#lib/components/project/ShownOnce.svelte';
@@ -41,6 +42,11 @@
 	const e = $derived(eligibility(data.connect, data.id));
 	const path = $derived(`/api/projects/${q(data.id)}`);
 	const nameOf = (m: Member) => m.display_name || 'Unnamed user';
+
+	// Connect offers the last Project opened here first.
+	$effect(() => {
+		if (read.ok) rememberProject(me, data.id);
+	});
 
 	// Changing a role and removing someone: one dialog each, for the member picked.
 	let target = $state<Member | null>(null);
