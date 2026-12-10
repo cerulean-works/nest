@@ -31,7 +31,7 @@ from nest.authz import (
     Principal,
     UserDeletionBlockedError,
 )
-from nest.authz.admin import ROLE_CHANGE_LOCK
+from nest.authz.admin import ROLE_CHANGE_LOCK, AdminService
 from nest.authz.policy import Action
 from nest.db import (
     DatabaseError,
@@ -920,6 +920,76 @@ class DeletionConcurrencyTests(_DeletionBase):
     def test_an_email_acceptance_in_flight_and_a_deletion_both_finish(self):
         # The invitation was accepted first, so there is nothing left to revoke.
         self.assertEqual(self.redemption_racing_a_deletion(True).revoked_invitations, 0)
+
+    def test_a_demotion_in_flight_makes_the_deletion_wait_then_refuse(self):
+        """A co-Admin's demotion holds the Project lock. The deletion locks the Project
+        before it checks last_project_admin, so it waits and then sees the demotion,
+        instead of deleting the last active Admin. This fails without the lock."""
+        owner = self.user("owner")
+        bob = self.user("bob")
+        carol = self.user("carol")
+        pid = owned_project(self.projects, owner, "lab").id
+        self.projects.add_member(browser(owner), pid, bob, "admin")
+        self.projects.add_member(browser(owner), pid, carol, "admin")
+        self.identities.set_user_status(owner, "disabled")
+        # The demotion as ProjectStore.set_role makes it, uncommitted.
+        demotion = connect(self.url)
+        self.addCleanup(demotion.close)
+        demotion.autocommit = False
+        demotion.execute("SELECT 1 FROM projects WHERE id = %s FOR NO KEY UPDATE", (pid,))
+        demotion.execute(
+            "UPDATE project_memberships SET role = 'member' WHERE project_id = %s AND user_id = %s",
+            (pid, carol),
+        )
+        deletion, d = self.in_background(lambda: self.delete(bob))
+        self.wait_for_lock_waiters(1)
+        self.assertTrue(deletion.is_alive())
+        demotion.commit()
+        deletion.join(30)
+        error = d.get("error")
+        self.assertIsInstance(error, UserDeletionBlockedError)
+        self.assertEqual(
+            (getattr(error, "reason", None), getattr(error, "ids", None)),
+            ("last_project_admin", (pid,)),
+        )
+        self.assertEqual(self.status(bob), "active")
+
+    def test_an_invitation_issued_while_the_deletion_holds_its_locks_is_refused(self):
+        """The deletion locks the Projects they manage before their invitations, so a
+        new invitation can't be created, and redeemed, between that pre-lock and the
+        User lock: it waits for the deletion and is refused."""
+        owner = self.user("owner")
+        bob = self.user("bob")
+        pid = owned_project(self.projects, owner, "lab").id
+        self.projects.add_member(browser(owner), pid, bob, "admin")
+        locked, go = threading.Event(), threading.Event()
+        original = AdminService._lock_issued_invitations
+
+        def paused(cursor, uid):
+            locked.set()  # the Projects are locked; the invitations and User are not yet
+            go.wait(30)
+            return original(cursor, uid)
+
+        with mock.patch.object(AdminService, "_lock_issued_invitations", staticmethod(paused)):
+            deletion, d = self.in_background(lambda: self.delete(bob))
+            self.assertTrue(locked.wait(30))
+            issue, i = self.in_background(lambda: self.invite(pid, bob, "late@example.com"))
+            self.wait_for_lock_waiters(1)
+            self.assertTrue(issue.is_alive())
+            go.set()
+            deletion.join(30)
+            issue.join(30)
+        self.assertNotIn("error", d)
+        error = i.get("error")
+        self.assertIsInstance(error, InvitationUnavailableError)
+        self.assertEqual(getattr(error, "reason", None), "issuer_not_authorized")
+        self.assertEqual(
+            self.sql(
+                "SELECT count(*) FROM project_email_invitations WHERE invited_by_user_id = %s",
+                bob,
+            ),
+            [(0,)],
+        )
 
     def test_a_refresh_after_the_deletion_is_refused(self):
         bob = self.user("bob")

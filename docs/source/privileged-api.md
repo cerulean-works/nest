@@ -240,9 +240,17 @@ creates a new account. Concurrent requests behave as follows:
 - **Ownership transfer or new membership.** One that committed first is seen, and
   the deletion is refused. One that started later is refused by the database
   (`memberships_not_deleted_user`).
-- **An invitation or invite link they issue.** Creating one share-locks the
-  issuer's row. One that committed first is revoked by the deletion. One that
-  started later waits, then is refused (`issuer_not_authorized`).
+- **A role change in a Project they own or administer.** The deletion locks those
+  Projects first, the same row every membership change locks. A demotion or
+  removal of another Admin that committed first is seen by `last_project_admin`.
+  One that started later waits for the deletion.
+- **An invitation or invite link they issue.** Creating one locks its Project and
+  share-locks the issuer's row. One that committed first is revoked by the
+  deletion. One that started later waits, then is refused (`issuer_not_authorized`).
+- **A redemption of one of their invitations.** The deletion locks their open
+  invitations and invite links before their User row, the order a redemption
+  takes. One in progress finishes first; the deletion then revokes what is still
+  open.
 
 **Kept as is:**
 

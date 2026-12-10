@@ -890,10 +890,20 @@ class AdminService:
                 refused = "self_deletion"
             if refused is None:
                 why = _reason(reason)
-                # Lock the open invitations and invite links they issued before their
-                # User row. A redemption locks the invitation or link first and then
-                # needs a key-share lock on the issuer's row (the membership's
-                # added_by_user_id), so the reverse order would deadlock.
+                # Lock order: Projects, then invitations, then the User, the order
+                # every Project change and redemption already takes.
+                #
+                # First the live Projects they own or administer, the row every
+                # membership change, invitation and redemption in them locks first.
+                # A concurrent demotion or removal of another Admin either commits
+                # first, and last_project_admin below sees it, or waits for this
+                # deletion. They can't issue an invitation in any other Project, so
+                # none is created and redeemed between the next two steps.
+                self._lock_managed_projects(cursor, uid)
+                # Then the open invitations and invite links they issued. A
+                # redemption locks the invitation or link first and then needs a
+                # key-share lock on the issuer's row (the membership's
+                # added_by_user_id), so locking the User first would deadlock.
                 self._lock_issued_invitations(cursor, uid)
                 # Then lock the User: a concurrent sign-in, refresh, admission,
                 # membership or ownership transfer to them either committed before
@@ -966,6 +976,15 @@ class AdminService:
         assert row is not None
         return UserDeletion(
             changed, self._user(row), revoked if changed else 0, invitations if changed else 0
+        )
+
+    @staticmethod
+    def _lock_managed_projects(cursor: psycopg.Cursor[dict[str, Any]], uid: UUID) -> None:
+        cursor.execute(
+            "SELECT p.id FROM projects p JOIN project_memberships m ON m.project_id = p.id "
+            "WHERE m.user_id = %s AND m.role IN ('owner', 'admin') AND p.deleted_at IS NULL "
+            "ORDER BY p.id FOR NO KEY UPDATE OF p",
+            (uid,),
         )
 
     @staticmethod
