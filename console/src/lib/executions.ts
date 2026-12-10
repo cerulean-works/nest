@@ -339,14 +339,18 @@ export function elapsed(
 	return row.terminal ? '—' : span(now - start);
 }
 
-/** The shape in one line, such as "4 CPU · 2 × A100 · 2 nodes · gpu". */
-export function shape(r: Resources): string {
+/** The shape without its partition (the one part with no bound on its length), as "4 CPU · 2 × A100". */
+export function shapeCore(r: Resources): string {
 	const parts: string[] = [];
 	if (r.cpu) parts.push(`${r.cpu} CPU`);
 	if (r.gpu) parts.push(r.gpu_type ? `${r.gpu} × ${r.gpu_type}` : `${r.gpu} GPU`);
 	if (r.nodes && r.nodes > 1) parts.push(`${r.nodes} nodes`);
-	if (r.partition) parts.push(r.partition);
-	return parts.join(' · ') || '—';
+	return parts.join(' · ');
+}
+
+/** The shape in one line, such as "4 CPU · 2 × A100 · 2 nodes · gpu". */
+export function shape(r: Resources): string {
+	return [shapeCore(r), r.partition].filter(Boolean).join(' · ') || '—';
 }
 
 /** A byte count, as "812 B", "64.0 KiB" or "1.5 MiB". */
