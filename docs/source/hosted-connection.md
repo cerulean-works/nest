@@ -68,7 +68,7 @@ print(compute.remote(21))
 | Session | Only the session of `https://nest.cerulean.works`. Another `NEST_AUTH_URL` is a configuration error; a session from the retired origin `https://auth.nest.cerulean.works` is never moved over, so run `nest login` again. |
 | Keepalive | HTTP/2 PINGs every 30 seconds during a call (`NEST_CONTROLLER_KEEPALIVE`), never while idle |
 | Retries | None: the channel never sends a call twice |
-| Deadline | `NEST_RPC_TIMEOUT` (900 s), at most 1200 s, the gateway's idle limit |
+| Deadline | `NEST_RPC_TIMEOUT` (900 s), at most 1200 s, the gateway's longest deadline (`grpc_timeout_header_max`) and idle limit. The SDK refuses a longer value. |
 
 `NEST_PROFILE=hosted` cannot be combined with `NEST_CONTROLLER_ADDRESS`,
 `NEST_CONTROLLER_TLS` or `NEST_CONTROLLER_TLS_CA_FILE`; the SDK refuses the mix

@@ -260,7 +260,9 @@ def test_slurm_forwards_context_without_payload_in_logs(backend, monkeypatch, ca
     monkeypatch.setattr(
         backend,
         "stage_payload",
-        lambda payload, execution_id=None, attempt=None: "/nest/jobs/" + "e" * 32,
+        lambda payload, execution_id=None, attempt=None, python_version=None: (
+            "/nest/jobs/" + "e" * 32
+        ),
     )
 
     def submit(**kwargs):

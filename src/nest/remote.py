@@ -7,8 +7,9 @@ from pathlib import Path
 from typing import Any
 
 from .client import SourceSetting, execute_remote, source_setting
-from .config import check_call_memory, check_call_partition, check_call_time
+from .config import check_call_job_name, check_call_memory, check_call_partition, check_call_time
 from .execution import Execution, submit_call
+from .gpu_types import parse_gpu_type
 
 
 @dataclass(frozen=True)
@@ -36,9 +37,22 @@ class Resources:
             uses the Platform's memory per GPU times the GPUs per node, or the worker
             script's default.
         partition (`str | None`, *optional*): The one Slurm partition
-            (`sbatch --partition`) the call's worker job runs on. `None` uses the
-            Platform's default partition. The Controller decides whether the call
-            may use it.
+            (`sbatch --partition`) the call's worker job runs on, overriding
+            `NEST_PARTITION` and the saved choice (`nest partitions use`). `None`
+            uses those, else the Platform's default partition (see
+            [`partition_selection`]). The Controller decides whether the call may
+            use it.
+        job_name (`str | None`, *optional*): Slurm job name (`sbatch --job-name`)
+            of the call's worker job. Nest names it `nest-` plus this value, or this
+            value as written when it already starts with `nest-`. `None` keeps
+            `nest-worker`.
+        gpu_type (`str | None`, *optional*): The GPU type every GPU of the call's
+            worker job must be, such as `"h200"`: a hard requirement, overriding
+            `NEST_GPU_TYPE` and the saved choice (`nest gpu-types use`). `None`
+            uses those, else no type (an untyped GPU request, as before; see
+            [`gpu_type_selection`]). Sent only to a Controller that enforces GPU
+            types (`gpu_types.PROTOCOL_CAPABILITY`); otherwise the call is refused
+            before anything is sent.
     """
 
     gpu: int = 0
@@ -47,19 +61,23 @@ class Resources:
     time: str | None = None
     memory: str | None = None
     partition: str | None = None
+    job_name: str | None = None
+    gpu_type: str | None = None
 
     def __post_init__(self):
         """
-        Validates the resource counts, the time limit, the memory size and the
-        partition name.
+        Validates the resource counts, the time limit, the memory size, the
+        partition name, the job name and the GPU type.
 
         Raises:
-            `TypeError`: If a count is not an integer, or `time`, `memory` or
-                `partition` is not a string.
+            `TypeError`: If a count is not an integer, or `time`, `memory`,
+                `partition`, `job_name` or `gpu_type` is not a string.
             `ValueError`: If a count is negative, `nodes` is less than one, `time`
                 is not a bounded, positive Slurm time, `memory` is not a bounded,
-                positive Slurm memory size, or `partition` is not one Slurm
-                partition name.
+                positive Slurm memory size, `partition` is not one Slurm
+                partition name, `job_name` is not a valid job name (see
+                [`config.slurm_job_name`]), or `gpu_type` is not a GPU type name
+                ([`gpu_types.GpuTypeError`], code `invalid`).
         """
         for name in ("gpu", "cpu", "nodes"):
             value = getattr(self, name)
@@ -83,6 +101,14 @@ class Resources:
             if not isinstance(self.partition, str):
                 raise TypeError("partition must be a Slurm partition name (a string)")
             check_call_partition(self.partition)
+        if self.job_name is not None:
+            if not isinstance(self.job_name, str):
+                raise TypeError("job_name must be a Slurm job name (a string)")
+            check_call_job_name(self.job_name)
+        if self.gpu_type is not None:
+            if not isinstance(self.gpu_type, str):
+                raise TypeError("gpu_type must be a GPU type name (a string)")
+            parse_gpu_type(self.gpu_type)
 
 
 def slurm_time(value: str | timedelta) -> str:
@@ -198,6 +224,8 @@ class RemoteFunction:
 
         Raises:
             `OSError`: If project environment files cannot be read.
+            [`errors.PythonVersionMismatchError`]: If the project's `requires-python`
+                excludes this client's Python minor version. Nothing was sent.
             [`source.SourcePackagingError`]: If the source project cannot be
                 packaged safely; nothing was sent.
             `ConnectionError`: If the controller is unavailable.
@@ -234,6 +262,8 @@ class RemoteFunction:
 
         Raises:
             `OSError`: If project environment files cannot be read.
+            [`errors.PythonVersionMismatchError`]: If the project's `requires-python`
+                excludes this client's Python minor version. Nothing was sent.
             `ConnectionError`: If the Controller stays unreachable.
             `grpc.RpcError`: If the Controller refused the submission, such as an
                 admission limit or a Controller without the Execution Registry.
@@ -298,6 +328,8 @@ def remote(
     time: str | timedelta | None = None,
     memory: str | None = None,
     partition: str | None = None,
+    job_name: str | None = None,
+    gpu_type: str | None = None,
     project: str | Path | None = None,
     source: SourceSetting = None,
 ):
@@ -330,13 +362,35 @@ def remote(
             on a Platform without `MEMORY_PER_GPU`. Omit it to keep the Platform's
             memory, or the worker script's default where it sets none.
         partition (`str`, *optional*): The Slurm partition each call's worker job
-            runs on, such as `"16gpus"`. Omit it to use the Platform's default
-            partition, as before. The Controller runs the call there only if the
+            runs on, such as `"16gpus"`: an override for a function that needs
+            specific hardware. Partition names differ by Platform, so usually leave
+            it out and choose one per Platform from the command line instead
+            (`nest partitions use`, or `NEST_PARTITION`); with neither, calls use
+            the Platform's default partition, as before. `"auto"` asks the
+            Controller to place the call, and is refused before anything is sent
+            until the Controller can. The Controller runs the call there only if the
             operator lists the partition for the Platform and your Project's Slurm
             account is entitled to it, and only if the call's `gpu`, `cpu`, `nodes`
             and `time` fit it. Otherwise the call is refused and nothing runs. Nest
             never picks another partition instead. Works with `.remote()` and
             `.submit()`, and needs a Controller that supports it.
+        job_name (`str`, *optional*): Slurm job name (`sbatch --job-name`) of each
+            call's worker job, as `squeue` shows it, such as `"train-resnet"`. Nest
+            always keeps the `nest-` prefix so operators can tell Nest jobs apart:
+            `"train-resnet"` names the job `nest-train-resnet`, and a value that
+            already starts with `nest-` is used as written. The part after the prefix
+            must be 1-64 ASCII letters, digits, `.`, `_` or `-`. Omit it to keep
+            `nest-worker`. Nest tracks jobs by ID, so names need not be unique.
+        gpu_type (`str`, *optional*): The GPU type each call needs, such as
+            `"h200"`: a hard requirement for a function that only runs on that
+            hardware, never a preference, and `gpu` stays the GPU count per node.
+            GPU types differ by Platform, so usually leave it out and choose one per
+            Platform from the command line instead (`nest gpu-types use`, or
+            `NEST_GPU_TYPE`); with neither, calls ask for untyped GPUs, as before.
+            It is sent only to a Controller that enforces GPU types against its
+            operator's capability inventory; with any other Controller the call is
+            refused before anything is sent, never run on another type. See
+            [`gpu_types`].
         project (`str | Path`, *optional*): Directory containing `pyproject.toml`
             and `uv.lock`. Remote calls send these dependency files to the
             Controller, which prepares the remote environment from them. It does
@@ -355,11 +409,12 @@ def remote(
         `Callable`: A decorator that wraps a function in [`remote.RemoteFunction`].
 
     Raises:
-        `TypeError`: If a count is not an integer, or `time`, `memory` or
-            `partition` has another type.
+        `TypeError`: If a count is not an integer, or `time`, `memory`,
+            `partition`, `job_name` or `gpu_type` has another type.
         `ValueError`: If a count is out of range, `time` is not a bounded,
             positive Slurm time, `memory` is not a bounded, positive Slurm memory
-            size, or `partition` is not one Slurm partition name.
+            size, `partition` is not one Slurm partition name, `job_name` is not
+            a valid job name, or `gpu_type` is not a GPU type name.
 
     Example:
 
@@ -379,6 +434,8 @@ def remote(
         time=slurm_time(time) if time is not None else None,
         memory=memory,
         partition=partition,
+        job_name=job_name,
+        gpu_type=gpu_type,
     )
 
     def decorator(func: Callable) -> RemoteFunction:

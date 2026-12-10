@@ -51,10 +51,11 @@ value=$(python --version 2>&1); echo "python=$value"
 value=$(uv --version); echo "uv=$value"
 value=$(git --version); echo "git=$value"
 value=$(ssh -V 2>&1); echo "ssh=$value"
+value=$(cc --version | head -n 1); echo "cc=$value"
 test -s /etc/ssl/certs/ca-certificates.crt
 echo "ca_bundle=/etc/ssl/certs/ca-certificates.crt"
 value=$(uname -m); echo "machine=$value"
-for pkg in ca-certificates git openssh-client; do
+for pkg in ca-certificates git openssh-client gcc libc6-dev; do
     value=$(dpkg-query --show --showformat='${Version}' "$pkg"); echo "deb:$pkg=$value"
 done
 """

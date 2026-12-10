@@ -62,6 +62,23 @@ container_exec "$IMAGE" git --version
 container_exec "$IMAGE" ssh -V
 container_exec "$IMAGE" test -s /etc/ssl/certs/ca-certificates.crt
 
+# Triton builds a small CPython extension with the image's C compiler at run time
+# (torch.compile, FlashAttention kernels); build and import one the same way.
+cc_check='
+set -eu
+dir=$(mktemp -d)
+trap "rm -rf \"\$dir\"" EXIT
+printf "%s\n" "#include <Python.h>" \
+    "static struct PyModuleDef m = {PyModuleDef_HEAD_INIT, \"nest_cc_check\", NULL, -1, NULL};" \
+    "PyMODINIT_FUNC PyInit_nest_cc_check(void) { return PyModule_Create(&m); }" > "$dir/m.c"
+include=$(python -c "import sysconfig; print(sysconfig.get_paths()[\"include\"])")
+suffix=$(python -c "import sysconfig; print(sysconfig.get_config_var(\"EXT_SUFFIX\"))")
+cc -O1 -shared -fPIC -I"$include" "$dir/m.c" -o "$dir/nest_cc_check$suffix"
+cd "$dir" && python -c "import nest_cc_check" && echo "C compiler: builds and loads a CPython extension"
+'
+container_exec "$IMAGE" cc --version
+container_exec "$IMAGE" sh -c "$cc_check"
+
 echo "=== Container Python ==="
 container_exec "$IMAGE" \
     python -c 'import sys; print(sys.executable)'

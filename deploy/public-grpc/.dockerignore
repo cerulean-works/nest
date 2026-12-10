@@ -1,0 +1,7 @@
+# Only the files the Dockerfile copies: never an operator's staging.env or a key.
+**
+!Dockerfile
+!gateway-entrypoint.sh
+!publish-certificate.sh
+!renew-certificate.sh
+!envoy.yaml.template

@@ -28,6 +28,9 @@ export default defineConfig({
 			router: { type: 'hash' },
 			// The same build on every machine: no timestamp in the version, so CI's rebuild matches.
 			version: { name: 'console', pollInterval: 0 },
+			// One script and one stylesheet. The listener's own pages (src/nest/auth/web.py) link
+			// that stylesheet too, and the server refuses to start unless the built index.html links
+			// exactly one: keep 'single', or teach `_stylesheet` in console.py to find the right one.
 			output: { bundleStrategy: 'single' }
 		})
 	],

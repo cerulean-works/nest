@@ -43,6 +43,7 @@ from nest import project_selection
 from nest.auth import INSECURE_SESSION_COOKIE, LOGIN_PATH, GoogleSignIn, start_auth_service
 from nest.auth.console import (
     CONSOLE_CSP,
+    CONSOLE_STYLESHEET,
     PAGE_CSP,
     connect_payload,
     connection_profiles,
@@ -232,11 +233,10 @@ class ConsoleHTTPTests(_ConsoleBase):
             self.assertEqual(raw.read(), built.joinpath(fonts[0]).read_bytes())
         status, headers, _ = self.request("GET", "/console/_app/version.json")
         self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
-        # The listener pages' stylesheet and the mark, byte for byte (the mark is a PNG).
-        for name, kind in (
-            ("console.css", "text/css; charset=utf-8"),
-            ("cerulean-mark.png", "image/png"),
-        ):
+        # The mark, byte for byte (a PNG). The listener's pages link the Console's own
+        # stylesheet; there is no second one.
+        self.assertEqual(self.request("GET", "/console/console.css")[0], 404)
+        for name, kind in (("cerulean-mark.png", "image/png"),):
             with urllib.request.urlopen(f"{self.base}/console/{name}") as raw:
                 self.assertEqual(raw.status, 200, name)
                 self.assertEqual(raw.headers["Content-Type"], kind)
@@ -283,7 +283,7 @@ class ConsoleHTTPTests(_ConsoleBase):
         csp = headers["Content-Security-Policy"]
         self.assertTrue(csp.startswith(PAGE_CSP), csp)
         self.assertNotIn("script-src 'self'", csp)
-        self.assertIn('href="/console/console.css"', page)
+        self.assertIn(f'href="{CONSOLE_STYLESHEET}"', page)
         self.assertNotIn("style=", page)
 
     def test_the_mark_is_a_plain_image(self):
@@ -747,7 +747,7 @@ class ShellBrowserTests(_BrowserBase):
         pages = self.nav.get_by_role("group", name="Project pages")
         self.assertEqual(
             pages.get_by_role("link").all_inner_texts(),
-            ["Members", "Usage limits", "Invitations", "Activity", "CI access"],
+            ["Members", "Executions", "Usage limits", "Invitations", "Activity", "CI access"],
         )
         self.assertEqual(
             pages.get_by_role("link", name="Members").get_attribute("aria-current"), "page"
@@ -768,6 +768,7 @@ class ShellBrowserTests(_BrowserBase):
         self.service.add_member(browser(users["owner"]), pid, me, "viewer")
         self.go(f"/projects/{pid}", "Members")
         pages = self.nav.get_by_role("group", name="Project pages")
+        # Viewers see no runs (#238), so the page isn't offered.
         self.assertEqual(pages.get_by_role("link").all_inner_texts(), ["Members", "Usage limits"])
         # Not a platform administrator: no Platform section.
         self.assertEqual(self.nav.get_by_text("Platform", exact=True).count(), 0)
@@ -1014,8 +1015,8 @@ class ConsoleBrowserTests(_BrowserBase):
             "link", name="Invitations"
         ).click()
         self.page.get_by_role("heading", name="Email invitations").wait_for()
-        self.page.get_by_label("Email", exact=True).fill("guest@example.org")
-        self.page.get_by_label("Email the invitation").uncheck()
+        self.page.get_by_label("Emails", exact=True).fill("guest@example.org")
+        self.page.get_by_label("Email the invitations").uncheck()
         self.page.get_by_role("button", name="Invite", exact=True).click()
         self.note("Invitation created.")
         first = self.page.get_by_label("Invitation link", exact=True).input_value()
@@ -1073,6 +1074,48 @@ class ConsoleBrowserTests(_BrowserBase):
         self.note("You joined shared.")
         self.assertEqual(self.role(pid, str(joiner)), "viewer")
         self.nav.get_by_role("link", name="shared", exact=True).wait_for()
+        self.assert_clean()
+
+    def test_owner_invites_several_people_at_once(self):
+        me = self.sign_in()
+        pid, users = self.team()
+        self.service.add_member(browser(users["owner"]), pid, me, "admin")
+        self.invite(pid, users["owner"], "pending@example.org")
+        self.go(f"/projects/{pid}/invitations", "Invitations")
+        field = self.page.get_by_label("Emails", exact=True)
+        # Pasted addresses, repeats counted once; one role and one request for all.
+        field.fill(
+            "ann@example.org Bo@Example.org, not-an-address\npending@example.org bo@example.org"
+        )
+        self.page.get_by_label("Email the invitations").uncheck()
+        self.page.get_by_role("button", name="Invite 4 people", exact=True).click()
+        self.note("2 invitations created. 2 not invited: see below.")
+        results = self.page.get_by_role("table", name="Invitation results")
+        for address, outcome in (
+            ("ann@example.org", "Invited"),
+            ("bo@example.org", "Invited"),
+            ("not-an-address", "Not a valid email address"),
+            ("pending@example.org", "Already has a pending invitation"),
+        ):
+            results.locator("tr", has_text=address).get_by_text(outcome).wait_for()
+        for address in ("ann@example.org", "bo@example.org"):
+            results.get_by_role("button", name=f"Copy invitation link for {address}").wait_for()
+        self.assertEqual(results.get_by_role("button").count(), 2)
+        # Only what is worth fixing stays in the field.
+        self.assertEqual(field.input_value(), "not-an-address")
+        self.assertEqual(
+            [
+                row[0]
+                for row in self.conn.execute(
+                    "SELECT invited_email_normalized FROM project_email_invitations "
+                    "WHERE project_id = %s AND status = 'pending' "
+                    "ORDER BY invited_email_normalized",
+                    (pid,),
+                )
+            ],
+            ["ann@example.org", "bo@example.org", "pending@example.org"],
+        )
+        self.assertIn(f"/api/projects/{pid}/invitations/batch", self.posted)
         self.assert_clean()
 
     def test_own_invitations_are_accepted_and_declined(self):

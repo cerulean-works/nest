@@ -63,6 +63,22 @@ class RemoteExecutionError(RuntimeError):
         )
 
 
+class PythonVersionMismatchError(ValueError):
+    """
+    The call's function would be unpickled by a Python of another major.minor
+    version than the client that pickled it, so it was not run.
+
+    Nest ships the function with cloudpickle, whose bytecode and pickled code
+    objects only load in the same Python minor version. The client raises it
+    before anything is sent when the project's `requires-python` (in
+    `pyproject.toml` or `uv.lock`) excludes the client's Python. The worker
+    records it, as a `RemoteExecutionError` with `remote_type`
+    `nest.errors.PythonVersionMismatchError`, when the interpreter that would
+    run the call has another minor version than the client recorded at
+    submission, or when it cannot verify that version (fails closed).
+    """
+
+
 class InfrastructureError(RuntimeError, grpc.RpcError):
     """
     A failure of SSH, Slurm, or the RPC itself rather than of the user's function.
@@ -274,6 +290,18 @@ class WorkerProtocolError(InfrastructureError):
     status = grpc.StatusCode.FAILED_PRECONDITION
 
 
+class WorkerBundleError(InfrastructureError):
+    """
+    The Controller cannot deliver its worker bundle to the Platform: a staged copy
+    with the bundle's ID does not match its checksums, or the uploaded copy did not
+    verify on the cluster. Raised before anything is submitted; the message says how
+    to fix it.
+    """
+
+    kind = "worker_bundle_unavailable"
+    status = grpc.StatusCode.FAILED_PRECONDITION
+
+
 class SharedArtifactsRetryError(InfrastructureError):
     """
     A retry under the same idempotency key would run on a legacy worker (protocol
@@ -342,6 +370,7 @@ REQUEST_FEATURES = {
     ),
     "walltime": ("time=", "a Nest Controller from v0.1.0a5 or later"),
     "memory": ("memory=", "a Nest Controller from v0.1.0a5 or later"),
+    "job_name": ("job_name=", "a Nest Controller from v0.1.0a5 or later"),
     "partition": (
         "partition=",
         "a Nest Controller with per-call partition support and the Execution Registry",
@@ -356,6 +385,26 @@ Each request feature an older Controller would silently drop, as `GetCapabilitie
 names it: the SDK argument that uses it, and what it needs. The SDK sends such an
 argument only to a Controller that lists the feature; the Controller lists every
 name here. A new optional request field adds its own name.
+"""
+
+RESERVED_FEATURES = {
+    "partition_auto": (
+        "partition='auto'",
+        "a Nest Controller that places calls on a partition itself (no release yet)",
+    ),
+    "gpu_type/v1": (
+        "gpu_type=",
+        "a Nest Controller that enforces GPU types against a verified inventory (no release yet)",
+    ),
+}
+"""
+Request features the SDK knows but no Controller honors yet, so no Controller lists
+them: `partition_auto` is `partition="auto"` (from `@nest.remote`, `NEST_PARTITION` or
+`nest partitions use auto`), and `gpu_type/v1` (`gpu_types.PROTOCOL_CAPABILITY`) is an
+explicit GPU type (from `@nest.remote`, `NEST_GPU_TYPE` or `nest gpu-types use`). The
+SDK refuses such a call before anything is sent; an older Controller would treat
+`auto` as a partition name and refuse it, and would ignore a GPU type and run the
+call on any GPU, so neither is ever sent to it.
 """
 
 
@@ -389,13 +438,13 @@ def unsupported_features(
     The error for a Controller at `address` that does not honor `features`
     (names in [`errors.REQUEST_FEATURES`]), for `reason`.
     """
-    arguments = " and ".join(REQUEST_FEATURES[f][0] for f in features)
-    needs = "; ".join(f"{REQUEST_FEATURES[f][0]} needs {REQUEST_FEATURES[f][1]}" for f in features)
+    known = {**REQUEST_FEATURES, **RESERVED_FEATURES}
+    arguments = " and ".join(known[f][0] for f in features)
+    needs = "; ".join(f"{known[f][0]} needs {known[f][1]}" for f in features)
     error = DistributedUnsupportedError if "distributed" in features else UnsupportedFeatureError
     # Source is sent by default, so "without" it means saying so explicitly.
     without = " and ".join(
-        "source (@nest.remote(source=False))" if f == "source" else REQUEST_FEATURES[f][0]
-        for f in features
+        "source (@nest.remote(source=False))" if f == "source" else known[f][0] for f in features
     )
     message = (
         f"Nest Controller at {address} does not support {arguments}: {reason}. {needs}. "
@@ -727,6 +776,7 @@ INFRASTRUCTURE_ERRORS: dict[str, type[InfrastructureError]] = {
         SSHTimeoutError,
         SubmissionUnknownError,
         WorkerProtocolError,
+        WorkerBundleError,
         SharedArtifactsRetryError,
         QueueTimeoutError,
         JobBlockedError,

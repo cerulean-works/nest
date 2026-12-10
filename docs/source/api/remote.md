@@ -117,17 +117,38 @@ fit. Otherwise nothing runs, and no other partition is used instead. The SDK
 sends it only to a Controller whose `GetCapabilities` lists `partition`. See
 [Select a Slurm partition](../partitions).
 
+`job_name` sets the worker job's `sbatch --job-name`, the name `squeue` and
+`sacct` show. Nest always keeps the `nest-` prefix, so operators can tell Nest
+jobs apart: `job_name="train-resnet"` names the job `nest-train-resnet`, and a
+value that already starts with `nest-` is used as written (`"nest-train-resnet"`
+gives the same name; the prefix is never doubled). The part after the prefix must
+be 1 to 64 ASCII letters, digits, `.`, `_` or `-`; anything else is refused
+(`invalid_job_name`). Unset, the job keeps the worker script's `nest-worker`.
+Names need not be unique: Nest tracks, waits for and cancels jobs only by their
+Slurm job ID. Environment builds keep their own name, and the local Controller
+ignores `job_name`. The SDK sends it only to a Controller whose `GetCapabilities`
+lists `job_name`, and otherwise raises [`errors.UnsupportedFeatureError`] before
+anything is submitted.
+
+```python
+@nest.remote(gpu=1, job_name="train-resnet")  # squeue shows nest-train-resnet
+def train(config):
+    return config
+```
+
 `nest.remote.Resources(gpu=0, cpu=0, nodes=None, time=None, memory=None,
-partition=None)` is a frozen dataclass with integer `gpu` and `cpu` fields, an
-optional integer `nodes`, an optional Slurm time string `time`, an optional Slurm
-memory size `memory` and an optional partition name `partition`. It raises
-`TypeError` for non-integer counts, or for a `time`, `memory` or `partition` that
-is not a string. It raises `ValueError` for negative counts, `nodes` below one, a
-`time` that is not a bounded, positive Slurm time (`0` and `UNLIMITED` included),
-a `memory` that is not a bounded, positive Slurm size, or a `partition` that is
-not one Slurm partition name. So `@nest.remote(cpu=-1)`,
-`@nest.remote(time="UNLIMITED")`, `@nest.remote(memory="0")` and
-`@nest.remote(partition="a,b")` fail when the decorator is created.
+partition=None, job_name=None)` is a frozen dataclass with integer `gpu` and
+`cpu` fields, an optional integer `nodes`, an optional Slurm time string `time`,
+an optional Slurm memory size `memory`, an optional partition name `partition`
+and an optional job name `job_name`. It raises `TypeError` for non-integer
+counts, or for a `time`, `memory`, `partition` or `job_name` that is not a
+string. It raises `ValueError` for negative counts, `nodes` below one, a `time`
+that is not a bounded, positive Slurm time (`0` and `UNLIMITED` included), a
+`memory` that is not a bounded, positive Slurm size, a `partition` that is not
+one Slurm partition name, or a `job_name` that is not a valid job name. So
+`@nest.remote(cpu=-1)`, `@nest.remote(time="UNLIMITED")`,
+`@nest.remote(memory="0")`, `@nest.remote(partition="a,b")` and
+`@nest.remote(job_name="my job")` fail when the decorator is created.
 Nest creates it from the decorator arguments; callers normally do not need to
 construct it directly.
 
