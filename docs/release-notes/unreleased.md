@@ -22,6 +22,14 @@
   the package's dependencies to the `test` dependency group (included in `dev`).
   An application that used pytest only because Nest pulled it in must now depend
   on it itself (#262, #264).
+- **A blocking `.remote()` call reports its progress on stderr** while it waits:
+  submitted (with the execution ID), building the Python environment or ready,
+  queued on Slurm (with the job ID), running, and finished with the elapsed time.
+  A failure names the phase it failed in and links to the Console run page.
+  Terminals get one updating spinner line; CI and pipes get plain lines.
+  `NEST_PROGRESS=auto|plain|off` (default `auto`). Nothing is written to stdout.
+  The SDK polls `GetExecution` (every 2 to 15 seconds) only on a Controller that
+  sent the execution ID (#289).
 
 ## Console
 
@@ -39,3 +47,11 @@
 - The Controller image is unchanged in behavior and no longer contains pytest.
   The `smoke (controller)` CI job installs the locked `test` group, hash-checked,
   outside the image's environment to run the test suite (#264).
+- **`GetExecution` now reports `stage`** for a `PREPARING` execution, as
+  `ListExecutions` already does: `preparing`, `environment_build`, `staging` or
+  `submitting`. The field is additive (`ExecutionStatus.stage = 22`). Older SDKs
+  ignore it, and newer SDKs show "Preparing" when an older Controller leaves it
+  empty (#289).
+- Each waiting call from this SDK adds `GetExecution` polls, every 2 s after a
+  phase change and backing off to every 15 s. While the job is queued or running,
+  each poll is one Slurm status query through the Controller (#289).

@@ -1,0 +1,526 @@
+"""Progress of a blocking remote call on stderr (#289).
+
+[`progress.Progress`] is driven with a fake clock and fake `ExecutionStatus`
+answers for exact rendering: plain lines off a terminal, one updating spinner line
+on a terminal, nothing with `off`, and every phase transition (environment cache
+hit, build, queue, run, failure). A fake Controller over real local gRPC then
+checks the whole client: `Execute` admits the call, `GetExecution` is polled with
+the call's metadata, and progress reaches stderr only, never stdout.
+"""
+
+import io
+import socket
+import threading
+from concurrent import futures
+
+import cloudpickle
+import grpc
+import pytest
+
+from nest import progress as progress_module
+from nest.client import execute_remote, source_setting
+from nest.config import load_client_config
+from nest.errors import EXECUTION_ID_METADATA, RemoteExecutionError
+from nest.progress import BUILD_LINE, Progress, duration, run_url
+from nest.proto import execution_pb2, execution_pb2_grpc
+from nest.remote import Resources
+
+EXECUTION_ID = "4795d3a88c544e069e0be05db9626b03"
+PROJECT = "0b7f1c52-5d1e-4f43-9a35-0d2f3c1e9a77"
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class Terminal(io.StringIO):
+    encoding = "utf-8"
+
+    def isatty(self) -> bool:
+        return True
+
+
+def status(state, stage="", job=0, terminal=False):
+    return execution_pb2.ExecutionStatus(
+        execution_id=EXECUTION_ID, state=state, stage=stage, slurm_job_id=job, terminal=terminal
+    )
+
+
+def plain(clock=None, stream=None):
+    stream = stream if stream is not None else io.StringIO()
+    return Progress("plain", stream, clock=clock or Clock(), environ={}), stream
+
+
+def lines(stream) -> list[str]:
+    return stream.getvalue().splitlines()
+
+
+def test_durations_are_short_and_readable():
+    assert [duration(s) for s in (-1, 0, 45.9, 60, 72, 3599, 3600, 7500)] == [
+        "0s",
+        "0s",
+        "45s",
+        "1m 00s",
+        "1m 12s",
+        "59m 59s",
+        "1h 00m",
+        "2h 05m",
+    ]
+
+
+def test_the_console_link_needs_the_origin_and_the_project():
+    assert run_url("https://nest.example/", PROJECT, EXECUTION_ID) == (
+        f"https://nest.example/console#/projects/{PROJECT}/executions/{EXECUTION_ID}"
+    )
+    assert run_url(None, PROJECT, EXECUTION_ID) is None
+    assert run_url("https://nest.example", None, EXECUTION_ID) is None
+
+
+def test_a_first_run_reports_every_phase_once_in_plain_lines():
+    clock = Clock()
+    progress, stream = plain(clock)
+    progress.start()
+    clock.advance(1)
+    progress.accepted(EXECUTION_ID)
+    assert progress.observe(status("PREPARING", "preparing")) is False
+    assert progress.observe(status("PREPARING", "environment_build")) is True
+    clock.advance(182)
+    # The same phase again, and a stale answer from before it, change nothing.
+    assert progress.observe(status("PREPARING", "environment_build")) is False
+    assert progress.observe(status("PREPARING", "preparing")) is False
+    assert progress.observe(status("PREPARING", "staging")) is True
+    clock.advance(5)
+    progress.observe(status("QUEUED", job=12345))
+    clock.advance(30)
+    progress.observe(status("RUNNING", job=12345))
+    clock.advance(53)
+    progress.finished()
+    progress.close()
+    assert lines(stream) == [
+        f"nest: Submitted to Nest (execution {EXECUTION_ID})",
+        f"nest: {BUILD_LINE}",
+        "nest: Environment built in 3m 02s",
+        "nest: Queued on Slurm (job 12345)",
+        "nest: Running (job 12345)",
+        "nest: Finished in 4m 31s",
+    ]
+    assert "\x1b" not in stream.getvalue() and "\r" not in stream.getvalue()
+
+
+def test_a_cached_environment_is_reported_ready_without_a_build():
+    progress, stream = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID)
+    progress.observe(status("PREPARING", "preparing"))
+    progress.observe(status("PREPARING", "staging"))
+    progress.observe(status("QUEUED", job=7))
+    progress.finished()
+    assert lines(stream)[1:] == [
+        "nest: Environment ready",
+        "nest: Queued on Slurm (job 7)",
+        "nest: Finished in 0s",
+    ]
+
+
+def test_a_build_seen_only_before_the_queue_still_reports_its_duration():
+    clock = Clock()
+    progress, stream = plain(clock)
+    progress.start()
+    progress.accepted(EXECUTION_ID)
+    progress.observe(status("PREPARING", "environment_build"))
+    clock.advance(70)
+    progress.observe(status("RUNNING", job=9))
+    assert lines(stream)[2:] == ["nest: Environment built in 1m 10s", "nest: Running (job 9)"]
+
+
+def test_a_controller_without_stages_goes_from_preparing_to_the_queue():
+    progress, stream = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID)
+    progress.observe(status("PREPARING"))
+    progress.observe(status("QUEUED", job=3))
+    assert lines(stream)[1:] == ["nest: Queued on Slurm (job 3)"]
+
+
+def test_final_and_unknown_states_are_left_to_the_call_itself():
+    progress, stream = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID)
+    for state in ("SUCCEEDED", "FAILED", "CANCELLED", "UNKNOWN"):
+        assert progress.observe(status(state, terminal=True)) is False
+    assert len(lines(stream)) == 1
+
+
+def test_a_failure_names_its_phase_and_the_console_page():
+    clock = Clock()
+    progress, stream = plain(clock)
+    progress.start()
+    url = run_url("https://nest.example", PROJECT, EXECUTION_ID)
+    progress.accepted(EXECUTION_ID, url)
+    progress.observe(status("QUEUED", job=12345))
+    clock.advance(12)
+    progress.failed(ConnectionError("gone"))
+    # Late answers and a second ending print nothing.
+    progress.observe(status("RUNNING", job=12345))
+    progress.finished()
+    progress.close()
+    assert lines(stream)[-1] == f"nest: Failed while queued on Slurm after 12s. See {url}"
+    assert len(lines(stream)) == 3
+
+
+def test_a_failure_without_a_console_points_at_the_cli():
+    progress, stream = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID)
+    progress.observe(status("PREPARING", "environment_build"))
+    progress.failed(RuntimeError("build failed"))
+    assert lines(stream)[-1] == (
+        "nest: Failed while building the Python environment after 0s. "
+        f"See `nest execution status {EXECUTION_ID}`."
+    )
+
+
+def test_a_remote_exception_and_an_interrupt_are_named_as_such():
+    progress, stream = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID)
+    progress.observe(status("RUNNING", job=1))
+    progress.failed(RemoteExecutionError("builtins.ValueError", "boom", "Traceback"))
+    assert lines(stream)[-1].startswith("nest: The remote function raised after 0s.")
+    progress.start()
+    progress.failed(KeyboardInterrupt())
+    assert lines(stream)[-1] == "nest: Interrupted while submitting to Nest after 0s."
+
+
+def test_a_call_that_was_never_sent_prints_nothing():
+    progress, stream = plain()
+    progress.failed(ValueError("bad setting"))
+    progress.finished()
+    progress.close()
+    assert stream.getvalue() == ""
+
+
+def test_off_writes_nothing_and_never_polls():
+    stream = Terminal()
+    polled = []
+    progress = Progress("off", stream, environ={})
+    progress.start()
+    progress.accepted(EXECUTION_ID, poll=lambda: polled.append(1))
+    progress.observe(status("RUNNING", job=1))
+    progress.finished()
+    progress.close()
+    assert stream.getvalue() == ""
+    assert polled == []
+    assert progress.tty is False
+
+
+def test_auto_draws_one_updating_line_on_a_terminal():
+    stream = Terminal()
+    progress = Progress("auto", stream, environ={"TERM": "xterm"})
+    assert progress.tty is True
+    progress.start()
+    progress.accepted(EXECUTION_ID)
+    progress.observe(status("QUEUED", job=5))
+    deadline = threading.Event()
+    for _ in range(50):
+        if "Queued on Slurm (job 5)  " in stream.getvalue():
+            break
+        deadline.wait(0.05)
+    progress.finished()
+    progress.close()
+    output = stream.getvalue()
+    assert "\r\x1b[2K" in output
+    assert any(frame in output for frame in progress_module._SPINNER)
+    # The spinner line shows the phase and the elapsed time.
+    assert "Queued on Slurm (job 5)  0s" in output
+    # Phase lines stay; the spinner line is cleared before each and at the end.
+    printed = [part.split("\r\x1b[2K")[-1] for part in output.split("\n")[:-1]]
+    assert printed == [
+        f"nest: Submitted to Nest (execution {EXECUTION_ID})",
+        "nest: Queued on Slurm (job 5)",
+        "nest: Finished in 0s",
+    ]
+    assert output.endswith("nest: Finished in 0s\n")
+
+
+@pytest.mark.parametrize(
+    ("mode", "stream", "environ"),
+    [
+        ("auto", io.StringIO(), {"TERM": "xterm"}),
+        ("auto", Terminal(), {"TERM": "dumb"}),
+        ("plain", Terminal(), {"TERM": "xterm"}),
+    ],
+)
+def test_plain_lines_off_a_terminal_or_on_request(mode, stream, environ):
+    progress = Progress(mode, stream, environ=environ)
+    progress.start()
+    progress.accepted(EXECUTION_ID)
+    threading.Event().wait(0.25)
+    progress.finished()
+    progress.close()
+    assert progress.tty is False
+    assert "\x1b" not in stream.getvalue() and "\r" not in stream.getvalue()
+    assert lines(stream) == [
+        f"nest: Submitted to Nest (execution {EXECUTION_ID})",
+        "nest: Finished in 0s",
+    ]
+
+
+def test_a_broken_stream_silences_progress():
+    stream = io.StringIO()
+    stream.close()
+    progress = Progress("plain", stream, environ={})
+    progress.start()
+    progress.accepted(EXECUTION_ID)
+    progress.finished()
+    assert progress.enabled is False
+
+
+def test_an_ascii_terminal_gets_an_ascii_spinner():
+    stream = Terminal()
+    stream.encoding = "ascii"  # type: ignore[misc]
+    assert progress_module._spinner(stream) == progress_module._ASCII_SPINNER
+
+
+class Polls:
+    """Answers polls from a script; an exception in it is raised."""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.count = 0
+        self.done = threading.Event()
+
+    def __call__(self):
+        self.count += 1
+        if not self.answers:
+            self.done.set()
+            raise _Rpc(grpc.StatusCode.UNAVAILABLE)
+        answer = self.answers.pop(0)
+        if not self.answers:
+            self.done.set()
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+
+class _Rpc(grpc.RpcError, grpc.Call):
+    def __init__(self, code):
+        self._code = code
+
+    def code(self):
+        return self._code
+
+    def details(self):
+        return ""
+
+    def initial_metadata(self):
+        return ()
+
+    def trailing_metadata(self):
+        return ()
+
+    def is_active(self):
+        return False
+
+    def time_remaining(self):
+        return None
+
+    def cancel(self):
+        return False
+
+    def add_callback(self, callback):
+        return False
+
+
+@pytest.fixture
+def fast_polls(monkeypatch):
+    monkeypatch.setattr(progress_module, "FIRST_POLL", 0.01)
+    monkeypatch.setattr(progress_module, "MAX_POLL", 0.02)
+
+
+def test_polling_reports_phases_retries_outages_and_stops_at_the_end(fast_polls):
+    polls = Polls(
+        status("PREPARING", "environment_build"),
+        _Rpc(grpc.StatusCode.UNAVAILABLE),
+        status("QUEUED", job=8),
+        status("SUCCEEDED", job=8, terminal=True),
+        status("RUNNING", job=8),
+    )
+    progress, stream = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID, poll=polls)
+    assert polls.done.wait(1) is False  # the poller stopped at the final state
+    progress.finished()
+    progress.close()
+    assert polls.count == 4
+    assert lines(stream)[1:] == [
+        f"nest: {BUILD_LINE}",
+        "nest: Environment built in 0s",
+        "nest: Queued on Slurm (job 8)",
+        "nest: Finished in 0s",
+    ]
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        grpc.StatusCode.UNIMPLEMENTED,
+        grpc.StatusCode.FAILED_PRECONDITION,
+        grpc.StatusCode.PERMISSION_DENIED,
+        grpc.StatusCode.NOT_FOUND,
+    ],
+)
+def test_a_refused_poll_stops_polling_without_affecting_the_call(fast_polls, code):
+    polls = Polls(_Rpc(code), status("RUNNING", job=1))
+    progress, stream = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID, poll=polls)
+    threading.Event().wait(0.2)
+    progress.finished()
+    assert polls.count == 1
+    assert lines(stream)[1:] == ["nest: Finished in 0s"]
+
+
+def test_no_poll_runs_after_the_call_ended(fast_polls):
+    polls = Polls(*(status("PREPARING") for _ in range(1000)))
+    progress, _ = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID, poll=polls)
+    threading.Event().wait(0.05)
+    progress.finished()
+    progress.close()
+    count = polls.count
+    threading.Event().wait(0.1)
+    assert polls.count == count
+
+
+def test_the_progress_setting_is_validated(monkeypatch):
+    monkeypatch.delenv("NEST_PROGRESS", raising=False)
+    assert load_client_config({"NEST_PROFILE": "local"}).progress == "auto"
+    for value, mode in (("plain", "plain"), ("OFF", "off"), ("auto", "auto")):
+        config = load_client_config({"NEST_PROFILE": "local", "NEST_PROGRESS": value})
+        assert config.progress == mode
+    with pytest.raises(ValueError, match="NEST_PROGRESS must be one of auto, plain, off"):
+        load_client_config({"NEST_PROFILE": "local", "NEST_PROGRESS": "verbose"})
+
+
+class FakeController(execution_pb2_grpc.ExecutionServiceServicer):
+    """Admits `Execute`, then walks `GetExecution` through the phases."""
+
+    def __init__(self):
+        self.result = cloudpickle.dumps(42)
+        self.answers = [
+            status("PREPARING", "environment_build"),
+            status("PREPARING", "staging"),
+            status("QUEUED", job=12345),
+            status("RUNNING", job=12345),
+            # Answered only after the one before it was reported: polls are sequential.
+            status("RUNNING", job=12345),
+        ]
+        self.polled = threading.Event()
+        self.metadata: list[dict[str, str]] = []
+        self.refs: list[str] = []
+
+    def Execute(self, request, context):
+        context.send_initial_metadata(((EXECUTION_ID_METADATA, EXECUTION_ID),))
+        self.polled.wait(10)
+        context.set_trailing_metadata(((EXECUTION_ID_METADATA, EXECUTION_ID),))
+        return execution_pb2.ExecuteResponse(result=self.result)
+
+    def GetExecution(self, request, context):
+        self.refs.append(request.execution_id)
+        self.metadata.append(dict(context.invocation_metadata()))
+        if not self.answers:
+            context.abort(grpc.StatusCode.UNAVAILABLE, "no more answers")
+        answer = self.answers.pop(0)
+        if not self.answers:
+            self.polled.set()
+        return answer
+
+
+@pytest.fixture
+def controller(monkeypatch, fast_polls):
+    for name in ("NEST_PROFILE", "NEST_AUTH_URL", "NEST_CONTROLLER_TLS", "NEST_PROGRESS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("NEST_PROJECT_ID", PROJECT)
+    fake = FakeController()
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
+    execution_pb2_grpc.add_ExecutionServiceServicer_to_server(fake, server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    server.start()
+    monkeypatch.setenv("NEST_CONTROLLER_ADDRESS", f"127.0.0.1:{port}")
+    yield fake
+    fake.polled.set()
+    server.stop(0).wait()
+
+
+def call():
+    with source_setting(False):
+        return execute_remote(lambda: 0, Resources(), None)
+
+
+def test_a_remote_call_reports_progress_on_stderr_only(controller, capfd):
+    assert call() == 42
+    out, err = capfd.readouterr()
+    assert out == ""
+    assert err.splitlines() == [
+        f"nest: Submitted to Nest (execution {EXECUTION_ID})",
+        f"nest: {BUILD_LINE}",
+        "nest: Environment built in 0s",
+        "nest: Queued on Slurm (job 12345)",
+        "nest: Running (job 12345)",
+        "nest: Finished in 0s",
+    ]
+    assert len(controller.refs) >= 5 and set(controller.refs) == {EXECUTION_ID}
+    # Polled in the call's own Project, under its request ID.
+    for metadata in controller.metadata:
+        assert metadata["x-nest-project-id"] == PROJECT
+        assert metadata["x-nest-request-id"]
+
+
+def test_a_remote_exception_reports_where_it_failed(controller, capfd):
+    controller.result = cloudpickle.dumps(
+        {
+            "__nest_remote_error_v1__": True,
+            "type": "builtins.ValueError",
+            "message": "boom",
+            "traceback": "Traceback (most recent call last):\nValueError: boom\n",
+        }
+    )
+    with pytest.raises(RemoteExecutionError):
+        call()
+    out, err = capfd.readouterr()
+    assert out == ""
+    assert err.splitlines()[-1] == (
+        f"nest: The remote function raised after 0s. See `nest execution status {EXECUTION_ID}`."
+    )
+
+
+def test_off_sends_no_poll_and_prints_nothing(controller, capfd, monkeypatch):
+    monkeypatch.setenv("NEST_PROGRESS", "off")
+    controller.polled.set()
+    assert call() == 42
+    assert capfd.readouterr() == ("", "")
+    assert controller.refs == []
+
+
+def test_an_unreachable_controller_prints_no_progress(monkeypatch, capfd):
+    for name in ("NEST_PROFILE", "NEST_AUTH_URL", "NEST_CONTROLLER_TLS", "NEST_PROGRESS"):
+        monkeypatch.delenv(name, raising=False)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    monkeypatch.setenv("NEST_CONTROLLER_ADDRESS", f"127.0.0.1:{port}")
+    monkeypatch.setenv("NEST_RPC_TIMEOUT", "5")
+    with pytest.raises(ConnectionError):
+        call()
+    out, err = capfd.readouterr()
+    assert out == ""
+    assert err.splitlines() == ["nest: Failed while submitting to Nest after 0s."]

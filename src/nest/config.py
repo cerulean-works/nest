@@ -220,6 +220,12 @@ instead. Earlier SDKs keep the local default and need `NEST_PROFILE=hosted`. Rol
 the switch back is setting it to `False`."""
 
 CONNECTION_PROFILES = ("hosted", "local")
+
+PROGRESS_MODES = ("auto", "plain", "off")
+"""`NEST_PROGRESS` values: how a blocking remote call reports its progress on
+stderr (see [`progress`]). `auto` (the default) draws one updating line on a
+terminal and prints plain lines elsewhere, `plain` always prints plain lines, and
+`off` prints nothing."""
 """`NEST_PROFILE` values: `hosted` (Cerulean-hosted Nest over its public gateway) or
 `local` (the local Controller, or the one `NEST_CONTROLLER_ADDRESS` names)."""
 
@@ -2022,6 +2028,8 @@ class ClientConfig:
         github_oidc (`tuple[str, str] | None`): The GitHub Actions runtime's
             `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, read
             only for the exchange.
+        progress (`str`): `NEST_PROGRESS`, one of [`config.PROGRESS_MODES`]: how a
+            blocking remote call reports its progress on stderr.
     """
 
     address: str = DEFAULT_CONTROLLER_ADDRESS
@@ -2041,6 +2049,7 @@ class ClientConfig:
     service_principal_id: str | None = None
     workload_audience: str | None = None
     github_oidc: tuple[str, str] | None = field(default=None, repr=False)
+    progress: str = "auto"
 
     @property
     def service_identity(self) -> bool:
@@ -4282,6 +4291,7 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
         except ValueError as exc:
             reader.fail(f"NEST_GPU_TYPE: {exc}")
             gpu_type = None
+    progress = reader.choice("NEST_PROGRESS", PROGRESS_MODES, "auto", lower=True)
 
     by_default = HOSTED_PROFILE_DEFAULT and profile_choice is None and not endpoint_settings
     use_hosted = profile_choice == "hosted" or by_default
@@ -4419,6 +4429,7 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
         service_principal_id=service_principal,
         workload_audience=audience,
         github_oidc=github_oidc,
+        progress=progress,
     )
 
 

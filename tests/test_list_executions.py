@@ -269,15 +269,20 @@ class StageTests(_ListBase):
         self.assertTrue(pinned.reached.wait(30))
         [row] = self.listing()
         self.assertEqual((row.status.state, row.stage), ("PREPARING", "preparing"))
+        # GetExecution reports the same stage, for the SDK's progress (#289).
+        seen = self.get(status.execution_id)
+        self.assertEqual((seen.state, seen.stage), ("PREPARING", "preparing"))
         pinned.release.set()
         self.assertTrue(submitted.reached.wait(30))
         [row] = self.listing()
         self.assertEqual((row.status.state, row.stage), ("PREPARING", "staging"))
+        self.assertEqual(self.get(status.execution_id).stage, "staging")
         submitted.release.set()
         self.idle()
         [row] = self.listing()
         self.assertEqual(row.status.execution_id, status.execution_id)
         self.assertEqual(row.stage, "")
+        self.assertEqual(self.get(status.execution_id).stage, "")
         self.assertEqual(self.ids(self.listing(states=["PREPARING"])), [])
 
     def test_states_map_to_attempt_statuses(self):

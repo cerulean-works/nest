@@ -148,6 +148,23 @@ uv run python main.py
 42
 ```
 
+While `.remote()` waits, Nest reports each phase of the call on **stderr**, so
+your program's own output on stdout stays as it was:
+
+```text
+nest: Submitted to Nest (execution 4795d3a88c544e069e0be05db9626b03)
+nest: Queued on Slurm (job 12345)
+nest: Running (job 12345)
+nest: Finished in 41s
+```
+
+A call that first builds a Python environment also shows
+`Building Python environment…` and `Environment built in …`. In a terminal the
+current phase is one updating line with a spinner and the elapsed time; in CI or
+a pipe each phase is a plain line. If the call fails, the last line names the phase
+it failed in and links to its page in the Console. `NEST_PROGRESS=off` turns this
+off (see [Configuration](configuration#client)).
+
 The first `42` was computed on your machine, the second on the cluster:
 
 - `.local()` (or calling `compute(21)` directly) runs the function in your own

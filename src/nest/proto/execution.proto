@@ -316,6 +316,11 @@ message ExecutionStatus {
     string python_version = 19;
     FunctionName function = 20;
     string runtime_digest = 21;
+    // Where a PREPARING execution is, from the latest attempt's durable records,
+    // as ExecutionSummary.stage: "preparing", "environment_build", "staging" or
+    // "submitting". Empty in every other state, when nothing is known, and from a
+    // Controller older than this field. The SDK shows it as progress.
+    string stage = 22;
 }
 
 message ExecutionLogRequest {
