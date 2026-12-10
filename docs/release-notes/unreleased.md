@@ -23,6 +23,12 @@
   An application that used pytest only because Nest pulled it in must now depend
   on it itself (#262, #264).
 
+## Console
+
+- **The run page no longer says a log is still coming for a run that ended.** A run
+  that ended before Slurm had a job says it never had a log; an ended job with no
+  log file says the job wrote none or the file was removed since (#278, #281).
+
 ## Documentation
 
 - The Quickstart shows the `nest projects use` step inline for users with several
