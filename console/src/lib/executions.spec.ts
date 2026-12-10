@@ -11,6 +11,7 @@ import {
 	noLog,
 	refLabel,
 	shape,
+	shapeCore,
 	since,
 	span,
 	stateLabel,
@@ -232,5 +233,13 @@ describe('executions', () => {
 		expect(memoryUse(used)).toBe('16.0 GiB allocated · 1.5 MiB peak');
 		expect(gpuUse(used)).toBe('2 × a100');
 		expect(gpuUse({ ...used, gpu_type: null })).toBe('2');
+	});
+
+	it('splits the partition off the shape so a long one can be truncated on its own', () => {
+		const r = { cpu: 8, gpu: 8, gpu_type: 'H100', partition: 'gpu-long-priority-queue' };
+		expect(shapeCore(r)).toBe('8 CPU · 8 × H100');
+		expect(shape(r)).toBe('8 CPU · 8 × H100 · gpu-long-priority-queue');
+		expect(shapeCore({ partition: 'gpu' })).toBe('');
+		expect(shape({})).toBe('—');
 	});
 });

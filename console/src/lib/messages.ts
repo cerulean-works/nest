@@ -118,6 +118,20 @@ export function clock(iso: string | null | undefined): string {
 		: d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
 }
 
+/** A moment in one short line, as "11 Dec, 06:04": the full `when` goes in a tooltip. */
+export function short(iso: string | null | undefined): string {
+	if (!iso) return '—';
+	const d = new Date(iso);
+	return Number.isNaN(d.getTime())
+		? '—'
+		: d.toLocaleString(undefined, {
+				day: 'numeric',
+				month: 'short',
+				hour: '2-digit',
+				minute: '2-digit'
+			});
+}
+
 /** A moment, as "2 Dec 2026, 14:05". */
 export function when(iso: string | null | undefined): string {
 	if (!iso) return '—';
