@@ -648,6 +648,89 @@ def test_status_reports_and_stages_the_platforms_copy(hpc, monkeypatch, capsys):
     assert "remove the directory" in out
 
 
+def test_status_uses_a_platform_defined_only_in_platforms_env(hpc, monkeypatch, capsys):
+    # #275: the SSH host comes from NEST_PLATFORMS_ENV, as on a Compose deployment.
+    settings = hpc.controller_settings()
+    for key in ("NEST_SLURM_HOST", "NEST_SLURM_ACCOUNT", "NEST_SLURM_WORKDIR"):
+        monkeypatch.delenv(key, raising=False)
+        settings.pop(key)
+    for key, value in settings.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv(
+        "NEST_PLATFORMS_ENV",
+        "NEST_PLATFORMS=cluster\n"
+        f"NEST_PLATFORM_CLUSTER_LOGIN_NODES={hpc.host}\n"
+        "NEST_PLATFORM_CLUSTER_ACCOUNT=test-account\n"
+        f"NEST_PLATFORM_CLUSTER_WORKDIR={hpc.base}\n",
+    )
+    assert worker_bundle.main(["status", "--stage"]) == 0
+    out = capsys.readouterr().out
+    assert "platform: cluster" in out
+    assert "state: staged" in out
+    assert hpc.calls("ssh")
+    assert all(hpc.host in call["argv"] for call in hpc.calls("ssh"))
+
+
+def _root_with_controller_user(monkeypatch, tmp_path, exists=True):
+    import pwd
+
+    switched = []
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+
+    def getpwnam(name):
+        if not exists:
+            raise KeyError(name)
+        return pwd.struct_passwd((name, "x", 10001, 10001, "", str(tmp_path), "/bin/false"))
+
+    monkeypatch.setattr(pwd, "getpwnam", getpwnam)
+    monkeypatch.setattr(os, "initgroups", lambda *a: switched.append(("initgroups", *a)))
+    monkeypatch.setattr(os, "setgid", lambda *a: switched.append(("setgid", *a)))
+    monkeypatch.setattr(os, "setuid", lambda *a: switched.append(("setuid", *a)))
+    for name in ("HOME", "USER", "LOGNAME"):
+        monkeypatch.setenv(name, "root")
+    return switched
+
+
+def test_status_run_as_root_switches_to_the_controller_user(hpc, monkeypatch, tmp_path, capsys):
+    # #275: `docker compose exec` runs as root, whose ~/.ssh lacks the Controller's
+    # Mode A alias; the entrypoint placed it in the Controller user's.
+    for key, value in hpc.controller_settings().items():
+        monkeypatch.setenv(key, value)
+    switched = _root_with_controller_user(monkeypatch, tmp_path)
+    seen = []
+    real = worker_bundle._run_as_controller_user
+    monkeypatch.setattr(
+        worker_bundle,
+        "_run_as_controller_user",
+        lambda: (seen.append(len(hpc.calls("ssh"))), real())[1],
+    )
+    assert worker_bundle.main(["status", "--stage"]) == 0
+    captured = capsys.readouterr()
+    assert "state: staged" in captured.out
+    assert "running as nest, the Controller's user" in captured.err
+    # Before any SSH, groups first and the user last, as gosu does.
+    assert seen == [0]
+    assert switched == [("initgroups", "nest", 10001), ("setgid", 10001), ("setuid", 10001)]
+    assert os.environ["HOME"] == str(tmp_path)
+    assert os.environ["USER"] == os.environ["LOGNAME"] == "nest"
+
+
+def test_status_stays_root_without_the_controller_user(hpc, monkeypatch, tmp_path, capsys):
+    for key, value in hpc.controller_settings().items():
+        monkeypatch.setenv(key, value)
+    switched = _root_with_controller_user(monkeypatch, tmp_path, exists=False)
+    assert worker_bundle.main(["status", "--stage"]) == 0
+    assert "running as" not in capsys.readouterr().err
+    assert switched == []
+    assert os.environ["HOME"] == "root"
+
+
+def test_status_does_not_switch_users_when_not_root(monkeypatch):
+    monkeypatch.setattr(os, "geteuid", lambda: 10001)
+    monkeypatch.setattr(os, "setuid", lambda *_: pytest.fail("setuid called"))
+    assert worker_bundle._run_as_controller_user() is None
+
+
 # The Controller
 
 

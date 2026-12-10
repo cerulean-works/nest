@@ -225,7 +225,12 @@ Check a Platform's copy from where the Controller runs, for example
 bundle ID, its directory and its state: `staged` (verified), `absent` (staged at
 the next startup or submission; `status --stage` stages it now), `mismatch`
 (refused, with what to do), or `legacy` (no bundle set). The Controller logs
-`Worker bundle ready` with the ID once staged.
+`Worker bundle ready` with the ID once staged. It reads the Controller's own
+settings, so it checks the default Platform the Controller stages, including one
+defined in `platforms.env`. `docker compose exec` runs commands as root; run as
+root in the Controller image, the command first switches to the Controller's
+`nest` user, so SSH uses the configuration, key and `known_hosts` the entrypoint
+placed in that user's `~/.ssh`.
 
 A bundle is built with `scripts/build-worker-bundle.sh OUTPUT_DIR`, which the
 Controller image runs at build time for `NEST_WORKER_MACHINE` (default `x86_64`;

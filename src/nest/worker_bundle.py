@@ -55,6 +55,9 @@ RELEASES = "releases"
 KEEP_PREVIOUS = 3
 """Staged bundles kept besides the current one, most recently used first, for rollback."""
 
+CONTROLLER_USER = "nest"
+"""The Controller image's user, which its entrypoint runs the Controller as."""
+
 _ID = re.compile(r"[0-9a-f]{64}")
 # Paths every shell, `sha256sum` and tar handle without quoting or escaping.
 _PATH = re.compile(r"[A-Za-z0-9_+-][A-Za-z0-9._+-]*(/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)*")
@@ -275,14 +278,44 @@ def seal(directory: str | os.PathLike[str], *, machine: str, python: str) -> Wor
     return WorkerBundle.load(root)
 
 
+def _run_as_controller_user() -> str | None:
+    """
+    Switches a root process to [`worker_bundle.CONTROLLER_USER`], as the image's
+    entrypoint does before it starts the Controller.
+
+    `docker compose exec` runs commands as root and skips the entrypoint, so OpenSSH
+    would read root's `~/.ssh` instead of the Controller user's copy, where the
+    entrypoint placed the Mode A configuration (with the `NEST_SLURM_HOST` alias),
+    key and `known_hosts`. Does nothing unless the process is root and the user exists.
+
+    Returns:
+        `str` or `None`: The user switched to, or `None` when nothing changed.
+    """
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return None
+    import pwd
+
+    try:
+        account = pwd.getpwnam(CONTROLLER_USER)
+    except KeyError:
+        return None
+    os.initgroups(account.pw_name, account.pw_gid)
+    os.setgid(account.pw_gid)
+    os.setuid(account.pw_uid)
+    os.environ["HOME"] = account.pw_dir
+    os.environ["USER"] = os.environ["LOGNAME"] = account.pw_name
+    return account.pw_name
+
+
 def status(*, stage: bool = False) -> int:
     """
     Reports the default Platform's copy of the Controller's worker bundle.
 
     Reads the Controller's settings from the environment, so run it where the
     Controller runs, for example `docker compose exec controller python -m
-    nest.worker_bundle status`. With `stage`, stages the bundle first, as the
-    Controller does at startup.
+    nest.worker_bundle status`. Run as root there, it first switches to the
+    Controller's user so SSH uses the same files (see `_run_as_controller_user`).
+    With `stage`, stages the bundle first, as the Controller does at startup.
 
     Returns:
         `int`: `0` when the bundle is staged and verifies (or no bundle is set), `1`
@@ -292,6 +325,9 @@ def status(*, stage: bool = False) -> int:
     from .controller import build_backend
     from .errors import InfrastructureError
 
+    user = _run_as_controller_user()
+    if user is not None:
+        print(f"running as {user}, the Controller's user", file=sys.stderr)
     try:
         config = load_controller_config()
         backend = build_backend(config)
