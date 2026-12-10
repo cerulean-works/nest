@@ -406,6 +406,20 @@ class DetailTests(_ConsoleExecutionsBase):
         self.assertEqual(len(sacct("--format=JobID,")), per_job)
         self.assertEqual(len(sacct("TZ=UTC sacct")), 1)
 
+    def test_a_requeued_runs_accounting_is_its_final_run(self):
+        execution_id = self.submit_as(self.member)
+        job_id = self.get(execution_id).slurm_job_id
+        # Slurm requeued it after an hour (node failure): the final run has a new
+        # Submit, outside the attempt's sbatch window, and is still attached.
+        self.hpc.requeue(job_id, after_seconds=3600)
+        self.collect()
+        [attempt] = self.ok("GET", self.path(execution_id), self.member)["attempts"]
+        accounting = attempt["accounting"]
+        self.assertEqual(
+            (accounting["status"], accounting["node_list"]), ("recorded", "fake-node1")
+        )
+        self.assertEqual(accounting["queue_wait_seconds"], 5)
+
     def test_a_cancelling_uid_never_reaches_members(self):
         execution_id = self.submit_as(self.member)
         job_id = self.get(execution_id).slurm_job_id

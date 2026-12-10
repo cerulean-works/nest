@@ -12,7 +12,8 @@ then run unmodified:
   `--jobs=<id>,<id>,...`; without `-X` it adds each job's `.batch` step line,
   which carries `MaxRSS`. `ExitCode` is the batch script's exit status (or killing
   signal), unless `FakeHpc.set_exit_code` set it. `FakeHpc.hide_accounting`
-  leaves a job out, as while slurmdbd lags.
+  leaves a job out, as while slurmdbd lags; `FakeHpc.requeue` adds an earlier
+  `REQUEUED` run and gives the final run a new `Submit`.
 - `sbatch` emulates the node's GPU allocation: `--gpus-per-node`, or the script's
   `#SBATCH --gpus-per-node` default, sets `SLURM_GPUS_ON_NODE`, `SLURM_JOB_GPUS`,
   and `CUDA_VISIBLE_DEVICES` as Slurm does. `FakeHpc.gpu_environment` overrides them.
@@ -365,6 +366,25 @@ for job_id in job_flag(sys.argv[1:]).split(","):
         "TotalCPU": "00:00.500",
         "MaxRSS": "",
     }
+    requeued = STATE / f"job-{job_id}.requeued"
+    if requeued.exists():
+        # An earlier run Slurm requeued (FakeHpc.requeue): its own record, ended
+        # when the final run's Submit was set.
+        ran_for = datetime.timedelta(seconds=int(requeued.read_text()))
+        earlier = {
+            **fields,
+            "State": "REQUEUED",
+            "ExitCode": "0:0",
+            "Start": (submitted + started).strftime("%Y-%m-%dT%H:%M:%S"),
+            "End": (submitted + ran_for).strftime("%Y-%m-%dT%H:%M:%S"),
+            "NodeList": "fake-node2",
+        }
+        print("|".join(earlier[field] for field in fmt.split(",")))
+        resubmitted = submitted + ran_for
+        fields["Submit"] = resubmitted.strftime("%Y-%m-%dT%H:%M:%S")
+        fields["Start"] = (resubmitted + started).strftime("%Y-%m-%dT%H:%M:%S")
+        if final:
+            fields["End"] = (resubmitted + started + ran).strftime("%Y-%m-%dT%H:%M:%S")
     print("|".join(fields[field] for field in fmt.split(",")))
     if not allocations_only:
         step = {**fields, "JobID": f"{job_id}.batch", "JobIDRaw": f"{job_id}.batch",
@@ -989,6 +1009,12 @@ class FakeHpc:
     def set_job_state(self, job_id: int, state: str) -> None:
         """Records a job's state, as if Slurm had moved it (for example to `COMPLETED`)."""
         (self.state / f"job-{job_id}.state").write_text(state)
+
+    def requeue(self, job_id: int, after_seconds: int = 3600) -> None:
+        """Makes `sacct` report the job as requeued once: an earlier `REQUEUED` run
+        that ended `after_seconds` after submission, and the final run with a new
+        `Submit` at that moment, as slurmdbd records it."""
+        (self.state / f"job-{job_id}.requeued").write_text(str(after_seconds))
 
     def hide_accounting(self, job_id: int, hidden: bool = True) -> None:
         """Makes `sacct` omit a job, as while slurmdbd has not recorded it yet."""

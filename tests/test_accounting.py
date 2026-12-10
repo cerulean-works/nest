@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from test_executions import USER_OWNED, _Base
 from test_transport import FakeTransport, _config
 
-from nest.accounting import SUBMIT_SKEW, AccountingCollector, matching_record
+from nest.accounting import REQUEUE_GAP, SUBMIT_SKEW, AccountingCollector, matching_record
 from nest.backends.slurm import (
     SlurmBackend,
     SlurmJobAccounting,
@@ -132,6 +132,43 @@ class BatchQueryTests(unittest.TestCase):
         self.assertEqual((new.node_list, new.max_rss_bytes), ("n2", 1024))
         self.assertNotIn("n1", new.raw)
 
+    def test_a_requeued_job_from_sacct_is_followed_to_its_final_run(self):
+        def step(name, state, exit_code, rss):
+            return "|".join([name, state, exit_code, *[""] * 9, rss])
+
+        output = "\n".join(
+            [
+                (
+                    "8|REQUEUED|0:0|2026-01-01T00:00:00|2026-01-01T00:00:05|2026-01-01T01:00:00|3595|"
+                    "acct|alice|n1|cpu=1,node=1|00:10.000|"
+                ),
+                step("8.batch", "CANCELLED", "0:15", "2048K"),
+                (
+                    "8|COMPLETED|0:0|2026-01-01T01:00:01|2026-01-01T01:00:10|2026-01-01T01:30:10|1800|"
+                    "acct|alice|n2|cpu=1,node=1|00:20.000|"
+                ),
+                step("8.batch", "COMPLETED", "0:0", "1024K"),
+            ]
+        )
+        backend = self.backend(lambda command: CommandResult(0, output.encode()))
+        records = backend.accounting_batch([8])[8]
+        job = QueuedJob(
+            1,
+            8,
+            datetime(2026, 1, 1, 0, 0, 1, tzinfo=UTC),
+            0,
+            submitted_after=datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC),
+            submitted_before=datetime(2026, 1, 1, 0, 0, 1, tzinfo=UTC),
+            slurm_account="acct",
+            unix_user="alice",
+        )
+        final, reason = matching_record(job, records)
+        assert final is not None, reason
+        self.assertEqual(
+            (final.state, final.node_list, final.max_rss_bytes), ("COMPLETED", "n2", 1024**2)
+        )
+        self.assertTrue(final.final)
+
     def test_bounds(self):
         backend = self.backend(lambda command: CommandResult(0))
         for bad in ([], [0], list(range(1, SlurmBackend.ACCOUNTING_BATCH_LIMIT + 2))):
@@ -159,11 +196,14 @@ class MatchingTests(unittest.TestCase):
             unix_user=user,
         )
 
-    def record(self, submitted, *, state="COMPLETED", account="proj", user="nestop", node="n"):
+    def record(
+        self, submitted, *, state="COMPLETED", ended=None, account="proj", user="nestop", node="n"
+    ):
         return SlurmJobAccounting(
             job_id=7,
             state=state,
             submit_time=submitted,
+            end_time=ended,
             account=account,
             user=user,
             node_list=node,
@@ -207,10 +247,38 @@ class MatchingTests(unittest.TestCase):
         native = self.record(submitted, account="whatever")
         self.assertIs(matching_record(self.job(account=None), [native])[0], native)
 
-    def test_a_requeued_jobs_earlier_runs_are_not_candidates(self):
-        submitted = self.AFTER + timedelta(seconds=1)
-        earlier, final = self.record(submitted, state="REQUEUED"), self.record(submitted)
-        self.assertIs(matching_record(self.job(), [earlier, final])[0], final)
+    def test_a_requeued_job_is_followed_to_its_final_run(self):
+        # As slurmdbd stores it: each run its own record, the next run's Submit set
+        # when the previous run ends (never the same Submit twice).
+        first_end = FINISHED + timedelta(hours=2)
+        second_end = first_end + timedelta(hours=1)
+        first = self.record(self.AFTER + timedelta(seconds=1), state="REQUEUED", ended=first_end)
+        second = self.record(first_end + timedelta(seconds=1), state="REQUEUED", ended=second_end)
+        final = self.record(second_end, node="final")
+        self.assertEqual(matching_record(self.job(), [final, first, second]), (final, None))
+        # The next run not recorded yet: nothing attached, retried.
+        record, reason = matching_record(self.job(), [first])
+        self.assertIsNone(record)
+        self.assertIn("next run is not in accounting yet", reason or "")
+
+    def test_a_reused_id_after_a_requeue_without_chain_evidence_is_not_attached(self):
+        first_end = FINISHED + timedelta(hours=2)
+        first = self.record(self.AFTER + timedelta(seconds=1), state="REQUEUED", ended=first_end)
+        # Submitted long after the requeued run ended: not its next run.
+        reused = self.record(first_end + REQUEUE_GAP + timedelta(seconds=1))
+        self.assertIsNone(matching_record(self.job(), [first, reused])[0])
+        # Another account's job at the requeue moment is not its next run either.
+        foreign = self.record(first_end + timedelta(seconds=1), account="someone-else")
+        self.assertIsNone(matching_record(self.job(), [first, foreign])[0])
+
+    def test_two_possible_next_runs_are_ambiguous(self):
+        first_end = FINISHED + timedelta(hours=2)
+        first = self.record(self.AFTER + timedelta(seconds=1), state="REQUEUED", ended=first_end)
+        a = self.record(first_end + timedelta(seconds=1), node="a")
+        b = self.record(first_end + timedelta(seconds=2), node="b")
+        record, reason = matching_record(self.job(), [first, a, b])
+        self.assertIsNone(record)
+        self.assertIn("2 records could be its next run", reason or "")
 
     def test_unknown_submit_never_matches(self):
         self.assertIsNone(matching_record(self.job(), [self.record(None)])[0])

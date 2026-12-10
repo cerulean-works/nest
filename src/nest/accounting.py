@@ -41,6 +41,12 @@ SUBMIT_SKEW = timedelta(minutes=5)
 """Clock difference allowed between the database and the Slurm controller when
 matching a record's `Submit` to an attempt's `sbatch`."""
 
+REQUEUE_GAP = timedelta(minutes=5)
+"""Longest gap between a `REQUEUED` run's `End` and its next run's `Submit`
+(Slurm sets them at the same moment; this allows for epilog and rounding)."""
+
+_MAX_REQUEUES = 100
+
 
 def matching_record(
     job: QueuedJob, candidates: list[SlurmJobAccounting]
@@ -50,21 +56,24 @@ def matching_record(
     or none when that cannot be told.
 
     A job ID is unique only while the job exists: Slurm may hand it out again
-    after its counter wraps or its state is lost. A record is a candidate only
-    when all of these hold:
+    after its counter wraps or its state is lost. Only records naming the
+    Slurm account and HPC user the attempt pinned (when Slurm reports them) are
+    considered, and nothing is ever chosen by time alone:
 
-    - its `Submit` falls within the attempt's own `sbatch`: after it started (or
-      the attempt was recorded) and before Nest received the job ID, give or
-      take [`accounting.SUBMIT_SKEW`]. Slurm sets `Submit` while `sbatch` runs,
-      so this window is that call's duration, typically seconds;
-    - it names the Slurm account and the HPC user the attempt pinned, when Slurm
-      reports them;
-    - it is not a `REQUEUED` record (an earlier run of a requeued job).
+    - the anchor is the one record whose `Submit` falls within the attempt's own
+      `sbatch` call: after it started (or the attempt was recorded) and before
+      Nest received the job ID, give or take [`accounting.SUBMIT_SKEW`]. Slurm
+      sets `Submit` during that call;
+    - while the record reached is `REQUEUED`, the next is the one record whose
+      `Submit` is at or after its `End`, within [`accounting.REQUEUE_GAP`]:
+      Slurm gives each requeued run a new `Submit` at the moment it ends the
+      previous one;
+    - the last record of that chain is the job's.
 
-    A record is attached only when exactly one candidate remains. Several
-    candidates are ambiguous and none is attached; nothing is chosen by time.
-    What remains assumed is that Slurm does not issue the same job ID twice, to
-    the same account and user, during one `sbatch` call.
+    No anchor, or a broken chain, leaves the attempt without a record; two
+    possible anchors or successors are ambiguous and none is attached. What
+    remains assumed is that Slurm does not issue the same job ID, to the same
+    account and user, during one `sbatch` call or at the moment it requeues it.
 
     Returns:
         `tuple`: The record, or `None` with why none is attached.
@@ -73,21 +82,40 @@ def matching_record(
         return None, "no accounting record yet"
     if job.submitted_after is None or job.submitted_before is None:
         return None, "attempt has no submission window to match"
-    low, high = job.submitted_after - SUBMIT_SKEW, job.submitted_before + SUBMIT_SKEW
-    matching = [
+    eligible = [
         c
         for c in candidates
         if c.submit_time is not None
-        and low <= c.submit_time <= high
         and (c.account is None or job.slurm_account is None or c.account == job.slurm_account)
         and (c.user is None or job.unix_user is None or c.user == job.unix_user)
-        and (c.state.split() or [""])[0] != "REQUEUED"
     ]
-    if not matching:
+    low, high = job.submitted_after - SUBMIT_SKEW, job.submitted_before + SUBMIT_SKEW
+    anchors = [c for c in eligible if low <= c.submit_time <= high]  # ty: ignore[unsupported-operator]
+    if not anchors:
         return None, "no accounting record from this attempt's submission (job ID reused?)"
-    if len(matching) > 1:
-        return None, f"{len(matching)} accounting records match this attempt; none is attached"
-    return matching[0], None
+    if len(anchors) > 1:
+        return None, f"{len(anchors)} accounting records match this attempt; none is attached"
+    current = anchors[0]
+    for _ in range(_MAX_REQUEUES):
+        if (current.state.split() or [""])[0] != "REQUEUED":
+            return current, None
+        if current.end_time is None:
+            return None, "requeued run has no end time yet"
+        start, end = current.end_time - timedelta(seconds=1), current.end_time + REQUEUE_GAP
+        successors = [
+            c
+            for c in eligible
+            if c is not current and start <= c.submit_time <= end  # ty: ignore[unsupported-operator]
+        ]
+        if not successors:
+            return None, "requeued; its next run is not in accounting yet"
+        if len(successors) > 1:
+            return (
+                None,
+                f"requeued; {len(successors)} records could be its next run, none is attached",
+            )
+        current = successors[0]
+    return None, "requeued too many times to follow"
 
 
 class AccountingCollector:

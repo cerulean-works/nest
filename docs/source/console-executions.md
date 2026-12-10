@@ -159,22 +159,25 @@ per read, as before; those reads take tokens from the caller's
 
 The collector runs `sacct` with `-D`, so every record Slurm keeps under a job ID
 is returned. A job ID is unique only while the job exists: Slurm may reuse it
-after its counter wraps or its state is lost. A record is a candidate for an
-attempt only when all of these hold:
+after its counter wraps or its state is lost. Only records that name the Slurm
+account and HPC user the attempt pinned are considered, and none is chosen by
+time alone:
 
-- its `Submit` falls within the attempt's own `sbatch` call, from when the call
-  started to when the Controller received the job ID, with 5 minutes allowed for
-  clock differences. Slurm sets `Submit` during that call, so the window is
-  typically seconds wide;
-- it names the Slurm account and the HPC user the attempt pinned;
-- it is not a `REQUEUED` record (an earlier run of a requeued job).
+- The anchor is the one record whose `Submit` falls within the attempt's own
+  `sbatch` call, from when the call started to when the Controller received the
+  job ID, with 5 minutes allowed for clock differences. Slurm sets `Submit`
+  during that call.
+- While the record reached is `REQUEUED`, the next is the one record whose
+  `Submit` is at or after its `End`, within 5 minutes. Slurm gives each requeued
+  run (after a node failure, a preemption or `requeue`) a new `Submit` at the
+  moment it ends the previous one.
+- The last record of that chain is the run's.
 
-The record is attached only when exactly one candidate remains. Several
-candidates are ambiguous: none is attached, nothing is chosen by time, and the
-run's accounting ends `unavailable` at the deadline. The one assumption left is
-that Slurm doesn't issue the same job ID twice, to the same account and user,
-within a single `sbatch` call. A requeued job whose final run has a new `Submit`
-outside the window also ends `unavailable`; nothing is guessed.
+No anchor or a broken chain leaves the run without a record until the deadline,
+when it is stored as `unavailable`. Two possible anchors or next runs are
+ambiguous, and none is attached. The one assumption left is that Slurm doesn't
+issue the same job ID, to the same account and user, during one `sbatch` call
+or at the moment it requeues the job.
 
 A job that `sacct` doesn't report yet, or reports without a final state, stays
 queued and is asked again after the interval, doubling per try up to an hour.
