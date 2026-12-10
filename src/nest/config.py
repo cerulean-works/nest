@@ -1783,6 +1783,15 @@ class AdmissionLimits:
         }
 
 
+DEFAULT_ACCOUNTING_INTERVAL = 60.0
+"""Seconds between a Platform's Slurm accounting (`sacct`) batch queries (#263)."""
+DEFAULT_ACCOUNTING_BATCH = 100
+"""Most jobs one Slurm accounting batch query names."""
+MAX_ACCOUNTING_BATCH = 500
+DEFAULT_ACCOUNTING_DEADLINE = 86400.0
+"""Seconds after a job ends that its accounting is retried before it is `unavailable`."""
+
+
 @dataclass(frozen=True)
 class ControllerConfig:
     """
@@ -1895,6 +1904,9 @@ class ControllerConfig:
     execution_authorities: tuple[str, ...] = ("controller_owned",)
     public_pilot: bool = False
     worker_bundle: str | None = None
+    accounting_interval: float = DEFAULT_ACCOUNTING_INTERVAL
+    accounting_batch: int = DEFAULT_ACCOUNTING_BATCH
+    accounting_deadline: float = DEFAULT_ACCOUNTING_DEADLINE
     warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -1965,6 +1977,9 @@ class ControllerConfig:
             "allow_plaintext": self.allow_plaintext,
             "allowed_projects": sorted(self.allowed_projects),
             "provider_approvals": self.provider_approvals,
+            "accounting_interval": self.accounting_interval,
+            "accounting_batch": self.accounting_batch,
+            "accounting_deadline": self.accounting_deadline,
             "execution_registry": self.execution_registry,
             "legacy_workers": self.legacy_workers,
             "execution_authorities": list(self.execution_authorities),
@@ -3441,6 +3456,13 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         ),
         "cancel_blocked_jobs": reader.boolean("NEST_CANCEL_BLOCKED_JOBS"),
     }
+    accounting_interval = reader.seconds("NEST_ACCOUNTING_INTERVAL", DEFAULT_ACCOUNTING_INTERVAL)
+    accounting_batch = reader.integer("NEST_ACCOUNTING_BATCH", DEFAULT_ACCOUNTING_BATCH, 1)
+    if accounting_batch > MAX_ACCOUNTING_BATCH:
+        reader.fail(
+            f"NEST_ACCOUNTING_BATCH must be at most {MAX_ACCOUNTING_BATCH}, got {accounting_batch}"
+        )
+    accounting_deadline = reader.seconds("NEST_ACCOUNTING_DEADLINE", DEFAULT_ACCOUNTING_DEADLINE)
 
     platforms, default_platform, platform_warnings = _platforms(reader, executor)
 
@@ -3543,6 +3565,9 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         execution_authorities=execution_authorities,
         public_pilot=public_pilot,
         worker_bundle=worker_bundle,
+        accounting_interval=accounting_interval,
+        accounting_batch=accounting_batch,
+        accounting_deadline=accounting_deadline,
         **timeouts,
     )
 

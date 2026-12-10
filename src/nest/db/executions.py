@@ -58,6 +58,7 @@ from .._logging import get_logger
 from ..backends.slurm import new_execution_id
 from ..config import AdmissionLimits
 from ._transaction import as_uuid, transaction
+from .accounting import enqueue, queue_exists
 from .connection import Database
 from .hpc_access import AuthorityPin, effective_policy
 from .identity import lock_session_family
@@ -2044,10 +2045,17 @@ class ExecutionRegistry:
                 )
             row = cursor.execute(
                 f"UPDATE execution_attempts a SET status = %s, updated_at = now(), "
-                f"{assignments} WHERE a.id = %s RETURNING a.id",
+                f"{assignments} WHERE a.id = %s RETURNING a.id, a.platform_id, a.slurm_job_id",
                 (status, *params, attempt_id),
             ).fetchone()
             assert row is not None
+            if (
+                status in FINAL_ATTEMPT_STATUSES
+                and row["slurm_job_id"] is not None
+                and queue_exists(self.database, cursor)
+            ):
+                # Queued with the move, so no final attempt is ever left out (#263).
+                enqueue(cursor, row["id"], row["platform_id"], row["slurm_job_id"])
             node_list = sorted(set(nodes))
             if node_list:
                 cursor.executemany(

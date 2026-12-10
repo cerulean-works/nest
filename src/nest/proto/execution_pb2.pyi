@@ -159,7 +159,7 @@ class ExecutionRef(_message.Message):
     def __init__(self, execution_id: _Optional[str] = ..., idempotency_key: _Optional[str] = ...) -> None: ...
 
 class ExecutionStatus(_message.Message):
-    __slots__ = ("execution_id", "state", "acknowledgement", "attempt", "slurm_job_id", "slurm_state", "platform", "error_kind", "error_message", "cancel_requested", "evidence", "terminal", "created_at", "updated_at", "exit_code_known", "exit_code", "exit_signal", "outcome", "python_version", "function", "runtime_digest")
+    __slots__ = ("execution_id", "state", "acknowledgement", "attempt", "slurm_job_id", "slurm_state", "platform", "error_kind", "error_message", "cancel_requested", "evidence", "terminal", "created_at", "updated_at", "exit_code_known", "exit_code", "exit_signal", "outcome", "python_version", "function", "runtime_digest", "accounting")
     EXECUTION_ID_FIELD_NUMBER: _ClassVar[int]
     STATE_FIELD_NUMBER: _ClassVar[int]
     ACKNOWLEDGEMENT_FIELD_NUMBER: _ClassVar[int]
@@ -181,6 +181,7 @@ class ExecutionStatus(_message.Message):
     PYTHON_VERSION_FIELD_NUMBER: _ClassVar[int]
     FUNCTION_FIELD_NUMBER: _ClassVar[int]
     RUNTIME_DIGEST_FIELD_NUMBER: _ClassVar[int]
+    ACCOUNTING_FIELD_NUMBER: _ClassVar[int]
     execution_id: str
     state: str
     acknowledgement: str
@@ -202,7 +203,44 @@ class ExecutionStatus(_message.Message):
     python_version: str
     function: FunctionName
     runtime_digest: str
-    def __init__(self, execution_id: _Optional[str] = ..., state: _Optional[str] = ..., acknowledgement: _Optional[str] = ..., attempt: _Optional[int] = ..., slurm_job_id: _Optional[int] = ..., slurm_state: _Optional[str] = ..., platform: _Optional[str] = ..., error_kind: _Optional[str] = ..., error_message: _Optional[str] = ..., cancel_requested: _Optional[bool] = ..., evidence: _Optional[str] = ..., terminal: _Optional[bool] = ..., created_at: _Optional[str] = ..., updated_at: _Optional[str] = ..., exit_code_known: _Optional[bool] = ..., exit_code: _Optional[int] = ..., exit_signal: _Optional[int] = ..., outcome: _Optional[str] = ..., python_version: _Optional[str] = ..., function: _Optional[_Union[FunctionName, _Mapping]] = ..., runtime_digest: _Optional[str] = ...) -> None: ...
+    accounting: AttemptAccounting
+    def __init__(self, execution_id: _Optional[str] = ..., state: _Optional[str] = ..., acknowledgement: _Optional[str] = ..., attempt: _Optional[int] = ..., slurm_job_id: _Optional[int] = ..., slurm_state: _Optional[str] = ..., platform: _Optional[str] = ..., error_kind: _Optional[str] = ..., error_message: _Optional[str] = ..., cancel_requested: _Optional[bool] = ..., evidence: _Optional[str] = ..., terminal: _Optional[bool] = ..., created_at: _Optional[str] = ..., updated_at: _Optional[str] = ..., exit_code_known: _Optional[bool] = ..., exit_code: _Optional[int] = ..., exit_signal: _Optional[int] = ..., outcome: _Optional[str] = ..., python_version: _Optional[str] = ..., function: _Optional[_Union[FunctionName, _Mapping]] = ..., runtime_digest: _Optional[str] = ..., accounting: _Optional[_Union[AttemptAccounting, _Mapping]] = ...) -> None: ...
+
+class AttemptAccounting(_message.Message):
+    __slots__ = ("status", "slurm_state", "exit_code", "submit_time", "start_time", "end_time", "queue_wait_seconds", "elapsed_seconds", "alloc_tres", "alloc_cpus", "alloc_memory_mb", "alloc_gpus", "gpu_type", "node_list", "total_cpu_seconds", "max_rss_bytes")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    SLURM_STATE_FIELD_NUMBER: _ClassVar[int]
+    EXIT_CODE_FIELD_NUMBER: _ClassVar[int]
+    SUBMIT_TIME_FIELD_NUMBER: _ClassVar[int]
+    START_TIME_FIELD_NUMBER: _ClassVar[int]
+    END_TIME_FIELD_NUMBER: _ClassVar[int]
+    QUEUE_WAIT_SECONDS_FIELD_NUMBER: _ClassVar[int]
+    ELAPSED_SECONDS_FIELD_NUMBER: _ClassVar[int]
+    ALLOC_TRES_FIELD_NUMBER: _ClassVar[int]
+    ALLOC_CPUS_FIELD_NUMBER: _ClassVar[int]
+    ALLOC_MEMORY_MB_FIELD_NUMBER: _ClassVar[int]
+    ALLOC_GPUS_FIELD_NUMBER: _ClassVar[int]
+    GPU_TYPE_FIELD_NUMBER: _ClassVar[int]
+    NODE_LIST_FIELD_NUMBER: _ClassVar[int]
+    TOTAL_CPU_SECONDS_FIELD_NUMBER: _ClassVar[int]
+    MAX_RSS_BYTES_FIELD_NUMBER: _ClassVar[int]
+    status: str
+    slurm_state: str
+    exit_code: str
+    submit_time: str
+    start_time: str
+    end_time: str
+    queue_wait_seconds: int
+    elapsed_seconds: int
+    alloc_tres: str
+    alloc_cpus: int
+    alloc_memory_mb: int
+    alloc_gpus: int
+    gpu_type: str
+    node_list: str
+    total_cpu_seconds: float
+    max_rss_bytes: int
+    def __init__(self, status: _Optional[str] = ..., slurm_state: _Optional[str] = ..., exit_code: _Optional[str] = ..., submit_time: _Optional[str] = ..., start_time: _Optional[str] = ..., end_time: _Optional[str] = ..., queue_wait_seconds: _Optional[int] = ..., elapsed_seconds: _Optional[int] = ..., alloc_tres: _Optional[str] = ..., alloc_cpus: _Optional[int] = ..., alloc_memory_mb: _Optional[int] = ..., alloc_gpus: _Optional[int] = ..., gpu_type: _Optional[str] = ..., node_list: _Optional[str] = ..., total_cpu_seconds: _Optional[float] = ..., max_rss_bytes: _Optional[int] = ...) -> None: ...
 
 class ExecutionLogRequest(_message.Message):
     __slots__ = ("execution_id", "offset", "limit")
