@@ -59,6 +59,41 @@ them with `GetCapabilities`. A call with default values makes no extra request.
 
 [[autodoc]] client.required_features
 
+## Partition selection
+
+When `@nest.remote` names no partition, each call chooses one as described in
+[Select a Slurm partition](../partitions#where-the-partition-comes-from):
+`NEST_PARTITION`, else the choice `nest partitions use` saved for the Controller's
+Platform, else the Platform's default (nothing sent).
+
+[[autodoc]] partition_selection.resolve_partition
+
+[[autodoc]] partition_selection.PartitionChoice
+
+[[autodoc]] partition_selection.PartitionStore
+
+[[autodoc]] partition_selection.PartitionKey
+
+[[autodoc]] partition_selection.partition_key
+
+[[autodoc]] client.choose_partition
+
+## GPU type selection
+
+When `@nest.remote` names no `gpu_type`, each call chooses one as described in
+[Explicit GPU types](../gpu-types#where-the-gpu-type-comes-from): `NEST_GPU_TYPE`,
+else the choice `nest gpu-types use` saved for the Controller's Platform, else
+none (untyped GPUs, nothing sent). A type is sent only to a Controller that lists
+`gpu_type/v1`.
+
+[[autodoc]] gpu_type_selection.resolve_gpu_type_choice
+
+[[autodoc]] gpu_type_selection.GpuTypeChoice
+
+[[autodoc]] gpu_type_selection.GpuTypeStore
+
+[[autodoc]] client.choose_gpu_type
+
 ## Project selection
 
 When `NEST_PROJECT_ID` is unset, each call chooses its Project as described in

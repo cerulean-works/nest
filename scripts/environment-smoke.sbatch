@@ -122,6 +122,13 @@ else
     # ssh_config, offers no keys, agent or Kerberos ticket, and keeps strict
     # host-key checking. TLS verification stays on. uv keeps its cache and Python
     # installations in the deployment's own directories (see container_exec).
+    #
+    # The venv uses the image's own Python, never one uv downloads or a managed
+    # Python an earlier build installed: Nest unpickles each call with the Python
+    # minor version of the client that pickled it, and the image carries that
+    # version. A requires-python that excludes the image's Python fails here, not
+    # at the first call (the client refuses one that excludes its own Python
+    # before sending anything).
     BUILD_HOME="$RUNTIME_DIR/.build-home"
     rm -rf "$BUILD_HOME"
     mkdir -m 700 "$BUILD_HOME"
@@ -138,6 +145,8 @@ else
             export UV_LINK_MODE=copy
             export UV_CACHE_DIR="${UV_CACHE_DIR:-$HOME/.cache/uv}"
             export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-$HOME/.local/share/uv/python}"
+            export UV_PYTHON_PREFERENCE=only-system
+            export UV_PYTHON_DOWNLOADS=never
 
             export HOME="/workspace/environments/$1/runtimes/$2/.build-home"
             export GIT_CONFIG_NOSYSTEM=1
@@ -154,6 +163,8 @@ else
     if (( status != 0 )); then
         rm -rf "$RUNTIME_DIR/.venv"
         echo "error: uv sync failed with exit status $status." >&2
+        echo "hint: if uv reports no interpreter satisfying requires-python: the" >&2
+        echo "hint: environment is built only with the runtime image's Python." >&2
 
         if uses_git; then
             echo "hint: uv.lock pins Git dependencies. Compute nodes must reach each Git host" >&2

@@ -30,6 +30,21 @@ export interface ProjectInvitation {
 	delivery?: { status: string } | null;
 }
 
+/** What happened to one address of a batch invitation. */
+export interface InviteOutcome {
+	/** Normalized, or as typed when it isn't a valid address. */
+	email: string;
+	status: 'created' | 'already_invited' | 'already_member' | 'invalid' | 'rate_limited';
+	/** For `created`: the link, shown once. */
+	link?: string;
+	emailed?: boolean;
+	invitation?: ProjectInvitation;
+	/** For `already_invited`. */
+	invitation_id?: number;
+	/** For `rate_limited`, in seconds. */
+	retry_after?: number;
+}
+
 export interface InviteLink {
 	id: number;
 	role: string;

@@ -108,6 +108,54 @@ while the Tailnet path keeps working. `gateway-runtime` reports it as
   Have its owner remove that name, then recreate the gateway. Until then,
   set `NEST_GRPC_EDGE_PROXY` to Traefik's address as a /32 and recreate the gateway.
 
+### A gRPC service sees no scripts after a redeploy
+
+Before #246, `grpc-gateway`, `grpc-certificate-publisher` and `grpc-certificates`
+bind-mounted `deploy/public-grpc` from the deployment's checkout. A redeploy
+re-clones the checkout, which replaces that directory. A container the redeploy
+did not recreate keeps the old, deleted directory and sees an empty
+`/opt/nest-grpc`: the gateway's health check fails with `cannot open
+/opt/nest-grpc/gateway-entrypoint.sh` while Envoy keeps serving, and
+`publish-certificate.sh --status` or a certificate renewal cannot run.
+
+The services now run images with these files baked in, built from
+`deploy/public-grpc/Dockerfile`, and nothing in `compose.dokploy.yaml` bind-mounts
+the checkout (`tests/check_shared_compose.py` fails if a service does;
+`tests/smoke_redeploy_reclone.sh` replaces a checkout under running services and
+checks them). A new
+revision of the scripts is a new image, so Compose recreates the service on the
+next deploy; a container that is not recreated keeps a complete, consistent copy.
+Like the Controller, which is also built with `pull_policy: build`, the services
+can be recreated by any deploy (`up -d --build`), even of an unchanged revision.
+The gateway restart that causes falls within the Controller's own restart.
+
+The first deploy of this change recreates the three services. A container left
+running from before it still has the bind mount. Check each running service:
+
+```bash
+# On the Dokploy host; <appName> is the application's Compose project.
+for s in grpc-gateway grpc-certificate-publisher grpc-certificates; do
+  c=$(docker ps --quiet --filter "label=com.docker.compose.project=<appName>" \
+      --filter "label=com.docker.compose.service=$s")
+  [ -n "$c" ] || continue
+  printf '%s: ' "$s"
+  docker exec "$c" ls -A /opt/nest-grpc | tr '\n' ' '
+  docker inspect --format '{{range .Mounts}}{{if eq .Type "bind"}} BIND {{.Source}}{{end}}{{end}}' "$c"
+done
+```
+
+Each should list `envoy.yaml.template gateway-entrypoint.sh publish-certificate.sh
+renew-certificate.sh` and no `BIND`. If one lists nothing or shows a `BIND`,
+recreate it from the deployment's checkout (Dokploy's **Deploy** does the same):
+
+```bash
+docker compose -p <appName> -f compose.dokploy.yaml up -d --build --force-recreate \
+  grpc-gateway grpc-certificate-publisher grpc-certificates
+```
+
+Leave out `grpc-certificates` without the `public-grpc-acme` profile. Recreating
+the gateway briefly interrupts public gRPC; the certificate volumes are kept.
+
 ## During or after a deploy: the migration
 
 The Controller starts only after `migrate` (`nest-db upgrade`) exits 0. Nothing on

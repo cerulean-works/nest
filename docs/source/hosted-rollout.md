@@ -95,8 +95,11 @@ python3 scripts/nest-deploy-doctor.py migrate-status --project "$APP"
 
 Write these down once per deployment (Main or Release), sanitized, together with
 the applied migration head (`nest-db status` in the Controller image) and the HPC
-runtime: the Platform checkout's commit and the SIF or image digest (see
-[Build and roll out the HPC runtime image](runtime-image)). This record, not the
+runtime: the staged worker bundle ID (`python -m nest.worker_bundle status` in the
+Controller image, which comes with the Controller revision; see
+[Worker bundle](deploy#worker-bundle)) and the SIF or image digest (see
+[Build and roll out the HPC runtime image](runtime-image)). There is no separate
+HPC checkout to update or record. This record, not the
 Console bundle, a branch head or a docs page, is what establishes what is
 deployed, for example before you pin a new SDK commit. The rollback point is the
 previous Dokploy deployment of the same application. Its volumes (`postgres-data`,
