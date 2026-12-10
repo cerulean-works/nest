@@ -49,6 +49,7 @@ Profiles and job records in an externally managed PostgreSQL database (see
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -65,7 +66,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import interconnect
 from ._logging import LOG_LEVELS, parse_log_level
-from .gpu_types import parse_gpu_type
+from .gpu_types import PlatformCapabilities, parse_gpu_type, parse_inventory
 from .runtime_files import (
     RuntimeFileError,
     check_ssh_config,
@@ -310,6 +311,8 @@ PLATFORM_FIELDS = (
     "OPERATOR",
     "NAME",
     "PARTITIONS",
+    "GPU_TYPES",
+    "GPU_TYPES_FILE",
     *SHAPE_FIELDS,
 )
 """Suffixes of the `NEST_PLATFORM_<ID>_*` settings that define one HPC Platform. A
@@ -886,6 +889,11 @@ class PlatformProfile:
         partitions (`tuple[config.PartitionPolicy, ...]`): `<prefix>PARTITIONS`:
             the partitions besides `partition` that a call may select explicitly.
             Empty (the default) means a call can only name the default partition.
+        gpu_types ([`gpu_types.PlatformCapabilities`] or `None`): The operator's
+            verified GPU type inventory, from `<prefix>GPU_TYPES` (inline JSON) or
+            `<prefix>GPU_TYPES_FILE`. `None` (the default) refuses every explicit
+            `gpu_type`, as before. Listing a type entitles no Project to it: each
+            needs a grant in the database (`nest-db account allow-gpu-type`).
     """
 
     id: str
@@ -900,6 +908,7 @@ class PlatformProfile:
     display_name: str | None = None
     shape: JobShapePolicy = field(default_factory=JobShapePolicy)
     partitions: tuple[PartitionPolicy, ...] = ()
+    gpu_types: PlatformCapabilities | None = None
 
     def partition_policy(self, name: str) -> PartitionPolicy | None:
         """
@@ -2381,6 +2390,9 @@ def _profile(
     user = reader.get(prefix + "SSH_USER")
     shape = _shape_policy(reader, prefix)
     partitions = _partition_policies(reader, prefix, partition, shape)
+    gpu_types = _gpu_type_inventory(
+        reader, prefix, provider_id, partition, partitions, shape.env_build_partition
+    )
 
     if legacy and executor != "slurm" and (nodes_raw is None or account is None):
         # Without both a host and an account there is no backend, as before.
@@ -2444,7 +2456,67 @@ def _profile(
         display_name=display_name,
         shape=shape,
         partitions=partitions,
+        gpu_types=gpu_types,
     )
+
+
+def _gpu_type_inventory(
+    reader: _Reader,
+    prefix: str,
+    platform_id: str,
+    default: str,
+    partitions: tuple[PartitionPolicy, ...],
+    build_partition: str | None = None,
+) -> PlatformCapabilities | None:
+    """
+    Reads the Platform's GPU type inventory from `<prefix>GPU_TYPES` (inline JSON) or
+    the JSON file named by `<prefix>GPU_TYPES_FILE`; see [`gpu_types.parse_inventory`].
+    It may also describe the Platform's `<prefix>ENV_BUILD_PARTITION`, so a typed
+    call's build there can be verified; describing it doesn't make it selectable.
+    Every other partition it describes must be one a call can run on (the default or one in
+    `<prefix>PARTITIONS`). Read once at startup: restart the Controller after a change.
+    Unset means no inventory, so explicit GPU types stay refused.
+    """
+    inline, file = prefix + "GPU_TYPES", prefix + "GPU_TYPES_FILE"
+    raw, path = reader.get(inline), reader.get(file)
+    if raw is not None and path is not None:
+        reader.fail(f"Set only one of {inline} and {file}")
+        return None
+    name = inline
+    if path is not None:
+        name = file
+        raw = reader._file_text(file, path)
+    if raw is None:
+        return None
+    try:
+        inventory = parse_inventory(json.loads(raw), platform_id)
+    except json.JSONDecodeError as exc:
+        reader.fail(f"{name} is not valid JSON (line {exc.lineno}, column {exc.colno})")
+        return None
+    except ValueError as exc:
+        reader.fail(f"{name}: {exc}")
+        return None
+    known = {default, *(p.name for p in partitions)}
+    if build_partition is not None:
+        known.add(build_partition)
+    unknown = [p.name for p in inventory.partitions if p.name not in known]
+    if unknown:
+        reader.fail(
+            f"{name} describes partition(s) {', '.join(unknown)}, which are neither "
+            f"{prefix}PARTITION, {prefix}ENV_BUILD_PARTITION nor listed in {prefix}PARTITIONS"
+        )
+        return None
+    architectures = sorted({p.architecture for p in inventory.partitions})
+    if len(architectures) > 1:
+        # One Platform has one worker runtime image and one environment cache, so
+        # its partitions can't span CPU architectures; never let one share them.
+        reader.fail(
+            f"{name} mixes CPU architectures ({', '.join(architectures)}); a Platform has "
+            "one runtime image and environment cache, so describe each architecture's "
+            "partitions on their own Platform"
+        )
+        return None
+    return inventory
 
 
 _SLURM_SIZE = re.compile(r"([1-9][0-9]{0,9})([KMGT]?)", re.IGNORECASE)

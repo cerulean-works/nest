@@ -99,7 +99,7 @@ import time
 from collections.abc import Collection, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -159,6 +159,7 @@ from .db.executions import (
     ExecutionClosedError,
     ExecutionRegistry,
     ExecutionRegistryError,
+    GpuTypeNotPermittedError,
     HPCPrincipal,
     IdempotencyConflictError,
     InvalidTransitionError,
@@ -180,12 +181,20 @@ from .db.platforms import (
 )
 from .errors import (
     DatabaseUnavailableError,
+    GpuRuntimeMismatchError,
     InfrastructureError,
     ResultTooLargeError,
     SharedArtifactsRetryError,
     SlurmJobError,
     SubmissionUnknownError,
     WorkerProtocolError,
+)
+from .gpu_types import (
+    GpuTypeEntitlement,
+    GpuTypeError,
+    ResolvedGpuType,
+    requested_digest_gpu_type,
+    resolve_gpu_type,
 )
 from .outcome import (
     WORKER_PROTOCOL,
@@ -334,6 +343,24 @@ _FAILED_STATES = (
     "PREEMPTED",
     "TIMEOUT",
 )
+
+
+GPU_TYPE_REFUSALS: dict[str, tuple[str, grpc.StatusCode]] = {
+    "invalid": ("invalid_gpu_type", grpc.StatusCode.INVALID_ARGUMENT),
+    "no_gpus": ("gpu_type_no_gpus", grpc.StatusCode.INVALID_ARGUMENT),
+    "unsupported": ("gpu_type_unsupported", grpc.StatusCode.FAILED_PRECONDITION),
+    "stale": ("gpu_type_stale", grpc.StatusCode.FAILED_PRECONDITION),
+    "not_entitled": ("gpu_type_not_permitted", grpc.StatusCode.PERMISSION_DENIED),
+    "unknown_partition": ("gpu_type_unknown_partition", grpc.StatusCode.FAILED_PRECONDITION),
+    "unknown_type": ("gpu_type_unknown", grpc.StatusCode.INVALID_ARGUMENT),
+    "mismatch": ("gpu_type_mismatch", grpc.StatusCode.INVALID_ARGUMENT),
+    "unenforced": ("gpu_type_unenforced", grpc.StatusCode.FAILED_PRECONDITION),
+    "limit": ("gpu_type_limit", grpc.StatusCode.INVALID_ARGUMENT),
+    "incompatible_runtime": ("gpu_type_incompatible_runtime", grpc.StatusCode.FAILED_PRECONDITION),
+    "incompatible_build": ("gpu_type_incompatible_build", grpc.StatusCode.FAILED_PRECONDITION),
+}
+"""The error kind and status of each [`gpu_types.GpuTypeError`] code when admission
+refuses an explicit GPU type. Nothing is submitted for any of them."""
 
 
 def digest(*parts: bytes) -> str:
@@ -523,6 +550,9 @@ class SubmissionRequest:
             (`ExecuteRequest.python_version`), validated already.
         function (`tuple[str, str] | None`): The called function's module and
             qualname (`ExecuteRequest.function`), validated already.
+        gpu_type (`str | None`): The GPU type the call requires
+            (`ExecuteRequest.gpu_type`), validated syntactically already. Part of the
+            request digest only when set, so a call without one keeps its digest.
 
     `python_version` and `function` are recorded with each attempt for display
     and are not part of the request digest, so a retry from an SDK that sends
@@ -551,6 +581,7 @@ class SubmissionRequest:
     detached: bool = False
     python_version: str | None = None
     function: tuple[str, str] | None = None
+    gpu_type: str | None = None
 
     def requested_options(self) -> dict[str, Any]:
         """The options as requested, before any default; part of the request digest."""
@@ -589,6 +620,7 @@ class SubmissionRequest:
                 "digest": archive_digest,
                 "python_paths": list(python_paths),
             }
+        options.update(requested_digest_gpu_type(self.gpu_type))
         if self.authority is not None:
             options["execution_authority"] = self.authority
         if self.detached:
@@ -694,6 +726,9 @@ class Admission:
     shape: JobShapePolicy | None = None
     """The job shape of the resolved partition when the call selected a partition
     other than the Platform's default; `None` keeps the Platform's own shape."""
+    gpu: ResolvedGpuType | None = None
+    """The GPU type admitted for the call, with how Slurm enforces it and the runtime
+    verified for its partition; `None` for untyped GPUs, as before."""
     slurm: ResolvedSlurmOptions | None = None
     """The structured Slurm options resolved and recorded for the attempt, or `None`
     when the call asked for none; see [`slurm_options.resolve`]."""
@@ -1057,6 +1092,7 @@ class RegistryAdmission:
             else None
         )
         shape = selected.shape if selected is not None else self.profile.shape
+        gpu = self._gpu_type(service, project_id, platform, request, resolution, partition)
         reservation = self._reservation(request, time_limit, shape)
         if (
             self.limits is not None
@@ -1077,6 +1113,12 @@ class RegistryAdmission:
                 raise _limit_refusal(exc) from None
         slurm = self._slurm(request)
         options = self._options(request, selection, resolution, partition, time_limit, shape)
+        if gpu is not None:
+            # The enforced type is shown with the execution; its provenance
+            # (enforcement, architecture, runtime, inventory version) stays with
+            # the attempt.
+            options["gpu_type"] = ResolvedOption.requested(gpu.gpu_type)
+            options["gpu_type_resolution"] = ResolvedOption.requested(gpu.record())
         if slurm is not None:
             options.update(_slurm_attempt_options(slurm))
         memory_mb = self.worker_memory_mb(request, shape)
@@ -1118,6 +1160,11 @@ class RegistryAdmission:
                 limits=self.limits,
                 authority=decision.pin(),
                 partition_entitlement=entitlement,
+                gpu_type_entitlement=(
+                    (gpu.partition, gpu.gpu_type)
+                    if gpu is not None and gpu.gpu_type is not None
+                    else None
+                ),
             )
         except AuthorityNotPermittedError as exc:
             raise AdmissionRefusedError(
@@ -1161,6 +1208,13 @@ class RegistryAdmission:
                 grpc.StatusCode.PERMISSION_DENIED,
                 {"partition": partition},
             ) from None
+        except GpuTypeNotPermittedError as exc:
+            raise AdmissionRefusedError(
+                "gpu_type_not_permitted",
+                f"{exc}; nothing was submitted",
+                grpc.StatusCode.PERMISSION_DENIED,
+                {"partition": partition, "gpu_type": request.gpu_type},
+            ) from None
         details = {
             "execution_id": execution.execution_id,
             "attempt": attempt.attempt_number,
@@ -1173,6 +1227,11 @@ class RegistryAdmission:
             "account_origin": resolution.origin,
             "partition": partition,
             "partition_origin": "explicit" if request.partition else "platform",
+            **(
+                {"gpu_type": gpu.gpu_type, "gpu_type_inventory_version": gpu.inventory[1]}
+                if gpu is not None and gpu.inventory is not None
+                else {}
+            ),
             "cpu": reservation.cpu,
             "gpu": reservation.gpu,
             "nodes": reservation.nodes,
@@ -1219,6 +1278,7 @@ class RegistryAdmission:
             bounded=self.limits is not None and reservation.bounded,
             memory_mb=memory_mb,
             shape=selected.shape if selected is not None and entitlement is not None else None,
+            gpu=gpu,
             slurm=slurm,
         )
 
@@ -1391,6 +1451,70 @@ class RegistryAdmission:
                     {"partition": name, "limit": ceiling, "requested": seconds},
                 )
         return policy
+
+    def _gpu_type(
+        self,
+        service: ServiceCaller | None,
+        project_id: UUID,
+        platform: Platform,
+        request: SubmissionRequest,
+        resolution: AccountResolution,
+        partition: str,
+    ) -> ResolvedGpuType | None:
+        """
+        The GPU type a call (`kind` `execution`) requires, checked against the
+        operator's inventory for the call's partition (`<prefix>GPU_TYPES`) and the
+        resolved account's grants (0033; re-checked with the attempt), after the
+        partition itself was authorized. Returns `None` without a type: untyped
+        GPUs, as before.
+
+        The type is a strict constraint: nothing is substituted, neither another
+        type, partition, account nor runtime. A Project without the grant learns only
+        that, never which types or partitions exist. A service principal can't
+        require one, as it can't select a partition. When the Platform builds
+        environments on `ENV_BUILD_PARTITION`, that partition must share the call's
+        architecture, runtime and work directory in the inventory.
+
+        Raises:
+            [`admission.AdmissionRefusedError`]: `gpu_type_not_permitted`
+                (`PERMISSION_DENIED`) without the grant or for a service principal;
+                see `GPU_TYPE_REFUSALS` for the rest.
+        """
+        if request.kind != "execution" or request.gpu_type is None:
+            return None
+        if service is not None:
+            raise AdmissionRefusedError(
+                "gpu_type_not_permitted",
+                "A service principal's job runs with untyped GPUs on the Platform's default "
+                "partition; it cannot require a GPU type. Nothing was submitted",
+                grpc.StatusCode.PERMISSION_DENIED,
+                {"gpu_type": request.gpu_type},
+            )
+        link = (
+            self.accounts.store.mapping(project_id, platform.id).link(resolution.account_name)
+            if resolution.account_name is not None
+            else None
+        )
+        try:
+            return resolve_gpu_type(
+                request.gpu_type,
+                gpus_per_node=request.gpu,
+                partition=partition,
+                inventory=self.profile.gpu_types,
+                entitlement=GpuTypeEntitlement.of(link.gpu_types if link is not None else ()),
+                now=datetime.now(UTC),
+                # The backend builds on the Platform's ENV_BUILD_PARTITION, whatever
+                # partition the call selected.
+                build_partition=self.profile.shape.env_build_partition,
+            )
+        except GpuTypeError as exc:
+            kind, status = GPU_TYPE_REFUSALS[exc.code]
+            raise AdmissionRefusedError(
+                kind,
+                f"{str(exc).rstrip('.')}; nothing was submitted",
+                status,
+                {"gpu_type": request.gpu_type, "partition": partition},
+            ) from None
 
     def _reservation(
         self,
@@ -1755,6 +1879,43 @@ class RegistryAdmission:
             protocol,
         )
         return protocol
+
+    def check_gpu_runtime(self, admission: Admission, backend: SlurmBackend) -> None:
+        """
+        For a call admitted with an explicit GPU type, checks that the deployed worker
+        runtime image is the one the inventory verified for its partition, before the
+        environment build or anything else runs. Unlike
+        `record_runtime_digest`, this decides: an unreadable or different image
+        refuses the call. Untyped calls are not checked.
+
+        Raises:
+            [`errors.GpuRuntimeMismatchError`]: Nothing was built, staged or submitted.
+        """
+        resolved = admission.gpu
+        if resolved is None or resolved.runtime is None:
+            return
+        expected = resolved.runtime.image_digest
+        try:
+            deployed = backend.runtime_digest()
+        except (InfrastructureError, ValueError) as exc:
+            raise GpuRuntimeMismatchError(
+                f"gpu_type={resolved.gpu_type!r} needs the runtime image verified for partition "
+                f"{resolved.partition!r}, and the deployed image could not be read "
+                f"({type(exc).__name__}); nothing was submitted"
+            ) from exc
+        if deployed != expected:
+            logger.warning(
+                "GPU type runtime mismatch execution_id=%s partition=%s expected=%s deployed=%s",
+                admission.execution_id,
+                resolved.partition,
+                expected,
+                deployed,
+            )
+            raise GpuRuntimeMismatchError(
+                f"gpu_type={resolved.gpu_type!r} on partition {resolved.partition!r} needs the "
+                f"runtime image verified for its {resolved.architecture} nodes ({expected}), "
+                f"but the deployed image is {deployed}; nothing was submitted"
+            )
 
     def record_runtime_digest(self, admission: Admission, backend: SlurmBackend) -> str | None:
         """

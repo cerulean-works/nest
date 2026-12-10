@@ -186,7 +186,7 @@ Two things must be in place, and neither one alone lets a call use a partition.
    ops=(--operator alice --reason "ticket 1234")
    nest-db account allow-partition nano4 chem 16gpus --project-id "$PROJECT" "${ops[@]}"
    nest-db account show nano4 --project-id "$PROJECT"
-   #   link chem id=1 modes=A default=yes status=active kind=standard partitions=16gpus
+   #   link chem id=1 modes=A default=yes status=active kind=standard partitions=16gpus gpu_types=-
    nest-db account forbid-partition nano4 chem 16gpus --project-id "$PROJECT" "${ops[@]}"
    ```
 

@@ -28,6 +28,7 @@ from psycopg import errors as pg_errors
 
 from .._logging import get_logger
 from ..config import check_call_partition
+from ..gpu_types import parse_gpu_type
 from ._transaction import as_uuid, audit_context, transaction
 from .connection import Database
 from .platforms import Platform, PlatformError, PlatformStore
@@ -131,6 +132,8 @@ class ProjectAccountLink:
         is_default (`bool`): The Project x Platform default.
         partitions (`tuple[str, ...]`): Partitions besides the Platform's default
             that calls charging this account may select (migration 0028), by name.
+        gpu_types (`tuple[tuple[str, str], ...]`): `(partition, gpu_type)` pairs that
+            calls charging this account may require (migration 0033).
     """
 
     project_id: UUID
@@ -139,6 +142,7 @@ class ProjectAccountLink:
     modes: tuple[str, ...]
     is_default: bool
     partitions: tuple[str, ...] = ()
+    gpu_types: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -342,6 +346,18 @@ class SlurmAccountStore:
                 partitions.setdefault((r["project_id"], r["slurm_account_id"]), []).append(
                     r["partition"]
                 )
+        gpu_types: dict[tuple[UUID, int], list[tuple[str, str]]] = {}
+        if _has_gpu_types(cursor):
+            for r in cursor.execute(
+                "SELECT project_id, slurm_account_id, partition, gpu_type "
+                "FROM project_platform_account_gpu_types "
+                "WHERE project_id = ANY(%s) AND platform_id = %s "
+                "ORDER BY project_id, slurm_account_id, partition, gpu_type",
+                (project_ids, platform.id),
+            ).fetchall():
+                gpu_types.setdefault((r["project_id"], r["slurm_account_id"]), []).append(
+                    (r["partition"], r["gpu_type"])
+                )
         links: dict[UUID, list[ProjectAccountLink]] = {pid: [] for pid in project_ids}
         for row in rows:
             data = dict(row)
@@ -357,6 +373,7 @@ class SlurmAccountStore:
                     modes,
                     is_default,
                     tuple(partitions.get((pid, account.id), ())),
+                    tuple(gpu_types.get((pid, account.id), ())),
                 )
             )
         native = {
@@ -705,6 +722,100 @@ class SlurmAccountStore:
                 ).fetchone()
         return row is not None
 
+    def allow_gpu_type(
+        self,
+        project_id: UUID | str,
+        platform: UUID | str,
+        name: str,
+        partition: str,
+        gpu_type: str,
+        *,
+        operator: str,
+        reason: str,
+    ) -> bool:
+        """
+        Lets calls of a Project that charge one of its linked accounts on a Platform
+        require `gpu_type` on `partition` (`@nest.remote(gpu_type=...)`). The
+        Controller also needs the type in its Platform's GPU type inventory for that
+        partition, and a non-default partition still needs `allow_partition`.
+
+        Returns:
+            `bool`: `False` when the account was already entitled to it.
+
+        Raises:
+            [`db.AccountLinkNotFoundError`]: If the account is not linked to the Project.
+            [`db.SlurmAccountNotFoundError`]: If the Platform has no such account.
+            `ValueError`: If `partition` or `gpu_type` is not a valid name.
+        """
+        pid = as_uuid(project_id, "project_id")
+        partition = check_call_partition(partition)
+        gpu_type = _check_gpu_type(gpu_type)
+        with transaction(self.database, None, "allow a GPU type") as cursor:
+            found = PlatformStore._find(cursor, platform, lock=True)
+            account = self._find(cursor, found, name)
+            link = cursor.execute(
+                "SELECT 1 FROM project_platform_accounts WHERE project_id = %s "
+                "AND platform_id = %s AND slurm_account_id = %s FOR KEY SHARE",
+                (pid, found.id, account.id),
+            ).fetchone()
+            if link is None:
+                raise AccountLinkNotFoundError(
+                    f"{account.account_name!r} is not linked to the Project on {found.slug!r}; "
+                    "link it first"
+                )
+            with audit_context(cursor, operator=operator, reason=reason):
+                row = cursor.execute(
+                    "INSERT INTO project_platform_account_gpu_types (project_id, platform_id, "
+                    "slurm_account_id, partition, gpu_type) VALUES (%s, %s, %s, %s, %s) "
+                    "ON CONFLICT DO NOTHING RETURNING gpu_type",
+                    (pid, found.id, account.id, partition, gpu_type),
+                ).fetchone()
+        logger.info(
+            "GPU type allowed project_id=%s platform_id=%s account_id=%s partition=%s "
+            "gpu_type=%s changed=%s",
+            pid,
+            found.id,
+            account.id,
+            partition,
+            gpu_type,
+            row is not None,
+        )
+        return row is not None
+
+    def forbid_gpu_type(
+        self,
+        project_id: UUID | str,
+        platform: UUID | str,
+        name: str,
+        partition: str,
+        gpu_type: str,
+        *,
+        operator: str,
+        reason: str,
+    ) -> bool:
+        """
+        Stops calls charging the account from requiring `gpu_type` on `partition`.
+        Attempts that are already recorded keep it, and Slurm decides what happens to
+        their jobs.
+
+        Returns:
+            `bool`: `False` when the account was not entitled to it.
+        """
+        pid = as_uuid(project_id, "project_id")
+        partition = check_call_partition(partition)
+        gpu_type = _check_gpu_type(gpu_type)
+        with transaction(self.database, None, "forbid a GPU type") as cursor:
+            found = PlatformStore._find(cursor, platform, lock=True)
+            account = self._find(cursor, found, name)
+            with audit_context(cursor, operator=operator, reason=reason):
+                row = cursor.execute(
+                    "DELETE FROM project_platform_account_gpu_types WHERE project_id = %s "
+                    "AND platform_id = %s AND slurm_account_id = %s AND partition = %s "
+                    "AND gpu_type = %s RETURNING gpu_type",
+                    (pid, found.id, account.id, partition, gpu_type),
+                ).fetchone()
+        return row is not None
+
     def clear_project_default(
         self, project_id: UUID | str, platform: UUID | str, *, operator: str, reason: str
     ) -> bool:
@@ -767,6 +878,21 @@ class SlurmAccountStore:
             raise PlatformNotGrantedError(
                 f"The Project is not granted Platform {platform.slug!r}; grant it first"
             )
+
+
+def _check_gpu_type(value: str) -> str:
+    gpu_type = parse_gpu_type(value)
+    if gpu_type is None:
+        raise ValueError("A GPU type is required")
+    return gpu_type
+
+
+def _has_gpu_types(cursor: psycopg.Cursor[dict[str, Any]]) -> bool:
+    """Whether the database has migration 0033's GPU type entitlements."""
+    row = cursor.execute(
+        "SELECT to_regclass('project_platform_account_gpu_types') IS NOT NULL AS present"
+    ).fetchone()
+    return bool(row and row["present"])
 
 
 def _has_partitions(cursor: psycopg.Cursor[dict[str, Any]]) -> bool:

@@ -46,6 +46,8 @@ Usage:
     nest-db account native-default PLATFORM --project-id UUID --allow | --forbid
     nest-db account allow-partition | forbid-partition PLATFORM NAME PARTITION
                              --project-id UUID
+    nest-db account allow-gpu-type | forbid-gpu-type PLATFORM NAME PARTITION GPU_TYPE
+                             --project-id UUID
     (every change also takes --operator NAME --reason TEXT)
 
     # Execution authority policies and HPC account bindings (see "HPC access"):
@@ -906,6 +908,23 @@ def _account_parser(commands) -> None:
             metavar="PARTITION",
             help="a partition the Platform also lists in its PARTITIONS setting",
         )
+    for name, verb in (
+        ("allow-gpu-type", "let calls charging an account require a GPU type on a partition"),
+        ("forbid-gpu-type", "stop calls charging an account requiring a GPU type"),
+    ):
+        entitlement = actions.add_parser(name, parents=[change, project], help=verb)
+        entitlement.add_argument("platform", metavar="PLATFORM")
+        entitlement.add_argument("name", metavar="NAME")
+        entitlement.add_argument(
+            "partition",
+            metavar="PARTITION",
+            help="the partition, the Platform's default included, the type is granted on",
+        )
+        entitlement.add_argument(
+            "gpu_type",
+            metavar="GPU_TYPE",
+            help="a GPU type the Platform's GPU_TYPES inventory offers on that partition",
+        )
 
 
 def _print_account(account: SlurmAccount) -> None:
@@ -923,6 +942,7 @@ def _print_link(link: ProjectAccountLink) -> None:
         f"modes={','.join(link.modes)} default={'yes' if link.is_default else 'no'} "
         f"status={link.account.status} kind={link.account.kind}"
         f" partitions={','.join(link.partitions) or '-'}"
+        f" gpu_types={','.join(f'{p}:{t}' for p, t in link.gpu_types) or '-'}"
     )
 
 
@@ -999,6 +1019,23 @@ def _account(database: Database, args: argparse.Namespace) -> int:
             print(
                 f"Calls of Project {args.project_id} charging {args.name} on {args.platform} "
                 f"{'may now' if allow else 'may no longer'} select partition {args.partition}"
+            )
+        elif args.action in ("allow-gpu-type", "forbid-gpu-type"):
+            allow = args.action == "allow-gpu-type"
+            change = store.allow_gpu_type if allow else store.forbid_gpu_type
+            if not change(
+                args.project_id, args.platform, args.name, args.partition, args.gpu_type, **audit
+            ):
+                print(
+                    f"No change: {args.name} was {'already' if allow else 'not'} entitled to "
+                    f"GPU type {args.gpu_type} on partition {args.partition}",
+                    file=sys.stderr,
+                )
+                return 1
+            print(
+                f"Calls of Project {args.project_id} charging {args.name} on {args.platform} "
+                f"{'may now' if allow else 'may no longer'} require GPU type {args.gpu_type} "
+                f"on partition {args.partition}"
             )
         else:
             store.set_native_default(args.project_id, args.platform, args.allow, **audit)

@@ -181,6 +181,13 @@ class PartitionNotPermittedError(ExecutionRegistryError):
     """
 
 
+class GpuTypeNotPermittedError(ExecutionRegistryError):
+    """
+    The GPU type the call requires on its partition is no longer one the Project's
+    account is entitled to on the Platform (migration 0033).
+    """
+
+
 class ProviderNotApprovedError(ExecutionRegistryError):
     """The Provider no longer accepts Runs from the execution's Project (G03)."""
 
@@ -1285,6 +1292,32 @@ def _check_partition(
         )
 
 
+def _check_gpu_type(
+    cursor: Any,
+    endpoint: LoginEndpoint,
+    project_id: UUID,
+    slurm_account_id: int | None,
+    entitlement: tuple[str, str],
+) -> None:
+    """Re-checks an explicit GPU type's entitlement for the account, share-locking it."""
+    partition, gpu_type = entitlement
+    row = (
+        cursor.execute(
+            "SELECT 1 FROM project_platform_account_gpu_types WHERE project_id = %s "
+            "AND platform_id = %s AND slurm_account_id = %s AND partition = %s "
+            "AND gpu_type = %s FOR SHARE",
+            (project_id, endpoint.platform_id, slurm_account_id, partition, gpu_type),
+        ).fetchone()
+        if slurm_account_id is not None
+        else None
+    )
+    if row is None:
+        raise GpuTypeNotPermittedError(
+            f"The Project's Slurm account is not entitled to GPU type {gpu_type!r} on "
+            f"partition {partition!r} on the Platform"
+        )
+
+
 def _jsonb(value: Any) -> Jsonb:
     # Reject values PostgreSQL would store differently from what was given.
     json.dumps(value, allow_nan=False)
@@ -1435,6 +1468,7 @@ class ExecutionRegistry:
         limits: AdmissionLimits | None = None,
         authority: AuthorityPin | None = None,
         partition_entitlement: str | None = None,
+        gpu_type_entitlement: tuple[str, str] | None = None,
     ) -> Attempt:
         """
         Durably records a new `submitting` attempt before anything is submitted.
@@ -1526,6 +1560,10 @@ class ExecutionRegistry:
                 that row is share-locked like the account link, so a concurrent
                 `forbid-partition` either waits or refuses this attempt
                 ([`db.executions.PartitionNotPermittedError`]).
+            gpu_type_entitlement (`tuple[str, str]`, *optional*): The `(partition,
+                gpu_type)` an explicit GPU type was admitted under. The charged
+                account must still be entitled to it (0033), share-locked the same
+                way ([`db.executions.GpuTypeNotPermittedError`]).
         """
         if (principal.binding_id is None) != (principal.binding_version is None):
             raise ValueError("binding_id and binding_version must be given together")
@@ -1611,6 +1649,14 @@ class ExecutionRegistry:
                     execution["project_id"],
                     slurm_account_id,
                     partition_entitlement,
+                )
+            if gpu_type_entitlement is not None:
+                _check_gpu_type(
+                    cursor,
+                    endpoint,
+                    execution["project_id"],
+                    slurm_account_id,
+                    gpu_type_entitlement,
                 )
             if authority is not None:
                 _check_authority(cursor, endpoint, execution, principal, authority)

@@ -30,6 +30,7 @@ from ..errors import (
     WorkerBundleError,
     WorkerProtocolError,
 )
+from ..gpu_types import GpuTypeCapability, gpu_flags
 from ..slurm_options import is_step_flag
 from ..worker_bundle import KEEP_PREVIOUS, RELEASES, WorkerBundle
 from .transport import (
@@ -1486,6 +1487,7 @@ class SlurmBackend:
         memory_mb: int | None = None,
         job_name: str | None = None,
         guard: str | None = None,
+        gpu_enforcement: GpuTypeCapability | None = None,
     ) -> int:
         """
         Submits a batch script from a remote working directory exactly once.
@@ -1525,6 +1527,11 @@ class SlurmBackend:
                 overrides the script's `#SBATCH --job-name`. It always carries the
                 `nest-` prefix (see [`config.slurm_job_name`]). Omits the flag when
                 unset, so the script's name applies.
+            gpu_enforcement ([`gpu_types.GpuTypeCapability`], *optional*): How Slurm
+                enforces the call's admitted GPU type: a typed GRES
+                (`--gpus-per-node=<gres_type>:<gpu>`) or an enforced node feature
+                (`--gpus-per-node=<gpu> --constraint=<feature>`). Needs `gpu` of at
+                least 1. Unset keeps the untyped `--gpus-per-node=<gpu>`.
             guard (`str`, *optional*): Shell commands run in the same remote shell
                 before `sbatch`. When they fail, the shell exits before reaching
                 `sbatch`, so nothing was submitted. Used to hold the worker bundle's
@@ -1573,7 +1580,12 @@ class SlurmBackend:
         elif single_task:
             args.extend(("--nodes=1", "--ntasks=1"))
 
-        if gpu > 0:
+        if gpu_enforcement is not None:
+            if gpu < 1 or not gpu_enforcement.enforced:
+                raise ValueError("A GPU type needs GPUs and a scheduler-enforced capability")
+            # The capability's names were validated when the inventory was read.
+            args.extend(gpu_flags(gpu, gpu_enforcement))
+        elif gpu > 0:
             args.append(f"--gpus-per-node={gpu}")
 
         if cpu > 0:
@@ -2428,6 +2440,7 @@ class SlurmBackend:
         memory_mb: int | None = None,
         job_name: str | None = None,
         python_version: str | None = None,
+        gpu_enforcement: GpuTypeCapability | None = None,
         step_options: tuple[str, ...] = (),
     ) -> tuple[int, str]:
         """
@@ -2494,6 +2507,10 @@ class SlurmBackend:
                 (`ExecuteRequest.python_version`), staged beside the payload (see
                 [`backends.slurm.SlurmBackend.stage_payload`]) so the worker refuses
                 to unpickle the call with another version. Unset checks nothing.
+            gpu_enforcement ([`gpu_types.GpuTypeCapability`], *optional*): How Slurm
+                enforces the GPU type admission resolved for the call, passed to
+                [`backends.slurm.SlurmBackend.submit`]. Needs `gpu` of at least 1;
+                checked before anything is staged. Unset keeps untyped GPUs.
             step_options (`tuple[str, ...]`, *optional*): `srun` flags of the
                 ranks' step, as lowered by
                 [`slurm_options.ResolvedSlurmOptions.srun_args`] (such as
@@ -2528,6 +2545,8 @@ class SlurmBackend:
 
         if gpu < 0 or cpu < 0 or nodes < 0:
             raise ValueError("Resource counts cannot be negative")
+        if gpu_enforcement is not None and (gpu < 1 or not gpu_enforcement.enforced):
+            raise ValueError("A GPU type needs GPUs and a scheduler-enforced capability")
 
         # Validate before any SSH command.
         if job_name is not None:
@@ -2623,6 +2642,7 @@ class SlurmBackend:
                     tasks_per_node=shape.tasks_per_node,
                     memory_mb=shape.memory_mb,
                     job_name=job_name,
+                    gpu_enforcement=gpu_enforcement,
                 )
             else:
                 job_id = self._submit_pinned(
@@ -2637,6 +2657,7 @@ class SlurmBackend:
                     single_task=bounded,
                     memory_mb=shape.memory_mb,
                     job_name=job_name,
+                    gpu_enforcement=gpu_enforcement,
                 )
         except SubmissionUnknownError as exc:
             logger.error(

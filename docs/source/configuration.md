@@ -281,6 +281,7 @@ These are kept apart on purpose:
 | `NEST_PLATFORM_<ID>_SSH_USER` | Unset | Remote user. Required in Mode B. |
 | `NEST_PLATFORM_<ID>_PARTITION` | `h200_256gpu` | Default Slurm partition. |
 | `NEST_PLATFORM_<ID>_PARTITIONS` | Unset | Other partitions calls may select with `partition=`; see [Selectable partitions](#selectable-partitions). |
+| `NEST_PLATFORM_<ID>_GPU_TYPES`, `NEST_PLATFORM_<ID>_GPU_TYPES_FILE` | Unset | The Platform's GPU type inventory, inline JSON or a JSON file; see [GPU type inventory](#gpu-type-inventory). |
 | `NEST_PLATFORM_<ID>_PARTITION_<KEY>_*` | Unset | A listed partition's own job shape and maximum time; see [Selectable partitions](#selectable-partitions). |
 | `NEST_PLATFORM_<ID>_TIME` | `00:05:00` | Default `sbatch --time`. |
 | `NEST_PLATFORM_<ID>_CPUS_PER_NODE`, `_MEMORY_PER_GPU`, `_DISTRIBUTED_CPUS`, `_MAX_GPUS`, `_MAX_NODES` | Unset | The Platform's job shape; see [Job shape](#job-shape). |
@@ -393,6 +394,27 @@ and the interconnect preflight are always the Platform's.
 Only list partitions whose nodes share the Platform's CPU architecture, shared
 work directory and runtime image: every partition uses the Platform's worker
 runtime and environment cache.
+
+#### GPU type inventory
+
+A call may require a GPU type (`@nest.remote(gpu_type="h200")`) only on a Platform
+whose operator configured this inventory, and only when the Project's Slurm account
+is granted that type on the call's partition (`nest-db account allow-gpu-type`).
+See [Explicit GPU types](gpu-types#configure-the-inventory) for the format.
+
+| Variable | Default | Behavior |
+| --- | --- | --- |
+| `NEST_SLURM_GPU_TYPES` | Unset | The inventory as inline JSON. |
+| `NEST_SLURM_GPU_TYPES_FILE` | Unset | Path to a JSON file holding the inventory, read once at startup; restart after a change. Set only one of the two. Unset, every explicit `gpu_type` is refused (`gpu_type_unsupported`) and the Controller doesn't list `gpu_type/v1`. |
+
+Startup refuses invalid JSON, unknown keys, a partition that is neither
+`PARTITION`, `ENV_BUILD_PARTITION` nor in `PARTITIONS`, and partitions of more than
+one CPU architecture. Describing `ENV_BUILD_PARTITION` doesn't make it selectable.
+The inventory holds no secrets, but it does describe the site's GPU nodes: keep the
+file readable by the Controller only, as with other deployment configuration. An
+inventory older than its `max_age_days` refuses explicit types
+(`gpu_type_stale`) until it is re-verified; calls without a type are never
+affected.
 
 #### Environment build
 

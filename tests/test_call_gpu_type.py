@@ -1,0 +1,898 @@
+"""Explicit GPU types enforced by the Controller (#192, E04).
+
+The operator describes the Platform's GPU types in `<prefix>GPU_TYPES` (or
+`_FILE`), and grants a Project's Slurm account each `(partition, gpu_type)` pair
+(migration 0033, `nest-db account allow-gpu-type`). Only then does the Controller
+list `gpu_type/v1` and admit a call that requires a type, lowering it to a typed GRES
+or an enforced `--constraint`, recording its provenance, and re-checking the grant
+with the attempt. Everything else is refused before `sbatch`, and nothing is
+substituted.
+
+The registry tests run against a real PostgreSQL (`NEST_TEST_DATABASE_URL`) and the
+`FakeHpc` login node. No real Slurm job runs.
+"""
+
+import dataclasses
+import hashlib
+import json
+import uuid
+from datetime import UTC, datetime, timedelta
+from unittest import mock
+
+import cloudpickle
+import grpc
+import psycopg
+import pytest
+from postgres_fixture import connect
+from test_admission_limits import _LimitsBase
+from test_call_partition import PARTITION_LIMITS, PLATFORM_SHAPE, _PartitionMixin
+from test_detached import _Limited, payload
+from test_service_execution import _ServiceBase
+
+from nest.admission import GPU_TYPE_REFUSALS, AdmissionRefusedError, SubmissionRequest, digest
+from nest.authz import Principal
+from nest.backends.slurm import SlurmBackend, SlurmConfig
+from nest.config import ConfigError, load_controller_config
+from nest.controller import ExecutionService
+from nest.db.executions import ResolvedOption, request_digest
+from nest.gpu_types import (
+    PROTOCOL_CAPABILITY,
+    GpuTypeCapability,
+    gpu_flags,
+    parse_inventory,
+)
+from nest.proto import execution_pb2
+from nest.slurm_options import SlurmOptions
+
+FAKE_IMAGE = "sha256:" + hashlib.sha256(b"fake apptainer image").hexdigest()
+OTHER_IMAGE = "sha256:" + "0" * 64
+
+
+def _document(**overrides):
+    """An inventory: default partition `dev` with typed `h100`, `16gpus` with typed
+    `h200` and an enforced `a100` feature, and an unattested `l40` feature."""
+    document = {
+        "version": 7,
+        "verified_at": datetime.now(UTC).isoformat(),
+        "source": "change-42",
+        "partitions": {
+            "dev": {
+                "architecture": "x86_64",
+                "runtimes": [FAKE_IMAGE],
+                "gpu_types": {"h100": {"gres_type": "nvidia_h100", "max_gpus_per_node": 8}},
+            },
+            "16gpus": {
+                "architecture": "x86_64",
+                "runtimes": [FAKE_IMAGE],
+                "workdir": "shared",
+                "gpu_types": {
+                    "h200": {"gres_type": "nvidia_h200", "max_gpus_per_node": 16},
+                    "a100": {
+                        "constraint": "a100",
+                        "scheduler_enforced": True,
+                        "max_gpus_per_node": 4,
+                    },
+                    "l40": {"constraint": "l40", "max_gpus_per_node": 4},
+                },
+            },
+        },
+    }
+    document.update(overrides)
+    return document
+
+
+# Inventory document --------------------------------------------------------------
+
+
+def test_the_inventory_document_is_parsed_exactly():
+    inventory = parse_inventory(_document(max_age_days=7), "nano")
+    assert (inventory.platform_id, inventory.version, inventory.source) == ("nano", 7, "change-42")
+    assert inventory.max_age == timedelta(days=7)
+    sixteen = inventory.partition("16gpus")
+    assert sixteen is not None
+    assert sixteen.capability("h200") == GpuTypeCapability(
+        gres_type="nvidia_h200", max_gpus_per_node=16
+    )
+    a100 = sixteen.capability("a100")
+    assert a100 is not None and a100.enforced
+    l40 = sixteen.capability("l40")
+    assert l40 is not None and not l40.enforced  # A feature is never trusted by default.
+    assert [r.image_digest for r in sixteen.compatible_runtimes()] == [FAKE_IMAGE]
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"extra": 1}, "unknown key(s) extra"),
+        ({"version": None}, "Inventory version"),
+        ({"verified_at": "yesterday"}, "ISO 8601"),
+        ({"verified_at": "2026-12-01T00:00:00"}, "time zone"),
+        ({"max_age_days": 0}, "max_age_days"),
+        ({"max_age_days": 400}, "max_age_days"),
+        ({"partitions": {}}, "non-empty"),
+        ({"partitions": {"dev": {"architecture": "arm"}}}, "architecture"),
+        ({"partitions": {"dev": {"architecture": "x86_64", "gpus": {}}}}, "unknown key(s) gpus"),
+        (
+            {"partitions": {"dev": {"architecture": "x86_64", "runtimes": ["latest"]}}},
+            "image digest",
+        ),
+        (
+            {
+                "partitions": {
+                    "dev": {"architecture": "x86_64", "gpu_types": {"h200": {"gres_type": "x"}}}
+                }
+            },
+            "max_gpus_per_node",
+        ),
+        (
+            {
+                "partitions": {
+                    "dev": {
+                        "architecture": "x86_64",
+                        "gpu_types": {
+                            "h200": {"gres_type": "x", "constraint": "y", "max_gpus_per_node": 1}
+                        },
+                    }
+                }
+            },
+            "exactly one",
+        ),
+        (
+            {
+                "partitions": {
+                    "dev": {
+                        "architecture": "x86_64",
+                        "gpu_types": {"H200": {"gres_type": "x", "max_gpus_per_node": 1}},
+                    }
+                }
+            },
+            "GPU type",
+        ),
+        (
+            {
+                "partitions": {
+                    "dev": {
+                        "architecture": "x86_64",
+                        "gpu_types": {"h200": {"gres_type": "x;rm", "max_gpus_per_node": 1}},
+                    }
+                }
+            },
+            "GRES type",
+        ),
+    ],
+)
+def test_an_invalid_inventory_is_refused(change, message):
+    document = _document()
+    document.update(change)
+    if document.get("version") is None:
+        document.pop("version")
+        message = "needs 'version'"
+    with pytest.raises(ValueError, match=message.replace("(", r"\(").replace(")", r"\)")):
+        parse_inventory(document, "nano")
+
+
+def test_gpu_flags_lower_only_validated_names():
+    assert gpu_flags(2, None) == ("--gpus-per-node=2",)
+    assert gpu_flags(2, GpuTypeCapability(gres_type="nvidia_h200", max_gpus_per_node=8)) == (
+        "--gpus-per-node=nvidia_h200:2",
+    )
+    feature = GpuTypeCapability(constraint="a100", scheduler_enforced=True, max_gpus_per_node=4)
+    assert gpu_flags(4, feature) == ("--gpus-per-node=4", "--constraint=a100")
+
+
+# Configuration -------------------------------------------------------------------
+
+
+def _settings(**extra):
+    return {
+        "NEST_EXECUTOR": "slurm",
+        "NEST_PLATFORMS": "big, small",
+        "NEST_PLATFORM_BIG_LOGIN_NODES": "big-login",
+        "NEST_PLATFORM_BIG_ACCOUNT": "lab",
+        "NEST_PLATFORM_BIG_WORKDIR": "/work/nest",
+        "NEST_PLATFORM_BIG_PARTITION": "dev",
+        "NEST_PLATFORM_BIG_PARTITIONS": "16gpus",
+        "NEST_PLATFORM_SMALL_LOGIN_NODES": "small-login",
+        "NEST_PLATFORM_SMALL_ACCOUNT": "lab",
+        "NEST_PLATFORM_SMALL_WORKDIR": "/home/nest",
+        "NEST_PLATFORM_SMALL_PARTITION": "gpu",
+        **extra,
+    }
+
+
+def _problems(settings) -> str:
+    with pytest.raises(ConfigError) as caught:
+        load_controller_config(settings)
+    return str(caught.value)
+
+
+def test_an_inline_inventory_belongs_to_its_platform_only():
+    config = load_controller_config(_settings(NEST_PLATFORM_BIG_GPU_TYPES=json.dumps(_document())))
+    big, small = config.platforms["big"], config.platforms["small"]
+    assert big.gpu_types is not None and big.gpu_types.platform_id == "big"
+    assert [p.name for p in big.gpu_types.partitions] == ["dev", "16gpus"]
+    assert small.gpu_types is None
+
+
+def test_an_inventory_file_is_read(tmp_path):
+    path = tmp_path / "gpu-types.json"
+    path.write_text(json.dumps(_document()))
+    config = load_controller_config(_settings(NEST_PLATFORM_BIG_GPU_TYPES_FILE=str(path)))
+    assert config.platforms["big"].gpu_types is not None
+
+
+def test_legacy_settings_take_an_inventory_too():
+    document = _document()
+    document["partitions"].pop("16gpus")
+    config = load_controller_config(
+        {
+            "NEST_EXECUTOR": "slurm",
+            "NEST_SLURM_HOST": "login",
+            "NEST_SLURM_ACCOUNT": "lab",
+            "NEST_SLURM_WORKDIR": "/work/nest",
+            "NEST_SLURM_PARTITION": "dev",
+            "NEST_SLURM_GPU_TYPES": json.dumps(document),
+        }
+    )
+    [profile] = config.platforms.values()
+    assert profile.gpu_types is not None
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (
+            {"NEST_PLATFORM_BIG_GPU_TYPES": "{}", "NEST_PLATFORM_BIG_GPU_TYPES_FILE": "/x"},
+            "Set only one of NEST_PLATFORM_BIG_GPU_TYPES and NEST_PLATFORM_BIG_GPU_TYPES_FILE",
+        ),
+        ({"NEST_PLATFORM_BIG_GPU_TYPES": "{"}, "NEST_PLATFORM_BIG_GPU_TYPES is not valid JSON"),
+        ({"NEST_PLATFORM_BIG_GPU_TYPES": "[]"}, "must be a JSON object"),
+        ({"NEST_PLATFORM_BIG_GPU_TYPES_FILE": "/nonexistent/gpu.json"}, "cannot be read"),
+        (
+            {"NEST_PLATFORM_BIG_GPU_TYPES": json.dumps(_document(extra=True))},
+            "unknown key(s) extra",
+        ),
+    ],
+)
+def test_an_invalid_inventory_fails_at_startup(extra, message):
+    assert message in _problems(_settings(**extra))
+
+
+def test_an_inventory_partition_calls_cannot_run_on_fails_at_startup():
+    document = _document()
+    document["partitions"]["elsewhere"] = document["partitions"]["dev"]
+    problems = _problems(_settings(NEST_PLATFORM_BIG_GPU_TYPES=json.dumps(document)))
+    assert "describes partition(s) elsewhere" in problems
+
+
+def test_an_inventory_mixing_architectures_fails_at_startup():
+    document = _document()
+    document["partitions"]["16gpus"]["architecture"] = "aarch64"
+    problems = _problems(_settings(NEST_PLATFORM_BIG_GPU_TYPES=json.dumps(document)))
+    assert "mixes CPU architectures (aarch64, x86_64)" in problems
+
+
+def _with_build_partition(**partition):
+    document = _document()
+    document["partitions"]["cpu_build"] = {
+        "architecture": "x86_64",
+        "runtimes": [FAKE_IMAGE],
+        "workdir": "shared",
+        **partition,
+    }
+    return document
+
+
+def test_the_build_partition_may_be_described_without_becoming_selectable():
+    config = load_controller_config(
+        _settings(
+            NEST_PLATFORM_BIG_ENV_BUILD_PARTITION="cpu_build",
+            NEST_PLATFORM_BIG_GPU_TYPES=json.dumps(_with_build_partition()),
+        )
+    )
+    big = config.platforms["big"]
+    assert big.gpu_types is not None and big.gpu_types.partition("cpu_build") is not None
+    assert big.partition_policy("cpu_build") is None  # Still not selectable by calls.
+
+
+def test_a_build_partition_is_described_only_when_it_is_the_build_partition():
+    problems = _problems(_settings(NEST_PLATFORM_BIG_GPU_TYPES=json.dumps(_with_build_partition())))
+    assert "describes partition(s) cpu_build" in problems
+
+
+# Request and digest --------------------------------------------------------------
+
+
+def _submission(request: execution_pb2.ExecuteRequest) -> SubmissionRequest:
+    service = ExecutionService(mock.Mock(), executor="slurm")
+    context = mock.Mock()
+    context.invocation_metadata.return_value = ()
+    return service._execution_submission(request, context)
+
+
+def test_digest_of_a_call_without_gpu_type_is_unchanged():
+    request = execution_pb2.ExecuteRequest(payload=b"payload", gpu=1, cpu=2)
+    options = _submission(request).requested_options()
+    assert options == {"gpu": 1, "cpu": 2, "source_digest": digest(b"payload")}
+    assert (
+        request_digest("execution", options).hex()
+        == "583ce3d887fcc9765651665a1c0335d9f66b60f9ce4e488fa68883457d309c2f"
+    )
+
+
+def test_gpu_type_is_part_of_the_digest_only_when_set():
+    typed = _submission(execution_pb2.ExecuteRequest(payload=b"p", gpu=1, gpu_type="h200"))
+    other = _submission(execution_pb2.ExecuteRequest(payload=b"p", gpu=1, gpu_type="a100"))
+    untyped = _submission(execution_pb2.ExecuteRequest(payload=b"p", gpu=1))
+    assert typed.gpu_type == "h200" and untyped.gpu_type is None
+    assert typed.requested_options()["gpu_type"] == "h200"
+    assert "gpu_type" not in untyped.requested_options()
+    digests = {request_digest("execution", s.requested_options()) for s in (typed, other, untyped)}
+    assert len(digests) == 3
+
+
+def test_every_resolver_code_has_a_refusal():
+    codes = {
+        "invalid",
+        "no_gpus",
+        "unsupported",
+        "stale",
+        "not_entitled",
+        "unknown_partition",
+        "unknown_type",
+        "mismatch",
+        "unenforced",
+        "limit",
+        "incompatible_runtime",
+        "incompatible_build",
+    }
+    assert set(GPU_TYPE_REFUSALS) == codes
+    assert GPU_TYPE_REFUSALS["not_entitled"][1] == grpc.StatusCode.PERMISSION_DENIED
+
+
+# sbatch command line ---------------------------------------------------------------
+
+
+def _worker_args(**kwargs) -> list[str]:
+    backend = SlurmBackend(
+        SlurmConfig(ssh_host="hpc", account="acct", partition="dev", time="00:05:00")
+    )
+    result = mock.Mock(returncode=0, stdout=b"12345\n", stderr=b"")
+    with (
+        mock.patch.object(backend, "_require_session"),
+        mock.patch.object(backend.transport, "run", return_value=result) as run,
+    ):
+        assert backend.submit(workdir="/work", script="worker.sbatch", **kwargs) == 12345
+    [call] = run.call_args_list
+    return call.args[0].split(" && ")[-1].split()
+
+
+def test_submit_lowers_the_enforcement_in_place_of_untyped_gpus():
+    typed = _worker_args(gpu=2, gpu_enforcement=GpuTypeCapability("nvidia_h200", None, False, 8))
+    assert [a for a in typed if a.startswith(("--gpus", "--constraint"))] == [
+        "--gpus-per-node=nvidia_h200:2"
+    ]
+    feature = GpuTypeCapability(constraint="a100", scheduler_enforced=True, max_gpus_per_node=4)
+    constrained = _worker_args(gpu=4, gpu_enforcement=feature)
+    assert [a for a in constrained if a.startswith(("--gpus", "--constraint"))] == [
+        "--gpus-per-node=4",
+        "--constraint=a100",
+    ]
+    untyped = _worker_args(gpu=2)
+    assert [a for a in untyped if a.startswith(("--gpus", "--constraint"))] == ["--gpus-per-node=2"]
+
+
+@pytest.mark.parametrize(
+    ("gpu", "capability"),
+    [
+        (0, GpuTypeCapability(gres_type="nvidia_h200", max_gpus_per_node=8)),
+        (1, GpuTypeCapability(constraint="l40", max_gpus_per_node=4)),  # unattested
+    ],
+)
+def test_submit_refuses_an_unenforceable_type_before_ssh(gpu, capability):
+    backend = SlurmBackend(SlurmConfig(ssh_host="hpc", account="acct"))
+    with (
+        mock.patch.object(backend.transport, "run") as run,
+        pytest.raises(ValueError, match="scheduler-enforced"),
+    ):
+        backend.submit(workdir="/work", gpu=gpu, gpu_enforcement=capability)
+    run.assert_not_called()
+
+
+# Registry admission (PostgreSQL and FakeHpc) -------------------------------------------
+
+
+class _GpuTypeMixin(_PartitionMixin):
+    """`_PartitionMixin`'s Platform `nano` with `_document()` as its inventory. Project
+    `alpha`'s default account `proj` is granted `h200` on `16gpus` and `h100` on
+    `dev`; its account `spare` nothing."""
+
+    def use_gpu_types(self, document=None, **profile):
+        self.use_partitions()
+        inventory = parse_inventory(document or _document(), "nano")
+        self.profile = dataclasses.replace(self.profile, gpu_types=inventory, **profile)
+
+    def grant_gpu_type(self, account, partition, gpu_type, project=None):
+        return self.accounts.allow_gpu_type(
+            project or self.project,
+            self.platform_id,
+            account,
+            partition,
+            gpu_type,
+            operator="ops-test",
+            reason="gpu type tests",
+        )
+
+
+class RegistryGpuTypeTests(_GpuTypeMixin, _LimitsBase):
+    limits = PARTITION_LIMITS
+
+    def setUp(self):
+        super().setUp()
+        self.use_gpu_types()
+        self.entitle("proj", "16gpus")
+        self.grant_gpu_type("proj", "16gpus", "h200")
+        self.grant_gpu_type("proj", "16gpus", "a100")
+        self.grant_gpu_type("proj", "16gpus", "l40")
+        self.grant_gpu_type("proj", "dev", "h100")
+        self.admission = self.limited_admission()
+        self.stub = self.serve(self.admission)
+
+    def call(self, gpu_type="", gpu=1, partition="", **extra):
+        request = execution_pb2.ExecuteRequest(
+            payload=cloudpickle.dumps((lambda: 42, (), {})),
+            gpu=gpu,
+            partition=partition,
+            gpu_type=gpu_type,
+        )
+        response = self.stub.Execute(request, timeout=60, metadata=self.metadata(**extra))
+        return cloudpickle.loads(response.result)
+
+    def workers(self):
+        return [c for c in self.sbatch_calls() if c["script"].endswith("scripts/worker.sbatch")]
+
+    def gpu_flags(self, worker):
+        return [f for f in worker["flags"] if f.startswith(("--gpus", "--constraint"))]
+
+    def recorded(self):
+        [attempt] = self.attempts()[-1:]
+        recorded = self.registry.get_attempt(attempt["id"])
+        assert recorded is not None
+        return recorded
+
+    def assert_refused_before_registration(self, call, code, kind):
+        error = self.refused(call)
+        self.assertEqual(error.code(), code)
+        self.assertIn(f"[{kind}]", error.details())
+        self.assertIn("othing was submitted", error.details())
+        self.assert_nothing_sent()
+        self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
+        self.assertEqual(self.sql("SELECT count(*) AS n FROM execution_reservations"), [{"n": 0}])
+        return error
+
+    def test_the_controller_lists_the_capability_with_an_inventory(self):
+        reply = self.stub.GetCapabilities(
+            execution_pb2.CapabilitiesRequest(), timeout=30, metadata=self.metadata()
+        )
+        self.assertIn(PROTOCOL_CAPABILITY, reply.features)
+        self.assertIn("partition", reply.features)
+
+    def test_a_granted_typed_gres_is_passed_exactly_and_recorded(self):
+        self.assertEqual(self.call("h200", gpu=8, partition="16gpus"), 42)
+        [worker] = self.workers()
+        self.assertEqual(self.gpu_flags(worker), ["--gpus-per-node=nvidia_h200:8"])
+        self.assertIn("--partition=16gpus", worker["flags"])
+        self.assertIn("--account=proj", worker["flags"])
+        recorded = self.recorded()
+        self.assertEqual(recorded.options["gpu_type"], ResolvedOption.requested("h200"))
+        resolution = recorded.options["gpu_type_resolution"].value
+        self.assertEqual(
+            resolution,
+            {
+                "requested": "h200",
+                "resolved": "h200",
+                "observed": None,
+                "origin": "request",
+                "partition": "16gpus",
+                "gpus_per_node": 8,
+                "enforcement": {"gres_type": "nvidia_h200"},
+                "architecture": "x86_64",
+                "runtime_digest": FAKE_IMAGE,
+                "inventory": {"platform_id": "nano", "version": 7},
+            },
+        )
+        [execution] = self.sql("SELECT requested_options FROM executions")
+        self.assertEqual(execution["requested_options"]["gpu_type"], "h200")
+        [admitted] = [
+            e for e in self.audit.events(event="execution.admit") if e.outcome == "succeeded"
+        ]
+        self.assertEqual(
+            (admitted.details["gpu_type"], admitted.details["gpu_type_inventory_version"]),
+            ("h200", 7),
+        )
+
+    def test_an_enforced_feature_adds_its_constraint(self):
+        self.assertEqual(self.call("a100", gpu=4, partition="16gpus"), 42)
+        [worker] = self.workers()
+        self.assertEqual(self.gpu_flags(worker), ["--gpus-per-node=4", "--constraint=a100"])
+
+    def test_the_default_partition_needs_its_own_grant(self):
+        self.assertEqual(self.call("h100", gpu=2), 42)
+        [worker] = self.workers()
+        self.assertEqual(self.gpu_flags(worker), ["--gpus-per-node=nvidia_h100:2"])
+        self.assertIn("--partition=dev", worker["flags"])
+
+    def test_an_untyped_call_is_unchanged(self):
+        self.assertEqual(self.call(gpu=2, partition="16gpus"), 42)
+        [worker] = self.workers()
+        self.assertEqual(self.gpu_flags(worker), ["--gpus-per-node=2"])
+        recorded = self.recorded()
+        self.assertNotIn("gpu_type", recorded.options)
+        self.assertNotIn("gpu_type_resolution", recorded.options)
+
+    def test_refusals_never_reach_sbatch(self):
+        cases = [
+            # Granted on 16gpus only, so never the default partition.
+            (
+                {"gpu_type": "h200", "gpu": 1},
+                grpc.StatusCode.PERMISSION_DENIED,
+                "gpu_type_not_permitted",
+            ),
+            (
+                {"gpu_type": "h200", "gpu": 0, "partition": "16gpus"},
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "gpu_type_no_gpus",
+            ),
+            (
+                {"gpu_type": "a100", "gpu": 8, "partition": "16gpus"},
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "gpu_type_limit",
+            ),
+            (
+                {"gpu_type": "l40", "gpu": 1, "partition": "16gpus"},
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "gpu_type_unenforced",
+            ),
+        ]
+        for extra, code, kind in cases:
+            with self.subTest(kind):
+                self.assert_refused_before_registration(lambda e=extra: self.call(**e), code, kind)
+
+    def test_an_ungranted_type_reveals_nothing_about_the_inventory(self):
+        # Neither a type nobody offers nor one the partition lacks: only the grant.
+        for gpu_type in ("gb200", "h100"):
+            with self.subTest(gpu_type):
+                error = self.assert_refused_before_registration(
+                    lambda t=gpu_type: self.call(t, partition="16gpus"),
+                    grpc.StatusCode.PERMISSION_DENIED,
+                    "gpu_type_not_permitted",
+                )
+                self.assertNotIn("offered", error.details())
+
+    def test_a_granted_type_the_partition_lacks_is_a_mismatch_never_substituted(self):
+        self.grant_gpu_type("proj", "dev", "h200")
+        self.grant_gpu_type("proj", "dev", "gb200")
+        self.assert_refused_before_registration(
+            lambda: self.call("h200"), grpc.StatusCode.INVALID_ARGUMENT, "gpu_type_mismatch"
+        )
+        self.assert_refused_before_registration(
+            lambda: self.call("gb200"), grpc.StatusCode.INVALID_ARGUMENT, "gpu_type_unknown"
+        )
+
+    def test_a_malformed_type_is_refused_before_authorization(self):
+        for gpu_type in ("H200", "h200;rm", "a" * 33):
+            with self.subTest(gpu_type):
+                error = self.refused(lambda t=gpu_type: self.call(t))
+                self.assertEqual(
+                    self.code_and_kind(error),
+                    (grpc.StatusCode.INVALID_ARGUMENT, "invalid_gpu_type"),
+                )
+        self.assert_nothing_sent()
+        self.assertEqual(self.audit.events(event="execution.admit"), [])
+
+    def test_a_stale_inventory_refuses_types_but_not_untyped_calls(self):
+        old = (datetime.now(UTC) - timedelta(days=31)).isoformat()
+        self.use_gpu_types(_document(verified_at=old))
+        self.stub = self.serve(self.limited_admission())
+        self.assert_refused_before_registration(
+            lambda: self.call("h200", partition="16gpus"),
+            grpc.StatusCode.FAILED_PRECONDITION,
+            "gpu_type_stale",
+        )
+        self.assertEqual(self.call(gpu=1, partition="16gpus"), 42)
+
+    def test_a_deployed_runtime_other_than_the_verified_one_is_refused_before_sbatch(self):
+        document = _document()
+        document["partitions"]["16gpus"]["runtimes"] = [OTHER_IMAGE]
+        self.use_gpu_types(document)
+        self.stub = self.serve(self.limited_admission())
+        error = self.refused(lambda: self.call("h200", partition="16gpus"))
+        self.assertEqual(
+            self.code_and_kind(error),
+            (grpc.StatusCode.FAILED_PRECONDITION, "gpu_type_incompatible_runtime"),
+        )
+        self.assertEqual(self.workers(), [])
+        [attempt] = self.attempts()
+        self.assertEqual(attempt["status"], "failed")
+
+    def test_a_platform_without_an_inventory_refuses_types_and_lists_no_capability(self):
+        self.use_partitions()
+        self.profile = dataclasses.replace(self.profile, gpu_types=None)
+        self.stub = self.serve(self.limited_admission())
+        reply = self.stub.GetCapabilities(
+            execution_pb2.CapabilitiesRequest(), timeout=30, metadata=self.metadata()
+        )
+        self.assertNotIn(PROTOCOL_CAPABILITY, reply.features)
+        error = self.refused(lambda: self.call("h200", partition="16gpus"))
+        self.assertEqual(
+            self.code_and_kind(error),
+            (grpc.StatusCode.FAILED_PRECONDITION, "gpu_type_unsupported"),
+        )
+        self.assert_nothing_sent()
+        self.assertEqual(self.audit.events(event="execution.admit"), [])
+
+    def test_revoking_the_grant_refuses_the_next_call(self):
+        self.assertEqual(self.call("h200", partition="16gpus"), 42)
+        self.accounts.forbid_gpu_type(
+            self.project, self.platform_id, "proj", "16gpus", "h200", operator="o", reason="r"
+        )
+        error = self.refused(lambda: self.call("h200", partition="16gpus"))
+        self.assertIn("[gpu_type_not_permitted]", error.details())
+        self.assertEqual(len(self.workers()), 1)
+
+    def test_the_database_rechecks_the_grant_with_the_attempt(self):
+        original = self.admission._gpu_type
+
+        def revoke_then_resolve(*args, **kwargs):
+            resolved = original(*args, **kwargs)
+            self.accounts.forbid_gpu_type(
+                self.project, self.platform_id, "proj", "16gpus", "h200", operator="o", reason="r"
+            )
+            return resolved
+
+        with mock.patch.object(self.admission, "_gpu_type", side_effect=revoke_then_resolve):
+            error = self.refused(lambda: self.call("h200", partition="16gpus"))
+        self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
+        self.assertIn("[gpu_type_not_permitted]", error.details())
+        self.assert_nothing_sent()
+        self.assertEqual(self.sql("SELECT count(*) AS n FROM execution_attempts"), [{"n": 0}])
+
+    def test_another_projects_grant_does_not_apply(self):
+        _, session_id = self.session(self.outsider)
+        outsider = Principal(self.outsider, "cli", frozenset({"jobs:run"}), session_id)
+        with self.assertRaises(AdmissionRefusedError) as caught:
+            self.admission.admit(
+                outsider,
+                self.other,
+                SubmissionRequest("execution", gpu=1, gpu_type="h100"),
+                execution_id=uuid.uuid4().hex,
+            )
+        self.assertEqual(caught.exception.reason, "gpu_type_not_permitted")
+
+    def test_a_separate_build_partition_must_match_the_inventory(self):
+        shape = dataclasses.replace(PLATFORM_SHAPE, env_build_partition="16gpus")
+        self.use_partitions(shape=shape)
+        self.profile = dataclasses.replace(
+            self.profile, gpu_types=parse_inventory(_document(), "nano")
+        )
+        admission = self.limited_admission()
+        _, session_id = self.session(self.member)
+        user = Principal(self.member, "cli", frozenset({"jobs:run"}), session_id)
+        # dev's work directory is unverified, so it shares no build with 16gpus.
+        with self.assertRaises(AdmissionRefusedError) as caught:
+            admission.admit(
+                user,
+                self.project,
+                SubmissionRequest("execution", gpu=1, gpu_type="h100"),
+                execution_id=uuid.uuid4().hex,
+            )
+        self.assertEqual(caught.exception.reason, "gpu_type_incompatible_build")
+
+    def use_build_partition(self, document):
+        shape = dataclasses.replace(PLATFORM_SHAPE, env_build_partition="cpu_build")
+        self.use_partitions(shape=shape)
+        self.profile = dataclasses.replace(
+            self.profile, gpu_types=parse_inventory(document, "nano")
+        )
+        admission = self.limited_admission()
+        _, session_id = self.session(self.member)
+        user = Principal(self.member, "cli", frozenset({"jobs:run"}), session_id)
+        return admission, user
+
+    def test_a_described_build_partition_outside_partitions_admits_a_typed_call(self):
+        admission, user = self.use_build_partition(_with_build_partition())
+        admitted = admission.admit(
+            user,
+            self.project,
+            SubmissionRequest(
+                "execution",
+                gpu=2,
+                partition="16gpus",
+                gpu_type="h200",
+                environment_digest="sha256:" + "a" * 64,
+            ),
+            execution_id=uuid.uuid4().hex,
+        )
+        assert admitted.gpu is not None
+        self.assertEqual(admitted.gpu.sbatch_args(), ("--gpus-per-node=nvidia_h200:2",))
+        # Describing it never makes the build partition selectable for calls.
+        with self.assertRaises(AdmissionRefusedError) as caught:
+            admission.admit(
+                user,
+                self.project,
+                SubmissionRequest("execution", gpu=1, partition="cpu_build"),
+                execution_id=uuid.uuid4().hex,
+            )
+        self.assertEqual(caught.exception.reason, "partition_unknown")
+
+    def test_a_build_partition_with_another_workdir_is_refused(self):
+        admission, user = self.use_build_partition(_with_build_partition(workdir="elsewhere"))
+        with self.assertRaises(AdmissionRefusedError) as caught:
+            admission.admit(
+                user,
+                self.project,
+                SubmissionRequest("execution", gpu=1, partition="16gpus", gpu_type="h200"),
+                execution_id=uuid.uuid4().hex,
+            )
+        self.assertEqual(caught.exception.reason, "gpu_type_incompatible_build")
+
+    def test_distributed_calls_keep_gpus_per_node(self):
+        _, session_id = self.session(self.member)
+        user = Principal(self.member, "cli", frozenset({"jobs:run"}), session_id)
+        admitted = self.admission.admit(
+            user,
+            self.project,
+            SubmissionRequest("execution", gpu=8, nodes=2, partition="16gpus", gpu_type="h200"),
+            execution_id=uuid.uuid4().hex,
+        )
+        assert admitted.gpu is not None
+        self.assertEqual(admitted.gpu.sbatch_args(), ("--gpus-per-node=nvidia_h200:8",))
+        self.assertEqual(admitted.gpu.gpus_per_node, 8)
+
+    def test_a_typed_call_keeps_its_srun_step_options(self):
+        _, session_id = self.session(self.member)
+        user = Principal(self.member, "cli", frozenset({"jobs:run"}), session_id)
+        admitted = self.admission.admit(
+            user,
+            self.project,
+            SubmissionRequest(
+                "execution",
+                gpu=8,
+                nodes=2,
+                partition="16gpus",
+                gpu_type="h200",
+                slurm=SlurmOptions.parse({"srun": {"cpu_bind": "cores"}}),
+            ),
+            execution_id=uuid.uuid4().hex,
+        )
+        assert admitted.gpu is not None and admitted.slurm is not None
+        self.assertEqual(admitted.gpu.sbatch_args(), ("--gpus-per-node=nvidia_h200:8",))
+        self.assertEqual(admitted.slurm.srun_args(), ("--cpu-bind=cores",))
+        self.assertEqual(admitted.attempt.options["gpu_type"].value, "h200")
+        self.assertIn("slurm.profile", admitted.attempt.options)
+        requested = admitted.execution.requested_options
+        self.assertEqual(requested["gpu_type"], "h200")
+        self.assertEqual(requested["slurm"], {"srun": {"cpu_bind": "cores"}})
+
+
+class DetachedGpuTypeTests(_GpuTypeMixin, _Limited):
+    limits = PARTITION_LIMITS
+
+    def setUp(self):
+        super().setUp()
+        self.use_gpu_types()
+        self.entitle("proj", "16gpus")
+        self.grant_gpu_type("proj", "16gpus", "h200")
+        self.stub = self.serve(None)
+
+    def submit_typed(self, key, gpu_type="h200", gpu=2):
+        return self.stub.SubmitExecution(
+            execution_pb2.ExecuteRequest(
+                payload=payload(), partition="16gpus", gpu=gpu, gpu_type=gpu_type
+            ),
+            timeout=30,
+            metadata=self.metadata(x_nest_idempotency_key=key),
+        )
+
+    def test_detached_submission_carries_the_type(self):
+        status = self.submit_typed("train-h200")
+        self.idle()
+        [worker] = self.sbatch_calls()
+        self.assertIn("--gpus-per-node=nvidia_h200:2", worker["flags"])
+        self.assertEqual(self.get(status.execution_id).state, "SUCCEEDED")
+
+    def test_detached_refuses_alike_and_one_key_never_names_two_types(self):
+        refused = self.refused(lambda: self.submit_typed(uuid.uuid4().hex, gpu_type="a100"))
+        self.assertIn("[gpu_type_not_permitted]", refused.details())
+        self.assertEqual(self.sbatch_calls(), [])
+        first = self.submit_typed("train")
+        self.idle()
+        conflict = self.refused(lambda: self.submit_typed("train", gpu_type=""))
+        self.assertIn("idempotency_conflict", conflict.details())
+        self.assertEqual(self.submit_typed("train").execution_id, first.execution_id)
+        self.assertEqual(len(self.sbatch_calls()), 1)
+
+
+class ServiceGpuTypeTests(_GpuTypeMixin, _ServiceBase):
+    def setUp(self):
+        super().setUp()
+        self.use_gpu_types()
+        self.grant_gpu_type("proj", "dev", "h100")
+        self.stub = self.serve(None)
+
+    def test_a_service_principal_cannot_require_a_gpu_type(self):
+        error = self.refused(
+            lambda: self.stub.Execute(
+                execution_pb2.ExecuteRequest(payload=payload(), gpu=1, gpu_type="h100"),
+                timeout=60,
+                metadata=self.metadata(self.svc),
+            )
+        )
+        self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
+        self.assertIn("[gpu_type_not_permitted]", error.details())
+        self.assertEqual(self.sbatch_calls(), [])
+
+
+class GpuTypeCLITests(_GpuTypeMixin, _LimitsBase):
+    def cli(self, *args):
+        return self.nest_db("account", *args)
+
+    def audit_events(self):
+        rows = self.sql(
+            "SELECT event FROM security_audit_events "
+            "WHERE event LIKE 'slurm_account.gpu_type.%%' ORDER BY id"
+        )
+        return [row["event"] for row in rows]
+
+    def test_allow_show_forbid_and_audit(self):
+        project = ["--project-id", str(self.project)]
+        code, out, _ = self.cli("allow-gpu-type", "nano", "proj", "16gpus", "h200", *project)
+        self.assertEqual(code, 0, out)
+        self.assertIn("may now require GPU type h200 on partition 16gpus", out)
+        code, _, err = self.cli("allow-gpu-type", "nano", "proj", "16gpus", "h200", *project)
+        self.assertEqual(code, 1)
+        self.assertIn("already", err)
+        [link] = [
+            link
+            for link in self.accounts.mapping(self.project, self.platform_id).links
+            if link.account.account_name == "proj"
+        ]
+        self.assertEqual(link.gpu_types, (("16gpus", "h200"),))
+        code, out, _ = self.cli("forbid-gpu-type", "nano", "proj", "16gpus", "h200", *project)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            self.audit_events(), ["slurm_account.gpu_type.added", "slurm_account.gpu_type.removed"]
+        )
+
+    def test_an_unlinked_account_or_bad_name_is_refused(self):
+        project = ["--project-id", str(self.other)]
+        code, _, err = self.cli("allow-gpu-type", "nano", "spare", "dev", "h200", *project)
+        self.assertEqual(code, 1)
+        self.assertIn("not linked", err)
+        project = ["--project-id", str(self.project)]
+        code, _, _ = self.cli("allow-gpu-type", "nano", "proj", "dev", "H200", *project)
+        self.assertEqual(code, 2)
+
+    def test_unlinking_the_account_removes_its_gpu_types(self):
+        self.grant_gpu_type("proj", "dev", "h100")
+        self.accounts.unlink_project(
+            self.project, self.platform_id, "proj", operator="o", reason="r"
+        )
+        self.assertEqual(
+            self.sql("SELECT count(*) AS n FROM project_platform_account_gpu_types"), [{"n": 0}]
+        )
+
+    def test_rows_are_operator_managed(self):
+        self.grant_gpu_type("proj", "dev", "h100")
+        with self.assertRaises(psycopg.errors.InsufficientPrivilege), connect(self.url) as conn:
+            conn.execute(
+                "INSERT INTO project_platform_account_gpu_types "
+                "(project_id, platform_id, slurm_account_id, partition, gpu_type) "
+                "SELECT project_id, platform_id, slurm_account_id, 'dev', 'a100' "
+                "FROM project_platform_accounts LIMIT 1"
+            )
+        with self.assertRaises(psycopg.errors.InsufficientPrivilege), connect(self.url) as conn:
+            conn.execute("DELETE FROM project_platform_account_gpu_types")
+        self.assertEqual(
+            self.sql("SELECT count(*) AS n FROM project_platform_account_gpu_types"), [{"n": 1}]
+        )
