@@ -184,18 +184,51 @@ API](privileged-api#delete-a-user) lists every refusal.
 ### Erase a deleted user's personal data
 
 Erasing personal data is a manual operator step. Use it when a deleted person
-asks for it. Run it with the same database credentials as `nest-db`, after the
-User is deleted:
+asks for it, after the User is deleted. Use the same database credentials as
+`nest-db`.
 
-```sql
-BEGIN;
-UPDATE users SET display_name = NULL, email = NULL, updated_at = now()
-    WHERE id = '<user-id>' AND status = 'deleted';
-UPDATE user_identities SET email = NULL, email_verified = false
-    WHERE user_id = '<user-id>'
-    AND EXISTS (SELECT 1 FROM users WHERE id = '<user-id>' AND status = 'deleted');
-COMMIT;
-```
+1. Find the User's ID, and check that it shows `status=deleted`:
+
+   ```console
+   $ nest-db admin find-user --email person@example.com
+   ```
+
+   Stop if the status is anything else: delete the User first.
+
+2. Open a SQL shell on the Nest database with the ID set once, so it can't be
+   mistyped between statements:
+
+   ```console
+   $ psql "$NEST_DATABASE_URL" -v ON_ERROR_STOP=1 -v uid=<user-id>
+   ```
+
+   For the Docker-managed database ([Store Controller records in
+   PostgreSQL](database)), run `docker compose --profile local-db exec postgres
+   psql -U nest -v ON_ERROR_STOP=1 -v uid=<user-id>` instead.
+
+3. Erase, checking each row count before you commit:
+
+   ```sql
+   BEGIN;
+   SELECT status, display_name, email FROM users WHERE id = :'uid';
+   -- Expect one row with status 'deleted'. Otherwise: ROLLBACK;
+   UPDATE users SET display_name = NULL, email = NULL, updated_at = now()
+       WHERE id = :'uid' AND status = 'deleted';
+   -- Expect UPDATE 1. On UPDATE 0: ROLLBACK; nothing was erased.
+   UPDATE user_identities SET email = NULL, email_verified = false
+       WHERE user_id = :'uid'
+       AND EXISTS (SELECT 1 FROM users WHERE id = :'uid' AND status = 'deleted');
+   -- Expect one row per identity they signed in with.
+   COMMIT;
+   ```
+
+4. Check the result. Every address should be empty:
+
+   ```sql
+   SELECT u.display_name, u.email, i.email AS identity_email
+       FROM users u LEFT JOIN user_identities i ON i.user_id = u.id
+       WHERE u.id = :'uid';
+   ```
 
 This clears the name and the email addresses Nest shows for them. It keeps:
 
