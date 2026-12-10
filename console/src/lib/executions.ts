@@ -420,7 +420,11 @@ export function buildStep(
 			text: `Environment build running for ${took(now)}${job}`,
 			tone: 'info'
 		};
-	return { at: b.queued_at, text: `Environment build submitted${job}`, tone: 'info' };
+	return {
+		at: b.queued_at,
+		text: b.slurm_job_id ? `Environment build submitted${job}` : 'Environment build pending',
+		tone: 'info'
+	};
 }
 
 /** Builds the listing's query: only what is set. */
@@ -464,7 +468,9 @@ export interface TimelineStep {
 /**
  * An attempt's timeline up to its outcome, in one order whether the environment was built or
  * came from the cache: Accepted, then the environment (build submitted, built, or cache hit),
- * then the worker's `sbatch`, then Slurm's acceptance. `sbatch_started_at` is the attempt's
+ * then the worker's `sbatch`, then the Slurm job Nest recorded. That time is when Nest recorded the job ID, which a
+ * reconciliation after a lost answer sets later than Slurm's own submit, so it is not called
+ * Slurm's acceptance. `sbatch_started_at` is the attempt's
  * first `sbatch`, so with a build it is the build job's, and Nest records no separate time for
  * the worker's own `sbatch`: that row is shown without one, never with a guessed time.
  */
@@ -474,22 +480,34 @@ export function submissionSteps(a: Attempt): TimelineStep[] {
 	const ended = ['SUCCEEDED', 'FAILED', 'CANCELLED', 'UNKNOWN'].includes(a.state);
 	const built = env?.source === 'build';
 	if (built && env) {
-		const job = env.slurm_job_id ? ` (job ${env.slurm_job_id})` : '';
+		// Only a recorded build job ID says Slurm has it; before that the fence has only passed.
 		const sent = a.sbatch_started_at ?? env.queued_at;
-		if (sent) out.push({ at: sent, text: `Environment build submitted${job}`, tone: 'plain' });
+		if (sent && env.slurm_job_id)
+			out.push({
+				at: sent,
+				text: `Environment build submitted (job ${env.slurm_job_id})`,
+				tone: 'plain'
+			});
 		const b = buildStep(env, ended);
-		// The submitted row above already says "submitted"; a queued build adds nothing.
-		if (!(env.state === 'pending' && !ended)) out.push(b);
+		// A build that Slurm has is already said by the row above; a pending one has no job yet.
+		if (!(env.state === 'pending' && env.slurm_job_id && !ended)) out.push(b);
 	} else if (env) {
 		out.push(buildStep(env, ended));
 	}
+	// "Worker" only where the environment step says there was one; batch and older records
+	// have no such evidence, so the row is neutral.
 	const workerAt = built ? null : a.sbatch_started_at;
 	const workerSent = built ? env?.state === 'succeeded' && !!a.submitted_at : !!workerAt;
-	if (workerSent) out.push({ at: workerAt, text: 'Worker sent to Slurm', tone: 'plain' });
+	if (workerSent)
+		out.push({
+			at: workerAt,
+			text: env ? 'Worker sent to Slurm' : 'Sent to Slurm (sbatch)',
+			tone: 'plain'
+		});
 	if (a.submitted_at)
 		out.push({
 			at: a.submitted_at,
-			text: a.slurm_job_id ? `Slurm accepted job ${a.slurm_job_id}` : 'Slurm accepted it',
+			text: a.slurm_job_id ? `Slurm job ${a.slurm_job_id} recorded` : 'Slurm job recorded',
 			tone: 'info'
 		});
 	if (a.cancel_requested_at)

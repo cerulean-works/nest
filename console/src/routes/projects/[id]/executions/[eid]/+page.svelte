@@ -415,7 +415,7 @@
 			</dd>
 			<dt class="text-muted-foreground">Accepted</dt>
 			<dd>{when(run.created_at)}</dd>
-			<dt class="text-muted-foreground">Submitted to Slurm</dt>
+			<dt class="text-muted-foreground">Slurm job recorded</dt>
 			<dd>{when(run.submitted_at)}</dd>
 			<dt class="text-muted-foreground">Finished</dt>
 			<dd>{when(run.finished_at)}</dd>

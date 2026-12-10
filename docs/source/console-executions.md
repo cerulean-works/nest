@@ -73,7 +73,7 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
 [Reconcile an unknown attempt](execution-registry#reconcile-an-unknown-attempt)).
 
 - **Timeline**: what Nest recorded for each attempt, in order. That includes
-  acceptance, the environment build, the `sbatch`, Slurm's job ID, any
+  acceptance, the environment build, the `sbatch`, the Slurm job ID Nest recorded, any
   cancellation request and when `scancel` was sent, and the final state as
   Slurm reported it.
 - **Environment build**: a call that ships environment files either finds its
@@ -84,7 +84,7 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   **Unknown**) says it was last seen queued or running; Nest never guesses its
   outcome. Runs from before Nest recorded builds, and calls without environment
   files, show no build step. A failed build is not the run's Slurm job: the
-  attempt shows no "Slurm accepted job" step and no accounting for it, since the
+  attempt shows no "Slurm job recorded" step and no accounting for it, since the
   worker never ran (runs recorded before this change still show the build job
   there).
 - **Build log** (under **Error**, when Slurm reported the build failed): the last

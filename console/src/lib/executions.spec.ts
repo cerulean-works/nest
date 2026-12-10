@@ -187,7 +187,7 @@ describe('executions', () => {
 			'Environment build running for 2 min 05 s (job 41)'
 		);
 		expect(buildStep({ ...base, source: 'build', state: 'pending' }, false).text).toBe(
-			'Environment build submitted'
+			'Environment build pending'
 		);
 		// An attempt that ended without the build's outcome: unknown, never guessed.
 		expect(buildStep({ ...built, state: 'running' }, true)).toMatchObject({
@@ -271,7 +271,7 @@ describe('executions', () => {
 				'Environment build submitted (job 41)',
 				'Environment built in 1 min 42 s (job 41)',
 				'Worker sent to Slurm',
-				'Slurm accepted job 42'
+				'Slurm job 42 recorded'
 			]);
 			// The build's sbatch time is on the build row, not the worker's.
 			expect(steps[1].at).toBe('2026-12-10T06:01:00+00:00');
@@ -292,9 +292,57 @@ describe('executions', () => {
 				'Accepted by Nest',
 				'Environment ready (cache hit)',
 				'Worker sent to Slurm',
-				'Slurm accepted job 42'
+				'Slurm job 42 recorded'
 			]);
 			expect(steps[2].at).toBe('2026-12-10T06:01:05+00:00');
+		});
+
+		it('does not call a failed build or a bare fence a submission', () => {
+			const failed = submissionSteps(
+				attempt({
+					state: 'FAILED',
+					sbatch_started_at: '2026-12-10T06:01:00+00:00',
+					environment_build: {
+						...env,
+						source: 'build',
+						state: 'failed',
+						failure_reason: 'boom'
+					}
+				})
+			);
+			expect(failed.map((s) => s.text)).toEqual([
+				'Accepted by Nest',
+				'Environment build submitted (job 41)',
+				'Environment build failed (job 41): boom'
+			]);
+			// Fence passed, no build job recorded yet: nothing says Slurm has it.
+			const fence = submissionSteps(
+				attempt({
+					sbatch_started_at: '2026-12-10T06:01:00+00:00',
+					environment_build: { ...env, source: 'build', state: 'pending', slurm_job_id: null }
+				})
+			);
+			expect(fence.map((s) => s.text)).toEqual(['Accepted by Nest', 'Environment build pending']);
+			const cancelled = submissionSteps(
+				attempt({
+					state: 'CANCELLED',
+					cancel_requested_at: '2026-12-10T06:01:30+00:00',
+					environment_build: { ...env, source: 'build', state: 'running' }
+				})
+			);
+			expect(cancelled.map((s) => s.text)).toContain(
+				'Environment build (job 41): last seen running, outcome not recorded'
+			);
+		});
+
+		it('shows only Accepted for a run with no sbatch evidence', () => {
+			expect(submissionSteps(attempt({})).map((s) => s.text)).toEqual(['Accepted by Nest']);
+			// A reconciled job: recorded without a worker row's time of its own.
+			expect(
+				submissionSteps(
+					attempt({ submitted_at: '2026-12-10T07:00:00+00:00', slurm_job_id: 9 })
+				).map((s) => s.text)
+			).toEqual(['Accepted by Nest', 'Slurm job 9 recorded']);
 		});
 
 		it('keeps an attempt without a recorded environment as before', () => {
@@ -306,8 +354,8 @@ describe('executions', () => {
 			);
 			expect(steps.map((s) => s.text)).toEqual([
 				'Accepted by Nest',
-				'Worker sent to Slurm',
-				'Slurm accepted it'
+				'Sent to Slurm (sbatch)',
+				'Slurm job recorded'
 			]);
 		});
 	});
