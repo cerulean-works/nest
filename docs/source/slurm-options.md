@@ -142,8 +142,11 @@ The operator defines a Platform's profiles in `NEST_PLATFORM_<ID>_SLURM_PROFILES
   reserves every CPU and GPU of each node, because Slurm allocates all CPUs and
   GRES of an exclusive job's nodes (and only the memory it requested). The
   reservation is checked against the admission limits like any other. Elsewhere it
-  is refused (`slurm_exclusive_unaccounted`). The managed rank layout still runs one
-  rank per requested GPU.
+  is refused (`slurm_exclusive_unaccounted`). The node size is an aggregate GPU
+  count, not a per-type composition, so it cannot prove that every GPU of an
+  exclusive node is of an explicit `gpu_type` the call is entitled to: an exclusive
+  call with an explicit `gpu_type` is refused (`slurm_exclusive_gpu_type_unproven`).
+  The managed rank layout still runs one rank per requested GPU.
 
 A tuned default profile applies to every call, including distributed calls without
 `slurm=`; roll out the worker bundle first, since a worker without step options
@@ -187,6 +190,7 @@ is authorized or recorded, and refuses what it cannot enforce:
 | `slurm_option_not_permitted` | `PERMISSION_DENIED` | The profile does not permit the option, the Project's account is not granted it (or lost the grant before the attempt was recorded), or a restricted profile is not granted. |
 | `slurm_profile_unknown` | `INVALID_ARGUMENT` | The Platform has no such profile. |
 | `slurm_exclusive_unaccounted` | `FAILED_PRECONDITION` | `sbatch.exclusive` on a partition whose node size the profile does not declare. |
+| `slurm_exclusive_gpu_type_unproven` | `FAILED_PRECONDITION` | `sbatch.exclusive` together with an explicit `gpu_type`; drop one of them. |
 | `slurm_defaults_invalid` | `FAILED_PRECONDITION` | The Project's stored defaults are not valid any more. |
 | `account_not_permitted` | `PERMISSION_DENIED` | `sbatch.account` names an account not linked to the Project for the mode. |
 

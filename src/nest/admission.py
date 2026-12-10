@@ -1102,7 +1102,9 @@ class RegistryAdmission:
         slurm, slurm_grants = self._slurm(project_id, platform, request, resolution)
         reservation = self._reservation(request, time_limit, shape)
         if slurm is not None and slurm.exclusive:
-            reservation = self._exclusive_reservation(slurm, reservation, partition)
+            reservation = self._exclusive_reservation(
+                slurm, reservation, partition, typed=gpu is not None
+            )
         if (
             self.limits is not None
             and request.kind == "batch"
@@ -1426,18 +1428,40 @@ class RegistryAdmission:
         return resolved, tuple(grants)
 
     def _exclusive_reservation(
-        self, slurm: ResolvedSlurmOptions, reservation: Reservation, partition: str
+        self,
+        slurm: ResolvedSlurmOptions,
+        reservation: Reservation,
+        partition: str,
+        *,
+        typed: bool = False,
     ) -> Reservation:
         """
         The reservation of an exclusive job: Slurm allocates every CPU and GPU (GRES)
         of each of its nodes, and as much memory as requested, so whole nodes are
         reserved, from the node size the profile declares for the partition.
 
+        The node size is an aggregate GPU count, not a per-type node composition, so
+        it cannot prove that every GPU an exclusive node holds is of an explicit
+        `gpu_type` the call is entitled to. An exclusive call with an explicit type
+        (`typed`) is refused rather than reserved by count alone.
+
         Raises:
-            [`admission.AdmissionRefusedError`]: `slurm_exclusive_unaccounted`
-                (`FAILED_PRECONDITION`) when the profile declares no node size for
-                the partition, so the allocation cannot be represented.
+            [`admission.AdmissionRefusedError`]: `slurm_exclusive_gpu_type_unproven`
+                (`FAILED_PRECONDITION`) for an exclusive call with an explicit GPU
+                type; `slurm_exclusive_unaccounted` (`FAILED_PRECONDITION`) when the
+                profile declares no node size for the partition, so the allocation
+                cannot be represented.
         """
+        if typed:
+            raise AdmissionRefusedError(
+                "slurm_exclusive_gpu_type_unproven",
+                "sbatch.exclusive would hold every GPU of whole nodes of partition "
+                f"{partition!r}, and Nest cannot prove they are all of the requested "
+                "gpu_type and entitled to it; nothing was submitted. Drop "
+                "sbatch.exclusive or gpu_type",
+                grpc.StatusCode.FAILED_PRECONDITION,
+                {"option": f"{SBATCH}.exclusive", "partition": partition},
+            )
         profile = self.profile.slurm_profiles.get(slurm.profile_id)
         size = profile.node_size(partition) if profile is not None else None
         if size is None:

@@ -22,7 +22,8 @@ import cloudpickle
 import grpc
 import pytest
 from test_admission_limits import _LimitsBase
-from test_call_gpu_type import _problems, _settings
+from test_call_gpu_type import _GpuTypeMixin, _problems, _settings
+from test_call_partition import PARTITION_LIMITS
 from test_registry_admission import OPS
 
 import nest
@@ -717,3 +718,50 @@ class RegistryAllocationTests(_LimitsBase):
                 self.project,
                 self.platform_id,
             )
+
+
+class ExclusiveGpuTypeTests(_GpuTypeMixin, _LimitsBase):
+    """A profile's node size is an aggregate GPU count, not a per-type composition, so
+    an exclusive call with an explicit GPU type is refused before `sbatch`."""
+
+    limits = PARTITION_LIMITS
+
+    def setUp(self):
+        super().setUp()
+        document = _profiles()
+        document["profiles"][0]["exclusive_nodes"] = {"16gpus": {"cpus": 32, "gpus": 8}}
+        self.use_gpu_types(slurm_profiles=parse_profiles(document))
+        self.entitle("proj", "16gpus")
+        self.grant_gpu_type("proj", "16gpus", "h200")
+        self.accounts.allow_slurm_grant(
+            self.project, self.platform_id, "proj", "exclusive", "true", **OPS
+        )
+        self.stub = self.serve(self.limited_admission())
+
+    def call(self, gpu_type=""):
+        request = execution_pb2.ExecuteRequest(
+            payload=cloudpickle.dumps((lambda: 42, (), {})),
+            gpu=1,
+            partition="16gpus",
+            gpu_type=gpu_type,
+        )
+        request.slurm.sbatch.update({"exclusive": "true"})
+        response = self.stub.Execute(request, timeout=60, metadata=self.metadata())
+        return cloudpickle.loads(response.result)
+
+    def test_exclusive_with_an_explicit_gpu_type_is_refused(self):
+        error = self.refused(lambda: self.call("h200"))
+        self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertIn("[slurm_exclusive_gpu_type_unproven]", error.details())
+        self.assertEqual(self.sbatch_calls(), [])
+        self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
+        self.assertEqual(self.sql("SELECT count(*) AS n FROM execution_reservations"), [{"n": 0}])
+
+    def test_untyped_exclusive_still_reserves_whole_nodes(self):
+        self.assertEqual(self.call(), 42)
+        [worker] = [c for c in self.sbatch_calls() if c["script"].endswith("worker.sbatch")]
+        self.assertIn("--exclusive", worker["flags"])
+        [audit] = [
+            e for e in self.audit.events(event="execution.admit") if e.outcome == "succeeded"
+        ]
+        self.assertEqual((audit.details["cpu"], audit.details["gpu"]), (32, 8))
