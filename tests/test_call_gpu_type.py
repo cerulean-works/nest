@@ -46,6 +46,7 @@ from nest.gpu_types import (
     PROTOCOL_CAPABILITY,
     GpuTypeCapability,
     GpuTypeLimit,
+    PlatformCapabilities,
     attributed_gpu_type,
     gpu_flags,
     parse_inventory,
@@ -347,6 +348,17 @@ def test_limits_need_every_selectable_partition_described():
     assert inventory is not None and inventory.limit("h200") is not None
 
 
+def test_the_inventory_names_the_platform_architecture():
+    assert parse_inventory(_document(), "nano").architecture == "x86_64"
+    document = _document()
+    for partition in document["partitions"].values():
+        partition["architecture"] = "aarch64"
+    assert parse_inventory(document, "nano").architecture == "aarch64"
+    # No partitions, no architecture: the backend falls back to the login node's.
+    empty = PlatformCapabilities("nano", 1, datetime.now(UTC))
+    assert empty.architecture is None
+
+
 def test_limits_need_the_execution_registry():
     capped = json.dumps(_document(gpu_type_limits=LIMITS))
     # The legacy path would run untyped calls and batch scripts past every cap.
@@ -577,6 +589,67 @@ class RegistryGpuTypeTests(_GpuTypeMixin, _LimitsBase):
         self.assertEqual(self.sql("SELECT count(*) AS n FROM executions"), [{"n": 0}])
         self.assertEqual(self.sql("SELECT count(*) AS n FROM execution_reservations"), [{"n": 0}])
         return error
+
+    def architecture_passed(self, partition):
+        """The architecture the Controller checks a call's environment cache under."""
+        with mock.patch.object(
+            self.backend, "prepare_environment_bytes", side_effect=RuntimeError("stop")
+        ) as prepare:
+            self.refused(
+                lambda: self.stub.Execute(
+                    execution_pb2.ExecuteRequest(
+                        payload=cloudpickle.dumps((lambda: 42, (), {})),
+                        gpu=1,
+                        partition=partition,
+                        environment=execution_pb2.EnvironmentFiles(
+                            pyproject_toml=b"[project]\nname='x'\n", uv_lock=b"version = 1\n"
+                        ),
+                    ),
+                    timeout=30,
+                    metadata=self.metadata(),
+                )
+            )
+        prepare.assert_called_once()
+        return prepare.call_args.kwargs["architecture"]
+
+    def with_build_partition(self, build_partition):
+        self.profile = dataclasses.replace(
+            self.profile,
+            shape=dataclasses.replace(self.profile.shape, env_build_partition=build_partition),
+        )
+        self.admission = self.limited_admission()
+        self.stub = self.serve(self.admission)
+
+    def test_the_environment_is_named_after_the_inventory_architecture(self):
+        # The build and the worker name the runtime on a compute node, so the
+        # Controller checks the cache with that architecture, not its login node's.
+        self.assertEqual(self.admission.cache_architecture("16gpus"), "x86_64")
+        self.assertEqual(self.architecture_passed("16gpus"), "x86_64")
+
+    def test_an_undescribed_partition_keeps_the_login_node_architecture(self):
+        # A partial inventory without limits: `cpu` is selectable but not described,
+        # so no other partition's architecture names its cache.
+        self.entitle("proj", "cpu")
+        self.assertIsNone(self.admission.cache_architecture("cpu"))
+        self.assertIsNone(self.architecture_passed("cpu"))
+
+    def test_an_undescribed_build_partition_keeps_the_login_node_architecture(self):
+        self.with_build_partition("cpu_build")  # not in the inventory
+        self.assertIsNone(self.admission.cache_architecture("16gpus"))
+        self.assertIsNone(self.architecture_passed("16gpus"))
+        # A described build partition of the same architecture verifies the route.
+        self.with_build_partition("dev")
+        self.assertEqual(self.admission.cache_architecture("16gpus"), "x86_64")
+
+    def test_a_route_across_architectures_is_never_given_a_cache_key(self):
+        # Configuration refuses such an inventory; the admission refuses it too.
+        document = _document()
+        document["partitions"]["dev"]["architecture"] = "aarch64"
+        self.use_gpu_types(document)
+        self.with_build_partition("dev")
+        with self.assertRaisesRegex(ValueError, "different CPU architectures"):
+            self.admission.cache_architecture("16gpus")
+        self.assertEqual(self.admission.cache_architecture("dev"), "aarch64")
 
     def test_the_controller_lists_the_capability_with_an_inventory(self):
         reply = self.stub.GetCapabilities(

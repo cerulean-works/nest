@@ -312,7 +312,7 @@ def test_environment_cache_logging_omits_dependency_contents(
         return SimpleNamespace(returncode=0, stdout=b"")
 
     monkeypatch.setattr("nest.backends.transport.subprocess.run", upload)
-    monkeypatch.setattr(backend, "environment_ready", lambda _: True)
+    monkeypatch.setattr(backend, "environment_ready", lambda _env_dir, **_: True)
     monkeypatch.setattr(
         backend,
         "build_environment",

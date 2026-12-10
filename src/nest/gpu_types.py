@@ -359,6 +359,15 @@ class PlatformCapabilities:
     def known_type(self, gpu_type: str) -> bool:
         return any(partition.capability(gpu_type) for partition in self.partitions)
 
+    @property
+    def architecture(self) -> str | None:
+        """
+        The compute nodes' CPU architecture when every described partition shares
+        one (configuration refuses a Platform that mixes them), else `None`.
+        """
+        architectures = {partition.architecture for partition in self.partitions}
+        return architectures.pop() if len(architectures) == 1 else None
+
     def limit(self, gpu_type: str) -> GpuTypeLimit | None:
         for name, limit in self.limits:
             if name == gpu_type:
