@@ -3201,6 +3201,13 @@ def build_admission(
         [`db.DatabaseError`]: If the served Platform is not in the catalog.
     """
     if config.execution_registry != "required":
+        inventory = config.platform.gpu_types if config.platform is not None else None
+        if inventory is not None and inventory.limits:
+            # load_controller_config refuses this; never serve the legacy path past caps.
+            raise ValueError(
+                "gpu_type_limits need NEST_EXECUTION_REGISTRY=required: the legacy path "
+                "would run calls without counting them"
+            )
         if config.auth == "session" and config.platform is not None:
             logger.warning(
                 "NEST_EXECUTION_REGISTRY=legacy: Slurm submissions to %r are recorded only in "

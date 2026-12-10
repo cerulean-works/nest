@@ -176,6 +176,9 @@ is recorded with each reservation (`execution_reservations.gpu_type`, migration
 0034). So that no cap is bypassed by leaving the type out, once the inventory sets
 any `gpu_type_limits`:
 
+- The Controller must run with `NEST_EXECUTION_REGISTRY=required`, or it doesn't
+  start: the legacy path keeps no reservations to count, so it would run untyped
+  calls and batch scripts past every cap.
 - Every partition calls can select (`PARTITION` and `PARTITIONS`) must be described
   in the inventory, or the Controller doesn't start; describe one without GPUs of a
   listed type with `"gpu_types": {}`.

@@ -401,8 +401,9 @@ A call may require a GPU type (`@nest.remote(gpu_type="h200")`) only on a Platfo
 whose operator configured this inventory, and only when the Project's Slurm account
 is granted that type on the call's partition (`nest-db account allow-gpu-type`).
 See [Explicit GPU types](gpu-types#configure-the-inventory) for the format. Its
-optional `gpu_type_limits` caps live GPUs of a type per Project and in total; see
-[Per-type limits](gpu-types#per-type-limits).
+optional `gpu_type_limits` caps live GPUs of a type per Project and in total, and
+needs `NEST_EXECUTION_REGISTRY=required` (the Controller refuses to start without
+it); see [Per-type limits](gpu-types#per-type-limits).
 
 | Variable | Default | Behavior |
 | --- | --- | --- |
