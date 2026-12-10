@@ -16,6 +16,8 @@ from test_console_executions import _BrowserBase, _ConsoleExecutionsBase
 from test_detached import payload
 
 from nest import _logging
+from nest.auth.executions_api import ExecutionConsole
+from nest.authz import AccessDeniedError, Principal
 from nest.db import ExecutionRegistry
 from nest.proto import execution_pb2
 
@@ -271,9 +273,10 @@ class BuildLogAccessTests(_BuildBase):
                 )
         denied = self.sql(
             "SELECT details FROM security_audit_events WHERE outcome = 'denied' "
-            "AND event = 'run.read' AND actor_user_id = %s",
+            "AND event = 'artifact.read_sensitive' AND actor_user_id = %s",
             self.member,
         )
+        # Recorded by the same `require_platform_admin` as the worker log (#287).
         self.assertIn("build_log", [(d["details"] or {}).get("read") for d in denied])
         # Nothing was read for them.
         self.assertNotIn(
@@ -297,6 +300,23 @@ class BuildLogAccessTests(_BuildBase):
         self.assertEqual(status, 200)
         self.assertIn(f"execution-{self.execution_id}-build.log", headers["Content-Disposition"])
         self.assertNotIn(b"s3cr3t", body)
+
+    def test_a_cli_session_follows_the_same_rule(self):
+        # Platform admin is read from the database, whatever the session: a CLI
+        # session gets the build log on the same terms as a browser one.
+        console = ExecutionConsole(self.access, self.admission, None)
+        member = Principal(self.member, "cli", frozenset({"jobs:run"}))
+        with self.assertRaises(AccessDeniedError) as raised:
+            console.build_log(member, self.project, self.execution_id, limit=4096)
+        self.assertEqual(raised.exception.reason, "platform_admin_required")
+        self.identities.grant_platform_role(self.owner, operator="tests", reason="build log")
+        owner = Principal(self.owner, "cli", frozenset({"jobs:run"}))
+        view = console.build_log(owner, self.project, self.execution_id, limit=4096)
+        self.assertEqual((view.status, view.text), ("available", "resolving\ntoken=***\nbuilt\n"))
+        # A CLI session still needs the scope that reading the run's output needs.
+        unscoped = Principal(self.owner, "cli", frozenset({"projects:read"}))
+        with self.assertRaises(AccessDeniedError):
+            console.build_log(unscoped, self.project, self.execution_id, limit=4096)
 
     def test_a_platform_admin_still_needs_to_open_the_run(self):
         # A platform administrator who is a viewer of the Project, or outside it,

@@ -40,7 +40,9 @@ role the Project's runs (see the permission matrix in [`authz.decide`]).
   build job's state, times and failure reason, to everyone who may open the run.
   The build log itself (`<worker_workdir>/env-<job_id>.out`, the same fixed
   path, redaction and windowing as the worker log) is read only by an active
-  `platform_admin` in a browser session who may also open the run; a refusal is
+  `platform_admin` (browser or CLI session, read from the database per request)
+  who may also open the run, through the same
+  [`authz.ExecutionAccess.require_platform_admin`] as the worker log; a refusal is
   `403 forbidden` (`platform_admin_required`) and recorded, and every allowed
   read is audited (`run.read`, `read: build_log`) before anything is read.
 - A result is never read, downloaded or unpickled here: the page says whether
@@ -441,7 +443,8 @@ class ExecutionConsole:
         most `limit` bytes, redacted: for platform administrators only (#288).
 
         The caller needs what reading the run's own log needs, and to be an active
-        `platform_admin` through a browser session, read from the database now.
+        `platform_admin` (browser or CLI session), read from the database now
+        ([`authz.ExecutionAccess.require_platform_admin`]).
         Every allowed read is audited (`run.read`, `read: build_log`) before
         anything is read; a refusal is recorded too.
 
@@ -454,16 +457,9 @@ class ExecutionConsole:
         admission = self._admission()
         self._limit(who)
         self._record(who, project_id, execution_id, Action.RUN_READ, output=True)
-        if not self._platform_admin(who):
-            decision = Decision(False, "platform_admin_required")
-            self.access.authorizer.denied(
-                who,
-                str(Action.RUN_READ),
-                project_id,
-                decision.reason,
-                {"read": "build_log", "execution_id": execution_id, "via": "console"},
-            )
-            raise AccessDeniedError(Action.RUN_READ, decision)
+        self.access.require_platform_admin(
+            who, project_id, execution_id=execution_id, read="build_log"
+        )
         record = self._record(
             who,
             project_id,
@@ -502,9 +498,6 @@ class ExecutionConsole:
         )
 
     def _platform_admin(self, who: Principal) -> bool:
-        """Whether the caller is an active `platform_admin` in a browser session now."""
-        if who.session_kind != "browser":
-            return False
         with transaction(self.access.authorizer.database, None, "read a platform role") as cursor:
             return is_platform_admin(cursor, who.user_id)
 
