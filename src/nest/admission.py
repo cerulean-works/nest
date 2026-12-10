@@ -1105,7 +1105,7 @@ class RegistryAdmission:
         )
         shape = selected.shape if selected is not None else self.profile.shape
         gpu = self._gpu_type(service, project_id, platform, request, resolution, partition)
-        reservation = self._reservation(request, time_limit, shape)
+        reservation = self._reservation(request, time_limit, shape, partition)
         reservation, gpu_type_cap = self._gpu_type_usage(request, reservation, partition, gpu)
         if (
             self.limits is not None
@@ -1657,6 +1657,7 @@ class RegistryAdmission:
         request: SubmissionRequest,
         time_limit: str | None,
         policy: JobShapePolicy | None = None,
+        partition: str | None = None,
     ) -> Reservation:
         """
         What the job is allocated, not just what was asked for.
@@ -1673,7 +1674,9 @@ class RegistryAdmission:
 
         A time of `0` is Slurm's "no time limit", so it is no walltime (`None`),
         like `UNLIMITED`. `policy` is the selected partition's shape (see
-        [`config.PartitionPolicy`]); unset, the Platform's.
+        [`config.PartitionPolicy`]); unset, the Platform's. With an environment, the
+        build's partition (`ENV_BUILD_PARTITION`, else `partition`) and GPUs are
+        recorded with the reservation for per-type caps.
         """
         walltime = (slurm_time_seconds(time_limit) or None) if time_limit else None
         if request.kind == "batch":
@@ -1689,9 +1692,12 @@ class RegistryAdmission:
             self.worker_memory_mb(request, policy),
         )
         gpu, cpu = shape.gpus, shape.cpus
+        build_gpus = build_partition = None
         if request.environment_digest is not None:
             build = slurm_time_seconds(ENVIRONMENT_BUILD_TIME)
-            build_gpus, build_cpus, _ = environment_build_allocation(self.profile.shape)
+            build_gpus, build_cpus, build_partition = environment_build_allocation(
+                self.profile.shape, partition=partition
+            )
             gpu, cpu = max(gpu, build_gpus), max(cpu, build_cpus)
             walltime = max(walltime, build) if walltime and build else walltime
         return Reservation(
@@ -1700,6 +1706,8 @@ class RegistryAdmission:
             walltime_seconds=walltime,
             nodes=shape.nodes,
             memory_mb=shape.memory_mb,
+            build_partition=build_partition,
+            build_gpus=build_gpus,
         )
 
     def _check_repeat(self, execution: Execution, project_id: UUID, *, detached: bool) -> None:

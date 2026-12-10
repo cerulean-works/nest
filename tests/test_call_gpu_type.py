@@ -1191,6 +1191,76 @@ class GpuTypeLimitTests(_GpuTypeMixin, _LimitsBase):
         # Without an environment no build runs.
         self.admit(gpu=1, partition="16gpus", gpu_type="a100")
 
+    def build_elsewhere(self, gpus=1):
+        """Builds on `16gpus` (which offers h200) for calls whose worker runs on dev."""
+        self.profile = dataclasses.replace(
+            self.profile,
+            shape=dataclasses.replace(
+                self.profile.shape, env_build_gpus=gpus, env_build_partition="16gpus"
+            ),
+        )
+
+    def test_a_live_build_from_before_the_cap_counts_where_it_was_built(self):
+        # Before h200 is capped, a call runs its worker on dev (h100) and builds on
+        # 16gpus, where its build's GPU may be an h200. Its reservation counts
+        # against h100, so only the recorded build partition shows it may hold h200.
+        self.use_gpu_types(_document())
+        self.build_elsewhere()
+        self.admission = self.limited_admission()
+        digest = "sha256:" + "a" * 64
+        building = self.admit(gpu=1, environment_digest=digest)
+        reservation = self.reservation_of_latest()
+        self.assertEqual(reservation["gpu_type"], "h100")
+        self.assertEqual(reservation["limits"]["build"], {"partition": "16gpus", "gpus": 1})
+        self.use_gpu_types(_document(gpu_type_limits={"h200": {"max_gpus_per_project": 16}}))
+        self.build_elsewhere()
+        self.admission = self.limited_admission()
+        refused = self.refusal(gpu=16, partition="16gpus", gpu_type="h200")
+        self.assertEqual(refused.reason, "limit_gpu_type_per_project")
+        self.assertEqual(refused.details["current"], 1)
+        # A running build still counts; once it is final, only the worker does.
+        self.registry.record_build_submitting(building.attempt.id, "e" * 64)
+        self.assertEqual(
+            self.refusal(gpu=16, partition="16gpus", gpu_type="h200").reason,
+            "limit_gpu_type_per_project",
+        )
+        self.registry.record_build_finished(building.attempt.id, succeeded=True)
+        self.admit(gpu=16, partition="16gpus", gpu_type="h200")
+
+    def test_a_live_build_without_recorded_provenance_counts_against_every_cap(self):
+        # As for an attempt admitted before builds were recorded with reservations.
+        self.use_gpu_types(_document())
+        self.build_elsewhere()
+        self.admission = self.limited_admission()
+        reserve = self.admission._reservation
+        with mock.patch.object(
+            self.admission,
+            "_reservation",
+            lambda *a, **k: dataclasses.replace(
+                reserve(*a, **k), build_partition=None, build_gpus=None
+            ),
+        ):
+            self.admit(gpu=1, environment_digest="sha256:" + "a" * 64)
+        self.assertNotIn("build", self.reservation_of_latest()["limits"])
+        self.use_gpu_types(_document(gpu_type_limits={"h200": {"max_gpus_per_project": 16}}))
+        self.build_elsewhere()
+        self.admission = self.limited_admission()
+        refused = self.refusal(gpu=16, partition="16gpus", gpu_type="h200")
+        self.assertEqual(refused.details["current"], 1)
+
+    def test_a_live_cpu_only_build_elsewhere_does_not_count(self):
+        self.use_gpu_types(_document())
+        self.build_elsewhere(gpus=0)
+        self.admission = self.limited_admission()
+        self.admit(gpu=1, environment_digest="sha256:" + "a" * 64)
+        self.assertEqual(
+            self.reservation_of_latest()["limits"]["build"], {"partition": "16gpus", "gpus": 0}
+        )
+        self.use_gpu_types(_document(gpu_type_limits={"h200": {"max_gpus_per_project": 16}}))
+        self.build_elsewhere(gpus=0)
+        self.admission = self.limited_admission()
+        self.admit(gpu=16, partition="16gpus", gpu_type="h200")
+
     def test_a_cpu_only_environment_build_is_unchanged(self):
         self.assertEqual(self.profile.shape.env_build_gpus, 0)
         digest = "sha256:" + "a" * 64

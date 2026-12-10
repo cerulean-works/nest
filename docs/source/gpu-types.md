@@ -200,6 +200,14 @@ any `gpu_type_limits`:
   recorded). This covers attempts admitted before the 0034 upgrade or before the
   limits were set, so a cap never undercounts at cutover; it may overcount until
   they finish.
+- A live call whose environment build may still hold GPUs (its build isn't
+  recorded as finished) counts against a capped type, whatever its worker's
+  attribution, when the build partition recorded with its reservation
+  (`limits.build`, with the build's GPUs) may allocate that type with GPUs, or
+  when no build was recorded with it (calls admitted before this release,
+  including from schema `0033` and earlier, or before builds were recorded at
+  all). Once the build finishes, only the worker's attribution counts. No observed
+  hardware is inferred, and no migration is needed.
 - A live batch script admitted before the limits were set, on such a partition,
   may hold any number of a capped type whatever it declared, so calls on that type
   are refused as `limit_gpu_type_unbounded` (`RESOURCE_EXHAUSTED`) until it ends.
