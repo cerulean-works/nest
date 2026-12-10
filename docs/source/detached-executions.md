@@ -31,6 +31,21 @@ other Controller refuses `.submit()` with `FAILED_PRECONDITION`
 > whether they were validated on the live Release deployment is stated in the
 > [release notes](https://github.com/cerulean-works/nest/releases).
 
+## Which Slurm account is charged
+
+A detached execution charges the same Slurm account as the same call sent with
+`.remote()`. That is the account the call names with
+`slurm={"sbatch": {"account": ...}}` (see [Slurm options](slurm-options); a
+service identity cannot name one), or else the Project's default account on the
+Platform, or else the Platform's Mode A operator default. If none applies, the call
+is refused (see
+[How the account is chosen](slurm-accounts#how-the-account-is-chosen)). It is
+It is
+chosen when the Controller accepts the call and recorded on the attempt, so the
+environment build and the worker job charge it even if the Project's links change
+before they are submitted. The Controller's `NEST_SLURM_ACCOUNT` is not charged
+unless it is registered and linked like any other account.
+
 ## What `.submit()` guarantees
 
 - **Durable acceptance.** When `.submit()` returns, the Controller has already
@@ -364,6 +379,9 @@ job.wait()
   execution stays `QUEUED` or `RUNNING`, with its resources still reserved, until
   Slurm reports a final state. If the job finished before the cancellation took
   effect, it keeps the state Slurm reported (for example `SUCCEEDED`).
+  Once Slurm reports the job cancelled, the execution is `CANCELLED` with
+  `slurm_state` `CANCELLED` and no `error_kind` or `error_message`, and the
+  Controller logs `Execution cancelled execution_id=... job_id=...`.
 - **While `sbatch` is in flight**: the request is recorded, and the job is
   signalled as soon as its ID arrives.
 - **`UNKNOWN`**: the request is recorded, nothing is released, and no job can be
@@ -472,8 +490,10 @@ execution IDs and Slurm job IDs only.
      `Cancellation signalled ... job_id=` shows.
    - While Slurm still reports the job, `status()` stays `QUEUED` or `RUNNING`
      and the reservation stays held.
-   - After Slurm reports it, `status()` is `CANCELLED` and `sacct` shows the
-     job `CANCELLED`. Only then is the reservation released.
+   - After Slurm reports it, `status()` is `CANCELLED` with no `error_kind`
+     (`cancelled_before_sbatch` is only for step 2), `sacct` shows the job
+     `CANCELLED`, and the Controller logs `Execution cancelled ... job_id=`.
+     Only then is the reservation released.
 
    Calling `cancel()` again returns `ALREADY_FINAL` and sends no new `scancel`.
 4. **Terminal accounting and release.** Check `sacct` for both executions'

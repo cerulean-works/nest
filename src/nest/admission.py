@@ -2450,8 +2450,8 @@ class RegistryAdmission:
             self._write(
                 "cancelled",
                 admission,
-                lambda: self.registry.finish_attempt(
-                    admission.attempt.id, "cancelled", slurm_job_id=job_id, slurm_state=slurm_state
+                lambda: self._settle_cancelled(
+                    admission.attempt.id, slurm_state, slurm_job_id=job_id
                 ),
             )
             return
@@ -2785,7 +2785,7 @@ class RegistryAdmission:
             elif base == "COMPLETED":
                 self._observe_completed(record, pending_grace=pending_grace)
             elif base.startswith("CANCELLED"):
-                self.registry.finish_attempt(attempt_id, "cancelled", slurm_state=base)
+                self._settle_cancelled(attempt_id, base)
             elif base in _FAILED_STATES:
                 self.registry.finish_attempt(
                     attempt_id, "failed", slurm_state=base, error_kind="slurm_job_failed"
@@ -2794,6 +2794,21 @@ class RegistryAdmission:
             pass  # Already final, or moved on: the earlier record stands.
         except DatabaseError as exc:
             logger.error("Execution attempt state update failed attempt_id=%s: %s", attempt_id, exc)
+
+    def _settle_cancelled(
+        self, attempt_id: int, slurm_state: str, *, slurm_job_id: int | None = None
+    ) -> None:
+        """Records the cancellation Slurm reported, and logs the transition once."""
+        attempt = self.registry.finish_attempt(
+            attempt_id, "cancelled", slurm_job_id=slurm_job_id, slurm_state=slurm_state
+        )
+        logger.info(
+            "Execution cancelled execution_id=%s attempt=%s job_id=%s slurm_state=%s",
+            attempt.execution_id,
+            attempt.attempt_number,
+            attempt.slurm_job_id,
+            slurm_state.split()[0],
+        )
 
     def _observe_completed(
         self, record: Mapping[str, Any], *, pending_grace: timedelta | None
