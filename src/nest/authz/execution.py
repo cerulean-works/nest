@@ -19,6 +19,7 @@ cancelled only by someone the Project policy and the Provider allow:
 | `ListExecutions` | `run.read` | `x-nest-project-id` metadata |
 | `ListPartitions` | `run.read` | `x-nest-project-id` metadata |
 | `ListGpuTypes` | `run.read` | `x-nest-project-id` metadata |
+| `GetProjectLimits` | `run.read` | `x-nest-project-id` metadata |
 | `GetCapabilities` | A session only: it lists the Controller's request features and served Platform | None |
 
 Every operation that reaches the HPC Platform (a Slurm submission on the
@@ -43,6 +44,7 @@ authorized by its grants instead of a role (D10):
 | `CancelExecution` | `run.cancel` | executions it submitted, on the served Platform |
 | `ListExecutions` | `run.read` | executions it submitted in `x-nest-project-id`, on the served Platform |
 | `ListEligibleProjects` | `run.submit` | its granted Projects, evaluated without recording |
+| `GetProjectLimits` | `run.read` | `x-nest-project-id` and the served Platform; the Project's totals, every owner's attempts included |
 | `GetCapabilities` | None: the session alone | None |
 
 Every other RPC (`SubmitJob`, `GetJobStatus`, `CancelJob`, `ExecuteDistributed`,
@@ -142,6 +144,7 @@ SERVICE_RPC_ACTIONS = {
     "ListExecutions": "run.read",
     "ListPartitions": "run.read",
     "ListGpuTypes": "run.read",
+    "GetProjectLimits": "run.read",
 }
 """The audit event recorded when a service principal calls each RPC."""
 
@@ -1008,8 +1011,9 @@ class ExecutionAccess:
         Platform (`ListExecutions`): the same role, scope and Platform eligibility
         as reading any one of them with [`authz.ExecutionAccess.authorize_execution`],
         so the list holds exactly the executions the caller could read one by one.
-        `ListPartitions` uses the same check with `read` `partitions`, and
-        `ListGpuTypes` with `gpu_types`. Refusals are
+        `ListPartitions` uses the same check with `read` `partitions`,
+        `ListGpuTypes` with `gpu_types` and `GetProjectLimits` with `limits`.
+        Refusals are
         recorded, with `read`; an allowed listing is not, as a single read is not.
 
         Raises:
@@ -1028,12 +1032,15 @@ class ExecutionAccess:
             principal, Action.RUN_READ, project_id, {"read": read}, self.platform_id
         )
 
-    def authorize_service_list(self, caller: ServiceCaller, project_id: UUID) -> None:
+    def authorize_service_list(
+        self, caller: ServiceCaller, project_id: UUID, *, read: str = "list"
+    ) -> None:
         """
         Checks a service principal's `run.read` grant on a Project and the served
         Platform for `ListExecutions`, which then lists only the executions it
         submitted, as [`authz.ExecutionAccess.authorize_service_run`] allows it to
-        read them one by one.
+        read them one by one. `GetProjectLimits` uses the same check with `read`
+        `limits`.
 
         Raises:
             [`authz.ServiceDeniedError`]: `not_found` without the grant or a
@@ -1047,11 +1054,11 @@ class ExecutionAccess:
                 "denied",
                 project_id=project_id,
                 reason="platform_not_authorized",
-                details={"read": "list"},
+                details={"read": read},
             )
             raise ServiceDeniedError("run.read", "not_found")
         services.require(
-            caller, "run.read", project_id, platform_id=self.platform_id, details={"read": "list"}
+            caller, "run.read", project_id, platform_id=self.platform_id, details={"read": read}
         )
 
     def _authorize_run(
