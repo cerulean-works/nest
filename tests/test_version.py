@@ -61,6 +61,17 @@ class RuntimeDependencyTests(unittest.TestCase):
         self.assertTrue(any(d.startswith("pytest") for d in groups["test"]))
         self.assertIn({"include-group": "test"}, groups["dev"])
 
+    def test_the_lock_installs_no_test_tools_with_nest(self):
+        lock = ROOT / "uv.lock"
+        if not lock.exists():
+            self.skipTest("needs the repository's uv.lock")
+        with open(lock, "rb") as handle:
+            packages = tomllib.load(handle)["package"]
+        (package,) = [p for p in packages if p["name"] == "nest"]
+        runtime = {d["name"] for d in package["dependencies"]}
+        self.assertFalse({n for n in runtime if n.startswith("pytest")})
+        self.assertIn("pytest", {d["name"] for d in package["dev-dependencies"]["test"]})
+
     def test_no_module_imports_pytest(self):
         script = (
             "import importlib, pkgutil, sys, nest\n"

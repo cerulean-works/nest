@@ -51,7 +51,7 @@ uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
 ```
 
 `uv.lock` now pins the commit of the release. Run every command below from this
-directory with `uv run`. `uv run nest --version` prints `nest 0.1.0a5`. Install the release, not `main`: the development build
+directory with `uv run`. Install the release, not `main`: the development build
 `@main` can be incompatible with the hosted deployment. See
 [Install with uv](installation#install-with-uv).
 
