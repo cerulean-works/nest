@@ -73,6 +73,7 @@ from nest.errors import (
     SubmissionUnknownError,
 )
 from nest.proto import execution_pb2
+from nest.submission_reconcile import SubmissionReconciler
 
 LIMITS = AdmissionLimits(
     active_per_user=2,
@@ -1294,6 +1295,29 @@ class SlurmPolicyTests(_LimitsBase):
         )
         self.assertEqual(code, 0, err)
         self.assertEqual(self.held(), [])
+
+    def test_no_sacct_match_keeps_the_reservation(self):
+        # sbatch never ran, but nothing in accounting can prove that (#314).
+        self.hpc.hang_ssh("sbatch --parsable", after=False)
+        self.refused(self.batch)
+        (self.hpc.state / "ssh-fault.json").unlink()
+        [held] = self.held()
+        attempt = self.registry.get_attempt(held["attempt_id"])
+        assert attempt is not None and attempt.sbatch_started_at is not None
+        started = attempt.sbatch_started_at
+        later = (started + timedelta(hours=1)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S")
+        self.hpc.add_accounting_record(9000, "sbatch --parsable other.sbatch", submitted=later)
+        admission = self.limited_admission(db=self.open_database())
+        reconciler = SubmissionReconciler(
+            admission.registry,
+            admission.backend,
+            admission.audit,
+            admission.platform_id,
+            clock=lambda: started + timedelta(days=1),
+        )
+        self.assertEqual(reconciler.run(), [])
+        [still] = self.held()
+        self.assertEqual((still["attempt_id"], still["status"]), (held["attempt_id"], "unknown"))
 
 
 ENV_ID = "c" * 64

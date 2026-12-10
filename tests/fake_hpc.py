@@ -285,6 +285,9 @@ info = {
     "gpus": options.get("gpus-per-node", "0"),
     # squeue's %o: the batch script's path.
     "command": os.path.abspath(script),
+    # sacct's SubmitLine: the command line, words joined by single spaces.
+    "submit_line": " ".join(["sbatch", *flags, script, *script_args]),
+    "comment": options.get("comment", ""),
     "options": options,
     "args": script_args,
     "cwd": os.getcwd(),
@@ -338,6 +341,47 @@ else:
 log("sacct", argv=sys.argv[1:])
 fmt = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--format=")), "State")
 allocations_only = "-X" in sys.argv[1:]
+if not any(a.startswith("--jobs=") for a in sys.argv[1:]):
+    # A search by user and window (`--user=U --starttime=S --endtime=E`): every job
+    # of U submitted in the window, including the records FakeHpc.add_accounting_record
+    # wrote, in job ID order.
+    import datetime
+    if (STATE / "sacct-search-fails").exists():
+        print("sacct: error: Problem talking to the database", file=sys.stderr)
+        sys.exit(1)
+    flags = dict(a[2:].split("=", 1) for a in sys.argv[1:] if a.startswith("--") and "=" in a)
+    login = os.environ.get("FAKE_HPC_LOGIN_USER", os.environ.get("USER", "nest"))
+    bounds = [
+        datetime.datetime.fromisoformat(flags[name]).replace(tzinfo=datetime.UTC)
+        for name in ("starttime", "endtime")
+    ]
+    rows = []
+    for path in STATE.glob("job-*.json"):
+        job_id = path.name[4:-5]
+        if not job_id.isdigit() or (STATE / f"job-{job_id}.sacct-hidden").exists():
+            continue
+        info = json.loads(path.read_text())
+        stamp = info.get("submit") or datetime.datetime.fromtimestamp(
+            path.stat().st_mtime, datetime.UTC
+        ).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%S")
+        submitted = datetime.datetime.fromisoformat(stamp).replace(tzinfo=datetime.UTC)
+        user = info.get("user", login)
+        if user != flags["user"] or not bounds[0] <= submitted <= bounds[1]:
+            continue
+        state = state_file(job_id).read_text() if state_file(job_id).exists() else "COMPLETED"
+        fields = {
+            "JobIDRaw": job_id,
+            "Submit": stamp,
+            "Account": info.get("account", ""),
+            "User": user,
+            "State": state,
+            "Comment": info.get("comment", ""),
+            "SubmitLine": info.get("submit_line", ""),
+        }
+        rows.append((int(job_id), "|".join(fields[field] for field in fmt.split(","))))
+    for _, row in sorted(rows):
+        print(row)
+    sys.exit(0)
 for job_id in job_flag(sys.argv[1:]).split(","):
     path = state_file(job_id)
     # A job slurmdbd has not recorded yet (FakeHpc.hide_accounting) is absent.
@@ -621,6 +665,7 @@ args = sys.argv[1:]
 ENV_KEYS = (
     "HOME",
     "UV_CACHE_DIR",
+    "UV_LINK_MODE",
     "UV_PYTHON_INSTALL_DIR",
     "UV_PYTHON_PREFERENCE",
     "UV_PYTHON_DOWNLOADS",
@@ -641,6 +686,17 @@ if args[0] == "sync":
     subprocess.run(
         [os.environ["FAKE_HPC_PYTHON"], "-m", "venv", "--without-pip", target], check=True
     )
+    # One installed file, put in the venv from the cache as the link mode says.
+    cached = Path(os.environ["UV_CACHE_DIR"]) / "fake_package.py"
+    if not cached.exists():
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        # Large enough to show in the size line, which counts in tenths of a MiB.
+        cached.write_text("VALUE = 1\\n" + "#" * (1 << 20))
+    installed = Path(target) / "lib" / cached.name
+    if os.environ["UV_LINK_MODE"] == "hardlink":
+        os.link(cached, installed)
+    else:
+        installed.write_bytes(cached.read_bytes())
     sys.exit(0)
 sys.exit(f"unsupported uv command {args[0]}")
 """,
@@ -1057,6 +1113,39 @@ class FakeHpc:
         and the final run with a new `Submit` at that moment, as slurmdbd records
         it."""
         (self.state / f"job-{job_id}.requeued").write_text(f"{state} {after_seconds}")
+
+    def add_accounting_record(
+        self,
+        job_id: int,
+        submit_line: str,
+        *,
+        submitted: str,
+        account: str = "proj",
+        user: str = "nestop",
+        comment: str = "",
+        state: str = "FAILED",
+    ) -> None:
+        """
+        Adds a job that only Slurm accounting knows, as a `sacct` search reports
+        it: submitted at `submitted` (`%Y-%m-%dT%H:%M:%S`, UTC) with that
+        `SubmitLine`. It is never run and `squeue` does not list it.
+        """
+        (self.state / f"job-{job_id}.state").write_text(state)
+        (self.state / f"job-{job_id}.json").write_text(
+            json.dumps(
+                {
+                    "account": account,
+                    "user": user,
+                    "comment": comment,
+                    "submit_line": submit_line,
+                    "submit": submitted,
+                }
+            )
+        )
+
+    def fail_sacct_search(self) -> None:
+        """Makes a `sacct` search by user and window fail, as when slurmdbd is down."""
+        (self.state / "sacct-search-fails").write_text("")
 
     def hide_accounting(self, job_id: int, hidden: bool = True) -> None:
         """Makes `sacct` omit a job, as while slurmdbd has not recorded it yet."""

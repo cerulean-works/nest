@@ -109,11 +109,19 @@ class WorkloadConfigTests(unittest.TestCase):
         self.assertEqual(config.workload, WorkloadIdentityConfig(AUDIENCE, 600.0))
         self.assertEqual(
             config.summary()["workload"],
-            {"audience": AUDIENCE, "token_ttl": 600.0, "service_execution": False},
+            {
+                "audience": AUDIENCE,
+                "token_ttl": 600.0,
+                "service_execution": False,
+                "session_limit_max": 20,
+            },
         )
         ttl = load_controller_config(_env(NEST_WORKLOAD_TOKEN_TTL="120")).workload
         assert ttl is not None
         self.assertEqual(ttl.token_ttl, 120.0)
+        capped = load_controller_config(_env(NEST_SERVICE_SESSION_LIMIT_MAX="100")).workload
+        assert capped is not None
+        self.assertEqual(capped.session_limit_max, 100)
 
     def test_service_execution_is_an_explicit_operator_opt_in(self):
         """D10: run.* grants are honoured only with NEST_SERVICE_EXECUTION=enabled."""
@@ -140,6 +148,11 @@ class WorkloadConfigTests(unittest.TestCase):
             "ttl too long": _env(NEST_WORKLOAD_TOKEN_TTL="7200"),
             "ttl too short": _env(NEST_WORKLOAD_TOKEN_TTL="10"),
             "ttl alone": _env(NEST_WORKLOAD_OIDC_AUDIENCE="", NEST_WORKLOAD_TOKEN_TTL="60"),
+            "session limit zero": _env(NEST_SERVICE_SESSION_LIMIT_MAX="0"),
+            "session limit too high": _env(NEST_SERVICE_SESSION_LIMIT_MAX="101"),
+            "session limit alone": _env(
+                NEST_WORKLOAD_OIDC_AUDIENCE="", NEST_SERVICE_SESSION_LIMIT_MAX="8"
+            ),
             "audience with spaces": _env(NEST_WORKLOAD_OIDC_AUDIENCE="a b"),
             "execution alone": _env(
                 NEST_WORKLOAD_OIDC_AUDIENCE="", NEST_SERVICE_EXECUTION="enabled"

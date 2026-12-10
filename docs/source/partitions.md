@@ -140,7 +140,8 @@ make a call fit, no second job is ever submitted, and the call holds one
 reservation like any other. A call no partition can run is refused before
 `sbatch` as `partition_auto_no_candidates`, naming why each partition the Project
 may use was excluded. A call without GPUs (`gpu=0`) is refused as
-`partition_auto_invalid`, since the worker script still allocates a GPU.
+`partition_auto_invalid`: leave `partition` unset and it runs on the Platform's
+[CPU partition](configuration#cpu-only-calls), where it has one.
 
 The decision is recorded with the attempt (`partition_placement`: request,
 evidence source and time, inventory version, candidates, exclusions, submitted

@@ -92,7 +92,7 @@ uv run python main.py
 Controller, which checks your session and Project and runs it as a Slurm job, and
 **blocks** until the job finishes. Today:
 
-- A CPU-only call can still reserve one GPU on the current platform.
+- A CPU-only call still reserves one GPU unless the platform has a CPU partition.
 - A client timeout (`NEST_RPC_TIMEOUT`, 900 s) does not cancel the Slurm job, and
   Nest never retries: do not blindly rerun a call that timed out or lost its
   connection; ask your operator.

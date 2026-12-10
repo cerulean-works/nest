@@ -27,6 +27,7 @@ CONTROLLER_SETTINGS = {
     "NEST_ACCOUNTING_INTERVAL",
     "NEST_ACCOUNTING_BATCH",
     "NEST_ACCOUNTING_DEADLINE",
+    "NEST_SUBMISSION_RECONCILE",
     "NEST_SLURM_LOGIN_NODES",
     "NEST_SLURM_SSH_MODE",
     "NEST_SLURM_SSH_USER",
@@ -34,6 +35,9 @@ CONTROLLER_SETTINGS = {
     "NEST_SLURM_TIME",
     "NEST_SLURM_CPUS_PER_NODE",
     "NEST_SLURM_MEMORY_PER_GPU",
+    "NEST_SLURM_MEMORY_PER_CPU",
+    "NEST_SLURM_CPU_PARTITION",
+    "NEST_SLURM_CPU_ONLY_ON_GPU_PARTITION",
     "NEST_SLURM_DISTRIBUTED_CPUS",
     "NEST_SLURM_MAX_GPUS",
     "NEST_SLURM_MAX_NODES",
@@ -42,6 +46,7 @@ CONTROLLER_SETTINGS = {
     "NEST_SLURM_ENV_BUILD_GPUS",
     "NEST_SLURM_ENV_BUILD_CPUS",
     "NEST_SLURM_ENV_BUILD_PARTITION",
+    "NEST_SLURM_ENV_LINK_MODE",
     "NEST_SSH_MODES_ALLOWED",
     "NEST_SSH_KNOWN_HOSTS",
     "NEST_SSH_KNOWN_HOSTS_DATA",
@@ -135,6 +140,7 @@ CONTROLLER_SETTINGS = {
     "NEST_WORKLOAD_OIDC_AUDIENCE",
     "NEST_WORKLOAD_TOKEN_TTL",
     "NEST_SERVICE_EXECUTION",
+    "NEST_SERVICE_SESSION_LIMIT_MAX",
     "NEST_PLATFORMS_ENV",
 }
 # Variables that only the Dokploy file's sidecar or PostgreSQL may see.
@@ -425,7 +431,7 @@ def check_dokploy(dokploy):
     ]["controller"]["environment"]
     assert google["NEST_AUTH_HTTP_BIND"] == "0.0.0.0:8080"
     # CI workload identity stays off unless its audience is set, service execution
-    # (D10) stays disabled unless the operator enables it, and all three settings
+    # (D10) stays disabled unless the operator enables it, and all four settings
     # reach the Controller unchanged when they are set.
     assert controller["environment"]["NEST_WORKLOAD_OIDC_AUDIENCE"] == ""
     assert controller["environment"]["NEST_WORKLOAD_TOKEN_TTL"] == ""
@@ -467,6 +473,7 @@ def check_service_execution():
         "NEST_WORKLOAD_OIDC_AUDIENCE": "https://auth.nest.example.org/workload",
         "NEST_WORKLOAD_TOKEN_TTL": "300",
         "NEST_SERVICE_EXECUTION": "enabled",
+        "NEST_SERVICE_SESSION_LIMIT_MAX": "8",
     }
     for name in (
         "compose.yaml",

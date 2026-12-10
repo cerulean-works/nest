@@ -123,6 +123,8 @@ ENVIRONMENT_BUILD_TIME = _ENVIRONMENT_BUILD_TIME
 RUNTIME_READY_MARK = "nest-runtime-home: workdir"
 """The line `scripts/environment-smoke.sbatch` writes to a runtime's `.ready`: the
 runtime was built with the deployment's own home directory, not the host home."""
+RUNTIME_SHARED_MARK = "nest-venv-files: shared"
+"""The line it adds when the venv holds files hardlinked with the uv cache."""
 
 PENDING_QUEUED = "queued"
 """Pending reason category: normal queue congestion that clears on its own."""
@@ -319,6 +321,56 @@ class SlurmAccounting:
     user: str | None = None
     node_list: str | None = None
     alloc_tres: str | None = None
+
+
+_SUBMISSION_TAG = re.compile(r"nest-attempt:([0-9a-f]{32}):([1-9][0-9]{0,8})")
+"""The `--comment` Nest puts on an attempt's `sbatch` (see `submission_tag`)."""
+
+
+def submission_tag(execution_id: str, attempt_number: int) -> str:
+    """
+    The `--comment` that identifies an attempt's `sbatch` in Slurm accounting:
+    `nest-attempt:<execution ID>:<attempt number>`. It is a command-line option,
+    so it overrides any `#SBATCH --comment` of the script and shows in `sacct`'s
+    `SubmitLine`, which a script cannot write; reconciliation (see
+    [`submission_reconcile`]) relies on that.
+
+    Raises:
+        `ValueError`: If the execution ID or attempt number is malformed.
+    """
+    tag = f"nest-attempt:{execution_id}:{attempt_number}"
+    if not _SUBMISSION_TAG.fullmatch(tag):
+        raise ValueError("Invalid execution ID or attempt number for a submission tag")
+    return tag
+
+
+@dataclass(frozen=True)
+class SlurmSubmissionRecord:
+    """
+    One job allocation record from a `sacct` search by user and time window
+    ([`backends.slurm.SlurmBackend.submission_records`]), as evidence of what was
+    submitted. Fields Slurm left empty are `None`.
+
+    Attributes:
+        job_id (`int`): Slurm job ID (`JobIDRaw`).
+        submit_time (`datetime`, *optional*): `Submit`, in UTC.
+        account (`str`, *optional*): Slurm account charged.
+        user (`str`, *optional*): HPC UNIX user that submitted it.
+        state (`str`): Slurm state.
+        comment (`str`, *optional*): `Comment`, when the site stores it.
+        submit_line (`str`, *optional*): `SubmitLine`: the `sbatch` command line,
+            its words joined by single spaces (empty words vanish).
+        raw (`str`): The line exactly as `sacct` printed it.
+    """
+
+    job_id: int
+    state: str
+    raw: str
+    submit_time: datetime | None = None
+    account: str | None = None
+    user: str | None = None
+    comment: str | None = None
+    submit_line: str | None = None
 
 
 @dataclass(frozen=True)
@@ -766,10 +818,11 @@ class ShapeMemoryUnsetError(InvalidShapeError):
         super().__init__(
             "shape_memory_unset",
             "Distributed calls (nodes=) need a deliberate memory request per node: "
-            "memory= on the call, or the Platform's memory per GPU, which is not "
-            "configured; without either every node would get the worker script's default "
-            "memory. Set memory= (for example memory='64G'), or the operator must set "
-            "NEST_SLURM_MEMORY_PER_GPU (or NEST_PLATFORM_<ID>_MEMORY_PER_GPU)",
+            "memory= on the call, or the Platform's memory per GPU (per CPU for a "
+            "CPU-only call), which is not configured; without either every node would get "
+            "the worker script's default memory. Set memory= (for example memory='64G'), "
+            "or the operator must set NEST_SLURM_MEMORY_PER_GPU or _MEMORY_PER_CPU (or "
+            "NEST_PLATFORM_<ID>_MEMORY_PER_GPU or _MEMORY_PER_CPU)",
         )
 
 
@@ -781,19 +834,22 @@ def worker_shape(
     single process, not distributed) and `memory_mb` under the Platform's site
     values.
 
-    `0` GPUs or CPUs take the worker script's default (one each); a distributed rank
-    with `0` CPUs takes the Platform's `DISTRIBUTED_CPUS`. Memory per node is, in
-    order: the call's own `memory_mb` (`@nest.remote(memory=...)`), else the node's
-    GPU count times the Platform's `MEMORY_PER_GPU`, when set; otherwise no `--mem`
-    is passed and the worker script's `#SBATCH --mem` applies, which
-    [`backends.slurm.check_worker_shape`] refuses for a distributed call.
+    `0` GPUs or CPUs take the worker script's default (one each), except that a
+    CPU-only call (`gpu=0`) on the Platform's CPU partition (`policy.gpu_free`) holds
+    no GPU; a distributed rank with `0` CPUs takes the Platform's
+    `DISTRIBUTED_CPUS`. Memory per node is, in order: the call's own `memory_mb`
+    (`@nest.remote(memory=...)`); for a CPU-only call, the node's CPUs times
+    `MEMORY_PER_CPU`, when set; else the node's requested GPUs (the worker's default
+    one for a CPU-only call, held or not) times `MEMORY_PER_GPU`, when set;
+    otherwise no `--mem` is passed and the worker script's `#SBATCH --mem` applies,
+    which [`backends.slurm.check_worker_shape`] refuses for a distributed call.
     """
     if gpu < 0 or cpu < 0 or nodes < 0:
         raise ValueError("Resource counts cannot be negative")
     if memory_mb is not None and memory_mb < 1:
         raise ValueError("Memory must be positive")
     distributed = nodes > 0
-    gpus_per_node = gpu or WORKER_DEFAULT_GPUS
+    gpus_per_node = gpu or (0 if policy.gpu_free else WORKER_DEFAULT_GPUS)
     if distributed:
         tasks_per_node = gpu or 1
         cpus_per_task = cpu or policy.distributed_cpus
@@ -802,8 +858,11 @@ def worker_shape(
         cpus_per_task = cpu or WORKER_DEFAULT_CPUS
     if memory_mb is not None:
         memory = memory_mb
+    elif gpu == 0 and policy.memory_per_cpu_mb is not None:
+        memory = tasks_per_node * cpus_per_task * policy.memory_per_cpu_mb
     elif policy.memory_per_gpu_mb is not None:
-        memory = gpus_per_node * policy.memory_per_gpu_mb
+        # A CPU-only call keeps the default GPU's memory even where it holds no GPU.
+        memory = (gpu or WORKER_DEFAULT_GPUS) * policy.memory_per_gpu_mb
     else:
         memory = None
     return WorkerShape(
@@ -1604,6 +1663,8 @@ class SlurmBackend:
         guard: str | None = None,
         gpu_enforcement: GpuTypeCapability | None = None,
         allocation_options: tuple[str, ...] = (),
+        comment: str | None = None,
+        no_gpu: bool = False,
     ) -> int:
         """
         Submits a batch script from a remote working directory exactly once.
@@ -1657,6 +1718,14 @@ class SlurmBackend:
                 [`slurm_options.ResolvedSlurmOptions.sbatch_args`] (`--qos=<name>`,
                 `--exclusive`). Each must be one [`slurm_options.is_allocation_flag`]
                 accepts. Empty passes nothing, as before.
+            comment (`str`, *optional*): The attempt's
+                [`backends.slurm.submission_tag`], passed as `--comment`, so
+                reconciliation can find the job in Slurm accounting. Unset passes
+                nothing.
+            no_gpu (`bool`, *optional*, defaults to `False`): Pass
+                `--gpus-per-node=0`, which overrides the script's own GPU directive,
+                so the job holds no GPU: a CPU-only call on the Platform's CPU
+                partition. Needs `gpu` of `0`.
 
         Returns:
             `int`: Job ID parsed from the last line of `sbatch --parsable` output.
@@ -1697,6 +1766,11 @@ class SlurmBackend:
             # Always nest-prefixed, so operators can tell Nest jobs apart in squeue.
             args.append(f"--job-name={slurm_job_name(job_name)}")
 
+        if comment is not None:
+            if not _SUBMISSION_TAG.fullmatch(comment):
+                raise ValueError("Invalid submission tag")
+            args.append(f"--comment={comment}")
+
         if nodes is not None:
             if nodes < 1 or (tasks_per_node is not None and tasks_per_node < 1):
                 raise ValueError("Node and task counts must be positive")
@@ -1706,6 +1780,9 @@ class SlurmBackend:
         elif single_task:
             args.extend(("--nodes=1", "--ntasks=1"))
 
+        if no_gpu and (gpu > 0 or gpu_enforcement is not None):
+            raise ValueError("A job without GPUs cannot request GPUs or a GPU type")
+
         if gpu_enforcement is not None:
             if gpu < 1 or not gpu_enforcement.enforced:
                 raise ValueError("A GPU type needs GPUs and a scheduler-enforced capability")
@@ -1713,6 +1790,9 @@ class SlurmBackend:
             args.extend(gpu_flags(gpu, gpu_enforcement))
         elif gpu > 0:
             args.append(f"--gpus-per-node={gpu}")
+        elif no_gpu:
+            # Overrides the worker script's `#SBATCH --gpus-per-node` default.
+            args.append("--gpus-per-node=0")
 
         if cpu > 0:
             args.append(f"--cpus-per-task={cpu}")
@@ -2284,6 +2364,89 @@ class SlurmBackend:
             )
         return records
 
+    SUBMISSION_SEARCH_BYTES = 4 * 1024 * 1024
+    """Most `sacct` output one [`backends.slurm.SlurmBackend.submission_records`] reads."""
+    _SUBMISSION_FIELDS: ClassVar[tuple[str, ...]] = (
+        "JobIDRaw",
+        "Submit",
+        "Account",
+        "User",
+        "State",
+        # Free text last, so a `|` in them never moves the fields above.
+        "Comment",
+        "SubmitLine",
+    )
+    _UNIX_USER = re.compile(r"[A-Za-z_][A-Za-z0-9._-]{0,63}")
+
+    @operation(logger, "Slurm submission search")
+    def submission_records(
+        self, user: str, start: datetime, end: datetime
+    ) -> list[SlurmSubmissionRecord]:
+        """
+        Lists the job allocations of `user` that Slurm accounting holds for the
+        window from `start` to `end`, with each job's `Comment` and `SubmitLine`.
+        Read-only, one bounded `sacct` call (times under `TZ=UTC`); it submits,
+        changes and cancels nothing.
+
+        Used to reconcile an attempt whose `sbatch` outcome is unknown (see
+        [`submission_reconcile`]). An empty result is not, alone, proof that
+        nothing was submitted: accounting can lag, and the caller decides what
+        counts as evidence.
+
+        Args:
+            user (`str`): HPC UNIX user whose jobs are listed.
+            start, end (`datetime`): Timezone-aware bounds of the window.
+
+        Returns:
+            `list[SlurmSubmissionRecord]`: The records, in the order `sacct`
+                printed them.
+
+        Raises:
+            `ValueError`: If the user name or window is invalid.
+            [`errors.InfrastructureError`]: If a line is not a record of the
+                requested fields with a numeric job ID; no partial result is
+                returned.
+            [`errors.ResultTooLargeError`]: If the output exceeds
+                [`backends.slurm.SlurmBackend.SUBMISSION_SEARCH_BYTES`].
+            [`errors.SessionUnavailableError`]: If the transport cannot read now.
+            [`errors.InfrastructureError`]: If the remote query fails (an `sacct`
+                without `SubmitLine` fails too).
+        """
+        if not self._UNIX_USER.fullmatch(user):
+            raise ValueError("Invalid UNIX user name")
+        if start.tzinfo is None or end.tzinfo is None or not start < end:
+            raise ValueError("The search window needs timezone-aware bounds, start before end")
+        self._require_session(Operation.ACCOUNTING)
+        stamp = "%Y-%m-%dT%H:%M:%S"
+        output = self._ssh_bounded(
+            f"TZ=UTC sacct -X -n -P --user={user} "
+            f"--starttime={start.astimezone(UTC).strftime(stamp)} "
+            f"--endtime={end.astimezone(UTC).strftime(stamp)} "
+            f"--format={','.join(self._SUBMISSION_FIELDS)}",
+            self.SUBMISSION_SEARCH_BYTES,
+        ).decode(errors="replace")
+        records = []
+        for line in output.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("|")
+            if len(parts) < len(self._SUBMISSION_FIELDS) or not parts[0].strip().isdigit():
+                # Never silently drop a record that could be the job sought.
+                raise InfrastructureError("sacct printed a record Nest cannot read")
+            records.append(
+                SlurmSubmissionRecord(
+                    job_id=int(parts[0].strip()),
+                    state=parts[4].strip() or "UNKNOWN",
+                    raw=line,
+                    submit_time=parse_slurm_time(parts[1]),
+                    account=_field(parts[2]),
+                    user=_field(parts[3]),
+                    comment=_field(parts[5]),
+                    submit_line=_field("|".join(parts[6:])),
+                )
+            )
+        return records
+
     def execution_dir(self, execution_id: str) -> str:
         """
         Returns the remote execution directory for an Execution ID. Runs no command.
@@ -2577,6 +2740,7 @@ class SlurmBackend:
         gpu_enforcement: GpuTypeCapability | None = None,
         step_options: tuple[str, ...] = (),
         allocation_options: tuple[str, ...] = (),
+        submission_tag: str | None = None,
     ) -> tuple[int, str]:
         """
         Stages a serialized call and submits the deployed worker batch script once.
@@ -2659,10 +2823,16 @@ class SlurmBackend:
                 [`backends.slurm.SlurmBackend.submit`]), checked before anything is
                 staged. They reach only the worker's `sbatch`, never an environment
                 build's.
+            submission_tag (`str`, *optional*): The attempt's
+                [`backends.slurm.submission_tag`], passed to the worker's `sbatch`
+                as `--comment` (never to an environment build's), checked before
+                anything is staged. Unset passes nothing.
 
         Every worker job also requests `--mem` per node when the call sets
         `memory_mb` or the Platform (or the selected partition) sets
-        `MEMORY_PER_GPU`.
+        `MEMORY_PER_GPU` (or, for a CPU-only call, `MEMORY_PER_CPU`). A CPU-only
+        call on the Platform's CPU partition (its shape's `gpu_free`) is submitted
+        with `--gpus-per-node=0`, so it holds no GPU.
 
         Returns:
             `tuple[int, str]`: Submitted job ID and the attempt's artifact directory.
@@ -2701,6 +2871,8 @@ class SlurmBackend:
             map(is_allocation_flag, allocation_options)
         ):
             raise ValueError("Invalid sbatch allocation options")
+        if submission_tag is not None and not _SUBMISSION_TAG.fullmatch(submission_tag):
+            raise ValueError("Invalid submission tag")
         execution_id = execution_id or new_execution_id()
         self.attempt_dir(execution_id, attempt)
         shape = worker_shape(gpu, cpu, nodes, partition_shape or self.config.shape, memory_mb)
@@ -2770,6 +2942,8 @@ class SlurmBackend:
         if before_submit is not None:
             before_submit()
 
+        # Only passed when set: a CPU-only job on the CPU partition holds no GPU.
+        no_gpu = {"no_gpu": True} if shape.gpus_per_node == 0 else {}
         # Submit Slurm job exactly once; an ambiguous outcome is reported, not retried.
         try:
             if shape.distributed:
@@ -2788,6 +2962,8 @@ class SlurmBackend:
                     job_name=job_name,
                     gpu_enforcement=gpu_enforcement,
                     allocation_options=allocation_options,
+                    comment=submission_tag,
+                    **no_gpu,
                 )
             else:
                 job_id = self._submit_pinned(
@@ -2804,6 +2980,8 @@ class SlurmBackend:
                     job_name=job_name,
                     gpu_enforcement=gpu_enforcement,
                     allocation_options=allocation_options,
+                    comment=submission_tag,
+                    **no_gpu,
                 )
         except SubmissionUnknownError as exc:
             logger.error(
@@ -3296,7 +3474,8 @@ class SlurmBackend:
 
         The build asks for the Platform's environment-build allocation
         ([`config.JobShapePolicy`] `env_build_*`): by default no GPU flag and
-        `--cpus-per-task=4`, on the call's partition. The time limit stays the one in
+        `--cpus-per-task=4`, on the call's partition. The script is also told the
+        Platform's `ENV_LINK_MODE`. The time limit stays the one in
         `scripts/environment-smoke.sbatch`.
 
         Args:
@@ -3350,7 +3529,11 @@ class SlurmBackend:
             partition=partition,
             # The build script sets its own limit; the worker job default is often too short.
             inherit_time=False,
-            script_args=(env_id, self.config.worker_workdir),
+            script_args=(
+                env_id,
+                self.config.worker_workdir,
+                self.config.shape.env_link_mode,
+            ),
         )
 
     def build_log_tail(self, job_id: int, *, account: str | None = None) -> str | None:
@@ -3547,10 +3730,16 @@ class SlurmBackend:
         ready = f"{runtime_dir}/.ready"
         python = f"{runtime_dir}/.venv/bin/python"
 
+        # Under ENV_LINK_MODE=copy a runtime with hardlinked files is not ready: the
+        # build job gives it its own copies first.
+        private = ""
+        if self.config.shape.env_link_mode == "copy":
+            private = f" && ! grep -qxF {shlex.quote(RUNTIME_SHARED_MARK)} {shlex.quote(ready)}"
+
         command = (
             f"if grep -qxF {shlex.quote(RUNTIME_READY_MARK)} {shlex.quote(ready)} && "
             f"( test -L {shlex.quote(python)} || "
-            f"test -f {shlex.quote(python)} ); then "
+            f"test -f {shlex.quote(python)} ){private}; then "
             "printf ready; "
             "else printf missing; fi"
         )

@@ -101,7 +101,7 @@ from collections.abc import Collection, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID
 
 import grpc
@@ -229,6 +229,9 @@ from .slurm_options import (
     requested_digest_options,
 )
 from .slurm_options import resolve as resolve_slurm_options
+
+if TYPE_CHECKING:
+    from .submission_reconcile import SubmissionReconciler
 
 logger = get_logger("nest.admission")
 
@@ -1177,19 +1180,37 @@ class RegistryAdmission:
             effective = replace(
                 request, partition=placement.submitted[0].partition, gpu_type=placement.gpu_type
             )
-        selected = self._partition(service, project_id, platform, effective, resolution, time_limit)
+        # A CPU-only call that names no partition runs on the Platform's CPU
+        # partition: the server's routing, not the caller's selection.
+        cpu_partition = self.profile.shape.cpu_partition
+        cpu_routed = (
+            request.kind == "execution"
+            and request.gpu == 0
+            and effective.partition is None
+            and cpu_partition is not None
+            and cpu_partition != self.profile.partition
+        )
+        if cpu_routed:
+            effective = replace(effective, partition=cpu_partition)
+        selected = self._partition(
+            service, project_id, platform, effective, resolution, time_limit, routed=cpu_routed
+        )
         partition = (
             selected.name
             if selected is not None
             else (effective.partition or self.profile.partition)
         )
-        # Only a selected non-default partition needs its entitlement held at the attempt.
+        # Only a selected non-default partition needs its entitlement held at the
+        # attempt; the CPU partition is open to every Project's CPU-only calls.
         entitlement: str | tuple[str, ...] | None = (
             selected.name
-            if selected is not None and selected.name != self.profile.partition
+            if selected is not None
+            and selected.name != self.profile.partition
+            and not self._open_cpu_partition(effective, selected.name)
             else None
         )
         shape = selected.shape if selected is not None else self.profile.shape
+        cpu_only = self._cpu_only(effective, partition, shape)
         gpu = self._gpu_type(service, project_id, platform, effective, resolution, partition)
         gpu_entitlement: tuple[str, str] | tuple[tuple[str, str], ...] | None = (
             (gpu.partition, gpu.gpu_type) if gpu is not None and gpu.gpu_type is not None else None
@@ -1251,6 +1272,24 @@ class RegistryAdmission:
         if slurm is not None:
             options.update(_slurm_attempt_options(slurm))
         memory_mb = self.worker_memory_mb(effective, shape)
+        if cpu_routed:
+            options["partition"] = ResolvedOption.defaulted(partition, "cpu_partition")
+        if cpu_only is not None:
+            # What a CPU-only call holds, shown with the execution: no GPU on the
+            # CPU partition, or the worker's default GPU under `hold_gpu`.
+            held = worker_shape(effective.gpu, effective.cpu, effective.nodes, shape, memory_mb)
+            options["cpu_only"] = ResolvedOption.defaulted(
+                {"rule": cpu_only, "partition": partition, "gpus_held": held.gpus},
+                "platform",
+            )
+            if cpu_only == "hold_gpu":
+                logger.warning(
+                    "CPU-only call holds %d GPU(s) on partition=%s "
+                    "(CPU_ONLY_ON_GPU_PARTITION=hold_gpu) execution_id=%s",
+                    held.gpus,
+                    partition,
+                    execution_id,
+                )
         try:
             execution, created = self.registry.register(
                 project_id,
@@ -1360,8 +1399,15 @@ class RegistryAdmission:
             "account_origin": resolution.origin,
             "partition": submitted_partition,
             "partition_origin": (
-                "auto" if placement is not None else "explicit" if request.partition else "platform"
+                "auto"
+                if placement is not None
+                else "explicit"
+                if request.partition
+                else "cpu_partition"
+                if cpu_routed
+                else "platform"
             ),
+            **({"cpu_only": cpu_only} if cpu_only is not None else {}),
             **(
                 {
                     "placement_mode": placement.mode,
@@ -1435,7 +1481,11 @@ class RegistryAdmission:
             details,
             bounded=self.limits is not None and reservation.bounded,
             memory_mb=memory_mb,
-            shape=selected.shape if selected is not None and entitlement is not None else None,
+            shape=(
+                selected.shape
+                if selected is not None and selected.name != self.profile.partition
+                else None
+            ),
             gpu=gpu,
             slurm=slurm,
             placement=placement,
@@ -1497,12 +1547,18 @@ class RegistryAdmission:
                 grpc.StatusCode.FAILED_PRECONDITION,
             )
         if request.gpu < 1:
-            # The worker script still holds a GPU for a call without one, so a
-            # CPU-only placement would not describe the allocation honestly.
+            # Placement compares GPU partitions; a CPU-only call has its own route,
+            # the Platform's CPU partition, when the call names no partition.
             raise AdmissionRefusedError(
                 "partition_auto_invalid",
-                "partition='auto' places GPU calls: set gpu=1 or more, or name a partition. "
-                "Nothing was submitted",
+                "partition='auto' places GPU calls: set gpu=1 or more, or leave partition "
+                "unset so a CPU-only call runs on the Platform's CPU partition"
+                + (
+                    f" ({self.profile.shape.cpu_partition!r})"
+                    if self.profile.shape.cpu_partition is not None
+                    else ", where it has one"
+                )
+                + ". Nothing was submitted",
                 grpc.StatusCode.INVALID_ARGUMENT,
             )
         mapping = self.accounts.store.mapping(project_id, platform.id)
@@ -1850,8 +1906,9 @@ class RegistryAdmission:
 
         The call's own `memory=` when it sets one. Otherwise, under bounded admission
         (`NEST_ADMISSION_POLICY=bounded`), a single-node call whose job shape (`shape`,
-        the selected partition's; else the Platform's) has no `MEMORY_PER_GPU` gets the
-        worker script's default ([`backends.slurm.WORKER_DEFAULT_MEMORY_MB`]) passed
+        the selected partition's; else the Platform's) derives no memory (no
+        `MEMORY_PER_GPU`, nor `MEMORY_PER_CPU` for a CPU-only call) gets the worker
+        script's default ([`backends.slurm.WORKER_DEFAULT_MEMORY_MB`]) passed
         explicitly, so the limit bounds what Slurm is asked for rather than an
         unchecked `#SBATCH --mem` in the deployed script. `None` otherwise: the
         shape's `MEMORY_PER_GPU` applies (and is reserved), a distributed call without
@@ -1865,7 +1922,8 @@ class RegistryAdmission:
             and not request.nodes
             and self.limits is not None
             and self.limits.compute_quotas
-            and (shape or self.profile.shape).memory_per_gpu_mb is None
+            and worker_shape(request.gpu, request.cpu, 0, shape or self.profile.shape).memory_mb
+            is None
         ):
             return WORKER_DEFAULT_MEMORY_MB
         return memory
@@ -1878,6 +1936,8 @@ class RegistryAdmission:
         request: SubmissionRequest,
         resolution: AccountResolution,
         time_limit: str | None,
+        *,
+        routed: bool = False,
     ) -> PartitionPolicy | None:
         """
         The partition a call (`kind` `execution`) selected, checked against the
@@ -1893,6 +1953,10 @@ class RegistryAdmission:
         or resource is chosen instead. A service principal can't select one: it runs
         with the Project's mapped account on the Platform's own partition.
 
+        `routed` marks the Platform's CPU partition chosen by the server for a
+        CPU-only call that named none, which a service principal may run on too.
+        The CPU partition needs no entitlement for a CPU-only call.
+
         Raises:
             [`admission.AdmissionRefusedError`]: `partition_not_permitted`
                 (`PERMISSION_DENIED`) for a service principal or an account that
@@ -1903,7 +1967,7 @@ class RegistryAdmission:
         if request.kind != "execution" or request.partition is None:
             return None
         name = request.partition
-        if service is not None:
+        if service is not None and not routed:
             raise AdmissionRefusedError(
                 "partition_not_permitted",
                 "A service principal's job runs on the Platform's default partition with "
@@ -1921,7 +1985,7 @@ class RegistryAdmission:
                 grpc.StatusCode.INVALID_ARGUMENT,
                 {"partition": name},
             )
-        if name != self.profile.partition:
+        if name != self.profile.partition and not self._open_cpu_partition(request, name):
             link = (
                 self.accounts.store.mapping(project_id, platform.id).link(resolution.account_name)
                 if resolution.account_name is not None
@@ -1979,6 +2043,60 @@ class RegistryAdmission:
                     {"partition": name, "limit": ceiling, "requested": seconds},
                 )
         return policy
+
+    def _open_cpu_partition(self, request: SubmissionRequest, name: str) -> bool:
+        """
+        Whether a call may use partition `name` without an entitlement: a CPU-only
+        execution on the Platform's `CPU_PARTITION`, which the operator opened to
+        every Project's CPU-only calls.
+        """
+        return (
+            request.kind == "execution"
+            and request.gpu == 0
+            and name == self.profile.shape.cpu_partition
+        )
+
+    def _cpu_only(
+        self, request: SubmissionRequest, partition: str, shape: JobShapePolicy
+    ) -> str | None:
+        """
+        What a CPU-only execution (`gpu=0`) holds on `partition`, whose job shape is
+        `shape`: `cpu_partition` on the Platform's CPU partition, which holds no GPU;
+        `hold_gpu` elsewhere when the operator allows it
+        (`CPU_ONLY_ON_GPU_PARTITION=hold_gpu`), holding the worker script's default
+        GPU, which is reserved and charged. `None` for a call with GPUs or a batch
+        script.
+
+        Raises:
+            [`admission.AdmissionRefusedError`]: `cpu_only_on_gpu_partition`
+                (`FAILED_PRECONDITION`) under `refuse`.
+        """
+        if request.kind != "execution" or request.gpu > 0:
+            return None
+        if shape.gpu_free:
+            return "cpu_partition"
+        if self.profile.shape.cpu_only_on_gpu_partition == "hold_gpu":
+            return "hold_gpu"
+        cpu_partition = self.profile.shape.cpu_partition
+        raise AdmissionRefusedError(
+            "cpu_only_on_gpu_partition",
+            f"This call asks for no GPU (gpu=0), but on partition {partition!r} its job "
+            "would still hold one (the worker's default GPU), reserved and charged to the "
+            "Project's account. "
+            + (
+                f"Leave partition unset (or name {cpu_partition!r}) to run on the Platform's "
+                "CPU partition, or set gpu=1 to use the GPU."
+                if cpu_partition is not None
+                else "This Platform has no CPU partition: set gpu=1 to use the GPU, or ask "
+                "the operator to set CPU_PARTITION or CPU_ONLY_ON_GPU_PARTITION=hold_gpu."
+            )
+            + " Nothing was submitted",
+            grpc.StatusCode.FAILED_PRECONDITION,
+            {
+                "partition": partition,
+                **({"cpu_partition": cpu_partition} if cpu_partition is not None else {}),
+            },
+        )
 
     def _gpu_type_usage(
         self,
@@ -2179,9 +2297,10 @@ class RegistryAdmission:
         `Execute`: the worker's whole allocation as [`backends.slurm.worker_shape`]
         lays it out: one task on one node, or for a distributed call one rank per
         GPU on each of its nodes, with the request's GPUs and CPUs or the defaults
-        where it asks for `0` (the default GPU is allocated even for a CPU-only
-        call). With an environment, a build may run first with its own allocation
-        (the Platform's `ENV_BUILD_GPUS` and `ENV_BUILD_CPUS`, as
+        where it asks for `0` (the default GPU is allocated for a CPU-only call
+        except on the Platform's CPU partition, and reserved under `hold_gpu`).
+        With an environment, a build may run first with its own allocation (the
+        Platform's `ENV_BUILD_GPUS` and `ENV_BUILD_CPUS`, as
         [`backends.slurm.environment_build_allocation`] submits it), so the larger of
         the two is reserved. `SubmitJob`: only what was requested,
         marked not bounded.
@@ -2318,11 +2437,7 @@ class RegistryAdmission:
         # The selected partition's shape, when it has its own; else the Platform's.
         shape = shape or self.profile.shape
         if request.memory:
-            derived = (
-                worker_shape(request.gpu, request.cpu, request.nodes, shape).memory_mb
-                if shape.memory_per_gpu_mb is not None
-                else None
-            )
+            derived = worker_shape(request.gpu, request.cpu, request.nodes, shape).memory_mb
             options["memory"] = (
                 ResolvedOption.requested(
                     request.memory,
@@ -3277,8 +3392,9 @@ class RecoverySweeper:
     """
     Runs [`admission.RegistryAdmission.recover`] at start and then every `interval`
     seconds on a daemon thread, until stopped, followed by
-    [`admission.RegistryAdmission.settle`] when `settle_after` is given. A failed
-    sweep is logged and retried.
+    [`submission_reconcile.SubmissionReconciler.run`] when `reconciler` is given,
+    and by [`admission.RegistryAdmission.settle`] when `settle_after` is given. A
+    failed sweep is logged and retried.
     """
 
     def __init__(
@@ -3288,10 +3404,12 @@ class RecoverySweeper:
         interval: float,
         *,
         settle_after: timedelta | None = None,
+        reconciler: SubmissionReconciler | None = None,
     ):
         self.admission = admission
         self.older_than = older_than
         self.settle_after = settle_after
+        self.reconciler = reconciler
         self.interval = interval
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="nest-recovery", daemon=True)
@@ -3306,6 +3424,11 @@ class RecoverySweeper:
             self.admission.signal_cancels()
         except DatabaseError as exc:
             logger.error("Execution cancellation sweep failed: %s", exc)
+        if self.reconciler is not None:
+            try:
+                self.reconciler.run()
+            except DatabaseError as exc:
+                logger.error("Unknown submission reconciliation failed: %s", exc)
         if self.settle_after is None:
             return
         try:
