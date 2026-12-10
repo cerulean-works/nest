@@ -48,7 +48,9 @@ class RuntimeDependencyTests(unittest.TestCase):
             project = tomllib.load(handle)
         runtime = " ".join(project["project"]["dependencies"])
         self.assertNotIn("pytest", runtime)
-        self.assertTrue(any(d.startswith("pytest") for d in project["dependency-groups"]["dev"]))
+        groups = project["dependency-groups"]
+        self.assertTrue(any(d.startswith("pytest") for d in groups["test"]))
+        self.assertIn({"include-group": "test"}, groups["dev"])
 
     def test_no_module_imports_pytest(self):
         script = (

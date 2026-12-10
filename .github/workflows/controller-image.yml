@@ -34,12 +34,19 @@ jobs:
               docker compose -f compose.tailscale-shared.yaml config --quiet
               NEST_TAILSCALE_AUTHKEY= docker compose -f compose.dokploy.yaml config --quiet
               python tests/check_shared_compose.py
+              # The image has no test runner (pytest is a development dependency), so
+              # the run installs the locked `test` group, hash-checked, outside its venv.
+              uv export --frozen --only-group test --no-emit-project \
+                --output-file "$RUNNER_TEMP/test-requirements.txt"
               docker run --rm --volume "$PWD/tests:/tests:ro" \
                 --volume "$PWD/docker:/docker:ro" \
                 --volume "$PWD/scripts:/scripts:ro" \
                 --volume "$PWD/poc:/poc:ro" \
-                --entrypoint python nest-controller:test \
-                -m unittest discover -s /tests -v
+                --volume "$RUNNER_TEMP/test-requirements.txt:/test-requirements.txt:ro" \
+                --entrypoint sh nest-controller:test -c '
+                  /usr/local/bin/python3 -m pip install --quiet --disable-pip-version-check \
+                    --no-deps --require-hashes --target /tmp/test-deps -r /test-requirements.txt
+                  PYTHONPATH=/tmp/test-deps exec python -m unittest discover -s /tests -v'
               bash tests/smoke_compose.sh
               # The HPC runtime image is built and smoke-tested once, as the exact
               # image it publishes, in hpc-runtime-image.yml.
@@ -66,6 +73,9 @@ jobs:
             script: bash tests/smoke_two_environments.sh
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up uv
+        if: matrix.group == 'controller'
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       - name: Build the Controller image with Compose
         env:
           NEST_CONTROLLER_IMAGE: nest-controller:test
