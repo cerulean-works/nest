@@ -10,11 +10,9 @@ from nest import errors
 from nest.client import _decode_remote_result
 from nest.errors import REMOTE_TRACEBACK_LINES, RemoteExecutionError, user_traceback
 
-# As a worker before #327 recorded it: its own frames first, then host paths.
+# As a worker before #327 recorded it: its own frame first, then host paths.
 OLD_WORKER_TRACEBACK = """\
 Traceback (most recent call last):
-  File "/work/nest/bundles/0123abcd/nest/user_output.py", line 58, in captured
-    yield
   File "/work/nest/bundles/0123abcd/nest/worker.py", line 187, in main
     result = func(*args, **kwargs)
              ~~~~^^^^^^^^^^^^^^^^^
@@ -75,12 +73,11 @@ def test_a_current_workers_traceback_is_kept_as_is():
     )
 
 
-def test_only_leading_worker_frames_are_left_out_in_each_chained_traceback():
+def test_only_the_recorded_exception_loses_the_worker_entry_frame():
     text = textwrap.dedent("""\
         Traceback (most recent call last):
-          File "/b/nest/worker.py", line 1, in main
+          File "/home/u/p/nest/worker.py", line 1, in main
           File "/home/u/p/a.py", line 2, in f
-          File "/b/nest/worker.py", line 3, in callback
         KeyError: 'x'
 
         During handling of the above exception, another exception occurred:
@@ -88,14 +85,69 @@ def test_only_leading_worker_frames_are_left_out_in_each_chained_traceback():
         Traceback (most recent call last):
           File "/b/nest/worker.py", line 4, in main
           File "/home/u/p/a.py", line 5, in g
+          File "/b/nest/worker.py", line 3, in callback
         ValueError: y
         """)
     shown = user_traceback(text)
-    assert shown.count("in main") == 0
+    # A chained exception's first frame is the user's, even if named like the entry.
+    assert '  File "worker.py", line 1, in main\n' in shown
+    assert '  File "a.py", line 2, in f\n' in shown
+    assert "line 4, in main" not in shown
     # Once the user's code is running, a worker file it calls is its business.
-    assert '  File "worker.py", line 3, in callback\n' in shown
     assert '  File "a.py", line 5, in g\n' in shown
+    assert '  File "worker.py", line 3, in callback\n' in shown
     assert "/home/u" not in shown and "/b/" not in shown
+
+
+def test_a_user_frame_right_after_the_entry_is_kept_even_if_named_like_the_worker():
+    text = textwrap.dedent("""\
+        Traceback (most recent call last):
+          File "/work/nest/bundles/abc/nest/worker.py", line 187, in main
+            result = func(*args, **kwargs)
+          File "/home/u/project/nest/worker.py", line 3, in train
+            load()
+          File "/home/u/project/cloudpickle/foo.py", line 5, in load
+          File "/work/nest/bundles/abc/nest/user_output.py", line 9, in helper
+        KeyError: 'x'
+        """)
+    assert user_traceback(text) == textwrap.dedent("""\
+        Traceback (most recent call last):
+          File "worker.py", line 3, in train
+            load()
+          File "foo.py", line 5, in load
+          File "user_output.py", line 9, in helper
+        KeyError: 'x'
+        """)
+    runner = textwrap.dedent("""\
+        Traceback (most recent call last):
+          File "/work/nest/bundles/abc/nest/user_runner.py", line 74, in _execute
+          File "/home/u/project/cloudpickle/foo.py", line 5, in load
+          File "/home/u/project/nest_user_output.py", line 6, in captured
+        KeyError: 'x'
+        """)
+    assert user_traceback(runner) == textwrap.dedent("""\
+        Traceback (most recent call last):
+          File "foo.py", line 5, in load
+          File "nest_user_output.py", line 6, in captured
+        KeyError: 'x'
+        """)
+
+
+def test_the_entry_frames_own_bundle_and_bootstrap_frames_go():
+    text = textwrap.dedent("""\
+        Traceback (most recent call last):
+          File "/work/nest/bundles/abc/nest/worker.py", line 183, in main
+            func, args, kwargs = cloudpickle.load(f)
+          File "/work/nest/bundles/abc/.venv/lib/python3.14/site-packages/cloudpickle/cloudpickle.py", line 9, in subimport
+          File "/work/nest/bundles/abc/nest/source.py", line 2, in helper
+          File "/home/u/project/mod.py", line 1, in <module>
+        ModuleNotFoundError: No module named 'x'
+        """)
+    assert user_traceback(text) == textwrap.dedent("""\
+        Traceback (most recent call last):
+          File "mod.py", line 1, in <module>
+        ModuleNotFoundError: No module named 'x'
+        """)
 
 
 def test_the_message_shows_the_traceback_or_a_marked_tail():
