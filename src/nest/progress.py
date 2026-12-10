@@ -512,6 +512,11 @@ class Progress:
         with self._lock:
             if self._stop.is_set() or _RANK[self._phase] >= _RANK["queued"]:
                 return
+            if build is None and self._phase == "build" and status.state == "FAILED":
+                # Without a build record, a call that failed while last seen building
+                # most likely failed in the build, whose job such a Controller
+                # records as the attempt's: nothing is claimed about a worker.
+                return
             if build is not None:
                 recorded = _recorded_line(build)
                 if recorded is not None:

@@ -614,6 +614,18 @@ def test_a_build_job_is_never_named_as_the_worker(fast_polls):
     assert not any("job 25" in line for line in shown)
 
 
+def test_without_a_build_record_a_failure_while_building_names_no_job(fast_polls):
+    # A Controller with stages but no build record, older than #298, records a
+    # failed build's job as the attempt's (#317 review).
+    failed = status("FAILED", job=27, terminal=True)
+    _, shown = environment_call([status("PREPARING", "environment_build"), failed], finish=False)
+    assert not any("job 27" in line for line in shown)
+    # One that succeeded did run a worker job, whatever the Controller records.
+    done = status("SUCCEEDED", job=28, terminal=True)
+    _, shown = environment_call([status("PREPARING", "environment_build"), done])
+    assert shown[-2:] == ["nest: Ran on Slurm (job 28)", "nest: Finished in 0s"]
+
+
 def test_a_job_seen_queued_is_not_named_again_when_it_ends(fast_polls):
     done = recorded("SUCCEEDED", CACHED, job=26)
     done.terminal = True
