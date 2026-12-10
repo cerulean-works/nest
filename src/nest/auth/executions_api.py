@@ -4,7 +4,7 @@ The Console's Executions routes (G01/G02b), served by the auth listener.
 | Method | Route | Does |
 | --- | --- | --- |
 | `GET` | `/api/projects/<id>/executions` | A page of the Project's executions on this Controller's Platform |
-| `GET` | `/api/projects/<id>/executions/<eid>` | One execution: its state, attempts, identity digests and what the caller may do |
+| `GET` | `/api/projects/<id>/executions/<eid>` | One execution: its state, attempts (with their stored Slurm accounting), identity digests and what the caller may do |
 | `GET` | `/api/projects/<id>/executions/<eid>/logs` | The end of its worker job log, redacted (`?download=1`: as a text file) |
 | `GET` | `/api/projects/<id>/executions/<eid>/build-log` | The end of its latest attempt's environment build log, redacted, for platform administrators only (`?download=1` too) |
 | `POST` | `/api/projects/<id>/executions/<eid>/cancel` | Cancels it, as `CancelExecution` does |
@@ -82,6 +82,7 @@ from ..authz import (
 from ..authz.service import is_platform_admin
 from ..backends.slurm import SlurmBackend
 from ..db._transaction import transaction
+from ..db.accounting import AccountingQueue, AttemptAccounting
 from ..db.executions import Attempt, EnvironmentBuild, Execution, ListingTimeoutError
 from ..detached import (
     STATES,
@@ -153,7 +154,8 @@ class LogView:
     Attributes:
         status (`str`): `available`, `not_started` (no Slurm job yet),
             `not_yet_written` (the job's output file does not exist yet) or
-            `missing` (it ended and its output file no longer exists).
+            `missing` (it ended and its output file does not exist: never written,
+            or removed since).
         text (`str`): The redacted text shown.
         offset (`int`): Where the text starts in the log.
         size (`int`): The log's size when it was read.
@@ -337,6 +339,7 @@ class ExecutionConsole:
         builds = admission.registry.environment_builds(execution_id, project_id=project_id)
         assert execution is not None
         latest = attempts[-1] if attempts else None
+        accounting = AccountingQueue(admission.registry.database).for_execution(execution_id)
         role = self._role(who, project_id)
         target = Target(run_submitted_by=execution.owner_user_id, provider=self.access.provider_id)
         # What the page offers. Each route decides again, from the role read then.
@@ -374,7 +377,10 @@ class ExecutionConsole:
         )
         return {
             "execution": row,
-            "attempts": [_attempt(execution, a, builds.get(a.id)) for a in attempts],
+            "attempts": [
+                _attempt(execution, a, accounting.get(a.attempt_number), builds.get(a.id))
+                for a in attempts
+            ],
             "permissions": {"read_output": read_output, "cancel": cancel, "build_log": build_log},
             "output": {
                 "log": "available" if execution.kind == "execution" else "batch",
@@ -659,7 +665,10 @@ def _row(
 
 
 def _attempt(
-    execution: Execution, attempt: Attempt, build: EnvironmentBuild | None = None
+    execution: Execution,
+    attempt: Attempt,
+    accounting: AttemptAccounting | None = None,
+    build: EnvironmentBuild | None = None,
 ) -> dict[str, object]:
     status = execution_status(execution, attempt, "recorded")
     return {
@@ -684,6 +693,7 @@ def _attempt(
         "function": _function(attempt),
         "python_version": attempt.call.python_version,
         "resources": _resources(execution, attempt),
+        "accounting": _accounting(accounting),
         "environment_build": _build(build),
     }
 
@@ -701,6 +711,34 @@ def _build(build: EnvironmentBuild | None) -> dict[str, object] | None:
         "started_at": _iso(build.started_at),
         "finished_at": _iso(build.finished_at),
         "failure_reason": build.failure_reason,
+    }
+
+
+def _accounting(accounting: AttemptAccounting | None) -> dict[str, object] | None:
+    """
+    An attempt's stored Slurm accounting (#263), or `None` when it was never
+    queued. Its raw record, which names the Slurm account and the HPC user, never
+    reaches the browser, whatever the caller's role.
+    """
+    if accounting is None:
+        return None
+    return {
+        "status": accounting.status,
+        "slurm_state": accounting.slurm_state,
+        "exit_code": accounting.exit_code,
+        "submit_time": _iso(accounting.submit_time),
+        "start_time": _iso(accounting.start_time),
+        "end_time": _iso(accounting.end_time),
+        "queue_wait_seconds": accounting.queue_wait_seconds,
+        "elapsed_seconds": accounting.elapsed_seconds,
+        "alloc_tres": accounting.alloc_tres,
+        "alloc_cpus": accounting.alloc_cpus,
+        "alloc_memory_mb": accounting.alloc_memory_mb,
+        "alloc_gpus": accounting.alloc_gpus,
+        "gpu_type": accounting.gpu_type,
+        "node_list": accounting.node_list,
+        "total_cpu_seconds": accounting.total_cpu_seconds,
+        "max_rss_bytes": accounting.max_rss_bytes,
     }
 
 

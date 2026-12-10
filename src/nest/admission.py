@@ -1731,7 +1731,7 @@ class RegistryAdmission:
 
     def record_build(self, admission: Admission, event: BuildEvent) -> None:
         """
-        Records one step of the attempt's environment build (0031) for the Console
+        Records one step of the attempt's environment build (0032) for the Console
         and `GetExecution`: a [`backends.slurm.BuildProgress`] observer.
 
         Best effort, like [`admission.RegistryAdmission.record_runtime_digest`]: the

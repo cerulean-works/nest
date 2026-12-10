@@ -46,11 +46,11 @@
   carries the latest attempt's environment build: source (`cache_hit` or
   `build`), state, build job ID, environment ID, queued, started and finished
   times and the failure reason. Unset for calls without environment files and
-  attempts recorded before migration 0031 (#288).
+  attempts recorded before migration 0032 (#288).
 
 ## Operators
 
-- **Migration `0031_attempt_environment_builds`** adds the
+- **Migration `0032_attempt_environment_builds`** adds the
   `attempt_environment_builds` table (additive; no existing row changes). Run
   `nest-db upgrade` before deploying a Controller with it (#288).
 

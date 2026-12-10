@@ -1,4 +1,4 @@
--- 0031: Record each attempt's environment build as its own step (#288).
+-- 0032: Record each attempt's environment build as its own step (#288).
 --
 -- Applied migrations are immutable: never edit this file. Change the schema by
 -- adding the next numbered file (see "Database migrations" in the docs).

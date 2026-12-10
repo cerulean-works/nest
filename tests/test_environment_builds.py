@@ -6,15 +6,12 @@ a fresh build, a cache hit, a build that Slurm fails, a build seen running, the
 migration's transition rules, and who may read the build log.
 """
 
-import os
 import time
 import uuid
-from typing import NoReturn
 from unittest import mock
 
 import psycopg
-from test_console import BROWSER_REQUIRED
-from test_console_executions import PlaywrightError, _ConsoleExecutionsBase, sync_playwright
+from test_console_executions import _BrowserBase, _ConsoleExecutionsBase
 from test_detached import payload
 
 from nest import _logging
@@ -295,33 +292,8 @@ class BuildLogAccessTests(_BuildBase):
         self.assertEqual(answer["status"], "not_started")
 
 
-class BuildBrowserTests(_BuildBase):
+class BuildBrowserTests(_BuildBase, _BrowserBase):
     """The run page's environment build step and its admin-only log tab, in Chromium."""
-
-    def setUp(self):
-        from test_console_executions import ExecutionsBrowserTests
-
-        if sync_playwright is None:
-            self.unavailable("playwright is not installed")
-        super().setUp()
-        manager = sync_playwright().start()
-        self.addCleanup(manager.stop)
-        try:
-            self.chromium = manager.chromium.launch(
-                executable_path=os.environ.get("NEST_TEST_CHROMIUM") or None
-            )
-        except PlaywrightError as exc:
-            self.unavailable(f"Chromium cannot be launched: {exc}")
-        self.addCleanup(self.chromium.close)
-        self.problems: list[str] = []
-        self.requests: list[str] = []
-        for name in ("open_as", "browser_dialog", "go", "detail", "shoot"):
-            setattr(self, name, getattr(ExecutionsBrowserTests, name).__get__(self))
-
-    def unavailable(self, message: str) -> NoReturn:
-        if BROWSER_REQUIRED:
-            self.fail(f"NEST_TEST_BROWSER_REQUIRED=1 but {message}")
-        self.skipTest(message)
 
     def test_members_see_the_step_and_platform_admins_the_log_tab(self):
         self.hpc.hold_jobs("FAILED")

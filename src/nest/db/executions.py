@@ -58,6 +58,7 @@ from .._logging import get_logger
 from ..backends.slurm import new_execution_id
 from ..config import AdmissionLimits
 from ._transaction import as_uuid, transaction
+from .accounting import enqueue, queue_exists
 from .connection import Database
 from .hpc_access import AuthorityPin, effective_policy
 from .identity import lock_session_family
@@ -767,7 +768,7 @@ class CallIdentity:
 
 
 ENVIRONMENT_BUILD_STATES = ("pending", "running", "succeeded", "failed")
-"""States of an attempt's environment build (0031); the last two are final."""
+"""States of an attempt's environment build (0032); the last two are final."""
 
 _FAILURE_REASON_LIMIT = 2000
 
@@ -775,7 +776,7 @@ _FAILURE_REASON_LIMIT = 2000
 @dataclass(frozen=True)
 class EnvironmentBuild:
     """
-    An attempt's environment build step (0031), for display only.
+    An attempt's environment build step (0032), for display only.
 
     Attributes:
         attempt_id (`int`): The attempt.
@@ -1780,7 +1781,7 @@ class ExecutionRegistry:
             ).fetchone()
         return row is not None
 
-    # Environment builds (0031) ---------------------------------------------------
+    # Environment builds (0032) ---------------------------------------------------
     #
     # Display-only records of an attempt's environment build. Each write is
     # conditional, so a repeated or late one changes nothing and returns `False`.
@@ -2198,10 +2199,17 @@ class ExecutionRegistry:
                 )
             row = cursor.execute(
                 f"UPDATE execution_attempts a SET status = %s, updated_at = now(), "
-                f"{assignments} WHERE a.id = %s RETURNING a.id",
+                f"{assignments} WHERE a.id = %s RETURNING a.id, a.platform_id, a.slurm_job_id",
                 (status, *params, attempt_id),
             ).fetchone()
             assert row is not None
+            if (
+                status in FINAL_ATTEMPT_STATUSES
+                and row["slurm_job_id"] is not None
+                and queue_exists(self.database, cursor)
+            ):
+                # Queued with the move, so no final attempt is ever left out (#263).
+                enqueue(cursor, row["id"], row["platform_id"], row["slurm_job_id"])
             node_list = sorted(set(nodes))
             if node_list:
                 cursor.executemany(

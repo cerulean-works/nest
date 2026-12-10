@@ -107,6 +107,60 @@ export interface Attempt {
 	python_version: string | null;
 	resources: Resources;
 	environment_build: EnvironmentBuild | null;
+	accounting: Accounting | null;
+}
+
+/**
+ * An attempt's Slurm accounting, as Nest's collector stored it after the job ended. Every value
+ * Slurm didn't report is null, never zero. The Slurm account and HPC user are never sent.
+ */
+export interface Accounting {
+	status: 'pending' | 'recorded' | 'unavailable';
+	slurm_state: string | null;
+	exit_code: string | null;
+	submit_time: string | null;
+	start_time: string | null;
+	end_time: string | null;
+	queue_wait_seconds: number | null;
+	elapsed_seconds: number | null;
+	alloc_tres: string | null;
+	alloc_cpus: number | null;
+	alloc_memory_mb: number | null;
+	alloc_gpus: number | null;
+	gpu_type: string | null;
+	node_list: string | null;
+	total_cpu_seconds: number | null;
+	max_rss_bytes: number | null;
+}
+
+/** CPUs allocated, and how many were busy on average (TotalCPU ÷ run time) when both are known. */
+export function cpuUse(a: Accounting): string {
+	if (a.alloc_cpus === null) return 'Not reported';
+	const allocated = `${a.alloc_cpus} allocated`;
+	if (a.total_cpu_seconds === null || !a.elapsed_seconds) return allocated;
+	const busy = a.total_cpu_seconds / a.elapsed_seconds;
+	const share = a.alloc_cpus ? ` (${Math.round((100 * busy) / a.alloc_cpus)}%)` : '';
+	return `${allocated} · ${busy.toFixed(1)} busy on average${share}`;
+}
+
+/** Memory allocated, and the largest resident set Slurm measured (MaxRSS) when reported. */
+export function memoryUse(a: Accounting): string {
+	const allocated =
+		a.alloc_memory_mb === null ? null : `${memory(a.alloc_memory_mb * 1024 * 1024)} allocated`;
+	const peak = a.max_rss_bytes === null ? null : `${memory(a.max_rss_bytes)} peak`;
+	return [allocated, peak].filter(Boolean).join(' · ') || 'Not reported';
+}
+
+/** GPUs allocated, such as "2 × a100", from AllocTRES. */
+export function gpuUse(a: Accounting): string {
+	if (a.alloc_gpus === null) return 'None reported';
+	return a.gpu_type ? `${a.alloc_gpus} × ${a.gpu_type}` : `${a.alloc_gpus}`;
+}
+
+/** A memory size, as "512 MiB" or "1.5 GiB". */
+export function memory(n: number): string {
+	if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(1)} GiB`;
+	return bytes(n);
 }
 
 export interface ExecutionDetail {
