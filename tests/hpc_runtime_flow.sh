@@ -229,7 +229,15 @@ echo "=== Cache hit ==="
 build "$env_id" "$work/hit.log" || fail "cached build failed"
 grep -q "Environment cache hit" "$work/hit.log" || fail "expected a cache hit"
 
+echo "=== Read-only shared files do not stop Python writing beside them ==="
+pycache=$(dirname "$six_file")/__pycache__
+rm -rf "$pycache"
+"$runtime/.venv/bin/python" -c 'import six' || fail "import failed"
+[[ -n "$(find "$pycache" -name 'six.*.pyc')" ]] || fail "no bytecode was written"
+: > "$(dirname "$six_file")/written-at-run-time" || fail "cannot create a file beside it"
+
 echo "=== Clearing the uv cache leaves the environment complete ==="
+UV_CACHE_DIR="$base/cache/uv" uv cache prune || fail "uv cache prune failed"
 UV_CACHE_DIR="$base/cache/uv" uv cache clean || fail "uv cache clean failed"
 (( $(stat -c %h "$six_file") == 1 )) || fail "the cache still holds the file"
 "$runtime/.venv/bin/python" -c 'import iniconfig, six' || fail "the cache clean broke the venv"
@@ -266,5 +274,20 @@ grep -q "Compute nodes must reach each Git host" "$work/unreachable.log" || fail
     fail "failed build marked the runtime ready"
 [[ ! -e "$base/environments/$bad_id/runtimes/$(runtime_id)/.venv" ]] ||
     fail "failed build left a partial environment"
+
+echo "=== A cache on another filesystem makes uv copy ==="
+other=$(mktemp -d -p /dev/shm)
+trap 'rm -rf /workspace "$work" "$other"' EXIT
+[[ "$(stat -c %d "$other")" != "$(stat -c %d "$base")" ]] || fail "/dev/shm is not another filesystem"
+rm -rf "$base/cache/uv"
+ln -s "$other" "$base/cache/uv"
+cross_id=$(stage cross-filesystem "$fixture/uv.lock")
+build "$cross_id" "$work/cross.log" || fail "the build without hardlinks failed"
+grep -q "Failed to hardlink files" "$work/cross.log" || fail "uv did not report the fallback"
+grep -q "Environment size: venv .* 0.0 MiB of it hardlinked" "$work/cross.log" ||
+    fail "the size line should show nothing hardlinked"
+cross_file=$(find "$base/environments/$cross_id/runtimes/$(runtime_id)/.venv/lib" -name six.py)
+(( $(stat -c %h "$cross_file") == 1 )) || fail "expected a copy"
+[[ -w "$cross_file" ]] || fail "a copied file was made read-only"
 
 echo "PASS: HPC runtime image builds and runs Git-based uv environments"
