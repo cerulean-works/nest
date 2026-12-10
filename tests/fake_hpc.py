@@ -1,7 +1,7 @@
 """A local stand-in for an HPC login node used by end-to-end runtime tests.
 
 `FakeHpc` writes shim executables for `ssh`, `sbatch`, `srun`, `squeue`, `sacct`,
-`scancel`, `scontrol`, `apptainer`, `uv`, and `flock` into a directory that is placed first
+`scancel`, `scontrol`, `sinfo`, `apptainer`, `uv`, and `flock` into a directory that is placed first
 on `PATH`. The real Controller, `SlurmBackend`, and `scripts/*.sbatch` files
 then run unmodified:
 
@@ -24,6 +24,8 @@ then run unmodified:
   first task to exit non-zero has the others killed (`SIGKILL` to their groups) and
   sets srun's status, as Slurm does. `FakeHpc.kill_rank` makes one rank die without
   reporting. `scontrol show hostnames` expands `fake-node[1-N]`, one per line.
+- `sinfo` and `scontrol show partition --oneliner` print what
+  `FakeHpc.partitions` set, and fail until it is set.
 - `apptainer exec --bind SRC:DST` rewrites `DST` to `SRC` in the command and in
   `--env` values. `--home SRC` sets HOME (the directory must exist), `--pwd` the
   working directory; an exec with neither `--home` nor `--no-home` fails, since it
@@ -511,6 +513,12 @@ if args[:2] == ["show", "hostnames"]:
     else:
         print("\\n".join(args[2].split(",")))
     sys.exit(0)
+if args == ["show", "partition", "--oneliner"]:
+    path = STATE / "scontrol-partitions.txt"
+    if not path.exists():
+        sys.exit("slurm_load_partitions error: Unable to contact slurm controller")
+    print(path.read_text(), end="")
+    sys.exit(0)
 if args[:3] != ["show", "job", "--oneliner"]:
     sys.exit("fake scontrol supports only show job --oneliner")
 job_id = args[3]
@@ -524,6 +532,14 @@ print(
     f"Partition={info.get('partition')} Account={info.get('account')} "
     f"ReqTRES=cpu=1,node=1,gres/gpu={info.get('gpus')}"
 )
+""",
+    "sinfo": """
+args = sys.argv[1:]
+log("sinfo", argv=args)
+path = STATE / "sinfo.txt"
+if not path.exists():
+    sys.exit("slurm_load_partitions: Unable to contact slurm controller")
+print(path.read_text(), end="")
 """,
     "apptainer": """
 args = sys.argv[1:]
@@ -992,6 +1008,19 @@ class FakeHpc:
         (self.state / "hold-state").write_text(state)
         if reason is not None:
             (self.state / "hold-reason").write_text(reason)
+
+    def partitions(self, sinfo: str | None, scontrol: str | None) -> None:
+        """
+        Sets what `sinfo` and `scontrol show partition --oneliner` print, for
+        automatic placement's discovery; `None` makes that command fail, as when
+        the Slurm controller is unreachable.
+        """
+        for name, text in (("sinfo.txt", sinfo), ("scontrol-partitions.txt", scontrol)):
+            path = self.state / name
+            if text is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_text(text)
 
     def release_job(self, job_id: int) -> None:
         """Starts a held job now and runs it to its end, from its spooled script."""

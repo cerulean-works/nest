@@ -9,7 +9,7 @@ import cloudpickle
 
 from . import outcome, python_version, source, user_output
 from ._logging import configure_logging, get_logger, operation, request_context
-from .errors import PythonVersionMismatchError
+from .errors import PythonVersionMismatchError, PythonVersionUnverifiedError
 from .gpu import GpuUnavailableError, check_gpu_access
 
 logger = get_logger("nest.worker")
@@ -32,7 +32,8 @@ def main() -> int:
     When the Controller staged the client's Python version beside the input
     ([`python_version.VERSION_FILE`]), first compares it with the interpreter that
     would unpickle the call (the user interpreter, or this one); on a mismatch,
-    writes a `nest.errors.PythonVersionMismatchError` record instead and does not
+    writes a `nest.errors.PythonVersionMismatchError` record instead (its subclass
+    `PythonVersionUnverifiedError` when the version cannot be verified) and does not
     run the call, rather than failing while unpickling.
 
     When the worker script passes a GPU request (`NEST_GPU_REQUESTED`), first runs
@@ -215,15 +216,22 @@ def check_python_version(job_dir: Path, user_python: str | None) -> None:
     version, fails closed: the call is not run, since it cannot be shown safe.
 
     Raises:
-        [`errors.PythonVersionMismatchError`]: If the versions differ, or a staged
-            version cannot be verified.
+        [`errors.PythonVersionMismatchError`]: If the versions differ.
+        [`errors.PythonVersionUnverifiedError`]: If a staged version, or the user
+            interpreter's version, cannot be verified.
     """
     try:
-        expected = (job_dir / python_version.VERSION_FILE).read_text().strip()
+        expected = (job_dir / python_version.VERSION_FILE).read_text(encoding="utf-8").strip()
     except FileNotFoundError:
         return
+    except (OSError, UnicodeDecodeError) as exc:
+        raise PythonVersionUnverifiedError(
+            f"The staged client Python version could not be read ({type(exc).__name__}), so "
+            "the call's interpreter could not be verified; it did not run. Call again; if "
+            "it persists, report it to the Platform operator"
+        ) from exc
     if not python_version.is_version(expected):
-        raise PythonVersionMismatchError(
+        raise PythonVersionUnverifiedError(
             f"The staged client Python version {expected[:32]!r} is not a major.minor "
             "such as 3.14, so the call's interpreter could not be verified; it did not "
             "run. Call again; if it persists, report it to the Platform operator"
@@ -242,14 +250,16 @@ def _probe_version(user_python: str) -> str:
     startup message before it is tolerated.
 
     Raises:
-        [`errors.PythonVersionMismatchError`]: If the interpreter cannot be started,
-            times out, fails, or prints no major.minor.
+        [`errors.PythonVersionUnverifiedError`]: If the interpreter cannot be
+            started, times out, fails, or prints no major.minor.
     """
     try:
         probe = subprocess.run(
             [user_python, "-I", "-c", python_version.PROBE],
             capture_output=True,
-            text=True,
+            # Bytes that are not UTF-8 cannot match a version, and must not raise.
+            encoding="utf-8",
+            errors="replace",
             timeout=PYTHON_PROBE_TIMEOUT,
             check=False,
         )
@@ -266,7 +276,7 @@ def _probe_version(user_python: str) -> str:
             return actual
         reason = f"exited with status {probe.returncode} without reporting it"
     logger.error("User interpreter version unknown python=%s: %s", user_python, reason)
-    raise PythonVersionMismatchError(
+    raise PythonVersionUnverifiedError(
         f"The call's environment interpreter {user_python} was asked for its Python "
         f"version before unpickling and {reason}, so the call did not run. Call "
         "again; if it persists, the environment may be broken: report it to the "

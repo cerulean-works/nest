@@ -5,7 +5,7 @@ Partition names belong to a Platform, so a call that names none in `@nest.remote
 runs on `NEST_PARTITION`, else the choice `nest partitions use` saved for the
 Controller's Platform, else the Platform's default (nothing sent). The decorator's
 `partition=` overrides both. `auto` is accepted and saved, but sent only to a
-Controller that lists `partition_auto`, which none does yet.
+Controller that lists `partition_auto` (see test_call_partition_auto).
 """
 
 import dataclasses

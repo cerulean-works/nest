@@ -520,6 +520,22 @@ class InvitationStore:
         logger.info("Invitation link reissued invitation_id=%s project_id=%s", invitation_id, pid)
         return EmailInvitation(**row)
 
+    def record_resend(
+        self,
+        invitation_id: int,
+        *,
+        resent_by_user_id: UUID | str,
+        conn: psycopg.Connection | None = None,
+    ) -> None:
+        """Records a resend, which the resender's hourly invitation limit counts."""
+        actor = as_uuid(resent_by_user_id, "resent_by_user_id")
+        with transaction(self.database, conn, "record an invitation resend") as cursor:
+            cursor.execute(
+                "INSERT INTO project_invitation_resends (invitation_id, resent_by_user_id) "
+                "VALUES (%s, %s)",
+                (invitation_id, actor),
+            )
+
     def revoke_email_invitation(
         self,
         project_id: UUID | str,

@@ -15,9 +15,12 @@ what each error means and when it is safe to call again.
 `PythonVersionMismatchError` is a `ValueError`. The client raises it before sending a
 call whose project excludes the client's Python version, and the worker reports it
 as a `RemoteExecutionError` record when the remote interpreter's version differs.
-See [Python version mismatch](../remote-errors#python-version-mismatch).
+Its subclass `PythonVersionUnverifiedError` is reported when the worker cannot
+verify that version. See [Python version mismatch](../remote-errors#python-version-mismatch).
 
 [[autodoc]] errors.PythonVersionMismatchError
+
+[[autodoc]] errors.PythonVersionUnverifiedError
 
 ## Infrastructure errors
 

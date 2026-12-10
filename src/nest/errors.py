@@ -75,7 +75,21 @@ class PythonVersionMismatchError(ValueError):
     records it, as a `RemoteExecutionError` with `remote_type`
     `nest.errors.PythonVersionMismatchError`, when the interpreter that would
     run the call has another minor version than the client recorded at
-    submission, or when it cannot verify that version (fails closed).
+    submission. When it cannot verify the version, it records the subclass
+    [`errors.PythonVersionUnverifiedError`] instead.
+    """
+
+
+class PythonVersionUnverifiedError(PythonVersionMismatchError):
+    """
+    The worker could not verify the Python version of the interpreter that would
+    unpickle the call, so it was not run (fails closed). No mismatch was
+    observed: calling again is safe.
+
+    The worker records it, as a `RemoteExecutionError` with `remote_type`
+    `nest.errors.PythonVersionUnverifiedError`, when the interpreter cannot be
+    started, times out, fails or reports no major.minor, or when the client's
+    staged version cannot be read or is malformed.
     """
 
 
@@ -412,7 +426,10 @@ name here. A new optional request field adds its own name.
 RESERVED_FEATURES = {
     "partition_auto": (
         "partition='auto'",
-        "a Nest Controller that places calls on a partition itself (no release yet)",
+        (
+            "a Nest Controller that places calls on a partition itself (E09), with the "
+            "Execution Registry and a GPU type inventory"
+        ),
     ),
     "gpu_type/v1": (
         "gpu_type=",
@@ -422,8 +439,8 @@ RESERVED_FEATURES = {
 """
 Request features the SDK knows that a Controller lists only when it can honor them,
 unlike [`errors.REQUEST_FEATURES`]: `partition_auto` is `partition="auto"` (from
-`@nest.remote`, `NEST_PARTITION` or `nest partitions use auto`), which no Controller
-lists yet, and `gpu_type/v1` (`gpu_types.PROTOCOL_CAPABILITY`) is an explicit GPU type
+`@nest.remote`, `NEST_PARTITION` or `nest partitions use auto`), which a Controller
+lists only when it can place calls against a verified inventory, and `gpu_type/v1` (`gpu_types.PROTOCOL_CAPABILITY`) is an explicit GPU type
 (from `@nest.remote`, `NEST_GPU_TYPE` or `nest gpu-types use`), which a Controller lists
 only when its Platform has a GPU type inventory. The SDK refuses such a call before
 anything is sent to a Controller that does not list it; an older Controller would

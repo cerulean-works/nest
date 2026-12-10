@@ -8,6 +8,13 @@
 
 ## SDK
 
+- **A Python version the worker cannot verify** (the interpreter cannot be
+  started, times out, fails or reports no version, or the client's recorded version
+  cannot be read) is now reported with `remote_type`
+  `nest.errors.PythonVersionUnverifiedError`, a subclass of
+  `PythonVersionMismatchError`, instead of the mismatch type. Code that compares
+  `remote_type` with the mismatch name should accept both. It takes effect once
+  each Platform's worker checkout is updated (#251).
 - **`nest --version`, `nest version` and `nest.__version__`** print the installed
   SDK version, read from the package metadata. They need no settings or network.
   `v0.1.0a5` and earlier have neither: use
@@ -96,6 +103,12 @@
   empty and no address changes. Setting it on an existing deployment recreates
   `grpc-origin`
   ([Keep the gateway's address free](https://docs.cerulean.works/nest/main/guide/deployment-recovery#keep-the-gateways-address-free)).
+- **Migration `0037_invitation_budget`** adds the `project_invitation_resends`
+  table and an index on `project_email_invitations` (additive; no existing row
+  changes; invitation writes wait while the index builds). Run `nest-db upgrade`
+  before deploying a Controller with it. Resending an invitation now counts against
+  the 200-an-hour invitation limit and is refused with `429 rate_limited` past it
+  (#226, #227).
 - **Migration `0032_attempt_environment_builds`** adds the
   `attempt_environment_builds` table (additive; no existing row changes). Run
   `nest-db upgrade` before deploying a Controller with it (#288).

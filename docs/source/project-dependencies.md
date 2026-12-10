@@ -92,7 +92,9 @@ run the same Python minor version as your client (Python 3.14 today):
 - Before the function is unpickled, the worker compares the remote interpreter's
   version with the one your client recorded when it submitted the call. If they
   differ, the call does not run and raises `RemoteExecutionError` with
-  `remote_type` `nest.errors.PythonVersionMismatchError`. See
+  `remote_type` `nest.errors.PythonVersionMismatchError`
+  (`nest.errors.PythonVersionUnverifiedError` when the version cannot be
+  verified). See
   [Handle remote errors](remote-errors#python-version-mismatch).
 
 This check does not change environment IDs, so an existing environment is not

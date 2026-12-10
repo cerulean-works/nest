@@ -185,3 +185,41 @@ class BatchInvitationTests(_InvitationBase):
         self.assertEqual(
             limited.invite(owner, pid, "later@example.org", "viewer").invitation.status, "pending"
         )
+
+    def test_resends_share_the_hourly_allowance(self):
+        pid, users = self.team()
+        limited = InvitationService(
+            self.db, self.service, link_base_url="https://nest.test", invitations_per_hour=3
+        )
+        owner, admin = browser(users["owner"]), browser(users["admin"])
+        first = limited.invite(owner, pid, "first@example.org", "viewer")
+        invitation = first.invitation.id
+        # A resend counts against whoever resends it, not against the first inviter.
+        limited.resend(admin, pid, invitation)
+        for _ in range(2):
+            last = limited.resend(owner, pid, invitation)
+        for refused in (
+            lambda: limited.resend(owner, pid, invitation),
+            lambda: limited.invite(owner, pid, "second@example.org", "viewer"),
+        ):
+            with self.assertRaises(InvitationRateLimitError) as caught:
+                refused()
+            self.assertTrue(1 <= caught.exception.retry_after <= 3600)
+        # The refused resend changed nothing: the previous link is still the live one.
+        self.assertEqual(
+            self.count(
+                "SELECT count(*) FROM project_email_invitations WHERE id = %s AND token_hash = %s",
+                invitation,
+                hash_token(token_of(last.link)),
+            ),
+            1,
+        )
+        [event] = [e for e in self.audit("invitation.resend") if e[1] == "denied"]
+        self.assertEqual(event[4], "rate_limited")
+        self.assertIn(f'"resource_id": "{invitation}"', event[5])
+        self.assertNotIn("@", str(event))
+        # The admin's own allowance is separate; an hour later the owner has theirs back.
+        limited.resend(admin, pid, invitation)
+        for table in ("project_email_invitations", "project_invitation_resends"):
+            self.conn.execute(f"UPDATE {table} SET created_at = now() - interval '61 minutes'")
+        self.assertTrue(limited.resend(owner, pid, invitation).link)

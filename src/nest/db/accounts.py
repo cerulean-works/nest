@@ -1096,8 +1096,8 @@ def _has_slurm_policy(cursor: psycopg.Cursor[dict[str, Any]]) -> bool:
     return bool(row and row["present"])
 
 
-SLURM_GRANT_OPTIONS = ("qos", "exclusive", "profile")
-"""The options a Slurm grant (migration 0035) may name."""
+SLURM_GRANT_OPTIONS = ("qos", "exclusive", "profile", "partition_auto")
+"""The options a Slurm grant (migrations 0035 and 0036) may name."""
 
 _SLURM_GRANT_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 
@@ -1105,9 +1105,9 @@ _SLURM_GRANT_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 def _check_slurm_grant(option: str, value: str) -> tuple[str, str]:
     if option not in SLURM_GRANT_OPTIONS:
         raise ValueError(f"A Slurm grant is one of {', '.join(SLURM_GRANT_OPTIONS)}")
-    if option == "exclusive":
+    if option in ("exclusive", "partition_auto"):
         if value not in ("true", ""):
-            raise ValueError("An exclusive grant takes no value")
+            raise ValueError(f"A {option} grant takes no value")
         return option, "true"
     if not isinstance(value, str) or not _SLURM_GRANT_VALUE.fullmatch(value):
         raise ValueError(f"Invalid {option} name {value!r}")
