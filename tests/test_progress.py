@@ -740,6 +740,8 @@ class FakeController(execution_pb2_grpc.ExecutionServiceServicer):
         # Answered once `Execute` returned, as the execution's final status.
         self.final: Any = None
         self.returned = threading.Event()
+        # Ends `Execute` with this status after admission, instead of a reply.
+        self.abort: grpc.StatusCode | None = None
         self.polled = threading.Event()
         self.metadata: list[dict[str, str]] = []
         self.refs: list[str] = []
@@ -750,6 +752,8 @@ class FakeController(execution_pb2_grpc.ExecutionServiceServicer):
         # The last answer reaches the client before the call ends.
         threading.Event().wait(0.2)
         context.set_trailing_metadata(((EXECUTION_ID_METADATA, EXECUTION_ID),))
+        if self.abort is not None:
+            context.abort(self.abort, "connection lost")
         self.returned.set()
         return execution_pb2.ExecuteResponse(result=self.result)
 
@@ -880,8 +884,8 @@ def test_a_result_that_cannot_be_loaded_says_the_remote_call_succeeded(controlle
     assert message.startswith("The remote call succeeded, but its result could not be loaded")
     assert "No module named 'nest_missing_320'" in message
     assert "return plain Python types" in message
-    assert "install 'nest_missing_320' here" in message
-    assert "environment" not in message
+    assert "provides 'nest_missing_320' here" in message
+    assert "building" not in message and "build" not in message
     out, err = capfd.readouterr()
     assert out == ""
     # The phases the polls missed come first, then how the call ended.
@@ -893,6 +897,36 @@ def test_a_result_that_cannot_be_loaded_says_the_remote_call_succeeded(controlle
         UNLOADED,
     ]
     assert "building" not in err
+
+
+def test_a_transport_failure_is_not_a_result_load_failure(controller, capfd):
+    # The same call losing its connection instead: no result arrived, so nothing
+    # says the remote call succeeded, and no catch-up poll names a worker job.
+    controller.result = UNLOADABLE
+    controller.answers = [recorded("PREPARING", BUILDING, "environment_build")]
+    controller.final = recorded("SUCCEEDED", BUILT, job=45)
+    controller.final.terminal = True
+    controller.abort = grpc.StatusCode.UNAVAILABLE
+    with pytest.raises(Exception) as raised:
+        call()
+    assert not isinstance(raised.value, (ResultLoadError, RemoteExecutionError))
+    assert "result could not be loaded" not in str(raised.value)
+    out, err = capfd.readouterr()
+    assert out == ""
+    assert "succeeded" not in err
+    assert "job 45" not in err
+
+
+def test_a_failing_catch_up_never_replaces_the_calls_error(controller, capfd):
+    controller.result = UNLOADABLE
+    controller.answers = [recorded("PREPARING", BUILDING, "environment_build")]
+    # Not an ExecutionStatus: reporting it raises inside the catch-up.
+    controller.final = execution_pb2.ExecuteResponse()
+    with pytest.raises(ResultLoadError):
+        call()
+    out, err = capfd.readouterr()
+    assert out == ""
+    assert err.splitlines()[-1] == UNLOADED
 
 
 def _caught_up(answer, *, seen=None, lost=False):

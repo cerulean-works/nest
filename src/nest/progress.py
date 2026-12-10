@@ -388,19 +388,19 @@ class Progress:
                 return
             if _RANK[self._phase] >= _RANK["queued"]:
                 return
-        if not self._turn(self._stop):
-            return
+        # Called while the call's own error propagates: nothing here may replace it.
         try:
+            if not self._turn(self._stop):
+                return
             status = self._poller()
+            # The poller may still answer meanwhile: phases never move backwards and
+            # each line is printed once, so the two cannot repeat or reorder one.
+            if status.terminal:
+                self._ended(status)
+            else:
+                self.observe(status)
         except Exception:
-            logger.debug("Progress catch-up poll failed", exc_info=True)
-            return
-        # The poller may still answer meanwhile: phases never move backwards and
-        # each line is printed once, so the two cannot repeat or reorder one.
-        if status.terminal:
-            self._ended(status)
-        else:
-            self.observe(status)
+            logger.debug("Progress catch-up failed", exc_info=True)
 
     def finished(self) -> None:
         """The call returned its result."""

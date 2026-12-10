@@ -89,14 +89,16 @@ class ResultLoadError(RuntimeError):
             package = self.module.split(".", 1)[0]
             advice = (
                 f"The result refers to the module {self.module!r}, which this Python "
-                f"cannot import: return plain Python types (str, int, float, list, "
-                f"dict) from the remote function, or install {package!r} here."
+                "cannot import: return plain Python types (str, int, float, list, "
+                "dict) from the remote function, or install the trusted distribution "
+                f"that provides {package!r} here (its name may differ from the module's), "
+                "at the version the remote environment uses."
             )
         else:
             advice = (
                 "Return plain Python types (str, int, float, list, dict) from the remote "
-                "function, or install the packages its result refers to here, at "
-                "versions that match the remote environment."
+                "function, or install the trusted distributions its result refers to "
+                "here, at the versions the remote environment uses."
             )
         super().__init__(
             "The remote call succeeded, but its result could not be loaded in this "
