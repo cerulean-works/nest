@@ -87,6 +87,12 @@
 
 ## Operators
 
+- **Migration `0036_invitation_budget`** adds the `project_invitation_resends`
+  table and an index on `project_email_invitations` (additive; no existing row
+  changes; invitation writes wait while the index builds). Run `nest-db upgrade`
+  before deploying a Controller with it. Resending an invitation now counts against
+  the 200-an-hour invitation limit and is refused with `429 rate_limited` past it
+  (#226, #227).
 - **Migration `0032_attempt_environment_builds`** adds the
   `attempt_environment_builds` table (additive; no existing row changes). Run
   `nest-db upgrade` before deploying a Controller with it (#288).

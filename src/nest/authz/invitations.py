@@ -21,7 +21,8 @@ the recipient-bound link once, to copy and share manually.
 Many addresses can be invited at once ([`authz.InvitationService.invite_many`]),
 up to [`authz.MAX_BATCH`]: each is checked and recorded exactly as a single
 invitation, with its own outcome. Every inviter may issue at most
-[`authz.INVITATIONS_PER_HOUR`] invitations an hour, whichever way they are sent.
+[`authz.INVITATIONS_PER_HOUR`] invitations an hour, whichever way they are sent;
+each resend counts as one.
 """
 
 from __future__ import annotations
@@ -118,7 +119,7 @@ def split_addresses(entries: str | Iterable[str]) -> list[str]:
 
 class InvitationRateLimitError(Exception):
     """
-    The caller has issued as many invitations as their limit allows for now.
+    The caller has issued or resent as many invitations as their limit allows for now.
 
     Attributes:
         scope (`str`): The limit reached: `invitations`
@@ -320,8 +321,8 @@ class InvitationService:
 
     def _budget(self, conn: psycopg.Connection, inviter: UUID) -> tuple[int, int]:
         """
-        How many more invitations `inviter` may issue now, and the seconds until the
-        oldest one counted leaves the hour. Holds a transaction-scoped advisory lock
+        How many more invitations `inviter` may issue or resend now, and the seconds
+        until the oldest one counted leaves the hour. Holds a transaction-scoped advisory lock
         on the inviter until the caller's transaction ends, so concurrent requests
         are counted one after another and cannot overshoot the limit together.
         """
@@ -331,9 +332,13 @@ class InvitationService:
             )
             row = cursor.execute(
                 "SELECT count(*) AS used, min(created_at) AS first, now() AS now "
-                "FROM project_email_invitations WHERE invited_by_user_id = %s "
-                "AND created_at > now() - interval '1 hour'",
-                (inviter,),
+                "FROM (SELECT created_at FROM project_email_invitations "
+                "WHERE invited_by_user_id = %(inviter)s "
+                "AND created_at > now() - interval '1 hour' "
+                "UNION ALL SELECT created_at FROM project_invitation_resends "
+                "WHERE resent_by_user_id = %(inviter)s "
+                "AND created_at > now() - interval '1 hour') AS recent",
+                {"inviter": inviter},
             ).fetchone()
         assert row is not None
         left = max(0, self.invitations_per_hour - row["used"])
@@ -342,14 +347,22 @@ class InvitationService:
         return left, max(1, math.ceil(wait))
 
     def _rate_limited(
-        self, principal: Principal, project_id: UUID | str, refused: int, retry_after: int
+        self,
+        principal: Principal,
+        project_id: UUID | str,
+        refused: int,
+        retry_after: int,
+        *,
+        event: str = "invitation.create",
+        invitation_id: int | None = None,
     ) -> None:
         """Audits each of `refused` invitations the hourly limit refused, one event each."""
         pid = as_uuid(project_id, "project_id")
+        details: dict[str, object] = {"retry_after": retry_after}
+        if invitation_id is not None:
+            details |= {"resource_type": "invitation", "resource_id": str(invitation_id)}
         for _ in range(refused):
-            self.authorizer.denied(
-                principal, "invitation.create", pid, "rate_limited", {"retry_after": retry_after}
-            )
+            self.authorizer.denied(principal, event, pid, "rate_limited", details)
         logger.warning(
             "Invitations refused by the hourly limit user_id=%s project_id=%s refused=%s "
             "retry_after=%s",
@@ -539,19 +552,43 @@ class InvitationService:
         it again; the previous link stops working. Use it to retry a failed
         delivery or to redistribute the link manually. Owners and Admins only.
 
+        Each resend counts against the caller's [`authz.INVITATIONS_PER_HOUR`],
+        shared with new invitations, whether or not an email is queued.
+
         Raises:
             [`authz.AccessDeniedError`]: If not allowed.
+            [`authz.InvitationRateLimitError`]: If the caller has issued or resent
+                [`authz.INVITATIONS_PER_HOUR`] invitations in the last hour.
             [`db.InvitationNotFoundError`]: If the Project has no such invitation.
             [`db.InvitationUnavailableError`]: If it is no longer pending.
         """
         token = new_token()
-        with self.projects._authorized(
-            principal, project_id, Action.INVITATION_MANAGE, "resend an invitation"
-        ) as conn:
-            invitation = self.store.reissue_token(
-                project_id, invitation_id, token_hash=hash_token(token), conn=conn
+        try:
+            with self.projects._authorized(
+                principal, project_id, Action.INVITATION_MANAGE, "resend an invitation"
+            ) as conn:
+                left, retry_after = self._budget(conn, principal.user_id)
+                if left < 1:
+                    raise InvitationRateLimitError("invitations", retry_after)
+                invitation = self.store.reissue_token(
+                    project_id, invitation_id, token_hash=hash_token(token), conn=conn
+                )
+                self.store.record_resend(
+                    invitation.id, resent_by_user_id=principal.user_id, conn=conn
+                )
+                emailed = send_email and self._queue_email(
+                    conn, invitation, token, principal.user_id
+                )
+        except InvitationRateLimitError as exc:
+            self._rate_limited(
+                principal,
+                project_id,
+                1,
+                exc.retry_after,
+                event="invitation.resend",
+                invitation_id=invitation_id,
             )
-            emailed = send_email and self._queue_email(conn, invitation, token, principal.user_id)
+            raise
         return IssuedInvitation(
             self.store.get_email_invitation(invitation.project_id, invitation.id),
             self._link(token),
