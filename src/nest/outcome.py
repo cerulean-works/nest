@@ -75,6 +75,10 @@ combined job log. Protocol 5 keeps every protocol 4 behavior.
 SCRIPT_PROTOCOL = USER_OUTPUT_PROTOCOL
 
 
+MAX_RANK = 999_999
+"""Highest rank whose output a reader may ask for; larger is refused as invalid."""
+
+
 def separates_output(protocol: int | None) -> bool:
     """Whether an attempt pinned to worker `protocol` has its own `user.out` (#287)."""
     return protocol is not None and protocol >= USER_OUTPUT_PROTOCOL

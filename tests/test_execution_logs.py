@@ -331,13 +331,43 @@ class LogTests(_LogBase):
         self.log(execution_id, offset=3, limit=7)
         self.worker_log(execution_id, offset=3, limit=7)
         output, worker = [call["argv"][-1] for call in self.reads()]
-        self.assertIn(f"{self.backend.attempt_dir(execution_id, 1)}/user.out", output)
-        self.assertIn(f"{self.hpc.base}/worker-{done.slurm_job_id}.out", worker)
+        self.assertIn(f"cd -P -- {self.backend.config.work_root} ", output)
+        self.assertIn(f'p="$r/{execution_id}/attempts/1/user.out"', output)
+        self.assertIn(f"cd -P -- {self.hpc.base} ", worker)
+        self.assertIn(f'p="$r/worker-{done.slurm_job_id}.out"', worker)
         for command in (output, worker):
             self.assertIn("head -c 7", command)
         # The request can only name an execution ID, and only a well-formed one.
         refused = self.refused(lambda: self.log("../../etc/passwd"))
         self.assertEqual(refused.code(), grpc.StatusCode.INVALID_ARGUMENT)
+
+    def test_a_symbolic_link_above_the_output_is_never_followed(self):
+        # Review of #297: the user's job can write its attempt and rank directories.
+        execution_id, _ = self.finished(say("real output"))
+        secret = self.hpc.base.parent / "elsewhere"
+        secret.mkdir()
+        (secret / "user.out").write_bytes(b"canary-51b0: not this run's output\n")
+        attempts = Path(self.backend.attempt_dir(execution_id, 1)).parent
+        real = attempts / "1"
+        real.rename(attempts / "moved")
+        real.symlink_to(secret)
+        log = self.log(execution_id)
+        self.assertFalse(log.exists)
+        self.assertNotIn(b"canary-51b0", log.data)
+        # Back in place, the same read answers again.
+        real.unlink()
+        (attempts / "moved").rename(real)
+        self.assertEqual(self.log(execution_id).data, b"real output\n")
+
+    def test_a_rank_out_of_range_is_invalid_and_nothing_is_read(self):
+        execution_id, _ = self.finished()
+        for rank in (1_000_000, 2**31 - 1):
+            with self.subTest(rank=rank):
+                refused = self.refused(lambda r=rank: self.log(execution_id, rank=r))
+                self.assertEqual(refused.code(), grpc.StatusCode.INVALID_ARGUMENT)
+                self.assertIn("999999", refused.details())
+        self.assertEqual(self.reads(), [])
+        self.assertEqual(self.audited_reads(), [])
 
     def test_a_run_from_before_separate_output_is_only_in_the_worker_log(self):
         # A Platform whose worker script still declares protocol 4.
@@ -385,6 +415,12 @@ class LogTests(_LogBase):
         self.assertEqual(log.state, "SUCCEEDED")
         self.assertEqual(log.data, b"rank 0 of 2\n")
         self.assertEqual(self.log(status.execution_id, rank=1).data, b"rank 1 of 2\n")
+        # A rank directory swapped for a link to another rank's is not followed.
+        ranks = Path(self.backend.attempt_dir(status.execution_id, 1)) / "ranks"
+        (ranks / "1").rename(ranks / "1.real")
+        (ranks / "1").symlink_to(ranks / "0")
+        self.assertFalse(self.log(status.execution_id, rank=1).exists)
+        self.assertEqual(self.log(status.execution_id, rank=999_999).exists, False)
         self.assertFalse(self.log(status.execution_id, rank=7).exists)
         self.make_admin()
         worker = self.worker_log(status.execution_id).data
@@ -407,6 +443,13 @@ class BackendPathTests(_LogBase):
         assert tail is not None
         self.assertEqual((tail.data, tail.offset, tail.size), (b"6789", 6, 10))
         self.assertIsNone(backend.read_log_window(78))
+        # The configured root may itself be reached through a link (operator configuration).
+        linked = self.hpc.base.parent / "linked-workdir"
+        linked.symlink_to(workdir)
+        through = SlurmBackend(dataclasses.replace(self.backend.config, worker_workdir=str(linked)))
+        window = through.read_log_window(77, offset=0, limit=4)
+        assert window is not None
+        self.assertEqual(window.data, b"0123")
         self.assertFalse((Path.cwd() / "pwned").exists())
         self.assertEqual(list(self.hpc.base.parent.rglob("pwned")), [])
         cases: list[dict[str, Any]] = [

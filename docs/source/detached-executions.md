@@ -238,7 +238,7 @@ print(part.text, end="")
   come; check `part.state` to tell it from a final state.
 - `exists` is `False` while there is no log yet (no Slurm job, or no output file),
   or when the file is gone. Each rank of a distributed call has its own output:
-  `logs()` reads rank 0's, `logs(rank=N)` another's.
+  `logs()` reads rank 0's, `logs(rank=N)` another's (0 to 999999).
 - Only the call itself is captured: from just before your function runs until it
   returns or raises. An exception it raises is written there with its
   traceback. Output of C extensions and of processes the function starts is
@@ -256,9 +256,18 @@ print(part.text, end="")
   (`<NEST_SLURM_WORKDIR>/jobs/<execution ID>/attempts/<attempt>/user.out`, or
   `ranks/<rank>/user.out` there), the worker log from
   `<NEST_SLURM_WORKDIR>/worker-<job ID>.out` (the worker script's `#SBATCH
-  --output`), from the IDs it recorded. Nothing you send names a path. A symbolic
-  link or anything other than a regular file is reported as no log and never
-  followed.
+  --output`), from the IDs it recorded. Nothing you send names a path. The file
+  is opened once and read from that descriptor, and only when it is a regular
+  file reached without a symbolic link below the configured directory: a link
+  in place of the file, its attempt or its rank directory is reported as no log
+  and never followed.
+- The separation is for readability, and keeps Nest's own lines to Platform
+  administrators; it isn't isolation. In Mode A the job runs as the
+  Controller's shared HPC identity, which can read and write both files.
+- A Controller from before this change has only the worker job log. It ignores
+  `stream` and `rank`: `logs()` then returns that log with `stream` `legacy`,
+  and asking it for `stream="worker"` or a `rank` raises `RuntimeError` rather
+  than return a log that isn't the one asked for.
 - The log holds whatever the job printed, including anything your function
   prints. In Mode A the job runs as the Controller's shared HPC identity, inside
   the trusted boundary of [Security and limitations](security); do not print

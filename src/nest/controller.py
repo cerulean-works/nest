@@ -124,7 +124,7 @@ from .errors import (
 from .executor import execute
 from .gpu_types import GpuTypeError, resolve_gpu_type
 from .mail import start_email_service
-from .outcome import WORKER_PROTOCOL, InvalidOutcomeError, separates_output
+from .outcome import MAX_RANK, WORKER_PROTOCOL, InvalidOutcomeError, separates_output
 from .proto import execution_pb2, execution_pb2_grpc
 from .rpc_guard import RpcGuard, current_client, server_options
 from .source import InvalidSourceError
@@ -2497,10 +2497,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         if stream not in ("output", "worker"):
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "stream must be output or worker")
         rank = request.rank if request.HasField("rank") else None
-        if rank is not None and (rank < 0 or stream != "output"):
+        if rank is not None and (not 0 <= rank <= MAX_RANK or stream != "output"):
             context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT,
-                "rank must be a non-negative rank of the output stream",
+                f"rank must be from 0 to {MAX_RANK}, for the output stream",
             )
         record = self._authorize_execution(
             context, principal, Action.RUN_READ, execution_id, output=True

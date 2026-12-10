@@ -94,7 +94,7 @@ from ..detached import (
     preparation_stage,
 )
 from ..errors import DatabaseUnavailableError, InfrastructureError
-from ..outcome import separates_output
+from ..outcome import MAX_RANK, separates_output
 
 if TYPE_CHECKING:
     from ..admission import RegistryAdmission
@@ -437,7 +437,7 @@ class ExecutionConsole:
         """
         if stream not in LOG_STREAMS:
             raise ValueError(f"stream must be one of {', '.join(LOG_STREAMS)}")
-        if rank is not None and (stream != "output" or rank < 0):
+        if rank is not None and (stream != "output" or not 0 <= rank <= MAX_RANK):
             raise ValueError("rank applies to the output of a distributed call only")
         admission = self._admission()
         self._limit(who)
@@ -823,9 +823,11 @@ def _log(handler: _Handler, service: ExecutionConsole, who: Principal, pid: UUID
             raise ValueError(f"stream must be one of {', '.join(LOG_STREAMS)}")
         rank = None
         if raw_rank:
-            if not raw_rank.isascii() or not raw_rank.isdigit() or len(raw_rank) > 6:
-                raise ValueError("rank must be a non-negative integer")
+            if not raw_rank.isascii() or not raw_rank.isdigit() or len(raw_rank) > 7:
+                raise ValueError(f"rank must be an integer from 0 to {MAX_RANK}")
             rank = int(raw_rank)
+            if rank > MAX_RANK:
+                raise ValueError(f"rank must be an integer from 0 to {MAX_RANK}")
         view = service.log(who, pid, eid, limit=limit, stream=stream, rank=rank)
     except ValueError as exc:
         handler._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_request", "message": str(exc)})

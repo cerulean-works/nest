@@ -42,6 +42,7 @@ class Controller(execution_pb2_grpc.ExecutionServiceServicer):
         self.live_state = "RUNNING"
         self.log_requests = []
         self.streams = []
+        self.legacy = False
         self.refuse = None
 
     def GetExecution(self, request, context):
@@ -70,7 +71,7 @@ class Controller(execution_pb2_grpc.ExecutionServiceServicer):
             slurm_job_id=7,
             state="SUCCEEDED" if terminal else self.live_state,
             terminal=terminal,
-            stream=request.stream or "output",
+            stream="" if self.legacy else (request.stream or "output"),
         )
 
 
@@ -149,6 +150,7 @@ def test_logs_read_the_output_by_default_and_the_worker_log_on_request(controlle
         {"stream": "user.out"},
         {"stream": "worker", "rank": 0},
         {"rank": -1},
+        {"rank": 1_000_000},
     ]
     for kwargs in bad:
         with pytest.raises(ValueError):
@@ -161,6 +163,18 @@ def test_logs_read_the_output_by_default_and_the_worker_log_on_request(controlle
     code, _, err = run(capsys, "logs", EXECUTION_ID, "--worker", "--rank", "1")
     assert code == 2 and "--rank" in err
     assert controller.streams == [("worker", None), ("output", 1)]
+
+
+def test_an_older_controller_is_never_mislabelled(controller):
+    # It ignores stream and rank and answers its only log, the worker job log.
+    controller.log = b"combined\n"
+    controller.legacy = True
+    job = Execution.attach(EXECUTION_ID)
+    assert job.logs().stream == "legacy"
+    with pytest.raises(RuntimeError, match="predates separate logs"):
+        job.logs(stream="worker")
+    with pytest.raises(RuntimeError, match="predates separate logs"):
+        job.logs(rank=1)
 
 
 @pytest.mark.parametrize(

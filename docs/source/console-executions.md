@@ -113,6 +113,8 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   Anyone else doesn't get the tab, and the route answers `403`
   (`platform_admin_required`). A run from before Nest kept the function's output
   apart (worker protocol 5) has its output only here; its **Output** says so.
+  Keeping the two apart is for readability, not isolation: in Mode A the job
+  runs as the Controller's shared HPC identity, which can read and write both.
 - Both logs are shown as text, never as markup. Every secret the Controller
   has registered for masking is replaced with `***`: its SSH key line by line, its TLS key, its database and OAuth
   secrets, and its SMTP password. This is the masking Nest's own log output

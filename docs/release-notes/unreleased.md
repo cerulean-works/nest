@@ -29,7 +29,8 @@
   log and needs an active `platform_admin`. For a run whose worker predates
   protocol 5, the default read fails with `FAILED_PRECONDITION`
   (`output_not_separated`). Older SDKs, which send no `stream`, get the output
-  too (#287).
+  too. Against an older Controller, `logs()` labels its only log `legacy`, and
+  asking for `stream="worker"` or a `rank` raises `RuntimeError` (#287).
 
 ## Console
 

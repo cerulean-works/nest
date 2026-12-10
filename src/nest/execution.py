@@ -68,6 +68,7 @@ from .errors import (
     unsupported_features,
 )
 from .gpu_type_selection import GpuTypeChoice
+from .outcome import MAX_RANK
 from .partition_selection import PartitionChoice
 from .project_selection import ProjectChoice, forget_refused, select_project
 from .proto import execution_pb2, execution_pb2_grpc
@@ -204,7 +205,8 @@ class ExecutionLog:
         state (`str`): The execution's state, refreshed before the log was read.
         terminal (`bool`): Whether the execution is final: once `next_offset`
             reaches `size`, no more output follows.
-        stream (`str`): `output` or `worker`.
+        stream (`str`): `output` or `worker`; `legacy` from a Controller that
+            predates separate logs, whose only log is the worker job log.
     """
 
     execution_id: str
@@ -248,7 +250,8 @@ class ExecutionLog:
             slurm_job_id=log.slurm_job_id or None,
             state=log.state,
             terminal=log.terminal,
-            stream=log.stream or "output",
+            # An older Controller sends no stream: its only log is the worker job log.
+            stream=log.stream or "legacy",
         )
 
 
@@ -705,8 +708,10 @@ class Execution:
             raise ValueError("offset must be a non-negative integer")
         if stream not in ("output", "worker"):
             raise ValueError("stream must be 'output' or 'worker'")
-        if rank is not None and (type(rank) is not int or rank < 0 or stream != "output"):
-            raise ValueError("rank must be a non-negative integer, for the output stream")
+        if rank is not None and (
+            type(rank) is not int or not 0 <= rank <= MAX_RANK or stream != "output"
+        ):
+            raise ValueError(f"rank must be an integer from 0 to {MAX_RANK}, for the output stream")
         config = load_client_config()
         request = execution_pb2.ExecutionLogRequest(execution_id=self.id, limit=tail, stream=stream)
         if offset is not None:
@@ -721,7 +726,14 @@ class Execution:
             )
 
         with request_context():
-            return ExecutionLog.from_proto(_connected(config, read))
+            log = ExecutionLog.from_proto(_connected(config, read))
+        if log.stream == "legacy" and (stream != "output" or rank is not None):
+            # An older Controller ignored the request's stream and rank.
+            raise RuntimeError(
+                "This Controller predates separate logs: it has only the worker job log, "
+                "so it cannot read a chosen stream or rank"
+            )
+        return log
 
     def wait(self, timeout: float | None = None, poll_interval: float = 5.0) -> ExecutionStatus:
         """

@@ -565,7 +565,14 @@ class LogTests(_ConsoleExecutionsBase):
             [r["details"]["read"] for r in self.console_reads()], ["worker_log", "worker_log"]
         )
         # The request names a stream, never a path.
-        for query in ("?stream=../worker", "?stream=user.out", "?rank=x", "?rank=1"):
+        for query in (
+            "?stream=../worker",
+            "?stream=user.out",
+            "?rank=x",
+            "?rank=1",
+            "?rank=1000000",
+            "?rank=99999999",
+        ):
             with self.subTest(query=query):
                 code, answer = self.api("GET", self.path(execution_id, "/logs" + query), self.owner)
                 self.assertEqual((code, answer["error"]), (400, "invalid_request"))
