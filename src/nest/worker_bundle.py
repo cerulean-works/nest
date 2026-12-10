@@ -55,6 +55,9 @@ RELEASES = "releases"
 KEEP_PREVIOUS = 3
 """Staged bundles kept besides the current one, most recently used first, for rollback."""
 
+CONTROLLER_USER = "nest"
+"""The user the Controller image's entrypoint runs the Controller as."""
+
 _ID = re.compile(r"[0-9a-f]{64}")
 # Paths every shell, `sha256sum` and tar handle without quoting or escaping.
 _PATH = re.compile(r"[A-Za-z0-9_+-][A-Za-z0-9._+-]*(/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)*")
@@ -281,8 +284,9 @@ def status(*, stage: bool = False) -> int:
 
     Reads the Controller's settings from the environment, so run it where the
     Controller runs, for example `docker compose exec controller python -m
-    nest.worker_bundle status`. With `stage`, stages the bundle first, as the
-    Controller does at startup.
+    nest.worker_bundle status`. Started as root there, the command runs itself as
+    the Controller's user, so it reaches the Platform with the same SSH settings.
+    With `stage`, stages the bundle first, as the Controller does at startup.
 
     Returns:
         `int`: `0` when the bundle is staged and verifies (or no bundle is set), `1`
@@ -323,8 +327,37 @@ def status(*, stage: bool = False) -> int:
     return 0 if state.state in ("staged", "legacy") else 1
 
 
+def _run_as_controller_user(argv: list[str]) -> None:
+    """
+    Re-runs `status` as the Controller's user when it starts as root in the Controller image.
+
+    `docker compose exec` skips the image's entrypoint and runs as root, whose home
+    has none of the SSH settings (the `NEST_SSH_CONFIG` or mounted host alias, keys
+    and known hosts) that the entrypoint gives the Controller's user, so a Platform
+    reached through such an alias would not resolve. Does nothing when not root,
+    or when there is no `nest` user or `gosu`, as outside the image.
+    """
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is None or geteuid() != 0:
+        return
+    import pwd
+
+    try:
+        user = pwd.getpwnam(CONTROLLER_USER)
+    except KeyError:
+        return
+    gosu = shutil.which("gosu")
+    if gosu is None or user.pw_uid == 0:
+        return
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execv(gosu, [gosu, CONTROLLER_USER, sys.executable, "-m", "nest.worker_bundle", *argv])
+
+
 def main(argv: list[str] | None = None) -> int:
     """`python -m nest.worker_bundle seal|verify DIR` or `status [--stage]`."""
+    if argv is None:
+        argv = sys.argv[1:]
     parser = argparse.ArgumentParser(prog="python -m nest.worker_bundle")
     commands = parser.add_subparsers(dest="command", required=True)
     reporting = commands.add_parser(
@@ -339,6 +372,7 @@ def main(argv: list[str] | None = None) -> int:
     verifying.add_argument("directory")
     args = parser.parse_args(argv)
     if args.command == "status":
+        _run_as_controller_user(argv)
         return status(stage=args.stage)
     try:
         if args.command == "seal":
