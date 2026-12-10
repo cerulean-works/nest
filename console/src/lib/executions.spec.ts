@@ -12,6 +12,7 @@ import {
 	noLog,
 	refLabel,
 	shape,
+	shapeCore,
 	since,
 	span,
 	stateLabel,
@@ -358,5 +359,13 @@ describe('executions', () => {
 				'Slurm job recorded'
 			]);
 		});
+	});
+
+	it('splits the partition off the shape so a long one can be truncated on its own', () => {
+		const r = { cpu: 8, gpu: 8, gpu_type: 'H100', partition: 'gpu-long-priority-queue' };
+		expect(shapeCore(r)).toBe('8 CPU · 8 × H100');
+		expect(shape(r)).toBe('8 CPU · 8 × H100 · gpu-long-priority-queue');
+		expect(shapeCore({ partition: 'gpu' })).toBe('');
+		expect(shape({})).toBe('—');
 	});
 });

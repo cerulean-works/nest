@@ -51,6 +51,13 @@ class RemoteExecutionError(RuntimeError):
         """
         Stores remote exception details and formats the local exception message.
 
+        The traceback keeps only the function's own frames: the leading frames of
+        Nest's worker are left out, and a file outside the caller's project shows
+        only its name, never a path of the HPC host (#327). A current worker already
+        sends it so; this also applies to one that does not. The message shows the
+        traceback, or its last [`errors.REMOTE_TRACEBACK_LINES`] lines after a line
+        saying how many were left out; `remote_traceback` keeps it all.
+
         Args:
             remote_type (`str`): Fully qualified remote exception type.
             remote_message (`str`): Remote exception message.
@@ -58,11 +65,111 @@ class RemoteExecutionError(RuntimeError):
         """
         self.remote_type = remote_type
         self.remote_message = remote_message
-        self.remote_traceback = remote_traceback
+        self.remote_traceback = user_traceback(remote_traceback)
 
         super().__init__(
-            f"{remote_type}: {remote_message}\n\nRemote traceback:\n{remote_traceback}"
+            f"{remote_type}: {remote_message}\n\nRemote traceback:\n"
+            f"{_traceback_tail(self.remote_traceback)}"
         )
+
+
+REMOTE_TRACEBACK_LINES = 60
+"""Most lines of a remote traceback that a `RemoteExecutionError` message shows."""
+
+# A frame's first line; inside an exception group it follows a `|` margin.
+_FRAME = re.compile(r'[ \t|]*File "(?P<file>[^"\n]*)", line (?:\d+|None)(?:, in (?P<name>\S+))?')
+_HOST_PATH = re.compile(r"(?:[A-Za-z]:)?[\\/]")
+# Where an older worker called the function: the first frame of the exception it
+# recorded (the last traceback printed). The group is the worker's bundle root.
+_WORKER_ENTRY = re.compile(
+    r"^(?P<root>(?:[A-Za-z]:)?[\\/].*?)(?:nest[\\/]worker\.py:main|nest[\\/]user_runner\.py:_execute)$"
+)
+# The worker's own copies in the job's bootstrap directory, and its cloudpickle.
+_BOOTSTRAP = re.compile(
+    r"[\\/]\.nest-bootstrap[\\/](?:nest_user_output\.py|cloudpickle[\\/][^\\/]+\.py)$"
+    r"|[\\/](?:site|dist)-packages[\\/]cloudpickle[\\/][^\\/]+\.py$"
+)
+_PACKAGE_ROOT = re.compile(r"(?<=[\\/])(?:(?:site|dist)-packages|lib[\\/]python[0-9.]+)[\\/]")
+
+
+def user_traceback(text: str) -> str:
+    """
+    A remote traceback as an older worker recorded it, without that worker's
+    leading frames, and with each absolute path shortened: below an environment's
+    packages or the standard library, to the path there; any other, to the file's
+    name.
+
+    Frames are left out only from the exception the worker recorded (the last
+    traceback in the text), and only when its first frame is where such a worker
+    called the function: an absolute path to `<bundle>/nest/worker.py` `main` or
+    `<bundle>/nest/user_runner.py` `_execute`. Then that frame goes, and so do the
+    frames right after it that are positively the worker's own: below the same
+    `<bundle>/nest/`, its job's `.nest-bootstrap` copies, or cloudpickle in an
+    environment's packages. The first other frame, and every frame after it, is
+    kept. A current worker's traceback has only relative paths, so it is returned
+    unchanged.
+    """
+    lines = text.splitlines(keepends=True)
+    headers = [i for i, line in enumerate(lines) if line.startswith("Traceback (most recent call")]
+    recorded = headers[-1] if headers else None
+    out: list[str] = []
+    first = False  # Right after the recorded exception's header.
+    worker_dir: str | None = None  # `<bundle>/nest/` while leaving out its frames.
+    skipping = False  # Inside a frame that is left out: its source lines go too.
+    for index, line in enumerate(lines):
+        frame = _FRAME.match(line)
+        if frame is None:
+            if skipping and line.startswith(" " * 4):
+                continue
+            skipping = False
+            first = index == recorded or (first and not line.strip())
+            if index in headers:
+                worker_dir = None
+            out.append(line)
+            continue
+        path = frame["file"]
+        absolute = _HOST_PATH.match(path) is not None
+        entry = _WORKER_ENTRY.match(f"{path}:{frame['name']}") if first and absolute else None
+        first = False
+        if entry is not None:
+            worker_dir = entry["root"] + "nest" + path[len(entry["root"]) + 4]
+            skipping = True
+            continue
+        if (
+            worker_dir is not None
+            and absolute
+            and (
+                (
+                    path.startswith(worker_dir)
+                    and "/" not in path[len(worker_dir) :].replace("\\", "/")
+                )
+                or _BOOTSTRAP.search(path)
+            )
+        ):
+            skipping = True
+            continue
+        worker_dir = None
+        skipping = False
+        if absolute:
+            roots = list(_PACKAGE_ROOT.finditer(path))
+            shown = path[roots[-1].end() :] if roots else re.split(r"[\\/]", path)[-1]
+            line = (
+                line[: frame.start("file")] + shown.replace("\\", "/") + line[frame.end("file") :]
+            )
+        out.append(line)
+    return "".join(out)
+
+
+def _traceback_tail(text: str) -> str:
+    lines = text.splitlines(keepends=True)
+    if len(lines) <= REMOTE_TRACEBACK_LINES:
+        return text
+    omitted = len(lines) - REMOTE_TRACEBACK_LINES
+    return (
+        f"[... {omitted} earlier lines of the remote traceback omitted; "
+        "the exception's remote_traceback has them all ...]\n"
+        + "".join(lines[-REMOTE_TRACEBACK_LINES:])
+    )
 
 
 class ResultLoadError(RuntimeError):

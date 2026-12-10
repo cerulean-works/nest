@@ -75,7 +75,10 @@ from .platforms import DEFAULT_SSH_PORT, EndpointNotApprovedError, LoginEndpoint
 logger = get_logger("nest.db.executions")
 
 EXECUTION_STATUSES = ("pending", "active", "succeeded", "failed", "cancelled")
-"""Logical execution states. `succeeded` and `cancelled` are final."""
+"""
+Logical execution states. `succeeded` and `cancelled` are final; `failed` is
+terminal until a retry starts a new attempt (back to `active`).
+"""
 
 ATTEMPT_STATUSES = (
     "submitting",
@@ -171,6 +174,14 @@ class ExecutionClosedError(ExecutionRegistryError):
 
 class InvalidTransitionError(ExecutionRegistryError):
     """The attempt cannot move to the requested status from its current one."""
+
+
+class AlreadyFinalError(InvalidTransitionError):
+    """
+    The attempt is already in the final status requested, as when two paths (the
+    call's completion and a status sweep) settle the same outcome. Nothing was
+    changed; the first record stands.
+    """
 
 
 class PlatformUnavailableError(ExecutionRegistryError):
@@ -1189,7 +1200,9 @@ class Execution:
         requested_options (`dict`): Options exactly as requested.
         status (`str`): One of [`db.executions.EXECUTION_STATUSES`].
         created_at, updated_at (`datetime`): Row timestamps.
-        finished_at (`datetime | None`): When it succeeded or was cancelled.
+        finished_at (`datetime | None`): When its latest attempt ended `succeeded`,
+            `failed` or `cancelled`; cleared when a retry starts a new attempt.
+            `None` while `pending` or `active`.
         owner_service_principal_id (`UUID | None`): The service principal that
             owns it (D10), or `None` when a User does. Exactly one owner is set.
     """
@@ -2175,7 +2188,7 @@ class ExecutionRegistry:
                     gpu_type_cap,
                 )
             cursor.execute(
-                "UPDATE executions SET status = 'active', updated_at = now() "
+                "UPDATE executions SET status = 'active', updated_at = now(), finished_at = NULL "
                 "WHERE execution_id = %s",
                 (execution_id,),
             )
@@ -2623,8 +2636,13 @@ class ExecutionRegistry:
         checked under the row lock that makes the move, so an earlier snapshot or a
         concurrent observation can never shorten the wait.
 
-        A final status also updates the execution: `succeeded` and `cancelled` close
-        it, and `failed` leaves it open for a retry.
+        A final status also updates the execution and stamps its `finished_at`:
+        `succeeded` and `cancelled` close it, and `failed` leaves it open for a retry
+        (which clears `finished_at` again).
+
+        Repeating the final status the attempt already has changes nothing and
+        raises [`db.executions.AlreadyFinalError`], so a caller can tell a repeated
+        settlement from a conflicting one.
 
         `succeeded` needs a Slurm job ID, recorded earlier or given here (as when an
         `unknown` attempt is reconciled); `failed`, `cancelled` and `unknown` may
@@ -2632,9 +2650,10 @@ class ExecutionRegistry:
 
         Raises:
             [`db.executions.ExecutionNotFoundError`]: If the attempt does not exist.
-            [`db.executions.InvalidTransitionError`]: If the attempt is already final,
-                would be `succeeded` without a Slurm job ID, or (with `pending_for`)
-                is not pending, or not for long enough yet.
+            [`db.executions.AlreadyFinalError`]: If the attempt already has `status`.
+            [`db.executions.InvalidTransitionError`]: If the attempt is already final
+                with another status, would be `succeeded` without a Slurm job ID, or
+                (with `pending_for`) is not pending, or not for long enough yet.
         """
         if status not in (*FINAL_ATTEMPT_STATUSES, "unknown"):
             raise ValueError(f"Unknown final attempt status {status!r}")
@@ -2684,6 +2703,8 @@ class ExecutionRegistry:
             ).fetchone()
             if current is None:
                 raise ExecutionNotFoundError("The execution attempt does not exist")
+            if current["status"] in FINAL_ATTEMPT_STATUSES and status == current["status"]:
+                raise AlreadyFinalError(f"The attempt is already {status}")
             if pending_for is not None and not (
                 current["error_kind"] == "remote_outcome_pending" and current["aged"]
             ):
@@ -2733,8 +2754,8 @@ class ExecutionRegistry:
                 final = _EXECUTION_AFTER_ATTEMPT[status]
                 cursor.execute(
                     "UPDATE executions SET status = %s, updated_at = now(), "
-                    "finished_at = CASE WHEN %s THEN now() END WHERE execution_id = %s",
-                    (final, final in ("succeeded", "cancelled"), current["execution_id"]),
+                    "finished_at = now() WHERE execution_id = %s",
+                    (final, current["execution_id"]),
                 )
             attempt = self._load(cursor, row["id"])
         return attempt
@@ -2813,8 +2834,8 @@ class ExecutionRegistry:
                     final = _EXECUTION_AFTER_ATTEMPT[row["status"]]
                     cursor.execute(
                         "UPDATE executions SET status = %s, updated_at = now(), "
-                        "finished_at = CASE WHEN %s THEN now() END WHERE execution_id = %s",
-                        (final, final in ("succeeded", "cancelled"), row["execution_id"]),
+                        "finished_at = now() WHERE execution_id = %s",
+                        (final, row["execution_id"]),
                     )
             attempts = [self._load(cursor, row["id"]) for row in rows]
         for attempt in attempts:

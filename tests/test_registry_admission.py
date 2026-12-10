@@ -13,6 +13,7 @@ the database fails, `sbatch` never runs at all.
 
 import dataclasses
 import json
+import logging
 import os
 import secrets
 import shutil
@@ -557,12 +558,67 @@ class ApplicationOutcomeTests(_Base):
             json.loads(self.outcome_file(attempt["execution_id"]).read_text()),
             {"nest_outcome": 1, "status": "raised", "error_type": "builtins.RuntimeError"},
         )
+        # Terminal, so it carries when it finished, as its attempt does (#323).
         [execution] = self.sql("SELECT status, finished_at FROM executions")
-        self.assertEqual((execution["status"], execution["finished_at"]), ("failed", None))
+        self.assertEqual(
+            (execution["status"], execution["finished_at"]), ("failed", attempt["finished_at"])
+        )
         # A later status query or sweep does not overwrite the application outcome.
         self.assertEqual(self.status(worker["job_id"]), "COMPLETED")
         self.admission.settle(timedelta(0))
         self.assertEqual(self.attempts(), [attempt])
+
+    def test_a_repeated_settlement_is_a_quiet_no_op(self):
+        """
+        The Execute RPC and a status sweep may both settle one outcome (#323): the
+        second write changes nothing and logs no error.
+        """
+        original = RegistryAdmission.completed
+
+        def twice(*args, **kwargs):
+            original(*args, **kwargs)
+            original(*args, **kwargs)
+
+        for func, status in ((self.train, "failed"), (lambda: 42, "succeeded")):
+            with (
+                self.subTest(status=status),
+                mock.patch.object(RegistryAdmission, "completed", autospec=True, side_effect=twice),
+                self.assertLogs("nest.admission", level="DEBUG") as logs,
+            ):
+                self.execute(func)
+                attempt = self.attempts()[-1]
+                self.assertEqual(attempt["status"], status)
+                [execution] = self.sql(
+                    "SELECT status, finished_at FROM executions WHERE execution_id = %s",
+                    attempt["execution_id"],
+                )
+                self.assertEqual(
+                    (execution["status"], execution["finished_at"]),
+                    (status, attempt["finished_at"]),
+                )
+            self.assertEqual([r for r in logs.records if r.levelno >= logging.ERROR], [])
+            self.assertEqual(
+                len([r for r in logs.records if "already settled" in r.getMessage()]), 1
+            )
+
+    def test_a_conflicting_settlement_is_still_an_error(self):
+        original = RegistryAdmission.completed
+        registry = self.registry
+
+        def cancelled_first(service, admission, *args, **kwargs):
+            registry.finish_attempt(admission.attempt.id, "cancelled", slurm_state="CANCELLED")
+            original(service, admission, *args, **kwargs)
+
+        with (
+            mock.patch.object(
+                RegistryAdmission, "completed", autospec=True, side_effect=cancelled_first
+            ),
+            self.assertLogs("nest.admission", level="ERROR") as logs,
+        ):
+            self.execute()
+        [attempt] = self.attempts()
+        self.assertEqual(attempt["status"], "cancelled")
+        self.assertIn("cannot move from cancelled to succeeded", logs.output[0])
 
     def test_returning_function_succeeds(self):
         self.assertEqual(self.execute(), 42)

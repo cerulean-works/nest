@@ -255,8 +255,9 @@ print(part.text, end="")
   `logs()` reads rank 0's, `logs(rank=N)` another's (0 to 999999).
 - Only the call itself is captured: from just before your function runs until it
   returns or raises. An exception it raises is written there with its
-  traceback. Output of C extensions and of processes the function starts is
-  captured too.
+  traceback, shown as in [Handle remote errors](remote-errors#the-remote-traceback):
+  your frames only, with paths relative to your project. Output of C extensions
+  and of processes the function starts is captured too.
 - `stream="worker"` reads the whole worker job log instead: Nest's own lines, and
   for runs from before this separation your function's output too. Only an
   active Platform administrator who may also read the run's output may read it
