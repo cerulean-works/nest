@@ -15,9 +15,12 @@ nest: Finished in 4m 31s
 ```
 
 The phases come from polling `GetExecution` for the execution ID the Controller
-sends in `Execute`'s initial metadata, 5 seconds after a change and backing off to
-every 30 seconds while nothing changes, at most once every 5 seconds per process,
-and never again once the call is running. Polls count against the Controller's
+sends in `Execute`'s initial metadata, 5 seconds after a change (including the
+first sight of how the environment became ready) and backing off to every 30
+seconds while nothing changes (every 10 seconds while the environment builds, so
+the worker job that follows is seen), at most once every 5 seconds per process,
+and never again once the call is running. A worker job that queued and finished
+between two polls is still named once ("Ran on Slurm (job N)"). Polls count against the Controller's
 rate limits, so any refusal (`RESOURCE_EXHAUSTED` included) ends them. A
 Controller that sends no execution ID, or refuses `GetExecution`, gets no polls;
 the call itself is never affected by progress. The environment build shows only on a Controller whose
@@ -76,6 +79,11 @@ _last_poll = [float("-inf")]
 
 POLL_BACKOFF = 1.5
 """Factor by which the poll interval grows while the phase stays the same."""
+
+BUILD_POLL = 10.0
+"""Most seconds between polls while the environment builds (#316): the worker job
+follows the build at once and may be short, so its queue and run are not missed
+between polls backed off to `MAX_POLL`."""
 
 POLL_TIMEOUT = 10.0
 """Deadline of one `GetExecution` poll, in seconds."""
@@ -339,11 +347,13 @@ class Progress:
             if changed and self._phase == "build":
                 self._built_since = self._phase_started
             # A cache hit is recorded while the stage is still "preparing"; a
-            # finished build is reported once the call has moved past it.
+            # finished build is reported once the call has moved past it. Either is
+            # a change: the worker job follows at once (#316).
+            reported = False
             if recorded is not None and _RANK[phase] != _RANK["build"]:
-                self._report_environment(recorded)
+                reported = self._report_environment(recorded)
             if not changed:
-                return False
+                return reported
             if phase == "build":
                 self._emit(BUILD_LINE)
                 self._enter(phase, "Building Python environment")
@@ -417,10 +427,12 @@ class Progress:
     def _enter(self, phase: str, text: str) -> None:
         self._phase, self._text, self._phase_started = phase, text, self._clock()
 
-    def _report_environment(self, text: str) -> None:
-        if not self._environment_reported:
-            self._environment_reported = True
-            self._emit(text)
+    def _report_environment(self, text: str) -> bool:
+        if self._environment_reported:
+            return False
+        self._environment_reported = True
+        self._emit(text)
+        return True
 
     def _observed_line(self) -> str:
         """The environment line without a build record: only what the polls saw."""
@@ -474,12 +486,43 @@ class Progress:
                 self._lose()
                 return
             if status.terminal:
+                self._ended(status)
                 return
             changed = self.observe(status)
             if status.state == "RUNNING":
                 # Nothing is reported after this until the call itself ends.
                 return
-            interval = FIRST_POLL if changed else min(interval * POLL_BACKOFF, MAX_POLL)
+            longest = BUILD_POLL if self._phase == "build" else MAX_POLL
+            interval = FIRST_POLL if changed else min(interval * POLL_BACKOFF, longest)
+
+    def _ended(self, status: Any) -> None:
+        """
+        A poll found the call already final, its worker job never seen queued or
+        running (a short job, between two polls): says which Slurm job ran it,
+        after how the environment became ready, before the call reports how it
+        ended (#316). A job ID that is the environment build's own, as a Controller
+        older than #298 records for a failed build, is no worker job.
+        """
+        job = status.slurm_job_id
+        if not self.enabled or not job or status.state not in ("SUCCEEDED", "FAILED"):
+            return
+        build = status.environment_build if status.HasField("environment_build") else None
+        if build is not None and build.slurm_job_id == job:
+            return
+        with self._lock:
+            if self._stop.is_set() or _RANK[self._phase] >= _RANK["queued"]:
+                return
+            if build is not None:
+                recorded = _recorded_line(build)
+                if recorded is not None:
+                    self._report_environment(recorded)
+            elif self._built_since is not None or self._phase == "build":
+                if self._phase == "build":
+                    self._built_since = self._phase_started
+                self._report_environment(self._observed_line())
+            text = f"Ran on Slurm (job {job})"
+            self._emit(text)
+            self._enter("running", text)
 
     def _lose(self) -> None:
         """Polling stopped before the call ran: say so instead of a stale phase."""

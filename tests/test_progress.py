@@ -513,6 +513,118 @@ def test_polling_ends_once_the_call_runs(fast_polls):
     assert lines(stream)[-2] == "nest: Running (job 2)"
 
 
+# #316: a call with an environment still shows its worker job queued and running.
+
+BUILT = built(started="2026-12-10T04:01:00+00:00", finished="2026-12-10T04:01:30+00:00")
+BUILDING = built(state="running", started="2026-12-10T04:01:00+00:00")
+CACHED = built(source="cache_hit")
+
+
+def environment_call(answers, finish=True):
+    polls = Polls(*answers)
+    progress, stream = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID, poll=polls)
+    assert polls.done.wait(2)
+    threading.Event().wait(0.1)
+    if finish:
+        progress.finished()
+    progress.close()
+    return polls, lines(stream)[1:]
+
+
+def test_a_built_environment_then_the_worker_queued_running_and_finished(fast_polls):
+    _, shown = environment_call(
+        [
+            recorded("PREPARING", BUILDING, "environment_build"),
+            recorded("PREPARING", BUILT, "staging"),
+            recorded("QUEUED", BUILT, job=21),
+            recorded("RUNNING", BUILT, job=21),
+        ]
+    )
+    assert shown == [
+        f"nest: {BUILD_LINE}",
+        "nest: Environment built in 30s",
+        "nest: Queued on Slurm (job 21)",
+        "nest: Running (job 21)",
+        "nest: Finished in 0s",
+    ]
+
+
+def test_a_cached_environment_then_the_worker_queued_running_and_finished(fast_polls):
+    _, shown = environment_call(
+        [
+            recorded("PREPARING", CACHED, "preparing"),
+            recorded("QUEUED", CACHED, job=22),
+            recorded("RUNNING", CACHED, job=22),
+        ]
+    )
+    assert shown == [
+        "nest: Environment ready (cached)",
+        "nest: Queued on Slurm (job 22)",
+        "nest: Running (job 22)",
+        "nest: Finished in 0s",
+    ]
+
+
+def test_first_seeing_how_the_environment_became_ready_is_a_change():
+    progress, _ = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID)
+    # The cache hit is recorded while the call is still preparing: the next poll
+    # comes FIRST_POLL later, not backed off, since the worker job follows at once.
+    assert progress.observe(recorded("PREPARING", CACHED, "preparing")) is True
+    assert progress.observe(recorded("PREPARING", CACHED, "preparing")) is False
+
+
+def test_polls_never_back_off_past_build_poll_while_building(fast_polls, monkeypatch):
+    # Backing off to MAX_POLL during a long build would miss a short worker job.
+    monkeypatch.setattr(progress_module, "MAX_POLL", 60.0)
+    monkeypatch.setattr(progress_module, "BUILD_POLL", 0.02)
+    building = [recorded("PREPARING", BUILDING, "environment_build")] * 30
+    polls, shown = environment_call([*building, recorded("RUNNING", BUILT, job=24)])
+    assert polls.count == 31
+    assert shown[-2:] == ["nest: Running (job 24)", "nest: Finished in 0s"]
+
+
+@pytest.mark.parametrize("build", [BUILT, CACHED], ids=["built", "cached"])
+def test_a_worker_job_that_ended_between_polls_is_still_named(fast_polls, build):
+    first = (
+        recorded("PREPARING", BUILDING, "environment_build")
+        if build is BUILT
+        else recorded("PREPARING", CACHED, "preparing")
+    )
+    done = recorded("SUCCEEDED", build, job=23)
+    done.terminal = True
+    _, shown = environment_call([first, done])
+    ready = (
+        "nest: Environment built in 30s" if build is BUILT else "nest: Environment ready (cached)"
+    )
+    assert shown[-3:] == [ready, "nest: Ran on Slurm (job 23)", "nest: Finished in 0s"]
+
+
+def test_a_build_job_is_never_named_as_the_worker(fast_polls):
+    # A Controller older than #298 records a failed build's job as the attempt's.
+    failed = recorded("FAILED", built(state="failed", started="2026-12-10T04:01:00+00:00"), job=25)
+    failed.environment_build.slurm_job_id = 25
+    failed.terminal = True
+    _, shown = environment_call(
+        [recorded("PREPARING", BUILDING, "environment_build"), failed], finish=False
+    )
+    assert not any("job 25" in line for line in shown)
+
+
+def test_a_job_seen_queued_is_not_named_again_when_it_ends(fast_polls):
+    done = recorded("SUCCEEDED", CACHED, job=26)
+    done.terminal = True
+    _, shown = environment_call([recorded("QUEUED", CACHED, job=26), done])
+    assert shown == [
+        "nest: Environment ready (cached)",
+        "nest: Queued on Slurm (job 26)",
+        "nest: Finished in 0s",
+    ]
+
+
 def test_concurrent_calls_share_one_poll_slot_per_process(fast_polls, monkeypatch):
     monkeypatch.setattr(progress_module, "PROCESS_GAP", 0.1)
     monkeypatch.setattr(progress_module, "_last_poll", [float("-inf")])
@@ -674,6 +786,35 @@ def test_a_remote_call_reports_progress_on_stderr_only(controller, capfd):
     for metadata in controller.metadata:
         assert metadata["x-nest-project-id"] == PROJECT
         assert metadata["x-nest-request-id"]
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_a_remote_call_with_an_environment_reports_its_worker_job(controller, capfd, cached):
+    # #316: the build or cache hit, then the worker job queued and running.
+    build = CACHED if cached else BUILT
+    controller.answers = (
+        [recorded("PREPARING", CACHED, "preparing")]
+        if cached
+        else [
+            recorded("PREPARING", BUILDING, "environment_build"),
+            recorded("PREPARING", BUILT, "staging"),
+        ]
+    ) + [recorded("QUEUED", build, job=31), recorded("RUNNING", build, job=31)]
+    assert call() == 42
+    out, err = capfd.readouterr()
+    assert out == ""
+    ready = (
+        ["nest: Environment ready (cached)"]
+        if cached
+        else [f"nest: {BUILD_LINE}", "nest: Environment built in 30s"]
+    )
+    assert err.splitlines() == [
+        f"nest: Submitted to Nest (execution {EXECUTION_ID})",
+        *ready,
+        "nest: Queued on Slurm (job 31)",
+        "nest: Running (job 31)",
+        "nest: Finished in 0s",
+    ]
 
 
 def test_a_remote_exception_reports_where_it_failed(controller, capfd):
