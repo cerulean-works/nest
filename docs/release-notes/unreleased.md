@@ -63,6 +63,16 @@
   record: `Environment ready (cached)` for a cache hit, and `Environment built in …`
   with the recorded time of the build job. Against a Controller without the record
   it says `Environment ready` or `Environment built (about …)` as before (#289).
+- **A result that cannot be loaded locally raises `nest.errors.ResultLoadError`**
+  instead of the raw unpickling error (such as `ModuleNotFoundError` for a
+  `torch` type in a client without torch). The message says the remote call
+  succeeded, names the missing module, and suggests returning plain Python types
+  or installing the package locally; the original error is `__cause__`. Progress
+  no longer blames the environment build: it reports the phases the polls missed
+  (how the environment became ready, the Slurm job), then
+  `The remote call succeeded after …, but its result could not be loaded here.`
+  Code that caught the raw unpickling error should catch `ResultLoadError`
+  (#320).
 
 ## Console
 
