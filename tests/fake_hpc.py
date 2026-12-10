@@ -370,10 +370,11 @@ for job_id in job_flag(sys.argv[1:]).split(","):
     if requeued.exists():
         # An earlier run Slurm requeued (FakeHpc.requeue): its own record, ended
         # when the final run's Submit was set.
-        ran_for = datetime.timedelta(seconds=int(requeued.read_text()))
+        earlier_state, seconds = requeued.read_text().split()
+        ran_for = datetime.timedelta(seconds=int(seconds))
         earlier = {
             **fields,
-            "State": "REQUEUED",
+            "State": earlier_state,
             "ExitCode": "0:0",
             "Start": (submitted + started).strftime("%Y-%m-%dT%H:%M:%S"),
             "End": (submitted + ran_for).strftime("%Y-%m-%dT%H:%M:%S"),
@@ -1010,11 +1011,13 @@ class FakeHpc:
         """Records a job's state, as if Slurm had moved it (for example to `COMPLETED`)."""
         (self.state / f"job-{job_id}.state").write_text(state)
 
-    def requeue(self, job_id: int, after_seconds: int = 3600) -> None:
-        """Makes `sacct` report the job as requeued once: an earlier `REQUEUED` run
-        that ended `after_seconds` after submission, and the final run with a new
-        `Submit` at that moment, as slurmdbd records it."""
-        (self.state / f"job-{job_id}.requeued").write_text(str(after_seconds))
+    def requeue(self, job_id: int, after_seconds: int = 3600, state: str = "REQUEUED") -> None:
+        """Makes `sacct` report the job as requeued once: an earlier run in `state`
+        (`REQUEUED`, or `PREEMPTED` / `NODE_FAIL` as Slurm logs a requeue after a
+        preemption or node failure) that ended `after_seconds` after submission,
+        and the final run with a new `Submit` at that moment, as slurmdbd records
+        it."""
+        (self.state / f"job-{job_id}.requeued").write_text(f"{state} {after_seconds}")
 
     def hide_accounting(self, job_id: int, hidden: bool = True) -> None:
         """Makes `sacct` omit a job, as while slurmdbd has not recorded it yet."""

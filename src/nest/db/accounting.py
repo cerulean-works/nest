@@ -66,6 +66,8 @@ class QueuedJob:
             `Submit` of the job's record must fall in it, give or take clock skew.
         slurm_account, unix_user (`str`, *optional*): The account and HPC user
             the attempt pinned; a record must name the same ones.
+        final_state (`str`, *optional*): The Slurm state Nest observed when the
+            attempt became final.
     """
 
     attempt_id: int
@@ -76,6 +78,7 @@ class QueuedJob:
     submitted_before: datetime | None = None
     slurm_account: str | None = None
     unix_user: str | None = None
+    final_state: str | None = None
 
 
 @dataclass(frozen=True)
@@ -221,7 +224,7 @@ class AccountingQueue:
                 "a.sbatch_started_at + %(cap)s::interval) "
                 "ELSE COALESCE(a.submitted_at, a.finished_at, q.enqueued_at) END "
                 "AS submitted_before, "
-                "a.slurm_account, a.unix_user "
+                "a.slurm_account, a.unix_user, a.slurm_state AS final_state "
                 "FROM execution_attempt_accounting q "
                 "JOIN execution_attempts a ON a.id = q.attempt_id "
                 "WHERE q.platform_id = %(platform)s AND q.status = 'pending' "

@@ -169,17 +169,21 @@ time alone:
   during that call. The window never extends past the start plus
   `NEST_SSH_TIMEOUT`, how long that call could run, so an attempt reconciled
   later (whose job ID was recorded then) keeps the same narrow window.
-- While the record reached is `REQUEUED`, the next is the one record whose
-  `Submit` is at or after its `End`, within 5 minutes. Slurm gives each requeued
-  run (after a node failure, a preemption or `requeue`) a new `Submit` at the
-  moment it ends the previous one.
-- The last record of that chain is the run's.
+- A run Slurm requeued is logged `REQUEUED` (`scontrol requeue`), or
+  `PREEMPTED` or `NODE_FAIL` (a preemption or node failure under the cluster's
+  `JobRequeue`), and Slurm gives its next run a new `Submit` at the moment it
+  ends it. From such a record, the next is the one record whose `Submit` is at
+  or after its `End`, within 5 minutes.
+- The last record of that chain is the run's. A `PREEMPTED` or `NODE_FAIL` run
+  with no next run is the run's only when Nest saw the attempt end in that same
+  state; otherwise its next run may not be in accounting yet.
 
-No anchor or a broken chain leaves the run without a record until the deadline,
-when it is stored as `unavailable`. Two possible anchors or next runs are
-ambiguous, and none is attached. The one assumption left is that Slurm doesn't
-issue the same job ID, to the same account and user, during one `sbatch` call
-or at the moment it requeues the job.
+Several records in the window are accepted only when they form one such chain
+from the earliest. No anchor or a missing next run leaves the run without a
+record until the deadline, when it is stored as `unavailable`. Two possible
+anchors or next runs are ambiguous, and none is attached. The one assumption
+left is that Slurm doesn't issue the same job ID, to the same account and user,
+during one `sbatch` call or at the moment it requeues the job.
 
 A job that `sacct` doesn't report yet, or reports without a final state, stays
 queued and is asked again after the interval, doubling per try up to an hour.

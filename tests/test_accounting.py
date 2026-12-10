@@ -184,7 +184,7 @@ class MatchingTests(unittest.TestCase):
     AFTER = FINISHED - timedelta(seconds=2)  # sbatch started
     BEFORE = FINISHED  # Nest received the job ID
 
-    def job(self, account="proj", user="nestop"):
+    def job(self, account="proj", user="nestop", final_state="COMPLETED"):
         return QueuedJob(
             1,
             7,
@@ -194,6 +194,7 @@ class MatchingTests(unittest.TestCase):
             submitted_before=self.BEFORE,
             slurm_account=account,
             unix_user=user,
+            final_state=final_state,
         )
 
     def record(
@@ -270,6 +271,41 @@ class MatchingTests(unittest.TestCase):
         # Another account's job at the requeue moment is not its next run either.
         foreign = self.record(first_end + timedelta(seconds=1), account="someone-else")
         self.assertIsNone(matching_record(self.job(), [first, foreign])[0])
+
+    def test_preemption_and_node_failure_requeues_are_followed(self):
+        # Slurm logs these requeued runs PREEMPTED or NODE_FAIL, not REQUEUED.
+        first_end = FINISHED + timedelta(hours=2)
+        for earlier_state, final_state in (("PREEMPTED", "COMPLETED"), ("NODE_FAIL", "FAILED")):
+            with self.subTest(earlier_state):
+                first = self.record(
+                    self.AFTER + timedelta(seconds=1), state=earlier_state, ended=first_end
+                )
+                final = self.record(first_end + timedelta(seconds=40), state=final_state)
+                job = self.job(final_state=final_state)
+                self.assertEqual(matching_record(job, [first, final]), (final, None))
+
+    def test_a_preempted_end_is_attached_only_when_the_attempt_ended_preempted(self):
+        preempted = self.record(
+            self.AFTER + timedelta(seconds=1),
+            state="PREEMPTED",
+            ended=FINISHED + timedelta(hours=1),
+        )
+        # Not requeued: Nest saw the attempt end preempted too.
+        self.assertIs(matching_record(self.job(final_state="PREEMPTED"), [preempted])[0], preempted)
+        # Nest saw it complete: a next run exists that accounting has not shown yet.
+        record, reason = matching_record(self.job(final_state="COMPLETED"), [preempted])
+        self.assertIsNone(record)
+        self.assertIn("may have been requeued", reason or "")
+
+    def test_a_requeue_right_after_sbatch_is_one_chain_not_two_anchors(self):
+        # The next run's Submit also falls in the sbatch window.
+        first = self.record(
+            self.AFTER + timedelta(seconds=1),
+            state="REQUEUED",
+            ended=self.BEFORE + timedelta(seconds=60),
+        )
+        final = self.record(self.BEFORE + timedelta(seconds=61))
+        self.assertEqual(matching_record(self.job(), [first, final]), (final, None))
 
     def test_two_possible_next_runs_are_ambiguous(self):
         first_end = FINISHED + timedelta(hours=2)

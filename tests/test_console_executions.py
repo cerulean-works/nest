@@ -409,16 +409,31 @@ class DetailTests(_ConsoleExecutionsBase):
     def test_a_requeued_runs_accounting_is_its_final_run(self):
         execution_id = self.submit_as(self.member)
         job_id = self.get(execution_id).slurm_job_id
-        # Slurm requeued it after an hour (node failure): the final run has a new
-        # Submit, outside the attempt's sbatch window, and is still attached.
-        self.hpc.requeue(job_id, after_seconds=3600)
-        self.collect()
-        [attempt] = self.ok("GET", self.path(execution_id), self.member)["attempts"]
-        accounting = attempt["accounting"]
-        self.assertEqual(
-            (accounting["status"], accounting["node_list"]), ("recorded", "fake-node1")
-        )
-        self.assertEqual(accounting["queue_wait_seconds"], 5)
+        # Slurm requeued it after an hour, for each way Slurm logs that: the final
+        # run has a new Submit, outside the attempt's sbatch window, and is the one
+        # attached, never the earlier run (fake-node2).
+        for state in ("REQUEUED", "PREEMPTED", "NODE_FAIL"):
+            with self.subTest(state):
+                self.sql(
+                    "DELETE FROM execution_attempt_accounting q USING execution_attempts a "
+                    "WHERE a.id = q.attempt_id AND a.execution_id = %s",
+                    execution_id,
+                )
+                self.sql(
+                    "INSERT INTO execution_attempt_accounting (attempt_id, platform_id, "
+                    "slurm_job_id) SELECT id, platform_id, slurm_job_id FROM execution_attempts "
+                    "WHERE execution_id = %s",
+                    execution_id,
+                )
+                self.hpc.requeue(job_id, after_seconds=3600, state=state)
+                self.collect()
+                [attempt] = self.ok("GET", self.path(execution_id), self.member)["attempts"]
+                accounting = attempt["accounting"]
+                self.assertEqual(
+                    (accounting["status"], accounting["slurm_state"], accounting["node_list"]),
+                    ("recorded", "COMPLETED", "fake-node1"),
+                )
+                self.assertEqual(accounting["queue_wait_seconds"], 5)
 
     def test_a_cancelling_uid_never_reaches_members(self):
         execution_id = self.submit_as(self.member)
