@@ -665,6 +665,7 @@ args = sys.argv[1:]
 ENV_KEYS = (
     "HOME",
     "UV_CACHE_DIR",
+    "UV_LINK_MODE",
     "UV_PYTHON_INSTALL_DIR",
     "UV_PYTHON_PREFERENCE",
     "UV_PYTHON_DOWNLOADS",
@@ -685,6 +686,17 @@ if args[0] == "sync":
     subprocess.run(
         [os.environ["FAKE_HPC_PYTHON"], "-m", "venv", "--without-pip", target], check=True
     )
+    # One installed file, put in the venv from the cache as the link mode says.
+    cached = Path(os.environ["UV_CACHE_DIR"]) / "fake_package.py"
+    if not cached.exists():
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        # Large enough to show in the size line, which counts in tenths of a MiB.
+        cached.write_text("VALUE = 1\\n" + "#" * (1 << 20))
+    installed = Path(target) / "lib" / cached.name
+    if os.environ["UV_LINK_MODE"] == "hardlink":
+        os.link(cached, installed)
+    else:
+        installed.write_bytes(cached.read_bytes())
     sys.exit(0)
 sys.exit(f"unsupported uv command {args[0]}")
 """,

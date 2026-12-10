@@ -75,6 +75,13 @@ dependencies.
 Environment creation and queueing count toward the client's RPC deadline. See
 [Environment variables and defaults](configuration) for the current limits.
 
+## Installed files are read-only
+
+Do not edit installed packages from your function. On a host that shares their files
+between environments to save disk, they are read-only, and writing into one raises
+`PermissionError`. Copy what you need to change, for example into the working
+directory. See [Environment disk use](deploy#environment-disk-use).
+
 ## Python version
 
 Nest ships the function and its arguments with cloudpickle, which only loads in

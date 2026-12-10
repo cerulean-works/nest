@@ -29,6 +29,7 @@ from nest.errors import (
     EXECUTION_ID_METADATA,
     AuthenticationRequiredError,
     RemoteExecutionError,
+    ResultLoadError,
 )
 from nest.progress import BUILD_LINE, Progress, duration, run_url
 from nest.proto import execution_pb2, execution_pb2_grpc
@@ -736,6 +737,11 @@ class FakeController(execution_pb2_grpc.ExecutionServiceServicer):
             status("QUEUED", job=12345),
             status("RUNNING", job=12345),
         ]
+        # Answered once `Execute` returned, as the execution's final status.
+        self.final: Any = None
+        self.returned = threading.Event()
+        # Ends `Execute` with this status after admission, instead of a reply.
+        self.abort: grpc.StatusCode | None = None
         self.polled = threading.Event()
         self.metadata: list[dict[str, str]] = []
         self.refs: list[str] = []
@@ -746,11 +752,16 @@ class FakeController(execution_pb2_grpc.ExecutionServiceServicer):
         # The last answer reaches the client before the call ends.
         threading.Event().wait(0.2)
         context.set_trailing_metadata(((EXECUTION_ID_METADATA, EXECUTION_ID),))
+        if self.abort is not None:
+            context.abort(self.abort, "connection lost")
+        self.returned.set()
         return execution_pb2.ExecuteResponse(result=self.result)
 
     def GetExecution(self, request, context):
         self.refs.append(request.execution_id)
         self.metadata.append(dict(context.invocation_metadata()))
+        if self.final is not None and self.returned.is_set():
+            return self.final
         if not self.answers:
             context.abort(grpc.StatusCode.UNAVAILABLE, "no more answers")
         answer = self.answers.pop(0)
@@ -845,6 +856,130 @@ def test_a_remote_exception_reports_where_it_failed(controller, capfd):
     assert err.splitlines()[-1] == (
         f"nest: The remote function raised after 0s. See `nest execution status {EXECUTION_ID}`."
     )
+
+
+# #320: a result that cannot be loaded here is not blamed on a remote phase.
+
+# Unpickling it imports a module this Python lacks, like a `torch` type would.
+UNLOADABLE = b"\x80\x04cnest_missing_320.version\nTorchVersion\n."
+UNLOADED = (
+    "nest: The remote call succeeded after 0s, but its result could not be loaded here. "
+    f"See `nest execution status {EXECUTION_ID}`."
+)
+
+
+def test_a_result_that_cannot_be_loaded_says_the_remote_call_succeeded(controller, capfd):
+    # The worker built the environment, then ran and returned between two polls.
+    controller.result = UNLOADABLE
+    controller.answers = [recorded("PREPARING", BUILDING, "environment_build")]
+    controller.final = recorded("SUCCEEDED", BUILT, job=41)
+    controller.final.terminal = True
+    with pytest.raises(ResultLoadError) as raised:
+        call()
+    error = raised.value
+    assert error.module == "nest_missing_320"
+    assert isinstance(error.__cause__, ModuleNotFoundError)
+    assert getattr(error, "execution_id", None) == EXECUTION_ID
+    message = str(error)
+    assert message.startswith("The remote call succeeded, but its result could not be loaded")
+    assert "No module named 'nest_missing_320'" in message
+    assert "return plain Python types" in message
+    assert "provides 'nest_missing_320' here" in message
+    assert "building" not in message and "build" not in message
+    out, err = capfd.readouterr()
+    assert out == ""
+    # The phases the polls missed come first, then how the call ended.
+    assert err.splitlines() == [
+        f"nest: Submitted to Nest (execution {EXECUTION_ID})",
+        f"nest: {BUILD_LINE}",
+        "nest: Environment built in 30s",
+        "nest: Ran on Slurm (job 41)",
+        UNLOADED,
+    ]
+    assert "building" not in err
+
+
+def test_a_transport_failure_is_not_a_result_load_failure(controller, capfd):
+    # The same call losing its connection instead: no result arrived, so nothing
+    # says the remote call succeeded, and no catch-up poll names a worker job.
+    controller.result = UNLOADABLE
+    controller.answers = [recorded("PREPARING", BUILDING, "environment_build")]
+    controller.final = recorded("SUCCEEDED", BUILT, job=45)
+    controller.final.terminal = True
+    controller.abort = grpc.StatusCode.UNAVAILABLE
+    with pytest.raises(Exception) as raised:
+        call()
+    assert not isinstance(raised.value, (ResultLoadError, RemoteExecutionError))
+    assert "result could not be loaded" not in str(raised.value)
+    out, err = capfd.readouterr()
+    assert out == ""
+    assert "succeeded" not in err
+    assert "job 45" not in err
+
+
+def test_a_failing_catch_up_never_replaces_the_calls_error(controller, capfd):
+    controller.result = UNLOADABLE
+    controller.answers = [recorded("PREPARING", BUILDING, "environment_build")]
+    # Not an ExecutionStatus: reporting it raises inside the catch-up.
+    controller.final = execution_pb2.ExecuteResponse()
+    with pytest.raises(ResultLoadError):
+        call()
+    out, err = capfd.readouterr()
+    assert out == ""
+    assert err.splitlines()[-1] == UNLOADED
+
+
+def _caught_up(answer, *, seen=None, lost=False):
+    """A call last seen building (or `seen`) whose worker returned before a poll saw it."""
+    polls = Polls(answer)
+    progress, stream = plain()
+    progress.start()
+    # FIRST_POLL is 5 s: the poller thread never polls during the test.
+    progress.accepted(EXECUTION_ID, poll=polls)
+    progress.observe(seen or recorded("PREPARING", BUILDING, "environment_build"))
+    if lost:
+        progress._lose()
+    progress.catch_up()
+    progress.failed(ResultLoadError(ModuleNotFoundError("No module named 'x'", name="x")))
+    progress.close()
+    return polls.count, lines(stream)[1:]
+
+
+def test_progress_catches_up_with_the_final_state_before_the_error(monkeypatch):
+    monkeypatch.setattr(progress_module, "PROCESS_GAP", 0.0)
+    done = recorded("SUCCEEDED", BUILT, job=42)
+    done.terminal = True
+    count, shown = _caught_up(done)
+    assert count == 1
+    assert shown == [
+        f"nest: {BUILD_LINE}",
+        "nest: Environment built in 30s",
+        "nest: Ran on Slurm (job 42)",
+        UNLOADED,
+    ]
+    # A status that is not final yet is reported like any poll.
+    count, shown = _caught_up(recorded("RUNNING", BUILT, job=43))
+    assert shown[1:3] == ["nest: Environment built in 30s", "nest: Running (job 43)"]
+
+
+def test_catching_up_polls_only_while_the_worker_job_is_unseen(monkeypatch):
+    monkeypatch.setattr(progress_module, "PROCESS_GAP", 0.0)
+    done = recorded("SUCCEEDED", CACHED, job=44)
+    done.terminal = True
+    # Already seen queued: nothing to catch up with.
+    count, shown = _caught_up(done, seen=recorded("QUEUED", CACHED, job=44))
+    assert count == 0
+    assert shown[-2] == "nest: Queued on Slurm (job 44)"
+    # Polling was refused (rate limit, session): no poll is sent again.
+    count, _ = _caught_up(done, lost=True)
+    assert count == 0
+    # A poll that fails leaves progress as it was, and the call still ends.
+    count, shown = _caught_up(_Rpc(grpc.StatusCode.UNAVAILABLE))
+    assert count == 1
+    assert shown == [
+        f"nest: {BUILD_LINE}",
+        UNLOADED,
+    ]
 
 
 def test_off_sends_no_poll_and_prints_nothing(controller, capfd, monkeypatch):

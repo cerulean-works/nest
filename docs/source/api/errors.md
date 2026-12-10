@@ -12,6 +12,12 @@ what each error means and when it is safe to call again.
 
 [[autodoc]] errors.RemoteExecutionError
 
+`ResultLoadError` is raised when the call succeeded but its return value cannot be
+unpickled in the client's Python, such as a value that refers to a module that is
+not installed locally. See [Results that cannot be loaded locally](../remote-errors#results-that-cannot-be-loaded-locally).
+
+[[autodoc]] errors.ResultLoadError
+
 `PythonVersionMismatchError` is a `ValueError`. The client raises it before sending a
 call whose project excludes the client's Python version, and the worker reports it
 as a `RemoteExecutionError` record when the remote interpreter's version differs.
