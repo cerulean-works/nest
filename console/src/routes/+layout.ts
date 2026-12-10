@@ -1,12 +1,13 @@
 import { loadShell, SHELL, type Shell } from '#lib/api.ts';
+import { privilegedApi, takeShell } from '#lib/shell.ts';
 import type { LayoutLoad } from './$types';
 
 export const load: LayoutLoad = async ({ fetch, depends }) => {
 	depends(SHELL);
-	// The listener writes whether it serves the privileged management API into the page.
-	const privileged = document.documentElement.dataset.privilegedApi === 'available';
 	try {
-		return { shell: (await loadShell(fetch, privileged)) as Shell | null, failed: false };
+		// After a navigation the shell was already read in the background (#lib/shell.ts).
+		const shell = await (takeShell() ?? loadShell(fetch, privilegedApi()));
+		return { shell: shell as Shell | null, failed: false };
 	} catch {
 		return { shell: null, failed: true };
 	}

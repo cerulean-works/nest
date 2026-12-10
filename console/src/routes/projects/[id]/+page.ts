@@ -1,25 +1,29 @@
-import { get, q, SignedOut, type Shell } from '#lib/api.ts';
-import { attempt, readConnect, rememberProject } from '#lib/components/project/load.ts';
+import { get, q, SignedOut } from '#lib/api.ts';
+import { attempt, readConnect } from '#lib/components/project/load.ts';
 import type { Member, ProjectDetail } from '#lib/types.ts';
 import type { PageLoad } from './$types';
 
-export const load: PageLoad = async ({ fetch, params, parent }) => {
-	const { shell } = (await parent()) as { shell: Shell | null };
+// No `parent()`: the shell is read again after each navigation, and this page would load again
+// with it. All three reads go out at once.
+export const load: PageLoad = async ({ fetch, params }) => {
 	const id = params.id.toLowerCase();
-	const read = await attempt(
-		Promise.all([
-			get<ProjectDetail>(`/api/projects/${q(id)}`, fetch),
-			get<{ members: Member[] }>(`/api/projects/${q(id)}/members`, fetch)
-		])
+	const connecting = readConnect(fetch).then(
+		(connect) => ({ connect }),
+		(error) => {
+			if (error instanceof SignedOut) return { signedOut: true as const };
+			throw error;
+		}
 	);
-	let connect;
-	try {
-		connect = read.ok ? await readConnect(fetch) : null;
-	} catch (error) {
-		if (!(error instanceof SignedOut)) throw error;
+	const [read, settings] = await Promise.all([
+		attempt(
+			Promise.all([
+				get<ProjectDetail>(`/api/projects/${q(id)}`, fetch),
+				get<{ members: Member[] }>(`/api/projects/${q(id)}/members`, fetch)
+			])
+		),
+		connecting
+	]);
+	if (read.ok && 'signedOut' in settings)
 		return { id, read: { ok: false as const, why: 'signedOut' as const }, connect: null };
-	}
-	// Connect offers the last Project opened here first.
-	if (read.ok && shell) rememberProject(shell.session.user_id, id);
-	return { id, read, connect };
+	return { id, read, connect: read.ok && 'connect' in settings ? settings.connect : null };
 };
