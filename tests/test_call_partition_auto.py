@@ -166,7 +166,9 @@ class RegistryAutoPlacementTests(_AutoMixin, _LimitsBase):
             partition=AUTO_PARTITION,
             time=time,
         )
-        response = self.stub.Execute(request, timeout=60, metadata=self.metadata(**extra))
+        # A distributed call (`nodes`) has its own RPC.
+        rpc = self.stub.ExecuteDistributed if nodes else self.stub.Execute
+        response = rpc(request, timeout=60, metadata=self.metadata(**extra))
         return cloudpickle.loads(response.result)
 
     def workers(self):
@@ -362,6 +364,7 @@ class RegistryAutoPlacementTests(_AutoMixin, _LimitsBase):
         self.assertEqual(placement["allocations"]["h200b"]["cpus"], 32)
         [excluded] = [e for e in placement["exclusions"] if e["partition"] == "16gpus"]
         self.assertEqual(excluded["reason"], "admission:limit_cpu_per_request")
+        self.assertIn("the Project's own limit of 32", excluded["detail"])
 
     def test_a_ceiling_lowered_after_placement_refuses_at_admission(self):
         original = RegistryAdmission._place
