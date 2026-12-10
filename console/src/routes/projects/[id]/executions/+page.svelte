@@ -23,7 +23,7 @@
 		type ExecutionList,
 		type ExecutionRow
 	} from '#lib/executions.ts';
-	import { describe, title, when } from '#lib/messages.ts';
+	import { clock, day, describe, title } from '#lib/messages.ts';
 	import { labelOf, MANAGERS } from '#lib/projects.ts';
 	import type { PageProps } from './$types';
 
@@ -219,10 +219,14 @@
 							{/if}
 						{:else if col === 'owner'}
 							{owner(r)}
-						{:else if col === 'created'}
-							{when(r.created_at)}
-						{:else if col === 'finished'}
-							{when(r.finished_at)}
+						{:else if col === 'created' || col === 'finished'}
+							<!-- The day over its time: two short lines leave the row room for every column. -->
+							{@const at = col === 'created' ? r.created_at : r.finished_at}
+							<time datetime={at ?? undefined}
+								>{day(at)}{#if at}<span class="block text-xs text-muted-foreground"
+										>{clock(at)}</span
+									>{/if}</time
+							>
 						{:else if col === 'elapsed'}
 							{elapsed(r)}
 						{:else if col === 'shape'}
