@@ -29,7 +29,7 @@ EXECUTION = uuid.uuid4().hex
 ENVIRONMENT = "e" * 64
 STARTED = datetime(2026, 12, 10, 8, 0, 0, tzinfo=UTC)
 REQUEST = "a" * 32
-CANARY = "ghp_SECRETcanary0123456789abcdefABCDEF"
+CANARY = "nest-canary-batch-argument-7f3a"
 LATE = STARTED + timedelta(hours=1)
 WORKER = "/work/releases/b1/scripts/worker.sbatch"
 

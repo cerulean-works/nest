@@ -1377,7 +1377,7 @@ class AutomaticReconciliationTests(_Base):
         self.assertEqual(settled.slurm_job_id, job["job_id"])
 
     def test_batch_arguments_never_reach_the_audit_or_the_attempt(self):
-        canary = "ghp_SECRETcanary0123456789abcdefABCDEF"
+        canary = "nest-canary-batch-argument-7f3a"
         self.hpc.hang_ssh("sbatch --parsable", after=True)
         self.refused(
             lambda: self.stub.SubmitJob(
