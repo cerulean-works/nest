@@ -1,7 +1,37 @@
 import { describe, expect, it } from 'vitest';
-import { bytes, elapsed, listQuery, shape, since, span, stateLabel, toneOf } from './executions.ts';
+import {
+	bytes,
+	elapsed,
+	listQuery,
+	noLog,
+	shape,
+	since,
+	span,
+	stateLabel,
+	toneOf
+} from './executions.ts';
 
 describe('executions', () => {
+	it('never tells a run that ended its log is still coming', () => {
+		expect(noLog({ status: 'not_started', terminal: false })).toBe(
+			'No Slurm job yet, so there is no log. It appears once the job starts writing.'
+		);
+		expect(noLog({ status: 'not_started', terminal: true })).toBe(
+			'This run ended before a Slurm job started, so there is no log.'
+		);
+		expect(noLog({ status: 'not_yet_written', terminal: false })).toBe(
+			'The job hasn’t written any output yet.'
+		);
+		const ended =
+			'The Slurm job left no log file on the HPC system. It wrote none, or the file was removed or purged since. Nest keeps no copy.';
+		expect(noLog({ status: 'missing', terminal: true })).toBe(ended);
+		// A run read as live by the log but final by the time it is shown is not told to wait.
+		expect(noLog({ status: 'not_yet_written', terminal: true })).toBe(ended);
+		for (const status of ['not_started', 'not_yet_written', 'missing'] as const) {
+			expect(noLog({ status, terminal: true })).not.toMatch(/\b(yet|appears once)\b/);
+		}
+	});
+
 	it('says states plainly and never guesses an unknown one', () => {
 		expect(stateLabel('SUCCEEDED')).toBe('Succeeded');
 		expect(stateLabel('UNKNOWN')).toBe('Unknown');

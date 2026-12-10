@@ -116,8 +116,9 @@ When no log can be shown, the page says why:
 | Shown | Meaning |
 | --- | --- |
 | No Slurm job yet | The run is still preparing; there is no output file yet |
+| This run ended before a Slurm job started | It was cancelled or failed before submission; it never has a log |
 | The job hasn't written any output yet | Slurm has the job, but its output file doesn't exist yet |
-| The log file no longer exists | The run ended and its output file is gone (see below) |
+| The Slurm job left no log file | The run ended and its output file doesn't exist: the job never wrote one (for example, cancelled while queued), or it was removed since (see below) |
 | The HPC login node couldn't be reached | The Controller couldn't read it now; nothing is guessed. Try again |
 | A batch job writes its output wherever its own script says | Batch jobs have no worker log |
 
