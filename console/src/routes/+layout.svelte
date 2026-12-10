@@ -100,6 +100,9 @@
 	const tabs = typeof BroadcastChannel === 'function' ? new BroadcastChannel(SIGN_OUT) : null;
 
 	async function leave() {
+		// The menu that asked closes first, so nothing it does on closing can cut the request.
+		drawer = false;
+		palette = false;
 		const ok = await (leaving ??= signOut(fetch).finally(() => (leaving = null)));
 		stuck = !ok;
 		if (ok) {
