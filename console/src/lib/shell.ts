@@ -56,8 +56,9 @@ export function refreshShell(
 			const started = epoch;
 			const read = loadShell(fetch, privileged);
 			await read.catch(() => undefined);
-			// A sign-out or another user meanwhile: this answer is the old session's.
-			if (started !== epoch) return;
+			// A sign-out or another user meanwhile: this answer is the old session's. A navigation
+			// since then still gets its own read, for the new session.
+			if (started !== epoch) continue;
 			ahead = read;
 			await invalidate(SHELL);
 		} while (again);

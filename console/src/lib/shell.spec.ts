@@ -105,6 +105,26 @@ describe('dropShell', () => {
 		expect(invalidate).not.toHaveBeenCalled();
 	});
 
+	it('still reads for a navigation made after the sign-out, while the old read ran', async () => {
+		const answers: ((shell: Shell | null) => void)[] = [];
+		loadShell.mockImplementation(
+			() => new Promise<Shell | null>((resolve) => answers.push(resolve))
+		);
+		const handed: (Shell | null)[] = [];
+		const invalidate = vi.fn(async () => {
+			handed.push(await takeShell());
+		});
+		const refreshing = refreshShell(fetch, false, invalidate);
+		dropShell(); // Another user is noticed while the first read waits.
+		void refreshShell(fetch, false, invalidate); // Then a navigation.
+		answers[0](SOMEONE); // The old session's answer: dropped.
+		await vi.waitFor(() => expect(answers).toHaveLength(2));
+		const second: Shell = { ...SOMEONE, session: { ...SOMEONE.session, user_id: 'u-2' } };
+		answers[1](second);
+		await refreshing;
+		expect(handed).toEqual([second]);
+	});
+
 	it('discards an answer not yet taken', async () => {
 		loadShell.mockResolvedValue(SOMEONE);
 		await refreshShell(fetch, false, async () => dropShell());
