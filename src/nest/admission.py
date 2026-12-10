@@ -825,14 +825,34 @@ class RegistryAdmission:
         self._unrecorded: dict[int, int] = {}
         self._unrecorded_lock = threading.Lock()
 
-    @property
-    def architecture(self) -> str | None:
+    def cache_architecture(self, partition: str) -> str | None:
         """
-        The Platform's compute-node CPU architecture from its GPU type inventory,
-        which names its runtime and environment cache, or `None` without one.
+        The compute nodes' CPU architecture that names a call's runtime and
+        environment cache, when the inventory verifies it for the whole route: the
+        call's worker partition and its effective build partition
+        (`ENV_BUILD_PARTITION`, else the worker's) are both described, with the same
+        architecture. `None` when either isn't described (a partial inventory
+        without limits, or an undescribed build partition), so the backend keeps the
+        login node's `uname -m` rather than borrow another partition's.
+
+        Raises:
+            `ValueError`: If both are described with different architectures, which
+                configuration refuses; never guess a cache key for that route.
         """
         inventory = self.profile.gpu_types
-        return inventory.architecture if inventory is not None else None
+        if inventory is None:
+            return None
+        worker = inventory.partition(partition)
+        build = inventory.partition(self.profile.shape.env_build_partition or partition)
+        if worker is None or build is None:
+            return None
+        if worker.architecture != build.architecture:
+            raise ValueError(
+                f"Partitions {worker.name!r} ({worker.architecture}) and {build.name!r} "
+                f"({build.architecture}) have different CPU architectures; their "
+                "environment cache can't be shared"
+            )
+        return worker.architecture
 
     # Admission ----------------------------------------------------------------
 

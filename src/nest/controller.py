@@ -857,6 +857,14 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 )
             logger.info("Preparing Python environment")
             try:
+                architecture = admission_service.cache_architecture(admission.partition)
+                if architecture is None and admission_service.profile.gpu_types is not None:
+                    logger.warning(
+                        "Partition %r or its build partition is not described in the GPU "
+                        "type inventory: its runtime is named after the login node's CPU "
+                        "architecture",
+                        admission.partition,
+                    )
                 env_dir = backend.prepare_environment_bytes(
                     pyproject_toml=env.pyproject_toml,
                     uv_lock=env.uv_lock,
@@ -866,8 +874,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     account=admission.account,
                     partition=admission.partition,
                     # Name the runtime after the compute nodes' architecture, as the
-                    # build and the worker do there, not the login node's.
-                    architecture=admission_service.architecture,
+                    # build and the worker do there, not the login node's, where the
+                    # inventory verifies it for this partition and its build's.
+                    architecture=architecture,
                 )
             except (InfrastructureError, RuntimeError, ValueError) as exc:
                 if build.may_be_running and not isinstance(exc, SlurmJobError):

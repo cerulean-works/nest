@@ -20,7 +20,7 @@ from unittest import mock
 
 from fake_hpc import FakeHpc
 
-from nest.backends.slurm import SlurmAccounting, SlurmBackend, SlurmConfig
+from nest.backends.slurm import RUNTIME_READY_MARK, SlurmAccounting, SlurmBackend, SlurmConfig
 from nest.backends.transport import (
     CONTROLLER_SSH_CAPABILITIES,
     LOCAL_OPENSSH_CAPABILITIES,
@@ -172,6 +172,20 @@ class _FakeHpcContract(_ContractBase):
                 self.assertEqual(self.backend.runtime_id(architecture), expected)
         login = hashlib.sha256(f"{image}:{os.uname().machine}".encode()).hexdigest()
         self.assertEqual(self.backend.runtime_id(), login)
+
+    def test_a_compute_node_build_is_found_from_a_login_node_of_another_architecture(self):
+        # The build ran on compute nodes of another architecture than the login node.
+        login = os.uname().machine
+        compute = "aarch64" if login != "aarch64" else "x86_64"
+        env_dir = f"{self.hpc.base}/environments/{'d' * 64}"
+        runtime = Path(env_dir) / "runtimes" / self.backend.runtime_id(compute)
+        (runtime / ".venv" / "bin").mkdir(parents=True)
+        (runtime / ".venv" / "bin" / "python").write_text("")
+        (runtime / ".ready").write_text(RUNTIME_READY_MARK + "\n")
+        self.assertTrue(self.backend.environment_ready(env_dir, architecture=compute))
+        # Named after the login node, the same build is a miss.
+        self.assertFalse(self.backend.environment_ready(env_dir))
+        self.assertFalse(self.backend.environment_ready(env_dir, architecture=login))
 
     def test_runtime_refuses_an_unknown_architecture(self):
         for architecture in ("arm64", "x86_64; touch /tmp/pwned", ""):

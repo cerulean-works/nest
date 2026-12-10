@@ -277,12 +277,16 @@ with the partition's architecture, and a partition whose verified image is for
 another architecture is refused rather than given the closest match.
 
 The environment build and the worker name a runtime on the compute node they run
-on, from the image checksum and that node's `uname -m`. With an inventory, the
-Controller checks the cache under the inventory's architecture too, so a login
-node of another architecture (an `x86_64` login node in front of GB200 nodes, for
-example) neither misses a ready environment nor rebuilds it on every call. Without
-an inventory it falls back to the login node's `uname -m`, and a build whose
-runtime the Controller can't then find says so.
+on, from the image checksum and that node's `uname -m`. Where the inventory
+describes both the call's partition and its effective build partition
+(`ENV_BUILD_PARTITION`, else the call's), the Controller checks the cache under
+their architecture too. So a login node of another architecture (an `x86_64` login
+node in front of GB200 nodes, for example) neither misses a ready environment nor
+rebuilds it on every call. Where either isn't described (no inventory, a partial
+inventory, or an undescribed build partition), it keeps the login node's
+`uname -m` rather than borrow another partition's architecture, logs that it did,
+and a build whose runtime it can't then find says so. A route whose two partitions
+differ in architecture is never given a cache key.
 
 One Platform still supports one architecture: configuration refuses an inventory
 that mixes them, and the deployed runtime image must be the one verified for the
