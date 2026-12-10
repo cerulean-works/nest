@@ -1071,6 +1071,50 @@ class DeletionConcurrencyTests(_DeletionBase):
         )
         self.assertEqual(self.status(bob), "active")
 
+    def test_a_promotion_after_the_first_project_lock_is_still_checked_under_lock(self):
+        """Bob is promoted to Admin of a Project after the deletion's first Project
+        lock, then the remaining Admin is demoted. The deletion locks Bob's managed
+        Projects again after his User row, so it waits for the demotion and refuses,
+        instead of passing on a stale snapshot. This fails without the second lock."""
+        owner = self.user("owner")
+        bob = self.user("bob")
+        carol = self.user("carol")
+        pid = owned_project(self.projects, owner, "lab").id
+        self.projects.add_member(browser(owner), pid, carol, "admin")
+        self.projects.add_member(browser(owner), pid, bob, "member")
+        self.identities.set_user_status(owner, "disabled")
+        locked, go = threading.Event(), threading.Event()
+        original = AdminService._lock_issued_invitations
+
+        def paused(cursor, uid):
+            locked.set()  # the first Project lock is taken; bob managed nothing then
+            go.wait(30)
+            return original(cursor, uid)
+
+        with mock.patch.object(AdminService, "_lock_issued_invitations", staticmethod(paused)):
+            deletion, d = self.in_background(lambda: self.delete(bob))
+            self.assertTrue(locked.wait(30))
+            self.projects.change_role(browser(carol), pid, bob, "admin")
+            # Carol's demotion as ProjectStore.set_role makes it, uncommitted.
+            demotion = connect(self.url)
+            self.addCleanup(demotion.close)
+            demotion.autocommit = False
+            demotion.execute("SELECT 1 FROM projects WHERE id = %s FOR NO KEY UPDATE", (pid,))
+            demotion.execute(
+                "UPDATE project_memberships SET role = 'member' "
+                "WHERE project_id = %s AND user_id = %s",
+                (pid, carol),
+            )
+            go.set()
+            self.wait_for_lock_waiters(1)
+            self.assertTrue(deletion.is_alive())
+            demotion.commit()
+            deletion.join(30)
+        error = d.get("error")
+        self.assertIsInstance(error, UserDeletionBlockedError)
+        self.assertEqual(getattr(error, "reason", None), "last_project_admin")
+        self.assertEqual(self.status(bob), "active")
+
     def test_an_invitation_issued_while_the_deletion_holds_its_locks_is_refused(self):
         """The deletion locks the Projects they manage before their invitations, so a
         new invitation can't be created, and redeemed, between that pre-lock and the

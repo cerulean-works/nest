@@ -931,6 +931,15 @@ class AdminService:
                         if target is None:
                             raise UserNotFoundError("No such User")
                         if target["status"] != "deleted":
+                            # Lock their managed Projects again: a promotion that
+                            # committed after the first lock and before the User lock
+                            # (promoting to Admin doesn't lock the User) is now locked
+                            # too, so the check below reads every Project they manage
+                            # with its role changes held. A promotion after this point
+                            # commits after the deletion, in a serial order. If this
+                            # deadlocks with an ownership transfer to them, the retry
+                            # below runs the deletion again.
+                            self._lock_managed_projects(cursor, uid)
                             owned, sole_projects, sole = self._deletion_blockers(cursor, uid)
                             if owned:
                                 raise UserDeletionBlockedError("project_owner", owned)
