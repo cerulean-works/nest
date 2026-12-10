@@ -483,18 +483,30 @@ That attempt is the failed one (the 0014 lifecycle trigger keeps an execution's
 status equal to its latest final attempt's) and its `finished_at` is always set
 (the 0014 attempt check), so the value is the time it actually finished, not an
 estimate. `updated_at` and every other column are left as they are, and no row is
-inserted or deleted. The update touches only `failed` executions, which are few;
-it runs with the rest of the migration in one transaction. To see the rows it
-will change beforehand:
+inserted or deleted.
+
+The whole migration runs in one transaction. Adding the check takes an `ACCESS
+EXCLUSIVE` lock on `executions` and scans it, so admissions, status updates and
+reads of executions wait until the migration commits; how long depends on the
+number of executions and of `failed` rows to backfill. Do not assume either is
+small: count them beforehand.
 
 ```sql
-SELECT count(*) FROM executions WHERE status = 'failed' AND finished_at IS NULL;
+SELECT count(*) AS executions,
+       count(*) FILTER (WHERE status = 'failed' AND finished_at IS NULL) AS to_backfill
+FROM executions;
 ```
 
-Once 0039 is applied, the previous version refuses to start, so deploy the new
-version right after the upgrade. (The previous version would also fail to record a
-failed attempt: it leaves the execution's `finished_at` empty, which the new check
-refuses.)
+Treat the upgrade as a maintenance step:
+
+1. Stop every Controller of the deployment (the previous version records a
+   failed attempt without the execution's `finished_at`, which the new check
+   refuses, so no older Controller may keep running against the upgraded schema).
+2. Take a backup and confirm it restores (see [Back up and restore](#back-up-and-restore)).
+3. Run `nest-db upgrade` and `nest-db verify`; re-run the count above and expect
+   `to_backfill` to be 0.
+4. Start the new version. Once 0039 is applied, the previous version refuses to
+   start.
 
 **Rollback.** Restore the backup taken before the upgrade and deploy the older
 version. Executions and attempts recorded after the upgrade are lost with the
