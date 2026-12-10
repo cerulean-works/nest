@@ -84,6 +84,15 @@ describe('executions', () => {
 		expect(text).not.toMatch(/\b(yet|appears once)\b/);
 	});
 
+	it('tells an older run apart, and points only an administrator to the worker log', () => {
+		const member = noLog({ status: 'not_separated', terminal: true });
+		expect(member).toContain('isn’t available here');
+		expect(member).not.toContain('Worker log');
+		expect(noLog({ status: 'not_separated', terminal: true }, true)).toContain(
+			'only in the Worker log'
+		);
+	});
+
 	it('says states plainly and never guesses an unknown one', () => {
 		expect(stateLabel('SUCCEEDED')).toBe('Succeeded');
 		expect(stateLabel('UNKNOWN')).toBe('Unknown');

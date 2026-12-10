@@ -578,7 +578,7 @@ class ApplicationOutcomeTests(_Base):
         names = {p.name for p in self.attempt_dir(attempt["execution_id"]).iterdir()}
         self.assertEqual(
             names - {".nest-bootstrap"},
-            {"input.pkl", "outcome.json", "output.pkl", "interconnect.json"},
+            {"input.pkl", "outcome.json", "output.pkl", "interconnect.json", "user.out"},
         )
 
     def test_application_failure_may_be_retried_under_the_same_key(self):

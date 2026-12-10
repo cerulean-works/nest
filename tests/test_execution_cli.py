@@ -41,6 +41,8 @@ class Controller(execution_pb2_grpc.ExecutionServiceServicer):
         self.terminal_after = 0
         self.live_state = "RUNNING"
         self.log_requests = []
+        self.streams = []
+        self.legacy = False
         self.refuse = None
 
     def GetExecution(self, request, context):
@@ -54,6 +56,7 @@ class Controller(execution_pb2_grpc.ExecutionServiceServicer):
             context.abort(self.refuse, "Execution not found")
         offset = request.offset if request.HasField("offset") else None
         self.log_requests.append((offset, request.limit))
+        self.streams.append((request.stream, request.rank if request.HasField("rank") else None))
         limit = request.limit or 65536
         start = max(len(self.log) - limit, 0) if offset is None else offset
         data = self.log[start : start + limit]
@@ -68,6 +71,7 @@ class Controller(execution_pb2_grpc.ExecutionServiceServicer):
             slurm_job_id=7,
             state="SUCCEEDED" if terminal else self.live_state,
             terminal=terminal,
+            stream="" if self.legacy else (request.stream or "output"),
         )
 
 
@@ -133,6 +137,44 @@ def test_logs_returns_a_bounded_window_with_a_cursor(controller):
         with pytest.raises(ValueError):
             job.logs(**kwargs)
     assert len(controller.log_requests) == 2
+
+
+def test_logs_read_the_output_by_default_and_the_worker_log_on_request(controller, capsys):
+    controller.log = b"printed\n"
+    job = Execution.attach(EXECUTION_ID)
+    assert job.logs().stream == "output"
+    assert job.logs(rank=2).text == "printed\n"
+    assert job.logs(stream="worker").stream == "worker"
+    assert controller.streams == [("output", None), ("output", 2), ("worker", None)]
+    bad: list[dict[str, Any]] = [
+        {"stream": "user.out"},
+        {"stream": "worker", "rank": 0},
+        {"rank": -1},
+        {"rank": 1_000_000},
+    ]
+    for kwargs in bad:
+        with pytest.raises(ValueError):
+            job.logs(**kwargs)
+    assert len(controller.streams) == 3
+    controller.streams.clear()
+    code, out, _ = run(capsys, "logs", EXECUTION_ID, "--worker", "--json")
+    assert (code, json.loads(out)["stream"]) == (0, "worker")
+    assert run(capsys, "logs", EXECUTION_ID, "--rank", "1")[0] == 0
+    code, _, err = run(capsys, "logs", EXECUTION_ID, "--worker", "--rank", "1")
+    assert code == 2 and "--rank" in err
+    assert controller.streams == [("worker", None), ("output", 1)]
+
+
+def test_an_older_controller_is_never_mislabelled(controller):
+    # It ignores stream and rank and answers its only log, the worker job log.
+    controller.log = b"combined\n"
+    controller.legacy = True
+    job = Execution.attach(EXECUTION_ID)
+    assert job.logs().stream == "legacy"
+    with pytest.raises(RuntimeError, match="predates separate logs"):
+        job.logs(stream="worker")
+    with pytest.raises(RuntimeError, match="predates separate logs"):
+        job.logs(rank=1)
 
 
 @pytest.mark.parametrize(

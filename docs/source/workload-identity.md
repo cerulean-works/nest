@@ -226,7 +226,8 @@ these differences:
   submissions (`run.submit`, `execution.admit`) and cancellations (`run.cancel`,
   `execution.cancel`) are recorded, as is every refusal, including refused reads
   (`run.read`), and every allowed log read (`GetExecutionLog`, `run.read` with
-  `read: logs`). Allowed reads of an Execution's state or result
+  `read: output`). The whole worker job log (`stream: worker`) is for Platform
+  administrators, which a service principal never is (`platform_admin_required`). Allowed reads of an Execution's state or result
   (`GetExecution`, `GetExecutionResult`) are not, as for a User's.
 - **Admission limits count per principal.** The per-owner limits
   (`NEST_LIMIT_ACTIVE_PER_USER` and the per-minute submission limit) count each principal's
@@ -345,7 +346,7 @@ issued and revoked (`service_session.*`), each refused exchange of a token from 
 trusted repository (`workload.exchange`, with the failed checks by name), each
 refused request of a service session, each allowed submission, cancellation and
 Project listing or read, and each allowed Execution log read (`run.read` with
-`read: logs`). Allowed state and result reads (`GetExecution`,
+`read: output`). Allowed state and result reads (`GetExecution`,
 `GetExecutionResult`) aren't recorded, as for Users. These records leave `actor_user_id`
 empty, because no User acted. They name the service session in `session_id` and
 the principal in `details`. Tokens and claim values are never recorded. A

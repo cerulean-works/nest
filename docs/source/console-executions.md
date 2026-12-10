@@ -118,20 +118,29 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   value = nest.Execution.attach("<execution ID>").result()
   ```
 
-- **Log**: the end of the worker job's log, at most 256 KiB, starting at the
-  first whole line. The page says when earlier output was left out.
-  **Download log** gives up to the last 1 MiB as a text file, and
-  `nest execution logs <ID>` reads all of it. The log is shown as text, never as
-  markup. Every secret the Controller has registered for masking is replaced
-  with `***`: its SSH key line by line, its TLS key, its database and OAuth
+- **Output**: the end of what the function wrote to stdout and stderr, at most
+  256 KiB, starting at the first whole line; rank 0's for a distributed run.
+  Nest's own lines (container and staging steps, bundle and GPU checks) aren't
+  in it. The page says when earlier output was left out. **Download output**
+  gives up to the last 1 MiB as a text file, and `nest execution logs <ID>`
+  reads all of it.
+- **Worker log**: a second tab with the worker job's whole Slurm output file,
+  shown only to Platform administrators who may also read the run's output.
+  Anyone else doesn't get the tab, and the route answers `403`
+  (`platform_admin_required`). A run from before Nest kept the function's output
+  apart (worker protocol 5) has its output only here; its **Output** says so.
+  Keeping the two apart is for readability, not isolation: in Mode A the job
+  runs as the Controller's shared HPC identity, which can read and write both.
+- Both logs are shown as text, never as markup. Every secret the Controller
+  has registered for masking is replaced with `***`: its SSH key line by line, its TLS key, its database and OAuth
   secrets, and its SMTP password. This is the masking Nest's own log output
   already uses. The worker doesn't redact anything itself. Anything else your
   code printed, such as a token from your own environment, is shown as printed,
   so don't print secrets. While a run is live, a last line without its newline
   is held back until it is complete, so a secret being written is never shown
   in part.
-- **Environment build log** (a tab beside **Log**, for platform administrators
-  only): the end of the latest attempt's build job log,
+- **Environment build log** (a tab beside **Output** and **Worker log**, for
+  platform administrators only): the end of the latest attempt's build job log,
   `<NEST_SLURM_WORKDIR>/env-<build job ID>.out`, read, windowed and masked
   exactly as the worker log. Members, Owners and Admins see the build's state
   and failure reason, never the log. The tab is offered to an active platform
@@ -145,9 +154,10 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   Nest never treats a cancellation request as proof that Slurm cancelled the run.
 
 Every log read from the Console is recorded in the security audit log as
-`run.read` with `read: logs` (or `read: build_log`) and `via: console` before
-anything is read. A refused build log read is recorded as denied
-(`platform_admin_required`). Every cancellation is recorded as `run.cancel`.
+`run.read` with `read: output`, `read: worker_log` or `read: build_log` and
+`via: console` before anything is read. A refused worker log or build log read
+is recorded as a denied `artifact.read_sensitive` (`platform_admin_required`).
+Every cancellation is recorded as `run.cancel`.
 
 When no log can be shown, the page says why:
 
@@ -159,6 +169,7 @@ When no log can be shown, the page says why:
 | The Slurm job left no log file | The run ended and its output file doesn't exist: the job never wrote one (for example, cancelled while queued), or it was removed since (see below) |
 | The HPC login node couldn't be reached | The Controller couldn't read it now; nothing is guessed. Try again |
 | A batch job writes its output wherever its own script says | Batch jobs have no worker log |
+| This run started before Nest kept a function's output apart | Its worker predates protocol 5: the output is only in the worker log, which only Platform administrators see |
 
 ## For operators: Slurm accounting
 
@@ -229,11 +240,13 @@ Console and `GetExecution` never include it.
 
 ## For operators: log retention
 
-Nest keeps no copy of a log. The Console reads the worker job's Slurm output file
-where the worker script wrote it, `<NEST_SLURM_WORKDIR>/worker-<job ID>.out`,
-through the Controller's own SSH channel. It uses one bounded `wc`/`tail` per
-read, with the transport's timeout. Its path comes from the recorded Slurm job
-ID; nothing in the request names it.
+Nest keeps no copy of a log. The Console reads the function's output where the
+worker wrote it, `<NEST_SLURM_WORKDIR>/jobs/<execution ID>/attempts/<attempt>/user.out`
+(per rank `ranks/<rank>/user.out`), and the worker log where the worker script
+wrote it, `<NEST_SLURM_WORKDIR>/worker-<job ID>.out`, through the Controller's
+own SSH channel. It uses one bounded `wc`/`tail` per
+read, with the transport's timeout. Both paths come from the recorded execution,
+attempt and Slurm job IDs; nothing in the request names them.
 
 Nest never deletes these files. `NEST_RETENTION_DAYS` is still reserved and has
 no effect (see [Configuration](configuration)). A log therefore stays readable

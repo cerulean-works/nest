@@ -976,7 +976,7 @@ class _SourceProject(unittest.TestCase):
 
 
 class RegistrySourceTests(_SourceProject, registry._Base):
-    """`Execute` through the registry stages, pins protocol 4 and runs the source."""
+    """`Execute` through the registry stages, pins the script's protocol and runs the source."""
 
     def test_the_source_is_staged_and_imported(self):
         response = self.stub.Execute(self.request(), timeout=60, metadata=self.metadata())
@@ -984,8 +984,9 @@ class RegistrySourceTests(_SourceProject, registry._Base):
         self.assertEqual(value, 6)
         [attempt] = self.attempts()
         self.assertEqual(
-            (attempt["status"], attempt["worker_protocol"]), ("succeeded", outcome.SOURCE_PROTOCOL)
+            (attempt["status"], attempt["worker_protocol"]), ("succeeded", outcome.SCRIPT_PROTOCOL)
         )
+        self.assertGreaterEqual(outcome.SCRIPT_PROTOCOL, outcome.SOURCE_PROTOCOL)
         job_dir = Path(self.backend.attempt_dir(attempt["execution_id"], attempt["attempt_number"]))
         self.assertEqual(Path(helper_file), job_dir / "source" / "helpers.py")
 

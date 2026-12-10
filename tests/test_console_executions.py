@@ -31,7 +31,7 @@ from test_google_auth import free_port
 from test_registry_admission import OPS, browser
 from test_service_execution import RUN, _ServiceBase
 
-from nest import _logging
+from nest import _logging, outcome
 from nest.accounting import AccountingCollector
 from nest.auth import (
     INSECURE_SESSION_COOKIE,
@@ -308,10 +308,14 @@ class DetailTests(_ConsoleExecutionsBase):
         self.assertEqual(attempt["runtime_digest"], FAKE_IMAGE_DIGEST)
         self.assertIsNotNone(attempt["submitted_at"])
         self.assertIsNotNone(attempt["finished_at"])
-        self.assertEqual(answer["output"], {"log": "available", "result": "available"})
-        # Final: nobody may cancel; its submitter reads its output.
         self.assertEqual(
-            answer["permissions"], {"read_output": True, "cancel": False, "build_log": False}
+            answer["output"],
+            {"log": "available", "separated": True, "distributed": False, "result": "available"},
+        )
+        # Final: nobody may cancel; its submitter reads its output, not the worker log.
+        self.assertEqual(
+            answer["permissions"],
+            {"read_output": True, "read_worker_log": False, "cancel": False, "build_log": False},
         )
         # No environment files: no environment build step.
         self.assertIsNone(attempt["environment_build"])
@@ -319,8 +323,18 @@ class DetailTests(_ConsoleExecutionsBase):
             with self.subTest(user=user):
                 seen = self.ok("GET", self.path(execution_id), user)
                 self.assertEqual(
-                    seen["permissions"], {"read_output": True, "cancel": False, "build_log": False}
+                    seen["permissions"],
+                    {
+                        "read_output": True,
+                        "read_worker_log": False,
+                        "cancel": False,
+                        "build_log": False,
+                    },
                 )
+        # A platform_admin who may read the run's output is offered the worker log.
+        self.make_admin(self.owner)
+        seen = self.ok("GET", self.path(execution_id), self.owner)
+        self.assertTrue(seen["permissions"]["read_worker_log"])
         # A viewer, and a member who didn't submit it, open nothing: not its error
         # message, attempts or whether it has a result. The refusal says why.
         other = self.identities.create_user(display_name="other").id
@@ -520,9 +534,9 @@ class LogTests(_ConsoleExecutionsBase):
         for user in (self.member, self.owner, self.admin):
             with self.subTest(user=user):
                 log = self.ok("GET", self.path(execution_id, "/logs"), user)
-                self.assertEqual(log["status"], "available")
+                self.assertEqual((log["status"], log["stream"]), ("available", "output"))
                 # Text as written: the Console renders it as text, never markup.
-                self.assertIn("hello <script>alert(1)</script>", log["text"])
+                self.assertEqual(log["text"], "hello <script>alert(1)</script>\n")
                 self.assertFalse(log["truncated"])
                 self.assertEqual((log["state"], log["terminal"]), ("SUCCEEDED", True))
         code, answer = self.api("GET", self.path(execution_id, "/logs"), self.viewer)
@@ -534,7 +548,124 @@ class LogTests(_ConsoleExecutionsBase):
         reads = self.console_reads()
         self.assertEqual(len(reads), 3)
         self.assertEqual(reads[0]["resource_id"], execution_id)
-        self.assertEqual(reads[0]["details"]["read"], "logs")
+        self.assertEqual(reads[0]["details"]["read"], "output")
+
+    def test_the_worker_log_is_for_platform_admins_only(self):
+        execution_id = self.submit_as(self.member, say("user line 51d2"))
+        worker = self.path(execution_id, "/logs?stream=worker")
+        # Project roles do not open it: not the submitter, an Owner or an Admin.
+        for user in (self.member, self.owner, self.admin):
+            with self.subTest(user=user):
+                code, answer = self.api("GET", worker, user)
+                self.assertEqual(
+                    (code, answer),
+                    (403, {"error": "forbidden", "reason": "platform_admin_required"}),
+                )
+        code, _ = self.api(
+            "GET", self.path(execution_id, "/logs?stream=worker&download=1"), self.member
+        )
+        self.assertEqual(code, 403)
+        self.assertEqual(self.console_reads(), [])
+        self.assertEqual(self.reads(), [])
+        # A platform_admin who may read the output reads the whole worker log.
+        self.make_admin(self.owner)
+        log = self.ok("GET", worker, self.owner)
+        self.assertEqual((log["status"], log["stream"]), ("available", "worker"))
+        self.assertIn("Worker finished successfully", log["text"])
+        self.assertNotIn("user line 51d2", log["text"])
+        status, headers, _ = self.raw(
+            "GET", self.path(execution_id, "/logs?stream=worker&download=1"), self.owner
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            headers["Content-Disposition"],
+            f'attachment; filename="execution-{execution_id}-worker.log"',
+        )
+        self.assertEqual(
+            [r["details"]["read"] for r in self.console_reads()], ["worker_log", "worker_log"]
+        )
+        # The request names a stream, never a path.
+        for query in (
+            "?stream=../worker",
+            "?stream=user.out",
+            "?rank=x",
+            "?rank=1",
+            "?rank=1000000",
+            "?rank=99999999",
+        ):
+            with self.subTest(query=query):
+                code, answer = self.api("GET", self.path(execution_id, "/logs" + query), self.owner)
+                self.assertEqual((code, answer["error"]), (400, "invalid_request"))
+
+    def test_the_platform_admin_role_alone_does_not_open_the_worker_log(self):
+        execution_id = self.submit_as(self.member, say("user line 7c1e"))
+        worker = self.path(execution_id, "/logs?stream=worker")
+        # A platform_admin who is a viewer of the Project may not read its output.
+        self.make_admin(self.viewer)
+        code, answer = self.api("GET", worker, self.viewer)
+        self.assertEqual((code, answer), (403, {"error": "forbidden", "reason": "role"}))
+        # A platform_admin outside the Project: not found, here or through their own.
+        self.make_admin(self.outsider)
+        for path in (worker, self.path(execution_id, "/logs?stream=worker", project=self.other)):
+            with self.subTest(path=path):
+                code, _ = self.api("GET", path, self.outsider)
+                self.assertEqual(code, 404)
+        self.assertEqual(self.console_reads(), [])
+        self.assertEqual(self.reads(), [])
+        # A platform_admin whose session was revoked is signed out.
+        self.make_admin(self.owner)
+        self.ok("GET", worker, self.owner)
+        self.identities.revoke_user_sessions(self.owner)
+        code, _ = self.api("GET", worker, self.owner)
+        self.assertEqual(code, 401)
+        # Revoking the role closes it at once for a still-valid session.
+        self.cookies.pop(self.owner)
+        self.ok("GET", worker, self.owner)
+        self.identities.revoke_platform_role(self.owner, "platform_admin")
+        code, answer = self.api("GET", worker, self.owner)
+        self.assertEqual(
+            (code, answer), (403, {"error": "forbidden", "reason": "platform_admin_required"})
+        )
+        self.assertEqual(len(self.console_reads()), 2)
+
+    def test_registered_secrets_are_masked_in_the_worker_log(self):
+        canary = "nest-canary-" + secrets.token_hex(12)
+        _logging.register_secret(canary)
+        self.addCleanup(_logging._secrets.discard, canary)
+        execution_id = self.submit_as(self.member)
+        job_id = self.get(execution_id).slurm_job_id
+        self.log_path(job_id).write_text(f"platform line\ntoken={canary} done\n")
+        self.make_admin(self.owner)
+        log = self.ok("GET", self.path(execution_id, "/logs?stream=worker"), self.owner)
+        self.assertNotIn(canary, log["text"])
+        self.assertIn("token=*** done", log["text"])
+        status, _, body = self.raw(
+            "GET", self.path(execution_id, "/logs?stream=worker&download=1"), self.owner
+        )
+        self.assertEqual(status, 200)
+        self.assertNotIn(canary.encode(), body)
+
+    def test_a_run_from_before_separate_output_says_so(self):
+        self.hpc.use_legacy_checkout()
+        script = self.hpc.base / "project" / "scripts" / "worker.sbatch"
+        script.write_text(
+            script.read_text().replace(
+                f"# nest-worker-protocol: {outcome.SCRIPT_PROTOCOL}", "# nest-worker-protocol: 4"
+            )
+        )
+        execution_id = self.submit_as(self.member, say("old output"))
+        self.hpc.write_log(self.get(execution_id).slurm_job_id, b"old output\n")
+        detail = self.ok("GET", self.path(execution_id), self.member)
+        self.assertFalse(detail["output"]["separated"])
+        log = self.ok("GET", self.path(execution_id, "/logs"), self.member)
+        self.assertEqual((log["status"], log["text"]), ("not_separated", ""))
+        code, answer = self.api("GET", self.path(execution_id, "/logs?download=1"), self.member)
+        self.assertEqual(
+            (code, answer), (404, {"error": "log_unavailable", "status": "not_separated"})
+        )
+        self.make_admin()
+        log = self.ok("GET", self.path(execution_id, "/logs?stream=worker"), self.member)
+        self.assertEqual(log["text"], "old output\n")
 
     def test_registered_secrets_are_masked(self):
         canary = "nest-canary-" + secrets.token_hex(12)
@@ -558,10 +689,11 @@ class LogTests(_ConsoleExecutionsBase):
         lines = [line for line in key.splitlines() if len(line) >= 8]
         self.addCleanup(lambda: [_logging._secrets.discard(x) for x in (key, *lines)])
         execution_id = self.submit_as(self.member)
-        job = self.get(execution_id).slurm_job_id
         # The key straddles the start of the shown window: its first lines are cut off.
         filler = b"f" * (LOG_VIEW_BYTES - 120) + b"\n"
-        self.hpc.write_log(job, b"x" * 4096 + b"\n" + key.encode() + b"\n" + filler)
+        self.output_path(execution_id).write_bytes(
+            b"x" * 4096 + b"\n" + key.encode() + b"\n" + filler
+        )
         for path in (self.path(execution_id, "/logs"), self.path(execution_id, "/logs?download=1")):
             with self.subTest(path=path):
                 status, _, body = self.raw("GET", path, self.member)
@@ -572,21 +704,22 @@ class LogTests(_ConsoleExecutionsBase):
                     self.assertNotIn(line[8:].encode(), body)
 
     def test_a_live_logs_unfinished_last_line_waits_for_the_next_read(self):
-        execution_id, job = self.held_job()
+        execution_id, _ = self.held_job()
         canary = "nest-canary-" + secrets.token_hex(12)
         _logging.register_secret(canary)
         self.addCleanup(_logging._secrets.discard, canary)
         # The job is mid-write: half of the secret, no newline yet.
-        self.hpc.write_log(job, b"epoch 1\ntoken=" + canary[:16].encode())
+        output = self.output_path(execution_id)
+        output.write_bytes(b"epoch 1\ntoken=" + canary[:16].encode())
         log = self.ok("GET", self.path(execution_id, "/logs"), self.member)
         self.assertEqual((log["text"], log["terminal"]), ("epoch 1\n", False))
-        self.hpc.write_log(job, f"epoch 1\ntoken={canary}\n".encode())
+        output.write_bytes(f"epoch 1\ntoken={canary}\n".encode())
         log = self.ok("GET", self.path(execution_id, "/logs"), self.member)
         self.assertEqual(log["text"], "epoch 1\ntoken=***\n")
 
     def test_a_long_log_is_cut_at_a_line_and_offered_as_a_download(self):
         execution_id = self.submit_as(self.member, chatty(4000))  # 400,000 bytes printed
-        written = self.log_path(self.get(execution_id).slurm_job_id).read_bytes()
+        written = self.output_path(execution_id).read_bytes()
         size = len(written)
         self.assertGreaterEqual(size, 400_000)
         log = self.ok("GET", self.path(execution_id, "/logs"), self.member)
@@ -602,21 +735,22 @@ class LogTests(_ConsoleExecutionsBase):
         self.assertEqual(status, 200)
         self.assertEqual(headers["Content-Type"], "text/plain; charset=utf-8")
         self.assertEqual(
-            headers["Content-Disposition"], f'attachment; filename="execution-{execution_id}.log"'
+            headers["Content-Disposition"],
+            f'attachment; filename="execution-{execution_id}-output.log"',
         )
         self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
         self.assertEqual(body, written)
         # Past the download cap: a note says what was left out.
-        done = self.get(execution_id)
-        self.hpc.write_log(done.slurm_job_id, b"line\n" * (SlurmBackend.MAX_LOG_BYTES // 5 + 10))
+        self.output_path(execution_id).write_bytes(
+            b"line\n" * (SlurmBackend.MAX_LOG_BYTES // 5 + 10)
+        )
         status, _, body = self.raw("GET", self.path(execution_id, "/logs?download=1"), self.member)
         self.assertEqual(status, 200)
         self.assertTrue(body.startswith(b"[Nest: the first "))
 
     def test_missing_unwritten_unstarted_and_unreachable_logs_are_told_apart(self):
         execution_id = self.submit_as(self.member)
-        done = self.get(execution_id)
-        self.log_path(done.slurm_job_id).unlink()
+        self.output_path(execution_id).unlink()
         log = self.ok("GET", self.path(execution_id, "/logs"), self.member)
         self.assertEqual((log["status"], log["text"]), ("missing", ""))
         code, answer = self.api("GET", self.path(execution_id, "/logs?download=1"), self.member)
@@ -648,7 +782,10 @@ class RateLimitTests(_ConsoleExecutionsBase):
         buckets = TokenBuckets(6, clock=lambda: 1000.0)
         self.listen(registry=True, limiter=buckets)
         reads = mock.patch.object(
-            SlurmBackend, "read_log_window", autospec=True, side_effect=SlurmBackend.read_log_window
+            SlurmBackend,
+            "read_output_window",
+            autospec=True,
+            side_effect=SlurmBackend.read_output_window,
         )
         counted = reads.start()
         self.addCleanup(reads.stop)
@@ -828,9 +965,7 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         self.page.get_by_label("State").select_option("")
         table.get_by_role("link", name=mine[:12]).click()
         self.page.get_by_role("heading", name=f"Execution {mine[:12]}", level=1).wait_for()
-        log = self.page.get_by_role("region", name="Execution log").or_(
-            self.page.get_by_label("Execution log")
-        )
+        log = self.page.get_by_label("Function output")
         log.wait_for()
         # The markup is shown as text and never runs.
         self.assertIn(f"hello {xss}", log.inner_text())
@@ -839,11 +974,13 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         self.assertIn("Succeeded", summary)
         self.assertIn("Detached call (.submit())", summary)
         self.page.get_by_text(f'nest.Execution.attach("{mine}").result()').wait_for()
-        download = self.page.get_by_role("link", name="Download log")
+        download = self.page.get_by_role("link", name="Download output")
         self.assertEqual(
             download.get_attribute("href"),
-            f"/api/projects/{self.project}/executions/{mine}/logs?download=1",
+            f"/api/projects/{self.project}/executions/{mine}/logs?stream=output&download=1",
         )
+        # Only a Platform administrator is offered the worker log.
+        self.assertEqual(self.page.get_by_role("tab", name="Worker log").count(), 0)
         self.assertEqual(self.page.get_by_role("button", name="Cancel run").count(), 0)
         self.shoot("executions-detail")
         self.listing()
@@ -932,11 +1069,35 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
             with self.subTest(user=user):
                 page = self.open_as(user)
                 self.detail(execution_id, page)
-                self.assertIn("for the admins", page.get_by_label("Execution log").inner_text())
+                self.assertIn("for the admins", page.get_by_label("Function output").inner_text())
                 self.assertEqual(page.get_by_role("button", name="Cancel run").count(), 0)
         page = self.open_as(self.outsider)
         page.goto(f"{self.base}/console#/projects/{self.project}/executions/{execution_id}")
         page.get_by_role("heading", name="Project not available", level=1).wait_for()
+        self.assertEqual(self.problems, [])
+
+    def test_a_platform_admin_switches_between_the_output_and_the_worker_log(self):
+        execution_id = self.submit_as(self.member, say("printed by the function"))
+        self.make_admin(self.owner)
+        page = self.open_as(self.owner)
+        self.detail(execution_id, page)
+        tabs = page.get_by_role("tablist", name="Logs")
+        self.assertEqual(
+            tabs.get_by_role("tab", name="Output").get_attribute("aria-selected"), "true"
+        )
+        output = page.get_by_label("Function output").inner_text()
+        self.assertIn("printed by the function", output)
+        self.assertNotIn("Worker finished successfully", output)
+        tabs.get_by_role("tab", name="Worker log").click()
+        worker = page.get_by_label("Worker log")
+        worker.wait_for()
+        self.assertIn("Worker finished successfully", worker.inner_text())
+        self.assertNotIn("printed by the function", worker.inner_text())
+        self.assertEqual(
+            page.get_by_role("link", name="Download worker log").get_attribute("href"),
+            f"/api/projects/{self.project}/executions/{execution_id}/logs?stream=worker&download=1",
+        )
+        self.shoot("executions-detail-worker-log", page)
         self.assertEqual(self.problems, [])
 
     def test_an_empty_project_says_how_runs_appear(self):
@@ -949,7 +1110,7 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         execution_id = self.submit_as(self.member, chatty(4000))
         self.detail(execution_id)
         self.page.get_by_text("Showing the last").wait_for()
-        text = self.page.get_by_label("Execution log").inner_text()
+        text = self.page.get_by_label("Function output").inner_text()
         self.assertRegex(text[:9], r"^\d{8} $")
         self.assertLessEqual(len(text), LOG_VIEW_BYTES)
         self.assertEqual(self.problems, [])
@@ -1006,7 +1167,7 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         summary.get_by_text(second).wait_for()
         self.assertIn("Succeeded", summary.inner_text())
         self.assertEqual(self.page.get_by_role("button", name="Cancel run").count(), 0)
-        self.assertIn("the second run", self.page.get_by_label("Execution log").inner_text())
+        self.assertIn("the second run", self.page.get_by_label("Function output").inner_text())
         self.assertEqual(self.problems, [])
 
     def test_a_late_answer_for_the_last_run_never_shows_in_the_next(self):
