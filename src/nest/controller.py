@@ -836,7 +836,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
 
             return hook
 
-        build = BuildProgress(before_submit=before("the environment build's sbatch"))
+        build = BuildProgress(
+            before_submit=before("the environment build's sbatch"),
+            observer=lambda event: admission_service.record_build(admission, event),
+        )
         step_options = admission.slurm.srun_args() if admission.slurm is not None else ()
         environment = None
         if request.HasField("environment"):

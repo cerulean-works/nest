@@ -19,6 +19,7 @@
 	import * as Tabs from '#lib/components/ui/tabs/index.js';
 	import {
 		accessPeople,
+		buildStep,
 		bytes,
 		cpuUse,
 		elapsed,
@@ -96,6 +97,39 @@
 		}
 	}
 
+	// The environment build log: platform administrators only, read when its tab opens.
+	let buildShown = $state(false);
+	// One tab bar for every log the caller may read: Output, Worker log, Environment build log.
+	const logTab = $derived<LogStream | 'build'>(
+		buildShown && !!detail?.permissions.build_log ? 'build' : shown
+	);
+	function pickLog(value: string) {
+		buildShown = value === 'build';
+		if (!buildShown) stream = value === 'worker' ? 'worker' : 'output';
+	}
+	let buildLog = $state<ExecutionLog | null>(null);
+	let buildLogError = $state<string | null>(null);
+	let buildLogLoading = $state(false);
+	const latestBuild = $derived(detail?.attempts.at(-1)?.environment_build ?? null);
+	const readsBuildLog = $derived(
+		!!detail && detail.permissions.build_log && latestBuild?.source === 'build'
+	);
+
+	async function readBuildLog() {
+		buildLogLoading = true;
+		try {
+			const read = await get<ExecutionLog>(`${path}/build-log`);
+			if (gone) return;
+			buildLog = read;
+			buildLogError = null;
+		} catch (error) {
+			if (gone) return;
+			buildLogError = describe(error);
+		} finally {
+			buildLogLoading = false;
+		}
+	}
+
 	async function refresh() {
 		refreshing = true;
 		try {
@@ -116,6 +150,7 @@
 				if (error instanceof ApiError && [403, 404, 410].includes(error.status)) {
 					fresh = null;
 					logs = { output: null, worker: null };
+					buildLog = null;
 					await invalidateAll();
 					return;
 				}
@@ -128,6 +163,7 @@
 				logErrors[other] = null;
 				await readLog(shown);
 			}
+			if (readsBuildLog && logTab === 'build' && !gone) await readBuildLog();
 		} finally {
 			refreshing = false;
 		}
@@ -137,6 +173,16 @@
 		const which = shown;
 		if (readsLog && logs[which] === null && !logLoading[which] && logErrors[which] === null)
 			readLog(which);
+	});
+	$effect(() => {
+		if (
+			readsBuildLog &&
+			logTab === 'build' &&
+			buildLog === null &&
+			!buildLogLoading &&
+			buildLogError === null
+		)
+			readBuildLog();
 	});
 
 	// A live run is polled every 10 seconds while the page is open and shown; never once final.
@@ -187,6 +233,16 @@
 			out.push({ at: a.cancel_requested_at, text: 'Cancellation requested', tone: 'warn' });
 		if (a.cancel_signalled_at)
 			out.push({ at: a.cancel_signalled_at, text: 'scancel sent', tone: 'warn' });
+		// The build step goes where its time puts it: a build's sbatch is the first one sent.
+		if (a.environment_build) {
+			const b = buildStep(
+				a.environment_build,
+				['SUCCEEDED', 'FAILED', 'CANCELLED', 'UNKNOWN'].includes(a.state)
+			);
+			const t = b.at ? Date.parse(b.at) : Infinity;
+			const i = out.findIndex((s) => s.at !== null && Date.parse(s.at) > t);
+			out.splice(i < 0 ? out.length : i, 0, b);
+		}
 		if (a.state === 'UNKNOWN')
 			out.push({
 				at: a.finished_at,
@@ -547,20 +603,22 @@
 				</div>
 
 				<div class="mb-2 flex items-center gap-2">
-					{#if readsWorker}
-						<Tabs.Root
-							bind:value={() => stream, (v) => (stream = v === 'worker' ? 'worker' : 'output')}
-							class="flex-1"
-						>
+					{#if readsWorker || detail.permissions.build_log}
+						<Tabs.Root bind:value={() => logTab, pickLog} class="flex-1">
 							<Tabs.List aria-label="Logs">
 								<Tabs.Trigger value="output">Output</Tabs.Trigger>
-								<Tabs.Trigger value="worker">Worker log</Tabs.Trigger>
+								{#if readsWorker}
+									<Tabs.Trigger value="worker">Worker log</Tabs.Trigger>
+								{/if}
+								{#if detail.permissions.build_log}
+									<Tabs.Trigger value="build">Environment build log</Tabs.Trigger>
+								{/if}
 							</Tabs.List>
 						</Tabs.Root>
 					{:else}
 						<h3 class="flex-1 text-[13px] font-medium">Output</h3>
 					{/if}
-					{#if log?.status === 'available'}
+					{#if logTab !== 'build' && log?.status === 'available'}
 						<!-- The listener's own file download, not a Console page: resolve() doesn't apply. -->
 						<!-- eslint-disable svelte/no-navigation-without-resolve -->
 						<a
@@ -574,7 +632,9 @@
 						<!-- eslint-enable svelte/no-navigation-without-resolve -->
 					{/if}
 				</div>
-				{#if detail.output.log === 'batch'}
+				{#if logTab === 'build'}
+					{@render envLog()}
+				{:else if detail.output.log === 'batch'}
 					<p class="text-[13px] text-muted-foreground">
 						A batch job writes its output wherever its own script says; Nest doesn’t keep it.
 					</p>
@@ -643,3 +703,60 @@
 			)}
 	/>
 {/if}
+
+{#snippet logText(view: ExecutionLog, name: string)}
+	{#if view.truncated}
+		<p class="mb-2 text-xs text-muted-foreground">
+			Showing the last {bytes(view.size - view.offset)} of {bytes(view.size)}, from the first whole
+			line. The download has up to 1 MiB.
+		</p>
+	{/if}
+	{#if view.text}
+		<!-- Text, never markup: Svelte escapes it. Focusable, so the keyboard scrolls it (WCAG 2.1.1). -->
+		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+		<pre
+			class="max-h-[32rem] overflow-auto rounded-md border border-divider bg-muted/50 p-3 font-mono text-[12px] leading-[1.5] break-words whitespace-pre-wrap"
+			tabindex="0"
+			aria-label={name}>{view.text}</pre>
+	{:else}
+		<p class="text-[13px] text-muted-foreground">The log is empty.</p>
+	{/if}
+{/snippet}
+
+{#snippet envLog()}
+	{#if run}
+		<div class="mb-2 flex items-center gap-2">
+			<p class="flex-1 text-xs text-muted-foreground">
+				The latest attempt’s environment build job, for platform administrators. Members see only
+				its state and failure reason. Every read is audited.
+			</p>
+			{#if buildLog?.status === 'available'}
+				<!-- eslint-disable svelte/no-navigation-without-resolve -->
+				<a
+					href="{path}/build-log?download=1"
+					class="inline-flex items-center gap-1 text-[13px] text-link underline-offset-3 hover:underline [&_svg]:size-3.5"
+					download="execution-{run.execution_id}-build.log"
+				>
+					<DownloadIcon aria-hidden="true" /> Download build log
+				</a>
+				<!-- eslint-enable svelte/no-navigation-without-resolve -->
+			{/if}
+		</div>
+		{#if !readsBuildLog}
+			<p class="text-[13px] text-muted-foreground">
+				{latestBuild?.source === 'cache_hit'
+					? 'The environment was ready already (cache hit), so no build job ran.'
+					: 'No environment build recorded for the latest attempt.'}
+			</p>
+		{:else if buildLogError}
+			<Callout tone="bad">{buildLogError}</Callout>
+		{:else if !buildLog}
+			<p class="text-[13px] text-muted-foreground" aria-live="polite">Reading the build log…</p>
+		{:else if buildLog.status !== 'available'}
+			<p class="text-[13px] text-muted-foreground">{noLog(buildLog)}</p>
+		{:else}
+			{@render logText(buildLog, 'Environment build log')}
+			<p class="mt-2 text-xs text-muted-foreground">Secrets this Nest knows of are shown as ***.</p>
+		{/if}
+	{/if}
+{/snippet}

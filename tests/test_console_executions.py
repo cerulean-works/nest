@@ -314,14 +314,22 @@ class DetailTests(_ConsoleExecutionsBase):
         )
         # Final: nobody may cancel; its submitter reads its output, not the worker log.
         self.assertEqual(
-            answer["permissions"], {"read_output": True, "read_worker_log": False, "cancel": False}
+            answer["permissions"],
+            {"read_output": True, "read_worker_log": False, "cancel": False, "build_log": False},
         )
+        # No environment files: no environment build step.
+        self.assertIsNone(attempt["environment_build"])
         for user in (self.owner, self.admin):
             with self.subTest(user=user):
                 seen = self.ok("GET", self.path(execution_id), user)
                 self.assertEqual(
                     seen["permissions"],
-                    {"read_output": True, "read_worker_log": False, "cancel": False},
+                    {
+                        "read_output": True,
+                        "read_worker_log": False,
+                        "cancel": False,
+                        "build_log": False,
+                    },
                 )
         # A platform_admin who may read the run's output is offered the worker log.
         self.make_admin(self.owner)
