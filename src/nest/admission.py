@@ -1445,7 +1445,8 @@ class RegistryAdmission:
         """
         The reservation of an exclusive job: Slurm allocates every CPU and GPU (GRES)
         of each of its nodes, and as much memory as requested, so whole nodes are
-        reserved, from the node size the profile declares for the partition.
+        reserved, from the node size the profile declares for the partition, with
+        at least the GPUs per node the GPU type inventory verifies for its types.
 
         The node size is an aggregate GPU count, not a per-type node composition, so
         it cannot prove that every GPU an exclusive node holds is of an explicit
@@ -1480,11 +1481,19 @@ class RegistryAdmission:
                 grpc.StatusCode.FAILED_PRECONDITION,
                 {"option": f"{SBATCH}.exclusive", "partition": partition},
             )
+        # Never fewer GPUs per node than the inventory verifies for the partition's
+        # types (startup refuses such a profile; this keeps admission conservative).
+        inventory = self.profile.gpu_types
+        capability = inventory.partition(partition) if inventory is not None else None
+        gpus = max(
+            [size.gpus]
+            + [rule.max_gpus_per_node for _, rule in (capability.gpu_types if capability else ())]
+        )
         nodes = max(reservation.nodes, 1)
         return replace(
             reservation,
             cpu=max(reservation.cpu, size.cpus * nodes),
-            gpu=max(reservation.gpu, size.gpus * nodes),
+            gpu=max(reservation.gpu, gpus * nodes),
         )
 
     def worker_memory_mb(

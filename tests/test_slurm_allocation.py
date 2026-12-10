@@ -375,6 +375,41 @@ def test_an_invalid_profiles_setting_fails_at_startup(extra, message):
     assert message in _problems(_settings(**extra))
 
 
+def _sized(**nodes):
+    """Profiles whose tuned and latency profiles declare `nodes` (per profile)."""
+    document = _profiles()
+    for profile, sizes in zip(document["profiles"], nodes.values(), strict=False):
+        profile["exclusive_nodes"] = sizes
+        profile["overridable"] = sorted({*profile.get("overridable", []), "sbatch.exclusive"})
+    return json.dumps(document)
+
+
+def test_exclusive_node_sizes_must_agree_with_the_gpu_inventory():
+    inventory = {"NEST_PLATFORM_BIG_GPU_TYPES": json.dumps(_document())}
+    # dev's h100 nodes hold 8 GPUs per the inventory; 16gpus' h200 nodes 16.
+    good = _sized(tuned={"dev": {"cpus": 8, "gpus": 8}, "16gpus": {"cpus": 32, "gpus": 16}})
+    load_controller_config(_settings(**inventory, NEST_PLATFORM_BIG_SLURM_PROFILES=good))
+    undersized = _sized(tuned={"dev": {"cpus": 8, "gpus": 4}})
+    problems = _problems(_settings(**inventory, NEST_PLATFORM_BIG_SLURM_PROFILES=undersized))
+    assert "partition 'dev' declares fewer GPUs than the GPU type inventory's 8" in problems
+    # 16gpus offers h200 (16 per node) among smaller types: the largest bounds it.
+    mixed = _sized(tuned={"16gpus": {"cpus": 32, "gpus": 4}})
+    problems = _problems(_settings(**inventory, NEST_PLATFORM_BIG_SLURM_PROFILES=mixed))
+    assert "partition '16gpus' declares fewer GPUs than the GPU type inventory's 16" in problems
+    # Without an inventory the node size is the operator's alone.
+    load_controller_config(_settings(NEST_PLATFORM_BIG_SLURM_PROFILES=undersized))
+
+
+def test_profiles_must_declare_one_node_size_per_partition():
+    differing = _sized(
+        tuned={"dev": {"cpus": 8, "gpus": 8}}, latency={"dev": {"cpus": 8, "gpus": 16}}
+    )
+    problems = _problems(_settings(NEST_PLATFORM_BIG_SLURM_PROFILES=differing))
+    assert "profiles declare different exclusive node sizes for partition 'dev'" in problems
+    same = _sized(tuned={"dev": {"cpus": 8, "gpus": 8}}, latency={"dev": {"cpus": 8, "gpus": 8}})
+    load_controller_config(_settings(NEST_PLATFORM_BIG_SLURM_PROFILES=same))
+
+
 # Observed metadata -------------------------------------------------------------------
 
 
@@ -732,7 +767,7 @@ class ExclusiveGpuTypeTests(_GpuTypeMixin, _LimitsBase):
     def setUp(self):
         super().setUp()
         document = _profiles()
-        document["profiles"][0]["exclusive_nodes"] = {"16gpus": {"cpus": 32, "gpus": 8}}
+        document["profiles"][0]["exclusive_nodes"] = {"16gpus": {"cpus": 32, "gpus": 16}}
         self.use_gpu_types(slurm_profiles=parse_profiles(document))
         self.entitle("proj", "16gpus")
         self.grant_gpu_type("proj", "16gpus", "h200")
@@ -767,14 +802,18 @@ class ExclusiveGpuTypeTests(_GpuTypeMixin, _LimitsBase):
         [audit] = [
             e for e in self.audit.events(event="execution.admit") if e.outcome == "succeeded"
         ]
-        self.assertEqual((audit.details["cpu"], audit.details["gpu"]), (32, 8))
+        self.assertEqual((audit.details["cpu"], audit.details["gpu"]), (32, 16))
+
+
+CAPS = {**LIMITS, "h100": {"max_gpus_per_project": 8}}
 
 
 class ExclusiveGpuTypeLimitTests(_GpuTypeMixin, _LimitsBase):
     """Per-type GPU caps (#192) with exclusive allocations: the inventory caps `h100`
-    (the only type of `dev`) at 4 per Project and `h200` (one of `16gpus`' types).
-    The tuned profile declares whole nodes of 4 GPUs on `dev` and 16 on `16gpus`.
-    Whole-node GPUs are attributed and counted under the admission lock."""
+    (the only type of `dev`, 8 per node) at 8 per Project and `h200` (one of
+    `16gpus`' types). The tuned profile declares whole nodes of 8 GPUs on `dev` and
+    16 on `16gpus`. Whole-node GPUs are attributed and counted under the admission
+    lock."""
 
     limits = PARTITION_LIMITS
 
@@ -782,12 +821,10 @@ class ExclusiveGpuTypeLimitTests(_GpuTypeMixin, _LimitsBase):
         super().setUp()
         document = _profiles()
         document["profiles"][0]["exclusive_nodes"] = {
-            "dev": {"cpus": 8, "gpus": 4},
+            "dev": {"cpus": 8, "gpus": 8},
             "16gpus": {"cpus": 32, "gpus": 16},
         }
-        self.use_gpu_types(
-            _document(gpu_type_limits=LIMITS), slurm_profiles=parse_profiles(document)
-        )
+        self.use_gpu_types(_document(gpu_type_limits=CAPS), slurm_profiles=parse_profiles(document))
         self.entitle("proj", "16gpus")
         self.grant_gpu_type("proj", "16gpus", "h200")
         self.grant_gpu_type("proj", "dev", "h100")
@@ -823,17 +860,17 @@ class ExclusiveGpuTypeLimitTests(_GpuTypeMixin, _LimitsBase):
     def test_whole_node_gpus_count_against_the_partitions_only_type(self):
         self.admit(gpu=1)
         reservation = self.reservation_of_latest()
-        self.assertEqual((reservation["gpu"], reservation["gpu_type"]), (4, "h100"))
+        self.assertEqual((reservation["gpu"], reservation["gpu_type"]), (8, "h100"))
         self.assertEqual(reservation["limits"]["gpu_type"]["gpu_type"], "h100")
-        # The node's 4 h100s fill the Project's cap: one more h100 is refused.
+        # The node's 8 h100s fill the Project's cap: one more h100 is refused.
         refused = self.refusal(gpu=1, exclusive=False)
         self.assertEqual(refused.reason, "limit_gpu_type_per_project")
-        self.assertEqual((refused.details["current"], refused.details["limit"]), (4, 4))
+        self.assertEqual((refused.details["current"], refused.details["limit"]), (8, 8))
 
     def test_a_cpu_only_exclusive_call_still_counts_the_nodes_gpus(self):
         self.admit(gpu=0, cpu=1)
         reservation = self.reservation_of_latest()
-        self.assertEqual((reservation["gpu"], reservation["gpu_type"]), (4, "h100"))
+        self.assertEqual((reservation["gpu"], reservation["gpu_type"]), (8, "h100"))
         refused = self.refusal(gpu=1, gpu_type="h100", exclusive=False)
         self.assertEqual(refused.reason, "limit_gpu_type_per_project")
 
@@ -860,7 +897,7 @@ class ExclusiveGpuTypeLimitTests(_GpuTypeMixin, _LimitsBase):
         )
         self.admit(gpu=1, exclusive=False)
         reservation = self.reservation_of_latest()
-        self.assertEqual((reservation["gpu"], reservation["gpu_type"]), (4, "h100"))
+        self.assertEqual((reservation["gpu"], reservation["gpu_type"]), (8, "h100"))
         refused = self.refusal(gpu=1, exclusive=False)
         self.assertEqual(refused.reason, "limit_gpu_type_per_project")
 
@@ -871,5 +908,18 @@ class ExclusiveGpuTypeLimitTests(_GpuTypeMixin, _LimitsBase):
         self.admission = self.limited_admission()
         self.admit(gpu=1, environment_digest="sha256:" + "a" * 64)
         reservation = self.reservation_of_latest()
-        self.assertEqual((reservation["gpu"], reservation["gpu_type"]), (4, "h100"))
+        self.assertEqual((reservation["gpu"], reservation["gpu_type"]), (8, "h100"))
         self.assertEqual(reservation["limits"]["build"]["gpus"], 1)
+
+    def test_an_undersized_profile_still_reserves_the_inventorys_gpus(self):
+        # A profile built without startup validation that understates dev's 8 h100s
+        # per node: admission reserves the inventory's 8 all the same.
+        document = _profiles()
+        document["profiles"][0]["exclusive_nodes"] = {"dev": {"cpus": 8, "gpus": 2}}
+        self.profile = dataclasses.replace(self.profile, slurm_profiles=parse_profiles(document))
+        self.admission = self.limited_admission()
+        self.admit(gpu=0, cpu=1)
+        reservation = self.reservation_of_latest()
+        self.assertEqual((reservation["gpu"], reservation["gpu_type"]), (8, "h100"))
+        refused = self.refusal(gpu=1, exclusive=False)
+        self.assertEqual(refused.reason, "limit_gpu_type_per_project")
