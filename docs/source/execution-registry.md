@@ -127,6 +127,48 @@ it. Recovery and cancellation lock the same row, so a Controller that is still
 working on an attempt that was settled meanwhile finds its fence closed and
 submits nothing. See [Detached executions](detached-executions) for cancellation.
 
+### Executions with no attempt
+
+An execution is registered, and committed, before its first attempt, so a request
+refused at that step (a usage limit, a revoked grant or binding, an account,
+partition or GPU type not permitted, an unavailable Platform) leaves the
+execution `pending` with no attempt, as does a Controller that stops between the
+two commits. Such an execution never reached Slurm, holds no reservation and
+counts against no limit, and it has no `finished_at`. A repeat with the same
+idempotency key, detached or not, starts its first attempt; without a key it is
+never used again.
+
+It stays `pending`: the schema allows a `pending` execution only to become
+`active` (0014), and executions are never deleted, so it does not expire. To list
+them, for example to explain an old `pending` row in the Console, an operator can
+run this read-only query:
+
+```sql
+SELECT e.execution_id, e.project_id, e.kind, e.created_at
+FROM executions e
+WHERE e.status = 'pending'
+  AND NOT EXISTS (SELECT 1 FROM execution_attempts a WHERE a.execution_id = e.execution_id)
+  AND e.created_at < now() - interval '1 day'
+ORDER BY e.created_at;
+```
+
+The refusal itself is in the Controller log and, for policy refusals, the
+security audit log.
+
+### Settling an outcome
+
+Every final attempt stamps its execution's `finished_at` in the same
+transaction: `succeeded`, `failed` (a function that raised, a submission that
+failed before `sbatch`, a job Slurm failed or timed out) and `cancelled` alike
+(0039). A retry clears it while the new attempt is in flight.
+
+The Execute RPC, a status query and the settle sweep may each see the same
+completion. The first to lock the attempt settles it; a later one that reports the
+same final status changes nothing and is logged at debug level only. A later one
+that reports a different outcome (`succeeded` after `cancelled`, say) is refused
+and logged as an error: `Execution attempt update failed ... cannot move from
+<status> to <status>`.
+
 ## Application failures
 
 A function that raises is still a job Slurm completed: the worker writes the

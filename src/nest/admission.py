@@ -152,6 +152,7 @@ from .db.executions import (
     FINAL_ATTEMPT_STATUSES,
     AccountNotPermittedError,
     AdmissionLimitError,
+    AlreadyFinalError,
     Attempt,
     AttemptInFlightError,
     AuthorityNotPermittedError,
@@ -2384,9 +2385,20 @@ class RegistryAdmission:
     # Lifecycle ----------------------------------------------------------------
 
     def _write(self, what: str, admission: Admission, call) -> None:
-        """Writes a lifecycle change after an irreversible step; never raises."""
+        """
+        Writes a lifecycle change after an irreversible step; never raises. A
+        repeat of the final status another path already recorded is a no-op; any
+        other refusal (a conflicting outcome, an unreachable database) is an error.
+        """
         try:
             call()
+        except AlreadyFinalError:
+            logger.debug(
+                "Execution attempt already settled what=%s execution_id=%s attempt=%s",
+                what,
+                admission.execution_id,
+                admission.attempt.attempt_number,
+            )
         except (DatabaseError, ExecutionRegistryError) as exc:
             logger.error(
                 "Execution attempt update failed what=%s execution_id=%s attempt=%s: %s",

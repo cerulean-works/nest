@@ -462,6 +462,7 @@ and a database upgraded release by release end with the same schema.
 | 0036 | `partition_auto_grant` | **Automatic partition placement grant (#193):** `project_platform_account_slurm_grants` may also hold `partition_auto` (value `true`), which lets calls charging the linked account ask for `partition="auto"` (`nest-db account allow-slurm-grant PLATFORM NAME partition_auto`). Operator managed, re-checked with every attempt and audited like the other Slurm grants. Additive: no grant exists after the upgrade |
 | 0037 | `invitation_budget` | `project_invitation_resends`, one row per resent email invitation, so resends count against the hourly invitation limit; an index on `project_email_invitations (invited_by_user_id, created_at)` for that limit's count. Additive: earlier resends are not counted |
 | 0038 | `environment_build_log_tail` | **Why a build failed (#234):** `attempt_environment_builds.log_tail`, the sanitized last lines (at most 40 lines and 2,000 characters as written; 4,000 allowed) of a build job's log that Slurm reported failed, read once by the Controller and written with the final state; only for `failed`, never changed afterwards (the 0032 trigger now also freezes it). Shown by `GetExecution` and the Console only to callers who may read the run's output. Additive: earlier builds keep NULL |
+| 0039 | `failed_execution_finished_at` | **Every terminal execution has `finished_at` (#323):** `executions.finished_at` is also set for `failed` (a function that raised, a submission that failed, a job Slurm failed or timed out), and cleared when a retry starts; the check is now `executions_finished_at`. Existing `failed` executions are backfilled with their latest attempt's `finished_at`. Changes no other row |
 
 The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
 login nodes and its Project grants. The Slurm Account Registry (0013) owns Slurm
@@ -470,6 +471,35 @@ links, which reference the catalog's grant. Later
 migrations only reference these tables. Composite foreign keys keep every
 account link, job and execution attempt on its account's own Platform, and
 revoking a Project's grant removes its account links and default Platform.
+
+#### 0039: Failed execution finished_at
+
+**Upgrade.** `nest-db upgrade` replaces the 0014 check on `executions`
+(`executions_check`: `finished_at` only for `succeeded` and `cancelled`) with
+`executions_finished_at`, which requires `finished_at` exactly when the execution
+is `succeeded`, `failed` or `cancelled`. Before adding it, it sets `finished_at` on
+every `failed` execution that has none to its latest attempt's `finished_at`.
+That attempt is the failed one (the 0014 lifecycle trigger keeps an execution's
+status equal to its latest final attempt's) and its `finished_at` is always set
+(the 0014 attempt check), so the value is the time it actually finished, not an
+estimate. `updated_at` and every other column are left as they are, and no row is
+inserted or deleted. The update touches only `failed` executions, which are few;
+it runs with the rest of the migration in one transaction. To see the rows it
+will change beforehand:
+
+```sql
+SELECT count(*) FROM executions WHERE status = 'failed' AND finished_at IS NULL;
+```
+
+Once 0039 is applied, the previous version refuses to start, so deploy the new
+version right after the upgrade. (The previous version would also fail to record a
+failed attempt: it leaves the execution's `finished_at` empty, which the new check
+refuses.)
+
+**Rollback.** Restore the backup taken before the upgrade and deploy the older
+version. Executions and attempts recorded after the upgrade are lost with the
+restore. The backfill only copies a time already recorded on the attempt, so
+the attempt rows keep that information either way.
 
 #### 0038: Environment build log tail
 
