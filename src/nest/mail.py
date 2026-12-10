@@ -21,10 +21,12 @@ import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from email.message import EmailMessage
 from email.utils import formatdate
 from typing import Protocol
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 from ._logging import get_logger, register_secret
 from .config import INVITATION_PAGE_PATH, EmailConfig, SMTPConfig
@@ -268,6 +270,40 @@ class RenderedEmail:
         return "RenderedEmail(***)"
 
 
+def format_email_time(when: datetime, timezone: str = "UTC", *, seconds: bool = True) -> str:
+    """
+    Formats a time for a message body, the one format every template uses.
+
+    Plain-text mail cannot be localized by the reader's client, so the time is shown
+    in the deployment's zone with its offset and again in UTC. With `UTC` only the
+    UTC form is shown. The UTC date is repeated when it differs from the local date.
+
+    Args:
+        when (`datetime`): An aware time.
+        timezone (`str`, *optional*, defaults to `"UTC"`): IANA zone name, such as
+            [`config.EmailConfig`]'s `timezone`.
+        seconds (`bool`, *optional*, defaults to `True`): Whether to show seconds.
+
+    Returns:
+        `str`: Such as `2026-12-10 11:35:31 (Asia/Taipei, UTC+08:00) · 03:35:31 UTC`,
+        or `2026-12-10 03:35:31 UTC` with `UTC`.
+
+    Raises:
+        `ValueError`: `when` is naive.
+    """
+    if when.tzinfo is None or when.utcoffset() is None:
+        raise ValueError("email times must be timezone-aware")
+    clock = "%H:%M:%S" if seconds else "%H:%M"
+    utc = when.astimezone(UTC)
+    if timezone == "UTC":
+        return utc.strftime(f"%Y-%m-%d {clock} UTC")
+    local = when.astimezone(ZoneInfo(timezone))
+    offset = local.strftime("%z")
+    offset = f"UTC{offset[:3]}:{offset[3:5]}"
+    utc_part = utc.strftime(clock if utc.date() == local.date() else f"%Y-%m-%d {clock}")
+    return f"{local.strftime(f'%Y-%m-%d {clock}')} ({timezone}, {offset}) · {utc_part} UTC"
+
+
 def _one_line(value: str, limit: int = 200) -> str:
     return " ".join(value.split())[:limit]
 
@@ -279,7 +315,7 @@ def render_invitation(
     project_name: str,
     role: str,
     inviter_name: str | None = None,
-    expires: str | None = None,
+    expires: datetime | None = None,
 ) -> RenderedEmail:
     """
     Renders a Project invitation from the configured sender and public URL.
@@ -293,7 +329,8 @@ def render_invitation(
         project_name (`str`): Project display name.
         role (`str`): Role granted on acceptance, such as `Member`.
         inviter_name (`str`, *optional*): Who sent the invitation.
-        expires (`str`, *optional*): Human-readable expiry, such as a date.
+        expires (`datetime`, *optional*): When the invitation expires, shown with
+            [`mail.format_email_time`] in the configured zone.
 
     Returns:
         [`mail.RenderedEmail`]: Subject and body.
@@ -308,7 +345,8 @@ def render_invitation(
         "",
     ]
     if expires:
-        lines += [f"The invitation expires {_one_line(expires, 80)}.", ""]
+        when = format_email_time(expires, config.timezone, seconds=False)
+        lines += [f"The invitation expires on {when}.", ""]
     lines += [
         "If you did not expect this invitation, ignore this message.",
         "",

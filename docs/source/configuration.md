@@ -574,6 +574,7 @@ TLS, credential rotation, the outbox and retries.
 | `NEST_EMAIL_RETRY_DELAY` | `60` | Seconds before the first retry after a transient failure; doubles per attempt. |
 | `NEST_EMAIL_RETRY_MAX_DELAY` | `3600` | Longest wait between attempts. At least `NEST_EMAIL_RETRY_DELAY`. |
 | `NEST_EMAIL_POLL_INTERVAL` | `15` | Seconds between outbox scans. Newly queued messages are sent without waiting. |
+| `NEST_EMAIL_TIMEZONE` | `UTC` | IANA time zone, such as `Asia/Taipei`, that times in messages (test email request time, invitation expiry) are shown in, with the offset and the UTC time alongside: `2026-12-10 11:35:31 (Asia/Taipei, UTC+08:00) · 03:35:31 UTC`. With `UTC` only the UTC time is shown. Case-sensitive; an unknown zone is a startup error. Read only with `NEST_EMAIL_ENABLED=true`. Changes only how times are written, not when anything expires. |
 
 ### Google sign-in
 

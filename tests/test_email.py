@@ -7,6 +7,7 @@ provider. Outbox and Controller tests also need the PostgreSQL server named by
 """
 
 import atexit
+import inspect
 import logging
 import os
 import shutil
@@ -16,13 +17,17 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
+from uuid import UUID
 
 from fake_smtp import FakeSMTPServer, make_certificates
 from postgres_fixture import PostgresTestCase, connect
 from test_controller import controller_environment
 
 from nest._logging import _RedactingFormatter
+from nest.authz.email_test import render_test_email
+from nest.authz.invitations import InvitationService
 from nest.config import ConfigError, DatabaseConfig, EmailConfig, load_controller_config
 from nest.db import Database, DatabaseError, DeliveryStatus, EmailOutbox, upgrade
 from nest.db.outbox import message_id_for, normalize_recipient
@@ -32,6 +37,7 @@ from nest.mail import (
     OutboxWorker,
     OutgoingEmail,
     SMTPEmailSender,
+    format_email_time,
     invitation_link,
     render_invitation,
     start_email_service,
@@ -123,6 +129,35 @@ class EmailConfigTests(unittest.TestCase):
         config = load_controller_config({})
         self.assertIsNone(config.email)
         self.assertIsNone(config.summary()["email"])
+
+    def test_email_timezone_defaults_to_utc(self):
+        self.assertEqual(email_config().timezone, "UTC")
+        self.assertEqual(email_config(NEST_EMAIL_TIMEZONE="").timezone, "UTC")
+        self.assertEqual(email_config().summary()["timezone"], "UTC")
+
+    def test_email_timezone_accepts_an_iana_zone(self):
+        for zone in ("Asia/Taipei", "America/New_York", "UTC", "Etc/GMT-8"):
+            with self.subTest(zone=zone):
+                self.assertEqual(email_config(NEST_EMAIL_TIMEZONE=zone).timezone, zone)
+        self.assertEqual(email_config(NEST_EMAIL_TIMEZONE=" Asia/Taipei ").timezone, "Asia/Taipei")
+
+    def test_unknown_email_timezone_is_a_config_error(self):
+        for zone in (
+            "Mars/Olympus",
+            "asia/taipei",
+            "UTC+8",
+            "Asia",
+            "../etc/passwd",
+            "/etc/localtime",
+        ):
+            with self.subTest(zone=zone):
+                text = self.problems(email_settings(NEST_EMAIL_TIMEZONE=zone))
+                self.assertIn("NEST_EMAIL_TIMEZONE must be an IANA time zone name", text)
+                self.assertIn(repr(zone), text)
+
+    def test_email_timezone_is_ignored_while_disabled(self):
+        config = load_controller_config({"NEST_EMAIL_TIMEZONE": "Mars/Olympus"})
+        self.assertIsNone(config.email)
 
     def test_smtp_settings_are_ignored_while_disabled(self):
         # Even invalid leftovers cannot stop a Controller that does not send mail.
@@ -263,7 +298,7 @@ class TemplateTests(unittest.TestCase):
             project_name="Physics\r\nBcc: attacker@example.net",
             role="Member",
             inviter_name="Ada\nLovelace",
-            expires="2026-12-01",
+            expires=datetime(2026, 12, 1, tzinfo=UTC),
         )
         self.assertNotIn("\n", rendered.subject)
         self.assertIn("Physics Bcc: attacker@example.net", rendered.subject)
@@ -273,6 +308,90 @@ class TemplateTests(unittest.TestCase):
         self.assertIn("Ada Lovelace invited you", rendered.body_text)
         self.assertIn("nest@example.com", rendered.body_text)
         self.assertNotIn(TOKEN, repr(rendered))
+
+    def test_invitation_expiry_is_shown_in_the_configured_zone(self):
+        expires = datetime(2026, 12, 17, 3, 35, 31, tzinfo=UTC)
+        cases = {
+            "UTC": "The invitation expires on 2026-12-17 03:35 UTC.",
+            "Asia/Taipei": (
+                "The invitation expires on 2026-12-17 11:35 (Asia/Taipei, UTC+08:00) · 03:35 UTC."
+            ),
+        }
+        for zone, line in cases.items():
+            with self.subTest(zone=zone):
+                rendered = render_invitation(
+                    email_config(NEST_EMAIL_TIMEZONE=zone),
+                    token=TOKEN,
+                    project_name="Physics",
+                    role="Member",
+                    expires=expires,
+                )
+                self.assertIn(line + "\n", rendered.body_text)
+
+    def test_test_email_request_time_is_shown_in_the_zone(self):
+        when = datetime(2026, 12, 10, 3, 35, 31, tzinfo=UTC)
+        request = UUID(int=1)
+        utc = render_test_email("https://nest.example.com", "nest@example.com", request, when)
+        self.assertIn("\nRequested: 2026-12-10 03:35:31 UTC\n", utc.body_text)
+        taipei = render_test_email(
+            "https://nest.example.com", "nest@example.com", request, when, "Asia/Taipei"
+        )
+        self.assertIn(
+            "\nRequested: 2026-12-10 11:35:31 (Asia/Taipei, UTC+08:00) · 03:35:31 UTC\n",
+            taipei.body_text,
+        )
+        self.assertEqual(utc.subject, taipei.subject)
+
+    def test_no_template_formats_utc_itself(self):
+        # Every email time goes through format_email_time.
+        for template in (render_invitation, render_test_email, InvitationService._queue_email):
+            source = inspect.getsource(template)
+            with self.subTest(template=template.__qualname__):
+                self.assertNotIn("%H", source)
+                self.assertNotIn(' UTC"', source)
+                self.assertNotIn("strftime", source)
+                self.assertNotIn("isoformat", source)
+
+
+class EmailTimeFormatTests(unittest.TestCase):
+    def test_utc_is_unchanged(self):
+        when = datetime(2026, 12, 10, 3, 35, 31, tzinfo=UTC)
+        self.assertEqual(format_email_time(when), "2026-12-10 03:35:31 UTC")
+        self.assertEqual(format_email_time(when, "UTC"), "2026-12-10 03:35:31 UTC")
+        self.assertEqual(format_email_time(when, seconds=False), "2026-12-10 03:35 UTC")
+        # An aware time in another offset is converted, not relabelled.
+        other = when.astimezone(timezone(timedelta(hours=-5)))
+        self.assertEqual(format_email_time(other), "2026-12-10 03:35:31 UTC")
+
+    def test_taipei_has_a_fixed_offset(self):
+        when = datetime(2026, 12, 10, 3, 35, 31, tzinfo=UTC)
+        self.assertEqual(
+            format_email_time(when, "Asia/Taipei"),
+            "2026-12-10 11:35:31 (Asia/Taipei, UTC+08:00) · 03:35:31 UTC",
+        )
+
+    def test_utc_date_is_repeated_when_it_differs(self):
+        when = datetime(2026, 12, 9, 23, 0, tzinfo=UTC)
+        self.assertEqual(
+            format_email_time(when, "Asia/Taipei", seconds=False),
+            "2026-12-10 07:00 (Asia/Taipei, UTC+08:00) · 2026-12-09 23:00 UTC",
+        )
+
+    def test_dst_zone_uses_the_offset_in_effect(self):
+        summer = datetime(2026, 7, 1, 16, 30, tzinfo=UTC)
+        winter = datetime(2026, 1, 15, 16, 30, tzinfo=UTC)
+        self.assertEqual(
+            format_email_time(summer, "America/New_York"),
+            "2026-07-01 12:30:00 (America/New_York, UTC-04:00) · 16:30:00 UTC",
+        )
+        self.assertEqual(
+            format_email_time(winter, "America/New_York"),
+            "2026-01-15 11:30:00 (America/New_York, UTC-05:00) · 16:30:00 UTC",
+        )
+
+    def test_naive_time_is_refused(self):
+        with self.assertRaises(ValueError):
+            format_email_time(datetime(2026, 12, 10, 3, 35))
 
     def test_built_message_comes_from_the_configured_sender(self):
         sender = SMTPEmailSender(email_config())

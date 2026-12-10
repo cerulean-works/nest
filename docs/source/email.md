@@ -53,6 +53,12 @@ All settings are listed in [Environment variables and defaults](configuration#em
   `https://nest.example.com/invitations/accept#token=...`: the token is in the URL
   fragment, which browsers never send to a server, so it stays out of proxy and
   access logs.
+- `NEST_EMAIL_TIMEZONE` (default `UTC`) is the IANA zone, such as `Asia/Taipei`,
+  that times in messages are written in. Plain-text mail is not localized by the
+  reader's client, so every time is shown in that zone with its offset and again
+  in UTC, such as `2026-12-10 11:35:31 (Asia/Taipei, UTC+08:00) · 03:35:31 UTC`.
+  With `UTC` only `2026-12-10 03:35:31 UTC` is shown. The Console shows times in
+  the browser's zone and does not use this setting.
 
 ### Deliverability
 
@@ -192,8 +198,8 @@ turns email on.
 **Send test email** queues one fixed message to one address, which need not
 belong to a Nest User. The default is your own verified address. The subject is
 `Nest test email (<host of NEST_PUBLIC_URL>)`. The body names the deployment, the
-request time in UTC and a reference. It holds no link to act on and no token, and
-nothing you type except the address goes into it. The request accepts only the
+request time (in `NEST_EMAIL_TIMEZONE` and UTC) and a reference. It holds no link
+to act on and no token, and nothing you type except the address goes into it. The request accepts only the
 address and a request ID. A subject, body, sender, extra recipient or SMTP setting
 is refused (`400`). The message is queued in the outbox with kind `test_email`
 and delivered by the same worker, sender, credentials and certificate checks as
