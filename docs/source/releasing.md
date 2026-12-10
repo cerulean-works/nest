@@ -210,7 +210,8 @@ order below follows from that.
 
    If either fails, `release` is not the candidate: do not Deploy or tag until it is.
 4. **Writes the release notes:** the changes since the last tag, the minimum
-   Controller schema, the HPC runtime image digest, and the compatibility rule
+   Controller schema, the HPC runtime image digest, the worker bundle ID of the
+   Controller image built from the commit, and the compatibility rule
    *SDK at or after the Controller's commit*. Mark Early Access, and state which
    live validations are still outstanding, such as the hosted profile default.
 5. **Prepares and approves one exact `release` commit.** The rollout is the
@@ -219,8 +220,10 @@ order below follows from that.
    tag does not deploy by itself. Because that head can move, everything below is
    tied to the SHA recorded in step 3, and all of it comes before Deploy:
    - **Record the rollback target,** read-only: the commit the Release
-     deployment runs now, its `nest-db status`, the worker script revision in each
-     Platform's `NEST_SLURM_WORKDIR/project` checkout and the HPC runtime digest.
+     deployment runs now, its `nest-db status`, its staged worker bundle ID
+     (`python -m nest.worker_bundle status`; for a Controller from before worker
+     bundles, the worker script revision in each Platform's
+     `NEST_SLURM_WORKDIR/project` checkout) and the HPC runtime digest.
    - **Record the admission policy** the release will run with, including
      `NEST_ADMISSION_POLICY`, `NEST_LIMIT_WALLTIME` and `NEST_LIMIT_MEMORY_PER_NODE`
      (see the release notes' *Operator upgrade path*). Do not change a policy
@@ -318,7 +321,11 @@ For `v0.1.0a5`, the tag waits for all of these:
    that matches the tag, and `uv run nest --help` works; the same install from a
    clean client completes the hosted run checked before the tag; the runtime image
    tag points at the reviewed digest; and the operator confirms the deployed
-   checkout SHA, a healthy Controller and a migration success. A failure here is
+   Controller revision, its staged worker bundle ID
+   (`python -m nest.worker_bundle status`), a healthy Controller and a migration
+   success. The worker bundle comes with the Controller image, so there is no
+   HPC checkout to update first and no rollout order between the cluster and the
+   Controller. A failure here is
    fixed forward (step 8), not by moving the tag.
 8. **Fixes forward, never by moving the tag.** If the tagged docs or release are
    wrong, publish a corrected follow-up tag through the same steps; published tags

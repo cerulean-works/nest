@@ -25,7 +25,7 @@ fixture="$repo/tests/fixtures/git-dependency"
 work=$(mktemp -d)
 base="$work/nest"
 export HOME="$work/home"
-mkdir -p "$HOME" "$work/bin" "$base"/{images,environments,jobs,project}
+mkdir -p "$HOME" "$work/bin" "$base"/{images,environments,jobs}
 
 if [[ -e /workspace ]]; then
     echo "/workspace already exists; run this in a disposable container" >&2
@@ -144,16 +144,32 @@ runtime="$base/environments/$env_id/runtimes/$first_runtime"
 [[ -n "$(ls -A "$base/cache/uv")" ]] || fail "uv did not use the deployment's cache"
 [[ ! -e "$HOME/.cache/uv" ]] || fail "uv used the host home's cache"
 
-echo "=== Nest runtime: user environment and no-project calls ==="
-cp -r "$repo/pyproject.toml" "$repo/uv.lock" "$repo/README.md" "$repo/LICENSE" "$repo/src" \
-    "$repo/scripts" "$base/project/"
+echo "=== Nest runtime from a worker bundle: user environment and no-project calls ==="
+# The bundle a Controller image carries, staged as the Controller stages it: no Nest
+# checkout on the cluster, and no PyPI or GitHub access for Nest's own code.
+NEST_WORKER_MACHINE=$(uname -m) \
+    PYTHON="env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=$work/bundle/site python" \
+    bash "$repo/scripts/build-worker-bundle.sh" "$work/bundle" > "$work/bundle.id"
+bundle_id=$(head -n 1 "$work/bundle.id")
+[[ "$bundle_id" =~ ^[0-9a-f]{64}$ ]] || fail "the bundle build printed no ID"
+mkdir -p "$base/releases"
+cp -r "$work/bundle" "$base/releases/$bundle_id"
+find "$base/releases/$bundle_id" -type f -exec chmod a-w {} +
+[[ ! -e "$base/project" ]] || fail "a project/ checkout exists"
+bundle_python() {
+    env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$base/releases/$bundle_id/site" python "$@"
+}
+worker() {
+    # Usage: worker EXECUTION_ID ENV_ID; the Controller's positional arguments.
+    bash "$base/releases/$bundle_id/scripts/worker.sbatch" "$1" "$2" "$base" "" INFO \
+        "" "" "" "" "" "" "$bundle_id"
+}
 
 with_env_job=$(printf 'a%.0s' {1..32})
 no_env_job=$(printf 'b%.0s' {1..32})
 mkdir "$base/jobs/$with_env_job" "$base/jobs/$no_env_job"
 (
-    cd "$base/project"
-    uv run --frozen --no-dev python - "$base/jobs" "$with_env_job" "$no_env_job" <<'PY'
+    bundle_python - "$base/jobs" "$with_env_job" "$no_env_job" <<'PY'
 import sys
 
 import cloudpickle
@@ -180,13 +196,13 @@ for job, call in ((with_env, (probe, (), {})), (no_env, (double, (21,), {}))):
 PY
 )
 
-bash "$repo/scripts/worker.sbatch" "$with_env_job" "$env_id" "$base" "" INFO ||
-    fail "worker with the user environment failed"
-bash "$repo/scripts/worker.sbatch" "$no_env_job" "" "$base" "" INFO ||
-    fail "worker without a project failed"
+worker "$with_env_job" "$env_id" > "$work/with-env.log" 2>&1 ||
+    { cat "$work/with-env.log"; fail "worker with the user environment failed"; }
+worker "$no_env_job" "" > "$work/no-env.log" 2>&1 ||
+    { cat "$work/no-env.log"; fail "worker without a project failed"; }
+grep -q "Worker bundle: \[$bundle_id\]" "$work/no-env.log" || fail "the worker ran no bundle"
 (
-    cd "$base/project"
-    uv run --frozen --no-dev python - "$base/jobs" "$with_env_job" "$no_env_job" "$env_id" <<'PY'
+    bundle_python - "$base/jobs" "$with_env_job" "$no_env_job" "$env_id" <<'PY'
 import sys
 
 import cloudpickle
@@ -201,6 +217,8 @@ with open(f"{jobs}/{no_env}/output.pkl", "rb") as f:
 print("User runtime imported six", version, "from", prefix)
 PY
 ) || fail "remote results are wrong"
+bundle_python -m nest.worker_bundle verify "$base/releases/$bundle_id" > /dev/null ||
+    fail "the jobs changed the staged bundle"
 
 echo "=== Cache hit ==="
 build "$env_id" "$work/hit.log" || fail "cached build failed"
