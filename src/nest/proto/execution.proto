@@ -334,7 +334,8 @@ message SlurmAccounting {
     // query the attempt). An unavailable record has no other values.
     string status = 1;
     string reason = 2;
-    // Slurm's State, such as COMPLETED or "CANCELLED by 1000".
+    // Slurm's State word, such as COMPLETED or CANCELLED. What Slurm writes after
+    // it ("CANCELLED by <uid>", the HPC user who cancelled) is never sent.
     string state = 3;
     bool exit_code_known = 4;
     int32 exit_code = 5;

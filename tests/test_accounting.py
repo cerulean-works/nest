@@ -8,6 +8,7 @@ batched queries with allocation and step lines and can hide a job (slurmdbd lag)
 
 import contextlib
 import io
+import json
 import unittest
 import uuid
 from unittest import mock
@@ -316,6 +317,17 @@ class CollectorTests(_AccountingBase):
         self.assertEqual(self.collector.collect(), 1)
         self.assertEqual(self.stored(second).status, "available")
 
+    def test_the_cancellers_uid_is_never_stored_as_state_or_sent(self):
+        execution_id, attempt_id, job_id = self.finished("CANCELLED")
+        self.hpc.set_accounting(job_id, {"State": "CANCELLED by 51234"})
+        self.collector.collect()
+        stored = self.stored(attempt_id)
+        self.assertEqual(stored.state, "CANCELLED")
+        self.assertIn("CANCELLED by 51234", stored.raw or "")
+        answer = self.get(execution_id)
+        self.assertEqual(answer.accounting.state, "CANCELLED")
+        self.assertNotIn(b"51234", answer.SerializeToString())
+
     def test_a_record_not_final_yet_waits(self):
         execution_id, attempt_id, job_id = self.finished("CANCELLED")
         # Slurm has not applied the cancellation yet: accounting still says RUNNING.
@@ -432,6 +444,19 @@ class ConsoleAccountingTests(_ConsoleExecutionsBase):
         # A viewer still sees no run at all.
         code, _ = self.api("GET", self.path(execution_id), self.viewer)
         self.assertEqual(code, 403)
+
+    def test_the_console_never_shows_the_cancellers_uid(self):
+        execution_id = self.submit_as(self.member)
+        job_id = self.ok("GET", self.path(execution_id), self.member)["execution"]["slurm_job_id"]
+        self.hpc.set_accounting(job_id, {"State": "CANCELLED by 51234"})
+        AccountingCollector(self.admission, AccountingPolicy()).collect()
+        for user in (self.member, self.owner):
+            with self.subTest(user=user):
+                status, _, body = self.raw("GET", self.path(execution_id), user)
+                self.assertEqual(status, 200)
+                self.assertNotIn(b"51234", body)
+                accounting = json.loads(body)["attempts"][-1]["accounting"]
+                self.assertEqual(accounting["state"], "CANCELLED")
 
     def test_a_run_from_before_collection_shows_no_accounting(self):
         execution_id = self.submit_as(self.member)

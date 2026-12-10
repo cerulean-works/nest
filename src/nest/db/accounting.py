@@ -105,7 +105,9 @@ class AttemptAccounting:
         return {
             "status": self.status,
             "reason": self.reason,
-            "state": self.state,
+            # The state word only: Slurm writes "CANCELLED by <uid>", the numeric
+            # HPC user who cancelled it, which members never see.
+            "state": state_word(self.state),
             "exit_code": self.exit_status,
             "exit_signal": self.exit_signal,
             "submit_time": _iso(self.submit_time),
@@ -124,6 +126,12 @@ class AttemptAccounting:
             "max_rss_bytes": self.max_rss_bytes,
             "recorded_at": _iso(self.recorded_at),
         }
+
+
+def state_word(state: str | None) -> str | None:
+    """Slurm's state without what follows it, such as `CANCELLED` for `CANCELLED by 1000`."""
+    words = (state or "").split()
+    return words[0][:100] if words else None
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -203,7 +211,9 @@ class AccountingStore:
             job,
             {
                 "status": "available",
-                "state": accounting.state[:100],
+                # "CANCELLED by <uid>" names an HPC user: only the word is stored;
+                # the full line stays in `raw`, for operators.
+                "state": state_word(accounting.state) or "UNKNOWN",
                 "exit_status": exit_code[0] if exit_code else None,
                 "exit_signal": exit_code[1] if exit_code else None,
                 "submit_time": _time(accounting.submit_time),
