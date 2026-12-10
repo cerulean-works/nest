@@ -3607,6 +3607,19 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
     legacy_workers = reader.choice("NEST_LEGACY_WORKERS", LEGACY_WORKER_POLICIES, "refuse")
     rpc = _rpc_policy(reader, bind, auth, executor)
     limits = _admission_limits(reader, execution_registry)
+    capped = sorted(
+        platform.id
+        for platform in platforms.values()
+        if platform.gpu_types is not None and platform.gpu_types.limits
+    )
+    if capped and execution_registry != "required":
+        # Per-type caps are counted only from the registry's reservations: the
+        # legacy path would run every untyped call (and batch script) uncounted.
+        reader.fail(
+            f"gpu_type_limits in the GPU type inventory of {', '.join(capped)} need "
+            "NEST_EXECUTION_REGISTRY=required: only registry-backed admission counts them, "
+            "and the legacy path would run calls past them"
+        )
     public_pilot = reader.boolean("NEST_PUBLIC_PILOT")
     worker_bundle = reader.get("NEST_WORKER_BUNDLE")
     if worker_bundle is not None and not (

@@ -40,7 +40,7 @@ from nest.admission import (
 from nest.authz import Principal
 from nest.backends.slurm import SlurmBackend, SlurmConfig
 from nest.config import ConfigError, load_controller_config
-from nest.controller import ExecutionService
+from nest.controller import ExecutionService, build_admission
 from nest.db.executions import ResolvedOption, request_digest
 from nest.gpu_types import (
     PROTOCOL_CAPABILITY,
@@ -254,6 +254,16 @@ def _settings(**extra):
     }
 
 
+# Per-type caps are counted only by registry-backed admission.
+REGISTRY = {
+    "NEST_EXECUTION_REGISTRY": "required",
+    "NEST_CONTROLLER_AUTH": "session",
+    "NEST_DATABASE_URL": "postgresql://nest@db.example.internal/nest",
+    "NEST_PLATFORM_BIG_SSH_USER": "nest",
+    "NEST_PLATFORM_SMALL_SSH_USER": "nest",
+}
+
+
 def _problems(settings) -> str:
     with pytest.raises(ConfigError) as caught:
         load_controller_config(settings)
@@ -323,7 +333,7 @@ def test_limits_need_every_selectable_partition_described():
     # The document describes `dev` and `16gpus`, not `cpu`.
     partitions = {"NEST_PLATFORM_BIG_PARTITIONS": "16gpus,cpu"}
     document = json.dumps(_document(gpu_type_limits=LIMITS))
-    problems = _problems(_settings(**partitions, NEST_PLATFORM_BIG_GPU_TYPES=document))
+    problems = _problems(_settings(**REGISTRY, **partitions, NEST_PLATFORM_BIG_GPU_TYPES=document))
     assert "doesn't describe partition(s) cpu" in problems
     # Without limits, an undescribed partition is fine: it just takes no type.
     load_controller_config(
@@ -332,7 +342,7 @@ def test_limits_need_every_selectable_partition_described():
     covered = _document(gpu_type_limits=LIMITS)
     covered["partitions"]["cpu"] = {"architecture": "x86_64", "gpu_types": {}}
     config = load_controller_config(
-        _settings(**partitions, NEST_PLATFORM_BIG_GPU_TYPES=json.dumps(covered))
+        _settings(**REGISTRY, **partitions, NEST_PLATFORM_BIG_GPU_TYPES=json.dumps(covered))
     )
     inventory = config.platforms["big"].gpu_types
     assert inventory is not None and inventory.limit("h200") is not None
@@ -347,6 +357,32 @@ def test_the_inventory_names_the_platform_architecture():
     # No partitions, no architecture: the backend falls back to the login node's.
     empty = PlatformCapabilities("nano", 1, datetime.now(UTC))
     assert empty.architecture is None
+
+
+def test_limits_need_the_execution_registry():
+    capped = json.dumps(_document(gpu_type_limits=LIMITS))
+    # The legacy path would run untyped calls and batch scripts past every cap.
+    for registry in ({}, {"NEST_EXECUTION_REGISTRY": "legacy"}):
+        problems = _problems(_settings(**registry, NEST_PLATFORM_BIG_GPU_TYPES=capped))
+        assert "gpu_type_limits in the GPU type inventory of big need" in problems
+        assert "NEST_EXECUTION_REGISTRY=required" in problems
+    # Legacy without caps is unchanged.
+    config = load_controller_config(_settings(NEST_PLATFORM_BIG_GPU_TYPES=json.dumps(_document())))
+    assert config.execution_registry == "legacy"
+    config = load_controller_config(_settings(**REGISTRY, NEST_PLATFORM_BIG_GPU_TYPES=capped))
+    assert config.execution_registry == "required"
+
+
+def test_a_legacy_controller_never_serves_past_caps():
+    # Even with a configuration built without load_controller_config's check.
+    config = load_controller_config(_settings(NEST_PLATFORM_BIG_GPU_TYPES=json.dumps(_document())))
+    assert config.platform is not None
+    capped = dataclasses.replace(
+        config.platform, gpu_types=parse_inventory(_document(gpu_type_limits=LIMITS), "big")
+    )
+    config = dataclasses.replace(config, platforms={**config.platforms, capped.id: capped})
+    with pytest.raises(ValueError, match="gpu_type_limits need NEST_EXECUTION_REGISTRY=required"):
+        build_admission(config, mock.Mock(), mock.Mock(), mock.Mock())
 
 
 def test_an_inventory_mixing_architectures_fails_at_startup():
