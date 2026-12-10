@@ -64,7 +64,22 @@ script extracts the staged archive once per job (`python -m nest.worker
 4 keeps every protocol 3 behavior for a call without source.
 """
 
-SCRIPT_PROTOCOL = SOURCE_PROTOCOL
+USER_OUTPUT_PROTOCOL = 5
+"""
+Lowest worker protocol whose worker writes the user function's stdout and stderr to
+their own file per attempt (`user.out`, per rank `ranks/<rank>/user.out`; see
+[`user_output`]) instead of the job's log (#287). Earlier attempts have only the
+combined job log. Protocol 5 keeps every protocol 4 behavior.
+"""
+
+SCRIPT_PROTOCOL = USER_OUTPUT_PROTOCOL
+
+
+def separates_output(protocol: int | None) -> bool:
+    """Whether an attempt pinned to worker `protocol` has its own `user.out` (#287)."""
+    return protocol is not None and protocol >= USER_OUTPUT_PROTOCOL
+
+
 """The protocol `scripts/worker.sbatch` in this repository declares."""
 
 MAX_OUTCOME_BYTES = 1024

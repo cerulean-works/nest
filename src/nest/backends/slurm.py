@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import ClassVar
 
-from .. import outcome
+from .. import outcome, user_output
 from .. import python_version as nest_python
 from .. import source as nest_source
 from .._logging import current_request_id, get_logger, operation
@@ -1629,7 +1629,73 @@ class SlurmBackend:
         if not self.config.worker_workdir:
             raise ValueError("worker_workdir is not configured")
         self._require_session(Operation.LOGS, job_id)
-        path = shlex.quote(f"{self.config.worker_workdir.rstrip('/')}/worker-{job_id}.out")
+        path = f"{self.config.worker_workdir.rstrip('/')}/worker-{job_id}.out"
+        return self._read_window(path, offset=offset, limit=limit, job_id=job_id)
+
+    @operation(logger, "Slurm read_output_window")
+    def read_output_window(
+        self,
+        execution_id: str,
+        attempt: int,
+        *,
+        rank: int | None = None,
+        job_id: int | None = None,
+        offset: int | None = None,
+        limit: int = DEFAULT_LOG_BYTES,
+    ) -> LogWindow | None:
+        """
+        Reads a bounded part of the user function's own output file (#287): what it
+        wrote to stdout and stderr, kept out of the job's log by a worker of
+        protocol [`outcome.USER_OUTPUT_PROTOCOL`]. Read-only.
+
+        The path is fixed by this backend from the attempt's artifact directory
+        ([`backends.slurm.SlurmBackend.attempt_dir`]): `<attempt>/user.out`, or
+        `<attempt>/ranks/<rank>/user.out` for a rank of a distributed call. Only a
+        validated execution ID and integers become part of it. A path that is not a
+        regular file, or is a symbolic link, is reported as no output and never
+        followed.
+
+        Args:
+            execution_id (`str`): ID from [`backends.slurm.new_execution_id`].
+            attempt (`int`): Attempt number.
+            rank (`int`, *optional*): The rank of a distributed call; `None` for a
+                single process.
+            job_id (`int`, *optional*): The attempt's Slurm job ID, for errors.
+            offset (`int`, *optional*): Where to start reading. `None` reads the
+                last `limit` bytes.
+            limit (`int`, *optional*): Most bytes returned, 1 to
+                [`backends.slurm.SlurmBackend.MAX_LOG_BYTES`].
+
+        Returns:
+            [`backends.slurm.LogWindow`] or `None`: As
+                [`backends.slurm.SlurmBackend.read_log_window`].
+
+        Raises:
+            `ValueError`: If an argument is invalid or `work_root` is missing.
+            [`errors.SessionUnavailableError`]: If the transport cannot read now.
+            [`errors.InfrastructureError`]: If the remote read fails or answers
+                something other than a log window.
+        """
+        if rank is not None and (type(rank) is not int or not 0 <= rank < 10**6):
+            raise ValueError("rank must be a non-negative integer")
+        if offset is not None and (type(offset) is not int or offset < 0):
+            raise ValueError("offset must be a non-negative integer")
+        if type(limit) is not int or not 1 <= limit <= self.MAX_LOG_BYTES:
+            raise ValueError(f"limit must be between 1 and {self.MAX_LOG_BYTES}")
+        if type(attempt) is not int:
+            raise ValueError("Invalid attempt number")
+        directory = self.attempt_dir(execution_id, attempt)
+        if rank is not None:
+            directory = f"{directory}/ranks/{rank}"
+        self._require_session(Operation.LOGS, job_id)
+        path = f"{directory}/{user_output.USER_OUTPUT_FILE}"
+        return self._read_window(path, offset=offset, limit=limit, job_id=job_id)
+
+    def _read_window(
+        self, remote_path: str, *, offset: int | None, limit: int, job_id: int | None
+    ) -> LogWindow | None:
+        """Reads `limit` bytes of `remote_path` from `offset` (or its end); see the callers."""
+        path = shlex.quote(remote_path)
         start = str(offset) if offset is not None else f"$(( s > {limit} ? s - {limit} : 0 ))"
         command = (
             f"test -f {path} && test ! -h {path} || exit 0; "

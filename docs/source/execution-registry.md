@@ -157,6 +157,15 @@ attempt in a new directory, so it can never change, clear or truncate an earlier
 attempt's result or outcome record, even while that attempt's `Execute` is still
 downloading it. Each attempt's `output_ref` points at its own `output.pkl`.
 
+From protocol 5 the worker also writes what the function prints to stdout and
+stderr to `user.out` in the attempt's directory (each rank of a distributed call
+to `ranks/<rank>/user.out`), and only Nest's own lines to the job's Slurm output
+file (#287). `GetExecutionLog` and the Console read that file as the run's
+**Output**; the job's log is for Platform administrators. An attempt pinned to an
+earlier protocol has no `user.out`: its output is only in the job's log. A
+Controller with a worker bundle runs protocol 5 itself; a legacy `project/`
+checkout needs its `scripts/worker.sbatch` and Nest code updated together.
+
 A worker script that declares no protocol predates the outcome record. By
 default the Controller refuses it (`NEST_LEGACY_WORKERS=refuse`): the `Execute`
 fails with `FAILED_PRECONDITION` (`worker_protocol_unsupported`) before anything

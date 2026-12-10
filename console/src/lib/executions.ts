@@ -104,12 +104,23 @@ export interface ExecutionDetail {
 		updated_at: string | null;
 	};
 	attempts: Attempt[];
-	permissions: { read_output: boolean; cancel: boolean };
-	output: { log: 'available' | 'batch'; result: 'available' | 'pending' | 'none' };
+	permissions: { read_output: boolean; read_worker_log: boolean; cancel: boolean };
+	output: {
+		log: 'available' | 'batch';
+		/** Whether the latest attempt keeps the function's output apart from the worker log. */
+		separated: boolean;
+		distributed: boolean;
+		result: 'available' | 'pending' | 'none';
+	};
 }
 
+/** `output`: what the function wrote to stdout and stderr. `worker`: the whole worker job log. */
+export type LogStream = 'output' | 'worker';
+
 export interface ExecutionLog {
-	status: 'available' | 'not_started' | 'not_yet_written' | 'missing';
+	status: 'available' | 'not_started' | 'not_yet_written' | 'missing' | 'not_separated';
+	stream: LogStream;
+	rank: number | null;
 	text: string;
 	offset: number;
 	size: number;
@@ -217,7 +228,12 @@ export function bytes(n: number): string {
  * coming: one that ended before Slurm had a job never gets a log, and one whose job
  * ended leaves no file when the job never wrote one or the file was removed since.
  */
-export function noLog(log: Pick<ExecutionLog, 'status' | 'terminal'>): string {
+export function noLog(log: Pick<ExecutionLog, 'status' | 'terminal'>, workerLog = false): string {
+	if (log.status === 'not_separated') {
+		return workerLog
+			? 'This run started before Nest kept a function’s output apart from the worker’s own lines. Its output is only in the Worker log.'
+			: 'This run started before Nest kept a function’s output apart from the worker’s own lines, so its output isn’t available here.';
+	}
 	if (log.status === 'not_started') {
 		return log.terminal
 			? 'This run ended before a Slurm job started, so there is no log.'

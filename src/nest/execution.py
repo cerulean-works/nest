@@ -184,10 +184,12 @@ class ExecutionStatus:
 @dataclass(frozen=True)
 class ExecutionLog:
     """
-    A part of an execution's worker job log, from [`execution.Execution.logs`].
+    A part of one of an execution's logs, from [`execution.Execution.logs`].
 
-    The bytes are the job's output (stdout and stderr, all ranks of a distributed
-    call together) as it wrote them; Nest neither redacts nor adds anything.
+    The `output` stream is what the function wrote to stdout and stderr (one rank
+    of a distributed call); the `worker` stream is the whole worker job log, with
+    the platform's own lines and all ranks together. The bytes are as written;
+    Nest neither redacts nor adds anything.
 
     Attributes:
         execution_id (`str`): The execution.
@@ -202,6 +204,7 @@ class ExecutionLog:
         state (`str`): The execution's state, refreshed before the log was read.
         terminal (`bool`): Whether the execution is final: once `next_offset`
             reaches `size`, no more output follows.
+        stream (`str`): `output` or `worker`.
     """
 
     execution_id: str
@@ -213,6 +216,7 @@ class ExecutionLog:
     slurm_job_id: int | None = None
     state: str = ""
     terminal: bool = False
+    stream: str = "output"
 
     @property
     def text(self) -> str:
@@ -244,6 +248,7 @@ class ExecutionLog:
             slurm_job_id=log.slurm_job_id or None,
             state=log.state,
             terminal=log.terminal,
+            stream=log.stream or "output",
         )
 
 
@@ -649,42 +654,65 @@ class Execution:
             self._last = ExecutionStatus.from_proto(_connected(config, get))
         return self._last
 
-    def logs(self, tail: int = DEFAULT_LOG_BYTES, *, offset: int | None = None) -> ExecutionLog:
+    def logs(
+        self,
+        tail: int = DEFAULT_LOG_BYTES,
+        *,
+        offset: int | None = None,
+        stream: str = "output",
+        rank: int | None = None,
+    ) -> ExecutionLog:
         """
-        Reads the execution's worker job log through the Controller: its last
-        `tail` bytes, or, with `offset`, at most `tail` bytes from there. To follow
-        a running execution, pass each answer's `next_offset` back as `offset`
-        until [`execution.ExecutionLog.complete`].
+        Reads one of the execution's logs through the Controller: its last `tail`
+        bytes, or, with `offset`, at most `tail` bytes from there. To follow a
+        running execution, pass each answer's `next_offset` back as `offset` until
+        [`execution.ExecutionLog.complete`].
 
         ```python
-        print(job.logs().text)                        # the last 64 KiB
+        print(job.logs().text)                        # the last 64 KiB of its output
         part = job.logs(offset=0)                     # from the start
         part = job.logs(offset=part.next_offset)      # what was written since
         ```
 
-        Needs `run.read` in the execution's Project, like `status()`; every read is
-        recorded in the Controller's audit log.
+        `stream="output"` (the default) reads what the function wrote to stdout and
+        stderr: rank 0's for a distributed call, or `rank`'s. A run whose worker
+        predates separate output has none; the Controller refuses it
+        (`FAILED_PRECONDITION`, `output_not_separated`). `stream="worker"` reads
+        the whole worker job log, with the platform's own lines; only a Platform
+        administrator may (`PERMISSION_DENIED`, `platform_admin_required`).
+
+        Needs `run.read` in the execution's Project and access to its output, like
+        `result()`; every read is recorded in the Controller's audit log.
 
         Args:
             tail (`int`, *optional*, defaults to 64 KiB): Most bytes returned, 1 to
                 1 MiB.
             offset (`int`, *optional*): Where to start reading; `None` reads the end.
+            stream (`str`, *optional*, defaults to `"output"`): `output` or `worker`.
+            rank (`int`, *optional*): The rank of a distributed call whose output to
+                read; `None` reads rank 0's.
 
         Returns:
             [`execution.ExecutionLog`]: The bytes and where they lie in the log;
                 `exists` is `False` when there is no log (yet).
 
         Raises:
-            `ValueError`: If `tail` or `offset` is out of range.
+            `ValueError`: If an argument is out of range.
         """
         if type(tail) is not int or not 1 <= tail <= MAX_LOG_BYTES:
             raise ValueError(f"tail must be between 1 and {MAX_LOG_BYTES} bytes")
         if offset is not None and (type(offset) is not int or offset < 0):
             raise ValueError("offset must be a non-negative integer")
+        if stream not in ("output", "worker"):
+            raise ValueError("stream must be 'output' or 'worker'")
+        if rank is not None and (type(rank) is not int or rank < 0 or stream != "output"):
+            raise ValueError("rank must be a non-negative integer, for the output stream")
         config = load_client_config()
-        request = execution_pb2.ExecutionLogRequest(execution_id=self.id, limit=tail)
+        request = execution_pb2.ExecutionLogRequest(execution_id=self.id, limit=tail, stream=stream)
         if offset is not None:
             request.offset = offset
+        if rank is not None:
+            request.rank = rank
 
         def read(stub, session):
             token = session.access_token if session is not None else None

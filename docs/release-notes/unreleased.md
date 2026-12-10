@@ -22,9 +22,26 @@
   the package's dependencies to the `test` dependency group (included in `dev`).
   An application that used pytest only because Nest pulled it in must now depend
   on it itself (#262, #264).
+- **`job.logs()`, `nest execution logs` and `GetExecutionLog` now return the
+  function's own output by default**, not the worker job log. `logs(rank=N)` /
+  `--rank N` reads another rank of a distributed call. `logs(stream="worker")` /
+  `--worker` (`ExecutionLogRequest.stream = "worker"`) reads the whole worker job
+  log and needs an active `platform_admin`. For a run whose worker predates
+  protocol 5, the default read fails with `FAILED_PRECONDITION`
+  (`output_not_separated`). Older SDKs, which send no `stream`, get the output
+  too (#287).
 
 ## Console
 
+- **A run's Output shows only what the function printed.** The worker writes the
+  function's stdout and stderr, with an uncaught exception's traceback, to its
+  own file per attempt (per rank for a distributed call), and Nest's own lines
+  stay in the worker job log. The run page's **Output** shows the former. A new
+  **Worker log** tab shows the whole worker job log to Platform administrators
+  only; everyone else gets `403 platform_admin_required` from
+  `GET …/logs?stream=worker`. Runs from before this change say their output
+  isn't available separately. Reads are audited as `read: output` or
+  `read: worker_log` instead of `read: logs` (#287).
 - **The run page no longer says a log is still coming for a run that ended.** A run
   that ended before Slurm had a job says it never had a log; an ended job with no
   log file says the job wrote none or the file was removed since (#278, #281).
@@ -36,6 +53,11 @@
 
 ## Operators
 
+- **Worker protocol 5** (`scripts/worker.sbatch`). Controllers with a worker
+  bundle deliver it themselves. A Platform on the legacy `project/` checkout
+  must update the script and the Nest code together; until then its runs keep
+  their output only in the worker job log, which Project members can no longer
+  read (#287).
 - The Controller image is unchanged in behavior and no longer contains pytest.
   The `smoke (controller)` CI job installs the locked `test` group, hash-checked,
   outside the image's environment to run the test suite (#264).
