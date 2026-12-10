@@ -35,6 +35,12 @@ role the Project's runs (see the permission matrix in [`authz.decide`]).
   newline is held back until it is complete. At most [`auth.executions_api.LOG_VIEW_BYTES`] are
   answered from the log's end (`truncated` says when more came before), and a
   download at most [`backends.slurm.SlurmBackend.MAX_LOG_BYTES`].
+- A run a service principal submitted names its submitter by the approved CI
+  access request that created the principal: its repository, workflow file and
+  ref; one an operator created (`nest-db service-principal`), by its name. The
+  request's ID (for the Console's link) and the GitHub run and commit the run
+  came from go only to a caller who may see the Project's CI access; no
+  principal, trust policy or grant ID is returned.
 - A result is never read, downloaded or unpickled here: the page says whether
   one exists, and the SDK fetches it.
 - Cancellation is `run.cancel` on the caller's own execution, recorded in the
@@ -54,8 +60,9 @@ asked now; nothing is guessed) and `503 unavailable` (the database).
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -276,11 +283,23 @@ class ExecutionConsole:
         )
         truncated = len(listed) > limit
         owners = bool(session_allows(who, Action.MEMBER_LIST))
+        ci_access = bool(decide(who, role, Action.CI_ACCESS_MANAGE))
+        services = (
+            self._services([row.execution for row in listed[:limit]], ci_access=ci_access)
+            if owners
+            else {}
+        )
         rows = [
             _row(
                 row.execution,
                 row.attempt,
-                owner=_owner(row.execution, row.owner_member, row.owner_name, owners),
+                owner=_owner(
+                    row.execution,
+                    row.owner_member,
+                    row.owner_name,
+                    owners,
+                    services.get(row.execution.owner_service_principal_id),
+                ),
                 mine=row.execution.owner_user_id == who.user_id,
             )
             for row in listed[:limit]
@@ -333,10 +352,23 @@ class ExecutionConsole:
         cancel = bool(decide(who, role, Action.RUN_CANCEL, target)) and not status.terminal
         owners = bool(session_allows(who, Action.MEMBER_LIST))
         name = self._owner_name(execution) if owners else None
+        services = (
+            self._services(
+                [execution], ci_access=bool(decide(who, role, Action.CI_ACCESS_MANAGE)), detail=True
+            )
+            if owners
+            else {}
+        )
         row = _row(
             execution,
             latest,
-            owner=_owner(execution, name is not None, name, owners),
+            owner=_owner(
+                execution,
+                name is not None,
+                name,
+                owners,
+                services.get(execution.owner_service_principal_id),
+            ),
             mine=execution.owner_user_id == who.user_id,
         )
         # As GetExecutionResult decides it; the result itself is never read here.
@@ -500,19 +532,127 @@ class ExecutionConsole:
             ).fetchone()
         return row["name"] if row else None
 
+    def _services(
+        self, executions: Sequence[Execution], *, ci_access: bool, detail: bool = False
+    ) -> dict[UUID, dict[str, object]]:
+        """
+        How each service-principal owner among `executions` is shown, by principal ID.
+
+        A principal an approved CI access request created (in the execution's
+        Project) is shown as that request's repository, workflow and ref. Anyone
+        else is shown by the name an operator gave it. The request's ID, and on
+        `detail` the GitHub run and commit the run was submitted from, are only
+        for a caller who may see the Project's CI access (`ci_access`). On
+        `detail`, who requested and approved the access are named while they are
+        members of the Project, as any member's name is shown. No principal,
+        trust policy or grant ID is ever returned.
+        """
+        owned = [e for e in executions if e.owner_service_principal_id is not None]
+        if not owned:
+            return {}
+        ids = list({e.owner_service_principal_id for e in owned})
+        project_id = owned[0].project_id
+        with transaction(self.access.authorizer.database, None, "read CI submitters") as cursor:
+            rows = cursor.execute(
+                "SELECT p.id, p.name, r.id AS request_id, r.repository, r.workflow, r.ref, "
+                "r.requested_by_user_id, r.decided_by_user_id "
+                "FROM service_principals p "
+                "LEFT JOIN ci_access_requests r "
+                "ON r.service_principal_id = p.id AND r.project_id = %s "
+                "WHERE p.id = ANY(%s)",
+                (project_id, ids),
+            ).fetchall()
+            names: dict[UUID, str] = {}
+            run: dict[str, Any] | None = None
+            if detail:
+                people = {
+                    u
+                    for r in rows
+                    for u in (r["requested_by_user_id"], r["decided_by_user_id"])
+                    if u is not None
+                }
+                if people:
+                    names = {
+                        n["id"]: n["name"]
+                        for n in cursor.execute(
+                            "SELECT u.id, u.display_name AS name FROM users u "
+                            "JOIN project_memberships m ON m.user_id = u.id "
+                            "WHERE u.id = ANY(%s) AND m.project_id = %s "
+                            "AND u.status <> 'deleted' AND u.display_name IS NOT NULL",
+                            (list(people), project_id),
+                        ).fetchall()
+                    }
+                if ci_access and any(r["request_id"] for r in rows):
+                    run = _ci_run(cursor, owned[0])
+        shown: dict[UUID, dict[str, object]] = {}
+        for row in rows:
+            if row["request_id"] is None:
+                shown[row["id"]] = {"name": row["name"], "ci": None}
+                continue
+            ci: dict[str, object] = {
+                "repository": row["repository"],
+                "workflow": row["workflow"].removeprefix(".github/workflows/"),
+                "ref": row["ref"],
+                "request_id": str(row["request_id"]) if ci_access else None,
+            }
+            if detail:
+                ci["requested_by"] = names.get(row["requested_by_user_id"])
+                ci["approved_by"] = names.get(row["decided_by_user_id"])
+                ci["run_id"] = run["run_id"] if run else None
+                ci["sha"] = run["sha"] if run else None
+            shown[row["id"]] = {"name": None, "ci": ci}
+        return shown
+
+
+def _ci_run(cursor: Any, execution: Execution) -> dict[str, Any] | None:
+    """
+    The GitHub run and commit a service-owned execution was submitted from: the
+    provenance of the service session its admission was recorded through.
+    Bounded by time, so only a few audit events are read.
+    """
+    return cursor.execute(
+        "SELECT s.provenance ->> 'run_id' AS run_id, s.provenance ->> 'sha' AS sha "
+        "FROM security_audit_events e "
+        "JOIN service_sessions s ON s.id = e.session_id AND s.service_principal_id = %s "
+        "WHERE e.event = 'execution.admit' AND e.outcome = 'succeeded' "
+        "AND e.resource_type = 'execution' AND e.resource_id = %s AND e.project_id = %s "
+        "AND e.occurred_at >= %s AND e.occurred_at < %s + interval '1 hour' "
+        "ORDER BY e.occurred_at, e.id LIMIT 1",
+        (
+            execution.owner_service_principal_id,
+            execution.execution_id,
+            execution.project_id,
+            execution.created_at - timedelta(minutes=1),
+            execution.created_at,
+        ),
+    ).fetchone()
+
 
 def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
 
 
 def _owner(
-    execution: Execution, member: bool, name: str | None, visible: bool
+    execution: Execution,
+    member: bool,
+    name: str | None,
+    visible: bool,
+    service: dict[str, object] | None = None,
 ) -> dict[str, object] | None:
-    """Who owns it, as `ListExecutions` shows it: a User only while still a member."""
+    """
+    Who owns it, as `ListExecutions` shows it: a User only while still a member;
+    a service principal as its CI access (`ci`) or its operator-given name.
+    """
     if not visible:
         return None
     if execution.owner_user_id is None:
-        return {"kind": "service", "user_id": None, "name": None}
+        service = service or {}
+        return {
+            "kind": "service",
+            "user_id": None,
+            "name": service.get("name"),
+            "ci": service.get("ci"),
+        }
     if not member:
         return {"kind": "user", "user_id": None, "name": None}
     return {"kind": "user", "user_id": str(execution.owner_user_id), "name": name or None}

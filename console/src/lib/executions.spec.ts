@@ -4,14 +4,43 @@ import {
 	elapsed,
 	listQuery,
 	noLog,
+	refLabel,
 	shape,
 	since,
 	span,
 	stateLabel,
+	submitter,
 	toneOf
 } from './executions.ts';
 
 describe('executions', () => {
+	it('names a CI run by its repository and workflow, and an operator principal by its name', () => {
+		const ci = {
+			repository: 'example-org/pipeline',
+			workflow: 'nest.yml',
+			ref: 'refs/heads/main',
+			request_id: null
+		};
+		const service = { kind: 'service' as const, user_id: null };
+		expect(submitter({ mine: false, owner: { ...service, name: null, ci } })).toBe(
+			'CI · example-org/pipeline (nest.yml)'
+		);
+		expect(submitter({ mine: false, owner: { ...service, name: 'nightly', ci: null } })).toBe(
+			'nightly'
+		);
+		expect(submitter({ mine: false, owner: { ...service, name: null } })).toBe('Service');
+		expect(submitter({ mine: false, owner: { kind: 'user', user_id: 'u', name: 'Ada' } })).toBe(
+			'Ada'
+		);
+		expect(submitter({ mine: false, owner: { kind: 'user', user_id: null, name: null } })).toBe(
+			'Former member'
+		);
+		expect(submitter({ mine: true, owner: null })).toBe('You');
+		expect(submitter({ mine: false, owner: null })).toBe('—');
+		expect(refLabel('refs/heads/main')).toBe('main');
+		expect(refLabel('refs/tags/v1.2')).toBe('tag v1.2');
+	});
+
 	it('never tells a run that ended its log is still coming', () => {
 		expect(noLog({ status: 'not_started', terminal: false })).toBe(
 			'No Slurm job yet, so there is no log. It appears once the job starts writing.'

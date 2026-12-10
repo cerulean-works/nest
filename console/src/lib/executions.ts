@@ -17,10 +17,26 @@ export type State = (typeof STATES)[number];
 /** Rows a listing page asks for. */
 export const PAGE_SIZE = 50;
 
+/**
+ * The CI access a service principal's run came from. `request_id` (for the link) and, on one
+ * run, `run_id` and `sha` are given only to those who may see the Project's CI access.
+ */
+export interface CISubmitter {
+	repository: string;
+	workflow: string;
+	ref: string;
+	request_id: string | null;
+	requested_by?: string | null;
+	approved_by?: string | null;
+	run_id?: string | null;
+	sha?: string | null;
+}
+
 export interface Owner {
 	kind: 'user' | 'service';
 	user_id: string | null;
 	name: string | null;
+	ci?: CISubmitter | null;
 }
 
 /** The job's shape as resolved (or requested): only what the server shows. */
@@ -125,6 +141,28 @@ export interface CancelOutcome {
 	signalled: boolean;
 	state: State;
 	terminal: boolean;
+}
+
+/**
+ * Who submitted a run, in words: "You", a member's name, "CI · owner/name (workflow.yml)" for
+ * approved CI access, or a service principal's operator-given name ("Service" without one).
+ */
+export function submitter(row: Pick<ExecutionRow, 'mine' | 'owner'>): string {
+	if (row.mine) return 'You';
+	const owner = row.owner;
+	if (!owner) return '—';
+	if (owner.kind === 'service') {
+		if (owner.ci) return `CI · ${owner.ci.repository} (${owner.ci.workflow})`;
+		return owner.name || 'Service';
+	}
+	return owner.name || 'Former member';
+}
+
+/** The pinned branch or tag of CI access, as "main" or "tag v1.2". */
+export function refLabel(ref: string): string {
+	if (ref.startsWith('refs/heads/')) return ref.slice('refs/heads/'.length);
+	if (ref.startsWith('refs/tags/')) return `tag ${ref.slice('refs/tags/'.length)}`;
+	return ref;
 }
 
 /** A state's dot (see `Status`): finished, failed, in progress, or not known. */

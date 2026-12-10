@@ -20,16 +20,19 @@ from typing import NoReturn
 from unittest import mock
 
 import cloudpickle
+from fake_github_oidc import OWNER_ID, REF, REPOSITORY, REPOSITORY_ID, WORKFLOW
 from fake_oidc import CLIENT_ID, CLIENT_SECRET, FakeGoogle
 from test_call_identity import FAKE_IMAGE_DIGEST
 from test_console import BROWSER_REQUIRED, _evidence
 from test_execution_logs import _LogBase, say
 from test_google_auth import free_port
 from test_registry_admission import browser
+from test_service_execution import _ServiceBase
 
 from nest import _logging
-from nest.auth import INSECURE_SESSION_COOKIE, GoogleSignIn, start_auth_service
+from nest.auth import INSECURE_SESSION_COOKIE, GoogleSignIn, executions_api, start_auth_service
 from nest.auth.executions_api import LOG_VIEW_BYTES
+from nest.authz import Action, Decision
 from nest.backends.slurm import SlurmBackend
 from nest.config import load_controller_config
 from nest.db.identity import hash_token
@@ -562,7 +565,7 @@ class CancelTests(_ConsoleExecutionsBase):
         )
 
 
-class ExecutionsBrowserTests(_ConsoleExecutionsBase):
+class _ExecutionsBrowserBase(_ConsoleExecutionsBase):
     """The Executions pages in Chromium, signed in by session cookie. Skipped without
     Playwright unless `NEST_TEST_BROWSER_REQUIRED=1`, like `test_console`."""
 
@@ -643,6 +646,8 @@ class ExecutionsBrowserTests(_ConsoleExecutionsBase):
             page.screenshot(path=os.path.join(_evidence(), f"{name}-{label}.png"), full_page=True)
         page.set_viewport_size({"width": 1280, "height": 900})
 
+
+class ExecutionsBrowserTests(_ExecutionsBrowserBase):
     def test_the_submitter_lists_filters_and_reads_their_run(self):
         xss = "<img src=x onerror=alert(1)><script>alert(2)</script>"
         mine = self.submit_as(self.member, say(f"hello {xss}"))
@@ -882,4 +887,148 @@ class ExecutionsBrowserTests(_ConsoleExecutionsBase):
         self.assertEqual(len(self.hpc.calls("scancel")), 1)
         # FakeHpc's scancel ends the job at once: the page shows the state Slurm reports.
         self.page.get_by_label("Execution summary").get_by_text("Cancelled", exact=True).wait_for()
+        self.assertEqual(self.problems, [])
+
+
+class CISubmitterTests(_ServiceBase, _ConsoleExecutionsBase):
+    """A run a service principal submitted names its CI access, never the principal (#286)."""
+
+    def setUp(self):
+        super().setUp()
+        self.approver = self.identities.create_user(display_name="root").id
+
+    def approve(self, principal_id, policy_id, grant_id):
+        """Records an approved CI access request for `principal_id`, as an approval does."""
+        [row] = self.sql(
+            "INSERT INTO ci_access_requests (project_id, requested_by_user_id, repository, "
+            "repository_id, repository_owner_id, ref, workflow, event_names, capabilities, "
+            "platform_id, status, expires_at, decided_at, decided_by_user_id, decision_reason, "
+            "service_principal_id, trust_policy_id, grant_id) VALUES (%s, %s, %s, %s, %s, %s, "
+            "%s, ARRAY['push'], ARRAY['run.submit'], %s, 'approved', now() + interval '1 day', "
+            "now(), %s, 'ok', %s, %s, %s) RETURNING id",
+            self.project,
+            self.admin,
+            REPOSITORY,
+            REPOSITORY_ID,
+            OWNER_ID,
+            REF,
+            WORKFLOW,
+            self.platform_id,
+            self.approver,
+            principal_id,
+            policy_id,
+            grant_id,
+        )
+        return str(row["id"])
+
+    def submit_ci_run(self) -> str:
+        status = self.submit_ci()
+        self.idle()
+        self.get(status.execution_id, token=self.svc)
+        return status.execution_id
+
+    def owner_of(self, execution_id, user_id, *, detail=False) -> dict:
+        if detail:
+            return self.ok("GET", self.path(execution_id), user_id)["execution"]["owner"]
+        rows = self.ok("GET", self.path(), user_id)["executions"]
+        return next(r["owner"] for r in rows if r["execution_id"] == execution_id)
+
+    def test_a_ci_access_principal_is_named_by_its_repository_and_workflow(self):
+        request_id = self.approve(self.principal.id, self.policy.id, self.grant.id)
+        execution_id = self.submit_ci_run()
+        label = {"repository": REPOSITORY, "workflow": "nest.yml", "ref": REF}
+        for user in (self.owner, self.admin):
+            with self.subTest(user=user):
+                self.assertEqual(
+                    self.owner_of(execution_id, user),
+                    {
+                        "kind": "service",
+                        "user_id": None,
+                        "name": None,
+                        "ci": {**label, "request_id": request_id},
+                    },
+                )
+                self.assertEqual(
+                    self.owner_of(execution_id, user, detail=True)["ci"],
+                    {
+                        **label,
+                        "request_id": request_id,
+                        # The requester is a member; the approver is not, so is not named.
+                        "requested_by": "admin",
+                        "approved_by": None,
+                        "run_id": "3000001",
+                        "sha": "0" * 40,
+                    },
+                )
+        # An approver who is a member is named.
+        self.projects.add_member(browser(self.owner), self.project, self.approver, "viewer")
+        self.assertEqual(
+            self.owner_of(execution_id, self.owner, detail=True)["ci"]["approved_by"], "root"
+        )
+        # Never the principal's, trust policy's or grant's ID.
+        text = json.dumps(self.ok("GET", self.path(execution_id), self.owner))
+        text += json.dumps(self.ok("GET", self.path(), self.owner))
+        for hidden in (self.principal.id, self.policy.id, self.svc_session):
+            self.assertNotIn(str(hidden), text)
+        # A member sees no CI run at all, so nothing of its CI access.
+        self.assertEqual(self.ok("GET", self.path(), self.member)["executions"], [])
+        code, _ = self.api("GET", self.path(execution_id), self.member)
+        self.assertEqual(code, 403)
+
+    def test_a_viewer_without_ci_access_permission_gets_the_label_without_the_link(self):
+        self.approve(self.principal.id, self.policy.id, self.grant.id)
+        execution_id = self.submit_ci_run()
+        real = executions_api.decide
+
+        def no_ci_access(who, role, action, *args):
+            if action == Action.CI_ACCESS_MANAGE:
+                return Decision(False, "role")
+            return real(who, role, action, *args)
+
+        with mock.patch.object(executions_api, "decide", no_ci_access):
+            listed = self.owner_of(execution_id, self.owner)
+            detail = self.owner_of(execution_id, self.owner, detail=True)
+        label = {"repository": REPOSITORY, "workflow": "nest.yml", "ref": REF, "request_id": None}
+        self.assertEqual(listed["ci"], label)
+        self.assertEqual(
+            detail["ci"],
+            {**label, "requested_by": "admin", "approved_by": None, "run_id": None, "sha": None},
+        )
+
+    def test_an_operator_created_principal_is_named_by_its_name(self):
+        execution_id = self.submit_ci_run()
+        expected = {"kind": "service", "user_id": None, "name": "nest-ci", "ci": None}
+        self.assertEqual(self.owner_of(execution_id, self.owner), expected)
+        self.assertEqual(self.owner_of(execution_id, self.owner, detail=True), expected)
+
+
+class CISubmitterBrowserTests(_ServiceBase, _ExecutionsBrowserBase):
+    approve = CISubmitterTests.approve
+    submit_ci_run = CISubmitterTests.submit_ci_run
+
+    def setUp(self):
+        super().setUp()
+        self.approver = self.identities.create_user(display_name="root").id
+
+    def test_a_ci_run_names_its_repository_and_links_its_ci_access(self):
+        request_id = self.approve(self.principal.id, self.policy.id, self.grant.id)
+        execution_id = self.submit_ci_run()
+        label = f"CI · {REPOSITORY} (nest.yml)"
+        page = self.open_as(self.owner)
+        self.listing(page)
+        table = page.get_by_role("table", name="Executions")
+        link = table.get_by_role("link", name=label)
+        link.wait_for()
+        self.assertTrue(
+            link.get_attribute("href").endswith(f"/projects/{self.project}/ci-access/{request_id}")
+        )
+        self.assertEqual(page.get_by_text("CI workflow").count(), 0)
+        self.shoot("executions-ci-submitter", page)
+        self.detail(execution_id, page)
+        page.get_by_role("link", name=label).wait_for()
+        page.get_by_text("main · GitHub run 3000001 · commit 000000000000").wait_for()
+        page.get_by_text(
+            "Access requested by admin, approved by a platform administrator"
+        ).wait_for()
+        self.shoot("execution-ci-submitter", page)
         self.assertEqual(self.problems, [])

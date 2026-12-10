@@ -21,9 +21,11 @@
 		elapsed,
 		EVIDENCE,
 		noLog,
+		refLabel,
 		shape,
 		STAGES,
 		stateLabel,
+		submitter,
 		toneOf,
 		type Attempt,
 		type CancelOutcome,
@@ -282,9 +284,34 @@
 				</dd>
 			{/if}
 			<dt class="text-muted-foreground">Submitter</dt>
-			<dd>
-				{#if run.mine}You{:else if run.owner?.kind === 'service'}CI workflow{:else if run.owner}{run
-						.owner.name || 'Former member'}{:else}—{/if}
+			<dd class="min-w-0">
+				{#if !run.mine && run.owner?.ci}
+					{@const ci = run.owner.ci}
+					{#if ci.request_id}
+						<a
+							class="underline-offset-4 hover:underline"
+							href={resolve('/projects/[id]/ci-access/[rid]', { id: data.id, rid: ci.request_id })}
+							>{submitter(run)}</a
+						>
+					{:else}
+						{submitter(run)}
+					{/if}
+					<span class="block text-xs break-words text-muted-foreground"
+						>{[
+							refLabel(ci.ref),
+							ci.run_id ? `GitHub run ${ci.run_id}` : '',
+							ci.sha ? `commit ${ci.sha.slice(0, 12)}` : ''
+						]
+							.filter(Boolean)
+							.join(' · ')}</span
+					>
+					<span class="block text-xs text-muted-foreground"
+						>Access requested by {ci.requested_by || 'a former member'}, approved by {ci.approved_by ||
+							'a platform administrator'}</span
+					>
+				{:else}
+					{submitter(run)}
+				{/if}
 			</dd>
 			<dt class="text-muted-foreground">Kind</dt>
 			<dd>{kindOf()}</dd>
