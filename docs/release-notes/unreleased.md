@@ -94,6 +94,15 @@
 
 ## Operators
 
+- **Public gateway address clash (#111).** The Controller's dynamic `grpc-origin`
+  address could be the gateway's fixed one (default `.2`), and the gateway then
+  failed to start. New optional `NEST_GRPC_ORIGIN_IP_RANGE` keeps dynamic
+  addresses inside a range you choose; `preflight` warns when the gateway's
+  address is unreserved and fails when another container holds it, and
+  `gateway-runtime` names the holder. Upgrading changes nothing: the default is
+  empty and no address changes. Setting it on an existing deployment recreates
+  `grpc-origin`
+  ([Keep the gateway's address free](https://docs.cerulean.works/nest/main/guide/deployment-recovery#keep-the-gateways-address-free)).
 - **Migration `0037_invitation_budget`** adds the `project_invitation_resends`
   table and an index on `project_email_invitations` (additive; no existing row
   changes; invitation writes wait while the index builds). Run `nest-db upgrade`
