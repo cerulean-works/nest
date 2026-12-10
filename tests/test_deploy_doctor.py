@@ -620,6 +620,80 @@ class PreflightTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertTrue(checks[check].startswith("FAIL"), checks[check])
 
+    def origin(self, *, ip_range="", containers=()):
+        found = network("nest_grpc-origin", "10.253.250.0/28", bridge="br-own")
+        if ip_range:
+            found["IPAM"]["Config"][0]["IPRange"] = ip_range
+        found["Containers"] = {
+            container_id: {"Name": name, "IPv4Address": f"{address}/28"}
+            for container_id, name, address in containers
+        }
+        return found
+
+    def check_with_origin(self, origin, **changes):
+        return self.preflight(
+            self.gateway_env(**changes),
+            networks=[origin, *self.gateway_networks()],
+            traefik=self.traefik(),
+        )
+
+    def test_gateway_address_docker_can_hand_out_is_a_warning(self):
+        # #111: no range, or a range that includes the gateway, reserves nothing.
+        for ip_range in ("", "10.253.250.0/28"):
+            with self.subTest(ip_range):
+                code, checks = self.check_with_origin(
+                    self.origin(ip_range=ip_range), NEST_GRPC_ORIGIN_IP_RANGE=ip_range
+                )
+                self.assertEqual(code, 0, checks)
+                self.assertTrue(checks["gateway_reserved"].startswith("WARN"), checks)
+                self.assertTrue(checks["origin_network"].startswith("PASS"), checks)
+
+    def test_range_without_the_gateway_reserves_its_address(self):
+        code, checks = self.check_with_origin(
+            self.origin(ip_range="10.253.250.8/29"),
+            NEST_GRPC_ORIGIN_IP_RANGE="10.253.250.8/29",
+        )
+        self.assertEqual(code, 0, checks)
+        for name in ("origin_ip_range", "gateway_reserved", "origin_network"):
+            self.assertTrue(checks[name].startswith("PASS"), checks[name])
+
+    def test_invalid_allocation_range_fails(self):
+        for ip_range in ("10.253.251.0/29", "10.253.250.9/29", "10.253.250.8/31", "nonsense"):
+            with self.subTest(ip_range):
+                code, checks = self.check_with_origin(
+                    self.origin(), NEST_GRPC_ORIGIN_IP_RANGE=ip_range
+                )
+                self.assertEqual(code, 1)
+                self.assertTrue(checks["origin_ip_range"].startswith("FAIL"), checks)
+
+    def test_changed_allocation_range_recreates_the_network(self):
+        controller = ("c" * 64, "nest-controller-1", "10.253.250.2")
+        code, checks = self.check_with_origin(
+            self.origin(containers=[controller]),
+            NEST_GRPC_ORIGIN_IP_RANGE="10.253.250.8/29",
+        )
+        # The recreated network moves the Controller, so the held address is no failure.
+        self.assertEqual(code, 0, checks)
+        self.assertIn("recreate", checks["origin_network"])
+        self.assertNotIn("origin_gateway_free", checks)
+
+    def test_gateway_address_held_by_another_container_fails(self):
+        controller = ("c" * 64, "nest-controller-1", "10.253.250.2")
+        code, checks = self.check_with_origin(self.origin(containers=[controller]))
+        self.assertEqual(code, 1)
+        self.assertIn("held by nest-controller-1", checks["origin_gateway_free"])
+
+    def test_the_running_gateway_holding_its_own_address_is_not_a_clash(self):
+        gateway = container("nest-grpc-gateway-1", "running", service="grpc-gateway")
+        origin = self.origin(containers=[(gateway["Id"], "nest-grpc-gateway-1", "10.253.250.2")])
+        fake = FakeDocker(
+            containers=[gateway],
+            networks=[origin, *self.gateway_networks()],
+            traefik=self.traefik(),
+        )
+        _, out = run(["preflight", "--project", "nest"], fake, self.gateway_env())
+        self.assertNotIn("origin_gateway_free", out)
+
     def test_unset_edge_proxy_follows_the_traefik_name(self):
         code, checks = self.preflight(
             self.gateway_env(NEST_GRPC_EDGE_PROXY=""),
@@ -1886,6 +1960,23 @@ class GatewayRuntimeTests(unittest.TestCase):
         self.assertIn("FAIL grpc-gateway_container: no running grpc-gateway container", out)
         self.assertIn("found: restarting", out)
 
+    def test_gateway_that_lost_its_address_names_the_holder(self):
+        controller, gateway = self.deployment()
+        gateway["State"]["Status"] = "created"
+        gateway["NetworkSettings"]["Networks"][ORIGIN] = {
+            "IPAddress": "",
+            "IPAMConfig": {"IPv4Address": "10.253.250.2"},
+        }
+        origin = network(ORIGIN, "10.253.250.0/28")
+        origin["Containers"] = {
+            controller["Id"]: {"Name": "nest-controller-1", "IPv4Address": "10.253.250.2/28"}
+        }
+        code, out = self.run_runtime(self.healthy(controller, gateway, networks=[origin]))
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL grpc-gateway_container", out)
+        self.assertIn("FAIL origin_gateway_free: 10.253.250.2", out)
+        self.assertIn("held by nest-controller-1", out)
+
     def test_controller_restarted_after_the_gateway_is_reported(self):
         controller, gateway = self.deployment()
         controller["State"]["StartedAt"] = "2026-11-26T16:00:00Z"
@@ -2153,6 +2244,48 @@ class RealDockerTests(unittest.TestCase):
         self.assertNotIn(stuck, remaining)
         self.assertIn(controller, remaining)
         self.assertEqual(self.doctor("migrate-status")[0], 6)
+
+    def test_allocation_range_keeps_the_gateway_address_free(self):
+        """#111 on a real daemon: the "Controller" starts first, then the gateway
+        asks for its fixed address."""
+        network_name = f"{self.project}_grpc-origin"
+        self.addCleanup(
+            subprocess.run,
+            ["docker", "network", "rm", network_name],
+            capture_output=True,
+            check=False,
+        )
+
+        def docker(*argv, check=True):
+            return subprocess.run(
+                ["docker", *argv], capture_output=True, text=True, check=check, timeout=60
+            )
+
+        def start(service, *address):
+            name = f"{self.project}-{service}-1"
+            docker(
+                "create", "--name", name, "--network", network_name, *address,
+                "--label", f"com.docker.compose.project={self.project}",
+                "--label", f"com.docker.compose.service={service}",
+                self.IMAGE, "sleep", "300",
+            )  # fmt: skip
+            return docker("start", name, check=False)
+
+        for ip_range, clashes in (((), True), (("--ip-range", "10.253.249.8/29"), False)):
+            with self.subTest(ip_range):
+                subnet = ("--subnet", "10.253.249.0/28")
+                docker("network", "create", "--internal", *subnet, *ip_range, network_name)
+                self.assertEqual(start("controller").returncode, 0)
+                gateway = start("grpc-gateway", "--ip", "10.253.249.2")
+                clash = doctor.gateway_address_clash(doctor.Docker(), self.project)
+                if clashes:
+                    self.assertNotEqual(gateway.returncode, 0)
+                    self.assertIn(f"held by {self.project}-controller-1", clash.detail)
+                else:
+                    self.assertEqual(gateway.returncode, 0, gateway.stderr)
+                    self.assertIsNone(clash)
+                self.cleanup()
+                docker("network", "rm", network_name)
 
 
 if __name__ == "__main__":

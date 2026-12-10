@@ -488,7 +488,7 @@ cluster).
 | --- | --- | --- | --- |
 | Containers, `tailnet`, `grpc-origin`, `acme` networks | Compose project (appName) | one Dokploy application each; never the default project `nest` twice | `preflight` `project_identity` |
 | Controller and migrate image (the revision) | **not isolated by the project**: an image tag is shared by the whole Docker daemon | `NEST_CONTROLLER_IMAGE`: one tag per application (`nest-controller:main`, `nest-controller:release`) | `preflight` `controller_image`, `controller_revision` |
-| `grpc-origin` subnet and gateway address | settings | `NEST_GRPC_ORIGIN_SUBNET`, `NEST_GRPC_GATEWAY_ADDRESS`, `NEST_GRPC_TRUSTED_PROXIES`, `NEST_GRPC_ALLOWED_PEERS` | `preflight` `origin_subnet_free` (names the other deployment) |
+| `grpc-origin` subnet and gateway address | settings | `NEST_GRPC_ORIGIN_SUBNET`, `NEST_GRPC_ORIGIN_IP_RANGE` (optional), `NEST_GRPC_GATEWAY_ADDRESS`, `NEST_GRPC_TRUSTED_PROXIES`, `NEST_GRPC_ALLOWED_PEERS` | `preflight` `origin_subnet_free` (names the other deployment) |
 | `controller-grpc-origin` (gateway upstream) | it exists only on the project's own `grpc-origin` | nothing; keep it | `gateway-runtime` `upstream_alias`, `upstream_dns` |
 | Gateway name on the edge network | **`NEST_GRPC_EDGE_ALIAS`** (default `nest-grpc-gateway`) | one unique alias per deployment | `preflight` and `gateway-runtime` `edge_alias`; the entrypoint refuses a Compose service name |
 | Traefik route | its own file, rendered with **`render.sh --instance`** | router, service and serversTransport names, SNI name, target alias | `preflight` `route_names`, `route_sni`, `route_target` |

@@ -600,6 +600,11 @@ networks:
     ipam:
       config:
         - subnet: ${NEST_GRPC_ORIGIN_SUBNET:-172.31.250.0/28}
+          # Optional. Where the Controller's dynamic address comes from. A range
+          # inside the subnet that leaves out NEST_GRPC_GATEWAY_ADDRESS keeps the
+          # Controller from taking the gateway's address when it starts first (#111).
+          # Empty is no restriction; changing it recreates this network.
+          ip_range: ${NEST_GRPC_ORIGIN_IP_RANGE:-}
   # Where Dokploy's Traefik reaches the gateway; used only by the public-grpc profile.
   edge:
     external: true
