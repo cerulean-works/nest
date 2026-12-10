@@ -964,6 +964,58 @@ class ShellBrowserTests(_BrowserBase):
         other.close()
         self.assert_clean()
 
+    def test_a_shell_read_from_before_a_change_of_user_is_never_shown(self):
+        # The sidebar's data is read again behind each navigation (#285). A read sent for one
+        # user and answered after the browser signed in as another must not bring back the
+        # first user's Projects.
+        first = self.sign_in()
+        owner = self.user("pi")
+        p = owned_project(self.service, owner, "First users lab")
+        self.service.add_member(browser(owner), p.id, first, "member")
+        self.page.reload()
+        self.nav.get_by_role("link", name="First users lab").wait_for()
+        self.page.wait_for_load_state("networkidle")
+        held = []
+
+        def hold_first(route):
+            if route.request.method == "GET" and not held:
+                held.append(route)
+            else:
+                route.continue_()
+
+        self.page.route("**/api/projects", hold_first)
+        self.nav.get_by_role("link", name="Invitations").click()
+        self.page.get_by_role("heading", name="Invitations", level=1).wait_for()
+        for _ in range(100):
+            if held:
+                break
+            self.page.wait_for_timeout(50)
+        self.assertEqual(len(held), 1)
+        # Another tab of this browser signs in as someone else meanwhile.
+        other = self.context.new_page()
+        self.fake.account = Account(
+            sub="108000000000000000778", email="second@example.org", name="Second Person"
+        )
+        other.goto(self.base + LOGIN_PATH + "?next=console")
+        other.get_by_role("heading", name="Home", level=1).wait_for()
+        other.close()
+        # This tab notices on refocus and reads the shell as the second user.
+        self.page.bring_to_front()
+        self.page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        self.page.get_by_role("button", name="Account: Second Person").wait_for()
+        # The first user's read answers only now.
+        held[0].fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(
+                {"projects": [{"id": str(p.id), "name": "First users lab", "role": "member"}]}
+            ),
+        )
+        self.page.wait_for_timeout(500)
+        self.assertEqual(self.nav.get_by_role("link", name="First users lab").count(), 0)
+        self.page.unroute("**/api/projects")
+        self.assert_clean()
+
     def test_command_menu_and_list_keys(self):
         me = self.sign_in()
         owner = self.user("pi")

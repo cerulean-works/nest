@@ -106,6 +106,8 @@
 		// The menu that asked closes first, so nothing it does on closing can cut the request.
 		drawer = false;
 		palette = false;
+		// A background read in flight now may answer for the session being ended: never shown.
+		dropShell();
 		const ok = await (leaving ??= signOut(fetch).finally(() => (leaving = null)));
 		if (ok) dropShell();
 		stuck = !ok;
@@ -171,6 +173,8 @@
 		// A sign-out may have finished while this check waited: its answer no longer counts.
 		if (signedOut || data.shell !== shell) return;
 		if (session?.user_id === shell.session.user_id) return;
+		// Signed out or someone else: nothing read for the old session may be shown now.
+		dropShell();
 		if (!session) {
 			notice = checkWhy;
 			signedOut = true;

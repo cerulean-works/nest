@@ -10,8 +10,14 @@ import { loadShell, SHELL, type Shell } from './api.ts';
 
 /** A shell already read, for the next load of the layout to take instead of reading it again. */
 let ahead: Promise<Shell | null> | null = null;
-/** The read in flight: a navigation while it runs shares it. */
+/**
+ * Moves on at every sign-out or change of user: a read started before one is never handed on,
+ * so it can't show the old session's identity or Projects after it.
+ */
+let epoch = 0;
+/** The read in flight, and whether a navigation came after it started and needs one of its own. */
 let reading: Promise<void> | null = null;
+let again = false;
 
 /** The answer `refresh` read, once; null when there is none and the load reads the shell itself. */
 export function takeShell(): Promise<Shell | null> | null {
@@ -20,25 +26,41 @@ export function takeShell(): Promise<Shell | null> | null {
 	return taken;
 }
 
-/** Drops an answer read before a sign-out, so it is never shown after one. */
+/**
+ * The session ended or changed (a sign-out here or in another tab, another user): drops an
+ * answer not yet taken and any read still in flight, so neither is shown after it.
+ */
 export function dropShell() {
+	epoch += 1;
 	ahead = null;
+	again = false;
 }
 
 /**
  * Reads the shell in the background, then reloads the layout with that answer, failed or not:
- * the layout shows a failed read as it shows one of its own.
+ * the layout shows a failed read as it shows one of its own. A navigation while a read is in
+ * flight gets a read of its own once that one ends, never only an answer from before it.
  */
 export function refreshShell(
 	fetch: typeof globalThis.fetch,
 	privileged: boolean,
 	invalidate: (dependency: string) => Promise<void>
 ): Promise<void> {
-	reading ??= (async () => {
-		const read = loadShell(fetch, privileged);
-		await read.catch(() => undefined);
-		ahead = read;
-		await invalidate(SHELL);
+	if (reading) {
+		again = true;
+		return reading;
+	}
+	reading = (async () => {
+		do {
+			again = false;
+			const started = epoch;
+			const read = loadShell(fetch, privileged);
+			await read.catch(() => undefined);
+			// A sign-out or another user meanwhile: this answer is the old session's.
+			if (started !== epoch) return;
+			ahead = read;
+			await invalidate(SHELL);
+		} while (again);
 	})().finally(() => (reading = null));
 	return reading;
 }
