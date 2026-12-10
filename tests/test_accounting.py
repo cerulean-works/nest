@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from test_executions import USER_OWNED, _Base
 from test_transport import FakeTransport, _config
 
-from nest.accounting import AccountingCollector
+from nest.accounting import SUBMIT_SKEW, AccountingCollector, matching_record
 from nest.backends.slurm import (
     SlurmBackend,
     SlurmJobAccounting,
@@ -26,7 +26,7 @@ from nest.backends.slurm import (
 )
 from nest.backends.transport import CommandResult
 from nest.db import AuthorityPin, HPCPrincipal
-from nest.db.accounting import AccountingQueue
+from nest.db.accounting import AccountingQueue, QueuedJob
 from nest.errors import SSHTimeoutError
 
 FINISHED = datetime(2026, 1, 1, 0, 0, 6, tzinfo=UTC)
@@ -96,11 +96,11 @@ class BatchQueryTests(unittest.TestCase):
         records = backend.accounting_batch([43, 41, 42, 41])
         [command] = backend.transport.commands
         # One sacct call, steps included (no -X), times in UTC.
-        self.assertIn("TZ=UTC sacct -n -P --jobs=41,42,43 ", command)
+        self.assertIn("TZ=UTC sacct -n -P -D --jobs=41,42,43 ", command)
         self.assertNotIn(" -X", command)
         # 43 was not reported: absent, never zero. 99 was not asked for: ignored.
         self.assertEqual(sorted(records), [41, 42])
-        done = records[41]
+        [done] = records[41]
         self.assertTrue(done.final)
         self.assertEqual(
             (done.state, done.exit_code, done.elapsed_seconds), ("COMPLETED", "0:0", 1)
@@ -114,8 +114,23 @@ class BatchQueryTests(unittest.TestCase):
         self.assertEqual(done.raw.count("\n"), 2)
         self.assertTrue(done.raw.startswith("41|"))
         # Still running: reported, but not final.
-        self.assertFalse(records[42].final)
-        self.assertIsNone(records[42].max_rss_bytes)
+        self.assertFalse(records[42][0].final)
+        self.assertIsNone(records[42][0].max_rss_bytes)
+
+    def test_a_reused_or_requeued_id_keeps_each_record_with_its_own_steps(self):
+        output = (
+            "7|COMPLETED|0:0|2020-05-01T00:00:00|2020-05-01T00:00:01|2020-05-01T00:00:09|8|old|"
+            "bob|n1|cpu=1,node=1|00:01.000|\n"
+            "7.batch|COMPLETED|0:0||||||||||9999K\n"
+            "7|COMPLETED|0:0|2026-01-01T00:00:00|2026-01-01T00:00:05|2026-01-01T00:00:06|1|acct|"
+            "alice|n2|cpu=2,node=1|00:00.500|\n"
+            "7.batch|COMPLETED|0:0||||||||||1K\n"
+        )
+        backend = self.backend(lambda command: CommandResult(0, output.encode()))
+        old, new = backend.accounting_batch([7])[7]
+        self.assertEqual((old.node_list, old.max_rss_bytes), ("n1", 9999 * 1024))
+        self.assertEqual((new.node_list, new.max_rss_bytes), ("n2", 1024))
+        self.assertNotIn("n1", new.raw)
 
     def test_bounds(self):
         backend = self.backend(lambda command: CommandResult(0))
@@ -124,6 +139,43 @@ class BatchQueryTests(unittest.TestCase):
                 backend.accounting_batch(bad)
         self.assertEqual(backend.transport.commands, [])
         self.assertEqual(backend.accounting_batch([5]), {})
+
+
+class MatchingTests(unittest.TestCase):
+    """Which of the records Slurm keeps under a job ID is the attempt's own."""
+
+    def job(self, after, before):
+        return QueuedJob(1, 7, before, 0, submitted_after=after, submitted_before=before)
+
+    def record(self, submitted, node="n"):
+        return SlurmJobAccounting(
+            job_id=7, state="COMPLETED", submit_time=submitted, node_list=node
+        )
+
+    def test_only_a_record_submitted_in_the_attempts_window_counts(self):
+        after, before = FINISHED - timedelta(hours=1), FINISHED
+        job = self.job(after, before)
+        reused_long_ago = self.record(after - timedelta(days=400), "old")
+        reused_later = self.record(before + SUBMIT_SKEW + timedelta(seconds=1), "later")
+        own = self.record(after + timedelta(seconds=3), "own")
+        self.assertEqual(matching_record(job, [reused_long_ago, own, reused_later]), (own, None))
+        record, reason = matching_record(job, [reused_long_ago, reused_later])
+        self.assertIsNone(record)
+        self.assertIn("job ID reused", reason or "")
+        # Clock skew within SUBMIT_SKEW is tolerated.
+        skewed = self.record(after - SUBMIT_SKEW + timedelta(seconds=1))
+        self.assertIs(matching_record(job, [skewed])[0], skewed)
+
+    def test_a_requeued_job_is_its_latest_submission_and_unknown_submit_never_matches(self):
+        after, before = FINISHED - timedelta(hours=1), FINISHED
+        job = self.job(after, before)
+        first, requeued = (
+            self.record(after + timedelta(minutes=1)),
+            self.record(after + timedelta(minutes=30)),
+        )
+        self.assertIs(matching_record(job, [requeued, first])[0], requeued)
+        self.assertIsNone(matching_record(job, [self.record(None)])[0])
+        self.assertEqual(matching_record(job, []), (None, "no accounting record yet"))
 
 
 class RecordingBackend:
@@ -136,6 +188,8 @@ class RecordingBackend:
         self.calls: list[list[int]] = []
         self.hidden: set[int] = set()
         self.running: set[int] = set()
+        # When Slurm says each job ended; by default now, in the attempt's window.
+        self.ended_at: dict[int, datetime] = {}
         self.fail = False
 
     def accounting_batch(self, job_ids):
@@ -147,24 +201,27 @@ class RecordingBackend:
             if job_id in self.hidden:
                 continue
             running = job_id in self.running
-            records[job_id] = SlurmJobAccounting(
-                job_id=job_id,
-                state="RUNNING" if running else "COMPLETED",
-                exit_code="0:0",
-                submit_time=FINISHED - timedelta(seconds=10),
-                start_time=FINISHED - timedelta(seconds=4),
-                end_time=None if running else FINISHED,
-                elapsed_seconds=4,
-                account="secret-acct",
-                user="secret-user",
-                node_list="gpu01",
-                alloc_tres="cpu=2,mem=4G,node=1",
-                alloc_cpus=2,
-                alloc_memory_mb=4096,
-                total_cpu_seconds=6.5,
-                max_rss_bytes=1 << 20,
-                raw=f"{job_id}|COMPLETED|0:0|secret-acct|secret-user",
-            )
+            ended = self.ended_at.get(job_id, datetime.now(UTC))
+            records[job_id] = [
+                SlurmJobAccounting(
+                    job_id=job_id,
+                    state="RUNNING" if running else "COMPLETED",
+                    exit_code="0:0",
+                    submit_time=ended - timedelta(seconds=10),
+                    start_time=ended - timedelta(seconds=4),
+                    end_time=None if running else ended,
+                    elapsed_seconds=4,
+                    account="secret-acct",
+                    user="secret-user",
+                    node_list="gpu01",
+                    alloc_tres="cpu=2,mem=4G,node=1",
+                    alloc_cpus=2,
+                    alloc_memory_mb=4096,
+                    total_cpu_seconds=6.5,
+                    max_rss_bytes=1 << 20,
+                    raw=f"{job_id}|COMPLETED|0:0|secret-acct|secret-user",
+                )
+            ]
         return records
 
 
@@ -256,8 +313,8 @@ class QueueTests(_Base):
 
         def cancelled_by_uid(job_ids):
             return {
-                j: replace(r, state="CANCELLED by 51234", raw=r.raw + "|CANCELLED by 51234")
-                for j, r in original(job_ids).items()
+                j: [replace(r, state="CANCELLED by 51234", raw=r.raw + "|CANCELLED by 51234")]
+                for j, [r] in original(job_ids).items()
             }
 
         self.slurm.accounting_batch = cancelled_by_uid
@@ -268,6 +325,24 @@ class QueueTests(_Base):
         # The operator's raw record keeps the full text.
         self.assertIn("51234", stored.raw_record or "")
         self.assertEqual(self.slurm.calls[-1], [job])
+
+    def test_a_record_from_a_reused_job_id_is_never_attached(self):
+        attempt, job = self.finished()
+        # Slurm's only record under this ID was submitted long before the attempt.
+        self.slurm.ended_at[job] = datetime.now(UTC) - timedelta(days=30)
+        self.collector().collect()
+        stored = self.queue.get(attempt.id)
+        assert stored is not None
+        self.assertEqual((stored.status, stored.slurm_state), ("pending", None))
+        self.assertIn("job ID reused", stored.last_error or "")
+        # It counts toward the deadline: Slurm answered, just not for this attempt.
+        self.conn.execute(
+            "UPDATE execution_attempt_accounting SET enqueued_at = now() - interval '25 hours'"
+        )
+        self.open_window()
+        self.due_now()
+        self.collector().collect()
+        self.assertEqual(self.status(attempt.id), "unavailable")
 
     def test_calls_are_bounded_by_interval_and_batch_under_load(self):
         jobs = 120
@@ -402,7 +477,7 @@ class QueueTests(_Base):
         self.due_now()
         self.collector().collect()
         self.assertEqual(len(self.slurm.calls), 2)
-        self.assertFalse(self.queue.record(attempt.id, self.slurm.accounting_batch([job])[job]))
+        self.assertFalse(self.queue.record(attempt.id, self.slurm.accounting_batch([job])[job][0]))
 
     def test_a_failed_query_is_retried_and_never_gives_a_row_up(self):
         attempt, job = self.finished()
@@ -441,7 +516,7 @@ class QueueTests(_Base):
             records = original(job_ids)
             if poison_job in records:
                 # Outside the column's CHECK (alloc_cpus >= 0).
-                records[poison_job] = replace(records[poison_job], alloc_cpus=-1)
+                records[poison_job] = [replace(records[poison_job][0], alloc_cpus=-1)]
             return records
 
         self.slurm.accounting_batch = with_poison
@@ -533,6 +608,11 @@ class QueueTests(_Base):
                 return cls.refusal
 
         self.assertEqual(final_exit_code(NoSlurm, attempt, stored), (0, 0))  # ty: ignore[invalid-argument-type]
+        # Queued but not recorded (pending, or unavailable after the deadline):
+        # unknown, never a query of its own outside the collector's batches.
+        for status in ("pending", "unavailable"):
+            unrecorded = replace(stored, status=status, exit_code=None)
+            self.assertIsNone(final_exit_code(NoSlurm, attempt, unrecorded))  # ty: ignore[invalid-argument-type]
         # An attempt the Controller may not operate gets nothing, stored or not.
         NoSlurm.refusal = "user_session_required"
         self.assertIsNone(final_exit_code(NoSlurm, attempt, stored))  # ty: ignore[invalid-argument-type]

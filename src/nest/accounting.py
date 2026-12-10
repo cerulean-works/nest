@@ -27,15 +27,47 @@ from .db.connection import DatabaseError
 from .errors import InfrastructureError
 
 if TYPE_CHECKING:
-    from .backends.slurm import SlurmBackend
-    from .db.accounting import AccountingQueue
+    from .backends.slurm import SlurmBackend, SlurmJobAccounting
+    from .db.accounting import AccountingQueue, QueuedJob
 
-__all__ = ["AccountingCollector"]
+__all__ = ["AccountingCollector", "matching_record"]
 
 logger = get_logger("nest.accounting")
 
 MAX_BACKOFF = timedelta(hours=1)
 """The longest wait between two queries of one queued job."""
+
+SUBMIT_SKEW = timedelta(minutes=15)
+"""Clock difference allowed between the database and the Slurm controller when
+matching a record's `Submit` to an attempt's window."""
+
+
+def matching_record(
+    job: QueuedJob, candidates: list[SlurmJobAccounting]
+) -> tuple[SlurmJobAccounting | None, str | None]:
+    """
+    The record of `job`'s own Slurm job among those Slurm keeps under its job ID.
+
+    A job ID is unique only while the job exists: Slurm may hand it out again
+    after its counter wraps, or after the accounting database is reset. So a
+    record counts only when its `Submit` falls in the attempt's own window (from
+    when it was recorded to when it became final, give or take
+    [`accounting.SUBMIT_SKEW`]); a record without a `Submit` cannot be matched.
+    Several matching records are the same job requeued, whose latest submission
+    is its final run.
+
+    Returns:
+        `tuple`: The record, or `None` with why none matches.
+    """
+    if not candidates:
+        return None, "no accounting record yet"
+    if job.submitted_after is None or job.submitted_before is None:
+        return None, "attempt has no submission window to match"
+    low, high = job.submitted_after - SUBMIT_SKEW, job.submitted_before + SUBMIT_SKEW
+    matching = [c for c in candidates if c.submit_time is not None and low <= c.submit_time <= high]
+    if not matching:
+        return None, "no accounting record submitted by this attempt (job ID reused?)"
+    return max(matching, key=lambda c: c.submit_time or low), None
 
 
 class AccountingCollector:
@@ -122,8 +154,8 @@ class AccountingCollector:
             )
         recorded = unavailable = 0
         for job in jobs:
-            record = records.get(job.slurm_job_id)
-            reason = error
+            record, unmatched = matching_record(job, records.get(job.slurm_job_id, []))
+            reason = error or unmatched
             if record is not None and record.final:
                 try:
                     recorded += self.queue.record(job.attempt_id, record)

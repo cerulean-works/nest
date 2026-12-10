@@ -297,7 +297,11 @@ message ExecutionStatus {
     string created_at = 13;
     string updated_at = 14;
     // Whether exit_code and exit_signal hold Slurm's ExitCode of the job: set only
-    // once the attempt is final and Slurm accounting reported a final state now.
+    // once the attempt is final and Slurm accounting reported a final state. For
+    // an attempt queued for accounting (see accounting), it is the collector's
+    // stored record, known within about one collector interval plus Slurm's
+    // accounting lag; it is never queried per call. An attempt that ended before
+    // the Controller collected accounting is asked now.
     bool exit_code_known = 15;
     // The job's exit status and the signal that ended it (0 when none), from
     // Slurm's ExitCode "<status>:<signal>". A function that raised normally still

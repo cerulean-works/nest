@@ -19,9 +19,11 @@ import grpc
 from test_detached import _DetachedBase, payload
 from test_registry_admission import OPS, browser
 
+from nest.accounting import AccountingCollector
 from nest.admission import RegistryAdmission
 from nest.backends.slurm import SlurmBackend, parse_exit_code
 from nest.config import JobShapePolicy
+from nest.db.accounting import AccountingQueue
 from nest.db.identity import hash_token
 from nest.proto import execution_pb2
 
@@ -46,6 +48,17 @@ class _LogBase(_DetachedBase):
         self.idle()
         return status.execution_id, self.get(status.execution_id)
 
+    def collect(self) -> int:
+        """Runs one Slurm accounting batch, as the Controller's collector does (#263)."""
+        return AccountingCollector(
+            AccountingQueue(self.db),
+            self.admission.backend,
+            self.admission.platform_id,
+            interval=0.001,
+            batch=100,
+            deadline=86400,
+        ).collect()
+
     def held_job(self, state="RUNNING"):
         """An execution whose job Slurm holds in `state`."""
         self.hpc.hold_jobs(state)
@@ -68,7 +81,11 @@ class _LogBase(_DetachedBase):
 
 class ExitCodeTests(_LogBase):
     def test_a_successful_call_reports_exit_zero_and_returned(self):
-        _, done = self.finished()
+        execution_id, done = self.finished()
+        # Known once the collector stored Slurm's record; never asked per poll.
+        self.assertFalse(done.exit_code_known)
+        self.collect()
+        done = self.get(execution_id)
         self.assertEqual(done.state, "SUCCEEDED")
         self.assertTrue(done.exit_code_known)
         self.assertEqual((done.exit_code, done.exit_signal, done.outcome), (0, 0, "returned"))
@@ -77,7 +94,9 @@ class ExitCodeTests(_LogBase):
         def boom():
             raise ValueError("bad input")
 
-        _, done = self.finished(boom)
+        execution_id, _ = self.finished(boom)
+        self.collect()
+        done = self.get(execution_id)
         self.assertEqual((done.state, done.error_kind), ("FAILED", "remote_application_error"))
         # The worker records the exception and completes; the outcome tells it apart.
         self.assertTrue(done.exit_code_known)
@@ -98,6 +117,8 @@ class ExitCodeTests(_LogBase):
                 self.assertFalse(running.exit_code_known)
                 self.hpc.set_job_state(job_id, slurm_state)
                 self.hpc.set_exit_code(job_id, exit_code)
+                self.assertFalse(self.get(execution_id).exit_code_known)
+                self.collect()
                 done = self.get(execution_id)
                 self.assertEqual(done.state, state)
                 self.assertTrue(done.exit_code_known)
@@ -108,6 +129,7 @@ class ExitCodeTests(_LogBase):
         execution_id, _ = self.finished()
         # Accounting unreachable: the status is still answered, without an exit code.
         self.hpc.drop_ssh("sacct")
+        self.collect()
         seen = self.get(execution_id)
         self.assertEqual(seen.state, "SUCCEEDED")
         self.assertFalse(seen.exit_code_known)
@@ -117,6 +139,8 @@ class ExitCodeTests(_LogBase):
         execution_id, job_id = self.held_job()
         self.hpc.set_job_state(job_id, "FAILED")
         self.hpc.set_exit_code(job_id, "garbage")
+        self.get(execution_id)
+        self.collect()
         seen = self.get(execution_id)
         self.assertEqual(seen.state, "FAILED")
         self.assertFalse(seen.exit_code_known)

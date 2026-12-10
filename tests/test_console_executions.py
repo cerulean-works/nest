@@ -276,6 +276,7 @@ class ListingTests(_ConsoleExecutionsBase):
 class DetailTests(_ConsoleExecutionsBase):
     def test_a_run_shows_its_attempts_identity_and_what_the_caller_may_do(self):
         execution_id = self.submit_as(self.member)
+        self.collect()
         answer = self.ok("GET", self.path(execution_id), self.member)
         execution = answer["execution"]
         self.assertEqual(execution["execution_id"], execution_id)
@@ -331,10 +332,20 @@ class DetailTests(_ConsoleExecutionsBase):
 
     def test_slurm_accounting_shows_after_collection_without_account_or_unix_user(self):
         execution_id = self.submit_as(self.member)
-        # Not collected yet: queued, nothing reported.
-        [attempt] = self.ok("GET", self.path(execution_id), self.member)["attempts"]
-        self.assertEqual(attempt["accounting"]["status"], "pending")
-        self.assertIsNone(attempt["accounting"]["exit_code"])
+
+        def accounting_calls():
+            return [c for c in self.hpc.calls("ssh") if "sacct" in c["argv"][-1]]
+
+        # Not collected yet: queued, nothing reported. Polling the page and
+        # GetExecution while it is pending asks Slurm nothing: only the collector's
+        # bounded batches do.
+        before = len(accounting_calls())
+        for _ in range(10):
+            [attempt] = self.ok("GET", self.path(execution_id), self.member)["attempts"]
+            self.assertEqual(attempt["accounting"]["status"], "pending")
+            self.assertIsNone(attempt["accounting"]["exit_code"])
+            self.assertFalse(self.get(execution_id).exit_code_known)
+        self.assertEqual(len(accounting_calls()), before)
         AccountingCollector(
             AccountingQueue(self.db),
             self.admission.backend,

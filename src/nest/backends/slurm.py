@@ -1883,10 +1883,16 @@ class SlurmBackend:
     )
 
     @operation(logger, "Slurm accounting batch")
-    def accounting_batch(self, job_ids: list[int]) -> dict[int, SlurmJobAccounting]:
+    def accounting_batch(self, job_ids: list[int]) -> dict[int, list[SlurmJobAccounting]]:
         """
         Reads several jobs' accounting records, with their steps, in one `sacct`
         call. Read-only.
+
+        With `-D`, every record Slurm keeps under a job ID is returned, oldest
+        first: a job ID Slurm reused (after its counter wrapped, or a reset
+        accounting database) or a requeued job has several. Which one belongs to
+        an attempt is the caller's decision (see [`accounting.matching_record`]);
+        none is chosen here.
 
         The allocation line gives the state, exit code, times, `AllocTRES`, nodes
         and `TotalCPU` (summed over its steps); the step lines give `MaxRSS`, of
@@ -1898,7 +1904,8 @@ class SlurmBackend:
                 [`backends.slurm.SlurmBackend.ACCOUNTING_BATCH_LIMIT`].
 
         Returns:
-            `dict[int, SlurmJobAccounting]`: The records Slurm reported, by job ID.
+            `dict[int, list[SlurmJobAccounting]]`: The records Slurm reported, by
+                job ID, in the order Slurm printed them.
 
         Raises:
             `ValueError`: If no job, or too many, are named, or one is not positive.
@@ -1910,50 +1917,56 @@ class SlurmBackend:
             raise ValueError(f"Name 1 to {self.ACCOUNTING_BATCH_LIMIT} positive Slurm job IDs")
         self._require_session(Operation.ACCOUNTING)
         output = self._ssh_bounded(
-            f"TZ=UTC sacct -n -P --jobs={','.join(map(str, ids))} "
+            f"TZ=UTC sacct -n -P -D --jobs={','.join(map(str, ids))} "
             f"--format={','.join(self._BATCH_FIELDS)}",
             self._ACCOUNTING_BATCH_BYTES,
         ).decode(errors="replace")
         wanted = set(ids)
-        lines: dict[int, list[list[str]]] = {}
-        raw: dict[int, list[str]] = {}
+        # Each allocation line starts a record; the step lines that follow it
+        # belong to it. With -D a reused or requeued job ID has several records.
+        groups: list[tuple[int, list[str], list[list[str]], list[str]]] = []
+        last: dict[int, int] = {}
         for line in output.splitlines():
             if not line.strip():
                 continue
             fields = [*line.split("|"), *[""] * len(self._BATCH_FIELDS)]
-            head = fields[0].strip().split(".", 1)[0]
+            job = fields[0].strip()
+            head = job.split(".", 1)[0]
             if not head.isdigit() or int(head) not in wanted:
                 continue
-            lines.setdefault(int(head), []).append(fields)
-            raw.setdefault(int(head), []).append(line)
-        records: dict[int, SlurmJobAccounting] = {}
-        for job_id, rows in lines.items():
-            allocation = next((r for r in rows if r[0].strip() == str(job_id)), None)
-            if allocation is None:
-                continue
-            rss = [parse_size(r[12]) for r in rows]
-            reported = [value for value in rss if value is not None]
+            if job == head:
+                last[int(head)] = len(groups)
+                groups.append((int(head), fields, [fields], [line]))
+            elif int(head) in last:
+                _, _, rows, lines = groups[last[int(head)]]
+                rows.append(fields)
+                lines.append(line)
+        records: dict[int, list[SlurmJobAccounting]] = {}
+        for job_id, allocation, rows, lines in groups:
+            reported = [v for v in (parse_size(r[12]) for r in rows) if v is not None]
             elapsed = allocation[6].strip()
             tres = parse_tres(allocation[10])
-            records[job_id] = SlurmJobAccounting(
-                job_id=job_id,
-                state=allocation[1].strip() or "UNKNOWN",
-                exit_code=_field(allocation[2]),
-                submit_time=parse_slurm_time(allocation[3]),
-                start_time=parse_slurm_time(allocation[4]),
-                end_time=parse_slurm_time(allocation[5]),
-                elapsed_seconds=int(elapsed) if elapsed.isdigit() else None,
-                account=_field(allocation[7]),
-                user=_field(allocation[8]),
-                node_list=_field(allocation[9]),
-                alloc_tres=_field(allocation[10]),
-                total_cpu_seconds=parse_cpu_time(allocation[11]),
-                max_rss_bytes=max(reported) if reported else None,
-                alloc_cpus=tres.cpus,
-                alloc_memory_mb=tres.memory_mb,
-                alloc_gpus=tres.gpus,
-                gpu_type=tres.gpu_type,
-                raw="\n".join(raw[job_id])[: self._RAW_RECORD_BYTES],
+            records.setdefault(job_id, []).append(
+                SlurmJobAccounting(
+                    job_id=job_id,
+                    state=allocation[1].strip() or "UNKNOWN",
+                    exit_code=_field(allocation[2]),
+                    submit_time=parse_slurm_time(allocation[3]),
+                    start_time=parse_slurm_time(allocation[4]),
+                    end_time=parse_slurm_time(allocation[5]),
+                    elapsed_seconds=int(elapsed) if elapsed.isdigit() else None,
+                    account=_field(allocation[7]),
+                    user=_field(allocation[8]),
+                    node_list=_field(allocation[9]),
+                    alloc_tres=_field(allocation[10]),
+                    total_cpu_seconds=parse_cpu_time(allocation[11]),
+                    max_rss_bytes=max(reported) if reported else None,
+                    alloc_cpus=tres.cpus,
+                    alloc_memory_mb=tres.memory_mb,
+                    alloc_gpus=tres.gpus,
+                    gpu_type=tres.gpu_type,
+                    raw="\n".join(lines)[: self._RAW_RECORD_BYTES],
+                )
             )
         return records
 

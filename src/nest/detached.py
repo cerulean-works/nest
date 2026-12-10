@@ -413,9 +413,11 @@ def final_exit_code(
     report a final state with a well-formed `ExitCode`. Never fails the status it
     is part of.
 
-    Only for an attempt the Controller may operate. The collector's stored
-    record then answers without a query (#263); only while it is not recorded
-    yet is Slurm asked now, through the Controller's own channel.
+    Only for an attempt the Controller may operate. A queued attempt (#263) is
+    answered from the collector's stored record alone, and is unknown while that
+    is pending or unavailable, so status polls never add `sacct` calls. Only an
+    attempt that ended before the queue existed is asked now, through the
+    Controller's own channel.
     """
     if (
         attempt is None
@@ -427,8 +429,13 @@ def final_exit_code(
     # Controller may operate, and is read only for them.
     if admission.operable(attempt) is not None:
         return None
-    if accounting is not None and accounting.status == "recorded":
-        return parse_exit_code(accounting.exit_code)
+    if accounting is not None:
+        # Queued: only the collector asks Slurm, in its bounded batches. While the
+        # record is pending, or after it is unavailable, the exit code is unknown;
+        # polling never adds a query of its own.
+        return parse_exit_code(accounting.exit_code) if accounting.status == "recorded" else None
+    # Never queued: an attempt that ended before migration 0031. Asked now, as
+    # before #263, within the caller's per-User RPC budget.
     try:
         record = admission.backend.accounting(attempt.slurm_job_id)
     except InfrastructureError as exc:

@@ -150,7 +150,21 @@ The call is `TZ=UTC sacct -n -P --jobs=<id>,... --format=...` without `-X`: the
 allocation line gives the state, exit code, times, `AllocTRES`, nodes and
 `TotalCPU`, and the step lines give `MaxRSS`. It runs through the Controller's
 own SSH transport, as every other Slurm query does. Once a run's record is
-stored, its exit code is read from it instead of a per-job `sacct` call.
+stored, its exit code is read from it. Status reads (`GetExecution`, the run's
+page) never ask Slurm for a queued run's accounting: while its record is pending
+or after it is `unavailable`, the exit code is unknown. Only a run that ended
+before the upgrade to migration 0031, and so was never queued, is still asked
+per read, as before; those reads take tokens from the caller's
+`NEST_GRPC_RATE_LIMIT_PER_USER` budget.
+
+The collector runs `sacct` with `-D`, so every record Slurm keeps under a job ID
+is returned. A job ID is unique only while the job exists: Slurm may reuse it
+after its counter wraps or its accounting database is reset. A record is
+attached to an attempt only when its `Submit` time falls between when the
+attempt was recorded (or its `sbatch` started) and when it became final, with
+15 minutes allowed for clock differences. A record outside that window is never
+attached, and the run's accounting ends `unavailable` at the deadline. Several
+records inside it are the same job requeued, and the latest is kept.
 
 A job that `sacct` doesn't report yet, or reports without a final state, stays
 queued and is asked again after the interval, doubling per try up to an hour.

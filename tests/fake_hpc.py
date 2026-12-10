@@ -334,6 +334,11 @@ for job_id in job_flag(sys.argv[1:]).split(","):
     state = path.read_text()
     exit_file = STATE / f"job-{job_id}.exit"
     final = state not in ("PENDING", "RUNNING", "CONFIGURING", "COMPLETING")
+    import datetime
+    meta_path = STATE / f"job-{job_id}.json"
+    stamp = (meta_path if meta_path.exists() else path).stat().st_mtime
+    submitted = datetime.datetime.fromtimestamp(stamp, datetime.UTC).replace(microsecond=0)
+    started, ran = datetime.timedelta(seconds=5), datetime.timedelta(seconds=1)
     fields = {
         "JobID": job_id,
         "JobIDRaw": job_id,
@@ -342,9 +347,13 @@ for job_id in job_flag(sys.argv[1:]).split(","):
             exit_file.read_text() if exit_file.exists()
             else "0:0" if state == "COMPLETED" else "1:0"
         ),
-        "Submit": "2026-01-01T00:00:00",
-        "Start": "2026-01-01T00:00:05" if state != "PENDING" else "Unknown",
-        "End": "2026-01-01T00:00:06" if final else "Unknown",
+        # In UTC, from when sbatch recorded the job, so the record falls in the
+        # attempt's own submission window.
+        "Submit": submitted.strftime("%Y-%m-%dT%H:%M:%S"),
+        "Start": (submitted + started).strftime("%Y-%m-%dT%H:%M:%S")
+        if state != "PENDING" else "Unknown",
+        "End": (submitted + started + ran).strftime("%Y-%m-%dT%H:%M:%S")
+        if final else "Unknown",
         "Elapsed": "00:00:01",
         "ElapsedRaw": "1",
         "Account": info.get("account", ""),

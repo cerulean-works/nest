@@ -205,7 +205,7 @@ Once an execution is final, `status()` also reports:
 
 | Field | Meaning |
 | --- | --- |
-| `exit_code`, `exit_signal` | Slurm's `ExitCode` of the worker job (`<status>:<signal>` in `sacct`), read from Slurm accounting when you ask. `None` while the execution is live, or when accounting cannot be asked or reports no final state; never a guess. |
+| `exit_code`, `exit_signal` | Slurm's `ExitCode` of the worker job (`<status>:<signal>` in `sacct`), from the Controller's stored Slurm accounting record, which appears within about one `NEST_ACCOUNTING_INTERVAL` (60 s by default) plus Slurm's accounting lag after the job ends (see [Executions in the browser](console-executions#for-operators-slurm-accounting)). `None` while the execution is live, until that record is stored, or when accounting reports no final state; never a guess. |
 | `outcome` | `returned` or `raised`, from the worker's outcome record. `None` when unknown: not final, a failure outside the function, or a legacy worker. |
 
 A function that raised still exits `0`: the worker records the exception and the

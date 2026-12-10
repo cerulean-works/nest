@@ -60,12 +60,18 @@ class QueuedJob:
         slurm_job_id (`int`): Its Slurm job.
         enqueued_at (`datetime`): When its attempt became final.
         tries (`int`): Queries that did not settle it yet.
+        submitted_after, submitted_before (`datetime`, *optional*): The attempt's
+            own window, by the database clock: from when it was recorded (or its
+            `sbatch` started) to when it became final. Slurm's `Submit` of the
+            job's record must fall in it, give or take clock skew.
     """
 
     attempt_id: int
     slurm_job_id: int
     enqueued_at: datetime
     tries: int
+    submitted_after: datetime | None = None
+    submitted_before: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -194,7 +200,9 @@ class AccountingQueue:
             raise ValueError("limit must be at least 1")
         with transaction(self.database, None, "claim Slurm accounting jobs") as cursor:
             rows = cursor.execute(
-                "SELECT q.attempt_id, q.slurm_job_id, q.enqueued_at, q.tries "
+                "SELECT q.attempt_id, q.slurm_job_id, q.enqueued_at, q.tries, "
+                "COALESCE(a.sbatch_started_at, a.created_at) AS submitted_after, "
+                "COALESCE(a.finished_at, q.enqueued_at) AS submitted_before "
                 "FROM execution_attempt_accounting q "
                 "JOIN execution_attempts a ON a.id = q.attempt_id "
                 "WHERE q.platform_id = %s AND q.status = 'pending' AND q.next_attempt_at <= now() "
