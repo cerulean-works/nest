@@ -35,6 +35,10 @@ role the Project's runs (see the permission matrix in [`authz.decide`]).
   newline is held back until it is complete. At most [`auth.executions_api.LOG_VIEW_BYTES`] are
   answered from the log's end (`truncated` says when more came before), and a
   download at most [`backends.slurm.SlurmBackend.MAX_LOG_BYTES`].
+- A run a service principal submitted (D10) names its submitter by the CI
+  access request that created the principal: repository, workflow and ref,
+  plus the request's ID and who requested and approved it for a caller who may
+  see the Project's CI access; an operator-created principal by its name.
 - A result is never read, downloaded or unpickled here: the page says whether
   one exists, and the SDK fetches it.
 - Cancellation is `run.cancel` on the caller's own execution, recorded in the
@@ -54,6 +58,7 @@ asked now; nothing is guessed) and `503 unavailable` (the database).
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from http import HTTPStatus
@@ -71,6 +76,7 @@ from ..authz import (
     decide,
     session_allows,
 )
+from ..authz.ci_access import CIAccessService
 from ..backends.slurm import SlurmBackend
 from ..db._transaction import transaction
 from ..db.executions import Attempt, Execution, ListingTimeoutError
@@ -276,14 +282,20 @@ class ExecutionConsole:
         )
         truncated = len(listed) > limit
         owners = bool(session_allows(who, Action.MEMBER_LIST))
+        shown = listed[:limit]
+        services = (
+            self._service_owners(who, project_id, role, [row.execution for row in shown])
+            if owners
+            else {}
+        )
         rows = [
             _row(
                 row.execution,
                 row.attempt,
-                owner=_owner(row.execution, row.owner_member, row.owner_name, owners),
+                owner=_owner(row.execution, row.owner_member, row.owner_name, owners, services),
                 mine=row.execution.owner_user_id == who.user_id,
             )
-            for row in listed[:limit]
+            for row in shown
         ]
         return {
             "platform": admission.profile.id,
@@ -333,10 +345,11 @@ class ExecutionConsole:
         cancel = bool(decide(who, role, Action.RUN_CANCEL, target)) and not status.terminal
         owners = bool(session_allows(who, Action.MEMBER_LIST))
         name = self._owner_name(execution) if owners else None
+        services = self._service_owners(who, project_id, role, [execution]) if owners else {}
         row = _row(
             execution,
             latest,
-            owner=_owner(execution, name is not None, name, owners),
+            owner=_owner(execution, name is not None, name, owners, services),
             mine=execution.owner_user_id == who.user_id,
         )
         # As GetExecutionResult decides it; the result itself is never read here.
@@ -500,19 +513,77 @@ class ExecutionConsole:
             ).fetchone()
         return row["name"] if row else None
 
+    def _service_owners(
+        self, who: Principal, project_id: UUID, role: str | None, executions: Sequence[Execution]
+    ) -> dict[UUID, dict[str, object]]:
+        """
+        How each service principal owning one of `executions` is shown (#286),
+        by its ID: the repository, workflow and ref of the CI access request in
+        this Project that created it, or else the name an operator gave it.
+
+        Only a caller who may see the Project's CI access
+        (`project.ci_access.manage`) also gets the request's ID, for its link, and
+        who requested and approved it, named only while they are members of the
+        Project, as the CI access page names them. No principal ID, trust policy
+        or grant is ever answered.
+        """
+        ids = list({e.owner_service_principal_id for e in executions} - {None})
+        if not ids:
+            return {}
+        ci_access = bool(decide(who, role, Action.CI_ACCESS_MANAGE))
+        with transaction(self.access.authorizer.database, None, "read service owners") as cursor:
+            rows = cursor.execute(
+                "SELECT p.id, p.name, r.id AS request_id, r.repository, r.workflow, r.ref, "
+                "r.requested_by_user_id, r.decided_by_user_id "
+                "FROM service_principals p LEFT JOIN ci_access_requests r "
+                "ON r.service_principal_id = p.id AND r.project_id = %(pid)s "
+                "WHERE p.id = ANY(%(ids)s)",
+                {"pid": project_id, "ids": ids},
+            ).fetchall()
+            people = [u for r in rows for u in (r["requested_by_user_id"], r["decided_by_user_id"])]
+            names = (
+                CIAccessService._names(cursor, people, members_of=project_id) if ci_access else {}
+            )
+        shown: dict[UUID, dict[str, object]] = {}
+        for row in rows:
+            if row["request_id"] is None:
+                shown[row["id"]] = {"name": row["name"] or None, "ci": None}
+                continue
+            ci: dict[str, object] = {
+                "repository": row["repository"],
+                "workflow": row["workflow"],
+                "ref": row["ref"],
+            }
+            if ci_access:
+                ci["request_id"] = str(row["request_id"])
+                ci["requested_by"] = names.get(row["requested_by_user_id"])
+                ci["approved_by"] = names.get(row["decided_by_user_id"])
+            shown[row["id"]] = {"name": None, "ci": ci}
+        return shown
+
 
 def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
 
 
 def _owner(
-    execution: Execution, member: bool, name: str | None, visible: bool
+    execution: Execution,
+    member: bool,
+    name: str | None,
+    visible: bool,
+    services: dict[UUID, dict[str, object]],
 ) -> dict[str, object] | None:
-    """Who owns it, as `ListExecutions` shows it: a User only while still a member."""
+    """
+    Who owns it, as `ListExecutions` shows it: a User only while still a member;
+    a service principal as `_service_owners` shows it (`ci` names the CI access
+    request's repository and workflow, else `name` the principal's).
+    """
     if not visible:
         return None
     if execution.owner_user_id is None:
-        return {"kind": "service", "user_id": None, "name": None}
+        principal = execution.owner_service_principal_id
+        service = services.get(principal) if principal is not None else None
+        return {"kind": "service", "user_id": None, "name": None, "ci": None, **(service or {})}
     if not member:
         return {"kind": "user", "user_id": None, "name": None}
     return {"kind": "user", "user_id": str(execution.owner_user_id), "name": name or None}

@@ -25,6 +25,11 @@
 
 ## Console
 
+- **A run submitted through CI access names its repository and workflow.** Its
+  Submitter was "CI workflow". It is now `CI · owner/name (workflow.yml)`, linked
+  to the CI access request. The run page adds the ref, who requested the access
+  and who approved it. A service principal an operator created shows its own name
+  (#286).
 - **The run page no longer says a log is still coming for a run that ended.** A run
   that ended before Slurm had a job says it never had a log; an ended job with no
   log file says the job wrote none or the file was removed since (#278, #281).

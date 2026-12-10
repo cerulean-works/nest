@@ -44,6 +44,14 @@ when Nest accepted it and when it finished, its duration, its resources
 kind when it failed. The function's name and the call's Slurm job name, when
 recorded, appear under the ID.
 
+- **Submitter** is *You* for your own runs and a member's name for theirs. A run
+  that a GitHub Actions workflow submitted through
+  [CI access](ci-access) shows `CI · owner/name (workflow.yml)`, linked to its
+  CI access request. The run page also shows the request's ref, who requested
+  the access and who approved it. A run of a service principal that an operator
+  created with `nest-db service-principal` shows that principal's name. A CLI
+  session can't open CI access, so it gets the label without the request or the
+  names.
 - The list comes from Nest's records only; Slurm isn't asked about it. A run that
   started or ended since the last status read can still show its earlier state.
   To ask Slurm for the current state, open the run.

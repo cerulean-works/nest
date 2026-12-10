@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
 	bytes,
+	ciApproval,
 	elapsed,
 	listQuery,
 	noLog,
@@ -8,10 +9,44 @@ import {
 	since,
 	span,
 	stateLabel,
+	submitter,
 	toneOf
 } from './executions.ts';
 
 describe('executions', () => {
+	it('names a run’s submitter: a member, a CI workflow or a service principal', () => {
+		const service = { kind: 'service' as const, user_id: null, name: null };
+		const ci = {
+			repository: 'example-org/pipeline',
+			workflow: '.github/workflows/nest.yml',
+			ref: 'refs/heads/main'
+		};
+		expect(submitter({ mine: true, owner: null })).toBe('You');
+		expect(submitter({ mine: false, owner: null })).toBe('—');
+		expect(submitter({ mine: false, owner: { ...service, ci } })).toBe(
+			'CI · example-org/pipeline (nest.yml)'
+		);
+		expect(submitter({ mine: false, owner: { ...service, name: 'nightly-ops', ci: null } })).toBe(
+			'nightly-ops'
+		);
+		expect(submitter({ mine: false, owner: service })).toBe('Service');
+		expect(submitter({ mine: false, owner: { kind: 'user', user_id: 'u', name: 'Ada' } })).toBe(
+			'Ada'
+		);
+		expect(submitter({ mine: false, owner: { kind: 'user', user_id: null, name: null } })).toBe(
+			'Former member'
+		);
+		// Without CI access, no request: nothing about who asked or approved.
+		expect(ciApproval(ci)).toBeNull();
+		expect(ciApproval(null)).toBeNull();
+		expect(ciApproval({ ...ci, request_id: 'r', requested_by: 'Ada', approved_by: 'Root' })).toBe(
+			'Access requested by Ada, approved by Root'
+		);
+		expect(ciApproval({ ...ci, request_id: 'r', requested_by: null, approved_by: null })).toBe(
+			'Access requested by a former member, approved by a platform administrator'
+		);
+	});
+
 	it('never tells a run that ended its log is still coming', () => {
 		expect(noLog({ status: 'not_started', terminal: false })).toBe(
 			'No Slurm job yet, so there is no log. It appears once the job starts writing.'

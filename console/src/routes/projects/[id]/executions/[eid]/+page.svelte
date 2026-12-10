@@ -18,12 +18,14 @@
 	import { Button } from '#lib/components/ui/button/index.js';
 	import {
 		bytes,
+		ciApproval,
 		elapsed,
 		EVIDENCE,
 		noLog,
 		shape,
 		STAGES,
 		stateLabel,
+		submitter,
 		toneOf,
 		type Attempt,
 		type CancelOutcome,
@@ -282,9 +284,23 @@
 				</dd>
 			{/if}
 			<dt class="text-muted-foreground">Submitter</dt>
-			<dd>
-				{#if run.mine}You{:else if run.owner?.kind === 'service'}CI workflow{:else if run.owner}{run
-						.owner.name || 'Former member'}{:else}—{/if}
+			<dd class="min-w-0 break-words">
+				{#if run.owner?.ci?.request_id}
+					<a
+						class="underline-offset-4 hover:underline"
+						href={resolve('/projects/[id]/ci-access/[rid]', {
+							id: data.id,
+							rid: run.owner.ci.request_id
+						})}>{submitter(run)}</a
+					>
+				{:else}
+					{submitter(run)}
+				{/if}
+				{#if run.owner?.ci}
+					<span class="block text-xs text-muted-foreground"
+						>{[run.owner.ci.ref, ciApproval(run.owner.ci)].filter(Boolean).join(' · ')}</span
+					>
+				{/if}
 			</dd>
 			<dt class="text-muted-foreground">Kind</dt>
 			<dd>{kindOf()}</dd>

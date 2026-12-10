@@ -17,10 +17,27 @@ export type State = (typeof STATES)[number];
 /** Rows a listing page asks for. */
 export const PAGE_SIZE = 50;
 
+/**
+ * The CI access request whose service principal submitted a run. `request_id` and the two
+ * names come only to a caller who may see the Project's CI access; a name is `null` for
+ * someone who isn't a member of the Project now.
+ */
+export interface CISubmitter {
+	repository: string;
+	workflow: string;
+	ref: string;
+	request_id?: string;
+	requested_by?: string | null;
+	approved_by?: string | null;
+}
+
 export interface Owner {
 	kind: 'user' | 'service';
 	user_id: string | null;
+	/** A member's name; for a service principal an operator created, its name. */
 	name: string | null;
+	/** For a service principal created by a CI access request: what it pins. */
+	ci?: CISubmitter | null;
 }
 
 /** The job's shape as resolved (or requested): only what the server shows. */
@@ -128,6 +145,26 @@ export interface CancelOutcome {
 }
 
 /** A state's dot (see `Status`): finished, failed, in progress, or not known. */
+/** Who submitted a run, as one short label. */
+export function submitter(r: Pick<ExecutionRow, 'mine' | 'owner'>): string {
+	if (r.mine) return 'You';
+	if (!r.owner) return '—';
+	if (r.owner.kind === 'service') {
+		const ci = r.owner.ci;
+		if (ci) return `CI · ${ci.repository} (${ci.workflow.split('/').pop()})`;
+		return r.owner.name || 'Service';
+	}
+	return r.owner.name || 'Former member';
+}
+
+/** Who asked for and approved a run's CI access, for a caller who may see it. */
+export function ciApproval(ci: CISubmitter | null | undefined): string | null {
+	if (!ci?.request_id) return null;
+	const by = ci.requested_by || 'a former member';
+	const approver = ci.approved_by || 'a platform administrator';
+	return `Access requested by ${by}, approved by ${approver}`;
+}
+
 export function toneOf(state: string): 'ok' | 'bad' | 'warn' | 'info' | 'plain' {
 	if (state === 'SUCCEEDED') return 'ok';
 	if (state === 'FAILED') return 'bad';
