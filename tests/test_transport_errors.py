@@ -110,7 +110,9 @@ def test_a_capability_probe_timeout_reports_the_probe_deadline(controller, monke
     message = str(caught.value)
     assert "capability check (GetCapabilities) within 0.3 seconds" in message
     assert "submits nothing" in message
-    assert "900" not in message and "NEST_RPC_TIMEOUT" not in message
+    # The call's own deadline (NEST_RPC_TIMEOUT, 900 s) is not the one that expired.
+    # Checked as a phrase: the message names the Controller's random port.
+    assert "900 seconds" not in message and "NEST_RPC_TIMEOUT" not in message
     assert capfd.readouterr() == ("", "")
 
 
