@@ -1092,6 +1092,11 @@ def _print_gpu_types(
                 if value is not None
             )
             usage = f"; {g.project_gpus_in_use} in use by your Project" if caps else ""
+            if caps and g.project_gpus_counted > g.project_gpus_in_use:
+                usage += (
+                    f", {g.project_gpus_counted} counted against the limit with GPUs of "
+                    "no recorded type that may be this one"
+                )
             limit = f"; limit {caps}{usage}" if caps else ""
             print(
                 f"  {g.gpu_type:<12} {where}: {g.architecture}, up to "

@@ -1478,28 +1478,28 @@ class RegistryAdmission:
         only with the registry's reservations, so without admission limits a
         capped call is refused (`gpu_type_limit_unenforced`).
         """
+        inventory = self.profile.gpu_types
+        capped_here = None
+        if inventory is not None and inventory.limits:
+            capability = inventory.partition(partition)
+            if capability is not None:
+                capped_here = [name for name, _ in capability.gpu_types if inventory.limit(name)]
+            # Even without `gpu`, the script's own directives can allocate GPUs.
+            if request.kind == "batch" and (capability is None or capped_here):
+                raise AdmissionRefusedError(
+                    "gpu_type_limit_unbounded",
+                    f"Partition {partition!r} has GPU types the operator limits, and a "
+                    "batch script's own #SBATCH directives can allocate them beyond any "
+                    "limit; submit the call with @nest.remote instead. Nothing was submitted",
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                )
         if reservation.gpu < 1:
             return reservation, None
-        inventory = self.profile.gpu_types
         explicit = gpu.gpu_type if gpu is not None else None
         attributed = attributed_gpu_type(inventory, partition, explicit)
         reservation = dataclasses.replace(reservation, gpu_type=attributed)
         if inventory is None or not inventory.limits:
             return reservation, None
-        capability = inventory.partition(partition)
-        capped_here = (
-            [name for name, _ in capability.gpu_types if inventory.limit(name)]
-            if capability is not None
-            else None
-        )
-        if request.kind == "batch" and (capped_here is None or capped_here):
-            raise AdmissionRefusedError(
-                "gpu_type_limit_unbounded",
-                f"Partition {partition!r} has GPU types the operator limits, and a batch "
-                "script's own #SBATCH directives can allocate them beyond any limit; "
-                "submit the call with @nest.remote instead. Nothing was submitted",
-                grpc.StatusCode.FAILED_PRECONDITION,
-            )
         if attributed is None and (capped_here is None or capped_here):
             raise AdmissionRefusedError(
                 "gpu_type_required",
@@ -1508,6 +1508,7 @@ class RegistryAdmission:
                 "(see `nest gpu-types list`). Nothing was submitted",
                 grpc.StatusCode.FAILED_PRECONDITION,
             )
+        self._check_build_gpu_type(request, partition, attributed)
         if attributed is None:
             return reservation, None
         limit = inventory.limit(attributed)
@@ -1521,12 +1522,61 @@ class RegistryAdmission:
                 "only with its Execution Registry required; nothing was submitted",
                 grpc.StatusCode.FAILED_PRECONDITION,
             )
-        return reservation, GpuTypeCap(
+        return reservation, self.gpu_type_cap(attributed)
+
+    def gpu_type_cap(self, gpu_type: str) -> GpuTypeCap | None:
+        """
+        The operator's cap on `gpu_type` with the partitions that decide which
+        unattributed reservations count against it, or `None` when it has none.
+        """
+        inventory = self.profile.gpu_types
+        limit = inventory.limit(gpu_type) if inventory is not None else None
+        if inventory is None or limit is None:
+            return None
+        return GpuTypeCap(
             limit,
             offered_on=tuple(
-                p.name for p in inventory.partitions if p.capability(attributed) is not None
+                p.name for p in inventory.partitions if p.capability(gpu_type) is not None
             ),
             described=tuple(p.name for p in inventory.partitions),
+        )
+
+    def _check_build_gpu_type(
+        self, request: SubmissionRequest, partition: str, attributed: str | None
+    ) -> None:
+        """
+        Refuses a call whose environment build would hold GPUs (`ENV_BUILD_GPUS`)
+        that no cap can count, where the inventory sets `gpu_type_limits`. The build
+        asks for untyped GPUs on its own partition (`ENV_BUILD_PARTITION`, else the
+        call's), and its GPUs are reserved within the attempt's single reservation,
+        attributed to the worker's type. That is counted correctly only when the
+        build partition offers no capped type, or offers just the one type the
+        reservation is attributed to. A CPU-only build is never refused.
+
+        Raises:
+            [`admission.AdmissionRefusedError`]: `gpu_type_limit_unbounded`.
+        """
+        inventory = self.profile.gpu_types
+        if inventory is None or not inventory.limits or request.environment_digest is None:
+            return
+        build_gpus, _, build_partition = environment_build_allocation(
+            self.profile.shape, partition=partition
+        )
+        if build_gpus < 1 or build_partition is None:
+            return
+        built_on = inventory.partition(build_partition)
+        if built_on is not None:
+            types = [name for name, _ in built_on.gpu_types]
+            if not any(inventory.limit(name) for name in types) or types == [attributed]:
+                return
+        raise AdmissionRefusedError(
+            "gpu_type_limit_unbounded",
+            f"The environment build holds {build_gpus} GPU(s) on partition "
+            f"{build_partition!r}, where Slurm may place it on a GPU type the operator "
+            "limits that this call's reservation doesn't count; nothing was submitted. "
+            "The operator can build without GPUs (ENV_BUILD_GPUS=0) or on a partition "
+            "offering no limited type",
+            grpc.StatusCode.FAILED_PRECONDITION,
         )
 
     def _gpu_type(

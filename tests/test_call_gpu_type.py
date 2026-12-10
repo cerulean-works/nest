@@ -981,7 +981,8 @@ class GpuTypeCLITests(_GpuTypeMixin, _LimitsBase):
 
 class GpuTypeLimitTests(_GpuTypeMixin, _LimitsBase):
     """`h200` is capped at 16 GPUs per Project and 24 in total, `h100` at 4 per Project.
-    Both Projects' default account `proj` may require `h200` on `16gpus`."""
+    Both Projects' default account `proj` may require `h200` on `16gpus`, and
+    Project `alpha`'s uncapped `a100` there too."""
 
     limits = PARTITION_LIMITS
 
@@ -991,15 +992,16 @@ class GpuTypeLimitTests(_GpuTypeMixin, _LimitsBase):
         for project in (self.project, self.other):
             self.entitle("proj", "16gpus", project=project)
             self.grant_gpu_type("proj", "16gpus", "h200", project=project)
+        self.grant_gpu_type("proj", "16gpus", "a100")
         self.admission = self.limited_admission()
 
-    def admit(self, user=None, project=None, **request):
+    def admit(self, user=None, project=None, kind="execution", **request):
         _, session_id = self.session(user or self.member)
         principal = Principal(user or self.member, "cli", frozenset({"jobs:run"}), session_id)
         return self.admission.admit(
             principal,
             project or self.project,
-            SubmissionRequest("execution", **request),
+            SubmissionRequest(kind, **request),
             execution_id=uuid.uuid4().hex,
         )
 
@@ -1080,8 +1082,15 @@ class GpuTypeLimitTests(_GpuTypeMixin, _LimitsBase):
         self.assertEqual(refused.reason, "gpu_type_required")
 
     def test_a_batch_script_on_a_capped_partition_is_refused(self):
-        refused = self.refusal(script="hello.sbatch", gpu=1)
-        self.assertEqual(refused.reason, "gpu_type_limit_unbounded")
+        # Its own #SBATCH directives can allocate capped GPUs, even without `gpu`.
+        for gpu in (1, 0):
+            with self.subTest(gpu=gpu):
+                refused = self.refusal(
+                    kind="batch", workdir=self.batch_dir(), script="hello.sbatch", gpu=gpu
+                )
+                self.assertEqual(refused.reason, "gpu_type_limit_unbounded")
+                self.assertEqual(refused.code, grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertEqual(self.attempts(), [])
 
     def test_live_reservations_without_a_type_count_conservatively(self):
         # As across the 0034 upgrade, or before the operator set the limits: live
@@ -1098,6 +1107,74 @@ class GpuTypeLimitTests(_GpuTypeMixin, _LimitsBase):
         self.assertEqual(refused.details["current"], 16)
         # GPUs on dev, which offers no h200, never count against it.
         self.admit(gpu=2)
+
+    def batch_on(self, partition):
+        return self.admit(
+            kind="batch", workdir=self.batch_dir(), script="hello.sbatch", partition=partition
+        )
+
+    def test_a_live_batch_script_from_before_the_caps_blocks_its_types(self):
+        # Admitted before the operator set the limits, with no GPUs declared: its own
+        # directives may hold any number of h200 GPUs, so h200 can't be counted.
+        self.use_gpu_types(_document())
+        self.admission = self.limited_admission()
+        batch = self.batch_on("16gpus")
+        self.use_gpu_types(_document(gpu_type_limits=LIMITS))
+        self.admission = self.limited_admission()
+        attempts = len(self.attempts())
+        refused = self.refusal(gpu=1, partition="16gpus", gpu_type="h200")
+        self.assertEqual(refused.reason, "limit_gpu_type_unbounded")
+        self.assertEqual(refused.code, grpc.StatusCode.RESOURCE_EXHAUSTED)
+        self.assertEqual(refused.details["limit_source"], "gpu_type_inventory")
+        self.assertEqual(len(self.attempts()), attempts)
+        # dev offers no h200: h100 is blocked only by a batch script there.
+        self.admit(gpu=1)
+        self.registry.finish_attempt(batch.attempt.id, "failed")
+        self.admit(gpu=1, partition="16gpus", gpu_type="h200")
+
+    def test_a_gpu_environment_build_must_be_countable(self):
+        self.profile = dataclasses.replace(
+            self.profile, shape=dataclasses.replace(self.profile.shape, env_build_gpus=1)
+        )
+        self.admission = self.limited_admission()
+        digest = "sha256:" + "a" * 64
+        # 16gpus offers capped h200 among other types: the build's untyped GPU may
+        # land on h200 whatever the worker's type.
+        attempts = len(self.attempts())
+        for gpu_type in ("h200", "a100"):
+            with self.subTest(gpu_type=gpu_type):
+                refused = self.refusal(
+                    gpu=1, partition="16gpus", gpu_type=gpu_type, environment_digest=digest
+                )
+                self.assertEqual(refused.reason, "gpu_type_limit_unbounded")
+                self.assertIn("environment build", str(refused))
+        self.assertEqual(len(self.attempts()), attempts)
+        # dev offers only h100, which the reservation is attributed to.
+        self.admit(gpu=1, environment_digest=digest)
+        self.assertEqual(self.reservation_of_latest()["gpu_type"], "h100")
+        # Without an environment no build runs.
+        self.admit(gpu=1, partition="16gpus", gpu_type="a100")
+
+    def test_a_cpu_only_environment_build_is_unchanged(self):
+        self.assertEqual(self.profile.shape.env_build_gpus, 0)
+        digest = "sha256:" + "a" * 64
+        self.admit(gpu=1, partition="16gpus", gpu_type="a100", environment_digest=digest)
+
+    def test_the_counted_occupancy_includes_unattributed_gpus(self):
+        self.use_gpu_types(_document())
+        self.admission = self.limited_admission()
+        self.admit(gpu=12, partition="16gpus")
+        self.use_gpu_types(_document(gpu_type_limits=LIMITS))
+        self.admission = self.limited_admission()
+        self.admit(gpu=2, partition="16gpus", gpu_type="h200")
+        cap = self.admission.gpu_type_cap("h200")
+        assert cap is not None
+        caps = {"h200": cap}
+        self.assertEqual(self.registry.gpu_type_usage(self.project, self.platform_id), {"h200": 2})
+        self.assertEqual(
+            self.registry.gpu_type_occupancy(self.project, self.platform_id, caps), {"h200": 14}
+        )
+        self.assertIsNone(self.admission.gpu_type_cap("a100"))
 
     def test_caps_apply_under_the_slurm_admission_policy_too(self):
         self.admission = self.limited_admission(
@@ -1170,7 +1247,7 @@ class ListGpuTypesTests(_GpuTypeMixin, _LimitsBase):
             ("x86_64", 16, False),
         )
         self.assertEqual((h200.max_gpus_per_project, h200.max_gpus), (16, 24))
-        self.assertEqual(h200.project_gpus_in_use, 8)
+        self.assertEqual((h200.project_gpus_in_use, h200.project_gpus_counted), (8, 8))
         self.assertTrue(listed[("dev", "h100")].default_partition)
         self.assertEqual(listed[("16gpus", "a100")].max_gpus_per_project, 0)  # no limit
 

@@ -575,6 +575,10 @@ message GpuTypeInfo {
     int32 max_gpus = 7;
     // GPUs of the type the Project's live attempts hold now on the Platform.
     int32 project_gpus_in_use = 8;
+    // GPUs counted against max_gpus_per_project now: project_gpus_in_use plus
+    // the Project's live GPUs attributed to no type that may be of this one.
+    // 0 when the type has no cap.
+    int32 project_gpus_counted = 9;
 }
 
 message ListGpuTypesResponse {
