@@ -11,7 +11,8 @@ def main() -> int:
     Reads input and output paths from `sys.argv`. Loads cloudpickle from the
     `.nest-bootstrap` directory beside the output file, and puts the directories
     in `NEST_SOURCE_PATH` (the caller's extracted source) on `sys.path` after it.
-    Writes the return value
+    Runs the function with its stdout and stderr in `user.out` beside the output
+    (`nest_user_output`, a copy of `nest.user_output`). Writes the return value
     or a remote error record to the output file, then the outcome sidecar
     (`nest_outcome`, a copy of `nest.outcome`) saying which. Returns the exit
     status: non-zero (`RANK_RAISED_EXIT`) only for a distributed rank that raised.
@@ -38,6 +39,7 @@ def main() -> int:
 
     import cloudpickle
     import nest_outcome  # ty: ignore[import-not-found]
+    import nest_user_output  # ty: ignore[import-not-found]
 
     # Resolved from the bootstrap directory at runtime.
     from nest_logging import (  # ty: ignore[import-not-found]
@@ -53,10 +55,12 @@ def main() -> int:
         request_context(os.getenv("NEST_REQUEST_ID")),
         operation(logger, "User environment execution"),
     ):
-        return _execute(input_path, output_path, cloudpickle, nest_outcome, logger)
+        return _execute(
+            input_path, output_path, cloudpickle, nest_outcome, logger, nest_user_output
+        )
 
 
-def _execute(input_path, output_path, cloudpickle, outcome, logger) -> int:
+def _execute(input_path, output_path, cloudpickle, outcome, logger, user_output) -> int:
     """
     Runs the call and records its outcome. Returns the exit status: `0`, or
     `outcome.RANK_RAISED_EXIT` for a distributed rank whose call raised, so that srun
@@ -66,7 +70,9 @@ def _execute(input_path, output_path, cloudpickle, outcome, logger) -> int:
         with input_path.open("rb") as f:
             func, args, kwargs = cloudpickle.load(f)
 
-        result = func(*args, **kwargs)
+        # The function's stdout and stderr go to its own file (#287).
+        with user_output.captured(output_path.parent):
+            result = func(*args, **kwargs)
         if os.environ.get("NEST_DISCARD_RESULT") == "1":
             # A distributed call keeps only rank 0's value.
             result = None

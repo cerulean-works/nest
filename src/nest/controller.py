@@ -124,7 +124,7 @@ from .errors import (
 from .executor import execute
 from .gpu_types import GpuTypeError, resolve_gpu_type
 from .mail import start_email_service
-from .outcome import WORKER_PROTOCOL, InvalidOutcomeError
+from .outcome import MAX_RANK, WORKER_PROTOCOL, InvalidOutcomeError, separates_output
 from .proto import execution_pb2, execution_pb2_grpc
 from .rpc_guard import RpcGuard, current_client, server_options
 from .slurm_options import SBATCH, SlurmOptionError, SlurmOptions
@@ -2042,6 +2042,34 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         assert record is not None
         return record
 
+    def _require_platform_admin(
+        self, context, principal: Principal | ServiceCaller | None, record: dict, execution_id: str
+    ) -> None:
+        """
+        Refuses a read reserved for Platform administrators (the worker job log,
+        #287) unless the caller is an active `platform_admin`: `PERMISSION_DENIED`
+        `platform_admin_required`. A service principal is never one.
+        """
+        access = self.access
+        assert access is not None and principal is not None
+        message = "Only a Platform administrator reads an execution's worker job log"
+        if isinstance(principal, ServiceCaller):
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "platform_admin_required"),))
+            context.abort(grpc.StatusCode.PERMISSION_DENIED, f"{message} [platform_admin_required]")
+            raise AssertionError("context.abort raises")  # noqa: TRY004
+        user = principal
+
+        def check() -> None:
+            access.require_platform_admin(
+                user, record["project_id"], execution_id=execution_id, read="worker_log"
+            )
+
+        try:
+            self._guarded(context, check)
+        except AccessDeniedError:
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "platform_admin_required"),))
+            context.abort(grpc.StatusCode.PERMISSION_DENIED, f"{message} [platform_admin_required]")
+
     @staticmethod
     def _owner(principal: Principal | ServiceCaller) -> dict:
         """The registry owner arguments of a caller: a User or a service principal."""
@@ -2493,9 +2521,18 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
     @_logged_rpc
     def GetExecutionLog(self, request, context):
         """
-        Returns a bounded part of an execution's worker job log (C05/C06 subset):
-        the Slurm output file of its latest attempt's job, read through this
-        Controller's own channel, as the job wrote it.
+        Returns a bounded part of one of an execution's logs (C05/C06 subset), of
+        its latest attempt, read through this Controller's own channel, as written
+        (#287):
+
+        - `stream` `""` or `output`: what the function wrote to stdout and stderr
+          (`user.out` of the attempt; rank 0's, or `rank`'s, for a distributed
+          call). An attempt whose worker predates protocol 5 has none:
+          `FAILED_PRECONDITION` with `nest-error-kind` `output_not_separated`.
+        - `worker`: the job's whole Slurm output file, with the platform's own
+          lines. Needs an active `platform_admin` besides the checks below
+          (`PERMISSION_DENIED` `platform_admin_required`); a service principal is
+          never one.
 
         Without `offset` it answers the log's last `limit` bytes; with one, at most
         `limit` bytes from there, so a client follows a live log by passing back
@@ -2508,8 +2545,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         `NOT_FOUND`) and, as for the result, `artifact.read_sensitive` (an Owner or
         Admin reads any execution's log, a member only their own, and a viewer none:
         `PERMISSION_DENIED`), and every allowed read that is not refused below is
-        recorded in the audit log (`run.read` with `read: logs`) before anything
-        is read. `state` and
+        recorded in the audit log (`run.read` with `read: output` or `read:
+        worker_log`) before anything is read. `state` and
         `terminal` are refreshed from Slurm first, as `GetExecution` does, so a
         client that only follows the log still sees it end. An execution with
         no Slurm job yet, or whose output file does not exist, answers
@@ -2531,11 +2568,27 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         offset = request.offset if request.HasField("offset") else None
         if offset is not None and offset < 0:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "offset must not be negative")
+        stream = request.stream or "output"
+        if stream not in ("output", "worker"):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "stream must be output or worker")
+        rank = request.rank if request.HasField("rank") else None
+        if rank is not None and (not 0 <= rank <= MAX_RANK or stream != "output"):
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"rank must be from 0 to {MAX_RANK}, for the output stream",
+            )
         record = self._authorize_execution(
             context, principal, Action.RUN_READ, execution_id, output=True
         )
         execution, attempt = self._latest(context, record)
         assert execution is not None
+        distributed = bool(execution.requested_options.get("nodes"))
+        if rank is not None and not distributed:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT, "rank applies to a distributed call only"
+            )
+        if stream == "output" and distributed:
+            rank = rank or 0
         if execution.kind != "execution":
             context.set_trailing_metadata(((ERROR_KIND_METADATA, "execution_no_log"),))
             context.abort(
@@ -2557,16 +2610,20 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 )
 
         refuse_inoperable(attempt)
+        if stream == "worker":
+            self._require_platform_admin(context, principal, record, execution_id)
         # Only a read that can go ahead is recorded, before anything is read (no
         # SSH call yet), and it is refused if it cannot be recorded. Authorizing
         # again here also covers access revoked since the check above.
+        audited: dict[str, object] = {
+            "read": "worker_log" if stream == "worker" else "output",
+            "offset": offset,
+            "limit": limit,
+        }
+        if rank is not None:
+            audited["rank"] = rank
         record = self._authorize_execution(
-            context,
-            principal,
-            Action.RUN_READ,
-            execution_id,
-            audited={"read": "logs", "offset": offset, "limit": limit},
-            output=True,
+            context, principal, Action.RUN_READ, execution_id, audited=audited, output=True
         )
         # The state is refreshed from Slurm before the log is read, so once it is
         # final, the bytes read include everything the job wrote.
@@ -2579,11 +2636,30 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             slurm_job_id=job_id or 0,
             state=state.state,
             terminal=state.terminal,
+            stream=stream,
         )
-        if job_id is None:
+        if job_id is None or attempt is None:
             return answer
+        if stream == "output" and not separates_output(attempt.worker_protocol):
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "output_not_separated"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"Execution {execution_id} ran on a worker that predates separate output "
+                "(worker protocol 5): its output is only in the worker job log, which only a "
+                "Platform administrator reads [output_not_separated]",
+            )
         try:
-            window = admission.backend.read_log_window(job_id, offset=offset, limit=limit)
+            if stream == "worker":
+                window = admission.backend.read_log_window(job_id, offset=offset, limit=limit)
+            else:
+                window = admission.backend.read_output_window(
+                    execution_id,
+                    attempt.attempt_number,
+                    rank=rank,
+                    job_id=job_id,
+                    offset=offset,
+                    limit=limit,
+                )
         except InfrastructureError as exc:
             logger.warning("Execution log not read execution_id=%s kind=%s", execution_id, exc.kind)
             _abort_infrastructure(context, exc, execution_id=execution_id)
