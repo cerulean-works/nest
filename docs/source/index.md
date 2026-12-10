@@ -23,24 +23,20 @@ API may change before 1.0. See [Hosted Early Access pilot](early-access).
 ## Quickstart
 
 **[Run your first remote function in four steps](quickstart):** install, log in,
-write `main.py`, run.
+write `main.py`, run. Install `v0.1.0a5` only once it is listed on the
+[Releases page](https://github.com/cerulean-works/nest/releases):
 
 ```bash
 uv init --python 3.14 hello-nest
 cd hello-nest
-uv add "nest @ git+https://github.com/cerulean-works/nest@5aeb74acf464f80ad6da9433dfad79c9b64af486"
-export NEST_PROFILE=hosted   # only for this pre-v0.1.0a5 commit
+uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
 uv run nest login
 uv run python main.py
 ```
 
 You need uv, a Google account and an eligible Project; no Tailscale, Controller
-address or Project ID. From `v0.1.0a5` on, the hosted profile is the SDK's default,
-so no `NEST_*` setting is needed at all; the pinned commit predates that default.
-The commit is the Early Access commit the operator confirmed on the hosted Release
-deployment (it has `.remote()` but not `.submit()`). Do not install the planned
-release `v0.1.0a5` until it is listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases) (see
+address, Project ID or `NEST_*` setting: the hosted profile is the SDK's default.
+Until `v0.1.0a5` is listed, it is only planned, and the install may fail (see
 [Install Nest](installation)).
 
 No access yet? See [Who can join](early-access#who-can-join). Something wrong? See

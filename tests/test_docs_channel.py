@@ -11,6 +11,7 @@ import importlib.util
 import re
 import shutil
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -33,8 +34,18 @@ requires_checkout = unittest.skipUnless(
 )
 
 MAIN_ONLY = re.compile(r"main\.nest\.cerulean\.works|grpc\.main\.nest")
+# The historical Early Access commit, replaced by the release install (M3, 2026-12-09).
 EARLY_ACCESS_PIN = "5aeb74acf464f80ad6da9433dfad79c9b64af486"
-HOSTED_LOGIN = "\nexport NEST_PROFILE=hosted\nuv run nest login\n"
+
+
+def release_install() -> str:
+    """The release install this checkout's docs give: `@v<package version>`."""
+    version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+    return f"cerulean-works/nest@v{version}"
+
+
+# The hosted profile is the SDK's default (H09), so Release's login needs no setting.
+HOSTED_LOGIN = "```bash\nuv run nest login\n```"
 
 
 @requires_checkout
@@ -48,7 +59,8 @@ class ReleaseTextTest(unittest.TestCase):
     def test_release_quickstart_keeps_the_hosted_path(self):
         text = (DOCS / "quickstart.md").read_text()
         self.assertIn(HOSTED_LOGIN, text)
-        self.assertIn(EARLY_ACCESS_PIN, text)
+        self.assertIn(release_install(), text)
+        self.assertNotIn(EARLY_ACCESS_PIN, text)
         self.assertIn("https://nest.cerulean.works/console", text)
 
     def test_main_page_is_not_a_release_page(self):
@@ -82,6 +94,7 @@ class MainRenderTest(unittest.TestCase):
         # Main's gateway is a listed address; the unlisted-address override is not needed.
         self.assertNotIn("export NEST_HOSTED_SESSION_ADDRESS", self.quickstart)
         self.assertNotIn(EARLY_ACCESS_PIN, self.quickstart)
+        self.assertNotIn(release_install(), self.quickstart)
         self.assertNotIn("https://nest.cerulean.works/console", self.quickstart)
 
     def test_shared_steps_are_unchanged(self):

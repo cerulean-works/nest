@@ -26,9 +26,10 @@ RELEASES_PAGE = "https://github.com/cerulean-works/nest/releases"
 TAG_INSTALL = re.compile(r"cerulean-works/nest(?:\.git)?@(v\d[\w.]*)")
 COMMIT_INSTALL = re.compile(r"cerulean-works/nest(?:\.git)?@([0-9a-f]{40})\b")
 # The Early Access commit: operator-confirmed on the Release deployment on 2026-11-29
-# (#133). Historical evidence; it is replaced only from R0 evidence (#112, #152).
+# (#133). Replaced by the release install (maintainer decision M3, 2026-12-09): it may
+# be named as history, never installed.
 EARLY_ACCESS_PIN = "5aeb74acf464f80ad6da9433dfad79c9b64af486"
-PIN_INSTALL = f'uv add "nest @ git+https://github.com/cerulean-works/nest@{EARLY_ACCESS_PIN}"'
+M3_DECISION = "https://github.com/cerulean-works/nest/issues/116#issuecomment-7549776267"
 
 requires_docs = unittest.skipUnless(DOCS.is_dir(), "requires the repository's docs/source")
 
@@ -132,6 +133,13 @@ class TagInstallTests(unittest.TestCase):
         conditions = (RELEASES_PAGE, "installation#releases-and-main")
         for page in user_facing_pages():
             text = page.read_text()
+            if page.suffix == ".py":
+                # A script's `#` comments are not Markdown headings: the condition
+                # only has to be in the same file.
+                if tag in text:
+                    with self.subTest(page=page.name):
+                        self.assertIn(RELEASES_PAGE, text)
+                continue
             for part in markdown_sections(text):
                 if tag not in part:
                     continue
@@ -171,68 +179,74 @@ class TagInstallTests(unittest.TestCase):
 
 
 @requires_docs
-class EarlyAccessPinTests(unittest.TestCase):
+class ReleaseInstallTests(unittest.TestCase):
     """
-    Until a tag is published, the hosted Early Access path (#133) installs the full
-    commit the Release deployment runs: never a missing tag, never a moving `main`.
+    The hosted Early Access path installs the release tag, never a commit pin or a
+    moving `main` (M3, 2026-12-09). The tag's docs cannot change after the tag, so
+    the release install is written before it, condition first.
     """
 
     FIRST_RUN = (README, QUICKSTART, DOCS / "index.md", DOCS / "early-access.md")
-    PIN_PAGES = (
-        *FIRST_RUN,
+    INSTALL_PAGES = (
+        README,
+        QUICKSTART,
+        DOCS / "index.md",
         INSTALLATION,
         DOCS / "hosted-connection.md",
-        RELEASING,
         ROOT / "examples" / "hosted_remote.py",
     )
 
-    def test_every_commit_pin_is_the_early_access_pin(self):
+    def release_install(self) -> str:
+        return f'uv add "nest @ git+https://github.com/cerulean-works/nest@v{package_version()}"'
+
+    def test_no_page_installs_a_commit_pin(self):
         for page in user_facing_pages():
-            for found in COMMIT_INSTALL.findall(page.read_text()):
-                with self.subTest(page=page.name):
-                    self.assertEqual(found, EARLY_ACCESS_PIN)
-
-    def test_the_pin_is_named_wherever_the_hosted_path_is_installed(self):
-        for page in self.PIN_PAGES:
             with self.subTest(page=page.name):
-                self.assertIn(EARLY_ACCESS_PIN, page.read_text())
+                self.assertEqual(COMMIT_INSTALL.findall(page.read_text()), [])
 
-    def test_first_run_installs_the_pin_and_no_tag_or_main(self):
+    def test_the_release_is_installed_wherever_the_hosted_path_is_installed(self):
+        tag = f"cerulean-works/nest@v{package_version()}"
+        for page in self.INSTALL_PAGES:
+            with self.subTest(page=page.name):
+                self.assertIn(tag, page.read_text())
+
+    def test_first_run_installs_the_release_after_its_condition(self):
         quickstart = section(QUICKSTART.read_text(), "## 1. Install")
         readme = section(README.read_text(), "## Quickstart")
         readme = readme[readme.index("**1. Install**") : readme.index("**2. Log in**")]
         for name, install in (("quickstart", quickstart), ("readme", readme)):
             with self.subTest(page=name):
                 command = blocks(install, "bash")[0]
-                self.assertIn(PIN_INSTALL, command)
-                self.assertNotRegex(command, TAG_INSTALL)
+                self.assertIn(self.release_install(), command)
+                self.assertNotRegex(command, COMMIT_INSTALL)
                 self.assertNotIn("cerulean-works/nest@main", install)
+                self.assertLess(install.index(RELEASES_PAGE), install.index(command))
 
-    def test_installation_offers_the_pin_before_the_tag(self):
+    def test_installation_has_no_pilot_pin_section(self):
         text = INSTALLATION.read_text()
-        pilot = section(text, "## Install for the hosted Early Access pilot")
-        self.assertIn(PIN_INSTALL, pilot)
-        self.assertIn(f'rev = "{EARLY_ACCESS_PIN}"', pilot)
-        self.assertIn(f'version = "{package_version()}"', pilot)
-        self.assertLess(
-            text.index("## Install for the hosted Early Access pilot"),
-            text.index("## Install with uv"),
-        )
+        self.assertNotIn("## Install for the hosted Early Access pilot", text)
+        self.assertNotIn("install-for-the-hosted-early-access-pilot", text)
+        for page in user_facing_pages():
+            with self.subTest(page=page.name):
+                self.assertNotIn(
+                    "installation#install-for-the-hosted-early-access-pilot", page.read_text()
+                )
 
     def test_the_evidence_is_dated_and_marked_historical(self):
         status = section((DOCS / "early-access.md").read_text(), "## What is available today")
+        # The replaced pin is named only as the earlier pilot SDK, with its date.
         self.assertIn("2026-11-29", status)
-        self.assertIn("historical", status)
-        # The pin predates the hosted default (#221), so its users still opt in.
+        self.assertIn(EARLY_ACCESS_PIN[:7], status)
+        # The replaced pin predates the hosted default (#221): name its opt-in.
         self.assertIn("predates the hosted default", status)
         self.assertIn("export NEST_PROFILE=hosted", status)
         self.assertIn("H09", status)
 
     def test_gate_records_agree_that_the_gateway_serves_the_cohort(self):
-        # Once first-run docs onboard partners through NEST_PROFILE=hosted, no page
-        # may still call the public gateway a staging-only pilot, while the gate
-        # record keeps default activation and its approval explicitly pending.
-        self.assertIn("NEST_PROFILE=hosted", section(QUICKSTART.read_text(), "## 2. Log in"))
+        # Once first-run docs onboard partners through the hosted gateway, no page
+        # may still call it a staging-only pilot. With the release install, the
+        # hosted profile is the default, so the first run sets no profile.
+        self.assertNotIn("NEST_PROFILE", section(QUICKSTART.read_text(), "## 2. Log in"))
         limitations = section(README.read_text(), "## Known Limitations")
         self.assertNotIn("staging pilot", limitations)
         self.assertIn("Early Access", limitations)
@@ -255,8 +269,8 @@ class EarlyAccessPinTests(unittest.TestCase):
         self.assertIn("H09", warning)
 
     def test_the_zero_env_hosted_path_is_canonical_from_v0_1_0a5(self):
-        # #221 (G5, G6a): the first-run pages name the zero-env path for v0.1.0a5
-        # and say that the pinned, earlier commit still needs the opt-in.
+        # #221 (G5, G6a): the first-run pages name the zero-env path for v0.1.0a5,
+        # which they install (M3); earlier SDKs still need the opt-in.
         pages = {
             "quickstart": section(QUICKSTART.read_text(), "## 2. Log in"),
             "readme": section(README.read_text(), "## Quickstart"),
@@ -370,35 +384,47 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertIn("@<candidate SHA>", checklist)
         self.assertIn("**after** the tag, in step 7", checklist)
 
-    def test_the_early_access_pin_is_labeled_with_its_limits(self):
-        # #152 (F3): the historical pin lacks `.submit()`; say so wherever it is
-        # explained, and keep the deployed-revision evidence gap visible.
-        for page in (README, DOCS / "installation.md", DOCS / "early-access.md", QUICKSTART):
+    def test_the_replaced_pin_is_labeled_with_its_limits(self):
+        # #152 (F3): wherever the historical pin is still named, say it has no
+        # `.submit()`, so nobody reinstalls it expecting detached executions.
+        for page in user_facing_pages():
+            text = page.read_text()
+            if EARLY_ACCESS_PIN[:7] not in text:
+                continue
             with self.subTest(page=page.name):
-                text = page.read_text()
                 self.assertIn(".submit()", text)
-                self.assertIn("2026-11-29", text)
-        self.assertIn("no `.submit()`", (DOCS / "detached-executions.md").read_text())
 
-    def test_recorded_r0_provenance_is_stated_but_not_compatibility(self):
-        # Review of #153 (P2): R0 of 2026-12-05 is recorded; the docs state the
-        # deployed revision but keep the pin until a compatibility run and approval.
-        for page in (
-            README,
-            DOCS / "installation.md",
-            DOCS / "early-access.md",
-            DOCS / "detached-executions.md",
-            ROOT / "docs" / "release-notes" / f"v{package_version()}.md",
-        ):
-            with self.subTest(page=page.name):
-                text = page.read_text()
-                self.assertIn("ad64942", text)
-                self.assertNotIn("No newer evidence", text)
-                self.assertNotIn("no sanitized record yet", text)
-        status = section((DOCS / "early-access.md").read_text(), "## What is available today")
-        # Review of #153 (P3): the maintainer approves a pin; the operator announces it.
-        self.assertIn("maintainer approves a new compatible commit", status)
-        self.assertNotIn("changes only when the operator announces", status)
+    def test_operator_steps_match_the_release_template(self):
+        # Review of #232: the upgrade path must not set a Release Console value that
+        # contradicts deploy/environments/release.env.example.
+        template = {}
+        env_file = ROOT / "deploy" / "environments" / "release.env.example"
+        for line in env_file.read_text().splitlines():
+            name, sep, value = line.partition("=")
+            if sep and not line.startswith("#"):
+                template[name.strip()] = value.strip().strip("'\"")
+        steps = section(self.notes(), "## Operator upgrade path")
+        for name in ("NEST_CONSOLE_HOSTED_PROFILE", "NEST_CONSOLE_INSTALL_REF"):
+            stated = set(re.findall(rf"`{name}=([^`]+)`", steps))
+            with self.subTest(setting=name):
+                self.assertTrue(stated, f"the upgrade path names {name}")
+                self.assertEqual(stated, {template[name]})
+
+    def test_r0_provenance_stays_in_the_notes(self):
+        # Review of #153: R0 of 2026-12-05 stays recorded as provenance in the notes;
+        # the pin replacement rests on the pre-tag check of the candidate (M3, G6(f)).
+        notes = self.notes()
+        self.assertIn("ad64942", notes)
+        (g6,) = [
+            line
+            for line in section(notes, "## Release status: BLOCKED").splitlines()
+            if line.startswith("| G6 |")
+        ]
+        self.assertIn("@<candidate SHA>", g6)
+        # The maintainer's M3 record is linked wherever M3 is cited (review of #232).
+        self.assertIn(f"[M3]({M3_DECISION})", g6)
+        self.assertIn(f"[M3]({M3_DECISION})", section(notes, "## Evidence and outstanding gates"))
+        self.assertIn(M3_DECISION, RELEASING.read_text())
 
     def test_draft_notes_do_not_exclude_h09_from_the_release(self):
         notes = self.notes()
