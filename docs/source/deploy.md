@@ -109,6 +109,65 @@ Directory purposes:
 
 The Controller passes the configured working directory to Slurm jobs. Inside Apptainer, this directory is mounted at `/workspace`.
 
+### Environment disk use
+
+An environment's size is mostly the unpacked size of its dependencies. The uv cache
+under `cache/uv` also keeps every package a build installed. With the default
+`ENV_LINK_MODE=hardlink` ([Environment build](configuration#environment-build)) the
+two share the same files:
+
+| Link mode | First environment with a package | Each further environment with the same package |
+| --- | --- | --- |
+| `hardlink` | About once its unpacked size, for cache and environment together | Almost nothing for that package |
+| `copy` (or a filesystem without hardlinks) | About twice its unpacked size | About its unpacked size again |
+
+A PyTorch environment with CUDA wheels takes about 5 GiB, so about 10 GiB with
+copies. Each runtime image has its own environments (`runtimes/<runtime ID>`).
+
+Each successful build writes the size to its log (`env-<job ID>.out` in the work
+directory):
+
+```text
+Environment size: venv 5300.0 MiB, 5290.0 MiB of it hardlinked
+```
+
+Almost nothing hardlinked, with `ENV_LINK_MODE=hardlink`, means the filesystem
+refused the links and uv copied; its warning is earlier in the log. For the current
+total, measure both directories in one command, which counts a shared file once:
+
+```bash
+du -sh "$NEST_SLURM_WORKDIR"/cache/uv "$NEST_SLURM_WORKDIR"/environments
+```
+
+**Shared files are read-only.** Writing into a hardlinked file would change the
+cache and every environment that holds it, so the build removes write permission
+from those files. A function that edits an installed package's file in place gets
+`PermissionError`; creating, replacing and deleting files still works. This stops
+accidents, not intent: jobs run as the Controller's Slurm account, which can restore
+the permission and can write the cache itself, as before
+(see [Security](security)).
+
+**Reclaiming space.** Clearing the uv cache does not damage existing environments:
+removing a hardlinked file from the cache leaves it in each environment. It frees
+only what no environment holds, which in `copy` mode is the whole cache. The next
+build that needs a removed package downloads it again. While no environment build is
+queued or running, on a node with Apptainer:
+
+```bash
+apptainer exec --cleanenv --home "$NEST_SLURM_WORKDIR/home" \
+  --env UV_CACHE_DIR=/workspace/cache/uv --bind "$NEST_SLURM_WORKDIR:/workspace" \
+  "$NEST_SLURM_WORKDIR/images/uv-python314.sif" uv cache clean
+```
+
+Environments built before the link mode default keep their own copies until they
+are rebuilt; clearing the cache reclaims the cache's copy. Nest never removes the
+cache or an environment on its own.
+
+Most of the space in `hardlink` mode is held by environments. An operator can delete
+`environments/<environment ID>` directories that are no longer wanted, while the
+deployment has no queued or running jobs; the next call that needs one rebuilds it.
+Clear the cache afterwards to free what only the deleted environments held.
+
 ### Container isolation
 
 Nest's containers do not see the host home directory of the account that submits

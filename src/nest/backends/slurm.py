@@ -3296,7 +3296,8 @@ class SlurmBackend:
 
         The build asks for the Platform's environment-build allocation
         ([`config.JobShapePolicy`] `env_build_*`): by default no GPU flag and
-        `--cpus-per-task=4`, on the call's partition. The time limit stays the one in
+        `--cpus-per-task=4`, on the call's partition. The script is also told the
+        Platform's `ENV_LINK_MODE`. The time limit stays the one in
         `scripts/environment-smoke.sbatch`.
 
         Args:
@@ -3350,7 +3351,11 @@ class SlurmBackend:
             partition=partition,
             # The build script sets its own limit; the worker job default is often too short.
             inherit_time=False,
-            script_args=(env_id, self.config.worker_workdir),
+            script_args=(
+                env_id,
+                self.config.worker_workdir,
+                self.config.shape.env_link_mode,
+            ),
         )
 
     def build_log_tail(self, job_id: int, *, account: str | None = None) -> str | None:

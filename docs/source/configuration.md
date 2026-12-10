@@ -288,6 +288,7 @@ These are kept apart on purpose:
 | `NEST_PLATFORM_<ID>_CPUS_PER_NODE`, `_MEMORY_PER_GPU`, `_DISTRIBUTED_CPUS`, `_MAX_GPUS`, `_MAX_NODES` | Unset | The Platform's job shape; see [Job shape](#job-shape). |
 | `NEST_PLATFORM_<ID>_INTERCONNECT_PREFLIGHT`, `_INTERCONNECT_PREFLIGHT_TIMEOUT` | `warn`, `60` | See [Interconnect preflight](#interconnect-preflight). |
 | `NEST_PLATFORM_<ID>_ENV_BUILD_GPUS`, `_ENV_BUILD_CPUS`, `_ENV_BUILD_PARTITION` | `0`, `4`, unset | The environment build job's allocation; see [Environment build](#environment-build). |
+| `NEST_PLATFORM_<ID>_ENV_LINK_MODE` | `hardlink` | `hardlink` or `copy`; see [Environment build](#environment-build). |
 | `NEST_PLATFORM_<ID>_OPERATOR` | Unset | Operator label: lowercase letters, digits, `.`, `-` and `_`, at most 64. Input is lowercased. |
 | `NEST_PLATFORM_<ID>_NAME` | Unset | Display name, 1 to 100 printable characters. |
 
@@ -434,6 +435,7 @@ other job; a call's `gpu` and `cpu` never change them.
 | `NEST_SLURM_ENV_BUILD_GPUS` | `0` | GPUs per node, a whole number from `0`. `0` passes no GPU flag and the script has no GPU directive, so the job holds no GPU. Set `1` on a site whose GPU partition refuses a job without a GPU. At most `MAX_GPUS` when that is set. |
 | `NEST_SLURM_ENV_BUILD_CPUS` | `4` | CPUs per task, passed as `--cpus-per-task`. At least `1`; an explicit value above `CPUS_PER_NODE` is refused at startup. Unset on a Platform whose `CPUS_PER_NODE` is below 4, the default is `CPUS_PER_NODE`. |
 | `NEST_SLURM_ENV_BUILD_PARTITION` | Unset | Partition for the build, such as a CPU partition. Unset, the build runs on the call's partition (the one it selected with `partition=`, or the Platform's `PARTITION`). Set, it replaces that partition for the build only; the account stays the one admission authorized, and the worker keeps the call's partition. Its nodes must have the same CPU architecture (`uname -m`) as the login and worker nodes and see the same work directory and image: the runtime cache is keyed on the architecture, so a mismatch fails every cache miss with `Environment build completed but cache is not ready`. Same characters as `PARTITION`. |
+| `NEST_SLURM_ENV_LINK_MODE` | `hardlink` | How the build puts packages from the uv cache into the environment. `hardlink` stores each package once; where the filesystem cannot hardlink, uv warns in the build log and copies. `copy` gives each environment its own copy, about twice the disk. See [Environment disk use](deploy#environment-disk-use). |
 
 Nest never changes a partition, account or resource count on its own: the build
 runs exactly where and with what these settings say, and a site that refuses it

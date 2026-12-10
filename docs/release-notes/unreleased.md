@@ -102,6 +102,15 @@
 
 ## Operators
 
+- **Environment builds hardlink packages from the uv cache** instead of copying
+  them, about halving the disk a new environment takes. Hardlinked files are
+  read-only, so a function that edits an installed package's file in place now gets
+  `PermissionError`. Set `NEST_SLURM_ENV_LINK_MODE=copy` (or
+  `NEST_PLATFORM_<ID>_ENV_LINK_MODE`) to keep the old behavior; remove it before
+  rolling back, as an older Controller refuses the unknown setting. Existing
+  environments are not rebuilt. The build log reports each environment's size
+  ([Environment disk use](https://docs.cerulean.works/nest/main/guide/deploy#environment-disk-use))
+  (#322).
 - **Public gateway address clash (#111).** The Controller's dynamic `grpc-origin`
   address could be the gateway's fixed one (default `.2`), and the gateway then
   failed to start. New optional `NEST_GRPC_ORIGIN_IP_RANGE` keeps dynamic

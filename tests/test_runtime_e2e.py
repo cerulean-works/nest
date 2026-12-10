@@ -517,6 +517,37 @@ def _runtimes(hpc):
     return sorted((hpc.base / "environments").glob("*/runtimes/*"))
 
 
+@pytest.mark.parametrize("link_mode", [None, "copy"])
+def test_environment_build_link_mode(start_slurm_controller, hpc, project, link_mode):
+    start_slurm_controller(**({} if link_mode is None else {"NEST_SLURM_ENV_LINK_MODE": link_mode}))
+
+    @nest.remote(project=project)
+    def ping():
+        return "pong"
+
+    assert ping.remote() == "pong"
+    [sync] = [c for c in hpc.calls("uv") if c["argv"][0] == "sync"]
+    assert sync["env"]["UV_LINK_MODE"] == (link_mode or "hardlink")
+    [runtime] = _runtimes(hpc)
+    cached = hpc.base / "cache" / "uv" / "fake_package.py"
+    installed = runtime / ".venv" / "lib" / "fake_package.py"
+    # A file shared with the cache loses write permission, so it cannot be edited in
+    # place; a copy stays as uv left it.
+    shared = link_mode is None
+    assert installed.samefile(cached) is shared
+    assert bool(installed.stat().st_mode & 0o222) is not shared
+    output = hpc.job_output(_build_jobs(hpc)[0]["job_id"])
+    [size] = [line for line in output.splitlines() if line.startswith("Environment size: ")]
+    hardlinked = float(size.split(", ")[1].split()[0])
+    assert (hardlinked > 0) is shared
+
+    # Clearing the cache leaves the environment complete, and the rerun reuses it.
+    cached.unlink()
+    assert installed.read_text().startswith("VALUE = 1\n")
+    assert ping.remote() == "pong"
+    assert len(_build_jobs(hpc)) == 1
+
+
 def _remove_git_from_image(hpc):
     (hpc.bin / "git").write_text("#!/bin/sh\necho 'git: not found' >&2\nexit 127\n")
     (hpc.bin / "git").chmod(0o755)
@@ -703,7 +734,7 @@ def test_controller_ssh_and_sbatch_commands_are_stable(slurm_controller, hpc, pr
         assert job["cwd"] == str(hpc.base)
 
     # Positional contract with scripts/environment-smoke.sbatch and worker.sbatch.
-    assert build["args"] == [build["args"][0], str(hpc.base)]
+    assert build["args"] == [build["args"][0], str(hpc.base), "hardlink"]
     for job, environment_id, gpus in ((gpu_job, build["args"][0], "1"), (cpu_job, "", "0")):
         execution_id, env, workdir, request_id, log_level, gpu, attempt = job["args"][:7]
         assert job["args"][7:] == ["", "", "", "", hpc.bundle_id]

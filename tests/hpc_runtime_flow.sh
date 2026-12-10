@@ -143,6 +143,11 @@ runtime="$base/environments/$env_id/runtimes/$first_runtime"
     fail "dependencies are not importable"
 [[ -n "$(ls -A "$base/cache/uv")" ]] || fail "uv did not use the deployment's cache"
 [[ ! -e "$HOME/.cache/uv" ]] || fail "uv used the host home's cache"
+# The default link mode shares installed files with the cache, without write permission.
+six_file=$(find "$runtime/.venv/lib" -name six.py)
+(( $(stat -c %h "$six_file") > 1 )) || fail "installed files are not hardlinked to the cache"
+[[ $(( 8#$(stat -c %a "$six_file") & 8#222 )) == 0 ]] || fail "a shared file is writable"
+grep -q "Environment size: venv .* MiB of it hardlinked" "$work/cold.log" || fail "no size line"
 
 echo "=== Nest runtime from a worker bundle: user environment and no-project calls ==="
 # The bundle a Controller image carries, staged as the Controller stages it: no Nest
@@ -223,6 +228,21 @@ bundle_python -m nest.worker_bundle verify "$base/releases/$bundle_id" > /dev/nu
 echo "=== Cache hit ==="
 build "$env_id" "$work/hit.log" || fail "cached build failed"
 grep -q "Environment cache hit" "$work/hit.log" || fail "expected a cache hit"
+
+echo "=== Clearing the uv cache leaves the environment complete ==="
+UV_CACHE_DIR="$base/cache/uv" uv cache clean || fail "uv cache clean failed"
+(( $(stat -c %h "$six_file") == 1 )) || fail "the cache still holds the file"
+"$runtime/.venv/bin/python" -c 'import iniconfig, six' || fail "the cache clean broke the venv"
+build "$env_id" "$work/after-clean.log" || fail "cached build after a cache clean failed"
+grep -q "Environment cache hit" "$work/after-clean.log" || fail "expected a cache hit"
+
+echo "=== Copy mode gives the environment its own files ==="
+copy_id=$(stage copy "$fixture/uv.lock")
+bash "$repo/scripts/environment-smoke.sbatch" "$copy_id" "$base" copy > "$work/copy.log" 2>&1 ||
+    { cat "$work/copy.log"; fail "copy-mode build failed"; }
+copy_file=$(find "$base/environments/$copy_id/runtimes/$(runtime_id)/.venv/lib" -name six.py)
+(( $(stat -c %h "$copy_file") == 1 )) || fail "copy mode hardlinked a file"
+[[ -w "$copy_file" ]] || fail "copy mode made a file read-only"
 
 echo "=== A changed image invalidates the runtime cache ==="
 printf 'image-b' > "$base/images/uv-python314.sif"
