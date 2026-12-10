@@ -15,6 +15,7 @@ says against the admission authority the Controller would use.
 """
 
 import base64
+import contextlib
 import hashlib
 import http.client
 import json
@@ -1013,6 +1014,67 @@ class ShellBrowserTests(_BrowserBase):
         )
         self.page.wait_for_timeout(500)
         self.assertEqual(self.nav.get_by_role("link", name="First users lab").count(), 0)
+        self.page.unroute("**/api/projects")
+        self.assert_clean()
+
+    def test_a_navigation_after_a_change_of_user_reads_the_shell_afresh(self):
+        # A sidebar read for the first user is still in flight when this tab learns of a second
+        # user (#285). That read is cancelled and dropped; the next navigation must read the
+        # shell again for the second user rather than wait on the dropped one.
+        first = self.sign_in()
+        owner = self.user("pi")
+        p = owned_project(self.service, owner, "First users lab")
+        self.service.add_member(browser(owner), p.id, first, "member")
+        self.page.reload()
+        self.nav.get_by_role("link", name="First users lab").wait_for()
+        self.page.wait_for_load_state("networkidle")
+        held = []
+
+        def hold_first(route):
+            if route.request.method == "GET" and not held:
+                held.append(route)
+            else:
+                route.continue_()
+
+        self.page.route("**/api/projects", hold_first)
+        self.nav.get_by_role("link", name="Invitations").click()
+        self.page.get_by_role("heading", name="Invitations", level=1).wait_for()
+        for _ in range(100):
+            if held:
+                break
+            self.page.wait_for_timeout(50)
+        self.assertEqual(len(held), 1)
+        other = self.context.new_page()
+        second = Account(sub="108000000000000000779", email="third@example.org", name="Third One")
+        self.fake.account = second
+        other.goto(self.base + LOGIN_PATH + "?next=console")
+        other.get_by_role("heading", name="Home", level=1).wait_for()
+        other.close()
+        self.page.bring_to_front()
+        self.page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        self.page.get_by_role("button", name="Account: Third One").wait_for()
+        # The second user joins a Project; the next navigation's sidebar read must show it.
+        row = self.conn.execute(
+            "SELECT user_id FROM user_identities WHERE email = %s", (second.email,)
+        ).fetchone()
+        assert row is not None
+        q = owned_project(self.service, owner, "Third users lab")
+        self.service.add_member(browser(owner), q.id, row[0], "member")
+        self.nav.get_by_role("link", name="Home").click()
+        self.page.get_by_role("heading", name="Home", level=1).wait_for()
+        self.nav.get_by_role("link", name="Third users lab").wait_for(timeout=5000)
+        # The first user's read, answered only now (if the browser still waits for it).
+        with contextlib.suppress(PlaywrightError):  # Already cancelled by the Console.
+            held[0].fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(
+                    {"projects": [{"id": str(p.id), "name": "First users lab", "role": "member"}]}
+                ),
+            )
+        self.page.wait_for_timeout(500)
+        self.assertEqual(self.nav.get_by_role("link", name="First users lab").count(), 0)
+        self.nav.get_by_role("link", name="Third users lab").wait_for()
         self.page.unroute("**/api/projects")
         self.assert_clean()
 

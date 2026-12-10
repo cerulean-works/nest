@@ -184,7 +184,11 @@
 
 	$effect(() => {
 		if (!tabs) return;
-		tabs.onmessage = () => void recheck('You have signed out.');
+		tabs.onmessage = () => {
+			// A sidebar read in flight may have been answered before that sign-out: never shown.
+			dropShell();
+			void recheck('You have signed out.');
+		};
 		return () => tabs.close();
 	});
 

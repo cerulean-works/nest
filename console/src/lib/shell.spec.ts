@@ -15,6 +15,7 @@ const SOMEONE: Shell = {
 	invitations: 0,
 	admin: false
 };
+const OTHER: Shell = { ...SOMEONE, session: { user_id: 'u-2', display_name: 'Bo', email: null } };
 
 describe('refreshShell', () => {
 	beforeEach(() => {
@@ -103,6 +104,56 @@ describe('dropShell', () => {
 		await refreshing;
 		expect(loadShell).toHaveBeenCalledOnce();
 		expect(invalidate).not.toHaveBeenCalled();
+	});
+
+	it('cancels the dropped read and starts a fresh one for the next navigation', async () => {
+		const reads: { fetch: typeof globalThis.fetch; answer: (shell: Shell) => void }[] = [];
+		loadShell.mockImplementation(
+			(f: typeof globalThis.fetch) =>
+				new Promise<Shell>((resolve) => reads.push({ fetch: f, answer: resolve }))
+		);
+		const seen: AbortSignal[] = [];
+		const network = vi.fn(async (_: RequestInfo | URL, init?: RequestInit) => {
+			if (init?.signal) seen.push(init.signal);
+			return new Response('{}');
+		});
+		const invalidate = vi.fn(async () => {
+			expect(await takeShell()).toBe(OTHER);
+		});
+		const stale = refreshShell(network, false, invalidate);
+		await reads[0].fetch('/auth/session', { method: 'GET' });
+		await reads[0].fetch('/auth/session/refresh', { method: 'POST' });
+		dropShell(); // Signed out while the read waits; then signed in as someone else.
+		expect(seen).toHaveLength(1); // Only the GET was cancellable, never the refresh POST.
+		expect(seen[0].aborted).toBe(true);
+		// The next navigation reads afresh instead of joining the dropped read.
+		const fresh = refreshShell(network, false, invalidate);
+		expect(fresh).not.toBe(stale);
+		expect(reads).toHaveLength(2);
+		reads[0].answer(SOMEONE); // The old session's answer, late.
+		await stale;
+		expect(invalidate).not.toHaveBeenCalled();
+		expect(takeShell()).toBeNull();
+		reads[1].answer(OTHER);
+		await fresh;
+		expect(invalidate).toHaveBeenCalledOnce();
+	});
+
+	it('ends a dropped read even when a navigation asked for another during it', async () => {
+		const answers: ((shell: Shell) => void)[] = [];
+		loadShell.mockImplementation(() => new Promise<Shell>((resolve) => answers.push(resolve)));
+		const invalidate = vi.fn(async () => void takeShell());
+		const stale = refreshShell(fetch, false, invalidate);
+		dropShell();
+		const fresh = refreshShell(fetch, false, invalidate);
+		void refreshShell(fetch, false, invalidate); // joins the fresh read, not the stale one
+		answers[0](SOMEONE);
+		await stale;
+		answers[1](OTHER);
+		await vi.waitFor(() => expect(answers).toHaveLength(3));
+		answers[2](OTHER);
+		await fresh;
+		expect(invalidate).toHaveBeenCalledTimes(2);
 	});
 
 	it('discards an answer not yet taken', async () => {
