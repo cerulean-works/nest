@@ -80,7 +80,7 @@ class AccountingCollector:
 
     def backoff(self, tries: int) -> timedelta:
         """The wait before the next read of a job read `tries` times without a final record."""
-        delay = self.policy.interval * (2 ** min(max(tries, 0), 16))
+        delay = self.policy.interval * (2 ** min(max(tries - 1, 0), 16))
         return timedelta(seconds=min(delay, max(MAX_BACKOFF, self.policy.interval)))
 
     def collect(self) -> int:

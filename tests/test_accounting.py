@@ -104,6 +104,7 @@ class ParserTests(unittest.TestCase):
         self.assertIsNone(record.gpu_type)
         self.assertIsNone(record.total_cpu_seconds)
         self.assertIsNone(record.max_rss_bytes)
+        self.assertIsNone(record.node_list)
 
     def test_a_record_not_final_yet_is_not_final(self):
         for state in ("RUNNING", "PENDING", "REQUEUED", "COMPLETING", ""):
@@ -310,6 +311,13 @@ class CollectorTests(_AccountingBase):
         [waiting] = self.queue()
         self.assertEqual((waiting["attempt_id"], waiting["tries"]), (second, 1))
         self.assertEqual(waiting["last_error"], "no_record")
+        # The first retry waits one interval.
+        [delay] = self.sql(
+            "SELECT extract(epoch FROM next_try_at - now())::float8 AS s "
+            "FROM attempt_accounting_queue WHERE attempt_id = %s",
+            second,
+        )
+        self.assertAlmostEqual(delay["s"], self.policy.interval, delta=10)
         # Backed off: not read again until it is due.
         self.assertEqual(self.collector.collect(), 0)
         self.hpc.hide_accounting(second_job, False)
@@ -340,7 +348,7 @@ class CollectorTests(_AccountingBase):
 
     def test_backoff_doubles_and_is_capped(self):
         delays = [self.collector.backoff(tries).total_seconds() for tries in (1, 2, 3, 10)]
-        self.assertEqual(delays, [120, 240, 480, MAX_BACKOFF])
+        self.assertEqual(delays, [60, 120, 240, MAX_BACKOFF])
 
     def test_past_the_deadline_a_missing_record_is_unavailable(self):
         execution_id, attempt_id, job_id = self.finished()

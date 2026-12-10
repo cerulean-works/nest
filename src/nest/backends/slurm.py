@@ -337,7 +337,7 @@ ACCOUNTING_BATCH_FIELDS = (
 MAX_ACCOUNTING_RAW = 16000
 """Most characters of a job's `sacct` lines kept as its raw record."""
 
-_UNSET = ("", "None", "(null)", "n/a", "Unknown", "INVALID")
+_UNSET = ("", "None", "(null)", "n/a", "Unknown", "INVALID", "None assigned")
 _SIZE = re.compile(r"([0-9]+(?:\.[0-9]+)?)([KMGTP]?)")
 _SIZE_UNITS = {"": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40, "P": 1 << 50}
 _CPU_TIME = re.compile(r"(?:(?:([0-9]+)-)?([0-9]+):)?([0-9]+):([0-9]+)(?:\.([0-9]+))?")
