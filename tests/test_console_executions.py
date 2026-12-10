@@ -774,10 +774,16 @@ class _BrowserBase(_ConsoleExecutionsBase):
 
     def shoot(self, name: str, page=None):
         page = page or self.page
-        for label, width in (("desktop", 1280), ("mobile", 390)):
+        for label, width in (("desktop", 1440), ("laptop", 1024), ("mobile", 390)):
             page.set_viewport_size({"width": width, "height": 900})
             page.wait_for_timeout(200)
             page.screenshot(path=os.path.join(_evidence(), f"{name}-{label}.png"), full_page=True)
+            # The page column never scrolls sideways (#285): a wide table scrolls in its own box.
+            overflow = page.evaluate(
+                "Math.max(...[document.documentElement, document.getElementById('main')]"
+                ".map((e) => e.scrollWidth - e.clientWidth))"
+            )
+            self.assertLessEqual(overflow, 0, f"{name} scrolls sideways at {width} px")
         page.set_viewport_size({"width": 1280, "height": 900})
 
 

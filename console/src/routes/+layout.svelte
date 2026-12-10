@@ -20,6 +20,7 @@
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Sheet from '#lib/components/ui/sheet/index.js';
 	import { hint } from '#lib/hint.svelte.ts';
+	import { dropShell, privilegedApi, refreshShell } from '#lib/shell.ts';
 	import { notify } from '#lib/notify.svelte.ts';
 	import { readCookie, readWidth, saveCookie, SIDEBAR_COOKIE, SIDEBAR_W } from '#lib/widths.ts';
 	import type { LayoutProps } from './$types';
@@ -65,12 +66,13 @@
 	]);
 
 	// The page shows at once; the sidebar's Projects and counts are read again behind it, so it
-	// never shows access the server has since taken away.
+	// never shows access the server has since taken away. Read outside the navigation, so the
+	// next one never waits for it.
 	let first = true;
 	afterNavigate(() => {
 		drawer = false;
 		if (first) first = false;
-		else void invalidate(SHELL);
+		else void refreshShell(fetch, privilegedApi(), invalidate);
 	});
 
 	// Back from sign-in (always plain /console): on to the page it was started from.
@@ -104,7 +106,10 @@
 		// The menu that asked closes first, so nothing it does on closing can cut the request.
 		drawer = false;
 		palette = false;
+		// A background read in flight now may answer for the session being ended: never shown.
+		dropShell();
 		const ok = await (leaving ??= signOut(fetch).finally(() => (leaving = null)));
+		if (ok) dropShell();
 		stuck = !ok;
 		if (ok) {
 			notice = 'You have signed out.';
@@ -168,6 +173,8 @@
 		// A sign-out may have finished while this check waited: its answer no longer counts.
 		if (signedOut || data.shell !== shell) return;
 		if (session?.user_id === shell.session.user_id) return;
+		// Signed out or someone else: nothing read for the old session may be shown now.
+		dropShell();
 		if (!session) {
 			notice = checkWhy;
 			signedOut = true;
@@ -177,7 +184,11 @@
 
 	$effect(() => {
 		if (!tabs) return;
-		tabs.onmessage = () => void recheck('You have signed out.');
+		tabs.onmessage = () => {
+			// A sidebar read in flight may have been answered before that sign-out: never shown.
+			dropShell();
+			void recheck('You have signed out.');
+		};
 		return () => tabs.close();
 	});
 
