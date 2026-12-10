@@ -158,6 +158,19 @@ export function submitter(row: Pick<ExecutionRow, 'mine' | 'owner'>): string {
 	return owner.name || 'Former member';
 }
 
+/**
+ * Who requested and approved CI access, as far as the server names them. A name it doesn't give
+ * (no longer a member, or no display name) is said as not shown, never guessed.
+ */
+export function accessPeople(ci: Pick<CISubmitter, 'requested_by' | 'approved_by'>): string {
+	const requested = ci.requested_by;
+	const approved = ci.approved_by;
+	if (requested && approved) return `Access requested by ${requested}, approved by ${approved}`;
+	if (requested) return `Access requested by ${requested}; approver not shown`;
+	if (approved) return `Access approved by ${approved}; requester not shown`;
+	return '';
+}
+
 /** The pinned branch or tag of CI access, as "main" or "tag v1.2". */
 export function refLabel(ref: string): string {
 	if (ref.startsWith('refs/heads/')) return ref.slice('refs/heads/'.length);

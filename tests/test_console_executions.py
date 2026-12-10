@@ -970,10 +970,35 @@ class CISubmitterTests(_ServiceBase, _ConsoleExecutionsBase):
         text += json.dumps(self.ok("GET", self.path(), self.owner))
         for hidden in (self.principal.id, self.policy.id, self.svc_session):
             self.assertNotIn(str(hidden), text)
-        # A member sees no CI run at all, so nothing of its CI access.
+        # The grant ID is a small integer, so its key is checked rather than its value.
+        for key in ("grant_id", "service_principal_id", "trust_policy_id", "session_id"):
+            self.assertNotIn(f'"{key}"', text)
+        # A member sees no CI run at all, so nothing of its CI access; a viewer no run.
         self.assertEqual(self.ok("GET", self.path(), self.member)["executions"], [])
-        code, _ = self.api("GET", self.path(execution_id), self.member)
-        self.assertEqual(code, 403)
+        for user in (self.member, self.viewer):
+            with self.subTest(user=user):
+                code, answer = self.api("GET", self.path(execution_id), user)
+                self.assertEqual((code, answer), (403, {"error": "forbidden", "reason": "role"}))
+        self.assertEqual(self.api("GET", self.path(), self.viewer)[0], 403)
+
+    def test_revoked_ci_access_still_names_the_run_and_missing_provenance_is_null(self):
+        request_id = self.approve(self.principal.id, self.policy.id, self.grant.id)
+        execution_id = self.submit_ci_run()
+        self.sql(
+            "UPDATE ci_access_requests SET status = 'revoked', revoked_at = now(), "
+            "revoked_by_user_id = %s WHERE id = %s",
+            self.owner,
+            request_id,
+        )
+        # The run happened through that access: it keeps its label and link.
+        ci = self.owner_of(execution_id, self.owner, detail=True)["ci"]
+        self.assertEqual((ci["repository"], ci["request_id"]), (REPOSITORY, request_id))
+        self.assertEqual(ci["run_id"], "3000001")
+        # Without its admission's audit event, the GitHub run and commit are not known.
+        with mock.patch.object(executions_api, "_ci_run", return_value=None):
+            ci = self.owner_of(execution_id, self.owner, detail=True)["ci"]
+        self.assertEqual((ci["run_id"], ci["sha"]), (None, None))
+        self.assertEqual((ci["repository"], ci["requested_by"]), (REPOSITORY, "admin"))
 
     def test_a_viewer_without_ci_access_permission_gets_the_label_without_the_link(self):
         self.approve(self.principal.id, self.policy.id, self.grant.id)
@@ -1027,8 +1052,6 @@ class CISubmitterBrowserTests(_ServiceBase, _ExecutionsBrowserBase):
         self.detail(execution_id, page)
         page.get_by_role("link", name=label).wait_for()
         page.get_by_text("main · GitHub run 3000001 · commit 000000000000").wait_for()
-        page.get_by_text(
-            "Access requested by admin, approved by a platform administrator"
-        ).wait_for()
+        page.get_by_text("Access requested by admin; approver not shown").wait_for()
         self.shoot("execution-ci-submitter", page)
         self.assertEqual(self.problems, [])

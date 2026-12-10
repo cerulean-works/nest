@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+	accessPeople,
 	bytes,
 	elapsed,
 	listQuery,
@@ -38,6 +39,17 @@ describe('executions', () => {
 		expect(submitter({ mine: true, owner: null })).toBe('You');
 		expect(submitter({ mine: false, owner: null })).toBe('—');
 		expect(refLabel('refs/heads/main')).toBe('main');
+		// A name the server doesn't give is never guessed.
+		expect(accessPeople({ requested_by: 'Ada', approved_by: 'Root' })).toBe(
+			'Access requested by Ada, approved by Root'
+		);
+		expect(accessPeople({ requested_by: 'Ada', approved_by: null })).toBe(
+			'Access requested by Ada; approver not shown'
+		);
+		expect(accessPeople({ requested_by: null, approved_by: 'Root' })).toBe(
+			'Access approved by Root; requester not shown'
+		);
+		expect(accessPeople({ requested_by: null, approved_by: null })).toBe('');
 		expect(refLabel('refs/tags/v1.2')).toBe('tag v1.2');
 	});
 

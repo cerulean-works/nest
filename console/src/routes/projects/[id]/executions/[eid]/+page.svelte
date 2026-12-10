@@ -17,6 +17,7 @@
 	import Status from '#lib/components/Status.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import {
+		accessPeople,
 		bytes,
 		elapsed,
 		EVIDENCE,
@@ -305,10 +306,9 @@
 							.filter(Boolean)
 							.join(' · ')}</span
 					>
-					<span class="block text-xs text-muted-foreground"
-						>Access requested by {ci.requested_by || 'a former member'}, approved by {ci.approved_by ||
-							'a platform administrator'}</span
-					>
+					{#if accessPeople(ci)}
+						<span class="block text-xs text-muted-foreground">{accessPeople(ci)}</span>
+					{/if}
 				{:else}
 					{submitter(run)}
 				{/if}
