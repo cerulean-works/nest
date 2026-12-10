@@ -362,6 +362,9 @@ class RegistryAutoPlacementTests(_AutoMixin, _LimitsBase):
         self.assertIn("--partition=h200b", worker["flags"])
         placement = self.recorded().options["partition_placement"].value
         self.assertEqual(placement["allocations"]["h200b"]["cpus"], 32)
+        self.assertEqual(self.sql("SELECT cpu, gpu FROM execution_reservations"), [
+            {"cpu": 32, "gpu": 8}
+        ])  # fmt: skip
         [excluded] = [e for e in placement["exclusions"] if e["partition"] == "16gpus"]
         self.assertEqual(excluded["reason"], "admission:limit_cpu_per_request")
         self.assertIn("the Project's own limit of 32", excluded["detail"])
