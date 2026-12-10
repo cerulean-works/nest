@@ -184,7 +184,13 @@ class AccountingQueue:
         self.database = database
 
     def claim(
-        self, platform_id: UUID | str, *, interval: timedelta, limit: int, lease: timedelta
+        self,
+        platform_id: UUID | str,
+        *,
+        interval: timedelta,
+        limit: int,
+        lease: timedelta,
+        sbatch_limit: timedelta | None = None,
     ) -> list[QueuedJob]:
         """
         Claims up to `limit` due rows of a Platform for one `sacct` call, unless
@@ -194,7 +200,9 @@ class AccountingQueue:
         replicas together make at most one call per interval. Claimed rows are
         leased for `lease` (their next attempt moves forward), so a Controller that
         stops mid-batch leaves them due again, never lost. Rows another replica is
-        claiming are skipped.
+        claiming are skipped. With `sbatch_limit`, an attempt's `submitted_before`
+        is at most its `sbatch_started_at` plus that limit (how long its `sbatch`
+        call could run), so a later reconciliation never widens its window.
 
         Returns:
             `list[QueuedJob]`: The claimed rows, oldest due first; empty when none
@@ -206,14 +214,22 @@ class AccountingQueue:
             rows = cursor.execute(
                 "SELECT q.attempt_id, q.slurm_job_id, q.enqueued_at, q.tries, "
                 "COALESCE(a.sbatch_started_at, a.created_at) AS submitted_after, "
-                "COALESCE(a.submitted_at, a.finished_at, q.enqueued_at) AS submitted_before, "
+                # An attempt reconciled later got its submitted_at then, not at
+                # sbatch: the window ends when its sbatch call had to end.
+                "CASE WHEN a.sbatch_started_at IS NOT NULL AND %(cap)s::interval IS NOT NULL "
+                "THEN LEAST(COALESCE(a.submitted_at, a.finished_at, q.enqueued_at), "
+                "a.sbatch_started_at + %(cap)s::interval) "
+                "ELSE COALESCE(a.submitted_at, a.finished_at, q.enqueued_at) END "
+                "AS submitted_before, "
                 "a.slurm_account, a.unix_user "
                 "FROM execution_attempt_accounting q "
                 "JOIN execution_attempts a ON a.id = q.attempt_id "
-                "WHERE q.platform_id = %s AND q.status = 'pending' AND q.next_attempt_at <= now() "
+                "WHERE q.platform_id = %(platform)s AND q.status = 'pending' "
+                "AND q.next_attempt_at <= now() "
                 f"AND {_CONTROLLER_OPERABLE} "
-                "ORDER BY q.next_attempt_at, q.attempt_id LIMIT %s FOR UPDATE OF q SKIP LOCKED",
-                (platform_id, limit),
+                "ORDER BY q.next_attempt_at, q.attempt_id LIMIT %(limit)s "
+                "FOR UPDATE OF q SKIP LOCKED",
+                {"platform": platform_id, "limit": limit, "cap": sbatch_limit},
             ).fetchall()
             if not rows:
                 return []

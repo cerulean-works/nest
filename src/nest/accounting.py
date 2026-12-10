@@ -171,7 +171,12 @@ class AccountingCollector:
             `int`: How many jobs the call named; `0` when no call was made.
         """
         jobs = self.queue.claim(
-            self.platform_id, interval=self.interval, limit=self.batch, lease=self.lease
+            self.platform_id,
+            interval=self.interval,
+            limit=self.batch,
+            lease=self.lease,
+            # The sbatch call runs over one SSH command, bounded by its timeout.
+            sbatch_limit=timedelta(seconds=self.backend.config.ssh_timeout),
         )
         if not jobs:
             return 0

@@ -452,6 +452,39 @@ class QueueTests(_Base):
         self.collector().collect()
         self.assertEqual(self.status(attempt.id), "unavailable")
 
+    def test_a_reconciled_attempts_window_ends_with_its_sbatch_call(self):
+        attempt, _ = self.finished()
+        # As when sbatch's reply was lost and the attempt was reconciled two hours
+        # later: submitted_at is the reconcile time, not when sbatch ran.
+        self.conn.execute("ALTER TABLE execution_attempts DISABLE TRIGGER USER")
+        try:
+            self.conn.execute(
+                "UPDATE execution_attempts SET sbatch_fence = 'passed', "
+                "sbatch_started_at = submitted_at - interval '2 hours' "
+                "WHERE id = %s",
+                (attempt.id,),
+            )
+        finally:
+            self.conn.execute("ALTER TABLE execution_attempts ENABLE TRIGGER USER")
+        [claimed] = self.queue.claim(
+            self.alpha.id,
+            interval=timedelta(0),
+            limit=1,
+            lease=timedelta(0),
+            sbatch_limit=timedelta(seconds=60),
+        )
+        assert claimed.submitted_after is not None and claimed.submitted_before is not None
+        self.assertEqual(claimed.submitted_before - claimed.submitted_after, timedelta(seconds=60))
+        # A record submitted just now (near the reconcile time, two hours after the
+        # sbatch call) is not the attempt's.
+        self.open_window()
+        self.due_now()
+        self.collector().collect()
+        stored = self.queue.get(attempt.id)
+        assert stored is not None
+        self.assertEqual(stored.status, "pending")
+        self.assertIn("job ID reused", stored.last_error or "")
+
     def test_calls_are_bounded_by_interval_and_batch_under_load(self):
         jobs = 120
         for _ in range(jobs):

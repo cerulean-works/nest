@@ -166,7 +166,9 @@ time alone:
 - The anchor is the one record whose `Submit` falls within the attempt's own
   `sbatch` call, from when the call started to when the Controller received the
   job ID, with 5 minutes allowed for clock differences. Slurm sets `Submit`
-  during that call.
+  during that call. The window never extends past the start plus
+  `NEST_SSH_TIMEOUT`, how long that call could run, so an attempt reconciled
+  later (whose job ID was recorded then) keeps the same narrow window.
 - While the record reached is `REQUEUED`, the next is the one record whose
   `Submit` is at or after its `End`, within 5 minutes. Slurm gives each requeued
   run (after a node failure, a preemption or `requeue`) a new `Submit` at the
