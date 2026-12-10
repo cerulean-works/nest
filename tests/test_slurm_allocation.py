@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import uuid
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -22,12 +23,14 @@ import cloudpickle
 import grpc
 import pytest
 from test_admission_limits import _LimitsBase
-from test_call_gpu_type import _GpuTypeMixin, _problems, _settings
+from test_call_gpu_type import LIMITS, _document, _GpuTypeMixin, _problems, _settings
 from test_call_partition import PARTITION_LIMITS
 from test_registry_admission import OPS
 
 import nest
 from nest.accounting import AccountingCollector
+from nest.admission import AdmissionRefusedError, SubmissionRequest
+from nest.authz import Principal
 from nest.backends.slurm import SlurmBackend
 from nest.client import build_request, required_features
 from nest.config import JobShapePolicy, load_controller_config
@@ -765,3 +768,108 @@ class ExclusiveGpuTypeTests(_GpuTypeMixin, _LimitsBase):
             e for e in self.audit.events(event="execution.admit") if e.outcome == "succeeded"
         ]
         self.assertEqual((audit.details["cpu"], audit.details["gpu"]), (32, 8))
+
+
+class ExclusiveGpuTypeLimitTests(_GpuTypeMixin, _LimitsBase):
+    """Per-type GPU caps (#192) with exclusive allocations: the inventory caps `h100`
+    (the only type of `dev`) at 4 per Project and `h200` (one of `16gpus`' types).
+    The tuned profile declares whole nodes of 4 GPUs on `dev` and 16 on `16gpus`.
+    Whole-node GPUs are attributed and counted under the admission lock."""
+
+    limits = PARTITION_LIMITS
+
+    def setUp(self):
+        super().setUp()
+        document = _profiles()
+        document["profiles"][0]["exclusive_nodes"] = {
+            "dev": {"cpus": 8, "gpus": 4},
+            "16gpus": {"cpus": 32, "gpus": 16},
+        }
+        self.use_gpu_types(
+            _document(gpu_type_limits=LIMITS), slurm_profiles=parse_profiles(document)
+        )
+        self.entitle("proj", "16gpus")
+        self.grant_gpu_type("proj", "16gpus", "h200")
+        self.grant_gpu_type("proj", "dev", "h100")
+        self.accounts.allow_slurm_grant(
+            self.project, self.platform_id, "proj", "exclusive", "true", **OPS
+        )
+        self.admission = self.limited_admission()
+
+    def admit(self, exclusive=True, **request):
+        _, session_id = self.session(self.member)
+        principal = Principal(self.member, "cli", frozenset({"jobs:run"}), session_id)
+        slurm = SlurmOptions.parse({"sbatch": {"exclusive": True}} if exclusive else None)
+        return self.admission.admit(
+            principal,
+            self.project,
+            SubmissionRequest("execution", slurm=slurm, **request),
+            execution_id=uuid.uuid4().hex,
+        )
+
+    def refusal(self, **request):
+        attempts = len(self.attempts())
+        with self.assertRaises(AdmissionRefusedError) as caught:
+            self.admit(**request)
+        self.assertEqual(len(self.attempts()), attempts)  # nothing recorded
+        return caught.exception
+
+    def reservation_of_latest(self) -> dict:
+        [attempt] = self.attempts()[-1:]
+        reservation = self.registry.reservation(attempt["id"])
+        assert reservation is not None
+        return reservation
+
+    def test_whole_node_gpus_count_against_the_partitions_only_type(self):
+        self.admit(gpu=1)
+        reservation = self.reservation_of_latest()
+        self.assertEqual((reservation["gpu"], reservation["gpu_type"]), (4, "h100"))
+        self.assertEqual(reservation["limits"]["gpu_type"]["gpu_type"], "h100")
+        # The node's 4 h100s fill the Project's cap: one more h100 is refused.
+        refused = self.refusal(gpu=1, exclusive=False)
+        self.assertEqual(refused.reason, "limit_gpu_type_per_project")
+        self.assertEqual((refused.details["current"], refused.details["limit"]), (4, 4))
+
+    def test_a_cpu_only_exclusive_call_still_counts_the_nodes_gpus(self):
+        self.admit(gpu=0, cpu=1)
+        reservation = self.reservation_of_latest()
+        self.assertEqual((reservation["gpu"], reservation["gpu_type"]), (4, "h100"))
+        refused = self.refusal(gpu=1, gpu_type="h100", exclusive=False)
+        self.assertEqual(refused.reason, "limit_gpu_type_per_project")
+
+    def test_whole_nodes_above_the_cap_are_refused(self):
+        self.admit(gpu=1, exclusive=False)
+        refused = self.refusal(gpu=1)
+        self.assertEqual(refused.reason, "limit_gpu_type_per_project")
+        self.assertEqual(refused.details["current"], 1)
+
+    def test_untyped_exclusive_on_a_mixed_partition_is_refused(self):
+        refused = self.refusal(gpu=1, partition="16gpus")
+        self.assertEqual(refused.reason, "gpu_type_required")
+
+    def test_typed_exclusive_is_refused_whatever_the_cap(self):
+        for partition, gpu_type in (("16gpus", "h200"), ("dev", "h100")):
+            with self.subTest(gpu_type=gpu_type):
+                refused = self.refusal(gpu=1, partition=partition, gpu_type=gpu_type)
+                self.assertEqual(refused.reason, "slurm_exclusive_gpu_type_unproven")
+        self.assertEqual(self.sbatch_calls(), [])
+
+    def test_a_project_default_exclusive_is_counted_the_same(self):
+        self.accounts.set_slurm_defaults(
+            self.project, self.platform_id, {"sbatch": {"exclusive": "true"}}, **OPS
+        )
+        self.admit(gpu=1, exclusive=False)
+        reservation = self.reservation_of_latest()
+        self.assertEqual((reservation["gpu"], reservation["gpu_type"]), (4, "h100"))
+        refused = self.refusal(gpu=1, exclusive=False)
+        self.assertEqual(refused.reason, "limit_gpu_type_per_project")
+
+    def test_an_exclusive_call_with_a_gpu_build_counts_whole_nodes(self):
+        self.profile = dataclasses.replace(
+            self.profile, shape=dataclasses.replace(self.profile.shape, env_build_gpus=1)
+        )
+        self.admission = self.limited_admission()
+        self.admit(gpu=1, environment_digest="sha256:" + "a" * 64)
+        reservation = self.reservation_of_latest()
+        self.assertEqual((reservation["gpu"], reservation["gpu_type"]), (4, "h100"))
+        self.assertEqual(reservation["limits"]["build"]["gpus"], 1)

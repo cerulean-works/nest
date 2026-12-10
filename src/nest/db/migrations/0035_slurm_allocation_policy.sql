@@ -1,4 +1,4 @@
--- 0034: Slurm allocation grants, Project Slurm defaults and observed Slurm
+-- 0035: Slurm allocation grants, Project Slurm defaults and observed Slurm
 -- metadata per attempt (E04, #166).
 --
 -- Applied migrations are immutable: never edit this file. Change the schema by

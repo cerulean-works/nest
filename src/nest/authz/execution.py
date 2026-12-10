@@ -18,6 +18,7 @@ cancelled only by someone the Project policy and the Provider allow:
 | `CancelExecution` | `run.cancel` (own Runs only) | the execution's recorded Project |
 | `ListExecutions` | `run.read` | `x-nest-project-id` metadata |
 | `ListPartitions` | `run.read` | `x-nest-project-id` metadata |
+| `ListGpuTypes` | `run.read` | `x-nest-project-id` metadata |
 | `GetCapabilities` | A session only: it lists the Controller's request features and served Platform | None |
 
 Every operation that reaches the HPC Platform (a Slurm submission on the
@@ -45,7 +46,7 @@ authorized by its grants instead of a role (D10):
 | `GetCapabilities` | None: the session alone | None |
 
 Every other RPC (`SubmitJob`, `GetJobStatus`, `CancelJob`, `ExecuteDistributed`,
-`SubmitDistributed`, `ListPartitions`, and `Execute` off the Execution Registry) refuses a service session with `PERMISSION_DENIED` and
+`SubmitDistributed`, `ListPartitions`, `ListGpuTypes`, and `Execute` off the Execution Registry) refuses a service session with `PERMISSION_DENIED` and
 `nest-error-kind: noninteractive_auth_unavailable`, recorded in the audit log,
 whatever it was granted.
 
@@ -140,6 +141,7 @@ SERVICE_RPC_ACTIONS = {
     "GetCapabilities": "run.read",
     "ListExecutions": "run.read",
     "ListPartitions": "run.read",
+    "ListGpuTypes": "run.read",
 }
 """The audit event recorded when a service principal calls each RPC."""
 
@@ -987,7 +989,8 @@ class ExecutionAccess:
         Platform (`ListExecutions`): the same role, scope and Platform eligibility
         as reading any one of them with [`authz.ExecutionAccess.authorize_execution`],
         so the list holds exactly the executions the caller could read one by one.
-        `ListPartitions` uses the same check with `read` `partitions`. Refusals are
+        `ListPartitions` uses the same check with `read` `partitions`, and
+        `ListGpuTypes` with `gpu_types`. Refusals are
         recorded, with `read`; an allowed listing is not, as a single read is not.
 
         Raises:

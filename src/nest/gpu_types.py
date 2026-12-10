@@ -249,6 +249,41 @@ class PartitionCapability:
 
 
 @dataclass(frozen=True)
+class GpuTypeLimit:
+    """
+    The operator's cap on one logical GPU type's live use on a Platform, enforced at
+    admission against the GPUs that live attempts attributed to the type reserve
+    (see [`gpu_types.attributed_gpu_type`]). Unset bounds nothing.
+
+    Attributes:
+        max_gpus_per_project (`int | None`): GPUs of the type one Project's live
+            attempts may hold together on the Platform.
+        max_gpus (`int | None`): GPUs of the type every Project's live attempts on
+            this deployment may hold together on the Platform. Another deployment
+            sharing the HPC account keeps its own count.
+    """
+
+    max_gpus_per_project: int | None = None
+    max_gpus: int | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("max_gpus_per_project", "max_gpus"):
+            value = getattr(self, name)
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 100_000
+            ):
+                raise ValueError(f"{name} must be a whole number from 1 to 100000, not {value!r}")
+        if self.max_gpus_per_project is None and self.max_gpus is None:
+            raise ValueError("Set max_gpus_per_project, max_gpus or both")
+        if (
+            self.max_gpus_per_project is not None
+            and self.max_gpus is not None
+            and self.max_gpus_per_project > self.max_gpus
+        ):
+            raise ValueError("max_gpus_per_project cannot be above max_gpus")
+
+
+@dataclass(frozen=True)
 class PlatformCapabilities:
     """
     A Platform's versioned, operator-controlled capability inventory. Never built
@@ -270,6 +305,8 @@ class PlatformCapabilities:
             untyped request.
         native_multi_partition (`bool`, *optional*): Whether the operator verified
             that `sbatch --partition=p1,p2` places one job in one listed partition.
+        limits (`tuple[tuple[str, GpuTypeLimit], ...]`, *optional*): Per-type caps
+            on live use, each for a type offered on some partition.
     """
 
     platform_id: str
@@ -280,9 +317,11 @@ class PlatformCapabilities:
     source: str = "operator"
     default_gpu_type: str | None = None
     native_multi_partition: bool = False
+    limits: tuple[tuple[str, GpuTypeLimit], ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "partitions", tuple(self.partitions))
+        object.__setattr__(self, "limits", tuple(tuple(pair) for pair in self.limits))
         _check(_IDENTIFIER, self.platform_id, "Platform ID")
         _count(self.version, "Inventory version")
         _aware(self.verified_at, "verified_at")
@@ -302,6 +341,14 @@ class PlatformCapabilities:
             _check(_GPU_TYPE, self.default_gpu_type, "default GPU type")
         ):
             raise ValueError(f"default_gpu_type {self.default_gpu_type!r} is not offered")
+        limited = [name for name, _ in self.limits]
+        if len(set(limited)) != len(limited):
+            raise ValueError("The inventory limits a GPU type twice")
+        for name, limit in self.limits:
+            if not isinstance(limit, GpuTypeLimit):
+                raise ValueError("limits must map to GpuTypeLimit")  # noqa: TRY004
+            if not self.known_type(_check(_GPU_TYPE, name, "GPU type")):
+                raise ValueError(f"A limit names GPU type {name!r}, which no partition offers")
 
     def partition(self, name: str) -> PartitionCapability | None:
         for partition in self.partitions:
@@ -311,6 +358,12 @@ class PlatformCapabilities:
 
     def known_type(self, gpu_type: str) -> bool:
         return any(partition.capability(gpu_type) for partition in self.partitions)
+
+    def limit(self, gpu_type: str) -> GpuTypeLimit | None:
+        for name, limit in self.limits:
+            if name == gpu_type:
+                return limit
+        return None
 
     def stale(self, now: datetime) -> bool:
         age = _aware(now, "now") - self.verified_at
@@ -580,6 +633,24 @@ def resolve_gpu_type(
     )
 
 
+def attributed_gpu_type(
+    inventory: PlatformCapabilities | None, partition: str, explicit: str | None
+) -> str | None:
+    """
+    The logical GPU type a call's GPUs are counted against at admission: its explicit
+    type, else the only type the inventory lists for its partition. An untyped call
+    on a partition with several types (or none in the inventory) is attributed to no
+    type: Slurm may place it on any of them. Where such a type is capped, admission
+    refuses the call rather than leave it uncounted (`gpu_type_required`).
+    """
+    if explicit is not None:
+        return explicit
+    capability = inventory.partition(partition) if inventory is not None else None
+    if capability is None or len(capability.gpu_types) != 1:
+        return None
+    return capability.gpu_types[0][0]
+
+
 _ALLOCATED_GPU = re.compile(r"gres/gpu:([A-Za-z0-9_.-]+)=([0-9]+)")
 
 
@@ -614,10 +685,12 @@ _INVENTORY_KEYS = frozenset(
         "default_gpu_type",
         "native_multi_partition",
         "partitions",
+        "gpu_type_limits",
     }
 )
 _PARTITION_KEYS = frozenset({"architecture", "gpu_types", "runtimes", "workdir", "priority"})
 _TYPE_KEYS = frozenset({"gres_type", "constraint", "scheduler_enforced", "max_gpus_per_node"})
+_LIMIT_KEYS = frozenset({"max_gpus_per_project", "max_gpus"})
 
 
 def _mapping(value: object, what: str, keys: frozenset[str]) -> Mapping[str, Any]:
@@ -648,7 +721,8 @@ def parse_inventory(data: object, platform_id: str) -> PlatformCapabilities:
           "runtimes": ["sha256:<64 hex>"],
           "gpu_types": {"h200": {"gres_type": "nvidia_h200", "max_gpus_per_node": 8}}
         }
-      }
+      },
+      "gpu_type_limits": {"h200": {"max_gpus_per_project": 16, "max_gpus": 32}}
     }
     ```
 
@@ -721,6 +795,16 @@ def parse_inventory(data: object, platform_id: str) -> PlatformCapabilities:
                 priority=entry.get("priority", 100),
             )
         )
+    limits_raw = top.get("gpu_type_limits", {})
+    if not isinstance(limits_raw, Mapping):
+        raise ValueError("gpu_type_limits must be a JSON object keyed by GPU type")  # noqa: TRY004
+    limits = []
+    for gpu_type, raw in limits_raw.items():
+        fields = dict(_mapping(raw, f"The limit of GPU type {gpu_type!r}", _LIMIT_KEYS))
+        try:
+            limits.append((gpu_type, GpuTypeLimit(**fields)))
+        except ValueError as exc:
+            raise ValueError(f"The limit of GPU type {gpu_type!r}: {exc}") from None
     return PlatformCapabilities(
         platform_id=platform_id,
         version=top["version"],
@@ -730,4 +814,5 @@ def parse_inventory(data: object, platform_id: str) -> PlatformCapabilities:
         source=top.get("source", "operator"),
         default_gpu_type=top.get("default_gpu_type"),
         native_multi_partition=top.get("native_multi_partition", False),
+        limits=tuple(limits),
     )

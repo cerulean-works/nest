@@ -137,7 +137,7 @@ class ProjectAccountLink:
         gpu_types (`tuple[tuple[str, str], ...]`): `(partition, gpu_type)` pairs that
             calls charging this account may require (migration 0033).
         slurm_grants (`tuple[tuple[str, str], ...]`): `(option, value)` Slurm grants
-            of calls charging this account (migration 0034): `("qos", name)`,
+            of calls charging this account (migration 0035): `("qos", name)`,
             `("exclusive", "true")` or `("profile", id)`.
     """
 
@@ -170,7 +170,7 @@ class ProjectAccountMapping:
         allow_native_default (`bool`): Whether a Mode B job may leave the account
             to Slurm's default for the User's HPC identity.
         slurm_defaults (`Mapping[str, Any] | None`): The Project's default Slurm
-            options on the Platform (migration 0034), as stored: untrusted until
+            options on the Platform (migration 0035), as stored: untrusted until
             parsed with [`slurm_options.SlurmOptions.parse`]. `None` without one.
     """
 
@@ -1089,7 +1089,7 @@ def _has_gpu_types(cursor: psycopg.Cursor[dict[str, Any]]) -> bool:
 
 
 def _has_slurm_policy(cursor: psycopg.Cursor[dict[str, Any]]) -> bool:
-    """Whether the database has migration 0034's Slurm grants and Project defaults."""
+    """Whether the database has migration 0035's Slurm grants and Project defaults."""
     row = cursor.execute(
         "SELECT to_regclass('project_platform_account_slurm_grants') IS NOT NULL AS present"
     ).fetchone()
@@ -1097,7 +1097,7 @@ def _has_slurm_policy(cursor: psycopg.Cursor[dict[str, Any]]) -> bool:
 
 
 SLURM_GRANT_OPTIONS = ("qos", "exclusive", "profile")
-"""The options a Slurm grant (migration 0034) may name."""
+"""The options a Slurm grant (migration 0035) may name."""
 
 _SLURM_GRANT_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 

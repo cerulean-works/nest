@@ -146,6 +146,12 @@ The operator defines a Platform's profiles in `NEST_PLATFORM_<ID>_SLURM_PROFILES
   count, not a per-type composition, so it cannot prove that every GPU of an
   exclusive node is of an explicit `gpu_type` the call is entitled to: an exclusive
   call with an explicit `gpu_type` is refused (`slurm_exclusive_gpu_type_unproven`).
+  Where the GPU type inventory caps GPU types (`gpu_type_limits`, see
+  [Explicit GPU types](gpu-types)), the whole nodes' GPUs, even for a call that
+  asks for none, are attributed and counted like any other reservation, under
+  the same admission lock: on a partition with a single GPU type they count
+  against that type's cap, and on a partition where Slurm could place them on a
+  capped type among others the call is refused (`gpu_type_required`).
   The managed rank layout still runs one rank per requested GPU.
 
 A tuned default profile applies to every call, including distributed calls without
@@ -244,8 +250,8 @@ did not report stays empty, and an attempt never observed leaves the field unset
 - Rolling the Controller back stops it listing `slurm`, so a new SDK refuses such
   calls instead of running them without their options. Attempts already recorded
   keep their `srun.*`, `sbatch.*` and `slurm.profile` options.
-- Allocation options, profiles and observations need migration 0034 (see
-  [Database migrations](database#0034-slurm-allocation-policy)). Removing a
+- Allocation options, profiles and observations need migration 0035 (see
+  [Database migrations](database#0035-slurm-allocation-policy)). Removing a
   Platform's `SLURM_PROFILES` returns it to the `native` profile: allocation options
   and restricted profiles are refused again, never dropped.
 

@@ -93,6 +93,7 @@ refusal names the limit's source in its audit details (`limit_source`).
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import threading
 import time
@@ -160,6 +161,7 @@ from .db.executions import (
     ExecutionClosedError,
     ExecutionRegistry,
     ExecutionRegistryError,
+    GpuTypeCap,
     GpuTypeNotPermittedError,
     HPCPrincipal,
     IdempotencyConflictError,
@@ -195,6 +197,7 @@ from .gpu_types import (
     GpuTypeEntitlement,
     GpuTypeError,
     ResolvedGpuType,
+    attributed_gpu_type,
     requested_digest_gpu_type,
     resolve_gpu_type,
 )
@@ -1100,11 +1103,14 @@ class RegistryAdmission:
         shape = selected.shape if selected is not None else self.profile.shape
         gpu = self._gpu_type(service, project_id, platform, request, resolution, partition)
         slurm, slurm_grants = self._slurm(project_id, platform, request, resolution)
-        reservation = self._reservation(request, time_limit, shape)
+        reservation = self._reservation(request, time_limit, shape, partition)
         if slurm is not None and slurm.exclusive:
+            # Whole nodes before GPU type attribution and caps, so every GPU an
+            # exclusive job holds is attributed and counted under the admission lock.
             reservation = self._exclusive_reservation(
                 slurm, reservation, partition, typed=gpu is not None
             )
+        reservation, gpu_type_cap = self._gpu_type_usage(request, reservation, partition, gpu)
         if (
             self.limits is not None
             and request.kind == "batch"
@@ -1176,6 +1182,7 @@ class RegistryAdmission:
                     else None
                 ),
                 slurm_grants=slurm_grants,
+                gpu_type_cap=gpu_type_cap if self.limits is not None else None,
             )
         except AuthorityNotPermittedError as exc:
             raise AdmissionRefusedError(
@@ -1619,6 +1626,128 @@ class RegistryAdmission:
                 )
         return policy
 
+    def _gpu_type_usage(
+        self,
+        request: SubmissionRequest,
+        reservation: Reservation,
+        partition: str,
+        gpu: ResolvedGpuType | None,
+    ) -> tuple[Reservation, GpuTypeCap | None]:
+        """
+        Attributes the reservation's GPUs to a logical type
+        ([`gpu_types.attributed_gpu_type`]) and finds the operator's cap on it.
+
+        Where the inventory sets `gpu_type_limits`, a call is refused when its type
+        cannot be known but could be a capped one, so no cap is bypassed by leaving
+        the type out: an untyped GPU call on a partition with several types, one of
+        them capped, or on a partition the inventory doesn't describe
+        (`gpu_type_required`), and a batch script on a partition offering a capped
+        type, whose own directives Nest cannot bound (`gpu_type_limit_unbounded`).
+        Omitting the type is unchanged wherever no cap applies. Caps are counted
+        only with the registry's reservations, so without admission limits a
+        capped call is refused (`gpu_type_limit_unenforced`).
+        """
+        inventory = self.profile.gpu_types
+        capped_here = None
+        if inventory is not None and inventory.limits:
+            capability = inventory.partition(partition)
+            if capability is not None:
+                capped_here = [name for name, _ in capability.gpu_types if inventory.limit(name)]
+            # Even without `gpu`, the script's own directives can allocate GPUs.
+            if request.kind == "batch" and (capability is None or capped_here):
+                raise AdmissionRefusedError(
+                    "gpu_type_limit_unbounded",
+                    f"Partition {partition!r} has GPU types the operator limits, and a "
+                    "batch script's own #SBATCH directives can allocate them beyond any "
+                    "limit; submit the call with @nest.remote instead. Nothing was submitted",
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                )
+        if reservation.gpu < 1:
+            return reservation, None
+        explicit = gpu.gpu_type if gpu is not None else None
+        attributed = attributed_gpu_type(inventory, partition, explicit)
+        reservation = dataclasses.replace(reservation, gpu_type=attributed)
+        if inventory is None or not inventory.limits:
+            return reservation, None
+        if attributed is None and (capped_here is None or capped_here):
+            raise AdmissionRefusedError(
+                "gpu_type_required",
+                f"Partition {partition!r} has GPU types the operator limits, and Slurm may "
+                "place a call without gpu_type on any of them; require one with gpu_type= "
+                "(see `nest gpu-types list`). Nothing was submitted",
+                grpc.StatusCode.FAILED_PRECONDITION,
+            )
+        self._check_build_gpu_type(request, partition, attributed)
+        if attributed is None:
+            return reservation, None
+        limit = inventory.limit(attributed)
+        if limit is None:
+            return reservation, None
+        if self.limits is None:
+            # Live use is counted only with the reservations admission limits keep.
+            raise AdmissionRefusedError(
+                "gpu_type_limit_unenforced",
+                f"The operator limits {attributed!r} GPUs, which this Controller can count "
+                "only with its Execution Registry required; nothing was submitted",
+                grpc.StatusCode.FAILED_PRECONDITION,
+            )
+        return reservation, self.gpu_type_cap(attributed)
+
+    def gpu_type_cap(self, gpu_type: str) -> GpuTypeCap | None:
+        """
+        The operator's cap on `gpu_type` with the partitions that decide which
+        unattributed reservations count against it, or `None` when it has none.
+        """
+        inventory = self.profile.gpu_types
+        limit = inventory.limit(gpu_type) if inventory is not None else None
+        if inventory is None or limit is None:
+            return None
+        return GpuTypeCap(
+            limit,
+            offered_on=tuple(
+                p.name for p in inventory.partitions if p.capability(gpu_type) is not None
+            ),
+            described=tuple(p.name for p in inventory.partitions),
+        )
+
+    def _check_build_gpu_type(
+        self, request: SubmissionRequest, partition: str, attributed: str | None
+    ) -> None:
+        """
+        Refuses a call whose environment build would hold GPUs (`ENV_BUILD_GPUS`)
+        that no cap can count, where the inventory sets `gpu_type_limits`. The build
+        asks for untyped GPUs on its own partition (`ENV_BUILD_PARTITION`, else the
+        call's), and its GPUs are reserved within the attempt's single reservation,
+        attributed to the worker's type. That is counted correctly only when the
+        build partition offers no capped type, or offers just the one type the
+        reservation is attributed to. A CPU-only build is never refused.
+
+        Raises:
+            [`admission.AdmissionRefusedError`]: `gpu_type_limit_unbounded`.
+        """
+        inventory = self.profile.gpu_types
+        if inventory is None or not inventory.limits or request.environment_digest is None:
+            return
+        build_gpus, _, build_partition = environment_build_allocation(
+            self.profile.shape, partition=partition
+        )
+        if build_gpus < 1 or build_partition is None:
+            return
+        built_on = inventory.partition(build_partition)
+        if built_on is not None:
+            types = [name for name, _ in built_on.gpu_types]
+            if not any(inventory.limit(name) for name in types) or types == [attributed]:
+                return
+        raise AdmissionRefusedError(
+            "gpu_type_limit_unbounded",
+            f"The environment build holds {build_gpus} GPU(s) on partition "
+            f"{build_partition!r}, where Slurm may place it on a GPU type the operator "
+            "limits that this call's reservation doesn't count; nothing was submitted. "
+            "The operator can build without GPUs (ENV_BUILD_GPUS=0) or on a partition "
+            "offering no limited type",
+            grpc.StatusCode.FAILED_PRECONDITION,
+        )
+
     def _gpu_type(
         self,
         service: ServiceCaller | None,
@@ -1688,6 +1817,7 @@ class RegistryAdmission:
         request: SubmissionRequest,
         time_limit: str | None,
         policy: JobShapePolicy | None = None,
+        partition: str | None = None,
     ) -> Reservation:
         """
         What the job is allocated, not just what was asked for.
@@ -1704,7 +1834,9 @@ class RegistryAdmission:
 
         A time of `0` is Slurm's "no time limit", so it is no walltime (`None`),
         like `UNLIMITED`. `policy` is the selected partition's shape (see
-        [`config.PartitionPolicy`]); unset, the Platform's.
+        [`config.PartitionPolicy`]); unset, the Platform's. With an environment, the
+        build's partition (`ENV_BUILD_PARTITION`, else `partition`) and GPUs are
+        recorded with the reservation for per-type caps.
         """
         walltime = (slurm_time_seconds(time_limit) or None) if time_limit else None
         if request.kind == "batch":
@@ -1720,9 +1852,12 @@ class RegistryAdmission:
             self.worker_memory_mb(request, policy),
         )
         gpu, cpu = shape.gpus, shape.cpus
+        build_gpus = build_partition = None
         if request.environment_digest is not None:
             build = slurm_time_seconds(ENVIRONMENT_BUILD_TIME)
-            build_gpus, build_cpus, _ = environment_build_allocation(self.profile.shape)
+            build_gpus, build_cpus, build_partition = environment_build_allocation(
+                self.profile.shape, partition=partition
+            )
             gpu, cpu = max(gpu, build_gpus), max(cpu, build_cpus)
             walltime = max(walltime, build) if walltime and build else walltime
         return Reservation(
@@ -1731,6 +1866,8 @@ class RegistryAdmission:
             walltime_seconds=walltime,
             nodes=shape.nodes,
             memory_mb=shape.memory_mb,
+            build_partition=build_partition,
+            build_gpus=build_gpus,
         )
 
     def _check_repeat(self, execution: Execution, project_id: UUID, *, detached: bool) -> None:

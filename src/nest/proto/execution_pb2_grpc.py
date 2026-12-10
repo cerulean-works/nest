@@ -110,6 +110,11 @@ class ExecutionServiceStub:
                 request_serializer=nest_dot_proto_dot_execution__pb2.ListPartitionsRequest.SerializeToString,
                 response_deserializer=nest_dot_proto_dot_execution__pb2.ListPartitionsResponse.FromString,
                 _registered_method=True)
+        self.ListGpuTypes = channel.unary_unary(
+                '/nest.ExecutionService/ListGpuTypes',
+                request_serializer=nest_dot_proto_dot_execution__pb2.ListGpuTypesRequest.SerializeToString,
+                response_deserializer=nest_dot_proto_dot_execution__pb2.ListGpuTypesResponse.FromString,
+                _registered_method=True)
 
 
 class ExecutionServiceServicer:
@@ -238,6 +243,20 @@ class ExecutionServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def ListGpuTypes(self, request, context):
+        """Lists the GPU types the x-nest-project-id Project may require
+        (ExecuteRequest.gpu_type) on this Controller's Platform, from the
+        operator's capability inventory and the Project's current per-account
+        grants: only granted (partition, type) pairs, never the rest of the
+        inventory. Read-only and advisory: every call is admitted again. Needs
+        run.read in the Project and the Execution Registry; a service principal is
+        refused. A Controller without "gpu_type/v1" answers UNIMPLEMENTED or
+        FAILED_PRECONDITION.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_ExecutionServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -315,6 +334,11 @@ def add_ExecutionServiceServicer_to_server(servicer, server):
                     servicer.ListPartitions,
                     request_deserializer=nest_dot_proto_dot_execution__pb2.ListPartitionsRequest.FromString,
                     response_serializer=nest_dot_proto_dot_execution__pb2.ListPartitionsResponse.SerializeToString,
+            ),
+            'ListGpuTypes': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListGpuTypes,
+                    request_deserializer=nest_dot_proto_dot_execution__pb2.ListGpuTypesRequest.FromString,
+                    response_serializer=nest_dot_proto_dot_execution__pb2.ListGpuTypesResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -723,6 +747,33 @@ class ExecutionService:
             '/nest.ExecutionService/ListPartitions',
             nest_dot_proto_dot_execution__pb2.ListPartitionsRequest.SerializeToString,
             nest_dot_proto_dot_execution__pb2.ListPartitionsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListGpuTypes(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/nest.ExecutionService/ListGpuTypes',
+            nest_dot_proto_dot_execution__pb2.ListGpuTypesRequest.SerializeToString,
+            nest_dot_proto_dot_execution__pb2.ListGpuTypesResponse.FromString,
             options,
             channel_credentials,
             insecure,

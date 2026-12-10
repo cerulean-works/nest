@@ -185,7 +185,7 @@ class ExecutionRef(_message.Message):
     def __init__(self, execution_id: _Optional[str] = ..., idempotency_key: _Optional[str] = ...) -> None: ...
 
 class ExecutionStatus(_message.Message):
-    __slots__ = ("execution_id", "state", "acknowledgement", "attempt", "slurm_job_id", "slurm_state", "platform", "error_kind", "error_message", "cancel_requested", "evidence", "terminal", "created_at", "updated_at", "exit_code_known", "exit_code", "exit_signal", "outcome", "python_version", "function", "runtime_digest", "accounting", "stage", "environment_build", "observed_slurm")
+    __slots__ = ("execution_id", "state", "acknowledgement", "attempt", "slurm_job_id", "slurm_state", "platform", "error_kind", "error_message", "cancel_requested", "evidence", "terminal", "created_at", "updated_at", "exit_code_known", "exit_code", "exit_signal", "outcome", "python_version", "function", "runtime_digest", "accounting", "stage", "environment_build", "observed_gpu_type", "observed_slurm")
     EXECUTION_ID_FIELD_NUMBER: _ClassVar[int]
     STATE_FIELD_NUMBER: _ClassVar[int]
     ACKNOWLEDGEMENT_FIELD_NUMBER: _ClassVar[int]
@@ -210,6 +210,7 @@ class ExecutionStatus(_message.Message):
     ACCOUNTING_FIELD_NUMBER: _ClassVar[int]
     STAGE_FIELD_NUMBER: _ClassVar[int]
     ENVIRONMENT_BUILD_FIELD_NUMBER: _ClassVar[int]
+    OBSERVED_GPU_TYPE_FIELD_NUMBER: _ClassVar[int]
     OBSERVED_SLURM_FIELD_NUMBER: _ClassVar[int]
     execution_id: str
     state: str
@@ -235,8 +236,9 @@ class ExecutionStatus(_message.Message):
     accounting: AttemptAccounting
     stage: str
     environment_build: EnvironmentBuild
+    observed_gpu_type: str
     observed_slurm: ObservedSlurm
-    def __init__(self, execution_id: _Optional[str] = ..., state: _Optional[str] = ..., acknowledgement: _Optional[str] = ..., attempt: _Optional[int] = ..., slurm_job_id: _Optional[int] = ..., slurm_state: _Optional[str] = ..., platform: _Optional[str] = ..., error_kind: _Optional[str] = ..., error_message: _Optional[str] = ..., cancel_requested: _Optional[bool] = ..., evidence: _Optional[str] = ..., terminal: _Optional[bool] = ..., created_at: _Optional[str] = ..., updated_at: _Optional[str] = ..., exit_code_known: _Optional[bool] = ..., exit_code: _Optional[int] = ..., exit_signal: _Optional[int] = ..., outcome: _Optional[str] = ..., python_version: _Optional[str] = ..., function: _Optional[_Union[FunctionName, _Mapping]] = ..., runtime_digest: _Optional[str] = ..., accounting: _Optional[_Union[AttemptAccounting, _Mapping]] = ..., stage: _Optional[str] = ..., environment_build: _Optional[_Union[EnvironmentBuild, _Mapping]] = ..., observed_slurm: _Optional[_Union[ObservedSlurm, _Mapping]] = ...) -> None: ...
+    def __init__(self, execution_id: _Optional[str] = ..., state: _Optional[str] = ..., acknowledgement: _Optional[str] = ..., attempt: _Optional[int] = ..., slurm_job_id: _Optional[int] = ..., slurm_state: _Optional[str] = ..., platform: _Optional[str] = ..., error_kind: _Optional[str] = ..., error_message: _Optional[str] = ..., cancel_requested: _Optional[bool] = ..., evidence: _Optional[str] = ..., terminal: _Optional[bool] = ..., created_at: _Optional[str] = ..., updated_at: _Optional[str] = ..., exit_code_known: _Optional[bool] = ..., exit_code: _Optional[int] = ..., exit_signal: _Optional[int] = ..., outcome: _Optional[str] = ..., python_version: _Optional[str] = ..., function: _Optional[_Union[FunctionName, _Mapping]] = ..., runtime_digest: _Optional[str] = ..., accounting: _Optional[_Union[AttemptAccounting, _Mapping]] = ..., stage: _Optional[str] = ..., environment_build: _Optional[_Union[EnvironmentBuild, _Mapping]] = ..., observed_gpu_type: _Optional[str] = ..., observed_slurm: _Optional[_Union[ObservedSlurm, _Mapping]] = ...) -> None: ...
 
 class ObservedSlurm(_message.Message):
     __slots__ = ("source", "observed_at", "partition", "qos", "node_list", "account_matches", "mismatches")
@@ -431,3 +433,41 @@ class ListPartitionsResponse(_message.Message):
     platform: str
     partitions: _containers.RepeatedCompositeFieldContainer[PartitionInfo]
     def __init__(self, platform: _Optional[str] = ..., partitions: _Optional[_Iterable[_Union[PartitionInfo, _Mapping]]] = ...) -> None: ...
+
+class ListGpuTypesRequest(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
+class GpuTypeInfo(_message.Message):
+    __slots__ = ("gpu_type", "partition", "default_partition", "architecture", "max_gpus_per_node", "max_gpus_per_project", "max_gpus", "project_gpus_in_use", "project_gpus_counted")
+    GPU_TYPE_FIELD_NUMBER: _ClassVar[int]
+    PARTITION_FIELD_NUMBER: _ClassVar[int]
+    DEFAULT_PARTITION_FIELD_NUMBER: _ClassVar[int]
+    ARCHITECTURE_FIELD_NUMBER: _ClassVar[int]
+    MAX_GPUS_PER_NODE_FIELD_NUMBER: _ClassVar[int]
+    MAX_GPUS_PER_PROJECT_FIELD_NUMBER: _ClassVar[int]
+    MAX_GPUS_FIELD_NUMBER: _ClassVar[int]
+    PROJECT_GPUS_IN_USE_FIELD_NUMBER: _ClassVar[int]
+    PROJECT_GPUS_COUNTED_FIELD_NUMBER: _ClassVar[int]
+    gpu_type: str
+    partition: str
+    default_partition: bool
+    architecture: str
+    max_gpus_per_node: int
+    max_gpus_per_project: int
+    max_gpus: int
+    project_gpus_in_use: int
+    project_gpus_counted: int
+    def __init__(self, gpu_type: _Optional[str] = ..., partition: _Optional[str] = ..., default_partition: _Optional[bool] = ..., architecture: _Optional[str] = ..., max_gpus_per_node: _Optional[int] = ..., max_gpus_per_project: _Optional[int] = ..., max_gpus: _Optional[int] = ..., project_gpus_in_use: _Optional[int] = ..., project_gpus_counted: _Optional[int] = ...) -> None: ...
+
+class ListGpuTypesResponse(_message.Message):
+    __slots__ = ("platform", "inventory_version", "inventory_stale", "gpu_types")
+    PLATFORM_FIELD_NUMBER: _ClassVar[int]
+    INVENTORY_VERSION_FIELD_NUMBER: _ClassVar[int]
+    INVENTORY_STALE_FIELD_NUMBER: _ClassVar[int]
+    GPU_TYPES_FIELD_NUMBER: _ClassVar[int]
+    platform: str
+    inventory_version: int
+    inventory_stale: bool
+    gpu_types: _containers.RepeatedCompositeFieldContainer[GpuTypeInfo]
+    def __init__(self, platform: _Optional[str] = ..., inventory_version: _Optional[int] = ..., inventory_stale: _Optional[bool] = ..., gpu_types: _Optional[_Iterable[_Union[GpuTypeInfo, _Mapping]]] = ...) -> None: ...

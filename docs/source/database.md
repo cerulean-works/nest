@@ -457,7 +457,8 @@ and a database upgraded release by release end with the same schema.
 | 0031 | `attempt_accounting` | **Slurm accounting per attempt:** `execution_attempt_accounting`, queued in the transaction that makes an attempt with a Slurm job ID final, then `recorded` with what `sacct` reported (state, exit code, times, `AllocTRES` and its CPU, memory and GPU counts, nodes, `TotalCPU`, `MaxRSS` and the raw lines) or `unavailable` after the deadline; `accounting_collectors`, each Platform's last `sacct` call, which bounds the calls across replicas. Additive: earlier attempts are not queued |
 | 0032 | `attempt_environment_builds` | **Environment build per attempt:** `attempt_environment_builds`, one row per attempt with an environment: its environment ID, `cache_hit` or `build`, the build's Slurm job ID, state (`pending`, `running`, `succeeded`, `failed`, enforced by a trigger), queued, started and finished times and the failure reason. Written best effort by the Controller for the Console and `GetExecution`; never decides whether the worker runs. Additive: earlier attempts have no row |
 | 0033 | `slurm_account_gpu_types` | **GPU type entitlements:** `project_platform_account_gpu_types`, the `(partition, gpu_type)` pairs that calls charging a Project's linked Slurm account may require (`gpu_type=`); rows hang off the account link and go with it; operator managed (`nest-db account allow-gpu-type`), added or removed but never changed; each change in the security audit log (`slurm_account.gpu_type.*`). Additive: no row exists after the upgrade, so no call can require a GPU type until an operator adds one (see below) |
-| 0034 | `slurm_allocation_policy` | **Slurm allocation policy (#166):** `project_platform_account_slurm_grants`, a linked account's grants of a QoS, exclusive nodes or a restricted Slurm profile (`nest-db account allow-slurm-grant`), hung off the account link, added or removed but never changed (`slurm_account.slurm_grant.*`); `project_platform_slurm_defaults`, a Project's default Slurm options on a Platform (`nest-db account slurm-defaults`, `project.slurm_defaults.*`), hung off the Platform grant; `execution_attempt_slurm_observations`, what `squeue`/`sacct` last reported about an attempt's partition, QoS, account and nodes. All operator managed and audited. Additive: no grant or default exists after the upgrade |
+| 0034 | `gpu_type_usage` | **GPU usage by type:** `execution_reservations.gpu_type`, the logical GPU type each reservation's GPUs count against at admission (the explicit type, or the only one the inventory lists for the partition), which per-type limits count; `execution_attempt_accounting.observed_gpu_type` and `observed_inventory_version`, the logical type Slurm's typed GRES maps to through the inventory when the record arrives and that inventory's version (only on a `recorded` row). Additive: existing rows keep NULL (unattributed, unknown) |
+| 0035 | `slurm_allocation_policy` | **Slurm allocation policy (#166):** `project_platform_account_slurm_grants`, a linked account's grants of a QoS, exclusive nodes or a restricted Slurm profile (`nest-db account allow-slurm-grant`), hung off the account link, added or removed but never changed (`slurm_account.slurm_grant.*`); `project_platform_slurm_defaults`, a Project's default Slurm options on a Platform (`nest-db account slurm-defaults`, `project.slurm_defaults.*`), hung off the Platform grant; `execution_attempt_slurm_observations`, what `squeue`/`sacct` last reported about an attempt's partition, QoS, account and nodes. All operator managed and audited. Additive: no grant or default exists after the upgrade |
 
 The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
 login nodes and its Project grants. The Slurm Account Registry (0013) owns Slurm
@@ -467,7 +468,7 @@ migrations only reference these tables. Composite foreign keys keep every
 account link, job and execution attempt on its account's own Platform, and
 revoking a Project's grant removes its account links and default Platform.
 
-#### 0034: Slurm allocation policy
+#### 0035: Slurm allocation policy
 
 **Upgrade.** `nest-db upgrade` adds the empty `project_platform_account_slurm_grants`,
 `project_platform_slurm_defaults` and `execution_attempt_slurm_observations` tables
@@ -475,13 +476,27 @@ with their triggers and audit triggers, and lets an active platform administrato
 remove grants and defaults, as 0033's GPU types. It changes no existing row. Calls
 are admitted exactly as before until the operator configures a Platform's
 `SLURM_PROFILES`; allocation options additionally need grants (see
-[Structured Slurm options](slurm-options)). Once 0034 is applied, the previous
+[Structured Slurm options](slurm-options)). Once 0035 is applied, the previous
 version refuses to start, so deploy the new version right after the upgrade.
 
 **Rollback.** As with 0033, restore the backup taken before the upgrade and deploy
 the older version. Grants, Project defaults and observations written after the
 upgrade are lost with the restore; attempts keep their resolved options, which are
 in `execution_attempt_options` (0014).
+
+#### 0034: GPU type usage
+
+**Upgrade.** `nest-db upgrade` adds the nullable `gpu_type` column (and a partial
+index) to `execution_reservations` and `observed_gpu_type` to
+`execution_attempt_accounting`, with `observed_inventory_version`. No existing row
+changes. Live attempts admitted before the upgrade stay unattributed, and
+per-type limits count their GPUs conservatively, against every capped type their
+partition offers, until they finish. Once 0034 is applied, the previous version refuses to start, so deploy
+the new version right after the upgrade.
+
+**Rollback.** As with 0033, restore the backup taken before the upgrade and deploy
+the older version. The attribution and observed types recorded after the upgrade
+are lost with the restore; reservations still release with their attempts.
 
 #### 0033: Slurm account GPU types
 

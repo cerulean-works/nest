@@ -2567,6 +2567,17 @@ def _gpu_type_inventory(
             f"{prefix}PARTITION, {prefix}ENV_BUILD_PARTITION nor listed in {prefix}PARTITIONS"
         )
         return None
+    selectable = [default, *(p.name for p in partitions)]
+    uncovered = [p for p in selectable if inventory.partition(p) is None]
+    if inventory.limits and uncovered:
+        # A cap is enforced only where admission knows which types a partition can
+        # allocate: one that isn't described could hand out a capped type uncounted.
+        reader.fail(
+            f"{name} sets gpu_type_limits but doesn't describe partition(s) "
+            f"{', '.join(uncovered)} that calls can select; describe each (with "
+            '"gpu_types": {} for one without GPUs of a listed type)'
+        )
+        return None
     architectures = sorted({p.architecture for p in inventory.partitions})
     if len(architectures) > 1:
         # One Platform has one worker runtime image and one environment cache, so
@@ -3657,6 +3668,19 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
     legacy_workers = reader.choice("NEST_LEGACY_WORKERS", LEGACY_WORKER_POLICIES, "refuse")
     rpc = _rpc_policy(reader, bind, auth, executor)
     limits = _admission_limits(reader, execution_registry)
+    capped = sorted(
+        platform.id
+        for platform in platforms.values()
+        if platform.gpu_types is not None and platform.gpu_types.limits
+    )
+    if capped and execution_registry != "required":
+        # Per-type caps are counted only from the registry's reservations: the
+        # legacy path would run every untyped call (and batch script) uncounted.
+        reader.fail(
+            f"gpu_type_limits in the GPU type inventory of {', '.join(capped)} need "
+            "NEST_EXECUTION_REGISTRY=required: only registry-backed admission counts them, "
+            "and the legacy path would run calls past them"
+        )
     public_pilot = reader.boolean("NEST_PUBLIC_PILOT")
     worker_bundle = reader.get("NEST_WORKER_BUNDLE")
     if worker_bundle is not None and not (

@@ -301,6 +301,7 @@ def execution_status(
         accounting=accounting_message(accounting) if accounting is not None else None,
         stage=preparation_stage(execution.kind, attempt),
         environment_build=environment_build_message(build) if build is not None else None,
+        observed_gpu_type=(accounting.observed_gpu_type or "") if accounting is not None else "",
         observed_slurm=(
             observed_slurm_message(attempt, observation)
             if observation is not None and observation.attempt_id == attempt.id
