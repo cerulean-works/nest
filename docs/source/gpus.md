@@ -32,7 +32,7 @@ from Slurm's allocation of the node:
 
 | Request | Allocation | What the function sees |
 | --- | --- | --- |
-| `gpu=0` (the default) | None, or a GPU from the script's `#SBATCH` default | No NVIDIA passthrough and `CUDA_VISIBLE_DEVICES=""`. The worker log says the held GPU is not exposed. |
+| `gpu=0` (the default) | None on the Platform's CPU partition (`--gpus-per-node=0`); elsewhere a GPU from the script's `#SBATCH` default | No NVIDIA passthrough and `CUDA_VISIBLE_DEVICES=""`. The worker log says any held GPU is not exposed. |
 | `gpu=N` | `SLURM_GPUS_ON_NODE` ≥ N and a valid `CUDA_VISIBLE_DEVICES` | Apptainer `--nv` with `CUDA_VISIBLE_DEVICES` copied verbatim across `--cleanenv`. |
 | `gpu=N` | Missing or inconsistent metadata | Nothing runs. The job fails with `GPU allocation error: ...` in its output file. |
 | Not passed (Controller older than the script) | Any | Treated as `gpu=0`. |
@@ -101,8 +101,9 @@ before replacing it.
 ## Limitations
 
 - With `gpu=0` the script's `#SBATCH --gpus-per-node=1` default still allocates
-  a GPU, which is held but not exposed. Remove that directive on a site whose GPU
-  partition accepts CPU-only jobs.
+  a GPU, which is held but not exposed, except on the Platform's
+  [CPU partition](configuration#cpu-only-calls). The operator can instead refuse
+  CPU-only calls there (`CPU_ONLY_ON_GPU_PARTITION=refuse`).
 - A single-process call runs on one node. For several nodes, see
   [Run distributed functions on several nodes](multinode): each rank applies the
   checks above on its own node.

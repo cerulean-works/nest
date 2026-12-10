@@ -223,6 +223,7 @@ SETTINGS = (
     "NEST_SERVICE_EXECUTION",
     "NEST_WORKLOAD_OIDC_AUDIENCE",
     "NEST_WORKLOAD_TOKEN_TTL",
+    "NEST_SERVICE_SESSION_LIMIT_MAX",
     "NEST_GOOGLE_CLIENT_ID",
     "NEST_CONTROLLER_AUTH",
 )
@@ -1342,6 +1343,7 @@ def service_execution_check(values: dict[str, str]) -> Check:
     schema, the Execution Registry, Mode A access or any grant."""
     mode = values.get("NEST_SERVICE_EXECUTION", "").strip()
     audience = values.get("NEST_WORKLOAD_OIDC_AUDIENCE", "").strip()
+    session_limit = values.get("NEST_SERVICE_SESSION_LIMIT_MAX", "").strip()
     problems = []
     if mode not in ("", "disabled", "enabled"):
         problems.append(f"NEST_SERVICE_EXECUTION must be enabled or disabled, got {mode!r}")
@@ -1353,7 +1355,11 @@ def service_execution_check(values: dict[str, str]) -> Check:
             )
         if values.get("NEST_WORKLOAD_TOKEN_TTL", "").strip():
             problems.append("NEST_WORKLOAD_TOKEN_TTL needs NEST_WORKLOAD_OIDC_AUDIENCE")
+        if session_limit:
+            problems.append("NEST_SERVICE_SESSION_LIMIT_MAX needs NEST_WORKLOAD_OIDC_AUDIENCE")
     else:
+        if session_limit and not (session_limit.isdecimal() and 1 <= int(session_limit) <= 100):
+            problems.append("NEST_SERVICE_SESSION_LIMIT_MAX must be a whole number from 1 to 100")
         if not re.fullmatch(r"[\x21-\x7e]{1,255}", audience):
             problems.append(
                 "NEST_WORKLOAD_OIDC_AUDIENCE must be 1 to 255 printable ASCII characters"

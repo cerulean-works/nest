@@ -74,6 +74,7 @@ from .config import (
     ConfigError,
     ControllerConfig,
     JobShapePolicy,
+    PlatformProfile,
     _is_loopback_address,
     call_memory_mb,
     check_call_job_name,
@@ -1510,6 +1511,16 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             return
         if not isinstance(policy, JobShapePolicy):
             return  # No backend (_require_slurm_backend refuses it) or no site values
+        if (
+            self.admission is not None
+            and request.gpu == 0
+            and policy.cpu_partition is not None
+            and not policy.gpu_free
+        ):
+            # Registry admission routes it to the CPU partition and checks that
+            # one's shape. The legacy path never routes: it runs on the default
+            # partition, so its shape is checked here as for any other call.
+            return
         try:
             check_worker_shape(
                 worker_shape(
@@ -1529,6 +1540,38 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 code,
                 _status_details(f"{exc}; nothing was submitted [{exc.reason}]"),
             )
+
+    def _check_cpu_only_legacy(self, request, context, backend) -> None:
+        """
+        On the legacy Slurm path, which has no partition selection, refuses a
+        CPU-only call whose job would hold the worker's default GPU unless the
+        Platform allows it (`CPU_ONLY_ON_GPU_PARTITION=hold_gpu`), as admission does:
+        only a default partition that is the Platform's `CPU_PARTITION` holds none.
+        """
+        policy = getattr(getattr(backend, "config", None), "shape", None)
+        if (
+            request.gpu > 0
+            or not isinstance(policy, JobShapePolicy)
+            or policy.gpu_free
+            or policy.cpu_only_on_gpu_partition == "hold_gpu"
+        ):
+            return
+        hint = (
+            f"its CPU partition {policy.cpu_partition!r} needs the Execution Registry "
+            "(NEST_EXECUTOR=slurm with a database)"
+            if policy.cpu_partition is not None
+            else "set gpu=1 to use the GPU, or ask the operator to set CPU_PARTITION or "
+            "CPU_ONLY_ON_GPU_PARTITION=hold_gpu"
+        )
+        context.set_trailing_metadata(((ERROR_KIND_METADATA, "cpu_only_on_gpu_partition"),))
+        context.abort(
+            grpc.StatusCode.FAILED_PRECONDITION,
+            _status_details(
+                f"This call asks for no GPU (gpu=0), but on the Platform's partition its job "
+                f"would still hold one (the worker's default GPU); {hint}. Nothing was "
+                "submitted [cpu_only_on_gpu_partition]"
+            ),
+        )
 
     @_logged_rpc
     def Execute(self, request, context):
@@ -1706,6 +1749,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
 
         if mode == "slurm":
             backend = self._require_slurm_backend(context)
+            self._check_cpu_only_legacy(request, context, backend)
             self._require_legacy_authority(context, principal, attribution, execution_id)
             job_dir = None
             if self.jobs is not None:
@@ -3129,6 +3173,7 @@ def build_backend(config: ControllerConfig) -> SlurmBackend | None:
             "project/ checkout at %s/project",
             (workdir or "").rstrip("/"),
         )
+    _warn_cpu_only_defaults(profile)
     return SlurmBackend(
         SlurmConfig(
             ssh_host=node.host,
@@ -3157,6 +3202,32 @@ def build_backend(config: ControllerConfig) -> SlurmBackend | None:
             worker_bundle=bundle,
         )
     )
+
+
+def _warn_cpu_only_defaults(profile: PlatformProfile) -> None:
+    """
+    Warns at startup about the compatible CPU-only defaults (#315) that hold more
+    than a CPU-only call asks for: the worker's default GPU off a CPU partition, and
+    memory from `MEMORY_PER_GPU` without `MEMORY_PER_CPU`.
+    """
+    shape = profile.shape
+    if shape.cpu_partition is None and shape.cpu_only_on_gpu_partition == "hold_gpu":
+        logger.warning(
+            "Platform %s has no CPU_PARTITION: CPU-only calls (gpu=0) hold the worker's "
+            "default GPU on partition %s, reserved and charged; set CPU_PARTITION, or "
+            "CPU_ONLY_ON_GPU_PARTITION=refuse",
+            profile.id,
+            profile.partition,
+        )
+    target = profile.partition_policy(shape.cpu_partition or profile.partition)
+    cpu_shape = target.shape if target is not None else shape
+    if cpu_shape.memory_per_cpu_mb is None and cpu_shape.memory_per_gpu_mb is not None:
+        logger.warning(
+            "Platform %s sets no MEMORY_PER_CPU: CPU-only calls without memory= ask for "
+            "MEMORY_PER_GPU (%dM) per node whatever their CPU count; set MEMORY_PER_CPU",
+            profile.id,
+            cpu_shape.memory_per_gpu_mb,
+        )
 
 
 def stage_worker_bundle(backend: SlurmBackend | None) -> threading.Thread | None:

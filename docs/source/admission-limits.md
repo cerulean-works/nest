@@ -330,11 +330,13 @@ Limits count what Slurm is asked to allocate, not only the counts in the RPC.
   an explicit `--cpus-per-task`, which override the worker script's own counts.
   It reserves the request's GPUs per node and CPUs, or the worker script's
   defaults where the request asks for `0`: **1 GPU and 1 CPU**. A CPU-only call
-  therefore holds, and is charged, one GPU, because `scripts/worker.sbatch`
-  requests one and Nest does not pass `--gpus-per-node=0`, whose meaning varies
-  between sites. That GPU is not visible to the function (see
-  [Run functions on GPUs](gpus)). A site-supported zero-GPU policy is not
-  available yet.
+  on the Platform's [CPU partition](configuration#cpu-only-calls) is submitted
+  with `--gpus-per-node=0` and reserved with **no GPU**. Anywhere else it holds,
+  and is charged, one GPU, because `scripts/worker.sbatch` requests one, unless
+  the Platform refuses such calls (`CPU_ONLY_ON_GPU_PARTITION=refuse`,
+  `cpu_only_on_gpu_partition`). That GPU is not visible to the function (see
+  [Run functions on GPUs](gpus)). The attempt's `cpu_only` option records which
+  applied and how many GPUs the job holds.
 - **Distributed `Execute` (`nodes=N`).** The whole job: `--nodes=N
   --ntasks-per-node=R --gpus-per-node=G --cpus-per-task=C`, with one rank per GPU
   (`R = G`, or one CPU-only rank per node), reserved as `N × G` GPUs, `N × R × C`
