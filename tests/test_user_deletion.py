@@ -859,6 +859,68 @@ class DeletionConcurrencyTests(_DeletionBase):
             [("revoked",)],
         )
 
+    def redemption_racing_a_deletion(self, redeem_by_email: bool):
+        """A redemption locks the invitation or link, then `_join` needs a key-share
+        lock on the issuer's row. The deletion locks the issuer's invitations before
+        their row, so it waits for the redemption instead of deadlocking."""
+        owner = self.user("owner")
+        bob = self.user("bob")
+        carol = self.user("carol")
+        self.identities.link_identity(
+            carol,
+            issuer="https://accounts.google.com",
+            subject="carol-sub",
+            email="carol@example.com",
+            email_verified=True,
+        )
+        pid = owned_project(self.projects, owner, "lab").id
+        self.projects.add_member(browser(owner), pid, bob, "admin")
+        store = InvitationStore(self.db)
+        if redeem_by_email:
+            invitation = self.invite(pid, bob, "carol@example.com")
+            redeem = lambda: store.accept_email_invitation(carol, invitation_id=invitation.id)
+        else:
+            token = hash_token(uuid.uuid4().hex)
+            store.create_invite_link(
+                pid,
+                "viewer",
+                created_by_user_id=bob,
+                token_hash=token,
+                ttl_seconds=3600,
+                max_uses=5,
+            )
+            redeem = lambda: store.redeem_invite_link(carol, token_hash=token)
+        reached, go = threading.Event(), threading.Event()
+        original = InvitationStore._join
+
+        def paused(*args, **kwargs):
+            reached.set()  # the invitation or link is locked until this commits
+            go.wait(30)
+            return original(*args, **kwargs)
+
+        with mock.patch.object(InvitationStore, "_join", staticmethod(paused)):
+            redemption, r = self.in_background(redeem)
+            self.assertTrue(reached.wait(30))
+            deletion, d = self.in_background(lambda: self.delete(bob))
+            self.wait_for_lock_waiters(1)
+            self.assertTrue(deletion.is_alive())
+            go.set()
+            redemption.join(30)
+            deletion.join(30)
+        self.assertNotIn("error", r)
+        self.assertNotIn("error", d)
+        self.assertEqual(self.store.role_of(pid, carol), "member" if redeem_by_email else "viewer")
+        self.assertEqual(self.status(bob), "deleted")
+        return d["result"]
+
+    def test_an_invite_link_redemption_in_flight_and_a_deletion_both_finish(self):
+        # The link still has uses left, so the deletion revokes it after the redemption.
+        self.assertEqual(self.redemption_racing_a_deletion(False).revoked_invitations, 1)
+
+    def test_an_email_acceptance_in_flight_and_a_deletion_both_finish(self):
+        # The invitation was accepted first, so there is nothing left to revoke.
+        self.assertEqual(self.redemption_racing_a_deletion(True).revoked_invitations, 0)
+
     def test_a_refresh_after_the_deletion_is_refused(self):
         bob = self.user("bob")
         sessions = SessionStore(self.db)

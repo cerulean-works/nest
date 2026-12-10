@@ -890,7 +890,12 @@ class AdminService:
                 refused = "self_deletion"
             if refused is None:
                 why = _reason(reason)
-                # Lock the User first: a concurrent sign-in, refresh, admission,
+                # Lock the open invitations and invite links they issued before their
+                # User row. A redemption locks the invitation or link first and then
+                # needs a key-share lock on the issuer's row (the membership's
+                # added_by_user_id), so the reverse order would deadlock.
+                self._lock_issued_invitations(cursor, uid)
+                # Then lock the User: a concurrent sign-in, refresh, admission,
                 # membership or ownership transfer to them either committed before
                 # this lock, and is seen by the checks below (READ COMMITTED: each is
                 # a new statement), or waits and then finds them deleted (0024).
@@ -964,14 +969,30 @@ class AdminService:
         )
 
     @staticmethod
+    def _lock_issued_invitations(cursor: psycopg.Cursor[dict[str, Any]], uid: UUID) -> None:
+        # The rows _revoke_issued_invitations may change, in a stable order.
+        cursor.execute(
+            "SELECT id FROM project_email_invitations WHERE invited_by_user_id = %s "
+            "AND status = 'pending' AND expires_at > now() ORDER BY id FOR UPDATE",
+            (uid,),
+        )
+        cursor.execute(
+            "SELECT id FROM project_invite_links WHERE created_by_user_id = %s "
+            "AND revoked_at IS NULL AND expires_at > now() AND use_count < max_uses "
+            "ORDER BY id FOR UPDATE",
+            (uid,),
+        )
+
+    @staticmethod
     def _revoke_issued_invitations(
         cursor: psycopg.Cursor[dict[str, Any]], uid: UUID, actor: UUID
     ) -> int:
         # The same rows the impact counts. The 0009 triggers record each one as
         # invitation.revoked or invite_link.revoked, with the caller as actor and
-        # the reason. An invitation the User created concurrently share-locked
-        # their row, so it committed before the deletion's lock and is seen here
-        # (READ COMMITTED), or waited and was refused.
+        # the reason. _lock_issued_invitations locked them before the User row. An
+        # invitation the User created concurrently share-locked their row, so it
+        # committed before the deletion's lock and is seen here (READ COMMITTED),
+        # or waited and was refused.
         emails = cursor.execute(
             "UPDATE project_email_invitations SET status = 'revoked', revoked_at = now(), "
             "revoked_by_user_id = %(a)s, updated_at = now() "
