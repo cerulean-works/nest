@@ -468,7 +468,11 @@ def _projects(args) -> int:
                         client, channel, session.access_token, session.user_id, interactive=False
                     )
                 except ProjectSelectionError as exc:
-                    if exc.reason != "ambiguous" or not selection.is_interactive():
+                    if (
+                        exc.reason != "ambiguous"
+                        or client.service_identity  # never prompts: keep NEST_PROJECT_ID advice
+                        or not selection.is_interactive()
+                    ):
                         raise
                     # `current` never prompts, but this terminal could: say how to choose.
                     listed = str(exc).partition("\n")[2]
