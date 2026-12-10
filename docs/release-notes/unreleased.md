@@ -114,6 +114,17 @@
 
 ## Operators
 
+- **Environment builds can hardlink packages from the uv cache** (opt-in). Set
+  `NEST_SLURM_ENV_LINK_MODE=hardlink` (or `NEST_PLATFORM_<ID>_ENV_LINK_MODE`) to
+  store each package once instead of twice, after verifying it on the Platform's
+  filesystem. The default, `copy`, is the earlier behavior, and existing
+  environments are not rebuilt. Hardlinked files are read-only, so a function that
+  edits an installed package's file in place gets `PermissionError`. Setting `copy`
+  again converts hardlinked environments in place on their next call. Before rolling
+  back, convert them and remove the setting, which an older Controller refuses. The
+  build log reports each environment's size
+  ([Environment disk use](https://docs.cerulean.works/nest/main/guide/deploy#environment-disk-use))
+  (#322).
 - **CPU-only calls and the CPU partition (#315).** A CPU-only call (`gpu=0`,
   such as the Quickstart's `@nest.remote(cpu=1)`) used to hold the worker
   script's default GPU and `MEMORY_PER_GPU` of memory on the default partition.

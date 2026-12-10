@@ -15,6 +15,13 @@ set -euo pipefail
 
 ENV_ID="${1:?Missing environment ID}"
 BASE="${2:?Missing Nest work directory}"
+# The Controller's ENV_LINK_MODE for this Platform.
+LINK_MODE="${3:-copy}"
+
+if [[ "$LINK_MODE" != hardlink && "$LINK_MODE" != copy ]]; then
+    echo "Link mode must be hardlink or copy: $LINK_MODE"
+    exit 1
+fi
 
 if [[ ! "$ENV_ID" =~ ^[0-9a-f]{64}$ ]]; then
     echo "Invalid environment ID"
@@ -78,6 +85,9 @@ READY="$RUNTIME_DIR/.ready"
 # The content of .ready says the runtime was built with the deployment's own home
 # (container_exec). The Controller rebuilds a runtime whose .ready lacks it.
 READY_MARK="nest-runtime-home: workdir"
+# A second line in .ready: the venv holds files hardlinked with the uv cache. The
+# Controller submits a build for such a runtime when ENV_LINK_MODE is copy.
+SHARED_MARK="nest-venv-files: shared"
 
 mkdir -p "$RUNTIME_DIR"
 
@@ -100,8 +110,37 @@ runtime_usable() {
     return 1
 }
 
+# A copy keeps the read-only mode of a cache file that was ever hardlinked.
+make_private_writable() {
+    find "$RUNTIME_DIR/.venv" -type f -links 1 ! -perm -u+w -exec chmod u+w {} +
+}
+
+# Gives the venv its own copy of every shared file, without rebuilding it. Each file
+# is replaced by an atomic rename, so jobs using the environment keep running, and
+# the cache and other environments keep theirs. The copy is made under a new name
+# from mktemp, never over a file that is already there.
+unshare_files() {
+    find "$RUNTIME_DIR/.venv" -type f -links +1 -exec sh -c '
+        set -e
+        copy=
+        trap "rm -f -- \"\$copy\"" EXIT
+        trap "exit 1" HUP INT TERM
+        for file; do
+            copy=$(mktemp "${file%/*}/.nest-unshare.XXXXXXXX")
+            cp -p -- "$file" "$copy"
+            chmod u+w "$copy"
+            mv -f -- "$copy" "$file"
+        done' sh {} +
+    make_private_writable
+}
+
 if [[ -f "$READY" && -d "$RUNTIME_DIR/.venv/lib" ]] && runtime_usable; then
     echo "Environment cache hit"
+    if [[ "$LINK_MODE" == copy ]] && grep -qxF "$SHARED_MARK" "$READY"; then
+        unshare_files
+        printf '%s\n' "$READY_MARK" > "$READY"
+        echo "Environment files are no longer shared with the uv cache"
+    fi
 else
     echo "Environment cache miss"
 
@@ -142,7 +181,8 @@ else
             cd "/workspace/environments/$1"
 
             export UV_PROJECT_ENVIRONMENT="/workspace/environments/$1/runtimes/$2/.venv"
-            export UV_LINK_MODE=copy
+            # uv copies instead, and says so, where it cannot hardlink.
+            export UV_LINK_MODE="$3"
             export UV_CACHE_DIR="${UV_CACHE_DIR:-$HOME/.cache/uv}"
             export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-$HOME/.local/share/uv/python}"
             export UV_PYTHON_PREFERENCE=only-system
@@ -156,7 +196,7 @@ else
             unset SSH_AUTH_SOCK GIT_ASKPASS SSH_ASKPASS
 
             uv sync --frozen --no-dev --no-install-project
-        ' sh "$ENV_ID" "$RUNTIME_ID" 2>&1 | redact || status=$?
+        ' sh "$ENV_ID" "$RUNTIME_ID" "$LINK_MODE" 2>&1 | redact || status=$?
 
     rm -rf "$BUILD_HOME"
 
@@ -177,8 +217,26 @@ else
         exit "$status"
     fi
 
+    # A hardlinked file is one file shared with the uv cache and with every other
+    # environment that installed it: writing into it in place would change them all.
+    # Without write permission such a write fails. Replacing or deleting the file
+    # (uv, `uv cache clean`, rm) still works and leaves the other links as they are.
+    find "$RUNTIME_DIR/.venv" -type f -links +1 -exec chmod a-w {} +
+    make_private_writable
+
+    # For operators; a failure to measure does not fail the build.
+    find "$RUNTIME_DIR/.venv" -type f -printf '%n %b\n' |
+        awk '{ kib = $2 / 2; total += kib; if ($1 > 1) shared += kib }
+            END { printf "Environment size: venv %.1f MiB, %.1f MiB of it hardlinked\n",
+                  total / 1024, shared / 1024 }' || true
+
     # Only mark ready after successful installation
-    printf '%s\n' "$READY_MARK" > "$READY"
+    {
+        printf '%s\n' "$READY_MARK"
+        if [[ -n "$(find "$RUNTIME_DIR/.venv" -type f -links +1 -print -quit)" ]]; then
+            printf '%s\n' "$SHARED_MARK"
+        fi
+    } > "$READY"
     echo "Environment ready"
 fi
 
