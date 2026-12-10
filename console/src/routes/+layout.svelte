@@ -8,7 +8,7 @@
 	import { afterNavigate, goto, invalidate } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
-	import { RETURN_KEY, SHELL, signOut } from '#lib/api.ts';
+	import { RETURN_KEY, SHELL, SIGN_OUT, signOut } from '#lib/api.ts';
 	import HintLayer from '#lib/components/HintLayer.svelte';
 	import Mark from '#lib/components/Mark.svelte';
 	import Notes from '#lib/components/Notes.svelte';
@@ -90,12 +90,38 @@
 
 	/** Signing out failed: the session may still be live, so say so and offer to try again. */
 	let stuck = $state(false);
+	/** Signed out from this page: the sign-in view shows at once, whatever the shell's reload. */
+	let signedOut = $state(false);
+	/** The sign-out request in flight: a second choice shares its answer rather than racing it. */
+	let leaving: Promise<boolean> | null = null;
+
+	// This browser's other Console tabs hear of a sign-out and read the shell again: the server's
+	// answer, not the message, decides what they show.
+	const tabs = typeof BroadcastChannel === 'function' ? new BroadcastChannel(SIGN_OUT) : null;
 
 	async function leave() {
-		stuck = !(await signOut(fetch));
-		if (!stuck) notice = 'You have signed out.';
+		const ok = await (leaving ??= signOut(fetch).finally(() => (leaving = null)));
+		stuck = !ok;
+		if (ok) {
+			notice = 'You have signed out.';
+			signedOut = true;
+			tabs?.postMessage('signed-out');
+		}
 		await invalidate(SHELL);
 	}
+
+	/** The session may have ended elsewhere: read the shell again, as a navigation does. */
+	async function recheck(why: string | null = null) {
+		if (!data.shell) return;
+		await invalidate(SHELL);
+		if (why && !data.shell) notice = why;
+	}
+
+	$effect(() => {
+		if (!tabs) return;
+		tabs.onmessage = () => void recheck('You have signed out.');
+		return () => tabs.close();
+	});
 
 	/** `[` hides or shows the sidebar, as in Flock, unless someone is typing. */
 	function onkeydown(e: KeyboardEvent) {
@@ -121,6 +147,11 @@
 </script>
 
 <svelte:window {onkeydown} />
+<svelte:document
+	onvisibilitychange={() => {
+		if (document.visibilityState === 'visible') void recheck();
+	}}
+/>
 
 {#if stuck}
 	<SignIn
@@ -128,6 +159,8 @@
 		message="Nest could not end your session. Try again."
 		onretry={leave}
 	/>
+{:else if signedOut}
+	<SignIn title="Sign in to Nest" message={notice} />
 {:else if data.failed}
 	<SignIn
 		title="Nest is unavailable"

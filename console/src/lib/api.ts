@@ -40,6 +40,9 @@ export const RETURN_KEY = 'nest-console-return';
 /** What the shell's data is loaded under (`depends`), to read it again with `invalidate`. */
 export const SHELL = 'nest:shell';
 
+/** The `BroadcastChannel` a sign-out is announced on, to this browser's other Console tabs. */
+export const SIGN_OUT = 'nest-console-sign-out';
+
 /** A refused request, with the server's error code and, for a 403, its reason. */
 export class ApiError extends Error {
 	constructor(

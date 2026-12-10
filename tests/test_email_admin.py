@@ -698,6 +698,35 @@ class EmailTestBrowserTests(_EmailBrowserBase):
         self.assertEqual(self.posted.count(TESTS), 2)
         self.assert_clean()
 
+    def test_typing_replaces_the_offered_address_and_narrow_history_names_the_recipient(self):
+        self.open_email()
+        page = self.page
+        recipient = page.get_by_label("Recipient")
+        self.assertEqual(recipient.input_value(), self.fake.account.email)
+        # A click into the field selects the offered address: typing replaces it.
+        recipient.click()
+        page.keyboard.type(OUTSIDER)
+        self.assertEqual(recipient.input_value(), OUTSIDER)
+        # Once edited, a click places the caret as usual.
+        recipient.click()
+        page.keyboard.press("End")
+        page.keyboard.type("x")
+        self.assertEqual(recipient.input_value(), OUTSIDER + "x")
+        recipient.fill(OUTSIDER)
+        page.get_by_role("button", name="Send test email").click()
+        self.note(f"Test email queued for {OUTSIDER}.")
+        table = page.get_by_role("table", name="Recent test emails")
+        table.get_by_text("Queued").first.wait_for()
+        # At a side-pane width the To column is hidden; the row still names the recipient.
+        page.set_viewport_size({"width": 400, "height": 800})
+        header = table.get_by_role("columnheader", name="To")
+        self.assertFalse(header.is_visible())
+        self.assertTrue(table.get_by_text("to n•••@example.net").is_visible())
+        page.set_viewport_size({"width": 1280, "height": 800})
+        self.assertFalse(table.get_by_text("to n•••@example.net").is_visible())
+        self.assertTrue(header.is_visible())
+        self.assert_clean()
+
     def test_failures_and_refusals_are_explained(self):
         self.open_email()
         page = self.page

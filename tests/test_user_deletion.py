@@ -157,6 +157,31 @@ class DeletionServiceTests(_DeletionBase):
         self.assertEqual((revoked.actor_user_id, revoked.reason), (self.root, "left the lab"))
         self.assertTrue(self.audit.verify().intact)
 
+    def test_impact_counts_every_session_the_deletion_revokes(self):
+        # An idle session past its refresh expiry is still unrevoked: the deletion revokes
+        # it and records session.revoked, so the preview counts it too.
+        bob = self.user("bob")
+        self.session(bob)
+        idle = self.session(bob)
+        self.sql(
+            "UPDATE user_sessions SET created_at = now() - interval '2 days', "
+            "expires_at = now() - interval '1 day' WHERE id = %s",
+            idle,
+        )
+        ended = self.session(bob)
+        self.identities.revoke_session(ended, reason="logout")
+
+        impact = self.admin_service.deletion_impact(browser(self.root), bob)
+        self.assertEqual(impact.active_sessions, 2)
+        deleted = self.delete(bob)
+        self.assertEqual(deleted.revoked_sessions, 2)
+        recorded = [
+            e
+            for e in self.audit.events(target_user_id=bob, limit=50)
+            if e.event == "session.revoked" and e.reason == "user_deleted"
+        ]
+        self.assertEqual(len(recorded), impact.active_sessions)
+
     def test_directory_hides_deleted_users_and_lists_them_as_history(self):
         bob = self.user("bob")
         carol = self.user("carol")

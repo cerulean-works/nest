@@ -356,13 +356,15 @@ class ConsoleHTTPTests(_ConsoleBase):
         self.assertEqual(
             set(re.findall(r"['\"`](nest-[a-z-]+)['\"`]", bundle)),
             # Cookies: the appearance and the sidebar. Session storage: the page sign-in was
-            # started from. And the name of the lock that keeps tabs' refreshes apart.
+            # started from. The name of the lock that keeps tabs' refreshes apart, and of the
+            # channel a sign-out is announced on to the other tabs (no payload but the event).
             {
                 "nest-theme",
                 "nest-sidebar",
                 "nest-sidebar-w",
                 "nest-console-return",
                 "nest-session-refresh",
+                "nest-console-sign-out",
             },
         )
         # In localStorage, two things per User: the ID of the Project last opened, which Connect
@@ -843,6 +845,39 @@ class ShellBrowserTests(_BrowserBase):
         self.sign_in()
         self.sign_out()
         self.page.get_by_text("You have signed out.").wait_for()
+        self.assertEqual(self.request("GET", "/auth/session")[0], 401)
+        self.assert_clean()
+
+    def test_signing_out_from_the_drawer_and_the_command_menu(self):
+        # A narrow window opens the sidebar as a drawer: its account menu signs out on the
+        # first choice, and the page drops to the sign-in view without a reload.
+        self.sign_in()
+        # Another Console tab of this browser, open on Home.
+        other = self.context.new_page()
+        other.goto(self.base + "/console")
+        other.get_by_role("heading", name="Home", level=1).wait_for()
+        self.page.bring_to_front()
+        self.page.set_viewport_size({"width": 400, "height": 740})
+        self.page.get_by_role("button", name="Show sidebar").click()
+        self.page.get_by_role("button", name=re.compile("^Account: ")).click()
+        self.page.get_by_role("menuitem", name="Sign out").click()
+        self.page.get_by_text("You have signed out.").wait_for()
+        self.assertEqual(self.posted.count("/auth/session/logout"), 1)
+        self.assertEqual(self.request("GET", "/auth/session")[0], 401)
+        self.assertEqual(self.page.get_by_text("Welcome").count(), 0)
+        # The other tab drops to the sign-in view too, without a reload.
+        other.get_by_role("heading", name="Sign in to Nest").wait_for()
+        other.get_by_text("You have signed out.").wait_for()
+        self.assertEqual(other.get_by_text("Welcome").count(), 0)
+        other.close()
+        # The command menu's Sign out does the same.
+        self.page.set_viewport_size({"width": 1280, "height": 800})
+        self.sign_in()
+        self.page.keyboard.press("Control+k")
+        self.page.get_by_role("combobox").fill("sign out")
+        self.page.keyboard.press("Enter")
+        self.page.get_by_text("You have signed out.").wait_for()
+        self.assertEqual(self.posted.count("/auth/session/logout"), 2)
         self.assertEqual(self.request("GET", "/auth/session")[0], 401)
         self.assert_clean()
 
