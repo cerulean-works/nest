@@ -2344,6 +2344,7 @@ class ExecutionRegistry:
         created_before: datetime | None = None,
         older_than: tuple[datetime, str] | None = None,
         owner_service_principal_id: UUID | str | None = None,
+        owner_user_id: UUID | str | None = None,
     ) -> list[ListedExecution]:
         """
         A Project's executions whose latest attempt is on `platform_id`, newest
@@ -2369,6 +2370,7 @@ class ExecutionRegistry:
                 skipped nor repeated.
             owner_service_principal_id (`UUID`, *optional*): Only those this service
                 principal owns.
+            owner_user_id (`UUID`, *optional*): Only those this User owns.
 
         Raises:
             ListingTimeoutError: The query ran past its 10 seconds.
@@ -2386,6 +2388,9 @@ class ExecutionRegistry:
                 if owner_service_principal_id is not None
                 else None
             ),
+            "user": (
+                as_uuid(owner_user_id, "owner_user_id") if owner_user_id is not None else None
+            ),
             "limit": limit,
         }
         # Only a service principal's listing names the 0026 column, as find_by_key does.
@@ -2393,6 +2398,9 @@ class ExecutionRegistry:
             "AND owner_service_principal_id = %(service)s "
             if owner_service_principal_id is not None
             else ""
+        )
+        user_filter: LiteralString = (
+            "AND owner_user_id = %(user)s " if owner_user_id is not None else ""
         )
         with transaction(self.database, None, "list executions") as cursor:
             cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
@@ -2419,7 +2427,7 @@ class ExecutionRegistry:
                     "AND (%(before)s::timestamptz IS NULL OR created_at < %(before)s) "
                     "AND (%(older_at)s::timestamptz IS NULL "
                     "OR (created_at, execution_id) < (%(older_at)s, %(older_id)s::text)) "
-                    f"{service_filter}"
+                    f"{service_filter}{user_filter}"
                     "ORDER BY created_at DESC, execution_id DESC LIMIT %(limit)s",
                     params,
                 ).fetchall()

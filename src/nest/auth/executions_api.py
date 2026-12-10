@@ -1,0 +1,726 @@
+"""
+The Console's Executions routes (G01/G02b), served by the auth listener.
+
+| Method | Route | Does |
+| --- | --- | --- |
+| `GET` | `/api/projects/<id>/executions` | A page of the Project's executions on this Controller's Platform |
+| `GET` | `/api/projects/<id>/executions/<eid>` | One execution: its state, attempts, identity digests and what the caller may do |
+| `GET` | `/api/projects/<id>/executions/<eid>/logs` | The end of its worker job log, redacted (`?download=1`: as a text file) |
+| `POST` | `/api/projects/<id>/executions/<eid>/cancel` | Cancels it, as `CancelExecution` does |
+
+They use the Controller's own execution checks on the same records (see
+[`authz.ExecutionAccess`]), never a second rule set, with one boundary for every
+route (#238): a caller sees exactly the runs whose output they may read
+(`artifact.read_sensitive`). An Owner or Admin sees every run of the Project, a
+member only their own, and a viewer none (`403` `forbidden`, `role`). This is
+narrower than the `ListExecutions` and `GetExecution` RPCs, which show every
+role the Project's runs (see the permission matrix in [`authz.decide`]).
+
+- The listing needs `run.read` in the Project and the served Platform's grant,
+  as `ListExecutions`, then the boundary above: a member's listing is always
+  their own runs, and `mine=1` narrows an Owner's or Admin's. Rows come from the
+  registry only; nothing is asked of Slurm.
+- One execution needs `run.read` and `artifact.read_sensitive` on it, as
+  `GetExecutionResult`; another member's run is `403`. Its state is refreshed
+  from Slurm as `GetExecution` does ([`detached.observed_status`]). An execution
+  of another Project, or one in a Project the caller is not in, is `404`: the
+  record's Project must be the route's, so no ID leaks across Projects.
+- Its log is a sensitive artifact, as for `GetExecutionLog`: an Owner or Admin
+  reads any execution's, a member only their own, and a viewer none (`403`
+  `forbidden`). Every allowed read is recorded in the audit log (`run.read`,
+  `read: logs`) before anything is read. The bytes are decoded as UTF-8 with
+  replacement and every secret the Controller registered for masking is
+  replaced with `***` (see [`_logging.register_secret`]); the Console renders
+  them as text, never markup. While the job is live, a last line without its
+  newline is held back until it is complete. At most [`auth.executions_api.LOG_VIEW_BYTES`] are
+  answered from the log's end (`truncated` says when more came before), and a
+  download at most [`backends.slurm.SlurmBackend.MAX_LOG_BYTES`].
+- A result is never read, downloaded or unpickled here: the page says whether
+  one exists, and the SDK fetches it.
+- Cancellation is `run.cancel` on the caller's own execution, recorded in the
+  audit log, with `CancelExecution`'s outcomes. It needs a JSON `POST` from
+  Nest's own origin, like every Console change.
+
+Refusals: `404 not_found`, `403 forbidden` (with `reason`), `400 invalid_request`
+(with `message`), `409 executions_unavailable` (this Controller keeps no
+Execution Registry), `429 rate_limited` (with `Retry-After`: the routes that reach the HPC system
+share the caller's `NEST_GRPC_RATE_LIMIT_PER_USER` budget with the RPCs),
+`409 execution_no_log` (a batch job's output is wherever its
+script writes), `409 other_platform` / `user_session_required` (this Controller
+cannot read that attempt), `503 hpc_unreachable` (the login node could not be
+asked now; nothing is guessed) and `503 unavailable` (the database).
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from http import HTTPStatus
+from typing import TYPE_CHECKING, Any
+from uuid import UUID
+
+from .._logging import get_logger, redact
+from ..admission import REMOTE_APPLICATION_ERROR
+from ..authz import (
+    AccessDeniedError,
+    Action,
+    Authorizer,
+    Decision,
+    Target,
+    decide,
+    session_allows,
+)
+from ..backends.slurm import SlurmBackend
+from ..db._transaction import transaction
+from ..db.executions import Attempt, Execution, ListingTimeoutError
+from ..detached import (
+    STATES,
+    attempt_statuses,
+    execution_status,
+    latest_attempt,
+    observed_status,
+    page_position,
+    page_token,
+    preparation_stage,
+)
+from ..errors import DatabaseUnavailableError, InfrastructureError
+
+if TYPE_CHECKING:
+    from ..admission import RegistryAdmission
+    from ..authz import ExecutionAccess, Principal
+    from ..rpc_guard import TokenBuckets
+    from .web import _Handler
+
+__all__ = ["LOG_VIEW_BYTES", "ExecutionConsole", "project_executions_api"]
+
+logger = get_logger("nest.auth.executions")
+
+LIST_LIMIT = 50
+"""Executions a listing answers when `limit` is not given."""
+
+MAX_LIST_LIMIT = 200
+"""Most executions one listing answers, as `ListExecutions`."""
+
+LOG_VIEW_BYTES = 256 * 1024
+"""Most bytes of a log's end the Console shows; the download gives up to 1 MiB."""
+
+MANAGERS = ("owner", "admin")
+"""Roles that read every run of their Project."""
+
+_EXECUTION_ID = re.compile(r"[0-9a-f]{32}")
+
+_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
+    ("executions",): ("GET",),
+    ("executions", "{eid}"): ("GET",),
+    ("executions", "{eid}", "logs"): ("GET",),
+    ("executions", "{eid}", "cancel"): ("POST",),
+}
+
+# Resolved options shown with an execution. Anything else an attempt records
+# (its Slurm account, HPC identity, work directory or script) stays out of the
+# browser.
+_RESOURCES = ("cpu", "gpu", "gpu_type", "nodes", "partition", "time", "memory", "job_name")
+
+
+class RateLimitedError(Exception):
+    """The caller made too many calls that reach the HPC system; `retry_after` seconds until one is free."""
+
+    def __init__(self, retry_after: float):
+        self.retry_after = retry_after
+        super().__init__("rate limited")
+
+
+class ExecutionsUnavailableError(Exception):
+    """This Controller keeps no Execution Registry, so it has no executions to show."""
+
+
+@dataclass(frozen=True)
+class LogView:
+    """
+    What the Console shows of a log.
+
+    Attributes:
+        status (`str`): `available`, `not_started` (no Slurm job yet),
+            `not_yet_written` (the job's output file does not exist yet) or
+            `missing` (it ended and its output file no longer exists).
+        text (`str`): The redacted text shown.
+        offset (`int`): Where the text starts in the log.
+        size (`int`): The log's size when it was read.
+        state (`str`), terminal (`bool`): The execution's state, refreshed first.
+    """
+
+    status: str
+    text: str = ""
+    offset: int = 0
+    size: int = 0
+    state: str = ""
+    terminal: bool = False
+    slurm_job_id: int | None = None
+
+    @property
+    def truncated(self) -> bool:
+        return self.offset > 0
+
+
+class LogRefusedError(Exception):
+    """The log cannot be read through this Controller: `reason` says why."""
+
+    def __init__(self, reason: str, message: str):
+        self.reason = reason
+        super().__init__(message)
+
+
+class ExecutionConsole:
+    """
+    The Console's view of the Execution Registry, for the auth listener.
+
+    Args:
+        access ([`authz.ExecutionAccess`]): The Controller's execution access
+            check: every route is decided by it.
+        admission ([`admission.RegistryAdmission`] or `None`): The Controller's
+            admission; `None` where no Execution Registry is kept.
+        limiter ([`rpc_guard.TokenBuckets`], *optional*): The per-User rate limit
+            of the routes that reach the HPC system (one run, its log, its
+            cancellation). The Controller passes its `RpcGuard`'s own User buckets
+            (`NEST_GRPC_RATE_LIMIT_PER_USER`), so these routes and the equivalent
+            RPCs share one budget per User. `None` limits nothing (tests).
+    """
+
+    def __init__(
+        self,
+        access: ExecutionAccess,
+        admission: RegistryAdmission | None,
+        limiter: TokenBuckets | None = None,
+    ):
+        self.access = access
+        self.admission = admission
+        self.limiter = limiter
+
+    def _limit(self, who: Principal) -> None:
+        """Takes one of the caller's tokens before anything reaches the HPC system."""
+        if self.limiter is None:
+            return
+        retry = self.limiter.allow(str(who.user_id))
+        if retry is not None:
+            logger.warning("Console execution route rate-limited scope=user")
+            raise RateLimitedError(retry)
+
+    def _admission(self) -> RegistryAdmission:
+        if self.admission is None or self.access.platform_id is None:
+            raise ExecutionsUnavailableError
+        return self.admission
+
+    # Reads --------------------------------------------------------------------
+
+    def list(
+        self,
+        who: Principal,
+        project_id: UUID,
+        *,
+        limit: int = LIST_LIMIT,
+        states: tuple[str, ...] = (),
+        created_after: datetime | None = None,
+        created_before: datetime | None = None,
+        page: str | None = None,
+        mine: bool = False,
+    ) -> dict[str, object]:
+        """
+        A page of the Project's executions on the served Platform, newest first.
+
+        Narrower than `ListExecutions` (#238): an Owner or Admin lists every run, a
+        member only their own (whatever `mine` says), and a viewer none. These are
+        exactly the runs whose output the caller may read
+        (`artifact.read_sensitive`), so nothing listed here is a run the caller
+        could not open.
+
+        Raises:
+            [`authz.AccessDeniedError`]: Without `run.read` or the Platform's grant,
+                or `role` for a viewer.
+            `ValueError`: For an invalid filter or page token.
+        """
+        admission = self._admission()
+        if not 1 <= limit <= MAX_LIST_LIMIT:
+            raise ValueError(f"limit must be between 1 and {MAX_LIST_LIMIT}")
+        statuses = attempt_statuses(states)
+        older_than = page_position(page) if page else None
+        self.access.authorize_list(who, project_id)
+        role = self._role(who, project_id)
+        if role in MANAGERS:
+            everyone = True
+        elif decide(
+            who, role, Action.ARTIFACT_READ_SENSITIVE, Target(run_submitted_by=who.user_id)
+        ):
+            everyone = False  # A member: their own runs only.
+        else:
+            decision = Decision(False, "role")
+            self.access.authorizer.denied(
+                who,
+                str(Action.ARTIFACT_READ_SENSITIVE),
+                project_id,
+                decision.reason,
+                {"provider": self.access.provider_id, "read": "list", "via": "console"},
+            )
+            raise AccessDeniedError(Action.ARTIFACT_READ_SENSITIVE, decision)
+        platform_id = self.access.platform_id
+        assert platform_id is not None
+        listed = admission.registry.list_latest(
+            project_id,
+            platform_id=platform_id,
+            limit=limit + 1,
+            statuses=statuses,
+            created_after=created_after,
+            created_before=created_before,
+            older_than=older_than,
+            owner_user_id=who.user_id if mine or not everyone else None,
+        )
+        truncated = len(listed) > limit
+        owners = bool(session_allows(who, Action.MEMBER_LIST))
+        rows = [
+            _row(
+                row.execution,
+                row.attempt,
+                owner=_owner(row.execution, row.owner_member, row.owner_name, owners),
+                mine=row.execution.owner_user_id == who.user_id,
+            )
+            for row in listed[:limit]
+        ]
+        return {
+            "platform": admission.profile.id,
+            "executions": rows,
+            "next_page_token": page_token(listed[limit - 1].execution) if truncated else None,
+        }
+
+    def _record(self, who: Principal, project_id: UUID, execution_id: str, action: Action, **kw):
+        """
+        The execution's record once `action` on it is allowed. Another Project's
+        execution is refused as not found, exactly as an unknown one.
+        """
+        admission = self._admission()
+        record = admission.registry.execution_owner(execution_id)
+        if record is not None and record.get("project_id") != project_id:
+            record = None
+        self.access.authorize_execution(who, action, record, execution_id, **kw)
+        assert record is not None
+        return record
+
+    def detail(self, who: Principal, project_id: UUID, execution_id: str) -> dict[str, object]:
+        """
+        One execution: its state refreshed from Slurm as `GetExecution` does, every
+        attempt's recorded evidence, and what the caller may do with it.
+
+        Needs what reading its output needs (#238): `run.read` and
+        `artifact.read_sensitive`, so an Owner or Admin opens any run, a member
+        only their own, and a viewer none. Its error message, attempts and result
+        availability are therefore never shown to anyone who may not read its log.
+
+        Raises:
+            [`authz.AccessDeniedError`]: Not found, or `403` for a caller who may
+                see the Project's runs but not this one's output.
+        """
+        admission = self._admission()
+        self._limit(who)
+        record = self._record(who, project_id, execution_id, Action.RUN_READ, output=True)
+        status = observed_status(admission, record)
+        execution = admission.registry.get(execution_id, project_id=project_id)
+        attempts = admission.registry.attempts(execution_id, project_id=project_id)
+        assert execution is not None
+        latest = attempts[-1] if attempts else None
+        role = self._role(who, project_id)
+        target = Target(run_submitted_by=execution.owner_user_id, provider=self.access.provider_id)
+        # What the page offers. Each route decides again, from the role read then.
+        read_output = bool(decide(who, role, Action.ARTIFACT_READ_SENSITIVE, target))
+        cancel = bool(decide(who, role, Action.RUN_CANCEL, target)) and not status.terminal
+        owners = bool(session_allows(who, Action.MEMBER_LIST))
+        name = self._owner_name(execution) if owners else None
+        row = _row(
+            execution,
+            latest,
+            owner=_owner(execution, name is not None, name, owners),
+            mine=execution.owner_user_id == who.user_id,
+        )
+        # As GetExecutionResult decides it; the result itself is never read here.
+        has_result = latest is not None and (
+            latest.status == "succeeded"
+            or (latest.status == "failed" and latest.error_kind == REMOTE_APPLICATION_ERROR)
+        )
+        row.update(
+            {
+                "state": status.state,
+                "acknowledgement": status.acknowledgement,
+                "evidence": status.evidence,
+                "terminal": status.terminal,
+                "slurm_state": status.slurm_state or None,
+                "error_message": status.error_message or None,
+                "exit_code": status.exit_code if status.exit_code_known else None,
+                "exit_signal": status.exit_signal if status.exit_code_known else None,
+                "outcome": status.outcome or None,
+                "updated_at": status.updated_at or None,
+            }
+        )
+        return {
+            "execution": row,
+            "attempts": [_attempt(execution, a) for a in attempts],
+            "permissions": {"read_output": read_output, "cancel": cancel},
+            "output": {
+                "log": "available" if execution.kind == "execution" else "batch",
+                "result": (
+                    "available"
+                    if has_result and execution.kind == "execution"
+                    else ("pending" if not status.terminal else "none")
+                ),
+            },
+        }
+
+    def log(self, who: Principal, project_id: UUID, execution_id: str, *, limit: int) -> LogView:
+        """
+        The end of the execution's worker job log, at most `limit` bytes, redacted.
+
+        Raises:
+            [`authz.AccessDeniedError`]: Not found, or `403` for a caller who may
+                see the execution but not its output.
+            LogRefusedError: A batch job, or an attempt this Controller cannot read.
+            [`errors.InfrastructureError`]: The login node could not be asked.
+        """
+        admission = self._admission()
+        self._limit(who)
+        record = self._record(who, project_id, execution_id, Action.RUN_READ, output=True)
+        execution, attempt = latest_attempt(admission, record)
+        assert execution is not None
+        if execution.kind != "execution":
+            raise LogRefusedError(
+                "execution_no_log", "A batch job's output is wherever its own script writes it."
+            )
+        self._refuse_inoperable(admission, attempt)
+        # Recorded before anything is read, and refused when it cannot be.
+        # Authorizing again also covers access revoked meanwhile.
+        record = self._record(
+            who,
+            project_id,
+            execution_id,
+            Action.RUN_READ,
+            audited={"read": "logs", "offset": None, "limit": limit, "via": "console"},
+            output=True,
+        )
+        state = observed_status(admission, record, exit_code=False)
+        _, attempt = latest_attempt(admission, record)
+        self._refuse_inoperable(admission, attempt)
+        job_id = attempt.slurm_job_id if attempt is not None else None
+        if job_id is None:
+            return LogView("not_started", state=state.state, terminal=state.terminal)
+        window = admission.backend.read_log_window(job_id, limit=limit)
+        if window is None:
+            return LogView(
+                "missing" if state.terminal else "not_yet_written",
+                state=state.state,
+                terminal=state.terminal,
+                slurm_job_id=job_id,
+            )
+        data = window.data
+        if window.offset > 0:
+            # Shown from the first whole line, so no part of a line (or of a secret
+            # registered line by line) starts the text.
+            cut = data.find(b"\n")
+            skipped = cut + 1 if cut >= 0 else len(data)
+            data = data[skipped:]
+            offset = window.offset + skipped
+        else:
+            offset = 0
+        if not state.terminal and data and not data.endswith(b"\n"):
+            # A live job may be mid-write: its last line (perhaps part of a secret)
+            # waits for the next read.
+            cut = data.rfind(b"\n")
+            data = data[: cut + 1] if cut >= 0 else b""
+        text = redact(data.decode("utf-8", errors="replace"))
+        return LogView(
+            "available",
+            text,
+            offset,
+            window.size,
+            state=state.state,
+            terminal=state.terminal,
+            slurm_job_id=job_id,
+        )
+
+    @staticmethod
+    def _refuse_inoperable(admission: RegistryAdmission, attempt: Attempt | None) -> None:
+        if attempt is None or attempt.slurm_job_id is None:
+            return
+        refusal = admission.operable(attempt)
+        if refusal is not None:
+            raise LogRefusedError(
+                refusal, "This Controller cannot read this execution's log through its own channel."
+            )
+
+    # Changes ------------------------------------------------------------------
+
+    def cancel(self, who: Principal, project_id: UUID, execution_id: str) -> dict[str, object]:
+        """
+        Cancels the caller's own execution, exactly as `CancelExecution`.
+
+        Raises:
+            [`authz.AccessDeniedError`]: Not found, or `403 not_own_run` / `role`.
+        """
+        admission = self._admission()
+        self._limit(who)
+        self._record(who, project_id, execution_id, Action.RUN_CANCEL)
+        result, signalled = admission.cancel(who, project_id, execution_id)
+        outcome = {
+            "cancelled": "CANCELLED",
+            "requested": "CANCEL_REQUESTED",
+            "already_requested": "CANCEL_REQUESTED",
+        }.get(result.outcome, "ALREADY_FINAL")
+        evidence = "recorded"
+        if result.attempt is not None and result.outcome in ("requested", "already_requested"):
+            evidence = admission.operable(result.attempt) or "recorded"
+        status = execution_status(result.execution, result.attempt, evidence)
+        return {
+            "outcome": outcome,
+            "signalled": signalled,
+            "state": status.state,
+            "terminal": status.terminal,
+        }
+
+    # Helpers ------------------------------------------------------------------
+
+    def _role(self, who: Principal, project_id: UUID) -> str | None:
+        with transaction(self.access.authorizer.database, None, "read a Project role") as cursor:
+            return Authorizer.role_in(cursor, project_id, who.user_id)
+
+    def _owner_name(self, execution: Execution) -> str | None:
+        """The owner's display name while they are a member and not deleted."""
+        if execution.owner_user_id is None:
+            return None
+        with transaction(self.access.authorizer.database, None, "read an owner") as cursor:
+            row = cursor.execute(
+                "SELECT coalesce(u.display_name, '') AS name FROM users u "
+                "JOIN project_memberships m ON m.user_id = u.id "
+                "WHERE u.id = %s AND m.project_id = %s AND u.status <> 'deleted'",
+                (execution.owner_user_id, execution.project_id),
+            ).fetchone()
+        return row["name"] if row else None
+
+
+def _iso(value: datetime | None) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+def _owner(
+    execution: Execution, member: bool, name: str | None, visible: bool
+) -> dict[str, object] | None:
+    """Who owns it, as `ListExecutions` shows it: a User only while still a member."""
+    if not visible:
+        return None
+    if execution.owner_user_id is None:
+        return {"kind": "service", "user_id": None, "name": None}
+    if not member:
+        return {"kind": "user", "user_id": None, "name": None}
+    return {"kind": "user", "user_id": str(execution.owner_user_id), "name": name or None}
+
+
+def _resources(execution: Execution, attempt: Attempt | None) -> dict[str, object]:
+    """The job's shape: as the latest attempt resolved it, else as requested."""
+    resolved = attempt.options if attempt is not None else {}
+    requested = execution.requested_options
+    shown: dict[str, object] = {}
+    for name in _RESOURCES:
+        option = resolved.get(name)
+        value = option.value if option is not None else requested.get(name)
+        if value not in (None, ""):
+            shown[name] = value
+    return shown
+
+
+def _row(
+    execution: Execution, attempt: Attempt | None, *, owner: dict | None, mine: bool
+) -> dict[str, Any]:
+    status = execution_status(execution, attempt, "recorded")
+    finished = attempt.finished_at if attempt is not None else execution.finished_at
+    return {
+        "execution_id": execution.execution_id,
+        "kind": execution.kind,
+        "detached": bool(execution.requested_options.get("detached")),
+        "state": status.state,
+        "stage": preparation_stage(execution.kind, attempt) if attempt is not None else "",
+        "terminal": status.terminal,
+        "attempt": status.attempt or None,
+        "slurm_job_id": status.slurm_job_id or None,
+        "error_kind": status.error_kind or None,
+        "cancel_requested": status.cancel_requested,
+        "created_at": _iso(execution.created_at),
+        "submitted_at": _iso(attempt.submitted_at if attempt is not None else None),
+        "finished_at": _iso(finished),
+        "resources": _resources(execution, attempt),
+        "owner": owner,
+        "mine": mine,
+    }
+
+
+def _attempt(execution: Execution, attempt: Attempt) -> dict[str, object]:
+    status = execution_status(execution, attempt, "recorded")
+    return {
+        "attempt": attempt.attempt_number,
+        "state": status.state,
+        "stage": preparation_stage(execution.kind, attempt),
+        "slurm_job_id": attempt.slurm_job_id,
+        "slurm_state": attempt.slurm_state,
+        "error_kind": attempt.error_kind,
+        "error_message": attempt.error_message,
+        "created_at": _iso(attempt.created_at),
+        "sbatch_started_at": _iso(attempt.sbatch_started_at),
+        "submitted_at": _iso(attempt.submitted_at),
+        "finished_at": _iso(attempt.finished_at),
+        "cancel_requested_at": _iso(attempt.cancel_requested_at),
+        "cancel_signalled_at": _iso(attempt.cancel_signalled_at),
+        "nodes": list(attempt.nodes),
+        "environment_digest": attempt.environment_digest,
+        "runtime_digest": attempt.runtime_digest,
+        "source_digest": attempt.source_digest,
+        "worker_protocol": attempt.worker_protocol,
+        "resources": _resources(execution, attempt),
+    }
+
+
+def _bound(value: str | None, name: str) -> datetime | None:
+    if not value:
+        return None
+    try:
+        bound = datetime.fromisoformat(value)
+    except ValueError:
+        raise ValueError(f"{name} must be an ISO 8601 time with a UTC offset") from None
+    if bound.tzinfo is None:
+        raise ValueError(f"{name} must carry a UTC offset")
+    return bound
+
+
+def _states(handler: _Handler) -> tuple[str, ...]:
+    raw = handler._query_value("state") or ""
+    states = tuple(s for s in raw.split(",") if s)
+    if any(s not in STATES for s in states):
+        raise ValueError(f"state must be among {', '.join(STATES)}")
+    return states
+
+
+def project_executions_api(handler: _Handler, method: str, parts: list[str], who: Principal):
+    """Routes `/api/projects/<id>/executions[/<eid>[/logs|/cancel]]`."""
+    try:
+        pid = UUID(parts[0])
+    except ValueError:
+        handler._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+        return
+    eid = parts[2] if len(parts) > 2 else None
+    if eid is not None and not _EXECUTION_ID.fullmatch(eid):
+        handler._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+        return
+    shape = tuple("{eid}" if i == 2 else part for i, part in enumerate(parts[1:], 1))
+    if not handler._route(method, _ROUTES.get(shape)):
+        return
+    service = handler.app.executions
+    try:
+        if service is None:
+            raise ExecutionsUnavailableError
+        if shape == ("executions",):
+            _list(handler, service, who, pid)
+        elif shape == ("executions", "{eid}"):
+            assert eid is not None
+            handler._json(HTTPStatus.OK, service.detail(who, pid, eid))
+        elif shape == ("executions", "{eid}", "logs"):
+            assert eid is not None
+            _log(handler, service, who, pid, eid)
+        else:
+            assert eid is not None
+            handler._json(HTTPStatus.OK, service.cancel(who, pid, eid))
+    except RateLimitedError as exc:
+        retry = max(1, round(exc.retry_after))
+        handler._json(
+            HTTPStatus.TOO_MANY_REQUESTS,
+            {"error": "rate_limited", "limit": "user", "retry_after": retry},
+            headers={"Retry-After": str(retry)},
+        )
+    except ExecutionsUnavailableError:
+        handler._json(HTTPStatus.CONFLICT, {"error": "executions_unavailable"})
+    except LogRefusedError as exc:
+        handler._json(HTTPStatus.CONFLICT, {"error": exc.reason, "message": str(exc)})
+    except ListingTimeoutError:
+        handler._json(
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            {"error": "listing_timeout", "message": "Narrow the listing with a start time."},
+        )
+    except DatabaseUnavailableError:
+        handler._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "unavailable"})
+    except InfrastructureError as exc:
+        logger.warning("Execution log not read execution_id=%s kind=%s", eid, exc.kind)
+        handler._json(
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            {
+                "error": "hpc_unreachable",
+                "message": "The HPC login node could not be reached; nothing was read.",
+            },
+        )
+
+
+def _list(handler: _Handler, service: ExecutionConsole, who: Principal, pid: UUID) -> None:
+    raw_limit = handler._query_value("limit")
+    try:
+        limit = int(raw_limit) if raw_limit else LIST_LIMIT
+        states = _states(handler)
+        after = _bound(handler._query_value("created_after"), "created_after")
+        before = _bound(handler._query_value("created_before"), "created_before")
+        page = handler._query_value("page_token") or None
+        if page is not None:
+            try:
+                page_position(page)
+            except ValueError:
+                raise ValueError("page_token must be one a listing returned") from None
+        if not 1 <= limit <= MAX_LIST_LIMIT:
+            raise ValueError(f"limit must be between 1 and {MAX_LIST_LIMIT}")
+    except ValueError as exc:
+        handler._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_request", "message": str(exc)})
+        return
+    answer = service.list(
+        who,
+        pid,
+        limit=limit,
+        states=states,
+        created_after=after,
+        created_before=before,
+        page=page,
+        mine=handler._query_value("mine") in ("1", "true"),
+    )
+    handler._json(HTTPStatus.OK, answer)
+
+
+def _log(handler: _Handler, service: ExecutionConsole, who: Principal, pid: UUID, eid: str) -> None:
+    download = handler._query_value("download") in ("1", "true")
+    limit = SlurmBackend.MAX_LOG_BYTES if download else LOG_VIEW_BYTES
+    view = service.log(who, pid, eid, limit=limit)
+    if download:
+        if view.status != "available":
+            handler._json(HTTPStatus.NOT_FOUND, {"error": "log_unavailable", "status": view.status})
+            return
+        head = (
+            f"[Nest: the first {view.offset} bytes of this log are not included]\n"
+            if view.truncated
+            else ""
+        )
+        handler._send(
+            HTTPStatus.OK,
+            head + view.text,
+            {"Content-Disposition": f'attachment; filename="execution-{eid}.log"'},
+            content_type="text/plain; charset=utf-8",
+        )
+        return
+    handler._json(
+        HTTPStatus.OK,
+        {
+            "status": view.status,
+            "text": view.text,
+            "offset": view.offset,
+            "size": view.size,
+            "truncated": view.truncated,
+            "limit": limit,
+            "state": view.state,
+            "terminal": view.terminal,
+            "slurm_job_id": view.slurm_job_id,
+        },
+    )

@@ -31,6 +31,9 @@ It serves these routes and nothing else:
   request, withdraw and revoke CI access, and `/api/admin/ci-access` lets platform
   administrators approve, reject or revoke it (G02e, see [`authz.CIAccessService`]
   and [`auth.ci_access_api`]).
+- `/api/projects/<id>/executions` and below list the Project's executions on the
+  served Platform and show one, its log and its cancellation (G01/G02b, see
+  [`auth.executions_api`]), decided by the Controller's own execution checks.
 - `/api/organizations` and below serve Organization CRUD and membership (see
   [`authz.OrganizationService`]).
 - `GET /api/platforms` lists the HPC Platforms the signed-in User may use, with the
@@ -199,11 +202,14 @@ from .console import (
     console_asset,
     console_page,
 )
+from .executions_api import ExecutionConsole, project_executions_api
 from .google import SIGN_IN_TTL, GoogleSignIn, SignInError
 from .workload import WorkloadExchange, WorkloadExchangeError
 
 if TYPE_CHECKING:
+    from ..admission import RegistryAdmission
     from ..mail import EmailService
+    from ..rpc_guard import TokenBuckets
 
 logger = get_logger("nest.auth.web")
 
@@ -1812,6 +1818,9 @@ class _Handler(BaseHTTPRequestHandler):
         if len(parts) >= 2 and parts[1] == "ci-access":
             project_ci_access_api(self, method, parts, who, body)
             return
+        if len(parts) >= 2 and parts[1] == "executions":
+            project_executions_api(self, method, parts, who)
+            return
         ids = [_parse_uuid(part) for part in parts[0:1] + parts[2:3]]
         pid, uid = (ids + [None, None])[:2]
         if None in ids:
@@ -2626,6 +2635,13 @@ class AuthHTTPServer(ThreadingHTTPServer):
         ci_access ([`authz.CIAccessService`], *optional*): The Console's CI access
             requests (G02e). Defaults to one enabled only while `workload` is given
             with service Executions on, with GitHub ID lookups.
+        admission ([`admission.RegistryAdmission`], *optional*): The Controller's
+            Execution Registry admission, which the Console's Executions pages read
+            through `eligibility`'s checks. Without either, they answer
+            `executions_unavailable`.
+        execution_limiter ([`rpc_guard.TokenBuckets`], *optional*): The per-User
+            rate limit of the Executions routes that reach the HPC system; the
+            Controller passes its `RpcGuard`'s User buckets.
     """
 
     daemon_threads = True
@@ -2650,9 +2666,16 @@ class AuthHTTPServer(ThreadingHTTPServer):
         limits: LimitService | None = None,
         admission_limits: AdmissionLimits | None = None,
         ci_access: CIAccessService | None = None,
+        admission: RegistryAdmission | None = None,
+        execution_limiter: TokenBuckets | None = None,
     ):
         self.sign_in = sign_in
         self.eligibility = eligibility
+        self.executions = (
+            ExecutionConsole(eligibility, admission, execution_limiter)
+            if eligibility is not None
+            else None
+        )
         self.workload = workload
         self.service_access = (
             ServiceAccess(sign_in.database, workload.audit) if workload is not None else None
@@ -2762,6 +2785,8 @@ def start_auth_service(
     eligibility: ExecutionAccess | None = None,
     workload: WorkloadExchange | None = None,
     admission_limits: AdmissionLimits | None = None,
+    admission: RegistryAdmission | None = None,
+    execution_limiter: TokenBuckets | None = None,
 ) -> AuthService:
     """
     Starts the auth listener when Google sign-in is configured.
@@ -2787,6 +2812,10 @@ def start_auth_service(
             exchange (`NEST_WORKLOAD_OIDC_AUDIENCE`).
         admission_limits ([`config.AdmissionLimits`], *optional*): The deployment's
             admission limits, shown beside the Project usage limits (F02c).
+        admission ([`admission.RegistryAdmission`], *optional*): The Controller's
+            Execution Registry admission, for the Console's Executions pages.
+        execution_limiter ([`rpc_guard.TokenBuckets`], *optional*): The per-User
+            rate limit those pages' HPC-reaching routes share with the RPCs.
 
     Raises:
         `OSError`: If `NEST_AUTH_HTTP_BIND` cannot be bound.
@@ -2806,6 +2835,8 @@ def start_auth_service(
         eligibility=eligibility,
         workload=workload,
         admission_limits=admission_limits,
+        admission=admission,
+        execution_limiter=execution_limiter,
     )
     thread = threading.Thread(target=server.serve_forever, name="nest-auth-http", daemon=True)
     thread.start()

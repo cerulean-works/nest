@@ -34,12 +34,16 @@ def register_secret(value: str) -> None:
             _secrets.add(part.strip())
 
 
+def redact(text):
+    """`text` with every registered secret (see `register_secret`) masked as `***`."""
+    for secret in sorted(_secrets, key=len, reverse=True):
+        text = text.replace(secret, "***")
+    return text
+
+
 class _RedactingFormatter(logging.Formatter):
     def format(self, record):
-        text = super().format(record)
-        for secret in sorted(_secrets, key=len, reverse=True):
-            text = text.replace(secret, "***")
-        return text
+        return redact(super().format(record))
 
 
 class _RequestAdapter(logging.LoggerAdapter):
