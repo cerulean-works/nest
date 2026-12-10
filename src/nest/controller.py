@@ -4,7 +4,7 @@ import signal
 import threading
 import time
 from concurrent import futures
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from functools import wraps
 from typing import NoReturn
 from uuid import UUID
@@ -2409,6 +2409,107 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         return execution_pb2.ListPartitionsResponse(platform=profile.id, partitions=partitions)
 
     @_logged_rpc
+    def ListGpuTypes(self, request, context):
+        """
+        Lists the GPU types the `x-nest-project-id` Project may require on this
+        Controller's Platform: each `(partition, type)` pair the operator's
+        inventory offers and one of the Project's active Slurm accounts on the
+        Platform, usable in its SSH mode, is granted (`nest-db account
+        allow-gpu-type`), with the partition's architecture, the type's GPUs per
+        node, the operator's per-type caps and the Project's live use. For `nest
+        gpu-types list`.
+
+        Deny by default, like admission: types or partitions the Project is not
+        granted are never listed, so it learns nothing else about the inventory.
+        Read-only and advisory: a call is admitted again from scratch. Authorized
+        like `ListPartitions` (`run.read` in the Project and the Platform's grant;
+        a service principal is refused). Without an inventory it is
+        `FAILED_PRECONDITION` (`gpu_type_unsupported`).
+        """
+        principal = self._authenticate_user(context, "ListGpuTypes")
+        admission = self._require_registry(context, "ListGpuTypes")
+        access = self.access
+        assert access is not None and principal is not None
+        try:
+            project_id = access.project_of(context.invocation_metadata())
+        except ProjectRequiredError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+            raise AssertionError("context.abort raises") from None
+        try:
+            self._guarded(
+                context, lambda: access.authorize_list(principal, project_id, read="gpu_types")
+            )
+        except AccessDeniedError as exc:
+            _abort_denied(context, exc, "Project")
+        inventory = self._gpu_type_inventory()
+        if inventory is None:
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "gpu_type_unsupported"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                _status_details(
+                    "This Controller enforces no GPU types: its Platform has no verified GPU "
+                    "capability inventory [gpu_type_unsupported]"
+                ),
+            )
+            raise AssertionError("context.abort raises")
+        assert access.platform_id is not None
+        platform_id = access.platform_id
+        profile = admission.profile
+        mapping = self._guarded(
+            context, lambda: admission.accounts.store.mapping(project_id, platform_id)
+        )
+        granted = {
+            pair
+            for link in mapping.links
+            if link.account.active and profile.ssh_mode in link.modes
+            for pair in link.gpu_types
+        }
+        usage = self._guarded(
+            context, lambda: admission.registry.gpu_type_usage(project_id, platform_id)
+        )
+        listed_types = {name for p in inventory.partitions for name, _ in p.gpu_types}
+        caps = {
+            name: cap
+            for name in sorted(listed_types)
+            if (cap := admission.gpu_type_cap(name)) is not None
+        }
+        # What admission counts against each cap, unattributed GPUs included.
+        counted = self._guarded(
+            context, lambda: admission.registry.gpu_type_occupancy(project_id, platform_id, caps)
+        )
+        listed = []
+        for partition in inventory.partitions:
+            for name, rule in sorted(partition.gpu_types):
+                if (partition.name, name) not in granted:
+                    continue
+                limit = inventory.limit(name)
+                listed.append(
+                    execution_pb2.GpuTypeInfo(
+                        gpu_type=name,
+                        partition=partition.name,
+                        default_partition=partition.name == profile.partition,
+                        architecture=partition.architecture,
+                        max_gpus_per_node=rule.max_gpus_per_node,
+                        max_gpus_per_project=(limit.max_gpus_per_project or 0) if limit else 0,
+                        max_gpus=(limit.max_gpus or 0) if limit else 0,
+                        project_gpus_in_use=usage.get(name, 0),
+                        project_gpus_counted=counted.get(name, 0),
+                    )
+                )
+        logger.info(
+            "GPU types listed project_id=%s inventory_version=%s granted=%s",
+            project_id,
+            inventory.version,
+            len(listed),
+        )
+        return execution_pb2.ListGpuTypesResponse(
+            platform=profile.id,
+            inventory_version=inventory.version,
+            inventory_stale=inventory.stale(datetime.now(UTC)),
+            gpu_types=listed,
+        )
+
+    @_logged_rpc
     def GetExecution(self, request, context):
         """
         Returns an execution's lifecycle state from its per-attempt evidence (C04),
@@ -3100,6 +3201,13 @@ def build_admission(
         [`db.DatabaseError`]: If the served Platform is not in the catalog.
     """
     if config.execution_registry != "required":
+        inventory = config.platform.gpu_types if config.platform is not None else None
+        if inventory is not None and inventory.limits:
+            # load_controller_config refuses this; never serve the legacy path past caps.
+            raise ValueError(
+                "gpu_type_limits need NEST_EXECUTION_REGISTRY=required: the legacy path "
+                "would run calls without counting them"
+            )
         if config.auth == "session" and config.platform is not None:
             logger.warning(
                 "NEST_EXECUTION_REGISTRY=legacy: Slurm submissions to %r are recorded only in "
@@ -3198,6 +3306,7 @@ def build_collector(
         # The whole submission, environment build included, as restart recovery
         # bounds it: an attempt's worker sbatch never starts later than this.
         submission_limit=recovery_threshold(config).total_seconds(),
+        inventory=admission.profile.gpu_types,
     )
 
 

@@ -28,6 +28,7 @@ from nest.backends.transport import CommandResult
 from nest.db import AuthorityPin, HPCPrincipal
 from nest.db.accounting import AccountingQueue, QueuedJob
 from nest.errors import SSHTimeoutError
+from nest.gpu_types import parse_inventory
 
 FINISHED = datetime(2026, 1, 1, 0, 0, 6, tzinfo=UTC)
 # What the Controller may query with its own credentials: Mode A, its own UNIX
@@ -338,6 +339,8 @@ class RecordingBackend:
         self.running: set[int] = set()
         # When Slurm says each job ended; by default now, in the attempt's window.
         self.ended_at: dict[int, datetime] = {}
+        # AllocTRES per job; by default no GPU.
+        self.tres: dict[int, str] = {}
         self.fail = False
 
     def accounting_batch(self, job_ids):
@@ -363,7 +366,7 @@ class RecordingBackend:
                     account="proj",
                     user="nestop",
                     node_list="gpu01",
-                    alloc_tres="cpu=2,mem=4G,node=1",
+                    alloc_tres=self.tres.get(job_id, "cpu=2,mem=4G,node=1"),
                     alloc_cpus=2,
                     alloc_memory_mb=4096,
                     total_cpu_seconds=6.5,
@@ -381,7 +384,7 @@ class QueueTests(_Base):
         self.slurm = RecordingBackend()
         self.next_job = 1000
 
-    def collector(self, *, batch=100, interval=60.0, deadline=86400.0, queue=None):
+    def collector(self, *, batch=100, interval=60.0, deadline=86400.0, queue=None, inventory=None):
         return AccountingCollector(
             queue or self.queue,
             self.slurm,  # ty: ignore[invalid-argument-type]
@@ -392,6 +395,7 @@ class QueueTests(_Base):
             # The Controller's default restart-recovery budget:
             # NEST_ENVIRONMENT_TIMEOUT + 4 x NEST_SSH_TIMEOUT + 300.
             submission_limit=SUBMISSION_LIMIT.total_seconds(),
+            inventory=inventory,
         )
 
     def started_sbatch_before(self, attempt, gap: str):
@@ -585,6 +589,62 @@ class QueueTests(_Base):
         self.assertEqual((stored.total_cpu_seconds, stored.max_rss_bytes), (6.5, 1 << 20))
         self.assertIn("|proj|nestop", stored.raw_record or "")
         self.assertIsNotNone(stored.settled_at)
+
+    def test_the_observed_gpu_type_is_mapped_through_the_inventory(self):
+        # The attempts' partition is `gpu` (see `_Base.begin`).
+        inventory = parse_inventory(
+            {
+                "version": 2,
+                "verified_at": datetime.now(UTC).isoformat(),
+                "partitions": {
+                    "gpu": {
+                        "architecture": "x86_64",
+                        "gpu_types": {
+                            "h200": {"gres_type": "nvidia_h200", "max_gpus_per_node": 8},
+                            "b200": {"gres_type": "nvidia_b200", "max_gpus_per_node": 8},
+                        },
+                    }
+                },
+            },
+            "alpha",
+        )
+        typed, job = self.finished()
+        self.slurm.tres[job] = "cpu=8,gres/gpu=2,gres/gpu:nvidia_h200=2"
+        unmapped, job = self.finished()
+        self.slurm.tres[job] = "cpu=8,gres/gpu=1,gres/gpu:nvidia_a100=1"
+        mixed, job = self.finished()
+        self.slurm.tres[job] = "gres/gpu=2,gres/gpu:nvidia_h200=1,gres/gpu:nvidia_b200=1"
+        untyped, job = self.finished()
+        self.slurm.tres[job] = "cpu=8,gres/gpu=1"
+        self.collector(inventory=inventory).collect()
+        observed = {}
+        versions = set()
+        for name, attempt in (
+            ("typed", typed),
+            ("unmapped", unmapped),
+            ("mixed", mixed),
+            ("untyped", untyped),
+        ):
+            stored = self.queue.get(attempt.id)
+            assert stored is not None and stored.status == "recorded"
+            observed[name] = stored.observed_gpu_type
+            versions.add(stored.observed_inventory_version)
+        # Unknown stays unknown: never guessed from what was requested.
+        self.assertEqual(
+            observed, {"typed": "h200", "unmapped": None, "mixed": None, "untyped": None}
+        )
+        # The version that mapped it, even where the type stayed unknown.
+        self.assertEqual(versions, {2})
+
+    def test_without_an_inventory_nothing_is_observed(self):
+        attempt, job = self.finished()
+        self.slurm.tres[job] = "gres/gpu=2,gres/gpu:nvidia_h200=2"
+        self.collector().collect()
+        stored = self.queue.get(attempt.id)
+        assert stored is not None
+        self.assertEqual(stored.status, "recorded")
+        self.assertIsNone(stored.observed_gpu_type)
+        self.assertIsNone(stored.observed_inventory_version)
 
     def test_partial_and_late_records_are_retried_with_backoff(self):
         done, _ = self.finished()
