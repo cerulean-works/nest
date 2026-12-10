@@ -95,16 +95,16 @@
 				{/if}
 				{#if impact.sole_admin_projects.length}
 					<p class="text-muted-foreground">
-						Only admin of: {impact.sole_admin_projects.map((p) => p.name).join(', ')}
+						Only Admin of: {impact.sole_admin_projects.map((p) => p.name).join(', ')}
 					</p>
 				{/if}
-				{#if impact.sole_admin_organizations.length}
+				{#if impact.sole_org_admin_organizations.length}
 					<p class="text-muted-foreground">
-						Only org admin of: {impact.sole_admin_organizations.map((o) => o.name).join(', ')}
+						Only org admin of: {impact.sole_org_admin_organizations.map((o) => o.name).join(', ')}
 					</p>
 				{/if}
-				{#if impact.owned_projects.length || impact.sole_admin_projects.length || impact.sole_admin_organizations.length}
-					<p class="text-muted-foreground">Transfer each of these roles first, then delete.</p>
+				{#if impact.owned_projects.length || impact.sole_admin_projects.length || impact.sole_org_admin_organizations.length}
+					<p class="text-muted-foreground">Transfer these roles first, then delete.</p>
 				{/if}
 			</div>
 		{/if}
@@ -115,10 +115,8 @@
 			<p class="font-medium">What this changes now</p>
 			<ul class="list-disc space-y-0.5 pl-5">
 				<li>
-					Every browser and CLI session is ended ({plural(
-						impact.active_sessions,
-						'active session'
-					)}).
+					Every browser and CLI session is ended ({plural(impact.active_sessions, 'session')}
+					to revoke).
 				</li>
 				<li>They can’t sign in, refresh a session, or start new work.</li>
 				<li>
@@ -128,15 +126,10 @@
 					)}, {plural(impact.organization_memberships, 'Organization')}).
 				</li>
 				<li>
-					{#if impact.pending_invitations}
-						Invitations they sent are revoked ({plural(
-							impact.pending_invitations,
-							'pending invitation or invite link',
-							'pending invitations and invite links'
-						)}).
-					{:else}
-						Invitations they sent are revoked (none is pending now).
-					{/if}
+					Invitations they sent that are still pending, and their live invite links, are revoked ({plural(
+						impact.pending_invitations,
+						'invitation'
+					)}).
 				</li>
 				<li>They no longer appear in the user directory or people pickers.</li>
 			</ul>
@@ -151,8 +144,8 @@
 					{/if}
 				</li>
 				<li>
-					Their Projects, memberships, HPC bindings ({impact.hpc_bindings}), accounting and the
-					audit log, for history.
+					Their Projects, memberships, past invitations, HPC bindings ({impact.hpc_bindings}),
+					accounting and the audit log, for history.
 				</li>
 				<li>No Project is deleted or given a new Owner.</li>
 			</ul>

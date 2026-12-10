@@ -15,7 +15,7 @@ It needs no VPN or Tailnet.
 >
 > **Mixed versions.** Earlier SDKs keep the local default (`127.0.0.1:50051`) and
 > need `export NEST_PROFILE=hosted`. That includes the Early Access commit `5aeb74a`
-> the [Quickstart](quickstart) pins until v0.1.0a5 is announced, although it reports
+> (no `.submit()`) that the pilot installed before v0.1.0a5, although it reports
 > package version `0.1.0a5`. The setting is harmless with v0.1.0a5 and later.
 >
 > The default is `nest.config.HOSTED_PROFILE_DEFAULT` (`True`). Setting it back to
@@ -24,13 +24,13 @@ It needs no VPN or Tailnet.
 
 ## The flow
 
-Install the SDK (see [Install Nest](installation)). With v0.1.0a5 or later nothing
-else is needed. With the Early Access commit the operator pinned before v0.1.0a5,
-also opt in:
+Install the release `v0.1.0a5` once it is listed on the
+[Releases page](https://github.com/cerulean-works/nest/releases) (see
+[Install with uv](installation#install-with-uv)); with no `NEST_*` settings it uses
+the hosted profile:
 
 ```bash
-uv add "nest @ git+https://github.com/cerulean-works/nest@5aeb74acf464f80ad6da9433dfad79c9b64af486"
-export NEST_PROFILE=hosted   # only for SDKs before v0.1.0a5, such as this commit
+uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
 ```
 
 Do not install the development build (`@main`) for this profile: it can be newer
@@ -68,7 +68,7 @@ print(compute.remote(21))
 | Session | Only the session of `https://nest.cerulean.works`. Another `NEST_AUTH_URL` is a configuration error; a session from the retired origin `https://auth.nest.cerulean.works` is never moved over, so run `nest login` again. |
 | Keepalive | HTTP/2 PINGs every 30 seconds during a call (`NEST_CONTROLLER_KEEPALIVE`), never while idle |
 | Retries | None: the channel never sends a call twice |
-| Deadline | `NEST_RPC_TIMEOUT` (900 s), at most 1200 s, the gateway's idle limit |
+| Deadline | `NEST_RPC_TIMEOUT` (900 s), at most 1200 s, the gateway's longest deadline (`grpc_timeout_header_max`) and idle limit. The SDK refuses a longer value. |
 
 `NEST_PROFILE=hosted` cannot be combined with `NEST_CONTROLLER_ADDRESS`,
 `NEST_CONTROLLER_TLS` or `NEST_CONTROLLER_TLS_CA_FILE`; the SDK refuses the mix
@@ -132,5 +132,5 @@ address.
 address. `NEST_CONTROLLER_TLS=false` is safe only because the Tailnet encrypts and
 access-controls the connection; never set it for a Controller on the public
 Internet. Install the SDK commit your operator names, then follow steps 2 to 4 of
-the [Quickstart](quickstart) without `export NEST_PROFILE=hosted`. See
+the [Quickstart](quickstart). See
 [Why these settings are explicit](configuration#why-the-hosted-controller-is-not-a-default).

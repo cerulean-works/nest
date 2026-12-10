@@ -16,13 +16,17 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
+from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from fake_smtp import FakeSMTPServer, make_certificates
 from postgres_fixture import PostgresTestCase, connect
 from test_controller import controller_environment
 
 from nest._logging import _RedactingFormatter
+from nest.authz.email_test import render_test_email
 from nest.config import ConfigError, DatabaseConfig, EmailConfig, load_controller_config
 from nest.db import Database, DatabaseError, DeliveryStatus, EmailOutbox, upgrade
 from nest.db.outbox import message_id_for, normalize_recipient
@@ -32,6 +36,7 @@ from nest.mail import (
     OutboxWorker,
     OutgoingEmail,
     SMTPEmailSender,
+    email_time,
     invitation_link,
     render_invitation,
     start_email_service,
@@ -249,6 +254,81 @@ class EmailConfigTests(unittest.TestCase):
         self.assertEqual(summary["from"], "nest@example.com")
 
 
+class EmailTimezoneTests(unittest.TestCase):
+    """`NEST_EMAIL_TIMEZONE` and the one helper every template prints times with (#279)."""
+
+    WHEN = datetime(2026, 12, 10, 3, 35, 31, tzinfo=UTC)
+
+    def test_default_is_utc_and_output_is_unchanged(self):
+        config = email_config()
+        self.assertEqual(config.timezone.key, "UTC")
+        self.assertEqual(config.summary()["timezone"], "UTC")
+        self.assertEqual(email_time(self.WHEN, config.timezone), "2026-12-10 03:35:31 UTC")
+        body = render_test_email(
+            config.public_url, config.sender_address, UUID(int=1), self.WHEN, config.timezone
+        ).body_text
+        self.assertIn("Requested: 2026-12-10 03:35:31 UTC\n", body)
+        invitation = render_invitation(
+            config, token=TOKEN, project_name="P", role="Member", expires=self.WHEN
+        ).body_text
+        self.assertIn("The invitation expires on 2026-12-10 at 03:35 UTC.\n", invitation)
+
+    def test_taipei_shows_local_time_offset_and_utc(self):
+        config = email_config(NEST_EMAIL_TIMEZONE="Asia/Taipei")
+        self.assertEqual(config.timezone, ZoneInfo("Asia/Taipei"))
+        body = render_test_email(
+            config.public_url, config.sender_address, UUID(int=1), self.WHEN, config.timezone
+        ).body_text
+        self.assertIn(
+            "Requested: 2026-12-10 11:35:31 (Asia/Taipei, UTC+08:00) · 03:35:31 UTC\n", body
+        )
+        invitation = render_invitation(
+            config, token=TOKEN, project_name="P", role="Member", expires=self.WHEN
+        ).body_text
+        self.assertIn(
+            "The invitation expires on 2026-12-10 at 11:35 (Asia/Taipei, UTC+08:00) · 03:35 UTC.\n",
+            invitation,
+        )
+
+    def test_utc_part_repeats_the_date_when_it_differs(self):
+        late = datetime(2026, 12, 9, 17, 0, tzinfo=UTC)
+        self.assertEqual(
+            email_time(late, ZoneInfo("Asia/Taipei")),
+            "2026-12-10 01:00:00 (Asia/Taipei, UTC+08:00) · 2026-12-09 17:00:00 UTC",
+        )
+
+    def test_offset_follows_daylight_saving_time(self):
+        zone = ZoneInfo("America/New_York")
+        summer = datetime(2026, 7, 1, 16, 0, tzinfo=UTC)
+        winter = datetime(2026, 1, 15, 17, 0, tzinfo=UTC)
+        self.assertEqual(
+            email_time(summer, zone),
+            "2026-07-01 12:00:00 (America/New_York, UTC-04:00) · 16:00:00 UTC",
+        )
+        self.assertEqual(
+            email_time(winter, zone, seconds=False),
+            "2026-01-15 12:00 (America/New_York, UTC-05:00) · 17:00 UTC",
+        )
+        self.assertIn("UTC+05:30", email_time(self.WHEN, ZoneInfo("Asia/Kolkata")))
+
+    def test_naive_times_are_refused(self):
+        with self.assertRaises(ValueError):
+            email_time(datetime(2026, 12, 10, 3, 35), ZoneInfo("Asia/Taipei"))
+
+    def test_invalid_zone_is_a_config_error(self):
+        for value in ("Mars/Olympus", "UTC+8", "asia/taipei", "America", "/etc/localtime",
+                      "../../etc/passwd", "zone.tab"):  # fmt: skip
+            with self.subTest(value=value), self.assertRaises(ConfigError) as caught:
+                load_controller_config(email_settings(NEST_EMAIL_TIMEZONE=value))
+            self.assertIn("NEST_EMAIL_TIMEZONE", str(caught.exception))
+
+    def test_not_read_while_email_is_disabled(self):
+        config = load_controller_config(
+            {"NEST_EMAIL_TIMEZONE": "Mars/Olympus", "NEST_DATABASE_URL": DATABASE_URL}
+        )
+        self.assertIsNone(config.email)
+
+
 class TemplateTests(unittest.TestCase):
     def test_invitation_uses_the_public_url_and_keeps_the_token_out_of_the_path(self):
         config = email_config(NEST_PUBLIC_URL="https://nest.example.com/app/")
@@ -263,7 +343,7 @@ class TemplateTests(unittest.TestCase):
             project_name="Physics\r\nBcc: attacker@example.net",
             role="Member",
             inviter_name="Ada\nLovelace",
-            expires="2026-12-01",
+            expires=datetime(2026, 12, 1, tzinfo=UTC),
         )
         self.assertNotIn("\n", rendered.subject)
         self.assertIn("Physics Bcc: attacker@example.net", rendered.subject)

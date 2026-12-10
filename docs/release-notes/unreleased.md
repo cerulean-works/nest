@@ -1,0 +1,60 @@
+# Nest — changes since v0.1.0a5 (unreleased)
+
+> **Draft for the maintainer.** Entries for the next release after `v0.1.0a5`,
+> collected as pull requests merge. The next version is not chosen yet: when it
+> is, the release-prep pull request renames this file to `v<version>.md`, adds the
+> changes merged without an entry here (`git log --first-parent v0.1.0a5..<candidate>`),
+> and adds the release's gates and status.
+
+## SDK
+
+- **`nest --version`, `nest version` and `nest.__version__`** print the installed
+  SDK version, read from the package metadata. They need no settings or network.
+  `v0.1.0a5` and earlier have neither: use
+  `python -c "import importlib.metadata as m; print(m.version('nest'))"` there
+  (#262, #264).
+- **`nest projects current` on a terminal** with several eligible Projects and no
+  choice yet now says to choose with `nest projects select` or
+  `nest projects use <ID>`, instead of saying there is no terminal. It still exits 1
+  and never prompts. Without a terminal, and for a CI service identity, the
+  message is unchanged (#262, #264).
+- **pytest and pytest-cov are no longer installed with Nest.** They moved from
+  the package's dependencies to the `test` dependency group (included in `dev`).
+  An application that used pytest only because Nest pulled it in must now depend
+  on it itself (#262, #264).
+- **A blocking `.remote()` call reports its progress on stderr** while it waits:
+  submitted (with the execution ID), building the Python environment or ready,
+  queued on Slurm (with the job ID), running, and finished with the elapsed time.
+  A failure names the phase it failed in and links to the Console run page.
+  Terminals get one updating spinner line; CI and pipes get plain lines.
+  `NEST_PROGRESS=auto|plain|off` (default `auto`). Nothing is written to stdout.
+  The SDK polls `GetExecution` (every 5 to 30 seconds, at most once every 5 seconds
+  per process, and not once the call runs) only on a Controller that sent the
+  execution ID (#289).
+
+## Console
+
+- **The run page no longer says a log is still coming for a run that ended.** A run
+  that ended before Slurm had a job says it never had a log; an ended job with no
+  log file says the job wrote none or the file was removed since (#278, #281).
+
+## Documentation
+
+- The Quickstart shows the `nest projects use` step inline for users with several
+  Projects (#262, #264).
+
+## Operators
+
+- The Controller image is unchanged in behavior and no longer contains pytest.
+  The `smoke (controller)` CI job installs the locked `test` group, hash-checked,
+  outside the image's environment to run the test suite (#264).
+- **`GetExecution` now reports `stage`** for a `PREPARING` execution, as
+  `ListExecutions` already does: `preparing`, `environment_build`, `staging` or
+  `submitting`. The field is additive (`ExecutionStatus.stage = 23`). Older SDKs
+  ignore it, and newer SDKs show "Preparing" when an older Controller leaves it
+  empty (#289).
+- A waiting call from this SDK adds `GetExecution` polls until its job runs:
+  every 5 s after a phase change, backing off to every 30 s, and at most one every
+  5 s per client process. They count against `NEST_GRPC_RATE_LIMIT_PER_USER`/`_PER_PEER`.
+  While the job is queued, each poll is one Slurm status query through the
+  Controller (#289).

@@ -25,12 +25,11 @@ other Controller refuses `.submit()` with `FAILED_PRECONDITION`
 (`detached_unavailable`); `.remote()` still works there.
 
 > [!NOTE]
-> The SDK of the hosted Early Access pilot (commit `5aeb74a`, see
-> [Install Nest](installation#install-for-the-hosted-early-access-pilot)) predates
-> this page and has no `.submit()`. The Release Controller (`ad64942`) includes
-> detached executions, but they have not been validated on the live deployment
-> and no newer SDK is pinned for it yet; use `.remote()` there until your operator
-> announces otherwise.
+> The Early Access commit `5aeb74a`, which the hosted pilot installed before
+> `v0.1.0a5`, predates this page and has no `.submit()`. The release `v0.1.0a5`
+> includes detached executions (see [Install Nest](installation#install-with-uv));
+> whether they were validated on the live Release deployment is stated in the
+> [release notes](https://github.com/cerulean-works/nest/releases).
 
 ## What `.submit()` guarantees
 
@@ -205,7 +204,7 @@ Once an execution is final, `status()` also reports:
 
 | Field | Meaning |
 | --- | --- |
-| `exit_code`, `exit_signal` | Slurm's `ExitCode` of the worker job (`<status>:<signal>` in `sacct`), read from Slurm accounting when you ask. `None` while the execution is live, or when accounting cannot be asked or reports no final state; never a guess. |
+| `exit_code`, `exit_signal` | Slurm's `ExitCode` of the worker job (`<status>:<signal>` in `sacct`), from the Controller's stored Slurm accounting record, which appears within about one `NEST_ACCOUNTING_INTERVAL` (60 s by default) plus Slurm's accounting lag after the job ends (see [Executions in the browser](console-executions#for-operators-slurm-accounting)). `None` while the execution is live, until that record is stored, or when accounting reports no final state; never a guess. |
 | `outcome` | `returned` or `raised`, from the worker's outcome record. `None` when unknown: not final, a failure outside the function, or a legacy worker. |
 
 A function that raised still exits `0`: the worker records the exception and the

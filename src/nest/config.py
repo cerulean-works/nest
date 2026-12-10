@@ -61,9 +61,11 @@ from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 from types import MappingProxyType
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import interconnect
 from ._logging import LOG_LEVELS, parse_log_level
+from .gpu_types import parse_gpu_type
 from .runtime_files import (
     RuntimeFileError,
     check_ssh_config,
@@ -221,6 +223,13 @@ CONNECTION_PROFILES = ("hosted", "local")
 """`NEST_PROFILE` values: `hosted` (Cerulean-hosted Nest over its public gateway) or
 `local` (the local Controller, or the one `NEST_CONTROLLER_ADDRESS` names)."""
 
+PROGRESS_MODES = ("auto", "plain", "off")
+"""`NEST_PROGRESS` values: how a blocking remote call reports its progress on
+stderr (see [`progress`]). `auto` (the default) draws one updating line on a
+terminal and prints plain lines elsewhere, `plain` always prints plain lines, and
+`off` prints nothing."""
+
+
 DEFAULT_HOSTED_KEEPALIVE = 30.0
 """Seconds between HTTP/2 keepalive PINGs on a hosted connection, within a call
 (H06 contract: 30 to 60 seconds; the Controller accepts one every 20 seconds)."""
@@ -356,6 +365,7 @@ DEFAULT_EMAIL_MAX_ATTEMPTS = 5
 DEFAULT_EMAIL_RETRY_DELAY = 60.0
 DEFAULT_EMAIL_RETRY_MAX_DELAY = 3600.0
 DEFAULT_EMAIL_POLL_INTERVAL = 15.0
+DEFAULT_EMAIL_TIMEZONE = "UTC"
 
 EMAIL_SETTINGS = (
     "NEST_EMAIL_ENABLED",
@@ -365,6 +375,7 @@ EMAIL_SETTINGS = (
     "NEST_EMAIL_RETRY_DELAY",
     "NEST_EMAIL_RETRY_MAX_DELAY",
     "NEST_EMAIL_POLL_INTERVAL",
+    "NEST_EMAIL_TIMEZONE",
     "NEST_SMTP_HOST",
     "NEST_SMTP_PORT",
     "NEST_SMTP_STARTTLS",
@@ -1106,6 +1117,8 @@ class EmailConfig:
         retry_delay (`float`): Seconds before the first retry; doubles per attempt.
         retry_max_delay (`float`): Longest wait between attempts.
         poll_interval (`float`): Seconds between outbox scans.
+        timezone (`ZoneInfo`): `NEST_EMAIL_TIMEZONE`, the IANA zone every time in a
+            message is printed in, next to UTC ([`mail.email_time`]).
     """
 
     sender: str
@@ -1117,6 +1130,7 @@ class EmailConfig:
     retry_delay: float = DEFAULT_EMAIL_RETRY_DELAY
     retry_max_delay: float = DEFAULT_EMAIL_RETRY_MAX_DELAY
     poll_interval: float = DEFAULT_EMAIL_POLL_INTERVAL
+    timezone: ZoneInfo = field(default_factory=lambda: ZoneInfo(DEFAULT_EMAIL_TIMEZONE))
 
     def summary(self) -> dict[str, object]:
         """
@@ -1137,6 +1151,7 @@ class EmailConfig:
             "smtp_password_file": self.smtp.password_file,
             "smtp_ca_file": "inline" if self.smtp.ca_data else self.smtp.ca_file,
             "max_attempts": self.max_attempts,
+            "timezone": self.timezone.key,
         }
 
 
@@ -1392,6 +1407,13 @@ COMPUTE_QUOTA_SETTINGS = (
 PUBLIC_GATEWAY_IDLE_TIMEOUT = 1200.0
 """Seconds the public gateway (`deploy/public-grpc/envoy.yaml`, `stream_idle_timeout`)
 lets a call send nothing. A pilot `Execute` must answer before it (H06)."""
+
+PUBLIC_GATEWAY_DEADLINE_MAX = 1200.0
+"""The longest deadline, in seconds, the public gateway honors
+(`deploy/public-grpc/envoy.yaml`, `max_stream_duration.grpc_timeout_header_max`).
+A call with a longer `grpc-timeout` is still ended at this limit, with time left,
+so the SDK refuses a longer `NEST_RPC_TIMEOUT` for the Cerulean-hosted gateways
+(see [`config.is_public_gateway`])."""
 """`NEST_LIMIT_BATCH_SCRIPTS`: how admission treats `SubmitJob` scripts, whose own
 `#SBATCH` directives Nest cannot bound."""
 
@@ -1516,10 +1538,74 @@ def check_call_memory(value: str) -> str:
     return value
 
 
+JOB_NAME_PREFIX = "nest-"
+"""Prefix of every worker job's Slurm name, so operators can tell Nest jobs apart in
+`squeue`. A call's own `job_name` cannot remove it."""
+
+WORKER_JOB_NAME = "nest-worker"
+"""Slurm name of a worker job whose call sets no `job_name` (the worker script's own
+`#SBATCH --job-name`)."""
+
+CALL_JOB_NAME_MAX_LENGTH = 64
+"""Most characters of a call's own `job_name`, not counting [`config.JOB_NAME_PREFIX`]."""
+
+_CALL_JOB_NAME = re.compile(rf"[A-Za-z0-9._-]{{1,{CALL_JOB_NAME_MAX_LENGTH}}}")
+
+
+def slurm_job_name(value: str, name: str = "job_name") -> str:
+    """
+    The Slurm job name (`sbatch --job-name`) of a worker job whose call asks for
+    `value` (`@nest.remote(job_name=...)`, `ExecuteRequest.job_name`).
+
+    The name is always [`config.JOB_NAME_PREFIX`] followed by the caller's part.
+    A `value` that already starts with `nest-` is that name as written, so
+    `"train"` and `"nest-train"` both name the job `nest-train`; the prefix is
+    never doubled and never removed. The caller's part (`value` without a leading
+    `nest-`) must be 1 to [`config.CALL_JOB_NAME_MAX_LENGTH`] ASCII letters,
+    digits, `.`, `_` or `-`, so the name is safe on the `sbatch` command line and in
+    `squeue` output.
+
+    Args:
+        value (`str`): The name the call asks for.
+        name (`str`, *optional*, defaults to `"job_name"`): What it is, for the error.
+
+    Returns:
+        `str`: The Slurm job name, starting with `nest-`.
+
+    Raises:
+        `ValueError`: If the caller's part is empty, too long or has another character.
+    """
+    part = value.removeprefix(JOB_NAME_PREFIX) if isinstance(value, str) else value
+    if not isinstance(part, str) or _CALL_JOB_NAME.fullmatch(part) is None:
+        raise ValueError(
+            f"{name} must be 1-{CALL_JOB_NAME_MAX_LENGTH} ASCII letters, digits, '.', '_' "
+            f"or '-' (Nest adds the {JOB_NAME_PREFIX!r} prefix), got {value!r}"
+        )
+    return JOB_NAME_PREFIX + part
+
+
+def check_call_job_name(value: str) -> str:
+    """
+    Validates the Slurm job name asked for one function call (see
+    [`config.slurm_job_name`]) and returns it unchanged.
+
+    Raises:
+        `ValueError`: If it is not a valid job name.
+    """
+    slurm_job_name(value)
+    return value
+
+
 CALL_PARTITION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 """A Slurm partition name a call may select (`ExecuteRequest.partition`): up to 64
 ASCII letters, digits, `_`, `.` and `-`, starting with a letter or digit. A list
 (`a,b`) is not a name: one call selects one partition."""
+
+AUTO_PARTITION = "auto"
+"""The partition value that asks the Controller to place a call itself. The SDK sends
+it only to a Controller whose `GetCapabilities` lists `partition_auto`, which none
+does yet; anywhere else the call is refused before anything is sent, never run on
+the default partition instead."""
 
 
 def check_call_partition(value: str) -> str:
@@ -1704,6 +1790,15 @@ class AdmissionLimits:
         }
 
 
+DEFAULT_ACCOUNTING_INTERVAL = 60.0
+"""Seconds between a Platform's Slurm accounting (`sacct`) batch queries (#263)."""
+DEFAULT_ACCOUNTING_BATCH = 100
+"""Most jobs one Slurm accounting batch query names."""
+MAX_ACCOUNTING_BATCH = 500
+DEFAULT_ACCOUNTING_DEADLINE = 86400.0
+"""Seconds after a job ends that its accounting is retried before it is `unavailable`."""
+
+
 @dataclass(frozen=True)
 class ControllerConfig:
     """
@@ -1776,6 +1871,11 @@ class ControllerConfig:
             configuration then fails unless every pilot requirement holds (see
             [`config.PUBLIC_PILOT_REQUIREMENTS`]).
 
+        worker_bundle (`str | None`): `NEST_WORKER_BUNDLE`: the worker bundle
+            directory the Controller delivers to its Platforms (see
+            [`worker_bundle.WorkerBundle`]). Unset runs the Platforms' legacy
+            `project/` checkouts.
+
     `providers`, `default_provider`, and `provider` are deprecated read-only aliases
     of `platforms`, `default_platform`, and `platform`.
     """
@@ -1810,6 +1910,10 @@ class ControllerConfig:
     limits: AdmissionLimits = field(default_factory=AdmissionLimits)
     execution_authorities: tuple[str, ...] = ("controller_owned",)
     public_pilot: bool = False
+    worker_bundle: str | None = None
+    accounting_interval: float = DEFAULT_ACCOUNTING_INTERVAL
+    accounting_batch: int = DEFAULT_ACCOUNTING_BATCH
+    accounting_deadline: float = DEFAULT_ACCOUNTING_DEADLINE
     warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -1880,6 +1984,9 @@ class ControllerConfig:
             "allow_plaintext": self.allow_plaintext,
             "allowed_projects": sorted(self.allowed_projects),
             "provider_approvals": self.provider_approvals,
+            "accounting_interval": self.accounting_interval,
+            "accounting_batch": self.accounting_batch,
+            "accounting_deadline": self.accounting_deadline,
             "execution_registry": self.execution_registry,
             "legacy_workers": self.legacy_workers,
             "execution_authorities": list(self.execution_authorities),
@@ -1916,7 +2023,16 @@ class ClientConfig:
             (see [`config.HostedProfile`]); `None` everywhere else.
         preferences_file (`str | None`): `NEST_PREFERENCES_FILE`, where the SDK
             keeps each account's chosen Project (no secrets), by default
-            `$XDG_CONFIG_HOME/nest/preferences.json`.
+            `$XDG_CONFIG_HOME/nest/preferences.json`. Saved partition choices
+            (`nest partitions use`) live beside it in `partitions.json`, and saved
+            GPU type choices (`nest gpu-types use`) in `gpu-types.json`.
+        partition (`str | None`): `NEST_PARTITION`, the Slurm partition (or
+            [`config.AUTO_PARTITION`]) a call that names none in `@nest.remote`
+            runs on; it overrides the saved choice. See
+            [`partition_selection.resolve_partition`].
+        gpu_type (`str | None`): `NEST_GPU_TYPE`, the GPU type a call that names
+            none in `@nest.remote` requires; it overrides the saved choice. See
+            [`gpu_type_selection.resolve_gpu_type_choice`].
         service_token (`str | None`): `NEST_SERVICE_TOKEN`, a CI service session
             token (`nest_svc_...`) issued by `auth_url`'s Nest (D10). Sent instead of
             any stored User session, never written anywhere, never refreshed.
@@ -1928,6 +2044,8 @@ class ClientConfig:
         github_oidc (`tuple[str, str] | None`): The GitHub Actions runtime's
             `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, read
             only for the exchange.
+        progress (`str`): `NEST_PROGRESS`, one of [`config.PROGRESS_MODES`]: how a
+            blocking remote call reports its progress on stderr.
     """
 
     address: str = DEFAULT_CONTROLLER_ADDRESS
@@ -1941,10 +2059,13 @@ class ClientConfig:
     keepalive: float = 0.0
     tls_root_certificates: bytes | None = field(default=None, repr=False)
     preferences_file: str | None = None
+    partition: str | None = None
+    gpu_type: str | None = None
     service_token: str | None = field(default=None, repr=False)
     service_principal_id: str | None = None
     workload_audience: str | None = None
     github_oidc: tuple[str, str] | None = field(default=None, repr=False)
+    progress: str = "auto"
 
     @property
     def service_identity(self) -> bool:
@@ -2425,6 +2546,17 @@ def _partition_policies(
                 f"'.', '-'; at most 64), got {name[:80]!r}"
             )
             continue
+        if name == AUTO_PARTITION:
+            # The SDK reserves `auto` for automatic placement (partition_auto) and
+            # never sends it as a name, so a listed `auto` could never be selected.
+            # A default partition may still be called `auto`: calls on the default
+            # send no partition at all.
+            reader.fail(
+                f"{prefix}PARTITIONS lists {name!r}, which Nest reserves for automatic "
+                "placement, so calls could never select it; rename it in Slurm or leave it "
+                "out"
+            )
+            continue
         if name == default:
             reader.fail(
                 f"{prefix}PARTITIONS lists the default partition {name!r}, which is always "
@@ -2878,6 +3010,7 @@ def _email(reader: _Reader, database: DatabaseConfig | None) -> EmailConfig | No
     if retry_max_delay < retry_delay:
         reader.fail("NEST_EMAIL_RETRY_MAX_DELAY must be at least NEST_EMAIL_RETRY_DELAY")
     poll_interval = reader.seconds("NEST_EMAIL_POLL_INTERVAL", DEFAULT_EMAIL_POLL_INTERVAL)
+    timezone = _email_timezone(reader)
 
     if len(reader.problems) > before or sender is None or public_url is None or host is None:
         return None
@@ -2901,7 +3034,22 @@ def _email(reader: _Reader, database: DatabaseConfig | None) -> EmailConfig | No
         retry_delay=retry_delay,
         retry_max_delay=retry_max_delay,
         poll_interval=poll_interval,
+        timezone=timezone,
     )
+
+
+def _email_timezone(reader: _Reader) -> ZoneInfo:
+    """`NEST_EMAIL_TIMEZONE`: an IANA zone name such as `Asia/Taipei`, `UTC` by default."""
+    raw = reader.get("NEST_EMAIL_TIMEZONE")
+    try:
+        # ZoneInfo refuses absolute and escaping paths; a non-TZif file is a ValueError.
+        return ZoneInfo(raw or DEFAULT_EMAIL_TIMEZONE)
+    except ValueError, OSError, ZoneInfoNotFoundError:
+        reader.fail(
+            f"NEST_EMAIL_TIMEZONE must be an IANA time zone name such as Asia/Taipei or "
+            f"UTC, got {raw!r}"
+        )
+        return ZoneInfo(DEFAULT_EMAIL_TIMEZONE)
 
 
 _REDIRECT_EXAMPLE = "https://nest.example.com/auth/google/callback"
@@ -3318,6 +3466,13 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         ),
         "cancel_blocked_jobs": reader.boolean("NEST_CANCEL_BLOCKED_JOBS"),
     }
+    accounting_interval = reader.seconds("NEST_ACCOUNTING_INTERVAL", DEFAULT_ACCOUNTING_INTERVAL)
+    accounting_batch = reader.integer("NEST_ACCOUNTING_BATCH", DEFAULT_ACCOUNTING_BATCH, 1)
+    if accounting_batch > MAX_ACCOUNTING_BATCH:
+        reader.fail(
+            f"NEST_ACCOUNTING_BATCH must be at most {MAX_ACCOUNTING_BATCH}, got {accounting_batch}"
+        )
+    accounting_deadline = reader.seconds("NEST_ACCOUNTING_DEADLINE", DEFAULT_ACCOUNTING_DEADLINE)
 
     platforms, default_platform, platform_warnings = _platforms(reader, executor)
 
@@ -3370,6 +3525,11 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
     rpc = _rpc_policy(reader, bind, auth, executor)
     limits = _admission_limits(reader, execution_registry)
     public_pilot = reader.boolean("NEST_PUBLIC_PILOT")
+    worker_bundle = reader.get("NEST_WORKER_BUNDLE")
+    if worker_bundle is not None and not (
+        os.path.isabs(worker_bundle) and os.path.isdir(worker_bundle)
+    ):
+        reader.fail(f"NEST_WORKER_BUNDLE must name an existing directory, got {worker_bundle!r}")
     if public_pilot and not reader.problems:
         _check_public_pilot(
             reader,
@@ -3414,6 +3574,10 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         limits=limits,
         execution_authorities=execution_authorities,
         public_pilot=public_pilot,
+        worker_bundle=worker_bundle,
+        accounting_interval=accounting_interval,
+        accounting_batch=accounting_batch,
+        accounting_deadline=accounting_deadline,
         **timeouts,
     )
 
@@ -4139,6 +4303,21 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
     preferences = reader.get("NEST_PREFERENCES_FILE") or default_preferences_file(reader.environ)
     if not os.path.isabs(preferences):
         reader.fail(f"NEST_PREFERENCES_FILE must be an absolute path, got {preferences!r}")
+    partition = reader.get("NEST_PARTITION")
+    if partition is not None:
+        try:
+            check_call_partition(partition)
+        except ValueError as exc:
+            reader.fail(f"NEST_PARTITION: {exc}")
+            partition = None
+    gpu_type = reader.get("NEST_GPU_TYPE")
+    if gpu_type is not None:
+        try:
+            parse_gpu_type(gpu_type)
+        except ValueError as exc:
+            reader.fail(f"NEST_GPU_TYPE: {exc}")
+            gpu_type = None
+    progress = reader.choice("NEST_PROGRESS", PROGRESS_MODES, "auto", lower=True)
 
     by_default = HOSTED_PROFILE_DEFAULT and profile_choice is None and not endpoint_settings
     use_hosted = profile_choice == "hosted" or by_default
@@ -4223,17 +4402,6 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
             except ValueError as exc:
                 reader.fail(f"NEST_AUTH_URL {exc}; got {explicit!r}")
         auth_url, source = hosted.auth_url, "hosted profile"
-        if timeout > PUBLIC_GATEWAY_IDLE_TIMEOUT:
-            reader.fail(
-                f"NEST_RPC_TIMEOUT must be at most {PUBLIC_GATEWAY_IDLE_TIMEOUT:g} seconds with "
-                "the hosted Controller, whose gateway ends a call that is silent for longer"
-                + (
-                    "; Cerulean-hosted Nest is the SDK's default: set NEST_PROFILE=local "
-                    "for the local Controller"
-                    if by_default
-                    else ""
-                )
-            )
     else:
         auth_url, source = resolve_auth_url(
             reader, hosted=address_is_valid and is_hosted_controller(address)
@@ -4246,6 +4414,20 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
         reader.fail(
             "NEST_HOSTED_SESSION_ADDRESS applies only to a custom NEST_CONTROLLER_ADDRESS "
             f"with NEST_AUTH_URL={HOSTED_AUTH_URL}; unset it"
+        )
+    if timeout > PUBLIC_GATEWAY_DEADLINE_MAX and (
+        profile == "hosted" or (address_is_valid and _through_public_gateway(reader, address))
+    ):
+        reader.fail(
+            f"NEST_RPC_TIMEOUT must be at most {PUBLIC_GATEWAY_DEADLINE_MAX:g} seconds with "
+            f"{address}, a Cerulean-hosted public gateway, which ends every call after "
+            f"{PUBLIC_GATEWAY_DEADLINE_MAX:g} seconds even with time left (got {timeout:g})"
+            + (
+                "; Cerulean-hosted Nest is the SDK's default: set NEST_PROFILE=local "
+                "for the local Controller"
+                if by_default
+                else ""
+            )
         )
     keepalive = _keepalive(reader, hosted.keepalive if profile == "hosted" else 0.0)
     # A CI token goes only to a Nest named explicitly, never to the zero-env default.
@@ -4267,10 +4449,13 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
         keepalive=keepalive,
         tls_root_certificates=roots,
         preferences_file=preferences,
+        partition=partition,
+        gpu_type=gpu_type,
         service_token=service_token,
         service_principal_id=service_principal,
         workload_audience=audience,
         github_oidc=github_oidc,
+        progress=progress,
     )
 
 
@@ -4299,6 +4484,28 @@ def is_hosted_gateway(address: str) -> bool:
     """Whether `address` (`host:port`) names the hosted public gateway of
     [`config.HostedProfile`]."""
     return _same_address(address, HOSTED_PROFILE.address)
+
+
+def is_public_gateway(address: str) -> bool:
+    """Whether `address` (`host:port`) names a Cerulean-hosted public gateway: the
+    hosted profile's, or one of [`config.HOSTED_DEPLOYMENTS`]' `tls_addresses`.
+    Each ends a call after [`config.PUBLIC_GATEWAY_DEADLINE_MAX`]. A Tailnet name
+    reaches its Controller directly, and the SDK cannot tell whether any other
+    address is behind such a gateway."""
+    return is_hosted_gateway(address) or any(
+        _same_address(address, known) for d in HOSTED_DEPLOYMENTS for known in d.tls_addresses
+    )
+
+
+def _through_public_gateway(reader: _Reader, address: str) -> bool:
+    """Whether calls to the custom `address` go through a Cerulean-hosted public
+    gateway: one [`config.is_public_gateway`] names, or the hosted staging gateway
+    `NEST_HOSTED_SESSION_ADDRESS` names (see
+    [`config._require_hosted_session_binding`])."""
+    if is_public_gateway(address):
+        return True
+    bound = reader.get("NEST_HOSTED_SESSION_ADDRESS")
+    return bound is not None and _same_address(address, bound.lower().removesuffix("."))
 
 
 def _same_address(address: str, expected: str) -> bool:

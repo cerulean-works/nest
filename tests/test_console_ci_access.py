@@ -385,7 +385,11 @@ class CIAccessBrowserTests(_BrowserBase, _CIBase):
 
         token = exchange(self.principals, principal)
         self.page.reload()
-        self.page.get_by_role("table", name="Recent sign-ins").get_by_text("42").wait_for()
+        # The run column's cell exactly: a substring match on "42" also hits the
+        # sign-in time whenever it falls in minute 42.
+        self.page.get_by_role("table", name="Recent sign-ins").get_by_role(
+            "cell", name="42", exact=True
+        ).wait_for()
         self.page.get_by_role("button", name="Revoke", exact=True).click()
         dialog = self.dialog()
         dialog.get_by_label("Reason", exact=True).fill("rotating")

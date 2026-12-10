@@ -19,8 +19,8 @@ from nest.backends.slurm import (
     SlurmJobInfo,
     classify_pending_reason,
 )
-from nest.client import _controller_error
-from nest.config import load_client_config, load_controller_config
+from nest.client import GATEWAY_CAP_WINDOW, _controller_error, execute_remote
+from nest.config import PUBLIC_GATEWAY_DEADLINE_MAX, load_client_config, load_controller_config
 from nest.controller import ExecutionService
 from nest.errors import (
     ERROR_KIND_METADATA,
@@ -493,6 +493,10 @@ class PendingWaitTests(Polling, unittest.TestCase):
             backend(limit_timeout=-1)
 
 
+GATEWAY_RESET = "Stream removed (RST_STREAM (Received RST_STREAM with error code 0))"
+"""The details grpc gave for Envoy's reset at the deadline (CI, #204 and dev 3f5c4c1)."""
+
+
 class FakeCall(grpc.RpcError):
     def __init__(self, code, details="", metadata=()):
         self._code, self._details, self._metadata = code, details, metadata
@@ -554,6 +558,214 @@ class ClientClassificationTests(unittest.TestCase):
 
     def test_unclassified_errors_are_reraised(self):
         self.assertIsNone(_controller_error(FakeCall(grpc.StatusCode.INTERNAL), "addr", 900))
+
+    def test_a_stream_reset_at_the_deadline_is_an_rpc_timeout(self):
+        # The gateway enforces the same grpc-timeout; after response headers it can
+        # only reset the stream, which grpc reports as INTERNAL.
+        reset = FakeCall(grpc.StatusCode.INTERNAL, GATEWAY_RESET)
+        for elapsed in (5.0, 5.2, 4.95):  # 4.95: grpc's millisecond truncation of the header
+            error = _controller_error(reset, "addr", 5, elapsed=elapsed)
+            self.assertIsInstance(error, RpcTimeoutError)
+            self.assertIn("within 5 seconds", str(error))
+        # A reset with time left (well before the deadline, or just outside the
+        # slack), or one the caller did not time, stays an INTERNAL error.
+        for elapsed in (3.0, 4.85, None):
+            self.assertIsNone(_controller_error(reset, "addr", 5, elapsed=elapsed))
+        # Nor is any other status that arrives at the deadline.
+        other = FakeCall(grpc.StatusCode.UNKNOWN, "boom")
+        self.assertIsNone(_controller_error(other, "addr", 5, elapsed=5.0))
+
+    def test_a_genuine_internal_error_at_the_deadline_is_not_a_timeout(self):
+        # Only the peer's NO_ERROR reset is the gateway's deadline. The Controller's
+        # own INTERNAL, or a reset with an error code, stays as it came, even at or
+        # past the deadline.
+        for details in (
+            "Exception iterating responses: boom",
+            "Stream removed (RST_STREAM (Received RST_STREAM with error code 2))",
+            "",
+        ):
+            call = FakeCall(grpc.StatusCode.INTERNAL, details)
+            for elapsed in (4.95, 5.0, 6.0):
+                with self.subTest(details=details, elapsed=elapsed):
+                    self.assertIsNone(_controller_error(call, "addr", 5, elapsed=elapsed))
+        # A classified INTERNAL keeps its own type at the deadline.
+        failed = FakeCall(
+            grpc.StatusCode.INTERNAL, GATEWAY_RESET, ((ERROR_KIND_METADATA, "slurm_job_failed"),)
+        )
+        self.assertIsInstance(_controller_error(failed, "addr", 5, elapsed=5.0), SlurmJobError)
+
+    def test_a_reset_at_the_gateway_limit_with_time_left_is_an_rpc_timeout(self):
+        # Through a gateway the SDK does not know, a deadline above the gateway's
+        # grpc_timeout_header_max still ends there, with the same NO_ERROR reset.
+        cap = PUBLIC_GATEWAY_DEADLINE_MAX
+        reset = FakeCall(grpc.StatusCode.INTERNAL, GATEWAY_RESET)
+        for elapsed in (cap - 0.05, cap, cap + 1.5):
+            with self.subTest(elapsed=elapsed):
+                error = _controller_error(reset, "addr", 1800, elapsed=elapsed)
+                self.assertIsInstance(error, RpcTimeoutError)
+                self.assertIn(f"was ended after {cap:g} seconds", str(error))
+                self.assertIn("NEST_RPC_TIMEOUT (1800 seconds) still had time left", str(error))
+                self.assertIn("a gateway in front of this Controller likely ended it", str(error))
+                self.assertIn(f"at most {cap:g} seconds", str(error))
+        # A reset away from the limit, untimed, or any other INTERNAL at it, stays.
+        for elapsed in (cap - 50, cap + GATEWAY_CAP_WINDOW, 1500.0, None):
+            with self.subTest(elapsed=elapsed):
+                self.assertIsNone(_controller_error(reset, "addr", 1800, elapsed=elapsed))
+        for details in ("Exception iterating responses", GATEWAY_RESET.replace("0)", "2)")):
+            call = FakeCall(grpc.StatusCode.INTERNAL, details)
+            self.assertIsNone(_controller_error(call, "addr", 1800, elapsed=cap))
+        # At or below the limit, the reset at the limit is the call's own deadline.
+        error = _controller_error(reset, "addr", cap, elapsed=cap)
+        self.assertIsInstance(error, RpcTimeoutError)
+        self.assertIn(f"within {cap:g} seconds", str(error))
+
+    def test_deadline_exceeded_at_the_gateway_limit_with_time_left_is_the_limit(self):
+        # The gateway's limit can also end the call as DEADLINE_EXCEEDED from a
+        # peer (the gateway's reply, or the Controller's when the capped deadline
+        # reaches it first), long before the client's own deadline.
+        cap = PUBLIC_GATEWAY_DEADLINE_MAX
+        expired = FakeCall(grpc.StatusCode.DEADLINE_EXCEEDED, "Deadline Exceeded")
+        for elapsed in (cap - 0.05, cap, cap + 1.5):
+            with self.subTest(elapsed=elapsed):
+                error = _controller_error(expired, "addr", 1800, elapsed=elapsed)
+                self.assertIsInstance(error, RpcTimeoutError)
+                self.assertIn(f"was ended after {cap:g} seconds", str(error))
+                self.assertIn("NEST_RPC_TIMEOUT (1800 seconds) still had time left", str(error))
+        # Away from the limit or untimed, it is still the client's deadline message.
+        for elapsed in (cap - 50, cap + GATEWAY_CAP_WINDOW, 1799.95, None):
+            with self.subTest(elapsed=elapsed):
+                error = _controller_error(expired, "addr", 1800, elapsed=elapsed)
+                self.assertIsInstance(error, RpcTimeoutError)
+                self.assertIn("within 1800 seconds", str(error))
+        # A NEST_RPC_TIMEOUT just above the limit that expires inside the window is
+        # the call's own deadline, whichever way it ended.
+        reset = FakeCall(grpc.StatusCode.INTERNAL, GATEWAY_RESET)
+        for call in (expired, reset):
+            with self.subTest(code=call.code()):
+                error = _controller_error(call, "addr", cap + 1, elapsed=cap + 1)
+                self.assertIsInstance(error, RpcTimeoutError)
+                self.assertIn(f"within {cap + 1:g} seconds", str(error))
+        # A classified DEADLINE_EXCEEDED keeps its own type at the limit.
+        queued = FakeCall(
+            grpc.StatusCode.DEADLINE_EXCEEDED, "q", ((ERROR_KIND_METADATA, "queue_timeout"),)
+        )
+        self.assertIsInstance(
+            _controller_error(queued, "addr", 1800, elapsed=cap), QueueTimeoutError
+        )
+
+    def test_an_unmatched_internal_near_the_deadline_is_logged_at_debug(self):
+        secret = "Exception iterating responses: token=nest_secret_payload"
+        cases = [
+            (FakeCall(grpc.StatusCode.INTERNAL, secret), 5, 4.0, "reset_code=none"),
+            (FakeCall(grpc.StatusCode.INTERNAL, secret), 5, 6.5, "reset_code=none"),
+            (
+                FakeCall(grpc.StatusCode.INTERNAL, GATEWAY_RESET.replace("0)", "2)")),
+                5,
+                5.0,
+                "reset_code=2",
+            ),
+            (FakeCall(grpc.StatusCode.INTERNAL, ""), 1800, PUBLIC_GATEWAY_DEADLINE_MAX, ""),
+        ]
+        for call, timeout, elapsed, expected in cases:
+            with (
+                self.subTest(details=call.details(), elapsed=elapsed),
+                self.assertLogs("nest.client", "DEBUG") as logs,
+            ):
+                self.assertIsNone(_controller_error(call, "addr", timeout, elapsed=elapsed))
+            [line] = logs.output
+            self.assertTrue(line.startswith("DEBUG:"), line)
+            self.assertIn("not a deadline reset", line)
+            self.assertIn(f"elapsed={elapsed:.3f} timeout={timeout:g}", line)
+            self.assertIn(expected, line)
+            self.assertIn(f"details_length={len(call.details())}", line)
+            self.assertNotIn("nest_secret", line)
+            self.assertNotIn("Exception iterating", line)
+        # Nothing is logged for the reset it maps, far from the deadline, untimed,
+        # or for a classified or non-INTERNAL error.
+        quiet = [
+            (FakeCall(grpc.StatusCode.INTERNAL, GATEWAY_RESET), 5.0),
+            (FakeCall(grpc.StatusCode.INTERNAL, secret), 2.9),
+            (FakeCall(grpc.StatusCode.INTERNAL, secret), None),
+            (FakeCall(grpc.StatusCode.UNKNOWN, secret), 5.0),
+            (
+                FakeCall(
+                    grpc.StatusCode.INTERNAL, secret, ((ERROR_KIND_METADATA, "slurm_job_failed"),)
+                ),
+                5.0,
+            ),
+        ]
+        for call, elapsed in quiet:
+            with self.subTest(elapsed=elapsed), self.assertNoLogs("nest.client", "DEBUG"):
+                _controller_error(call, "addr", 5, elapsed=elapsed)
+        # Far past either deadline (here between the gateway's limit and a longer
+        # NEST_RPC_TIMEOUT, or long after the call's own), nothing is logged either.
+        for timeout, elapsed in ((1800, 1500.0), (5, 7.5)):
+            call = FakeCall(grpc.StatusCode.INTERNAL, secret)
+            with (
+                self.subTest(timeout=timeout, elapsed=elapsed),
+                self.assertNoLogs("nest.client", "DEBUG"),
+            ):
+                self.assertIsNone(_controller_error(call, "addr", timeout, elapsed=elapsed))
+
+    def run_reset(self, *, execute_takes=None, select_takes=None, details=None):
+        """`execute_remote` with a 5 s timeout and an INTERNAL error (the gateway's
+        reset unless `details` says otherwise) raised by the Execute call
+        (`execute_takes` seconds after it is sent) or by Project selection
+        (`select_takes` seconds in), on a fake monotonic clock."""
+        now = [100.0]
+        reset = FakeCall(grpc.StatusCode.INTERNAL, GATEWAY_RESET if details is None else details)
+
+        def after(seconds):
+            def fail(*args, **kwargs):
+                now[0] += seconds
+                raise reset
+
+            return fail
+
+        execute = mock.MagicMock()
+        execute.initial_metadata.return_value = ()
+        if execute_takes is not None:
+            execute.__iter__.side_effect = after(execute_takes)
+        channel = mock.MagicMock()
+        channel.unary_stream.return_value = mock.Mock(return_value=execute)
+        opened = mock.MagicMock()
+        opened.__enter__.return_value = channel
+        request = SimpleNamespace(
+            payload=b"", nodes=0, time="", memory="", partition="", job_name="", gpu_type=""
+        )
+        config = load_client_config({"NEST_RPC_TIMEOUT": "5"})
+        with (
+            mock.patch("nest.client.time", SimpleNamespace(monotonic=lambda: now[0])),
+            mock.patch("nest.client.build_request", return_value=request),
+            mock.patch("nest.client.required_features", return_value=()),
+            mock.patch("nest.client.load_client_config", return_value=config),
+            mock.patch("nest.client._session", return_value=None),
+            mock.patch("nest.client._channel", return_value=opened),
+            mock.patch("nest.client.ControllerFeatures"),
+            mock.patch(
+                "nest.client.select_project",
+                side_effect=after(select_takes) if select_takes is not None else None,
+                return_value=None,
+            ),
+            self.assertRaises(grpc.RpcError) as caught,
+        ):
+            execute_remote(lambda: None, Resources(), None)
+        return caught.exception, reset
+
+    def test_execute_remote_times_the_reset_from_the_execute_call(self):
+        error, reset = self.run_reset(execute_takes=5.0)
+        self.assertIsInstance(error, RpcTimeoutError)
+        self.assertIs(error.__cause__, reset)
+        # With time left on the call, the reset is raised as it came.
+        error, reset = self.run_reset(execute_takes=3.0)
+        self.assertIs(error, reset)
+        # An INTERNAL error before Execute was sent is never its timeout, however
+        # long that step took.
+        error, reset = self.run_reset(select_takes=6.0)
+        self.assertIs(error, reset)
+        # The Controller's own INTERNAL from Execute at the deadline stays INTERNAL.
+        error, reset = self.run_reset(execute_takes=5.0, details="Exception iterating responses")
+        self.assertIs(error, reset)
 
     def test_rpc_timeout_setting(self):
         def timeout(value):

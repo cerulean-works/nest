@@ -37,6 +37,9 @@ services:
       NEST_RESULT_TIMEOUT: ${NEST_RESULT_TIMEOUT:-}
       NEST_ENVIRONMENT_TIMEOUT: ${NEST_ENVIRONMENT_TIMEOUT:-}
       NEST_POLL_INTERVAL: ${NEST_POLL_INTERVAL:-}
+      NEST_ACCOUNTING_INTERVAL: ${NEST_ACCOUNTING_INTERVAL:-}
+      NEST_ACCOUNTING_BATCH: ${NEST_ACCOUNTING_BATCH:-}
+      NEST_ACCOUNTING_DEADLINE: ${NEST_ACCOUNTING_DEADLINE:-}
       NEST_SLURM_LOGIN_NODES: ${NEST_SLURM_LOGIN_NODES:-}
       NEST_SLURM_SSH_MODE: ${NEST_SLURM_SSH_MODE:-}
       NEST_SLURM_SSH_USER: ${NEST_SLURM_SSH_USER:-}
@@ -117,6 +120,7 @@ services:
       NEST_EMAIL_RETRY_DELAY: ${NEST_EMAIL_RETRY_DELAY:-}
       NEST_EMAIL_RETRY_MAX_DELAY: ${NEST_EMAIL_RETRY_MAX_DELAY:-}
       NEST_EMAIL_POLL_INTERVAL: ${NEST_EMAIL_POLL_INTERVAL:-}
+      NEST_EMAIL_TIMEZONE: ${NEST_EMAIL_TIMEZONE:-UTC}
       NEST_SMTP_HOST: ${NEST_SMTP_HOST:-}
       NEST_SMTP_PORT: ${NEST_SMTP_PORT:-}
       NEST_SMTP_STARTTLS: ${NEST_SMTP_STARTTLS:-}
@@ -345,6 +349,9 @@ services:
     restart: unless-stopped
     # Chooses the auth key and Serve configuration, then runs the image's own
     # containerboot. Values are only tested and copied literally, never evaluated.
+    # Without NEST_TAILSCALE_SERVE_CONFIG it writes the reviewed default, the content
+    # of docker/tailscale-serve/serve.json, rather than reading it from the checkout,
+    # which a redeploy replaces under a running container (#246).
     entrypoint:
       - /bin/sh
       - -c
@@ -352,11 +359,13 @@ services:
         set -eu
         key=/run/secrets/tailscale_authkey
         if [ -s "$$key" ]; then export TS_AUTHKEY="file:$$key"; else unset TS_AUTHKEY; fi
+        umask 077
         if [ -n "$${NEST_TAILSCALE_SERVE_CONFIG:-}" ]; then
-          umask 077
           printf '%s\n' "$$NEST_TAILSCALE_SERVE_CONFIG" > /run/nest-serve/serve.json
-          export TS_SERVE_CONFIG=/run/nest-serve/serve.json
+        else
+          printf '%s\n' '{"TCP":{"50051":{"TCPForward":"controller:50051"}},"AllowFunnel":{}}' > /run/nest-serve/serve.json
         fi
+        export TS_SERVE_CONFIG=/run/nest-serve/serve.json
         unset NEST_TAILSCALE_SERVE_CONFIG
         exec /usr/local/bin/containerboot
     environment:
@@ -368,8 +377,7 @@ services:
       TS_SOCKS5_SERVER: ":1055"
       # Existing state needs a one-time `tailscale set`; see the deployment guide.
       TS_EXTRA_ARGS: --advertise-tags=tag:nest-controller --accept-routes=false --shields-up=false --ssh=false
-      TS_SERVE_CONFIG: /etc/tailscale/serve/serve.json
-      # Optional replacement for the reviewed serve.json in this checkout.
+      # Optional replacement for the reviewed default Serve configuration.
       NEST_TAILSCALE_SERVE_CONFIG: ${NEST_TAILSCALE_SERVE_CONFIG:-}
       TS_ENABLE_HEALTH_CHECK: "true"
       TS_LOCAL_ADDR_PORT: 127.0.0.1:9002
@@ -379,13 +387,6 @@ services:
       - tailscale_authkey
     volumes:
       - tailscale-state:/var/lib/tailscale
-      # The reviewed default from the repository checkout, not an operator file.
-      - type: bind
-        source: ./docker/tailscale-serve
-        target: /etc/tailscale/serve
-        read_only: true
-        bind:
-          create_host_path: false
     tmpfs:
       - /run/nest-serve:mode=0700
     networks:
@@ -417,7 +418,14 @@ services:
   # docs/source/public-grpc-gateway.md for the Controller settings it requires.
   grpc-gateway:
     profiles: [public-grpc]
-    image: ${NEST_ENVOY_IMAGE:-envoyproxy/envoy:v1.36.2}
+    # The Envoy image with this revision's scripts and template in /opt/nest-grpc
+    # (deploy/public-grpc/Dockerfile). No `image:` tag: Compose names the build after
+    # the project, so two deployments on one host never share it.
+    build:
+      context: ./deploy/public-grpc
+      args:
+        BASE_IMAGE: ${NEST_ENVOY_IMAGE:-envoyproxy/envoy:v1.36.2}
+    pull_policy: build
     restart: unless-stopped
     user: "101:101"
     entrypoint: ["/bin/sh", "/opt/nest-grpc/gateway-entrypoint.sh"]
@@ -448,6 +456,7 @@ services:
     # Envoy has not confirmed the peer it resolved to; Envoy keeps the last good
     # peer meanwhile and never admits anything wider. Informational: nothing waits
     # on it and Docker does not restart an unhealthy container.
+    # Reads the script from the image, never from the checkout (#246).
     healthcheck:
       test: ["CMD", "/bin/sh", "/opt/nest-grpc/gateway-entrypoint.sh", "--health"]
       interval: 30s
@@ -458,13 +467,6 @@ services:
     tmpfs:
       - /tmp
     volumes:
-      # The reviewed configuration from the repository checkout, not an operator file.
-      - type: bind
-        source: ./deploy/public-grpc
-        target: /opt/nest-grpc
-        read_only: true
-        bind:
-          create_host_path: false
       - type: volume
         source: grpc-certificates
         target: /certs
@@ -505,7 +507,12 @@ services:
   # image, for openssl; no network, and root only to give the key to group 101.
   grpc-certificate-publisher:
     profiles: [public-grpc]
-    image: ${NEST_ENVOY_IMAGE:-envoyproxy/envoy:v1.36.2}
+    # The gateway's build: same base image, same scripts.
+    build:
+      context: ./deploy/public-grpc
+      args:
+        BASE_IMAGE: ${NEST_ENVOY_IMAGE:-envoyproxy/envoy:v1.36.2}
+    pull_policy: build
     restart: unless-stopped
     user: "0:0"
     entrypoint: ["/bin/sh", "/opt/nest-grpc/publish-certificate.sh"]
@@ -523,12 +530,6 @@ services:
     tmpfs:
       - /tmp
     volumes:
-      - type: bind
-        source: ./deploy/public-grpc
-        target: /opt/nest-grpc
-        read_only: true
-        bind:
-          create_host_path: false
       - grpc-certificates:/certs
     cap_drop:
       - ALL
@@ -551,7 +552,12 @@ services:
   # pair: a newly issued pair goes to the inbox for grpc-certificate-publisher.
   grpc-certificates:
     profiles: [public-grpc-acme]
-    image: ${NEST_LEGO_IMAGE:-goacme/lego:v4.25.2}
+    # The ACME client's image with the same scripts (deploy/public-grpc/Dockerfile).
+    build:
+      context: ./deploy/public-grpc
+      args:
+        BASE_IMAGE: ${NEST_LEGO_IMAGE:-goacme/lego:v4.25.2}
+    pull_policy: build
     restart: unless-stopped
     entrypoint: ["/bin/sh", "/opt/nest-grpc/renew-certificate.sh"]
     environment:
@@ -564,12 +570,6 @@ services:
     secrets:
       - cloudflare_dns_api_token
     volumes:
-      - type: bind
-        source: ./deploy/public-grpc
-        target: /opt/nest-grpc
-        read_only: true
-        bind:
-          create_host_path: false
       - grpc-certificates:/certs
       - grpc-acme-state:/var/lib/lego
     networks:

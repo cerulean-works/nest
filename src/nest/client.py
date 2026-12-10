@@ -1,5 +1,6 @@
 import re
 import sys
+import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -10,11 +11,14 @@ from typing import TYPE_CHECKING, Any, cast
 import cloudpickle
 import grpc
 
+from . import function_name, python_version
 from . import source as nest_source
 from ._logging import current_request_id, get_logger, operation, request_context
 from .config import (
+    AUTO_PARTITION,
     DEFAULT_GRPC_MAX_MESSAGE_BYTES,
     HOSTED_GRPC_ADDRESS,
+    PUBLIC_GATEWAY_DEADLINE_MAX,
     ClientConfig,
     load_client_config,
 )
@@ -31,9 +35,15 @@ from .errors import (
     RemoteAccessDeniedError,
     RemoteExecutionError,
     RpcTimeoutError,
+    UnsupportedFeatureError,
     connection_error,
     unsupported_features,
 )
+from .gpu_type_selection import GpuTypeChoice, resolve_gpu_type_choice
+from .gpu_type_selection import how_to_change as how_to_change_gpu_type
+from .gpu_types import PROTOCOL_CAPABILITY as GPU_TYPE_CAPABILITY
+from .partition_selection import PartitionChoice, how_to_change, resolve_partition
+from .progress import POLL_TIMEOUT, Progress, run_url
 from .project_selection import ProjectChoice, forget_refused, is_interactive, select_project
 from .proto import execution_pb2, execution_pb2_grpc
 from .service_auth import ServiceCredential, service_credential
@@ -147,6 +157,129 @@ def _channel(config: ClientConfig) -> grpc.Channel:
     return grpc.secure_channel(config.address, grpc.ssl_channel_credentials(roots), options=options)
 
 
+DEADLINE_RESET_SLACK = 0.1
+"""
+Seconds before the call's own deadline within which a stream reset still counts
+as that deadline (see [`client._reset_at_deadline`]). grpc writes the remaining
+time into `grpc-timeout` truncated to whole milliseconds, so the gateway's
+deadline can fall up to about a millisecond ahead of the client's.
+"""
+
+_PEER_RESET = re.compile(r"\bRST_STREAM with error code 0\b")
+"""
+How grpc's `INTERNAL` details describe a stream the peer reset with HTTP/2
+`NO_ERROR` (code 0), as Envoy does when it ends a stream at its deadline:
+"Stream removed (RST_STREAM (Received RST_STREAM with error code 0))".
+"""
+
+_RESET_CODE = re.compile(r"\bRST_STREAM with error code (\d+)\b")
+"""The HTTP/2 error code of any stream reset grpc's details describe."""
+
+GATEWAY_CAP_WINDOW = 2.0
+"""
+Seconds after [`config.PUBLIC_GATEWAY_DEADLINE_MAX`] within which a stream reset
+still counts as the gateway's limit (see [`client._ended_at_gateway_cap`]): the
+gateway starts its timer when the call reaches it and the reset takes a trip back.
+"""
+
+NEAR_DEADLINE_WINDOW = 2.0
+"""
+Seconds before a deadline (the call's own, or the gateway's limit below it) within
+which an `INTERNAL` that is not the gateway's reset is logged at debug level (see
+[`client._log_unmatched_internal`]).
+"""
+
+
+def _peer_reset(call: grpc.Call) -> bool:
+    """Whether `call` ended in `INTERNAL` because the peer reset the stream with
+    `NO_ERROR` ([`client._PEER_RESET`])."""
+    return call.code() == grpc.StatusCode.INTERNAL and bool(
+        _PEER_RESET.search(call.details() or "")
+    )
+
+
+def _reset_at_deadline(call: grpc.Call, timeout: float, elapsed: float | None) -> bool:
+    """
+    Whether `call` is a peer's stream reset that arrived at the call's own deadline.
+
+    The public gateway (Envoy, `max_stream_duration.grpc_timeout_header_max`)
+    enforces the same deadline the client sent in `grpc-timeout`. When the Controller
+    has already sent its response headers, as `Execute` does once it admits a call,
+    Envoy cannot answer `DEADLINE_EXCEEDED` and resets the stream with `NO_ERROR`
+    instead; grpc reports that as `INTERNAL` with the details [`client._PEER_RESET`]
+    matches. Whichever of the two deadlines fires first is the same expiry, so such
+    a reset once `timeout` has passed is reported as one.
+
+    Both are required. Any other `INTERNAL`, such as an error the Controller itself
+    returned, stays as it came even at the deadline, and so does a reset with time
+    left (except at the gateway's own limit, see [`client._ended_at_gateway_cap`]).
+    `elapsed` is the time since the call was sent, measured by the caller on the
+    monotonic clock: grpc's own `time_remaining()` follows the wall clock, which can
+    step. With no `elapsed`, it is not a timeout.
+    """
+    if elapsed is None or not _peer_reset(call):
+        return False
+    return elapsed >= timeout - DEADLINE_RESET_SLACK
+
+
+def _ended_at_gateway_cap(call: grpc.Call, timeout: float, elapsed: float | None) -> bool:
+    """
+    Whether `call` ended at the public gateway's deadline limit,
+    [`config.PUBLIC_GATEWAY_DEADLINE_MAX`], while `timeout` had time left.
+
+    The gateway honors `grpc-timeout` only up to that limit, so a longer deadline
+    still ends there. It ends either as the peer's `NO_ERROR` stream reset (see
+    [`client._reset_at_deadline`]) or as `DEADLINE_EXCEEDED` from a peer: the
+    gateway's own reply, or the Controller's when the capped deadline reaches it
+    first. Either one well before `timeout` cannot be the client's own deadline.
+    The SDK refuses such a `NEST_RPC_TIMEOUT` for the gateways it knows
+    ([`config.is_public_gateway`]); this covers a custom address behind one. The
+    call must end from the limit to [`client.GATEWAY_CAP_WINDOW`] after it, and
+    before its own deadline (within [`client.DEADLINE_RESET_SLACK`]), which is
+    otherwise reported as itself.
+    """
+    if elapsed is None or timeout <= PUBLIC_GATEWAY_DEADLINE_MAX:
+        return False
+    if call.code() != grpc.StatusCode.DEADLINE_EXCEEDED and not _peer_reset(call):
+        return False
+    if elapsed >= timeout - DEADLINE_RESET_SLACK:
+        return False
+    cap = PUBLIC_GATEWAY_DEADLINE_MAX
+    return cap - DEADLINE_RESET_SLACK <= elapsed < cap + GATEWAY_CAP_WINDOW
+
+
+def _log_unmatched_internal(call: grpc.Call, timeout: float, elapsed: float | None) -> None:
+    """
+    Logs, at debug level, an unclassified `INTERNAL` that arrived from
+    [`client.NEAR_DEADLINE_WINDOW`] before to [`client.GATEWAY_CAP_WINDOW`] after
+    the call's deadline, or the gateway's limit below it, but is not the gateway's
+    reset, so it stays `INTERNAL`. This
+    makes a change in how a gateway or grpc ends a call at its deadline visible.
+
+    Only timings, the length of the details and the HTTP/2 code of a stream reset
+    are logged: never the details themselves, which can carry the Controller's
+    error text, or any metadata.
+    """
+    if call.code() != grpc.StatusCode.INTERNAL or elapsed is None:
+        return
+    deadlines = [timeout]
+    if timeout > PUBLIC_GATEWAY_DEADLINE_MAX:
+        deadlines.append(PUBLIC_GATEWAY_DEADLINE_MAX)
+    if not any(d - NEAR_DEADLINE_WINDOW <= elapsed < d + GATEWAY_CAP_WINDOW for d in deadlines):
+        return
+    details = call.details() or ""
+    reset = _RESET_CODE.search(details)
+    logger.debug(
+        "INTERNAL near the deadline is not a deadline reset, kept as INTERNAL "
+        "elapsed=%.3f timeout=%g gateway_limit=%g reset_code=%s details_length=%d",
+        elapsed,
+        timeout,
+        PUBLIC_GATEWAY_DEADLINE_MAX,
+        reset.group(1) if reset else "none",
+        len(details),
+    )
+
+
 def _controller_error(
     exc: grpc.RpcError,
     address: str,
@@ -156,6 +289,7 @@ def _controller_error(
     hosted: bool = False,
     tls: bool = False,
     submits: bool = True,
+    elapsed: float | None = None,
 ) -> Exception | None:
     """
     Converts a Controller RPC error into a typed Nest exception when possible.
@@ -170,6 +304,11 @@ def _controller_error(
         tls (`bool`): Whether the channel used TLS, used in messages.
         submits (`bool`): Whether the RPC can submit a Slurm job; a read-only one
             says it is safe to try again after a lost connection.
+        elapsed (`float`, *optional*): Monotonic seconds from sending the call to
+            its error, when the caller measured it; a gateway's stream reset after
+            `timeout`, or at the gateway's own limit below it, is then reported as
+            the timeout (see [`client._reset_at_deadline`] and
+            [`client._ended_at_gateway_cap`]).
 
     Returns:
         `Exception | None`: The exception to raise, or `None` to re-raise `exc`.
@@ -207,12 +346,22 @@ def _controller_error(
             "Check NEST_PROJECT_ID and your role in that Project. Nothing was run."
         )
 
-    if status == grpc.StatusCode.DEADLINE_EXCEEDED:
+    if _ended_at_gateway_cap(call, timeout, elapsed):
+        return RpcTimeoutError(
+            f"The call to Nest Controller at {address} was ended after "
+            f"{PUBLIC_GATEWAY_DEADLINE_MAX:g} seconds while NEST_RPC_TIMEOUT ({timeout:g} "
+            f"seconds) still had time left. That is the public gateway's longest deadline, "
+            f"so a gateway in front of this Controller likely ended it. Any Slurm job it "
+            f"submitted was not cancelled. Set NEST_RPC_TIMEOUT to at most "
+            f"{PUBLIC_GATEWAY_DEADLINE_MAX:g} seconds for this Controller."
+        )
+    if status == grpc.StatusCode.DEADLINE_EXCEEDED or _reset_at_deadline(call, timeout, elapsed):
         return RpcTimeoutError(
             f"Nest Controller at {address} did not reply within {timeout:g} seconds. "
             "Any Slurm job it submitted was not cancelled. Set NEST_RPC_TIMEOUT to "
             "allow longer calls."
         )
+    _log_unmatched_internal(call, timeout, elapsed)
 
     if status == grpc.StatusCode.UNAVAILABLE:
         return connection_error(
@@ -251,6 +400,35 @@ def _access_token(config: ClientConfig, *, interactive: bool) -> str | None:
     """The access token of [`client._session`], or `None`."""
     session = _session(config, interactive=interactive)
     return session.access_token if session is not None else None
+
+
+def poll_metadata(
+    config: ClientConfig,
+    metadata: tuple[tuple[str, str], ...],
+    session: NestSession | ServiceCredential | None,
+) -> tuple[tuple[str, str], ...]:
+    """
+    The metadata of one progress poll during a call sent with `metadata` and
+    `session`: the same request ID and Project, with the session's current access
+    token. A call can outlive its access token (15 minutes), so the stored session
+    is read again, and refreshed when needed, before every poll; never interactively.
+
+    Raises:
+        [`errors.AuthenticationRequiredError`]: If the session ended, or now
+            belongs to another User than the one who sent the call. No poll is sent
+            then.
+    """
+    if session is None:
+        return metadata
+    current = _session(config, interactive=False)
+    if current is None or current.user_id != session.user_id:
+        raise AuthenticationRequiredError(
+            "The Nest session that sent this call ended or changed; progress stops"
+        )
+    return tuple(
+        (key, f"Bearer {current.access_token}") if key == AUTHORIZATION_METADATA else (key, value)
+        for key, value in metadata
+    )
 
 
 def call_metadata(
@@ -381,6 +559,8 @@ def build_request(
 
     Raises:
         `OSError`: If project environment files cannot be read.
+        [`errors.PythonVersionMismatchError`]: If the project's `requires-python`
+            excludes this interpreter's version (see [`python_version`]).
         [`source.SourcePackagingError`]: If the source project cannot be packaged.
     """
     request = execution_pb2.ExecuteRequest(
@@ -394,13 +574,23 @@ def build_request(
         memory=getattr(resources, "memory", None) or "",
         # Unset (empty) keeps the Platform's default partition.
         partition=getattr(resources, "partition", None) or "",
+        # Unset (empty) keeps the worker script's job name (nest-worker).
+        job_name=getattr(resources, "job_name", None) or "",
+        # Unset (empty) asks for untyped GPUs, as before GPU types existed.
+        gpu_type=getattr(resources, "gpu_type", None) or "",
+        # The worker refuses to unpickle the call with another Python minor version.
+        python_version=python_version.client_version(),
     )
+    # Shown in the Console and GetExecution; the Controller never unpickles to find it.
+    name = function_name.describe(func)
+    if name is not None:
+        request.function.module, request.function.qualname = name
     if project is not None:
+        pyproject_toml = (project / "pyproject.toml").read_bytes()
+        uv_lock = (project / "uv.lock").read_bytes()
+        python_version.check_project(pyproject_toml, uv_lock)
         request.environment.CopyFrom(
-            execution_pb2.EnvironmentFiles(
-                pyproject_toml=(project / "pyproject.toml").read_bytes(),
-                uv_lock=(project / "uv.lock").read_bytes(),
-            )
+            execution_pb2.EnvironmentFiles(pyproject_toml=pyproject_toml, uv_lock=uv_lock)
         )
     archive = _source_archive(func)
     if archive is not None:
@@ -427,8 +617,10 @@ def required_features(request: execution_pb2.ExecuteRequest) -> tuple[str, ...]:
     """
     The request features (see [`errors.REQUEST_FEATURES`]) a call uses: `distributed`
     for `nodes`, `walltime` for `time`, `memory` for `memory`, `source` for a
-    source archive, `partition` for `partition`. None for a call with default
-    values and no source.
+    source archive, `partition` for `partition`, the reserved `partition_auto`
+    (see [`errors.RESERVED_FEATURES`]) for `partition="auto"`, `job_name` for
+    `job_name`, [`gpu_types.PROTOCOL_CAPABILITY`] (`gpu_type/v1`) for `gpu_type`.
+    None for a call with default values and no source.
     """
     features = []
     if request.nodes > 0:
@@ -437,8 +629,12 @@ def required_features(request: execution_pb2.ExecuteRequest) -> tuple[str, ...]:
         features.append("walltime")
     if request.memory:
         features.append("memory")
+    if request.job_name:
+        features.append("job_name")
     if request.partition:
-        features.append("partition")
+        features.append("partition_auto" if request.partition == AUTO_PARTITION else "partition")
+    if request.gpu_type:
+        features.append(GPU_TYPE_CAPABILITY)
     if request.HasField("source"):
         features.append("source")
     return tuple(features)
@@ -457,6 +653,39 @@ class ControllerFeatures:
     def __init__(self, address: str):
         self.address = address
         self._honored: frozenset[str] | None = None
+        self._platform = ""
+        self._unimplemented: grpc.RpcError | None = None
+
+    def _ask(self, stub: Any, metadata: Any) -> None:
+        """Calls `GetCapabilities` once; `UNIMPLEMENTED` is remembered as honoring nothing."""
+        if self._honored is not None:
+            return
+        try:
+            reply = stub.GetCapabilities(
+                execution_pb2.CapabilitiesRequest(),
+                timeout=CAPABILITIES_TIMEOUT,
+                metadata=metadata,
+            )
+        except grpc.RpcError as exc:
+            if cast(grpc.Call, exc).code() != grpc.StatusCode.UNIMPLEMENTED:
+                raise
+            self._unimplemented = exc
+            self._honored = frozenset()
+            return
+        self._honored = frozenset(reply.features)
+        platform = getattr(reply, "platform", "")
+        self._platform = platform if isinstance(platform, str) else ""
+
+    def platform(self, stub: Any, *, metadata: Any) -> str:
+        """
+        The Platform the Controller runs calls on, as `GetCapabilities` names it
+        (asked at most once); empty when it does not say.
+
+        Raises:
+            `grpc.RpcError`: If `GetCapabilities` fails other than `UNIMPLEMENTED`.
+        """
+        self._ask(stub, metadata)
+        return self._platform
 
     def require(self, stub: Any, features: tuple[str, ...], *, metadata: Any) -> None:
         """
@@ -471,27 +700,113 @@ class ControllerFeatures:
         """
         if not features:
             return
-        if self._honored is None:
-            try:
-                reply = stub.GetCapabilities(
-                    execution_pb2.CapabilitiesRequest(),
-                    timeout=CAPABILITIES_TIMEOUT,
-                    metadata=metadata,
-                )
-            except grpc.RpcError as exc:
-                if cast(grpc.Call, exc).code() != grpc.StatusCode.UNIMPLEMENTED:
-                    raise
-                raise unsupported_features(
-                    self.address,
-                    features,
-                    "it answered GetCapabilities with UNIMPLEMENTED, so it predates them",
-                ) from exc
-            self._honored = frozenset(reply.features)
+        self._ask(stub, metadata)
+        assert self._honored is not None
+        if self._unimplemented is not None:
+            raise unsupported_features(
+                self.address,
+                features,
+                "it answered GetCapabilities with UNIMPLEMENTED, so it predates them",
+            ) from self._unimplemented
         missing = tuple(f for f in features if f not in self._honored)
         if missing:
             raise unsupported_features(
                 self.address, missing, f"its GetCapabilities does not list {', '.join(missing)}"
             )
+
+
+def choose_partition(
+    config: ClientConfig,
+    request: execution_pb2.ExecuteRequest,
+    explicit: str,
+    user_id: object,
+    features: ControllerFeatures,
+    stub: Any,
+    metadata: Any,
+) -> PartitionChoice:
+    """
+    Sets `request.partition` to the partition the call runs on (see
+    [`partition_selection.resolve_partition`]): the call's own `explicit` one,
+    else `NEST_PARTITION`, else the saved choice for the Controller's Platform, else
+    none (the Platform's default, sent as nothing, so the request is unchanged).
+    Asks `GetCapabilities` (through `features`) only when a saved choice exists.
+    """
+    choice = resolve_partition(
+        config,
+        explicit or None,
+        user_id,
+        lambda: features.platform(stub, metadata=metadata),
+    )
+    request.partition = choice.partition or ""
+    if choice.source in ("NEST_PARTITION", "saved"):
+        logger.info(
+            "Running on partition partition=%s source=%s platform=%s",
+            choice.partition,
+            choice.source,
+            choice.platform,
+        )
+    return choice
+
+
+def choose_gpu_type(
+    config: ClientConfig,
+    request: execution_pb2.ExecuteRequest,
+    explicit: str,
+    user_id: object,
+    features: ControllerFeatures,
+    stub: Any,
+    metadata: Any,
+) -> GpuTypeChoice:
+    """
+    Sets `request.gpu_type` to the GPU type the call requires (see
+    [`gpu_type_selection.resolve_gpu_type_choice`]): the call's own `explicit` one,
+    else `NEST_GPU_TYPE`, else the saved choice for the Controller's Platform, else
+    none (untyped GPUs, sent as nothing, so the request is unchanged). Asks
+    `GetCapabilities` (through `features`) only when a saved choice exists.
+    """
+    choice = resolve_gpu_type_choice(
+        config,
+        explicit or None,
+        user_id,
+        lambda: features.platform(stub, metadata=metadata),
+    )
+    request.gpu_type = choice.gpu_type or ""
+    if choice.source in ("NEST_GPU_TYPE", "saved"):
+        logger.info(
+            "Requiring GPU type gpu_type=%s source=%s platform=%s",
+            choice.gpu_type,
+            choice.source,
+            choice.platform,
+        )
+    return choice
+
+
+def require_request_features(
+    features: ControllerFeatures,
+    stub: Any,
+    request: execution_pb2.ExecuteRequest,
+    choice: PartitionChoice | None,
+    *,
+    metadata: Any,
+    gpu_choice: GpuTypeChoice | None = None,
+) -> None:
+    """
+    [`client.ControllerFeatures.require`] for the features `request` uses, saying
+    how to change a partition or GPU type the call itself did not name when it is
+    one the Controller cannot honor.
+    """
+    try:
+        features.require(stub, required_features(request), metadata=metadata)
+    except UnsupportedFeatureError as exc:
+        hints = []
+        if choice is not None and {"partition", "partition_auto"} & set(exc.features):
+            hints.append(how_to_change(choice))
+        if gpu_choice is not None and GPU_TYPE_CAPABILITY in exc.features:
+            hints.append(how_to_change_gpu_type(gpu_choice))
+        hint = " ".join(h for h in hints if h)
+        if hint:
+            raise type(exc)(f"{exc} {hint}", exc.features) from exc
+        raise
 
 
 def _logged_execution(method):
@@ -525,7 +840,11 @@ def execute_remote(
     [`login.ensure_session`]) is sent as a bearer token. Any other Controller
     receives no session. The call runs in `NEST_PROJECT_ID`, or, when it is unset,
     in the Project [`project_selection.select_project`] chooses for this account
-    and Controller; the Controller authorizes it on every call. When the
+    and Controller; the Controller authorizes it on every call. A call without
+    its own `partition` runs on `NEST_PARTITION` or the saved choice for the
+    Controller's Platform (see [`client.choose_partition`]), and one without its
+    own `gpu_type` requires `NEST_GPU_TYPE` or the saved choice for that Platform
+    (see [`client.choose_gpu_type`]). When the
     Controller requires a session and none is stored, an interactive terminal
     signs in through the browser and the call is sent once more; nothing ran the
     first time. Otherwise the call is never retried. Only send trusted functions
@@ -548,8 +867,16 @@ def execute_remote(
     The caller's local source project, discovered from where `func` is defined, is
     packaged and sent with the call (see [`source`] and [`client.build_request`]).
 
+    While the call waits, its progress (admitted, environment build, queued,
+    running, finished or failed) is reported on stderr as `NEST_PROGRESS` chooses,
+    from `GetExecution` polled with the call's own metadata once the Controller
+    sent the execution ID (see [`progress.Progress`]). Nothing is written to
+    stdout, and a failed poll never affects the call.
+
     Raises:
         `OSError`: If project environment files cannot be read.
+        [`errors.PythonVersionMismatchError`]: If the project's `requires-python`
+            excludes this client's Python minor version. Nothing was sent.
         [`source.SourcePackagingError`]: If the source project cannot be packaged
             safely; nothing was sent.
         [`config.ConfigError`]: If a client setting is invalid. It is a `ValueError`.
@@ -560,8 +887,11 @@ def execute_remote(
             Provider refused the call. A refused saved Project choice is forgotten.
         [`errors.ProjectSelectionError`]: If `NEST_PROJECT_ID` is unset and no
             Project can be chosen.
-        [`errors.UnsupportedFeatureError`]: If the call sets `nodes`, `time` or `memory`, or
-            carries source, and the Controller does not honor it (see
+        [`errors.UnsupportedFeatureError`]: If the call sets `nodes`, `time`, `memory`
+            or `job_name` or a partition (its own, `NEST_PARTITION` or the saved
+            choice; `auto` always, for now) or a GPU type (likewise from any
+            source), or carries source, and the Controller
+            does not honor it (see
             [`client.ControllerFeatures`]); a [`errors.DistributedUnsupportedError`]
             for `nodes`. Nothing was submitted, and the call is never sent without
             that argument.
@@ -585,7 +915,7 @@ def execute_remote(
 
     logger.info(
         "Calling controller address=%s profile=%s tls=%s gpu=%s cpu=%s nodes=%s time=%s "
-        "memory=%s partition=%s payload_bytes=%s",
+        "memory=%s partition=%s job_name=%s payload_bytes=%s",
         address,
         config.profile,
         config.tls,
@@ -595,12 +925,17 @@ def execute_remote(
         request.time or None,
         request.memory or None,
         request.partition or None,
+        request.job_name or None,
         len(payload),
     )
 
     session = _session(config, interactive=False)
+    progress = Progress(config.progress)
     choice: ProjectChoice | None = None
     execution_id: str | None = None
+    # When the Execute call itself was sent (monotonic), for a gateway's reset at
+    # its deadline; None while an earlier step (Project, features) is running.
+    sent_at: float | None = None
 
     def learn(metadata: Any) -> None:
         """Logs the call's execution ID once, the first time the Controller sends it."""
@@ -613,7 +948,8 @@ def execute_remote(
             logger.info("Execution accepted execution_id=%s", execution_id)
 
     def attempt(stub, session) -> execution_pb2.ExecuteResponse:
-        nonlocal choice
+        nonlocal choice, sent_at
+        sent_at = None
         token = session.access_token if session is not None else None
         user_id = session.user_id if session is not None else None
         # The Project is chosen before every call; the Controller authorizes it anew.
@@ -622,8 +958,18 @@ def execute_remote(
         if choice is not None and choice.source != "NEST_PROJECT_ID":
             logger.info("Running in Project project_id=%s source=%s", project, choice.source)
         metadata = call_metadata(config, token, project)
+        # Decided on every attempt from the call's own value: nothing ran before a
+        # retry, which may be the first attempt with a session (and a saved choice).
+        partition = choose_partition(
+            config, request, explicit_partition, user_id, features, stub, metadata
+        )
+        gpu_type = choose_gpu_type(
+            config, request, explicit_gpu_type, user_id, features, stub, metadata
+        )
         # Never send a field an older Controller would drop: check it honors them.
-        features.require(stub, needed, metadata=metadata)
+        require_request_features(
+            features, stub, request, partition, metadata=metadata, gpu_choice=gpu_type
+        )
         # A distributed call goes only through ExecuteDistributed: a Controller
         # that predates it answers UNIMPLEMENTED, where Execute would drop `nodes`.
         rpc = "ExecuteDistributed" if distributed else "Execute"
@@ -635,13 +981,26 @@ def execute_remote(
             request_serializer=execution_pb2.ExecuteRequest.SerializeToString,
             response_deserializer=execution_pb2.ExecuteResponse.FromString,
         )
+        sent_at = time.monotonic()
         call = send(request, timeout=timeout, metadata=metadata)
+        progress.start()
         # A Controller with the Execution Registry sends the execution ID in its
         # initial metadata once it admitted the call, before it waits for the job,
         # and again in its trailing metadata; an older one only in the trailing
         # metadata, or not at all. initial_metadata() returns as soon as headers
         # arrive, or when the call ends without any.
         learn(call.initial_metadata())
+        if execution_id is not None:
+            # Only such a Controller (it has the registry) answers GetExecution, which
+            # is polled for progress with the call's own metadata until it ends.
+            ref = execution_pb2.ExecutionRef(execution_id=execution_id)
+            progress.accepted(
+                execution_id,
+                run_url(config.auth_url, project, execution_id),
+                poll=lambda: stub.GetExecution(
+                    ref, timeout=POLL_TIMEOUT, metadata=poll_metadata(config, metadata, session)
+                ),
+            )
         # Raises the call (a grpc.RpcError) when it ends with an error status.
         responses = list(call)
         learn(call.trailing_metadata())
@@ -651,73 +1010,93 @@ def execute_remote(
             raise error
         return responses[0]
 
-    needed = required_features(request)
+    explicit_partition = request.partition
+    explicit_gpu_type = request.gpu_type
     features = ControllerFeatures(address)
-    # Connect to Controller
-    try:
-        with _channel(config) as channel:
-            stub = execution_pb2_grpc.ExecutionServiceStub(channel)
-            try:
-                response = attempt(stub, session)
-            except grpc.RpcError as exc:
-                # Refused before anything ran, so one retry after signing in is safe.
-                if not (
-                    cast(grpc.Call, exc).code() == grpc.StatusCode.UNAUTHENTICATED
-                    and session is None
-                    and config.auth_url is not None
-                    and sys.stdin.isatty()
-                ):
-                    raise
-                session = _session(config, interactive=True)
-                response = attempt(stub, session)
+    channel: Any = None
 
-    except grpc.RpcError as exc:
-        # Errors raised by stub calls are also `grpc.Call`s, which carry the status.
-        status = cast(grpc.Call, exc).code()
-        learn(cast(grpc.Call, exc).trailing_metadata())
-        logger.error("Controller RPC failed address=%s status=%s", address, status.name)
-        if distributed and status == grpc.StatusCode.UNIMPLEMENTED:
-            raise unsupported_features(
-                address, ("distributed",), "it answered ExecuteDistributed with UNIMPLEMENTED"
-            ) from exc
-        error = _controller_error(
-            exc,
-            address,
-            timeout,
-            auth_url=config.auth_url,
-            hosted=config.profile == "hosted",
-            tls=config.tls,
-        )
-        if error is None:
+    def call() -> Any:
+        nonlocal session, channel
+        # Connect to Controller
+        try:
+            with _channel(config) as channel:
+                stub = execution_pb2_grpc.ExecutionServiceStub(channel)
+                try:
+                    response = attempt(stub, session)
+                except grpc.RpcError as exc:
+                    # Refused before anything ran, so one retry after signing in is safe.
+                    if not (
+                        cast(grpc.Call, exc).code() == grpc.StatusCode.UNAUTHENTICATED
+                        and session is None
+                        and config.auth_url is not None
+                        and sys.stdin.isatty()
+                    ):
+                        raise
+                    # Signing in prompts on the terminal: no spinner meanwhile.
+                    progress.close()
+                    session = _session(config, interactive=True)
+                    response = attempt(stub, session)
+
+        except grpc.RpcError as exc:
+            elapsed = time.monotonic() - sent_at if sent_at is not None else None
+            # Errors raised by stub calls are also `grpc.Call`s, which carry the status.
+            status = cast(grpc.Call, exc).code()
+            learn(cast(grpc.Call, exc).trailing_metadata())
+            logger.error("Controller RPC failed address=%s status=%s", address, status.name)
+            if distributed and status == grpc.StatusCode.UNIMPLEMENTED:
+                raise unsupported_features(
+                    address, ("distributed",), "it answered ExecuteDistributed with UNIMPLEMENTED"
+                ) from exc
+            error = _controller_error(
+                exc,
+                address,
+                timeout,
+                auth_url=config.auth_url,
+                hosted=config.profile == "hosted",
+                tls=config.tls,
+                elapsed=elapsed,
+            )
+            if error is None:
+                _attach_execution_id(exc, execution_id)
+                raise
+            if (
+                isinstance(error, RemoteAccessDeniedError)
+                and choice is not None
+                and choice.source != "NEST_PROJECT_ID"
+            ):
+                forgotten = forget_refused(
+                    config, session.user_id if session is not None else None, choice
+                )
+                error = RemoteAccessDeniedError(
+                    f"{error} The Project was {choice.project_id} ({choice.source})"
+                    + (
+                        "; that saved choice was forgotten, so the next call chooses again."
+                        if forgotten
+                        else "."
+                    )
+                )
+            _attach_execution_id(error, execution_id)
+            raise error from exc
+
+        logger.debug("Result received result_bytes=%s", len(response.result))
+
+        # Deserialze result or raise a remote exception
+        try:
+            return _decode_remote_result(response.result)
+        except RemoteExecutionError as exc:
             _attach_execution_id(exc, execution_id)
             raise
-        if (
-            isinstance(error, RemoteAccessDeniedError)
-            and choice is not None
-            and choice.source != "NEST_PROJECT_ID"
-        ):
-            forgotten = forget_refused(
-                config, session.user_id if session is not None else None, choice
-            )
-            error = RemoteAccessDeniedError(
-                f"{error} The Project was {choice.project_id} ({choice.source})"
-                + (
-                    "; that saved choice was forgotten, so the next call chooses again."
-                    if forgotten
-                    else "."
-                )
-            )
-        _attach_execution_id(error, execution_id)
-        raise error from exc
 
-    logger.debug("Result received result_bytes=%s", len(response.result))
-
-    # Deserialze result or raise a remote exception
+    # Progress (on stderr, see `progress`) ends with how the call ended.
     try:
-        return _decode_remote_result(response.result)
-    except RemoteExecutionError as exc:
-        _attach_execution_id(exc, execution_id)
+        result = call()
+        progress.finished()
+        return result
+    except BaseException as exc:
+        progress.failed(exc)
         raise
+    finally:
+        progress.close()
 
 
 def _decode_remote_result(data: bytes) -> Any:

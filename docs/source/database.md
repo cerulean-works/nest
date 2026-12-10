@@ -452,6 +452,9 @@ and a database upgraded release by release end with the same schema.
 | 0026 | `service_principal_executions` | **Service principal executions:** an Execution, its reservation and a cancellation request may name a service principal (`owner_service_principal_id`, `cancel_requested_by_service_principal_id`) instead of a User, with exactly one owner per Execution, owner-scoped idempotency, and a trigger that refuses a service attempt that is not `controller_owned` or whose `run.submit` grant is not in force. Additive: every existing row names a User and is unchanged, and nothing runs as a principal until `NEST_SERVICE_EXECUTION=enabled` |
 | 0027 | `ci_access_requests` | **CI access requests:** `ci_access_requests`, a Project's request for CI access (repository and its numeric IDs, one ref, one workflow file, events, capabilities, Platform) and its decision; its request fields can't change and it is never deleted; a trigger allows only `pending` → `approved`, `rejected`, `withdrawn` or `expired`, and `approved` → `revoked`; each change in the security audit log (`ci_access.*`). Additive: no row exists after the upgrade, and the request table grants nothing (see below) |
 | 0028 | `slurm_account_partitions` | **Partition entitlements:** `project_platform_account_partitions`, the partitions besides the Platform's default that calls charging a Project's linked Slurm account may select; rows hang off the account link and go with it; operator managed (`nest-db account allow-partition`), added or removed but never changed; each change in the security audit log (`slurm_account.partition.*`). Additive: no row exists after the upgrade, so no call can select another partition until an operator adds one (see below) |
+| 0029 | `service_principal_limits` | **Service principal quotas:** an operator may change an active principal's `max_active_sessions` and `max_exchanges_per_hour` in place (`nest-db service-principal set-limits`); its name, description and ID stay immutable and a revoked principal's quotas can't change; each change in the security audit log (`service_principal.limits_changed`). Changes no row |
+| 0030 | `attempt_call_identity` | **What each attempt ran:** `execution_attempts.python_version`, `function_module` and `function_name`, recorded at admission from `ExecuteRequest.python_version` and `ExecuteRequest.function` and never changed; `runtime_digest` (the worker image's `sha256:` digest) becomes set once while the attempt is `submitting` instead of immutable from insert. Labels for the Console and `GetExecution`, outside the request digest. Additive: earlier attempts keep NULL |
+| 0031 | `attempt_accounting` | **Slurm accounting per attempt:** `execution_attempt_accounting`, queued in the transaction that makes an attempt with a Slurm job ID final, then `recorded` with what `sacct` reported (state, exit code, times, `AllocTRES` and its CPU, memory and GPU counts, nodes, `TotalCPU`, `MaxRSS` and the raw lines) or `unavailable` after the deadline; `accounting_collectors`, each Platform's last `sacct` call, which bounds the calls across replicas. Additive: earlier attempts are not queued |
 
 The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
 login nodes and its Project grants. The Slurm Account Registry (0013) owns Slurm
@@ -460,6 +463,48 @@ links, which reference the catalog's grant. Later
 migrations only reference these tables. Composite foreign keys keep every
 account link, job and execution attempt on its account's own Platform, and
 revoking a Project's grant removes its account links and default Platform.
+
+#### 0031: Attempt accounting
+
+**Upgrade.** `nest-db upgrade` adds the `execution_attempt_accounting` and
+`accounting_collectors` tables. No existing row changes, and attempts that ended
+before the upgrade are not queued: the Console shows their accounting as not
+collected. Once 0031 is applied, the previous version refuses to start, so
+deploy the new version right after the upgrade.
+
+**Rollback.** As with 0030, restore the backup taken before the upgrade and
+deploy the older version. The accounting stored after the upgrade is lost with
+the restore. It is display-only: no admission, idempotency or settlement
+decision reads it.
+
+#### 0030: Attempt call identity
+
+**Upgrade.** `nest-db upgrade` adds three nullable columns to `execution_attempts`
+(`python_version`, `function_module`, `function_name`). It replaces the attempt
+immutability trigger with one that covers the new columns and leaves out
+`runtime_digest`. It also adds a trigger that lets `runtime_digest` be set once, only
+while the attempt is `submitting`. No row changes. Attempts recorded before the
+upgrade show these values as not recorded in the Console and leave them empty in
+`GetExecution`. Once 0030 is applied, the previous version refuses to start, so
+deploy the new version right after the upgrade.
+
+**Rollback.** As with 0029, restore the backup taken before the upgrade and deploy
+the older version. The values recorded after the upgrade are lost with the
+restore. They are display-only: no admission, idempotency or settlement decision
+reads them.
+
+#### 0029: Service principal limits
+
+**Upgrade.** `nest-db upgrade` replaces the `service_principals` immutability
+trigger with one that leaves out `max_active_sessions` and
+`max_exchanges_per_hour`, and adds a trigger that refuses a quota change on a
+revoked principal and an audit trigger. It changes no row and no principal's
+behaviour. Once 0029 is applied, the previous version refuses to start, so deploy
+the new version right after the upgrade. See
+[Change a principal's quotas](workload-identity#change-a-principals-quotas).
+
+**Rollback.** As with 0028, restore the backup taken before the upgrade and deploy
+the older version. Quotas changed after the upgrade are lost with the restore.
 
 #### 0028: Slurm account partitions
 

@@ -9,12 +9,11 @@ requires-python = ">=3.14"
 dependencies = [
     "cloudpickle>=3.1.2",
     "grpcio>=1.84.0",
+    "packaging>=24.0",
     "protobuf>=7.36.2",
     "psycopg-pool>=3.2",
     "psycopg[binary]>=3.2",
     "pyjwt[crypto]>=2.10",
-    "pytest>=9.2.0",
-    "pytest-cov>=7.1.0",
 ]
 
 [project.scripts]
@@ -26,7 +25,14 @@ requires = ["uv_build>=0.13.0,<0.14.0"]
 build-backend = "uv_build"
 
 [dependency-groups]
+# The test runner, kept out of the installed package. The Controller image's own test
+# run (controller-image.yml) installs exactly this group from uv.lock.
+test = [
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+]
 dev = [
+    { include-group = "test" },
     "grpcio-tools>=1.84.0",
     "playwright>=1.65.2",
     "pytest-xdist>=3.8.0",

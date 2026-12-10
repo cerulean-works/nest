@@ -17,12 +17,21 @@ HPC authority (see [`authz.ProviderAuthority`]).
 Email is optional. When it is enabled, issuing and resending queue the invitation
 email in the same transaction ([`mail.EmailService`]); either way the caller gets
 the recipient-bound link once, to copy and share manually.
+
+Many addresses can be invited at once ([`authz.InvitationService.invite_many`]),
+up to [`authz.MAX_BATCH`]: each is checked and recorded exactly as a single
+invitation, with its own outcome. Every inviter may issue at most
+[`authz.INVITATIONS_PER_HOUR`] invitations an hour, whichever way they are sent.
 """
 
 from __future__ import annotations
 
+import math
+import re
 import secrets
+from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import datetime
 from uuid import UUID
 
 import psycopg
@@ -34,6 +43,7 @@ from ..db.identity import hash_token
 from ..db.invitations import (
     MAX_INVITATION_TTL,
     Acceptance,
+    AlreadyInvitedError,
     EmailInvitation,
     EmailMismatchError,
     InvitationNotFoundError,
@@ -42,7 +52,9 @@ from ..db.invitations import (
     InvitationUnavailableError,
     InviteLink,
     PendingInvitation,
+    normalize_invited_email,
 )
+from ..db.projects import DuplicateMemberError
 from ..mail import INVITATION_KIND, EmailService, invitation_link, render_invitation
 from .policy import Action, Decision, Principal, session_allows
 from .service import AccessDeniedError, Authorizer, ProjectService
@@ -58,12 +70,103 @@ DEFAULT_LINK_MAX_USES = 1
 TOKEN_BYTES = 32
 """Random bytes in each invitation token (256 bits)."""
 
+MAX_BATCH = 50
+"""Most distinct addresses one batch invitation takes."""
+
+INVITATIONS_PER_HOUR = 200
+"""Most email invitations one User may issue in any hour, across all Projects and
+both the single and batch routes. Each address counts once."""
+
+_RATE_LOCK = 0x6E657374  # "nest": the namespace of the per-inviter advisory lock.
+
+_SEPARATORS = re.compile(r"[\s,;]+")
+
 _ROLE_NAMES = {"admin": "Admin", "member": "Member", "viewer": "Viewer"}
 
 
 def new_token() -> str:
     """A fresh high-entropy invitation token. Only its SHA-256 is ever stored."""
     return secrets.token_urlsafe(TOKEN_BYTES)
+
+
+def split_addresses(entries: str | Iterable[str]) -> list[str]:
+    """
+    The addresses in `entries`, in order and without repeats: a string, or a list of
+    strings, each holding one address or several separated by commas, semicolons,
+    spaces or line breaks. Two entries are the same address when they normalize
+    alike (trimmed and lowercased); entries that are not valid addresses are kept,
+    trimmed, so the caller can report them.
+    """
+    texts = [entries] if isinstance(entries, str) else list(entries)
+    seen: set[str] = set()
+    found: list[str] = []
+    for text in texts:
+        if not isinstance(text, str):
+            raise TypeError("emails must be strings")
+        for part in _SEPARATORS.split(text):
+            if not part:
+                continue
+            try:
+                key = normalize_invited_email(part)
+            except ValueError:
+                key = part.lower()
+            if key not in seen:
+                seen.add(key)
+                found.append(part)
+    return found
+
+
+class InvitationRateLimitError(Exception):
+    """
+    The caller has issued as many invitations as their limit allows for now.
+
+    Attributes:
+        scope (`str`): The limit reached: `invitations`
+            ([`authz.INVITATIONS_PER_HOUR`]).
+        retry_after (`int`): Seconds until the limit allows another.
+    """
+
+    def __init__(self, scope: str, retry_after: int):
+        super().__init__(f"Rate limit reached: {scope}")
+        self.scope = scope
+        self.retry_after = retry_after
+
+
+class BatchTooLargeError(ValueError):
+    """A batch invitation names more than [`authz.MAX_BATCH`] distinct addresses."""
+
+    def __init__(self, count: int):
+        super().__init__(f"A batch takes at most {MAX_BATCH} addresses; it had {count}")
+        self.count = count
+
+
+@dataclass(frozen=True)
+class BatchOutcome:
+    """
+    What happened to one address of a batch invitation.
+
+    Attributes:
+        email (`str`): The normalized address, or the entry as given (trimmed) when
+            it is not a valid address.
+        status (`str`): `created`; `already_invited` (a pending invitation exists:
+            resend or revoke it instead); `already_member` (a member signs in with
+            it); `invalid` (not one valid address); or `rate_limited` (over
+            [`authz.INVITATIONS_PER_HOUR`]: nothing was issued for it).
+        issued ([`authz.IssuedInvitation`] or `None`): For `created`, the
+            invitation and its link, returned once.
+        invitation_id (`int | None`): For `already_invited`, the pending invitation.
+        retry_after (`int | None`): For `rate_limited`, seconds until the limit
+            allows another.
+    """
+
+    email: str
+    status: str
+    issued: IssuedInvitation | None = None
+    invitation_id: int | None = None
+    retry_after: int | None = None
+
+    def __repr__(self) -> str:
+        return f"BatchOutcome(status={self.status!r}, invitation_id={self.invitation_id})"
 
 
 @dataclass(frozen=True)
@@ -123,6 +226,8 @@ class InvitationService:
         link_base_url (`str`, *optional*): Base of links when email is disabled,
             such as the auth listener's public origin. With email enabled,
             `NEST_PUBLIC_URL` is used.
+        invitations_per_hour (`int`, *optional*): Each inviter's hourly limit,
+            [`authz.INVITATIONS_PER_HOUR`] by default.
     """
 
     def __init__(
@@ -132,12 +237,16 @@ class InvitationService:
         email: EmailService | None = None,
         *,
         link_base_url: str | None = None,
+        invitations_per_hour: int = INVITATIONS_PER_HOUR,
     ):
+        if invitations_per_hour < 1:
+            raise ValueError("The hourly invitation limit must be at least 1")
         self.database = database
         self.projects = projects or ProjectService(database)
         self.authorizer: Authorizer = self.projects.authorizer
         self.email = email or EmailService()
         self.store = InvitationStore(database)
+        self.invitations_per_hour = invitations_per_hour
         if self.email.enabled and self.email.config is not None:
             self.link_base_url = self.email.config.public_url
         elif link_base_url:
@@ -196,7 +305,7 @@ class InvitationService:
             project_name=row["name"],
             role=_ROLE_NAMES.get(invitation.role, invitation.role),
             inviter_name=row["display_name"],
-            expires=invitation.expires_at.strftime("on %Y-%m-%d at %H:%M UTC"),
+            expires=invitation.expires_at,
         )
         self.email.queue(
             message_key=f"invitation:{invitation.id}:send:{row['sent'] + 1}",
@@ -208,6 +317,47 @@ class InvitationService:
             conn=conn,
         )
         return True
+
+    def _budget(self, conn: psycopg.Connection, inviter: UUID) -> tuple[int, int]:
+        """
+        How many more invitations `inviter` may issue now, and the seconds until the
+        oldest one counted leaves the hour. Holds a transaction-scoped advisory lock
+        on the inviter until the caller's transaction ends, so concurrent requests
+        are counted one after another and cannot overshoot the limit together.
+        """
+        with transaction(self.database, conn, "count recent invitations") as cursor:
+            cursor.execute(
+                "SELECT pg_advisory_xact_lock(%s, hashtext(%s))", (_RATE_LOCK, str(inviter))
+            )
+            row = cursor.execute(
+                "SELECT count(*) AS used, min(created_at) AS first, now() AS now "
+                "FROM project_email_invitations WHERE invited_by_user_id = %s "
+                "AND created_at > now() - interval '1 hour'",
+                (inviter,),
+            ).fetchone()
+        assert row is not None
+        left = max(0, self.invitations_per_hour - row["used"])
+        first: datetime | None = row["first"]
+        wait = 0 if first is None else 3600 - (row["now"] - first).total_seconds()
+        return left, max(1, math.ceil(wait))
+
+    def _rate_limited(
+        self, principal: Principal, project_id: UUID | str, refused: int, retry_after: int
+    ) -> None:
+        """Audits each of `refused` invitations the hourly limit refused, one event each."""
+        pid = as_uuid(project_id, "project_id")
+        for _ in range(refused):
+            self.authorizer.denied(
+                principal, "invitation.create", pid, "rate_limited", {"retry_after": retry_after}
+            )
+        logger.warning(
+            "Invitations refused by the hourly limit user_id=%s project_id=%s refused=%s "
+            "retry_after=%s",
+            principal.user_id,
+            project_id,
+            refused,
+            retry_after,
+        )
 
     def invite(
         self,
@@ -229,34 +379,152 @@ class InvitationService:
 
         Raises:
             [`authz.AccessDeniedError`]: If not allowed, including for `owner`.
+            [`authz.InvitationRateLimitError`]: If the caller has issued
+                [`authz.INVITATIONS_PER_HOUR`] invitations in the last hour.
             [`db.AlreadyInvitedError`]: If the address has a pending invitation.
             [`db.DuplicateMemberError`]: If a member already signs in with it.
             `ValueError`: If the address or lifetime is invalid.
         """
         ttl = _ttl(ttl_seconds)
         token = new_token()
-        with self.projects._authorized(
-            principal,
-            project_id,
-            Action.MEMBER_INVITE,
-            "issue an email invitation",
-            new_role=role,
-        ) as conn:
-            invitation = self.store.create_email_invitation(
+        try:
+            with self.projects._authorized(
+                principal,
                 project_id,
-                email,
-                role,
-                invited_by_user_id=principal.user_id,
-                token_hash=hash_token(token),
-                ttl_seconds=ttl,
-                conn=conn,
-            )
-            emailed = send_email and self._queue_email(conn, invitation, token, principal.user_id)
+                Action.MEMBER_INVITE,
+                "issue an email invitation",
+                new_role=role,
+            ) as conn:
+                left, retry_after = self._budget(conn, principal.user_id)
+                if left < 1:
+                    raise InvitationRateLimitError("invitations", retry_after)
+                invitation = self.store.create_email_invitation(
+                    project_id,
+                    email,
+                    role,
+                    invited_by_user_id=principal.user_id,
+                    token_hash=hash_token(token),
+                    ttl_seconds=ttl,
+                    conn=conn,
+                )
+                emailed = send_email and self._queue_email(
+                    conn, invitation, token, principal.user_id
+                )
+        except InvitationRateLimitError as exc:
+            self._rate_limited(principal, project_id, 1, exc.retry_after)
+            raise
         return IssuedInvitation(
             self.store.get_email_invitation(invitation.project_id, invitation.id),
             self._link(token),
             emailed,
         )
+
+    def invite_many(
+        self,
+        principal: Principal,
+        project_id: UUID | str,
+        emails: str | Iterable[str],
+        role: str,
+        *,
+        ttl_seconds: float | None = None,
+        send_email: bool = True,
+    ) -> list[BatchOutcome]:
+        """
+        Invites several addresses with one `role`. Owners and Admins only.
+
+        `emails` is split and de-duplicated as [`authz.split_addresses`] does. The
+        caller and role are checked once, under the Project lock; then each address
+        is issued exactly as [`authz.InvitationService.invite`] issues one, in its
+        own savepoint, so one address's refusal leaves the others issued. Each
+        created invitation, and each email queued, is audited on its own. Every
+        address issued counts against [`authz.INVITATIONS_PER_HOUR`]; those beyond
+        the caller's remaining allowance are reported `rate_limited`, not issued.
+
+        Returns:
+            `list[BatchOutcome]`: One per distinct entry, in the order given.
+
+        Raises:
+            [`authz.AccessDeniedError`]: If not allowed, including for `owner`.
+            [`authz.BatchTooLargeError`]: If there are more than
+                [`authz.MAX_BATCH`] distinct entries.
+            `ValueError`: If there are none, or the lifetime is invalid.
+        """
+        ttl = _ttl(ttl_seconds)
+        entries = split_addresses(emails)
+        if not entries:
+            raise ValueError("Give at least one email address")
+        if len(entries) > MAX_BATCH:
+            raise BatchTooLargeError(len(entries))
+        outcomes: list[BatchOutcome | None] = []
+        wanted: list[tuple[int, str]] = []
+        for entry in entries:
+            try:
+                address = normalize_invited_email(entry)
+            except ValueError:
+                outcomes.append(BatchOutcome(entry, "invalid"))
+                continue
+            wanted.append((len(outcomes), address))
+            outcomes.append(None)
+        created: list[tuple[int, str, EmailInvitation, str, bool]] = []
+        limited = retry_after = 0
+        # Authorized even when every entry is invalid, so only managers get an answer.
+        with self.projects._authorized(
+            principal,
+            project_id,
+            Action.MEMBER_INVITE,
+            "issue email invitations",
+            new_role=role,
+        ) as conn:
+            if wanted:
+                left, retry_after = self._budget(conn, principal.user_id)
+                for index, address in wanted:
+                    if left < 1:
+                        outcomes[index] = BatchOutcome(
+                            address, "rate_limited", retry_after=retry_after
+                        )
+                        limited += 1
+                        continue
+                    token = new_token()
+                    try:
+                        with conn.transaction():
+                            invitation = self.store.create_email_invitation(
+                                project_id,
+                                address,
+                                role,
+                                invited_by_user_id=principal.user_id,
+                                token_hash=hash_token(token),
+                                ttl_seconds=ttl,
+                                conn=conn,
+                            )
+                            emailed = send_email and self._queue_email(
+                                conn, invitation, token, principal.user_id
+                            )
+                    except AlreadyInvitedError as exc:
+                        outcomes[index] = BatchOutcome(
+                            address, "already_invited", invitation_id=exc.invitation_id
+                        )
+                    except DuplicateMemberError:
+                        outcomes[index] = BatchOutcome(address, "already_member")
+                    else:
+                        left -= 1
+                        created.append((index, address, invitation, token, emailed))
+        if limited:
+            self._rate_limited(principal, project_id, limited, retry_after)
+        for index, address, invitation, token, emailed in created:
+            issued = IssuedInvitation(
+                self.store.get_email_invitation(invitation.project_id, invitation.id),
+                self._link(token),
+                emailed,
+            )
+            outcomes[index] = BatchOutcome(address, "created", issued=issued)
+        logger.info(
+            "Batch invitation project_id=%s entries=%s created=%s limited=%s",
+            project_id,
+            len(entries),
+            len(created),
+            limited,
+        )
+        return [outcome for outcome in outcomes if outcome is not None]
 
     def resend(
         self,

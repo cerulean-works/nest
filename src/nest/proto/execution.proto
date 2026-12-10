@@ -58,6 +58,13 @@ service ExecutionService {
     // GetExecution: a User needs run.read in the Project, and a service principal
     // sees only the executions it submitted.
     rpc ListExecutions(ListExecutionsRequest) returns (ListExecutionsResponse);
+
+    // Lists the Slurm partitions a call may select on this Controller's Platform
+    // (its default and the operator's <prefix>PARTITIONS), and which of them the
+    // x-nest-project-id Project's Slurm accounts are entitled to. Read-only and
+    // advisory: every call is admitted again. Needs run.read in the Project and
+    // the Execution Registry; a service principal is refused.
+    rpc ListPartitions(ListPartitionsRequest) returns (ListPartitionsResponse);
 }
 
 message CapabilitiesRequest {}
@@ -65,11 +72,22 @@ message CapabilitiesRequest {}
 message Capabilities {
     // Request features honored, such as "distributed" (ExecuteRequest.nodes,
     // through ExecuteDistributed and SubmitDistributed), "walltime"
-    // (ExecuteRequest.time), "source" (ExecuteRequest.source) and "partition"
-    // (ExecuteRequest.partition). A feature
+    // (ExecuteRequest.time), "source" (ExecuteRequest.source), "partition"
+    // (ExecuteRequest.partition), "memory" (ExecuteRequest.memory) and
+    // "job_name" (ExecuteRequest.job_name). A feature
     // added later gets a new name; the SDK
-    // refuses to send a field whose feature is missing.
+    // refuses to send a field whose feature is missing. "partition_auto"
+    // (ExecuteRequest.partition "auto": the Controller places the call) is
+    // reserved: no Controller lists it yet. "gpu_type/v1" (ExecuteRequest.gpu_type)
+    // is listed only by a Controller that enforces GPU types against a verified
+    // operator capability inventory; none does yet.
     repeated string features = 1;
+
+    // The slug of the HPC Platform this Controller runs calls on, when it admits
+    // them through the Execution Registry (the only path that selects a
+    // partition); empty otherwise and on a Controller older than this field. The
+    // SDK keys a saved partition choice (`nest partitions use`) by it.
+    string platform = 2;
 }
 
 message ExecuteRequest {
@@ -116,7 +134,19 @@ message ExecuteRequest {
     // "partition".
     string partition = 9;
 
-    // Field 10 is left for gpu_type (#192).
+    // The GPU type every GPU of the call's worker job must be, such as "h200": a
+    // strict constraint, never a preference, validated as a lowercase name of
+    // letters, digits, '_', '.' or '-' (at most 32 characters; invalid_gpu_type).
+    // Empty (unset) asks for untyped GPUs (`--gpus-per-node=<n>`), as before this
+    // field existed, and leaves the request digest unchanged. A Controller honors
+    // it only against its operator's verified GPU capability inventory for the
+    // call's partition and the Project's grants, lowering it to a typed GRES
+    // (`--gpus-per-node=<gres>:<n>`) or an enforced `--constraint`, and refuses
+    // (never substitutes) what it cannot enforce. A Controller without an
+    // inventory refuses it (FAILED_PRECONDITION, gpu_type_unsupported). An older
+    // Controller would drop it, so the SDK sends it only to a Controller whose
+    // GetCapabilities lists "gpu_type/v1".
+    string gpu_type = 10;
 
     // Memory per node (`sbatch --mem`) of the call's worker job: a Slurm size in
     // whole MiB with an optional M, G or T suffix, such as "32G" or "4096M"
@@ -131,6 +161,44 @@ message ExecuteRequest {
     // older than this field would drop it, so the SDK sends it only to a
     // Controller whose GetCapabilities lists "memory".
     string memory = 11;
+
+    // Slurm job name (`sbatch --job-name`) of the call's worker job, such as
+    // "train-resnet". Nest always names worker jobs with the "nest-" prefix, so
+    // operators can tell them apart in squeue: the job is named "nest-" plus this
+    // value, and a value that already starts with "nest-" is used as written (the
+    // prefix is never doubled). The part after the prefix must be 1-64 ASCII
+    // letters, digits, '.', '_' or '-'; anything else is refused
+    // (invalid_job_name). Empty (unset) keeps the worker script's "nest-worker".
+    // Nest tracks jobs by ID, never by name. A Controller older than this field
+    // would drop it, so the SDK sends it only to a Controller whose
+    // GetCapabilities lists "job_name".
+    string job_name = 12;
+
+    // Major.minor version of the Python that pickled `payload`, such as "3.14".
+    // cloudpickle only loads in the same Python minor version, so the Controller
+    // stages it beside input.pkl and the worker refuses to unpickle the call with
+    // an interpreter of another version (nest.errors.PythonVersionMismatchError)
+    // instead of failing while unpickling. Empty (unset) checks nothing, as before
+    // this field existed. A Controller older than this field drops it, which is
+    // harmless, so the SDK always sends it.
+    string python_version = 13;
+
+    // The called function's Python name, for display only (the Console and
+    // GetExecution show it). The Controller records it with the attempt, outside
+    // the request digest, and never unpickles `payload` to find it. Unset records
+    // nothing, as before this field existed; a malformed value is refused
+    // (INVALID_ARGUMENT, invalid_function_name). A Controller older than this
+    // field drops it, which is harmless, so the SDK always sends it.
+    FunctionName function = 14;
+}
+
+// A Python function's name: `module` is its `__module__` (such as "train" or
+// "__main__") and `qualname` its `__qualname__` (such as "Model.fit" or
+// "main.<locals>.step"). Each is at most 256 characters of dotted Python
+// identifiers; a qualname part may also be a marker such as "<locals>".
+message FunctionName {
+    string module = 1;
+    string qualname = 2;
 }
 
 message EnvironmentFiles {
@@ -229,7 +297,11 @@ message ExecutionStatus {
     string created_at = 13;
     string updated_at = 14;
     // Whether exit_code and exit_signal hold Slurm's ExitCode of the job: set only
-    // once the attempt is final and Slurm accounting reported a final state now.
+    // once the attempt is final and Slurm accounting reported a final state. For
+    // an attempt queued for accounting (see accounting), it is the collector's
+    // stored record, known within about one collector interval plus Slurm's
+    // accounting lag; it is never queried per call. An attempt that ended before
+    // the Controller collected accounting is asked now.
     bool exit_code_known = 15;
     // The job's exit status and the signal that ended it (0 when none), from
     // Slurm's ExitCode "<status>:<signal>". A function that raised normally still
@@ -239,6 +311,54 @@ message ExecutionStatus {
     // "returned" or "raised", from the worker's outcome record; "" when unknown
     // (no final outcome yet, a legacy worker, or no record).
     string outcome = 18;
+    // What the latest attempt recorded about what ran, each empty (unset) when
+    // not recorded (an attempt from before a Controller recorded it, or an SDK
+    // that did not send it): the client's Python major.minor
+    // (ExecuteRequest.python_version), the called function's name
+    // (ExecuteRequest.function) and the "sha256:" digest of the worker runtime
+    // image (SIF) the Controller found on the login node before staging.
+    string python_version = 19;
+    FunctionName function = 20;
+    string runtime_digest = 21;
+    // The latest attempt's Slurm accounting, as the Controller's collector stored
+    // it after the job ended (#263); unset when the attempt was never queued (it
+    // is not final, has no Slurm job, or ended before the Controller collected
+    // accounting). Never names the Slurm account or the HPC UNIX user.
+    AttemptAccounting accounting = 22;
+    // Where a PREPARING execution is, from the latest attempt's durable records,
+    // as ExecutionSummary.stage: "preparing", "environment_build", "staging" or
+    // "submitting". Empty in every other state, when nothing is known, and from a
+    // Controller older than this field. The SDK shows it as progress.
+    string stage = 23;
+}
+
+// One attempt's Slurm accounting (sacct). Every field Slurm did not report is
+// empty or unset; nothing is filled in or assumed zero.
+message AttemptAccounting {
+    // pending (queued, or retried while Slurm's accounting database catches up),
+    // recorded (Slurm's final record is stored), or unavailable (none arrived by
+    // the Controller's deadline).
+    string status = 1;
+    // Slurm's State and ExitCode ("<status>:<signal>") of the allocation.
+    string slurm_state = 2;
+    string exit_code = 3;
+    // RFC 3339, UTC.
+    string submit_time = 4;
+    string start_time = 5;
+    string end_time = 6;
+    // Start minus submit, and ElapsedRaw.
+    optional int64 queue_wait_seconds = 7;
+    optional int64 elapsed_seconds = 8;
+    // AllocTRES as reported, and the counts read from it.
+    string alloc_tres = 9;
+    optional int32 alloc_cpus = 10;
+    optional int64 alloc_memory_mb = 11;
+    optional int32 alloc_gpus = 12;
+    string gpu_type = 13;
+    string node_list = 14;
+    // TotalCPU of the allocation, and the largest MaxRSS of its steps.
+    optional double total_cpu_seconds = 15;
+    optional int64 max_rss_bytes = 16;
 }
 
 message ExecutionLogRequest {
@@ -334,4 +454,33 @@ message ListExecutionsResponse {
     // Set when more executions matched than limit: pass it back as page_token
     // for the next rows. Empty when this answer holds the last of them.
     string next_page_token = 2;
+}
+
+message ListPartitionsRequest {}
+
+// One partition a call may select.
+message PartitionInfo {
+    // The Slurm partition name, as ExecuteRequest.partition takes it.
+    string name = 1;
+    // The Platform's default partition: a call that names none runs here, and
+    // every Project may name it.
+    bool is_default = 2;
+    // Whether the x-nest-project-id Project may select it: the default, or a
+    // listed partition one of the Project's active Slurm accounts on this
+    // Platform is entitled to. A call is admitted only when the account it
+    // resolves to is the entitled one.
+    bool entitled = 3;
+    // The partition's job-shape ceilings as the operator set them; 0 or empty
+    // when unset (Slurm's own limits apply).
+    int32 cpus_per_node = 4;
+    int32 max_gpus = 5;
+    int32 max_nodes = 6;
+    string max_time = 7;
+}
+
+message ListPartitionsResponse {
+    // The Platform's slug, as Capabilities.platform.
+    string platform = 1;
+    // The default first, then the listed partitions in the operator's order.
+    repeated PartitionInfo partitions = 2;
 }

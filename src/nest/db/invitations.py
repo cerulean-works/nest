@@ -75,12 +75,6 @@ _ISSUER_MAY_INVITE = (
     "AND im.role = ANY(%s) AND iu.status = 'active'"
 )
 
-# Open invitations and Invite Links a User issued, as the deletion impact counts them.
-_ISSUED_EMAIL = "invited_by_user_id = %s AND status = 'pending' AND expires_at > now()"
-_ISSUED_LINK = (
-    "created_by_user_id = %s AND revoked_at IS NULL AND expires_at > now() AND use_count < max_uses"
-)
-
 # The User's current verified addresses, in normalized form.
 _VERIFIED_EMAILS = (
     "SELECT lower(btrim(email)) FROM user_identities "
@@ -376,6 +370,17 @@ class InvitationStore:
         return row is not None
 
     @staticmethod
+    def _lock_issuer(cursor: psycopg.Cursor[dict[str, Any]], issuer: UUID) -> None:
+        # FOR SHARE conflicts with a User deletion's row lock: an invitation either
+        # commits first, and the deletion revokes it, or waits for the deletion and
+        # is refused here, so none outlives its deleted issuer as pending.
+        row = cursor.execute(
+            "SELECT status FROM users WHERE id = %s FOR SHARE", (issuer,)
+        ).fetchone()
+        if row is None or row["status"] != "active":
+            raise InvitationUnavailableError("issuer_not_authorized")
+
+    @staticmethod
     def _require_active(cursor: psycopg.Cursor[dict[str, Any]], user_id: UUID) -> None:
         row = cursor.execute("SELECT status FROM users WHERE id = %s", (user_id,)).fetchone()
         if row is None or row["status"] != "active":
@@ -439,7 +444,8 @@ class InvitationStore:
             [`db.DuplicateMemberError`]: If a member's verified identity already
                 reports the address.
             [`db.OwnerRuleError`]: If `role` is `owner`.
-            [`db.InvitationUnavailableError`]: If the Project was deleted.
+            [`db.InvitationUnavailableError`]: If the Project was deleted, or
+                `issuer_not_authorized` if the issuer is not an active User.
             `ValueError`: If the address, role or lifetime is invalid.
         """
         pid = as_uuid(project_id, "project_id")
@@ -449,6 +455,7 @@ class InvitationStore:
         ttl = _ttl(ttl_seconds)
         with transaction(self.database, conn, "create an email invitation") as cursor:
             self._lock_project(cursor, pid)
+            self._lock_issuer(cursor, issuer)
             cursor.execute(
                 "UPDATE project_email_invitations SET status = 'expired', updated_at = now() "
                 "WHERE project_id = %s AND invited_email_normalized = %s "
@@ -877,7 +884,8 @@ class InvitationStore:
 
         Raises:
             [`db.OwnerRuleError`]: If `role` is `owner`.
-            [`db.InvitationUnavailableError`]: If the Project was deleted.
+            [`db.InvitationUnavailableError`]: If the Project was deleted, or
+                `issuer_not_authorized` if the issuer is not an active User.
             `ValueError`: If the role, lifetime or use limit is invalid.
         """
         pid = as_uuid(project_id, "project_id")
@@ -888,6 +896,7 @@ class InvitationStore:
             raise ValueError(f"max_uses must be 1 to {MAX_LINK_USES}")
         with transaction(self.database, conn, "create an Invite Link") as cursor:
             self._lock_project(cursor, pid)
+            self._lock_issuer(cursor, creator)
             row = cursor.execute(
                 "INSERT INTO project_invite_links AS l (project_id, role, created_by_user_id, "
                 "token_hash, expires_at, max_uses) "
@@ -1031,69 +1040,6 @@ class InvitationStore:
             link["max_uses"],
         )
         return Acceptance("link", link["id"], link["project_id"], membership.role, membership)
-
-    # A deleted issuer -------------------------------------------------------
-
-    def lock_issued_by(
-        self, issuer_user_id: UUID | str, *, conn: psycopg.Connection | None = None
-    ) -> None:
-        """
-        Locks the open invitations and Invite Links a User issued, in the order a
-        redemption takes them (invitation, then its issuer's User row through the
-        new membership's foreign key). A caller that then locks the User row, as a
-        deletion does, never deadlocks with a redemption.
-        """
-        issuer = as_uuid(issuer_user_id, "issuer_user_id")
-        with transaction(self.database, conn, "lock a User's invitations") as cursor:
-            cursor.execute(
-                f"SELECT id FROM project_email_invitations WHERE {_ISSUED_EMAIL} "
-                "ORDER BY id FOR UPDATE",
-                (issuer,),
-            )
-            cursor.execute(
-                f"SELECT id FROM project_invite_links WHERE {_ISSUED_LINK} ORDER BY id FOR UPDATE",
-                (issuer,),
-            )
-
-    def revoke_issued_by(
-        self,
-        issuer_user_id: UUID | str,
-        *,
-        actor_user_id: UUID | str,
-        conn: psycopg.Connection | None = None,
-    ) -> int:
-        """
-        Revokes every pending email invitation and usable Invite Link a User
-        issued, with `actor_user_id` as the revoker. Each one is audited as
-        `invitation.revoked` or `invite_link.revoked` (0009). Memberships already
-        granted through them stay.
-
-        Returns:
-            `int`: How many were revoked.
-        """
-        issuer = as_uuid(issuer_user_id, "issuer_user_id")
-        actor = as_uuid(actor_user_id, "actor_user_id")
-        with transaction(self.database, conn, "revoke a User's invitations") as cursor:
-            emails = cursor.execute(
-                "UPDATE project_email_invitations SET status = 'revoked', revoked_at = now(), "
-                f"revoked_by_user_id = %s, updated_at = now() WHERE {_ISSUED_EMAIL} "
-                "RETURNING id",
-                (actor, issuer),
-            ).fetchall()
-            links = cursor.execute(
-                "UPDATE project_invite_links SET revoked_at = now(), revoked_by_user_id = %s "
-                f"WHERE {_ISSUED_LINK} RETURNING id",
-                (actor, issuer),
-            ).fetchall()
-        if emails or links:
-            logger.info(
-                "Invitations revoked with their issuer issuer_user_id=%s "
-                "email_invitations=%s invite_links=%s",
-                issuer,
-                len(emails),
-                len(links),
-            )
-        return len(emails) + len(links)
 
     # Tokens --------------------------------------------------------------------
 

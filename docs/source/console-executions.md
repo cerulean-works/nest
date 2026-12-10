@@ -1,0 +1,233 @@
+# See your Executions in the browser
+
+The Console's **Executions** page lists a Project's runs: every `.remote()` and
+`.submit()` call, and every batch job, that the Controller admitted through its
+Execution Registry. You can open a run to see its state, the evidence Nest
+recorded for each attempt, its log, and whether it has a result. If you submitted
+a run that is still live, you can cancel it there.
+
+Open a Project in the Console and choose **Executions** in the sidebar
+(`/console#/projects/<id>/executions`).
+
+## Who sees what
+
+You see exactly the runs whose output you may read. The server decides on every
+route, using the Controller's own checks:
+
+| | Owner | Admin | Member | Viewer |
+| --- | --- | --- | --- | --- |
+| List runs and open one, with its log and whether it has a result | every run | every run | own runs | no |
+| Cancel a run (`run.cancel`) | own runs | own runs | own runs | no |
+
+A member's list always shows only their own runs. **Only mine**, offered to
+Owners and Admins, narrows their list to the runs they submitted. Opening
+another member's run is refused as private, and so is any run for a viewer.
+The Executions entry isn't shown to viewers. Admins can read other members'
+runs, but they can't cancel them.
+
+This boundary is narrower than the gRPC `ListExecutions` and `GetExecution`,
+which show every role the Project's run metadata (the
+[Project role matrix](projects#roles): "Read ... Runs"). In the Console, a run's
+details (its error message, its attempts and whether it has a result) are
+treated as part of its output (`artifact.read_sensitive`), as for
+`GetExecutionLog` and `GetExecutionResult`.
+
+The page lists only the runs whose latest attempt is on the Controller's own HPC
+Platform. A run in another Project returns "not available", in the same way as a
+run that doesn't exist.
+
+## The list
+
+Each row shows the execution ID (which you can copy), its state, the submitter,
+when Nest accepted it and when it finished, its duration, its resources
+(CPU, GPU count and type, nodes, partition), its Slurm job ID, and the error
+kind when it failed. The function's name and the call's Slurm job name, when
+recorded, appear under the ID.
+
+- The list comes from Nest's records only; Slurm isn't asked about it. A run that
+  started or ended since the last status read can still show its earlier state.
+  To ask Slurm for the current state, open the run.
+- **Duration** runs from the time Nest accepted the run to the end, so it
+  includes time in the queue. Slurm's own start time isn't recorded.
+- Filter by state, by the time Nest accepted the run, and by **Only mine**. The
+  list shows 50 runs at a time, newest first; **Show more** loads the next 50.
+- The function's name and the Python version are what the SDK sent with the
+  call (`__module__`, `__qualname__` and the interpreter's major.minor). The
+  Controller records them without opening the call's payload. Runs from SDKs or
+  Controllers older than these records show **Not recorded**.
+
+## A run
+
+The run's page asks Slurm for the current state through the Controller's own
+channel, exactly as `job.status()` does. It also says where the state came from:
+"Just asked Slurm", "From Nest's records", or "Slurm couldn't be asked just now".
+Nest never infers a missing state. A run Nest could not confirm with Slurm stays
+**Unknown**. Nest never resubmits it, and an operator reconciles it (see
+[Reconcile an unknown attempt](execution-registry#reconcile-an-unknown-attempt)).
+
+- **Timeline**: what Nest recorded for each attempt, in order. That includes
+  acceptance, the `sbatch`, Slurm's job ID, any cancellation request and when
+  `scancel` was sent, and the final state as Slurm reported it.
+- **Function** and **Python**: the called function's qualname and module, and
+  the client's Python version, or **Not recorded** for an older run.
+- **Slurm accounting**: for a finished run, what Slurm's accounting (`sacct`)
+  reported about its latest attempt: the queue wait (start minus submit), run
+  time and exit code with Slurm's final state; CPUs allocated and how many were
+  busy on average (`TotalCPU` divided by run time); GPUs allocated, with their
+  type when the GRES names one; memory allocated and the peak resident set
+  (`MaxRSS`); and the nodes. A value Slurm didn't report shows as **Not
+  reported**, never zero. The record appears within about one collector
+  interval (`NEST_ACCOUNTING_INTERVAL`, 60 seconds by default) plus however long
+  Slurm's accounting database takes to record the job; until then the page says
+  it is waiting. If no final record arrives within a day
+  (`NEST_ACCOUNTING_DEADLINE`), the page says so and nothing is assumed. Runs
+  that ended before the Controller collected accounting show it as not
+  collected. The Slurm account and the HPC UNIX user are never sent to the
+  browser, whatever your role.
+- **Environment and runtime**: the attempt's environment digest (or "None sent"
+  when the call shipped no environment files), its source digest, and its
+  runtime image. The runtime image is the `sha256:` digest of the worker image
+  (SIF) that the Controller found on the login node before staging, or **Not
+  recorded**. It also lists the worker protocol and the compute nodes. If the
+  Controller can't read the image, the run still goes ahead without a recorded
+  digest.
+- **Result**: the page says whether the function returned a value or raised.
+  It never opens the result: a result is a pickled Python object, and unpickling
+  one can run code. Neither the Controller nor the browser unpickles it. Read it
+  with the SDK:
+
+  ```python
+  import nest
+
+  value = nest.Execution.attach("<execution ID>").result()
+  ```
+
+- **Log**: the end of the worker job's log, at most 256 KiB, starting at the
+  first whole line. The page says when earlier output was left out.
+  **Download log** gives up to the last 1 MiB as a text file, and
+  `nest execution logs <ID>` reads all of it. The log is shown as text, never as
+  markup. Every secret the Controller has registered for masking is replaced
+  with `***`: its SSH key line by line, its TLS key, its database and OAuth
+  secrets, and its SMTP password. This is the masking Nest's own log output
+  already uses. The worker doesn't redact anything itself. Anything else your
+  code printed, such as a token from your own environment, is shown as printed,
+  so don't print secrets. While a run is live, a last line without its newline
+  is held back until it is complete, so a secret being written is never shown
+  in part.
+- While a run is live, the page reads its state and log again every 10 seconds.
+  Use **Refresh** to read them sooner. Logs aren't streamed live.
+- **Cancel run** works only on your own run. It has the effect of `job.cancel()`:
+  before any `sbatch`, the run is cancelled at once. After that, Nest sends
+  `scancel` for the recorded job, and the state changes when Slurm reports it.
+  Nest never treats a cancellation request as proof that Slurm cancelled the run.
+
+Every log read from the Console is recorded in the security audit log as
+`run.read` with `read: logs` and `via: console` before anything is read. Every
+cancellation is recorded as `run.cancel`.
+
+When no log can be shown, the page says why:
+
+| Shown | Meaning |
+| --- | --- |
+| No Slurm job yet | The run is still preparing; there is no output file yet |
+| This run ended before a Slurm job started | It was cancelled or failed before submission; it never has a log |
+| The job hasn't written any output yet | Slurm has the job, but its output file doesn't exist yet |
+| The Slurm job left no log file | The run ended and its output file doesn't exist: the job never wrote one (for example, cancelled while queued), or it was removed since (see below) |
+| The HPC login node couldn't be reached | The Controller couldn't read it now; nothing is guessed. Try again |
+| A batch job writes its output wherever its own script says | Batch jobs have no worker log |
+
+## For operators: Slurm accounting
+
+When an attempt with a Slurm job ID ends, the same database transaction queues
+it for accounting, so a Controller restart never loses one. Only attempts the
+Controller may query with its own credentials are queued: Mode A, the
+Controller's own HPC identity, `controller_owned`. A Mode B or `user_owned`
+attempt is never named in a `sacct` call, and its page shows accounting as not
+collected. A collector thread
+in the Controller drains its Platform's queue: at most one `sacct` call per
+`NEST_ACCOUNTING_INTERVAL` for the whole Platform, shared through the database
+by every replica, naming at most `NEST_ACCOUNTING_BATCH` jobs (100 by default).
+The call is `TZ=UTC sacct -n -P --jobs=<id>,... --format=...` without `-X`: the
+allocation line gives the state, exit code, times, `AllocTRES`, nodes and
+`TotalCPU`, and the step lines give `MaxRSS`. It runs through the Controller's
+own SSH transport, as every other Slurm query does. Once a run's record is
+stored, its exit code is read from it. Status reads (`GetExecution`, the run's
+page) never ask Slurm for a queued run's accounting: while its record is pending
+or after it is `unavailable`, the exit code is unknown. Only a run that ended
+before the upgrade to migration 0031, and so was never queued, is still asked
+per read, as before; those reads take tokens from the caller's
+`NEST_GRPC_RATE_LIMIT_PER_USER` budget.
+
+The collector runs `sacct` with `-D`, so every record Slurm keeps under a job ID
+is returned. A job ID is unique only while the job exists: Slurm may reuse it
+after its counter wraps or its state is lost. Only records that name the Slurm
+account and HPC user the attempt pinned are considered (a record that leaves
+either empty is not), and none is chosen by time alone:
+
+- The anchor is the one record whose `Submit` falls within the attempt's own
+  `sbatch` call, from when the call started to when the Controller received the
+  job ID, with 5 minutes allowed for clock differences. Slurm sets `Submit`
+  during that call. When the attempt built its environment first, the window
+  starts at the build's `sbatch`. It never extends past that start plus the
+  Controller's restart-recovery budget (`NEST_ENVIRONMENT_TIMEOUT` + 4 ×
+  `NEST_SSH_TIMEOUT` + 300 s), the longest a whole submission may take, so an
+  attempt reconciled later (whose job ID was recorded then) keeps a bounded
+  window.
+- A run Slurm requeued is logged `REQUEUED` (`scontrol requeue`), or
+  `PREEMPTED` or `NODE_FAIL` (a preemption or node failure under the cluster's
+  `JobRequeue`), and Slurm gives its next run a new `Submit` at the moment it
+  ends it. From such a record, the next is the one record whose `Submit` is at
+  or after its `End`, within 5 minutes.
+- The last record of that chain is the run's. A `PREEMPTED` or `NODE_FAIL` run
+  with no next run is the run's only when Nest saw the attempt end in that same
+  state; otherwise its next run may not be in accounting yet.
+
+Several records in the window are accepted only when they form one such chain
+from the earliest. No anchor or a missing next run leaves the run without a
+record until the deadline, when it is stored as `unavailable`. Two possible
+anchors or next runs are ambiguous, and none is attached. The one assumption
+left is that Slurm doesn't issue the same job ID, to the same account and user,
+during one `sbatch` call or at the moment it requeues the job.
+
+A job that `sacct` doesn't report yet, or reports without a final state, stays
+queued and is asked again after the interval, doubling per try up to an hour.
+At `NEST_ACCOUNTING_DEADLINE` (24 hours by default) after the job ended, it is
+asked one last time and then stored as `unavailable`. A failed query never gives
+a row up: only a query Slurm answers without a final record does, so one SSH
+failure at the deadline doesn't. Only the base state is stored (`CANCELLED`,
+never `CANCELLED by <uid>`); the full line stays in the raw record. Each batch logs its size, duration and the backlog (`Slurm accounting
+batch ... backlog=... oldest_enqueued_at=...`).
+
+`nest-db execution accounting <execution ID>` prints each attempt's stored
+status, tries and last error, and the raw `sacct` lines. The raw record names
+the Slurm account and the HPC user, so it is shown only to operators there; the
+Console and `GetExecution` never include it.
+
+## For operators: log retention
+
+Nest keeps no copy of a log. The Console reads the worker job's Slurm output file
+where the worker script wrote it, `<NEST_SLURM_WORKDIR>/worker-<job ID>.out`,
+through the Controller's own SSH channel. It uses one bounded `wc`/`tail` per
+read, with the transport's timeout. Its path comes from the recorded Slurm job
+ID; nothing in the request names it.
+
+Nest never deletes these files. `NEST_RETENTION_DAYS` is still reserved and has
+no effect (see [Configuration](configuration)). A log therefore stays readable
+until something else removes it: an operator's cleanup, or the HPC site's purge
+policy for the work directory's file system. After that, the run's page shows
+"The Slurm job left no log file" and keeps every other recorded detail of the run.
+The registry records stay until the operator removes them. To keep logs for a
+fixed time, run your own cleanup of `worker-*.out` files older than that time.
+
+The routes behind the page are `GET /api/projects/<id>/executions` (with
+`state`, `created_after`, `created_before`, `mine`, `limit` and `page_token`),
+`GET .../executions/<execution ID>`, `GET .../executions/<execution ID>/logs`
+(with `download=1` for the file) and `POST .../executions/<execution ID>/cancel`.
+They are served by the auth listener inside the Controller process. The routes that reach the HPC system (one run, its log and its cancellation)
+take a token from the same per-User budget as the gRPC calls,
+`NEST_GRPC_RATE_LIMIT_PER_USER`. When it is spent, they answer `429
+rate_limited` with `Retry-After`, and nothing reaches the login node. A
+page's 10-second polling uses about 12 calls a minute. On a
+Controller without the Execution Registry, they answer `409
+executions_unavailable`, and the page says that this Nest doesn't record
+executions.

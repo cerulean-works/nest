@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from test_console import _AdminBrowserBase, _evidence
 
-from nest.db import ProjectStore, hash_token
+from nest.db import InvitationStore, ProjectStore, hash_token
 
 
 class ConsoleUserDeletionTests(_AdminBrowserBase):
@@ -65,6 +65,15 @@ class ConsoleUserDeletionTests(_AdminBrowserBase):
         return dialog
 
     def test_admin_reviews_impact_cancels_then_deletes_with_a_reason(self):
+        # An invite link Bob created is revoked by the deletion.
+        link = InvitationStore(self.db).create_invite_link(
+            self.lab,
+            "viewer",
+            created_by_user_id=self.bob,
+            token_hash=hash_token(uuid4().hex),
+            ttl_seconds=3600,
+            max_uses=3,
+        )
         me = self.admin_signs_in()
         self.open_person("builder", "Bob Builder")
 
@@ -72,11 +81,11 @@ class ConsoleUserDeletionTests(_AdminBrowserBase):
         dialog = self.open_delete()
         text = dialog.inner_text()
         self.assertIn("Delete Bob Builder?", text)
-        self.assertIn("1 active session", text)
+        self.assertIn("1 session to revoke", text)
         self.assertIn("1 Project", text)
         self.assertIn("none is in flight now, and none would be cancelled", text)
         self.assertIn("No Project is deleted or given a new Owner.", text)
-        self.assertIn("Invitations they sent are revoked (none is pending now).", text)
+        self.assertIn("live invite links, are revoked (1 invitation)", text)
         self.dismiss()
         self.assertEqual(self.status(self.bob), "active")
         self.assertEqual(self.live_sessions(self.bob), 1)
@@ -113,6 +122,10 @@ class ConsoleUserDeletionTests(_AdminBrowserBase):
             (self.bob,),
         ).fetchone()
         self.assertEqual(row, (me, "left the lab"))
+        revoked = self.conn.execute(
+            "SELECT revoked_by_user_id FROM project_invite_links WHERE id = %s", (link.id,)
+        ).fetchone()
+        self.assertEqual(revoked, (me,))
         self.page.screenshot(
             path=os.path.join(_evidence(), "console-user-deleted.png"), full_page=True
         )
@@ -135,13 +148,25 @@ class ConsoleUserDeletionTests(_AdminBrowserBase):
         self.assert_clean()
 
     def test_a_required_owner_and_ones_own_page_cannot_be_deleted(self):
+        # They are also the only active Admin of a Project whose Owner is disabled,
+        # and the only org admin of an Organization.
+        absent = self.identities.create_user(display_name="Absent Owner").id
+        store = ProjectStore(self.db)
+        annex = store.create_project("annex", created_by_user_id=absent, owner_user_id=absent).id
+        store.add_member(annex, self.owner, "admin")
+        self.identities.set_user_status(absent, "disabled")
+        self.identities.create_organization("Physics", created_by_user_id=self.owner)
         me = self.admin_signs_in()
         self.open_person("future", "future owner")
         dialog = self.open_delete()
-        blockers = dialog.get_by_test_id("delete-blockers")
-        self.assertIn("Only its current Owner can transfer it", blockers.inner_text())
-        self.assertIn("Owned: lab", blockers.inner_text())
-        self.assertIn("Transfer each of these roles first, then delete.", blockers.inner_text())
+        blockers = dialog.get_by_test_id("delete-blockers").inner_text()
+        self.assertIn("Only its current Owner can transfer it", blockers)
+        self.assertIn("Owned: lab", blockers)
+        self.assertIn("only active Owner or Admin of a Project", blockers)
+        self.assertIn("Only Admin of: annex", blockers)
+        self.assertIn("only active admin of an Organization", blockers)
+        self.assertIn("Only org admin of: Physics", blockers)
+        self.assertIn("Transfer these roles first, then delete.", blockers)
         self.assertEqual(dialog.get_by_label("Type owner@example.org to confirm").count(), 0)
         self.assertTrue(dialog.get_by_role("button", name="Delete user", exact=True).is_disabled())
         self.dismiss()

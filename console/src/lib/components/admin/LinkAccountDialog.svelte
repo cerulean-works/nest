@@ -118,7 +118,7 @@
 					class="font-mono"
 					autocomplete="off"
 					spellcheck="false"
-					placeholder="e.g. MST113264"
+					placeholder="e.g. ABC123456"
 					disabled={loading}
 				/>
 				<p class="text-xs text-muted-foreground">

@@ -7,65 +7,19 @@ it from the GitHub repository. The recommended way is to add it to a
 
 | You are | Install |
 | --- | --- |
-| A member of the [hosted Early Access pilot](early-access) | The pinned commit, [below](#install-for-the-hosted-early-access-pilot) |
-| A user of the Release deployment once `v0.1.0a5` is published | The release tag, see [Install with uv](#install-with-uv) |
+| A member of the [hosted Early Access pilot](early-access), or another user of the Release deployment | The release `v0.1.0a5` once it is listed on the Releases page, see [Install with uv](#install-with-uv) |
 | A developer, or an operator of the Main deployment | The development build, see [Releases and `@main`](#releases-and-main) |
 | A user of a self-hosted Nest | The version your operator names |
 
-## Install for the hosted Early Access pilot
-
-Members of the hosted Early Access pilot install one exact commit,
-`5aeb74acf464f80ad6da9433dfad79c9b64af486`. The operator confirmed on 2026-11-29
-that Cerulean-hosted Nest's Release deployment ran it (see
-[What is available today](early-access#what-is-available-today)). The Release
-Controller has since been updated (to `ad64942`), but no newer SDK has been
-verified against it yet, so install exactly that commit:
-
-```bash
-uv init --python 3.14 hello-nest   # only for a new project
-cd hello-nest
-uv add "nest @ git+https://github.com/cerulean-works/nest@5aeb74acf464f80ad6da9433dfad79c9b64af486"
-```
-
-```toml
-# pyproject.toml
-[tool.uv.sources]
-nest = { git = "https://github.com/cerulean-works/nest", rev = "5aeb74acf464f80ad6da9433dfad79c9b64af486" }
-```
-
-```toml
-# uv.lock
-[[package]]
-name = "nest"
-version = "0.1.0a5"
-source = { git = "https://github.com/cerulean-works/nest?rev=5aeb74acf464f80ad6da9433dfad79c9b64af486#5aeb74acf464f80ad6da9433dfad79c9b64af486" }
-```
-
-A full commit hash names exactly one tree, so `uv lock --upgrade-package nest`
-keeps the same commit. The package reports version `0.1.0a5`, like every commit of
-`main` since the version bump, so compare the commit, not the version string.
-Change the commit only when your operator announces that the Release deployment
-runs a new one. Then follow the [Quickstart](quickstart) from step 2.
-
-**What this commit includes.** Sign-in, Project selection and the blocking
-`.remote()` call. It predates [detached executions](detached-executions):
-`.submit()`, execution handles and SDK cancellation are not in it. The Release
-Controller supports them, but they have not been validated on the live deployment.
-It also predates the hosted default, so set `NEST_PROFILE=hosted` with it, as the
-[Quickstart](quickstart) does.
-
 ## Install with uv
 
-These docs also describe the planned release `v0.1.0a5`, the first pre-release that
-includes sign-in. Until it is published, members of the hosted Early Access pilot
-install the [pinned commit](#install-for-the-hosted-early-access-pilot) instead.
-**First check** that `v0.1.0a5` is listed on the
+These docs describe the release `v0.1.0a5`, the first pre-release that includes
+sign-in, and the SDK the hosted Early Access pilot installs. **First check** that `v0.1.0a5` is listed on the
 [Releases page](https://github.com/cerulean-works/nest/releases), and do not
 install it until it is: until then it is only *planned*, and the command below may
 fail with `failed to fetch branch or tag v0.1.0a5`. That error means the release
-is not published yet, not that your setup is wrong: install the
-[pinned commit](#install-for-the-hosted-early-access-pilot) if you are in the
-hosted pilot, or see [Releases and `@main`](#releases-and-main). Once it is listed,
+is not published yet, not that your setup is wrong: wait until it is listed, or,
+for development, see [Releases and `@main`](#releases-and-main). Once it is listed,
 in a new or existing uv project:
 
 ```bash
@@ -98,6 +52,12 @@ uv run nest --help
 uv run python main.py
 ```
 
+`uv run nest --version` (or `uv run nest version`) prints the installed SDK
+version as `nest <version>`; in Python it is `nest.__version__`. Both read the
+installed package's metadata. SDKs up to and including `v0.1.0a5` have neither:
+there, `uv run python -c "import importlib.metadata as m; print(m.version('nest'))"`
+prints it.
+
 From `v0.1.0a5` on, the hosted profile is the SDK's default: with no `NEST_*`
 setting, Nest connects to Cerulean-hosted Nest (`grpc.nest.cerulean.works:443`,
 sign-in at `https://nest.cerulean.works`) over verified TLS. For a private,
@@ -113,12 +73,8 @@ or after the commit the Controller was deployed from (see
 
 ### Releases and `@main`
 
-**Early Access commit** (`5aeb74acf464f80ad6da9433dfad79c9b64af486`, see
-[above](#install-for-the-hosted-early-access-pilot)) is what members of the hosted
-Early Access pilot install while `v0.1.0a5` is not published.
-
-**Release `v0.1.0a5`** (above) is what an ordinary user of the Release deployment
-installs, once it is listed on the
+**Release `v0.1.0a5`** (above) is what members of the hosted Early Access pilot
+and other users of the Release deployment install, once it is listed on the
 [Releases page](https://github.com/cerulean-works/nest/releases).
 
 **Development build (`@main`).** `main` always exists and gets every fix first,
@@ -168,10 +124,10 @@ updates it.
 
 ## Update the SDK
 
-With the Early Access commit pin, update by changing the commit in
-`pyproject.toml` when your operator announces a new one (see
-[Install for the hosted Early Access pilot](#install-for-the-hosted-early-access-pilot)).
-With a release pin, update by changing the tag in `pyproject.toml` (see
+Before `v0.1.0a5`, the hosted pilot installed the Early Access commit `5aeb74a`
+(no `.submit()`). Once the release is listed on the
+[Releases page](https://github.com/cerulean-works/nest/releases), replace it with
+`@v0.1.0a5` in `pyproject.toml`. With a release pin, update by changing the tag in `pyproject.toml` (see
 [Install with uv](#install-with-uv)). With the development build,
 `rev = "main"` names a branch, but `uv.lock` pins the commit that `main` pointed
 to when the lock was last resolved. `uv sync` and `uv run` keep installing that
@@ -208,14 +164,19 @@ Three separately deployed pieces must be compatible:
 
 | Piece | Who updates it | How to see its version |
 | --- | --- | --- |
-| **SDK** (`nest` package in your environment, including the `nest` command) | You, with `uv lock --upgrade-package nest` | The commit in `uv.lock`, as above |
+| **SDK** (`nest` package in your environment, including the `nest` command) | You, with `uv lock --upgrade-package nest` | The commit in `uv.lock`, as above; `uv run nest --version` shows the version after `v0.1.0a5` |
 | **Controller** (the gRPC service, sign-in listener and database schema) | The operator, by redeploying the Controller and running `nest-db upgrade` | Ask the operator; `nest-db status` shows the schema |
-| **HPC runtime** (`NEST_SLURM_WORKDIR/project`, its Slurm scripts and `images/uv-python314.sif`) | The operator, on the cluster | [Build and roll out the HPC runtime image](runtime-image) |
+| **HPC runtime image** (`images/uv-python314.sif`) | The operator, on the cluster | [Build and roll out the HPC runtime image](runtime-image) |
+
+The Nest code and Slurm scripts that jobs run on the cluster are not a separate
+piece: each Controller delivers its own (its [worker bundle](deploy#worker-bundle)),
+so redeploying the Controller upgrades them too, and no Nest checkout is
+installed on the cluster.
 
 Keep your SDK at or after the commit the Controller was deployed from. Your own
 `uv.lock` only describes the environment on your machine and, with
 `project=`, the dependencies installed for your function on HPC; it never
-updates the Controller or the HPC runtime.
+updates the Controller or the HPC runtime image.
 
 ## Next steps
 

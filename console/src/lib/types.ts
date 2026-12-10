@@ -30,6 +30,21 @@ export interface ProjectInvitation {
 	delivery?: { status: string } | null;
 }
 
+/** What happened to one address of a batch invitation. */
+export interface InviteOutcome {
+	/** Normalized, or as typed when it isn't a valid address. */
+	email: string;
+	status: 'created' | 'already_invited' | 'already_member' | 'invalid' | 'rate_limited';
+	/** For `created`: the link, shown once. */
+	link?: string;
+	emailed?: boolean;
+	invitation?: ProjectInvitation;
+	/** For `already_invited`. */
+	invitation_id?: number;
+	/** For `rate_limited`, in seconds. */
+	retry_after?: number;
+}
+
 export interface InviteLink {
 	id: number;
 	role: string;
@@ -156,15 +171,15 @@ export type DeletionBlocker =
 export interface DeletionImpact {
 	user: DirectoryUser;
 	owned_projects: { id: string; name: string }[];
-	sole_org_admin: string[];
-	/** Projects and Organizations where they are the only active admin. */
+	/** Projects they administer where no other active Owner or Admin would remain. */
 	sole_admin_projects: { id: string; name: string }[];
-	sole_admin_organizations: { id: string; name: string }[];
+	sole_org_admin: string[];
+	sole_org_admin_organizations: { id: string; name: string }[];
 	project_memberships: number;
 	organization_memberships: number;
 	active_executions: number;
 	active_sessions: number;
-	/** Pending invitations and usable invite links they sent; deletion revokes them. */
+	/** Pending email invitations they sent plus live invite links: deletion revokes them. */
 	pending_invitations: number;
 	hpc_bindings: number;
 	blockers: DeletionBlocker[];

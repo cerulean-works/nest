@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -57,6 +58,7 @@ from .._logging import get_logger
 from ..backends.slurm import new_execution_id
 from ..config import AdmissionLimits
 from ._transaction import as_uuid, transaction
+from .accounting import enqueue, queue_exists
 from .connection import Database
 from .hpc_access import AuthorityPin, effective_policy
 from .identity import lock_session_family
@@ -129,7 +131,11 @@ _ATTEMPT_COLUMNS = (
     "(to_jsonb(a) ->> 'cancel_signalled_at')::timestamptz AS cancel_signalled_at, "
     # Added by 0026, read the same way.
     "(to_jsonb(a) ->> 'cancel_requested_by_service_principal_id')::uuid "
-    "AS cancel_requested_by_service_principal_id"
+    "AS cancel_requested_by_service_principal_id, "
+    # Added by 0030, read the same way.
+    "to_jsonb(a) ->> 'python_version' AS python_version, "
+    "to_jsonb(a) ->> 'function_module' AS function_module, "
+    "to_jsonb(a) ->> 'function_name' AS function_name"
 )
 _ATTEMPT_FROM = "execution_attempts a JOIN hpc_platforms p ON p.id = a.platform_id"
 # Restricts an attempt query to one Project; its parameter comes first.
@@ -738,6 +744,30 @@ def _reserve(
 
 
 @dataclass(frozen=True)
+class CallIdentity:
+    """
+    What the caller said it ran, recorded with an attempt for display only (0030).
+
+    It never selects what runs (the serialized call does) and is not part of the
+    request digest. Each value was validated by the Controller before admission.
+
+    Attributes:
+        python_version (`str`, *optional*): The client's Python major.minor.
+        function_module (`str`, *optional*): The called function's `__module__`.
+        function_name (`str`, *optional*): Its `__qualname__`. Given together with
+            `function_module`.
+    """
+
+    python_version: str | None = None
+    function_module: str | None = None
+    function_name: str | None = None
+
+    def __post_init__(self) -> None:
+        if (self.function_module is None) != (self.function_name is None):
+            raise ValueError("A function's module and name are recorded together")
+
+
+@dataclass(frozen=True)
 class HPCPrincipal:
     """
     The HPC identity an attempt ran as on its Platform.
@@ -850,6 +880,9 @@ class Attempt:
         nodes (`tuple[str, ...]`): Allocated compute nodes, sorted.
         options (`dict[str, ResolvedOption]`): Resolved options by name.
         created_at, updated_at, submitted_at, finished_at: Timestamps.
+        call ([`db.executions.CallIdentity`]): The Python version and function
+            name the caller sent; empty for an attempt recorded before 0030 or
+            from an SDK that did not send them.
     """
 
     id: int
@@ -890,6 +923,7 @@ class Attempt:
     cancel_requested_by: UUID | None = None
     cancel_signalled_at: datetime | None = None
     cancel_requested_by_service_principal_id: UUID | None = None
+    call: CallIdentity = field(default_factory=lambda: CallIdentity())
 
     @property
     def no_sbatch_issued(self) -> bool:
@@ -1033,6 +1067,9 @@ def _attempt(
         cancel_signalled_at=row.get("cancel_signalled_at"),
         cancel_requested_by_service_principal_id=row.get(
             "cancel_requested_by_service_principal_id"
+        ),
+        call=CallIdentity(
+            row.get("python_version"), row.get("function_module"), row.get("function_name")
         ),
     )
 
@@ -1340,6 +1377,7 @@ class ExecutionRegistry:
         source_digest: str | None = None,
         environment_digest: str | None = None,
         runtime_digest: str | None = None,
+        call: CallIdentity | None = None,
         provider: str | None = None,
         provider_revocations: str | None = None,
         submitter: Submitter | None = None,
@@ -1372,6 +1410,8 @@ class ExecutionRegistry:
             options (`Mapping[str, ResolvedOption]`): Every resolved option.
             source_digest, environment_digest, runtime_digest (`str`, *optional*):
                 `sha256:<hex>` digests of what is submitted.
+            call ([`db.executions.CallIdentity`], *optional*): The Python version
+                and function name the caller sent, recorded for display (0030).
             provider (`str`, *optional*): With durable Provider approvals, the
                 Provider whose approval of the Project is checked again here, and
                 share-locked like the Platform grant, so a revocation that commits
@@ -1542,6 +1582,16 @@ class ExecutionRegistry:
                 "project_authority_policy_version"
             )
             authority_values: LiteralString = "" if authority is None else ", %s, %s, %s"
+            # Only when something was sent, so a call without it inserts as before 0030.
+            called = (
+                ()
+                if call is None or call == CallIdentity()
+                else (call.python_version, call.function_module, call.function_name)
+            )
+            call_columns: LiteralString = (
+                ", python_version, function_module, function_name" if called else ""
+            )
+            call_values: LiteralString = ", %s, %s, %s" if called else ""
             # The fence exists from 0023 on (the Controller always runs on the
             # current schema); an older database records the attempt unfenced.
             fenced = _has_fence(cursor)
@@ -1556,11 +1606,13 @@ class ExecutionRegistry:
                     environment_digest, runtime_digest"""
                 + fence_column
                 + authority_columns
+                + call_columns
                 + """)
                 SELECT %s, COALESCE(max(attempt_number), 0) + 1, %s, %s, %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s, %s, %s, %s, %s"""
                 + fence_value
                 + authority_values
+                + call_values
                 + """
                 FROM execution_attempts WHERE execution_id = %s
                 RETURNING id
@@ -1584,6 +1636,7 @@ class ExecutionRegistry:
                     environment_digest,
                     runtime_digest,
                     *pinned,
+                    *called,
                     execution_id,
                 ),
             ).fetchone()
@@ -1654,6 +1707,29 @@ class ExecutionRegistry:
             raise InvalidTransitionError(
                 "The worker protocol is recorded once, while the attempt is submitting"
             )
+
+    def record_runtime_digest(self, attempt_id: int, runtime_digest: str) -> bool:
+        """
+        Records the `sha256:<hex>` digest of the runtime image the attempt's job
+        will run in, once, while the attempt is still `submitting` (0030).
+
+        Returns:
+            `bool`: Whether it was recorded; `False` when the attempt is no longer
+                `submitting` or already has a digest.
+
+        Raises:
+            `ValueError`: If `runtime_digest` is not `sha256:` and 64 hex digits.
+        """
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", runtime_digest):
+            raise ValueError("Invalid runtime digest")
+        with transaction(self.database, None, "record an attempt's runtime digest") as cursor:
+            row = cursor.execute(
+                "UPDATE execution_attempts SET runtime_digest = %s, updated_at = now() "
+                "WHERE id = %s AND status = 'submitting' AND runtime_digest IS NULL "
+                "RETURNING id",
+                (runtime_digest, attempt_id),
+            ).fetchone()
+        return row is not None
 
     def pass_sbatch_fence(self, attempt_id: int) -> bool:
         """
@@ -1969,10 +2045,17 @@ class ExecutionRegistry:
                 )
             row = cursor.execute(
                 f"UPDATE execution_attempts a SET status = %s, updated_at = now(), "
-                f"{assignments} WHERE a.id = %s RETURNING a.id",
+                f"{assignments} WHERE a.id = %s RETURNING a.id, a.platform_id, a.slurm_job_id",
                 (status, *params, attempt_id),
             ).fetchone()
             assert row is not None
+            if (
+                status in FINAL_ATTEMPT_STATUSES
+                and row["slurm_job_id"] is not None
+                and queue_exists(self.database, cursor)
+            ):
+                # Queued with the move, so no final attempt is ever left out (#263).
+                enqueue(cursor, row["id"], row["platform_id"], row["slurm_job_id"])
             node_list = sorted(set(nodes))
             if node_list:
                 cursor.executemany(
@@ -2344,6 +2427,7 @@ class ExecutionRegistry:
         created_before: datetime | None = None,
         older_than: tuple[datetime, str] | None = None,
         owner_service_principal_id: UUID | str | None = None,
+        owner_user_id: UUID | str | None = None,
     ) -> list[ListedExecution]:
         """
         A Project's executions whose latest attempt is on `platform_id`, newest
@@ -2369,6 +2453,7 @@ class ExecutionRegistry:
                 skipped nor repeated.
             owner_service_principal_id (`UUID`, *optional*): Only those this service
                 principal owns.
+            owner_user_id (`UUID`, *optional*): Only those this User owns.
 
         Raises:
             ListingTimeoutError: The query ran past its 10 seconds.
@@ -2386,6 +2471,9 @@ class ExecutionRegistry:
                 if owner_service_principal_id is not None
                 else None
             ),
+            "user": (
+                as_uuid(owner_user_id, "owner_user_id") if owner_user_id is not None else None
+            ),
             "limit": limit,
         }
         # Only a service principal's listing names the 0026 column, as find_by_key does.
@@ -2393,6 +2481,9 @@ class ExecutionRegistry:
             "AND owner_service_principal_id = %(service)s "
             if owner_service_principal_id is not None
             else ""
+        )
+        user_filter: LiteralString = (
+            "AND owner_user_id = %(user)s " if owner_user_id is not None else ""
         )
         with transaction(self.database, None, "list executions") as cursor:
             cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
@@ -2419,7 +2510,7 @@ class ExecutionRegistry:
                     "AND (%(before)s::timestamptz IS NULL OR created_at < %(before)s) "
                     "AND (%(older_at)s::timestamptz IS NULL "
                     "OR (created_at, execution_id) < (%(older_at)s, %(older_id)s::text)) "
-                    f"{service_filter}"
+                    f"{service_filter}{user_filter}"
                     "ORDER BY created_at DESC, execution_id DESC LIMIT %(limit)s",
                     params,
                 ).fetchall()

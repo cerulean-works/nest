@@ -13,8 +13,9 @@ the design, see [Public gRPC transport](public-grpc-transport).
 >   H09 for the trusted Early Access cohort in
 >   [#90](https://github.com/cerulean-works/nest/issues/90#issuecomment-7548063534), accepting that the staging evidence below is incomplete, and
 >   #221 sets `nest.config.HOSTED_PROFILE_DEFAULT = True` for `v0.1.0a5`. Earlier
->   SDKs, including the pinned Early Access commit, use the public endpoint only
->   with `NEST_PROFILE=hosted`. The SDK switch deploys nothing: the `v0.1.0a5`
+>   SDKs, including the Early Access commit `5aeb74a` (no `.submit()`) that the
+>   pilot installed before `v0.1.0a5`, use the public endpoint only with
+>   `NEST_PROFILE=hosted`. The SDK switch deploys nothing: the `v0.1.0a5`
 >   operator gates still apply before the tag and before any Release Deploy.
 > - **Trusted Early Access pilot only.** The Release deployment's gateway already
 >   answers on `grpc.nest.cerulean.works:443` for an approved, trusted cohort (see
@@ -46,7 +47,7 @@ the design, see [Public gRPC transport](public-grpc-transport).
 | --- | --- |
 | C1. Hosted opt-in without Tailscale from an external client, with verified TLS and no plaintext or insecure fallback | On the production name with `NEST_PROFILE=hosted`: verified TLS against public roots and a signed-in remote result, from a historical operator report, not independently observed. A check from an independent client proven to be off the Tailnet, and the approved-partner [clean-client check](early-access#clean-client-check-for-an-approved-partner): **PENDING** |
 | D2. Approved cohort, HPC workload policy and public ingress | Operator approval: **PENDING** |
-| D3. `HOSTED_PROFILE_DEFAULT=True` (default activation) and access beyond the approved cohort | Default activation for the trusted cohort: **APPROVED** by the maintainer in [#90](https://github.com/cerulean-works/nest/issues/90#issuecomment-7548063534) with the staging evidence accepted as incomplete; the switch is #221, for `v0.1.0a5`; it reaches users with an SDK that contains it (`@main` builds once it merges, the `v0.1.0a5` release once published), not the pinned Early Access commit. Access beyond the approved cohort, and broad or untrusted use: **BLOCKED** until every step below has passed on the live deployment and the approval above is given |
+| D3. `HOSTED_PROFILE_DEFAULT=True` (default activation) and access beyond the approved cohort | Default activation for the trusted cohort: **APPROVED** by the maintainer in [#90](https://github.com/cerulean-works/nest/issues/90#issuecomment-7548063534) with the staging evidence accepted as incomplete; the switch is #221, for `v0.1.0a5`; it reaches users with an SDK that contains it (`@main` builds once it merges, the `v0.1.0a5` release once published), not the Early Access commit `5aeb74a` the pilot installed before `v0.1.0a5`. Access beyond the approved cohort, and broad or untrusted use: **BLOCKED** until every step below has passed on the live deployment and the approval above is given |
 
 Not yet validated on a live deployment: the deployment preflight (R1), the edge
 route and certificate renewal (R2, R3), the check from a cloud network (R4), the
@@ -94,8 +95,11 @@ python3 scripts/nest-deploy-doctor.py migrate-status --project "$APP"
 
 Write these down once per deployment (Main or Release), sanitized, together with
 the applied migration head (`nest-db status` in the Controller image) and the HPC
-runtime: the Platform checkout's commit and the SIF or image digest (see
-[Build and roll out the HPC runtime image](runtime-image)). This record, not the
+runtime: the staged worker bundle ID (`python -m nest.worker_bundle status` in the
+Controller image, which comes with the Controller revision; see
+[Worker bundle](deploy#worker-bundle)) and the SIF or image digest (see
+[Build and roll out the HPC runtime image](runtime-image)). There is no separate
+HPC checkout to update or record. This record, not the
 Console bundle, a branch head or a docs page, is what establishes what is
 deployed, for example before you pin a new SDK commit. The rollback point is the
 previous Dokploy deployment of the same application. Its volumes (`postgres-data`,
@@ -366,7 +370,19 @@ R4 and R5 with `NEST_PROFILE=hosted` and none of the variables above, against
 With a non-member, a revoked member, and a member who names a wrong
 `NEST_PROJECT_ID`, run the same small call, then send one call without a session,
 one with a forged `x-forwarded-for`, and one `SubmitJob` batch script
-(`examples/grpc_slurm_jobs.py` with the R5 settings). Expected:
+(`examples/grpc_slurm_jobs.py` with the R5 settings plus `NEST_SLURM_WORKDIR`,
+which it reads; a placeholder path is enough, because the batch-script check
+refuses the call before anything reaches Slurm). Do not set `NEST_SLURM_ACCOUNT`,
+so that the Project's default account is used: a named account that is not linked
+to the Project is refused earlier, as `not_permitted`, and never reaches the
+batch-script check:
+
+```bash
+export NEST_SLURM_WORKDIR=/placeholder/workdir
+uv run examples/grpc_slurm_jobs.py
+```
+
+Expected:
 `RemoteAccessDeniedError` or `UNAUTHENTICATED`, and `FAILED_PRECONDITION`
 (`limit_batch_scripts_unbounded`) for the batch script. Each audit record names
 the real client address, never the forged one. Then check that nothing reached

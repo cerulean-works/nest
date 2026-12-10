@@ -111,6 +111,8 @@ write_env() {
 
 # Networks first, so the Tailnet bridge's subnet can go into the allowlist.
 write_env "$gateway_origin/32"
+# #246: the gRPC services run images with their scripts baked in, built here once.
+"${compose[@]}" build --quiet grpc-gateway grpc-certificate-publisher
 "${compose[@]}" up --no-start --no-build --pull missing --no-deps postgres controller grpc-gateway edge-proxy >/dev/null 2>&1
 tailnet_subnet=$(docker network inspect --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "${project}_tailnet")
 [ -n "$tailnet_subnet" ] || fail "no Tailnet bridge subnet"
@@ -251,8 +253,11 @@ for _ in $(seq 30); do
     [ "$(docker inspect --format '{{.RestartCount}}' "$gateway")" -ge 1 ] && break
     sleep 1
 done
-docker logs "$gateway" 2>&1 | grep -q "resolves to .*outside grpc-origin ($origin_subnet)\|resolves to $controller_edge" \
-    || { docker logs "$gateway" 2>&1 | tail -5; fail "the gateway did not refuse a non-origin upstream"; }
+# The whole log first: `docker logs | grep -q` fails under pipefail when grep exits
+# at the match and docker logs, still writing, gets SIGPIPE.
+gateway_log=$(docker logs "$gateway" 2>&1)
+grep -q "resolves to .*outside grpc-origin ($origin_subnet)\|resolves to $controller_edge" <<<"$gateway_log" \
+    || { tail -5 <<<"$gateway_log"; fail "the gateway did not refuse a non-origin upstream"; }
 echo "PASS: an upstream resolving outside grpc-origin stops the gateway before Envoy starts"
 
 # --- 3. The current configuration ---------------------------------------------------
@@ -373,11 +378,26 @@ grep -qx "status=ok" <<<"$state" && grep -qx "peer=$edge_proxy/32" <<<"$state" \
     || { echo "$state"; "${compose[@]}" logs --no-color --tail 20 grpc-gateway; fail "the gateway did not follow the edge proxy"; }
 [ "$(docker inspect --format '{{.State.StartedAt}}' "$("${compose[@]}" ps --quiet grpc-gateway)")" = "$gateway_started" ] \
     || fail "the gateway restarted to follow the edge proxy"
-"${compose[@]}" logs --no-color grpc-gateway \
-    | grep -q "moved from $old_edge_proxy/32 to $edge_proxy/32" || fail "no log of the edge proxy move"
+# Captured whole, as above: the move is followed by more gateway log lines.
+gateway_log=$("${compose[@]}" logs --no-color grpc-gateway)
+grep -q "moved from $old_edge_proxy/32 to $edge_proxy/32" <<<"$gateway_log" || fail "no log of the edge proxy move"
 "${compose[@]}" exec -T grpc-gateway /bin/sh /opt/nest-grpc/gateway-entrypoint.sh --health \
     || fail "the gateway's health check failed after following the edge proxy"
 echo "PASS: the running gateway followed the edge proxy from $old_edge_proxy to $edge_proxy"
+
+# #246: nothing the gRPC services run comes from the checkout, so a redeploy that
+# re-clones it cannot empty /opt/nest-grpc under a container it does not recreate.
+for service in grpc-gateway grpc-certificate-publisher; do
+    container=$("${compose[@]}" ps --quiet "$service")
+    binds=$(docker inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}} {{end}}{{end}}' "$container")
+    [ -z "$binds" ] || fail "$service bind-mounts $binds"
+    files=$(docker exec "$container" ls /opt/nest-grpc | sort | tr '\n' ' ')
+    [ "$files" = "envoy.yaml.template gateway-entrypoint.sh publish-certificate.sh renew-certificate.sh " ] \
+        || fail "$service has /opt/nest-grpc: $files"
+done
+"${compose[@]}" exec -T grpc-certificate-publisher /bin/sh /opt/nest-grpc/publish-certificate.sh --status \
+    > "$fixture/status.txt" || { cat "$fixture/status.txt"; fail "publish-certificate.sh --status failed"; }
+echo "PASS: the gateway and publisher run their scripts from the image, not a bind of the checkout"
 # A container on the old address is refused at the gateway's RBAC, before TLS.
 stray=$(docker run -d --label "nest-smoke=$project" --network "$edge_network" --ip "$old_edge_proxy" \
     --entrypoint sleep "$NEST_CONTROLLER_IMAGE" 600)

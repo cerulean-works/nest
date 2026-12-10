@@ -26,8 +26,9 @@ state a client sees, from the per-attempt evidence only:
 A state is never inferred from missing evidence: a scheduler that cannot be asked
 leaves the recorded state, reported with `evidence` `unavailable`.
 
-`ListExecutions` adds, for a `PREPARING` execution, the stage its attempt's
-durable records show ([`detached.preparation_stage`]); nothing else is guessed:
+`ListExecutions` and `GetExecution` add, for a `PREPARING` execution, the stage
+its attempt's durable records show ([`detached.preparation_stage`]); nothing else
+is guessed:
 
 | `submitting` attempt | Stage |
 | --- | --- |
@@ -43,15 +44,22 @@ from __future__ import annotations
 import base64
 import re
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from concurrent import futures
 from datetime import datetime
+from typing import TYPE_CHECKING, Any
 
 from ._logging import get_logger
 from .admission import REMOTE_APPLICATION_ERROR
+from .backends.slurm import FINAL_JOB_STATES, parse_exit_code
+from .db.accounting import AccountingQueue, AttemptAccounting
 from .db.executions import FINAL_ATTEMPT_STATUSES, Attempt, Execution, ListedExecution
+from .errors import InfrastructureError
 from .outcome import RAISED, RETURNED, WORKER_PROTOCOL
 from .proto import execution_pb2
+
+if TYPE_CHECKING:
+    from .admission import RegistryAdmission
 
 logger = get_logger("nest.detached")
 
@@ -64,6 +72,7 @@ __all__ = [
     "attempt_statuses",
     "execution_status",
     "execution_summary",
+    "observed_status",
     "preparation_stage",
     "remote_outcome",
 ]
@@ -211,6 +220,7 @@ def execution_status(
     attempt: Attempt | None,
     evidence: str,
     exit_code: tuple[int, int] | None = None,
+    accounting: AttemptAccounting | None = None,
 ) -> execution_pb2.ExecutionStatus:
     """
     The client's view of an execution and its latest attempt. See the module table.
@@ -222,6 +232,9 @@ def execution_status(
         exit_code (`tuple[int, int]`, *optional*): The job's `(exit status,
             signal)` as Slurm accounting reported it for the final attempt (see
             [`backends.slurm.parse_exit_code`]); `None` leaves it unknown.
+        accounting ([`db.accounting.AttemptAccounting`], *optional*): The latest
+            attempt's stored Slurm accounting; its account and HPC user are never
+            part of the reply.
     """
     if evidence not in EVIDENCE:
         raise ValueError(f"Unknown evidence {evidence!r}")
@@ -262,7 +275,182 @@ def execution_status(
         exit_code=exit_code[0] if exit_code is not None else 0,
         exit_signal=exit_code[1] if exit_code is not None else 0,
         outcome=remote_outcome(attempt),
+        python_version=attempt.call.python_version or "",
+        function=(
+            execution_pb2.FunctionName(
+                module=attempt.call.function_module, qualname=attempt.call.function_name
+            )
+            if attempt.call.function_name is not None
+            else None
+        ),
+        runtime_digest=attempt.runtime_digest or "",
+        accounting=accounting_message(accounting) if accounting is not None else None,
+        stage=preparation_stage(execution.kind, attempt),
     )
+
+
+def accounting_message(accounting: AttemptAccounting) -> execution_pb2.AttemptAccounting:
+    """
+    The `GetExecution` view of stored accounting: what Slurm reported about the
+    job's time and resources. The raw record, which names the Slurm account and
+    the HPC user, is never included.
+    """
+    return execution_pb2.AttemptAccounting(
+        status=accounting.status,
+        slurm_state=accounting.slurm_state or "",
+        exit_code=accounting.exit_code or "",
+        submit_time=_timestamp(accounting.submit_time),
+        start_time=_timestamp(accounting.start_time),
+        end_time=_timestamp(accounting.end_time),
+        queue_wait_seconds=accounting.queue_wait_seconds,
+        elapsed_seconds=accounting.elapsed_seconds,
+        alloc_tres=accounting.alloc_tres or "",
+        alloc_cpus=accounting.alloc_cpus,
+        alloc_memory_mb=accounting.alloc_memory_mb,
+        alloc_gpus=accounting.alloc_gpus,
+        gpu_type=accounting.gpu_type or "",
+        node_list=accounting.node_list or "",
+        total_cpu_seconds=accounting.total_cpu_seconds,
+        max_rss_bytes=accounting.max_rss_bytes,
+    )
+
+
+def stored_accounting(
+    admission: RegistryAdmission, attempt: Attempt | None
+) -> AttemptAccounting | None:
+    """An attempt's stored Slurm accounting, or `None` when it was never queued."""
+    if attempt is None or attempt.slurm_job_id is None:
+        return None
+    return AccountingQueue(admission.registry.database).get(attempt.id)
+
+
+def latest_attempt(admission: RegistryAdmission, record: Mapping[str, Any]):
+    """
+    The execution of an authorized `record` ([`db.ExecutionRegistry.execution_owner`])
+    and its latest attempt (or `None`), read within the record's Project.
+    """
+    project_id = record["project_id"]
+    execution_id = record["execution_id"]
+    execution = admission.registry.get(execution_id, project_id=project_id)
+    attempts = admission.registry.attempts(execution_id, project_id=project_id)
+    return execution, (attempts[-1] if attempts else None)
+
+
+def observed_status(
+    admission: RegistryAdmission, record: Mapping[str, Any], *, exit_code: bool = True
+) -> execution_pb2.ExecutionStatus:
+    """
+    An authorized execution's state, refreshed from Slurm through the Controller's
+    own channel when its latest attempt has a live job the Controller may operate:
+    what `GetExecution` answers, and the Console's execution page shows.
+
+    Missing evidence never settles anything: a failed query, or a job Slurm no
+    longer reports, leaves the recorded state with `evidence` `unavailable`. With
+    `exit_code`, a final job's exit code is read from accounting too.
+
+    Args:
+        admission ([`admission.RegistryAdmission`]): The Controller's admission.
+        record (`Mapping`): The execution's record, already authorized.
+        exit_code (`bool`, *optional*): Also read a final job's exit code.
+
+    Raises:
+        [`errors.DatabaseUnavailableError`]: If the registry cannot be read.
+    """
+    execution, attempt = latest_attempt(admission, record)
+    evidence = "recorded"
+    if (
+        attempt is not None
+        and attempt.status in ("submitted", "running")
+        and attempt.slurm_job_id is not None
+    ):
+        refusal = admission.operable(attempt)
+        if refusal is not None:
+            evidence = refusal
+        else:
+            try:
+                state = admission.backend.status(attempt.slurm_job_id)
+            except InfrastructureError as exc:
+                logger.warning(
+                    "Execution status not refreshed execution_id=%s job_id=%s kind=%s",
+                    attempt.execution_id,
+                    attempt.slurm_job_id,
+                    exc.kind,
+                )
+                evidence = "unavailable"
+            else:
+                base = state.split()[0] if state else ""
+                # A job Slurm no longer reports is not evidence of anything.
+                evidence = "unavailable" if base in ("", "UNKNOWN") else "current"
+                admission.observe(
+                    {
+                        "attempt_id": attempt.id,
+                        "execution_id": attempt.execution_id,
+                        "kind": execution.kind if execution else None,
+                        "status": attempt.status,
+                    },
+                    state,
+                )
+                execution, attempt = latest_attempt(admission, record)
+    elif attempt is not None and attempt.status == "unknown":
+        evidence = admission.operable(attempt) or "recorded"
+    assert execution is not None
+    accounting = stored_accounting(admission, attempt)
+    return execution_status(
+        execution,
+        attempt,
+        evidence,
+        final_exit_code(admission, attempt, accounting) if exit_code else None,
+        accounting,
+    )
+
+
+def final_exit_code(
+    admission: RegistryAdmission,
+    attempt: Attempt | None,
+    accounting: AttemptAccounting | None = None,
+) -> tuple[int, int] | None:
+    """
+    A final attempt's `(exit status, signal)` from Slurm accounting; `None` when it
+    is not final, has no job, may not be operated here, or accounting does not
+    report a final state with a well-formed `ExitCode`. Never fails the status it
+    is part of.
+
+    Only for an attempt the Controller may operate. A queued attempt (#263) is
+    answered from the collector's stored record alone, and is unknown while that
+    is pending or unavailable, so status polls never add `sacct` calls. Only an
+    attempt that ended before the queue existed is asked now, through the
+    Controller's own channel.
+    """
+    if (
+        attempt is None
+        or attempt.status not in ("succeeded", "failed", "cancelled")
+        or attempt.slurm_job_id is None
+    ):
+        return None
+    # The same boundary as a query: the stored record exists only for attempts the
+    # Controller may operate, and is read only for them.
+    if admission.operable(attempt) is not None:
+        return None
+    if accounting is not None:
+        # Queued: only the collector asks Slurm, in its bounded batches. While the
+        # record is pending, or after it is unavailable, the exit code is unknown;
+        # polling never adds a query of its own.
+        return parse_exit_code(accounting.exit_code) if accounting.status == "recorded" else None
+    # Never queued: an attempt that ended before migration 0031. Asked now, as
+    # before #263, within the caller's per-User RPC budget.
+    try:
+        record = admission.backend.accounting(attempt.slurm_job_id)
+    except InfrastructureError as exc:
+        logger.warning(
+            "Exit code not read execution_id=%s job_id=%s kind=%s",
+            attempt.execution_id,
+            attempt.slurm_job_id,
+            exc.kind,
+        )
+        return None
+    if record is None or record.state.split()[0] not in FINAL_JOB_STATES:
+        return None
+    return parse_exit_code(record.exit_code)
 
 
 class DetachedRunner:

@@ -14,11 +14,9 @@ the [Operator guide](index#operator-guide) instead.
 
 > [!NOTE]
 > Nest is in **Early Access**: a trusted pilot by invitation, not a public service,
-> and the API may change before 1.0. From `v0.1.0a5` on, the hosted profile is the
-> SDK's default, so no setting is needed; the commit pinned below predates that
-> and still needs `NEST_PROFILE=hosted`. See
-> [Hosted Early Access pilot](early-access) for what is available, current limits
-> and why the SDK is pinned to one commit.
+> and the API may change before 1.0. See
+> [Hosted Early Access pilot](early-access) for what is available and current
+> limits.
 
 <!-- /channel:intro -->
 
@@ -41,24 +39,21 @@ No Tailscale, VPN, Controller address, certificate file or Project ID is needed.
 
 <!-- channel:install -->
 
-Create a project and add the Nest SDK at the Early Access commit, the one the
-operator confirmed on the hosted Release deployment on 2026-11-29:
+First check that the release `v0.1.0a5` is listed on the
+[Releases page](https://github.com/cerulean-works/nest/releases), and do not
+install it until it is: until then it is only planned, and the install may fail.
+Then create a project and add the Nest SDK at that release:
 
 ```bash
 uv init --python 3.14 hello-nest
 cd hello-nest
-uv add "nest @ git+https://github.com/cerulean-works/nest@5aeb74acf464f80ad6da9433dfad79c9b64af486"
+uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
 ```
 
-`uv.lock` now pins exactly this commit. Run every command below from this directory
-with `uv run`. Install this commit, not `main`: the development build `@main` can
-be incompatible with the hosted deployment. Do not install the planned release
-`v0.1.0a5` until it is listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases): until then it is
-only planned, and the install may fail. Once it is listed and your operator
-announces it, see [Install with uv](installation#install-with-uv). This
-commit has the blocking `.remote()` call used below, but not `.submit()`. See
-[Install for the hosted Early Access pilot](installation#install-for-the-hosted-early-access-pilot).
+`uv.lock` now pins the commit of the release. Run every command below from this
+directory with `uv run`. Install the release, not `main`: the development build
+`@main` can be incompatible with the hosted deployment. See
+[Install with uv](installation#install-with-uv).
 
 <!-- /channel:install -->
 
@@ -66,13 +61,9 @@ commit has the blocking `.remote()` call used below, but not `.submit()`. See
 
 <!-- channel:login -->
 
-From `v0.1.0a5` on, the hosted profile is the SDK's default, so a fresh terminal
-needs no setting: just `uv run nest login`. The Early Access commit installed
-above predates that default, so with it, opt in to the hosted profile in this
-terminal, then sign in:
+Sign in:
 
 ```bash
-export NEST_PROFILE=hosted
 uv run nest login
 ```
 
@@ -88,10 +79,9 @@ Waiting for approval...
 Signed in to Nest.
 ```
 
-The hosted profile sends your calls to `grpc.nest.cerulean.works:443` over verified
-TLS with the session from `https://nest.cerulean.works`. With the pinned commit, set
-`NEST_PROFILE=hosted` in every new terminal you run Nest from; with `v0.1.0a5` and
-later, a fresh terminal needs nothing.
+Since `v0.1.0a5` the hosted profile is the SDK's default: with no `NEST_*`
+settings, it sends your calls to `grpc.nest.cerulean.works:443` over verified TLS with the session from
+`https://nest.cerulean.works`.
 
 <!-- /channel:login -->
 
@@ -107,7 +97,22 @@ uv run nest projects current
 ```
 
 `only eligible` means the Controller just listed exactly one Project you may run
-in, so Nest uses it: you need no Project ID. `saved` is a choice you made earlier
+in, so Nest uses it: you need no Project ID.
+
+If you may run in **several** Projects, the command instead exits with an error
+that lists them. Save the one to run in, by ID or by a name only it has, and check
+again:
+
+```bash
+uv run nest projects use 3f0c1a2b-4d5e-4f60-8a7b-9c0d1e2f3a4b
+uv run nest projects current
+```
+
+```text
+3f0c1a2b-4d5e-4f60-8a7b-9c0d1e2f3a4b (saved)
+```
+
+In a terminal, `uv run nest projects select` asks you by name instead. `saved` is a choice you made earlier
 that the Controller still lists. If the line ends in `(NEST_PROJECT_ID)` instead,
 it is your own override, printed without asking the Controller: use
 `uv run nest projects list` to see the Projects you may actually run in. Either way
@@ -143,6 +148,23 @@ uv run python main.py
 42
 ```
 
+While `.remote()` waits, Nest reports each phase of the call on **stderr**, so
+your program's own output on stdout stays as it was:
+
+```text
+nest: Submitted to Nest (execution 4795d3a88c544e069e0be05db9626b03)
+nest: Queued on Slurm (job 12345)
+nest: Running (job 12345)
+nest: Finished in 41s
+```
+
+A call that first builds a Python environment also shows
+`Building Python environment…` and `Environment built (about …)`. In a terminal the
+current phase is one updating line with a spinner and the elapsed time; in CI or
+a pipe each phase is a plain line. If the call fails, the last line names the phase
+it failed in and links to its page in the Console. `NEST_PROGRESS=off` turns this
+off (see [Configuration](configuration#client)).
+
 The first `42` was computed on your machine, the second on the cluster:
 
 - `.local()` (or calling `compute(21)` directly) runs the function in your own
@@ -171,21 +193,22 @@ The first `42` was computed on your machine, the second on the cluster:
   default `scripts/environment-smoke.sbatch`. It is charged to the same Project
   account. Later calls with the same files reuse the environment. See
   [Use project dependencies](project-dependencies).
-- A blocking `.remote()` returns only the function's value. It gets no Nest
-  execution ID, so `nest execution status` and `nest execution logs`, which take
-  that ID, cannot follow it.
+- A blocking `.remote()` returns only the function's value, but the SDK logs the
+  call's Nest execution ID once at INFO, `nest.client.last_execution_id()` returns
+  it, and an exception raised after admission carries it as `exc.execution_id`.
+  `nest execution status` and `nest execution logs` take that ID; see
+  [Follow a blocking call by its execution ID](remote-errors#follow-a-blocking-call-by-its-execution-id).
 
 <!-- channel:detached -->
 
-Detached executions (`.submit()`, whose handle's `.id` is that execution ID) are
-not in the Early Access commit installed above. See
-[Submit detached executions](detached-executions) for what a later release adds.
+Use `.submit()` to submit a call now and collect its result later: its handle's
+`.id` is that execution ID. See [Submit detached executions](detached-executions).
 
 <!-- /channel:detached -->
 
 <!-- channel:example -->
 
-The same program, with the same pinned dependency declared inline, is
+The same program, with the same release dependency declared inline, is
 [`examples/hosted_remote.py`](https://github.com/cerulean-works/nest/blob/main/examples/hosted_remote.py).
 
 <!-- /channel:example -->
@@ -231,8 +254,8 @@ issue.
 <!-- channel:console -->
 
 - [Manage Projects in the browser](console): members and invitations at
-  `https://nest.cerulean.works/console`. Its *Connect* page may not show the
-  hosted profile or the pinned commit yet; use the install command on this page.
+  `https://nest.cerulean.works/console`. Its *Connect* page shows the install
+  command for this deployment; if it differs from this page, use this page.
 
 <!-- /channel:console -->
 
@@ -268,8 +291,7 @@ export NEST_CONTROLLER_TLS=true                   # false only on a trusted priv
 ```
 
 For a private CA, also set `NEST_CONTROLLER_TLS_CA_FILE=/path/to/ca.pem`. Then
-follow steps 1 to 4 without `export NEST_PROFILE=hosted`, installing the SDK
-version your operator names. With `NEST_AUTH_URL` set, `nest login`, `nest auth status`,
+follow steps 1 to 4, installing the SDK version your operator names. With `NEST_AUTH_URL` set, `nest login`, `nest auth status`,
 `nest logout` and `.remote()` all use that Nest, and the Cerulean-hosted sign-in
 is never contacted. Without it, a Controller other than the hosted one receives
 no session at all. See [Sign-in origin](configuration#sign-in-origin).

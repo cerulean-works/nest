@@ -698,6 +698,61 @@ class EmailTestBrowserTests(_EmailBrowserBase):
         self.assertEqual(self.posted.count(TESTS), 2)
         self.assert_clean()
 
+    def test_typing_replaces_the_offered_address_and_narrow_history_names_the_recipient(self):
+        self.open_email()
+        page = self.page
+        recipient = page.get_by_label("Recipient")
+        self.assertEqual(recipient.input_value(), self.fake.account.email)
+        # A click into the field selects the offered address: typing replaces it.
+        recipient.click()
+        page.keyboard.type(OUTSIDER)
+        self.assertEqual(recipient.input_value(), OUTSIDER)
+        # Once edited, a click places the caret as usual.
+        recipient.click()
+        page.keyboard.press("End")
+        page.keyboard.type("x")
+        self.assertEqual(recipient.input_value(), OUTSIDER + "x")
+        recipient.fill(OUTSIDER)
+        page.get_by_role("button", name="Send test email").click()
+        self.note(f"Test email queued for {OUTSIDER}.")
+        table = page.get_by_role("table", name="Recent test emails")
+        table.get_by_text("Queued").first.wait_for()
+        # At a side-pane width the To column is hidden; the row still names the recipient.
+        page.set_viewport_size({"width": 400, "height": 800})
+        header = table.get_by_role("columnheader", name="To")
+        self.assertFalse(header.is_visible())
+        self.assertTrue(table.get_by_text("to n•••@example.net").is_visible())
+        page.set_viewport_size({"width": 1280, "height": 800})
+        self.assertFalse(table.get_by_text("to n•••@example.net").is_visible())
+        self.assertTrue(header.is_visible())
+        self.assert_clean()
+
+    def test_a_refocus_check_keeps_the_page_unless_the_session_ended(self):
+        me = self.open_email()
+        page = self.page
+        recipient = page.get_by_label("Recipient")
+        recipient.fill("draft@example.org")
+        # The shell read that follows every navigation has finished: only the refocus check
+        # meets the outage below.
+        page.wait_for_load_state("networkidle")
+        visible = "document.dispatchEvent(new Event('visibilitychange'))"
+        # Back to the tab while Nest can't be reached (a laptop waking): the page and the draft
+        # stay, with no "Nest is unavailable".
+        self.context.set_offline(True)
+        page.evaluate(visible)
+        page.wait_for_timeout(500)
+        # Said once, without taking the page away.
+        page.get_by_role("status").get_by_text("Nest couldn’t be reached").wait_for()
+        self.context.set_offline(False)
+        self.assertEqual(page.get_by_text("Nest is unavailable").count(), 0)
+        page.get_by_role("heading", name="Email", level=1).wait_for()
+        self.assertEqual(recipient.input_value(), "draft@example.org")
+        # The session ended elsewhere: the next refocus drops to the sign-in view.
+        self.identities.revoke_user_sessions(me)
+        page.evaluate(visible)
+        page.get_by_role("heading", name="Sign in to Nest").wait_for()
+        self.assertEqual(page.get_by_role("button", name=re.compile("^Account: ")).count(), 0)
+
     def test_failures_and_refusals_are_explained(self):
         self.open_email()
         page = self.page

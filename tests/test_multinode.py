@@ -86,7 +86,9 @@ def start(monkeypatch, hpc):
 
 
 def _workers(hpc):
-    return [call for call in hpc.calls("sbatch") if call["script"] == WORKER_SCRIPT]
+    return [
+        call for call in hpc.calls("sbatch") if call["script"].endswith("scripts/worker.sbatch")
+    ]
 
 
 def _call(error: BaseException) -> grpc.Call:
@@ -338,7 +340,7 @@ def test_distributed_call_runs_every_rank_and_returns_rank_zero(start, hpc, tmp_
     ):
         assert flag in flags
     assert not any(f.startswith(("--gpus-per-task", "--ntasks=")) for f in flags)
-    assert job["args"][7:] == ["distributed", "warn", "60", "default"]
+    assert job["args"][7:] == ["distributed", "warn", "60", "default", hpc.bundle_id]
     # The interconnect preflight's step (one task per node), then the ranks'.
     probe, srun = hpc.calls("srun")
     assert "--ntasks-per-node=1" in probe["flags"]
@@ -347,11 +349,16 @@ def test_distributed_call_runs_every_rank_and_returns_rank_zero(start, hpc, tmp_
     # Only rank 0's value is kept; the others record whether they raised.
     job_dir = _job_dir(hpc, job)
     assert cloudpickle.loads((job_dir / "ranks" / "1" / "output.pkl").read_bytes()) is None
-    # The project is synced once by the batch step; the ranks only read it.
-    syncing_runs = [
-        c for c in hpc.calls("uv") if c["argv"][0] == "run" and "--no-sync" not in c["argv"]
+    # Every rank runs the staged worker bundle, which needs no sync: nothing runs uv.
+    assert hpc.calls("uv") == []
+    ranks = [
+        c
+        for c in hpc.calls("python")
+        if c["argv"][:2] == ["-m", "nest.worker"] and not c["argv"][2].startswith("--")
     ]
-    assert len(syncing_runs) == 1
+    assert len(ranks) == 4
+    site = f"{hpc.base}/releases/{hpc.bundle_id}/site"
+    assert all(c["env"]["PYTHONPATH"] == site for c in ranks)
 
 
 def test_a_failing_rank_is_reported_with_its_rank(start, hpc):
@@ -520,6 +527,7 @@ def test_a_platform_without_memory_per_gpu_refuses_distributed_calls(start, hpc)
 
 
 def test_a_worker_script_without_distributed_ranks_is_refused_before_staging(start, hpc):
+    hpc.use_legacy_checkout()
     script = hpc.base / "project" / "scripts" / "worker.sbatch"
     script.write_text(
         script.read_text().replace(
@@ -827,7 +835,7 @@ def test_the_controller_lists_the_features_it_honors(start):
     reply = stub.GetCapabilities(execution_pb2.CapabilitiesRequest(), timeout=30)
     assert (
         list(reply.features)
-        == ["distributed", "memory", "partition", "source", "walltime"]
+        == ["distributed", "job_name", "memory", "partition", "source", "walltime"]
         == sorted(REQUEST_FEATURES)
     )
 

@@ -43,6 +43,7 @@ from nest import project_selection
 from nest.auth import INSECURE_SESSION_COOKIE, LOGIN_PATH, GoogleSignIn, start_auth_service
 from nest.auth.console import (
     CONSOLE_CSP,
+    CONSOLE_STYLESHEET,
     PAGE_CSP,
     connect_payload,
     connection_profiles,
@@ -232,11 +233,10 @@ class ConsoleHTTPTests(_ConsoleBase):
             self.assertEqual(raw.read(), built.joinpath(fonts[0]).read_bytes())
         status, headers, _ = self.request("GET", "/console/_app/version.json")
         self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
-        # The listener pages' stylesheet and the mark, byte for byte (the mark is a PNG).
-        for name, kind in (
-            ("console.css", "text/css; charset=utf-8"),
-            ("cerulean-mark.png", "image/png"),
-        ):
+        # The mark, byte for byte (a PNG). The listener's pages link the Console's own
+        # stylesheet; there is no second one.
+        self.assertEqual(self.request("GET", "/console/console.css")[0], 404)
+        for name, kind in (("cerulean-mark.png", "image/png"),):
             with urllib.request.urlopen(f"{self.base}/console/{name}") as raw:
                 self.assertEqual(raw.status, 200, name)
                 self.assertEqual(raw.headers["Content-Type"], kind)
@@ -283,7 +283,7 @@ class ConsoleHTTPTests(_ConsoleBase):
         csp = headers["Content-Security-Policy"]
         self.assertTrue(csp.startswith(PAGE_CSP), csp)
         self.assertNotIn("script-src 'self'", csp)
-        self.assertIn('href="/console/console.css"', page)
+        self.assertIn(f'href="{CONSOLE_STYLESHEET}"', page)
         self.assertNotIn("style=", page)
 
     def test_the_mark_is_a_plain_image(self):
@@ -356,13 +356,15 @@ class ConsoleHTTPTests(_ConsoleBase):
         self.assertEqual(
             set(re.findall(r"['\"`](nest-[a-z-]+)['\"`]", bundle)),
             # Cookies: the appearance and the sidebar. Session storage: the page sign-in was
-            # started from. And the name of the lock that keeps tabs' refreshes apart.
+            # started from. The name of the lock that keeps tabs' refreshes apart, and of the
+            # channel a sign-out is announced on to the other tabs (no payload but the event).
             {
                 "nest-theme",
                 "nest-sidebar",
                 "nest-sidebar-w",
                 "nest-console-return",
                 "nest-session-refresh",
+                "nest-console-sign-out",
             },
         )
         # In localStorage, two things per User: the ID of the Project last opened, which Connect
@@ -747,7 +749,7 @@ class ShellBrowserTests(_BrowserBase):
         pages = self.nav.get_by_role("group", name="Project pages")
         self.assertEqual(
             pages.get_by_role("link").all_inner_texts(),
-            ["Members", "Usage limits", "Invitations", "Activity", "CI access"],
+            ["Members", "Executions", "Usage limits", "Invitations", "Activity", "CI access"],
         )
         self.assertEqual(
             pages.get_by_role("link", name="Members").get_attribute("aria-current"), "page"
@@ -768,6 +770,7 @@ class ShellBrowserTests(_BrowserBase):
         self.service.add_member(browser(users["owner"]), pid, me, "viewer")
         self.go(f"/projects/{pid}", "Members")
         pages = self.nav.get_by_role("group", name="Project pages")
+        # Viewers see no runs (#238), so the page isn't offered.
         self.assertEqual(pages.get_by_role("link").all_inner_texts(), ["Members", "Usage limits"])
         # Not a platform administrator: no Platform section.
         self.assertEqual(self.nav.get_by_text("Platform", exact=True).count(), 0)
@@ -838,11 +841,127 @@ class ShellBrowserTests(_BrowserBase):
         self.page.get_by_text("You have signed out.").wait_for()
         self.assertEqual(self.request("GET", "/auth/session")[0], 401)
 
+    def browser_session(self) -> int:
+        """`GET /auth/session` from the page, with the browser's own cookies."""
+        return self.page.evaluate(
+            "fetch('/auth/session', {credentials: 'same-origin', cache: 'no-store'})"
+            ".then(r => r.status)"
+        )
+
     def test_signing_out_returns_to_sign_in(self):
         self.sign_in()
+        self.assertEqual(self.browser_session(), 200)
         self.sign_out()
         self.page.get_by_text("You have signed out.").wait_for()
+        self.assertEqual(self.posted.count("/auth/session/logout"), 1)
+        self.assertEqual(self.browser_session(), 401)
         self.assertEqual(self.request("GET", "/auth/session")[0], 401)
+        self.assert_clean()
+
+    def test_signed_out_page_never_shows_a_stale_shell(self):
+        me = self.sign_in()
+        # A shell read that answers as if still signed in, as one started before the sign-out
+        # and answered after it would: the page still drops to the signed-out view.
+        stale = {
+            "**/auth/session": {"user_id": str(me), "display_name": "Ada", "email": None},
+            "**/api/projects": {"projects": []},
+            "**/api/invitations": {"invitations": []},
+        }
+
+        def answer(body):
+            return lambda r: (
+                r.fulfill(status=200, body=json.dumps(body), content_type="application/json")
+                if r.request.method == "GET"
+                else r.continue_()
+            )
+
+        for path, body in stale.items():
+            self.page.route(path, answer(body))
+        # Not a platform admin: the admin probe's 403, not the 401 of the ended session.
+        admin = "**/api/admin/users?limit=1"
+        self.page.route(admin, lambda r: r.fulfill(status=403, body="{}"))
+        self.page.get_by_role("button", name=re.compile("^Account: ")).click()
+        self.page.get_by_role("menuitem", name="Sign out").click()
+        self.page.get_by_text("You have signed out.").wait_for()
+        self.assertEqual(self.page.get_by_text("Welcome", exact=False).count(), 0)
+        self.assertEqual(self.page.get_by_role("button", name=re.compile("^Account: ")).count(), 0)
+        # A refocus check answered by the same stale "still signed in" doesn't bring it back.
+        self.page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        self.page.wait_for_timeout(300)
+        self.page.get_by_text("You have signed out.").wait_for()
+        self.assertEqual(self.page.get_by_text("Welcome", exact=False).count(), 0)
+        for path in (*stale, admin):
+            self.page.unroute(path)
+        self.assertEqual(self.browser_session(), 401)
+
+    def test_signing_out_from_the_drawer_and_the_command_menu(self):
+        # A narrow window opens the sidebar as a drawer: its account menu signs out on the
+        # first choice, and the page drops to the sign-in view without a reload.
+        self.sign_in()
+        # Another Console tab of this browser, open on Home.
+        other = self.context.new_page()
+        other.goto(self.base + "/console")
+        other.get_by_role("heading", name="Home", level=1).wait_for()
+        self.page.bring_to_front()
+        self.page.set_viewport_size({"width": 400, "height": 740})
+        self.page.get_by_role("button", name="Show sidebar").click()
+        self.page.get_by_role("button", name=re.compile("^Account: ")).click()
+        self.page.get_by_role("menuitem", name="Sign out").click()
+        self.page.get_by_text("You have signed out.").wait_for()
+        self.assertEqual(self.posted.count("/auth/session/logout"), 1)
+        self.assertEqual(self.browser_session(), 401)
+        self.assertEqual(self.page.get_by_text("Welcome").count(), 0)
+        # The other tab drops to the sign-in view too, without a reload.
+        other.get_by_role("heading", name="Sign in to Nest").wait_for()
+        other.get_by_text("You have signed out.").wait_for()
+        self.assertEqual(other.get_by_text("Welcome").count(), 0)
+        other.close()
+        # The command menu's Sign out does the same.
+        self.page.set_viewport_size({"width": 1280, "height": 800})
+        self.sign_in()
+        self.page.keyboard.press("Control+k")
+        self.page.get_by_role("combobox").fill("sign out")
+        self.page.keyboard.press("Enter")
+        self.page.get_by_text("You have signed out.").wait_for()
+        self.assertEqual(self.posted.count("/auth/session/logout"), 2)
+        self.assertEqual(self.browser_session(), 401)
+        self.assert_clean()
+
+    def test_a_sign_out_announced_during_a_check_reads_the_session_again(self):
+        # Another tab's refocus check is in flight when this tab signs out; its answer, given
+        # before the sign-out landed, says "signed in". The broadcast must not settle for it.
+        me = self.sign_in()
+        other = self.context.new_page()
+        other.goto(self.base + "/console")
+        other.get_by_role("heading", name="Home", level=1).wait_for()
+        other.wait_for_load_state("networkidle")
+        held = []
+
+        def hold_first(route):
+            if route.request.method == "GET" and not held:
+                held.append(route)
+            else:
+                route.continue_()
+
+        other.route("**/auth/session", hold_first)
+        other.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        for _ in range(100):
+            if held:
+                break
+            other.wait_for_timeout(50)
+        self.assertEqual(len(held), 1)
+        self.page.bring_to_front()
+        self.sign_out()
+        self.page.get_by_text("You have signed out.").wait_for()
+        held[0].fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({"user_id": str(me), "display_name": "Ada", "email": None}),
+        )
+        other.get_by_role("heading", name="Sign in to Nest").wait_for()
+        other.get_by_text("You have signed out.").wait_for()
+        other.unroute("**/auth/session")
+        other.close()
         self.assert_clean()
 
     def test_command_menu_and_list_keys(self):
@@ -1014,8 +1133,8 @@ class ConsoleBrowserTests(_BrowserBase):
             "link", name="Invitations"
         ).click()
         self.page.get_by_role("heading", name="Email invitations").wait_for()
-        self.page.get_by_label("Email", exact=True).fill("guest@example.org")
-        self.page.get_by_label("Email the invitation").uncheck()
+        self.page.get_by_label("Emails", exact=True).fill("guest@example.org")
+        self.page.get_by_label("Email the invitations").uncheck()
         self.page.get_by_role("button", name="Invite", exact=True).click()
         self.note("Invitation created.")
         first = self.page.get_by_label("Invitation link", exact=True).input_value()
@@ -1073,6 +1192,48 @@ class ConsoleBrowserTests(_BrowserBase):
         self.note("You joined shared.")
         self.assertEqual(self.role(pid, str(joiner)), "viewer")
         self.nav.get_by_role("link", name="shared", exact=True).wait_for()
+        self.assert_clean()
+
+    def test_owner_invites_several_people_at_once(self):
+        me = self.sign_in()
+        pid, users = self.team()
+        self.service.add_member(browser(users["owner"]), pid, me, "admin")
+        self.invite(pid, users["owner"], "pending@example.org")
+        self.go(f"/projects/{pid}/invitations", "Invitations")
+        field = self.page.get_by_label("Emails", exact=True)
+        # Pasted addresses, repeats counted once; one role and one request for all.
+        field.fill(
+            "ann@example.org Bo@Example.org, not-an-address\npending@example.org bo@example.org"
+        )
+        self.page.get_by_label("Email the invitations").uncheck()
+        self.page.get_by_role("button", name="Invite 4 people", exact=True).click()
+        self.note("2 invitations created. 2 not invited: see below.")
+        results = self.page.get_by_role("table", name="Invitation results")
+        for address, outcome in (
+            ("ann@example.org", "Invited"),
+            ("bo@example.org", "Invited"),
+            ("not-an-address", "Not a valid email address"),
+            ("pending@example.org", "Already has a pending invitation"),
+        ):
+            results.locator("tr", has_text=address).get_by_text(outcome).wait_for()
+        for address in ("ann@example.org", "bo@example.org"):
+            results.get_by_role("button", name=f"Copy invitation link for {address}").wait_for()
+        self.assertEqual(results.get_by_role("button").count(), 2)
+        # Only what is worth fixing stays in the field.
+        self.assertEqual(field.input_value(), "not-an-address")
+        self.assertEqual(
+            [
+                row[0]
+                for row in self.conn.execute(
+                    "SELECT invited_email_normalized FROM project_email_invitations "
+                    "WHERE project_id = %s AND status = 'pending' "
+                    "ORDER BY invited_email_normalized",
+                    (pid,),
+                )
+            ],
+            ["ann@example.org", "bo@example.org", "pending@example.org"],
+        )
+        self.assertIn(f"/api/projects/{pid}/invitations/batch", self.posted)
         self.assert_clean()
 
     def test_own_invitations_are_accepted_and_declined(self):
