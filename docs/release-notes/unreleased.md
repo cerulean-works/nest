@@ -8,6 +8,14 @@
 
 ## SDK
 
+- **A remote traceback shows your code, not Nest's.** The exception's
+  `remote_traceback` and message, and the run's output, leave out the worker's
+  own frames and show your files relative to your project, with their lines, and
+  never a path of the HPC host. A traceback longer than 60 lines is shown as its
+  tail after a line saying how many were left out. The worker log keeps the
+  complete traceback. The run's output changes once each Platform's worker
+  checkout is updated; the SDK applies the same rules to an older worker's
+  traceback (#327).
 - **A failed call says what happened to it.** A timeout reports the deadline of
   the request that failed (the capability check's 30 s, not `NEST_RPC_TIMEOUT`).
   A transport error or timeout on a submission names the execution ID when one

@@ -32,6 +32,44 @@ A `gpu=` function whose allocated GPUs are unusable does not run; it raises
 `RemoteExecutionError` with `remote_type` `nest.gpu.GpuUnavailableError`. See
 [GPU errors](gpus#gpu-errors).
 
+## The remote traceback
+
+`remote_traceback`, the exception's message and the run's output (`nest execution
+logs`, the Console's Output tab) show the traceback as your function raised it:
+
+```text
+Traceback (most recent call last):
+  File "pkg/boom.py", line 10, in explode
+    return helper()
+  File "pkg/boom.py", line 5, in helper
+    return 1 / 0
+           ~~^~~
+ZeroDivisionError: division by zero
+```
+
+- **Only your frames.** The frames of Nest's worker that called your function
+  are left out. The worker log, which only Platform administrators read, keeps
+  the complete traceback.
+- **Paths relative to your project.** A file of the [source project](source-packaging)
+  Nest sent shows its path in the project and its lines, even for a function
+  defined in the script you ran. A file of the standard library or an
+  environment's packages shows its path there (`json/decoder.py`); any other
+  file shows only its name. No frame shows a path of the HPC host (the worker's
+  directory, the job's directory or a home directory). A name such as `<string>` or
+  `<stdin>`, for code compiled from a string, is kept as it is: Nest cannot know
+  which file it came from.
+- **A bounded message.** When the traceback is longer than 60 lines, the
+  exception's message shows its last 60 after a line saying how many were left
+  out; `remote_traceback` keeps them all.
+
+The SDK applies the same rules to a traceback from a worker that predates them,
+except that their frames' lines stay as that worker sent them. It leaves out only
+frames that follow such a worker's own entry frame, so a project file that happens
+to be named `nest/worker.py` is never dropped. Only file names are rewritten: the
+exception's own text (`remote_message`) is your code's and is never changed or
+redacted. If the worker cannot format a traceback, it sends only the exception's
+last line, as Python formats it.
+
 ## Results that cannot be loaded locally
 
 `.remote()` and `job.result()` unpickle the function's return value in your

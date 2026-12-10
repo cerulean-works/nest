@@ -1,6 +1,5 @@
 import os
 import sys
-import traceback
 from pathlib import Path
 
 
@@ -66,12 +65,15 @@ def _execute(input_path, output_path, cloudpickle, outcome, logger, user_output)
     `outcome.RANK_RAISED_EXIT` for a distributed rank whose call raised, so that srun
     stops the other ranks.
     """
+    # What the user sees of a traceback: their own frames and paths (#327).
+    source_dir = input_path.parent / "source"
+    internal = (str(Path(__file__).parent), str(output_path.parent / ".nest-bootstrap"))
     try:
         with input_path.open("rb") as f:
             func, args, kwargs = cloudpickle.load(f)
 
         # The function's stdout and stderr go to its own file (#287).
-        with user_output.captured(output_path.parent):
+        with user_output.captured(output_path.parent, source_dir=source_dir, internal=internal):
             result = func(*args, **kwargs)
         if os.environ.get("NEST_DISCARD_RESULT") == "1":
             # A distributed call keeps only rank 0's value.
@@ -91,7 +93,9 @@ def _execute(input_path, output_path, cloudpickle, outcome, logger, user_output)
             "__nest_remote_error_v1__": True,
             "type": outcome.error_type_of(exc),
             "message": rank + str(exc),
-            "traceback": traceback.format_exc(),
+            "traceback": user_output.format_exception(
+                exc, source_dir=source_dir, internal=internal
+            ),
         }
 
         with outcome.publish(output_path) as f:
