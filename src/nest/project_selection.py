@@ -117,20 +117,7 @@ class PreferenceStore:
         self.path = path
 
     def _records(self) -> list[dict[str, Any]]:
-        try:
-            fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        except OSError:
-            return []
-        with os.fdopen(fd) as handle:
-            info = os.fstat(handle.fileno())
-            if os.name == "posix" and info.st_uid != os.getuid():
-                logger.warning("Ignoring a Nest preferences file owned by another user")
-                return []
-            try:
-                data = json.loads(handle.read(_MAX_FILE_BYTES))
-            except ValueError, UnicodeDecodeError:
-                logger.warning("Ignoring an unreadable Nest preferences file")
-                return []
+        data = read_private_json(self.path)
         if (
             not isinstance(data, dict)
             or data.get("kind") != PREFERENCES_KIND
@@ -187,22 +174,48 @@ class PreferenceStore:
         return True
 
     def _write(self, records: list[dict[str, Any]]) -> None:
-        directory = os.path.dirname(self.path)
-        os.makedirs(directory, mode=0o700, exist_ok=True)
-        fd, temporary = tempfile.mkstemp(prefix=".preferences-", dir=directory)
+        write_private_json(
+            self.path,
+            {"kind": PREFERENCES_KIND, "version": PREFERENCES_VERSION, "projects": records},
+        )
+
+
+def read_private_json(path: str) -> Any:
+    """
+    The JSON in `path`, or `None` when it is missing, unreadable, too large to be a
+    preferences file, or (on POSIX) owned by another user. A symbolic link is never
+    followed.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None
+    with os.fdopen(fd) as handle:
+        info = os.fstat(handle.fileno())
+        if os.name == "posix" and info.st_uid != os.getuid():
+            logger.warning("Ignoring a Nest preferences file owned by another user")
+            return None
         try:
-            with os.fdopen(fd, "w") as handle:
-                json.dump(
-                    {"kind": PREFERENCES_KIND, "version": PREFERENCES_VERSION, "projects": records},
-                    handle,
-                    indent=2,
-                )
-                handle.write("\n")
-            os.replace(temporary, self.path)
-        except BaseException:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(temporary)
-            raise
+            return json.loads(handle.read(_MAX_FILE_BYTES))
+        except ValueError, UnicodeDecodeError:
+            logger.warning("Ignoring an unreadable Nest preferences file")
+            return None
+
+
+def write_private_json(path: str, payload: Any) -> None:
+    """Writes `payload` to `path` atomically, mode `0600` in a `0700` directory."""
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".preferences-", dir=directory)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            json.dump(payload, handle, indent=2)
+            handle.write("\n")
+        os.replace(temporary, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
+        raise
 
 
 def preference_key(config: ClientConfig, user_id: UUID | str) -> PreferenceKey | None:

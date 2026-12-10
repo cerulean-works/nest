@@ -8,7 +8,7 @@
 	import { afterNavigate, goto, invalidate } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
-	import { RETURN_KEY, SHELL, signOut } from '#lib/api.ts';
+	import { read, RETURN_KEY, SHELL, SIGN_OUT, signOut, type Session } from '#lib/api.ts';
 	import HintLayer from '#lib/components/HintLayer.svelte';
 	import Mark from '#lib/components/Mark.svelte';
 	import Notes from '#lib/components/Notes.svelte';
@@ -20,6 +20,7 @@
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Sheet from '#lib/components/ui/sheet/index.js';
 	import { hint } from '#lib/hint.svelte.ts';
+	import { notify } from '#lib/notify.svelte.ts';
 	import { readCookie, readWidth, saveCookie, SIDEBAR_COOKIE, SIDEBAR_W } from '#lib/widths.ts';
 	import type { LayoutProps } from './$types';
 
@@ -90,11 +91,99 @@
 
 	/** Signing out failed: the session may still be live, so say so and offer to try again. */
 	let stuck = $state(false);
+	/** Signed out from this page: the sign-in view shows at once, whatever the shell's reload. */
+	let signedOut = $state(false);
+	/** The sign-out request in flight: a second choice shares its answer rather than racing it. */
+	let leaving: Promise<boolean> | null = null;
+
+	// This browser's other Console tabs hear of a sign-out and read the shell again: the server's
+	// answer, not the message, decides what they show.
+	const tabs = typeof BroadcastChannel === 'function' ? new BroadcastChannel(SIGN_OUT) : null;
 
 	async function leave() {
-		stuck = !(await signOut(fetch));
-		if (!stuck) notice = 'You have signed out.';
+		// The menu that asked closes first, so nothing it does on closing can cut the request.
+		drawer = false;
+		palette = false;
+		const ok = await (leaving ??= signOut(fetch).finally(() => (leaving = null)));
+		stuck = !ok;
+		if (ok) {
+			notice = 'You have signed out.';
+			signedOut = true;
+			tabs?.postMessage('signed-out');
+		}
 		await invalidate(SHELL);
+	}
+
+	/** When the server last answered an unprompted check; a check that failed doesn't count. */
+	let checked = 0;
+	/** The last unprompted check couldn't reach Nest. */
+	let unreachable = false;
+	const RECHECK_MS = 15_000;
+	/** The unprompted check in flight, and the reason a signed-out answer is shown with. */
+	let checking: Promise<void> | null = null;
+	let checkWhy: string | null = null;
+	/** A sign-out was announced while a check was in flight: read once more after it. */
+	let again = false;
+
+	/**
+	 * The session may have ended elsewhere (another tab or window, the CLI, a revocation). A check
+	 * nobody asked for only reads `/auth/session`, and changes the page only on the server's own
+	 * answer: signed out, or signed in as someone else. Unreachable, it keeps the page and whatever
+	 * was typed on it; a navigation or Try again reads the whole shell as before.
+	 */
+	function recheck(why: string | null = null): Promise<void> {
+		if (why) checkWhy = why;
+		if (checking) {
+			// One request at a time. A refocus shares the check in flight; a sign-out announced
+			// meanwhile can't, since that check's answer may predate it: one more read follows.
+			if (why) again = true;
+			return checking;
+		}
+		checking = (async () => {
+			do {
+				again = false;
+				await probe();
+			} while (again);
+		})().finally(() => {
+			checking = null;
+			checkWhy = null;
+		});
+		return checking;
+	}
+
+	async function probe() {
+		const shell = data.shell;
+		if (!shell || signedOut) return;
+		let session: Session | null;
+		try {
+			session = await read<Session>(fetch, '/auth/session');
+		} catch {
+			// Said once until Nest answers again: the page may be out of date, nothing more.
+			if (!unreachable) notify('Nest couldn’t be reached. This page may be out of date.', 'bad');
+			unreachable = true;
+			return;
+		}
+		unreachable = false;
+		checked = Date.now();
+		// A sign-out may have finished while this check waited: its answer no longer counts.
+		if (signedOut || data.shell !== shell) return;
+		if (session?.user_id === shell.session.user_id) return;
+		if (!session) {
+			notice = checkWhy;
+			signedOut = true;
+		}
+		await invalidate(SHELL);
+	}
+
+	$effect(() => {
+		if (!tabs) return;
+		tabs.onmessage = () => void recheck('You have signed out.');
+		return () => tabs.close();
+	});
+
+	function onvisibilitychange() {
+		if (document.visibilityState === 'visible' && Date.now() - checked >= RECHECK_MS)
+			void recheck();
 	}
 
 	/** `[` hides or shows the sidebar, as in Flock, unless someone is typing. */
@@ -121,6 +210,7 @@
 </script>
 
 <svelte:window {onkeydown} />
+<svelte:document {onvisibilitychange} />
 
 {#if stuck}
 	<SignIn
@@ -128,6 +218,8 @@
 		message="Nest could not end your session. Try again."
 		onretry={leave}
 	/>
+{:else if signedOut}
+	<SignIn title="Sign in to Nest" message={notice} />
 {:else if data.failed}
 	<SignIn
 		title="Nest is unavailable"

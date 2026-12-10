@@ -32,6 +32,16 @@
 	$effect(() => {
 		if (!touched && session.email) recipient = session.email;
 	});
+	/**
+	 * Focus selects the prefilled address, so typing replaces it rather than appending. The
+	 * mouseup that focused the field would place the caret and drop the selection: it's skipped.
+	 */
+	let selected = false;
+	function selectPrefill(e: FocusEvent & { currentTarget: HTMLInputElement }) {
+		if (touched || !recipient) return;
+		e.currentTarget.select();
+		selected = true;
+	}
 
 	/**
 	 * The idempotency key of the send in progress. A send that never got an answer (the network
@@ -212,6 +222,12 @@
 							type="email"
 							bind:value={recipient}
 							oninput={() => (touched = true)}
+							onfocus={selectPrefill}
+							onmouseup={(e) => {
+								if (selected) e.preventDefault();
+								selected = false;
+							}}
+							onblur={() => (selected = false)}
 							maxlength={320}
 							autocomplete="email"
 							placeholder="ada@example.org"
@@ -253,6 +269,8 @@
 						<span class="block text-xs text-muted-foreground"
 							>by {t.requested_by.name ?? 'an administrator'}</span
 						>
+						<!-- The To column shows from sm up; narrower, the recipient is told here. -->
+						<span class="block text-xs text-muted-foreground sm:hidden">to {t.recipient_hint}</span>
 					{:else if id === 'to'}
 						<span class="text-muted-foreground">{t.recipient_hint}</span>
 					{:else if id === 'status'}

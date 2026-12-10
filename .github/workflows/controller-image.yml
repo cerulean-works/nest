@@ -71,6 +71,9 @@ jobs:
           - group: two-environments
             title: Test Main and Release side by side behind one real Traefik (#118)
             script: bash tests/smoke_two_environments.sh
+          - group: redeploy-reclone
+            title: Test that a re-cloned checkout leaves the running gRPC services intact (#246)
+            script: bash tests/smoke_redeploy_reclone.sh
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up uv

@@ -7,8 +7,9 @@ from pathlib import Path
 
 import cloudpickle
 
-from . import outcome, source
+from . import outcome, python_version, source
 from ._logging import configure_logging, get_logger, operation, request_context
+from .errors import PythonVersionMismatchError
 from .gpu import GpuUnavailableError, check_gpu_access
 
 logger = get_logger("nest.worker")
@@ -25,6 +26,12 @@ def main() -> int:
     output file with cloudpickle, then the plain-JSON outcome sidecar
     (`outcome.json`, see [`outcome`]) saying whether the call returned or raised,
     so the Controller can tell without unpickling the result.
+
+    When the Controller staged the client's Python version beside the input
+    ([`python_version.VERSION_FILE`]), first compares it with the interpreter that
+    would unpickle the call (the user interpreter, or this one); on a mismatch,
+    writes a `nest.errors.PythonVersionMismatchError` record instead and does not
+    run the call, rather than failing while unpickling.
 
     When the worker script passes a GPU request (`NEST_GPU_REQUESTED`), first runs
     [`gpu.check_gpu_access`]; if the GPUs Slurm assigned are unusable, writes a
@@ -64,6 +71,14 @@ def main() -> int:
     logger.info("Worker input job_dir=%s user_environment=%s", input_path.parent, bool(user_python))
     # A retry runs in the same directory: never report an earlier attempt's outcome.
     outcome.clear(output_path.parent)
+
+    # cloudpickle loads only in the Python minor version that pickled the call.
+    try:
+        check_python_version(input_path.parent, user_python or None)
+    except PythonVersionMismatchError as exc:
+        logger.error("Python version check failed job_dir=%s: %s", input_path.parent, exc)
+        _write_error(output_path, exc)
+        return _raised_status()
 
     # The caller's source, extracted once per job by the worker script, is importable
     # before the call is unpickled, and is the call's working directory.
@@ -181,6 +196,79 @@ def main() -> int:
 def _raised_status() -> int:
     """Exit status after recording a `raised` outcome; see [`worker.main`]."""
     return outcome.RANK_RAISED_EXIT if outcome.distributed() else 0
+
+
+def check_python_version(job_dir: Path, user_python: str | None) -> None:
+    """
+    Compares the client's Python major.minor, staged in `job_dir` by the Controller
+    ([`python_version.VERSION_FILE`]), with the interpreter that would unpickle the
+    call: `user_python`, asked in a separate process, or this one. Checks nothing
+    only when no version was staged (an older client or Controller). A staged
+    version that is malformed, or a user interpreter that does not report its own
+    version, fails closed: the call is not run, since it cannot be shown safe.
+
+    Raises:
+        [`errors.PythonVersionMismatchError`]: If the versions differ, or a staged
+            version cannot be verified.
+    """
+    try:
+        expected = (job_dir / python_version.VERSION_FILE).read_text().strip()
+    except FileNotFoundError:
+        return
+    if not python_version.is_version(expected):
+        raise PythonVersionMismatchError(
+            f"The staged client Python version {expected[:32]!r} is not a major.minor "
+            "such as 3.14, so the call's interpreter could not be verified; it did not "
+            "run. Call again; if it persists, report it to the Platform operator"
+        )
+    if user_python is None:
+        actual = python_version.client_version()
+    else:
+        actual = _probe_version(user_python)
+    logger.info("Python version expected=%s actual=%s", expected, actual)
+    python_version.check_interpreter(expected, actual, user_environment=user_python is not None)
+
+
+def _probe_version(user_python: str) -> str:
+    """
+    The major.minor `user_python` reports: the last line its probe prints, so a
+    startup message before it is tolerated.
+
+    Raises:
+        [`errors.PythonVersionMismatchError`]: If the interpreter cannot be started,
+            times out, fails, or prints no major.minor.
+    """
+    try:
+        probe = subprocess.run(
+            [user_python, "-I", "-c", python_version.PROBE],
+            capture_output=True,
+            text=True,
+            timeout=PYTHON_PROBE_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        reason = (
+            f"did not report it within {PYTHON_PROBE_TIMEOUT:g} seconds"
+            if isinstance(exc, subprocess.TimeoutExpired)
+            else f"could not be started ({exc.strerror or exc})"
+        )
+    else:
+        lines = [line.strip() for line in probe.stdout.splitlines() if line.strip()]
+        actual = lines[-1] if lines else ""
+        if probe.returncode == 0 and python_version.is_version(actual):
+            return actual
+        reason = f"exited with status {probe.returncode} without reporting it"
+    logger.error("User interpreter version unknown python=%s: %s", user_python, reason)
+    raise PythonVersionMismatchError(
+        f"The call's environment interpreter {user_python} was asked for its Python "
+        f"version before unpickling and {reason}, so the call did not run. Call "
+        "again; if it persists, the environment may be broken: report it to the "
+        "Platform operator, who can remove it so that it is rebuilt"
+    )
+
+
+PYTHON_PROBE_TIMEOUT = 60.0
+"""Most seconds the user interpreter may take to report its version."""
 
 
 SOURCE_PATH_VARIABLE = "NEST_SOURCE_PATH"

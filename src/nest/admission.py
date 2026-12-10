@@ -133,12 +133,14 @@ from .backends.slurm import (
     worker_shape,
 )
 from .config import (
+    WORKER_JOB_NAME,
     AdmissionLimits,
     JobShapePolicy,
     PartitionPolicy,
     PlatformProfile,
     call_memory_mb,
     environment_build_problem,
+    slurm_job_name,
     slurm_time_seconds,
 )
 from .db.connection import Database, DatabaseError
@@ -150,6 +152,7 @@ from .db.executions import (
     AttemptInFlightError,
     AuthorityNotPermittedError,
     BindingNotVerifiedError,
+    CallIdentity,
     CancelResult,
     Execution,
     ExecutionClosedError,
@@ -466,6 +469,10 @@ class SubmissionRequest:
         memory (`str | None`): Memory per node asked for (`ExecuteRequest.memory`),
             a Slurm size such as `32G`; it overrides the Platform's
             `MEMORY_PER_GPU`.
+        job_name (`str | None`): Slurm job name asked for
+            (`ExecuteRequest.job_name`), before the `nest-` prefix is applied. The
+            request digest holds the prefixed name, so the two spellings of one name
+            are the same request.
         workdir, script (`str | None`): The batch script (`SubmitJob`).
         script_args (`tuple[str, ...]`): Its arguments.
         source_digest (`str | None`): Digest of the serialized call (`Execute`).
@@ -480,6 +487,14 @@ class SubmissionRequest:
         detached (`bool`): A detached `SubmitExecution` (C03), not a blocking
             `Execute`. Part of the request digest, so one idempotency key never
             names both.
+        python_version (`str | None`): The client's Python major.minor
+            (`ExecuteRequest.python_version`), validated already.
+        function (`tuple[str, str] | None`): The called function's module and
+            qualname (`ExecuteRequest.function`), validated already.
+
+    `python_version` and `function` are recorded with each attempt for display
+    and are not part of the request digest, so a retry from an SDK that sends
+    them is the same request as one from an SDK that did not.
     """
 
     kind: str
@@ -491,6 +506,7 @@ class SubmissionRequest:
     partition: str | None = None
     time: str | None = None
     memory: str | None = None
+    job_name: str | None = None
     workdir: str | None = None
     script: str | None = None
     script_args: tuple[str, ...] = ()
@@ -500,6 +516,8 @@ class SubmissionRequest:
     idempotency_key: str | None = None
     authority: str | None = None
     detached: bool = False
+    python_version: str | None = None
+    function: tuple[str, str] | None = None
 
     def requested_options(self) -> dict[str, Any]:
         """The options as requested, before any default; part of the request digest."""
@@ -507,11 +525,23 @@ class SubmissionRequest:
         if self.nodes:
             # Only when set, so the digest of a single-process request is unchanged.
             options["nodes"] = self.nodes
-        # `memory` only when set, so the digest of a call without it is unchanged.
-        for name in ("platform", "account", "partition", "time", "memory", "workdir", "script"):
+        # `memory` and `job_name` only when set, so the digest of a call without them
+        # is unchanged.
+        for name in (
+            "platform",
+            "account",
+            "partition",
+            "time",
+            "memory",
+            "job_name",
+            "workdir",
+            "script",
+        ):
             value = getattr(self, name)
             if value is not None:
-                options[name] = value
+                # The job name as submitted, so "train" and "nest-train" (the same
+                # Slurm name) are one request under one idempotency key.
+                options[name] = slurm_job_name(value) if name == "job_name" else value
         if self.kind == "batch":
             options["script_args"] = list(self.script_args)
         if self.source_digest is not None:
@@ -1040,6 +1070,7 @@ class RegistryAdmission:
                 options=options,
                 source_digest=request.source_digest,
                 environment_digest=request.environment_digest,
+                call=CallIdentity(request.python_version, *(request.function or (None, None))),
                 provider=self.provider_approval,
                 provider_revocations=self.provider_revocations,
                 submitter=submitter,
@@ -1450,6 +1481,11 @@ class RegistryAdmission:
         elif (memory := self.worker_memory_mb(request, shape)) is not None:
             # Bounded admission passes the worker script's default explicitly.
             options["memory"] = ResolvedOption.defaulted(f"{memory}M", "worker")
+        if request.kind == "execution" and request.job_name:
+            # Recorded as submitted (nest-prefixed); the Controller validated it.
+            options["job_name"] = ResolvedOption.requested(
+                slurm_job_name(request.job_name), default=WORKER_JOB_NAME, default_source="worker"
+            )
         if request.kind == "batch":
             options["workdir"] = ResolvedOption.requested(request.workdir)
             options["script"] = ResolvedOption.requested(request.script)
@@ -1647,6 +1683,50 @@ class RegistryAdmission:
             protocol,
         )
         return protocol
+
+    def record_runtime_digest(self, admission: Admission, backend: SlurmBackend) -> str | None:
+        """
+        Records the `sha256:` digest of the worker runtime image (SIF) on the
+        attempt's login node, while the attempt is still `submitting`, for the
+        Console and `GetExecution` to show.
+
+        Best effort: the digest identifies what ran, but never decides whether it
+        runs. If the image cannot be read or the record cannot be written, the
+        attempt keeps no digest (shown as not recorded) and the submission goes on;
+        the fence before `sbatch` still stops a cancelled attempt.
+
+        Returns:
+            `str` | `None`: The digest recorded, or `None`.
+        """
+        try:
+            runtime = backend.runtime_digest()
+        except (InfrastructureError, ValueError) as exc:
+            logger.warning(
+                "Runtime digest not recorded execution_id=%s attempt=%s error=%s",
+                admission.execution_id,
+                admission.attempt.attempt_number,
+                type(exc).__name__,
+            )
+            return None
+        try:
+            recorded = self.registry.record_runtime_digest(admission.attempt.id, runtime)
+        except (DatabaseError, ExecutionRegistryError) as exc:
+            logger.warning(
+                "Runtime digest not recorded execution_id=%s attempt=%s error=%s",
+                admission.execution_id,
+                admission.attempt.attempt_number,
+                type(exc).__name__,
+            )
+            return None
+        if not recorded:
+            return None
+        logger.info(
+            "Runtime digest recorded execution_id=%s attempt=%s runtime_digest=%s",
+            admission.execution_id,
+            admission.attempt.attempt_number,
+            runtime,
+        )
+        return runtime
 
     def _shares_artifacts(self, admission: Admission) -> bool:
         """

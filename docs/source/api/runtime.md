@@ -55,6 +55,18 @@ usable. See [Run functions on GPUs](../gpus).
 
 [[autodoc]] gpu.GpuUnavailableError
 
+## Python version check
+
+cloudpickle loads a call only in the Python minor version that pickled it. The client
+checks the project's `requires-python` before sending, and the worker checks the
+interpreter before unpickling. See [Python version](../project-dependencies#python-version).
+
+[[autodoc]] python_version.check_project
+
+[[autodoc]] python_version.check_interpreter
+
+[[autodoc]] worker.check_python_version
+
 ## User environment runner
 
 The worker invokes this runner in isolated Python mode and supplies a

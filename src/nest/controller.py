@@ -1,9 +1,10 @@
 import json
 import re
 import signal
+import threading
 import time
 from concurrent import futures
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from functools import wraps
 from typing import NoReturn
 from uuid import UUID
@@ -12,6 +13,8 @@ import cloudpickle
 import grpc
 import psycopg
 
+from . import function_name as nest_function
+from . import python_version as nest_python
 from ._logging import (
     configure_logging,
     current_request_id,
@@ -53,7 +56,6 @@ from .authz.workload import (
     ServiceDeniedError,
 )
 from .backends.slurm import (
-    FINAL_JOB_STATES,
     BuildProgress,
     InvalidShapeError,
     ShapeMemoryUnsetError,
@@ -63,15 +65,17 @@ from .backends.slurm import (
     check_worker_shape,
     environment_id,
     new_execution_id,
-    parse_exit_code,
+    worker_allocation,
     worker_shape,
 )
 from .config import (
+    AUTO_PARTITION,
     ConfigError,
     ControllerConfig,
     JobShapePolicy,
     _is_loopback_address,
     call_memory_mb,
+    check_call_job_name,
     check_call_partition,
     check_call_time,
     load_controller_config,
@@ -95,6 +99,7 @@ from .detached import (
     attempt_statuses,
     execution_status,
     execution_summary,
+    observed_status,
     page_position,
     page_token,
 )
@@ -115,12 +120,14 @@ from .errors import (
     SubmissionUnknownError,
 )
 from .executor import execute
+from .gpu_types import GpuTypeError, resolve_gpu_type
 from .mail import start_email_service
 from .outcome import WORKER_PROTOCOL, InvalidOutcomeError
 from .proto import execution_pb2, execution_pb2_grpc
 from .rpc_guard import RpcGuard, current_client, server_options
 from .source import InvalidSourceError
 from .source import verify as verify_source
+from .worker_bundle import BundleError, WorkerBundle
 
 logger = get_logger("nest.controller")
 
@@ -319,6 +326,14 @@ def _staged_source(request) -> StagedSource | None:
         digest=request.source.digest,
         python_paths=tuple(request.source.python_paths),
     )
+
+
+def _python_version(request) -> str | None:
+    """
+    The client's Python major.minor (`ExecuteRequest.python_version`), which
+    `_validate_execute` already checked, or `None` from a client older than the field.
+    """
+    return request.python_version or None
 
 
 def _single_metadata(context, key: str) -> str | None:
@@ -727,6 +742,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             time=request.time or None,
             memory=request.memory or None,
             partition=request.partition or None,
+            job_name=request.job_name or None,
             source_digest=digest(request.payload),
             environment_digest=environment_digest,
             # The source changes what runs, so a retry under the same key with
@@ -738,6 +754,13 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 else None
             ),
             detached=detached,
+            # Recorded with the attempt, never part of the request digest.
+            python_version=_python_version(request),
+            function=(
+                (request.function.module, request.function.qualname)
+                if request.HasField("function")
+                else None
+            ),
             **self._submission_metadata(context),
         )
 
@@ -827,6 +850,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         # Pinned before staging: decides the attempt's artifact directory and how
         # its completion settles, whatever is deployed later.
         protocol = admission_service.pin_worker_protocol(admission, backend)
+        admission_service.record_runtime_digest(admission, backend)
         job_id, job_dir = backend.submit_payload(
             request.payload,
             gpu=request.gpu,
@@ -837,6 +861,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             partition=admission.partition,
             time=admission.time,
             memory_mb=admission.memory_mb,
+            # Validated already; the backend adds the nest- prefix.
+            job_name=request.job_name or None,
             bounded=admission.bounded,
             # The selected partition's shape; None keeps the Platform's.
             partition_shape=admission.shape,
@@ -847,6 +873,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             nodes=request.nodes,
             worker_protocol=protocol,
             source=_staged_source(request),
+            python_version=_python_version(request),
         )
         logger.info("Worker submitted job_id=%s job_dir=%s", job_id, job_dir)
         return job_id, job_dir, protocol
@@ -1178,8 +1205,14 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         Refuses empty environment files, negative resource counts, a time limit
         that is not a bounded, positive Slurm time (`invalid_time`: unparsable, `0`
         or `UNLIMITED`), a memory size that is not a bounded, positive Slurm size
-        (`invalid_memory`) and a partition that is not one Slurm partition name
-        (`invalid_partition`), before anything is authorized or recorded.
+        (`invalid_memory`), the reserved partition `auto`
+        (`partition_auto_unavailable`, `FAILED_PRECONDITION`), a partition that is
+        not one Slurm partition name (`invalid_partition`) and a job name that is not 1-64 letters, digits, `.`,
+        `_` or `-` after the `nest-` prefix (`invalid_job_name`), a Python version
+        that is not a major.minor such as `3.14` (`invalid_python_version`), a
+        malformed function name (`invalid_function_name`, see [`function_name`]), and any
+        explicit GPU type (see `_refuse_gpu_type`), before anything is authorized or
+        recorded.
         """
         if request.memory:
             try:
@@ -1199,6 +1232,21 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     grpc.StatusCode.INVALID_ARGUMENT,
                     _status_details(f"{exc}; nothing was submitted [invalid_time]"),
                 )
+        if request.partition == AUTO_PARTITION:
+            # `auto` is the reserved automatic-placement request (partition_auto),
+            # which this Controller does not advertise. Never read it as a literal
+            # name, which would run the call on a partition that happens to be
+            # called `auto` (a default may be). An unset partition still runs on
+            # the default, whatever its name.
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "partition_auto_unavailable"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                _status_details(
+                    "partition='auto' asks the Controller to place the call itself, which "
+                    "this Controller does not do; name a partition or leave it unset; "
+                    "nothing was submitted [partition_auto_unavailable]"
+                ),
+            )
         if request.partition:
             try:
                 check_call_partition(request.partition)
@@ -1208,6 +1256,39 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     grpc.StatusCode.INVALID_ARGUMENT,
                     _status_details(f"{exc}; nothing was submitted [invalid_partition]"),
                 )
+        if request.job_name:
+            try:
+                check_call_job_name(request.job_name)
+            except ValueError as exc:
+                context.set_trailing_metadata(((ERROR_KIND_METADATA, "invalid_job_name"),))
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    _status_details(f"{exc}; nothing was submitted [invalid_job_name]"),
+                )
+        if request.python_version and not nest_python.is_version(request.python_version):
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "invalid_python_version"),))
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                _status_details(
+                    f"Invalid Python version {request.python_version!r}, expected a "
+                    "major.minor such as 3.14; nothing was submitted [invalid_python_version]"
+                ),
+            )
+        if request.HasField("function") and not (
+            nest_function.is_module(request.function.module)
+            and nest_function.is_qualname(request.function.qualname)
+        ):
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "invalid_function_name"),))
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                _status_details(
+                    "Invalid function name: the module and qualname must each be at most "
+                    f"{nest_function.MAX_LENGTH} characters of dotted Python identifiers; "
+                    "nothing was submitted [invalid_function_name]"
+                ),
+            )
+        if request.gpu_type:
+            ExecutionService._refuse_gpu_type(request, context)
         if request.HasField("environment"):
             env = request.environment
 
@@ -1250,6 +1331,41 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 verified.size,
                 len(request.source.archive),
             )
+
+    @staticmethod
+    def _refuse_gpu_type(request, context) -> None:
+        """
+        Refuses an explicit GPU type (`ExecuteRequest.gpu_type`) before anything is
+        authorized or recorded: `invalid_gpu_type` (`INVALID_ARGUMENT`) for a value
+        that is not a GPU type name, else `gpu_type_unsupported`
+        (`FAILED_PRECONDITION`). This Controller has no operator GPU capability
+        inventory to validate a type against and lower it to a typed GRES or an
+        enforced `--constraint` (see [`gpu_types.resolve_gpu_type`]), so it never
+        lists `gpu_type/v1` and fails closed rather than run the call on untyped
+        GPUs. A Platform-wide refusal, so it reveals nothing about grants.
+        """
+        try:
+            resolve_gpu_type(
+                request.gpu_type,
+                gpus_per_node=worker_allocation(request.gpu, request.cpu)[0],
+                partition=request.partition or "default",
+                inventory=None,
+                entitlement=None,
+                now=datetime.now(UTC),
+            )
+        except GpuTypeError as exc:
+            kind = "invalid_gpu_type" if exc.code == "invalid" else "gpu_type_unsupported"
+            code = (
+                grpc.StatusCode.INVALID_ARGUMENT
+                if exc.code == "invalid"
+                else grpc.StatusCode.FAILED_PRECONDITION
+            )
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, kind),))
+            reason = str(exc).rstrip(".")
+            context.abort(code, _status_details(f"{reason}; nothing was submitted [{kind}]"))
+            raise AssertionError("context.abort raises") from None
+        # Unreachable without an inventory; refuse rather than drop the type.
+        raise AssertionError("an explicit GPU type resolved without an inventory")
 
     def _check_shape(self, request, context, mode: str) -> None:
         """
@@ -1312,8 +1428,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         time: a longer job keeps running after this call times out. A request
         `memory` is the worker job's `sbatch --mem` per node (bounded by
         `NEST_LIMIT_MEMORY_PER_NODE` under admission limits), in place of the
-        Platform's `MEMORY_PER_GPU`; the environment build keeps its own. The local
-        executor ignores both.
+        Platform's `MEMORY_PER_GPU`; the environment build keeps its own. A request
+        `job_name` is the worker job's `sbatch --job-name`, always with the `nest-`
+        prefix (see [`config.slurm_job_name`]); unset keeps `nest-worker`. The local
+        executor ignores all three.
 
         Args:
             request (`execution_pb2.ExecuteRequest`): Serialized call, resource counts,
@@ -1385,7 +1503,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         mode = self.executor or load_executor()
         logger.info(
             "Execution received rpc=%s executor=%s gpu=%s cpu=%s nodes=%s time=%s memory=%s "
-            "partition=%s payload_bytes=%s",
+            "partition=%s job_name=%s payload_bytes=%s",
             rpc,
             mode,
             request.gpu,
@@ -1394,6 +1512,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             request.time or None,
             request.memory or None,
             request.partition or None,
+            request.job_name or None,
             len(request.payload),
         )
         registry = mode == "slurm" and self.admission is not None
@@ -1445,6 +1564,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 **({"time": request.time} if request.time else {}),
                 **({"memory": request.memory} if request.memory else {}),
                 **({"partition": request.partition} if request.partition else {}),
+                **({"job_name": request.job_name} if request.job_name else {}),
             },
             # The registry's admission selects and authorizes the Platform itself.
             platform_bound=mode == "slurm" and self.admission is None,
@@ -1511,9 +1631,11 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     execution_id=execution_id,
                     time=request.time or None,
                     memory_mb=_request_memory_mb(request),
+                    job_name=request.job_name or None,
                     nodes=request.nodes,
                     worker_protocol=protocol,
                     source=_staged_source(request),
+                    python_version=_python_version(request),
                 )
 
                 logger.info("Worker submitted job_id=%s job_dir=%s", job_id, job_dir)
@@ -1873,84 +1995,14 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
     ) -> execution_pb2.ExecutionStatus:
         """
         The execution's state, refreshed from Slurm through this Controller's own
-        channel when its latest attempt has a live job this Controller may operate.
-        Missing evidence never settles anything: a failed query, or a job Slurm no
-        longer reports, leaves the recorded state with `evidence` `unavailable`.
-        With `exit_code`, a final job's exit code is read from accounting too.
+        channel (see [`detached.observed_status`]); a database failure is
+        `UNAVAILABLE`.
         """
         admission = self.admission
         assert admission is not None
-        execution, attempt = self._latest(context, record)
-        evidence = "recorded"
-        if (
-            attempt is not None
-            and attempt.status in ("submitted", "running")
-            and attempt.slurm_job_id is not None
-        ):
-            refusal = admission.operable(attempt)
-            if refusal is not None:
-                evidence = refusal
-            else:
-                try:
-                    state = admission.backend.status(attempt.slurm_job_id)
-                except InfrastructureError as exc:
-                    logger.warning(
-                        "Execution status not refreshed execution_id=%s job_id=%s kind=%s",
-                        attempt.execution_id,
-                        attempt.slurm_job_id,
-                        exc.kind,
-                    )
-                    evidence = "unavailable"
-                else:
-                    base = state.split()[0] if state else ""
-                    # A job Slurm no longer reports is not evidence of anything.
-                    evidence = "unavailable" if base in ("", "UNKNOWN") else "current"
-                    admission.observe(
-                        {
-                            "attempt_id": attempt.id,
-                            "execution_id": attempt.execution_id,
-                            "kind": execution.kind if execution else None,
-                            "status": attempt.status,
-                        },
-                        state,
-                    )
-                    execution, attempt = self._latest(context, record)
-        elif attempt is not None and attempt.status == "unknown":
-            evidence = admission.operable(attempt) or "recorded"
-        assert execution is not None
-        return execution_status(
-            execution, attempt, evidence, self._exit_code(attempt) if exit_code else None
+        return self._guarded(
+            context, lambda: observed_status(admission, record, exit_code=exit_code)
         )
-
-    def _exit_code(self, attempt) -> tuple[int, int] | None:
-        """
-        A final attempt's `(exit status, signal)` from Slurm accounting, read now
-        through this Controller's own channel; `None` when it is not final, has no
-        job, may not be operated here, or accounting does not report a final state
-        with a well-formed `ExitCode`. Never fails the status it is part of.
-        """
-        admission = self.admission
-        assert admission is not None
-        if (
-            attempt is None
-            or attempt.status not in ("succeeded", "failed", "cancelled")
-            or attempt.slurm_job_id is None
-            or admission.operable(attempt) is not None
-        ):
-            return None
-        try:
-            record = admission.backend.accounting(attempt.slurm_job_id)
-        except InfrastructureError as exc:
-            logger.warning(
-                "Exit code not read execution_id=%s job_id=%s kind=%s",
-                attempt.execution_id,
-                attempt.slurm_job_id,
-                exc.kind,
-            )
-            return None
-        if record is None or record.state.split()[0] not in FINAL_JOB_STATES:
-            return None
-        return parse_exit_code(record.exit_code)
 
     def _repeated_submission(self, context, principal, attribution, submission):
         """
@@ -2067,6 +2119,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 **({"time": request.time} if request.time else {}),
                 **({"memory": request.memory} if request.memory else {}),
                 **({"partition": request.partition} if request.partition else {}),
+                **({"job_name": request.job_name} if request.job_name else {}),
             },
         )
         # A repeat of an accepted submission is answered before any capacity check:
@@ -2141,15 +2194,95 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         `time` or `nodes` to a Controller that would silently drop it. A Controller
         older than this RPC answers `UNIMPLEMENTED`.
 
-        Reveals nothing about the caller, a Project or the Platform, but with
-        session authentication it still needs a Nest CLI session
+        `platform` names the Platform calls run on when they are admitted through
+        the Execution Registry (the SDK keys a saved partition choice by it), and
+        is empty otherwise. Nothing about the caller or a Project is revealed, but
+        with session authentication it still needs a Nest CLI session
         (`UNAUTHENTICATED` otherwise) and counts against the caller's rate limit.
         A service principal may call it, without a grant, where the operator
         enabled service execution (D10), so its SDK can send `time`; elsewhere it
         is refused as on every other RPC.
         """
         self._authenticate(context, "GetCapabilities")
-        return execution_pb2.Capabilities(features=sorted(REQUEST_FEATURES))
+        return execution_pb2.Capabilities(
+            features=sorted(REQUEST_FEATURES), platform=self._registry_platform()
+        )
+
+    def _registry_platform(self) -> str:
+        """The served Platform's slug when calls are admitted through the registry, else ``""``."""
+        if self.admission is None or (self.executor or load_executor()) != "slurm":
+            return ""
+        return self.admission.profile.id
+
+    @_logged_rpc
+    def ListPartitions(self, request, context):
+        """
+        Lists the Slurm partitions a call may select on this Controller's Platform:
+        its default partition, then those the operator lists in `<prefix>PARTITIONS`,
+        each with its job-shape ceilings and whether the `x-nest-project-id`
+        Project may select it (the default always; a listed one when one of the
+        Project's active Slurm accounts on the Platform, usable in its SSH mode, is
+        entitled to it, see `nest-db account allow-partition`). For `nest
+        partitions list`.
+
+        Read-only and advisory: a call is admitted again from scratch, against the
+        account it resolves to. A User needs `run.read` in the Project and the
+        Platform's grant, exactly as `ListExecutions`; a service principal, which
+        never selects a partition, is refused. It needs the Execution Registry
+        (`FAILED_PRECONDITION`, `detached_unavailable`, otherwise), the only path
+        that selects a partition.
+        """
+        principal = self._authenticate_user(context, "ListPartitions")
+        admission = self._require_registry(context, "ListPartitions")
+        access = self.access
+        assert access is not None and principal is not None
+        try:
+            project_id = access.project_of(context.invocation_metadata())
+        except ProjectRequiredError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+            raise AssertionError("context.abort raises") from None
+        try:
+            self._guarded(
+                context, lambda: access.authorize_list(principal, project_id, read="partitions")
+            )
+        except AccessDeniedError as exc:
+            _abort_denied(context, exc, "Project")
+        assert access.platform_id is not None
+        platform_id = access.platform_id
+        profile = admission.profile
+        mapping = self._guarded(
+            context, lambda: admission.accounts.store.mapping(project_id, platform_id)
+        )
+        entitled = {
+            name
+            for link in mapping.links
+            if link.account.active and profile.ssh_mode in link.modes
+            for name in link.partitions
+        }
+        policies = [profile.partition_policy(profile.partition), *profile.partitions]
+        partitions = []
+        for policy in policies:
+            assert policy is not None
+            shape = policy.shape
+            default = policy.name == profile.partition
+            partitions.append(
+                execution_pb2.PartitionInfo(
+                    name=policy.name,
+                    is_default=default,
+                    entitled=default or policy.name in entitled,
+                    cpus_per_node=shape.cpus_per_node or 0,
+                    max_gpus=shape.max_gpus or 0,
+                    max_nodes=shape.max_nodes or 0,
+                    max_time=policy.max_time or "",
+                )
+            )
+        logger.info(
+            "Partitions listed project_id=%s count=%s entitled=%s",
+            project_id,
+            len(partitions),
+            sum(p.entitled for p in partitions),
+        )
+        return execution_pb2.ListPartitionsResponse(platform=profile.id, partitions=partitions)
 
     @_logged_rpc
     def GetExecution(self, request, context):
@@ -2571,6 +2704,15 @@ def build_backend(config: ControllerConfig) -> SlurmBackend | None:
         identity, known_hosts = materialize_ssh_credentials(config.ssh)
     node = profile.login_nodes[0]
     workdir = profile.workdir
+    bundle = WorkerBundle.load(config.worker_bundle) if config.worker_bundle else None
+    if bundle is not None:
+        logger.info("Worker bundle loaded %s path=%s", bundle.describe(), bundle.path)
+    else:
+        logger.warning(
+            "No worker bundle is set (NEST_WORKER_BUNDLE); jobs run the Platform's legacy "
+            "project/ checkout at %s/project",
+            (workdir or "").rstrip("/"),
+        )
     return SlurmBackend(
         SlurmConfig(
             ssh_host=node.host,
@@ -2596,8 +2738,37 @@ def build_backend(config: ControllerConfig) -> SlurmBackend | None:
             cancel_blocked=config.cancel_blocked_jobs,
             # Room for the ExecuteResponse envelope (a tag and a length varint).
             max_result_bytes=config.rpc.max_message_bytes - 16,
+            worker_bundle=bundle,
         )
     )
+
+
+def stage_worker_bundle(backend: SlurmBackend | None) -> threading.Thread | None:
+    """
+    Stages the Controller's worker bundle on its Platform in the background.
+
+    Best effort: a failure is logged, and the first submission tries again (see
+    [`backends.slurm.SlurmBackend.ensure_worker_bundle`]), so a cluster that is
+    unreachable at startup never stops the Controller from serving.
+
+    Returns:
+        `threading.Thread` or `None`: The staging thread, or `None` without a bundle.
+    """
+    if backend is None or backend.config.worker_bundle is None:
+        return None
+
+    def stage() -> None:
+        try:
+            backend.ensure_worker_bundle()
+        except (InfrastructureError, ValueError) as exc:
+            logger.warning(
+                "Worker bundle not staged at startup; the first submission tries again: %s",
+                exc,
+            )
+
+    thread = threading.Thread(target=stage, name="nest-worker-bundle", daemon=True)
+    thread.start()
+    return thread
 
 
 def _log_bootstrap(database: Database, config: ControllerConfig) -> None:
@@ -2947,7 +3118,12 @@ def main():
     guard = RpcGuard(config.rpc)
     server = build_server(config, guard)
 
-    slurm_backend = build_backend(config)
+    try:
+        slurm_backend = build_backend(config)
+    except BundleError as exc:
+        logger.error("NEST_WORKER_BUNDLE is unusable: %s", exc)
+        raise SystemExit(3) from None
+    stage_worker_bundle(slurm_backend)
     access = build_access(config, database)
     try:
         admission = build_admission(config, database, slurm_backend, access)
@@ -3018,6 +3194,10 @@ def main():
             eligibility=access,
             # Shown beside the Project usage limits only where admission applies them.
             admission_limits=config.limits if config.execution_registry == "required" else None,
+            # The Console's Executions pages read the registry through `access`.
+            admission=admission,
+            # One per-User budget for those pages' SSH-reaching routes and the RPCs.
+            execution_limiter=guard.users,
             workload=(
                 WorkloadExchange(config.workload, database)
                 if config.workload is not None and database is not None
