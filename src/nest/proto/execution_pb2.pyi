@@ -503,3 +503,45 @@ class ListGpuTypesResponse(_message.Message):
     inventory_stale: bool
     gpu_types: _containers.RepeatedCompositeFieldContainer[GpuTypeInfo]
     def __init__(self, platform: _Optional[str] = ..., inventory_version: _Optional[int] = ..., inventory_stale: _Optional[bool] = ..., gpu_types: _Optional[_Iterable[_Union[GpuTypeInfo, _Mapping]]] = ...) -> None: ...
+
+class GetProjectLimitsRequest(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
+class ProjectLimit(_message.Message):
+    __slots__ = ("name", "limit", "scope", "source", "in_use")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    LIMIT_FIELD_NUMBER: _ClassVar[int]
+    SCOPE_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_FIELD_NUMBER: _ClassVar[int]
+    IN_USE_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    limit: int
+    scope: str
+    source: str
+    in_use: int
+    def __init__(self, name: _Optional[str] = ..., limit: _Optional[int] = ..., scope: _Optional[str] = ..., source: _Optional[str] = ..., in_use: _Optional[int] = ...) -> None: ...
+
+class ResourceUsage(_message.Message):
+    __slots__ = ("active_runs", "cpus", "gpus")
+    ACTIVE_RUNS_FIELD_NUMBER: _ClassVar[int]
+    CPUS_FIELD_NUMBER: _ClassVar[int]
+    GPUS_FIELD_NUMBER: _ClassVar[int]
+    active_runs: int
+    cpus: int
+    gpus: int
+    def __init__(self, active_runs: _Optional[int] = ..., cpus: _Optional[int] = ..., gpus: _Optional[int] = ...) -> None: ...
+
+class GetProjectLimitsResponse(_message.Message):
+    __slots__ = ("platform", "admission_policy", "limits", "usage", "platform_usage")
+    PLATFORM_FIELD_NUMBER: _ClassVar[int]
+    ADMISSION_POLICY_FIELD_NUMBER: _ClassVar[int]
+    LIMITS_FIELD_NUMBER: _ClassVar[int]
+    USAGE_FIELD_NUMBER: _ClassVar[int]
+    PLATFORM_USAGE_FIELD_NUMBER: _ClassVar[int]
+    platform: str
+    admission_policy: str
+    limits: _containers.RepeatedCompositeFieldContainer[ProjectLimit]
+    usage: ResourceUsage
+    platform_usage: ResourceUsage
+    def __init__(self, platform: _Optional[str] = ..., admission_policy: _Optional[str] = ..., limits: _Optional[_Iterable[_Union[ProjectLimit, _Mapping]]] = ..., usage: _Optional[_Union[ResourceUsage, _Mapping]] = ..., platform_usage: _Optional[_Union[ResourceUsage, _Mapping]] = ...) -> None: ...

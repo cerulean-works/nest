@@ -94,6 +94,7 @@ from .db import (
 )
 from .db.accounting import AccountingQueue
 from .db.executions import ListingTimeoutError, request_digest
+from .db.limits import UsageTotals
 from .detached import (
     STATES,
     DetachedRunner,
@@ -359,6 +360,10 @@ def _request_slurm(request) -> SlurmOptions:
     return SlurmOptions.parse(value)
 
 
+def _resource_usage(totals: UsageTotals) -> execution_pb2.ResourceUsage:
+    return execution_pb2.ResourceUsage(active_runs=totals.active, cpus=totals.cpu, gpus=totals.gpu)
+
+
 def _single_metadata(context, key: str) -> str | None:
     """The one value of request metadata `key`, or `None`; aborts on several."""
     values = [
@@ -505,8 +510,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 f"Service principals cannot call {rpc} on this Controller: only "
                 "registry-backed Execute, SubmitExecution, GetExecution, GetExecutionResult, "
                 "GetExecutionLog, "
-                "CancelExecution, ListEligibleProjects, ListExecutions and GetCapabilities "
-                "are available "
+                "CancelExecution, ListEligibleProjects, ListExecutions, GetProjectLimits and "
+                "GetCapabilities are available "
                 "to CI workloads, "
                 "and only where the operator enabled service execution "
                 f"[{HPC_AUTHORITY_REASON}]",
@@ -2534,6 +2539,78 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             inventory_version=inventory.version,
             inventory_stale=inventory.stale(datetime.now(UTC)),
             gpu_types=listed,
+        )
+
+    @_logged_rpc
+    def GetProjectLimits(self, request, context):
+        """
+        Reports the limits admission enforces for the `x-nest-project-id` Project
+        on this Controller's Platform and what its live attempts hold now (see
+        [`db.ExecutionRegistry.limit_usage`]). For `nest limits` and
+        [`nest.project_limits`].
+
+        Counts and bounds only: no execution, owner, other Project or Slurm
+        account is named. A User needs `run.read` in the Project and the
+        Platform's grant, which every member has, as for the Console's *Usage
+        limits* page; a service principal needs its `run.read` grant. Read-only
+        and advisory: a call is admitted again from scratch.
+        """
+        principal = self._authenticate(context, "GetProjectLimits")
+        admission = self._require_registry(context, "GetProjectLimits")
+        access = self.access
+        assert access is not None and principal is not None
+        try:
+            project_id = access.project_of(context.invocation_metadata())
+        except ProjectRequiredError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+            raise AssertionError("context.abort raises") from None
+        service = principal if isinstance(principal, ServiceCaller) else None
+        user = principal if isinstance(principal, Principal) else None
+        try:
+            if service is not None:
+                self._guarded(
+                    context,
+                    lambda: access.authorize_service_list(service, project_id, read="limits"),
+                )
+            else:
+                assert user is not None
+                self._guarded(
+                    context, lambda: access.authorize_list(user, project_id, read="limits")
+                )
+        except ServiceDeniedError as exc:
+            _abort_denied(context, exc, "Project")
+        except AccessDeniedError as exc:
+            _abort_denied(context, exc, "Project")
+        assert access.platform_id is not None
+        platform_id = access.platform_id
+        found = self._guarded(
+            context,
+            lambda: admission.registry.limit_usage(
+                project_id,
+                platform_id,
+                admission.limits,
+                owner_user_id=user.user_id if user is not None else None,
+                owner_service_principal_id=(
+                    service.service_principal_id if service is not None else None
+                ),
+            ),
+        )
+        logger.info("Project limits read project_id=%s limits=%s", project_id, len(found.limits))
+        return execution_pb2.GetProjectLimitsResponse(
+            platform=admission.profile.id,
+            admission_policy=admission.limits.policy if admission.limits is not None else "",
+            limits=[
+                execution_pb2.ProjectLimit(
+                    name=limit.name,
+                    limit=limit.value,
+                    scope=limit.scope,
+                    source=limit.source,
+                    in_use=in_use,
+                )
+                for limit, in_use in found.limits
+            ],
+            usage=_resource_usage(found.usage),
+            platform_usage=_resource_usage(found.platform_usage),
         )
 
     @_logged_rpc

@@ -4,8 +4,9 @@ logging.getLogger(__name__).addHandler(logging.NullHandler())
 
 from .execution import Execution
 from .remote import remote
+from .usage import project_limits
 
-__all__ = ["Execution", "remote"]
+__all__ = ["Execution", "project_limits", "remote"]
 
 
 def __getattr__(name: str) -> str:

@@ -75,6 +75,15 @@ service ExecutionService {
     // refused. A Controller without "gpu_type/v1" answers UNIMPLEMENTED or
     // FAILED_PRECONDITION.
     rpc ListGpuTypes(ListGpuTypesRequest) returns (ListGpuTypesResponse);
+
+    // Reports the limits admission enforces for the x-nest-project-id Project on
+    // this Controller's Platform and what its live attempts hold now, so a
+    // client that queues work can size what it sends. Read-only and advisory:
+    // every call is admitted again, and the counts change as Runs start and
+    // finish. A User needs run.read in the Project; a service principal needs its
+    // run.read grant. Needs the Execution Registry. A Controller that predates
+    // it answers UNIMPLEMENTED.
+    rpc GetProjectLimits(GetProjectLimitsRequest) returns (GetProjectLimitsResponse);
 }
 
 message CapabilitiesRequest {}
@@ -674,4 +683,42 @@ message ListGpuTypesResponse {
     bool inventory_stale = 3;
     // Granted pairs, in the inventory's partition order, then by type.
     repeated GpuTypeInfo gpu_types = 4;
+}
+
+message GetProjectLimitsRequest {}
+
+// One limit admission enforces. A limit with no entry is not capped by Nest;
+// Slurm's own limits still apply.
+message ProjectLimit {
+    // active_per_user, active_per_project, cpu_per_project, gpu_per_project,
+    // cpu_per_request, gpu_per_request, nodes_per_request or walltime_seconds.
+    string name = 1;
+    int64 limit = 2;
+    // What it counts: "request" (one call), "project" (the Project's live
+    // attempts on every Platform), "platform" (its live attempts on this
+    // Platform) or "caller" (the caller's own live attempts, in every Project).
+    string scope = 3;
+    // Where it comes from: "project", "platform_ceiling" or "deployment".
+    string source = 4;
+    // What counts against it now; unset for a per-request limit.
+    optional int64 in_use = 5;
+}
+
+// What live attempts hold.
+message ResourceUsage {
+    int64 active_runs = 1;
+    int64 cpus = 2;
+    int64 gpus = 3;
+}
+
+message GetProjectLimitsResponse {
+    // The Platform's slug, as Capabilities.platform.
+    string platform = 1;
+    // The Controller's NEST_ADMISSION_POLICY: "bounded" or "slurm", or empty
+    // when it enforces no admission limits.
+    string admission_policy = 2;
+    repeated ProjectLimit limits = 3;
+    // The Project's live use on every Platform, and on this one.
+    ResourceUsage usage = 4;
+    ResourceUsage platform_usage = 5;
 }
