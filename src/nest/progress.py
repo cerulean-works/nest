@@ -8,7 +8,7 @@ reports each phase the Controller records, so a slow first run is visibly alive:
 ```text
 nest: Submitted to Nest (execution 7d0c…)
 nest: Building Python environment… (first run for this lockfile; this can take a few minutes)
-nest: Environment built (about 3m 02s)
+nest: Environment built in 3m 02s
 nest: Queued on Slurm (job 12345)
 nest: Running (job 12345)
 nest: Finished in 4m 31s
@@ -23,6 +23,12 @@ Controller that sends no execution ID, or refuses `GetExecution`, gets no polls;
 the call itself is never affected by progress. The environment build shows only on a Controller whose
 `ExecutionStatus` carries `stage`; an older one reports "Preparing" until the job
 is queued.
+
+How the environment became ready comes from the Controller's build record
+(`ExecutionStatus.environment_build`, #288): "Environment ready (cached)" only for
+a recorded cache hit, and "Environment built in …" with the time the build job
+ran, as recorded. A Controller without that record gets "Environment ready", or
+"Environment built (about …)" timed by the polls.
 
 `NEST_PROGRESS` ([`config.PROGRESS_MODES`]) chooses the output: `auto` (the
 default) draws one updating line with a spinner and the elapsed time when stderr
@@ -39,6 +45,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
+from datetime import datetime
 from typing import Any, TextIO
 from urllib.parse import quote
 
@@ -172,6 +179,26 @@ def _columns(stream: TextIO) -> int:
         return shutil.get_terminal_size((80, 24)).columns
 
 
+def _recorded_line(build: Any) -> str | None:
+    """
+    The environment line of a finished `EnvironmentBuild` record, or `None` when it
+    does not say how the environment became ready. A build never seen running has
+    no start time, so it gets no duration.
+    """
+    if build is None or build.state != "succeeded":
+        return None
+    if build.source == "cache_hit":
+        return "Environment ready (cached)"
+    if build.source != "build":
+        return None
+    try:
+        started = datetime.fromisoformat(build.started_at)
+        took = datetime.fromisoformat(build.finished_at) - started
+        return f"Environment built in {duration(took.total_seconds())}"
+    except TypeError, ValueError:
+        return "Environment built"
+
+
 class Progress:
     """
     Reports the phases of one blocking remote call on `stream` (stderr).
@@ -224,6 +251,8 @@ class Progress:
         self._phase_started = self._clock()
         self._text = "Submitting to Nest"
         self._built_since: float | None = None
+        # The environment line is printed once per call.
+        self._environment_reported = False
         self._execution_id: str | None = None
         self._url: str | None = None
         # Polling stopped before the call ran: the phase is only the last one seen.
@@ -278,7 +307,8 @@ class Progress:
 
     def observe(self, status: Any) -> bool:
         """
-        Reports the phase an `ExecutionStatus` shows, once per change.
+        Reports the phase an `ExecutionStatus` shows, once per change, and once how
+        the environment became ready.
 
         Returns:
             `bool`: Whether the phase changed.
@@ -286,6 +316,12 @@ class Progress:
         if not self.enabled:
             return False
         state, stage = status.state, getattr(status, "stage", "")
+        # A Controller older than #288 has no record: the field stays unset.
+        recorded = (
+            _recorded_line(status.environment_build)
+            if status.HasField("environment_build")
+            else None
+        )
         job = status.slurm_job_id
         if state == "PREPARING":
             phase = {"environment_build": "build", "staging": "staging"}.get(stage, "preparing")
@@ -297,19 +333,26 @@ class Progress:
             # A final or unknown state: the Execute call itself reports how it ended.
             return False
         with self._lock:
-            if self._stop.is_set() or _RANK[phase] <= _RANK[self._phase]:
+            if self._stop.is_set() or _RANK[phase] < _RANK[self._phase]:
                 return False
-            if self._phase == "build":
+            changed = phase != self._phase
+            if changed and self._phase == "build":
                 self._built_since = self._phase_started
+            # A cache hit is recorded while the stage is still "preparing"; a
+            # finished build is reported once the call has moved past it.
+            if recorded is not None and _RANK[phase] != _RANK["build"]:
+                self._report_environment(recorded)
+            if not changed:
+                return False
             if phase == "build":
                 self._emit(BUILD_LINE)
                 self._enter(phase, "Building Python environment")
             elif phase == "staging":
-                self._emit(self._environment_line())
+                self._report_environment(self._observed_line())
                 self._enter(phase, "Submitting to Slurm")
             else:
-                if self._built_since is not None and self._phase == "build":
-                    self._emit(self._environment_line())
+                if self._built_since is not None:
+                    self._report_environment(self._observed_line())
                 label = "Queued on Slurm" if phase == "queued" else "Running"
                 text = f"{label} (job {job})" if job else label
                 self._emit(text)
@@ -374,7 +417,13 @@ class Progress:
     def _enter(self, phase: str, text: str) -> None:
         self._phase, self._text, self._phase_started = phase, text, self._clock()
 
-    def _environment_line(self) -> str:
+    def _report_environment(self, text: str) -> None:
+        if not self._environment_reported:
+            self._environment_reported = True
+            self._emit(text)
+
+    def _observed_line(self) -> str:
+        """The environment line without a build record: only what the polls saw."""
         if self._built_since is None:
             return "Environment ready"
         # Measured from the first poll that saw the build, so it is approximate.

@@ -158,12 +158,13 @@ nest: Running (job 12345)
 nest: Finished in 41s
 ```
 
-A call that first builds a Python environment also shows
-`Building Python environment…` and `Environment built (about …)`. In a terminal the
+A call with a Python environment also shows how it became ready: `Environment ready
+(cached)`, or on a first run `Building Python environment…` and
+`Environment built in …` (the recorded time of the build job). In a terminal the
 current phase is one updating line with a spinner and the elapsed time; in CI or
 a pipe each phase is a plain line. If the call fails, the last line names the phase
-it failed in and links to its page in the Console. `NEST_PROGRESS=off` turns this
-off (see [Configuration](configuration#client)).
+it failed in and links to its page in the Console. To run quietly, set
+`NEST_PROGRESS=off`: nothing is printed (see [Configuration](configuration#client)).
 
 The first `42` was computed on your machine, the second on the cluster:
 

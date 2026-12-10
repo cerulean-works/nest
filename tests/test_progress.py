@@ -123,7 +123,7 @@ def test_a_first_run_reports_every_phase_once_in_plain_lines():
     assert "\x1b" not in stream.getvalue() and "\r" not in stream.getvalue()
 
 
-def test_a_cached_environment_is_reported_ready_without_a_build():
+def test_without_a_build_record_a_cache_hit_is_only_reported_ready():
     progress, stream = plain()
     progress.start()
     progress.accepted(EXECUTION_ID)
@@ -147,6 +147,87 @@ def test_a_build_seen_only_before_the_queue_still_reports_its_duration():
     clock.advance(70)
     progress.observe(status("RUNNING", job=9))
     assert lines(stream)[2:] == ["nest: Environment built (about 1m 10s)", "nest: Running (job 9)"]
+
+
+def built(source="build", state="succeeded", started="", finished=""):
+    return execution_pb2.EnvironmentBuild(
+        source=source,
+        state=state,
+        queued_at="2026-12-10T04:00:00+00:00",
+        started_at=started,
+        finished_at=finished,
+    )
+
+
+def recorded(state, build, stage="", job=0):
+    answer = status(state, stage, job)
+    answer.environment_build.CopyFrom(build)
+    return answer
+
+
+@pytest.mark.parametrize("stage", ["preparing", "staging"])
+def test_a_recorded_cache_hit_is_said_to_be_cached_once(stage):
+    progress, stream = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID)
+    hit = built(source="cache_hit")
+    # A cache hit is recorded while the stage is still "preparing".
+    progress.observe(recorded("PREPARING", hit, stage))
+    progress.observe(recorded("PREPARING", hit, stage))
+    progress.observe(recorded("QUEUED", hit, job=7))
+    assert lines(stream)[1:] == [
+        "nest: Environment ready (cached)",
+        "nest: Queued on Slurm (job 7)",
+    ]
+
+
+@pytest.mark.parametrize("state", ["QUEUED", "RUNNING"])
+def test_a_cache_hit_is_reported_when_the_first_poll_finds_the_job(state):
+    progress, stream = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID)
+    progress.observe(recorded(state, built(source="cache_hit"), job=7))
+    assert lines(stream)[1] == "nest: Environment ready (cached)"
+
+
+def test_a_build_reports_the_recorded_duration_not_the_polled_one():
+    clock = Clock()
+    progress, stream = plain(clock)
+    progress.start()
+    progress.accepted(EXECUTION_ID)
+    running = built(state="running", started="2026-12-10T04:01:00+00:00")
+    progress.observe(recorded("PREPARING", running, "environment_build"))
+    clock.advance(600)
+    done = built(started="2026-12-10T04:01:00+00:00", finished="2026-12-10T04:04:02.5+00:00")
+    progress.observe(recorded("PREPARING", done, "environment_build"))
+    progress.observe(recorded("PREPARING", done, "staging"))
+    progress.observe(recorded("QUEUED", done, job=1))
+    assert lines(stream)[2:] == [
+        "nest: Environment built in 3m 02s",
+        "nest: Queued on Slurm (job 1)",
+    ]
+
+
+def test_a_build_never_seen_running_gets_no_duration():
+    progress, stream = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID)
+    done = built(finished="2026-12-10T04:04:00+00:00")
+    progress.observe(recorded("QUEUED", done, job=1))
+    assert lines(stream)[1] == "nest: Environment built"
+
+
+def test_an_unfinished_build_record_falls_back_to_what_the_polls_saw():
+    clock = Clock()
+    progress, stream = plain(clock)
+    progress.start()
+    progress.accepted(EXECUTION_ID)
+    # The Controller lost the record's last write: nothing is claimed from it.
+    stale = built(state="running", started="2026-12-10T04:01:00+00:00")
+    progress.observe(recorded("PREPARING", stale, "environment_build"))
+    clock.advance(70)
+    progress.observe(recorded("PREPARING", stale, "staging"))
+    assert lines(stream)[2:] == ["nest: Environment built (about 1m 10s)"]
 
 
 def test_a_controller_without_stages_goes_from_preparing_to_the_queue():
