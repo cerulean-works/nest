@@ -46,7 +46,8 @@ Owner.
   not a member, by a disabled User, or on a deleted Project.
 
 **Platform and Organization roles grant nothing here.** A `platform_admin` manages
-the Nest service and has no role in any Project they are not a member of. Being in
+the Nest service and has no role in any Project they are not a member of, except
+through [support access](#support-access). Being in
 an Organization lets a User file new Projects under it, and grants no role in its
 Projects. Which HPC Platforms a Project may use is the operator's grant; see
 [Project eligibility and default Platform](platforms#project-eligibility-and-default-platform).
@@ -55,6 +56,26 @@ Project and Organization IDs are tenant keys: the database refuses to change the
 (`projects_id_immutable`, `organizations_id_immutable`). Two Projects that share a
 Slurm account, or an account string, stay two Projects with their own members,
 Owner, Runs and permissions; see [Map Slurm accounts to Projects](slurm-accounts).
+
+## Support access
+
+A platform administrator who needs to help a Project can join it as **support**
+without its Owner (see
+[Join a Project as support](platform-admin#join-a-project-as-support)). Support
+access is an ordinary membership, `viewer` unless the administrator explicitly
+chose `member` or `admin`, with an expiry of at most seven days (24 hours by
+default) and a required reason:
+
+- The Owner and Admins are emailed when it is granted, and the member list shows
+  it as *Support access (expires …)*. The Activity page shows *Support access
+  granted*, *role changed* and *ended* entries with the reason.
+- The Owner and Admins can remove it at any time like any other member's
+  membership, and the administrator can leave.
+- It ends by itself: from its expiry it grants nothing, and the Controller's
+  periodic sweep then removes it, recorded with the reason *Support access expired*.
+- It is never the Owner, ownership can't be transferred to it, and it never counts
+  as the remaining Owner or Admin when the platform's deletion rules ask whether
+  someone else still manages the Project.
 
 ## Organizations
 
@@ -137,8 +158,10 @@ Migration `0008_project_audit` records every Project creation, rename and deleti
 and every membership addition, role change and removal in
 `project_audit_events`, from database triggers, so changes made through
 `nest-db` or plain SQL are recorded too. Each entry names the member, the old and
-new roles, and the acting User (or operator and reason, set as for
-[platform administration](platform-admin)). Entries cannot be updated, deleted or
+new roles, the acting User (or operator), the reason when one was given (set as
+for [platform administration](platform-admin), and always for
+[support access](#support-access)), and `support_expires_at` when the membership was
+support access (migration `0040_support_access`). Entries cannot be updated, deleted or
 truncated, and outlive the Users and Projects they name. Owners and Admins read
 them with `GET /api/projects/<id>/audit`; operators read them with
 [`db.ProjectStore.audit_history`].
@@ -159,11 +182,11 @@ under `/api/projects`. Browsers authenticate with the session cookie, and their
 | `POST /api/projects/<id>/rename` | `name` | Renames it |
 | `POST /api/projects/<id>/delete` | | Deletes it |
 | `POST /api/projects/<id>/transfer` | `user_id`, optional `previous_owner_role` | Transfers ownership |
-| `GET /api/projects/<id>/members` | | Lists members, Owner first |
+| `GET /api/projects/<id>/members` | | Lists members, Owner first; `support_expires_at` is set for support access |
 | `POST /api/projects/<id>/members` | `role` and exactly one of `user_id`, `email` | Adds an existing User, by ID or by verified email address |
 | `POST /api/projects/<id>/members/<user_id>/role` | `role` | Changes a role |
 | `POST /api/projects/<id>/members/<user_id>/remove` | | Removes a member, or leaves |
-| `GET /api/projects/<id>/audit?limit=&before=` | | Audit history, newest first |
+| `GET /api/projects/<id>/audit?limit=&before=` | | Audit history, newest first, with `reason` and `support_expires_at` |
 | `GET /api/projects/<id>/platforms` | | Eligible Platforms and the default |
 | `POST /api/projects/<id>/platforms/default` | `platform` (slug, ID or `null`) | Chooses or clears the default |
 

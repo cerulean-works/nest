@@ -4,7 +4,9 @@ The privileged management API's service: platform administration through Nest (G
 [`authz.AdminService`] is the one enforcement point for operations only an active
 `platform_admin` may perform: the User directory, creating Projects with an
 explicit Owner, Platform grants, Slurm account links, Provider approvals and audit
-readback, and granting or revoking `platform_admin` for another User. Every call:
+readback, granting or revoking `platform_admin` for another User, and joining a
+Project as time-limited support access ([`authz.AdminService.join_as_support`]).
+Every call:
 
 - needs a **browser** session (`browser_only` otherwise): no CLI scope grants
   platform administration;
@@ -41,7 +43,7 @@ from __future__ import annotations
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -57,12 +59,18 @@ from ..db.connection import Database, DatabaseError
 from ..db.identity import IdentityStore, UserNotActiveError
 from ..db.platforms import Platform, PlatformStore
 from ..db.projects import (
+    ASSIGNABLE_ROLES,
+    LIVE_MEMBERSHIP,
+    SUPPORT_DEFAULT_DURATION,
+    SUPPORT_MAX_DURATION,
+    Membership,
     Project,
     ProjectNotFoundError,
     ProjectStore,
     UserNotFoundError,
     like_pattern,
 )
+from ..mail import SUPPORT_ACCESS_KIND, EmailService, render_support_access
 from .policy import Decision, Principal
 from .service import (
     AccessDeniedError,
@@ -85,6 +93,7 @@ __all__ = [
     "ProjectMember",
     "ProjectSummary",
     "ProviderPolicy",
+    "SupportAccess",
     "UserDeletion",
     "UserDeletionBlockedError",
     "UserMembership",
@@ -307,6 +316,8 @@ class ProjectMember:
         email (`str | None`): Last verified address seen.
         role (`str`): Their Project role.
         created_at (`datetime`): When they joined.
+        support_expires_at (`datetime | None`): When their support access ends, for
+            a platform administrator who joined as support; `None` otherwise.
     """
 
     user_id: UUID
@@ -314,6 +325,22 @@ class ProjectMember:
     email: str | None
     role: str
     created_at: datetime
+    support_expires_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class SupportAccess:
+    """
+    The result of [`authz.AdminService.join_as_support`].
+
+    Attributes:
+        membership ([`db.Membership`]): The support membership, with its expiry.
+        notified (`int`): How many of the Project's Owner and Admins were emailed;
+            0 when email delivery is disabled.
+    """
+
+    membership: Membership
+    notified: int
 
 
 @dataclass(frozen=True)
@@ -402,6 +429,8 @@ class AdminService:
         policy ([`authz.ProviderPolicy`], *optional*): The serving Controller's
             Provider approval source, reported with every approval readback and
             change. `None` when it is not known, such as outside the Controller.
+        email ([`mail.EmailService`], *optional*): Where support access notices
+            are queued. Without it, or when delivery is disabled, none is sent.
     """
 
     def __init__(
@@ -410,9 +439,11 @@ class AdminService:
         projects: ProjectService | None = None,
         audit: AuditLog | None = None,
         policy: ProviderPolicy | None = None,
+        email: EmailService | None = None,
     ):
         self.database = database
         self.policy = policy
+        self.email = email or EmailService()
         self.audit = audit or AuditLog(database)
         self.authorizer = (
             projects.authorizer if projects else Authorizer(database, None, self.audit)
@@ -810,7 +841,9 @@ class AdminService:
         # Live Projects the User owns; live Projects they administer where no other
         # active Owner or Admin would remain (only when the Owner is not active);
         # and Organizations where no other active org_admin would remain. A deleted
-        # Project keeps its Owner row for history and blocks nothing.
+        # Project keeps its Owner row for history and blocks nothing. Support access
+        # (0040) counts on neither side: a support Admin is not the Admin who would
+        # remain, and leaving their own support access is never blocked.
         owned = cursor.execute(
             "SELECT m.project_id FROM project_memberships m "
             "JOIN projects p ON p.id = m.project_id AND p.deleted_at IS NULL "
@@ -820,9 +853,11 @@ class AdminService:
         sole_projects = cursor.execute(
             "SELECT m.project_id FROM project_memberships m "
             "JOIN projects p ON p.id = m.project_id AND p.deleted_at IS NULL "
-            "WHERE m.user_id = %(u)s AND m.role = 'admin' AND NOT EXISTS ("
+            "WHERE m.user_id = %(u)s AND m.role = 'admin' AND m.support_expires_at IS NULL "
+            "AND NOT EXISTS ("
             "  SELECT 1 FROM project_memberships o JOIN users u ON u.id = o.user_id "
             "  WHERE o.project_id = m.project_id AND o.role IN ('owner', 'admin') "
+            "  AND o.support_expires_at IS NULL "
             "  AND o.user_id <> %(u)s AND u.status = 'active') "
             "ORDER BY m.project_id",
             {"u": uid},
@@ -1190,14 +1225,163 @@ class AdminService:
         approvals = self.approvals.list_approvals(project_id=pid, limit=1000)
         with transaction(self.database, None, "list a Project's members") as cursor:
             rows = cursor.execute(
-                "SELECT m.user_id, u.display_name, u.email, m.role, m.created_at "
-                "FROM project_memberships m JOIN users u ON u.id = m.user_id "
-                "WHERE m.project_id = %s "
+                "SELECT m.user_id, u.display_name, u.email, m.role, m.created_at, "
+                "m.support_expires_at FROM project_memberships m "
+                "JOIN users u ON u.id = m.user_id "
+                f"WHERE m.project_id = %s AND {LIVE_MEMBERSHIP} "
                 "ORDER BY m.role <> 'owner', m.created_at, m.user_id",
                 (pid,),
             ).fetchall()
         members = [ProjectMember(**row) for row in rows]
         return ProjectAccess(project, platforms, links, approvals, members)
+
+    # Support access -----------------------------------------------------------
+
+    def join_as_support(
+        self,
+        principal: Principal,
+        project_id: UUID | str,
+        *,
+        reason: str | None,
+        role: str = "viewer",
+        duration: timedelta | None = None,
+        elevated: bool = False,
+    ) -> SupportAccess:
+        """
+        Adds the calling administrator to a Project as time-limited support access.
+
+        Being a `platform_admin` grants no Project role; this is the one audited way
+        for an administrator to take one without the Owner. The grant is an
+        ordinary membership with `role` that ends at its expiry, when the
+        Controller's periodic sweep removes it (it confers nothing from that moment
+        on). It is recorded in the Project's audit history and the platform and
+        security audit logs with the reason, and the Project's Owner and Admins are
+        emailed. They can remove it at any time like any other member's, and the
+        administrator can leave. It never grants `owner`, and it never counts as the
+        Owner or Admin who would remain in the deletion rules.
+
+        Args:
+            principal ([`authz.Principal`]): The administrator, who joins.
+            project_id (`UUID`): A live Project they are not a member of.
+            reason (`str`): Why, 1 to 1000 characters. Shown to the Owner and Admins.
+            role (`str`, *optional*, defaults to `"viewer"`): `viewer`, or `member`
+                or `admin` with `elevated`: those let them run work on the Project's
+                HPC allocation or manage it, so they need a separate explicit choice.
+            duration (`timedelta`, *optional*): How long it lasts, more than zero
+                and at most [`db.SUPPORT_MAX_DURATION`]. Defaults to
+                [`db.SUPPORT_DEFAULT_DURATION`].
+            elevated (`bool`, *optional*): The explicit choice of `member` or `admin`.
+
+        Raises:
+            [`authz.AccessDeniedError`]: `browser_only` for a CLI or service session,
+                `platform_admin_required` for anyone but an active `platform_admin`,
+                `owner_by_transfer_only` for `owner`.
+            [`db.SupportAccessExistsError`]: If they are already a member.
+            [`db.ProjectNotFoundError`]: If there is no such live Project.
+            `ValueError`: If the reason, role, duration or `elevated` is invalid.
+        """
+        action = "admin.support_access.grant"
+        pid = as_uuid(project_id, "project_id")
+        details: dict[str, object] = {"role": role}
+        if role == "owner":
+            # Checked before anything else so a refused attempt is always recorded.
+            with self._admin(principal, action, "check an administrator", project_id=pid):
+                pass
+            raise self._deny(principal, action, "owner_by_transfer_only", pid, details)
+        length = SUPPORT_DEFAULT_DURATION if duration is None else duration
+        with self._admin(
+            principal, action, "join a Project as support", project_id=pid, details=details
+        ) as conn:
+            why = _reason(reason)
+            if role not in ASSIGNABLE_ROLES:
+                raise ValueError(f"role must be one of {ASSIGNABLE_ROLES}")
+            if role != "viewer" and elevated is not True:
+                raise ValueError(
+                    "support access as member or admin needs elevated=true: those roles can "
+                    "run work on the Project's HPC allocation or manage it"
+                )
+            if not timedelta(0) < length <= SUPPORT_MAX_DURATION:
+                raise ValueError("support access lasts more than zero and at most seven days")
+            with transaction(self.database, conn, "join a Project as support") as cursor:
+                now = cursor.execute("SELECT now() AS now").fetchone()
+                assert now is not None
+                with audit_context(cursor, actor_user_id=principal.user_id, reason=why):
+                    membership = self.project_store.add_support_member(
+                        pid,
+                        principal.user_id,
+                        role,
+                        expires_at=now["now"] + length,
+                        reason=why,
+                        conn=conn,
+                    )
+                notified = self._notify_support_access(cursor, membership, why)
+        logger.info(
+            "Platform administrator joined a Project as support user_id=%s project_id=%s "
+            "role=%s notified=%s",
+            principal.user_id,
+            pid,
+            role,
+            notified,
+        )
+        return SupportAccess(membership, notified)
+
+    def _notify_support_access(
+        self, cursor: psycopg.Cursor[dict[str, Any]], membership: Membership, reason: str
+    ) -> int:
+        """
+        Queues the notice to the Project's active Owner and Admins, in the grant's
+        transaction (sent if and only if it commits). Returns how many were queued.
+        """
+        if not self.email.enabled or self.email.config is None:
+            return 0
+        assert membership.support_expires_at is not None
+        project = cursor.execute(
+            "SELECT p.name, u.display_name FROM projects p, users u WHERE p.id = %s AND u.id = %s",
+            (membership.project_id, membership.user_id),
+        ).fetchone()
+        assert project is not None
+        recipients = cursor.execute(
+            "SELECT u.id, u.email FROM project_memberships m JOIN users u ON u.id = m.user_id "
+            "WHERE m.project_id = %s AND m.role IN ('owner', 'admin') "
+            "AND m.support_expires_at IS NULL AND u.status = 'active' AND u.email IS NOT NULL "
+            "ORDER BY m.role <> 'owner', u.id",
+            (membership.project_id,),
+        ).fetchall()
+        rendered = render_support_access(
+            self.email.config,
+            project_id=str(membership.project_id),
+            project_name=project["name"],
+            administrator_name=project["display_name"],
+            role=membership.role.title(),
+            expires=membership.support_expires_at,
+            reason=reason,
+        )
+        grant = (
+            f"support:{membership.project_id}:{membership.user_id}:"
+            f"{membership.created_at.timestamp():.6f}"
+        )
+        queued = 0
+        for r in recipients:
+            try:
+                self.email.queue(
+                    message_key=f"{grant}:{r['id']}",
+                    kind=SUPPORT_ACCESS_KIND,
+                    recipient=r["email"],
+                    subject=rendered.subject,
+                    body_text=rendered.body_text,
+                    subject_ref=f"support:{membership.project_id}",
+                    conn=cursor.connection,
+                )
+            except ValueError:
+                # An address the outbox can't send to: skip it, never fail the grant.
+                logger.warning(
+                    "Support access notice not queued project_id=%s recipient_user_id=%s",
+                    membership.project_id,
+                    r["id"],
+                )
+                continue
+            queued += 1
+        return queued
 
     # Platforms and Slurm accounts --------------------------------------------
 

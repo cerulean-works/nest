@@ -36,6 +36,7 @@
 		member_removed: 'Member removed',
 		member_left: 'Member left',
 		role_changed: 'Role changed',
+		member_role_changed: 'Role changed',
 		ownership_transferred: 'Ownership transferred',
 		project_renamed: 'Project renamed'
 	};
@@ -48,8 +49,17 @@
 		{ id: 'event', label: 'Event' },
 		{ id: 'member', label: 'Member', fill: true },
 		{ id: 'role', label: 'Role', from: 'sm' },
-		{ id: 'by', label: 'By', from: 'md' }
+		{ id: 'by', label: 'By', from: 'md' },
+		{ id: 'reason', label: 'Reason', from: 'lg' }
 	];
+	/** A support access event (#335) says so: who joined, and that it ended. */
+	const SUPPORT: Record<string, string> = {
+		member_added: 'Support access granted',
+		member_removed: 'Support access ended',
+		member_role_changed: 'Support access role changed'
+	};
+	const eventLabel = (e: ProjectEvent) =>
+		(e.support_expires_at ? SUPPORT[e.event] : undefined) ?? EVENTS[e.event] ?? title(e.event);
 </script>
 
 {#if !data.project.ok}
@@ -75,7 +85,7 @@
 				{#if col === 'when'}
 					{when(e.occurred_at)}
 				{:else if col === 'event'}
-					{EVENTS[e.event] ?? title(e.event)}
+					{eventLabel(e)}
 				{:else if col === 'member'}
 					{who(e.target_user_id)}
 				{:else if col === 'role'}
@@ -83,8 +93,10 @@
 						.filter(Boolean)
 						.map((r) => title(r!))
 						.join(' → ') || '—'}
-				{:else}
+				{:else if col === 'by'}
 					{e.actor_user_id ? who(e.actor_user_id) : (e.actor_operator ?? '—')}
+				{:else}
+					<span class="text-muted-foreground">{e.reason ?? '—'}</span>
 				{/if}
 			{/snippet}
 			{#snippet empty()}No changes recorded yet.{/snippet}

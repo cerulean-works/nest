@@ -463,6 +463,7 @@ and a database upgraded release by release end with the same schema.
 | 0037 | `invitation_budget` | `project_invitation_resends`, one row per resent email invitation, so resends count against the hourly invitation limit; an index on `project_email_invitations (invited_by_user_id, created_at)` for that limit's count. Additive: earlier resends are not counted |
 | 0038 | `environment_build_log_tail` | **Why a build failed (#234):** `attempt_environment_builds.log_tail`, the sanitized last lines (at most 40 lines and 2,000 characters as written; 4,000 allowed) of a build job's log that Slurm reported failed, read once by the Controller and written with the final state; only for `failed`, never changed afterwards (the 0032 trigger now also freezes it). Shown by `GetExecution` and the Console only to callers who may read the run's output. Additive: earlier builds keep NULL |
 | 0039 | `failed_execution_finished_at` | **Every terminal execution has `finished_at` (#323):** `executions.finished_at` is also set for `failed` (a function that raised, a submission that failed, a job Slurm failed or timed out), and cleared when a retry starts; the check is now `executions_finished_at`. Existing `failed` executions are backfilled with their latest attempt's `finished_at`. Changes no other row |
+| 0040 | `support_access` | **Support access (#335):** `project_memberships.support_expires_at` and `support_reason`, set exactly together on a platform administrator's time-limited support membership (never `owner`, expiry at most seven days after the write, both fixed once written); `project_audit_events.support_expires_at`; `platform_audit_events` events `support_access_granted`, `support_access_role_changed` and `support_access_ended`, and the security audit events `project.support_access.*`, all written by triggers. Additive: every existing membership keeps NULL |
 
 The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
 login nodes and its Project grants. The Slurm Account Registry (0013) owns Slurm
@@ -471,6 +472,27 @@ links, which reference the catalog's grant. Later
 migrations only reference these tables. Composite foreign keys keep every
 account link, job and execution attempt on its account's own Platform, and
 revoking a Project's grant removes its account links and default Platform.
+
+#### 0040: Support access
+
+**Upgrade.** `nest-db upgrade` adds two nullable columns and two checks to
+`project_memberships`, a partial index on the expiry, a trigger that refuses an
+expiry outside the next seven days and any later change to it or to the reason,
+and one nullable column to `project_audit_events`. It replaces the 0008 membership
+audit trigger function (it now also records `support_expires_at` and, for a
+support grant, its reason) and the event check of `platform_audit_events`, and adds
+a trigger that writes the support events to the platform and security audit logs.
+No row is changed. Adding the checks scans `project_memberships` under an `ACCESS
+EXCLUSIVE` lock, so membership changes wait until the migration commits; the table
+is small (one row per Project member).
+
+Stop the Controllers, back up, run `nest-db upgrade` and `nest-db verify`, and start
+the new version: once 0040 is applied, the previous version refuses to start.
+
+**Rollback.** Remove any support grants first (`DELETE FROM project_memberships
+WHERE support_expires_at IS NOT NULL`, which the triggers record), then restore the
+backup taken before the upgrade, or keep the schema and deploy the older version
+with no support grant left.
 
 #### 0039: Failed execution finished_at
 

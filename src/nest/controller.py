@@ -89,6 +89,7 @@ from .db import (
     DatabaseError,
     JobStore,
     PlatformStore,
+    ProjectStore,
     ProviderApprovalStore,
     bootstrap_state,
     sync_platforms,
@@ -3677,6 +3678,9 @@ def main():
             interval=300,
             settle_after=settle_threshold(config),
             reconciler=build_reconciler(config, admission),
+            expire_support_access=(
+                ProjectStore(database).expire_support_access if database is not None else None
+            ),
         )
         if admission is not None
         else None

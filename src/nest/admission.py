@@ -97,7 +97,7 @@ import dataclasses
 import hashlib
 import threading
 import time
-from collections.abc import Collection, Generator, Mapping
+from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -3395,6 +3395,10 @@ class RecoverySweeper:
     [`submission_reconcile.SubmissionReconciler.run`] when `reconciler` is given,
     and by [`admission.RegistryAdmission.settle`] when `settle_after` is given. A
     failed sweep is logged and retried.
+
+    Each sweep first runs `expire_support_access`, when given: the Project store's
+    removal of expired support access ([`db.ProjectStore.expire_support_access`]).
+    Its failure is logged and does not stop the rest of the sweep.
     """
 
     def __init__(
@@ -3405,8 +3409,10 @@ class RecoverySweeper:
         *,
         settle_after: timedelta | None = None,
         reconciler: SubmissionReconciler | None = None,
+        expire_support_access: Callable[[], int] | None = None,
     ):
         self.admission = admission
+        self.expire_support_access = expire_support_access
         self.older_than = older_than
         self.settle_after = settle_after
         self.reconciler = reconciler
@@ -3415,6 +3421,11 @@ class RecoverySweeper:
         self._thread = threading.Thread(target=self._run, name="nest-recovery", daemon=True)
 
     def sweep(self) -> None:
+        if self.expire_support_access is not None:
+            try:
+                self.expire_support_access()
+            except DatabaseError as exc:
+                logger.error("Support access expiry sweep failed: %s", exc)
         try:
             self.admission.recover(self.older_than)
         except DatabaseError as exc:

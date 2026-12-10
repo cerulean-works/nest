@@ -9,6 +9,8 @@ export interface Member {
 	role: string;
 	display_name: string | null;
 	created_at: string | null;
+	/** When a platform administrator's support access ends; absent or null otherwise. */
+	support_expires_at?: string | null;
 }
 
 /** A Project as `GET /api/projects/<id>` answers it, with the caller's role. */
@@ -73,6 +75,9 @@ export interface ProjectEvent {
 	actor_operator: string | null;
 	old_role: string | null;
 	new_role: string | null;
+	reason?: string | null;
+	/** Set when the membership was a platform administrator's support access. */
+	support_expires_at?: string | null;
 }
 
 /** One way to connect, from `GET /api/connect`. */
@@ -264,6 +269,7 @@ export interface AdminMember {
 	email: string | null;
 	role: string;
 	created_at: string | null;
+	support_expires_at?: string | null;
 }
 
 export interface ProjectAccess {

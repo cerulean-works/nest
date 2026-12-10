@@ -23,14 +23,14 @@ the Owner can be neither removed nor demoted.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
 import psycopg
 
 from .._logging import get_logger
-from ._transaction import as_uuid, transaction
+from ._transaction import as_uuid, audit_context, transaction
 from .connection import Database
 from .identity import UserDeletedError
 
@@ -42,6 +42,19 @@ PROJECT_ROLES = ("owner", "admin", "member", "viewer")
 ASSIGNABLE_ROLES = ("admin", "member", "viewer")
 """Roles that can be granted directly or by invitation. `owner` only moves by transfer."""
 
+SUPPORT_DEFAULT_DURATION = timedelta(hours=24)
+"""How long support access lasts when the administrator names no expiry."""
+
+SUPPORT_MAX_DURATION = timedelta(days=7)
+"""The longest support access can last. The database refuses a later expiry (0040)."""
+
+SUPPORT_EXPIRED_REASON = "Support access expired"
+"""The audit reason recorded when the periodic sweep removes an expired support grant."""
+
+LIVE_MEMBERSHIP = "(m.support_expires_at IS NULL OR m.support_expires_at > now())"
+"""SQL condition on a membership aliased `m`: not an expired support grant. An expired
+grant confers nothing from its expiry on, before the sweep removes the row."""
+
 _PROJECT_COLUMNS = (
     "p.id, p.name, p.organization_id, p.created_by_user_id, p.created_at, p.updated_at, "
     "p.deleted_at, p.deleted_by_user_id, o.user_id AS owner_user_id"
@@ -49,9 +62,11 @@ _PROJECT_COLUMNS = (
 _PROJECT_FROM = "projects p JOIN project_memberships o ON o.project_id = p.id AND o.role = 'owner'"
 _AUDIT_COLUMNS = (
     "id, occurred_at, project_id, event, target_user_id, old_role, new_role, "
-    "actor_user_id, actor_operator, database_role, reason"
+    "actor_user_id, actor_operator, database_role, reason, support_expires_at"
 )
-_MEMBERSHIP_COLUMNS = "project_id, user_id, role, added_by_user_id, created_at, updated_at"
+_MEMBERSHIP_COLUMNS = (
+    "project_id, user_id, role, added_by_user_id, created_at, updated_at, support_expires_at"
+)
 
 
 def like_pattern(text: str) -> str:
@@ -82,6 +97,10 @@ class MemberNotFoundError(ProjectError):
 
 class DuplicateMemberError(ProjectError):
     """The User is already a member of the Project."""
+
+
+class SupportAccessExistsError(DuplicateMemberError):
+    """The administrator is already a member of the Project, by support access or not."""
 
 
 class OwnerRuleError(ProjectError):
@@ -137,6 +156,8 @@ class ProjectAuditEvent:
         actor_operator (`str | None`): The operator who made it, when one did.
         database_role (`str`): The PostgreSQL role that wrote the change.
         reason (`str | None`): Reason given for the change.
+        support_expires_at (`datetime | None`): When the membership was a support
+            grant (0040), its expiry; `None` for every other membership.
     """
 
     id: int
@@ -150,6 +171,7 @@ class ProjectAuditEvent:
     actor_operator: str | None
     database_role: str
     reason: str | None
+    support_expires_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -163,6 +185,8 @@ class Membership:
         role (`str`): `owner`, `admin`, `member` or `viewer`.
         added_by_user_id (`UUID | None`): Who added the member. Audit only.
         created_at, updated_at (`datetime`): Row timestamps.
+        support_expires_at (`datetime | None`): For a platform administrator's
+            support access, when it ends; `None` for an ordinary membership.
     """
 
     project_id: UUID
@@ -171,6 +195,12 @@ class Membership:
     added_by_user_id: UUID | None
     created_at: datetime
     updated_at: datetime
+    support_expires_at: datetime | None = None
+
+    @property
+    def support(self) -> bool:
+        """Whether this is a platform administrator's time-limited support access."""
+        return self.support_expires_at is not None
 
 
 def _assignable(role: str) -> str:
@@ -451,6 +481,93 @@ class ProjectStore:
         logger.info("Project member added project_id=%s user_id=%s role=%s", pid, uid, role)
         return Membership(**row)
 
+    def add_support_member(
+        self,
+        project_id: UUID | str,
+        user_id: UUID | str,
+        role: str,
+        *,
+        expires_at: datetime,
+        reason: str,
+        conn: psycopg.Connection | None = None,
+    ) -> Membership:
+        """
+        Adds a platform administrator to a Project as time-limited support access.
+
+        The membership is an ordinary one with `role` (never `owner`) that also
+        records its expiry and reason. The database refuses an expiry in the past
+        or more than [`db.SUPPORT_MAX_DURATION`] ahead. Who may do this (an active
+        `platform_admin`) is decided by [`authz.AdminService.join_as_support`].
+
+        Raises:
+            [`db.SupportAccessExistsError`]: If the User is already a member.
+            [`db.OwnerRuleError`]: If `role` is `owner`.
+            [`db.ProjectNotFoundError`], [`db.UserNotFoundError`]: If either is missing.
+        """
+        pid = as_uuid(project_id, "project_id")
+        uid = as_uuid(user_id, "user_id")
+        _assignable(role)
+        if not 1 <= len(reason.strip()) <= 1000:
+            raise ValueError("reason must be 1 to 1000 characters")
+        if expires_at.tzinfo is None:
+            raise ValueError("expires_at must be timezone-aware")
+        with transaction(self.database, conn, "add support access") as cursor:
+            self._lock(cursor, pid)
+            if cursor.execute("SELECT 1 FROM users WHERE id = %s", (uid,)).fetchone() is None:
+                raise UserNotFoundError("The User does not exist")
+            self._refuse_deleted(cursor, uid)
+            row = cursor.execute(
+                "INSERT INTO project_memberships (project_id, user_id, role, added_by_user_id, "
+                "support_expires_at, support_reason) VALUES (%s, %s, %s, %s, %s, %s) "
+                "ON CONFLICT (project_id, user_id) DO NOTHING "
+                f"RETURNING {_MEMBERSHIP_COLUMNS}",
+                (pid, uid, role, uid, expires_at, reason.strip()),
+            ).fetchone()
+            if row is None:
+                raise SupportAccessExistsError("The User is already a member of the Project")
+        logger.info(
+            "Support access added project_id=%s user_id=%s role=%s expires_at=%s",
+            pid,
+            uid,
+            role,
+            row["support_expires_at"].isoformat(),
+        )
+        return Membership(**row)
+
+    def expire_support_access(self, *, conn: psycopg.Connection | None = None) -> int:
+        """
+        Removes every expired support grant in a live Project, recording each in the
+        Project, platform and security audit logs as ended by expiry. Returns how
+        many it removed. Run periodically by the Controller (see
+        [`admission.RecoverySweeper`]); an expired grant already confers nothing.
+        """
+        removed = 0
+        with transaction(self.database, conn, "remove expired support access") as cursor:
+            due = cursor.execute(
+                "SELECT DISTINCT m.project_id FROM project_memberships m "
+                "JOIN projects p ON p.id = m.project_id AND p.deleted_at IS NULL "
+                "WHERE m.support_expires_at <= now() ORDER BY m.project_id"
+            ).fetchall()
+            with audit_context(cursor, reason=SUPPORT_EXPIRED_REASON):
+                for row in due:
+                    try:
+                        self._lock(cursor, row["project_id"])
+                    except ProjectNotFoundError:
+                        continue
+                    gone = cursor.execute(
+                        "DELETE FROM project_memberships WHERE project_id = %s "
+                        "AND support_expires_at <= now() RETURNING user_id",
+                        (row["project_id"],),
+                    ).fetchall()
+                    for g in gone:
+                        logger.info(
+                            "Support access expired project_id=%s user_id=%s",
+                            row["project_id"],
+                            g["user_id"],
+                        )
+                    removed += len(gone)
+        return removed
+
     def active_user_by_email(self, email: str, *, conn: psycopg.Connection | None = None) -> UUID:
         """
         The one active User whose last verified address is `email`, ignoring case.
@@ -567,7 +684,8 @@ class ProjectStore:
             self._require_owner(cursor, pid, actor, "transfer ownership")
             if target == actor:
                 raise OwnerRuleError("The User is already the Project's Owner")
-            self._membership(cursor, pid, target)
+            if self._membership(cursor, pid, target)["support_expires_at"] is not None:
+                raise OwnerRuleError("Support access cannot become the Project's Owner")
             self._refuse_deleted(cursor, target)
             # Demote first: the unique index allows at most one Owner at any moment.
             cursor.execute(
@@ -602,7 +720,8 @@ class ProjectStore:
         with transaction(self.database, None, "read a Project role") as cursor:
             row = cursor.execute(
                 "SELECT m.role FROM project_memberships m JOIN projects p ON p.id = m.project_id "
-                "WHERE m.project_id = %s AND m.user_id = %s AND p.deleted_at IS NULL",
+                f"WHERE m.project_id = %s AND m.user_id = %s AND p.deleted_at IS NULL "
+                f"AND {LIVE_MEMBERSHIP}",
                 (pid, uid),
             ).fetchone()
         return row["role"] if row else None
@@ -612,7 +731,8 @@ class ProjectStore:
         pid = as_uuid(project_id, "project_id")
         with transaction(self.database, None, "list Project members") as cursor:
             rows = cursor.execute(
-                f"SELECT {_MEMBERSHIP_COLUMNS} FROM project_memberships WHERE project_id = %s "
+                f"SELECT {_MEMBERSHIP_COLUMNS} FROM project_memberships m WHERE project_id = %s "
+                f"AND {LIVE_MEMBERSHIP} "
                 "AND EXISTS (SELECT 1 FROM projects WHERE id = %s AND deleted_at IS NULL) "
                 "ORDER BY array_position(%s::text[], role), created_at, user_id",
                 (pid, pid, list(PROJECT_ROLES)),
@@ -626,7 +746,8 @@ class ProjectStore:
             rows = cursor.execute(
                 f"SELECT {_PROJECT_COLUMNS}, m.role AS member_role FROM {_PROJECT_FROM} "
                 "JOIN project_memberships m ON m.project_id = p.id "
-                "WHERE m.user_id = %s AND p.deleted_at IS NULL ORDER BY p.created_at, p.id",
+                f"WHERE m.user_id = %s AND p.deleted_at IS NULL AND {LIVE_MEMBERSHIP} "
+                "ORDER BY p.created_at, p.id",
                 (uid,),
             ).fetchall()
         return [
@@ -646,7 +767,7 @@ class ProjectStore:
             rows = cursor.execute(
                 f"SELECT {_PROJECT_COLUMNS}, m.role AS member_role, m.created_at AS joined_at "
                 f"FROM {_PROJECT_FROM} JOIN project_memberships m ON m.project_id = p.id "
-                "WHERE m.user_id = %s AND p.deleted_at IS NULL "
+                f"WHERE m.user_id = %s AND p.deleted_at IS NULL AND {LIVE_MEMBERSHIP} "
                 "ORDER BY m.created_at, m.project_id",
                 (uid,),
             ).fetchall()

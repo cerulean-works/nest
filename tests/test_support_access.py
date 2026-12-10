@@ -1,0 +1,452 @@
+"""Audited, time-limited support access: a platform administrator joins a Project (#335).
+
+Against a real PostgreSQL, through [`authz.AdminService.join_as_support`] and over
+real HTTP (`POST /api/admin/projects/<id>/support`):
+
+- only an active `platform_admin` through a browser session; CLI and service
+  sessions, other Users and `owner` are refused, and each refusal is audited;
+- the reason is required and kept in the platform, Project and security audit logs;
+- `viewer` and 24 hours by default, at most seven days; `member` and `admin` need
+  the separate `elevated` choice;
+- the Project's Owner and Admins are emailed, in the grant's transaction;
+- an expired grant confers nothing at once, and the periodic sweep removes it with
+  an audit entry; Owners and Admins can remove it, and the administrator can leave;
+- it never becomes the Owner and never counts as the Admin who would remain.
+"""
+
+import uuid
+from datetime import UTC, datetime, timedelta
+from unittest import mock
+
+import psycopg
+from admin_fixture import owned_project
+from test_admin_lookup import _HTTP
+from test_email import email_config
+from test_privileged_api import _Base, browser
+
+from nest.admission import RecoverySweeper
+from nest.authz import AdminService, Principal
+from nest.db import (
+    DatabaseError,
+    EmailOutbox,
+    OwnerRuleError,
+    SupportAccessExistsError,
+)
+from nest.mail import SUPPORT_ACCESS_KIND, EmailService, render_support_access
+
+
+class _Support(_Base):
+    def setUp(self):
+        super().setUp()
+        self.owner = self.user("owner")
+        self.manager = self.user("manager")
+        self.runner = self.user("runner")
+        self.project = owned_project(self.projects, self.owner, "Telescope").id
+        self.store.add_member(self.project, self.manager, "admin")
+        self.store.add_member(self.project, self.runner, "member")
+        self.helper = self.admin("helper")
+
+    def join(self, **kwargs):
+        kwargs.setdefault("reason", "Investigate the failed run 42")
+        return self.admin_service.join_as_support(browser(self.helper), self.project, **kwargs)
+
+    def expire_now(self, user: uuid.UUID) -> None:
+        """Moves a support grant's expiry into the past, which Nest itself never does."""
+        self.sql(
+            "ALTER TABLE project_memberships DISABLE TRIGGER project_memberships_support_rules"
+        )
+        try:
+            self.sql(
+                "UPDATE project_memberships SET support_expires_at = now() - interval '1 second' "
+                "WHERE project_id = %s AND user_id = %s",
+                self.project,
+                user,
+            )
+        finally:
+            self.sql(
+                "ALTER TABLE project_memberships ENABLE TRIGGER project_memberships_support_rules"
+            )
+
+    def platform_events(self, event: str):
+        return self.sql(
+            "SELECT target_user_id, actor_user_id, reason, details FROM platform_audit_events "
+            "WHERE event = %s ORDER BY id",
+            event,
+        )
+
+
+class JoinTests(_Support):
+    def test_defaults_to_viewer_for_24_hours(self):
+        before = datetime.now(UTC)
+        joined = self.join()
+        m = joined.membership
+        self.assertEqual((m.role, m.user_id, m.support), ("viewer", self.helper, True))
+        assert m.support_expires_at is not None
+        self.assertAlmostEqual((m.support_expires_at - before).total_seconds(), 24 * 3600, delta=60)
+        self.assertEqual(joined.notified, 0)  # email delivery disabled
+        self.assertEqual(self.store.role_of(self.project, self.helper), "viewer")
+        listed = {x.user_id: x for x in self.store.members(self.project)}
+        self.assertEqual(listed[self.helper].support_expires_at, m.support_expires_at)
+        access = self.admin_service.project_access(browser(self.root), self.project)
+        shown = {x.user_id: x for x in access.members}
+        self.assertEqual(shown[self.helper].support_expires_at, m.support_expires_at)
+        self.assertIsNone(shown[self.owner].support_expires_at)
+
+    def test_the_reason_is_kept_in_every_audit_log(self):
+        m = self.join(reason="  Investigate the failed run 42  ").membership
+        project = self.store.audit_history(self.project, limit=1)[0]
+        self.assertEqual(
+            (project.event, project.target_user_id, project.new_role, project.actor_user_id),
+            ("member_added", self.helper, "viewer", self.helper),
+        )
+        self.assertEqual(project.reason, "Investigate the failed run 42")
+        self.assertEqual(project.support_expires_at, m.support_expires_at)
+        [(target, actor, reason, details)] = self.platform_events("support_access_granted")
+        self.assertEqual((target, actor, reason), (self.helper, self.helper, project.reason))
+        self.assertEqual((details["project_id"], details["role"]), (str(self.project), "viewer"))
+        self.assertIn("expires_at", details)
+        security = self.audit.events(event="project.support_access.granted")
+        self.assertEqual(len(security), 1)
+        self.assertEqual(security[0].project_id, self.project)
+        self.assertEqual(security[0].note, project.reason)
+        self.assertTrue(self.audit.verify().intact)
+
+    def test_a_reason_is_required(self):
+        for reason in (None, "", "   ", "x" * 1001):
+            with self.subTest(reason=reason), self.assertRaises(ValueError):
+                self.join(reason=reason)
+        self.assertIsNone(self.store.role_of(self.project, self.helper))
+
+    def test_member_and_admin_need_the_explicit_choice(self):
+        for role in ("member", "admin"):
+            with self.subTest(role=role), self.assertRaises(ValueError):
+                self.join(role=role)
+        self.assertIsNone(self.store.role_of(self.project, self.helper))
+        m = self.join(role="admin", elevated=True).membership
+        self.assertEqual(m.role, "admin")
+        [(_, _, _, details)] = self.platform_events("support_access_granted")
+        self.assertEqual(details["role"], "admin")
+
+    def test_expiry_is_more_than_zero_and_at_most_seven_days(self):
+        for duration in (timedelta(0), timedelta(seconds=-1), timedelta(days=7, seconds=1)):
+            with self.subTest(duration=duration), self.assertRaises(ValueError):
+                self.join(duration=duration)
+        m = self.join(duration=timedelta(days=7)).membership
+        assert m.support_expires_at is not None
+        self.assertLessEqual(m.support_expires_at - m.created_at, timedelta(days=7))
+
+    def test_the_database_refuses_a_longer_expiry_from_any_writer(self):
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            self.sql(
+                "INSERT INTO project_memberships (project_id, user_id, role, "
+                "support_expires_at, support_reason) VALUES (%s, %s, 'viewer', "
+                "now() + interval '8 days', 'x')",
+                self.project,
+                self.helper,
+            )
+
+    def test_an_existing_member_cannot_join_as_support(self):
+        self.store.add_member(self.project, self.helper, "viewer")
+        with self.assertRaises(SupportAccessExistsError):
+            self.join()
+        self.join_again_refused()
+
+    def join_again_refused(self):
+        self.assertEqual(self.platform_events("support_access_granted"), [])
+
+
+class RefusalTests(_Support):
+    def test_a_user_who_is_not_a_platform_admin_is_refused(self):
+        for who in (self.owner, self.manager, self.runner):
+            with self.subTest(who=who):
+                self.denied(
+                    lambda who=who: self.admin_service.join_as_support(
+                        browser(who), self.project, reason="help"
+                    ),
+                    "platform_admin_required",
+                )
+
+    def test_cli_and_service_sessions_are_refused(self):
+        for kind in ("cli", "service"):
+            with self.subTest(kind=kind):
+                caller = Principal(self.helper, kind, frozenset({"projects:read", "jobs:run"}))
+                self.denied(
+                    lambda caller=caller: self.admin_service.join_as_support(
+                        caller, self.project, reason="help"
+                    ),
+                    "browser_only",
+                )
+        self.assertIsNone(self.store.role_of(self.project, self.helper))
+
+    def test_the_owner_role_is_refused_and_audited(self):
+        self.denied(lambda: self.join(role="owner", elevated=True), "owner_by_transfer_only")
+        self.assertIsNone(self.store.role_of(self.project, self.helper))
+        [refusal] = self.audit.events(event="admin.support_access.grant")
+        self.assertEqual((refusal.outcome, refusal.reason), ("denied", "owner_by_transfer_only"))
+
+    def test_refusals_are_recorded(self):
+        self.denied(
+            lambda: self.admin_service.join_as_support(
+                Principal(self.helper, "cli"), self.project, reason="help"
+            ),
+            "browser_only",
+        )
+        self.denied(
+            lambda: self.admin_service.join_as_support(
+                browser(self.runner), self.project, reason="x"
+            ),
+            "platform_admin_required",
+        )
+        reasons = [e.reason or "" for e in self.audit.events(event="admin.support_access.grant")]
+        self.assertEqual(sorted(reasons), ["browser_only", "platform_admin_required"])
+
+    def test_a_deleted_project_is_not_found(self):
+        from nest.db import ProjectNotFoundError
+
+        self.projects.delete_project(browser(self.owner), self.project)
+        with self.assertRaises(ProjectNotFoundError):
+            self.join()
+
+
+class NotificationTests(_Support):
+    def setUp(self):
+        super().setUp()
+        self.outbox = EmailOutbox(self.db, "example.com", max_attempts=2)
+        self.admin_service = AdminService(
+            self.db, self.projects, self.audit, email=EmailService(email_config(), self.outbox)
+        )
+
+    def test_the_owner_and_admins_are_emailed(self):
+        joined = self.join(role="member", elevated=True)
+        self.assertEqual(joined.notified, 2)
+        rows = self.sql(
+            "SELECT recipient, kind, subject, body_text FROM email_outbox ORDER BY recipient"
+        )
+        self.assertEqual(
+            [(r[0], r[1]) for r in rows],
+            [
+                ("manager@example.com", SUPPORT_ACCESS_KIND),
+                ("owner@example.com", SUPPORT_ACCESS_KIND),
+            ],
+        )
+        body = rows[0][3]
+        self.assertIn("Telescope", rows[0][2])
+        self.assertIn("helper, a platform administrator", body)
+        self.assertIn("Member role", body)
+        self.assertIn("Reason: Investigate the failed run 42", body)
+        self.assertIn(f"/console/projects/{self.project}", body)
+
+    def test_nothing_is_sent_when_the_grant_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.join(role="admin")
+        self.assertEqual(self.sql("SELECT count(*) FROM email_outbox"), [(0,)])
+
+    def test_a_support_admin_is_not_notified_of_another(self):
+        self.join(role="admin", elevated=True)
+        other = self.admin("other")
+        joined = self.admin_service.join_as_support(browser(other), self.project, reason="also")
+        self.assertEqual(joined.notified, 2)
+
+
+class RenderTests(_Base):
+    def test_values_cannot_add_lines(self):
+        rendered = render_support_access(
+            email_config(),
+            project_id=str(uuid.uuid4()),
+            project_name="Evil\r\nBcc: x@example.org",
+            administrator_name="Admin\nName",
+            role="Viewer",
+            expires=datetime(2026, 12, 12, 3, 0, tzinfo=UTC),
+            reason="line one\nline two",
+        )
+        self.assertNotIn("\n", rendered.subject)
+        self.assertIn("Reason: line one line two\n", rendered.body_text)
+        self.assertIn("Admin Name, a platform administrator", rendered.body_text)
+
+
+class ExpiryTests(_Support):
+    def test_an_expired_grant_confers_nothing_before_the_sweep(self):
+        self.join(role="member", elevated=True)
+        self.expire_now(self.helper)
+        self.assertIsNone(self.store.role_of(self.project, self.helper))
+        self.assertNotIn(self.helper, [m.user_id for m in self.store.members(self.project)])
+        self.assertEqual(self.store.projects_for_user(self.helper), [])
+        self.denied(
+            lambda: self.projects.members(browser(self.helper), self.project), "not_a_member"
+        )
+
+    def test_the_sweep_removes_expired_grants_with_an_audit_entry(self):
+        self.join()
+        other = self.admin("other")
+        self.admin_service.join_as_support(browser(other), self.project, reason="still needed")
+        self.expire_now(self.helper)
+        self.assertEqual(self.store.expire_support_access(), 1)
+        self.assertEqual(self.store.expire_support_access(), 0)
+        self.assertEqual(self.store.role_of(self.project, other), "viewer")
+        self.assertEqual(
+            self.sql(
+                "SELECT count(*) FROM project_memberships WHERE project_id = %s AND user_id = %s",
+                self.project,
+                self.helper,
+            ),
+            [(0,)],
+        )
+        removed = self.store.audit_history(self.project, limit=1)[0]
+        self.assertEqual(
+            (removed.event, removed.target_user_id, removed.reason),
+            ("member_removed", self.helper, "Support access expired"),
+        )
+        self.assertIsNotNone(removed.support_expires_at)
+        [(target, actor, reason, details)] = self.platform_events("support_access_ended")
+        self.assertEqual((target, actor, reason), (self.helper, None, "Support access expired"))
+        self.assertEqual(details["ended"], "expired")
+        [ended] = self.audit.events(event="project.support_access.ended")
+        self.assertEqual(ended.reason, "expired")
+
+    def test_the_recovery_sweeper_runs_the_expiry(self):
+        admission = mock.Mock()
+        expire = mock.Mock(side_effect=DatabaseError("down"))
+        sweeper = RecoverySweeper(
+            admission, timedelta(minutes=5), interval=300, expire_support_access=expire
+        )
+        sweeper.sweep()
+        expire.assert_called_once_with()
+        admission.recover.assert_called_once()  # an expiry failure stops nothing else
+
+    def test_owners_and_admins_remove_it_and_the_administrator_can_leave(self):
+        self.join()
+        self.projects.remove_member(browser(self.manager), self.project, self.helper)
+        self.assertIsNone(self.store.role_of(self.project, self.helper))
+        self.join(reason="back again")
+        self.projects.remove_member(browser(self.helper), self.project, self.helper)
+        ended = [d["ended"] for *_, d in self.platform_events("support_access_ended")]
+        self.assertEqual(ended, ["removed", "left"])
+
+    def test_ordinary_memberships_write_no_support_events(self):
+        newcomer = self.user("newcomer")
+        self.store.add_member(self.project, newcomer, "viewer")
+        self.store.set_role(self.project, newcomer, "member")
+        self.store.remove_member(self.project, newcomer)
+        self.assertEqual(
+            self.sql("SELECT count(*) FROM platform_audit_events WHERE event LIKE 'support%%'"),
+            [(0,)],
+        )
+
+    def test_role_changes_are_audited_and_the_expiry_is_fixed(self):
+        self.join()
+        self.projects.change_role(browser(self.owner), self.project, self.helper, "member")
+        [(_, actor, _, details)] = self.platform_events("support_access_role_changed")
+        self.assertEqual(
+            (actor, details["old_role"], details["role"]), (self.owner, "viewer", "member")
+        )
+        with self.assertRaises(psycopg.errors.IntegrityConstraintViolation):
+            self.sql(
+                "UPDATE project_memberships SET support_expires_at = now() + interval '1 day' "
+                "WHERE project_id = %s AND user_id = %s",
+                self.project,
+                self.helper,
+            )
+
+
+class OwnerRuleTests(_Support):
+    def test_support_access_never_becomes_the_owner(self):
+        self.join(role="admin", elevated=True)
+        with self.assertRaises(OwnerRuleError):
+            self.projects.transfer_ownership(browser(self.owner), self.project, self.helper)
+        project = self.store.get_project(self.project)
+        assert project is not None
+        self.assertEqual(project.owner_user_id, self.owner)
+
+    def test_a_support_admin_is_not_the_admin_who_would_remain(self):
+        self.join(role="admin", elevated=True)
+        # The Owner is no longer active, so the real Admin is the last who manages it.
+        self.identities.set_user_status(self.owner, "disabled")
+        impact = self.admin_service.deletion_impact(browser(self.root), self.manager)
+        self.assertIn("last_project_admin", impact.blockers)
+        self.assertEqual([p.id for p in impact.sole_admin_projects], [self.project])
+        # And the support Admin's own access never blocks deleting them.
+        impact = self.admin_service.deletion_impact(browser(self.root), self.helper)
+        self.assertNotIn("last_project_admin", impact.blockers)
+
+
+class SupportHTTPTests(_HTTP):
+    def setUp(self):
+        super().setUp()
+        self.serve(None)
+        self.owner = self.user("owner")
+        self.project = owned_project(self.projects, self.owner, "Telescope").id
+        self.helper = self.admin("helper")
+        self.path = f"/api/admin/projects/{self.project}/support"
+
+    def test_join_as_support_over_http(self):
+        status, answer = self.call(
+            "POST", self.path, cookie=self.token(self.helper), body={"reason": "Run 42 failed"}
+        )
+        self.assertEqual(status, 201, answer)
+        self.assertEqual(answer["membership"]["role"], "viewer")
+        self.assertIsNotNone(answer["membership"]["support_expires_at"])
+        self.assertEqual(answer["notified"], 0)
+        # The Owner sees it in the member list and the reason in the Activity.
+        status, members = self.call(
+            "GET", f"/api/projects/{self.project}/members", cookie=self.token(self.owner)
+        )
+        self.assertEqual(status, 200, members)
+        listed = {m["user_id"]: m for m in members["members"]}
+        self.assertEqual(
+            listed[str(self.helper)]["support_expires_at"],
+            answer["membership"]["support_expires_at"],
+        )
+        self.assertIsNone(listed[str(self.owner)]["support_expires_at"])
+        status, history = self.call(
+            "GET", f"/api/projects/{self.project}/audit", cookie=self.token(self.owner)
+        )
+        self.assertEqual(status, 200, history)
+        self.assertEqual(history["events"][0]["reason"], "Run 42 failed")
+        self.assertIsNotNone(history["events"][0]["support_expires_at"])
+        # Joining again is a conflict.
+        status, answer = self.call(
+            "POST", self.path, cookie=self.token(self.helper), body={"reason": "again"}
+        )
+        self.assertEqual((status, answer), (409, {"error": "already_member"}))
+
+    def test_refusals_over_http(self):
+        cli = self.token(self.helper, "cli", "projects:read jobs:run")
+        cases = [
+            ({"cookie": self.token(self.owner)}, {"reason": "x"}, "platform_admin_required"),
+            ({"bearer": cli}, {"reason": "x"}, "browser_only"),
+            (
+                {"cookie": self.token(self.helper)},
+                {"reason": "x", "role": "owner"},
+                "owner_by_transfer_only",
+            ),
+        ]
+        for auth, body, reason in cases:
+            with self.subTest(reason=reason):
+                status, answer = self.call("POST", self.path, body=body, **auth)
+                self.assertEqual((status, answer), (403, {"error": "forbidden", "reason": reason}))
+        for body in (
+            {},
+            {"reason": "x", "role": "admin"},
+            {"reason": "x", "expires_in_hours": 169},
+            {"reason": "x", "expires_in_hours": 0},
+            {"reason": "x", "expires_in_hours": "24"},
+            {"reason": "x", "elevated": "yes"},
+        ):
+            with self.subTest(body=body):
+                status, answer = self.call(
+                    "POST", self.path, cookie=self.token(self.helper), body=body
+                )
+                self.assertEqual((status, answer), (400, {"error": "invalid_request"}))
+        self.assertIsNone(self.store.role_of(self.project, self.helper))
+
+    def test_elevated_role_and_expiry_over_http(self):
+        status, answer = self.call(
+            "POST",
+            self.path,
+            cookie=self.token(self.helper),
+            body={"reason": "x", "role": "member", "elevated": True, "expires_in_hours": 168},
+        )
+        self.assertEqual(status, 201, answer)
+        self.assertEqual(answer["membership"]["role"], "member")
+        expires = datetime.fromisoformat(answer["membership"]["support_expires_at"])
+        self.assertAlmostEqual((expires - datetime.now(UTC)).total_seconds(), 168 * 3600, delta=120)

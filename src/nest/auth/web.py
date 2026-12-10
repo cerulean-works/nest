@@ -2475,6 +2475,7 @@ def _member_json(member: Membership, display_name: str | None = None) -> dict[st
         "role": member.role,
         "added_by_user_id": _id(member.added_by_user_id),
         "created_at": _iso(member.created_at),
+        "support_expires_at": _iso(member.support_expires_at),
     }
 
 
@@ -2488,6 +2489,8 @@ def _audit_json(event: ProjectAuditEvent) -> dict[str, object]:
         "new_role": event.new_role,
         "actor_user_id": _id(event.actor_user_id),
         "actor_operator": event.actor_operator,
+        "reason": event.reason,
+        "support_expires_at": _iso(event.support_expires_at),
     }
 
 
@@ -2702,7 +2705,9 @@ class AuthHTTPServer(ThreadingHTTPServer):
         self.invitations = invitations or InvitationService(
             sign_in.database, self.projects, email, link_base_url=self.origin
         )
-        self.admin = admin or AdminService(sign_in.database, self.projects, policy=provider_policy)
+        self.admin = admin or AdminService(
+            sign_in.database, self.projects, policy=provider_policy, email=email
+        )
         self.email_tests = EmailTestService(self.admin, email)
         self.limits = limits or LimitService(
             sign_in.database, self.projects, deployment=admission_limits
