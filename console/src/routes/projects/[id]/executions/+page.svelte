@@ -19,6 +19,7 @@
 		since,
 		STATES,
 		stateLabel,
+		submitter,
 		toneOf,
 		type ExecutionList,
 		type ExecutionRow
@@ -85,13 +86,6 @@
 		{ id: 'shape', label: 'Resources', from: 'lg' },
 		{ id: 'job', label: 'Slurm job', align: 'end', from: 'lg' }
 	];
-
-	const owner = (r: ExecutionRow) => {
-		if (r.mine) return 'You';
-		if (!r.owner) return '—';
-		if (r.owner.kind === 'service') return 'CI workflow';
-		return r.owner.name || 'Former member';
-	};
 </script>
 
 {#if data.first && !data.first.ok && data.first.why === 'refused'}
@@ -218,7 +212,17 @@
 								<span class="block font-mono text-xs text-muted-foreground">{r.error_kind}</span>
 							{/if}
 						{:else if col === 'owner'}
-							{owner(r)}
+							{#if !r.mine && r.owner?.ci?.request_id}
+								<a
+									class="relative z-10 underline-offset-4 hover:underline"
+									href={resolve('/projects/[id]/ci-access/[rid]', {
+										id: data.id,
+										rid: r.owner.ci.request_id
+									})}>{submitter(r)}</a
+								>
+							{:else}
+								{submitter(r)}
+							{/if}
 						{:else if col === 'created' || col === 'finished'}
 							<!-- The day over its time: two short lines leave the row room for every column. -->
 							{@const at = col === 'created' ? r.created_at : r.finished_at}
