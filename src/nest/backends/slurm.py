@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import ClassVar
 
-from .. import outcome
+from .. import outcome, user_output
 from .. import python_version as nest_python
 from .. import source as nest_source
 from .._logging import current_request_id, get_logger, operation
@@ -1784,13 +1784,111 @@ class SlurmBackend:
         if not self.config.worker_workdir:
             raise ValueError("worker_workdir is not configured")
         self._require_session(Operation.LOGS, job_id)
-        path = shlex.quote(f"{self.config.worker_workdir.rstrip('/')}/worker-{job_id}.out")
+        return self._read_window(
+            self.config.worker_workdir,
+            f"worker-{job_id}.out",
+            offset=offset,
+            limit=limit,
+            job_id=job_id,
+        )
+
+    @operation(logger, "Slurm read_output_window")
+    def read_output_window(
+        self,
+        execution_id: str,
+        attempt: int,
+        *,
+        rank: int | None = None,
+        job_id: int | None = None,
+        offset: int | None = None,
+        limit: int = DEFAULT_LOG_BYTES,
+    ) -> LogWindow | None:
+        """
+        Reads a bounded part of the user function's own output file (#287): what it
+        wrote to stdout and stderr, kept out of the job's log by a worker of
+        protocol [`outcome.USER_OUTPUT_PROTOCOL`]. Read-only.
+
+        The path is fixed by this backend from the attempt's artifact directory
+        ([`backends.slurm.SlurmBackend.attempt_dir`]): `<attempt>/user.out`, or
+        `<attempt>/ranks/<rank>/user.out` for a rank of a distributed call. Only a
+        validated execution ID and integers become part of it. A path that is not a
+        regular file, or is a symbolic link, is reported as no output and never
+        followed.
+
+        Args:
+            execution_id (`str`): ID from [`backends.slurm.new_execution_id`].
+            attempt (`int`): Attempt number.
+            rank (`int`, *optional*): The rank of a distributed call; `None` for a
+                single process.
+            job_id (`int`, *optional*): The attempt's Slurm job ID, for errors.
+            offset (`int`, *optional*): Where to start reading. `None` reads the
+                last `limit` bytes.
+            limit (`int`, *optional*): Most bytes returned, 1 to
+                [`backends.slurm.SlurmBackend.MAX_LOG_BYTES`].
+
+        Returns:
+            [`backends.slurm.LogWindow`] or `None`: As
+                [`backends.slurm.SlurmBackend.read_log_window`].
+
+        Raises:
+            `ValueError`: If an argument is invalid or `work_root` is missing.
+            [`errors.SessionUnavailableError`]: If the transport cannot read now.
+            [`errors.InfrastructureError`]: If the remote read fails or answers
+                something other than a log window.
+        """
+        if rank is not None and (type(rank) is not int or not 0 <= rank <= outcome.MAX_RANK):
+            raise ValueError(f"rank must be an integer from 0 to {outcome.MAX_RANK}")
+        if offset is not None and (type(offset) is not int or offset < 0):
+            raise ValueError("offset must be a non-negative integer")
+        if type(limit) is not int or not 1 <= limit <= self.MAX_LOG_BYTES:
+            raise ValueError(f"limit must be between 1 and {self.MAX_LOG_BYTES}")
+        if type(attempt) is not int:
+            raise ValueError("Invalid attempt number")
+        self.attempt_dir(execution_id, attempt)  # Validates both, and work_root.
+        assert self.config.work_root is not None
+        relative = f"{execution_id}/attempts/{attempt}"
+        if rank is not None:
+            relative = f"{relative}/ranks/{rank}"
+        self._require_session(Operation.LOGS, job_id)
+        return self._read_window(
+            self.config.work_root,
+            f"{relative}/{user_output.USER_OUTPUT_FILE}",
+            offset=offset,
+            limit=limit,
+            job_id=job_id,
+        )
+
+    _RELATIVE_LOG_PATH = re.compile(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*")
+
+    def _read_window(
+        self, root: str, relative: str, *, offset: int | None, limit: int, job_id: int | None
+    ) -> LogWindow | None:
+        """
+        Reads `limit` bytes of `<root>/<relative>` from `offset` (or its end); see the
+        callers. `root` is operator configuration; `relative` is built by the caller
+        from validated IDs and integers only.
+
+        The file is opened once, on a descriptor, and everything is read from that
+        descriptor. It is read only when what was opened is a regular file whose
+        resolved path is exactly `<root, resolved>/<relative>`: a symbolic link in
+        any component below `root` (the file, its attempt or rank directory), or one
+        swapped in between the check and the open, changes the resolved path and is
+        reported as no log. Opening a FIFO put in its place blocks only until the
+        transport's timeout.
+        """
+        if not self._RELATIVE_LOG_PATH.fullmatch(relative) or ".." in relative.split("/"):
+            raise ValueError("Invalid log path")
         start = str(offset) if offset is not None else f"$(( s > {limit} ? s - {limit} : 0 ))"
+        fd = "/proc/$$/fd/3"
         command = (
-            f"test -f {path} && test ! -h {path} || exit 0; "
-            f"s=$(wc -c < {path}) || exit 1; s=$((s)); st={start}; "
+            f"r=$(cd -P -- {shlex.quote(root)} 2>/dev/null && pwd -P) || exit 0; "
+            f'p="$r/{relative}"; '
+            'test -f "$p" || exit 0; '
+            'exec 3<"$p" 2>/dev/null || exit 0; '
+            f'test -f {fd} && [ "$(readlink {fd})" = "$p" ] || exit 0; '
+            f"s=$(stat -L -c %s {fd}) || exit 1; s=$((s)); st={start}; "
             'printf \'nest-log %s %s\\n\' "$s" "$st"; '
-            f'if [ "$st" -lt "$s" ]; then tail -c +$((st + 1)) {path} | head -c {limit}; fi'
+            f'if [ "$st" -lt "$s" ]; then tail -c +$((st + 1)) <&3 | head -c {limit}; fi'
         )
         try:
             output = self._ssh_bounded(command, limit + 64)

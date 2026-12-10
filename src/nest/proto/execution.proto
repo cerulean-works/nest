@@ -367,10 +367,16 @@ message ExecutionLogRequest {
     optional int64 offset = 2;
     // Most bytes to return: 0 (unset) means 64 KiB; at most 1 MiB.
     int64 limit = 3;
+    // Which log: "" or "output", what the function wrote to stdout and stderr
+    // (worker protocol 5 and later); "worker", the whole worker job log, which
+    // also holds the platform's own lines and needs an active platform_admin.
+    string stream = 4;
+    // The rank whose output to read, for a distributed call; unset reads rank 0.
+    optional int32 rank = 5;
 }
 
-// A part of an execution's worker job log. The bytes are the job's output as
-// written, neither redacted nor annotated by Nest.
+// A part of one of an execution's logs (see ExecutionLogRequest.stream). The
+// bytes are as written, neither redacted nor annotated by Nest.
 message ExecutionLog {
     string execution_id = 1;
     // False when the job has no log: no Slurm job yet, or its output file does
@@ -390,6 +396,8 @@ message ExecutionLog {
     // next_offset reaches size, no more output follows.
     string state = 8;
     bool terminal = 9;
+    // The log read: "output" or "worker".
+    string stream = 10;
 }
 
 message CancelExecutionResponse {
