@@ -94,6 +94,28 @@ class _DeletionBase(_Base):
 
 
 class DeletionServiceTests(_DeletionBase):
+    def test_impact_counts_expired_sessions_the_deletion_also_revokes(self):
+        bob = self.user("bob")
+        self.session(bob)
+        expired = self.session(bob, "cli")
+        # Idle past its refresh window, never revoked: what a closed laptop leaves behind.
+        self.sql(
+            "UPDATE user_sessions SET created_at = now() - interval '2 hours', "
+            "expires_at = now() - interval '1 hour' WHERE id = %s",
+            expired,
+        )
+        impact = self.admin_service.deletion_impact(browser(self.root), bob)
+        self.assertEqual((impact.active_sessions, impact.expired_sessions), (1, 1))
+
+        self.delete(bob)
+        # Every session the preview counted is revoked, and each is in the audit log.
+        revoked = self.sql(
+            "SELECT count(*) FROM security_audit_events WHERE event = 'session.revoked' "
+            "AND reason = 'user_deleted' AND target_user_id = %s",
+            bob,
+        )[0][0]
+        self.assertEqual(revoked, impact.active_sessions + impact.expired_sessions)
+
     def test_admin_deletes_a_user_revoking_access_and_keeping_history(self):
         owner = self.user("owner")
         bob = self.admin("bob")
@@ -654,6 +676,7 @@ class DeletionHTTPTests(test_privileged_api.AdminHTTPTests, _DeletionBase):
         self.assertEqual(impact["blockers"], [])
         self.assertEqual(impact["project_memberships"], 1)
         self.assertEqual(impact["active_sessions"], 1)
+        self.assertEqual(impact["expired_sessions"], 0)
         self.assertEqual(impact["owned_projects"], [])
 
         status, answer = self.call("POST", self.path(bob), cookie=r, body={"reason": "left"})

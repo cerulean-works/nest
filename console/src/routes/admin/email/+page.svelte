@@ -34,6 +34,21 @@
 	});
 
 	/**
+	 * Focusing the offered address selects it, so typing replaces it instead of appending to it.
+	 * The click that focused the field would put the caret back on mouseup; that one is kept.
+	 */
+	let selected = false;
+	function selectOffered(e: FocusEvent & { currentTarget: HTMLInputElement }) {
+		if (touched || !recipient) return;
+		e.currentTarget.select();
+		selected = true;
+	}
+	function keepSelection(e: MouseEvent) {
+		if (selected) e.preventDefault();
+		selected = false;
+	}
+
+	/**
 	 * The idempotency key of the send in progress. A send that never got an answer (the network
 	 * dropped) reuses it, so the server answers the message it may already have queued rather
 	 * than queuing a second; any answer ends it, and the next click is a new, deliberate send.
@@ -212,6 +227,9 @@
 							type="email"
 							bind:value={recipient}
 							oninput={() => (touched = true)}
+							onfocus={selectOffered}
+							onmouseup={keepSelection}
+							onblur={() => (selected = false)}
 							maxlength={320}
 							autocomplete="email"
 							placeholder="ada@example.org"
@@ -253,6 +271,8 @@
 						<span class="block text-xs text-muted-foreground"
 							>by {t.requested_by.name ?? 'an administrator'}</span
 						>
+						<!-- Narrow, the To column is hidden: the masked recipient shows here instead. -->
+						<span class="block text-xs text-muted-foreground sm:hidden">to {t.recipient_hint}</span>
 					{:else if id === 'to'}
 						<span class="text-muted-foreground">{t.recipient_hint}</span>
 					{:else if id === 'status'}

@@ -104,7 +104,8 @@
 					Every browser and CLI session is ended ({plural(
 						impact.active_sessions,
 						'active session'
-					)}).
+					)}{#if impact.expired_sessions}; {plural(impact.expired_sessions, 'expired session')}
+						{impact.expired_sessions === 1 ? 'is' : 'are'} closed too{/if}).
 				</li>
 				<li>They can’t sign in, refresh a session, or start new work.</li>
 				<li>

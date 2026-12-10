@@ -838,12 +838,63 @@ class ShellBrowserTests(_BrowserBase):
         self.page.get_by_text("You have signed out.").wait_for()
         self.assertEqual(self.request("GET", "/auth/session")[0], 401)
 
+    def browser_session(self) -> int:
+        """`GET /auth/session` from the page, with the browser's own cookies."""
+        return self.page.evaluate(
+            "fetch('/auth/session', {credentials: 'same-origin', cache: 'no-store'})"
+            ".then(r => r.status)"
+        )
+
     def test_signing_out_returns_to_sign_in(self):
         self.sign_in()
+        self.assertEqual(self.browser_session(), 200)
         self.sign_out()
         self.page.get_by_text("You have signed out.").wait_for()
-        self.assertEqual(self.request("GET", "/auth/session")[0], 401)
+        self.assertEqual(self.posted.count("/auth/session/logout"), 1)
+        self.assertEqual(self.browser_session(), 401)
         self.assert_clean()
+
+    def test_signing_out_from_the_drawer_reaches_the_server(self):
+        # Narrow: the sidebar, account menu included, is a drawer over the page.
+        self.page.set_viewport_size({"width": 500, "height": 800})
+        self.sign_in()
+        self.page.get_by_role("button", name="Show sidebar").click()
+        self.sign_out()
+        self.page.get_by_text("You have signed out.").wait_for()
+        self.assertEqual(self.posted.count("/auth/session/logout"), 1)
+        self.assertEqual(self.browser_session(), 401)
+        self.assert_clean()
+
+    def test_signed_out_page_never_shows_a_stale_shell(self):
+        me = self.sign_in()
+        # A shell read that answers as if still signed in, as one started before the sign-out
+        # and answered after it would: the page still drops to the signed-out view.
+        stale = {
+            "**/auth/session": {"user_id": str(me), "display_name": "Ada", "email": None},
+            "**/api/projects": {"projects": []},
+            "**/api/invitations": {"invitations": []},
+        }
+
+        def answer(body):
+            return lambda r: (
+                r.fulfill(status=200, body=json.dumps(body), content_type="application/json")
+                if r.request.method == "GET"
+                else r.continue_()
+            )
+
+        for path, body in stale.items():
+            self.page.route(path, answer(body))
+        # Not a platform admin: the admin probe's 403, not the 401 of the ended session.
+        admin = "**/api/admin/users?limit=1"
+        self.page.route(admin, lambda r: r.fulfill(status=403, body="{}"))
+        self.page.get_by_role("button", name=re.compile("^Account: ")).click()
+        self.page.get_by_role("menuitem", name="Sign out").click()
+        self.page.get_by_text("You have signed out.").wait_for()
+        self.assertEqual(self.page.get_by_text("Welcome", exact=False).count(), 0)
+        self.assertEqual(self.page.get_by_role("button", name=re.compile("^Account: ")).count(), 0)
+        for path in (*stale, admin):
+            self.page.unroute(path)
+        self.assertEqual(self.browser_session(), 401)
 
     def test_command_menu_and_list_keys(self):
         me = self.sign_in()

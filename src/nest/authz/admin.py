@@ -182,7 +182,9 @@ class DeletionImpact:
         organization_memberships (`int`): Organizations they belong to, likewise.
         active_executions (`int`): Their executions with an attempt in flight.
             Deletion cancels none of them; operator reconciliation still works.
-        active_sessions (`int`): Browser and CLI sessions deletion revokes.
+        active_sessions (`int`): Unexpired browser and CLI sessions deletion revokes.
+        expired_sessions (`int`): Expired sessions not yet revoked. Unusable already;
+            deletion revokes them too, so each is in the audit log as `session.revoked`.
         pending_invitations (`int`): Email invitations they sent that are still
             pending, and live invite links they created. Both are kept: they
             belong to their Projects, whose administrators can revoke them.
@@ -200,6 +202,7 @@ class DeletionImpact:
     organization_memberships: int
     active_executions: int
     active_sessions: int
+    expired_sessions: int
     pending_invitations: int
     hpc_bindings: int
     blockers: tuple[str, ...]
@@ -724,6 +727,8 @@ class AdminService:
                 "  AND status = 'active') AS active_executions, "
                 "(SELECT count(*) FROM user_sessions WHERE user_id = %(u)s "
                 "  AND revoked_at IS NULL AND expires_at > now()) AS active_sessions, "
+                "(SELECT count(*) FROM user_sessions WHERE user_id = %(u)s "
+                "  AND revoked_at IS NULL AND expires_at <= now()) AS expired_sessions, "
                 "(SELECT count(*) FROM project_email_invitations WHERE invited_by_user_id = %(u)s "
                 "  AND status = 'pending' AND expires_at > now()) "
                 "+ (SELECT count(*) FROM project_invite_links WHERE created_by_user_id = %(u)s "
@@ -766,6 +771,7 @@ class AdminService:
             organization_memberships=counts["organization_memberships"],
             active_executions=counts["active_executions"],
             active_sessions=counts["active_sessions"],
+            expired_sessions=counts["expired_sessions"],
             pending_invitations=counts["pending_invitations"],
             hpc_bindings=counts["hpc_bindings"],
             blockers=tuple(blockers),

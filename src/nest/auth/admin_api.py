@@ -60,7 +60,8 @@ user_not_found`, `409 last_platform_admin`, and `409 deletion_blocked` with `rea
 other active `org_admin` in each Organization in `ids`). The deletion impact
 answers the User, `owned_projects`, `sole_org_admin`, counts of
 `project_memberships`, `organization_memberships`, `active_executions`,
-`active_sessions`, `pending_invitations` and `hpc_bindings`, and `blockers`.
+`active_sessions`, `expired_sessions`, `pending_invitations` and `hpc_bindings`, and
+`blockers`.
 
 `changes=true` on the audit log returns changes only: events whose name ends in
 `.list`, `.read`, `.policy` or `.preview` (reads) are left out before `limit`
@@ -204,6 +205,7 @@ def impact_json(impact: DeletionImpact) -> dict[str, object]:
         "organization_memberships": impact.organization_memberships,
         "active_executions": impact.active_executions,
         "active_sessions": impact.active_sessions,
+        "expired_sessions": impact.expired_sessions,
         "pending_invitations": impact.pending_invitations,
         "hpc_bindings": impact.hpc_bindings,
         "blockers": list(impact.blockers),

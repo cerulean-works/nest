@@ -90,10 +90,28 @@
 
 	/** Signing out failed: the session may still be live, so say so and offer to try again. */
 	let stuck = $state(false);
+	/** The sign-out request is on its way: one at a time. */
+	let leaving = false;
+	/**
+	 * The server ended the session. The sign-in page shows at once and stays, whatever the shell
+	 * read still in flight answers: it may have started before the sign-out.
+	 */
+	let left = $state(false);
 
 	async function leave() {
-		stuck = !(await signOut(fetch));
-		if (!stuck) notice = 'You have signed out.';
+		if (leaving) return;
+		// The menu that asked closes first, so nothing it does on closing can cut the request.
+		drawer = false;
+		palette = false;
+		leaving = true;
+		try {
+			stuck = !(await signOut(fetch));
+		} finally {
+			leaving = false;
+		}
+		if (stuck) return;
+		left = true;
+		notice = 'You have signed out.';
 		await invalidate(SHELL);
 	}
 
@@ -128,6 +146,8 @@
 		message="Nest could not end your session. Try again."
 		onretry={leave}
 	/>
+{:else if left}
+	<SignIn title="Sign in to Nest" message={notice} />
 {:else if data.failed}
 	<SignIn
 		title="Nest is unavailable"

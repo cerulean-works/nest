@@ -156,6 +156,8 @@ export interface DeletionImpact {
 	organization_memberships: number;
 	active_executions: number;
 	active_sessions: number;
+	/** Expired but not yet revoked: already unusable, and revoked by the deletion too. */
+	expired_sessions: number;
 	pending_invitations: number;
 	hpc_bindings: number;
 	blockers: DeletionBlocker[];

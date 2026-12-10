@@ -19,7 +19,7 @@ from fake_smtp import FakeSMTPServer
 from test_console import OPS, _BrowserBase, _ConsoleBase
 from test_email import CERTS, PASSWORD, email_config
 
-from nest.authz.email_test import TEST_EMAIL_LIMITS, TestEmailLimits
+from nest.authz.email_test import TEST_EMAIL_LIMITS, TestEmailLimits, mask_recipient
 from nest.db import EmailOutbox
 from nest.db.identity import UserDeletedError
 from nest.mail import EmailService, OutboxWorker, SMTPEmailSender
@@ -667,6 +667,39 @@ class _EmailBrowserBase(_EmailBase, _BrowserBase):
 
 
 class EmailTestBrowserTests(_EmailBrowserBase):
+    def test_typing_replaces_the_offered_address(self):
+        self.open_email()
+        recipient = self.page.get_by_label("Recipient")
+        self.assertEqual(recipient.input_value(), self.fake.account.email)
+        # A click, then typing: the address offered is replaced, not appended to.
+        recipient.click()
+        self.page.keyboard.type(OUTSIDER)
+        self.assertEqual(recipient.input_value(), OUTSIDER)
+        # Once typed in, a click places the caret as usual.
+        recipient.click()
+        self.page.keyboard.press("End")
+        self.page.keyboard.type("x")
+        self.assertEqual(recipient.input_value(), OUTSIDER + "x")
+        self.assert_clean()
+
+    def test_narrow_history_still_shows_the_recipient(self):
+        self.open_email()
+        # A side pane's width: the sidebar becomes a drawer and the table drops columns.
+        self.page.set_viewport_size({"width": 500, "height": 900})
+        recipient = self.page.get_by_label("Recipient")
+        recipient.fill(OUTSIDER)
+        self.page.get_by_role("button", name="Send test email").click()
+        self.note(f"Test email queued for {OUTSIDER}.")
+        table = self.page.get_by_role("table", name="Recent test emails")
+        row = table.locator("tbody tr").first
+        row.wait_for()
+        # The To column is hidden at this width; the masked recipient shows in the first cell.
+        self.assertFalse(table.get_by_role("columnheader", name="To").is_visible())
+        hint = mask_recipient(OUTSIDER)
+        self.assertTrue(row.locator("td").first.get_by_text(f"to {hint}").is_visible())
+        self.assertNotIn(OUTSIDER, row.inner_text())
+        self.assert_clean()
+
     def test_admin_sends_repeat_test_messages_and_watches_them_arrive(self):
         self.open_email()
         page = self.page
