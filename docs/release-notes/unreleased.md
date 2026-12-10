@@ -8,6 +8,13 @@
 
 ## SDK
 
+- **A failed call says what happened to it.** A timeout reports the deadline of
+  the request that failed (the capability check's 30 s, not `NEST_RPC_TIMEOUT`).
+  A transport error or timeout on a submission names the execution ID when one
+  arrived, and otherwise says the Controller may or may not have received the
+  call (#321).
+- **`nest execution list`** prints your Project's newest executions and their IDs
+  (#321).
 - **`nest limits` and `nest.project_limits()`** show the limits admission enforces
   for your Project (GPUs, CPUs, active Runs and the per-request bounds) and what
   its live Runs hold now, for a User's session or a CI service identity with
@@ -56,6 +63,16 @@
   record: `Environment ready (cached)` for a cache hit, and `Environment built in …`
   with the recorded time of the build job. Against a Controller without the record
   it says `Environment ready` or `Environment built (about …)` as before (#289).
+- **A result that cannot be loaded locally raises `nest.errors.ResultLoadError`**
+  instead of the raw unpickling error (such as `ModuleNotFoundError` for a
+  `torch` type in a client without torch). The message says the remote call
+  succeeded, names the missing module, and suggests returning plain Python types
+  or installing the package locally; the original error is `__cause__`. Progress
+  no longer blames the environment build: it reports the phases the polls missed
+  (how the environment became ready, the Slurm job), then
+  `The remote call succeeded after …, but its result could not be loaded here.`
+  Code that caught the raw unpickling error should catch `ResultLoadError`
+  (#320).
 
 ## Console
 
@@ -107,6 +124,17 @@
 
 ## Operators
 
+- **Environment builds can hardlink packages from the uv cache** (opt-in). Set
+  `NEST_SLURM_ENV_LINK_MODE=hardlink` (or `NEST_PLATFORM_<ID>_ENV_LINK_MODE`) to
+  store each package once instead of twice, after verifying it on the Platform's
+  filesystem. The default, `copy`, is the earlier behavior, and existing
+  environments are not rebuilt. Hardlinked files are read-only, so a function that
+  edits an installed package's file in place gets `PermissionError`. Setting `copy`
+  again converts hardlinked environments in place on their next call. Before rolling
+  back, convert them and remove the setting, which an older Controller refuses. The
+  build log reports each environment's size
+  ([Environment disk use](https://docs.cerulean.works/nest/main/guide/deploy#environment-disk-use))
+  (#322).
 - **CPU-only calls and the CPU partition (#315).** A CPU-only call (`gpu=0`,
   such as the Quickstart's `@nest.remote(cpu=1)`) used to hold the worker
   script's default GPU and `MEMORY_PER_GPU` of memory on the default partition.

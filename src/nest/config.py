@@ -303,6 +303,7 @@ SHAPE_FIELDS = (
     "ENV_BUILD_GPUS",
     "ENV_BUILD_CPUS",
     "ENV_BUILD_PARTITION",
+    "ENV_LINK_MODE",
 )
 """Suffixes of a Platform's optional site values for job shapes; see `PlatformProfile`."""
 
@@ -692,6 +693,11 @@ DEFAULT_ENV_BUILD_GPUS = 0
 """GPUs per node of an environment build when the Platform sets no `ENV_BUILD_GPUS`."""
 DEFAULT_ENV_BUILD_CPUS = 4
 """CPUs per task of an environment build when the Platform sets no `ENV_BUILD_CPUS`."""
+ENV_LINK_MODES = ("hardlink", "copy")
+"""How an environment build puts packages from the uv cache into a venv."""
+DEFAULT_ENV_LINK_MODE = "copy"
+"""`ENV_LINK_MODE` when the Platform sets none. `hardlink` is the operator's opt-in
+until it is verified on the Platform's filesystem."""
 CPU_ONLY_POLICIES = ("refuse", "hold_gpu")
 """Values of `<prefix>CPU_ONLY_ON_GPU_PARTITION`: what a CPU-only call (`gpu=0`) gets
 on a partition other than the Platform's `CPU_PARTITION`."""
@@ -762,6 +768,10 @@ class JobShapePolicy:
         env_build_partition (`str | None`): `<prefix>ENV_BUILD_PARTITION`: partition
             for environment build jobs, such as a CPU partition the call's account may
             use. Unset submits the build to the call's own partition.
+        env_link_mode (`str`): `<prefix>ENV_LINK_MODE`: `copy` (default) gives every
+            venv its own copy, about twice the disk of one; `hardlink` stores each
+            package once, shared by the uv cache and the venvs, and uv copies where
+            the filesystem cannot hardlink.
     """
 
     cpus_per_node: int | None = None
@@ -774,6 +784,7 @@ class JobShapePolicy:
     env_build_gpus: int = DEFAULT_ENV_BUILD_GPUS
     env_build_cpus: int = DEFAULT_ENV_BUILD_CPUS
     env_build_partition: str | None = None
+    env_link_mode: str = DEFAULT_ENV_LINK_MODE
     memory_per_cpu_mb: int | None = None
     cpu_partition: str | None = None
     cpu_only_on_gpu_partition: str = DEFAULT_CPU_ONLY_POLICY
@@ -782,6 +793,8 @@ class JobShapePolicy:
     def __post_init__(self):
         if self.env_build_gpus < 0 or self.env_build_cpus < 1:
             raise ValueError("Environment build needs no negative GPUs and at least one CPU")
+        if self.env_link_mode not in ENV_LINK_MODES:
+            raise ValueError(f"env_link_mode must be one of {', '.join(ENV_LINK_MODES)}")
         if self.cpu_only_on_gpu_partition not in CPU_ONLY_POLICIES:
             raise ValueError(
                 f"cpu_only_on_gpu_partition must be one of {', '.join(CPU_ONLY_POLICIES)}"
@@ -799,6 +812,7 @@ class JobShapePolicy:
             "env_build_gpus": self.env_build_gpus,
             "env_build_cpus": self.env_build_cpus,
             "env_build_partition": self.env_build_partition,
+            "env_link_mode": self.env_link_mode,
             "memory_per_cpu_mb": self.memory_per_cpu_mb,
             "cpu_partition": self.cpu_partition,
             "cpu_only_on_gpu_partition": self.cpu_only_on_gpu_partition,
@@ -2749,6 +2763,9 @@ def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
     if build_partition is not None and not _SLURM_NAME.fullmatch(build_partition):
         reader.fail(f"{prefix}ENV_BUILD_PARTITION has unsupported characters: {build_partition!r}")
         build_partition = None
+    link_mode = reader.choice(
+        prefix + "ENV_LINK_MODE", ENV_LINK_MODES, DEFAULT_ENV_LINK_MODE, lower=True
+    )
     return JobShapePolicy(
         cpus_per_node=cpus_per_node,
         memory_per_gpu_mb=memory_mb,
@@ -2760,6 +2777,7 @@ def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
         env_build_gpus=build_gpus,
         env_build_cpus=build_cpus,
         env_build_partition=build_partition,
+        env_link_mode=link_mode,
         memory_per_cpu_mb=memory_per_cpu_mb,
         cpu_only_on_gpu_partition=reader.choice(
             prefix + "CPU_ONLY_ON_GPU_PARTITION",

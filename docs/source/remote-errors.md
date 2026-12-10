@@ -32,6 +32,33 @@ A `gpu=` function whose allocated GPUs are unusable does not run; it raises
 `RemoteExecutionError` with `remote_type` `nest.gpu.GpuUnavailableError`. See
 [GPU errors](gpus#gpu-errors).
 
+## Results that cannot be loaded locally
+
+`.remote()` and `job.result()` unpickle the function's return value in your
+Python. A value that refers to a module your Python lacks cannot be loaded, even
+though the remote call succeeded: for example, `torch.__version__` is a
+`TorchVersion` (a `str` subclass), so returning it to a client without torch fails.
+Nest raises `nest.errors.ResultLoadError` then, with the unpickling error as
+`exc.__cause__` and the missing module, if any, as `exc.module`:
+
+```text
+nest.errors.ResultLoadError: The remote call succeeded, but its result could not be
+loaded in this Python (ModuleNotFoundError: No module named 'torch'). The result
+refers to the module 'torch', which this Python cannot import: return plain Python
+types (str, int, float, list, dict) from the remote function, or install the trusted
+distribution that provides 'torch' here (its name may differ from the module's), at
+the version the remote environment uses.
+```
+
+Nothing failed remotely: the execution is `SUCCEEDED`, and progress shows the
+phases it passed before `The remote call succeeded after …, but its result could
+not be loaded here.` Return plain types (such as `str(torch.__version__)`), or
+install the package where you call from, at the remote environment's version. A
+module's name is not always its distribution's (`sklearn` is `scikit-learn`):
+install the one your project's dependencies name, from a source you trust.
+Loading a result still unpickles it, which runs code: accept results only from
+executions you trust.
+
 ## Python version mismatch
 
 Nest unpickles a call only with the Python minor version of the client that
@@ -89,6 +116,7 @@ Controller:
 | Exception | What to inspect |
 | --- | --- |
 | `RemoteExecutionError` | The function's remote type, message, and traceback. |
+| `ResultLoadError` | The call succeeded, but its result could not be unpickled here; see [Results that cannot be loaded locally](#results-that-cannot-be-loaded-locally). |
 | `AuthenticationRequiredError` | The Controller needs a Nest session and none was accepted (`UNAUTHENTICATED`). See [Access and onboarding errors](#access-and-onboarding-errors). |
 | `RemoteAccessDeniedError` | The Controller's Project, Provider, Platform or Slurm account policy refused the call (`PERMISSION_DENIED` or `NOT_FOUND`). Nothing ran. |
 | `ConnectionError` | The connection to the Controller failed (`UNAVAILABLE`). The message is worded for your connection; see [Connection failures](#connection-failures). |
@@ -131,11 +159,33 @@ connection never cancels a Slurm job:
 - In every other case the Controller may already have submitted a Slurm job that is
   still running, and the message says so. That includes a TLS error, a reset or a
   timeout on a connection that was already open, such as a `keepalive watchdog
-  timeout` while `.remote()` waits for a long job. Note the time of the call and
-  check with your operator before calling again, as after an `RpcTimeoutError`.
-- A call that only reads, such as listing your Projects before a call or in
-  `nest projects`, says instead that it is safe to try again. Detached-execution
-  calls (`status`, `logs`, `cancel`, ...) still show the job warning.
+  timeout` while `.remote()` waits for a long job. Check before calling again, as
+  [below](#after-a-lost-call).
+- A call that submits nothing, such as listing your Projects before a call or in
+  `nest projects`, or reading or cancelling a detached execution, says instead
+  that it is safe to try again.
+
+### After a lost call
+
+When a call that was sent ends with a transport error or a timeout, the message
+says whether the Controller had sent its execution ID:
+
+- **With an ID**, the message names it (and the progress line gives its Console
+  link when there is one). Check it with `nest execution status <ID>`.
+- **Without one**, the Controller may or may not have received the call. Run
+  `nest execution list`, which prints your Project's newest executions on that
+  Controller, before calling again. A call missing from that listing may still have
+  arrived. A detached submission's `SubmissionNotAcknowledgedError` is recovered
+  with its `recover()` or `nest.Execution.find(key)`, and has `execution_id` when a
+  failed send carried one.
+
+A gRPC status Nest does not turn into its own exception, such as `INTERNAL`, carries
+the same advice as a note on the `grpc.RpcError`.
+
+An `RpcTimeoutError` names the deadline of the request that failed. The capability
+check (`GetCapabilities`, 30 s), the Project listing (30 s at most) and status or
+log reads (60 s) have their own deadlines, which `NEST_RPC_TIMEOUT` does not
+raise. A failed capability check or Project listing submitted nothing.
 
 ## Access and onboarding errors
 
