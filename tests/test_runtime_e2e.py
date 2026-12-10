@@ -582,6 +582,46 @@ def test_switching_to_copy_unshares_a_built_environment_in_place(
     assert len(_build_jobs(hpc)) == 2
 
 
+def test_unsharing_never_overwrites_a_file_and_retries_after_a_failed_copy(
+    start_slurm_controller, hpc, project, tmp_path
+):
+    def ping():
+        return "pong"
+
+    start_slurm_controller(NEST_SLURM_ENV_LINK_MODE="hardlink")
+    assert nest.remote(project=project)(ping).remote() == "pong"
+    [runtime] = _runtimes(hpc)
+    cached = hpc.base / "cache" / "uv" / "fake_package.py"
+    installed = runtime / ".venv" / "lib" / "fake_package.py"
+    # Files a package may legitimately hold beside one being converted.
+    outside = tmp_path / "outside"
+    outside.write_text("outside")
+    sibling = installed.with_name("fake_package.py.nest-copy")
+    sibling.symlink_to(outside)
+
+    cp = hpc.bin / "cp"
+    cp.write_text("#!/bin/sh\necho 'cp: No space left on device' >&2\nexit 1\n")
+    cp.chmod(0o755)
+    start_slurm_controller(NEST_SLURM_ENV_LINK_MODE="copy")
+    with pytest.raises(grpc.RpcError):
+        nest.remote(project=project)(ping).remote()
+    # The shared file is intact, still marked, and no temporary file is left.
+    assert installed.samefile(cached)
+    assert "nest-venv-files: shared" in (runtime / ".ready").read_text()
+    assert not list(installed.parent.glob(".nest-unshare.*"))
+
+    cp.unlink()
+    # A cache clean leaves a read-only file with one link: it must become writable.
+    lone = installed.with_name("lone.py")
+    lone.write_text("lone")
+    lone.chmod(0o444)
+    assert nest.remote(project=project)(ping).remote() == "pong"
+    assert not installed.samefile(cached)
+    assert lone.stat().st_mode & 0o200
+    assert sibling.is_symlink() and outside.read_text() == "outside"
+    assert not list(installed.parent.glob(".nest-unshare.*"))
+
+
 def _remove_git_from_image(hpc):
     (hpc.bin / "git").write_text("#!/bin/sh\necho 'git: not found' >&2\nexit 127\n")
     (hpc.bin / "git").chmod(0o755)

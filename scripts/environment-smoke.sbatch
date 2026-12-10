@@ -117,14 +117,19 @@ make_private_writable() {
 
 # Gives the venv its own copy of every shared file, without rebuilding it. Each file
 # is replaced by an atomic rename, so jobs using the environment keep running, and
-# the cache and other environments keep theirs.
+# the cache and other environments keep theirs. The copy is made under a new name
+# from mktemp, never over a file that is already there.
 unshare_files() {
     find "$RUNTIME_DIR/.venv" -type f -links +1 -exec sh -c '
         set -e
+        copy=
+        trap "rm -f -- \"\$copy\"" EXIT
+        trap "exit 1" HUP INT TERM
         for file; do
-            cp -p -- "$file" "$file.nest-copy"
-            chmod u+w "$file.nest-copy"
-            mv -f -- "$file.nest-copy" "$file"
+            copy=$(mktemp "${file%/*}/.nest-unshare.XXXXXXXX")
+            cp -p -- "$file" "$copy"
+            chmod u+w "$copy"
+            mv -f -- "$copy" "$file"
         done' sh {} +
     make_private_writable
 }

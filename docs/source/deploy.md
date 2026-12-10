@@ -161,22 +161,32 @@ file atomically, so running jobs are not disturbed. Switching to `hardlink` does
 not convert existing environments.
 
 **Rolling back the Controller.** An older Controller does not convert, and uses
-hardlinked environments as they are, read-only. To roll back with private copies,
-set `ENV_LINK_MODE=copy` (or unset it) first and run one call per environment, or, on the cluster,
-unshare them all:
+hardlinked environments as they are, read-only. To roll back with private, writable
+copies, first set `ENV_LINK_MODE=copy` (or unset it). Then either run one call per
+environment, or convert them all on the cluster. The second way takes no build lock,
+so do it only while the deployment has no queued or running jobs:
 
 ```bash
 find "$NEST_SLURM_WORKDIR"/environments -path '*/.venv/*' -type f -links +1 -exec sh -c '
   set -e
+  copy=
+  trap "rm -f -- \"\$copy\"" EXIT
+  trap "exit 1" HUP INT TERM
   for file; do
-    cp -p -- "$file" "$file.nest-copy"
-    chmod u+w "$file.nest-copy"
-    mv -f -- "$file.nest-copy" "$file"
+    copy=$(mktemp "${file%/*}/.nest-unshare.XXXXXXXX")
+    cp -p -- "$file" "$copy"
+    chmod u+w "$copy"
+    mv -f -- "$copy" "$file"
   done' sh {} +
+# Files whose cache entry was already removed are no longer shared, but still read-only.
+find "$NEST_SLURM_WORKDIR"/environments -path '*/.venv/*' -type f ! -perm -u+w \
+  -exec chmod u+w {} +
 ```
 
-Then remove the `ENV_LINK_MODE` setting and deploy the older Controller. Either way
-needs room for the copies.
+If a command fails, for example for lack of space, run both again. Then remove the
+`ENV_LINK_MODE` setting and deploy the older Controller. The `nest-venv-files:
+shared` line left in a converted runtime's `.ready` needs no edit: an older
+Controller ignores it, and this one removes it at the next call.
 
 **Reclaiming space.** Clearing the uv cache does not damage existing environments:
 removing a hardlinked file from the cache leaves it in each environment. It frees
