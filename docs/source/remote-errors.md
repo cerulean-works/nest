@@ -48,9 +48,20 @@ unpickling or bytecode error:
   `RemoteExecutionError` with `remote_type`
   `nest.errors.PythonVersionMismatchError`. The message names both versions. The
   Controller records it as an application failure, like any other remote
-  exception. The check fails closed: if the environment's interpreter cannot be
-  started, times out or does not report its version, the call also does not run
-  and raises the same error, naming the reason. Calling again is safe.
+  exception.
+- **The worker cannot verify the version.** The check fails closed: if the
+  environment's interpreter cannot be started, times out, fails or does not report
+  its version, or the client's recorded version cannot be read or is malformed,
+  the call does not run and raises `RemoteExecutionError` with `remote_type`
+  `nest.errors.PythonVersionUnverifiedError`. No mismatch was observed, so calling
+  again is safe. Releases before this type reported these cases as
+  `PythonVersionMismatchError`.
+
+To tell the two apart in a script, compare `exc.remote_type`: a mismatch is
+deterministic, so retrying it fails again. `PythonVersionUnverifiedError` is a
+subclass of `PythonVersionMismatchError`, but `remote_type` is a string that names
+only the exact class. The Controller records both as `remote_application_error`;
+the attempt's error message names the type.
 
 A call without `project=` runs in the Platform's Nest worker, which has no
 `requires-python` of yours to change. For a mismatch there, call from a client on

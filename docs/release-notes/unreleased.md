@@ -8,6 +8,13 @@
 
 ## SDK
 
+- **A Python version the worker cannot verify** (the interpreter cannot be
+  started, times out, fails or reports no version, or the client's recorded version
+  cannot be read) is now reported with `remote_type`
+  `nest.errors.PythonVersionUnverifiedError`, a subclass of
+  `PythonVersionMismatchError`, instead of the mismatch type. Code that compares
+  `remote_type` with the mismatch name should accept both. It takes effect once
+  each Platform's worker checkout is updated (#251).
 - **`nest --version`, `nest version` and `nest.__version__`** print the installed
   SDK version, read from the package metadata. They need no settings or network.
   `v0.1.0a5` and earlier have neither: use
