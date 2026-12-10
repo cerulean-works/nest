@@ -86,7 +86,7 @@ def test_durations_are_short_and_readable():
 
 def test_the_console_link_needs_the_origin_and_the_project():
     assert run_url("https://nest.example/", PROJECT, EXECUTION_ID) == (
-        f"https://nest.example/console#/projects/{PROJECT}/executions/{EXECUTION_ID}"
+        f"https://nest.example/console/#/projects/{PROJECT}/executions/{EXECUTION_ID}"
     )
     assert run_url(None, PROJECT, EXECUTION_ID) is None
     assert run_url("https://nest.example", None, EXECUTION_ID) is None

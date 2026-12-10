@@ -393,7 +393,7 @@ export function buildStep(
 ): { at: string | null; text: string; tone: 'ok' | 'bad' | 'warn' | 'info' } {
 	const job = b.slurm_job_id ? ` (job ${b.slurm_job_id})` : '';
 	if (b.source === 'cache_hit')
-		return { at: b.queued_at, text: 'Environment ready: cache hit, no build', tone: 'ok' };
+		return { at: b.queued_at, text: 'Environment ready (cache hit)', tone: 'ok' };
 	const from = b.started_at ?? b.queued_at;
 	const took = (end: number) => (from ? span(end - new Date(from).getTime()) : '—');
 	if (b.state === 'succeeded')
@@ -420,7 +420,7 @@ export function buildStep(
 			text: `Environment build running for ${took(now)}${job}`,
 			tone: 'info'
 		};
-	return { at: b.queued_at, text: `Environment build queued${job}`, tone: 'info' };
+	return { at: b.queued_at, text: `Environment build submitted${job}`, tone: 'info' };
 }
 
 /** Builds the listing's query: only what is set. */
@@ -453,4 +453,48 @@ export const RANGES = [
 export function since(hours: string, now = Date.now()): string | undefined {
 	const h = Number(hours);
 	return h > 0 ? new Date(now - h * 3_600_000).toISOString() : undefined;
+}
+
+export interface TimelineStep {
+	at: string | null;
+	text: string;
+	tone: 'ok' | 'bad' | 'warn' | 'info' | 'plain';
+}
+
+/**
+ * An attempt's timeline up to its outcome, in one order whether the environment was built or
+ * came from the cache: Accepted, then the environment (build submitted, built, or cache hit),
+ * then the worker's `sbatch`, then Slurm's acceptance. `sbatch_started_at` is the attempt's
+ * first `sbatch`, so with a build it is the build job's, and Nest records no separate time for
+ * the worker's own `sbatch`: that row is shown without one, never with a guessed time.
+ */
+export function submissionSteps(a: Attempt): TimelineStep[] {
+	const out: TimelineStep[] = [{ at: a.created_at, text: 'Accepted by Nest', tone: 'plain' }];
+	const env = a.environment_build;
+	const ended = ['SUCCEEDED', 'FAILED', 'CANCELLED', 'UNKNOWN'].includes(a.state);
+	const built = env?.source === 'build';
+	if (built && env) {
+		const job = env.slurm_job_id ? ` (job ${env.slurm_job_id})` : '';
+		const sent = a.sbatch_started_at ?? env.queued_at;
+		if (sent) out.push({ at: sent, text: `Environment build submitted${job}`, tone: 'plain' });
+		const b = buildStep(env, ended);
+		// The submitted row above already says "submitted"; a queued build adds nothing.
+		if (!(env.state === 'pending' && !ended)) out.push(b);
+	} else if (env) {
+		out.push(buildStep(env, ended));
+	}
+	const workerAt = built ? null : a.sbatch_started_at;
+	const workerSent = built ? env?.state === 'succeeded' && !!a.submitted_at : !!workerAt;
+	if (workerSent) out.push({ at: workerAt, text: 'Worker sent to Slurm', tone: 'plain' });
+	if (a.submitted_at)
+		out.push({
+			at: a.submitted_at,
+			text: a.slurm_job_id ? `Slurm accepted job ${a.slurm_job_id}` : 'Slurm accepted it',
+			tone: 'info'
+		});
+	if (a.cancel_requested_at)
+		out.push({ at: a.cancel_requested_at, text: 'Cancellation requested', tone: 'warn' });
+	if (a.cancel_signalled_at)
+		out.push({ at: a.cancel_signalled_at, text: 'scancel sent', tone: 'warn' });
+	return out;
 }

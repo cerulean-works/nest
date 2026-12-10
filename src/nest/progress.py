@@ -151,7 +151,7 @@ def run_url(auth_url: str | None, project_id: str | None, execution_id: str) -> 
     if not auth_url or not project_id:
         return None
     return (
-        f"{auth_url.rstrip('/')}{CONSOLE_PATH}#/projects/{quote(project_id, safe='')}"
+        f"{auth_url.rstrip('/')}{CONSOLE_PATH}/#/projects/{quote(project_id, safe='')}"
         f"/executions/{quote(execution_id, safe='')}"
     )
 

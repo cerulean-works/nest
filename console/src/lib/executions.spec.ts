@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
 	accessPeople,
 	buildStep,
+	submissionSteps,
 	bytes,
 	cpuUse,
 	elapsed,
@@ -155,7 +156,7 @@ describe('executions', () => {
 			)
 		).toEqual({
 			at: base.queued_at,
-			text: 'Environment ready: cache hit, no build',
+			text: 'Environment ready (cache hit)',
 			tone: 'ok'
 		});
 		const built = {
@@ -186,7 +187,7 @@ describe('executions', () => {
 			'Environment build running for 2 min 05 s (job 41)'
 		);
 		expect(buildStep({ ...base, source: 'build', state: 'pending' }, false).text).toBe(
-			'Environment build queued'
+			'Environment build submitted'
 		);
 		// An attempt that ended without the build's outcome: unknown, never guessed.
 		expect(buildStep({ ...built, state: 'running' }, true)).toMatchObject({
@@ -232,5 +233,82 @@ describe('executions', () => {
 		expect(memoryUse(used)).toBe('16.0 GiB allocated · 1.5 MiB peak');
 		expect(gpuUse(used)).toBe('2 × a100');
 		expect(gpuUse({ ...used, gpu_type: null })).toBe('2');
+	});
+
+	describe('submissionSteps', () => {
+		const attempt = (over: object) =>
+			({
+				created_at: '2026-12-10T06:00:00+00:00',
+				sbatch_started_at: null,
+				submitted_at: null,
+				cancel_requested_at: null,
+				cancel_signalled_at: null,
+				slurm_job_id: null,
+				state: 'RUNNING',
+				environment_build: null,
+				...over
+			}) as unknown as Parameters<typeof submissionSteps>[0];
+		const env = {
+			environment_id: 'a'.repeat(64),
+			queued_at: '2026-12-10T06:01:00+00:00',
+			started_at: '2026-12-10T06:01:10+00:00',
+			finished_at: '2026-12-10T06:02:52+00:00',
+			failure_reason: null,
+			slurm_job_id: 41
+		};
+
+		it('orders a fresh build: build submitted, built, worker sent, Slurm accepted', () => {
+			const steps = submissionSteps(
+				attempt({
+					sbatch_started_at: '2026-12-10T06:01:00+00:00',
+					submitted_at: '2026-12-10T06:03:00+00:00',
+					slurm_job_id: 42,
+					environment_build: { ...env, source: 'build', state: 'succeeded' }
+				})
+			);
+			expect(steps.map((s) => s.text)).toEqual([
+				'Accepted by Nest',
+				'Environment build submitted (job 41)',
+				'Environment built in 1 min 42 s (job 41)',
+				'Worker sent to Slurm',
+				'Slurm accepted job 42'
+			]);
+			// The build's sbatch time is on the build row, not the worker's.
+			expect(steps[1].at).toBe('2026-12-10T06:01:00+00:00');
+			expect(steps[3].at).toBeNull();
+			expect(steps[4].at).toBe('2026-12-10T06:03:00+00:00');
+		});
+
+		it('puts a cache hit in the same place, before the worker sbatch', () => {
+			const steps = submissionSteps(
+				attempt({
+					sbatch_started_at: '2026-12-10T06:01:05+00:00',
+					submitted_at: '2026-12-10T06:01:06+00:00',
+					slurm_job_id: 42,
+					environment_build: { ...env, source: 'cache_hit', state: 'succeeded', slurm_job_id: null }
+				})
+			);
+			expect(steps.map((s) => s.text)).toEqual([
+				'Accepted by Nest',
+				'Environment ready (cache hit)',
+				'Worker sent to Slurm',
+				'Slurm accepted job 42'
+			]);
+			expect(steps[2].at).toBe('2026-12-10T06:01:05+00:00');
+		});
+
+		it('keeps an attempt without a recorded environment as before', () => {
+			const steps = submissionSteps(
+				attempt({
+					sbatch_started_at: '2026-12-10T06:01:05+00:00',
+					submitted_at: '2026-12-10T06:01:06+00:00'
+				})
+			);
+			expect(steps.map((s) => s.text)).toEqual([
+				'Accepted by Nest',
+				'Worker sent to Slurm',
+				'Slurm accepted it'
+			]);
+		});
 	});
 });

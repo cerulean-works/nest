@@ -78,7 +78,7 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   Slurm reported it.
 - **Environment build**: a call that ships environment files either finds its
   environment ready on the HPC system or runs a separate Slurm build job first.
-  The timeline says which: **cache hit, no build**, **queued** or **running**
+  The timeline says which: **ready (cache hit)**, **build submitted** or **running**
   (with the build's job ID and how long it has run), **built in N min**, or
   **failed** with the reason. A build whose outcome Nest lost (the attempt is
   **Unknown**) says it was last seen queued or running; Nest never guesses its
