@@ -4,7 +4,7 @@ The Console's Executions routes (G01/G02b), served by the auth listener.
 | Method | Route | Does |
 | --- | --- | --- |
 | `GET` | `/api/projects/<id>/executions` | A page of the Project's executions on this Controller's Platform |
-| `GET` | `/api/projects/<id>/executions/<eid>` | One execution: its state, attempts, identity digests and what the caller may do |
+| `GET` | `/api/projects/<id>/executions/<eid>` | One execution: its state, attempts (with their stored Slurm accounting), identity digests and what the caller may do |
 | `GET` | `/api/projects/<id>/executions/<eid>/logs` | The end of its function's output (`?stream=output`, the default) or, for a Platform administrator, its whole worker job log (`?stream=worker`), redacted (`?download=1`: as a text file) |
 | `POST` | `/api/projects/<id>/executions/<eid>/cancel` | Cancels it, as `CancelExecution` does |
 
@@ -81,6 +81,7 @@ from ..authz import (
 from ..authz.service import is_platform_admin
 from ..backends.slurm import SlurmBackend
 from ..db._transaction import transaction
+from ..db.accounting import AccountingQueue, AttemptAccounting
 from ..db.executions import Attempt, Execution, ListingTimeoutError
 from ..detached import (
     STATES,
@@ -155,7 +156,8 @@ class LogView:
     Attributes:
         status (`str`): `available`, `not_started` (no Slurm job yet),
             `not_yet_written` (the file does not exist yet), `missing` (it ended
-            and its file no longer exists) or, for the `output` stream,
+            and its file does not exist: never written, or removed since) or, for
+            the `output` stream,
             `not_separated` (an attempt whose worker predates
             [`outcome.USER_OUTPUT_PROTOCOL`]: its output is only in the worker log).
         text (`str`): The redacted text shown.
@@ -346,6 +348,7 @@ class ExecutionConsole:
         attempts = admission.registry.attempts(execution_id, project_id=project_id)
         assert execution is not None
         latest = attempts[-1] if attempts else None
+        accounting = AccountingQueue(admission.registry.database).for_execution(execution_id)
         role = self._role(who, project_id)
         target = Target(run_submitted_by=execution.owner_user_id, provider=self.access.provider_id)
         # What the page offers. Each route decides again, from the role read then.
@@ -382,7 +385,9 @@ class ExecutionConsole:
         )
         return {
             "execution": row,
-            "attempts": [_attempt(execution, a) for a in attempts],
+            "attempts": [
+                _attempt(execution, a, accounting.get(a.attempt_number)) for a in attempts
+            ],
             "permissions": {
                 "read_output": read_output,
                 "read_worker_log": read_worker_log,
@@ -634,7 +639,9 @@ def _row(
     }
 
 
-def _attempt(execution: Execution, attempt: Attempt) -> dict[str, object]:
+def _attempt(
+    execution: Execution, attempt: Attempt, accounting: AttemptAccounting | None = None
+) -> dict[str, object]:
     status = execution_status(execution, attempt, "recorded")
     return {
         "attempt": attempt.attempt_number,
@@ -658,6 +665,35 @@ def _attempt(execution: Execution, attempt: Attempt) -> dict[str, object]:
         "function": _function(attempt),
         "python_version": attempt.call.python_version,
         "resources": _resources(execution, attempt),
+        "accounting": _accounting(accounting),
+    }
+
+
+def _accounting(accounting: AttemptAccounting | None) -> dict[str, object] | None:
+    """
+    An attempt's stored Slurm accounting (#263), or `None` when it was never
+    queued. Its raw record, which names the Slurm account and the HPC user, never
+    reaches the browser, whatever the caller's role.
+    """
+    if accounting is None:
+        return None
+    return {
+        "status": accounting.status,
+        "slurm_state": accounting.slurm_state,
+        "exit_code": accounting.exit_code,
+        "submit_time": _iso(accounting.submit_time),
+        "start_time": _iso(accounting.start_time),
+        "end_time": _iso(accounting.end_time),
+        "queue_wait_seconds": accounting.queue_wait_seconds,
+        "elapsed_seconds": accounting.elapsed_seconds,
+        "alloc_tres": accounting.alloc_tres,
+        "alloc_cpus": accounting.alloc_cpus,
+        "alloc_memory_mb": accounting.alloc_memory_mb,
+        "alloc_gpus": accounting.alloc_gpus,
+        "gpu_type": accounting.gpu_type,
+        "node_list": accounting.node_list,
+        "total_cpu_seconds": accounting.total_cpu_seconds,
+        "max_rss_bytes": accounting.max_rss_bytes,
     }
 
 

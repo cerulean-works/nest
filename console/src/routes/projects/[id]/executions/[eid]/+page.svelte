@@ -19,10 +19,14 @@
 	import * as Tabs from '#lib/components/ui/tabs/index.js';
 	import {
 		bytes,
+		cpuUse,
 		elapsed,
 		EVIDENCE,
+		gpuUse,
+		memoryUse,
 		noLog,
 		shape,
+		span,
 		STAGES,
 		stateLabel,
 		toneOf,
@@ -389,6 +393,66 @@
 				<p class="text-[13px] text-muted-foreground">No attempt recorded yet.</p>
 			{/each}
 		</Section>
+
+		{#if detail.attempts.length && run.terminal && run.slurm_job_id !== null}
+			{@const acct = detail.attempts[detail.attempts.length - 1].accounting}
+			<Section
+				title="Slurm accounting"
+				lead="What Slurm’s accounting reported for the latest attempt after its job ended. A value Slurm didn’t report is shown as not reported, never as zero."
+				id="accounting-h"
+			>
+				{#if !acct}
+					<p class="text-[13px] text-muted-foreground">
+						Not collected: this run ended before Nest stored Slurm accounting.
+					</p>
+				{:else if acct.status === 'pending'}
+					<p class="text-[13px] text-muted-foreground" aria-live="polite">
+						Waiting for Slurm’s accounting record. It usually appears within a few minutes of the
+						job ending; Nest keeps asking for up to a day.
+					</p>
+				{:else if acct.status === 'unavailable'}
+					<Callout tone="warn">
+						Slurm reported no final accounting record before Nest stopped asking. Nothing is assumed
+						in its place.
+					</Callout>
+				{:else}
+					<dl
+						class="grid grid-cols-1 gap-x-4 gap-y-2 text-[13px] sm:grid-cols-[10rem_1fr]"
+						aria-label="Slurm accounting"
+					>
+						<dt class="text-muted-foreground">Queue wait</dt>
+						<dd class="tabular-nums">
+							{acct.queue_wait_seconds === null
+								? 'Not reported'
+								: span(acct.queue_wait_seconds * 1000)}
+						</dd>
+						<dt class="text-muted-foreground">Run time</dt>
+						<dd class="tabular-nums">
+							{acct.elapsed_seconds === null ? 'Not reported' : span(acct.elapsed_seconds * 1000)}
+						</dd>
+						<dt class="text-muted-foreground">Exit code</dt>
+						<dd>
+							<span class="font-mono text-[12.5px]">{acct.exit_code ?? 'Not reported'}</span>
+							{#if acct.slurm_state}<span class="text-muted-foreground"
+									>{` · ${acct.slurm_state}`}</span
+								>{/if}
+						</dd>
+						<dt class="text-muted-foreground">CPUs</dt>
+						<dd>{cpuUse(acct)}</dd>
+						<dt class="text-muted-foreground">GPUs</dt>
+						<dd>{gpuUse(acct)}</dd>
+						<dt class="text-muted-foreground">Memory</dt>
+						<dd>{memoryUse(acct)}</dd>
+						<dt class="text-muted-foreground">Nodes</dt>
+						<dd
+							class={acct.node_list ? 'font-mono text-[12.5px] break-all' : 'text-muted-foreground'}
+						>
+							{acct.node_list ?? 'Not reported'}
+						</dd>
+					</dl>
+				{/if}
+			</Section>
+		{/if}
 
 		{#if detail.attempts.length}
 			{@const a = detail.attempts[detail.attempts.length - 1]}

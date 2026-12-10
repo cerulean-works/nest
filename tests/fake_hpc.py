@@ -8,9 +8,12 @@ then run unmodified:
 - `ssh -o BatchMode=yes <host> <command>` runs `<command>` with local bash.
 - `sbatch` runs the batch script synchronously and records its final state, and
   copies its output where the script's `#SBATCH --output` names.
-- `sacct` honors `--format` for the fields the accounting query reads. `ExitCode`
-  is the batch script's exit status (or killing signal), unless
-  `FakeHpc.set_exit_code` set it.
+- `sacct` honors `--format` for the fields the accounting queries read, and
+  `--jobs=<id>,<id>,...`; without `-X` it adds each job's `.batch` step line,
+  which carries `MaxRSS`. `ExitCode` is the batch script's exit status (or killing
+  signal), unless `FakeHpc.set_exit_code` set it. `FakeHpc.hide_accounting`
+  leaves a job out, as while slurmdbd lags; `FakeHpc.requeue` adds an earlier
+  `REQUEUED` run and gives the final run a new `Submit`.
 - `sbatch` emulates the node's GPU allocation: `--gpus-per-node`, or the script's
   `#SBATCH --gpus-per-node` default, sets `SLURM_GPUS_ON_NODE`, `SLURM_JOB_GPUS`,
   and `CUDA_VISIBLE_DEVICES` as Slurm does. `FakeHpc.gpu_environment` overrides them.
@@ -140,6 +143,8 @@ while args and args[0] in ("-o", "-F", "-i", "-p", "-l"):
     args = args[2:]
 if len(args) != 2:
     sys.exit("fake ssh expects exactly one host and one command")
+# The login user (`-l`), whose jobs sacct reports under `User`.
+os.environ["FAKE_HPC_LOGIN_USER"] = dict(options).get("-l", os.environ.get("USER", "nest"))
 host, command = args
 if host != os.environ["FAKE_HPC_HOST"]:
     print(f"ssh: Could not resolve hostname {host}", file=sys.stderr)
@@ -320,27 +325,72 @@ else:
     sys.exit(1)
 """,
     "sacct": """
-job_id = job_flag(sys.argv[1:])
-path = state_file(job_id)
+log("sacct", argv=sys.argv[1:])
 fmt = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--format=")), "State")
-if path.exists():
+allocations_only = "-X" in sys.argv[1:]
+for job_id in job_flag(sys.argv[1:]).split(","):
+    path = state_file(job_id)
+    # A job slurmdbd has not recorded yet (FakeHpc.hide_accounting) is absent.
+    if not path.exists() or (STATE / f"job-{job_id}.sacct-hidden").exists():
+        continue
     info = meta(job_id)
     state = path.read_text()
     exit_file = STATE / f"job-{job_id}.exit"
+    final = state not in ("PENDING", "RUNNING", "CONFIGURING", "COMPLETING")
+    import datetime
+    meta_path = STATE / f"job-{job_id}.json"
+    stamp = (meta_path if meta_path.exists() else path).stat().st_mtime
+    submitted = datetime.datetime.fromtimestamp(stamp, datetime.UTC).replace(microsecond=0)
+    started, ran = datetime.timedelta(seconds=5), datetime.timedelta(seconds=1)
     fields = {
         "JobID": job_id,
+        "JobIDRaw": job_id,
         "State": state,
         "ExitCode": (
             exit_file.read_text() if exit_file.exists()
             else "0:0" if state == "COMPLETED" else "1:0"
         ),
+        # In UTC, from when sbatch recorded the job, so the record falls in the
+        # attempt's own submission window.
+        "Submit": submitted.strftime("%Y-%m-%dT%H:%M:%S"),
+        "Start": (submitted + started).strftime("%Y-%m-%dT%H:%M:%S")
+        if state != "PENDING" else "Unknown",
+        "End": (submitted + started + ran).strftime("%Y-%m-%dT%H:%M:%S")
+        if final else "Unknown",
         "Elapsed": "00:00:01",
+        "ElapsedRaw": "1",
         "Account": info.get("account", ""),
-        "User": os.environ.get("USER", "nest"),
+        "User": os.environ.get("FAKE_HPC_LOGIN_USER", os.environ.get("USER", "nest")),
         "NodeList": "fake-node1",
-        "AllocTRES": f"cpu=1,gres/gpu={info.get('gpus', '0')},node=1",
+        "AllocTRES": f"cpu=1,gres/gpu={info.get('gpus', '0')},mem=1G,node=1",
+        "TotalCPU": "00:00.500",
+        "MaxRSS": "",
     }
+    requeued = STATE / f"job-{job_id}.requeued"
+    if requeued.exists():
+        # An earlier run Slurm requeued (FakeHpc.requeue): its own record, ended
+        # when the final run's Submit was set.
+        earlier_state, seconds = requeued.read_text().split()
+        ran_for = datetime.timedelta(seconds=int(seconds))
+        earlier = {
+            **fields,
+            "State": earlier_state,
+            "ExitCode": "0:0",
+            "Start": (submitted + started).strftime("%Y-%m-%dT%H:%M:%S"),
+            "End": (submitted + ran_for).strftime("%Y-%m-%dT%H:%M:%S"),
+            "NodeList": "fake-node2",
+        }
+        print("|".join(earlier[field] for field in fmt.split(",")))
+        resubmitted = submitted + ran_for
+        fields["Submit"] = resubmitted.strftime("%Y-%m-%dT%H:%M:%S")
+        fields["Start"] = (resubmitted + started).strftime("%Y-%m-%dT%H:%M:%S")
+        if final:
+            fields["End"] = (resubmitted + started + ran).strftime("%Y-%m-%dT%H:%M:%S")
     print("|".join(fields[field] for field in fmt.split(",")))
+    if not allocations_only:
+        step = {**fields, "JobID": f"{job_id}.batch", "JobIDRaw": f"{job_id}.batch",
+                "MaxRSS": "2048K", "AllocTRES": "cpu=1,mem=1G,node=1"}
+        print("|".join(step[field] for field in fmt.split(",")))
 """,
     "scancel": """
 job_id = sys.argv[1]
@@ -960,6 +1010,22 @@ class FakeHpc:
     def set_job_state(self, job_id: int, state: str) -> None:
         """Records a job's state, as if Slurm had moved it (for example to `COMPLETED`)."""
         (self.state / f"job-{job_id}.state").write_text(state)
+
+    def requeue(self, job_id: int, after_seconds: int = 3600, state: str = "REQUEUED") -> None:
+        """Makes `sacct` report the job as requeued once: an earlier run in `state`
+        (`REQUEUED`, or `PREEMPTED` / `NODE_FAIL` as Slurm logs a requeue after a
+        preemption or node failure) that ended `after_seconds` after submission,
+        and the final run with a new `Submit` at that moment, as slurmdbd records
+        it."""
+        (self.state / f"job-{job_id}.requeued").write_text(f"{state} {after_seconds}")
+
+    def hide_accounting(self, job_id: int, hidden: bool = True) -> None:
+        """Makes `sacct` omit a job, as while slurmdbd has not recorded it yet."""
+        marker = self.state / f"job-{job_id}.sacct-hidden"
+        if hidden:
+            marker.write_text("")
+        else:
+            marker.unlink(missing_ok=True)
 
     def set_exit_code(self, job_id: int, exit_code: str) -> None:
         """Records the `ExitCode` `sacct` reports for a job, such as `"0:15"`."""
