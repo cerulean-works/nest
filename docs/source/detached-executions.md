@@ -40,7 +40,6 @@ service identity cannot name one), or else the Project's default account on the
 Platform, or else the Platform's Mode A operator default. If none applies, the call
 is refused (see
 [How the account is chosen](slurm-accounts#how-the-account-is-chosen)). It is
-It is
 chosen when the Controller accepts the call and recorded on the attempt, so the
 environment build and the worker job charge it even if the Project's links change
 before they are submitted. The Controller's `NEST_SLURM_ACCOUNT` is not charged
