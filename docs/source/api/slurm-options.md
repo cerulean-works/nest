@@ -18,4 +18,6 @@ profile, and their lowering to command-line flags. See
 
 [[autodoc]] slurm_options.requested_digest_options
 
+[[autodoc]] slurm_options.is_step_flag
+
 [[autodoc]] slurm_options.SlurmOptionError

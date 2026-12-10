@@ -164,8 +164,7 @@ def test_field_twelve_carries_the_job_name():
     assert descriptor.fields_by_name["job_name"].number == 12
     assert descriptor.fields_by_name["memory"].number == 11
     assert descriptor.fields_by_name["gpu_type"].number == 10  # #192
-    # 8 (#166 structured options) stays free.
-    assert 8 not in {f.number for f in descriptor.fields}
+    assert descriptor.fields_by_name["slurm"].number == 8  # #166 structured options
 
 
 def test_the_job_name_is_part_of_the_digest_only_when_set():

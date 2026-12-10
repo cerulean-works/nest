@@ -193,6 +193,14 @@ from .outcome import (
     OutcomeUnreadableError,
     RemoteOutcome,
 )
+from .slurm_options import (
+    NATIVE_PROFILE,
+    ResolvedSlurmOptions,
+    SlurmOptionError,
+    SlurmOptions,
+    requested_digest_options,
+)
+from .slurm_options import resolve as resolve_slurm_options
 
 logger = get_logger("nest.admission")
 
@@ -450,6 +458,26 @@ class SubmissionFencedError(Exception):
         self.status = status
 
 
+def _slurm_attempt_options(slurm: ResolvedSlurmOptions) -> dict[str, ResolvedOption]:
+    """
+    The attempt's provenance of its structured Slurm options: one option per resolved
+    value, named by section (`srun.cpu_bind`), with its origin (`request`, or the
+    layer whose default it is), and `slurm.profile`, the profile resolved against.
+    """
+    options = {
+        f"{option.section}.{option.name}": (
+            ResolvedOption.requested(option.value)
+            if option.origin == "request"
+            else ResolvedOption.defaulted(option.value, option.origin)
+        )
+        for option in slurm.options
+    }
+    options["slurm.profile"] = ResolvedOption.defaulted(
+        {"id": slurm.profile_id, "version": slurm.profile_version}, "platform"
+    )
+    return options
+
+
 def _already_finished(exc: InfrastructureError) -> bool:
     """Whether `scancel` refused because the job had already finished or left Slurm."""
     text = str(exc).lower()
@@ -474,6 +502,9 @@ class SubmissionRequest:
             (`ExecuteRequest.job_name`), before the `nest-` prefix is applied. The
             request digest holds the prefixed name, so the two spellings of one name
             are the same request.
+        slurm ([`slurm_options.SlurmOptions`]): Structured Slurm options asked for
+            (`ExecuteRequest.slurm`), validated already. Part of the request digest
+            only when set, so the digest of a call without them is unchanged.
         workdir, script (`str | None`): The batch script (`SubmitJob`).
         script_args (`tuple[str, ...]`): Its arguments.
         source_digest (`str | None`): Digest of the serialized call (`Execute`).
@@ -508,6 +539,7 @@ class SubmissionRequest:
     time: str | None = None
     memory: str | None = None
     job_name: str | None = None
+    slurm: SlurmOptions = field(default_factory=SlurmOptions)
     workdir: str | None = None
     script: str | None = None
     script_args: tuple[str, ...] = ()
@@ -545,6 +577,7 @@ class SubmissionRequest:
                 options[name] = slurm_job_name(value) if name == "job_name" else value
         if self.kind == "batch":
             options["script_args"] = list(self.script_args)
+        options.update(requested_digest_options(self.slurm))
         if self.source_digest is not None:
             options["source_digest"] = self.source_digest
         if self.environment_digest is not None:
@@ -661,6 +694,9 @@ class Admission:
     shape: JobShapePolicy | None = None
     """The job shape of the resolved partition when the call selected a partition
     other than the Platform's default; `None` keeps the Platform's own shape."""
+    slurm: ResolvedSlurmOptions | None = None
+    """The structured Slurm options resolved and recorded for the attempt, or `None`
+    when the call asked for none; see [`slurm_options.resolve`]."""
 
     @property
     def execution_id(self) -> str:
@@ -1039,7 +1075,10 @@ class RegistryAdmission:
                 check_request_limits(self.limits, reservation)
             except AdmissionLimitError as exc:
                 raise _limit_refusal(exc) from None
+        slurm = self._slurm(request)
         options = self._options(request, selection, resolution, partition, time_limit, shape)
+        if slurm is not None:
+            options.update(_slurm_attempt_options(slurm))
         memory_mb = self.worker_memory_mb(request, shape)
         try:
             execution, created = self.registry.register(
@@ -1180,7 +1219,39 @@ class RegistryAdmission:
             bounded=self.limits is not None and reservation.bounded,
             memory_mb=memory_mb,
             shape=selected.shape if selected is not None and entitlement is not None else None,
+            slurm=slurm,
         )
+
+    @staticmethod
+    def _slurm(request: SubmissionRequest) -> ResolvedSlurmOptions | None:
+        """
+        Resolves the call's structured Slurm options against the Platform's profile,
+        before anything is registered; `None` when the call asked for none, so such
+        a call resolves and records exactly what it did before.
+
+        Only the native profile exists yet (no tuned Platform profiles or Project
+        defaults), so each option is the caller's own, or omitted.
+
+        Raises:
+            [`admission.AdmissionRefusedError`]: `invalid_slurm_option`
+                (`INVALID_ARGUMENT`) for an option the resolver refuses, or
+                `slurm_option_not_permitted` (`PERMISSION_DENIED`) for one the
+                Platform does not permit or grant.
+        """
+        if request.kind != "execution" or not request.slurm:
+            return None
+        try:
+            return resolve_slurm_options(
+                request.slurm, distributed=request.nodes > 0, profile=NATIVE_PROFILE
+            )
+        except SlurmOptionError as exc:
+            if exc.code in ("not_permitted", "not_entitled"):
+                raise AdmissionRefusedError(
+                    "slurm_option_not_permitted", str(exc), grpc.StatusCode.PERMISSION_DENIED
+                ) from None
+            raise AdmissionRefusedError(
+                "invalid_slurm_option", str(exc), grpc.StatusCode.INVALID_ARGUMENT
+            ) from None
 
     def worker_memory_mb(
         self, request: SubmissionRequest, shape: JobShapePolicy | None = None

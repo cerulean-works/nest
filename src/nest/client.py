@@ -581,6 +581,11 @@ def build_request(
         # The worker refuses to unpickle the call with another Python minor version.
         python_version=python_version.client_version(),
     )
+    slurm = getattr(resources, "slurm", None)
+    if slurm:
+        # Only when set: an unset `slurm=` leaves the request byte-identical.
+        for section, name, value in slurm.items():
+            getattr(request.slurm, section)[name] = value
     # Shown in the Console and GetExecution; the Controller never unpickles to find it.
     name = function_name.describe(func)
     if name is not None:
@@ -619,8 +624,9 @@ def required_features(request: execution_pb2.ExecuteRequest) -> tuple[str, ...]:
     for `nodes`, `walltime` for `time`, `memory` for `memory`, `source` for a
     source archive, `partition` for `partition`, the reserved `partition_auto`
     (see [`errors.RESERVED_FEATURES`]) for `partition="auto"`, `job_name` for
-    `job_name`, [`gpu_types.PROTOCOL_CAPABILITY`] (`gpu_type/v1`) for `gpu_type`.
-    None for a call with default values and no source.
+    `job_name`, [`gpu_types.PROTOCOL_CAPABILITY`] (`gpu_type/v1`) for `gpu_type`,
+    `slurm` for structured Slurm options. None for a call with default values and
+    no source.
     """
     features = []
     if request.nodes > 0:
@@ -637,6 +643,8 @@ def required_features(request: execution_pb2.ExecuteRequest) -> tuple[str, ...]:
         features.append(GPU_TYPE_CAPABILITY)
     if request.HasField("source"):
         features.append("source")
+    if request.HasField("slurm"):
+        features.append("slurm")
     return tuple(features)
 
 
