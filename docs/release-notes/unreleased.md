@@ -55,6 +55,12 @@
 - **The run page no longer says a log is still coming for a run that ended.** A run
   that ended before Slurm had a job says it never had a log; an ended job with no
   log file says the job wrote none or the file was removed since (#278, #281).
+- **A run submitted through CI access names its repository and workflow.** The
+  Executions list and run page show `CI · owner/name (workflow.yml)` instead of
+  "CI workflow", and the run page shows its pinned ref. For Owners and Admins in
+  the browser, the label links to the CI access request and the run page adds the
+  GitHub run and commit it came from and who requested and approved the access. A
+  service principal an operator created is shown by its name (#286).
 
 ## Documentation
 
