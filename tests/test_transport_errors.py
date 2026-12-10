@@ -259,5 +259,5 @@ def test_execution_list_prints_ids(controller, capsys):
         "staging",
         "execution",
     )
-    assert "next page: --page-token more" in err
+    assert "next page: --page more" in err
     assert cli.main(["execution", "list", "--limit", "0"]) == 2
