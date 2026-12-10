@@ -146,7 +146,10 @@ says whether the Controller had sent its execution ID:
   link when there is one). Check it with `nest execution status <ID>`.
 - **Without one**, the Controller may or may not have received the call. Run
   `nest execution list`, which prints your Project's newest executions on that
-  Controller, before calling again.
+  Controller, before calling again. A call missing from that listing may still have
+  arrived. A detached submission's `SubmissionNotAcknowledgedError` is recovered
+  with its `recover()` or `nest.Execution.find(key)`, and has `execution_id` when a
+  failed send carried one.
 
 A gRPC status Nest does not turn into its own exception, such as `INTERNAL`, carries
 the same advice as a note on the `grpc.RpcError`.

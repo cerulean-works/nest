@@ -37,6 +37,9 @@ class Controller(execution_pb2_grpc.ExecutionServiceServicer):
         self.send_id = False
         self.status: grpc.StatusCode | None = grpc.StatusCode.UNAVAILABLE
         self.hang_capabilities = False
+        self.trailing_id = False
+        self.id_once = False
+        self.submits = 0
 
     def GetCapabilities(self, request, context):
         if self.hang_capabilities:
@@ -56,6 +59,11 @@ class Controller(execution_pb2_grpc.ExecutionServiceServicer):
         return execution_pb2.ExecuteResponse(result=cloudpickle.dumps(None))
 
     def SubmitExecution(self, request, context):
+        self.submits += 1
+        if self.id_once and self.submits > 1:
+            self.send_id = self.trailing_id = False
+        if self.trailing_id:
+            context.set_trailing_metadata(((EXECUTION_ID_METADATA, EXECUTION_ID),))
         self._fail(context)
         return execution_pb2.ExecutionStatus(execution_id=EXECUTION_ID, state="PREPARING")
 
@@ -208,6 +216,36 @@ def test_an_unclassified_submission_error_carries_the_note(controller):
     assert "may or may not have received this submission" in note and CHECK in note
 
 
+@pytest.mark.parametrize(
+    ("status", "where"),
+    [
+        (grpc.StatusCode.UNAVAILABLE, "send_id"),
+        (grpc.StatusCode.UNAVAILABLE, "trailing_id"),
+        (grpc.StatusCode.DEADLINE_EXCEEDED, "trailing_id"),
+        (grpc.StatusCode.INTERNAL, "send_id"),
+        (None, "send_id"),
+    ],
+)
+def test_a_submission_keeps_the_id_a_failed_send_carried(controller, monkeypatch, status, where):
+    controller.status, controller.id_once = status, True
+    setattr(controller, where, True)
+    monkeypatch.setattr(nest_execution, "SUBMIT_RETRIES", 1)
+    monkeypatch.setattr(nest_execution, "SUBMIT_TIMEOUT", 0.5)
+    monkeypatch.setattr(nest_execution.time, "sleep", lambda _: None)
+    with source_setting(False), pytest.raises(SubmissionNotAcknowledgedError) as caught:
+        nest_execution.submit_remote(lambda: None, Resources(), None)
+    error = caught.value
+    assert getattr(error, "execution_id", None) == EXECUTION_ID
+    assert f"nest execution status {EXECUTION_ID}" in str(error)
+    assert UNKNOWN not in str(error)
+    assert "recover()" in str(error)
+    # recover() resends under the same key and still knows the ID.
+    with pytest.raises(SubmissionNotAcknowledgedError) as again:
+        caught.value.recover()
+    assert getattr(again.value, "execution_id", None) == EXECUTION_ID
+    assert UNKNOWN not in str(again.value)
+
+
 def test_execution_list_prints_ids(controller, capsys):
     assert cli.main(["execution", "list"]) == 0
     out, err = capsys.readouterr()
@@ -221,5 +259,5 @@ def test_execution_list_prints_ids(controller, capsys):
         "staging",
         "execution",
     )
-    assert "raise --limit" in err
+    assert "next page: --page-token more" in err
     assert cli.main(["execution", "list", "--limit", "0"]) == 2

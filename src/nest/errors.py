@@ -587,6 +587,9 @@ class SubmissionNotAcknowledgedError(ConnectionError):
     Attributes:
         idempotency_key (`str`): The key the submission was sent with.
         project_id (`str | None`): The Project it was sent to.
+
+    When a failed send carried the execution ID, the error also has it as
+    `execution_id`.
     """
 
     def __init__(
@@ -744,7 +747,10 @@ def is_unconfirmed(error: BaseException | None) -> bool:
 def check_executions_hint(project_id: str | None = None) -> str:
     """How to find a submission whose execution ID never arrived."""
     where = f" (Project {project_id})" if project_id else ""
-    return f"Check `nest execution list`{where} before calling again."
+    return (
+        f"Check `nest execution list`{where} before calling again. It shows the newest "
+        "executions only, so a call missing there may still have arrived."
+    )
 
 
 def never_sent(details: str | None) -> bool:

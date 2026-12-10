@@ -291,6 +291,9 @@ def _parser() -> argparse.ArgumentParser:
     list_runs.add_argument(
         "--limit", type=int, default=20, metavar="N", help="most executions (default 20, max 200)"
     )
+    list_runs.add_argument(
+        "--page-token", default="", metavar="TOKEN", help="continue after an earlier listing"
+    )
     list_runs.add_argument("--json", action="store_true", help="print JSON")
     show_execution = execution_actions.add_parser(
         "status",
@@ -1245,10 +1248,13 @@ def _list_executions(args) -> int:
 
     if not 1 <= args.limit <= 200:
         raise ValueError("--limit must be between 1 and 200")
-    response = list_executions(args.limit)
+    response = list_executions(args.limit, args.page_token)
     rows = [(row, ExecutionStatus.from_proto(row.status)) for row in response.executions]
     if response.next_page_token:
-        print("More executions matched; raise --limit to see more.", file=sys.stderr)
+        print(
+            f"More executions matched; next page: --page-token {response.next_page_token}",
+            file=sys.stderr,
+        )
     if args.json:
         listed = [{**state.as_dict(), "kind": row.kind, "stage": row.stage} for row, state in rows]
         print(json.dumps(listed, indent=2))
