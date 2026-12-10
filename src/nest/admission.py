@@ -93,6 +93,7 @@ refusal names the limit's source in its audit details (`limit_source`).
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import threading
 import time
@@ -193,6 +194,7 @@ from .gpu_types import (
     GpuTypeEntitlement,
     GpuTypeError,
     ResolvedGpuType,
+    attributed_gpu_type,
     requested_digest_gpu_type,
     resolve_gpu_type,
 )
@@ -1094,6 +1096,26 @@ class RegistryAdmission:
         shape = selected.shape if selected is not None else self.profile.shape
         gpu = self._gpu_type(service, project_id, platform, request, resolution, partition)
         reservation = self._reservation(request, time_limit, shape)
+        gpu_type_limit = None
+        if reservation.gpu > 0:
+            attributed = attributed_gpu_type(
+                self.profile.gpu_types, partition, gpu.gpu_type if gpu is not None else None
+            )
+            reservation = dataclasses.replace(reservation, gpu_type=attributed)
+            inventory = self.profile.gpu_types
+            gpu_type_limit = (
+                inventory.limit(attributed)
+                if inventory is not None and attributed is not None
+                else None
+            )
+            if gpu_type_limit is not None and self.limits is None:
+                # Live use is counted only with the reservations admission limits keep.
+                raise AdmissionRefusedError(
+                    "gpu_type_limit_unenforced",
+                    f"The operator limits {attributed!r} GPUs, which this Controller can "
+                    "count only with its Execution Registry required; nothing was submitted",
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                )
         if (
             self.limits is not None
             and request.kind == "batch"
@@ -1165,6 +1187,7 @@ class RegistryAdmission:
                     if gpu is not None and gpu.gpu_type is not None
                     else None
                 ),
+                gpu_type_limit=gpu_type_limit if self.limits is not None else None,
             )
         except AuthorityNotPermittedError as exc:
             raise AdmissionRefusedError(

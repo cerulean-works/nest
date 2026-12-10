@@ -15,6 +15,7 @@ The registry tests run against a real PostgreSQL (`NEST_TEST_DATABASE_URL`) and 
 import dataclasses
 import hashlib
 import json
+import re
 import uuid
 from datetime import UTC, datetime, timedelta
 from unittest import mock
@@ -29,7 +30,13 @@ from test_call_partition import PARTITION_LIMITS, PLATFORM_SHAPE, _PartitionMixi
 from test_detached import _Limited, payload
 from test_service_execution import _ServiceBase
 
-from nest.admission import GPU_TYPE_REFUSALS, AdmissionRefusedError, SubmissionRequest, digest
+from nest.admission import (
+    GPU_TYPE_REFUSALS,
+    AdmissionRefusedError,
+    RegistryAdmission,
+    SubmissionRequest,
+    digest,
+)
 from nest.authz import Principal
 from nest.backends.slurm import SlurmBackend, SlurmConfig
 from nest.config import ConfigError, load_controller_config
@@ -38,6 +45,8 @@ from nest.db.executions import ResolvedOption, request_digest
 from nest.gpu_types import (
     PROTOCOL_CAPABILITY,
     GpuTypeCapability,
+    GpuTypeLimit,
+    attributed_gpu_type,
     gpu_flags,
     parse_inventory,
 )
@@ -181,6 +190,50 @@ def test_gpu_flags_lower_only_validated_names():
 
 
 # Configuration -------------------------------------------------------------------
+
+
+LIMITS = {"h200": {"max_gpus_per_project": 16, "max_gpus": 24}, "h100": {"max_gpus_per_project": 4}}
+
+
+def test_per_type_limits_are_parsed():
+    inventory = parse_inventory(_document(gpu_type_limits=LIMITS), "nano")
+    assert inventory.limit("h200") == GpuTypeLimit(max_gpus_per_project=16, max_gpus=24)
+    assert inventory.limit("h100") == GpuTypeLimit(max_gpus_per_project=4)
+    assert inventory.limit("a100") is None
+    assert parse_inventory(_document(), "nano").limits == ()
+
+
+@pytest.mark.parametrize(
+    ("limits", "message"),
+    [
+        ({"b200": {"max_gpus": 8}}, "no partition offers"),
+        ({"h200": {}}, "Set max_gpus_per_project, max_gpus or both"),
+        ({"h200": {"max_gpus": 0}}, "from 1 to 100000"),
+        ({"h200": {"max_gpus": True}}, "from 1 to 100000"),
+        ({"h200": {"max_gpus_per_project": 9, "max_gpus": 8}}, "cannot be above max_gpus"),
+        ({"h200": {"max_gpus": 8, "max_time": "1:00:00"}}, "unknown key(s) max_time"),
+        ([], "JSON object keyed by GPU type"),
+    ],
+)
+def test_an_invalid_per_type_limit_is_refused(limits, message):
+    with pytest.raises(ValueError, match=re.escape(message)):
+        parse_inventory(_document(gpu_type_limits=limits), "nano")
+
+
+def test_gpus_are_attributed_to_a_type_only_when_it_is_known():
+    inventory = parse_inventory(_document(), "nano")
+    assert attributed_gpu_type(inventory, "16gpus", "h200") == "h200"
+    # `dev` offers only h100, so an untyped call there runs on h100.
+    assert attributed_gpu_type(inventory, "dev", None) == "h100"
+    # `16gpus` mixes types: Slurm may place an untyped call on any of them.
+    assert attributed_gpu_type(inventory, "16gpus", None) is None
+    assert attributed_gpu_type(inventory, "elsewhere", None) is None
+    assert attributed_gpu_type(None, "dev", None) is None
+
+
+def test_observed_gpu_type_is_field_25():
+    descriptor = execution_pb2.DESCRIPTOR.message_types_by_name["ExecutionStatus"]
+    assert descriptor.fields_by_name["observed_gpu_type"].number == 25
 
 
 def _settings(**extra):
@@ -832,6 +885,15 @@ class ServiceGpuTypeTests(_GpuTypeMixin, _ServiceBase):
         self.assertIn("[gpu_type_not_permitted]", error.details())
         self.assertEqual(self.sbatch_calls(), [])
 
+    def test_a_service_principal_cannot_list_gpu_types(self):
+        error = self.refused(
+            lambda: self.stub.ListGpuTypes(
+                execution_pb2.ListGpuTypesRequest(), timeout=30, metadata=self.metadata(self.svc)
+            )
+        )
+        self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
+        self.assertEqual(self.kind(error), "noninteractive_auth_unavailable")
+
 
 class GpuTypeCLITests(_GpuTypeMixin, _LimitsBase):
     def cli(self, *args):
@@ -896,3 +958,180 @@ class GpuTypeCLITests(_GpuTypeMixin, _LimitsBase):
         self.assertEqual(
             self.sql("SELECT count(*) AS n FROM project_platform_account_gpu_types"), [{"n": 1}]
         )
+
+
+class GpuTypeLimitTests(_GpuTypeMixin, _LimitsBase):
+    """`h200` is capped at 16 GPUs per Project and 24 in total, `h100` at 4 per Project.
+    Both Projects' default account `proj` may require `h200` on `16gpus`."""
+
+    limits = PARTITION_LIMITS
+
+    def setUp(self):
+        super().setUp()
+        self.use_gpu_types(_document(gpu_type_limits=LIMITS))
+        for project in (self.project, self.other):
+            self.entitle("proj", "16gpus", project=project)
+            self.grant_gpu_type("proj", "16gpus", "h200", project=project)
+        self.admission = self.limited_admission()
+
+    def admit(self, user=None, project=None, **request):
+        _, session_id = self.session(user or self.member)
+        principal = Principal(user or self.member, "cli", frozenset({"jobs:run"}), session_id)
+        return self.admission.admit(
+            principal,
+            project or self.project,
+            SubmissionRequest("execution", **request),
+            execution_id=uuid.uuid4().hex,
+        )
+
+    def reservation_of_latest(self) -> dict:
+        [attempt] = self.attempts()[-1:]
+        reservation = self.registry.reservation(attempt["id"])
+        assert reservation is not None
+        return reservation
+
+    def refusal(self, **request):
+        with self.assertRaises(AdmissionRefusedError) as caught:
+            self.admit(**request)
+        return caught.exception
+
+    def test_a_projects_live_gpus_of_a_type_are_capped(self):
+        self.admit(gpu=8, partition="16gpus", gpu_type="h200")
+        self.admit(gpu=8, partition="16gpus", gpu_type="h200")
+        attempts = len(self.attempts())
+        refused = self.refusal(gpu=1, partition="16gpus", gpu_type="h200")
+        self.assertEqual(refused.reason, "limit_gpu_type_per_project")
+        self.assertEqual(refused.code, grpc.StatusCode.RESOURCE_EXHAUSTED)
+        self.assertEqual(refused.details["limit_source"], "gpu_type_inventory")
+        self.assertEqual((refused.details["current"], refused.details["limit"]), (16, 16))
+        self.assertIn("'h200' GPUs reserved by the Project", str(refused))
+        self.assertEqual(len(self.attempts()), attempts)  # nothing recorded
+        reservation = self.reservation_of_latest()
+        self.assertEqual((reservation["gpu"], reservation["gpu_type"]), (8, "h200"))
+        self.assertEqual(
+            reservation["limits"]["gpu_type"],
+            {"gpu_type": "h200", "max_gpus_per_project": 16, "max_gpus": 24},
+        )
+        # Another type is not counted against it.
+        self.admit(gpu=2, partition="16gpus")
+
+    def test_every_projects_live_gpus_of_a_type_are_capped_together(self):
+        self.admit(gpu=16, partition="16gpus", gpu_type="h200")
+        self.admit(
+            user=self.outsider, project=self.other, gpu=8, partition="16gpus", gpu_type="h200"
+        )
+        refused = self.refusal(
+            user=self.outsider, project=self.other, gpu=1, partition="16gpus", gpu_type="h200"
+        )
+        self.assertEqual(refused.reason, "limit_gpu_type_per_platform")
+        self.assertEqual((refused.details["current"], refused.details["limit"]), (24, 24))
+
+    def test_an_untyped_call_on_a_single_type_partition_counts_against_its_type(self):
+        self.admit(gpu=4)  # dev offers only h100
+        self.assertEqual(self.reservation_of_latest()["gpu_type"], "h100")
+        refused = self.refusal(gpu=1)
+        self.assertEqual(refused.reason, "limit_gpu_type_per_project")
+
+    def test_an_untyped_call_on_a_mixed_partition_is_attributed_to_no_type(self):
+        # The documented caveat: Slurm may place it on any of 16gpus' types, so no
+        # per-type limit counts it.
+        for _ in range(3):
+            self.admit(gpu=16, partition="16gpus")
+            self.assertIsNone(self.reservation_of_latest()["gpu_type"])
+        self.admit(gpu=16, partition="16gpus", gpu_type="h200")
+
+    def test_finished_attempts_release_their_gpus(self):
+        first = self.admit(gpu=16, partition="16gpus", gpu_type="h200")
+        self.registry.finish_attempt(first.attempt.id, "failed")
+        self.admit(gpu=16, partition="16gpus", gpu_type="h200")
+
+    def test_a_controller_without_admission_limits_refuses_a_limited_type(self):
+        admission = RegistryAdmission(
+            self.db, self.backend, self.profile, self.platform_id, audit=self.audit
+        )
+        _, session_id = self.session(self.member)
+        principal = Principal(self.member, "cli", frozenset({"jobs:run"}), session_id)
+        with self.assertRaises(AdmissionRefusedError) as caught:
+            admission.admit(
+                principal,
+                self.project,
+                SubmissionRequest("execution", gpu=1, partition="16gpus", gpu_type="h200"),
+                execution_id=uuid.uuid4().hex,
+            )
+        self.assertEqual(caught.exception.reason, "gpu_type_limit_unenforced")
+        self.assertEqual(self.attempts(), [])
+
+
+class ListGpuTypesTests(_GpuTypeMixin, _LimitsBase):
+    limits = PARTITION_LIMITS
+
+    def setUp(self):
+        super().setUp()
+        self.use_gpu_types(_document(gpu_type_limits=LIMITS))
+        self.entitle("proj", "16gpus")
+        self.grant_gpu_type("proj", "16gpus", "h200")
+        self.grant_gpu_type("proj", "16gpus", "a100")
+        self.grant_gpu_type("proj", "dev", "h100")
+        self.admission = self.limited_admission()
+        self.stub = self.serve(self.admission)
+
+    def listed(self, **metadata):
+        return self.stub.ListGpuTypes(
+            execution_pb2.ListGpuTypesRequest(), timeout=30, metadata=self.metadata(**metadata)
+        )
+
+    def test_only_granted_pairs_are_listed_with_their_limits_and_use(self):
+        _, session_id = self.session(self.member)
+        principal = Principal(self.member, "cli", frozenset({"jobs:run"}), session_id)
+        self.admission.admit(
+            principal,
+            self.project,
+            SubmissionRequest("execution", gpu=8, partition="16gpus", gpu_type="h200"),
+            execution_id=uuid.uuid4().hex,
+        )
+        reply = self.listed()
+        self.assertEqual((reply.platform, reply.inventory_version), (self.profile.id, 7))
+        self.assertFalse(reply.inventory_stale)
+        listed = {(g.partition, g.gpu_type): g for g in reply.gpu_types}
+        # l40 is offered on 16gpus but not granted: never listed.
+        self.assertEqual(sorted(listed), [("16gpus", "a100"), ("16gpus", "h200"), ("dev", "h100")])
+        h200 = listed[("16gpus", "h200")]
+        self.assertEqual(
+            (h200.architecture, h200.max_gpus_per_node, h200.default_partition),
+            ("x86_64", 16, False),
+        )
+        self.assertEqual((h200.max_gpus_per_project, h200.max_gpus), (16, 24))
+        self.assertEqual(h200.project_gpus_in_use, 8)
+        self.assertTrue(listed[("dev", "h100")].default_partition)
+        self.assertEqual(listed[("16gpus", "a100")].max_gpus_per_project, 0)  # no limit
+
+    def test_another_project_sees_only_its_own_grants(self):
+        token = self.token(self.outsider)
+        self.assertEqual(list(self.listed(token=token, project=self.other).gpu_types), [])
+
+    def test_a_revoked_grant_is_no_longer_listed(self):
+        self.accounts.forbid_gpu_type(
+            self.project, self.platform_id, "proj", "16gpus", "a100", operator="o", reason="r"
+        )
+        pairs = {(g.partition, g.gpu_type) for g in self.listed().gpu_types}
+        self.assertNotIn(("16gpus", "a100"), pairs)
+
+    def test_a_stale_inventory_says_so(self):
+        stale = (datetime.now(UTC) - timedelta(days=40)).isoformat()
+        self.use_gpu_types(_document(verified_at=stale))
+        self.stub = self.serve(self.limited_admission())
+        self.assertTrue(self.listed().inventory_stale)
+
+    def test_without_an_inventory_it_is_unsupported(self):
+        self.profile = dataclasses.replace(self.profile, gpu_types=None)
+        self.stub = self.serve(self.limited_admission())
+        error = self.refused(self.listed)
+        self.assertEqual(
+            self.code_and_kind(error),
+            (grpc.StatusCode.FAILED_PRECONDITION, "gpu_type_unsupported"),
+        )
+
+    def test_a_non_member_is_refused(self):
+        token = self.token(self.outsider)
+        error = self.refused(lambda: self.listed(token=token))
+        self.assertIn(error.code(), (grpc.StatusCode.NOT_FOUND, grpc.StatusCode.PERMISSION_DENIED))

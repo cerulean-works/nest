@@ -31,10 +31,14 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any, cast
+
+import grpc
 
 from .config import ClientConfig
 from .gpu_types import parse_gpu_type
-from .partition_selection import ChoiceStore, choices_file, saved_choice
+from .partition_selection import LIST_TIMEOUT, ChoiceStore, choices_file, saved_choice
+from .proto import execution_pb2, execution_pb2_grpc
 
 GPU_TYPES_KIND = "nest-gpu-types"
 GPU_TYPES_VERSION = 1
@@ -130,3 +134,82 @@ def how_to_change(choice: GpuTypeChoice) -> str:
             "`nest gpu-types use <TYPE>` or `nest gpu-types forget`."
         )
     return ""
+
+
+# Command line ---------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ListedGpuType:
+    """A pair `ListGpuTypes` returned; see `execution_pb2.GpuTypeInfo`."""
+
+    gpu_type: str
+    partition: str
+    default_partition: bool
+    architecture: str
+    max_gpus_per_node: int
+    max_gpus_per_project: int | None
+    max_gpus: int | None
+    project_gpus_in_use: int
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "gpu_type": self.gpu_type,
+            "partition": self.partition,
+            "default_partition": self.default_partition,
+            "architecture": self.architecture,
+            "max_gpus_per_node": self.max_gpus_per_node,
+            "max_gpus_per_project": self.max_gpus_per_project,
+            "max_gpus": self.max_gpus,
+            "project_gpus_in_use": self.project_gpus_in_use,
+        }
+
+
+@dataclass(frozen=True)
+class GpuTypeListing:
+    """`ListGpuTypes`: the inventory's version, whether it is stale, and the pairs."""
+
+    platform: str
+    inventory_version: int
+    inventory_stale: bool
+    gpu_types: tuple[ListedGpuType, ...]
+
+
+def list_gpu_types(channel: grpc.Channel, metadata: Any) -> GpuTypeListing | None:
+    """
+    The GPU types the Project in `metadata` may require on the Controller's
+    Platform, or `None` when the Controller cannot list them (`UNIMPLEMENTED`: it
+    predates `ListGpuTypes`; `FAILED_PRECONDITION`: it has no inventory or no
+    Execution Registry).
+
+    Raises:
+        `grpc.RpcError`: For any other refusal, such as `NOT_FOUND`.
+    """
+    stub = execution_pb2_grpc.ExecutionServiceStub(channel)
+    try:
+        reply = stub.ListGpuTypes(
+            execution_pb2.ListGpuTypesRequest(), timeout=LIST_TIMEOUT, metadata=metadata
+        )
+    except grpc.RpcError as exc:
+        code = cast(grpc.Call, exc).code()
+        if code in (grpc.StatusCode.UNIMPLEMENTED, grpc.StatusCode.FAILED_PRECONDITION):
+            return None
+        raise
+    return GpuTypeListing(
+        platform=reply.platform,
+        inventory_version=reply.inventory_version,
+        inventory_stale=reply.inventory_stale,
+        gpu_types=tuple(
+            ListedGpuType(
+                gpu_type=g.gpu_type,
+                partition=g.partition,
+                default_partition=g.default_partition,
+                architecture=g.architecture,
+                max_gpus_per_node=g.max_gpus_per_node,
+                max_gpus_per_project=g.max_gpus_per_project or None,
+                max_gpus=g.max_gpus or None,
+                project_gpus_in_use=g.project_gpus_in_use,
+            )
+            for g in reply.gpu_types
+        ),
+    )

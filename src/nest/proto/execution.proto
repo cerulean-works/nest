@@ -65,6 +65,16 @@ service ExecutionService {
     // advisory: every call is admitted again. Needs run.read in the Project and
     // the Execution Registry; a service principal is refused.
     rpc ListPartitions(ListPartitionsRequest) returns (ListPartitionsResponse);
+
+    // Lists the GPU types the x-nest-project-id Project may require
+    // (ExecuteRequest.gpu_type) on this Controller's Platform, from the
+    // operator's capability inventory and the Project's current per-account
+    // grants: only granted (partition, type) pairs, never the rest of the
+    // inventory. Read-only and advisory: every call is admitted again. Needs
+    // run.read in the Project and the Execution Registry; a service principal is
+    // refused. A Controller without "gpu_type/v1" answers UNIMPLEMENTED or
+    // FAILED_PRECONDITION.
+    rpc ListGpuTypes(ListGpuTypesRequest) returns (ListGpuTypesResponse);
 }
 
 message CapabilitiesRequest {}
@@ -80,7 +90,7 @@ message Capabilities {
     // (ExecuteRequest.partition "auto": the Controller places the call) is
     // reserved: no Controller lists it yet. "gpu_type/v1" (ExecuteRequest.gpu_type)
     // is listed only by a Controller that enforces GPU types against a verified
-    // operator capability inventory; none does yet.
+    // operator capability inventory (<prefix>GPU_TYPES).
     repeated string features = 1;
 
     // The slug of the HPC Platform this Controller runs calls on, when it admits
@@ -353,6 +363,12 @@ message ExecutionStatus {
     // recorded it; unset for an attempt without an environment or one recorded
     // before the Controller kept build records. Field 23 is taken by `stage` (#289).
     EnvironmentBuild environment_build = 24;
+    // The logical GPU type Slurm allocated to the latest attempt, mapped from its
+    // accounting record's typed GRES through the operator's inventory (#192).
+    // Empty while unknown: before the record arrives, when Slurm recorded no
+    // typed GPU or the inventory does not map it, and from a Controller older
+    // than this field. Never guessed from the requested type.
+    string observed_gpu_type = 25;
 }
 
 // One attempt's environment build. The build is a Slurm job of its own, submitted
@@ -536,4 +552,38 @@ message ListPartitionsResponse {
     string platform = 1;
     // The default first, then the listed partitions in the operator's order.
     repeated PartitionInfo partitions = 2;
+}
+
+message ListGpuTypesRequest {}
+
+// One GPU type the Project may require on one partition.
+message GpuTypeInfo {
+    // The logical type, as ExecuteRequest.gpu_type takes it.
+    string gpu_type = 1;
+    // The partition it is granted on, as ExecuteRequest.partition takes it.
+    string partition = 2;
+    // Whether the partition is the Platform's default (a call that names no
+    // partition runs there).
+    bool default_partition = 3;
+    // The partition's CPU architecture, as `uname -m` reports it.
+    string architecture = 4;
+    // GPUs of the type on each node: the most gpu= may ask for.
+    int32 max_gpus_per_node = 5;
+    // The operator's caps on live use of the type, 0 when unset: GPUs one
+    // Project may hold together on the Platform, and GPUs all Projects may.
+    int32 max_gpus_per_project = 6;
+    int32 max_gpus = 7;
+    // GPUs of the type the Project's live attempts hold now on the Platform.
+    int32 project_gpus_in_use = 8;
+}
+
+message ListGpuTypesResponse {
+    // The Platform's slug, as Capabilities.platform.
+    string platform = 1;
+    // The inventory's version, and whether it is past its verification age
+    // (every explicit type is then refused until the operator re-verifies it).
+    int32 inventory_version = 2;
+    bool inventory_stale = 3;
+    // Granted pairs, in the inventory's partition order, then by type.
+    repeated GpuTypeInfo gpu_types = 4;
 }

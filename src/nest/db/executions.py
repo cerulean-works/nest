@@ -57,6 +57,7 @@ from psycopg.types.json import Jsonb
 from .._logging import get_logger
 from ..backends.slurm import new_execution_id
 from ..config import AdmissionLimits
+from ..gpu_types import GpuTypeLimit
 from ._transaction import as_uuid, transaction
 from .accounting import enqueue, queue_exists
 from .connection import Database
@@ -281,6 +282,9 @@ class Reservation:
             `NEST_LIMIT_MEMORY_PER_NODE`; not a pooled
             quota, so not stored with the reservation (the attempt's options
             record it).
+        gpu_type (`str | None`): The logical GPU type its GPUs count against
+            ([`gpu_types.attributed_gpu_type`], 0034); `None` attributes them to
+            no type. Needs `gpu`.
     """
 
     cpu: int = 0
@@ -289,6 +293,11 @@ class Reservation:
     bounded: bool = True
     nodes: int = 1
     memory_mb: int | None = None
+    gpu_type: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.gpu_type is not None and self.gpu < 1:
+            raise ValueError("A reservation attributed to a GPU type needs GPUs")
 
 
 @dataclass(frozen=True)
@@ -540,6 +549,7 @@ _LIMIT_SOURCE_TEXT = {
     "deployment": "the limit of {limit}",
     "project": "the Project's own limit of {limit} (set by its Owners and Admins)",
     "platform_ceiling": "this Platform's ceiling of {limit} (set by a platform administrator)",
+    "gpu_type_inventory": "the operator's limit of {limit} for this GPU type",
 }
 
 _CHECK_ORDER = (
@@ -549,6 +559,8 @@ _CHECK_ORDER = (
     "active_per_platform",
     "cpu_per_project",
     "gpu_per_project",
+    "gpu_type_per_project",
+    "gpu_type_per_platform",
 )
 
 _REQUEST_LIMIT_TEXT = {
@@ -605,10 +617,16 @@ def _reserve(
     platform_id: UUID,
     reservation: Reservation,
     limits: AdmissionLimits,
+    gpu_type_limit: GpuTypeLimit | None = None,
 ) -> None:
     """
     Counts held reservations under the admission lock and records this attempt's,
     or raises [`db.AdmissionLimitError`] (rolling the attempt back).
+
+    With `gpu_type_limit`, the GPUs of live reservations attributed to the
+    reservation's `gpu_type` on this Platform are counted too: the Project's
+    (`gpu_type_per_project`) and everyone's (`gpu_type_per_platform`). These caps
+    come from the operator's inventory and apply under either admission policy.
 
     The CPU, GPU, node, walltime and per-Project limits are the effective ones
     (F02c, [`db.limits.effective_limits`]): the smallest of the Project's own
@@ -712,6 +730,42 @@ def _reserve(
         checks.append(
             (limit.name, limit.value, current, requested, what, limit.source, limit.scope)
         )
+    if gpu_type_limit is not None and reservation.gpu_type is not None:
+        typed = cursor.execute(
+            "SELECT COALESCE(sum(r.gpu) FILTER (WHERE r.project_id = %(project)s), 0) "
+            "AS project_gpu, COALESCE(sum(r.gpu), 0) AS gpu "
+            "FROM execution_reservations r JOIN execution_attempts a ON a.id = r.attempt_id "
+            "WHERE r.platform_id = %(platform)s AND r.gpu_type = %(gpu_type)s "
+            "AND a.status = ANY(%(live)s) AND a.id <> %(attempt)s",
+            {
+                "project": execution["project_id"],
+                "platform": platform_id,
+                "gpu_type": reservation.gpu_type,
+                "live": list(LIVE_ATTEMPT_STATUSES),
+                "attempt": attempt_id,
+            },
+        ).fetchone()
+        name = reservation.gpu_type
+        for reason, bound, current, what, scope in (
+            (
+                "gpu_type_per_project",
+                gpu_type_limit.max_gpus_per_project,
+                typed["project_gpu"],
+                f"{name!r} GPUs reserved by the Project on this Platform",
+                "platform",
+            ),
+            (
+                "gpu_type_per_platform",
+                gpu_type_limit.max_gpus,
+                typed["gpu"],
+                f"{name!r} GPUs reserved on this Platform",
+                None,
+            ),
+        ):
+            if bound is not None:
+                checks.append(
+                    (reason, bound, current, reservation.gpu, what, "gpu_type_inventory", scope)
+                )
     # The order refusals were always reported in: the first exceeded limit names the reason.
     checks.sort(key=lambda check: _CHECK_ORDER.index(check[0]))
     for reason, bound, current, requested, what, source, scope in checks:
@@ -732,10 +786,23 @@ def _reserve(
         "owner_user_id" if owner["service"] is None else "owner_service_principal_id"
     )
     recorded = {**limits.summary(), "effective": [limit.summary() for limit in effective]}
+    if gpu_type_limit is not None and reservation.gpu_type is not None:
+        recorded["gpu_type"] = {
+            "gpu_type": reservation.gpu_type,
+            "max_gpus_per_project": gpu_type_limit.max_gpus_per_project,
+            "max_gpus": gpu_type_limit.max_gpus,
+        }
+    # The 0034 column only when there is a type, so an untyped reservation still
+    # records on a schema before it (upgrade tests).
+    typed_column: LiteralString = ", gpu_type" if reservation.gpu_type is not None else ""
+    typed_placeholder: LiteralString = ", %s" if reservation.gpu_type is not None else ""
+    typed_value: tuple[Any, ...] = (
+        (reservation.gpu_type,) if reservation.gpu_type is not None else ()
+    )
     cursor.execute(
         f"INSERT INTO execution_reservations (attempt_id, project_id, {owner_column}, "
-        "platform_id, cpu, gpu, walltime_seconds, bounded, limits) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        f"platform_id, cpu, gpu, walltime_seconds, bounded, limits{typed_column}) "
+        f"VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s{typed_placeholder})",
         (
             attempt_id,
             execution["project_id"],
@@ -746,6 +813,7 @@ def _reserve(
             _storable_walltime(reservation.walltime_seconds),
             reservation.bounded,
             _jsonb(recorded),
+            *typed_value,
         ),
     )
 
@@ -1469,6 +1537,7 @@ class ExecutionRegistry:
         authority: AuthorityPin | None = None,
         partition_entitlement: str | None = None,
         gpu_type_entitlement: tuple[str, str] | None = None,
+        gpu_type_limit: GpuTypeLimit | None = None,
     ) -> Attempt:
         """
         Durably records a new `submitting` attempt before anything is submitted.
@@ -1564,6 +1633,11 @@ class ExecutionRegistry:
                 gpu_type)` an explicit GPU type was admitted under. The charged
                 account must still be entitled to it (0033), share-locked the same
                 way ([`db.executions.GpuTypeNotPermittedError`]).
+            gpu_type_limit ([`gpu_types.GpuTypeLimit`], *optional*): The operator's
+                cap on the reservation's `gpu_type`, counted under the admission
+                lock with the other limits ([`db.AdmissionLimitError`]
+                `gpu_type_per_project` or `gpu_type_per_platform`). Needs
+                `reservation`.
         """
         if (principal.binding_id is None) != (principal.binding_version is None):
             raise ValueError("binding_id and binding_version must be given together")
@@ -1755,7 +1829,15 @@ class ExecutionRegistry:
                     ],
                 )
             if reservation is not None and limits is not None:
-                _reserve(cursor, row["id"], execution, endpoint.platform_id, reservation, limits)
+                _reserve(
+                    cursor,
+                    row["id"],
+                    execution,
+                    endpoint.platform_id,
+                    reservation,
+                    limits,
+                    gpu_type_limit,
+                )
             cursor.execute(
                 "UPDATE executions SET status = 'active', updated_at = now() "
                 "WHERE execution_id = %s",
@@ -2458,6 +2540,7 @@ class ExecutionRegistry:
                 "(to_jsonb(r) ->> 'owner_service_principal_id')::uuid "
                 "AS owner_service_principal_id, r.platform_id, r.cpu, "
                 "r.gpu, r.walltime_seconds, r.bounded, r.limits, r.created_at, a.status, "
+                "to_jsonb(r) ->> 'gpu_type' AS gpu_type, "
                 "a.status = ANY(%s) AS held FROM execution_reservations r "
                 "JOIN execution_attempts a ON a.id = r.attempt_id WHERE r.attempt_id = %s",
                 (list(LIVE_ATTEMPT_STATUSES), attempt_id),
@@ -2604,6 +2687,24 @@ class ExecutionRegistry:
                 (execution_id, project),
             ).fetchall()
             return [self._load_attempt(cursor, row) for row in rows]
+
+    def gpu_type_usage(self, project_id: UUID | str, platform_id: UUID | str) -> dict[str, int]:
+        """
+        GPUs the Project's live attempts on the Platform hold, by the logical GPU
+        type their reservations are attributed to (0034); unattributed GPUs are
+        not counted.
+        """
+        project = as_uuid(project_id, "project_id")
+        platform = as_uuid(platform_id, "platform_id")
+        with transaction(self.database, None, "read GPU type usage") as cursor:
+            rows = cursor.execute(
+                "SELECT r.gpu_type, COALESCE(sum(r.gpu), 0) AS gpu "
+                "FROM execution_reservations r JOIN execution_attempts a ON a.id = r.attempt_id "
+                "WHERE r.project_id = %s AND r.platform_id = %s AND r.gpu_type IS NOT NULL "
+                "AND a.status = ANY(%s) GROUP BY r.gpu_type",
+                (project, platform, list(LIVE_ATTEMPT_STATUSES)),
+            ).fetchall()
+        return {row["gpu_type"]: int(row["gpu"]) for row in rows}
 
     def list_for_project(self, project_id: UUID | str, *, limit: int = 100) -> list[Execution]:
         """Returns a Project's executions, newest first."""

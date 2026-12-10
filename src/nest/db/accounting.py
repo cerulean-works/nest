@@ -17,7 +17,7 @@ from __future__ import annotations
 import weakref
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, LiteralString
 from uuid import UUID
 
 from ..backends.slurm import SlurmJobAccounting, parse_exit_code
@@ -47,7 +47,10 @@ _FIELDS = (
     "alloc_memory_mb, alloc_gpus, gpu_type, node_list, total_cpu_seconds, max_rss_bytes, "
     "raw_record"
 )
-_QUALIFIED = ", ".join(f"q.{name.strip()}" for name in _FIELDS.split(","))
+_QUALIFIED = ", ".join(f"q.{name.strip()}" for name in _FIELDS.split(",")) + (
+    # Read through to_jsonb so a schema before 0034 reads it as NULL.
+    ", to_jsonb(q) ->> 'observed_gpu_type' AS observed_gpu_type"
+)
 
 
 @dataclass(frozen=True)
@@ -68,6 +71,8 @@ class QueuedJob:
             the attempt pinned; a record must name the same ones.
         final_state (`str`, *optional*): The Slurm state Nest observed when the
             attempt became final.
+        partition (`str`, *optional*): The partition the attempt was submitted to,
+            as its `partition` option records it.
     """
 
     attempt_id: int
@@ -79,6 +84,7 @@ class QueuedJob:
     slurm_account: str | None = None
     unix_user: str | None = None
     final_state: str | None = None
+    partition: str | None = None
 
 
 @dataclass(frozen=True)
@@ -104,6 +110,9 @@ class AttemptAccounting:
             (`int`, *optional*): As Slurm reported them.
         total_cpu_seconds (`float`, *optional*): `TotalCPU`.
         raw_record (`str`, *optional*): The `sacct` lines, for operators.
+        observed_gpu_type (`str`, *optional*): The logical GPU type Slurm allocated,
+            mapped from `gpu_type` through the operator's inventory when recorded
+            (0034); `None` when unknown or before 0034.
     """
 
     status: str
@@ -126,6 +135,7 @@ class AttemptAccounting:
     total_cpu_seconds: float | None = None
     max_rss_bytes: int | None = None
     raw_record: str | None = None
+    observed_gpu_type: str | None = None
 
     @property
     def queue_wait_seconds(self) -> int | None:
@@ -225,7 +235,9 @@ class AccountingQueue:
                 "a.sbatch_started_at + %(cap)s::interval) "
                 "ELSE COALESCE(a.submitted_at, a.finished_at, q.enqueued_at) END "
                 "AS submitted_before, "
-                "a.slurm_account, a.unix_user, a.slurm_state AS final_state "
+                "a.slurm_account, a.unix_user, a.slurm_state AS final_state, "
+                "(SELECT o.value #>> '{}' FROM execution_attempt_options o "
+                "WHERE o.attempt_id = a.id AND o.name = 'partition') AS partition "
                 "FROM execution_attempt_accounting q "
                 "JOIN execution_attempts a ON a.id = q.attempt_id "
                 "WHERE q.platform_id = %(platform)s AND q.status = 'pending' "
@@ -253,20 +265,33 @@ class AccountingQueue:
             )
         return [QueuedJob(**row) for row in rows]
 
-    def record(self, attempt_id: int, record: SlurmJobAccounting) -> bool:
+    def record(
+        self,
+        attempt_id: int,
+        record: SlurmJobAccounting,
+        *,
+        observed_gpu_type: str | None = None,
+    ) -> bool:
         """
         Stores Slurm's final record for a pending row; returns whether it did.
+        `observed_gpu_type` is the logical type its typed GRES maps to (0034).
         """
+        # The 0034 column only with a value, so a schema before it still records.
+        observed: LiteralString = (
+            "observed_gpu_type = %s, " if observed_gpu_type is not None else ""
+        )
         with transaction(self.database, None, "record Slurm accounting") as cursor:
             row = cursor.execute(
                 "UPDATE execution_attempt_accounting SET status = 'recorded', "
-                "settled_at = now(), last_error = NULL, slurm_state = %s, exit_code = %s, "
+                + observed
+                + "settled_at = now(), last_error = NULL, slurm_state = %s, exit_code = %s, "
                 "submit_time = %s, start_time = %s, end_time = %s, elapsed_seconds = %s, "
                 "alloc_tres = %s, alloc_cpus = %s, alloc_memory_mb = %s, alloc_gpus = %s, "
                 "gpu_type = %s, node_list = %s, total_cpu_seconds = %s, max_rss_bytes = %s, "
                 "raw_record = %s "
                 "WHERE attempt_id = %s AND status = 'pending' RETURNING attempt_id",
                 (
+                    *((observed_gpu_type,) if observed_gpu_type is not None else ()),
                     # Only the base state: "CANCELLED by <uid>" names an HPC UID, which
                     # stays in raw_record for operators.
                     record.state.split()[0][:100] if record.state.split() else "UNKNOWN",
@@ -343,7 +368,7 @@ class AccountingQueue:
             if not queue_exists(self.database, cursor):
                 return None
             row = cursor.execute(
-                f"SELECT {_FIELDS} FROM execution_attempt_accounting WHERE attempt_id = %s",
+                f"SELECT {_QUALIFIED} FROM execution_attempt_accounting q WHERE q.attempt_id = %s",
                 (attempt_id,),
             ).fetchone()
         return AttemptAccounting(**row) if row else None

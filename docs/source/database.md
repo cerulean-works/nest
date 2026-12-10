@@ -457,6 +457,7 @@ and a database upgraded release by release end with the same schema.
 | 0031 | `attempt_accounting` | **Slurm accounting per attempt:** `execution_attempt_accounting`, queued in the transaction that makes an attempt with a Slurm job ID final, then `recorded` with what `sacct` reported (state, exit code, times, `AllocTRES` and its CPU, memory and GPU counts, nodes, `TotalCPU`, `MaxRSS` and the raw lines) or `unavailable` after the deadline; `accounting_collectors`, each Platform's last `sacct` call, which bounds the calls across replicas. Additive: earlier attempts are not queued |
 | 0032 | `attempt_environment_builds` | **Environment build per attempt:** `attempt_environment_builds`, one row per attempt with an environment: its environment ID, `cache_hit` or `build`, the build's Slurm job ID, state (`pending`, `running`, `succeeded`, `failed`, enforced by a trigger), queued, started and finished times and the failure reason. Written best effort by the Controller for the Console and `GetExecution`; never decides whether the worker runs. Additive: earlier attempts have no row |
 | 0033 | `slurm_account_gpu_types` | **GPU type entitlements:** `project_platform_account_gpu_types`, the `(partition, gpu_type)` pairs that calls charging a Project's linked Slurm account may require (`gpu_type=`); rows hang off the account link and go with it; operator managed (`nest-db account allow-gpu-type`), added or removed but never changed; each change in the security audit log (`slurm_account.gpu_type.*`). Additive: no row exists after the upgrade, so no call can require a GPU type until an operator adds one (see below) |
+| 0034 | `gpu_type_usage` | **GPU usage by type:** `execution_reservations.gpu_type`, the logical GPU type each reservation's GPUs count against at admission (the explicit type, or the only one the inventory lists for the partition), which per-type limits count; `execution_attempt_accounting.observed_gpu_type`, the logical type Slurm's typed GRES maps to through the inventory when the record arrives (only on a `recorded` row). Additive: existing rows keep NULL (unattributed, unknown) |
 
 The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
 login nodes and its Project grants. The Slurm Account Registry (0013) owns Slurm
@@ -465,6 +466,19 @@ links, which reference the catalog's grant. Later
 migrations only reference these tables. Composite foreign keys keep every
 account link, job and execution attempt on its account's own Platform, and
 revoking a Project's grant removes its account links and default Platform.
+
+#### 0034: GPU type usage
+
+**Upgrade.** `nest-db upgrade` adds the nullable `gpu_type` column (and a partial
+index) to `execution_reservations` and `observed_gpu_type` to
+`execution_attempt_accounting`. No existing row changes: live attempts admitted
+before the upgrade stay unattributed, so per-type limits don't count them until
+they finish. Once 0034 is applied, the previous version refuses to start, so deploy
+the new version right after the upgrade.
+
+**Rollback.** As with 0033, restore the backup taken before the upgrade and deploy
+the older version. The attribution and observed types recorded after the upgrade
+are lost with the restore; reservations still release with their attempts.
 
 #### 0033: Slurm account GPU types
 

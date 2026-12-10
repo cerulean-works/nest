@@ -25,6 +25,7 @@ from uuid import UUID
 from ._logging import get_logger
 from .db.connection import DatabaseError
 from .errors import InfrastructureError
+from .gpu_types import PlatformCapabilities, observed_gpu_type
 
 if TYPE_CHECKING:
     from .backends.slurm import SlurmBackend, SlurmJobAccounting
@@ -177,6 +178,10 @@ class AccountingCollector:
             when it has one) to the worker's `sbatch` returning; the Controller
             passes its restart-recovery budget. Bounds the match window of an
             attempt reconciled later; `None` leaves it unbounded.
+        inventory ([`gpu_types.PlatformCapabilities`], *optional*): The Platform's
+            GPU type inventory. With it, each record's typed GRES is mapped to the
+            logical type of the attempt's partition and stored as its observed
+            GPU type ([`gpu_types.observed_gpu_type`]); unknown stays unknown.
     """
 
     def __init__(
@@ -190,6 +195,7 @@ class AccountingCollector:
         deadline: float,
         lease: float | None = None,
         submission_limit: float | None = None,
+        inventory: PlatformCapabilities | None = None,
     ):
         if interval <= 0 or batch < 1 or deadline <= 0:
             raise ValueError("interval, batch and deadline must be positive")
@@ -205,8 +211,18 @@ class AccountingCollector:
         self.lease = timedelta(
             seconds=lease if lease is not None else 2 * backend.config.ssh_timeout + interval
         )
+        self.inventory = inventory
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="nest-accounting", daemon=True)
+
+    def observed(self, job: QueuedJob, record: SlurmJobAccounting) -> str | None:
+        """The logical GPU type Slurm allocated to `job`, or `None` when unknown."""
+        if self.inventory is None or job.partition is None or not record.alloc_tres:
+            return None
+        capability = self.inventory.partition(job.partition)
+        if capability is None:
+            return None
+        return observed_gpu_type(record.alloc_tres, capability)
 
     def collect(self) -> int:
         """
@@ -257,7 +273,9 @@ class AccountingCollector:
             reason = error or unmatched
             if record is not None and record.final:
                 try:
-                    recorded += self.queue.record(job.attempt_id, record)
+                    recorded += self.queue.record(
+                        job.attempt_id, record, observed_gpu_type=self.observed(job, record)
+                    )
                     continue
                 except DatabaseError as exc:
                     # Such as a value outside a column's CHECK; the rest of the

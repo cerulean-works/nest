@@ -18,7 +18,7 @@ Usage:
     nest partitions current [--platform SLUG] [--json]
     nest partitions use NAME|auto [--platform SLUG]   # save the partition calls run on
     nest partitions forget [--platform SLUG]          # back to the Platform's default
-    nest gpu-types list [--platform SLUG] [--json]    # whether the Platform enforces types
+    nest gpu-types list [--platform SLUG] [--json]    # GPU types your Project may require
     nest gpu-types current [--platform SLUG] [--json]
     nest gpu-types use TYPE [--platform SLUG]         # save the GPU type calls require
     nest gpu-types forget [--platform SLUG]           # back to untyped GPUs
@@ -58,9 +58,10 @@ are refused. `nest partition` is the same command.
 `nest gpu-types` likewise saves, per Platform and account, the GPU type (such as
 `h200`) a call that names none in `@nest.remote(gpu_type=...)` requires.
 `NEST_GPU_TYPE` overrides it, and the decorator's `gpu_type=` overrides both. A
-type is sent only to a Controller that enforces GPU types (`gpu_type/v1`); none
-does yet, so calls that require one are refused until then. `nest gpu-type` is the
-same command.
+type is sent only to a Controller that enforces GPU types (`gpu_type/v1`), against
+its operator's inventory; any other Controller refuses calls that require one.
+`list` shows the types your Project is granted there. `nest gpu-type` is the same
+command.
 
 `nest execution` reads a detached execution by its ID from the same Controller, for
 example in a CI step: `status` prints its state, the Slurm job's exit code and the
@@ -250,7 +251,7 @@ def _parser() -> argparse.ArgumentParser:
     gpu_type_actions.add_parser(
         "list",
         parents=[on_platform, as_json],
-        help="show whether the Platform's Controller enforces GPU types, and your choice",
+        help="list the GPU types your Project may require on the Platform, and your choice",
     )
     gpu_type_actions.add_parser(
         "current",
@@ -902,9 +903,9 @@ def _gpu_types(args) -> int:
 
     The Platform is `--platform`, else the one the SDK's Controller reports in
     `GetCapabilities`, so a type saved for one Platform never applies on another.
-    `list` reports whether that Controller enforces GPU types (`gpu_type/v1`); the
-    types themselves come from its operator's inventory, which no Controller
-    publishes yet, so it lists none.
+    `list` reports whether that Controller enforces GPU types (`gpu_type/v1`) and,
+    when it does, asks it (`ListGpuTypes`) for the types the Project the SDK would
+    use is granted, from its operator's inventory.
     """
     from . import gpu_type_selection as gpu_types
     from . import partition_selection as partitions
@@ -933,12 +934,22 @@ def _gpu_types(args) -> int:
         session = ensure_session(load_cli_auth_config(url=client.auth_url))
         token, user_id = session.access_token, session.user_id
     enforced: bool | None = None  # Unknown when the Controller was not asked.
+    listing = None
     if platform is None or args.action in ("list", "use"):
         try:
             with _channel(client) as channel:
                 served, features = partitions.controller_capabilities(
                     channel, _cli_metadata(client, token)
                 )
+                if (
+                    args.action == "list"
+                    and PROTOCOL_CAPABILITY in features
+                    and platform in (None, served)
+                ):
+                    listing = _gpu_listing(client, channel, token, user_id)
+        except ProjectSelectionError as exc:
+            print(f"nest: {exc}", file=sys.stderr)
+            return 1
         except grpc.RpcError as exc:
             error = _controller_error(
                 exc,
@@ -978,7 +989,7 @@ def _gpu_types(args) -> int:
     key = partitions.partition_key(client, user_id, platform)
     saved = store.get(key) if store is not None else None
     if args.action == "list":
-        return _print_gpu_types(client, platform, bool(enforced), saved, args.json)
+        return _print_gpu_types(client, platform, bool(enforced), listing, saved, args.json)
     if args.action == "current":
         return _current_gpu_type(client, platform, saved, args.json)
     if store is None:
@@ -1020,14 +1031,29 @@ def _gpu_types(args) -> int:
     return 0
 
 
-def _print_gpu_types(client, platform: str, enforced: bool, saved: str | None, as_json: bool):
+def _gpu_listing(client, channel, token, user_id):
+    """`ListGpuTypes` in the Project the SDK would use, or `None` where it is unavailable."""
+    from . import gpu_type_selection as gpu_types
+    from . import project_selection as selection
+
+    choice = selection.select_project(client, channel, token, user_id, interactive=False)
+    project = choice.project_id if choice is not None else None
+    return gpu_types.list_gpu_types(channel, _cli_metadata(client, token, project))
+
+
+def _print_gpu_types(
+    client, platform: str, enforced: bool, listing, saved: str | None, as_json: bool
+) -> int:
+    listed = list(listing.gpu_types) if listing is not None else []
     if as_json:
         payload = {
             "platform": platform,
             "enforced": enforced,
+            "inventory_version": listing.inventory_version if listing is not None else None,
+            "inventory_stale": listing.inventory_stale if listing is not None else None,
             "saved_gpu_type": saved,
             "env_gpu_type": client.gpu_type,
-            "gpu_types": [],
+            "gpu_types": [g.as_dict() for g in listed],
         }
         print(json.dumps(payload, indent=2))
         return 0
@@ -1037,11 +1063,40 @@ def _print_gpu_types(client, platform: str, enforced: bool, saved: str | None, a
             "so it offers none; calls with a GPU type are refused there and calls without "
             "one ask for untyped GPUs."
         )
-    else:
+    elif listing is None:
         print(
             f"{platform}: the Controller enforces GPU types against its operator's "
-            "inventory, but this version of nest cannot list them; ask the operator."
+            "inventory but cannot list them (it predates ListGpuTypes); ask the operator."
         )
+    else:
+        stale = (
+            "; it is past its verification age, so every GPU type is refused until the "
+            "operator re-verifies it"
+            if listing.inventory_stale
+            else ""
+        )
+        print(f"{platform}: GPU type inventory v{listing.inventory_version}{stale}")
+        if not listed:
+            print(
+                "  Your Project is granted no GPU type here; calls without one ask for "
+                "untyped GPUs. Ask the operator (nest-db account allow-gpu-type)."
+            )
+        for g in listed:
+            where = f"{g.partition} (default)" if g.default_partition else g.partition
+            caps = ", ".join(
+                f"{label} {value}"
+                for label, value in (
+                    ("per Project", g.max_gpus_per_project),
+                    ("in total", g.max_gpus),
+                )
+                if value is not None
+            )
+            usage = f"; {g.project_gpus_in_use} in use by your Project" if caps else ""
+            limit = f"; limit {caps}{usage}" if caps else ""
+            print(
+                f"  {g.gpu_type:<12} {where}: {g.architecture}, up to "
+                f"{g.max_gpus_per_node} per node{limit}"
+            )
     for label, value in (("saved", saved), ("NEST_GPU_TYPE", client.gpu_type)):
         if value is not None:
             print(f"  {label}: {value}")

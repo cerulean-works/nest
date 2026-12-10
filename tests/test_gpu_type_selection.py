@@ -50,12 +50,65 @@ PROJECT = "00000000-0000-4000-8000-000000000001"
 ENFORCING = (PROTOCOL_CAPABILITY,)
 
 
-class _GpuController(_Controller):
-    """A scripted Controller that also records the GPU type of every submission."""
+LISTED_GPU_TYPES = execution_pb2.ListGpuTypesResponse(
+    platform="big",
+    inventory_version=3,
+    gpu_types=[
+        execution_pb2.GpuTypeInfo(
+            gpu_type="h200",
+            partition="h200_32gpu",
+            default_partition=True,
+            architecture="x86_64",
+            max_gpus_per_node=8,
+            max_gpus_per_project=16,
+            max_gpus=32,
+            project_gpus_in_use=8,
+        ),
+        execution_pb2.GpuTypeInfo(
+            gpu_type="gb200",
+            partition="gb200_x4",
+            architecture="aarch64",
+            max_gpus_per_node=4,
+        ),
+    ],
+)
 
-    def __init__(self, features=ENFORCING, platform="big"):
+
+class _GpuController(_Controller):
+    """
+    A scripted Controller that also records the GPU type of every submission. With
+    `listing=None` it predates `ListGpuTypes`.
+    """
+
+    def __init__(self, features=ENFORCING, platform="big", listing=None):
         super().__init__(features=features, platform=platform, partitions=None)
         self.gpu_types: list[tuple[str, str]] = []
+        self.listing = listing
+
+    def _list_gpu_types(self, request, context):
+        self.asked.append("ListGpuTypes")
+        self.listed_for.append(dict(context.invocation_metadata()).get("x-nest-project-id"))
+        return self.listing
+
+    def handler(self) -> grpc.GenericRpcHandler:
+        base = super().handler()
+        listing = self.listing
+        method = grpc.unary_unary_rpc_method_handler(
+            self._list_gpu_types,
+            request_deserializer=execution_pb2.ListGpuTypesRequest.FromString,
+            response_serializer=execution_pb2.ListGpuTypesResponse.SerializeToString,
+        )
+
+        class Handler(grpc.GenericRpcHandler):
+            def service(self, handler_call_details):
+                if (
+                    listing is not None
+                    and handler_call_details.method == "/nest.ExecutionService/ListGpuTypes"
+                ):
+                    return method
+                return base.service(handler_call_details)
+
+        return Handler()
 
     def _run(self, rpc):
         handle = super()._run(rpc)
@@ -442,10 +495,58 @@ def test_list_says_whether_the_platform_enforces_types(controller, capsys):
     assert json.loads(out) == {
         "platform": "big",
         "enforced": False,
+        "inventory_version": None,
+        "inventory_stale": None,
         "saved_gpu_type": "h200",
         "env_gpu_type": None,
         "gpu_types": [],
     }
+
+
+def test_list_shows_the_granted_types_of_the_projects_inventory(controller, capsys):
+    fake = controller(listing=LISTED_GPU_TYPES)
+    status, out, err = run(capsys, "list")
+    assert status == 0, err
+    assert "GPU type inventory v3" in out
+    assert "h200         h200_32gpu (default): x86_64, up to 8 per node" in out
+    assert "limit per Project 16, in total 32; 8 in use by your Project" in out
+    assert "gb200        gb200_x4: aarch64, up to 4 per node\n" in out
+    assert fake.asked == ["GetCapabilities", "ListGpuTypes"]
+    assert fake.listed_for == [PROJECT]  # in the Project the SDK would use
+    status, out, _ = run(capsys, "list", "--json")
+    payload = json.loads(out)
+    assert (payload["inventory_version"], payload["inventory_stale"]) == (3, False)
+    assert payload["gpu_types"][0] == {
+        "gpu_type": "h200",
+        "partition": "h200_32gpu",
+        "default_partition": True,
+        "architecture": "x86_64",
+        "max_gpus_per_node": 8,
+        "max_gpus_per_project": 16,
+        "max_gpus": 32,
+        "project_gpus_in_use": 8,
+    }
+    assert payload["gpu_types"][1]["max_gpus_per_project"] is None
+
+
+def test_list_says_when_nothing_is_granted_or_the_inventory_is_stale(controller, capsys):
+    controller(
+        listing=execution_pb2.ListGpuTypesResponse(
+            platform="big", inventory_version=4, inventory_stale=True
+        )
+    )
+    status, out, _ = run(capsys, "list")
+    assert status == 0
+    assert "v4; it is past its verification age" in out
+    assert "granted no GPU type here" in out
+
+
+def test_list_from_a_controller_without_list_gpu_types(controller, capsys):
+    fake = controller()
+    status, out, _ = run(capsys, "list")
+    assert status == 0
+    assert "cannot list them (it predates ListGpuTypes)" in out
+    assert fake.asked == ["GetCapabilities"]  # ListGpuTypes was UNIMPLEMENTED
 
 
 def test_list_of_another_platform_is_refused(controller, capsys):

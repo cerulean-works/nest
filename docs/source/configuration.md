@@ -400,7 +400,9 @@ runtime and environment cache.
 A call may require a GPU type (`@nest.remote(gpu_type="h200")`) only on a Platform
 whose operator configured this inventory, and only when the Project's Slurm account
 is granted that type on the call's partition (`nest-db account allow-gpu-type`).
-See [Explicit GPU types](gpu-types#configure-the-inventory) for the format.
+See [Explicit GPU types](gpu-types#configure-the-inventory) for the format. Its
+optional `gpu_type_limits` caps live GPUs of a type per Project and in total; see
+[Per-type limits](gpu-types#per-type-limits).
 
 | Variable | Default | Behavior |
 | --- | --- | --- |
