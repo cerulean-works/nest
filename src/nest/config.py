@@ -2380,7 +2380,9 @@ def _profile(
     user = reader.get(prefix + "SSH_USER")
     shape = _shape_policy(reader, prefix)
     partitions = _partition_policies(reader, prefix, partition, shape)
-    gpu_types = _gpu_type_inventory(reader, prefix, provider_id, partition, partitions)
+    gpu_types = _gpu_type_inventory(
+        reader, prefix, provider_id, partition, partitions, shape.env_build_partition
+    )
 
     if legacy and executor != "slurm" and (nodes_raw is None or account is None):
         # Without both a host and an account there is no backend, as before.
@@ -2454,11 +2456,14 @@ def _gpu_type_inventory(
     platform_id: str,
     default: str,
     partitions: tuple[PartitionPolicy, ...],
+    build_partition: str | None = None,
 ) -> PlatformCapabilities | None:
     """
     Reads the Platform's GPU type inventory from `<prefix>GPU_TYPES` (inline JSON) or
     the JSON file named by `<prefix>GPU_TYPES_FILE`; see [`gpu_types.parse_inventory`].
-    Every partition it describes must be one a call can run on (the default or one in
+    It may also describe the Platform's `<prefix>ENV_BUILD_PARTITION`, so a typed
+    call's build there can be verified; describing it doesn't make it selectable.
+    Every other partition it describes must be one a call can run on (the default or one in
     `<prefix>PARTITIONS`). Read once at startup: restart the Controller after a change.
     Unset means no inventory, so explicit GPU types stay refused.
     """
@@ -2481,12 +2486,14 @@ def _gpu_type_inventory(
     except ValueError as exc:
         reader.fail(f"{name}: {exc}")
         return None
-    selectable = {default, *(p.name for p in partitions)}
-    unknown = [p.name for p in inventory.partitions if p.name not in selectable]
+    known = {default, *(p.name for p in partitions)}
+    if build_partition is not None:
+        known.add(build_partition)
+    unknown = [p.name for p in inventory.partitions if p.name not in known]
     if unknown:
         reader.fail(
             f"{name} describes partition(s) {', '.join(unknown)}, which are neither "
-            f"{prefix}PARTITION nor listed in {prefix}PARTITIONS"
+            f"{prefix}PARTITION, {prefix}ENV_BUILD_PARTITION nor listed in {prefix}PARTITIONS"
         )
         return None
     architectures = sorted({p.architecture for p in inventory.partitions})

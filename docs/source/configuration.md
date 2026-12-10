@@ -407,7 +407,8 @@ See [Explicit GPU types](gpu-types#configure-the-inventory) for the format.
 | `NEST_SLURM_GPU_TYPES_FILE` | Unset | Path to a JSON file holding the inventory, read once at startup; restart after a change. Set only one of the two. Unset, every explicit `gpu_type` is refused (`gpu_type_unsupported`) and the Controller doesn't list `gpu_type/v1`. |
 
 Startup refuses invalid JSON, unknown keys, a partition that is neither
-`PARTITION` nor in `PARTITIONS`, and partitions of more than one CPU architecture.
+`PARTITION`, `ENV_BUILD_PARTITION` nor in `PARTITIONS`, and partitions of more than
+one CPU architecture. Describing `ENV_BUILD_PARTITION` doesn't make it selectable.
 The inventory holds no secrets, but it does describe the site's GPU nodes: keep the
 file readable by the Controller only, as with other deployment configuration. An
 inventory older than its `max_age_days` refuses explicit types

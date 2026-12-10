@@ -125,10 +125,10 @@ Platform). Unset means no inventory: every explicit type is refused, as before.
 | `verified_at` | When you last verified it, ISO 8601 with a time zone |
 | `max_age_days` | How long it is trusted, 1 to 366 (default 30); after that explicit types are refused as `gpu_type_stale` until you re-verify and restart |
 | `source` | A label such as a change ticket, recorded only |
-| `partitions` | Each partition calls may require a type on: the Platform's default `PARTITION` or one in its `PARTITIONS` |
+| `partitions` | Each partition calls may require a type on (the Platform's default `PARTITION` or one in its `PARTITIONS`), and optionally the Platform's `ENV_BUILD_PARTITION`. Describing the build partition only lets a typed call's environment build there be verified; it doesn't make it selectable for calls, and it needs no grant |
 | `architecture` | `x86_64` or `aarch64`. All partitions of one Platform must share it: a Platform has one runtime image and one environment cache |
 | `runtimes` | The SIF digests verified on the partition's nodes. The Controller checks the deployed image (`images/uv-python314.sif`) against it before every typed call |
-| `workdir` | Identity of the shared work directory; needed only when `ENV_BUILD_PARTITION` is another partition, which must then match it |
+| `workdir` | Identity of the shared work directory. Needed only when `ENV_BUILD_PARTITION` is another partition: describe that partition too, with the same `architecture`, a runtime in common and the same `workdir`, or typed calls are refused (`gpu_type_incompatible_build`) |
 | `gpu_types` | Logical type → exactly one of `gres_type` or `constraint` (with `scheduler_enforced: true`), and `max_gpus_per_node` |
 
 Unknown keys, malformed names and partitions the Platform doesn't run calls on are

@@ -271,6 +271,34 @@ def test_an_inventory_mixing_architectures_fails_at_startup():
     assert "mixes CPU architectures (aarch64, x86_64)" in problems
 
 
+def _with_build_partition(**partition):
+    document = _document()
+    document["partitions"]["cpu_build"] = {
+        "architecture": "x86_64",
+        "runtimes": [FAKE_IMAGE],
+        "workdir": "shared",
+        **partition,
+    }
+    return document
+
+
+def test_the_build_partition_may_be_described_without_becoming_selectable():
+    config = load_controller_config(
+        _settings(
+            NEST_PLATFORM_BIG_ENV_BUILD_PARTITION="cpu_build",
+            NEST_PLATFORM_BIG_GPU_TYPES=json.dumps(_with_build_partition()),
+        )
+    )
+    big = config.platforms["big"]
+    assert big.gpu_types is not None and big.gpu_types.partition("cpu_build") is not None
+    assert big.partition_policy("cpu_build") is None  # Still not selectable by calls.
+
+
+def test_a_build_partition_is_described_only_when_it_is_the_build_partition():
+    problems = _problems(_settings(NEST_PLATFORM_BIG_GPU_TYPES=json.dumps(_with_build_partition())))
+    assert "describes partition(s) cpu_build" in problems
+
+
 # Request and digest --------------------------------------------------------------
 
 
@@ -655,6 +683,54 @@ class RegistryGpuTypeTests(_GpuTypeMixin, _LimitsBase):
                 user,
                 self.project,
                 SubmissionRequest("execution", gpu=1, gpu_type="h100"),
+                execution_id=uuid.uuid4().hex,
+            )
+        self.assertEqual(caught.exception.reason, "gpu_type_incompatible_build")
+
+    def use_build_partition(self, document):
+        shape = dataclasses.replace(PLATFORM_SHAPE, env_build_partition="cpu_build")
+        self.use_partitions(shape=shape)
+        self.profile = dataclasses.replace(
+            self.profile, gpu_types=parse_inventory(document, "nano")
+        )
+        admission = self.limited_admission()
+        _, session_id = self.session(self.member)
+        user = Principal(self.member, "cli", frozenset({"jobs:run"}), session_id)
+        return admission, user
+
+    def test_a_described_build_partition_outside_partitions_admits_a_typed_call(self):
+        admission, user = self.use_build_partition(_with_build_partition())
+        admitted = admission.admit(
+            user,
+            self.project,
+            SubmissionRequest(
+                "execution",
+                gpu=2,
+                partition="16gpus",
+                gpu_type="h200",
+                environment_digest="sha256:" + "a" * 64,
+            ),
+            execution_id=uuid.uuid4().hex,
+        )
+        assert admitted.gpu is not None
+        self.assertEqual(admitted.gpu.sbatch_args(), ("--gpus-per-node=nvidia_h200:2",))
+        # Describing it never makes the build partition selectable for calls.
+        with self.assertRaises(AdmissionRefusedError) as caught:
+            admission.admit(
+                user,
+                self.project,
+                SubmissionRequest("execution", gpu=1, partition="cpu_build"),
+                execution_id=uuid.uuid4().hex,
+            )
+        self.assertEqual(caught.exception.reason, "partition_unknown")
+
+    def test_a_build_partition_with_another_workdir_is_refused(self):
+        admission, user = self.use_build_partition(_with_build_partition(workdir="elsewhere"))
+        with self.assertRaises(AdmissionRefusedError) as caught:
+            admission.admit(
+                user,
+                self.project,
+                SubmissionRequest("execution", gpu=1, partition="16gpus", gpu_type="h200"),
                 execution_id=uuid.uuid4().hex,
             )
         self.assertEqual(caught.exception.reason, "gpu_type_incompatible_build")
