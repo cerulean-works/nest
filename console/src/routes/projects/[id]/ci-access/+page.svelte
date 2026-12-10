@@ -436,7 +436,11 @@
 					{#if col === 'principal'}
 						{p.repository ?? p.name}
 						<span class="block truncate text-xs text-muted-foreground">
-							{p.shared ? 'Also in another Project: the operator changes its limit' : p.name}
+							{p.shared
+								? 'Also in another Project: the operator changes its limit'
+								: p.repository
+									? p.name
+									: (p.description ?? 'Added by the operator')}
 						</span>
 					{:else if col === 'sessions'}
 						{p.max_active_sessions}
