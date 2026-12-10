@@ -30,7 +30,9 @@ from test_detached import _Limited, payload
 
 from nest.admission import PARTITION_AUTO_GRANT, RegistryAdmission
 from nest.config import AUTO_PARTITION, PartitionPolicy
+from nest.db._transaction import transaction
 from nest.db.executions import ResolvedOption
+from nest.db.limits import set_project_limit
 from nest.gpu_types import parse_inventory
 from nest.proto import execution_pb2
 
@@ -155,10 +157,11 @@ class RegistryAutoPlacementTests(_AutoMixin, _LimitsBase):
         self.admission = self.limited_admission()
         self.stub = self.serve(self.admission)
 
-    def call(self, gpu=8, gpu_type="h200", time="", **extra):
+    def call(self, gpu=8, gpu_type="h200", time="", nodes=0, **extra):
         request = execution_pb2.ExecuteRequest(
             payload=cloudpickle.dumps((lambda: 42, (), {})),
             gpu=gpu,
+            nodes=nodes,
             gpu_type=gpu_type,
             partition=AUTO_PARTITION,
             time=time,
@@ -317,6 +320,63 @@ class RegistryAutoPlacementTests(_AutoMixin, _LimitsBase):
         self.assertEqual(self.call(), 42)
         [worker] = self.workers()
         self.assertIn("--partition=h200b", worker["flags"])
+
+    def project_limit(self, name, value):
+        with transaction(self.db, None, "set a test Project limit") as cursor:
+            current = cursor.execute(
+                "SELECT version FROM project_usage_limits WHERE project_id = %s "
+                "AND platform_id IS NULL AND limit_name = %s",
+                (self.project, name),
+            ).fetchone()
+            set_project_limit(
+                cursor,
+                self.project,
+                None,
+                name,
+                value,
+                expected_version=current["version"] if current else 0,
+                actor_user_id=self.owner,
+            )
+
+    def test_a_stored_project_ceiling_one_partition_breaks_falls_back_to_another(self):
+        # One node of 8 ranks: `16gpus` gives each rank 8 CPUs (64), `h200b` 4 (32).
+        # The Project's own cpu_per_request of 32 (F02c, stored) admits only `h200b`.
+        self._sixteen_with(distributed_cpus=8)
+        self.profile = dataclasses.replace(
+            self.profile,
+            partitions=(
+                self.profile.partitions[0],
+                PartitionPolicy(
+                    "h200b", dataclasses.replace(SIXTEEN, distributed_cpus=4), max_time="2:00:00"
+                ),
+                AUTO_PARTITIONS[2],
+            ),
+        )
+        self.project_limit("cpu_per_request", 32)
+        self.restart()
+        self.assertEqual(self.call(nodes=1), 42)
+        [worker] = self.workers()
+        self.assertEqual(len(self.sbatch_calls()), 1)
+        self.assertIn("--partition=h200b", worker["flags"])
+        placement = self.recorded().options["partition_placement"].value
+        self.assertEqual(placement["allocations"]["h200b"]["cpus"], 32)
+        [excluded] = [e for e in placement["exclusions"] if e["partition"] == "16gpus"]
+        self.assertEqual(excluded["reason"], "admission:limit_cpu_per_request")
+
+    def test_a_ceiling_lowered_after_placement_refuses_at_admission(self):
+        original = RegistryAdmission._place
+
+        def lower_after_placement(admission, *args, **kwargs):
+            decision = original(admission, *args, **kwargs)
+            self.project_limit("gpu_per_request", 4)
+            return decision
+
+        with mock.patch.object(RegistryAdmission, "_place", lower_after_placement):
+            error = self.refused(self.call)
+        self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertIn("[limit_gpu_per_request]", error.details())
+        self.assertEqual(self.sbatch_calls(), [])
+        self.assertEqual(self.sql("SELECT count(*) AS n FROM execution_reservations"), [{"n": 0}])
 
     def test_drained_nodes_do_not_count(self):
         self.slurm_view(**{"16gpus": SINFO["16gpus"].replace("|mixed", "|idle+drain")})

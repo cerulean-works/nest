@@ -167,6 +167,7 @@ from .db.executions import (
     HPCPrincipal,
     IdempotencyConflictError,
     InvalidTransitionError,
+    LimitPreflight,
     PartitionNotPermittedError,
     PlatformUnavailableError,
     ProviderNotApprovedError,
@@ -1576,11 +1577,22 @@ class RegistryAdmission:
             except ValueError as exc:
                 return Exclusion(partition, "shape", str(exc))
 
+        # The effective (F02c) limits and the Project's live CPU and GPU, read once
+        # without the admission lock: a filter only, rechecked atomically for the
+        # one partition chosen.
+        preflight: LimitPreflight | None = (
+            self.registry.limit_preflight(project_id, platform.id, self.limits)
+            if self.limits is not None
+            else None
+        )
+
         def admit(candidate: Candidate) -> Exclusion | None:
             # Every check a fixed call naming this partition would meet before
-            # registration (F02a request limits, F02c per-type caps, exclusive node
-            # size, environment build); live usage is still counted only under the
-            # admission lock, for the one partition chosen, never reserved here.
+            # registration: F02a/F02c request limits (deployment, Project and
+            # Platform ceiling), the per-Project CPU and GPU limits against the
+            # snapshot, per-type cap attribution, exclusive node size, environment
+            # build. Nothing is reserved here; the chosen partition is admitted
+            # under the admission lock with every limit and live count rechecked.
             name = candidate.partition
             fixed = fixed_call(name)
             try:
@@ -1598,6 +1610,8 @@ class RegistryAdmission:
                 if self.limits is not None:
                     try:
                         check_request_limits(self.limits, reservation)
+                        if preflight is not None:
+                            preflight.check(reservation)
                     except AdmissionLimitError as exc:
                         raise _limit_refusal(exc) from None
             except AdmissionRefusedError as exc:

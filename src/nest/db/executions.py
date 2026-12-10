@@ -685,6 +685,64 @@ def _check_effective_request(effective: list[EffectiveLimit], reservation: Reser
             )
 
 
+@dataclass(frozen=True)
+class LimitPreflight:
+    """
+    A read-only snapshot of the effective limits (F02c) and the Project's live CPU
+    and GPU reservations, for choosing among candidate allocations before one is
+    admitted (E09 `partition="auto"`).
+
+    It filters only: nothing is reserved or locked past the read, and the one
+    chosen allocation is checked again, atomically, by
+    [`db.ExecutionRegistry.begin_attempt`]. A limit lowered or usage added after
+    the read refuses there, never admits more.
+
+    Attributes:
+        effective (`tuple[db.limits.EffectiveLimit, ...]`): The effective limits.
+        usage (`Mapping[str, int]`): `project_cpu`, `project_gpu`,
+            `project_platform_cpu` and `project_platform_gpu` of live attempts.
+    """
+
+    effective: tuple[EffectiveLimit, ...]
+    usage: Mapping[str, int]
+
+    def check(self, reservation: Reservation) -> None:
+        """
+        Refuses an allocation the effective per-request limits, or the per-Project
+        CPU and GPU limits with the snapshot's usage, would refuse.
+
+        Raises:
+            [`db.AdmissionLimitError`]: As [`db.ExecutionRegistry.begin_attempt`]
+                would for the same limit.
+        """
+        _check_effective_request(list(self.effective), reservation)
+        per_project = {
+            "cpu_per_project": ("cpu", reservation.cpu, "CPUs reserved by the Project"),
+            "gpu_per_project": ("gpu", reservation.gpu, "GPUs reserved by the Project"),
+        }
+        for limit in self.effective:
+            if limit.name not in per_project:
+                continue
+            column, requested, what = per_project[limit.name]
+            if limit.scope == "platform":
+                current = self.usage[f"project_platform_{column}"]
+                what += " on this Platform"
+            else:
+                current = self.usage[f"project_{column}"]
+            if requested and current + requested > limit.value:
+                above = _LIMIT_SOURCE_TEXT[limit.source].format(limit=limit.value)
+                raise AdmissionLimitError(
+                    limit.name,
+                    limit.value,
+                    int(current),
+                    requested,
+                    f"Admission limit reached: {what} would be {int(current) + requested}, "
+                    f"above {above}. Nothing was submitted; retry once a Run finishes",
+                    source=limit.source,
+                    scope=limit.scope,
+                )
+
+
 def _gpu_type_occupancy(
     cursor: Any,
     project_id: UUID,
@@ -2947,6 +3005,34 @@ class ExecutionRegistry:
                 "SELECT kind FROM executions WHERE execution_id = %s", (execution_id,)
             ).fetchone()
         return row["kind"] if row else None
+
+    def limit_preflight(
+        self, project_id: UUID, platform_id: UUID, limits: AdmissionLimits
+    ) -> LimitPreflight:
+        """
+        Reads the effective limits of `project_id` on `platform_id` and the
+        Project's live CPU and GPU reservations, without the admission lock, to
+        filter candidate allocations (see [`db.LimitPreflight`]).
+        """
+        with transaction(self.database, None, "read admission limits") as cursor:
+            effective = effective_limits(cursor, project_id, platform_id, limits)
+            usage = cursor.execute(
+                "SELECT COALESCE(sum(r.cpu), 0) AS project_cpu, "
+                "COALESCE(sum(r.gpu), 0) AS project_gpu, "
+                "COALESCE(sum(r.cpu) FILTER (WHERE r.platform_id = %(platform)s), 0) "
+                "AS project_platform_cpu, "
+                "COALESCE(sum(r.gpu) FILTER (WHERE r.platform_id = %(platform)s), 0) "
+                "AS project_platform_gpu "
+                "FROM execution_reservations r JOIN execution_attempts a ON a.id = r.attempt_id "
+                "WHERE a.status = ANY(%(live)s) AND r.project_id = %(project)s",
+                {
+                    "project": project_id,
+                    "platform": platform_id,
+                    "live": list(LIVE_ATTEMPT_STATUSES),
+                },
+            ).fetchone()
+        # An aggregate without GROUP BY always returns one row.
+        return LimitPreflight(tuple(effective), {k: int(v) for k, v in (usage or {}).items()})
 
     def get_attempt(self, attempt_id: int) -> Attempt | None:
         """

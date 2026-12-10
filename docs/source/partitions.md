@@ -115,14 +115,17 @@ For an enabled Project the Controller:
    would actually ask that partition for (its own job shape defaults filled in);
    and that this Controller's own admission checks accept (the partition's job
    shape and time limit, environment build, GPU type grant, exclusive node size,
-   per-request admission limits and per-type caps). The GPU type is the call's
+   per-type caps, and the effective per-request limits, deployment, Project and
+   Platform ceiling alike, plus the Project's CPU and GPU limits against its live
+   use when placement reads them). The GPU type is the call's
    `gpu_type`, else the inventory's `default_gpu_type`; it is never substituted.
    What cannot be proven excludes a partition: a `scontrol` line missing
    `MaxTime`, `MaxNodes` or its account or QoS list (`limits_unknown`), a QoS
    restriction when the call uses the account's default QoS, which Nest cannot
-   see (`qos`), and a finite `MaxTime` for an unbounded time (`time`). Live usage
-   (active jobs, Project quotas, live per-type use) is still counted only once,
-   for the chosen partition, when the call is admitted.
+   see (`qos`), and a finite `MaxTime` for an unbounded time (`time`). Placement
+   reserves nothing: the chosen partition is admitted under the admission lock with
+   every limit and live count (active Runs, Project use, per-type use) checked
+   again, so a limit lowered meanwhile refuses the call rather than admitting it.
 3. Submits **once**: a native `--partition=p1,p2` list when the inventory verifies
    that the site places such a job in one listed partition
    (`native_multi_partition`) and every candidate shares one contract (GPU
