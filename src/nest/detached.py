@@ -26,8 +26,9 @@ state a client sees, from the per-attempt evidence only:
 A state is never inferred from missing evidence: a scheduler that cannot be asked
 leaves the recorded state, reported with `evidence` `unavailable`.
 
-`ListExecutions` adds, for a `PREPARING` execution, the stage its attempt's
-durable records show ([`detached.preparation_stage`]); nothing else is guessed:
+`ListExecutions` and `GetExecution` add, for a `PREPARING` execution, the stage
+its attempt's durable records show ([`detached.preparation_stage`]); nothing else
+is guessed:
 
 | `submitting` attempt | Stage |
 | --- | --- |
@@ -293,6 +294,7 @@ def execution_status(
         ),
         runtime_digest=attempt.runtime_digest or "",
         accounting=accounting_message(accounting) if accounting is not None else None,
+        stage=preparation_stage(execution.kind, attempt),
         environment_build=environment_build_message(build) if build is not None else None,
     )
 

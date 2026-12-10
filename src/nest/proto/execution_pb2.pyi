@@ -159,7 +159,7 @@ class ExecutionRef(_message.Message):
     def __init__(self, execution_id: _Optional[str] = ..., idempotency_key: _Optional[str] = ...) -> None: ...
 
 class ExecutionStatus(_message.Message):
-    __slots__ = ("execution_id", "state", "acknowledgement", "attempt", "slurm_job_id", "slurm_state", "platform", "error_kind", "error_message", "cancel_requested", "evidence", "terminal", "created_at", "updated_at", "exit_code_known", "exit_code", "exit_signal", "outcome", "python_version", "function", "runtime_digest", "accounting", "environment_build")
+    __slots__ = ("execution_id", "state", "acknowledgement", "attempt", "slurm_job_id", "slurm_state", "platform", "error_kind", "error_message", "cancel_requested", "evidence", "terminal", "created_at", "updated_at", "exit_code_known", "exit_code", "exit_signal", "outcome", "python_version", "function", "runtime_digest", "accounting", "stage", "environment_build")
     EXECUTION_ID_FIELD_NUMBER: _ClassVar[int]
     STATE_FIELD_NUMBER: _ClassVar[int]
     ACKNOWLEDGEMENT_FIELD_NUMBER: _ClassVar[int]
@@ -182,6 +182,7 @@ class ExecutionStatus(_message.Message):
     FUNCTION_FIELD_NUMBER: _ClassVar[int]
     RUNTIME_DIGEST_FIELD_NUMBER: _ClassVar[int]
     ACCOUNTING_FIELD_NUMBER: _ClassVar[int]
+    STAGE_FIELD_NUMBER: _ClassVar[int]
     ENVIRONMENT_BUILD_FIELD_NUMBER: _ClassVar[int]
     execution_id: str
     state: str
@@ -205,8 +206,9 @@ class ExecutionStatus(_message.Message):
     function: FunctionName
     runtime_digest: str
     accounting: AttemptAccounting
+    stage: str
     environment_build: EnvironmentBuild
-    def __init__(self, execution_id: _Optional[str] = ..., state: _Optional[str] = ..., acknowledgement: _Optional[str] = ..., attempt: _Optional[int] = ..., slurm_job_id: _Optional[int] = ..., slurm_state: _Optional[str] = ..., platform: _Optional[str] = ..., error_kind: _Optional[str] = ..., error_message: _Optional[str] = ..., cancel_requested: _Optional[bool] = ..., evidence: _Optional[str] = ..., terminal: _Optional[bool] = ..., created_at: _Optional[str] = ..., updated_at: _Optional[str] = ..., exit_code_known: _Optional[bool] = ..., exit_code: _Optional[int] = ..., exit_signal: _Optional[int] = ..., outcome: _Optional[str] = ..., python_version: _Optional[str] = ..., function: _Optional[_Union[FunctionName, _Mapping]] = ..., runtime_digest: _Optional[str] = ..., accounting: _Optional[_Union[AttemptAccounting, _Mapping]] = ..., environment_build: _Optional[_Union[EnvironmentBuild, _Mapping]] = ...) -> None: ...
+    def __init__(self, execution_id: _Optional[str] = ..., state: _Optional[str] = ..., acknowledgement: _Optional[str] = ..., attempt: _Optional[int] = ..., slurm_job_id: _Optional[int] = ..., slurm_state: _Optional[str] = ..., platform: _Optional[str] = ..., error_kind: _Optional[str] = ..., error_message: _Optional[str] = ..., cancel_requested: _Optional[bool] = ..., evidence: _Optional[str] = ..., terminal: _Optional[bool] = ..., created_at: _Optional[str] = ..., updated_at: _Optional[str] = ..., exit_code_known: _Optional[bool] = ..., exit_code: _Optional[int] = ..., exit_signal: _Optional[int] = ..., outcome: _Optional[str] = ..., python_version: _Optional[str] = ..., function: _Optional[_Union[FunctionName, _Mapping]] = ..., runtime_digest: _Optional[str] = ..., accounting: _Optional[_Union[AttemptAccounting, _Mapping]] = ..., stage: _Optional[str] = ..., environment_build: _Optional[_Union[EnvironmentBuild, _Mapping]] = ...) -> None: ...
 
 class EnvironmentBuild(_message.Message):
     __slots__ = ("source", "state", "slurm_job_id", "environment_id", "queued_at", "started_at", "finished_at", "failure_reason")
