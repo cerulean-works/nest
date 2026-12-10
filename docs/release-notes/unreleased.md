@@ -107,6 +107,39 @@
 
 ## Operators
 
+- **CPU-only calls and the CPU partition (#315).** A CPU-only call (`gpu=0`,
+  such as the Quickstart's `@nest.remote(cpu=1)`) used to hold the worker
+  script's default GPU and `MEMORY_PER_GPU` of memory on the default partition.
+  Three new optional Platform settings (`NEST_SLURM_*` or
+  `NEST_PLATFORM_<ID>_*`):
+  - `CPU_PARTITION`: the default partition or one listed in `PARTITIONS`. CPU-only
+    calls that name no partition run there with `--gpus-per-node=0`, holding and
+    charged no GPU; every Project may use it for CPU-only calls (no
+    `allow-partition` needed). A non-default CPU partition needs the Execution
+    Registry.
+  - `MEMORY_PER_CPU` (also per partition, `PARTITION_<KEY>_MEMORY_PER_CPU`):
+    CPU-only calls without `memory=` ask for their CPUs times it per node.
+  - `CPU_ONLY_ON_GPU_PARTITION`: `hold_gpu` (default) keeps the earlier behavior
+    for a CPU-only call off the CPU partition; `refuse` refuses it with
+    `FAILED_PRECONDITION` (`cpu_only_on_gpu_partition`).
+
+  The attempt records what a CPU-only call holds (option `cpu_only`), and the
+  admission audit carries `cpu_only` and `partition_origin=cpu_partition`. No
+  migration, protobuf or worker protocol change.
+
+  **Upgrade notes.** With none of the three set, nothing changes: CPU-only calls
+  still hold one GPU (reserved, counted against GPU limits and per-type caps, and
+  charged by Slurm) and `MEMORY_PER_GPU` (one GPU's worth) of memory, and the
+  Controller now logs a startup warning saying so. To stop that, list a CPU
+  partition the Projects' Slurm accounts may use and set, for example,
+  `NEST_SLURM_PARTITIONS=cpu`, `NEST_SLURM_CPU_PARTITION=cpu`,
+  `NEST_SLURM_PARTITION_CPU_CPUS_PER_NODE`, `NEST_SLURM_PARTITION_CPU_MEMORY_PER_CPU`
+  and `NEST_SLURM_PARTITION_CPU_MAX_TIME` from `scontrol show partition`; then
+  consider `NEST_SLURM_CPU_ONLY_ON_GPU_PARTITION=refuse` so CPU-only work never
+  holds a GPU. Verify with one small approved job that the site accepts
+  `--gpus-per-node=0` there (`ReqTRES` without `gres/gpu`). Rollback: unset the
+  settings (or deploy the previous Controller); nothing is stored that an older
+  Controller cannot read.
 - **Public gateway address clash (#111).** The Controller's dynamic `grpc-origin`
   address could be the gateway's fixed one (default `.2`), and the gateway then
   failed to start. New optional `NEST_GRPC_ORIGIN_IP_RANGE` keeps dynamic
