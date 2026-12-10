@@ -325,6 +325,11 @@ message ExecutionStatus {
     // is not final, has no Slurm job, or ended before the Controller collected
     // accounting). Never names the Slurm account or the HPC UNIX user.
     AttemptAccounting accounting = 22;
+    // Where a PREPARING execution is, from the latest attempt's durable records,
+    // as ExecutionSummary.stage: "preparing", "environment_build", "staging" or
+    // "submitting". Empty in every other state, when nothing is known, and from a
+    // Controller older than this field. The SDK shows it as progress.
+    string stage = 23;
 }
 
 // One attempt's Slurm accounting (sacct). Every field Slurm did not report is

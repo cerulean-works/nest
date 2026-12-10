@@ -17,6 +17,11 @@ by the exceptions it raises as `execution_id`, and returned by
 
 [[autodoc]] client.last_execution_id
 
+While it waits, a blocking call reports its progress on stderr, as
+`NEST_PROGRESS` chooses (see [Environment variables and defaults](../configuration#client)):
+
+[[autodoc]] progress.Progress
+
 For direct gRPC calls, such as `SubmitJob`, pass the same session and Project
 metadata that `.remote()` sends:
 

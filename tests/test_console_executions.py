@@ -577,6 +577,54 @@ class LogTests(_ConsoleExecutionsBase):
                 code, answer = self.api("GET", self.path(execution_id, "/logs" + query), self.owner)
                 self.assertEqual((code, answer["error"]), (400, "invalid_request"))
 
+    def test_the_platform_admin_role_alone_does_not_open_the_worker_log(self):
+        execution_id = self.submit_as(self.member, say("user line 7c1e"))
+        worker = self.path(execution_id, "/logs?stream=worker")
+        # A platform_admin who is a viewer of the Project may not read its output.
+        self.make_admin(self.viewer)
+        code, answer = self.api("GET", worker, self.viewer)
+        self.assertEqual((code, answer), (403, {"error": "forbidden", "reason": "role"}))
+        # A platform_admin outside the Project: not found, here or through their own.
+        self.make_admin(self.outsider)
+        for path in (worker, self.path(execution_id, "/logs?stream=worker", project=self.other)):
+            with self.subTest(path=path):
+                code, _ = self.api("GET", path, self.outsider)
+                self.assertEqual(code, 404)
+        self.assertEqual(self.console_reads(), [])
+        self.assertEqual(self.reads(), [])
+        # A platform_admin whose session was revoked is signed out.
+        self.make_admin(self.owner)
+        self.ok("GET", worker, self.owner)
+        self.identities.revoke_user_sessions(self.owner)
+        code, _ = self.api("GET", worker, self.owner)
+        self.assertEqual(code, 401)
+        # Revoking the role closes it at once for a still-valid session.
+        self.cookies.pop(self.owner)
+        self.ok("GET", worker, self.owner)
+        self.identities.revoke_platform_role(self.owner, "platform_admin")
+        code, answer = self.api("GET", worker, self.owner)
+        self.assertEqual(
+            (code, answer), (403, {"error": "forbidden", "reason": "platform_admin_required"})
+        )
+        self.assertEqual(len(self.console_reads()), 2)
+
+    def test_registered_secrets_are_masked_in_the_worker_log(self):
+        canary = "nest-canary-" + secrets.token_hex(12)
+        _logging.register_secret(canary)
+        self.addCleanup(_logging._secrets.discard, canary)
+        execution_id = self.submit_as(self.member)
+        job_id = self.get(execution_id).slurm_job_id
+        self.log_path(job_id).write_text(f"platform line\ntoken={canary} done\n")
+        self.make_admin(self.owner)
+        log = self.ok("GET", self.path(execution_id, "/logs?stream=worker"), self.owner)
+        self.assertNotIn(canary, log["text"])
+        self.assertIn("token=*** done", log["text"])
+        status, _, body = self.raw(
+            "GET", self.path(execution_id, "/logs?stream=worker&download=1"), self.owner
+        )
+        self.assertEqual(status, 200)
+        self.assertNotIn(canary.encode(), body)
+
     def test_a_run_from_before_separate_output_says_so(self):
         self.hpc.use_legacy_checkout()
         script = self.hpc.base / "project" / "scripts" / "worker.sbatch"

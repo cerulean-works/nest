@@ -588,6 +588,24 @@ class LogAuthorizationTests(_LogBase):
         refused = self.refused(lambda: self.worker_log(execution_id))
         self.assertEqual(refused.code(), grpc.StatusCode.PERMISSION_DENIED)
 
+    def test_the_worker_log_refuses_viewers_and_revoked_sessions(self):
+        execution_id, _ = self.finished(say("worker log negatives"))
+        # A platform_admin who is a viewer of the Project may not read its output.
+        viewer = self.identities.create_user(display_name="viewer").id
+        self.projects.add_member(browser(self.owner), self.project, viewer, "viewer")
+        self.make_admin(viewer)
+        refused = self.refused(lambda: self.worker_log(execution_id, token=self.token(viewer)))
+        self.assertEqual(refused.code(), grpc.StatusCode.PERMISSION_DENIED)
+        self.assertNotIn("platform_admin_required", refused.details())
+        # A platform_admin's revoked session is refused before anything is read.
+        self.make_admin()
+        session_id, token = self.session_token(self.member)
+        self.assertTrue(self.worker_log(execution_id, token=token).exists)
+        self.identities.revoke_session(session_id)
+        refused = self.refused(lambda: self.worker_log(execution_id, token=token))
+        self.assertEqual(refused.code(), grpc.StatusCode.UNAUTHENTICATED)
+        self.assertEqual(len(self.reads()), 1)
+
     def test_revoked_access_is_refused_from_the_next_read(self):
         execution_id, _ = self.finished()
         session_id, token = self.session_token(self.member)
