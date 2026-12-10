@@ -22,13 +22,14 @@ from nest.backends.slurm import (
 from nest.config import load_controller_config
 from nest.controller import build_reconciler
 from nest.db.executions import Attempt, HPCPrincipal, InvalidTransitionError
-from nest.errors import SSHTimeoutError
-from nest.submission_reconcile import SubmissionReconciler, decide, request_id
+from nest.errors import InfrastructureError, SSHTimeoutError
+from nest.submission_reconcile import SubmissionReconciler, decide, evidence, request_id
 
 EXECUTION = uuid.uuid4().hex
 ENVIRONMENT = "e" * 64
 STARTED = datetime(2026, 12, 10, 8, 0, 0, tzinfo=UTC)
-GRACE = timedelta(minutes=15)
+REQUEST = "a" * 32
+CANARY = "ghp_SECRETcanary0123456789abcdefABCDEF"
 LATE = STARTED + timedelta(hours=1)
 WORKER = "/work/releases/b1/scripts/worker.sbatch"
 
@@ -69,7 +70,7 @@ def worker_line(*, execution=EXECUTION, number="1", environment=True, tag=None) 
     options = ["--parsable", "--account=proj", "--partition=dev"]
     if tag:
         options.append(f"--comment={tag}")
-    args = [execution, ENVIRONMENT if environment else "", "/work", "req-abc", "INFO", "1"]
+    args = [execution, ENVIRONMENT if environment else "", "/work", REQUEST, "INFO", "1"]
     args += [number, "", "", "", "", "b1"]
     return " ".join(["sbatch", *options, WORKER, *args]).replace("  ", " ").strip()
 
@@ -100,7 +101,7 @@ def record(job_id, line, *, at=STARTED + timedelta(seconds=70), user="nestop", a
 
 
 def unrelated(job_id, at):
-    """Another job of the same user: proof of how far accounting has recorded."""
+    """Another job of the same user that has nothing to do with the attempt."""
     return record(job_id, "sbatch --parsable --account=proj other.sbatch x", at=at)
 
 
@@ -108,9 +109,7 @@ class DecideTests(unittest.TestCase):
     def test_a_single_job_tagged_with_the_attempt_is_its_job(self):
         tag = submission_tag(EXECUTION, 1)
         job = record(500, worker_line(tag=tag))
-        decision = decide(
-            attempt(), "execution", [job, unrelated(501, LATE)], now=LATE, grace=GRACE
-        )
+        decision = decide(attempt(), "execution", [job, unrelated(501, LATE)], now=LATE)
         self.assertEqual((decision.outcome, decision.reason), ("submitted", "single_match"))
         self.assertEqual((decision.job, decision.matched_by), (job, "comment"))
 
@@ -118,87 +117,57 @@ class DecideTests(unittest.TestCase):
         for environment in (True, False):
             with self.subTest(environment=environment):
                 job = record(500, worker_line(environment=environment))
-                decision = decide(attempt(), "execution", [job], now=LATE, grace=GRACE)
+                decision = decide(attempt(), "execution", [job], now=LATE)
                 self.assertEqual(decision.outcome, "submitted")
                 self.assertEqual(decision.matched_by, "arguments")
-                self.assertEqual(request_id(attempt(), job), "req-abc")
+                self.assertEqual(request_id(attempt(), job), REQUEST)
 
     def test_a_pre_protocol_2_worker_matches_on_the_execution_id(self):
         job = record(500, worker_line(number=""))
-        decision = decide(attempt(protocol=1), "execution", [job], now=LATE, grace=GRACE)
+        decision = decide(attempt(protocol=1), "execution", [job], now=LATE)
         self.assertEqual((decision.outcome, decision.matched_by), ("submitted", "arguments"))
 
     def test_another_attempt_number_is_never_matched(self):
         job = record(500, worker_line(number="2"))
-        decision = decide(attempt(number=1), "execution", [job], now=LATE, grace=GRACE)
-        # It mentions the execution, so "not submitted" is ruled out as well.
+        decision = decide(attempt(number=1), "execution", [job], now=LATE)
         self.assertEqual((decision.outcome, decision.reason), ("unknown", "unconfirmed_mention"))
         self.assertEqual(decision.candidates, (500,))
 
     def test_several_matches_are_left_unknown(self):
         tag = submission_tag(EXECUTION, 1)
         jobs = [record(500, worker_line(tag=tag)), record(502, worker_line())]
-        decision = decide(attempt(), "execution", jobs, now=LATE, grace=GRACE)
+        decision = decide(attempt(), "execution", jobs, now=LATE)
         self.assertEqual((decision.outcome, decision.reason), ("unknown", "multiple_matches"))
         self.assertEqual(decision.candidates, (500, 502))
 
-    def test_no_match_after_the_grace_period_with_coverage_is_not_submitted(self):
-        later = unrelated(600, STARTED + GRACE + timedelta(minutes=10))
-        decision = decide(attempt(), "execution", [later], now=LATE, grace=GRACE)
-        self.assertEqual((decision.outcome, decision.reason), ("not_submitted", "no_match"))
-        self.assertEqual(decision.covered_through, later.submit_time)
+    def test_no_match_is_never_not_submitted(self):
+        # However late, and however much later accounting shows: absence is no proof
+        # (the target may be delayed or missing from accounting, or accepted late).
+        later = [unrelated(600 + i, STARTED + timedelta(hours=i)) for i in range(1, 6)]
+        for now in (STARTED + timedelta(minutes=20), LATE, STARTED + timedelta(days=3)):
+            for records in ([], later):
+                with self.subTest(now=now, records=len(records)):
+                    decision = decide(attempt(), "execution", records, now=now)
+                    self.assertEqual((decision.outcome, decision.reason), ("unknown", "no_match"))
 
-    def test_no_match_inside_the_grace_period_waits(self):
-        now = STARTED + GRACE
-        later = unrelated(600, now)
-        decision = decide(attempt(), "execution", [later], now=now, grace=GRACE)
-        self.assertEqual((decision.outcome, decision.reason), ("unknown", "grace_pending"))
-
-    def test_no_match_without_proof_that_accounting_caught_up_stays_unknown(self):
-        for records in ([], [unrelated(600, STARTED + timedelta(minutes=1))]):
-            with self.subTest(records=len(records)):
-                decision = decide(attempt(), "execution", records, now=LATE, grace=GRACE)
-                self.assertEqual(
-                    (decision.outcome, decision.reason), ("unknown", "coverage_unproven")
-                )
-
-    def test_accounting_without_command_lines_never_proves_absence(self):
-        later = unrelated(600, STARTED + GRACE + timedelta(minutes=10))
-        blank = SlurmSubmissionRecord(
-            job_id=601,
-            state="COMPLETED",
-            raw="601|...|proj|nestop|COMPLETED||",
-            submit_time=STARTED + timedelta(minutes=1),
-            account="proj",
-            user="nestop",
-        )
-        decision = decide(attempt(), "execution", [later, blank], now=LATE, grace=GRACE)
-        self.assertEqual((decision.outcome, decision.reason), ("unknown", "submit_line_missing"))
-
-    def test_a_batch_attempt_is_only_matched_positively(self):
-        later = unrelated(600, STARTED + GRACE + timedelta(minutes=10))
-        decision = decide(attempt(), "batch", [later], now=LATE, grace=GRACE)
-        self.assertEqual((decision.outcome, decision.reason), ("unknown", "batch_without_match"))
+    def test_a_batch_attempt_is_matched_by_its_tag(self):
         tag = submission_tag(EXECUTION, 1)
         batch = record(500, f"sbatch --parsable --account=proj --comment={tag} job.sbatch a")
-        decision = decide(attempt(), "batch", [batch, later], now=LATE, grace=GRACE)
+        decision = decide(attempt(), "batch", [batch, unrelated(600, LATE)], now=LATE)
         self.assertEqual((decision.outcome, decision.matched_by), ("submitted", "comment"))
 
     def test_a_batch_job_cannot_pose_as_a_worker_or_carry_the_tag_in_its_arguments(self):
         tag = submission_tag(EXECUTION, 1)
-        forged = [
-            # The tag among script arguments, not sbatch options.
-            record(500, f"sbatch --parsable --account=proj job.sbatch --comment={tag}"),
-            # Only the comment field, from a script's #SBATCH directive.
-            record(501, "sbatch --parsable --account=proj job.sbatch"),
-        ]
-        forged[1] = dataclasses.replace(forged[1], comment=tag, raw=forged[1].raw + "|" + tag)
-        for job in forged:
+        in_arguments = record(500, f"sbatch --parsable --account=proj job.sbatch --comment={tag}")
+        # Only the comment field, as a script's #SBATCH directive sets it.
+        plain = record(501, "sbatch --parsable --account=proj job.sbatch")
+        in_comment = dataclasses.replace(plain, comment=tag, raw=plain.raw + "|" + tag)
+        for job in (in_arguments, in_comment):
             with self.subTest(job=job.job_id):
-                decision = decide(attempt(), "batch", [job], now=LATE, grace=GRACE)
+                decision = decide(attempt(), "batch", [job], now=LATE)
                 self.assertEqual(decision.outcome, "unknown")
         # A worker line is matched by arguments only for a worker execution.
-        decision = decide(attempt(), "batch", [record(502, worker_line())], now=LATE, grace=GRACE)
+        decision = decide(attempt(), "batch", [record(502, worker_line())], now=LATE)
         self.assertEqual((decision.outcome, decision.reason), ("unknown", "unconfirmed_mention"))
 
     def test_another_user_or_account_is_not_a_match(self):
@@ -207,27 +176,44 @@ class DecideTests(unittest.TestCase):
             record(500, worker_line(), account="spare"),
         ):
             with self.subTest(user=job.user, account=job.account):
-                decision = decide(attempt(), "execution", [job], now=LATE, grace=GRACE)
+                decision = decide(attempt(), "execution", [job], now=LATE)
                 self.assertEqual(
                     (decision.outcome, decision.reason), ("unknown", "unconfirmed_mention")
                 )
 
     def test_a_job_submitted_before_the_window_is_not_a_match(self):
         job = record(500, worker_line(), at=STARTED - timedelta(hours=1))
-        decision = decide(attempt(), "execution", [job], now=LATE, grace=GRACE)
+        decision = decide(attempt(), "execution", [job], now=LATE)
         self.assertEqual((decision.outcome, decision.reason), ("unknown", "unconfirmed_mention"))
 
     def test_a_job_recorded_for_another_attempt_is_no_candidate(self):
         owned = record(500, worker_line(number=""))
-        later = unrelated(600, STARTED + GRACE + timedelta(minutes=10))
-        decision = decide(
-            attempt(protocol=1), "execution", [owned, later], now=LATE, grace=GRACE, owned=[500]
-        )
-        self.assertEqual((decision.outcome, decision.reason), ("not_submitted", "no_match"))
+        decision = decide(attempt(protocol=1), "execution", [owned], now=LATE, owned=[500])
+        self.assertEqual((decision.outcome, decision.reason), ("unknown", "no_match"))
+        mine = record(501, worker_line(number=""))
+        decision = decide(attempt(protocol=1), "execution", [owned, mine], now=LATE, owned=[500])
+        self.assertEqual((decision.outcome, decision.job), ("submitted", mine))
 
     def test_an_attempt_without_sbatch_started_at_is_left_alone(self):
-        decision = decide(attempt(started=None), "execution", [], now=LATE, grace=GRACE)
+        decision = decide(attempt(started=None), "execution", [], now=LATE)
         self.assertEqual((decision.outcome, decision.reason), ("unknown", "no_sbatch_started_at"))
+
+    def test_audit_evidence_never_holds_the_command_line_or_comment(self):
+        tag = submission_tag(EXECUTION, 1)
+        line = f"sbatch --parsable --account=proj --comment={tag} job.sbatch --token={CANARY}"
+        job = dataclasses.replace(
+            record(500, line), comment=f"{tag} {CANARY}", state="CANCELLED by 1000"
+        )
+        decision = decide(attempt(), "batch", [job], now=LATE)
+        self.assertEqual(decision.outcome, "submitted")
+        details = evidence(attempt(), decision)
+        self.assertNotIn(CANARY, repr(details))
+        self.assertFalse({"submit_line", "job_comment", "comment"} & details.keys())
+        self.assertEqual(details["job_state"], "CANCELLED")
+        self.assertIsNone(details["job_request_id"])
+        # A request ID position holding anything but the Controller's form is dropped.
+        forged = record(501, worker_line().replace(REQUEST, CANARY))
+        self.assertIsNone(request_id(attempt(), forged))
 
 
 class FakeRegistry:
@@ -257,8 +243,7 @@ class FakeRegistry:
             (attempt_id, {"evidence": evidence, "job": slurm_job_id, "not": not_submitted})
         )
         current = self.attempts[attempt_id]
-        status = "submitted" if slurm_job_id else "failed"
-        settled = dataclasses.replace(current, status=status, slurm_job_id=slurm_job_id)
+        settled = dataclasses.replace(current, status="submitted", slurm_job_id=slurm_job_id)
         self.attempts[attempt_id] = settled
         return settled
 
@@ -272,7 +257,7 @@ class FakeAudit:
 
 
 class ReconcilerTests(unittest.TestCase):
-    def reconciler(self, registry, records=None, error=None):
+    def reconciler(self, registry, records=None, error=None, retry_after=600.0):
         backend = mock.Mock()
         if error is not None:
             backend.submission_records.side_effect = error
@@ -284,8 +269,8 @@ class ReconcilerTests(unittest.TestCase):
             backend,
             cast(Any, audit),
             uuid.uuid4(),
-            grace=GRACE,
             clock=lambda: LATE,
+            retry_after=retry_after,
         )
         return reconciler, backend, audit
 
@@ -301,37 +286,47 @@ class ReconcilerTests(unittest.TestCase):
         self.assertEqual(end, LATE)
         [event] = audit.events
         self.assertEqual(event["event"], "execution.reconciled")
-        self.assertEqual(event["interface"], "controller")
+        self.assertEqual((event["interface"], event["reason"]), ("controller", "sacct_match"))
         details = event["details"]
         self.assertEqual(details["via"], "automatic")
         self.assertEqual((details["slurm_job_id"], details["matched_by"]), (500, "comment"))
         self.assertEqual(details["window_end"], "2026-12-10T09:00:00Z")
+        self.assertEqual(details["job_request_id"], REQUEST)
         self.assertIn("sacct job 500", registry.reconciled[0][1]["evidence"])
+        self.assertFalse(registry.reconciled[0][1]["not"])
         # Repeated runs change nothing more: the attempt is no longer unknown.
         self.assertEqual(reconciler.run(), [])
         self.assertEqual((len(registry.reconciled), len(audit.events)), (1, 1))
 
-    def test_no_match_after_grace_is_recorded_not_submitted(self):
+    def test_no_match_is_left_unknown_and_never_reconciled_not_submitted(self):
         registry = FakeRegistry(attempt())
-        later = unrelated(600, STARTED + GRACE + timedelta(minutes=10))
-        reconciler, _, audit = self.reconciler(registry, [later])
-        [settled] = reconciler.run()
-        self.assertEqual(settled.status, "failed")
-        self.assertEqual(registry.reconciled[0][1]["not"], True)
-        self.assertEqual(audit.events[0]["reason"], "sacct_no_match")
-
-    def test_sacct_unavailable_leaves_the_attempt_and_backs_off(self):
-        registry = FakeRegistry(attempt())
-        reconciler, backend, audit = self.reconciler(
-            registry, error=SSHTimeoutError("sacct timed out")
-        )
+        later = [unrelated(600, STARTED + timedelta(minutes=50))]
+        reconciler, _, audit = self.reconciler(registry, later)
         with self.assertLogs("nest.submission_reconcile", "WARNING") as logs:
             self.assertEqual(reconciler.run(), [])
-        self.assertIn("reason=sacct_unavailable", logs.output[0])
+        self.assertIn("reason=no_match", logs.output[0])
         self.assertEqual((registry.reconciled, audit.events), ([], []))
-        # Not queried again before retry_after.
-        reconciler.run()
-        self.assertEqual(backend.submission_records.call_count, 1)
+
+    def test_a_job_that_reaches_accounting_late_is_found_on_a_later_run(self):
+        registry = FakeRegistry(attempt())
+        reconciler, backend, _ = self.reconciler(registry, [], retry_after=0)
+        self.assertEqual(reconciler.run(), [])
+        backend.submission_records.return_value = [record(500, worker_line())]
+        [settled] = reconciler.run()
+        self.assertEqual(settled.slurm_job_id, 500)
+
+    def test_sacct_unavailable_or_malformed_leaves_the_attempt_and_backs_off(self):
+        for error in (SSHTimeoutError("sacct timed out"), InfrastructureError("unreadable")):
+            with self.subTest(error=type(error).__name__):
+                registry = FakeRegistry(attempt())
+                reconciler, backend, audit = self.reconciler(registry, error=error)
+                with self.assertLogs("nest.submission_reconcile", "WARNING") as logs:
+                    self.assertEqual(reconciler.run(), [])
+                self.assertIn("reason=sacct_unavailable", logs.output[0])
+                self.assertEqual((registry.reconciled, audit.events), ([], []))
+                # Not queried again before retry_after.
+                reconciler.run()
+                self.assertEqual(backend.submission_records.call_count, 1)
 
     def test_multiple_matches_change_nothing(self):
         registry = FakeRegistry(attempt())
@@ -349,10 +344,9 @@ class ReconcilerTests(unittest.TestCase):
 
     def test_a_job_owned_by_another_attempt_is_ignored(self):
         registry = FakeRegistry(attempt(protocol=1), owners={500: {"attempt_id": 3}})
-        jobs = [record(500, worker_line(number="")), unrelated(600, LATE - timedelta(minutes=5))]
-        reconciler, _, _ = self.reconciler(registry, jobs)
-        [settled] = reconciler.run()
-        self.assertEqual(settled.status, "failed")
+        reconciler, _, audit = self.reconciler(registry, [record(500, worker_line(number=""))])
+        self.assertEqual(reconciler.run(), [])
+        self.assertEqual(audit.events, [])
 
     def test_only_submission_unknown_attempts_are_queried(self):
         other = dataclasses.replace(attempt(), error_kind="controller_interrupted")
@@ -381,7 +375,6 @@ class BackendTests(unittest.TestCase):
         line = worker_line()
         output = (
             f"500|2026-12-10T08:01:10|proj|nestop|FAILED|a|b|{line}\n"
-            "501.batch|2026-12-10T08:01:10|proj|nestop|FAILED||x\n"
             "502|Unknown|proj|nestop|PENDING||sbatch job.sbatch\n"
         ).encode()
         with mock.patch.object(slurm, "_ssh_bounded", return_value=output) as run:
@@ -399,6 +392,17 @@ class BackendTests(unittest.TestCase):
         self.assertEqual((records[0].account, records[0].comment), ("proj", "a"))
         self.assertEqual(records[0].submit_line, f"b|{line}")
         self.assertIsNone(records[1].submit_time)
+
+    def test_a_malformed_sacct_line_fails_the_whole_search(self):
+        slurm = self.backend()
+        for bad in ("501.batch|2026-12-10T08:01:10|proj|nestop|FAILED||x", "garbage", "502|x"):
+            output = f"500|2026-12-10T08:01:10|proj|nestop|FAILED||sbatch a\n{bad}\n".encode()
+            with (
+                self.subTest(line=bad),
+                mock.patch.object(slurm, "_ssh_bounded", return_value=output),
+                self.assertRaises(InfrastructureError),
+            ):
+                slurm.submission_records("nestop", STARTED, LATE)
 
     def test_submission_search_refuses_bad_input_before_ssh(self):
         slurm = self.backend()
@@ -430,28 +434,20 @@ class BackendTests(unittest.TestCase):
 
 
 class ConfigurationTests(unittest.TestCase):
-    def test_grace_setting(self):
-        self.assertEqual(load_controller_config({}).submission_reconcile_grace, 900)
-        config = load_controller_config({"NEST_SUBMISSION_RECONCILE_GRACE": "1800"})
-        self.assertEqual(config.submission_reconcile_grace, 1800)
-        self.assertEqual(config.summary()["submission_reconcile_grace"], 1800)
-        off = load_controller_config({"NEST_SUBMISSION_RECONCILE_GRACE": "0"})
-        self.assertEqual(off.submission_reconcile_grace, 0)
-        for bad in ("60", "-1", "soon", "inf"):
-            with (
-                self.subTest(value=bad),
-                self.assertRaisesRegex(ValueError, "NEST_SUBMISSION_RECONCILE_GRACE"),
-            ):
-                load_controller_config({"NEST_SUBMISSION_RECONCILE_GRACE": bad})
+    def test_setting(self):
+        self.assertTrue(load_controller_config({}).submission_reconcile)
+        off = load_controller_config({"NEST_SUBMISSION_RECONCILE": "false"})
+        self.assertFalse(off.submission_reconcile)
+        self.assertFalse(off.summary()["submission_reconcile"])
+        with self.assertRaisesRegex(ValueError, "NEST_SUBMISSION_RECONCILE"):
+            load_controller_config({"NEST_SUBMISSION_RECONCILE": "sometimes"})
 
     def test_build_reconciler_follows_the_setting(self):
         admission = mock.Mock(platform_id=uuid.uuid4())
-        config = load_controller_config({"NEST_SUBMISSION_RECONCILE_GRACE": "600"})
-        reconciler = build_reconciler(config, admission)
+        reconciler = build_reconciler(load_controller_config({}), admission)
         assert reconciler is not None
-        self.assertEqual(reconciler.grace, timedelta(minutes=10))
         self.assertIs(reconciler.backend, admission.backend)
-        off = load_controller_config({"NEST_SUBMISSION_RECONCILE_GRACE": "0"})
+        off = load_controller_config({"NEST_SUBMISSION_RECONCILE": "0"})
         self.assertIsNone(build_reconciler(off, admission))
 
 

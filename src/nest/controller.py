@@ -3427,17 +3427,13 @@ def build_reconciler(
 ) -> SubmissionReconciler | None:
     """
     The served Platform's reconciler of `submission_unknown` attempts from Slurm
-    accounting (#314), or `None` when `NEST_SUBMISSION_RECONCILE_GRACE` is `0`.
+    accounting (#314), or `None` when `NEST_SUBMISSION_RECONCILE` is off.
     """
-    if not config.submission_reconcile_grace:
+    if not config.submission_reconcile:
         logger.info("Automatic reconciliation of unknown submissions is off")
         return None
     return SubmissionReconciler(
-        admission.registry,
-        admission.backend,
-        admission.audit,
-        admission.platform_id,
-        grace=timedelta(seconds=config.submission_reconcile_grace),
+        admission.registry, admission.backend, admission.audit, admission.platform_id
     )
 
 

@@ -2376,10 +2376,13 @@ class SlurmBackend:
 
         Returns:
             `list[SlurmSubmissionRecord]`: The records, in the order `sacct`
-                printed them. A line without a numeric job ID is skipped.
+                printed them.
 
         Raises:
             `ValueError`: If the user name or window is invalid.
+            [`errors.InfrastructureError`]: If a line is not a record of the
+                requested fields with a numeric job ID; no partial result is
+                returned.
             [`errors.ResultTooLargeError`]: If the output exceeds
                 [`backends.slurm.SlurmBackend.SUBMISSION_SEARCH_BYTES`].
             [`errors.SessionUnavailableError`]: If the transport cannot read now.
@@ -2401,9 +2404,12 @@ class SlurmBackend:
         ).decode(errors="replace")
         records = []
         for line in output.splitlines():
+            if not line.strip():
+                continue
             parts = line.split("|")
             if len(parts) < len(self._SUBMISSION_FIELDS) or not parts[0].strip().isdigit():
-                continue
+                # Never silently drop a record that could be the job sought.
+                raise InfrastructureError("sacct printed a record Nest cannot read")
             records.append(
                 SlurmSubmissionRecord(
                     job_id=int(parts[0].strip()),

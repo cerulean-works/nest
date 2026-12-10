@@ -109,9 +109,9 @@ attempt in flight per execution.
 | Slurm accepted the job, but its job ID could not be stored (after brief retries) | `submitting`; the Controller records the kept job ID at its next recovery sweep, also after the attempt was marked `unknown` | `UNKNOWN`, `nest-error-kind: submission_unknown`, with the job ID in `nest-job-id`; never a success |
 | A timeout or lost status query while waiting | stays `submitted` | The classified error; the job is not cancelled |
 
-An `unknown` attempt is never resubmitted. A `submission_unknown` attempt is
-then settled automatically from Slurm accounting when the evidence is
-unambiguous (see [Reconcile an unknown attempt](#reconcile-an-unknown-attempt)).
+An `unknown` attempt is never resubmitted. A `submission_unknown` attempt whose
+job Slurm accounting shows unambiguously is recorded automatically (see
+[Reconcile an unknown attempt](#reconcile-an-unknown-attempt)).
 At start, and every five minutes, the
 Controller settles `submitting` attempts older than
 `NEST_ENVIRONMENT_TIMEOUT + 4 × NEST_SSH_TIMEOUT + 5 minutes`: their Controller
@@ -247,8 +247,9 @@ not apply to it.
 
 ### Automatic reconciliation from Slurm accounting
 
-The Controller settles `unknown` attempts with error kind `submission_unknown`
-(the `sbatch` SSH call timed out or dropped) on its own, from Slurm accounting.
+For an `unknown` attempt with error kind `submission_unknown` (the `sbatch` SSH
+call timed out or dropped), the Controller looks for its job in Slurm accounting
+and records it when the evidence is a single unambiguous match.
 It runs after each recovery sweep (at start, then every five minutes), queries at
 most five attempts per sweep, and asks again about an attempt it left `unknown`
 no sooner than ten minutes later. It is read-only on the cluster: one bounded
@@ -279,30 +280,28 @@ time inside the window. A job already recorded for another attempt is ignored.
 | Evidence | Outcome |
 | --- | --- |
 | Exactly one job matches, and no other job's record mentions the execution ID | The job is recorded as the attempt's Slurm job (`submitted`); status queries and the settle sweep follow it from there |
-| No job mentions the execution ID, the grace period (`NEST_SUBMISSION_RECONCILE_GRACE`, 15 minutes by default) after `sbatch_started_at` is over, every record found has a `SubmitLine`, and a job of the same user submitted after the grace period is recorded | `failed` (`reconciled_not_submitted`), or `cancelled` if cancellation was requested; a retry may start a new attempt |
-| Several matches, a job that mentions the execution ID but does not match, `sacct` failed, the grace period is not over, or nothing proves accounting caught up | Left `unknown`; the Controller logs `Unknown submission left for an operator` with the reason and the candidate job IDs |
+| No match, several matches, a job that mentions the execution ID but does not match, `sacct` failed or printed a line Nest cannot read | Left `unknown`, with its reservation; the Controller logs `Unknown submission left for an operator` with the reason and the candidate job IDs, and searches again later |
 
-The later job is the proof that accounting is complete for the window: Slurm
-sends job records to accounting in order, so while slurmdbd lags no such job is
-recorded yet and the attempt is not settled. On a quiet account, where the
-Controller's user submits nothing after the grace period, an attempt with no
-match therefore stays `unknown` until something else is submitted, or an
-operator reconciles it. A `SubmitJob` (batch) attempt is only ever matched
-positively: older batch submissions carry no Nest identifier, so finding no job
-proves nothing about them. `controller_interrupted` and
-`environment_build_unknown` attempts are not reconciled automatically.
+Finding no job never settles an attempt as not submitted: accounting can lag or
+miss records, and an `sbatch` whose SSH call timed out can still be accepted
+later, so absence is not proof. A job that reaches accounting late is found by
+a later search. Only an operator records "not submitted", with the command
+below. `controller_interrupted` and `environment_build_unknown` attempts are not
+reconciled automatically.
 
 Each change goes through the same `unknown`-only, row-locked transition as the
 manual command, so a concurrent operator reconciliation or another replica
 either wins or finds the attempt already settled; only the change that took
 place is recorded. The evidence is stored as the attempt's `error_message` and
 in an `execution.reconciled` audit event with `interface` `controller`, reason
-`sacct_match` or `sacct_no_match`, and details `via: automatic`, the decision,
-the window, the `sacct` user, how far accounting was covered, and for a match
-the job's ID, submit time, state, account, user, comment, `SubmitLine` and the
-request ID among its arguments. Set `NEST_SUBMISSION_RECONCILE_GRACE=0` to turn
-automatic reconciliation off. The manual command below always stays available
-and takes precedence: it works on any `unknown` attempt, whatever its error kind.
+`sacct_match`, and details `via: automatic`, how it matched, the window, the
+`sacct` user, and the job's ID, submit time, state, account and user, plus the
+Controller's request ID from a worker's arguments. Only these allowlisted
+fields are kept: never the job's `SubmitLine` or `Comment`, since a batch job's
+arguments are the caller's and may carry secrets. Set
+`NEST_SUBMISSION_RECONCILE=false` to turn automatic reconciliation off. The
+manual command below always stays available and takes precedence: it works on
+any `unknown` attempt, whatever its error kind.
 
 ### Reconcile by hand
 

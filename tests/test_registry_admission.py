@@ -1287,7 +1287,6 @@ class AutomaticReconciliationTests(_Base):
             self.search,
             self.audit,
             self.platform_id,
-            grace=timedelta(minutes=15),
             clock=(lambda: now) if now is not None else (lambda: datetime.now(UTC)),
         )
 
@@ -1322,7 +1321,6 @@ class AutomaticReconciliationTests(_Base):
         self.assertEqual(event.resource_id, str(attempt["id"]))
         self.assertEqual(event.details["via"], "automatic")
         self.assertEqual(event.details["matched_by"], "comment")
-        self.assertEqual(event.details["job_comment"], tag)
         # Idempotent: nothing more to do, and the replay returns the job unsubmitted.
         self.assertEqual(self.reconciler().run(), [])
         self.assertEqual(len(self.reconciled_events()), 1)
@@ -1348,7 +1346,7 @@ class AutomaticReconciliationTests(_Base):
         self.assertEqual(event.details["matched_by"], "arguments")
         self.assertEqual(event.resource_id, str(attempt["id"]))
 
-    def test_no_job_after_the_grace_period_is_recorded_not_submitted(self):
+    def test_no_job_is_never_recorded_not_submitted(self):
         self.hpc.hang_ssh("sbatch --parsable", after=False)
         self.refused(self.execute)
         (self.hpc.state / "ssh-fault.json").unlink()
@@ -1356,36 +1354,48 @@ class AutomaticReconciliationTests(_Base):
         [attempt] = self.attempts()
         self.assertEqual(attempt["error_kind"], "submission_unknown")
         started = attempt["sbatch_started_at"]
-        now = started + timedelta(hours=1)
-        # Before the grace period ends, or without a later record proving that
-        # accounting caught up, nothing changes.
-        self.assertEqual(self.reconciler(started + timedelta(minutes=5)).run(), [])
-        self.assertEqual(self.reconciler(now).run(), [])
-        self.assertEqual(self.attempts()[0]["status"], "unknown")
+        # Even with a later unrelated job recorded and a day gone by, absence is no
+        # proof: the attempt stays unknown, its retry refused, until an operator acts.
         later = (started + timedelta(minutes=30)).astimezone(UTC)
         self.hpc.add_accounting_record(
             9000, "sbatch --parsable other.sbatch", submitted=later.strftime("%Y-%m-%dT%H:%M:%S")
         )
-        [settled] = self.reconciler(now).run()
-        self.assertEqual(
-            (settled.status, settled.error_kind), ("failed", "reconciled_not_submitted")
-        )
-        [event] = self.reconciled_events()
-        self.assertEqual((event.reason, event.details["outcome"]), ("sacct_no_match", "failed"))
+        self.assertEqual(self.reconciler(started + timedelta(days=1)).run(), [])
+        [row] = self.attempts()
+        self.assertEqual((row["status"], row["error_kind"]), ("unknown", "submission_unknown"))
+        self.assertEqual(self.reconciled_events(), [])
 
-    def test_a_batch_attempt_without_a_match_is_left_unknown(self):
-        self.hpc.hang_ssh("sbatch --parsable", after=False)
-        self.refused(lambda: self.submit(x_nest_idempotency_key="run-2"))
-        (self.hpc.state / "ssh-fault.json").unlink()
-        [attempt] = self.attempts()
-        later = (attempt["sbatch_started_at"] + timedelta(minutes=30)).astimezone(UTC)
-        self.hpc.add_accounting_record(
-            9000, "sbatch --parsable other.sbatch", submitted=later.strftime("%Y-%m-%dT%H:%M:%S")
-        )
-        # Older batch submissions carry no Nest identifier: absence proves nothing.
-        now = attempt["sbatch_started_at"] + timedelta(hours=1)
-        self.assertEqual(self.reconciler(now).run(), [])
+    def test_a_job_that_reaches_accounting_late_is_found_later(self):
+        self.lost_acknowledgement()
+        [job] = self.sbatch_calls()
+        # slurmdbd has not recorded it yet: nothing is decided.
+        self.hpc.hide_accounting(job["job_id"])
+        self.assertEqual(self.reconciler().run(), [])
         self.assertEqual(self.attempts()[0]["status"], "unknown")
+        self.hpc.hide_accounting(job["job_id"], hidden=False)
+        [settled] = self.reconciler().run()
+        self.assertEqual(settled.slurm_job_id, job["job_id"])
+
+    def test_batch_arguments_never_reach_the_audit_or_the_attempt(self):
+        canary = "ghp_SECRETcanary0123456789abcdefABCDEF"
+        self.hpc.hang_ssh("sbatch --parsable", after=True)
+        self.refused(
+            lambda: self.stub.SubmitJob(
+                execution_pb2.SubmitJobRequest(
+                    workdir=self.batch_dir(), script="hello.sbatch", script_args=[canary]
+                ),
+                timeout=60,
+                metadata=self.metadata(x_nest_idempotency_key="secret"),
+            )
+        )
+        self.hpc.wait_for_hung_command()
+        (self.hpc.state / "ssh-fault.json").unlink()
+        [settled] = self.reconciler().run()
+        self.assertEqual(settled.status, "submitted")
+        [event] = self.reconciled_events()
+        self.assertNotIn(canary, json.dumps(event.details))
+        self.assertFalse({"submit_line", "job_comment"} & event.details.keys())
+        self.assertNotIn(canary, self.attempts()[0]["error_message"])
 
     def test_several_matching_jobs_leave_the_attempt_unknown(self):
         attempt = self.lost_acknowledgement()
