@@ -4,7 +4,7 @@ import signal
 import threading
 import time
 from concurrent import futures
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from functools import wraps
 from typing import NoReturn
 from uuid import UUID
@@ -66,7 +66,6 @@ from .backends.slurm import (
     check_worker_shape,
     environment_id,
     new_execution_id,
-    worker_allocation,
     worker_shape,
 )
 from .config import (
@@ -122,7 +121,8 @@ from .errors import (
     SubmissionUnknownError,
 )
 from .executor import execute
-from .gpu_types import GpuTypeError, resolve_gpu_type
+from .gpu_types import PROTOCOL_CAPABILITY as GPU_TYPE_CAPABILITY
+from .gpu_types import GpuTypeError, PlatformCapabilities, parse_gpu_type
 from .mail import start_email_service
 from .outcome import WORKER_PROTOCOL, InvalidOutcomeError
 from .proto import execution_pb2, execution_pb2_grpc
@@ -745,6 +745,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             memory=request.memory or None,
             partition=request.partition or None,
             job_name=request.job_name or None,
+            gpu_type=request.gpu_type or None,
             source_digest=digest(request.payload),
             environment_digest=environment_digest,
             # The source changes what runs, so a retry under the same key with
@@ -816,6 +817,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             return hook
 
         build = BuildProgress(before_submit=before("the environment build's sbatch"))
+        # A typed call never builds or runs on a runtime its partition did not verify.
+        admission_service.check_gpu_runtime(admission, backend)
         environment = None
         if request.HasField("environment"):
             env = request.environment
@@ -876,6 +879,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             worker_protocol=protocol,
             source=_staged_source(request),
             python_version=_python_version(request),
+            # The admitted GPU type's typed GRES or enforced constraint; None is untyped.
+            gpu_enforcement=admission.gpu.capability if admission.gpu is not None else None,
         )
         logger.info("Worker submitted job_id=%s job_dir=%s", job_id, job_dir)
         return job_id, job_dir, protocol
@@ -1201,8 +1206,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             raise AssertionError("context.abort raises")
         return self.slurm_backend
 
-    @staticmethod
-    def _validate_execute(request, context) -> None:
+    def _validate_execute(self, request, context) -> None:
         """
         Refuses empty environment files, negative resource counts, a time limit
         that is not a bounded, positive Slurm time (`invalid_time`: unparsable, `0`
@@ -1212,9 +1216,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         not one Slurm partition name (`invalid_partition`) and a job name that is not 1-64 letters, digits, `.`,
         `_` or `-` after the `nest-` prefix (`invalid_job_name`), a Python version
         that is not a major.minor such as `3.14` (`invalid_python_version`), a
-        malformed function name (`invalid_function_name`, see [`function_name`]), and any
-        explicit GPU type (see `_refuse_gpu_type`), before anything is authorized or
-        recorded.
+        malformed function name (`invalid_function_name`, see [`function_name`]), and an
+        explicit GPU type this Controller cannot enforce (see `_check_gpu_type`), before
+        anything is authorized or recorded.
         """
         if request.memory:
             try:
@@ -1290,7 +1294,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 ),
             )
         if request.gpu_type:
-            ExecutionService._refuse_gpu_type(request, context)
+            self._check_gpu_type(request, context)
         if request.HasField("environment"):
             env = request.environment
 
@@ -1334,40 +1338,48 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 len(request.source.archive),
             )
 
-    @staticmethod
-    def _refuse_gpu_type(request, context) -> None:
+    def _gpu_type_inventory(self) -> PlatformCapabilities | None:
         """
-        Refuses an explicit GPU type (`ExecuteRequest.gpu_type`) before anything is
+        The served Platform's GPU type inventory when explicit GPU types can be
+        enforced: calls are admitted through the Execution Registry on Slurm and the
+        operator configured `<prefix>GPU_TYPES` (or `_FILE`). `None` otherwise.
+        """
+        if not self._registry_platform():
+            return None
+        assert self.admission is not None
+        return self.admission.profile.gpu_types
+
+    def _check_gpu_type(self, request, context) -> None:
+        """
+        Checks an explicit GPU type (`ExecuteRequest.gpu_type`) before anything is
         authorized or recorded: `invalid_gpu_type` (`INVALID_ARGUMENT`) for a value
-        that is not a GPU type name, else `gpu_type_unsupported`
-        (`FAILED_PRECONDITION`). This Controller has no operator GPU capability
-        inventory to validate a type against and lower it to a typed GRES or an
-        enforced `--constraint` (see [`gpu_types.resolve_gpu_type`]), so it never
-        lists `gpu_type/v1` and fails closed rather than run the call on untyped
-        GPUs. A Platform-wide refusal, so it reveals nothing about grants.
+        that is not a GPU type name, and `gpu_type_unsupported`
+        (`FAILED_PRECONDITION`) when this Controller has no inventory to enforce it
+        against (see `_gpu_type_inventory`), so it fails closed rather than run the
+        call on untyped GPUs. Both are Platform-wide, so they reveal nothing about
+        grants. Admission checks the rest against the inventory and the Project's
+        grants (see [`admission.RegistryAdmission`]).
         """
         try:
-            resolve_gpu_type(
-                request.gpu_type,
-                gpus_per_node=worker_allocation(request.gpu, request.cpu)[0],
-                partition=request.partition or "default",
-                inventory=None,
-                entitlement=None,
-                now=datetime.now(UTC),
-            )
+            gpu_type = parse_gpu_type(request.gpu_type)
         except GpuTypeError as exc:
-            kind = "invalid_gpu_type" if exc.code == "invalid" else "gpu_type_unsupported"
-            code = (
-                grpc.StatusCode.INVALID_ARGUMENT
-                if exc.code == "invalid"
-                else grpc.StatusCode.FAILED_PRECONDITION
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "invalid_gpu_type"),))
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                _status_details(f"{exc}; nothing was submitted [invalid_gpu_type]"),
             )
-            context.set_trailing_metadata(((ERROR_KIND_METADATA, kind),))
-            reason = str(exc).rstrip(".")
-            context.abort(code, _status_details(f"{reason}; nothing was submitted [{kind}]"))
             raise AssertionError("context.abort raises") from None
-        # Unreachable without an inventory; refuse rather than drop the type.
-        raise AssertionError("an explicit GPU type resolved without an inventory")
+        if self._gpu_type_inventory() is None:
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "gpu_type_unsupported"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                _status_details(
+                    f"gpu_type={gpu_type!r} cannot be honored: this Controller has no verified "
+                    "GPU capability inventory for its Platform. Omit gpu_type or ask the "
+                    "operator to publish one; nothing was submitted [gpu_type_unsupported]"
+                ),
+            )
+            raise AssertionError("context.abort raises")
 
     def _check_shape(self, request, context, mode: str) -> None:
         """
@@ -2194,7 +2206,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         Lists the request features this Controller honors
         ([`errors.REQUEST_FEATURES`]), so the SDK never sends a field such as
         `time` or `nodes` to a Controller that would silently drop it. A Controller
-        older than this RPC answers `UNIMPLEMENTED`.
+        older than this RPC answers `UNIMPLEMENTED`. `gpu_type/v1` is listed only
+        when explicit GPU types can be enforced (see `_gpu_type_inventory`).
 
         `platform` names the Platform calls run on when they are admitted through
         the Execution Registry (the SDK keys a saved partition choice by it), and
@@ -2206,8 +2219,11 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         is refused as on every other RPC.
         """
         self._authenticate(context, "GetCapabilities")
+        features = set(REQUEST_FEATURES)
+        if self._gpu_type_inventory() is not None:
+            features.add(GPU_TYPE_CAPABILITY)
         return execution_pb2.Capabilities(
-            features=sorted(REQUEST_FEATURES), platform=self._registry_platform()
+            features=sorted(features), platform=self._registry_platform()
         )
 
     def _registry_platform(self) -> str:

@@ -290,6 +290,20 @@ class WorkerProtocolError(InfrastructureError):
     status = grpc.StatusCode.FAILED_PRECONDITION
 
 
+class GpuRuntimeMismatchError(InfrastructureError):
+    """
+    A call admitted with an explicit GPU type would run on a worker runtime image
+    (SIF) other than the one the operator's GPU type inventory verified for its
+    partition and CPU architecture, or the image could not be read to tell. Raised
+    before the environment build or anything is staged; Nest never runs an image
+    verified for another architecture. Deploy the verified image or have the operator
+    re-verify the inventory.
+    """
+
+    kind = "gpu_type_incompatible_runtime"
+    status = grpc.StatusCode.FAILED_PRECONDITION
+
+
 class WorkerBundleError(InfrastructureError):
     """
     The Controller cannot deliver its worker bundle to the Platform: a staged copy
@@ -394,17 +408,19 @@ RESERVED_FEATURES = {
     ),
     "gpu_type/v1": (
         "gpu_type=",
-        "a Nest Controller that enforces GPU types against a verified inventory (no release yet)",
+        "a Nest Controller with the Execution Registry and a GPU type inventory",
     ),
 }
 """
-Request features the SDK knows but no Controller honors yet, so no Controller lists
-them: `partition_auto` is `partition="auto"` (from `@nest.remote`, `NEST_PARTITION` or
-`nest partitions use auto`), and `gpu_type/v1` (`gpu_types.PROTOCOL_CAPABILITY`) is an
-explicit GPU type (from `@nest.remote`, `NEST_GPU_TYPE` or `nest gpu-types use`). The
-SDK refuses such a call before anything is sent; an older Controller would treat
-`auto` as a partition name and refuse it, and would ignore a GPU type and run the
-call on any GPU, so neither is ever sent to it.
+Request features the SDK knows that a Controller lists only when it can honor them,
+unlike [`errors.REQUEST_FEATURES`]: `partition_auto` is `partition="auto"` (from
+`@nest.remote`, `NEST_PARTITION` or `nest partitions use auto`), which no Controller
+lists yet, and `gpu_type/v1` (`gpu_types.PROTOCOL_CAPABILITY`) is an explicit GPU type
+(from `@nest.remote`, `NEST_GPU_TYPE` or `nest gpu-types use`), which a Controller lists
+only when its Platform has a GPU type inventory. The SDK refuses such a call before
+anything is sent to a Controller that does not list it; an older Controller would
+treat `auto` as a partition name and refuse it, and would ignore a GPU type and run
+the call on any GPU, so neither is ever sent to it.
 """
 
 
@@ -776,6 +792,7 @@ INFRASTRUCTURE_ERRORS: dict[str, type[InfrastructureError]] = {
         SSHTimeoutError,
         SubmissionUnknownError,
         WorkerProtocolError,
+        GpuRuntimeMismatchError,
         WorkerBundleError,
         SharedArtifactsRetryError,
         QueueTimeoutError,

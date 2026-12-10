@@ -5,14 +5,13 @@ type against the Platform's capability inventory, and how it keeps H200 and GB20
 runtimes and caches apart.
 
 > [!NOTE]
-> A GPU type can be chosen today, but no Controller enforces one yet. The SDK and
-> the CLI accept and save a type, and the protocol carries it, but no Controller
-> has an operator capability inventory to check it against. So no Controller lists
-> `gpu_type/v1`, and a call that requires a type is refused before anything is
-> sent. A Controller that receives a type anyway refuses it
-> (`gpu_type_unsupported`). No job runs on untyped GPUs in place of a requested
-> type, and no job's command line changes. The validator and resolver,
-> [`gpu_types`](./api/gpu-types), are ready for the Controller to use.
+> A Controller enforces explicit GPU types only on a Platform whose operator has
+> configured a GPU type inventory (see [Configure the inventory](#configure-the-inventory))
+> and only for calls admitted through the Execution Registry. Elsewhere it does not
+> list `gpu_type/v1`, the SDK refuses a call that requires a type before anything is
+> sent, and a type that reaches the Controller anyway is refused
+> (`gpu_type_unsupported`). No job ever runs on untyped GPUs in place of a
+> requested type. No live H200 or GB200 acceptance has been recorded yet.
 
 GPU count, GPU type and partition are independent:
 
@@ -86,30 +85,101 @@ request for a type is accepted only when that type is enforced by a typed GRES o
 verified node feature; a type with only an unverified feature is refused, while the
 partition's enforced types stay usable.
 
+## Configure the inventory
+
+The inventory is Platform configuration, read once when the Controller starts
+(restart it after a change). Give it inline as `<prefix>GPU_TYPES` or as a JSON
+file named by `<prefix>GPU_TYPES_FILE`, not both, where `<prefix>` is the
+Platform's `NEST_PLATFORM_<ID>_` (or `NEST_SLURM_` for the single legacy
+Platform). Unset means no inventory: every explicit type is refused, as before.
+
+```json
+{
+  "version": 3,
+  "verified_at": "2026-12-01T00:00:00Z",
+  "max_age_days": 30,
+  "source": "change-1234",
+  "partitions": {
+    "h200_32gpu": {
+      "architecture": "x86_64",
+      "workdir": "scratch-a",
+      "runtimes": ["sha256:<64 hex digits of the deployed SIF>"],
+      "gpu_types": {
+        "h200": {"gres_type": "nvidia_h200", "max_gpus_per_node": 8}
+      }
+    },
+    "mixed": {
+      "architecture": "x86_64",
+      "runtimes": ["sha256:<64 hex digits of the deployed SIF>"],
+      "gpu_types": {
+        "a100": {"constraint": "a100", "scheduler_enforced": true, "max_gpus_per_node": 4}
+      }
+    }
+  }
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `version` | Whole number; bump it on every change. Attempts record it |
+| `verified_at` | When you last verified it, ISO 8601 with a time zone |
+| `max_age_days` | How long it is trusted, 1 to 366 (default 30); after that explicit types are refused as `gpu_type_stale` until you re-verify and restart |
+| `source` | A label such as a change ticket, recorded only |
+| `partitions` | Each partition calls may require a type on: the Platform's default `PARTITION` or one in its `PARTITIONS` |
+| `architecture` | `x86_64` or `aarch64`. All partitions of one Platform must share it: a Platform has one runtime image and one environment cache |
+| `runtimes` | The SIF digests verified on the partition's nodes. The Controller checks the deployed image (`images/uv-python314.sif`) against it before every typed call |
+| `workdir` | Identity of the shared work directory; needed only when `ENV_BUILD_PARTITION` is another partition, which must then match it |
+| `gpu_types` | Logical type → exactly one of `gres_type` or `constraint` (with `scheduler_enforced: true`), and `max_gpus_per_node` |
+
+Unknown keys, malformed names and partitions the Platform doesn't run calls on are
+configuration errors, so the Controller doesn't start rather than loosen a
+constraint. Listing a type entitles no one. Grant each Project's Slurm account
+each `(partition, type)` pair it may require:
+
+```bash
+ops=(--operator "$OPERATOR" --reason "$TICKET")
+nest-db account allow-gpu-type nano4 chem h200_32gpu h200 --project-id "$PROJECT" "${ops[@]}"
+nest-db account forbid-gpu-type nano4 chem h200_32gpu h200 --project-id "$PROJECT" "${ops[@]}"
+nest-db account show nano4 --project-id "$PROJECT"   # gpu_types=h200_32gpu:h200
+```
+
+A grant on one partition says nothing about another, including the default. A
+non-default partition still needs its own `allow-partition`. Each change is in the
+security audit log (`slurm_account.gpu_type.added` and `.removed`), and an active
+platform administrator may remove grants. Revoking a grant, unlinking the account
+or revoking the Project's Platform grant refuses the next call; the grant is
+re-checked, share-locked, when the attempt is recorded.
+
 ## Resolution
 
 With an explicit type, the Controller refuses the call before anything is staged,
-checking in this order. The grant is checked before the inventory, so a Project
+after the partition and Slurm account are authorized, checking in this order. The grant is checked before the inventory, so a Project
 without one only ever sees `not_entitled` and learns nothing about which types or
 partitions exist.
 
+The error kind the SDK reports is in brackets.
+
 | Code | Reason |
 |---|---|
-| `invalid` | The type is not a lowercase name of letters, digits, `_`, `.` or `-` (at most 32 characters) |
-| `no_gpus` | `gpu=0`: a CPU-only call has no GPU type |
-| `unsupported` | The Platform has no inventory |
-| `stale` | The inventory is older than its maximum age (30 days by default) or dated in the future |
-| `not_entitled` | The Project holds no current grant for that type on that partition |
-| `unknown_partition` | The selected partition is not in the inventory |
-| `unknown_type` | No partition on the Platform offers the type |
-| `mismatch` | The selected partition does not offer the type |
-| `unenforced` | The type's node feature is not verified as scheduler-enforced |
-| `limit` | `gpu` exceeds that type's GPUs per node on the partition |
-| `incompatible_runtime` | No runtime image is verified for the partition's architecture |
-| `incompatible_build` | A separate environment build partition does not share the worker partition's architecture, runtime image and verified work directory |
+| `invalid` (`invalid_gpu_type`) | The type is not a lowercase name of letters, digits, `_`, `.` or `-` (at most 32 characters) |
+| `no_gpus` (`gpu_type_no_gpus`) | `gpu=0`: a CPU-only call has no GPU type |
+| `unsupported` (`gpu_type_unsupported`) | The Platform has no inventory |
+| `stale` (`gpu_type_stale`) | The inventory is older than its maximum age (30 days by default) or dated in the future |
+| `not_entitled` (`gpu_type_not_permitted`) | The Project holds no current grant for that type on that partition |
+| `unknown_partition` (`gpu_type_unknown_partition`) | The selected partition is not in the inventory |
+| `unknown_type` (`gpu_type_unknown`) | No partition on the Platform offers the type |
+| `mismatch` (`gpu_type_mismatch`) | The selected partition does not offer the type |
+| `unenforced` (`gpu_type_unenforced`) | The type's node feature is not verified as scheduler-enforced |
+| `limit` (`gpu_type_limit`) | `gpu` exceeds that type's GPUs per node on the partition |
+| `incompatible_runtime` (`gpu_type_incompatible_runtime`) | No runtime image is verified for the partition's architecture, or the deployed image is not the verified one (checked before the environment build) |
+| `incompatible_build` (`gpu_type_incompatible_build`) | A separate environment build partition does not share the worker partition's architecture, runtime image and verified work directory |
 
-Grants are per `(partition, gpu_type)` pair and read from current server-side
-state, so a revoked grant refuses the next call. Admission limits, quotas and
+`not_entitled` is `PERMISSION_DENIED`; `invalid`, `no_gpus`, `unknown_type`,
+`mismatch` and `limit` are `INVALID_ARGUMENT`; the rest are
+`FAILED_PRECONDITION`. A service principal can't require a type
+(`gpu_type_not_permitted`), as it can't select a partition. Grants are per
+`(partition, gpu_type)` pair and read from current server-side state, so a revoked
+grant refuses the next call. Admission limits, quotas and
 account selection still apply unchanged; Slurm stays authoritative.
 
 The accepted request lowers to exactly one of:
@@ -133,18 +203,24 @@ H200 and GB200 nodes may need different runtime images. GB200 nodes have Grace
 with the partition's architecture, and a partition whose verified image is for
 another architecture is refused rather than given the closest match.
 
-The current backend derives its runtime ID from the login node's `uname -m`. That
-is correct only while login, build and worker nodes share an architecture;
-integrating explicit types must key the environment cache by the worker
-partition's architecture instead, before any `aarch64` partition is enabled.
+The backend still derives its environment cache ID from the login node's
+`uname -m`, so one Platform supports one architecture: configuration refuses an
+inventory that mixes them, and the deployed runtime image must be the one verified
+for the call's partition. Run GB200 (`aarch64`) partitions as their own Platform,
+with their own work directory, runtime image and login node of that architecture,
+until the cache is keyed by the worker partition's architecture.
 
 ## Records
 
-Each attempt records the requested, resolved and, once Slurm reports it, observed
-GPU type, with its origin (`request` or `native`), enforcement, architecture,
-runtime digest and inventory version. The observed type comes from the typed GRES
-in `sacct`'s `AllocTRES`; when Slurm records no typed GRES, several types or a type
-the inventory does not map, it is reported as unknown rather than guessed.
+Each admitted attempt records the enforced type in its `gpu_type` option (shown in
+the Console with the execution) and the full resolution in `gpu_type_resolution`:
+requested and resolved type, origin, partition, GPUs per node, enforcement (GRES
+type or constraint), architecture, runtime digest and inventory version. The
+request digest includes the type only when one is set. Slurm accounting records
+the typed GRES `sacct` reports in `AllocTRES` (the site name, such as
+`nvidia_h200`); `gpu_types.observed_gpu_type` maps it back to the logical type, and
+anything ambiguous is unknown rather than guessed. The admission audit event
+carries the type and inventory version.
 
 ## Compatibility
 
@@ -158,30 +234,23 @@ the capability and refuses a type that reaches it anyway: `invalid_gpu_type`
 (`INVALID_ARGUMENT`) for a malformed name, otherwise `gpu_type_unsupported`
 (`FAILED_PRECONDITION`), before anything is authorized or recorded. Calls without
 `gpu_type` work with every Controller version and keep their digest. The same rules
-apply to `.remote()` and `.submit()`, to distributed calls (`gpu` per node on every
-node), and to service principals within their existing restrictions.
+apply to `.remote()` and `.submit()` and to distributed calls (`gpu` per node on
+every node). A service principal is refused a type.
 
 This contract is the eligibility input for automatic placement; it does not
 switch partitions or types itself. Once automatic placement (`partition="auto"`)
 is wired, it is meant to take the call's resolved GPU type as a constraint.
 
-## What enforcement still needs
+## Not yet supported
 
-These pieces must land before a Controller lists `gpu_type/v1`:
-
-- An operator-facing way to publish and verify the Platform's capability
-  inventory (`gpu_types.PlatformCapabilities`), and a store for the Project
-  grants per `(partition, gpu_type)` (`gpu_types.GpuTypeEntitlement`).
-- Admission resolves the type against both for the call's selected or default
-  partition (`gpu_types.resolve_gpu_type`), includes it in the request digest
-  (`gpu_types.requested_digest_gpu_type`), and passes the lowered flags
-  (`ResolvedGpuType.sbatch_args`) to `sbatch` in place of the untyped
-  `--gpus-per-node`.
-- Each attempt records the requested, resolved and observed type
-  (`ResolvedGpuType.record`, `gpu_types.observed_gpu_type`).
-- The environment cache is keyed by the worker partition's architecture, as
-  described under [Architecture and caches](#architecture-and-caches).
-- An inventory-backed listing for `nest gpu-types list`.
+- More than one CPU architecture per Platform (see
+  [Architecture and caches](#architecture-and-caches)).
+- Automatic placement (`partition="auto"`) and a validated default type; the
+  inventory's `priority`, `default_gpu_type` and `native_multi_partition` are read
+  but unused by fixed placement.
+- An inventory-backed listing of types for `nest gpu-types list`.
+- Storing the observed logical type with each attempt; accounting keeps the raw
+  typed GRES.
 
 ## Operator acceptance
 
