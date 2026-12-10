@@ -5,11 +5,12 @@ and `srun` options, which ones it accepts, and how each value is chosen from the
 request, the Project and the Platform's Slurm profile.
 
 > [!NOTE]
-> Calls accept `srun` step options of a distributed call today, with `.remote()` and
-> `.submit()`, through a Controller that admits calls with the Execution Registry
-> (see [In calls](#in-calls)). Allocation (`sbatch`) options, Project defaults and
-> tuned Platform profiles are not available yet: the Controller resolves against
-> the `native` profile only, so each option is the caller's own or omitted.
+> Calls accept `srun` step options of a distributed call and `sbatch` allocation
+> options (`qos`, `account`, `exclusive`), with `.remote()` and `.submit()`, through
+> a Controller that admits calls with the Execution Registry (see
+> [In calls](#in-calls)). Allocation options work only where the operator's Platform
+> Slurm profile permits them (see [Platform Slurm profiles](#platform-slurm-profiles));
+> without one, the `native` profile permits none and calls behave as before.
 
 Nest-managed jobs follow progressive disclosure. A simple call sets only the
 portable `gpu`, `cpu`, `nodes`, `memory` and `time` fields and gets the Platform's
@@ -37,7 +38,9 @@ shape the request Nest submits; they never schedule.
 | `srun.mem_bind` | `none`, `local` | `--mem-bind` |
 | `srun.distribution` | `block` or `*` at the node level, then up to two of `block`, `cyclic`, `fcyclic`, `*` (`block:cyclic`) | `--distribution` |
 | `srun.hint` | `compute_bound`, `memory_bound`, `multithread`, `nomultithread` | `--hint` |
-| `sbatch.qos` | A QoS name the Project is granted on the Platform (not accepted in calls yet) | `--qos` |
+| `sbatch.qos` | A QoS name the Project's account is granted on the Platform | `--qos` |
+| `sbatch.account` | A Slurm account linked to the Project for the mode (lowercase); request only | `--account` |
+| `sbatch.exclusive` | `"true"` (or `True` in Python): whole nodes | `--exclusive` |
 
 Names may be written with `_` or `-`. Values are exact, case-sensitive words from
 the table, so a value can never carry a second flag, a shell metacharacter or a
@@ -57,13 +60,9 @@ Everything else is refused before anything is staged, with a stable reason code:
 - `managed`: options Nest owns: dependencies, requeue, paths (`chdir`, `output`),
   environment (`export`), the task layout (`ntasks`, `ntasks_per_node`) and
   `kill_on_bad_exit`.
-- `unsupported`: `sbatch.exclusive` changes the allocation beyond what admission
-  reserves and accounts for, so it is refused until it is. `sbatch.account` is
-  not selectable per call today: the Controller chooses the account from the
-  Project's grants and default on the Platform (see
-  [Map Slurm accounts to Projects](./slurm-accounts)). Per-call account selection
-  is not available. `srun.gpus_per_task` would hide a node's other GPUs from each
-  rank.
+- `unsupported`: `sbatch.constraint` and `sbatch.gres` (GPUs are the portable
+  `gpu` and `gpu_type`). `srun.gpus_per_task` would hide a node's other GPUs from
+  each rank.
 - `unknown`, `duplicate` (the same option twice, in either spelling) and `invalid`
   (a raw flag such as `--cpu-bind`, a non-string or an out-of-vocabulary value).
 
@@ -91,18 +90,82 @@ Each option is resolved on its own, from the first layer that sets it:
 3. **profile**: the Platform's versioned Slurm profile.
 4. **native**: nothing; the flag is omitted.
 
-The default profile, `native` version 0, sets nothing and permits every step
-option, so jobs keep today's command line until a reviewed tuned profile exists.
-A request or Project value for `sbatch.qos` must also be overridable in the
-profile (`not_permitted`). Whatever layer it comes from, including the profile's
-own default, the QoS that would be submitted must be granted to the Project on
-that Platform (`not_entitled`).
+The default profile, `native` version 0, sets nothing, permits every step option
+and no allocation option, so jobs keep today's command line until a reviewed tuned
+profile exists. A request or Project value for an `sbatch` option must be
+overridable in the profile (`not_permitted`). Whatever layer it comes from,
+including the profile's own default, a QoS or exclusive allocation that would be
+submitted must be granted to the Project's account on that Platform
+(`not_entitled`). An account comes only from the request; Project defaults and
+profiles cannot set one, since the Project's default account is the Slurm Account
+Registry's (see [Map Slurm accounts to Projects](./slurm-accounts)).
 
 Slurm refuses `--hint` together with `--cpu-bind`. One layer that sets both is
 refused (`conflict`); otherwise the highest layer that sets either decides, so a
 request for `hint` replaces a profile's `cpu_bind` instead of combining with it.
 
 Project and profile step defaults do not apply to a single-process call.
+
+## Platform Slurm profiles
+
+The operator defines a Platform's profiles in `NEST_PLATFORM_<ID>_SLURM_PROFILES`
+(inline JSON) or `NEST_PLATFORM_<ID>_SLURM_PROFILES_FILE`, read at startup:
+
+```json
+{
+  "default": "tuned",
+  "profiles": [
+    {"id": "tuned", "version": 3,
+     "defaults": {"srun": {"cpu_bind": "cores", "mem_bind": "local"}},
+     "overridable": ["srun.cpu_bind", "srun.mem_bind", "sbatch.qos", "sbatch.account",
+                     "sbatch.exclusive"],
+     "exclusive_nodes": {"gpu": {"cpus": 112, "gpus": 8}}},
+    {"id": "latency", "version": 1, "restricted": true,
+     "defaults": {"sbatch": {"qos": "fast"}, "srun": {"hint": "nomultithread"}},
+     "overridable": ["srun.hint"]}
+  ]
+}
+```
+
+- `default` is used by calls that select no profile (`native` when unset). The
+  `native` profile always exists unless redefined, so `slurm={"profile": "native"}`
+  keeps today's behavior.
+- `version` is recorded with every attempt (`slurm.profile`); bump it on every
+  change.
+- `overridable` lists what a request or Project default may set; it defaults to
+  every step option and never includes an allocation option unless listed.
+- A `restricted` profile needs a `profile` grant of the Project's account. The
+  default profile can't be restricted. Selecting a profile chooses defaults; it
+  never grants a QoS, an account or exclusive nodes.
+- `exclusive_nodes` declares, per partition, the CPUs and GPUs (GRES) of a whole
+  node. `sbatch.exclusive` is admitted only on such a partition, and admission
+  reserves every CPU and GPU of each node, because Slurm allocates all CPUs and
+  GRES of an exclusive job's nodes (and only the memory it requested). The
+  reservation is checked against the admission limits like any other. Elsewhere it
+  is refused (`slurm_exclusive_unaccounted`). The managed rank layout still runs one
+  rank per requested GPU.
+
+A tuned default profile applies to every call, including distributed calls without
+`slurm=`; roll out the worker bundle first, since a worker without step options
+refuses calls that would get step defaults.
+
+### Grants and Project defaults
+
+```bash
+nest-db account allow-slurm-grant nano4 chem qos high --project-id "$PROJECT" "${ops[@]}"
+nest-db account allow-slurm-grant nano4 chem exclusive --project-id "$PROJECT" "${ops[@]}"
+nest-db account allow-slurm-grant nano4 chem profile latency --project-id "$PROJECT" "${ops[@]}"
+nest-db account slurm-defaults nano4 --project-id "$PROJECT" \
+    --set '{"srun": {"cpu_bind": "cores"}}' "${ops[@]}"
+```
+
+Grants hang off the Project's account link: unlinking the account or revoking the
+Platform grant removes them. They are rechecked, share-locked, when the attempt is
+recorded, so a grant removed during admission refuses the call before `sbatch`.
+Project defaults are validated with the closed vocabulary when set, and again on
+every call against the profile and grants then in force: a default the profile no
+longer permits refuses the call rather than being dropped. Every change is in the
+security audit log (`slurm_account.slurm_grant.*`, `project.slurm_defaults.*`).
 
 ## In calls
 
@@ -120,11 +183,20 @@ is authorized or recorded, and refuses what it cannot enforce:
 | Reason | Status | When |
 |---|---|---|
 | `invalid_slurm_option` | `INVALID_ARGUMENT` | Any refusal above, a `hint` and `cpu_bind` conflict, or step options on a single-process call. |
-| `slurm_option_unsupported` | `FAILED_PRECONDITION` | Any `sbatch` option: this Controller does not enforce allocation options yet. |
 | `slurm_options_unavailable` | `FAILED_PRECONDITION` | The Controller has no Execution Registry (legacy Slurm path or local executor). |
-| `slurm_option_not_permitted` | `PERMISSION_DENIED` | The Platform's profile does not permit or grant the option (only with a tuned profile). |
+| `slurm_option_not_permitted` | `PERMISSION_DENIED` | The profile does not permit the option, the Project's account is not granted it (or lost the grant before the attempt was recorded), or a restricted profile is not granted. |
+| `slurm_profile_unknown` | `INVALID_ARGUMENT` | The Platform has no such profile. |
+| `slurm_exclusive_unaccounted` | `FAILED_PRECONDITION` | `sbatch.exclusive` on a partition whose node size the profile does not declare. |
+| `slurm_defaults_invalid` | `FAILED_PRECONDITION` | The Project's stored defaults are not valid any more. |
+| `account_not_permitted` | `PERMISSION_DENIED` | `sbatch.account` names an account not linked to the Project for the mode. |
 
-An admitted call's flags reach only the worker's `srun` for the ranks, as its
+A Controller from before allocation options (#299) refuses any `sbatch` option with
+`slurm_option_unsupported`, and the SDK sends a profile selection only to a
+Controller that lists `slurm_profile`.
+
+An admitted call's `--qos` and `--exclusive` reach only the worker's `sbatch` (never
+an environment build's), after the backend checks each again; an explicit account
+is the job's own `--account`. Step flags reach only the worker's `srun` for the ranks, as its
 thirteenth argument, such as `--cpu-bind=cores --mem-bind=local`; never `sbatch`,
 and never the interconnect probe. The backend checks every flag again, and the
 worker script repeats the check with the same vocabulary before any rank starts. A
@@ -142,8 +214,21 @@ the same idempotency key are a conflict.
 Each attempt records, in its resolved options, every resolved option by its
 qualified name (`srun.cpu_bind`), with origin `request` (or the layer whose default
 it is), and `slurm.profile`, the profile ID and version it was resolved against
-(`{"id": "native", "version": 0}` today). A call without options records nothing
-new.
+(requested when the call selected it, else the Platform's default). A call without
+options, on a Platform whose default profile sets nothing and a Project without
+defaults, records nothing new.
+
+### Observed Slurm metadata
+
+Each attempt also records what Slurm itself reported about its allocation: the
+partition, QoS, account and nodes from the `squeue` the Controller runs anyway
+(while waiting for a blocking call, or answering `GetExecution`), replaced by the
+accounting collector's final `sacct` record. `GetExecution` returns it in
+`ExecutionStatus.observed_slurm` (field 26): `source`, `observed_at`, `partition`,
+`qos`, `node_list`, `account_matches` and `mismatches` (any of `partition`, `qos`,
+`account` that Slurm reports differently from what was submitted). The account name
+itself is never in the reply. Nothing is filled in from the request: a field Slurm
+did not report stays empty, and an attempt never observed leaves the field unset.
 
 ### Mixed versions, rollout and rollback
 
@@ -154,7 +239,11 @@ new.
   its own worker script); unset calls run unchanged on either.
 - Rolling the Controller back stops it listing `slurm`, so a new SDK refuses such
   calls instead of running them without their options. Attempts already recorded
-  keep their `srun.*` and `slurm.profile` options; no schema change is involved.
+  keep their `srun.*`, `sbatch.*` and `slurm.profile` options.
+- Allocation options, profiles and observations need migration 0034 (see
+  [Database migrations](database#0034-slurm-allocation-policy)). Removing a
+  Platform's `SLURM_PROFILES` returns it to the `native` profile: allocation options
+  and restricted profiles are refused again, never dropped.
 
 ## Validating a tuned profile on real Slurm
 

@@ -586,6 +586,8 @@ def build_request(
         # Only when set: an unset `slurm=` leaves the request byte-identical.
         for section, name, value in slurm.items():
             getattr(request.slurm, section)[name] = value
+        if slurm.profile is not None:
+            request.slurm.profile = slurm.profile
     # Shown in the Console and GetExecution; the Controller never unpickles to find it.
     name = function_name.describe(func)
     if name is not None:
@@ -625,8 +627,8 @@ def required_features(request: execution_pb2.ExecuteRequest) -> tuple[str, ...]:
     source archive, `partition` for `partition`, the reserved `partition_auto`
     (see [`errors.RESERVED_FEATURES`]) for `partition="auto"`, `job_name` for
     `job_name`, [`gpu_types.PROTOCOL_CAPABILITY`] (`gpu_type/v1`) for `gpu_type`,
-    `slurm` for structured Slurm options. None for a call with default values and
-    no source.
+    `slurm` for structured Slurm options, and also `slurm_profile` when they select
+    a Platform Slurm profile. None for a call with default values and no source.
     """
     features = []
     if request.nodes > 0:
@@ -645,6 +647,8 @@ def required_features(request: execution_pb2.ExecuteRequest) -> tuple[str, ...]:
         features.append("source")
     if request.HasField("slurm"):
         features.append("slurm")
+        if request.slurm.profile:
+            features.append("slurm_profile")
     return tuple(features)
 
 

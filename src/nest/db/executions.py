@@ -188,6 +188,51 @@ class GpuTypeNotPermittedError(ExecutionRegistryError):
     """
 
 
+class SlurmGrantNotPermittedError(ExecutionRegistryError):
+    """
+    A Slurm grant the call's options were admitted under (a QoS, exclusive nodes or
+    a restricted profile) is no longer one the Project's account holds on the
+    Platform (migration 0034).
+    """
+
+
+@dataclass(frozen=True)
+class SlurmObservation:
+    """
+    What Slurm itself last reported about an attempt's allocation (migration 0034).
+    Every field Slurm did not report is `None`.
+
+    Attributes:
+        attempt_id (`int`): The attempt.
+        source (`str`): `squeue` or `sacct`.
+        observed_at (`datetime`): When the Controller read it.
+        partition, qos, account, node_list (`str | None`): As Slurm printed them.
+    """
+
+    attempt_id: int
+    source: str
+    observed_at: datetime
+    partition: str | None = None
+    qos: str | None = None
+    account: str | None = None
+    node_list: str | None = None
+
+
+_OBSERVED_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+def _observed(value: str | None, pattern: re.Pattern[str] | None = _OBSERVED_NAME) -> str | None:
+    """A reported value as stored: `None` when empty or not in the expected form."""
+    if value is None:
+        return None
+    value = value.strip()
+    if not value or value in ("(null)", "None"):
+        return None
+    if pattern is None:
+        return value[:2000]
+    return value if pattern.fullmatch(value) else None
+
+
 class ProviderNotApprovedError(ExecutionRegistryError):
     """The Provider no longer accepts Runs from the execution's Project (G03)."""
 
@@ -1318,6 +1363,81 @@ def _check_gpu_type(
         )
 
 
+def _check_slurm_grant(
+    cursor: Any,
+    endpoint: LoginEndpoint,
+    project_id: UUID,
+    slurm_account_id: int | None,
+    grant: tuple[str, str],
+) -> None:
+    """Re-checks one Slurm grant of the account, share-locking it."""
+    option, value = grant
+    row = (
+        cursor.execute(
+            "SELECT 1 FROM project_platform_account_slurm_grants WHERE project_id = %s "
+            "AND platform_id = %s AND slurm_account_id = %s AND option = %s AND value = %s "
+            "FOR SHARE",
+            (project_id, endpoint.platform_id, slurm_account_id, option, value),
+        ).fetchone()
+        if slurm_account_id is not None
+        else None
+    )
+    if row is None:
+        raise SlurmGrantNotPermittedError(
+            f"The Project's Slurm account no longer holds the Slurm grant {option}={value!r} "
+            "on the Platform"
+        )
+
+
+def record_slurm_observation(
+    database: Database,
+    attempt_id: int,
+    source: str,
+    *,
+    partition: str | None = None,
+    qos: str | None = None,
+    account: str | None = None,
+    node_list: str | None = None,
+) -> bool:
+    """
+    Records what Slurm reported about an attempt's allocation, replacing the
+    previous observation, except that a `squeue` observation never replaces one
+    from `sacct` (Slurm's final record). Values not in a Slurm name's form are
+    dropped, never stored. Does nothing when Slurm reported nothing, or on a
+    database from before migration 0034.
+
+    Returns:
+        `bool`: Whether a row was written.
+    """
+    if source not in ("squeue", "sacct"):
+        raise ValueError(f"Unknown Slurm observation source {source!r}")
+    values = (
+        _observed(partition),
+        _observed(qos),
+        _observed(account),
+        _observed(node_list, None),
+    )
+    if not any(values):
+        return False
+    with transaction(database, None, "record a Slurm observation") as cursor:
+        present = cursor.execute(
+            "SELECT to_regclass('execution_attempt_slurm_observations') IS NOT NULL AS present"
+        ).fetchone()
+        if not (present and present["present"]):
+            return False
+        row = cursor.execute(
+            "INSERT INTO execution_attempt_slurm_observations (attempt_id, source, "
+            "partition, qos, account, node_list) VALUES (%s, %s, %s, %s, %s, %s) "
+            "ON CONFLICT (attempt_id) DO UPDATE SET source = EXCLUDED.source, "
+            "observed_at = now(), partition = EXCLUDED.partition, qos = EXCLUDED.qos, "
+            "account = EXCLUDED.account, node_list = EXCLUDED.node_list "
+            "WHERE execution_attempt_slurm_observations.source = 'squeue' "
+            "OR EXCLUDED.source = 'sacct' RETURNING attempt_id",
+            (attempt_id, source, *values),
+        ).fetchone()
+    return row is not None
+
+
 def _jsonb(value: Any) -> Jsonb:
     # Reject values PostgreSQL would store differently from what was given.
     json.dumps(value, allow_nan=False)
@@ -1469,6 +1589,7 @@ class ExecutionRegistry:
         authority: AuthorityPin | None = None,
         partition_entitlement: str | None = None,
         gpu_type_entitlement: tuple[str, str] | None = None,
+        slurm_grants: tuple[tuple[str, str], ...] = (),
     ) -> Attempt:
         """
         Durably records a new `submitting` attempt before anything is submitted.
@@ -1564,6 +1685,10 @@ class ExecutionRegistry:
                 gpu_type)` an explicit GPU type was admitted under. The charged
                 account must still be entitled to it (0033), share-locked the same
                 way ([`db.executions.GpuTypeNotPermittedError`]).
+            slurm_grants (`tuple[tuple[str, str], ...]`, *optional*): The `(option,
+                value)` Slurm grants the call's resolved options need (0034). The
+                charged account must still hold each, share-locked the same way
+                ([`db.executions.SlurmGrantNotPermittedError`]).
         """
         if (principal.binding_id is None) != (principal.binding_version is None):
             raise ValueError("binding_id and binding_version must be given together")
@@ -1657,6 +1782,10 @@ class ExecutionRegistry:
                     execution["project_id"],
                     slurm_account_id,
                     gpu_type_entitlement,
+                )
+            for grant in slurm_grants:
+                _check_slurm_grant(
+                    cursor, endpoint, execution["project_id"], slurm_account_id, grant
                 )
             if authority is not None:
                 _check_authority(cursor, endpoint, execution, principal, authority)
@@ -1915,6 +2044,46 @@ class ExecutionRegistry:
                 (attempt_id,),
             ).fetchone()
         return EnvironmentBuild(**row) if row else None
+
+    def record_slurm_observation(
+        self,
+        attempt_id: int,
+        source: str,
+        *,
+        partition: str | None = None,
+        qos: str | None = None,
+        account: str | None = None,
+        node_list: str | None = None,
+    ) -> bool:
+        """See [`db.executions.record_slurm_observation`]."""
+        return record_slurm_observation(
+            self.database,
+            attempt_id,
+            source,
+            partition=partition,
+            qos=qos,
+            account=account,
+            node_list=node_list,
+        )
+
+    def slurm_observation(self, attempt_id: int) -> SlurmObservation | None:
+        """
+        One attempt's last Slurm observation, or `None` (also on a database from
+        before migration 0034). Controller-internal: the caller has already
+        authorized the attempt's execution.
+        """
+        with transaction(self.database, None, "read a Slurm observation") as cursor:
+            present = cursor.execute(
+                "SELECT to_regclass('execution_attempt_slurm_observations') IS NOT NULL AS present"
+            ).fetchone()
+            if not (present and present["present"]):
+                return None
+            row = cursor.execute(
+                "SELECT attempt_id, source, observed_at, partition, qos, account, node_list "
+                "FROM execution_attempt_slurm_observations WHERE attempt_id = %s",
+                (attempt_id,),
+            ).fetchone()
+        return SlurmObservation(**row) if row else None
 
     def environment_builds(
         self, execution_id: str, *, project_id: UUID | str

@@ -24,6 +24,7 @@ from uuid import UUID
 
 from ._logging import get_logger
 from .db.connection import DatabaseError
+from .db.executions import record_slurm_observation
 from .errors import InfrastructureError
 
 if TYPE_CHECKING:
@@ -208,6 +209,25 @@ class AccountingCollector:
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="nest-accounting", daemon=True)
 
+    def _observe(self, attempt_id: int, record: SlurmJobAccounting) -> None:
+        """
+        Records the final allocation Slurm accounting reported (partition, QoS,
+        account, nodes) as the attempt's Slurm observation; it replaces what `squeue`
+        showed. Never fails the batch.
+        """
+        try:
+            record_slurm_observation(
+                self.queue.database,
+                attempt_id,
+                "sacct",
+                partition=record.partition,
+                qos=record.qos,
+                account=record.account,
+                node_list=record.node_list,
+            )
+        except (DatabaseError, ValueError) as exc:
+            logger.warning("Slurm observation not recorded attempt_id=%s: %s", attempt_id, exc)
+
     def collect(self) -> int:
         """
         Runs one batch: claims due jobs (none when another collector of the
@@ -258,7 +278,6 @@ class AccountingCollector:
             if record is not None and record.final:
                 try:
                     recorded += self.queue.record(job.attempt_id, record)
-                    continue
                 except DatabaseError as exc:
                     # Such as a value outside a column's CHECK; the rest of the
                     # batch is still stored or retried.
@@ -269,6 +288,9 @@ class AccountingCollector:
                         exc,
                     )
                     reason = "accounting record not storable"
+                else:
+                    self._observe(job.attempt_id, record)
+                    continue
             reason = reason or (
                 "no accounting record yet"
                 if record is None

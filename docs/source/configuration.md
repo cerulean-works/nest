@@ -282,6 +282,7 @@ These are kept apart on purpose:
 | `NEST_PLATFORM_<ID>_PARTITION` | `h200_256gpu` | Default Slurm partition. |
 | `NEST_PLATFORM_<ID>_PARTITIONS` | Unset | Other partitions calls may select with `partition=`; see [Selectable partitions](#selectable-partitions). |
 | `NEST_PLATFORM_<ID>_GPU_TYPES`, `NEST_PLATFORM_<ID>_GPU_TYPES_FILE` | Unset | The Platform's GPU type inventory, inline JSON or a JSON file; see [GPU type inventory](#gpu-type-inventory). |
+| `NEST_PLATFORM_<ID>_SLURM_PROFILES`, `NEST_PLATFORM_<ID>_SLURM_PROFILES_FILE` | Unset | The Platform's versioned Slurm profiles, inline JSON or a JSON file, read once at startup; set only one. Unset leaves only the `native` profile, which sets nothing and permits no `sbatch` option. See [Structured Slurm options](slurm-options#platform-slurm-profiles). |
 | `NEST_PLATFORM_<ID>_PARTITION_<KEY>_*` | Unset | A listed partition's own job shape and maximum time; see [Selectable partitions](#selectable-partitions). |
 | `NEST_PLATFORM_<ID>_TIME` | `00:05:00` | Default `sbatch --time`. |
 | `NEST_PLATFORM_<ID>_CPUS_PER_NODE`, `_MEMORY_PER_GPU`, `_DISTRIBUTED_CPUS`, `_MAX_GPUS`, `_MAX_NODES` | Unset | The Platform's job shape; see [Job shape](#job-shape). |

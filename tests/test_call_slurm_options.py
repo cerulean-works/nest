@@ -111,8 +111,9 @@ def test_remote_and_submit_send_the_options(monkeypatch):
         ({"srun": {"ntasks_per_node": "2"}}, "managed"),
         ({"srun": {"export": "ALL"}}, "managed"),
         ({"srun": {"gpus_per_task": "1"}}, "unsupported"),
-        ({"sbatch": {"exclusive": "yes"}}, "unsupported"),
-        ({"sbatch": {"account": "x"}}, "unsupported"),
+        ({"sbatch": {"exclusive": "yes"}}, "invalid"),
+        ({"sbatch": {"account": "Not An Account"}}, "invalid"),
+        ({"sbatch": {"constraint": "x"}}, "unsupported"),
         ({"sbatch": {"gpus": "8"}}, "portable"),
         ({"shell": {"cmd": "x"}}, "unknown"),
         ("--cpu-bind=cores", "invalid"),
@@ -124,12 +125,31 @@ def test_a_refused_option_is_refused_at_decoration(slurm, code):
     assert caught.value.code == code
 
 
+def _resolve_at_admission(submission, *, profiles=None, link=None, defaults=None):
+    """`RegistryAdmission._slurm` on a stub Platform and Project mapping."""
+    from types import SimpleNamespace
+
+    from nest.slurm_options import DEFAULT_PROFILES
+
+    mapping = SimpleNamespace(slurm_defaults=defaults, link=lambda name: link)
+    admission = SimpleNamespace(
+        profile=SimpleNamespace(slurm_profiles=profiles or DEFAULT_PROFILES),
+        accounts=SimpleNamespace(store=SimpleNamespace(mapping=lambda *_: mapping)),
+    )
+    resolution = SimpleNamespace(account_name="acct", origin="project_default")
+    platform = SimpleNamespace(id="p", slug="test")
+    from typing import Any, cast
+
+    slurm = cast(Any, RegistryAdmission._slurm)
+    return slurm(admission, "project", platform, submission, resolution)
+
+
 def test_combining_hint_and_cpu_bind_is_refused_by_the_resolver():
     # Parsing accepts the pair; resolution (Controller side) refuses it.
     options = SlurmOptions.parse({"srun": {"cpu_bind": "cores", "hint": "nomultithread"}})
     submission = SubmissionRequest("execution", gpu=2, nodes=2, slurm=options)
     with pytest.raises(AdmissionRefusedError) as caught:
-        RegistryAdmission._slurm(submission)
+        _resolve_at_admission(submission)
     assert caught.value.reason == "invalid_slurm_option"
     assert caught.value.code == grpc.StatusCode.INVALID_ARGUMENT
 
@@ -397,7 +417,8 @@ def _validate(request):
         ({"srun": {"cpu_bind": "cores;id"}}, 2, "invalid_slurm_option", "INVALID_ARGUMENT"),
         ({"srun": {"cpu_bind": "cores"}}, 0, "invalid_slurm_option", "INVALID_ARGUMENT"),
         ({"srun": {"wrap": "id"}}, 2, "invalid_slurm_option", "INVALID_ARGUMENT"),
-        ({"sbatch": {"qos": "high"}}, 2, "slurm_option_unsupported", "FAILED_PRECONDITION"),
+        ({"sbatch": {"qos": "high;id"}}, 2, "invalid_slurm_option", "INVALID_ARGUMENT"),
+        ({"sbatch": {"exclusive": "1"}}, 2, "invalid_slurm_option", "INVALID_ARGUMENT"),
     ],
 )
 def test_the_controller_validator_refuses_unenforceable_options(slurm, nodes, kind, code):
@@ -412,6 +433,8 @@ def test_the_controller_validator_accepts_valid_or_unset_options():
     assert _validate(_distributed()) is None
     assert _validate(_distributed({"srun": {}})) is None
     assert _validate(_distributed(BIND)) is None
+    # Allocation options are decided at admission, against the Platform's profile.
+    assert _validate(_distributed({"sbatch": {"qos": "high"}})) is None
 
 
 def test_the_controller_lists_the_slurm_capability(start):  # noqa: F811
@@ -439,7 +462,6 @@ def test_the_legacy_path_refuses_options_and_never_drops_them(start, hpc):  # no
         ({"srun": {"--cpu-bind": "cores"}}, 2, "invalid_slurm_option", "INVALID_ARGUMENT"),
         ({"srun": {"ntasks": "1"}}, 2, "invalid_slurm_option", "INVALID_ARGUMENT"),
         ({"srun": {"cpu_bind": "cores"}}, 0, "invalid_slurm_option", "INVALID_ARGUMENT"),
-        ({"sbatch": {"qos": "high"}}, 2, "slurm_option_unsupported", "FAILED_PRECONDITION"),
     ],
 )
 def test_the_controller_refuses_options_before_anything_is_sent(
@@ -532,13 +554,14 @@ class RegistrySlurmOptionsTests(_LimitsBase):
         self.assertFalse([name for name in self.recorded_options() if "." in name])
 
     def test_a_refused_option_never_reaches_sbatch(self):
-        for slurm, kind in (
-            ({"srun": {"cpu_bind": "cores;id"}}, "invalid_slurm_option"),
-            ({"sbatch": {"qos": "high"}}, "slurm_option_unsupported"),
-        ):
-            with self.subTest(slurm):
-                error = self.refused(lambda slurm=slurm: self.call(slurm))
-                self.assertEqual(dict(error.trailing_metadata())[ERROR_KIND_METADATA], kind)
+        error = self.refused(lambda: self.call({"srun": {"cpu_bind": "cores;id"}}))
+        self.assertEqual(
+            dict(error.trailing_metadata())[ERROR_KIND_METADATA], "invalid_slurm_option"
+        )
+        # The native profile permits no allocation option.
+        error = self.refused(lambda: self.call({"sbatch": {"qos": "high"}}))
+        self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
+        self.assertIn("[slurm_option_not_permitted]", error.details())
         # Refused by admission's resolver, which names the reason in the details.
         error = self.refused(
             lambda: self.call({"srun": {"cpu_bind": "cores", "hint": "nomultithread"}})

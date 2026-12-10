@@ -120,8 +120,9 @@ message ExecuteRequest {
     // GetCapabilities lists "walltime".
     string time = 7;
 
-    // Structured Slurm options (E04, #166): typed `srun` step options of a
-    // distributed call, such as {"srun": {"cpu_bind": "cores"}}. Each value comes
+    // Structured Slurm options (E04, #166): typed `sbatch` allocation options
+    // (qos, account, exclusive) and `srun` step options of a distributed call, such
+    // as {"srun": {"cpu_bind": "cores"}}, and an optional Platform Slurm profile. Each value comes
     // from a closed vocabulary (see nest.slurm_options) and never reaches a command
     // line as a raw flag. Unset (or empty) sends nothing, as before this field
     // existed, and leaves the request digest unchanged. The Controller admits it
@@ -130,7 +131,9 @@ message ExecuteRequest {
     // step option of a single-process call (INVALID_ARGUMENT or
     // FAILED_PRECONDITION, invalid_slurm_option or slurm_options_unavailable). An
     // older Controller would drop it, so the SDK sends it only to a Controller
-    // whose GetCapabilities lists "slurm".
+    // whose GetCapabilities lists "slurm" (and "slurm_profile" for a profile).
+    // Allocation options and profiles need a Controller with Platform profiles; an
+    // older one refuses sbatch options (slurm_option_unsupported).
     SlurmOptions slurm = 8;
 
     // The one Slurm partition (`sbatch --partition`) the call selects, such as
@@ -209,6 +212,12 @@ message ExecuteRequest {
 message SlurmOptions {
     map<string, string> sbatch = 1;
     map<string, string> srun = 2;
+    // The Platform Slurm profile to resolve defaults from, by ID (such as
+    // "throughput"); empty (unset) uses the Platform's default profile. Choosing a
+    // profile never grants anything: a restricted profile needs a grant. A
+    // Controller older than this field would drop it, so the SDK sends it only to
+    // one whose GetCapabilities lists "slurm_profile".
+    string profile = 3;
 }
 
 // A Python function's name: `module` is its `__module__` (such as "train" or
@@ -353,6 +362,33 @@ message ExecutionStatus {
     // recorded it; unset for an attempt without an environment or one recorded
     // before the Controller kept build records. Field 23 is taken by `stage` (#289).
     EnvironmentBuild environment_build = 24;
+    // Field 25 is reserved for #192 (observed GPU type).
+    // What Slurm itself reported about the latest attempt's allocation (#166):
+    // where it ran and under which QoS, compared with what the Controller
+    // submitted. Unset when nothing was observed yet (no Slurm job, a job never
+    // seen through the Controller's own channel, or an attempt recorded before
+    // this field).
+    ObservedSlurm observed_slurm = 26;
+}
+
+// One attempt's allocation as Slurm reported it, never filled in from what was
+// requested. An empty field is one Slurm did not report.
+message ObservedSlurm {
+    // squeue (while queued or running) or sacct (Slurm accounting, after the job
+    // ended; it replaces a squeue observation).
+    string source = 1;
+    // RFC 3339, UTC: when the Controller read it.
+    string observed_at = 2;
+    string partition = 3;
+    string qos = 4;
+    // Slurm's NodeList of the allocation, such as "gn[01-02]"; empty while pending.
+    string node_list = 5;
+    // Whether the account Slurm reports is the attempt's recorded account; unset
+    // when Slurm reported none. The account name itself is never in the reply.
+    optional bool account_matches = 6;
+    // What Slurm reports differently from what was submitted, by name:
+    // "partition", "qos" or "account". Empty when everything reported matches.
+    repeated string mismatches = 7;
 }
 
 // One attempt's environment build. The build is a Slurm job of its own, submitted
