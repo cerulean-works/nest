@@ -28,6 +28,17 @@ stub.SubmitJob(request, timeout=30, metadata=session_metadata())
 
 [[autodoc]] client.build_request
 
+## Progress output
+
+While a blocking call waits, its phases are shown on stderr as `NEST_PROGRESS`
+says; see [Environment variables and defaults](../configuration#client).
+
+[[autodoc]] progress.ProgressReporter
+
+[[autodoc]] progress.format_elapsed
+
+[[autodoc]] client.console_run_url
+
 ## Source packaging
 
 Remote calls send the caller's local source project; see

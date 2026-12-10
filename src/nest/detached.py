@@ -26,8 +26,9 @@ state a client sees, from the per-attempt evidence only:
 A state is never inferred from missing evidence: a scheduler that cannot be asked
 leaves the recorded state, reported with `evidence` `unavailable`.
 
-`ListExecutions` adds, for a `PREPARING` execution, the stage its attempt's
-durable records show ([`detached.preparation_stage`]); nothing else is guessed:
+`ListExecutions` and `GetExecution` (`ExecutionStatus.stage`) add, for a
+`PREPARING` execution, the stage its attempt's durable records show
+([`detached.preparation_stage`]); nothing else is guessed:
 
 | `submitting` attempt | Stage |
 | --- | --- |
@@ -278,7 +279,16 @@ def execution_status(
             else None
         ),
         runtime_digest=attempt.runtime_digest or "",
+        stage=preparation_stage(execution.kind, attempt),
+        partition=_resolved_partition(attempt),
     )
+
+
+def _resolved_partition(attempt: Attempt) -> str:
+    """The partition the attempt was resolved to; `""` when none was recorded."""
+    option = attempt.options.get("partition")
+    value = option.value if option is not None else None
+    return value if isinstance(value, str) else ""
 
 
 def latest_attempt(admission: RegistryAdmission, record: Mapping[str, Any]):

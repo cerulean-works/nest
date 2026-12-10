@@ -22,6 +22,16 @@
   the package's dependencies to the `test` dependency group (included in `dev`).
   An application that used pytest only because Nest pulled it in must now depend
   on it itself (#262, #264).
+- **A blocking `.remote()` shows its progress on stderr** while it waits: the
+  execution ID once the Controller admits the call, the environment build (or that
+  the environment was cached), the Slurm queue with the job ID and partition, the
+  run, and how long it took. A failure names the phase it failed in and the
+  Console run page. On a terminal one status line updates in place with a spinner
+  and the elapsed time; elsewhere, such as CI, plain lines with no control codes.
+  Nothing goes to stdout. `NEST_PROGRESS=plain` or `off` changes it. The SDK
+  reads the call's state with `GetExecution` every few seconds until it starts
+  running. The build and cache lines need a Controller with this release
+  (`ExecutionStatus.stage`); with an older one they are left out (#289).
 
 ## Console
 
@@ -35,6 +45,17 @@
   Projects (#262, #264).
 
 ## Operators
+
+- `GetExecution` (`ExecutionStatus`) now also reports `stage` (field 22, where a
+  `PREPARING` execution is, as `ListExecutions` already did) and `partition`
+  (field 23, the attempt's resolved Slurm partition). Both are additive. A
+  blocking call now reads `GetExecution` while it is preparing or queued: every
+  5 s while preparing, every 10 s while queued, every 30 s after 5 minutes, at
+  most one read every 5 s per process however many calls wait, and never after
+  it is seen running or after a read is refused (`RESOURCE_EXHAUSTED` included).
+  These reads count against `NEST_GRPC_RATE_LIMIT_PER_USER` and `..._PER_PEER`
+  (at most 12 a minute per process). A read of a queued job is one more Slurm
+  status query from the Controller (#289).
 
 - The Controller image is unchanged in behavior and no longer contains pytest.
   The `smoke (controller)` CI job installs the locked `test` group, hash-checked,

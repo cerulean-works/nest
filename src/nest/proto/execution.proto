@@ -316,6 +316,16 @@ message ExecutionStatus {
     string python_version = 19;
     FunctionName function = 20;
     string runtime_digest = 21;
+    // Where a PREPARING execution is, as ExecutionSummary.stage reports it:
+    // "preparing", "environment_build", "staging" or "submitting"; empty in every
+    // other state, when nothing is known, and from a Controller older than this
+    // field. A blocking call's progress output (NEST_PROGRESS) shows it.
+    string stage = 22;
+    // The Slurm partition the latest attempt was resolved to (`sbatch
+    // --partition`): the call's own or the Platform's default; empty when none
+    // was recorded or the cluster's default applies, and from a Controller older
+    // than this field.
+    string partition = 23;
 }
 
 message ExecutionLogRequest {

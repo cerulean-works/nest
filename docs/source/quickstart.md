@@ -148,6 +148,21 @@ uv run python main.py
 42
 ```
 
+While `.remote()` waits, Nest shows its progress on stderr, such as:
+
+```text
+Submitted to Nest (execution 4795d3a88c544e069e0be05db9626b03)
+Queued on Slurm (job 123456, partition gpu)
+Running on Slurm (job 123456)
+Finished in 41s
+```
+
+On a terminal, one more line updates in place with a spinner and the elapsed time.
+Stdout holds only your program's output. Set `NEST_PROGRESS=plain` for plain lines
+only, or `NEST_PROGRESS=off` to hide it (see [Configuration](configuration#client)).
+If the call fails, the last line names the phase it failed in and its Console run
+page.
+
 The first `42` was computed on your machine, the second on the cluster:
 
 - `.local()` (or calling `compute(21)` directly) runs the function in your own
@@ -171,7 +186,9 @@ The first `42` was computed on your machine, the second on the cluster:
 - This call sends no dependency files, so it builds no environment. A call with
   `@nest.remote(project=...)` whose `pyproject.toml` and `uv.lock` are new to the
   cluster first builds their Python environment in a **separate Slurm job**, before
-  the call's own job. That build job uses the resources of the deployed build script,
+  the call's own job, and the progress output says
+  `Building Python environment...` until it is done. That build job uses the
+  resources of the deployed build script,
   whatever the call requests: one GPU and 12 CPUs, for up to 10 minutes, with the
   default `scripts/environment-smoke.sbatch`. It is charged to the same Project
   account. Later calls with the same files reuse the environment. See

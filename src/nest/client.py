@@ -43,6 +43,7 @@ from .gpu_type_selection import GpuTypeChoice, resolve_gpu_type_choice
 from .gpu_type_selection import how_to_change as how_to_change_gpu_type
 from .gpu_types import PROTOCOL_CAPABILITY as GPU_TYPE_CAPABILITY
 from .partition_selection import PartitionChoice, how_to_change, resolve_partition
+from .progress import STATUS_READ_TIMEOUT, ProgressReporter
 from .project_selection import ProjectChoice, forget_refused, is_interactive, select_project
 from .proto import execution_pb2, execution_pb2_grpc
 from .service_auth import ServiceCredential, service_credential
@@ -779,6 +780,16 @@ def require_request_features(
         raise
 
 
+def console_run_url(config: ClientConfig, project_id: str | None, execution_id: str) -> str | None:
+    """
+    The Console page of an execution: under the sign-in origin (`auth_url`), in
+    the Project the call ran in; `None` when either is unknown.
+    """
+    if config.auth_url is None or project_id is None:
+        return None
+    return f"{config.auth_url.rstrip('/')}/console/projects/{project_id}/executions/{execution_id}"
+
+
 def _logged_execution(method):
     @wraps(method)
     def wrapper(*args, **kwargs):
@@ -899,9 +910,23 @@ def execute_remote(
     # When the Execute call itself was sent (monotonic), for a gateway's reset at
     # its deadline; None while an earlier step (Project, features) is running.
     sent_at: float | None = None
+    # Shows the call's phases on stderr (NEST_PROGRESS); it never fails the call.
+    progress = ProgressReporter(
+        config.progress,
+        console_url=lambda eid: console_run_url(
+            config, choice.project_id if choice is not None else None, eid
+        ),
+        has_environment=request.HasField("environment"),
+    )
+    # Reads the call's state for the progress output, once Execute is sent.
+    read_status: Callable[[str], Any] | None = None
 
-    def learn(metadata: Any) -> None:
-        """Logs the call's execution ID once, the first time the Controller sends it."""
+    def learn(metadata: Any, *, follow: bool = False) -> None:
+        """
+        Logs the call's execution ID once, the first time the Controller sends it,
+        and reports it; with `follow` (the call is still waiting), the progress
+        output also follows its state.
+        """
         nonlocal execution_id
         if execution_id is not None:
             return
@@ -909,9 +934,10 @@ def execute_remote(
         if execution_id is not None:
             _last_execution_id.set(execution_id)
             logger.info("Execution accepted execution_id=%s", execution_id)
+            progress.submitted(execution_id, read_status if follow else None)
 
     def attempt(stub, session) -> execution_pb2.ExecuteResponse:
-        nonlocal choice, sent_at
+        nonlocal choice, sent_at, read_status
         sent_at = None
         token = session.access_token if session is not None else None
         user_id = session.user_id if session is not None else None
@@ -944,14 +970,20 @@ def execute_remote(
             request_serializer=execution_pb2.ExecuteRequest.SerializeToString,
             response_deserializer=execution_pb2.ExecuteResponse.FromString,
         )
+        read_status = lambda eid: stub.GetExecution(
+            execution_pb2.ExecutionRef(execution_id=eid),
+            metadata=metadata,
+            timeout=STATUS_READ_TIMEOUT,
+        )
         sent_at = time.monotonic()
+        progress.begin()
         call = send(request, timeout=timeout, metadata=metadata)
         # A Controller with the Execution Registry sends the execution ID in its
         # initial metadata once it admitted the call, before it waits for the job,
         # and again in its trailing metadata; an older one only in the trailing
         # metadata, or not at all. initial_metadata() returns as soon as headers
         # arrive, or when the call ends without any.
-        learn(call.initial_metadata())
+        learn(call.initial_metadata(), follow=True)
         # Raises the call (a grpc.RpcError) when it ends with an error status.
         responses = list(call)
         learn(call.trailing_metadata())
@@ -964,73 +996,79 @@ def execute_remote(
     explicit_partition = request.partition
     explicit_gpu_type = request.gpu_type
     features = ControllerFeatures(address)
-    # Connect to Controller
     try:
-        with _channel(config) as channel:
-            stub = execution_pb2_grpc.ExecutionServiceStub(channel)
-            try:
-                response = attempt(stub, session)
-            except grpc.RpcError as exc:
-                # Refused before anything ran, so one retry after signing in is safe.
-                if not (
-                    cast(grpc.Call, exc).code() == grpc.StatusCode.UNAUTHENTICATED
-                    and session is None
-                    and config.auth_url is not None
-                    and sys.stdin.isatty()
-                ):
-                    raise
-                session = _session(config, interactive=True)
-                response = attempt(stub, session)
+        # Connect to Controller
+        try:
+            with _channel(config) as channel:
+                stub = execution_pb2_grpc.ExecutionServiceStub(channel)
+                try:
+                    response = attempt(stub, session)
+                except grpc.RpcError as exc:
+                    # Refused before anything ran, so one retry after signing in is safe.
+                    if not (
+                        cast(grpc.Call, exc).code() == grpc.StatusCode.UNAUTHENTICATED
+                        and session is None
+                        and config.auth_url is not None
+                        and sys.stdin.isatty()
+                    ):
+                        raise
+                    session = _session(config, interactive=True)
+                    response = attempt(stub, session)
 
-    except grpc.RpcError as exc:
-        elapsed = time.monotonic() - sent_at if sent_at is not None else None
-        # Errors raised by stub calls are also `grpc.Call`s, which carry the status.
-        status = cast(grpc.Call, exc).code()
-        learn(cast(grpc.Call, exc).trailing_metadata())
-        logger.error("Controller RPC failed address=%s status=%s", address, status.name)
-        if distributed and status == grpc.StatusCode.UNIMPLEMENTED:
-            raise unsupported_features(
-                address, ("distributed",), "it answered ExecuteDistributed with UNIMPLEMENTED"
-            ) from exc
-        error = _controller_error(
-            exc,
-            address,
-            timeout,
-            auth_url=config.auth_url,
-            hosted=config.profile == "hosted",
-            tls=config.tls,
-            elapsed=elapsed,
-        )
-        if error is None:
+        except grpc.RpcError as exc:
+            elapsed = time.monotonic() - sent_at if sent_at is not None else None
+            # Errors raised by stub calls are also `grpc.Call`s, which carry the status.
+            status = cast(grpc.Call, exc).code()
+            learn(cast(grpc.Call, exc).trailing_metadata())
+            logger.error("Controller RPC failed address=%s status=%s", address, status.name)
+            if distributed and status == grpc.StatusCode.UNIMPLEMENTED:
+                raise unsupported_features(
+                    address, ("distributed",), "it answered ExecuteDistributed with UNIMPLEMENTED"
+                ) from exc
+            error = _controller_error(
+                exc,
+                address,
+                timeout,
+                auth_url=config.auth_url,
+                hosted=config.profile == "hosted",
+                tls=config.tls,
+                elapsed=elapsed,
+            )
+            if error is None:
+                _attach_execution_id(exc, execution_id)
+                raise
+            if (
+                isinstance(error, RemoteAccessDeniedError)
+                and choice is not None
+                and choice.source != "NEST_PROJECT_ID"
+            ):
+                forgotten = forget_refused(
+                    config, session.user_id if session is not None else None, choice
+                )
+                error = RemoteAccessDeniedError(
+                    f"{error} The Project was {choice.project_id} ({choice.source})"
+                    + (
+                        "; that saved choice was forgotten, so the next call chooses again."
+                        if forgotten
+                        else "."
+                    )
+                )
+            _attach_execution_id(error, execution_id)
+            raise error from exc
+
+        logger.debug("Result received result_bytes=%s", len(response.result))
+
+        # Deserialze result or raise a remote exception
+        try:
+            value = _decode_remote_result(response.result)
+        except RemoteExecutionError as exc:
             _attach_execution_id(exc, execution_id)
             raise
-        if (
-            isinstance(error, RemoteAccessDeniedError)
-            and choice is not None
-            and choice.source != "NEST_PROJECT_ID"
-        ):
-            forgotten = forget_refused(
-                config, session.user_id if session is not None else None, choice
-            )
-            error = RemoteAccessDeniedError(
-                f"{error} The Project was {choice.project_id} ({choice.source})"
-                + (
-                    "; that saved choice was forgotten, so the next call chooses again."
-                    if forgotten
-                    else "."
-                )
-            )
-        _attach_execution_id(error, execution_id)
-        raise error from exc
-
-    logger.debug("Result received result_bytes=%s", len(response.result))
-
-    # Deserialze result or raise a remote exception
-    try:
-        return _decode_remote_result(response.result)
-    except RemoteExecutionError as exc:
-        _attach_execution_id(exc, execution_id)
+    except BaseException as exc:
+        progress.fail(exc)
         raise
+    progress.finish()
+    return value
 
 
 def _decode_remote_result(data: bytes) -> Any:

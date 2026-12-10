@@ -269,15 +269,22 @@ class StageTests(_ListBase):
         self.assertTrue(pinned.reached.wait(30))
         [row] = self.listing()
         self.assertEqual((row.status.state, row.stage), ("PREPARING", "preparing"))
+        # GetExecution reports the same stage, for a blocking call's progress output.
+        self.assertEqual(self.get(status.execution_id).stage, "preparing")
         pinned.release.set()
         self.assertTrue(submitted.reached.wait(30))
         [row] = self.listing()
         self.assertEqual((row.status.state, row.stage), ("PREPARING", "staging"))
+        self.assertEqual(self.get(status.execution_id).stage, "staging")
         submitted.release.set()
         self.idle()
         [row] = self.listing()
         self.assertEqual(row.status.execution_id, status.execution_id)
         self.assertEqual(row.stage, "")
+        final = self.get(status.execution_id)
+        self.assertEqual(final.stage, "")
+        [attempt] = self.registry.attempts(status.execution_id, project_id=self.project)
+        self.assertEqual(final.partition, attempt.options["partition"].value or "")
         self.assertEqual(self.ids(self.listing(states=["PREPARING"])), [])
 
     def test_states_map_to_attempt_statuses(self):
