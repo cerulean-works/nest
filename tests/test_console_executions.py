@@ -20,21 +20,31 @@ from typing import NoReturn
 from unittest import mock
 
 import cloudpickle
-from fake_github_oidc import OWNER_ID, REF, REPOSITORY, REPOSITORY_ID, WORKFLOW
+from fake_github_oidc import AUDIENCE, OWNER_ID, REF, REPOSITORY, REPOSITORY_ID, WORKFLOW
 from fake_oidc import CLIENT_ID, CLIENT_SECRET, FakeGoogle
 from test_call_identity import FAKE_IMAGE_DIGEST
+from test_ci_access import FakeLookup
+from test_ci_access import body as ci_body
 from test_console import BROWSER_REQUIRED, _evidence
 from test_execution_logs import _LogBase, say
 from test_google_auth import free_port
-from test_registry_admission import browser
-from test_service_execution import _ServiceBase
+from test_registry_admission import OPS, browser
+from test_service_execution import RUN, _ServiceBase
 
 from nest import _logging
 from nest.accounting import AccountingCollector
-from nest.auth import INSECURE_SESSION_COOKIE, GoogleSignIn, executions_api, start_auth_service
+from nest.auth import (
+    INSECURE_SESSION_COOKIE,
+    GoogleSignIn,
+    WorkloadExchange,
+    WorkloadTokenVerifier,
+    executions_api,
+    start_auth_service,
+)
 from nest.auth.executions_api import LOG_VIEW_BYTES
+from nest.authz.ci_access import CIAccessService, CIAccessSettings
 from nest.backends.slurm import SlurmBackend
-from nest.config import load_controller_config
+from nest.config import WorkloadIdentityConfig, load_controller_config
 from nest.db.accounting import AccountingQueue
 from nest.db.identity import hash_token
 from nest.proto import execution_pb2
@@ -1219,6 +1229,97 @@ class CISubmitterTests(_ServiceBase, _ConsoleExecutionsBase):
         expected = {"kind": "service", "user_id": None, "name": "nest-ci", "ci": None}
         self.assertEqual(self.owner_of(execution_id, self.owner), expected)
         self.assertEqual(self.owner_of(execution_id, self.owner, detail=True), expected)
+
+
+class ApprovedCISubmitterTests(_ServiceBase, _ConsoleExecutionsBase):
+    """As `CISubmitterTests`, through a CI access request approved as the Console does: a
+    principal `CIAccessService.approve` creates, a real B09 exchange for it, and
+    a platform administrator (not a member) as the approver."""
+
+    def setUp(self):
+        super().setUp()
+        self.approver = self.identities.create_user(display_name="root").id
+        self.identities.grant_platform_role(self.approver, **OPS)
+        ci_access = CIAccessService(
+            self.db, settings=CIAccessSettings(AUDIENCE, True), lookup=FakeLookup()
+        )
+        self.request = ci_access.request(
+            browser(self.owner), self.project, ci_body(platform=str(self.platform_id))
+        )
+        self.approval = ci_access.approve(browser(self.approver), self.request.id, "CI for alpha")
+        self.ci_principal = self.approval.principal.id
+
+    owner_of = CISubmitterTests.owner_of
+    bearer = CISubmitterTests.bearer
+
+    def submit_approved(self, project=None) -> str:
+        verifier = WorkloadTokenVerifier(AUDIENCE, jwks_url=self.issuer.jwks_url, timeout=5)
+        exchange = WorkloadExchange(
+            WorkloadIdentityConfig(AUDIENCE, 600.0), self.db, verifier=verifier, audit=self.audit
+        )
+        token = exchange.exchange(self.issuer.mint(), str(self.ci_principal)).token
+        extra = {"project": str(project)} if project else {}
+        status = self.submit_ci(token=token, **extra)
+        self.idle()
+        self.get(status.execution_id, token=token)
+        return status.execution_id
+
+    def test_a_cli_session_of_the_owner_gets_the_label_only(self):
+        execution_id = self.submit_approved()
+        label = {"repository": REPOSITORY, "workflow": "nest.yml", "ref": REF}
+        # In the Owner's browser session: the request, its run and who asked.
+        self.assertEqual(
+            self.owner_of(execution_id, self.owner, detail=True)["ci"],
+            {
+                **label,
+                "request_id": str(self.request.id),
+                "requested_by": "owner",
+                # A platform administrator who is not a member is not named.
+                "approved_by": None,
+                "run_id": "3000001",
+                "sha": "0" * 40,
+            },
+        )
+        # In the same Owner's CLI session: CI access is browser-only, so neither
+        # the request nor who requested or approved it.
+        hidden = {**label, "request_id": None}
+        status, answer = self.bearer(self.path(), self.owner, "projects:read jobs:run")
+        self.assertEqual(status, 200, answer)
+        [row] = [r for r in answer["executions"] if r["execution_id"] == execution_id]
+        self.assertEqual(row["owner"]["ci"], hidden)
+        status, answer = self.bearer(self.path(execution_id), self.owner, "projects:read jobs:run")
+        self.assertEqual(status, 200, answer)
+        self.assertEqual(
+            answer["execution"]["owner"]["ci"],
+            {**hidden, "requested_by": None, "approved_by": None, "run_id": None, "sha": None},
+        )
+        text = json.dumps(answer)
+        for secret in (str(self.request.id), str(self.ci_principal)):
+            self.assertNotIn(secret, text)
+
+    def test_a_run_in_another_project_does_not_show_this_projects_request(self):
+        # The principal alpha's approval created is also granted in beta: a run
+        # there shows only its name, never alpha's repository or request.
+        self.principals.grant(
+            self.ci_principal, self.other, RUN, platform_id=self.platform_id, **OPS
+        )
+        execution_id = self.submit_approved(project=self.other)
+        [principal] = self.sql(
+            "SELECT name FROM service_principals WHERE id = %s", self.ci_principal
+        )
+        expected = {"kind": "service", "user_id": None, "name": principal["name"], "ci": None}
+        rows = self.ok("GET", self.path(project=self.other), self.outsider)["executions"]
+        [row] = [r for r in rows if r["execution_id"] == execution_id]
+        self.assertEqual(row["owner"], expected)
+        answer = self.ok("GET", self.path(execution_id, project=self.other), self.outsider)
+        self.assertEqual(answer["execution"]["owner"], expected)
+        text = json.dumps([rows, answer])
+        for secret in (REPOSITORY, str(self.request.id), "3000001"):
+            self.assertNotIn(secret, text)
+        # Alpha's Owner can't read beta's run at all.
+        self.assertEqual(
+            self.api("GET", self.path(execution_id, project=self.other), self.owner)[0], 404
+        )
 
 
 class CISubmitterBrowserTests(_ServiceBase, _ExecutionsBrowserBase):
