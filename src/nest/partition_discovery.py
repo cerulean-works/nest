@@ -37,7 +37,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Hashable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -87,7 +87,7 @@ _COUNT = re.compile(r"(?P<value>\d{1,12})(?P<plus>\+)?")
 _MAX_TIME_TEXT = 32
 _MAX_SHOWN = 10
 """Most exclusions named in a refusal message."""
-_STATE = re.compile(r"(?P<base>[a-z]{1,32})(?P<flags>[^a-z]*)")
+_STATE = re.compile(r"(?P<base>[a-z]{1,32})(?P<flags>[^a-z+]*)")
 _USABLE_STATES = frozenset({"idle", "mixed", "allocated", "completing", "planned"})
 """Node states that can run a job now or later. Down, drained, failed, unknown,
 maintenance and reserved nodes do not count toward capacity."""
@@ -145,12 +145,21 @@ class NodeGroup:
 
     @property
     def usable(self) -> bool:
-        match = _STATE.fullmatch(self.state)
-        return (
-            match is not None
-            and match["base"] in _USABLE_STATES
-            and set(match["flags"]) <= _HARMLESS_FLAGS
-        )
+        """
+        Whether the nodes can run a job now or later. A compound state such as
+        `idle+drain` or `mixed+maint` counts only when every one of its words is a
+        usable state, so a drain, maintenance or reservation flag excludes it.
+        """
+        words = self.state.split("+")
+        for word in words:
+            match = _STATE.fullmatch(word)
+            if (
+                match is None
+                or match["base"] not in _USABLE_STATES
+                or not set(match["flags"]) <= _HARMLESS_FLAGS
+            ):
+                return False
+        return True
 
     def gpus(self, gres_type: str | None) -> int:
         """GPUs per node of `gres_type`, or of any type when `None`."""
@@ -317,7 +326,9 @@ class Exclusion:
         partition (`str`): Partition name.
         reason (`str`): Stable code: `not_allowlisted`, `not_entitled`, `unavailable`,
             `limits_unknown`, `account`, `qos`, `architecture`, `runtime`, `gpu_type`,
-            `unenforced`, `limit`, `time`, `max_nodes`, `nodes`.
+            `unenforced`, `limit`, `time`, `max_nodes`, `nodes`, or `admission:<kind>`
+            when the Controller's own admission checks refuse the partition (see
+            `admit` of [`partition_discovery.select_placement`]).
         detail (`str`): Human-readable explanation.
     """
 
@@ -373,7 +384,7 @@ class PlacementDecision:
             gpu = ResolvedGpuType(
                 requested=self.request.gpu_type,
                 gpu_type=self.gpu_type,
-                origin="request",
+                origin="request" if self.request.gpu_type is not None else "default",
                 partition=first.partition,
                 gpus_per_node=self.request.gpus_per_node,
                 capability=first.capability,
@@ -776,6 +787,9 @@ def select_placement(
     gpu_entitlement: GpuTypeEntitlement | None = None,
     now: datetime | None = None,
     max_observation_age: timedelta = OBSERVATION_MAX_AGE,
+    admit: Callable[[Candidate], Exclusion | None] | None = None,
+    native: bool = True,
+    native_key: Callable[[Candidate], Hashable] | None = None,
 ) -> PlacementDecision:
     """
     Chooses the partitions of the one submission for a `partition="auto"` call.
@@ -795,7 +809,21 @@ def select_placement(
             only partitions granted for its effective type; `None` grants none.
         now (`datetime`, *optional*): Evaluation time. Defaults to the current time.
         max_observation_age (`timedelta`, *optional*): Oldest partition evidence to
-            use. Defaults to `OBSERVATION_MAX_AGE`.
+            use. Defaults to `OBSERVATION_MAX_AGE`. Evidence dated more than a few
+            seconds in the future is refused too, so a wrong clock never makes old
+            evidence look fresh.
+        admit (`Callable[[Candidate], Exclusion | None]`, *optional*): The
+            Controller's own admission checks of one eligible partition (its job
+            shape and time limits, environment build, GPU type grant and F02a/F02c
+            policy), run in preference order. An [`partition_discovery.Exclusion`]
+            it returns removes the partition, so a refusal becomes an exclusion
+            reason before a candidate is chosen, never after.
+        native (`bool`, *optional*): Whether the caller permits a native
+            multi-partition submission at all, on top of the inventory's
+            `native_multi_partition`.
+        native_key (`Callable[[Candidate], Hashable]`, *optional*): More of the
+            contract every partition of a native submission must share, such as the
+            Controller's per-partition job shape policy.
 
     Returns:
         [`partition_discovery.PlacementDecision`]: A native multi-partition list when the
@@ -871,6 +899,16 @@ def select_placement(
             exclusions.append(result)
 
     candidates.sort(key=lambda c: (c.priority, c.partition))
+    if admit is not None:
+        admitted: list[Candidate] = []
+        for candidate in candidates:
+            refused = admit(candidate)
+            if refused is None:
+                admitted.append(candidate)
+            else:
+                exclusions.append(refused)
+        candidates = admitted
+        exclusions.sort(key=lambda e: e.partition)
     if not candidates:
         decision = PlacementDecision(
             request,
@@ -900,9 +938,10 @@ def select_placement(
         )
 
     if (
-        inventory.native_multi_partition
+        native
+        and inventory.native_multi_partition
         and len(candidates) > 1
-        and len({c.contract() for c in candidates}) == 1
+        and len({(c.contract(), native_key(c) if native_key else None) for c in candidates}) == 1
         # An unverified work directory never shares a submission with another partition.
         and all(c.workdir for c in candidates)
     ):

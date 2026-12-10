@@ -307,7 +307,48 @@ def execution_status(
             if observation is not None and observation.attempt_id == attempt.id
             else None
         ),
+        placement=placement_message(attempt),
     )
+
+
+_HIDDEN_EXCLUSIONS = frozenset({"not_allowlisted", "not_entitled"})
+"""Exclusions never shown to the caller: they would name partitions the operator did
+not approve or the Project may not use."""
+
+
+def placement_message(attempt: Attempt) -> execution_pb2.PartitionPlacement | None:
+    """
+    The automatic placement an attempt recorded (`partition_placement`, see
+    [`partition_discovery.PlacementDecision.record`]), as
+    `ExecutionStatus.placement`; `None` for fixed placement or a malformed record.
+    """
+    option = attempt.options.get("partition_placement")
+    record = option.value if option is not None else None
+    if not isinstance(record, dict):
+        return None
+    try:
+        observation = record.get("observation") or {}
+        inventory = record.get("inventory") or {}
+        return execution_pb2.PartitionPlacement(
+            mode=str(record.get("mode") or ""),
+            candidates=[str(p) for p in record.get("candidates") or ()],
+            submitted_partitions=[str(p) for p in record.get("submitted_partitions") or ()],
+            gpu_type=str(record.get("gpu_type") or ""),
+            gpu_type_origin=str(record.get("gpu_type_origin") or ""),
+            observation_source=str(observation.get("source") or ""),
+            observed_at=str(observation.get("observed_at") or ""),
+            inventory_version=int(inventory.get("version") or 0),
+            exclusions=[
+                execution_pb2.PlacementExclusion(
+                    partition=str(e["partition"]), reason=str(e["reason"])
+                )
+                for e in record.get("exclusions") or ()
+                if isinstance(e, dict) and e.get("reason") not in _HIDDEN_EXCLUSIONS
+            ],
+        )
+    except AttributeError, KeyError, TypeError, ValueError:
+        logger.warning("Malformed placement record attempt_id=%s", attempt.id)
+        return None
 
 
 def observed_slurm_message(

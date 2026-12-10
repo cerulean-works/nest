@@ -1506,6 +1506,23 @@ def _check_partition(
         )
 
 
+def _entitlement_pairs(
+    value: tuple[str, str] | tuple[tuple[str, str], ...] | None,
+) -> tuple[tuple[str, str], ...]:
+    """One `(partition, gpu_type)` pair, or several, as a tuple of pairs."""
+    if value is None:
+        return ()
+    pairs: list[tuple[str, str]] = []
+    if len(value) == 2 and all(isinstance(item, str) for item in value):
+        partition, gpu_type = value
+        pairs.append((str(partition), str(gpu_type)))
+    else:
+        for item in value:
+            partition, gpu_type = item
+            pairs.append((str(partition), str(gpu_type)))
+    return tuple(pairs)
+
+
 def _check_gpu_type(
     cursor: Any,
     endpoint: LoginEndpoint,
@@ -1756,8 +1773,8 @@ class ExecutionRegistry:
         reservation: Reservation | None = None,
         limits: AdmissionLimits | None = None,
         authority: AuthorityPin | None = None,
-        partition_entitlement: str | None = None,
-        gpu_type_entitlement: tuple[str, str] | None = None,
+        partition_entitlement: str | tuple[str, ...] | None = None,
+        gpu_type_entitlement: tuple[str, str] | tuple[tuple[str, str], ...] | None = None,
         slurm_grants: tuple[tuple[str, str], ...] = (),
         gpu_type_cap: GpuTypeCap | None = None,
     ) -> Attempt:
@@ -1850,11 +1867,14 @@ class ExecutionRegistry:
                 must still be entitled to it on the endpoint's Platform (0028), and
                 that row is share-locked like the account link, so a concurrent
                 `forbid-partition` either waits or refuses this attempt
-                ([`db.executions.PartitionNotPermittedError`]).
+                ([`db.executions.PartitionNotPermittedError`]). A tuple names every
+                non-default partition of an automatic placement's native
+                `--partition` list; each is checked.
             gpu_type_entitlement (`tuple[str, str]`, *optional*): The `(partition,
                 gpu_type)` an explicit GPU type was admitted under. The charged
                 account must still be entitled to it (0033), share-locked the same
-                way ([`db.executions.GpuTypeNotPermittedError`]).
+                way ([`db.executions.GpuTypeNotPermittedError`]). A tuple of pairs
+                names one per submitted partition of an automatic placement.
             slurm_grants (`tuple[tuple[str, str], ...]`, *optional*): The `(option,
                 value)` Slurm grants the call's resolved options need (0035). The
                 charged account must still hold each, share-locked the same way
@@ -1941,21 +1961,26 @@ class ExecutionRegistry:
                 slurm_account_id,
                 slurm_account_origin,
             )
-            if partition_entitlement is not None:
+            partitions = (
+                (partition_entitlement,)
+                if isinstance(partition_entitlement, str)
+                else partition_entitlement or ()
+            )
+            for partition in partitions:
                 _check_partition(
                     cursor,
                     endpoint,
                     execution["project_id"],
                     slurm_account_id,
-                    partition_entitlement,
+                    partition,
                 )
-            if gpu_type_entitlement is not None:
+            for pair in _entitlement_pairs(gpu_type_entitlement):
                 _check_gpu_type(
                     cursor,
                     endpoint,
                     execution["project_id"],
                     slurm_account_id,
-                    gpu_type_entitlement,
+                    pair,
                 )
             for grant in slurm_grants:
                 _check_slurm_grant(

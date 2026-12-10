@@ -15,6 +15,7 @@ from nest.partition_discovery import (
     SCONTROL_COMMAND,
     SINFO_COMMAND,
     DiscoveryUnavailableError,
+    Exclusion,
     PartitionObservation,
     PlacementRefusedError,
     PlacementRequest,
@@ -606,3 +607,65 @@ def test_time_must_be_integer_seconds(time_seconds):
     with pytest.raises(PlacementRefusedError) as error:
         request(time_seconds=time_seconds)
     assert error.value.code == "invalid"
+
+
+@pytest.mark.parametrize("state", ["idle+drain", "mixed+maint", "allocated+reserved", "idle+"])
+def test_compound_states_are_usable_only_when_every_word_is(state):
+    sinfo = f"cpu|up|20|64|256000|infinite|(null)|x86|{state}"
+    with pytest.raises(PlacementRefusedError) as error:
+        place(
+            request(gpus_per_node=0, gpu_type=None, nodes=1, time_seconds=None),
+            obs=observation(sinfo=sinfo),
+        )
+    assert reasons(error.value.decision)["cpu"] == "nodes"
+
+
+def test_a_compound_of_usable_states_stays_usable():
+    sinfo = "cpu|up|20|64|256000|infinite|(null)|x86|mixed+planned"
+    decision = place(
+        request(gpus_per_node=0, gpu_type=None, nodes=1, time_seconds=None),
+        obs=observation(sinfo=sinfo),
+    )
+    assert decision.partition_list == "cpu"
+
+
+def _with(**kwargs):
+    return select_placement(
+        request(),
+        observation(),
+        inventory("h200_32gpu", "h200_long"),
+        enabled=True,
+        entitled_partitions=ALL,
+        gpu_entitlement=GRANTS,
+        now=NOW,
+        **kwargs,
+    )
+
+
+def test_admission_refusals_become_exclusions_before_the_choice():
+    seen = []
+
+    def admit(candidate):
+        seen.append(candidate.partition)
+        if candidate.partition == "h200_32gpu":
+            return Exclusion(candidate.partition, "admission:limit_gpu", "over the limit")
+        return None
+
+    decision = _with(admit=admit)
+    assert seen == ["h200_32gpu", "h200_long"]  # in preference order
+    assert decision.partition_list == "h200_long" and decision.mode == "single"
+    assert reasons(decision)["h200_32gpu"] == "admission:limit_gpu"
+
+
+def test_admission_refusing_every_candidate_refuses_before_submission():
+    with pytest.raises(PlacementRefusedError) as error:
+        _with(admit=lambda c: Exclusion(c.partition, "admission:x", "no"))
+    assert error.value.code == "no_candidates"
+    assert "h200_32gpu: admission:x" in str(error.value)
+
+
+def test_native_needs_permission_and_a_shared_extra_contract():
+    assert _with().mode == "native"
+    assert _with(native=False).partition_list == "h200_32gpu"
+    assert _with(native_key=lambda c: c.partition).mode == "single"
+    assert _with(native_key=lambda c: "same").mode == "native"
