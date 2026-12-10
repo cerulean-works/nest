@@ -96,7 +96,7 @@ class FunctionNameTests(unittest.TestCase):
 
 
 class CallIdentityTests(_DetachedBase):
-    def submit(self, key=None, **fields):
+    def submit_call(self, key=None, **fields):
         return self.stub.SubmitExecution(
             execution_pb2.ExecuteRequest(payload=payload(), **fields),
             timeout=30,
@@ -105,7 +105,7 @@ class CallIdentityTests(_DetachedBase):
 
     def settled(self, **fields):
         """Submits, waits for the preparation, and reads the run once."""
-        status = self.submit(**fields)
+        status = self.submit_call(**fields)
         self.idle()
         return self.get(status.execution_id)
 
@@ -148,10 +148,10 @@ class CallIdentityTests(_DetachedBase):
 
     def test_the_same_key_with_another_function_name_is_the_same_request(self):
         key = uuid.uuid4().hex
-        first = self.submit(key=key, function_name="train:main")
+        first = self.submit_call(key=key, function_name="train:main")
         self.idle()
         # Not an idempotency conflict: the name is not part of the request.
-        again = self.submit(key=key, function_name="train:other")
+        again = self.submit_call(key=key, function_name="train:other")
         self.assertEqual(again.execution_id, first.execution_id)
         digests = self.sql("SELECT request_digest FROM executions")
         self.assertEqual(len(digests), 1)
@@ -160,7 +160,7 @@ class CallIdentityTests(_DetachedBase):
     def test_a_malformed_function_name_is_refused_before_anything_is_sent(self):
         for value in ("no-colon", "m:f g", "m:" + "f" * 400, "m:\u202ef"):
             with self.subTest(value=value):
-                error = self.refused(lambda v=value: self.submit(function_name=v))
+                error = self.refused(lambda v=value: self.submit_call(function_name=v))
                 self.assertEqual(error.code(), grpc.StatusCode.INVALID_ARGUMENT)
                 self.assertEqual(
                     dict(error.trailing_metadata())["nest-error-kind"], "invalid_function_name"
