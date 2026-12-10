@@ -12,7 +12,7 @@ from typing import Any
 from unittest import mock
 
 import psycopg
-from test_console_executions import _BrowserBase, _ConsoleExecutionsBase
+from test_console_executions import _ConsoleExecutionsBase, _ExecutionsBrowserBase
 from test_detached import payload
 
 from nest import _logging
@@ -340,7 +340,7 @@ class BuildLogAccessTests(_BuildBase):
         )
 
 
-class BuildBrowserTests(_BuildBase, _BrowserBase):
+class BuildBrowserTests(_BuildBase, _ExecutionsBrowserBase):
     """The run page's environment build step and its admin-only log tab, in Chromium."""
 
     def test_members_see_the_step_and_platform_admins_the_log_tab(self):
