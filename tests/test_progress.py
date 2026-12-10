@@ -10,6 +10,7 @@ the call's metadata, and progress reaches stderr only, never stdout.
 
 import io
 import itertools
+import os
 import socket
 import threading
 import time
@@ -643,6 +644,7 @@ def test_the_stage_field_keeps_its_number_beside_accounting():
 
 def test_concurrent_calls_share_one_spinner_line(monkeypatch):
     monkeypatch.setattr(progress_module, "_owner", [None])
+    monkeypatch.setattr(progress_module, "_waiting", [])
     stream = Terminal()
     first = Progress("auto", stream, environ={"TERM": "xterm"})
     second = Progress("auto", stream, environ={"TERM": "xterm"})
@@ -676,7 +678,7 @@ def test_concurrent_calls_share_one_spinner_line(monkeypatch):
 
 def test_the_spinner_line_fits_the_terminal(monkeypatch):
     monkeypatch.setattr(progress_module, "_owner", [None])
-    monkeypatch.setattr(progress_module, "_columns", lambda: 30)
+    monkeypatch.setattr(progress_module, "_columns", lambda stream: 30)
     stream = Terminal()
     progress = Progress("auto", stream, environ={"TERM": "xterm"})
     progress.start()
@@ -694,6 +696,74 @@ def test_the_spinner_line_fits_the_terminal(monkeypatch):
     assert any(
         part.startswith(tuple(progress_module._SPINNER)) and "..." in part for part in frames
     )
+
+
+def test_the_next_waiting_call_takes_the_spinner_over(monkeypatch):
+    monkeypatch.setattr(progress_module, "_owner", [None])
+    monkeypatch.setattr(progress_module, "_waiting", [])
+    stream = Terminal()
+    first = Progress("auto", stream, environ={"TERM": "xterm"})
+    second = Progress("auto", stream, environ={"TERM": "xterm"})
+    first.start()
+    second.start()
+    first.accepted("a" * 32)
+    second.accepted("b" * 32)
+    second.observe(status("QUEUED", job=2))
+    threading.Event().wait(0.3)
+    first.finished()
+    first.close()
+    assert progress_module._owner[0] is second
+    handed_over = len(stream.getvalue())
+    threading.Event().wait(0.3)
+    # The waiting call now draws its own phase and elapsed time.
+    later = stream.getvalue()[handed_over:].split("\r\x1b[2K")
+    frames = [part for part in later if part and part[0] in progress_module._SPINNER]
+    assert frames and all("Queued on Slurm (job 2)" in part for part in frames)
+    second.finished()
+    second.close()
+    # Cleanup: nobody owns the line, nobody waits, and no spinner thread is left.
+    assert progress_module._owner[0] is None
+    assert progress_module._waiting == []
+    assert not [t for t in first._threads + second._threads if t.is_alive()]
+    assert stream.getvalue().endswith("nest: Finished in 0s\n")
+
+
+def test_a_call_that_ended_never_takes_the_spinner_over(monkeypatch):
+    monkeypatch.setattr(progress_module, "_owner", [None])
+    monkeypatch.setattr(progress_module, "_waiting", [])
+    stream = Terminal()
+    first = Progress("auto", stream, environ={"TERM": "xterm"})
+    second = Progress("auto", stream, environ={"TERM": "xterm"})
+    other_stream = Progress("auto", Terminal(), environ={"TERM": "xterm"})
+    first.start()
+    second.start()
+    other_stream.start()
+    second.finished()
+    second.close()
+    first.finished()
+    first.close()
+    # The only call left writes to another terminal, so the line stays free.
+    assert progress_module._owner[0] is None
+    assert progress_module._waiting == [other_stream]
+    other_stream.close()
+    assert progress_module._waiting == []
+
+
+def test_the_width_comes_from_the_terminal_behind_stderr(monkeypatch):
+    class Narrow(Terminal):
+        def fileno(self) -> int:
+            return 99
+
+    def size(fd):
+        if fd != 99:
+            raise OSError("not a terminal")
+        return os.terminal_size((24, 10))
+
+    monkeypatch.setattr(progress_module.os, "get_terminal_size", size)
+    monkeypatch.setenv("COLUMNS", "80")
+    assert progress_module._columns(Narrow()) == 24
+    # A stream without a file descriptor falls back to `COLUMNS` (or 80).
+    assert progress_module._columns(io.StringIO()) == 80
 
 
 def test_an_ascii_stream_gets_every_line_in_ascii():

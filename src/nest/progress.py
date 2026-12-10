@@ -85,6 +85,10 @@ _owner: list[Progress | None] = [None]
 """The one call whose spinner line is on the terminal; other calls print their
 phase lines above it."""
 
+_waiting: list[Progress] = []
+"""Terminal calls that are waiting, in start order; the next one on the same stream
+takes the spinner line over when its owner ends."""
+
 _SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 _ASCII_SPINNER = "|/-\\"
 _CLEAR = "\r\x1b[2K"
@@ -160,8 +164,12 @@ def _spinner(stream: TextIO) -> str:
     return _SPINNER if _encodes(stream, _SPINNER) else _ASCII_SPINNER
 
 
-def _columns() -> int:
-    return shutil.get_terminal_size((80, 24)).columns
+def _columns(stream: TextIO) -> int:
+    """The width of the terminal behind `stream` (stderr), even when stdout is redirected."""
+    try:
+        return os.get_terminal_size(stream.fileno()).columns
+    except AttributeError, ValueError, OSError:
+        return shutil.get_terminal_size((80, 24)).columns
 
 
 class Progress:
@@ -171,7 +179,8 @@ class Progress:
     Thread-safe: a poller thread feeds it `GetExecution` answers and, on a
     terminal, a spinner thread redraws the current line, cut to the terminal's
     width. Calls that wait at once share the terminal: the first one draws the
-    spinner line, and the others print their phase lines above it. A stream that
+    spinner line, and the others print their phase lines above it; when it ends,
+    the next waiting call takes the line over. A stream that
     cannot encode `…` gets `...` and an ASCII spinner. Every method is a no-op
     when the mode is `off`, and writing never raises: a closed or broken stream
     silences progress.
@@ -233,6 +242,8 @@ class Progress:
             self._reset()
         if self.tty:
             with self._lock:
+                if self not in _waiting:
+                    _waiting.append(self)
                 spins = _owner[0] is None
                 if spins:
                     _owner[0] = self
@@ -444,7 +455,7 @@ class Progress:
         self._frame += 1
         elapsed = duration(self._clock() - self._started)
         # One line only: a wrapped line could not be cleared with a carriage return.
-        room = max(0, _columns() - len(elapsed) - 5)
+        room = max(0, _columns(self.stream) - len(elapsed) - 5)
         text = self._text if len(self._text) <= room else self._text[: max(0, room - 3)] + "..."
         self._write(f"{_CLEAR}{frame} {text}  {elapsed}")
         self._drawn = True
@@ -456,10 +467,22 @@ class Progress:
             self._drawn = False
 
     def _release(self) -> None:
-        """Clears this call's spinner line and gives up the terminal."""
+        """Clears this call's spinner line and hands the terminal to the next waiting call."""
         self._clear()
-        if _owner[0] is self:
-            _owner[0] = None
+        if self in _waiting:
+            _waiting.remove(self)
+        if _owner[0] is not self:
+            return
+        _owner[0] = None
+        for other in _waiting:
+            if (
+                other.stream is self.stream
+                and other._started is not None
+                and not other._stop.is_set()
+            ):
+                _owner[0] = other
+                other._spawn(other._spin, "nest-progress-spinner")
+                return
 
     def _emit(self, text: str, *, redraw: bool = True) -> None:
         owner = _owner[0]
