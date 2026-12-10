@@ -8,6 +8,11 @@
 
 ## SDK
 
+- **`nest limits` and `nest.project_limits()`** show the limits admission enforces
+  for your Project (GPUs, CPUs, active Runs and the per-request bounds) and what
+  its live Runs hold now, for a User's session or a CI service identity with
+  `run.read`. They need a Controller with `GetProjectLimits` and the Execution
+  Registry (#233).
 - **`nest --version`, `nest version` and `nest.__version__`** print the installed
   SDK version, read from the package metadata. They need no settings or network.
   `v0.1.0a5` and earlier have neither: use
@@ -79,6 +84,9 @@
 
 ## gRPC
 
+- **`GetProjectLimits`** is a new RPC with new messages (`ProjectLimit`,
+  `ResourceUsage`); no existing field changes. Older Controllers answer
+  `UNIMPLEMENTED`. No migration (#233).
 - **`ExecutionStatus.environment_build`** (field 24, message `EnvironmentBuild`)
   carries the latest attempt's environment build: source (`cache_hit` or
   `build`), state, build job ID, environment ID, queued, started and finished

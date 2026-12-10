@@ -161,6 +161,7 @@ trust policy and grant, through the same code, in one transaction. See
 | `GetExecution`, `GetExecutionResult`, `GetExecutionLog` | Its own Executions, with `run.read`. Each allowed log read is recorded. |
 | `CancelExecution` | Its own Executions, with `run.cancel`. |
 | `ListExecutions` | Its own Executions in the `x-nest-project-id` Project on this Platform, with `run.read`. |
+| `GetProjectLimits` | The limits of the `x-nest-project-id` Project on this Platform and its live use, with `run.read`. The use is the Project's total, every owner's Runs included; no Run or owner is named. See [Read the limits and current use](admission-limits#read-the-limits-and-current-use). |
 | `ListEligibleProjects` | Projects where it holds `run.submit` on this Platform, the Provider accepts the Project and a mapped Mode A account resolves. The role is `service`. |
 | `GetCapabilities` | The Controller's request features, with no grant needed. The SDK asks before it sends `time` or `nodes`. It reveals nothing about Projects or Platforms. |
 | `SubmitJob`, `GetJobStatus`, `CancelJob` | `PERMISSION_DENIED`, `noninteractive_auth_unavailable`, whatever is granted. |
@@ -177,7 +178,7 @@ cached.
 | `project.read` | Project | Read the Project's name and the principal's grants. |
 | `platform.read` | Project and Platform | Recorded; shown with the grant. |
 | `run.submit` | Project and Platform | Submit Executions in the Project on that Platform. |
-| `run.read` | Project and Platform | Read the status and result of the principal's own Executions there, and list them. |
+| `run.read` | Project and Platform | Read the status and result of the principal's own Executions there, and list them; read the Project's limits and total use. |
 | `run.cancel` | Project and Platform | Cancel the principal's own Executions there. |
 
 ## Run CI Executions on Slurm
@@ -191,7 +192,7 @@ these differences:
   "recorded only", so a grant may predate this feature. Review the grants first (see
   [Upgrade and rollback](#upgrade-and-rollback)). While it is off, `Execute`,
   `SubmitExecution`, `GetExecution`, `GetExecutionResult`, `GetExecutionLog`, `CancelExecution`,
-  `ListEligibleProjects`, `ListExecutions` and `GetCapabilities` all refuse a service session with `PERMISSION_DENIED`
+  `ListEligibleProjects`, `ListExecutions`, `GetProjectLimits` and `GetCapabilities` all refuse a service session with `PERMISSION_DENIED`
   and `noninteractive_auth_unavailable`, recorded in the audit log, and
   `hpc_authority` in `/api/workload/projects` is `false`. Every supported Compose
   file forwards it as `disabled` unless the deployment's environment sets it, and
