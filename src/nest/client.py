@@ -916,7 +916,7 @@ def execute_remote(
         console_url=lambda eid: console_run_url(
             config, choice.project_id if choice is not None else None, eid
         ),
-        has_environment=request.HasField("environment"),
+        has_environment=project is not None,
     )
     # Reads the call's state for the progress output, once Execute is sent.
     read_status: Callable[[str], Any] | None = None
