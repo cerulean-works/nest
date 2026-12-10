@@ -8,9 +8,11 @@ then run unmodified:
 - `ssh -o BatchMode=yes <host> <command>` runs `<command>` with local bash.
 - `sbatch` runs the batch script synchronously and records its final state, and
   copies its output where the script's `#SBATCH --output` names.
-- `sacct` honors `--format` for the fields the accounting query reads. `ExitCode`
-  is the batch script's exit status (or killing signal), unless
-  `FakeHpc.set_exit_code` set it.
+- `sacct` honors `--format` for the fields the accounting queries read, and
+  `--jobs=<id>,<id>,...`; without `-X` it adds each job's `.batch` step line,
+  which carries `MaxRSS`. `ExitCode` is the batch script's exit status (or killing
+  signal), unless `FakeHpc.set_exit_code` set it. `FakeHpc.hide_accounting`
+  leaves a job out, as while slurmdbd lags.
 - `sbatch` emulates the node's GPU allocation: `--gpus-per-node`, or the script's
   `#SBATCH --gpus-per-node` default, sets `SLURM_GPUS_ON_NODE`, `SLURM_JOB_GPUS`,
   and `CUDA_VISIBLE_DEVICES` as Slurm does. `FakeHpc.gpu_environment` overrides them.
@@ -320,27 +322,43 @@ else:
     sys.exit(1)
 """,
     "sacct": """
-job_id = job_flag(sys.argv[1:])
-path = state_file(job_id)
+log("sacct", argv=sys.argv[1:])
 fmt = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--format=")), "State")
-if path.exists():
+allocations_only = "-X" in sys.argv[1:]
+for job_id in job_flag(sys.argv[1:]).split(","):
+    path = state_file(job_id)
+    # A job slurmdbd has not recorded yet (FakeHpc.hide_accounting) is absent.
+    if not path.exists() or (STATE / f"job-{job_id}.sacct-hidden").exists():
+        continue
     info = meta(job_id)
     state = path.read_text()
     exit_file = STATE / f"job-{job_id}.exit"
+    final = state not in ("PENDING", "RUNNING", "CONFIGURING", "COMPLETING")
     fields = {
         "JobID": job_id,
+        "JobIDRaw": job_id,
         "State": state,
         "ExitCode": (
             exit_file.read_text() if exit_file.exists()
             else "0:0" if state == "COMPLETED" else "1:0"
         ),
+        "Submit": "2026-01-01T00:00:00",
+        "Start": "2026-01-01T00:00:05" if state != "PENDING" else "Unknown",
+        "End": "2026-01-01T00:00:06" if final else "Unknown",
         "Elapsed": "00:00:01",
+        "ElapsedRaw": "1",
         "Account": info.get("account", ""),
         "User": os.environ.get("USER", "nest"),
         "NodeList": "fake-node1",
-        "AllocTRES": f"cpu=1,gres/gpu={info.get('gpus', '0')},node=1",
+        "AllocTRES": f"cpu=1,gres/gpu={info.get('gpus', '0')},mem=1G,node=1",
+        "TotalCPU": "00:00.500",
+        "MaxRSS": "",
     }
     print("|".join(fields[field] for field in fmt.split(",")))
+    if not allocations_only:
+        step = {**fields, "JobID": f"{job_id}.batch", "JobIDRaw": f"{job_id}.batch",
+                "MaxRSS": "2048K", "AllocTRES": "cpu=1,mem=1G,node=1"}
+        print("|".join(step[field] for field in fmt.split(",")))
 """,
     "scancel": """
 job_id = sys.argv[1]
@@ -960,6 +978,14 @@ class FakeHpc:
     def set_job_state(self, job_id: int, state: str) -> None:
         """Records a job's state, as if Slurm had moved it (for example to `COMPLETED`)."""
         (self.state / f"job-{job_id}.state").write_text(state)
+
+    def hide_accounting(self, job_id: int, hidden: bool = True) -> None:
+        """Makes `sacct` omit a job, as while slurmdbd has not recorded it yet."""
+        marker = self.state / f"job-{job_id}.sacct-hidden"
+        if hidden:
+            marker.write_text("")
+        else:
+            marker.unlink(missing_ok=True)
 
     def set_exit_code(self, job_id: int, exit_code: str) -> None:
         """Records the `ExitCode` `sacct` reports for a job, such as `"0:15"`."""

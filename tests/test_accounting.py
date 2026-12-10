@@ -1,0 +1,419 @@
+"""Slurm accounting per attempt via a batched, durable queue (#263).
+
+The parsers and the batch query run without a database, against a scripted
+transport. The queue and collector run against a real PostgreSQL (see
+`postgres_fixture`) with a recording stand-in for the Slurm backend, so the number
+of `sacct` calls can be asserted exactly. The Console and `GetExecution` views
+run end to end against `FakeHpc` in `test_console_executions.py`.
+"""
+
+import math
+import unittest
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+
+from test_executions import _Base
+from test_transport import FakeTransport, _config
+
+from nest.accounting import AccountingCollector
+from nest.backends.slurm import (
+    SlurmBackend,
+    SlurmJobAccounting,
+    parse_cpu_time,
+    parse_size,
+    parse_slurm_time,
+    parse_tres,
+)
+from nest.backends.transport import CommandResult
+from nest.db.accounting import AccountingQueue
+from nest.errors import SSHTimeoutError
+
+FINISHED = datetime(2026, 1, 1, 0, 0, 6, tzinfo=UTC)
+
+
+class ParseTests(unittest.TestCase):
+    def test_sizes(self):
+        self.assertEqual(parse_size("2048K"), 2048 * 1024)
+        self.assertEqual(parse_size("1.5G"), int(1.5 * 1024**3))
+        self.assertEqual(parse_size("123"), 123)
+        self.assertEqual(parse_size("16", "M"), 16 * 1024**2)
+        for unset in ("", None, "n/a", "12Q", "-1K"):
+            with self.subTest(value=unset):
+                self.assertIsNone(parse_size(unset))
+
+    def test_cpu_times(self):
+        self.assertEqual(parse_cpu_time("00:01.500"), 1.5)
+        self.assertEqual(parse_cpu_time("02:03"), 123)
+        self.assertEqual(parse_cpu_time("01:02:03"), 3723)
+        self.assertEqual(parse_cpu_time("1-00:00:01"), 86401)
+        for unset in ("", None, "Unknown", "1:2:3:4"):
+            with self.subTest(value=unset):
+                self.assertIsNone(parse_cpu_time(unset))
+
+    def test_times_are_utc_and_unknown_is_none(self):
+        self.assertEqual(parse_slurm_time("2026-01-01T00:00:06"), FINISHED)
+        for unset in ("Unknown", "None", "", None):
+            with self.subTest(value=unset):
+                self.assertIsNone(parse_slurm_time(unset))
+
+    def test_tres_counts_and_gpu_type(self):
+        tres = parse_tres("billing=4,cpu=4,gres/gpu:a100=2,gres/gpu=2,mem=16G,node=1")
+        self.assertEqual(
+            (tres.cpus, tres.memory_mb, tres.gpus, tres.gpu_type), (4, 16384, 2, "a100")
+        )
+        # Only typed entries: their sum is the count.
+        typed = parse_tres("cpu=1,gres/gpu:h100=1,gres/gpu:a100=1,mem=512M")
+        self.assertEqual((typed.gpus, typed.gpu_type, typed.memory_mb), (2, "h100", 512))
+        # Nothing reported is nothing assumed.
+        self.assertEqual(parse_tres(None), parse_tres(""))
+        self.assertIsNone(parse_tres("cpu=1").gpus)
+
+
+SACCT = (
+    "41|COMPLETED|0:0|2026-01-01T00:00:00|2026-01-01T00:00:05|2026-01-01T00:00:06|1|acct|alice|"
+    "gpu01|cpu=4,gres/gpu:a100=1,gres/gpu=1,mem=8G,node=1|00:03.000|\n"
+    "41.batch|COMPLETED|0:0|2026-01-01T00:00:00|2026-01-01T00:00:05|2026-01-01T00:00:06|1|acct|"
+    "alice|gpu01|cpu=4,mem=8G,node=1|00:02.000|1024K\n"
+    "41.0|COMPLETED|0:0|2026-01-01T00:00:00|2026-01-01T00:00:05|2026-01-01T00:00:06|1|acct|"
+    "alice|gpu01|cpu=4,mem=8G,node=1|00:01.000|4096K\n"
+    "42|RUNNING|0:0|2026-01-01T00:00:00|2026-01-01T00:00:05|Unknown|1|acct|alice|gpu02|"
+    "cpu=1,node=1||\n"
+    "99|COMPLETED|0:0|||||||||\n"
+)
+
+
+class BatchQueryTests(unittest.TestCase):
+    def backend(self, handler):
+        return SlurmBackend(_config(), FakeTransport(handler))
+
+    def test_one_call_names_every_job_and_reads_steps(self):
+        backend = self.backend(lambda command: CommandResult(0, SACCT.encode()))
+        records = backend.accounting_batch([43, 41, 42, 41])
+        [command] = backend.transport.commands
+        # One sacct call, steps included (no -X), times in UTC.
+        self.assertIn("TZ=UTC sacct -n -P --jobs=41,42,43 ", command)
+        self.assertNotIn(" -X", command)
+        # 43 was not reported: absent, never zero. 99 was not asked for: ignored.
+        self.assertEqual(sorted(records), [41, 42])
+        done = records[41]
+        self.assertTrue(done.final)
+        self.assertEqual(
+            (done.state, done.exit_code, done.elapsed_seconds), ("COMPLETED", "0:0", 1)
+        )
+        self.assertEqual(done.start_time, FINISHED - timedelta(seconds=1))
+        self.assertEqual((done.alloc_cpus, done.alloc_memory_mb), (4, 8192))
+        self.assertEqual((done.alloc_gpus, done.gpu_type), (1, "a100"))
+        self.assertEqual(done.total_cpu_seconds, 3.0)
+        # The largest MaxRSS of its steps.
+        self.assertEqual(done.max_rss_bytes, 4096 * 1024)
+        self.assertEqual(done.raw.count("\n"), 2)
+        self.assertTrue(done.raw.startswith("41|"))
+        # Still running: reported, but not final.
+        self.assertFalse(records[42].final)
+        self.assertIsNone(records[42].max_rss_bytes)
+
+    def test_bounds(self):
+        backend = self.backend(lambda command: CommandResult(0))
+        for bad in ([], [0], list(range(1, SlurmBackend.ACCOUNTING_BATCH_LIMIT + 2))):
+            with self.subTest(count=len(bad)), self.assertRaises(ValueError):
+                backend.accounting_batch(bad)
+        self.assertEqual(backend.transport.commands, [])
+        self.assertEqual(backend.accounting_batch([5]), {})
+
+
+class RecordingBackend:
+    """Stands in for `SlurmBackend.accounting_batch`, counting its calls."""
+
+    ACCOUNTING_BATCH_LIMIT = SlurmBackend.ACCOUNTING_BATCH_LIMIT
+
+    def __init__(self):
+        self.config = _config(ssh_timeout=5)
+        self.calls: list[list[int]] = []
+        self.hidden: set[int] = set()
+        self.running: set[int] = set()
+        self.fail = False
+
+    def accounting_batch(self, job_ids):
+        self.calls.append(list(job_ids))
+        if self.fail:
+            raise SSHTimeoutError("timed out")
+        records = {}
+        for job_id in job_ids:
+            if job_id in self.hidden:
+                continue
+            running = job_id in self.running
+            records[job_id] = SlurmJobAccounting(
+                job_id=job_id,
+                state="RUNNING" if running else "COMPLETED",
+                exit_code="0:0",
+                submit_time=FINISHED - timedelta(seconds=10),
+                start_time=FINISHED - timedelta(seconds=4),
+                end_time=None if running else FINISHED,
+                elapsed_seconds=4,
+                account="secret-acct",
+                user="secret-user",
+                node_list="gpu01",
+                alloc_tres="cpu=2,mem=4G,node=1",
+                alloc_cpus=2,
+                alloc_memory_mb=4096,
+                total_cpu_seconds=6.5,
+                max_rss_bytes=1 << 20,
+                raw=f"{job_id}|COMPLETED|0:0|secret-acct|secret-user",
+            )
+        return records
+
+
+class QueueTests(_Base):
+    def setUp(self):
+        super().setUp()
+        self.queue = AccountingQueue(self.db)
+        self.slurm = RecordingBackend()
+        self.next_job = 1000
+
+    def collector(self, *, batch=100, interval=60.0, deadline=86400.0, queue=None):
+        return AccountingCollector(
+            queue or self.queue,
+            self.slurm,  # ty: ignore[invalid-argument-type]
+            self.alpha.id,
+            interval=interval,
+            batch=batch,
+            deadline=deadline,
+        )
+
+    def status(self, attempt_id, queue=None) -> str:
+        stored = (queue or self.queue).get(attempt_id)
+        assert stored is not None
+        return stored.status
+
+    def finished(self, status="succeeded", *, job=True):
+        execution, _ = self.register()
+        attempt = self.begin(execution.execution_id)
+        if job:
+            self.next_job += 1
+            self.registry.record_submission(attempt.id, self.next_job)
+        return self.registry.finish_attempt(attempt.id, status), (self.next_job if job else None)
+
+    def open_window(self):
+        """As if the Platform's interval had passed since its last sacct call."""
+        self.conn.execute(
+            "UPDATE accounting_collectors SET last_query_at = now() - interval '1 day'"
+        )
+
+    def due_now(self):
+        """As if every pending row's backoff had passed."""
+        self.conn.execute(
+            "UPDATE execution_attempt_accounting SET next_attempt_at = now() "
+            "WHERE status = 'pending'"
+        )
+
+    def test_a_final_attempt_with_a_job_is_queued_in_its_own_transaction(self):
+        attempt, job = self.finished()
+        stored = self.queue.get(attempt.id)
+        assert stored is not None
+        self.assertEqual((stored.status, stored.tries), ("pending", 0))
+        [row] = self.conn.execute(
+            "SELECT platform_id, slurm_job_id FROM execution_attempt_accounting "
+            "WHERE attempt_id = %s",
+            (attempt.id,),
+        ).fetchall()
+        self.assertEqual(row, (self.alpha.id, job))
+        # A failed or cancelled job is queued too; one that never reached Slurm is not.
+        failed, _ = self.finished("failed")
+        self.assertIsNotNone(self.queue.get(failed.id))
+        never, _ = self.finished("failed", job=False)
+        self.assertIsNone(self.queue.get(never.id))
+
+    def test_calls_are_bounded_by_interval_and_batch_under_load(self):
+        jobs = 120
+        for _ in range(jobs):
+            self.finished()
+        collector = self.collector(batch=50)
+        # Many jobs ended at once: one call of at most 50 per interval, however
+        # often the loop wakes.
+        for _ in range(5):
+            collector.collect()
+        self.assertEqual([len(call) for call in self.slurm.calls], [50])
+        windows = 1
+        while self.queue.backlog(self.alpha.id)[0]:
+            self.open_window()
+            windows += 1
+            for _ in range(3):
+                collector.collect()
+        self.assertEqual(len(self.slurm.calls), windows)
+        self.assertEqual(len(self.slurm.calls), math.ceil(jobs / 50))
+        self.assertTrue(all(len(call) <= 50 for call in self.slurm.calls))
+        self.assertEqual(sum(len(call) for call in self.slurm.calls), jobs)
+
+    def test_replicas_of_a_platform_share_the_interval(self):
+        for _ in range(3):
+            self.finished()
+        replicas = [
+            self.collector(batch=1),
+            self.collector(batch=1, queue=AccountingQueue(self.db)),
+        ]
+        for replica in replicas * 3:
+            replica.collect()
+        self.assertEqual(len(self.slurm.calls), 1)
+
+    def test_a_record_stores_what_slurm_reported(self):
+        attempt, _ = self.finished()
+        self.collector().collect()
+        stored = self.queue.get(attempt.id)
+        assert stored is not None
+        self.assertEqual(stored.status, "recorded")
+        self.assertEqual((stored.slurm_state, stored.exit_code), ("COMPLETED", "0:0"))
+        self.assertEqual((stored.queue_wait_seconds, stored.elapsed_seconds), (6, 4))
+        self.assertEqual((stored.alloc_cpus, stored.alloc_memory_mb), (2, 4096))
+        self.assertIsNone(stored.alloc_gpus)  # not reported, not zero
+        self.assertEqual((stored.total_cpu_seconds, stored.max_rss_bytes), (6.5, 1 << 20))
+        self.assertIn("secret-acct", stored.raw_record or "")
+        self.assertIsNotNone(stored.settled_at)
+
+    def test_partial_and_late_records_are_retried_with_backoff(self):
+        done, _ = self.finished()
+        lagging, lag_job = self.finished()
+        running, run_job = self.finished()
+        self.slurm.hidden.add(lag_job)
+        self.slurm.running.add(run_job)
+        self.collector().collect()
+        self.assertEqual(self.status(done.id), "recorded")
+        for attempt, reason in ((lagging, "no accounting record yet"), (running, "not final")):
+            stored = self.queue.get(attempt.id)
+            assert stored is not None
+            self.assertEqual((stored.status, stored.tries), ("pending", 1))
+            self.assertIn(reason, stored.last_error or "")
+            self.assertIsNone(stored.slurm_state)
+        # Not due again until their backoff passes, even with the window open.
+        self.open_window()
+        self.collector().collect()
+        self.assertEqual(len(self.slurm.calls), 1)
+        delays = self.conn.execute(
+            "SELECT next_attempt_at - now() FROM execution_attempt_accounting "
+            "WHERE status = 'pending'"
+        ).fetchall()
+        self.assertTrue(all(timedelta(seconds=50) < d < timedelta(seconds=61) for (d,) in delays))
+        # slurmdbd catches up: the next try records both.
+        self.slurm.hidden.clear()
+        self.slurm.running.clear()
+        self.open_window()
+        self.due_now()
+        self.collector().collect()
+        self.assertEqual(self.slurm.calls[-1], sorted([lag_job, run_job]))
+        for attempt in (lagging, running):
+            self.assertEqual(self.status(attempt.id), "recorded")
+
+    def test_backoff_doubles_and_stops_at_the_deadline(self):
+        attempt, job = self.finished()
+        self.slurm.hidden.add(job)
+        queue = self.queue
+        backoff, cap, deadline = timedelta(minutes=1), timedelta(hours=1), timedelta(hours=24)
+        waits = []
+        for _ in range(4):
+            queue.retry(attempt.id, "x", backoff=backoff, max_backoff=cap, deadline=deadline)
+            [(wait,)] = self.conn.execute(
+                "SELECT next_attempt_at - now() FROM execution_attempt_accounting "
+                "WHERE attempt_id = %s",
+                (attempt.id,),
+            ).fetchall()
+            waits.append(round(wait.total_seconds() / 60))
+        self.assertEqual(waits, [1, 2, 4, 8])
+        # Near the deadline, the next try is at the deadline, not after it.
+        self.conn.execute(
+            "UPDATE execution_attempt_accounting SET enqueued_at = now() - interval '23h59m50s' "
+            "WHERE attempt_id = %s",
+            (attempt.id,),
+        )
+        queue.retry(attempt.id, "x", backoff=backoff, max_backoff=cap, deadline=deadline)
+        [(wait,)] = self.conn.execute(
+            "SELECT next_attempt_at - now() FROM execution_attempt_accounting "
+            "WHERE attempt_id = %s",
+            (attempt.id,),
+        ).fetchall()
+        self.assertLessEqual(wait, timedelta(seconds=10))
+
+    def test_a_missing_record_is_unavailable_after_the_deadline(self):
+        attempt, job = self.finished()
+        self.slurm.hidden.add(job)
+        self.collector().collect()
+        self.conn.execute(
+            "UPDATE execution_attempt_accounting SET enqueued_at = now() - interval '25 hours'"
+        )
+        self.open_window()
+        self.due_now()
+        self.collector().collect()
+        # It was asked once more before being given up.
+        self.assertEqual(self.slurm.calls, [[job], [job]])
+        stored = self.queue.get(attempt.id)
+        assert stored is not None
+        self.assertEqual((stored.status, stored.tries), ("unavailable", 2))
+        # Nothing is filled in.
+        self.assertIsNone(stored.exit_code)
+        self.assertIsNone(stored.elapsed_seconds)
+        self.assertIsNone(stored.raw_record)
+        # Never asked again, and a late record does not change it.
+        self.slurm.hidden.clear()
+        self.open_window()
+        self.due_now()
+        self.collector().collect()
+        self.assertEqual(len(self.slurm.calls), 2)
+        self.assertFalse(self.queue.record(attempt.id, self.slurm.accounting_batch([job])[job]))
+
+    def test_a_failed_query_is_retried_and_counts_toward_the_deadline(self):
+        attempt, _ = self.finished()
+        self.slurm.fail = True
+        self.collector().collect()
+        stored = self.queue.get(attempt.id)
+        assert stored is not None
+        self.assertEqual((stored.status, stored.tries), ("pending", 1))
+        self.assertEqual(stored.last_error, "sacct query failed (ssh_timeout)")
+
+    def test_queued_and_claimed_rows_survive_a_restart(self):
+        leased, _ = self.finished()
+        waiting, _ = self.finished()
+        lease = timedelta(minutes=5)
+        # A Controller claims one row, then stops before storing anything.
+        [job] = self.queue.claim(self.alpha.id, interval=timedelta(0), limit=1, lease=lease)
+        self.assertEqual(job.attempt_id, leased.id)
+        queue = AccountingQueue(self.open_database())
+        # After the restart the unclaimed row is due; the claimed one waits for
+        # its lease to end, so a batch in progress elsewhere is never asked twice.
+        self.open_window()
+        again = queue.claim(self.alpha.id, interval=timedelta(0), limit=10, lease=lease)
+        self.assertEqual([j.attempt_id for j in again], [waiting.id])
+        # Once the leases end, both are collected; neither was lost.
+        self.open_window()
+        self.due_now()
+        self.assertEqual(self.collector(queue=queue).collect(), 2)
+        for attempt in (leased, waiting):
+            self.assertEqual(self.status(attempt.id, queue), "recorded")
+
+    def test_other_platforms_rows_are_not_claimed(self):
+        self.finished()
+        self.assertEqual(
+            self.queue.claim(
+                self.beta.id, interval=timedelta(0), limit=10, lease=timedelta(minutes=1)
+            ),
+            [],
+        )
+
+    def test_the_per_job_exit_code_reads_the_stored_record_without_a_query(self):
+        from nest.detached import final_exit_code
+
+        attempt, _ = self.finished()
+        self.collector().collect()
+        stored = self.queue.get(attempt.id)
+
+        class NoSlurm:
+            class backend:
+                @staticmethod
+                def accounting(job_id):
+                    raise AssertionError("asked Slurm for a stored record")
+
+            @staticmethod
+            def operable(attempt):
+                return "other_platform"
+
+        self.assertEqual(final_exit_code(NoSlurm, attempt, stored), (0, 0))  # ty: ignore[invalid-argument-type]
+        self.assertIsNone(
+            final_exit_code(NoSlurm, attempt, replace(stored, status="unavailable"))  # ty: ignore[invalid-argument-type]
+        )
