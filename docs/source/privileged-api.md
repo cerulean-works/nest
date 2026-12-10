@@ -193,8 +193,10 @@ for one User, newest first, whoever made them: each has `id`, `occurred_at`,
 
 `POST /api/admin/users/<user-id>/delete` deletes another User. It takes
 `{"reason": "..."}` and answers `200 {"changed": bool, "revoked_sessions": int,
-"user": {...}}`. Deletion is a final, audited tombstone (migration 0024), not
-erasure. A repeated request answers `changed: false` and writes and records
+"revoked_invitations": int, "user": {...}}`. Deletion is a final, audited
+tombstone (migration 0024), not erasure: no deleted User can be restored, and
+erasing personal data is a [manual operator
+step](platform-admin#erase-a-deleted-users-personal-data). A repeated request answers `changed: false` and writes and records
 nothing.
 
 On top of the checks every route makes, the server does this in one transaction:
@@ -207,8 +209,13 @@ On top of the checks every route makes, the server does this in one transaction:
 3. It locks the target's row, then refuses with `409 deletion_blocked`:
    - `reason` `project_owner` while they own a live Project, until its ownership is
      transferred through the Project's normal flow. `ids` lists those Projects.
+   - `reason` `last_project_admin` where they are an Admin of a live Project and
+     no other active Owner or Admin would remain (its Owner is disabled). `ids`
+     lists those Projects.
    - `reason` `last_org_admin` where no other active `org_admin` would remain in
-     an Organization.
+     an Organization. `ids` lists those Organizations.
+
+   The delete flow transfers no role. The administrator transfers it first.
 
    It refuses with `409 last_platform_admin` if no other active administrator
    would remain.
@@ -217,6 +224,9 @@ On top of the checks every route makes, the server does this in one transaction:
 5. It revokes every browser and CLI session (`revoked_reason` `user_deleted`) and
    their access tokens.
 6. It ends their platform roles.
+7. It revokes every pending email invitation they sent and every live invite link
+   they created (`revoked_invitations`). Each is recorded as `invitation.revoked`
+   or `invite_link.revoked`, with the caller as actor and the reason as `note`.
 
 From the commit on, the User is refused everywhere because every check requires an
 active User. That covers sign-in, session refresh, CLI approval, Project and
@@ -230,6 +240,9 @@ creates a new account. Concurrent requests behave as follows:
 - **Ownership transfer or new membership.** One that committed first is seen, and
   the deletion is refused. One that started later is refused by the database
   (`memberships_not_deleted_user`).
+- **An invitation or invite link they issue.** Creating one share-locks the
+  issuer's row. One that committed first is revoked by the deletion. One that
+  started later waits, then is refused (`issuer_not_authorized`).
 
 **Kept as is:**
 
@@ -237,14 +250,15 @@ creates a new account. Concurrent requests behave as follows:
 - Project and Organization memberships, which grant nothing now
 - executions already admitted (none is cancelled, and operator reconciliation still
   works), reservations and accounting
-- invitations they sent and invite links they created, which their Projects'
-  administrators can revoke
+- completed, expired and revoked invitations they sent, and spent invite links,
+  as history
 - HPC account bindings and every audit record
 
 No Project is deleted or transferred. No Platform grant, Slurm account link,
 Provider approval or service principal changes. A deleted User cannot be enabled,
 disabled, made an administrator or given a membership again: the database refuses
-it. Restoring or physically erasing a User is not supported.
+it. Restoring a User is not supported, and Nest never erases personal data on its
+own.
 
 The security audit log records `user.deleted`, with the caller as actor and the
 reason as `note`. Each ended role is recorded as `platform_role_revoked` in
@@ -258,13 +272,16 @@ shows. It returns:
 
 - `user`
 - `owned_projects` (`id`, `name`)
-- `sole_org_admin` (Organization IDs)
+- `sole_admin_projects` (`id`, `name`): live Projects where no other active Owner
+  or Admin would remain
+- `sole_org_admin` (Organization IDs) and `sole_org_admin_organizations` (`id`,
+  `name`)
 - counts of `project_memberships`, `organization_memberships`,
   `active_executions` (an attempt in flight), `active_sessions`,
   `pending_invitations` (pending email invitations they sent, plus live invite
-  links they created) and `hpc_bindings`
+  links they created, which the deletion revokes) and `hpc_bindings`
 - `blockers`: any of `self_deletion`, `already_deleted`, `project_owner`,
-  `last_org_admin` and `last_platform_admin`
+  `last_project_admin`, `last_org_admin` and `last_platform_admin`
 
 It changes nothing. The deletion checks everything again.
 

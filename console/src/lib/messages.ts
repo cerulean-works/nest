@@ -54,6 +54,8 @@ export const REASONS: Record<string, string> = {
 	self_deletion: 'You can’t delete yourself. Another platform administrator can.',
 	project_owner:
 		'They still own a Project. Only its current Owner can transfer it to another member, so a disabled Owner has to be re-enabled to do that first.',
+	last_project_admin:
+		'They are the only active Owner or Admin of a Project. Make another member an Admin there, or re-enable its Owner, first.',
 	last_org_admin:
 		'They are the only active admin of an Organization. Add another org admin there first.'
 };

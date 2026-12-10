@@ -35,6 +35,8 @@ from nest.authz.admin import ROLE_CHANGE_LOCK
 from nest.authz.policy import Action
 from nest.db import (
     DatabaseError,
+    InvitationStore,
+    InvitationUnavailableError,
     SessionRefreshError,
     SessionStore,
     UserDeletedError,
@@ -91,6 +93,26 @@ class _DeletionBase(_Base):
 
     def delete(self, target: uuid.UUID, actor: uuid.UUID | None = None, reason="offboarded"):
         return self.admin_service.delete_user(browser(actor or self.root), target, reason=reason)
+
+    def invite(self, pid: uuid.UUID, issuer: uuid.UUID, email: str, ttl: float = 3600):
+        return InvitationStore(self.db).create_email_invitation(
+            pid,
+            email,
+            "member",
+            invited_by_user_id=issuer,
+            token_hash=hash_token(uuid.uuid4().hex),
+            ttl_seconds=ttl,
+        )
+
+    def link(self, pid: uuid.UUID, creator: uuid.UUID, max_uses: int = 5):
+        return InvitationStore(self.db).create_invite_link(
+            pid,
+            "viewer",
+            created_by_user_id=creator,
+            token_hash=hash_token(uuid.uuid4().hex),
+            ttl_seconds=3600,
+            max_uses=max_uses,
+        )
 
 
 class DeletionServiceTests(_DeletionBase):
@@ -283,6 +305,162 @@ class DeletionServiceTests(_DeletionBase):
         self.assertTrue(self.delete(bob).changed)
         self.assertEqual(self.store.role_of(lab, carol), "owner")
         self.assertIsNotNone(self.store.get_project(lab))
+
+    def test_deletion_revokes_the_invitations_they_sent(self):
+        owner = self.user("owner")
+        bob = self.user("bob")
+        pid = owned_project(self.projects, owner, "lab").id
+        self.projects.add_member(browser(owner), pid, bob, "admin")
+        sent = self.invite(pid, bob, "new@example.com")
+        link = self.link(pid, bob)
+        spent = self.link(pid, bob, max_uses=1)
+        self.sql("UPDATE project_invite_links SET use_count = 1 WHERE id = %s", spent.id)
+        stale = self.invite(pid, bob, "stale@example.com")
+        self.sql(
+            "UPDATE project_email_invitations SET created_at = now() - interval '2 minutes', "
+            "expires_at = now() - interval '1 minute' WHERE id = %s",
+            stale.id,
+        )
+        others = (self.invite(pid, owner, "other@example.com"), self.link(pid, owner))
+
+        impact = self.admin_service.deletion_impact(browser(self.root), bob)
+        self.assertEqual(impact.pending_invitations, 2)
+        deleted = self.delete(bob, reason="left the lab")
+        self.assertEqual(deleted.revoked_invitations, 2)
+        self.assertEqual(
+            self.sql(
+                "SELECT status, revoked_by_user_id FROM project_email_invitations WHERE id = %s",
+                sent.id,
+            ),
+            [("revoked", self.root)],
+        )
+        self.assertEqual(
+            self.sql("SELECT revoked_by_user_id FROM project_invite_links WHERE id = %s", link.id),
+            [(self.root,)],
+        )
+        # Spent, expired and other issuers' invitations are left as they are.
+        self.assertEqual(
+            self.sql("SELECT revoked_at FROM project_invite_links WHERE id = %s", spent.id),
+            [(None,)],
+        )
+        self.assertEqual(
+            self.sql("SELECT status FROM project_email_invitations WHERE id = %s", stale.id),
+            [("pending",)],
+        )
+        self.assertEqual(
+            self.sql("SELECT status FROM project_email_invitations WHERE id = %s", others[0].id),
+            [("pending",)],
+        )
+        self.assertEqual(
+            self.sql("SELECT revoked_at FROM project_invite_links WHERE id = %s", others[1].id),
+            [(None,)],
+        )
+        # Each revocation is audited with the administrator as actor and the reason.
+        revoked = sorted(
+            (e.event, e.resource_id, e.actor_user_id, e.note)
+            for e in self.audit.events(project_id=pid, limit=100)
+            if e.event in ("invitation.revoked", "invite_link.revoked")
+        )
+        self.assertEqual(
+            revoked,
+            [
+                ("invitation.revoked", str(sent.id), self.root, "left the lab"),
+                ("invite_link.revoked", str(link.id), self.root, "left the lab"),
+            ],
+        )
+        # A repeated deletion revokes nothing more.
+        self.assertEqual(self.delete(bob).revoked_invitations, 0)
+
+    def test_the_last_active_project_admin_must_hand_over_first(self):
+        owner = self.user("owner")
+        bob = self.user("bob")
+        carol = self.user("carol")
+        lab = owned_project(self.projects, owner, "lab").id
+        self.projects.add_member(browser(owner), lab, bob, "admin")
+        self.projects.add_member(browser(owner), lab, carol, "member")
+        # With an active Owner, an Admin is never the last one.
+        self.assertEqual(self.admin_service.deletion_impact(browser(self.root), bob).blockers, ())
+        self.identities.set_user_status(owner, "disabled")
+        impact = self.admin_service.deletion_impact(browser(self.root), bob)
+        self.assertEqual(impact.blockers, ("last_project_admin",))
+        self.assertEqual([p.id for p in impact.sole_admin_projects], [lab])
+        with self.assertRaises(UserDeletionBlockedError) as caught:
+            self.delete(bob)
+        self.assertEqual(
+            (caught.exception.reason, caught.exception.ids), ("last_project_admin", (lab,))
+        )
+        self.assertEqual(self.status(bob), "active")
+        # Another active Admin lets the deletion proceed; the delete transfers nothing.
+        self.projects.change_role(browser(bob), lab, carol, "admin")
+        self.assertEqual(self.admin_service.deletion_impact(browser(self.root), bob).blockers, ())
+        self.assertTrue(self.delete(bob).changed)
+        self.assertEqual(self.store.role_of(lab, carol), "admin")
+        self.assertEqual(self.store.role_of(lab, owner), "owner")
+
+    def test_the_impact_names_the_organizations_that_block(self):
+        bob = self.user("bob")
+        orgs = OrganizationService(self.db, self.projects.authorizer)
+        org = orgs.create_organization(browser(bob), "Physics")
+        impact = self.admin_service.deletion_impact(browser(self.root), bob)
+        self.assertEqual(impact.blockers, ("last_org_admin",))
+        self.assertEqual(
+            (impact.sole_org_admin, impact.sole_org_admin_names), ((org.id,), ("Physics",))
+        )
+
+    def test_personal_data_can_be_erased_by_the_operator_after_deletion(self):
+        """The manual erase in "Erase a deleted user's personal data" works, and the
+        erased User's identity still refuses sign-in without creating an account."""
+        bob = self.user("bob")
+        self.identities.link_identity(
+            bob,
+            issuer="https://accounts.google.com",
+            subject="bob-sub",
+            email="bob@example.com",
+            email_verified=True,
+        )
+        erase = (
+            (
+                "UPDATE users SET display_name = NULL, email = NULL, updated_at = now() "
+                "WHERE id = %(u)s AND status = 'deleted'"
+            ),
+            (
+                "UPDATE user_identities SET email = NULL, email_verified = false "
+                "WHERE user_id = %(u)s "
+                "AND EXISTS (SELECT 1 FROM users WHERE id = %(u)s AND status = 'deleted')"
+            ),
+        )
+
+        def run_erase():
+            with connect(self.url) as conn, conn.transaction():
+                for statement in erase:
+                    conn.execute(statement, {"u": bob})
+
+        run_erase()
+        # Nothing is erased while the User is not deleted.
+        self.assertEqual(
+            self.sql("SELECT display_name, email FROM users WHERE id = %s", bob),
+            [("bob", "bob@example.com")],
+        )
+        self.delete(bob)
+        run_erase()
+        self.assertEqual(
+            self.sql("SELECT display_name, email, status FROM users WHERE id = %s", bob),
+            [(None, None, "deleted")],
+        )
+        self.assertEqual(
+            self.sql("SELECT email, email_verified FROM user_identities WHERE user_id = %s", bob),
+            [(None, False)],
+        )
+        users = self.counts("users")
+        user, _, created = self.identities.sign_in(
+            issuer="https://accounts.google.com",
+            subject="bob-sub",
+            email="bob@example.com",
+            email_verified=True,
+        )
+        self.assertEqual((user.id, created, self.counts("users")), (bob, False, users))
+        with self.assertRaises(UserDeletedError):
+            self.session(bob)
 
     def test_the_last_active_org_admin_is_never_removed(self):
         bob = self.user("bob")
@@ -612,6 +790,75 @@ class DeletionConcurrencyTests(_DeletionBase):
         self.assertIn("memberships_not_deleted_user", str(t.get("error")))
         self.assertEqual(self.store.role_of(pid, owner), "owner")
 
+    def test_an_invitation_issued_during_a_deletion_is_refused(self):
+        owner = self.user("owner")
+        bob = self.user("bob")
+        pid = owned_project(self.projects, owner, "lab").id
+        self.projects.add_member(browser(owner), pid, bob, "admin")
+        holder = connect(self.url)
+        self.addCleanup(holder.close)
+        holder.autocommit = False
+        holder.execute("SELECT 1 FROM users WHERE id = %s FOR UPDATE", (bob,))
+        email, e = self.in_background(lambda: self.invite(pid, bob, "late@example.com"))
+        link, k = self.in_background(lambda: self.link(pid, bob))
+        self.wait_for_lock_waiters(2)
+        self.assertTrue(email.is_alive() and link.is_alive())
+        holder.execute(
+            "UPDATE users SET status = 'deleted', disabled_at = now(), deleted_at = now() "
+            "WHERE id = %s",
+            (bob,),
+        )
+        holder.commit()
+        email.join(30)
+        link.join(30)
+        # Both waited behind the deletion's row lock, then found the issuer deleted.
+        for outcome in (e, k):
+            error = outcome.get("error")
+            self.assertIsInstance(error, InvitationUnavailableError)
+            self.assertEqual(getattr(error, "reason", None), "issuer_not_authorized")
+        self.assertEqual(
+            self.sql(
+                "SELECT (SELECT count(*) FROM project_email_invitations "
+                "WHERE invited_by_user_id = %s) + (SELECT count(*) FROM project_invite_links "
+                "WHERE created_by_user_id = %s)",
+                bob,
+                bob,
+            ),
+            [(0,)],
+        )
+
+    def test_a_deletion_waits_for_an_invitation_in_flight_and_revokes_it(self):
+        owner = self.user("owner")
+        bob = self.user("bob")
+        pid = owned_project(self.projects, owner, "lab").id
+        self.projects.add_member(browser(owner), pid, bob, "admin")
+        issuing = connect(self.url)
+        self.addCleanup(issuing.close)
+        issuing.autocommit = False
+        invitations = InvitationStore(self.db)
+        invitations.create_email_invitation(
+            pid,
+            "early@example.com",
+            "member",
+            invited_by_user_id=bob,
+            token_hash=hash_token(uuid.uuid4().hex),
+            ttl_seconds=3600,
+            conn=issuing,
+        )
+        deletion, d = self.in_background(lambda: self.delete(bob))
+        self.wait_for_lock_waiters(1)
+        self.assertTrue(deletion.is_alive())
+        issuing.commit()
+        deletion.join(30)
+        self.assertNotIn("error", d)
+        self.assertEqual(getattr(d["result"], "revoked_invitations", None), 1)
+        self.assertEqual(
+            self.sql(
+                "SELECT status FROM project_email_invitations WHERE invited_by_user_id = %s", bob
+            ),
+            [("revoked",)],
+        )
+
     def test_a_refresh_after_the_deletion_is_refused(self):
         bob = self.user("bob")
         sessions = SessionStore(self.db)
@@ -655,12 +902,20 @@ class DeletionHTTPTests(test_privileged_api.AdminHTTPTests, _DeletionBase):
         self.assertEqual(impact["project_memberships"], 1)
         self.assertEqual(impact["active_sessions"], 1)
         self.assertEqual(impact["owned_projects"], [])
+        self.assertEqual(impact["sole_admin_projects"], [])
+        self.assertEqual(impact["sole_org_admin_organizations"], [])
+        self.assertEqual(impact["pending_invitations"], 0)
 
         status, answer = self.call("POST", self.path(bob), cookie=r, body={"reason": "left"})
         self.assertEqual(status, 200, answer)
         self.assertEqual(
-            (answer["changed"], answer["revoked_sessions"], answer["user"]["status"]),
-            (True, 1, "deleted"),
+            (
+                answer["changed"],
+                answer["revoked_sessions"],
+                answer["revoked_invitations"],
+                answer["user"]["status"],
+            ),
+            (True, 1, 0, "deleted"),
         )
         self.assertIsNotNone(answer["user"]["deleted_at"])
         # The deleted User's own session is refused at its next request.
@@ -709,6 +964,18 @@ class DeletionHTTPTests(test_privileged_api.AdminHTTPTests, _DeletionBase):
             self.call("POST", self.path(owner), cookie=r, body={"reason": "r"}),
             (409, {"error": "deletion_blocked", "reason": "project_owner", "ids": [str(lab)]}),
         )
+        self.projects.add_member(browser(owner), lab, alice, "admin")
+        self.identities.set_user_status(owner, "disabled")
+        status, impact = self.call("GET", self.path(alice, "deletion-impact"), cookie=r)
+        self.assertEqual(
+            (impact["blockers"], impact["sole_admin_projects"]),
+            (["last_project_admin"], [{"id": str(lab), "name": "lab"}]),
+        )
+        self.assertEqual(
+            self.call("POST", self.path(alice), cookie=r, body={"reason": "r"}),
+            (409, {"error": "deletion_blocked", "reason": "last_project_admin", "ids": [str(lab)]}),
+        )
+        self.identities.set_user_status(owner, "active")
         for body in ({}, {"reason": ""}, {"reason": "   "}, {"reason": 5}):
             with self.subTest(body=body):
                 self.assertEqual(self.call("POST", self.path(bob), cookie=r, body=body)[0], 400)

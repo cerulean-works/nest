@@ -141,10 +141,12 @@ confirmation reads the current impact before anything changes:
 - their active sessions
 - the Projects and Organizations they belong to
 - work they have in flight
-- pending invitations and HPC bindings
+- pending invitations they sent, which deletion revokes
+- HPC bindings
 
 It lists what deletion changes and what it keeps, and stays disabled while
-anything blocks it. To confirm, you type the person's email address (their name
+anything blocks it. A blocked confirmation names the Projects and Organizations
+concerned. Transfer those roles first, then delete. To confirm, you type the person's email address (their name
 if they have none, otherwise their ID; case does not matter) and give a reason,
 which starts empty. Deletion is final.
 
@@ -152,27 +154,62 @@ Deletion is final and keeps history. The person is signed out everywhere and can
 never sign in again with the same Google account. That account still resolves to
 the deleted User, so no new account is created for it. They lose every Project,
 Organization and platform role, and their new work is refused. Work already
-running is not cancelled. Their memberships, executions, invitations, accounting
-and audit records stay as records. Deleted users are hidden from the directory and
+running is not cancelled. Every invitation they sent that is still pending, and
+every live invite link they created, is revoked. Their memberships, executions,
+past invitations, accounting and audit records stay as records. Deleted users are hidden from the directory and
 the people pickers, and listed under **Deleted** on the Users page.
 
 The rules:
 
 - **Never yourself**, and never the last active administrator.
-- **Never a required Owner.** Someone who owns a live Project can't be deleted
-  until its ownership is transferred (`project_owner`). The same applies to the
-  only active `org_admin` of an Organization (`last_org_admin`). Nest never
-  deletes or transfers a Project on its own. Only the Project's current Owner can
-  transfer it, so a disabled Owner has to be re-enabled to do that first. No
-  platform-admin transfer path exists yet.
+- **Never a required Owner or admin.** Someone who owns a live Project can't be
+  deleted until its ownership is transferred (`project_owner`). An Admin of a live
+  Project can't be deleted when no other active Owner or Admin would remain there,
+  which happens when its Owner is disabled (`last_project_admin`). The same
+  applies to the only active `org_admin` of an Organization (`last_org_admin`).
+  Nest never deletes or transfers a Project on its own, and the delete flow has no
+  transfer step. Only the Project's current Owner can transfer it, so a disabled
+  Owner has to be re-enabled to do that first. No platform-admin transfer path
+  exists yet.
 - **Serialized with role changes.** A deletion takes the same lock as role
   changes and re-reads your own role in its transaction.
-- **Audited.** `user.deleted` is recorded with you as actor and your reason, and
-  `platform_role_revoked` for any role it ended.
+- **Audited.** `user.deleted` is recorded with you as actor and your reason,
+  `platform_role_revoked` for any role it ended, and `invitation.revoked` or
+  `invite_link.revoked` for each invitation it revoked.
 
-Restoring a deleted User, physically erasing one, and retention policy are not
-supported through Nest. The [privileged management API](privileged-api#delete-a-user)
-lists every refusal.
+A deleted User can't be restored. Nest never erases personal data on its own,
+after a retention period or otherwise. The [privileged management
+API](privileged-api#delete-a-user) lists every refusal.
+
+### Erase a deleted user's personal data
+
+Erasing personal data is a manual operator step. Use it when a deleted person
+asks for it. Run it with the same database credentials as `nest-db`, after the
+User is deleted:
+
+```sql
+BEGIN;
+UPDATE users SET display_name = NULL, email = NULL, updated_at = now()
+    WHERE id = '<user-id>' AND status = 'deleted';
+UPDATE user_identities SET email = NULL, email_verified = false
+    WHERE user_id = '<user-id>'
+    AND EXISTS (SELECT 1 FROM users WHERE id = '<user-id>' AND status = 'deleted');
+COMMIT;
+```
+
+This clears the name and the email addresses Nest shows for them. It keeps:
+
+- The User row, its ID and the identity's issuer and subject. Their Google account
+  still resolves to the deleted User, so sign-in stays refused and never creates a
+  new account.
+- Audit records. These reference Users by ID only and hold no email address. The
+  bootstrap entry also names the claiming identity's issuer and subject.
+- The address on invitations sent *to* them, and the recipient of invitation
+  emails in the outbox. The schema keeps both immutable, and this step does not
+  change them.
+
+The database writes no audit record for this step. Record the request, who ran
+it, and when in your own change log.
 
 ## Recover platform administration
 
