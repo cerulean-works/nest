@@ -82,14 +82,16 @@ leaves the `invalid` and `rate_limited` addresses in the field to fix or retry.
 
 ### Invitation limits
 
-Each User may issue at most 200 email invitations an hour, across all Projects and
-both the single and the batch route: every address counts once. A single
-invitation past the limit is refused with `429 rate_limited` and a `Retry-After`
-header; a batch issues what the remaining allowance covers and reports the rest
-`rate_limited`. The count is kept in the database under a per-inviter lock, so it
-holds across replicas and concurrent requests. Each refused address is audited on
-its own as `invitation.create`, outcome `denied`, reason `rate_limited`, without
-the address.
+Each User may issue or resend at most 200 email invitations an hour, across all
+Projects and the single, batch and resend routes: every address and every resend
+counts once, whether or not an email is sent. A single invitation or a resend past
+the limit is refused with `429 rate_limited` and a `Retry-After` header; a refused
+resend leaves the previous link working. A batch issues what the remaining
+allowance covers and reports the rest `rate_limited`. The count is kept in the
+database under a per-User lock, so it holds across replicas and concurrent
+requests. Each refused address is audited on its own as `invitation.create`, and a
+refused resend as `invitation.resend` with the invitation ID, outcome `denied`,
+reason `rate_limited`, without the address.
 
 The invitation field never looks anyone up: it offers no suggestions, and no
 invitation route returns another User's address or identity beyond what the
