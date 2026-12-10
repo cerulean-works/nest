@@ -327,8 +327,8 @@ message ExecutionStatus {
     AttemptAccounting accounting = 22;
     // The latest attempt's environment build step (#288), as the Controller
     // recorded it; unset for an attempt without an environment or one recorded
-    // before the Controller kept build records.
-    EnvironmentBuild environment_build = 23;
+    // before the Controller kept build records. Field 23 is taken by `stage` (#289).
+    EnvironmentBuild environment_build = 24;
 }
 
 // One attempt's environment build. The build is a Slurm job of its own, submitted

@@ -42,7 +42,7 @@
 
 ## gRPC
 
-- **`ExecutionStatus.environment_build`** (field 23, message `EnvironmentBuild`)
+- **`ExecutionStatus.environment_build`** (field 24, message `EnvironmentBuild`)
   carries the latest attempt's environment build: source (`cache_hit` or
   `build`), state, build job ID, environment ID, queued, started and finished
   times and the failure reason. Unset for calls without environment files and

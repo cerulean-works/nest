@@ -8,6 +8,7 @@ migration's transition rules, and who may read the build log.
 
 import time
 import uuid
+from typing import Any
 from unittest import mock
 
 import psycopg
@@ -318,3 +319,62 @@ class BuildBrowserTests(_BuildBase, _BrowserBase):
         self.assertIn("error: no solution found", log.inner_text())
         self.shoot("executions-build-log", admin)
         self.assertEqual(self.problems, [])
+
+
+def _status_class_without(*fields: str):
+    """`ExecutionStatus` as a client built before `fields` existed would see it."""
+    import importlib
+
+    from google.protobuf import message_factory
+
+    # Imported as `Any`: the protobuf stubs don't declare these generated names.
+    descriptor_pb2: Any = importlib.import_module("google.protobuf.descriptor_pb2")
+    descriptor_pool: Any = importlib.import_module("google.protobuf.descriptor_pool")
+    proto = descriptor_pb2.FileDescriptorProto()
+    execution_pb2.DESCRIPTOR.CopyToProto(proto)
+    for message in proto.message_type:
+        if message.name == "ExecutionStatus":
+            kept = [f for f in message.field if f.name not in fields]
+            del message.field[:]
+            message.field.extend(kept)
+    pool = descriptor_pool.DescriptorPool()
+    for dependency in execution_pb2.DESCRIPTOR.dependencies:
+        dependency_proto = descriptor_pb2.FileDescriptorProto()
+        dependency.CopyToProto(dependency_proto)
+        pool.Add(dependency_proto)
+    pool.Add(proto)
+    return message_factory.GetMessageClass(pool.FindMessageTypeByName("nest.ExecutionStatus"))
+
+
+def test_environment_build_has_its_own_field_number():
+    # Wire format: 22 is #271's accounting and 23 is #289's stage.
+    status = execution_pb2.ExecutionStatus
+    assert status.ACCOUNTING_FIELD_NUMBER == 22
+    assert status.ENVIRONMENT_BUILD_FIELD_NUMBER == 24
+    numbers = [
+        field.number
+        for field in execution_pb2.DESCRIPTOR.message_types_by_name["ExecutionStatus"].fields
+    ]
+    assert len(numbers) == len(set(numbers))
+
+
+def test_older_and_newer_clients_read_each_others_execution_status():
+    new = execution_pb2.ExecutionStatus(
+        execution_id="e" * 32,
+        accounting=execution_pb2.AttemptAccounting(),
+        environment_build=execution_pb2.EnvironmentBuild(
+            source="build", state="failed", slurm_job_id=7, failure_reason="boom"
+        ),
+    )
+    old_class = _status_class_without("environment_build")
+    old = old_class.FromString(new.SerializeToString())
+    assert old.execution_id == "e" * 32
+    assert old.HasField("accounting")
+    # The older client keeps field 24 as unknown bytes and sends it back intact.
+    again = execution_pb2.ExecutionStatus.FromString(old.SerializeToString())
+    assert again.environment_build == new.environment_build
+    # A Controller without build records leaves the field unset for newer clients.
+    from_old = execution_pb2.ExecutionStatus.FromString(
+        old_class(execution_id="f" * 32).SerializeToString()
+    )
+    assert not from_old.HasField("environment_build")
