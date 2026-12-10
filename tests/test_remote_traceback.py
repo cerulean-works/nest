@@ -163,3 +163,55 @@ def test_the_decoded_record_is_shown_the_same_way():
         assert exc.remote_traceback == user_traceback(OLD_RUNNER_TRACEBACK)
     else:
         raise AssertionError("no RemoteExecutionError")
+
+
+def test_a_current_workers_project_files_named_like_the_worker_are_kept():
+    # A current worker already left its own frames out: these are the project's.
+    current = textwrap.dedent("""\
+        Traceback (most recent call last):
+          File "nest/worker.py", line 3, in main
+            run()
+          File "nest/user_runner.py", line 4, in _execute
+          File "cloudpickle/foo.py", line 5, in load
+        KeyError: 'x'
+
+        The above exception was the direct cause of the following exception:
+
+        Traceback (most recent call last):
+          File "nest/user_output.py", line 6, in captured
+            raise ValueError("y") from exc
+        ValueError: y
+        """)
+    assert user_traceback(current) == current
+
+
+def test_an_absolute_project_file_named_like_the_worker_is_kept_unless_it_is_the_entry():
+    text = textwrap.dedent("""\
+        Traceback (most recent call last):
+          File "/home/u/project/nest/worker.py", line 3, in train
+            step()
+          File "/home/u/project/cloudpickle/foo.py", line 5, in step
+        KeyError: 'x'
+        """)
+    assert user_traceback(text) == textwrap.dedent("""\
+        Traceback (most recent call last):
+          File "worker.py", line 3, in train
+            step()
+          File "foo.py", line 5, in step
+        KeyError: 'x'
+        """)
+    # After an older worker's entry frame, only that worker's own files go.
+    legacy = textwrap.dedent("""\
+        Traceback (most recent call last):
+          File "/b/nest/worker.py", line 187, in main
+            result = func(*args, **kwargs)
+          File "/home/u/project/train.py", line 2, in run
+          File "/home/u/project/nest/worker.py", line 3, in main
+        KeyError: 'x'
+        """)
+    assert user_traceback(legacy) == textwrap.dedent("""\
+        Traceback (most recent call last):
+          File "train.py", line 2, in run
+          File "worker.py", line 3, in main
+        KeyError: 'x'
+        """)

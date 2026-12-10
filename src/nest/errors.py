@@ -77,10 +77,15 @@ REMOTE_TRACEBACK_LINES = 60
 """Most lines of a remote traceback that a `RemoteExecutionError` message shows."""
 
 # A frame's first line; inside an exception group it follows a `|` margin.
-_FRAME = re.compile(r'[ \t|]*File "(?P<file>[^"\n]*)", line (?:\d+|None)')
+_FRAME = re.compile(r'[ \t|]*File "(?P<file>[^"\n]*)", line (?:\d+|None)(?:, in (?P<name>\S+))?')
 _HOST_PATH = re.compile(r"(?:[A-Za-z]:)?[\\/]")
+# Where an older worker called the function: always a traceback's first frame.
+_WORKER_ENTRY = re.compile(
+    r"[\\/](?:nest[\\/]worker\.py:main|nest[\\/]user_runner\.py:_execute"
+    r"|nest[\\/]user_output\.py:captured|nest_user_output\.py:captured)$"
+)
 _WORKER_FILES = re.compile(
-    r"(?:^|[\\/])(?:nest[\\/](?:worker|user_output|user_runner)\.py|nest_user_output\.py"
+    r"[\\/](?:nest[\\/](?:worker|user_output|user_runner)\.py|nest_user_output\.py"
     r"|cloudpickle[\\/][^\\/]+\.py)$"
 )
 _PACKAGE_ROOT = re.compile(r"(?<=[\\/])(?:(?:site|dist)-packages|lib[\\/]python[0-9.]+)[\\/]")
@@ -88,14 +93,21 @@ _PACKAGE_ROOT = re.compile(r"(?<=[\\/])(?:(?:site|dist)-packages|lib[\\/]python[
 
 def user_traceback(text: str) -> str:
     """
-    A remote traceback without the leading frames of Nest's worker (and the
-    cloudpickle it unpickles with), and with each absolute path shortened: below
-    an environment's packages or the standard library, to the path there; any
-    other, to the file's name. A traceback a current worker formatted is returned
-    unchanged.
+    A remote traceback as an older worker recorded it, without that worker's
+    leading frames, and with each absolute path shortened: below an environment's
+    packages or the standard library, to the path there; any other, to the file's
+    name.
+
+    Only a traceback whose first frame is where such a worker called the function
+    (an absolute path to its `nest/worker.py` `main`, `nest/user_runner.py`
+    `_execute` or `user_output.py` `captured`) loses frames: that frame and the
+    worker's (or cloudpickle's) absolute-path frames right after it. A current
+    worker's traceback has only relative paths, so it is returned unchanged, even
+    for a project file named `nest/worker.py`.
     """
     out: list[str] = []
-    leading = False  # Inside a traceback, before its first frame that is kept.
+    first = False  # Right after a traceback's header, before its first frame.
+    trimming = False  # Leaving out an older worker's leading frames.
     skipping = False  # Inside a frame that is left out: its source lines go too.
     for line in text.splitlines(keepends=True):
         frame = _FRAME.match(line)
@@ -103,17 +115,22 @@ def user_traceback(text: str) -> str:
             if skipping and line.startswith(" " * 4):
                 continue
             skipping = False
-            leading = line.startswith("Traceback (most recent call last)") or (
-                leading and not line.strip()
-            )
+            header = line.startswith("Traceback (most recent call last)")
+            first = header or (first and not line.strip())
+            trimming = trimming and not header and not line.strip()
             out.append(line)
             continue
         path = frame["file"]
-        if leading and _WORKER_FILES.search(path):
+        absolute = _HOST_PATH.match(path) is not None
+        if first and absolute and _WORKER_ENTRY.search(f"{path}:{frame['name']}"):
+            trimming = skipping = True
+            first = False
+            continue
+        if trimming and absolute and _WORKER_FILES.search(path):
             skipping = True
             continue
-        leading = skipping = False
-        if _HOST_PATH.match(path):
+        first = trimming = skipping = False
+        if absolute:
             roots = list(_PACKAGE_ROOT.finditer(path))
             shown = path[roots[-1].end() :] if roots else re.split(r"[\\/]", path)[-1]
             line = (

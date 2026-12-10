@@ -54,8 +54,8 @@ ZeroDivisionError: division by zero
   Nest sent shows its path in the project and its lines, even for a function
   defined in the script you ran. A file of the standard library or an
   environment's packages shows its path there (`json/decoder.py`); any other
-  file shows only its name. No path of the HPC host (the worker's directory, the
-  job's directory or a home directory) appears. A name such as `<string>` or
+  file shows only its name. No frame shows a path of the HPC host (the worker's
+  directory, the job's directory or a home directory). A name such as `<string>` or
   `<stdin>`, for code compiled from a string, is kept as it is: Nest cannot know
   which file it came from.
 - **A bounded message.** When the traceback is longer than 60 lines, the
@@ -63,8 +63,12 @@ ZeroDivisionError: division by zero
   out; `remote_traceback` keeps them all.
 
 The SDK applies the same rules to a traceback from a worker that predates them,
-except that their frames' lines stay as that worker sent them. The exception's
-own message (`remote_message`) is your code's and is never changed.
+except that their frames' lines stay as that worker sent them. It leaves out only
+frames that follow such a worker's own entry frame, so a project file that happens
+to be named `nest/worker.py` is never dropped. Only file names are rewritten: the
+exception's own text (`remote_message`) is your code's and is never changed or
+redacted. If the worker cannot format a traceback, it sends only the exception's
+last line, as Python formats it.
 
 ## Results that cannot be loaded locally
 

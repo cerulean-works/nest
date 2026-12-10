@@ -246,3 +246,20 @@ def test_format_exception_never_raises(monkeypatch):
 
     monkeypatch.setattr(user_output.traceback.TracebackException, "from_exception", broken)
     assert user_output.format_exception(KeyError("k")) == "KeyError: 'k'\n"
+
+
+@pytest.mark.parametrize("user_python", [False, True])
+def test_a_project_file_named_like_the_worker_keeps_its_frames_through_the_sdk(
+    tmp_path, user_python
+):
+    from nest.errors import RemoteExecutionError
+
+    (tmp_path / "source" / "nest").mkdir(parents=True)
+    (tmp_path / "source" / "nest" / "worker.py").write_text(BOOM)
+    func = _client_function("chained", "/Users/someone/work/proj/nest/worker.py")
+    _, traceback_text, _ = _shown(tmp_path, func, user_python=user_python)
+    for line in (19, 21):
+        assert f'  File "nest/worker.py", line {line}, in chained\n' in traceback_text
+    assert '  File "nest/worker.py", line 5, in helper\n' in traceback_text
+    error = RemoteExecutionError("builtins.ValueError", "wrapped", traceback_text)
+    assert error.remote_traceback == traceback_text
