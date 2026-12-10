@@ -1055,7 +1055,7 @@ class RegistryAdmission:
             else None
         )
         shape = selected.shape if selected is not None else self.profile.shape
-        gpu = self._gpu_type(service, project_id, platform, request, resolution, partition, shape)
+        gpu = self._gpu_type(service, project_id, platform, request, resolution, partition)
         reservation = self._reservation(request, time_limit, shape)
         if (
             self.limits is not None
@@ -1388,7 +1388,6 @@ class RegistryAdmission:
         request: SubmissionRequest,
         resolution: AccountResolution,
         partition: str,
-        shape: JobShapePolicy,
     ) -> ResolvedGpuType | None:
         """
         The GPU type a call (`kind` `execution`) requires, checked against the
@@ -1432,7 +1431,9 @@ class RegistryAdmission:
                 inventory=self.profile.gpu_types,
                 entitlement=GpuTypeEntitlement.of(link.gpu_types if link is not None else ()),
                 now=datetime.now(UTC),
-                build_partition=shape.env_build_partition,
+                # The backend builds on the Platform's ENV_BUILD_PARTITION, whatever
+                # partition the call selected.
+                build_partition=self.profile.shape.env_build_partition,
             )
         except GpuTypeError as exc:
             kind, status = GPU_TYPE_REFUSALS[exc.code]
