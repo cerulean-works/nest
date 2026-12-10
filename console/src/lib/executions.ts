@@ -212,13 +212,22 @@ export function bytes(n: number): string {
 	return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
-/** Why there is no log text to show. */
-export const NO_LOG: Record<string, string> = {
-	not_started: 'No Slurm job yet, so there is no log. It appears once the job starts writing.',
-	not_yet_written: 'The job hasn’t written any output yet.',
-	missing:
-		'The log file no longer exists on the HPC system. It was removed, or the site purged it. Nest keeps no copy.'
-};
+/**
+ * Why there is no log text to show, worded for whether the run has ended: an
+ * ended run's log is not still coming. An ended job's absent file may never
+ * have been written or may have been removed since; Nest can't tell which.
+ */
+export function noLogText(log: Pick<ExecutionLog, 'status' | 'terminal'>): string {
+	if (log.status === 'not_started') {
+		return log.terminal
+			? 'This run ended before a Slurm job started, so there is no log.'
+			: 'No Slurm job yet, so there is no log. It appears once the job starts writing.';
+	}
+	if (log.status === 'not_yet_written' && !log.terminal) {
+		return 'The job hasn’t written any output yet.';
+	}
+	return 'The Slurm job left no log on the HPC system: it wrote none, or the file was removed or purged since. Nest keeps no copy.';
+}
 
 /** Builds the listing's query: only what is set. */
 export function listQuery(f: {

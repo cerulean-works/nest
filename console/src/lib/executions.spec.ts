@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { bytes, elapsed, listQuery, shape, since, span, stateLabel, toneOf } from './executions.ts';
+import {
+	bytes,
+	elapsed,
+	listQuery,
+	noLogText,
+	shape,
+	since,
+	span,
+	stateLabel,
+	toneOf
+} from './executions.ts';
 
 describe('executions', () => {
 	it('says states plainly and never guesses an unknown one', () => {
@@ -46,5 +56,28 @@ describe('executions', () => {
 		const now = new Date('2026-12-09T12:00:00Z').getTime();
 		expect(since('0', now)).toBeUndefined();
 		expect(since('24', now)).toBe('2026-12-08T12:00:00.000Z');
+	});
+
+	it('says a log may still come only while the run is live', () => {
+		expect(noLogText({ status: 'not_started', terminal: false })).toBe(
+			'No Slurm job yet, so there is no log. It appears once the job starts writing.'
+		);
+		expect(noLogText({ status: 'not_yet_written', terminal: false })).toBe(
+			'The job hasn’t written any output yet.'
+		);
+	});
+
+	it('says an ended run that never reached Slurm has no log', () => {
+		const text = noLogText({ status: 'not_started', terminal: true });
+		expect(text).toBe('This run ended before a Slurm job started, so there is no log.');
+		expect(text).not.toMatch(/yet|appears once/);
+	});
+
+	it('says an ended Slurm job left no log', () => {
+		for (const status of ['missing', 'not_yet_written'] as const) {
+			const text = noLogText({ status, terminal: true });
+			expect(text).toMatch(/^The Slurm job left no log on the HPC system/);
+			expect(text).not.toMatch(/yet|appears once/);
+		}
 	});
 });
