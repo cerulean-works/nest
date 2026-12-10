@@ -738,6 +738,8 @@ class EmailTestBrowserTests(_EmailBrowserBase):
         self.context.set_offline(True)
         page.evaluate(visible)
         page.wait_for_timeout(500)
+        # Said once, without taking the page away.
+        page.get_by_role("status").get_by_text("Nest couldn’t be reached").wait_for()
         self.context.set_offline(False)
         self.assertEqual(page.get_by_text("Nest is unavailable").count(), 0)
         page.get_by_role("heading", name="Email", level=1).wait_for()

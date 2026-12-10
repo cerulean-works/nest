@@ -20,6 +20,7 @@
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Sheet from '#lib/components/ui/sheet/index.js';
 	import { hint } from '#lib/hint.svelte.ts';
+	import { notify } from '#lib/notify.svelte.ts';
 	import { readCookie, readWidth, saveCookie, SIDEBAR_COOKIE, SIDEBAR_W } from '#lib/widths.ts';
 	import type { LayoutProps } from './$types';
 
@@ -115,6 +116,8 @@
 
 	/** When the server last answered an unprompted check; a check that failed doesn't count. */
 	let checked = 0;
+	/** The last unprompted check couldn't reach Nest. */
+	let unreachable = false;
 	const RECHECK_MS = 15_000;
 
 	/**
@@ -130,9 +133,15 @@
 		try {
 			session = await read<Session>(fetch, '/auth/session');
 		} catch {
+			// Said once until Nest answers again: the page may be out of date, nothing more.
+			if (!unreachable) notify('Nest couldn’t be reached. This page may be out of date.', 'bad');
+			unreachable = true;
 			return;
 		}
+		unreachable = false;
 		checked = Date.now();
+		// A sign-out may have finished while this check waited: its answer no longer counts.
+		if (signedOut || data.shell !== shell) return;
 		if (session?.user_id === shell.session.user_id) return;
 		if (!session) {
 			notice = why;

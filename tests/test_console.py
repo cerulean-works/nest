@@ -885,6 +885,11 @@ class ShellBrowserTests(_BrowserBase):
         self.page.get_by_text("You have signed out.").wait_for()
         self.assertEqual(self.page.get_by_text("Welcome", exact=False).count(), 0)
         self.assertEqual(self.page.get_by_role("button", name=re.compile("^Account: ")).count(), 0)
+        # A refocus check answered by the same stale "still signed in" doesn't bring it back.
+        self.page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        self.page.wait_for_timeout(300)
+        self.page.get_by_text("You have signed out.").wait_for()
+        self.assertEqual(self.page.get_by_text("Welcome", exact=False).count(), 0)
         for path in (*stale, admin):
             self.page.unroute(path)
         self.assertEqual(self.browser_session(), 401)
