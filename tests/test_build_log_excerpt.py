@@ -11,6 +11,7 @@ from nest.backends.slurm import (
     BUILD_LOG_TAIL_LINES,
     BuildEvent,
     BuildProgress,
+    LogWindow,
     SlurmBackend,
     SlurmConfig,
     build_log_excerpt,
@@ -46,6 +47,22 @@ def test_hides_paths_accounts_users_and_credentials():
     assert "abcdefghijklmnop" not in shown and "ghp_***" in shown
     assert "\x1b" not in shown and "\x07" not in shown
     assert shown.endswith("error: no solution")
+
+
+def test_masks_header_and_query_string_credentials():
+    log = (
+        "GET https://pypi.example/simple/demo/?token=abc123def&page=2 failed\n"
+        "  Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload\n"
+        "  proxy-authorization=Basic dXNlcjpwYXNz\n"
+        "fetch https://idx.example/x?foo=1&api_key=K3Y;sig=S1G#frag\n"
+    )
+    shown = excerpt(log)
+    assert shown is not None
+    for leaked in ("abc123def", "eyJhbGci", "dXNlcjpwYXNz", "K3Y", "S1G"):
+        assert leaked not in shown
+    assert "?token=***&page=2" in shown
+    assert "Authorization: ***" in shown and "proxy-authorization=***" in shown
+    assert "&api_key=***;sig=***#frag" in shown
 
 
 def test_masks_registered_secrets():
@@ -89,22 +106,35 @@ def backend() -> SlurmBackend:
 def test_build_log_tail_reads_the_end_of_the_build_log():
     slurm = backend()
     log = f"cd {WORKDIR}/environments/{ENV_ID}\ncall-acct default-acct nestsvc\nerror: boom\n"
-    with mock.patch.object(slurm, "read_log", return_value=log.encode()) as read:
+    data = log.encode()
+    window = LogWindow(data, 0, len(data))
+    with mock.patch.object(slurm, "read_log_window", return_value=window) as read:
         shown = slurm.build_log_tail(41, account="call-acct")
+    # The symlink-safe windowed read, never the plain `tail` of `read_log` (#312).
     read.assert_called_once_with(41, job="environment", limit=BUILD_LOG_TAIL_BYTES)
     assert shown == f"cd <workdir>/environments/{ENV_ID}\n<hidden> <hidden> <hidden>\nerror: boom"
+    # A window that starts inside the file drops its partial first line.
+    with mock.patch.object(
+        slurm, "read_log_window", return_value=LogWindow(b"tial\nerror: x\n", 9, 23)
+    ):
+        assert slurm.build_log_tail(41) == "error: x"
 
 
 @pytest.mark.parametrize(
     "outcome",
-    [None, b"", InfrastructureError("ssh failed"), ValueError("worker_workdir is not configured")],
+    [
+        None,
+        LogWindow(b"", 0, 0),
+        InfrastructureError("ssh failed"),
+        ValueError("worker_workdir is not configured"),
+    ],
 )
 def test_build_log_tail_is_best_effort(outcome):
     slurm = backend()
     effect = (
         {"side_effect": outcome} if isinstance(outcome, Exception) else {"return_value": outcome}
     )
-    with mock.patch.object(slurm, "read_log", **effect):
+    with mock.patch.object(slurm, "read_log_window", **effect):
         assert slurm.build_log_tail(41) is None
 
 
@@ -120,7 +150,11 @@ def test_a_build_slurm_fails_carries_its_log_tail_apart_from_its_message():
         mock.patch.object(slurm, "environment_ready", return_value=False),
         mock.patch.object(slurm, "build_environment", return_value=41),
         mock.patch.object(slurm, "wait_environment", side_effect=failure),
-        mock.patch.object(slurm, "read_log", return_value=b"error: no solution for demo\n"),
+        mock.patch.object(
+            slurm,
+            "read_log_window",
+            return_value=LogWindow(b"error: no solution for demo\n", 0, 28),
+        ),
         pytest.raises(SlurmJobError) as raised,
     ):
         slurm.prepare_environment_bytes(

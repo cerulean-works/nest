@@ -351,7 +351,9 @@ of that log (at most 40), and the runtime is never marked ready after a failed
 build. A partial `.venv` is removed. The log belongs to the Controller's HPC
 account, so the excerpt hides the work directory (shown as `<workdir>`), home
 directories (`/home/<user>`), the Slurm accounts and the HPC user (`<hidden>`), and
-masks URL credentials, GitHub tokens and the secrets the Controller knows of. The
+masks URL credentials, GitHub tokens, `Authorization` header values, credential
+query parameters (`?token=`, `api_key=`, …) and the secrets the Controller knows
+of. A log path that is a symbolic link, FIFO or directory is never read. The
 excerpt is kept with the build: `nest execution status`, `GetExecution`
 (`EnvironmentBuild.log_tail`) and the Console show it to whoever may read the
 run's output. The attempt itself records no Slurm job for a failed build; the

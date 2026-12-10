@@ -926,6 +926,11 @@ BUILD_LOG_TAIL_CHARS = 2000
 _TERMINAL_CONTROL = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]|[\x00-\x08\x0b-\x1f\x7f]")
 _URL_USERINFO = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+@")
 _GITHUB_TOKEN = re.compile(r"(gh[opsur]_|github_pat_)[A-Za-z0-9_]+")
+_AUTHORIZATION_HEADER = re.compile(r"(?im)\b((?:proxy-)?authorization\s*[:=]\s*)\S.*$")
+_QUERY_CREDENTIAL = re.compile(
+    r"(?i)([?&;](?:[a-z0-9_.-]*(?:token|password|passwd|secret|signature|sig|key|auth|"
+    r"credential)s?)=)[^&;#\s'\"]+"
+)
 _HOME_DIRECTORY = re.compile(r"/(home|Users)/[^/\s:'\"]+")
 
 
@@ -945,7 +950,9 @@ def build_log_excerpt(
     directories) becomes `<workdir>`, any `/home/<name>` becomes `/home/<user>`,
     and each of `names` (the Slurm accounts and the HPC user) becomes `<hidden>`
     where it stands as a word. URL credentials and GitHub tokens are masked as the
-    build script masks them, and every secret this Controller knows of (see
+    build script masks them, as are `Authorization` header values and credential
+    query parameters (`?token=`, `&password=`, `api_key=` and the like), and every
+    secret this Controller knows of (see
     [`_logging.redact`]) as `***`. Terminal control sequences are removed.
 
     Args:
@@ -971,6 +978,8 @@ def build_log_excerpt(
         text = re.sub(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", "<hidden>", text)
     text = _URL_USERINFO.sub(r"\1***@", text)
     text = _GITHUB_TOKEN.sub(r"\1***", text)
+    text = _AUTHORIZATION_HEADER.sub(r"\1***", text)
+    text = _QUERY_CREDENTIAL.sub(r"\1***", text)
     text = redact(text)
     lines = [line.rstrip() for line in text.split("\n")]
     while lines and not lines[-1]:
@@ -3346,26 +3355,31 @@ class SlurmBackend:
         The sanitized last lines of an environment build's log (`env-<job_id>.out`)
         for its failure to be explained to the call's Project (#234), as
         [`backends.slurm.build_log_excerpt`] makes them. Best effort: a log that
-        is missing, empty or cannot be read now is `None`, and nothing is raised.
+        is missing, empty, not a regular file (a symbolic link, a FIFO or a
+        directory is never followed or read), or cannot be read now is `None`, and
+        nothing is raised.
 
         Args:
             job_id (`int`): The build job.
             account (`str`, *optional*): The Slurm account it was charged to,
                 hidden from the excerpt like the Platform's default account.
         """
+        # The build runs code the caller's lockfile pulls in, as the service user, in
+        # the shared work directory: it could put a link where its log goes. The
+        # windowed read never follows one and reads only a regular file.
         try:
-            data = self.read_log(job_id, job="environment", limit=BUILD_LOG_TAIL_BYTES)
+            window = self.read_log_window(job_id, job="environment", limit=BUILD_LOG_TAIL_BYTES)
         except (InfrastructureError, ValueError) as exc:
             logger.warning(
                 "Environment build log not read job_id=%s error=%s", job_id, type(exc).__name__
             )
             return None
-        if not data:
+        if window is None or not window.data:
             return None
         config = self.config
         return build_log_excerpt(
-            data,
-            truncated=len(data) >= BUILD_LOG_TAIL_BYTES,
+            window.data,
+            truncated=window.offset > 0,
             paths=tuple(p for p in (config.worker_workdir, config.work_root) if p),
             names=tuple(n for n in (account, config.account, config.ssh_user) if n),
         )
