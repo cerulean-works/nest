@@ -927,6 +927,43 @@ class ShellBrowserTests(_BrowserBase):
         self.assertEqual(self.browser_session(), 401)
         self.assert_clean()
 
+    def test_a_sign_out_announced_during_a_check_reads_the_session_again(self):
+        # Another tab's refocus check is in flight when this tab signs out; its answer, given
+        # before the sign-out landed, says "signed in". The broadcast must not settle for it.
+        me = self.sign_in()
+        other = self.context.new_page()
+        other.goto(self.base + "/console")
+        other.get_by_role("heading", name="Home", level=1).wait_for()
+        other.wait_for_load_state("networkidle")
+        held = []
+
+        def hold_first(route):
+            if route.request.method == "GET" and not held:
+                held.append(route)
+            else:
+                route.continue_()
+
+        other.route("**/auth/session", hold_first)
+        other.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        for _ in range(100):
+            if held:
+                break
+            other.wait_for_timeout(50)
+        self.assertEqual(len(held), 1)
+        self.page.bring_to_front()
+        self.sign_out()
+        self.page.get_by_text("You have signed out.").wait_for()
+        held[0].fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({"user_id": str(me), "display_name": "Ada", "email": None}),
+        )
+        other.get_by_role("heading", name="Sign in to Nest").wait_for()
+        other.get_by_text("You have signed out.").wait_for()
+        other.unroute("**/auth/session")
+        other.close()
+        self.assert_clean()
+
     def test_command_menu_and_list_keys(self):
         me = self.sign_in()
         owner = self.user("pi")

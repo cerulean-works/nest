@@ -122,6 +122,8 @@
 	/** The unprompted check in flight, and the reason a signed-out answer is shown with. */
 	let checking: Promise<void> | null = null;
 	let checkWhy: string | null = null;
+	/** A sign-out was announced while a check was in flight: read once more after it. */
+	let again = false;
 
 	/**
 	 * The session may have ended elsewhere (another tab or window, the CLI, a revocation). A check
@@ -130,9 +132,19 @@
 	 * was typed on it; a navigation or Try again reads the whole shell as before.
 	 */
 	function recheck(why: string | null = null): Promise<void> {
-		// One at a time: a check asked for meanwhile shares the one in flight, keeping its reason.
 		if (why) checkWhy = why;
-		checking ??= probe().finally(() => {
+		if (checking) {
+			// One request at a time. A refocus shares the check in flight; a sign-out announced
+			// meanwhile can't, since that check's answer may predate it: one more read follows.
+			if (why) again = true;
+			return checking;
+		}
+		checking = (async () => {
+			do {
+				again = false;
+				await probe();
+			} while (again);
+		})().finally(() => {
 			checking = null;
 			checkWhy = null;
 		});
