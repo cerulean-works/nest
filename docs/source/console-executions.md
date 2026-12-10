@@ -41,8 +41,8 @@ run that doesn't exist.
 Each row shows the execution ID (which you can copy), its state, the submitter,
 when Nest accepted it and when it finished, its duration, its resources
 (CPU, GPU count and type, nodes, partition), its Slurm job ID, and the error
-kind when it failed. If the call set a Slurm job name, that name appears under
-the ID.
+kind when it failed. The function's name, and the Slurm job name if the call
+set one, appear under the ID.
 
 - The list comes from Nest's records only; Slurm isn't asked about it. A run that
   started or ended since the last status read can still show its earlier state.
@@ -51,10 +51,9 @@ the ID.
   includes time in the queue. Slurm's own start time isn't recorded.
 - Filter by state, by the time Nest accepted the run, and by **Only mine**. The
   list shows 50 runs at a time, newest first; **Show more** loads the next 50.
-- Nest doesn't record the Python function's name or the Python version, because
-  the Controller never opens the call's payload. The page shows what the
-  registry does record: the job name, the environment and source digests, and
-  the worker protocol.
+- The function's name and Python version are what the SDK reported when it
+  sent the call. The Controller never opens the call's payload to find or check
+  them, so they are for reading only.
 
 ## A run
 
@@ -68,9 +67,17 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
 - **Timeline**: what Nest recorded for each attempt, in order. That includes
   acceptance, the `sbatch`, Slurm's job ID, any cancellation request and when
   `scancel` was sent, and the final state as Slurm reported it.
+- **Function**, in the summary: the called function as
+  `<module>:<qualified name>`, such as `train:main.<locals>.step`.
 - **Environment and runtime**: the attempt's environment digest (or "None sent"
-  when the call shipped no environment files), its source digest, its runtime
-  image when recorded, the worker protocol, and the compute nodes.
+  when the call shipped no environment files), its source digest, the Python
+  version that sent the call, the runtime image (the `sha256` digest of the
+  Platform's worker image the Controller saw while staging the run), the worker
+  protocol, and the compute nodes.
+- Runs from before Nest recorded the function, Python version and runtime image,
+  or sent by an SDK that predates them, show **Not recorded**. If the Controller
+  can't read the runtime image while staging, the run still goes ahead and its
+  runtime image shows **Not recorded**.
 - **Result**: the page says whether the function returned a value or raised.
   It never opens the result: a result is a pickled Python object, and unpickling
   one can run code. Neither the Controller nor the browser unpickles it. Read it

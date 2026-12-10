@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { bytes, elapsed, listQuery, shape, since, span, stateLabel, toneOf } from './executions.ts';
+import {
+	bytes,
+	elapsed,
+	listQuery,
+	shape,
+	shortFunctionName,
+	since,
+	span,
+	stateLabel,
+	toneOf
+} from './executions.ts';
 
 describe('executions', () => {
 	it('says states plainly and never guesses an unknown one', () => {
@@ -11,6 +21,13 @@ describe('executions', () => {
 		expect(toneOf('FAILED')).toBe('bad');
 		expect(toneOf('UNKNOWN')).toBe('warn');
 		expect(toneOf('RUNNING')).toBe('info');
+	});
+
+	it('shortens a function name to its qualified part, and shows nothing unrecorded', () => {
+		expect(shortFunctionName('train:main.<locals>.step')).toBe('main.<locals>.step');
+		expect(shortFunctionName('__main__:compute')).toBe('compute');
+		expect(shortFunctionName(null)).toBe('');
+		expect(shortFunctionName('')).toBe('');
 	});
 
 	it('formats spans, sizes and shapes', () => {

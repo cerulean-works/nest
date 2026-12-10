@@ -486,6 +486,13 @@ class SubmissionRequest:
         detached (`bool`): A detached `SubmitExecution` (C03), not a blocking
             `Execute`. Part of the request digest, so one idempotency key never
             names both.
+        python_version (`str | None`): The client's Python major.minor
+            (`ExecuteRequest.python_version`), validated.
+        function_name (`str | None`): The called function as
+            `<module>:<qualified name>` (`ExecuteRequest.function_name`),
+            validated. Both are recorded with the attempt for people to read; they
+            are never part of [`admission.SubmissionRequest.requested_options`],
+            so the request digest is the same with or without them.
     """
 
     kind: str
@@ -507,6 +514,8 @@ class SubmissionRequest:
     idempotency_key: str | None = None
     authority: str | None = None
     detached: bool = False
+    python_version: str | None = None
+    function_name: str | None = None
 
     def requested_options(self) -> dict[str, Any]:
         """The options as requested, before any default; part of the request digest."""
@@ -1059,6 +1068,8 @@ class RegistryAdmission:
                 options=options,
                 source_digest=request.source_digest,
                 environment_digest=request.environment_digest,
+                python_version=request.python_version,
+                function_name=request.function_name,
                 provider=self.provider_approval,
                 provider_revocations=self.provider_revocations,
                 submitter=submitter,
@@ -1671,6 +1682,47 @@ class RegistryAdmission:
             protocol,
         )
         return protocol
+
+    def record_runtime(self, admission: Admission, backend: SlurmBackend) -> str | None:
+        """
+        Records the digest of the worker runtime image the attempt is staged with
+        ([`backends.slurm.SlurmBackend.runtime_image_digest`]), for people to read.
+
+        Best effort: it never stops a submission. When the image can't be read or
+        the digest can't be recorded, the attempt keeps no runtime digest ("not
+        recorded") and the reason is logged. A cancellation or recovery that got
+        there first is left to the next fence.
+
+        Returns:
+            `str | None`: The digest recorded, or `None`.
+        """
+        try:
+            digest = backend.runtime_image_digest()
+        except (InfrastructureError, ValueError) as exc:
+            logger.warning(
+                "Runtime digest not recorded execution_id=%s attempt=%s: %s",
+                admission.execution_id,
+                admission.attempt.attempt_number,
+                exc,
+            )
+            return None
+        try:
+            self.registry.record_runtime_digest(admission.attempt.id, digest)
+        except (DatabaseError, ExecutionRegistryError, ValueError) as exc:
+            logger.warning(
+                "Runtime digest not recorded execution_id=%s attempt=%s: %s",
+                admission.execution_id,
+                admission.attempt.attempt_number,
+                exc,
+            )
+            return None
+        logger.info(
+            "Runtime digest recorded execution_id=%s attempt=%s runtime_digest=%s",
+            admission.execution_id,
+            admission.attempt.attempt_number,
+            digest,
+        )
+        return digest
 
     def _shares_artifacts(self, admission: Admission) -> bool:
         """

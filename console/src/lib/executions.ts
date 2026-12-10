@@ -50,6 +50,8 @@ export interface ExecutionRow {
 	submitted_at: string | null;
 	finished_at: string | null;
 	resources: Resources;
+	/** `<module>:<qualified name>` as the SDK reported it; null when not recorded. */
+	function_name: string | null;
 	owner: Owner | null;
 	mine: boolean;
 }
@@ -78,6 +80,8 @@ export interface Attempt {
 	environment_digest: string | null;
 	runtime_digest: string | null;
 	source_digest: string | null;
+	function_name: string | null;
+	python_version: string | null;
 	worker_protocol: number | null;
 	resources: Resources;
 }
@@ -240,4 +244,11 @@ export const RANGES = [
 export function since(hours: string, now = Date.now()): string | undefined {
 	const h = Number(hours);
 	return h > 0 ? new Date(now - h * 3_600_000).toISOString() : undefined;
+}
+
+/** A function name's qualified part (`train:main.step` → `main.step`), for tight places. */
+export function shortFunctionName(name: string | null): string {
+	if (!name) return '';
+	const i = name.indexOf(':');
+	return i < 0 ? name : name.slice(i + 1);
 }

@@ -453,6 +453,7 @@ and a database upgraded release by release end with the same schema.
 | 0027 | `ci_access_requests` | **CI access requests:** `ci_access_requests`, a Project's request for CI access (repository and its numeric IDs, one ref, one workflow file, events, capabilities, Platform) and its decision; its request fields can't change and it is never deleted; a trigger allows only `pending` → `approved`, `rejected`, `withdrawn` or `expired`, and `approved` → `revoked`; each change in the security audit log (`ci_access.*`). Additive: no row exists after the upgrade, and the request table grants nothing (see below) |
 | 0028 | `slurm_account_partitions` | **Partition entitlements:** `project_platform_account_partitions`, the partitions besides the Platform's default that calls charging a Project's linked Slurm account may select; rows hang off the account link and go with it; operator managed (`nest-db account allow-partition`), added or removed but never changed; each change in the security audit log (`slurm_account.partition.*`). Additive: no row exists after the upgrade, so no call can select another partition until an operator adds one (see below) |
 | 0029 | `service_principal_limits` | **Service principal quotas:** an operator may change an active principal's `max_active_sessions` and `max_exchanges_per_hour` in place (`nest-db service-principal set-limits`); its name, description and ID stay immutable and a revoked principal's quotas can't change; each change in the security audit log (`service_principal.limits_changed`). Changes no row |
+| 0030 | `attempt_call_identity` | **What each run ran:** each attempt records its client's `python_version` and its `function_name` (`<module>:<qualified name>`), both immutable and outside the request digest, and its worker runtime image digest (`runtime_digest`, set once while `submitting`); additive, earlier attempts keep NULL ("not recorded") |
 
 The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
 login nodes and its Project grants. The Slurm Account Registry (0013) owns Slurm
@@ -461,6 +462,22 @@ links, which reference the catalog's grant. Later
 migrations only reference these tables. Composite foreign keys keep every
 account link, job and execution attempt on its account's own Platform, and
 revoking a Project's grant removes its account links and default Platform.
+
+#### 0030: Attempt call identity
+
+**Upgrade.** `nest-db upgrade` adds the nullable `python_version` and
+`function_name` columns to `execution_attempts`, written once with each new
+attempt, and lets `runtime_digest`, which 0014 created but nothing wrote, be
+recorded once while the attempt is still `submitting`. It changes no row:
+earlier attempts show these as not recorded. Neither value enters
+`executions.requested_options`, so the request digest, and what an idempotency
+key matches, is unchanged. Once 0030 is applied, the previous version refuses to
+start, so deploy the new version right after the upgrade. See
+[See your Executions in the browser](console-executions#a-run).
+
+**Rollback.** As with 0029, restore the backup taken before the upgrade and deploy
+the older version. The values recorded after the upgrade are lost with the restore;
+no run's outcome depends on them.
 
 #### 0029: Service principal limits
 

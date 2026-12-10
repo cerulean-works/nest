@@ -9,16 +9,19 @@ listing as `ListExecutions`, one execution as `GetExecution`, its log as
 with no ID leaking across Projects and no registered secret in a log answer.
 """
 
+import hashlib
 import json
 import os
 import secrets
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import UTC, datetime, timedelta
 from typing import NoReturn
 from unittest import mock
 
+import cloudpickle
 from fake_oidc import CLIENT_ID, CLIENT_SECRET, FakeGoogle
 from test_console import BROWSER_REQUIRED, _evidence
 from test_execution_logs import _LogBase, say
@@ -31,6 +34,7 @@ from nest.auth.executions_api import LOG_VIEW_BYTES
 from nest.backends.slurm import SlurmBackend
 from nest.config import load_controller_config
 from nest.db.identity import hash_token
+from nest.proto import execution_pb2
 from nest.rpc_guard import TokenBuckets
 
 try:
@@ -149,6 +153,29 @@ class _ConsoleExecutionsBase(_LogBase):
         self.idle()
         self.get(status.execution_id)
         return status.execution_id
+
+    def submit_named(self, user_id, **fields) -> str:
+        """Submits with request fields, such as an SDK's function name, and settles it."""
+        status = self.stub.SubmitExecution(
+            execution_pb2.ExecuteRequest(payload=cloudpickle.dumps((lambda: 42, (), {})), **fields),
+            timeout=30,
+            metadata=self.metadata(self.token(user_id), x_nest_idempotency_key=uuid.uuid4().hex),
+        )
+        self.idle()
+        self.get(status.execution_id)
+        return status.execution_id
+
+    def as_recorded_before_0030(self, execution_id):
+        """Clears what migration 0030 records, as for a run from before it."""
+        self.sql("ALTER TABLE execution_attempts DISABLE TRIGGER USER")
+        try:
+            self.sql(
+                "UPDATE execution_attempts SET function_name = NULL, python_version = NULL, "
+                "runtime_digest = NULL WHERE execution_id = %s",
+                execution_id,
+            )
+        finally:
+            self.sql("ALTER TABLE execution_attempts ENABLE TRIGGER USER")
 
     def console_reads(self):
         return [
@@ -303,6 +330,40 @@ class DetailTests(_ConsoleExecutionsBase):
         self.assertFalse(
             self.ok("GET", self.path(execution_id), self.admin)["permissions"]["cancel"]
         )
+
+    def test_a_run_shows_its_function_python_and_runtime_and_an_older_run_none(self):
+        new = self.submit_named(self.member, python_version="3.14", function_name="train:main")
+        old = self.submit_named(self.member)
+        self.as_recorded_before_0030(old)
+        image = "sha256:" + hashlib.sha256(self.hpc.image.read_bytes()).hexdigest()
+        answer = self.ok("GET", self.path(new), self.member)
+        self.assertEqual(answer["execution"]["function_name"], "train:main")
+        [attempt] = answer["attempts"]
+        self.assertEqual(
+            (attempt["function_name"], attempt["python_version"], attempt["runtime_digest"]),
+            ("train:main", "3.14", image),
+        )
+        answer = self.ok("GET", self.path(old), self.member)
+        self.assertIsNone(answer["execution"]["function_name"])
+        [attempt] = answer["attempts"]
+        self.assertEqual(
+            (attempt["function_name"], attempt["python_version"], attempt["runtime_digest"]),
+            (None, None, None),
+        )
+        # The listing names the function too, and nothing for the older run.
+        rows = {
+            r["execution_id"]: r for r in self.ok("GET", self.path(), self.member)["executions"]
+        }
+        self.assertEqual(
+            (rows[new]["function_name"], rows[old]["function_name"]), ("train:main", None)
+        )
+        # Who may open a run is unchanged: a viewer and another member still may not.
+        other = self.identities.create_user(display_name="other").id
+        self.projects.add_member(browser(self.owner), self.project, other, "member")
+        for user in (self.viewer, other):
+            with self.subTest(user=user):
+                code, refused = self.api("GET", self.path(new), user)
+                self.assertEqual((code, refused), (403, {"error": "forbidden", "reason": "role"}))
 
     def test_no_id_leaks_across_projects(self):
         status = self.submit_detached(token=self.token(self.outsider), project=self.other)
@@ -739,6 +800,31 @@ class ExecutionsBrowserTests(_ConsoleExecutionsBase):
         self.page.get_by_role("heading", name="This run is private").wait_for()
         self.assertEqual(self.page.get_by_label("Execution summary").count(), 0)
         self.assertEqual(self.page.get_by_role("button", name="Cancel run").count(), 0)
+        self.assertEqual(self.problems, [])
+
+    def test_a_run_shows_its_function_python_and_runtime_and_an_older_run_not_recorded(self):
+        new = self.submit_named(
+            self.member, python_version="3.14", function_name="train:main.<locals>.step"
+        )
+        old = self.submit_named(self.member)
+        self.as_recorded_before_0030(old)
+        image = "sha256:" + hashlib.sha256(self.hpc.image.read_bytes()).hexdigest()
+        self.listing()
+        table = self.page.get_by_role("table", name="Executions")
+        table.get_by_text("main.<locals>.step").wait_for()
+        self.detail(new)
+        summary = self.page.get_by_label("Execution summary").inner_text()
+        self.assertIn("train:main.<locals>.step", summary)
+        identity = self.page.get_by_role("region", name="Environment and runtime")
+        identity.get_by_text(image).wait_for()
+        self.assertIn("3.14", identity.inner_text())
+        self.shoot("executions-detail-identity")
+        self.detail(old)
+        summary = self.page.get_by_label("Execution summary")
+        summary.get_by_text("Not recorded", exact=True).wait_for()
+        identity = self.page.get_by_role("region", name="Environment and runtime")
+        # Python and runtime image.
+        self.assertEqual(identity.get_by_text("Not recorded", exact=True).count(), 2)
         self.assertEqual(self.problems, [])
 
     def test_opening_another_run_in_the_same_tab_shows_that_run(self):

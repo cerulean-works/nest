@@ -182,6 +182,17 @@ message ExecuteRequest {
     // this field existed. A Controller older than this field drops it, which is
     // harmless, so the SDK always sends it.
     string python_version = 13;
+
+    // The called function as "<module>:<qualified name>", such as
+    // "train:main.<locals>.step" (at most 400 characters, no whitespace or
+    // non-printable characters, one ':' between two non-empty parts; anything
+    // else is refused with INVALID_ARGUMENT, invalid_function_name). The
+    // Controller records it with the attempt for GetExecution and the Console,
+    // for people to read only: it authorizes nothing, is not part of the request
+    // digest, and the payload is never unpickled to find or check it. Empty
+    // (unset) records none, as before this field existed. A Controller older
+    // than this field drops it, which is harmless, so the SDK always sends it.
+    string function_name = 14;
 }
 
 message EnvironmentFiles {
@@ -290,6 +301,16 @@ message ExecutionStatus {
     // "returned" or "raised", from the worker's outcome record; "" when unknown
     // (no final outcome yet, a legacy worker, or no record).
     string outcome = 18;
+    // What the latest attempt ran, as recorded when it was admitted and staged;
+    // each is "" when not recorded (an attempt from before these were recorded,
+    // an SDK that did not send them, or a runtime the Controller could not
+    // observe). function_name is ExecuteRequest.function_name and python_version
+    // ExecuteRequest.python_version, both as the client sent them, for people to
+    // read only. runtime_digest is the "sha256:<hex>" digest of the worker
+    // runtime image (the Platform's SIF) the Controller observed while staging.
+    string function_name = 19;
+    string python_version = 20;
+    string runtime_digest = 21;
 }
 
 message ExecutionLogRequest {

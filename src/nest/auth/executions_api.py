@@ -551,6 +551,8 @@ def _row(
         "submitted_at": _iso(attempt.submitted_at if attempt is not None else None),
         "finished_at": _iso(finished),
         "resources": _resources(execution, attempt),
+        # As the client reported it (migration 0030); None when not recorded.
+        "function_name": attempt.function_name if attempt is not None else None,
         "owner": owner,
         "mine": mine,
     }
@@ -576,6 +578,9 @@ def _attempt(execution: Execution, attempt: Attempt) -> dict[str, object]:
         "environment_digest": attempt.environment_digest,
         "runtime_digest": attempt.runtime_digest,
         "source_digest": attempt.source_digest,
+        # As the client reported them (migration 0030); None when not recorded.
+        "function_name": attempt.function_name,
+        "python_version": attempt.python_version,
         "worker_protocol": attempt.worker_protocol,
         "resources": _resources(execution, attempt),
     }

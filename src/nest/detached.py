@@ -269,6 +269,9 @@ def execution_status(
         exit_code=exit_code[0] if exit_code is not None else 0,
         exit_signal=exit_code[1] if exit_code is not None else 0,
         outcome=remote_outcome(attempt),
+        function_name=attempt.function_name or "",
+        python_version=attempt.python_version or "",
+        runtime_digest=attempt.runtime_digest or "",
     )
 
 

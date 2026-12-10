@@ -68,7 +68,9 @@ any 3.14 client, because pickles are compatible within a minor version.
 
 A Controller refuses a request whose `python_version` field is not a major.minor
 such as `3.14` with `INVALID_ARGUMENT` (`nest-error-kind` `invalid_python_version`).
-The SDK always sends a valid one.
+The SDK always sends a valid one. It likewise refuses a `function_name` that is not
+`<module>:<qualified name>` (at most 400 printable characters, no whitespace) with
+`invalid_function_name`; the SDK sends none rather than an invalid one.
 
 ## Connection and Controller failures
 

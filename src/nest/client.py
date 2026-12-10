@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 import cloudpickle
 import grpc
 
-from . import python_version
+from . import function_name, python_version
 from . import source as nest_source
 from ._logging import current_request_id, get_logger, operation, request_context
 from .config import (
@@ -550,6 +550,8 @@ def build_request(
         gpu_type=getattr(resources, "gpu_type", None) or "",
         # The worker refuses to unpickle the call with another Python minor version.
         python_version=python_version.client_version(),
+        # For people to read in GetExecution and the Console; "" when it has none.
+        function_name=function_name.of(func),
     )
     if project is not None:
         pyproject_toml = (project / "pyproject.toml").read_bytes()

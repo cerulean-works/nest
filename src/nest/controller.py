@@ -13,6 +13,7 @@ import cloudpickle
 import grpc
 import psycopg
 
+from . import function_name as nest_function_name
 from . import python_version as nest_python
 from ._logging import (
     configure_logging,
@@ -753,6 +754,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 else None
             ),
             detached=detached,
+            # Recorded with the attempt, never part of the request digest.
+            python_version=_python_version(request),
+            function_name=request.function_name or None,
             **self._submission_metadata(context),
         )
 
@@ -842,6 +846,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         # Pinned before staging: decides the attempt's artifact directory and how
         # its completion settles, whatever is deployed later.
         protocol = admission_service.pin_worker_protocol(admission, backend)
+        # For people to read; never stops the submission.
+        admission_service.record_runtime(admission, backend)
         job_id, job_dir = backend.submit_payload(
             request.payload,
             gpu=request.gpu,
@@ -1200,7 +1206,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         (`partition_auto_unavailable`, `FAILED_PRECONDITION`), a partition that is
         not one Slurm partition name (`invalid_partition`) and a job name that is not 1-64 letters, digits, `.`,
         `_` or `-` after the `nest-` prefix (`invalid_job_name`), a Python version
-        that is not a major.minor such as `3.14` (`invalid_python_version`), and any
+        that is not a major.minor such as `3.14` (`invalid_python_version`), a
+        function name that is not a valid `<module>:<qualified name>`
+        (`invalid_function_name`, see [`function_name.is_valid`]), and any
         explicit GPU type (see `_refuse_gpu_type`), before anything is authorized or
         recorded.
         """
@@ -1262,6 +1270,16 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 _status_details(
                     f"Invalid Python version {request.python_version!r}, expected a "
                     "major.minor such as 3.14; nothing was submitted [invalid_python_version]"
+                ),
+            )
+        if request.function_name and not nest_function_name.is_valid(request.function_name):
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "invalid_function_name"),))
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                _status_details(
+                    "Invalid function name: expected <module>:<qualified name>, at most "
+                    f"{nest_function_name.MAX_LENGTH} printable characters without "
+                    "whitespace; nothing was submitted [invalid_function_name]"
                 ),
             )
         if request.gpu_type:

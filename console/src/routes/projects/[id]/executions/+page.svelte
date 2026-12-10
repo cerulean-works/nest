@@ -16,6 +16,7 @@
 		PAGE_SIZE,
 		RANGES,
 		shape,
+		shortFunctionName,
 		since,
 		STATES,
 		stateLabel,
@@ -52,6 +53,17 @@
 	const more = $derived(next === undefined ? (first?.next_page_token ?? null) : next);
 	const served = $derived(platform ?? first?.platform ?? '');
 	const filtered = $derived(stateFilter !== '' || range !== '0' || mine);
+
+	// Under the ID: batch job, the function's name and the job name, each when known.
+	function subtitle(r: ExecutionRow): string {
+		return [
+			r.kind === 'batch' ? 'Batch job' : '',
+			shortFunctionName(r.function_name),
+			r.resources.job_name ?? ''
+		]
+			.filter(Boolean)
+			.join(' · ');
+	}
 
 	async function read(page: string | null) {
 		loading = true;
@@ -201,12 +213,10 @@
 									class="relative z-10"
 								/>
 							</div>
-							{#if r.resources.job_name || r.kind === 'batch'}
-								<span class="block truncate text-xs text-muted-foreground"
-									>{r.kind === 'batch' ? 'Batch job' : ''}{r.kind === 'batch' &&
-									r.resources.job_name
-										? ' · '
-										: ''}{r.resources.job_name ?? ''}</span
+							{#if subtitle(r)}
+								<span
+									class="block truncate text-xs text-muted-foreground"
+									title={r.function_name ?? undefined}>{subtitle(r)}</span
 								>
 							{/if}
 						{:else if col === 'state'}

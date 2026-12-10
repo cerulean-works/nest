@@ -2730,6 +2730,55 @@ class SlurmBackend:
 
         return self._run_remote(command)
 
+    _RUNTIME_DIGESTS: ClassVar[dict[tuple[str, ...], str]] = {}
+    _RUNTIME_DIGESTS_LOCK: ClassVar[threading.Lock] = threading.Lock()
+    _RUNTIME_DIGESTS_MAX: ClassVar[int] = 64
+
+    def runtime_image_digest(self) -> str:
+        """
+        The `sha256:<hex>` digest of the worker runtime image
+        (`images/uv-python314.sif` under `worker_workdir`) as it is now, the same
+        identity as [`gpu_types.RuntimeCapability.image_digest`].
+
+        Every call reads the image's `stat` (device, inode, size, modification and
+        change times) over SSH; the image is hashed only when that differs from an
+        earlier call of this process for the same host, user and path, and the
+        `stat` taken before and after hashing must match. It is what the
+        Controller observed while staging, not proof of what the job ran: an image
+        replaced between this read and the job's start is not detected.
+
+        Raises:
+            `ValueError`: If `worker_workdir` is missing.
+            [`errors.InfrastructureError`]: If the image is unreadable, changed
+                while it was hashed, or a remote command fails.
+            [`errors.SSHTimeoutError`]: If the SSH command exceeds `ssh_timeout`.
+        """
+        if not self.config.worker_workdir:
+            raise ValueError("worker_workdir is not configured")
+        self._require_session(Operation.PREPARE)
+        image = shlex.quote(f"{self.config.worker_workdir.rstrip('/')}/images/uv-python314.sif")
+        stat = f"stat -L -c '%d:%i:%s:%Y:%Z' {image}"
+        observed = self._run_remote(f"test -r {image} && {stat}")
+        key = (self.config.ssh_host, self.config.ssh_user or "", image, observed)
+        with self._RUNTIME_DIGESTS_LOCK:
+            cached = self._RUNTIME_DIGESTS.get(key)
+        if cached is not None:
+            return cached
+        output = self._run_remote(
+            f"before=$({stat}) && "
+            f"digest=$(sha256sum {image} | cut -d' ' -f1) && "
+            f"after=$({stat}) && "
+            'test "$before" = "$after" && printf "%s %s" "$after" "$digest"'
+        ).split()
+        if len(output) != 2 or not re.fullmatch(r"[0-9a-f]{64}", output[1]):
+            raise InfrastructureError("The worker runtime image digest could not be read")
+        digest = f"sha256:{output[1]}"
+        with self._RUNTIME_DIGESTS_LOCK:
+            if len(self._RUNTIME_DIGESTS) >= self._RUNTIME_DIGESTS_MAX:
+                self._RUNTIME_DIGESTS.clear()
+            self._RUNTIME_DIGESTS[(*key[:3], output[0])] = digest
+        return digest
+
     def environment_ready(self, env_dir: str) -> bool:
         """
         Checks the readiness marker and Python path for the current runtime.

@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -64,6 +65,8 @@ from .limits import EffectiveLimit, effective_limits
 from .platforms import DEFAULT_SSH_PORT, EndpointNotApprovedError, LoginEndpoint
 
 logger = get_logger("nest.db.executions")
+
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
 EXECUTION_STATUSES = ("pending", "active", "succeeded", "failed", "cancelled")
 """Logical execution states. `succeeded` and `cancelled` are final."""
@@ -129,7 +132,10 @@ _ATTEMPT_COLUMNS = (
     "(to_jsonb(a) ->> 'cancel_signalled_at')::timestamptz AS cancel_signalled_at, "
     # Added by 0026, read the same way.
     "(to_jsonb(a) ->> 'cancel_requested_by_service_principal_id')::uuid "
-    "AS cancel_requested_by_service_principal_id"
+    "AS cancel_requested_by_service_principal_id, "
+    # Added by 0030, read the same way.
+    "to_jsonb(a) ->> 'python_version' AS python_version, "
+    "to_jsonb(a) ->> 'function_name' AS function_name"
 )
 _ATTEMPT_FROM = "execution_attempts a JOIN hpc_platforms p ON p.id = a.platform_id"
 # Restricts an attempt query to one Project; its parameter comes first.
@@ -890,6 +896,12 @@ class Attempt:
     cancel_requested_by: UUID | None = None
     cancel_signalled_at: datetime | None = None
     cancel_requested_by_service_principal_id: UUID | None = None
+    python_version: str | None = None
+    """The client's Python major.minor; `None` when not recorded (an attempt from
+    before migration 0030, or a client that did not send it)."""
+    function_name: str | None = None
+    """The called function as `<module>:<qualified name>`, as the client sent it,
+    for people to read only; `None` when not recorded."""
 
     @property
     def no_sbatch_issued(self) -> bool:
@@ -1034,14 +1046,22 @@ def _attempt(
         cancel_requested_by_service_principal_id=row.get(
             "cancel_requested_by_service_principal_id"
         ),
+        python_version=row.get("python_version"),
+        function_name=row.get("function_name"),
     )
 
 
 def _has_fence(cursor: Any) -> bool:
     """Whether the schema has migration 0023's `sbatch_fence` column."""
+    return _has_attempt_column(cursor, "sbatch_fence")
+
+
+def _has_attempt_column(cursor: Any, name: str) -> bool:
+    """Whether `execution_attempts` has the column `name`."""
     row = cursor.execute(
         "SELECT 1 FROM pg_attribute WHERE attrelid = 'execution_attempts'::regclass "
-        "AND attname = 'sbatch_fence' AND NOT attisdropped"
+        "AND attname = %s AND NOT attisdropped",
+        (name,),
     ).fetchone()
     return row is not None
 
@@ -1340,6 +1360,8 @@ class ExecutionRegistry:
         source_digest: str | None = None,
         environment_digest: str | None = None,
         runtime_digest: str | None = None,
+        python_version: str | None = None,
+        function_name: str | None = None,
         provider: str | None = None,
         provider_revocations: str | None = None,
         submitter: Submitter | None = None,
@@ -1372,6 +1394,10 @@ class ExecutionRegistry:
             options (`Mapping[str, ResolvedOption]`): Every resolved option.
             source_digest, environment_digest, runtime_digest (`str`, *optional*):
                 `sha256:<hex>` digests of what is submitted.
+            python_version, function_name (`str`, *optional*): The client's Python
+                major.minor and the called function (`<module>:<qualified name>`),
+                recorded with the attempt for people to read (migration 0030). On a
+                database without those columns they are not recorded.
             provider (`str`, *optional*): With durable Provider approvals, the
                 Provider whose approval of the Project is checked again here, and
                 share-locked like the Platform grant, so a revocation that commits
@@ -1547,6 +1573,12 @@ class ExecutionRegistry:
             fenced = _has_fence(cursor)
             fence_column: LiteralString = ", sbatch_fence" if fenced else ""
             fence_value: LiteralString = ", 'armed'" if fenced else ""
+            # The call's identity exists from 0030 on, written only when sent.
+            identity = (python_version is not None or function_name is not None) and (
+                _has_attempt_column(cursor, "function_name")
+            )
+            identity_columns: LiteralString = ", python_version, function_name" if identity else ""
+            identity_values: LiteralString = ", %s, %s" if identity else ""
             row = cursor.execute(
                 """
                 INSERT INTO execution_attempts (execution_id, attempt_number, platform_id,
@@ -1555,11 +1587,13 @@ class ExecutionRegistry:
                     slurm_account_id, slurm_account, slurm_account_origin, source_digest,
                     environment_digest, runtime_digest"""
                 + fence_column
+                + identity_columns
                 + authority_columns
                 + """)
                 SELECT %s, COALESCE(max(attempt_number), 0) + 1, %s, %s, %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s, %s, %s, %s, %s"""
                 + fence_value
+                + identity_values
                 + authority_values
                 + """
                 FROM execution_attempts WHERE execution_id = %s
@@ -1583,6 +1617,7 @@ class ExecutionRegistry:
                     source_digest,
                     environment_digest,
                     runtime_digest,
+                    *((python_version, function_name) if identity else ()),
                     *pinned,
                     execution_id,
                 ),
@@ -1653,6 +1688,30 @@ class ExecutionRegistry:
         if row is None:
             raise InvalidTransitionError(
                 "The worker protocol is recorded once, while the attempt is submitting"
+            )
+
+    def record_runtime_digest(self, attempt_id: int, runtime_digest: str) -> None:
+        """
+        Records the `sha256:<hex>` digest of the worker runtime image the attempt
+        is staged with, once, before the worker's `sbatch` (migration 0030).
+
+        Raises:
+            `ValueError`: If the digest is not `sha256:<64 hex>`.
+            [`db.executions.InvalidTransitionError`]: If the attempt is no longer
+                `submitting`, or its runtime digest is already recorded.
+        """
+        if not _DIGEST.fullmatch(runtime_digest):
+            raise ValueError(f"Invalid runtime digest {runtime_digest!r}")
+        with transaction(self.database, None, "record an attempt's runtime digest") as cursor:
+            row = cursor.execute(
+                "UPDATE execution_attempts SET runtime_digest = %s, updated_at = now() "
+                "WHERE id = %s AND status = 'submitting' AND runtime_digest IS NULL "
+                "RETURNING id",
+                (runtime_digest, attempt_id),
+            ).fetchone()
+        if row is None:
+            raise InvalidTransitionError(
+                "The runtime digest is recorded once, while the attempt is submitting"
             )
 
     def pass_sbatch_fence(self, attempt_id: int) -> bool:

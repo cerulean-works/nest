@@ -26,7 +26,7 @@ are set, bounded and guarded as described in
 | `SubmitJob` | `workdir`, `script`, `account`, `partition`, `time` (strings), `gpu` and `cpu` (int32), `script_args` (repeated string) | `job_id` (int64) |
 | `CancelJob` | `job_id` (int64) | Empty response |
 | `ListEligibleProjects` | Empty | `projects` (repeated `id`, `name`, `role`), `projects_required` (bool) |
-| `GetExecution` | `execution_id` or `idempotency_key` | `ExecutionStatus`, including `exit_code_known`, `exit_code`, `exit_signal` (fields 15 to 17) and `outcome` (18) |
+| `GetExecution` | `execution_id` or `idempotency_key` | `ExecutionStatus`, including `exit_code_known`, `exit_code`, `exit_signal` (fields 15 to 17), `outcome` (18), and `function_name`, `python_version` and `runtime_digest` (19 to 21) |
 | `GetExecutionLog` | `execution_id`, optional `offset` (int64), `limit` (int64, 0 for 64 KiB, at most 1 MiB) | `exists`, `data` (bytes), `offset`, `next_offset`, `size`, `slurm_job_id`, `state`, `terminal` |
 | `ListExecutions` | `states` (repeated string), `limit` (int32, 0 for 50, at most 200), `created_after` and `created_before` (RFC 3339 strings), `page_token`, in the `x-nest-project-id` Project | `executions` (repeated `ExecutionSummary`: `status` (`ExecutionStatus`), `stage`, `owner_kind`, `owner_user_id`, `owner_name`, `kind`, `gpu`, `nodes`), `next_page_token` |
 
@@ -90,7 +90,13 @@ Cancellation requests do not wait for a job to stop.
 `GetExecution` reports the worker job's exit code only once the execution is
 final, from a `sacct` query made when asked (`exit_code_known` false otherwise,
 with `exit_code` and `exit_signal` 0), and `outcome` (`returned` or `raised`) from
-the recorded outcome. `GetExecutionLog` returns at most `limit` bytes of the latest
+the recorded outcome. `function_name` and `python_version` are the latest
+attempt's `ExecuteRequest.function_name` (field 14, `<module>:<qualified name>`)
+and `python_version` as the client sent them, for reading only: they authorize
+nothing and are not part of the request digest. `runtime_digest` is the `sha256:`
+digest of the Platform's worker runtime image the Controller observed while
+staging the attempt, best effort. Each is empty when not recorded.
+`GetExecutionLog` returns at most `limit` bytes of the latest
 attempt's worker job output file (`<NEST_SLURM_WORKDIR>/worker-<job ID>.out`, a
 path the Controller derives from the recorded job ID): the last `limit` bytes
 without `offset`, otherwise from `offset`; pass `next_offset` back to follow a live
