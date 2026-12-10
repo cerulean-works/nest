@@ -121,7 +121,9 @@ class _LimitsBase(_Base):
         self.sessions.issue_access_token(session.id, token_hash=hash_token(access), ttl_seconds=600)
         return access, session.id
 
-    def batch(self, stub=None, token=None, project=None, gpu=0, cpu=0, time="", **extra):
+    def batch(
+        self, stub=None, token=None, project=None, gpu=0, cpu=0, time="", account="", **extra
+    ):
         return (stub or self.stub).SubmitJob(
             execution_pb2.SubmitJobRequest(
                 workdir=self.batch_dir(),
@@ -129,6 +131,7 @@ class _LimitsBase(_Base):
                 gpu=gpu,
                 cpu=cpu,
                 time=time,
+                account=account,
             ),
             timeout=60,
             metadata=self.metadata(token, project, **extra),
@@ -1016,6 +1019,21 @@ class BatchScriptTests(_LimitsBase):
             timeout=60,
             metadata=self.metadata(),
         )
+
+    def test_unlinked_account_is_refused_before_the_batch_script_check(self):
+        # The hosted-rollout R6 runbook relies on this order: with the Project's
+        # default account the batch-script check is what refuses the call, while a
+        # named account that is not linked to the Project never reaches it.
+        self.admission = self.limited_admission(limits=AdmissionLimits(batch_scripts="refuse"))
+        self.stub = self.serve(self.admission)
+        error = self.refused(self.batch)
+        self.assertEqual(error.code(), grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertIn("limit_batch_scripts_unbounded", error.details())
+        error = self.refused(lambda: self.batch(account="unlinked-account"))
+        self.assertEqual(error.code(), grpc.StatusCode.PERMISSION_DENIED)
+        self.assertIn("[not_permitted]", error.details())
+        self.assertNotIn("limit_batch_scripts_unbounded", error.details())
+        self.assert_nothing_sent()
 
     def test_refuse_mode_fails_closed_for_every_batch_script(self):
         self.admission = self.limited_admission(limits=AdmissionLimits(batch_scripts="refuse"))
