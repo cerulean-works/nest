@@ -50,6 +50,7 @@ from .connection import Database, DatabaseError, Transport
 from .executions import (
     AccountNotPermittedError,
     AdmissionLimitError,
+    AlreadyFinalError,
     Attempt,
     AttemptInFlightError,
     AuthorityNotPermittedError,
@@ -201,6 +202,7 @@ __all__ = [
     "AccountLinkNotFoundError",
     "AccountNotPermittedError",
     "AdmissionLimitError",
+    "AlreadyFinalError",
     "AlreadyInvitedError",
     "ApprovalImport",
     "Attempt",
