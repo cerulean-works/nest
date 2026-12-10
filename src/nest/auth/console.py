@@ -242,9 +242,12 @@ def connection_profiles(
     [`config.load_controller_config`]) and the same as shell lines in `exports`.
     The hosted profile appears only with `NEST_CONSOLE_HOSTED_PROFILE=pilot` on the
     canonical hosted sign-in origin ([`config.HOSTED_AUTH_URL`]). While it is a
-    pilot it is offered only to a caller the operator approved (`pilot_approved`);
-    once [`config.HOSTED_PROFILE_DEFAULT`] (H09) makes it the SDK's `default`, it
-    needs no setting at all and is shown to every signed-in caller.
+    pilot it is offered only to a caller the operator approved (`pilot_approved`).
+    With [`config.HOSTED_PROFILE_DEFAULT`] on (since v0.1.0a5, H09) it is the SDK's
+    `default` and needs no setting at all, but it is still offered only to an
+    approved caller: the H09 approval covers the trusted pilot cohort only. Others
+    are answered exactly as with the default off. Visibility only: the Controller
+    authorizes every call.
 
     Args:
         connect ([`config.ConsoleConnectConfig`]): The operator's settings.
@@ -305,7 +308,7 @@ def connection_profiles(
     if connect.hosted_profile == "pilot" and origin == HOSTED_AUTH_URL:
         # Read at call time: H09 activation is the one reviewed change of this flag.
         default = _config.HOSTED_PROFILE_DEFAULT
-        if not (default or pilot_approved):
+        if not pilot_approved:  # the trusted pilot cohort only, default or not (H09)
             return profiles
         settings = [] if default else [("NEST_PROFILE", "hosted")]
         profiles.append(
@@ -318,7 +321,7 @@ def connection_profiles(
                     "Connect through the Cerulean-hosted public gateway over verified TLS, "
                     "without a private network. "
                     + (
-                        "It is the SDK's default."
+                        "It is the SDK's default: no setting is needed."
                         if default
                         else "It is a pilot your operator approved you for."
                     )
@@ -366,8 +369,8 @@ def missing_profile(
             ["NEST_CONSOLE_CONTROLLER_TLS", "true"],
         ]
     else:
-        # Release included: its hosted pilot stays off until H09, so only a private
-        # address the operator chooses can be suggested.
+        # Release included: its hosted profile is offered only once the operator sets
+        # NEST_CONSOLE_HOSTED_PROFILE, so only a private address can be suggested.
         settings = [
             ["NEST_CONSOLE_CONTROLLER_ADDRESS", None],
             ["NEST_CONSOLE_CONTROLLER_TLS", None],

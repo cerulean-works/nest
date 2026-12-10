@@ -50,13 +50,19 @@ def double(x):
 
 
 class HostedSettingsTests(HostedCase):
-    def test_hosted_default_is_inactive_until_h09(self):
-        self.assertIs(HOSTED_PROFILE_DEFAULT, False)
-        config = load_client_config({})
+    def test_hosted_default_is_active_since_h09(self):
+        # #221 (G5): H09 approved the zero-env hosted path for v0.1.0a5.
+        self.assertIs(HOSTED_PROFILE_DEFAULT, True)
+        self.assertEqual(HOSTED_GRPC_ADDRESS, "grpc.nest.cerulean.works:443")
+        # NEST_PROFILE=local is the one-line way back to the local Controller.
+        config = load_client_config({"NEST_PROFILE": "local"})
         self.assertEqual((config.address, config.profile), (DEFAULT_CONTROLLER_ADDRESS, "local"))
         self.assertFalse(config.tls)
         self.assertIsNone(config.auth_url)
-        self.assertEqual(HOSTED_GRPC_ADDRESS, "grpc.nest.cerulean.works:443")
+        # Rolling the switch back restores the earlier local default (older SDKs).
+        with mock.patch.object(nest_config, "HOSTED_PROFILE_DEFAULT", False):
+            config = load_client_config({})
+        self.assertEqual((config.address, config.profile), (DEFAULT_CONTROLLER_ADDRESS, "local"))
 
     def test_explicit_hosted_profile(self):
         config = load_client_config({"NEST_PROFILE": "Hosted"})
@@ -154,71 +160,86 @@ class HostedSettingsTests(HostedCase):
             load_client_config({"NEST_PREFERENCES_FILE": "prefs.json"})
 
     def test_activated_default_keeps_explicit_and_local_choices(self):
-        with mock.patch.object(nest_config, "HOSTED_PROFILE_DEFAULT", True):
-            self.assertEqual(load_client_config({}).profile, "hosted")
-            self.assertEqual(load_client_config({"NEST_PROFILE": "local"}).profile, "local")
-            custom = load_client_config(
-                {"NEST_CONTROLLER_ADDRESS": "nest.lab.example:50051", "NEST_CONTROLLER_TLS": "true"}
-            )
-            self.assertEqual((custom.profile, custom.auth_url), ("custom", None))
-            local = load_client_config({"NEST_CONTROLLER_ADDRESS": "127.0.0.1:50051"})
-            self.assertEqual((local.profile, local.tls), ("custom", False))
-            # The Tailnet path stays available for rollback and internal access.
-            tailnet = load_client_config(
+        self.assertTrue(HOSTED_PROFILE_DEFAULT)
+        self.assertEqual(load_client_config({}).profile, "hosted")
+        self.assertEqual(load_client_config({"NEST_PROFILE": "local"}).profile, "local")
+        custom = load_client_config(
+            {"NEST_CONTROLLER_ADDRESS": "nest.lab.example:50051", "NEST_CONTROLLER_TLS": "true"}
+        )
+        self.assertEqual((custom.profile, custom.auth_url), ("custom", None))
+        local = load_client_config({"NEST_CONTROLLER_ADDRESS": "127.0.0.1:50051"})
+        self.assertEqual((local.profile, local.tls), ("custom", False))
+        # The Tailnet path stays available for rollback and internal access.
+        tailnet = load_client_config(
+            {
+                "NEST_CONTROLLER_ADDRESS": HOSTED_CONTROLLER_ALIASES[0],
+                "NEST_CONTROLLER_TLS": "false",
+                "NEST_AUTH_URL": HOSTED_AUTH_URL,
+            }
+        )
+        self.assertEqual(
+            (tailnet.address, tailnet.auth_url), (HOSTED_CONTROLLER_ALIASES[0], HOSTED_AUTH_URL)
+        )
+        # A timeout the gateway cannot honor names the way back to the local Controller.
+        with self.assertRaisesRegex(ConfigError, "set NEST_PROFILE=local"):
+            load_client_config({"NEST_RPC_TIMEOUT": str(PUBLIC_GATEWAY_IDLE_TIMEOUT + 1)})
+        slow = {"NEST_PROFILE": "local", "NEST_RPC_TIMEOUT": str(PUBLIC_GATEWAY_IDLE_TIMEOUT + 1)}
+        self.assertEqual(load_client_config(slow).profile, "local")
+        # Conflicting explicit settings are still refused under the default.
+        for endpoint in (
+            {"NEST_CONTROLLER_ADDRESS": "nest.lab.example:50051"},
+            {"NEST_CONTROLLER_TLS": "true"},
+            {"NEST_CONTROLLER_TLS_CA_FILE": "/etc/ssl/certs/ca-certificates.crt"},
+        ):
+            with (
+                self.subTest(endpoint=endpoint),
+                self.assertRaisesRegex(ConfigError, "NEST_PROFILE=hosted fixes the Controller"),
+            ):
+                load_client_config({"NEST_PROFILE": "hosted", **endpoint})
+        # A lone TLS setting names no Controller: it never selects the hosted one.
+        self.assertEqual(load_client_config({"NEST_CONTROLLER_TLS": "false"}).profile, "local")
+        # The retired web-origin address is refused, never a plaintext fallback.
+        with self.assertRaisesRegex(ConfigError, "is retired"):
+            load_client_config(
                 {
-                    "NEST_CONTROLLER_ADDRESS": HOSTED_CONTROLLER_ALIASES[0],
+                    "NEST_CONTROLLER_ADDRESS": HOSTED_CONTROLLER_ADDRESS,
                     "NEST_CONTROLLER_TLS": "false",
-                    "NEST_AUTH_URL": HOSTED_AUTH_URL,
                 }
             )
-            self.assertEqual(
-                (tailnet.address, tailnet.auth_url), (HOSTED_CONTROLLER_ALIASES[0], HOSTED_AUTH_URL)
-            )
-            # The retired web-origin address is refused, never a plaintext fallback.
-            with self.assertRaisesRegex(ConfigError, "is retired"):
-                load_client_config(
-                    {
-                        "NEST_CONTROLLER_ADDRESS": HOSTED_CONTROLLER_ADDRESS,
-                        "NEST_CONTROLLER_TLS": "false",
-                    }
-                )
 
-    def test_zero_env_path_with_the_h09_flag_on_in_isolation(self):
-        # #96 B: with the H09 flag on (only in this isolated test), an ordinary
-        # hosted user sets nothing: verified TLS to the gateway with the canonical
-        # origin's session, no Tailnet and no NEST_* setting.
-        self.assertFalse(nest_config.HOSTED_PROFILE_DEFAULT)
-        with mock.patch.object(nest_config, "HOSTED_PROFILE_DEFAULT", True):
-            config = load_client_config({})
-            self.assertEqual(
-                (
-                    config.profile,
-                    config.address,
-                    config.tls,
-                    config.auth_url,
-                    config.auth_url_source,
-                ),
-                (
-                    "hosted",
-                    HOSTED_GRPC_ADDRESS,
-                    True,
-                    "https://nest.cerulean.works",
-                    "hosted profile",
-                ),
-            )
-            self.assertIsNone(config.tls_ca_file)
-            # Explicit and local choices still win (see the test above); another
-            # origin's session is never sent to the hosted gateway, and a leftover
-            # earlier hosted origin is refused with a re-login hint.
-            with self.assertRaisesRegex(ConfigError, "accepts only sessions from"):
-                load_client_config({"NEST_AUTH_URL": CUSTOM_AUTH_URL})
-            with self.assertRaisesRegex(ConfigError, "run `nest login` again"):
-                load_client_config({"NEST_AUTH_URL": "https://auth.nest.cerulean.works"})
+    def test_zero_env_path_reaches_the_hosted_gateway(self):
+        # #96 B / #221: an ordinary hosted user sets nothing: verified TLS to the
+        # gateway with the canonical origin's session, no Tailnet and no NEST_* setting.
+        config = load_client_config({})
+        self.assertEqual(
+            (
+                config.profile,
+                config.address,
+                config.tls,
+                config.auth_url,
+                config.auth_url_source,
+            ),
+            (
+                "hosted",
+                HOSTED_GRPC_ADDRESS,
+                True,
+                "https://nest.cerulean.works",
+                "hosted profile",
+            ),
+        )
+        self.assertIsNone(config.tls_ca_file)
+        # Explicit and local choices still win (see the test above); another
+        # origin's session is never sent to the hosted gateway, and a leftover
+        # earlier hosted origin is refused with a re-login hint.
+        with self.assertRaisesRegex(ConfigError, "accepts only sessions from"):
+            load_client_config({"NEST_AUTH_URL": CUSTOM_AUTH_URL})
+        with self.assertRaisesRegex(ConfigError, "run `nest login` again"):
+            load_client_config({"NEST_AUTH_URL": "https://auth.nest.cerulean.works"})
 
     def test_channel_never_retries_and_keeps_alive_only_when_asked(self):
-        local = load_client_config({})
+        local = load_client_config({"NEST_PROFILE": "local"})
         self.assertEqual(channel_options(local), [("grpc.enable_retries", 0)])
-        hosted = dict(channel_options(load_client_config({"NEST_PROFILE": "hosted"})))
+        hosted = dict(channel_options(load_client_config({})))
         self.assertEqual(hosted["grpc.enable_retries"], 0)
         self.assertEqual(hosted["grpc.keepalive_time_ms"], 30_000)
         self.assertEqual(hosted["grpc.keepalive_permit_without_calls"], 0)

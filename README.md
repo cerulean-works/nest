@@ -20,17 +20,12 @@ approves your Project. See
 [Hosted Early Access pilot](docs/source/early-access.md) for who can join, current
 limits and troubleshooting.
 
-The Quickstart installs the Early Access commit
-`5aeb74acf464f80ad6da9433dfad79c9b64af486` (package version `0.1.0a5`), the
-commit the operator confirmed on the hosted Release deployment on 2026-11-29. The
-Release Controller has since been updated (to `ad64942`), but no newer SDK has
-been verified against it yet, so the pin stays. This commit has the blocking
-`.remote()` call but not `.submit()` (detached executions), which came later. The
-planned
-pre-release `v0.1.0a5` is not published yet: install it only once it is listed on
-the [Releases page](https://github.com/cerulean-works/nest/releases). Until then
-`@v0.1.0a5` installs nothing, and the development build `@main` can be
-incompatible with the hosted deployment. The older tags (`v0.1.0a1` to
+The Quickstart installs the pre-release `v0.1.0a5` (package version `0.1.0a5`),
+the first release with sign-in, `.remote()` and `.submit()`. Check that it is
+listed on the [Releases page](https://github.com/cerulean-works/nest/releases)
+first, and do not install `@v0.1.0a5` until it is: until then it is only planned,
+and the install may fail. The development build `@main` is for developers and the
+Main deployment, and can be incompatible with the hosted deployment. The older tags (`v0.1.0a1` to
 `v0.1.0a4`) predate sign-in, so the authenticated Controller refuses them. See
 [Install Nest](docs/source/installation.md#releases-and-main) and
 [Release checklist](docs/source/releasing.md).
@@ -43,26 +38,28 @@ approval; see [Who can join](docs/source/early-access.md#who-can-join)) and a
 terminal without `NEST_*` settings from another connection. No Tailscale,
 Controller address, certificate or Project ID is needed.
 
-**1. Install** the SDK at the commit the hosted deployment runs:
+**1. Install** the release `v0.1.0a5`, once it is listed on the
+[Releases page](https://github.com/cerulean-works/nest/releases):
 
 ```bash
 uv init --python 3.14 hello-nest
 cd hello-nest
-uv add "nest @ git+https://github.com/cerulean-works/nest@5aeb74acf464f80ad6da9433dfad79c9b64af486"
+uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
 ```
 
-**2. Log in** with the hosted profile, approving the CLI in a browser, then check
-your Project:
+**2. Log in**, approving the CLI in a browser, then check your Project:
 
 ```bash
-export NEST_PROFILE=hosted    # explicit opt-in, in every new terminal
 uv run nest login
 uv run nest projects current    # "<project-id> (only eligible)": no Project ID needed
 ```
 
-`NEST_PROFILE=hosted` connects to `grpc.nest.cerulean.works:443` over verified TLS
-with the session from `https://nest.cerulean.works`. The hosted profile is opt-in,
-not the SDK's default, so set it in every new terminal.
+The hosted profile is the SDK's default: with no `NEST_*` settings, it connects to
+`grpc.nest.cerulean.works:443` over verified TLS with the session from
+`https://nest.cerulean.works`. Private and
+self-hosted users set `NEST_PROFILE=local` or name their Controller with
+`NEST_CONTROLLER_ADDRESS`; see
+[Connect to Cerulean-hosted Nest](docs/source/hosted-connection.md).
 
 **3. Create `main.py`:**
 
@@ -254,11 +251,11 @@ See [Security and limitations](docs/source/security.md).
 - Users cannot create Projects themselves: a platform administrator or operator
   creates them for a named Owner.
 - The public gateway (`grpc.nest.cerulean.works:443`) is offered only to the
-  approved, trusted Early Access cohort, by explicit `NEST_PROFILE=hosted` opt-in.
+  approved, trusted Early Access cohort. From `v0.1.0a5` it is the SDK's default
+  (H09, approved for this cohort in #90); earlier SDKs need `NEST_PROFILE=hosted`.
   The cohort is operator policy, enforced through Project membership, Provider
-  approval and Platform grants; there is no separate per-user allowlist. Making
-  the hosted profile the default, and any broader access, need a separate
-  production rollout and security review (H09).
+  approval and Platform grants; there is no separate per-user allowlist. Broader
+  or untrusted access needs a separate production rollout and security review.
 - Controller and backend deployment are managed by the host.
 
 ## Development

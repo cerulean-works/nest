@@ -118,8 +118,9 @@ class DefaultsTests(unittest.TestCase):
         )
         self.assertEqual(load_controller_config(settings), load_controller_config({}))
 
-    def test_client_without_settings_connects_only_to_loopback(self):
-        config = load_client_config({})
+    def test_local_profile_connects_only_to_loopback(self):
+        # Zero settings mean the hosted profile (H09); NEST_PROFILE=local is the way back.
+        config = load_client_config({"NEST_PROFILE": "local"})
         self.assertEqual(config.address, DEFAULT_CONTROLLER_ADDRESS)
         self.assertEqual(config.address, "127.0.0.1:50051")
         self.assertFalse(config.tls)

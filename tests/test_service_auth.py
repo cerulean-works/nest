@@ -17,7 +17,7 @@ from typing import Any
 from unittest import mock
 
 from nest import client, service_auth
-from nest.config import ClientConfig, ConfigError, load_client_config
+from nest.config import HOSTED_AUTH_URL, ClientConfig, ConfigError, load_client_config
 from nest.errors import AuthenticationRequiredError, ProjectSelectionError
 from nest.project_selection import EligibleProject, select_project
 
@@ -32,7 +32,8 @@ GITHUB = {
 
 class SettingsTests(unittest.TestCase):
     def load(self, **env: str) -> ClientConfig:
-        return load_client_config({"NEST_AUTH_URL": AUTH, **env})
+        # A self-hosted Nest on the local Controller; zero settings mean the hosted one.
+        return load_client_config({"NEST_PROFILE": "local", "NEST_AUTH_URL": AUTH, **env})
 
     def problem(self, **env: str) -> str:
         with self.assertRaises(ConfigError) as caught:
@@ -57,6 +58,22 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(config.service_principal_id, PRINCIPAL)
         self.assertEqual(config.workload_audience, "aud-1")
         self.assertNotIn("gh-request-secret", repr(config))
+
+    def test_the_hosted_default_never_receives_a_token_unasked(self):
+        # Zero settings mean Cerulean-hosted Nest, but a CI token goes only to a Nest
+        # its job names: NEST_PROFILE=hosted or the hosted NEST_AUTH_URL.
+        for env in (
+            {"NEST_SERVICE_TOKEN": TOKEN},
+            {"NEST_SERVICE_PRINCIPAL_ID": PRINCIPAL, "NEST_WORKLOAD_AUDIENCE": "aud", **GITHUB},
+        ):
+            with self.subTest(env=sorted(env)):
+                message = self.problem(**env)
+                self.assertIn("NEST_PROFILE=hosted", message)
+                self.assertNotIn(TOKEN, message)
+                for named in ({"NEST_PROFILE": "hosted"}, {"NEST_AUTH_URL": HOSTED_AUTH_URL}):
+                    config = load_client_config({**env, **named})
+                    self.assertEqual((config.profile, config.auth_url), ("hosted", HOSTED_AUTH_URL))
+                    self.assertTrue(config.service_identity)
 
     def test_invalid_settings_never_echo_a_token(self):
         bad = "nest_svc_short"
@@ -91,7 +108,7 @@ class SettingsTests(unittest.TestCase):
         }
         for name, env in cases.items():
             with self.subTest(name):
-                message = self.problem(**env)
+                message = self.problem(NEST_PROFILE="local", **env)
                 for secret in (TOKEN, bad, "x" * 43, "gh-request-secret"):
                     self.assertNotIn(secret, message)
 
