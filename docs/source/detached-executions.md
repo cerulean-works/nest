@@ -25,12 +25,11 @@ other Controller refuses `.submit()` with `FAILED_PRECONDITION`
 (`detached_unavailable`); `.remote()` still works there.
 
 > [!NOTE]
-> The SDK of the hosted Early Access pilot (commit `5aeb74a`, see
-> [Install Nest](installation#install-for-the-hosted-early-access-pilot)) predates
-> this page and has no `.submit()`. The Release Controller (`ad64942`) includes
-> detached executions, but they have not been validated on the live deployment
-> and no newer SDK is pinned for it yet; use `.remote()` there until your operator
-> announces otherwise.
+> The Early Access commit `5aeb74a`, which the hosted pilot installed before
+> `v0.1.0a5`, predates this page and has no `.submit()`. The release `v0.1.0a5`
+> includes detached executions (see [Install Nest](installation#install-with-uv));
+> whether they were validated on the live Release deployment is stated in the
+> [release notes](https://github.com/cerulean-works/nest/releases).
 
 ## What `.submit()` guarantees
 
