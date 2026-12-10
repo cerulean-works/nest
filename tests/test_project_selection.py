@@ -269,6 +269,26 @@ class ProjectsCommandTests(_Selection):
         code, out, _ = self.nest("current")
         self.assertEqual(out.strip(), f"{self.alpha} (NEST_PROJECT_ID)")
 
+    def test_current_never_asks_and_names_the_next_step(self):
+        self.controller((self.alpha, "alpha"), (self.beta, "beta"))
+        with mock.patch("builtins.input", side_effect=AssertionError("prompted")):
+            with mock.patch.object(selection, "is_interactive", return_value=False):
+                code, out, err = self.nest("current")
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("there is no terminal to ask which", err)
+            self.assertIn("nest projects use <ID>", err)
+            # On a terminal it still only reports, without the wrong "no terminal".
+            with mock.patch.object(selection, "is_interactive", return_value=True):
+                code, out, err = self.nest("current")
+        self.assertEqual((code, out), (1, ""))
+        self.assertNotIn("no terminal", err)
+        self.assertIn("none is chosen here yet", err)
+        self.assertIn("nest projects select", err)
+        self.assertIn("nest projects use <ID>", err)
+        self.assertIn(self.alpha, err)
+        self.assertIn(self.beta, err)
+        self.assertIsNone(self.saved())
+
     def pick(self, *answers, interactive=True, env=None):
         """`nest projects select` with `answers` typed at the prompt (EOF after them)."""
         replies = iter(answers)

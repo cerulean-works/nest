@@ -452,10 +452,20 @@ def select_project(
         more = (
             f"\n  ...and {len(projects) - _MAX_LISTED} more" if len(projects) > _MAX_LISTED else ""
         )
+        if is_interactive():
+            # The caller (`nest projects current`) only reports and never asks.
+            why = (
+                "You can run in several Nest Projects and none is chosen here yet. Choose "
+                "one with `nest projects select`, set NEST_PROJECT_ID to one of them, or "
+                "save a choice with "
+            )
+        else:
+            why = (
+                "You can run in several Nest Projects and there is no terminal to ask "
+                "which. Set NEST_PROJECT_ID to one of them, or save a choice with "
+            )
         raise ProjectSelectionError(
-            "You can run in several Nest Projects and there is no terminal to ask which. "
-            "Set NEST_PROJECT_ID to one of them, or save a choice with "
-            "`nest projects use <ID>` (or `nest projects use <NAME>` for a name only one "
+            why + "`nest projects use <ID>` (or `nest projects use <NAME>` for a name only one "
             "of them has). Nothing was run.\n" + listed + more,
             "ambiguous",
             tuple(p.id for p in projects),

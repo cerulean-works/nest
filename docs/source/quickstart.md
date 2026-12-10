@@ -57,6 +57,11 @@ directory with `uv run`. Install the release, not `main`: the development build
 
 <!-- /channel:install -->
 
+Releases after `v0.1.0a5` print the installed SDK version with
+`uv run nest --version` (or `uv run nest version`); in Python it is
+`nest.__version__`. On `v0.1.0a5` itself, use
+`uv run python -c "import importlib.metadata as m; print(m.version('nest'))"`.
+
 ## 2. Log in
 
 <!-- channel:login -->
@@ -97,12 +102,37 @@ uv run nest projects current
 ```
 
 `only eligible` means the Controller just listed exactly one Project you may run
-in, so Nest uses it: you need no Project ID. `saved` is a choice you made earlier
+in, so Nest uses it: you need no Project ID.
+
+If you may run in **several** Projects, the command instead exits with status 1 and
+lists them, because none is chosen yet:
+
+```text
+nest: You can run in several Nest Projects and there is no terminal to ask which. Set NEST_PROJECT_ID to one of them, or save a choice with `nest projects use <ID>` (or `nest projects use <NAME>` for a name only one of them has). Nothing was run.
+  3f0c1a2b-4d5e-4f60-8a7b-9c0d1e2f3a4b  Protein folding (member)
+  9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d  Course: HPC 101 (admin)
+```
+
+Save one of them by ID, or by a name only one of them has, then check again:
+
+```bash
+uv run nest projects use 3f0c1a2b-4d5e-4f60-8a7b-9c0d1e2f3a4b
+uv run nest projects current
+```
+
+```text
+3f0c1a2b-4d5e-4f60-8a7b-9c0d1e2f3a4b (saved)
+```
+
+On a terminal you can choose by name with `uv run nest projects select` instead.
+`nest projects current` itself never asks, and from releases after `v0.1.0a5` it
+says so on a terminal instead of "there is no terminal to ask". A
+`.remote()` call on a terminal asks once and saves the answer. `saved` is a choice you made earlier
 that the Controller still lists. If the line ends in `(NEST_PROJECT_ID)` instead,
 it is your own override, printed without asking the Controller: use
 `uv run nest projects list` to see the Projects you may actually run in. Either way
-the Controller authorizes every call again when it runs. With several Projects or
-none, see [Several Projects, or none](#several-projects-or-none).
+the Controller authorizes every call again when it runs. With no Project, or to
+change the saved one, see [Several Projects, or none](#several-projects-or-none).
 
 ## 3. Create main.py
 

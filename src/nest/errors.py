@@ -418,7 +418,7 @@ class ProjectSelectionError(RuntimeError):
     Attributes:
         reason (`str`): `none_eligible` (no Project of yours may run on this
             Controller), `ambiguous` (several may, and there is no terminal to ask
-            which), or `unsupported` (the Controller cannot list Projects; only
+            which, or `nest projects current` reports without asking), or `unsupported` (the Controller cannot list Projects; only
             `nest projects` reports it, while the SDK then sends no Project as
             before).
         project_ids (`tuple[str, ...]`): The eligible Projects, for `ambiguous`.

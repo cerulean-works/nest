@@ -3,6 +3,7 @@
 
 Usage:
 
+    nest --version                           # the installed Nest SDK version (also `nest version`)
     nest login  [--url URL] [--no-browser]   # approve a CLI sign-in in a browser
     nest logout [--url URL] [--local]        # revoke the session and delete it
     nest auth status [--url URL] [--check] [--json]
@@ -94,10 +95,17 @@ from .platforms import (
 )
 
 
+def _version_line() -> str:
+    from . import __version__
+
+    return f"nest {__version__}"
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="nest", description="Sign in to Nest and discover HPC Platforms."
     )
+    parser.add_argument("--version", action="version", version=_version_line())
     url = argparse.ArgumentParser(add_help=False)
     url.add_argument(
         "--url",
@@ -108,6 +116,7 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("version", help="print the installed Nest SDK version")
     signin = commands.add_parser(
         "login", parents=[url], help="sign in by approving this CLI in a browser"
     )
@@ -658,6 +667,9 @@ def _execution(args) -> int:
 def main(argv: list[str] | None = None) -> int:
     """Runs `nest`. Returns the exit status."""
     args = _parser().parse_args(argv)
+    if args.command == "version":
+        print(_version_line())
+        return 0
     if args.command == "execution":
         try:
             return _execution(args)

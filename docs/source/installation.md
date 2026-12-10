@@ -52,6 +52,29 @@ uv run nest --help
 uv run python main.py
 ```
 
+Releases after `v0.1.0a5` report the installed SDK version, read from the package
+metadata, without contacting Nest:
+
+```bash
+uv run nest --version              # or: uv run nest version
+uv run python -c "import nest; print(nest.__version__)"
+```
+
+```text
+nest 0.1.0a5
+0.1.0a5
+```
+
+On `v0.1.0a5` itself, `nest --version` prints the usage and `nest.__version__`
+does not exist; use
+`uv run python -c "import importlib.metadata as m; print(m.version('nest'))"`.
+The version alone does not identify the commit of a `main` install; see
+[Update the SDK](#update-the-sdk).
+
+The Nest package installs no test tools: `pytest` and `pytest-cov` are only in
+Nest's own development dependency group, so add them to your project yourself if
+it needs them. (`v0.1.0a5` and earlier still installed both.)
+
 From `v0.1.0a5` on, the hosted profile is the SDK's default: with no `NEST_*`
 setting, Nest connects to Cerulean-hosted Nest (`grpc.nest.cerulean.works:443`,
 sign-in at `https://nest.cerulean.works`) over verified TLS. For a private,
