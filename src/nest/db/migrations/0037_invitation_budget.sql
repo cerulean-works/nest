@@ -1,4 +1,4 @@
--- 0036: what the hourly invitation limit counts (#226, #227).
+-- 0037: what the hourly invitation limit counts (#226, #227).
 --
 -- Applied migrations are immutable: never edit this file. Change the schema by
 -- adding the next numbered file (see "Database migrations" in the docs).

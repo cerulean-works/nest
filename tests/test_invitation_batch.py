@@ -215,7 +215,8 @@ class BatchInvitationTests(_InvitationBase):
             1,
         )
         [event] = [e for e in self.audit("invitation.resend") if e[1] == "denied"]
-        self.assertEqual((event[3], event[4]), (str(invitation), "rate_limited"))
+        self.assertEqual(event[4], "rate_limited")
+        self.assertIn(f'"resource_id": "{invitation}"', event[5])
         self.assertNotIn("@", str(event))
         # The admin's own allowance is separate; an hour later the owner has theirs back.
         limited.resend(admin, pid, invitation)
