@@ -145,17 +145,26 @@ export interface TestEmail {
 
 /** Why deleting a user is refused now, from `GET /api/admin/users/<id>/deletion-impact`. */
 export type DeletionBlocker =
-	'self_deletion' | 'already_deleted' | 'project_owner' | 'last_org_admin' | 'last_platform_admin';
+	| 'self_deletion'
+	| 'already_deleted'
+	| 'project_owner'
+	| 'last_project_admin'
+	| 'last_org_admin'
+	| 'last_platform_admin';
 
 /** What deleting a user would affect. Counts only: no session, token or credential. */
 export interface DeletionImpact {
 	user: DirectoryUser;
 	owned_projects: { id: string; name: string }[];
 	sole_org_admin: string[];
+	/** Projects and Organizations where they are the only active admin. */
+	sole_admin_projects: { id: string; name: string }[];
+	sole_admin_organizations: { id: string; name: string }[];
 	project_memberships: number;
 	organization_memberships: number;
 	active_executions: number;
 	active_sessions: number;
+	/** Pending invitations and usable invite links they sent; deletion revokes them. */
 	pending_invitations: number;
 	hpc_bindings: number;
 	blockers: DeletionBlocker[];

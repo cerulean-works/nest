@@ -53,14 +53,17 @@ CLI), `404 user_not_found`, `409 user_not_active` (granting to a disabled User) 
 `409 last_platform_admin` (no other active administrator would remain).
 
 Deleting a User takes `{"reason": "..."}` and answers `{"changed": bool,
-"revoked_sessions": int, "user": {...}}`; `changed` is `false` when they were already
-deleted. Refusals: `403 forbidden` with `reason` `self_deletion`, `404
-user_not_found`, `409 last_platform_admin`, and `409 deletion_blocked` with `reason`
-`project_owner` (transfer each live Project in `ids` first) or `last_org_admin` (no
-other active `org_admin` in each Organization in `ids`). The deletion impact
-answers the User, `owned_projects`, `sole_org_admin`, counts of
+"revoked_sessions": int, "revoked_invitations": int, "user": {...}}`; `changed` is
+`false` when they were already deleted. Refusals: `403 forbidden` with `reason`
+`self_deletion`, `404 user_not_found`, `409 last_platform_admin`, and `409
+deletion_blocked` with `reason` `project_owner` (transfer each live Project in `ids`
+first), `last_project_admin` (no other active Owner or Admin in each live Project in
+`ids`) or `last_org_admin` (no other active `org_admin` in each Organization in
+`ids`). The deletion impact answers the User, `owned_projects`, `sole_org_admin`,
+`sole_admin_projects` and `sole_admin_organizations` (`{id, name}`), counts of
 `project_memberships`, `organization_memberships`, `active_executions`,
-`active_sessions`, `pending_invitations` and `hpc_bindings`, and `blockers`.
+`active_sessions`, `pending_invitations` (revoked by the deletion) and
+`hpc_bindings`, and `blockers`.
 
 `changes=true` on the audit log returns changes only: events whose name ends in
 `.list`, `.read`, `.policy` or `.preview` (reads) are left out before `limit`
@@ -200,6 +203,12 @@ def impact_json(impact: DeletionImpact) -> dict[str, object]:
         "user": user_json(impact.user),
         "owned_projects": [{"id": str(p.id), "name": p.name} for p in impact.owned_projects],
         "sole_org_admin": [str(o) for o in impact.sole_org_admin],
+        "sole_admin_projects": [
+            {"id": str(p.id), "name": p.name} for p in impact.sole_admin_projects
+        ],
+        "sole_admin_organizations": [
+            {"id": str(o.id), "name": o.name} for o in impact.sole_admin_organizations
+        ],
         "project_memberships": impact.project_memberships,
         "organization_memberships": impact.organization_memberships,
         "active_executions": impact.active_executions,
@@ -547,6 +556,7 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
             {
                 "changed": deletion.changed,
                 "revoked_sessions": deletion.revoked_sessions,
+                "revoked_invitations": deletion.revoked_invitations,
                 "user": user_json(deletion.user),
             },
         )

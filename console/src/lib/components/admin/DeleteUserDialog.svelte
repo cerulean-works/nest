@@ -46,6 +46,7 @@
 		self_deletion: REASONS.self_deletion,
 		already_deleted: 'They are already deleted.',
 		project_owner: REASONS.project_owner,
+		last_project_admin: REASONS.last_project_admin,
 		last_org_admin: REASONS.last_org_admin,
 		last_platform_admin:
 			'Nest needs at least one active platform administrator, and they are the last one.'
@@ -92,6 +93,19 @@
 						Owned: {impact.owned_projects.map((p) => p.name).join(', ')}
 					</p>
 				{/if}
+				{#if impact.sole_admin_projects.length}
+					<p class="text-muted-foreground">
+						Only admin of: {impact.sole_admin_projects.map((p) => p.name).join(', ')}
+					</p>
+				{/if}
+				{#if impact.sole_admin_organizations.length}
+					<p class="text-muted-foreground">
+						Only org admin of: {impact.sole_admin_organizations.map((o) => o.name).join(', ')}
+					</p>
+				{/if}
+				{#if impact.owned_projects.length || impact.sole_admin_projects.length || impact.sole_admin_organizations.length}
+					<p class="text-muted-foreground">Transfer each of these roles first, then delete.</p>
+				{/if}
 			</div>
 		{/if}
 		<div
@@ -113,6 +127,17 @@
 						'Project'
 					)}, {plural(impact.organization_memberships, 'Organization')}).
 				</li>
+				<li>
+					{#if impact.pending_invitations}
+						Invitations they sent are revoked ({plural(
+							impact.pending_invitations,
+							'pending invitation or invite link',
+							'pending invitations and invite links'
+						)}).
+					{:else}
+						Invitations they sent are revoked (none is pending now).
+					{/if}
+				</li>
 				<li>They no longer appear in the user directory or people pickers.</li>
 			</ul>
 			<p class="font-medium">What is kept</p>
@@ -126,8 +151,8 @@
 					{/if}
 				</li>
 				<li>
-					Their Projects, memberships, invitations ({impact.pending_invitations} pending), HPC bindings
-					({impact.hpc_bindings}), accounting and the audit log, for history.
+					Their Projects, memberships, HPC bindings ({impact.hpc_bindings}), accounting and the
+					audit log, for history.
 				</li>
 				<li>No Project is deleted or given a new Owner.</li>
 			</ul>
