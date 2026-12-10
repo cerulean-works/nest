@@ -14,6 +14,7 @@ Every time is the database's own clock, so replicas agree on what is due.
 
 from __future__ import annotations
 
+import weakref
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -121,12 +122,24 @@ class AttemptAccounting:
         return max(0, int((self.start_time - self.submit_time).total_seconds()))
 
 
-def queue_exists(cursor: Any) -> bool:
-    """Whether the schema has migration 0031's queue."""
+_PRESENT: weakref.WeakSet[Database] = weakref.WeakSet()
+
+
+def queue_exists(database: Database, cursor: Any) -> bool:
+    """
+    Whether the schema has migration 0031's queue; an older schema has not (the
+    registry still runs on one in upgrade tests). Remembered per database once
+    true, so a current schema pays for the catalog query only once.
+    """
+    if database in _PRESENT:
+        return True
     row = cursor.execute(
         "SELECT to_regclass('execution_attempt_accounting') IS NOT NULL AS present"
     ).fetchone()
-    return bool(row and row["present"])
+    if row and row["present"]:
+        _PRESENT.add(database)
+        return True
+    return False
 
 
 # Attempts the Controller may query with its own credentials, as
@@ -294,7 +307,7 @@ class AccountingQueue:
     def get(self, attempt_id: int) -> AttemptAccounting | None:
         """An attempt's stored accounting, or `None` when it was never queued."""
         with transaction(self.database, None, "read Slurm accounting") as cursor:
-            if not queue_exists(cursor):
+            if not queue_exists(self.database, cursor):
                 return None
             row = cursor.execute(
                 f"SELECT {_FIELDS} FROM execution_attempt_accounting WHERE attempt_id = %s",
@@ -305,7 +318,7 @@ class AccountingQueue:
     def for_execution(self, execution_id: str) -> dict[int, AttemptAccounting]:
         """Every attempt's stored accounting of one execution, by attempt number."""
         with transaction(self.database, None, "read Slurm accounting") as cursor:
-            if not queue_exists(cursor):
+            if not queue_exists(self.database, cursor):
                 return {}
             rows = cursor.execute(
                 f"SELECT a.attempt_number, {_QUALIFIED} FROM execution_attempt_accounting q "

@@ -97,24 +97,48 @@ class AccountingCollector:
             return 0
         started = time.monotonic()
         error: str | None = None
+        # Only a query Slurm did not answer keeps a row from ever being given up;
+        # an answer Nest cannot read or store counts toward the deadline, so one
+        # poison record can't stay pending forever.
+        query_failed = False
         try:
             records = self.backend.accounting_batch([job.slurm_job_id for job in jobs])
         except InfrastructureError as exc:
             records = {}
-            error = f"sacct query failed ({exc.kind})"
+            error, query_failed = f"sacct query failed ({exc.kind})", True
             logger.warning(
                 "Slurm accounting batch failed platform_id=%s jobs=%s kind=%s",
                 self.platform_id,
                 len(jobs),
                 exc.kind,
             )
+        except Exception as exc:
+            records = {}
+            error = f"sacct output not readable ({type(exc).__name__})"
+            logger.exception(
+                "Slurm accounting batch unreadable platform_id=%s jobs=%s",
+                self.platform_id,
+                len(jobs),
+            )
         recorded = unavailable = 0
         for job in jobs:
             record = records.get(job.slurm_job_id)
+            reason = error
             if record is not None and record.final:
-                recorded += self.queue.record(job.attempt_id, record)
-                continue
-            reason = error or (
+                try:
+                    recorded += self.queue.record(job.attempt_id, record)
+                    continue
+                except DatabaseError as exc:
+                    # Such as a value outside a column's CHECK; the rest of the
+                    # batch is still stored or retried.
+                    logger.warning(
+                        "Slurm accounting record not stored attempt_id=%s job_id=%s: %s",
+                        job.attempt_id,
+                        job.slurm_job_id,
+                        exc,
+                    )
+                    reason = "accounting record not storable"
+            reason = reason or (
                 "no accounting record yet"
                 if record is None
                 else f"accounting record not final yet ({record.state.split()[0]})"
@@ -125,7 +149,7 @@ class AccountingCollector:
                 backoff=self.interval,
                 max_backoff=max(MAX_BACKOFF, self.interval),
                 deadline=self.deadline,
-                query_failed=error is not None,
+                query_failed=query_failed,
             )
             if status == "unavailable":
                 unavailable += 1

@@ -2052,7 +2052,7 @@ class ExecutionRegistry:
             if (
                 status in FINAL_ATTEMPT_STATUSES
                 and row["slurm_job_id"] is not None
-                and queue_exists(cursor)
+                and queue_exists(self.database, cursor)
             ):
                 # Queued with the move, so no final attempt is ever left out (#263).
                 enqueue(cursor, row["id"], row["platform_id"], row["slurm_job_id"])

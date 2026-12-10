@@ -432,6 +432,57 @@ class QueueTests(_Base):
         self.collector().collect()
         self.assertEqual(self.status(attempt.id), "unavailable")
 
+    def test_one_unstorable_record_never_blocks_the_batch_and_reaches_the_deadline(self):
+        good, _ = self.finished()
+        poison, poison_job = self.finished()
+        original = self.slurm.accounting_batch
+
+        def with_poison(job_ids):
+            records = original(job_ids)
+            if poison_job in records:
+                # Outside the column's CHECK (alloc_cpus >= 0).
+                records[poison_job] = replace(records[poison_job], alloc_cpus=-1)
+            return records
+
+        self.slurm.accounting_batch = with_poison
+        self.collector().collect()
+        self.assertEqual(self.status(good.id), "recorded")
+        stored = self.queue.get(poison.id)
+        assert stored is not None
+        self.assertEqual((stored.status, stored.tries), ("pending", 1))
+        self.assertEqual(stored.last_error, "accounting record not storable")
+        # It counts toward the deadline, so it is given up, not retried forever.
+        self.conn.execute(
+            "UPDATE execution_attempt_accounting SET enqueued_at = now() - interval '25 hours' "
+            "WHERE attempt_id = %s",
+            (poison.id,),
+        )
+        self.open_window()
+        self.due_now()
+        self.collector().collect()
+        self.assertEqual(self.status(poison.id), "unavailable")
+
+    def test_unreadable_sacct_output_is_retried_and_reaches_the_deadline(self):
+        attempt, _ = self.finished()
+
+        def unreadable(job_ids):
+            self.slurm.calls.append(list(job_ids))
+            raise ValueError("malformed line")
+
+        self.slurm.accounting_batch = unreadable
+        self.collector().collect()
+        stored = self.queue.get(attempt.id)
+        assert stored is not None
+        self.assertEqual((stored.status, stored.tries), ("pending", 1))
+        self.assertEqual(stored.last_error, "sacct output not readable (ValueError)")
+        self.conn.execute(
+            "UPDATE execution_attempt_accounting SET enqueued_at = now() - interval '25 hours'"
+        )
+        self.open_window()
+        self.due_now()
+        self.collector().collect()
+        self.assertEqual(self.status(attempt.id), "unavailable")
+
     def test_queued_and_claimed_rows_survive_a_restart(self):
         leased, _ = self.finished()
         waiting, _ = self.finished()
@@ -467,18 +518,21 @@ class QueueTests(_Base):
         attempt, _ = self.finished()
         self.collector().collect()
         stored = self.queue.get(attempt.id)
+        assert stored is not None
 
         class NoSlurm:
+            refusal: str | None = None
+
             class backend:
                 @staticmethod
                 def accounting(job_id):
                     raise AssertionError("asked Slurm for a stored record")
 
-            @staticmethod
-            def operable(attempt):
-                return "other_platform"
+            @classmethod
+            def operable(cls, attempt):
+                return cls.refusal
 
         self.assertEqual(final_exit_code(NoSlurm, attempt, stored), (0, 0))  # ty: ignore[invalid-argument-type]
-        self.assertIsNone(
-            final_exit_code(NoSlurm, attempt, replace(stored, status="unavailable"))  # ty: ignore[invalid-argument-type]
-        )
+        # An attempt the Controller may not operate gets nothing, stored or not.
+        NoSlurm.refusal = "user_session_required"
+        self.assertIsNone(final_exit_code(NoSlurm, attempt, stored))  # ty: ignore[invalid-argument-type]

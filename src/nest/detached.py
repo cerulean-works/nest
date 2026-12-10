@@ -413,8 +413,9 @@ def final_exit_code(
     report a final state with a well-formed `ExitCode`. Never fails the status it
     is part of.
 
-    The collector's stored record answers without a query (#263); only while it
-    is not recorded yet is Slurm asked now, through the Controller's own channel.
+    Only for an attempt the Controller may operate. The collector's stored
+    record then answers without a query (#263); only while it is not recorded
+    yet is Slurm asked now, through the Controller's own channel.
     """
     if (
         attempt is None
@@ -422,10 +423,12 @@ def final_exit_code(
         or attempt.slurm_job_id is None
     ):
         return None
-    if accounting is not None and accounting.status == "recorded":
-        return parse_exit_code(accounting.exit_code)
+    # The same boundary as a query: the stored record exists only for attempts the
+    # Controller may operate, and is read only for them.
     if admission.operable(attempt) is not None:
         return None
+    if accounting is not None and accounting.status == "recorded":
+        return parse_exit_code(accounting.exit_code)
     try:
         record = admission.backend.accounting(attempt.slurm_job_id)
     except InfrastructureError as exc:
