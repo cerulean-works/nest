@@ -1,22 +1,23 @@
+# Run this only once v0.1.0a5 is listed on https://github.com/cerulean-works/nest/releases
 # /// script
 # requires-python = ">=3.14"
-# dependencies = ["nest @ git+https://github.com/cerulean-works/nest@5aeb74acf464f80ad6da9433dfad79c9b64af486"]
+# dependencies = ["nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"]
 # ///
 """
 The smallest program that runs a function on Cerulean-hosted Nest, with uv.
 
 Hosted Early Access profile (public gateway with verified TLS, no Tailscale; see
 docs/source/quickstart.md and docs/source/early-access.md). The dependency above
-pins the commit the hosted Release deployment runs. In a terminal without
-settings from another connection:
+installs the release v0.1.0a5: run this only once v0.1.0a5 is listed on
+https://github.com/cerulean-works/nest/releases. In a terminal without settings
+from another connection:
 
     unset NEST_AUTH_URL NEST_CONTROLLER_ADDRESS NEST_CONTROLLER_TLS NEST_CONTROLLER_TLS_CA_FILE
-    unset NEST_HOSTED_SESSION_ADDRESS NEST_PROJECT_ID
-    export NEST_PROFILE=hosted
+    unset NEST_HOSTED_SESSION_ADDRESS NEST_PROJECT_ID NEST_PROFILE
     uv run examples/hosted_remote.py
 
 The first call opens the browser approval on a terminal; or sign in beforehand
-with `uv run nest login` from a uv project with the same pinned dependency (the
+with `uv run nest login` from a uv project with the same release dependency (the
 Quickstart's `hello-nest`). The private Tailnet path, for existing private users
 and rollback, uses the settings in docs/source/hosted-connection.md#private-tailnet-path
 instead.

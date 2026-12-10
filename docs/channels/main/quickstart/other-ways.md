@@ -4,4 +4,4 @@ in a terminal without the Main settings from step 2 (unset `NEST_AUTH_URL`,
 
 - *The Release deployment (hosted Early Access pilot):* follow the
   [Release Quickstart](https://docs.cerulean.works/nest/release/guide/quickstart),
-  with its own pinned install and `NEST_PROFILE=hosted`.
+  which installs `@v0.1.0a5` and needs no `NEST_*` setting.
