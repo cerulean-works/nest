@@ -151,6 +151,7 @@ class ListedGpuType:
     max_gpus_per_project: int | None
     max_gpus: int | None
     project_gpus_in_use: int
+    project_gpus_counted: int = 0
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -162,6 +163,7 @@ class ListedGpuType:
             "max_gpus_per_project": self.max_gpus_per_project,
             "max_gpus": self.max_gpus,
             "project_gpus_in_use": self.project_gpus_in_use,
+            "project_gpus_counted": self.project_gpus_counted,
         }
 
 
@@ -209,6 +211,8 @@ def list_gpu_types(channel: grpc.Channel, metadata: Any) -> GpuTypeListing | Non
                 max_gpus_per_project=g.max_gpus_per_project or None,
                 max_gpus=g.max_gpus or None,
                 project_gpus_in_use=g.project_gpus_in_use,
+                # A Controller before field 9 counts only attributed GPUs.
+                project_gpus_counted=max(g.project_gpus_counted, g.project_gpus_in_use),
             )
             for g in reply.gpu_types
         ),

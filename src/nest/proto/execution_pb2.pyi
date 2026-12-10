@@ -417,7 +417,7 @@ class ListGpuTypesRequest(_message.Message):
     def __init__(self) -> None: ...
 
 class GpuTypeInfo(_message.Message):
-    __slots__ = ("gpu_type", "partition", "default_partition", "architecture", "max_gpus_per_node", "max_gpus_per_project", "max_gpus", "project_gpus_in_use")
+    __slots__ = ("gpu_type", "partition", "default_partition", "architecture", "max_gpus_per_node", "max_gpus_per_project", "max_gpus", "project_gpus_in_use", "project_gpus_counted")
     GPU_TYPE_FIELD_NUMBER: _ClassVar[int]
     PARTITION_FIELD_NUMBER: _ClassVar[int]
     DEFAULT_PARTITION_FIELD_NUMBER: _ClassVar[int]
@@ -426,6 +426,7 @@ class GpuTypeInfo(_message.Message):
     MAX_GPUS_PER_PROJECT_FIELD_NUMBER: _ClassVar[int]
     MAX_GPUS_FIELD_NUMBER: _ClassVar[int]
     PROJECT_GPUS_IN_USE_FIELD_NUMBER: _ClassVar[int]
+    PROJECT_GPUS_COUNTED_FIELD_NUMBER: _ClassVar[int]
     gpu_type: str
     partition: str
     default_partition: bool
@@ -434,7 +435,8 @@ class GpuTypeInfo(_message.Message):
     max_gpus_per_project: int
     max_gpus: int
     project_gpus_in_use: int
-    def __init__(self, gpu_type: _Optional[str] = ..., partition: _Optional[str] = ..., default_partition: _Optional[bool] = ..., architecture: _Optional[str] = ..., max_gpus_per_node: _Optional[int] = ..., max_gpus_per_project: _Optional[int] = ..., max_gpus: _Optional[int] = ..., project_gpus_in_use: _Optional[int] = ...) -> None: ...
+    project_gpus_counted: int
+    def __init__(self, gpu_type: _Optional[str] = ..., partition: _Optional[str] = ..., default_partition: _Optional[bool] = ..., architecture: _Optional[str] = ..., max_gpus_per_node: _Optional[int] = ..., max_gpus_per_project: _Optional[int] = ..., max_gpus: _Optional[int] = ..., project_gpus_in_use: _Optional[int] = ..., project_gpus_counted: _Optional[int] = ...) -> None: ...
 
 class ListGpuTypesResponse(_message.Message):
     __slots__ = ("platform", "inventory_version", "inventory_stale", "gpu_types")

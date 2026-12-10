@@ -63,6 +63,7 @@ LISTED_GPU_TYPES = execution_pb2.ListGpuTypesResponse(
             max_gpus_per_project=16,
             max_gpus=32,
             project_gpus_in_use=8,
+            project_gpus_counted=12,
         ),
         execution_pb2.GpuTypeInfo(
             gpu_type="gb200",
@@ -509,7 +510,10 @@ def test_list_shows_the_granted_types_of_the_projects_inventory(controller, caps
     assert status == 0, err
     assert "GPU type inventory v3" in out
     assert "h200         h200_32gpu (default): x86_64, up to 8 per node" in out
-    assert "limit per Project 16, in total 32; 8 in use by your Project" in out
+    assert (
+        "limit per Project 16, in total 32; 8 in use by your Project, 12 counted against "
+        "the limit with GPUs of no recorded type that may be this one" in out
+    )
     assert "gb200        gb200_x4: aarch64, up to 4 per node\n" in out
     assert fake.asked == ["GetCapabilities", "ListGpuTypes"]
     assert fake.listed_for == [PROJECT]  # in the Project the SDK would use
@@ -525,6 +529,7 @@ def test_list_shows_the_granted_types_of_the_projects_inventory(controller, caps
         "max_gpus_per_project": 16,
         "max_gpus": 32,
         "project_gpus_in_use": 8,
+        "project_gpus_counted": 12,
     }
     assert payload["gpu_types"][1]["max_gpus_per_project"] is None
 

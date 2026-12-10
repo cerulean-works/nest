@@ -2470,6 +2470,16 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         usage = self._guarded(
             context, lambda: admission.registry.gpu_type_usage(project_id, platform_id)
         )
+        listed_types = {name for p in inventory.partitions for name, _ in p.gpu_types}
+        caps = {
+            name: cap
+            for name in sorted(listed_types)
+            if (cap := admission.gpu_type_cap(name)) is not None
+        }
+        # What admission counts against each cap, unattributed GPUs included.
+        counted = self._guarded(
+            context, lambda: admission.registry.gpu_type_occupancy(project_id, platform_id, caps)
+        )
         listed = []
         for partition in inventory.partitions:
             for name, rule in sorted(partition.gpu_types):
@@ -2486,6 +2496,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                         max_gpus_per_project=(limit.max_gpus_per_project or 0) if limit else 0,
                         max_gpus=(limit.max_gpus or 0) if limit else 0,
                         project_gpus_in_use=usage.get(name, 0),
+                        project_gpus_counted=counted.get(name, 0),
                     )
                 )
         logger.info(

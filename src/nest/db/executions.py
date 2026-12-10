@@ -631,6 +631,46 @@ def _check_effective_request(effective: list[EffectiveLimit], reservation: Reser
             )
 
 
+def _gpu_type_occupancy(
+    cursor: Any,
+    project_id: UUID,
+    platform_id: UUID,
+    gpu_type: str,
+    cap: GpuTypeCap,
+    *,
+    exclude_attempt: int | None = None,
+) -> dict[str, Any]:
+    """
+    What live reservations on the Platform count against a capped GPU type:
+    `project_gpu` (the Project's) and `gpu` (everyone's) GPUs attributed to it, or
+    unattributed on a partition that offers it, isn't described or isn't
+    recorded; and `unbounded`, how many of those are batch scripts, which may hold
+    more than they declared.
+    """
+    return cursor.execute(
+        "SELECT COALESCE(sum(r.gpu) FILTER (WHERE r.project_id = %(project)s), 0) "
+        "AS project_gpu, COALESCE(sum(r.gpu), 0) AS gpu, "
+        "count(*) FILTER (WHERE NOT r.bounded) AS unbounded "
+        "FROM execution_reservations r JOIN execution_attempts a ON a.id = r.attempt_id "
+        "LEFT JOIN execution_attempt_options o ON o.attempt_id = a.id "
+        "AND o.name = 'partition' "
+        "WHERE r.platform_id = %(platform)s AND (r.gpu > 0 OR NOT r.bounded) "
+        "AND a.status = ANY(%(live)s) AND a.id IS DISTINCT FROM %(attempt)s "
+        "AND (r.gpu_type = %(gpu_type)s OR (r.gpu_type IS NULL AND ("
+        "o.value IS NULL OR o.value #>> '{}' = ANY(%(offered)s) "
+        "OR NOT o.value #>> '{}' = ANY(%(described)s))))",
+        {
+            "project": project_id,
+            "platform": platform_id,
+            "gpu_type": gpu_type,
+            "offered": list(cap.offered_on),
+            "described": list(cap.described),
+            "live": list(LIVE_ATTEMPT_STATUSES),
+            "attempt": exclude_attempt,
+        },
+    ).fetchone()
+
+
 def _reserve(
     cursor: Any,
     attempt_id: int,
@@ -754,28 +794,30 @@ def _reserve(
         )
     if gpu_type_cap is not None and reservation.gpu_type is not None:
         gpu_type_limit = gpu_type_cap.limit
-        typed = cursor.execute(
-            "SELECT COALESCE(sum(r.gpu) FILTER (WHERE r.project_id = %(project)s), 0) "
-            "AS project_gpu, COALESCE(sum(r.gpu), 0) AS gpu "
-            "FROM execution_reservations r JOIN execution_attempts a ON a.id = r.attempt_id "
-            "LEFT JOIN execution_attempt_options o ON o.attempt_id = a.id "
-            "AND o.name = 'partition' "
-            "WHERE r.platform_id = %(platform)s AND r.gpu > 0 "
-            "AND a.status = ANY(%(live)s) AND a.id <> %(attempt)s "
-            "AND (r.gpu_type = %(gpu_type)s OR (r.gpu_type IS NULL AND ("
-            "o.value IS NULL OR o.value #>> '{}' = ANY(%(offered)s) "
-            "OR NOT o.value #>> '{}' = ANY(%(described)s))))",
-            {
-                "project": execution["project_id"],
-                "platform": platform_id,
-                "gpu_type": reservation.gpu_type,
-                "offered": list(gpu_type_cap.offered_on),
-                "described": list(gpu_type_cap.described),
-                "live": list(LIVE_ATTEMPT_STATUSES),
-                "attempt": attempt_id,
-            },
-        ).fetchone()
+        typed = _gpu_type_occupancy(
+            cursor,
+            execution["project_id"],
+            platform_id,
+            reservation.gpu_type,
+            gpu_type_cap,
+            exclude_attempt=attempt_id,
+        )
         name = reservation.gpu_type
+        if typed["unbounded"]:
+            # A live batch script admitted before the cap (or before 0034) may hold
+            # any number of these GPUs through its own #SBATCH directives, whatever
+            # it declared: nothing can be counted against the cap until it ends.
+            raise AdmissionLimitError(
+                "gpu_type_unbounded",
+                0,
+                int(typed["unbounded"]),
+                reservation.gpu,
+                f"Admission limit reached: {typed['unbounded']} live batch script(s) on "
+                f"this Platform may hold {name!r} GPUs beyond what they declared, so "
+                f"{name!r} GPUs can't be counted against the operator's limit. Nothing was "
+                "submitted; retry once they finish",
+                source="gpu_type_inventory",
+            )
         for reason, bound, current, what, scope in (
             (
                 "gpu_type_per_project",
@@ -2734,6 +2776,23 @@ class ExecutionRegistry:
                 (project, platform, list(LIVE_ATTEMPT_STATUSES)),
             ).fetchall()
         return {row["gpu_type"]: int(row["gpu"]) for row in rows}
+
+    def gpu_type_occupancy(
+        self, project_id: UUID | str, platform_id: UUID | str, caps: Mapping[str, GpuTypeCap]
+    ) -> dict[str, int]:
+        """
+        For each capped GPU type, the Project's live GPUs admission counts against
+        its per-Project cap: those attributed to it and, conservatively,
+        unattributed ones that may be of it (see `begin_attempt`'s
+        `gpu_type_cap`).
+        """
+        project = as_uuid(project_id, "project_id")
+        platform = as_uuid(platform_id, "platform_id")
+        with transaction(self.database, None, "read GPU type occupancy") as cursor:
+            return {
+                name: int(_gpu_type_occupancy(cursor, project, platform, name, cap)["project_gpu"])
+                for name, cap in caps.items()
+            }
 
     def list_for_project(self, project_id: UUID | str, *, limit: int = 100) -> list[Execution]:
         """Returns a Project's executions, newest first."""

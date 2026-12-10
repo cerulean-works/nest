@@ -186,13 +186,28 @@ any `gpu_type_limits`:
   calls where no cap applies (a single-type partition, or one without capped types)
   are admitted exactly as before.
 - A batch script (`SubmitJob`) on a partition offering a capped type is refused as
-  `gpu_type_limit_unbounded`, since its own `#SBATCH` directives could allocate the
-  type beyond any count.
+  `gpu_type_limit_unbounded`, whatever GPUs it declares (even none), since its own
+  `#SBATCH` directives could allocate the type beyond any count.
+- A call whose environment build holds GPUs (`ENV_BUILD_GPUS` above 0) is refused as
+  `gpu_type_limit_unbounded` when the build partition (`ENV_BUILD_PARTITION`, else
+  the call's) isn't described, or offers a capped type other than the single type
+  the call's reservation counts against: the build asks for untyped GPUs, so Slurm
+  could place it on a capped type nothing counts. CPU-only builds (the default) are
+  unaffected; the operator can build without GPUs or on a partition offering no
+  capped type.
 - A live GPU reservation attributed to no type counts against every capped type its
   attempt's partition offers (or any, when its partition isn't described or
   recorded). This covers attempts admitted before the 0034 upgrade or before the
   limits were set, so a cap never undercounts at cutover; it may overcount until
   they finish.
+- A live batch script admitted before the limits were set, on such a partition,
+  may hold any number of a capped type whatever it declared, so calls on that type
+  are refused as `limit_gpu_type_unbounded` (`RESOURCE_EXHAUSTED`) until it ends.
+
+`nest gpu-types list` shows both the GPUs attributed to each type
+(`project_gpus_in_use`) and what admission counts against its per-Project cap
+(`project_gpus_counted`, which adds the unattributed GPUs that may be of it), so a
+refusal can be explained.
 
 Another deployment that shares the HPC account (Main and Release) counts its own
 reservations only. Slurm's own limits stay authoritative.
