@@ -40,6 +40,7 @@ class Controller(execution_pb2_grpc.ExecutionServiceServicer):
         self.trailing_id = False
         self.id_once = False
         self.submits = 0
+        self.page_tokens: list[str] = []
 
     def GetCapabilities(self, request, context):
         if self.hang_capabilities:
@@ -68,6 +69,7 @@ class Controller(execution_pb2_grpc.ExecutionServiceServicer):
         return execution_pb2.ExecutionStatus(execution_id=EXECUTION_ID, state="PREPARING")
 
     def ListExecutions(self, request, context):
+        self.page_tokens.append(request.page_token)
         assert dict(context.invocation_metadata())["x-nest-project-id"] == PROJECT_ID
         status = execution_pb2.ExecutionStatus(
             execution_id=EXECUTION_ID, state="PREPARING", acknowledgement="CONFIRMED"
@@ -260,4 +262,6 @@ def test_execution_list_prints_ids(controller, capsys):
         "execution",
     )
     assert "next page: --page more" in err
+    assert cli.main(["execution", "list", "--page", "more"]) == 0
+    assert controller.page_tokens[-1] == "more"
     assert cli.main(["execution", "list", "--limit", "0"]) == 2
