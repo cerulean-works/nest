@@ -40,6 +40,10 @@
   The SDK polls `GetExecution` (every 5 to 30 seconds, at most once every 5 seconds
   per process, and not once the call runs) only on a Controller that sent the
   execution ID (#289).
+- **Progress says how the environment became ready** from the Controller's build
+  record: `Environment ready (cached)` for a cache hit, and `Environment built in …`
+  with the recorded time of the build job. Against a Controller without the record
+  it says `Environment ready` or `Environment built (about …)` as before (#289).
 
 ## Console
 
