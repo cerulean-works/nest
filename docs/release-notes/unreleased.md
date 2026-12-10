@@ -102,6 +102,20 @@
 
 ## Operators
 
+- **Unknown submissions settle from `sacct` (#314).** A `submission_unknown`
+  attempt (its `sbatch` SSH call timed out) no longer waits for an operator when
+  Slurm accounting is unambiguous: the Controller records the one job that
+  carries the attempt's Nest identifier, or, 15 minutes after the `sbatch`
+  (`NEST_SUBMISSION_RECONCILE_GRACE`; `0` turns it off) and once accounting
+  provably covers that time, records the attempt as not submitted. Anything
+  ambiguous stays `unknown` and is logged. Read-only on the cluster (one bounded
+  `sacct` search per attempt), audited as `execution.reconciled` with
+  `via: automatic`; `nest-db execution reconcile` stays the override and now
+  records `via: manual`. Every attempt's `sbatch` now also carries
+  `--comment=nest-attempt:<execution ID>:<attempt number>`; a site whose
+  `job_submit` plugin rejects or rewrites `--comment` should check this before
+  upgrading
+  ([Reconcile an unknown attempt](https://docs.cerulean.works/nest/main/guide/execution-registry#reconcile-an-unknown-attempt)).
 - **Public gateway address clash (#111).** The Controller's dynamic `grpc-origin`
   address could be the gateway's fixed one (default `.2`), and the gateway then
   failed to start. New optional `NEST_GRPC_ORIGIN_IP_RANGE` keeps dynamic

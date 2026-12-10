@@ -1818,6 +1818,10 @@ DEFAULT_ACCOUNTING_BATCH = 100
 MAX_ACCOUNTING_BATCH = 500
 DEFAULT_ACCOUNTING_DEADLINE = 86400.0
 """Seconds after a job ends that its accounting is retried before it is `unavailable`."""
+DEFAULT_SUBMISSION_RECONCILE_GRACE = 900.0
+"""Seconds after an unknown `sbatch` started before no `sacct` match may mean it never
+reached Slurm (#314)."""
+MIN_SUBMISSION_RECONCILE_GRACE = 300.0
 
 
 @dataclass(frozen=True)
@@ -1935,6 +1939,7 @@ class ControllerConfig:
     accounting_interval: float = DEFAULT_ACCOUNTING_INTERVAL
     accounting_batch: int = DEFAULT_ACCOUNTING_BATCH
     accounting_deadline: float = DEFAULT_ACCOUNTING_DEADLINE
+    submission_reconcile_grace: float = DEFAULT_SUBMISSION_RECONCILE_GRACE
     warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -2008,6 +2013,7 @@ class ControllerConfig:
             "accounting_interval": self.accounting_interval,
             "accounting_batch": self.accounting_batch,
             "accounting_deadline": self.accounting_deadline,
+            "submission_reconcile_grace": self.submission_reconcile_grace,
             "execution_registry": self.execution_registry,
             "legacy_workers": self.legacy_workers,
             "execution_authorities": list(self.execution_authorities),
@@ -3650,6 +3656,14 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
             f"NEST_ACCOUNTING_BATCH must be at most {MAX_ACCOUNTING_BATCH}, got {accounting_batch}"
         )
     accounting_deadline = reader.seconds("NEST_ACCOUNTING_DEADLINE", DEFAULT_ACCOUNTING_DEADLINE)
+    submission_reconcile_grace = reader.seconds(
+        "NEST_SUBMISSION_RECONCILE_GRACE", DEFAULT_SUBMISSION_RECONCILE_GRACE, allow_zero=True
+    )
+    if 0 < submission_reconcile_grace < MIN_SUBMISSION_RECONCILE_GRACE:
+        reader.fail(
+            "NEST_SUBMISSION_RECONCILE_GRACE must be 0 (off) or at least "
+            f"{MIN_SUBMISSION_RECONCILE_GRACE:g} seconds, got {submission_reconcile_grace:g}"
+        )
 
     platforms, default_platform, platform_warnings = _platforms(reader, executor)
 
@@ -3768,6 +3782,7 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         accounting_interval=accounting_interval,
         accounting_batch=accounting_batch,
         accounting_deadline=accounting_deadline,
+        submission_reconcile_grace=submission_reconcile_grace,
         **timeouts,
     )
 

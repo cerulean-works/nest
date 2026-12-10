@@ -321,6 +321,56 @@ class SlurmAccounting:
     alloc_tres: str | None = None
 
 
+_SUBMISSION_TAG = re.compile(r"nest-attempt:([0-9a-f]{32}):([1-9][0-9]{0,8})")
+"""The `--comment` Nest puts on an attempt's `sbatch` (see `submission_tag`)."""
+
+
+def submission_tag(execution_id: str, attempt_number: int) -> str:
+    """
+    The `--comment` that identifies an attempt's `sbatch` in Slurm accounting:
+    `nest-attempt:<execution ID>:<attempt number>`. It is a command-line option,
+    so it overrides any `#SBATCH --comment` of the script and shows in `sacct`'s
+    `SubmitLine`, which a script cannot write; reconciliation (see
+    [`submission_reconcile`]) relies on that.
+
+    Raises:
+        `ValueError`: If the execution ID or attempt number is malformed.
+    """
+    tag = f"nest-attempt:{execution_id}:{attempt_number}"
+    if not _SUBMISSION_TAG.fullmatch(tag):
+        raise ValueError("Invalid execution ID or attempt number for a submission tag")
+    return tag
+
+
+@dataclass(frozen=True)
+class SlurmSubmissionRecord:
+    """
+    One job allocation record from a `sacct` search by user and time window
+    ([`backends.slurm.SlurmBackend.submission_records`]), as evidence of what was
+    submitted. Fields Slurm left empty are `None`.
+
+    Attributes:
+        job_id (`int`): Slurm job ID (`JobIDRaw`).
+        submit_time (`datetime`, *optional*): `Submit`, in UTC.
+        account (`str`, *optional*): Slurm account charged.
+        user (`str`, *optional*): HPC UNIX user that submitted it.
+        state (`str`): Slurm state.
+        comment (`str`, *optional*): `Comment`, when the site stores it.
+        submit_line (`str`, *optional*): `SubmitLine`: the `sbatch` command line,
+            its words joined by single spaces (empty words vanish).
+        raw (`str`): The line exactly as `sacct` printed it.
+    """
+
+    job_id: int
+    state: str
+    raw: str
+    submit_time: datetime | None = None
+    account: str | None = None
+    user: str | None = None
+    comment: str | None = None
+    submit_line: str | None = None
+
+
 @dataclass(frozen=True)
 class SlurmJobAccounting:
     """
@@ -1601,6 +1651,7 @@ class SlurmBackend:
         guard: str | None = None,
         gpu_enforcement: GpuTypeCapability | None = None,
         allocation_options: tuple[str, ...] = (),
+        comment: str | None = None,
     ) -> int:
         """
         Submits a batch script from a remote working directory exactly once.
@@ -1654,6 +1705,10 @@ class SlurmBackend:
                 [`slurm_options.ResolvedSlurmOptions.sbatch_args`] (`--qos=<name>`,
                 `--exclusive`). Each must be one [`slurm_options.is_allocation_flag`]
                 accepts. Empty passes nothing, as before.
+            comment (`str`, *optional*): The attempt's
+                [`backends.slurm.submission_tag`], passed as `--comment`, so
+                reconciliation can find the job in Slurm accounting. Unset passes
+                nothing.
 
         Returns:
             `int`: Job ID parsed from the last line of `sbatch --parsable` output.
@@ -1693,6 +1748,11 @@ class SlurmBackend:
         if job_name is not None:
             # Always nest-prefixed, so operators can tell Nest jobs apart in squeue.
             args.append(f"--job-name={slurm_job_name(job_name)}")
+
+        if comment is not None:
+            if not _SUBMISSION_TAG.fullmatch(comment):
+                raise ValueError("Invalid submission tag")
+            args.append(f"--comment={comment}")
 
         if nodes is not None:
             if nodes < 1 or (tasks_per_node is not None and tasks_per_node < 1):
@@ -2281,6 +2341,83 @@ class SlurmBackend:
             )
         return records
 
+    SUBMISSION_SEARCH_BYTES = 4 * 1024 * 1024
+    """Most `sacct` output one [`backends.slurm.SlurmBackend.submission_records`] reads."""
+    _SUBMISSION_FIELDS: ClassVar[tuple[str, ...]] = (
+        "JobIDRaw",
+        "Submit",
+        "Account",
+        "User",
+        "State",
+        # Free text last, so a `|` in them never moves the fields above.
+        "Comment",
+        "SubmitLine",
+    )
+    _UNIX_USER = re.compile(r"[A-Za-z_][A-Za-z0-9._-]{0,63}")
+
+    @operation(logger, "Slurm submission search")
+    def submission_records(
+        self, user: str, start: datetime, end: datetime
+    ) -> list[SlurmSubmissionRecord]:
+        """
+        Lists the job allocations of `user` that Slurm accounting holds for the
+        window from `start` to `end`, with each job's `Comment` and `SubmitLine`.
+        Read-only, one bounded `sacct` call (times under `TZ=UTC`); it submits,
+        changes and cancels nothing.
+
+        Used to reconcile an attempt whose `sbatch` outcome is unknown (see
+        [`submission_reconcile`]). An empty result is not, alone, proof that
+        nothing was submitted: accounting can lag, and the caller decides what
+        counts as evidence.
+
+        Args:
+            user (`str`): HPC UNIX user whose jobs are listed.
+            start, end (`datetime`): Timezone-aware bounds of the window.
+
+        Returns:
+            `list[SlurmSubmissionRecord]`: The records, in the order `sacct`
+                printed them. A line without a numeric job ID is skipped.
+
+        Raises:
+            `ValueError`: If the user name or window is invalid.
+            [`errors.ResultTooLargeError`]: If the output exceeds
+                [`backends.slurm.SlurmBackend.SUBMISSION_SEARCH_BYTES`].
+            [`errors.SessionUnavailableError`]: If the transport cannot read now.
+            [`errors.InfrastructureError`]: If the remote query fails (an `sacct`
+                without `SubmitLine` fails too).
+        """
+        if not self._UNIX_USER.fullmatch(user):
+            raise ValueError("Invalid UNIX user name")
+        if start.tzinfo is None or end.tzinfo is None or not start < end:
+            raise ValueError("The search window needs timezone-aware bounds, start before end")
+        self._require_session(Operation.ACCOUNTING)
+        stamp = "%Y-%m-%dT%H:%M:%S"
+        output = self._ssh_bounded(
+            f"TZ=UTC sacct -X -n -P --user={user} "
+            f"--starttime={start.astimezone(UTC).strftime(stamp)} "
+            f"--endtime={end.astimezone(UTC).strftime(stamp)} "
+            f"--format={','.join(self._SUBMISSION_FIELDS)}",
+            self.SUBMISSION_SEARCH_BYTES,
+        ).decode(errors="replace")
+        records = []
+        for line in output.splitlines():
+            parts = line.split("|")
+            if len(parts) < len(self._SUBMISSION_FIELDS) or not parts[0].strip().isdigit():
+                continue
+            records.append(
+                SlurmSubmissionRecord(
+                    job_id=int(parts[0].strip()),
+                    state=parts[4].strip() or "UNKNOWN",
+                    raw=line,
+                    submit_time=parse_slurm_time(parts[1]),
+                    account=_field(parts[2]),
+                    user=_field(parts[3]),
+                    comment=_field(parts[5]),
+                    submit_line=_field("|".join(parts[6:])),
+                )
+            )
+        return records
+
     def execution_dir(self, execution_id: str) -> str:
         """
         Returns the remote execution directory for an Execution ID. Runs no command.
@@ -2574,6 +2711,7 @@ class SlurmBackend:
         gpu_enforcement: GpuTypeCapability | None = None,
         step_options: tuple[str, ...] = (),
         allocation_options: tuple[str, ...] = (),
+        submission_tag: str | None = None,
     ) -> tuple[int, str]:
         """
         Stages a serialized call and submits the deployed worker batch script once.
@@ -2656,6 +2794,10 @@ class SlurmBackend:
                 [`backends.slurm.SlurmBackend.submit`]), checked before anything is
                 staged. They reach only the worker's `sbatch`, never an environment
                 build's.
+            submission_tag (`str`, *optional*): The attempt's
+                [`backends.slurm.submission_tag`], passed to the worker's `sbatch`
+                as `--comment` (never to an environment build's), checked before
+                anything is staged. Unset passes nothing.
 
         Every worker job also requests `--mem` per node when the call sets
         `memory_mb` or the Platform (or the selected partition) sets
@@ -2698,6 +2840,8 @@ class SlurmBackend:
             map(is_allocation_flag, allocation_options)
         ):
             raise ValueError("Invalid sbatch allocation options")
+        if submission_tag is not None and not _SUBMISSION_TAG.fullmatch(submission_tag):
+            raise ValueError("Invalid submission tag")
         execution_id = execution_id or new_execution_id()
         self.attempt_dir(execution_id, attempt)
         shape = worker_shape(gpu, cpu, nodes, partition_shape or self.config.shape, memory_mb)
@@ -2785,6 +2929,7 @@ class SlurmBackend:
                     job_name=job_name,
                     gpu_enforcement=gpu_enforcement,
                     allocation_options=allocation_options,
+                    comment=submission_tag,
                 )
             else:
                 job_id = self._submit_pinned(
@@ -2801,6 +2946,7 @@ class SlurmBackend:
                     job_name=job_name,
                     gpu_enforcement=gpu_enforcement,
                     allocation_options=allocation_options,
+                    comment=submission_tag,
                 )
         except SubmissionUnknownError as exc:
             logger.error(

@@ -101,7 +101,7 @@ from collections.abc import Collection, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID
 
 import grpc
@@ -228,6 +228,9 @@ from .slurm_options import (
     requested_digest_options,
 )
 from .slurm_options import resolve as resolve_slurm_options
+
+if TYPE_CHECKING:
+    from .submission_reconcile import SubmissionReconciler
 
 logger = get_logger("nest.admission")
 
@@ -3265,8 +3268,9 @@ class RecoverySweeper:
     """
     Runs [`admission.RegistryAdmission.recover`] at start and then every `interval`
     seconds on a daemon thread, until stopped, followed by
-    [`admission.RegistryAdmission.settle`] when `settle_after` is given. A failed
-    sweep is logged and retried.
+    [`submission_reconcile.SubmissionReconciler.run`] when `reconciler` is given,
+    and by [`admission.RegistryAdmission.settle`] when `settle_after` is given. A
+    failed sweep is logged and retried.
     """
 
     def __init__(
@@ -3276,10 +3280,12 @@ class RecoverySweeper:
         interval: float,
         *,
         settle_after: timedelta | None = None,
+        reconciler: SubmissionReconciler | None = None,
     ):
         self.admission = admission
         self.older_than = older_than
         self.settle_after = settle_after
+        self.reconciler = reconciler
         self.interval = interval
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="nest-recovery", daemon=True)
@@ -3294,6 +3300,11 @@ class RecoverySweeper:
             self.admission.signal_cancels()
         except DatabaseError as exc:
             logger.error("Execution cancellation sweep failed: %s", exc)
+        if self.reconciler is not None:
+            try:
+                self.reconciler.run()
+            except DatabaseError as exc:
+                logger.error("Unknown submission reconciliation failed: %s", exc)
         if self.settle_after is None:
             return
         try:

@@ -66,6 +66,7 @@ from .backends.slurm import (
     check_worker_shape,
     environment_id,
     new_execution_id,
+    submission_tag,
     worker_shape,
 )
 from .config import (
@@ -131,6 +132,7 @@ from .rpc_guard import RpcGuard, current_client, server_options
 from .slurm_options import SlurmOptionError, SlurmOptions
 from .source import InvalidSourceError
 from .source import verify as verify_source
+from .submission_reconcile import SubmissionReconciler
 from .worker_bundle import BundleError, WorkerBundle
 
 logger = get_logger("nest.controller")
@@ -937,6 +939,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             allocation_options=(
                 admission.slurm.sbatch_args() if admission.slurm is not None else ()
             ),
+            # Identifies the job in Slurm accounting if the sbatch outcome is lost.
+            submission_tag=submission_tag(admission.execution_id, admission.attempt.attempt_number),
         )
         logger.info("Worker submitted job_id=%s job_dir=%s", job_id, job_dir)
         return job_id, job_dir, protocol
@@ -1154,6 +1158,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 partition=admission.partition,
                 time=admission.time,
                 script_args=tuple(request.script_args),
+                comment=submission_tag(admission.execution_id, admission.attempt.attempt_number),
             )
         except SubmissionFencedError as exc:
             context.set_trailing_metadata(
@@ -3417,6 +3422,25 @@ def settle_threshold(config: ControllerConfig) -> timedelta:
     return timedelta(seconds=config.result_timeout + 2 * config.ssh_timeout + 60)
 
 
+def build_reconciler(
+    config: ControllerConfig, admission: RegistryAdmission
+) -> SubmissionReconciler | None:
+    """
+    The served Platform's reconciler of `submission_unknown` attempts from Slurm
+    accounting (#314), or `None` when `NEST_SUBMISSION_RECONCILE_GRACE` is `0`.
+    """
+    if not config.submission_reconcile_grace:
+        logger.info("Automatic reconciliation of unknown submissions is off")
+        return None
+    return SubmissionReconciler(
+        admission.registry,
+        admission.backend,
+        admission.audit,
+        admission.platform_id,
+        grace=timedelta(seconds=config.submission_reconcile_grace),
+    )
+
+
 def build_collector(
     config: ControllerConfig, database: Database | None, admission: RegistryAdmission | None
 ) -> AccountingCollector | None:
@@ -3585,6 +3609,7 @@ def main():
             recovery_threshold(config),
             interval=300,
             settle_after=settle_threshold(config),
+            reconciler=build_reconciler(config, admission),
         )
         if admission is not None
         else None

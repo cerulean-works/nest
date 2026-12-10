@@ -11,6 +11,7 @@ as seen from another connection, before `sbatch` runs; and whenever admission or
 the database fails, `sbatch` never runs at all.
 """
 
+import dataclasses
 import json
 import os
 import secrets
@@ -72,6 +73,7 @@ from nest.db import (
 from nest.db.cli import main as nest_db
 from nest.outcome import SCRIPT_PROTOCOL
 from nest.proto import execution_pb2, execution_pb2_grpc
+from nest.submission_reconcile import SubmissionReconciler
 
 OPS: dict[str, Any] = {"operator": "ops-test", "reason": "registry admission tests"}
 PIN = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"
@@ -1267,6 +1269,173 @@ class UnknownOutcomeTests(_Base):
         ):
             code = nest_db(argv)
         return code, out.getvalue(), err.getvalue()
+
+
+class AutomaticReconciliationTests(_Base):
+    """`submission_unknown` attempts settled from `sacct` evidence (#314)."""
+
+    ssh_timeout = 1.0
+
+    def setUp(self):
+        super().setUp()
+        # sacct gets the usual timeout; only sbatch is made to hang.
+        self.search = SlurmBackend(dataclasses.replace(self.backend.config, ssh_timeout=10.0))
+
+    def reconciler(self, now=None):
+        return SubmissionReconciler(
+            self.registry,
+            self.search,
+            self.audit,
+            self.platform_id,
+            grace=timedelta(minutes=15),
+            clock=(lambda: now) if now is not None else (lambda: datetime.now(UTC)),
+        )
+
+    def lost_acknowledgement(self, call=None):
+        """A call whose sbatch ran on the cluster but whose job ID never came back."""
+        self.hpc.hang_ssh("sbatch --parsable", after=True)
+        self.refused(call or (lambda: self.submit(x_nest_idempotency_key="run-1")))
+        self.hpc.wait_for_hung_command()
+        (self.hpc.state / "ssh-fault.json").unlink()
+        [attempt] = self.attempts()
+        self.assertEqual(
+            (attempt["status"], attempt["error_kind"]), ("unknown", "submission_unknown")
+        )
+        return attempt
+
+    def reconciled_events(self):
+        return self.audit.events(event="execution.reconciled")
+
+    def test_the_one_tagged_job_is_recorded_and_audited(self):
+        attempt = self.lost_acknowledgement()
+        [job] = self.sbatch_calls()
+        [execution] = self.sql("SELECT execution_id FROM executions")
+        tag = f"nest-attempt:{execution['execution_id']}:1"
+        self.assertIn(f"--comment={tag}", job["flags"])
+        [settled] = self.reconciler().run()
+        self.assertEqual((settled.status, settled.slurm_job_id), ("submitted", job["job_id"]))
+        [row] = self.attempts()
+        self.assertEqual((row["status"], row["slurm_job_id"]), ("submitted", job["job_id"]))
+        self.assertIn(f"sacct job {job['job_id']}", row["error_message"])
+        [event] = self.reconciled_events()
+        self.assertEqual((event.interface, event.project_id), ("controller", self.project))
+        self.assertEqual(event.resource_id, str(attempt["id"]))
+        self.assertEqual(event.details["via"], "automatic")
+        self.assertEqual(event.details["matched_by"], "comment")
+        self.assertEqual(event.details["job_comment"], tag)
+        # Idempotent: nothing more to do, and the replay returns the job unsubmitted.
+        self.assertEqual(self.reconciler().run(), [])
+        self.assertEqual(len(self.reconciled_events()), 1)
+        self.assertEqual(self.submit(x_nest_idempotency_key="run-1").job_id, job["job_id"])
+        self.assertEqual(len(self.sbatch_calls()), 1)
+        searches = [c for c in self.hpc.calls("sacct") if "--user=nestop" in c["argv"]]
+        self.assertTrue(searches and all("-X" in c["argv"] for c in searches))
+
+    def test_an_id_only_in_the_worker_arguments_is_found(self):
+        attempt = self.lost_acknowledgement(self.execute)
+        [job] = self.sbatch_calls()
+        # As a Controller before #314 submitted it: no --comment, ids in the arguments.
+        self.hpc.hide_accounting(job["job_id"])
+        legacy = " ".join(
+            ["sbatch", "--parsable", "--account=proj", "--partition=dev", job["script"]]
+            + [arg for arg in job["args"] if arg]
+        )
+        submitted = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S")
+        self.hpc.add_accounting_record(job["job_id"] + 50, legacy, submitted=submitted)
+        [settled] = self.reconciler().run()
+        self.assertEqual(settled.slurm_job_id, job["job_id"] + 50)
+        [event] = self.reconciled_events()
+        self.assertEqual(event.details["matched_by"], "arguments")
+        self.assertEqual(event.resource_id, str(attempt["id"]))
+
+    def test_no_job_after_the_grace_period_is_recorded_not_submitted(self):
+        self.hpc.hang_ssh("sbatch --parsable", after=False)
+        self.refused(self.execute)
+        (self.hpc.state / "ssh-fault.json").unlink()
+        self.assertEqual(self.sbatch_calls(), [])
+        [attempt] = self.attempts()
+        self.assertEqual(attempt["error_kind"], "submission_unknown")
+        started = attempt["sbatch_started_at"]
+        now = started + timedelta(hours=1)
+        # Before the grace period ends, or without a later record proving that
+        # accounting caught up, nothing changes.
+        self.assertEqual(self.reconciler(started + timedelta(minutes=5)).run(), [])
+        self.assertEqual(self.reconciler(now).run(), [])
+        self.assertEqual(self.attempts()[0]["status"], "unknown")
+        later = (started + timedelta(minutes=30)).astimezone(UTC)
+        self.hpc.add_accounting_record(
+            9000, "sbatch --parsable other.sbatch", submitted=later.strftime("%Y-%m-%dT%H:%M:%S")
+        )
+        [settled] = self.reconciler(now).run()
+        self.assertEqual(
+            (settled.status, settled.error_kind), ("failed", "reconciled_not_submitted")
+        )
+        [event] = self.reconciled_events()
+        self.assertEqual((event.reason, event.details["outcome"]), ("sacct_no_match", "failed"))
+
+    def test_a_batch_attempt_without_a_match_is_left_unknown(self):
+        self.hpc.hang_ssh("sbatch --parsable", after=False)
+        self.refused(lambda: self.submit(x_nest_idempotency_key="run-2"))
+        (self.hpc.state / "ssh-fault.json").unlink()
+        [attempt] = self.attempts()
+        later = (attempt["sbatch_started_at"] + timedelta(minutes=30)).astimezone(UTC)
+        self.hpc.add_accounting_record(
+            9000, "sbatch --parsable other.sbatch", submitted=later.strftime("%Y-%m-%dT%H:%M:%S")
+        )
+        # Older batch submissions carry no Nest identifier: absence proves nothing.
+        now = attempt["sbatch_started_at"] + timedelta(hours=1)
+        self.assertEqual(self.reconciler(now).run(), [])
+        self.assertEqual(self.attempts()[0]["status"], "unknown")
+
+    def test_several_matching_jobs_leave_the_attempt_unknown(self):
+        attempt = self.lost_acknowledgement()
+        [job] = self.sbatch_calls()
+        tag = next(f[10:] for f in job["flags"] if f.startswith("--comment="))
+        submitted = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S")
+        self.hpc.add_accounting_record(
+            job["job_id"] + 1,
+            f"sbatch --parsable --account=proj --comment={tag} {job['script']}",
+            submitted=submitted,
+        )
+        with self.assertLogs("nest.submission_reconcile", "WARNING") as logs:
+            self.assertEqual(self.reconciler().run(), [])
+        self.assertIn("reason=multiple_matches", logs.output[0])
+        [row] = self.attempts()
+        self.assertEqual((row["id"], row["status"]), (attempt["id"], "unknown"))
+        self.assertEqual(self.reconciled_events(), [])
+
+    def test_sacct_unavailable_leaves_the_attempt_unknown(self):
+        self.lost_acknowledgement()
+        self.hpc.fail_sacct_search()
+        with self.assertLogs("nest.submission_reconcile", "WARNING") as logs:
+            self.assertEqual(self.reconciler().run(), [])
+        self.assertIn("reason=sacct_unavailable", logs.output[0])
+        self.assertEqual(self.attempts()[0]["status"], "unknown")
+        self.assertEqual(self.reconciled_events(), [])
+
+    def test_an_operator_reconciliation_first_wins(self):
+        attempt = self.lost_acknowledgement()
+        reconciler = self.reconciler()
+        original = self.registry.reconcile
+
+        def operator_first(attempt_id, **kwargs):
+            original(attempt_id, evidence="operator", not_submitted=True)
+            return original(attempt_id, **kwargs)
+
+        with mock.patch.object(self.registry, "reconcile", side_effect=operator_first):
+            self.assertEqual(reconciler.run(), [])
+        [row] = self.attempts()
+        self.assertEqual(
+            (row["id"], row["error_kind"]), (attempt["id"], "reconciled_not_submitted")
+        )
+        self.assertEqual(self.reconciled_events(), [])
+
+    def test_the_recovery_sweep_runs_the_reconciler(self):
+        self.lost_acknowledgement()
+        RecoverySweeper(
+            self.admission, timedelta(hours=1), 300, reconciler=self.reconciler()
+        ).sweep()
+        self.assertEqual(self.attempts()[0]["status"], "submitted")
 
 
 class ConcurrencyAndRecoveryTests(_Base):

@@ -599,6 +599,7 @@ def _record_reconciliation(
         resource_id=str(attempt.id),
         interface="cli",
         details={
+            "via": "manual",
             "operator": args.operator.strip()[:200],
             "evidence": args.reason.strip()[:500],
             "execution_id": attempt.execution_id,
