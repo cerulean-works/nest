@@ -288,6 +288,22 @@
 			</dd>
 			<dt class="text-muted-foreground">Kind</dt>
 			<dd>{kindOf()}</dd>
+			{#if run.kind === 'execution'}
+				<dt class="text-muted-foreground">Function</dt>
+				{#if run.function}
+					<dd class="min-w-0 font-mono text-[12.5px] break-all">
+						{run.function.qualname}<span class="text-muted-foreground"
+							>{` · ${run.function.module}`}</span
+						>
+					</dd>
+				{:else}
+					<dd class="text-muted-foreground">Not recorded</dd>
+				{/if}
+				<dt class="text-muted-foreground">Python</dt>
+				<dd class={run.python_version ? 'tabular-nums' : 'text-muted-foreground'}>
+					{run.python_version ?? 'Not recorded'}
+				</dd>
+			{/if}
 			{#if run.resources.job_name}
 				<dt class="text-muted-foreground">Job name</dt>
 				<dd class="font-mono text-[12.5px] break-all">{run.resources.job_name}</dd>
@@ -361,7 +377,7 @@
 			{@const a = detail.attempts[detail.attempts.length - 1]}
 			<Section
 				title="Environment and runtime"
-				lead="The identity the latest attempt recorded. Values Nest didn’t record are left out."
+				lead="The identity the latest attempt recorded. Runs from before Nest recorded a value show it as not recorded."
 				id="identity-h"
 			>
 				<dl class="grid grid-cols-1 gap-x-4 gap-y-2 text-[13px] sm:grid-cols-[10rem_1fr]">
@@ -371,9 +387,11 @@
 					</dd>
 					<dt class="text-muted-foreground">Source</dt>
 					<dd class="font-mono text-[12.5px] break-all">{a.source_digest ?? 'None sent'}</dd>
+					<dt class="text-muted-foreground">Runtime image</dt>
 					{#if a.runtime_digest}
-						<dt class="text-muted-foreground">Runtime image</dt>
 						<dd class="font-mono text-[12.5px] break-all">{a.runtime_digest}</dd>
+					{:else}
+						<dd class="text-muted-foreground">Not recorded</dd>
 					{/if}
 					<dt class="text-muted-foreground">Worker protocol</dt>
 					<dd>{a.worker_protocol ?? 'Not recorded'}</dd>

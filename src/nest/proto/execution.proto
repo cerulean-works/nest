@@ -182,6 +182,23 @@ message ExecuteRequest {
     // this field existed. A Controller older than this field drops it, which is
     // harmless, so the SDK always sends it.
     string python_version = 13;
+
+    // The called function's Python name, for display only (the Console and
+    // GetExecution show it). The Controller records it with the attempt, outside
+    // the request digest, and never unpickles `payload` to find it. Unset records
+    // nothing, as before this field existed; a malformed value is refused
+    // (INVALID_ARGUMENT, invalid_function_name). A Controller older than this
+    // field drops it, which is harmless, so the SDK always sends it.
+    FunctionName function = 14;
+}
+
+// A Python function's name: `module` is its `__module__` (such as "train" or
+// "__main__") and `qualname` its `__qualname__` (such as "Model.fit" or
+// "main.<locals>.step"). Each is at most 256 characters of dotted Python
+// identifiers; a qualname part may also be a marker such as "<locals>".
+message FunctionName {
+    string module = 1;
+    string qualname = 2;
 }
 
 message EnvironmentFiles {
@@ -290,6 +307,15 @@ message ExecutionStatus {
     // "returned" or "raised", from the worker's outcome record; "" when unknown
     // (no final outcome yet, a legacy worker, or no record).
     string outcome = 18;
+    // What the latest attempt recorded about what ran, each empty (unset) when
+    // not recorded (an attempt from before a Controller recorded it, or an SDK
+    // that did not send it): the client's Python major.minor
+    // (ExecuteRequest.python_version), the called function's name
+    // (ExecuteRequest.function) and the "sha256:" digest of the worker runtime
+    // image (SIF) the Controller found on the login node before staging.
+    string python_version = 19;
+    FunctionName function = 20;
+    string runtime_digest = 21;
 }
 
 message ExecutionLogRequest {

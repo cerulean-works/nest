@@ -35,6 +35,12 @@ export interface Resources {
 	job_name?: string;
 }
 
+/** The called function's Python name, as the SDK sent it; `null` when not recorded. */
+export interface FunctionName {
+	module: string;
+	qualname: string;
+}
+
 export interface ExecutionRow {
 	execution_id: string;
 	kind: 'execution' | 'batch';
@@ -50,6 +56,8 @@ export interface ExecutionRow {
 	submitted_at: string | null;
 	finished_at: string | null;
 	resources: Resources;
+	function: FunctionName | null;
+	python_version: string | null;
 	owner: Owner | null;
 	mine: boolean;
 }
@@ -79,6 +87,8 @@ export interface Attempt {
 	runtime_digest: string | null;
 	source_digest: string | null;
 	worker_protocol: number | null;
+	function: FunctionName | null;
+	python_version: string | null;
 	resources: Resources;
 }
 

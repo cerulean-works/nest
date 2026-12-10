@@ -19,7 +19,9 @@ from datetime import UTC, datetime, timedelta
 from typing import NoReturn
 from unittest import mock
 
+import cloudpickle
 from fake_oidc import CLIENT_ID, CLIENT_SECRET, FakeGoogle
+from test_call_identity import FAKE_IMAGE_DIGEST
 from test_console import BROWSER_REQUIRED, _evidence
 from test_execution_logs import _LogBase, say
 from test_google_auth import free_port
@@ -31,6 +33,7 @@ from nest.auth.executions_api import LOG_VIEW_BYTES
 from nest.backends.slurm import SlurmBackend
 from nest.config import load_controller_config
 from nest.db.identity import hash_token
+from nest.proto import execution_pb2
 from nest.rpc_guard import TokenBuckets
 
 try:
@@ -146,6 +149,21 @@ class _ConsoleExecutionsBase(_LogBase):
     def submit_as(self, user_id, func=lambda: 42) -> str:
         """Submits as `user_id` and reads its status once, so the registry records the outcome."""
         status = self.submit_detached(func=func, token=self.token(user_id))
+        self.idle()
+        self.get(status.execution_id)
+        return status.execution_id
+
+    def submit_named(self, user_id) -> str:
+        """Submits as a current SDK does, with its function name and Python version."""
+        status = self.stub.SubmitExecution(
+            execution_pb2.ExecuteRequest(
+                payload=cloudpickle.dumps((lambda: 42, (), {})),
+                python_version="3.14",
+                function=execution_pb2.FunctionName(module="train", qualname="Model.fit"),
+            ),
+            timeout=30,
+            metadata=self.metadata(self.token(user_id), x_nest_idempotency_key=secrets.token_hex()),
+        )
         self.idle()
         self.get(status.execution_id)
         return status.execution_id
@@ -268,6 +286,11 @@ class DetailTests(_ConsoleExecutionsBase):
         # environment digest, and the worker protocol it was staged for.
         self.assertIsNone(attempt["environment_digest"])
         self.assertIsInstance(attempt["worker_protocol"], int)
+        # Sent without a function name or Python version (an older SDK): not recorded.
+        # The runtime image is the Controller's own finding.
+        self.assertEqual((execution["function"], execution["python_version"]), (None, None))
+        self.assertEqual((attempt["function"], attempt["python_version"]), (None, None))
+        self.assertEqual(attempt["runtime_digest"], FAKE_IMAGE_DIGEST)
         self.assertIsNotNone(attempt["submitted_at"])
         self.assertIsNotNone(attempt["finished_at"])
         self.assertEqual(answer["output"], {"log": "available", "result": "available"})
@@ -286,6 +309,23 @@ class DetailTests(_ConsoleExecutionsBase):
                 code, answer = self.api("GET", self.path(execution_id), user)
                 self.assertEqual((code, answer), (403, {"error": "forbidden", "reason": "role"}))
                 self.assertEqual(self.api("GET", self.path(), user)[1].get("executions", []), [])
+
+    def test_a_run_shows_its_function_python_and_runtime(self):
+        execution_id = self.submit_named(self.member)
+        answer = self.ok("GET", self.path(execution_id), self.member)
+        function = {"module": "train", "qualname": "Model.fit"}
+        self.assertEqual(answer["execution"]["function"], function)
+        self.assertEqual(answer["execution"]["python_version"], "3.14")
+        [attempt] = answer["attempts"]
+        self.assertEqual(
+            (attempt["function"], attempt["python_version"], attempt["runtime_digest"]),
+            (function, "3.14", FAKE_IMAGE_DIGEST),
+        )
+        [row] = self.ok("GET", self.path(), self.member)["executions"]
+        self.assertEqual((row["function"], row["python_version"]), (function, "3.14"))
+        # Authorization is unchanged: who may not open the run sees none of it.
+        code, refused = self.api("GET", self.path(execution_id), self.viewer)
+        self.assertEqual((code, refused), (403, {"error": "forbidden", "reason": "role"}))
 
     def test_a_raised_function_has_a_result_and_a_live_run_may_be_cancelled_by_its_submitter(self):
         failed = self.submit_as(self.member, raises)
@@ -651,6 +691,39 @@ class ExecutionsBrowserTests(_ConsoleExecutionsBase):
         self.shoot("executions-detail")
         self.listing()
         self.shoot("executions-list")
+        self.assertEqual(self.problems, [])
+
+    def test_a_run_shows_what_it_ran_and_an_older_run_says_not_recorded(self):
+        named = self.submit_named(self.member)
+        older = self.submit_as(self.member)
+        # As a run from before 0030 reads: nothing recorded, the runtime digest too.
+        self.sql("ALTER TABLE execution_attempts DISABLE TRIGGER execution_attempts_runtime_digest")
+        try:
+            self.sql(
+                "UPDATE execution_attempts a SET runtime_digest = NULL FROM executions e "
+                "WHERE e.execution_id = a.execution_id AND e.execution_id = %s",
+                older,
+            )
+        finally:
+            self.sql(
+                "ALTER TABLE execution_attempts ENABLE TRIGGER execution_attempts_runtime_digest"
+            )
+        self.detail(named)
+        summary = self.page.get_by_label("Execution summary").inner_text()
+        self.assertIn("Model.fit", summary)
+        self.assertIn("train", summary)
+        self.assertIn("3.14", summary)
+        identity = self.page.get_by_role("region", name="Environment and runtime")
+        identity.get_by_text(FAKE_IMAGE_DIGEST).wait_for()
+        self.shoot("executions-detail-identity")
+        self.detail(older)
+        summary = self.page.get_by_label("Execution summary").inner_text()
+        self.assertEqual(summary.count("Not recorded"), 2)  # function and Python
+        identity = self.page.get_by_role("region", name="Environment and runtime")
+        self.assertIn("Not recorded", identity.inner_text())
+        self.listing()
+        table = self.page.get_by_role("table", name="Executions")
+        table.get_by_text("Model.fit").wait_for()
         self.assertEqual(self.problems, [])
 
     def test_a_viewer_sees_no_runs_and_another_member_not_this_one(self):

@@ -41,8 +41,8 @@ run that doesn't exist.
 Each row shows the execution ID (which you can copy), its state, the submitter,
 when Nest accepted it and when it finished, its duration, its resources
 (CPU, GPU count and type, nodes, partition), its Slurm job ID, and the error
-kind when it failed. If the call set a Slurm job name, that name appears under
-the ID.
+kind when it failed. The function's name and the call's Slurm job name, when
+recorded, appear under the ID.
 
 - The list comes from Nest's records only; Slurm isn't asked about it. A run that
   started or ended since the last status read can still show its earlier state.
@@ -51,10 +51,10 @@ the ID.
   includes time in the queue. Slurm's own start time isn't recorded.
 - Filter by state, by the time Nest accepted the run, and by **Only mine**. The
   list shows 50 runs at a time, newest first; **Show more** loads the next 50.
-- Nest doesn't record the Python function's name or the Python version, because
-  the Controller never opens the call's payload. The page shows what the
-  registry does record: the job name, the environment and source digests, and
-  the worker protocol.
+- The function's name and the Python version are what the SDK sent with the
+  call (`__module__`, `__qualname__` and the interpreter's major.minor). The
+  Controller records them without opening the call's payload. Runs from SDKs or
+  Controllers older than these records show **Not recorded**.
 
 ## A run
 
@@ -68,9 +68,15 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
 - **Timeline**: what Nest recorded for each attempt, in order. That includes
   acceptance, the `sbatch`, Slurm's job ID, any cancellation request and when
   `scancel` was sent, and the final state as Slurm reported it.
+- **Function** and **Python**: the called function's qualname and module, and
+  the client's Python version, or **Not recorded** for an older run.
 - **Environment and runtime**: the attempt's environment digest (or "None sent"
-  when the call shipped no environment files), its source digest, its runtime
-  image when recorded, the worker protocol, and the compute nodes.
+  when the call shipped no environment files), its source digest, and its
+  runtime image. The runtime image is the `sha256:` digest of the worker image
+  (SIF) that the Controller found on the login node before staging, or **Not
+  recorded**. It also lists the worker protocol and the compute nodes. If the
+  Controller can't read the image, the run still goes ahead without a recorded
+  digest.
 - **Result**: the page says whether the function returned a value or raised.
   It never opens the result: a result is a pickled Python object, and unpickling
   one can run code. Neither the Controller nor the browser unpickles it. Read it

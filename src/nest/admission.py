@@ -152,6 +152,7 @@ from .db.executions import (
     AttemptInFlightError,
     AuthorityNotPermittedError,
     BindingNotVerifiedError,
+    CallIdentity,
     CancelResult,
     Execution,
     ExecutionClosedError,
@@ -486,6 +487,14 @@ class SubmissionRequest:
         detached (`bool`): A detached `SubmitExecution` (C03), not a blocking
             `Execute`. Part of the request digest, so one idempotency key never
             names both.
+        python_version (`str | None`): The client's Python major.minor
+            (`ExecuteRequest.python_version`), validated already.
+        function (`tuple[str, str] | None`): The called function's module and
+            qualname (`ExecuteRequest.function`), validated already.
+
+    `python_version` and `function` are recorded with each attempt for display
+    and are not part of the request digest, so a retry from an SDK that sends
+    them is the same request as one from an SDK that did not.
     """
 
     kind: str
@@ -507,6 +516,8 @@ class SubmissionRequest:
     idempotency_key: str | None = None
     authority: str | None = None
     detached: bool = False
+    python_version: str | None = None
+    function: tuple[str, str] | None = None
 
     def requested_options(self) -> dict[str, Any]:
         """The options as requested, before any default; part of the request digest."""
@@ -1059,6 +1070,7 @@ class RegistryAdmission:
                 options=options,
                 source_digest=request.source_digest,
                 environment_digest=request.environment_digest,
+                call=CallIdentity(request.python_version, *(request.function or (None, None))),
                 provider=self.provider_approval,
                 provider_revocations=self.provider_revocations,
                 submitter=submitter,
@@ -1671,6 +1683,50 @@ class RegistryAdmission:
             protocol,
         )
         return protocol
+
+    def record_runtime_digest(self, admission: Admission, backend: SlurmBackend) -> str | None:
+        """
+        Records the `sha256:` digest of the worker runtime image (SIF) on the
+        attempt's login node, while the attempt is still `submitting`, for the
+        Console and `GetExecution` to show.
+
+        Best effort: the digest identifies what ran, but never decides whether it
+        runs. If the image cannot be read or the record cannot be written, the
+        attempt keeps no digest (shown as not recorded) and the submission goes on;
+        the fence before `sbatch` still stops a cancelled attempt.
+
+        Returns:
+            `str` | `None`: The digest recorded, or `None`.
+        """
+        try:
+            runtime = backend.runtime_digest()
+        except (InfrastructureError, ValueError) as exc:
+            logger.warning(
+                "Runtime digest not recorded execution_id=%s attempt=%s error=%s",
+                admission.execution_id,
+                admission.attempt.attempt_number,
+                type(exc).__name__,
+            )
+            return None
+        try:
+            recorded = self.registry.record_runtime_digest(admission.attempt.id, runtime)
+        except (DatabaseError, ExecutionRegistryError) as exc:
+            logger.warning(
+                "Runtime digest not recorded execution_id=%s attempt=%s error=%s",
+                admission.execution_id,
+                admission.attempt.attempt_number,
+                type(exc).__name__,
+            )
+            return None
+        if not recorded:
+            return None
+        logger.info(
+            "Runtime digest recorded execution_id=%s attempt=%s runtime_digest=%s",
+            admission.execution_id,
+            admission.attempt.attempt_number,
+            runtime,
+        )
+        return runtime
 
     def _shares_artifacts(self, admission: Admission) -> bool:
         """

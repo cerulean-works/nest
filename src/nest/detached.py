@@ -269,6 +269,15 @@ def execution_status(
         exit_code=exit_code[0] if exit_code is not None else 0,
         exit_signal=exit_code[1] if exit_code is not None else 0,
         outcome=remote_outcome(attempt),
+        python_version=attempt.call.python_version or "",
+        function=(
+            execution_pb2.FunctionName(
+                module=attempt.call.function_module, qualname=attempt.call.function_name
+            )
+            if attempt.call.function_name is not None
+            else None
+        ),
+        runtime_digest=attempt.runtime_digest or "",
     )
 
 

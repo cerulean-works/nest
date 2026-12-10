@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 import cloudpickle
 import grpc
 
-from . import python_version
+from . import function_name, python_version
 from . import source as nest_source
 from ._logging import current_request_id, get_logger, operation, request_context
 from .config import (
@@ -551,6 +551,10 @@ def build_request(
         # The worker refuses to unpickle the call with another Python minor version.
         python_version=python_version.client_version(),
     )
+    # Shown in the Console and GetExecution; the Controller never unpickles to find it.
+    name = function_name.describe(func)
+    if name is not None:
+        request.function.module, request.function.qualname = name
     if project is not None:
         pyproject_toml = (project / "pyproject.toml").read_bytes()
         uv_lock = (project / "uv.lock").read_bytes()
