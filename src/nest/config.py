@@ -294,6 +294,9 @@ LEGACY_PLATFORM_ID = LEGACY_PROVIDER_ID
 SHAPE_FIELDS = (
     "CPUS_PER_NODE",
     "MEMORY_PER_GPU",
+    "MEMORY_PER_CPU",
+    "CPU_PARTITION",
+    "CPU_ONLY_ON_GPU_PARTITION",
     "DISTRIBUTED_CPUS",
     "MAX_GPUS",
     "MAX_NODES",
@@ -682,6 +685,12 @@ DEFAULT_ENV_BUILD_GPUS = 0
 """GPUs per node of an environment build when the Platform sets no `ENV_BUILD_GPUS`."""
 DEFAULT_ENV_BUILD_CPUS = 4
 """CPUs per task of an environment build when the Platform sets no `ENV_BUILD_CPUS`."""
+CPU_ONLY_POLICIES = ("refuse", "hold_gpu")
+"""Values of `<prefix>CPU_ONLY_ON_GPU_PARTITION`: what a CPU-only call (`gpu=0`) gets
+on a partition other than the Platform's `CPU_PARTITION`."""
+DEFAULT_CPU_ONLY_POLICY = "hold_gpu"
+"""`<prefix>CPU_ONLY_ON_GPU_PARTITION` when unset: a CPU-only call off the CPU partition
+holds the worker's default GPU, as before `CPU_PARTITION` existed."""
 
 
 @dataclass(frozen=True)
@@ -704,6 +713,25 @@ class JobShapePolicy:
         memory_per_gpu_mb (`int | None`): `<prefix>MEMORY_PER_GPU` (a Slurm size such
             as `200G`), in MiB. Each node of an execution requests `--mem` of its GPU
             count times this, for partitions with no memory default.
+        memory_per_cpu_mb (`int | None`): `<prefix>MEMORY_PER_CPU` (a Slurm size such
+            as `4G`), in MiB. Each node of a CPU-only execution (`gpu=0`) without
+            `memory=` requests `--mem` of its CPUs on the node times this, in place of
+            `MEMORY_PER_GPU`. Unset keeps the earlier memory: `MEMORY_PER_GPU` times
+            the worker's default GPU count, even on the CPU partition.
+        cpu_partition (`str | None`): `<prefix>CPU_PARTITION`: the Platform's partition
+            for CPU-only calls, the default partition or one listed in `PARTITIONS`. A
+            CPU-only call that names no partition runs there, holding no GPU, and any
+            Project may use it for CPU-only calls. Unset, CPU-only calls run on the
+            default partition under `cpu_only_on_gpu_partition`. Needs the Execution
+            Registry when it isn't the default partition.
+        cpu_only_on_gpu_partition (`str`): `<prefix>CPU_ONLY_ON_GPU_PARTITION`: what a
+            CPU-only call gets on any other partition, where the worker script's
+            default GPU applies: `hold_gpu` (default, the earlier behavior) submits it
+            holding that GPU, which is reserved and charged; `refuse` refuses it
+            (`cpu_only_on_gpu_partition`).
+        gpu_free (`bool`): Whether this shape is the `cpu_partition`'s: a CPU-only job
+            on it is submitted with `--gpus-per-node=0` and holds no GPU. Derived from
+            `CPU_PARTITION`, never set directly.
         distributed_cpus (`int`): `<prefix>DISTRIBUTED_CPUS`: CPUs per rank of a
             distributed call that leaves `cpu` unset. Defaults to 1.
         max_gpus (`int | None`): `<prefix>MAX_GPUS`: most GPUs one job can hold, such
@@ -739,10 +767,18 @@ class JobShapePolicy:
     env_build_gpus: int = DEFAULT_ENV_BUILD_GPUS
     env_build_cpus: int = DEFAULT_ENV_BUILD_CPUS
     env_build_partition: str | None = None
+    memory_per_cpu_mb: int | None = None
+    cpu_partition: str | None = None
+    cpu_only_on_gpu_partition: str = DEFAULT_CPU_ONLY_POLICY
+    gpu_free: bool = False
 
     def __post_init__(self):
         if self.env_build_gpus < 0 or self.env_build_cpus < 1:
             raise ValueError("Environment build needs no negative GPUs and at least one CPU")
+        if self.cpu_only_on_gpu_partition not in CPU_ONLY_POLICIES:
+            raise ValueError(
+                f"cpu_only_on_gpu_partition must be one of {', '.join(CPU_ONLY_POLICIES)}"
+            )
 
     def summary(self) -> dict[str, int | str | None]:
         return {
@@ -756,12 +792,17 @@ class JobShapePolicy:
             "env_build_gpus": self.env_build_gpus,
             "env_build_cpus": self.env_build_cpus,
             "env_build_partition": self.env_build_partition,
+            "memory_per_cpu_mb": self.memory_per_cpu_mb,
+            "cpu_partition": self.cpu_partition,
+            "cpu_only_on_gpu_partition": self.cpu_only_on_gpu_partition,
+            "gpu_free": self.gpu_free,
         }
 
 
 PARTITION_SHAPE_SETTINGS = (
     "CPUS_PER_NODE",
     "MEMORY_PER_GPU",
+    "MEMORY_PER_CPU",
     "DISTRIBUTED_CPUS",
     "MAX_GPUS",
     "MAX_NODES",
@@ -2402,6 +2443,7 @@ def _profile(
     user = reader.get(prefix + "SSH_USER")
     shape = _shape_policy(reader, prefix)
     partitions = _partition_policies(reader, prefix, partition, shape)
+    shape, partitions = _cpu_partition(reader, prefix, partition, shape, partitions)
     gpu_types = _gpu_type_inventory(
         reader, prefix, provider_id, partition, partitions, shape.env_build_partition
     )
@@ -2628,6 +2670,19 @@ _SLURM_SIZE = re.compile(r"([1-9][0-9]{0,9})([KMGT]?)", re.IGNORECASE)
 _SIZE_MIB = {"K": 1 / 1024, "": 1, "M": 1, "G": 1024, "T": 1024 * 1024}
 
 
+def _memory_size(reader: _Reader, name: str, example: str) -> int | None:
+    """Reads an optional Slurm memory size setting, in MiB."""
+    raw = reader.get(name)
+    if raw is None:
+        return None
+    match = _SLURM_SIZE.fullmatch(raw.strip())
+    mib = int(int(match.group(1)) * _SIZE_MIB[match.group(2).upper()]) if match else 0
+    if mib < 1:
+        reader.fail(f"{name} must be a Slurm memory size such as {example}, got {raw!r}")
+        return None
+    return mib
+
+
 def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
     """Reads a Platform's optional job-shape site values (`<prefix>CPUS_PER_NODE`, ...)."""
 
@@ -2637,18 +2692,8 @@ def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
             return None
         return _bounded(reader, prefix + name, 1)
 
-    memory_raw = reader.get(prefix + "MEMORY_PER_GPU")
-    memory_mb = None
-    if memory_raw is not None:
-        match = _SLURM_SIZE.fullmatch(memory_raw.strip())
-        mib = int(int(match.group(1)) * _SIZE_MIB[match.group(2).upper()]) if match else 0
-        if mib < 1:
-            reader.fail(
-                f"{prefix}MEMORY_PER_GPU must be a Slurm memory size such as 204800M or "
-                f"200G, got {memory_raw!r}"
-            )
-        else:
-            memory_mb = mib
+    memory_mb = _memory_size(reader, prefix + "MEMORY_PER_GPU", "204800M or 200G")
+    memory_per_cpu_mb = _memory_size(reader, prefix + "MEMORY_PER_CPU", "4096M or 4G")
     cpus_per_node = optional("CPUS_PER_NODE")
     distributed = optional("DISTRIBUTED_CPUS") or DEFAULT_DISTRIBUTED_CPUS
     if cpus_per_node is not None and distributed > cpus_per_node:
@@ -2701,6 +2746,13 @@ def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
         env_build_gpus=build_gpus,
         env_build_cpus=build_cpus,
         env_build_partition=build_partition,
+        memory_per_cpu_mb=memory_per_cpu_mb,
+        cpu_only_on_gpu_partition=reader.choice(
+            prefix + "CPU_ONLY_ON_GPU_PARTITION",
+            CPU_ONLY_POLICIES,
+            DEFAULT_CPU_ONLY_POLICY,
+            lower=True,
+        ),
     )
 
 
@@ -2775,6 +2827,37 @@ def _partition_policies(
     return tuple(policies)
 
 
+def _cpu_partition(
+    reader: _Reader,
+    prefix: str,
+    default: str,
+    shape: JobShapePolicy,
+    partitions: tuple[PartitionPolicy, ...],
+) -> tuple[JobShapePolicy, tuple[PartitionPolicy, ...]]:
+    """
+    Reads `<prefix>CPU_PARTITION` and marks that partition's shape `gpu_free`: the
+    Platform's (default) shape when it names the default partition, otherwise the
+    listed partition's. Every shape records the name, so admission can route a
+    CPU-only call there whichever partition it starts from.
+    """
+    name = reader.get(prefix + "CPU_PARTITION")
+    if name is None:
+        return shape, partitions
+    if name != default and all(p.name != name for p in partitions):
+        reader.fail(
+            f"{prefix}CPU_PARTITION is {name[:80]!r}, which is neither {prefix}PARTITION nor "
+            f"listed in {prefix}PARTITIONS; list it, with its own CPUS_PER_NODE, "
+            "MEMORY_PER_CPU and MAX_TIME, so CPU-only calls are sized for its nodes"
+        )
+        return shape, partitions
+    shape = replace(shape, cpu_partition=name, gpu_free=name == default)
+    partitions = tuple(
+        replace(p, shape=replace(p.shape, cpu_partition=name, gpu_free=p.name == name))
+        for p in partitions
+    )
+    return shape, partitions
+
+
 def _partition_policy(
     reader: _Reader, prefix: str, name: str, platform: JobShapePolicy
 ) -> PartitionPolicy:
@@ -2795,17 +2878,13 @@ def _partition_policy(
         value = optional(setting)
         if value is not None:
             overrides[attribute] = value
-    memory_raw = reader.get(prefix + "MEMORY_PER_GPU")
-    if memory_raw is not None:
-        match = _SLURM_SIZE.fullmatch(memory_raw.strip())
-        mib = int(int(match.group(1)) * _SIZE_MIB[match.group(2).upper()]) if match else 0
-        if mib < 1:
-            reader.fail(
-                f"{prefix}MEMORY_PER_GPU must be a Slurm memory size such as 204800M or "
-                f"200G, got {memory_raw!r}"
-            )
-        else:
-            overrides["memory_per_gpu_mb"] = mib
+    for setting, attribute, example in (
+        ("MEMORY_PER_GPU", "memory_per_gpu_mb", "204800M or 200G"),
+        ("MEMORY_PER_CPU", "memory_per_cpu_mb", "4096M or 4G"),
+    ):
+        mib = _memory_size(reader, prefix + setting, example)
+        if mib is not None:
+            overrides[attribute] = mib
     shape = replace(platform, **overrides)
     if shape.cpus_per_node is not None and shape.distributed_cpus > shape.cpus_per_node:
         reader.fail(

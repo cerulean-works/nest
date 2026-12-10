@@ -185,7 +185,8 @@ any `gpu_type_limits`:
 - An untyped call on a partition with several types, one of them capped, is refused
   as `gpu_type_required` (`FAILED_PRECONDITION`): Slurm could place it on the capped
   type. The caller requires a type (`gpu_type=`, `NEST_GPU_TYPE` or `nest gpu-types
-  use`). A CPU-only call counts too, as it holds the worker's default GPU. Untyped
+  use`). A CPU-only call counts too, as it holds the worker's default GPU, except
+  on the Platform's CPU partition, where it holds none. Untyped
   calls where no cap applies (a single-type partition, or one without capped types)
   are admitted exactly as before.
 - A batch script (`SubmitJob`) on a partition offering a capped type is refused as
