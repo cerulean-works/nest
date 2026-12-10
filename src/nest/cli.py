@@ -118,9 +118,18 @@ from .platforms import (
 )
 
 
+def _version_line() -> str:
+    from . import __version__
+
+    return f"nest {__version__}"
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="nest", description="Sign in to Nest and discover HPC Platforms."
+    )
+    parser.add_argument(
+        "--version", action="version", version=_version_line(), help="show the SDK version"
     )
     url = argparse.ArgumentParser(add_help=False)
     url.add_argument(
@@ -132,6 +141,7 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("version", help="show the SDK version, as nest --version")
     signin = commands.add_parser(
         "login", parents=[url], help="sign in by approving this CLI in a browser"
     )
@@ -453,9 +463,27 @@ def _projects(args) -> int:
     try:
         with _channel(client) as channel:
             if args.action == "current":
-                choice = selection.select_project(
-                    client, channel, session.access_token, session.user_id, interactive=False
-                )
+                try:
+                    choice = selection.select_project(
+                        client, channel, session.access_token, session.user_id, interactive=False
+                    )
+                except ProjectSelectionError as exc:
+                    if (
+                        exc.reason != "ambiguous"
+                        or client.service_identity  # never prompts: keep NEST_PROJECT_ID advice
+                        or not selection.is_interactive()
+                    ):
+                        raise
+                    # `current` never prompts, but this terminal could: say how to choose.
+                    listed = str(exc).partition("\n")[2]
+                    print(
+                        "nest: you can run in several Nest Projects and none is chosen here. "
+                        "Choose one with `nest projects select`, or `nest projects use <ID>`; "
+                        "the first call from this terminal would also ask. Nothing was "
+                        "saved.\n" + listed,
+                        file=sys.stderr,
+                    )
+                    return 1
                 if choice is None:
                     print("This Controller needs no Project.")
                     return 0
@@ -1134,6 +1162,9 @@ def _execution(args) -> int:
 def main(argv: list[str] | None = None) -> int:
     """Runs `nest`. Returns the exit status."""
     args = _parser().parse_args(argv)
+    if args.command == "version":
+        print(_version_line())
+        return 0
     if args.command == "execution":
         try:
             return _execution(args)
