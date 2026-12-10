@@ -9,8 +9,10 @@ the call's metadata, and progress reaches stderr only, never stdout.
 """
 
 import io
+import itertools
 import socket
 import threading
+import time
 from concurrent import futures
 
 import cloudpickle
@@ -343,6 +345,7 @@ class _Rpc(grpc.RpcError, grpc.Call):
 def fast_polls(monkeypatch):
     monkeypatch.setattr(progress_module, "FIRST_POLL", 0.01)
     monkeypatch.setattr(progress_module, "MAX_POLL", 0.02)
+    monkeypatch.setattr(progress_module, "PROCESS_GAP", 0.0)
 
 
 def test_polling_reports_phases_retries_outages_and_stops_at_the_end(fast_polls):
@@ -375,6 +378,8 @@ def test_polling_reports_phases_retries_outages_and_stops_at_the_end(fast_polls)
         grpc.StatusCode.FAILED_PRECONDITION,
         grpc.StatusCode.PERMISSION_DENIED,
         grpc.StatusCode.NOT_FOUND,
+        grpc.StatusCode.RESOURCE_EXHAUSTED,
+        grpc.StatusCode.UNAUTHENTICATED,
     ],
 )
 def test_a_refused_poll_stops_polling_without_affecting_the_call(fast_polls, code):
@@ -386,6 +391,43 @@ def test_a_refused_poll_stops_polling_without_affecting_the_call(fast_polls, cod
     progress.finished()
     assert polls.count == 1
     assert lines(stream)[1:] == ["nest: Finished in 0s"]
+
+
+def test_polling_ends_once_the_call_runs(fast_polls):
+    polls = Polls(status("QUEUED", job=2), status("RUNNING", job=2), status("RUNNING", job=2))
+    progress, stream = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID, poll=polls)
+    threading.Event().wait(0.2)
+    progress.finished()
+    assert polls.count == 2
+    assert lines(stream)[-2] == "nest: Running (job 2)"
+
+
+def test_concurrent_calls_share_one_poll_slot_per_process(fast_polls, monkeypatch):
+    monkeypatch.setattr(progress_module, "PROCESS_GAP", 0.1)
+    monkeypatch.setattr(progress_module, "_last_poll", [float("-inf")])
+    times: list[float] = []
+    lock = threading.Lock()
+
+    def poll():
+        with lock:
+            times.append(time.monotonic())
+        return status("PREPARING")
+
+    reporters = [plain()[0] for _ in range(3)]
+    for progress in reporters:
+        progress.start()
+        progress.accepted(EXECUTION_ID, poll=poll)
+    threading.Event().wait(0.55)
+    for progress in reporters:
+        progress.finished()
+    times.sort()
+    gaps = [later - earlier for earlier, later in itertools.pairwise(times)]
+    assert len(times) >= 3
+    assert min(gaps) >= 0.09
+    # Three waiting calls poll no more often than one would.
+    assert len(times) <= 7
 
 
 def test_no_poll_runs_after_the_call_ended(fast_polls):
@@ -421,8 +463,6 @@ class FakeController(execution_pb2_grpc.ExecutionServiceServicer):
             status("PREPARING", "staging"),
             status("QUEUED", job=12345),
             status("RUNNING", job=12345),
-            # Answered only after the one before it was reported: polls are sequential.
-            status("RUNNING", job=12345),
         ]
         self.polled = threading.Event()
         self.metadata: list[dict[str, str]] = []
@@ -431,6 +471,8 @@ class FakeController(execution_pb2_grpc.ExecutionServiceServicer):
     def Execute(self, request, context):
         context.send_initial_metadata(((EXECUTION_ID_METADATA, EXECUTION_ID),))
         self.polled.wait(10)
+        # The last answer reaches the client before the call ends.
+        threading.Event().wait(0.2)
         context.set_trailing_metadata(((EXECUTION_ID_METADATA, EXECUTION_ID),))
         return execution_pb2.ExecuteResponse(result=self.result)
 
@@ -478,7 +520,8 @@ def test_a_remote_call_reports_progress_on_stderr_only(controller, capfd):
         "nest: Running (job 12345)",
         "nest: Finished in 0s",
     ]
-    assert len(controller.refs) >= 5 and set(controller.refs) == {EXECUTION_ID}
+    # Polling ended once the call was running.
+    assert controller.refs == [EXECUTION_ID] * 4
     # Polled in the call's own Project, under its request ID.
     for metadata in controller.metadata:
         assert metadata["x-nest-project-id"] == PROJECT

@@ -15,10 +15,12 @@ nest: Finished in 4m 31s
 ```
 
 The phases come from polling `GetExecution` for the execution ID the Controller
-sends in `Execute`'s initial metadata, every 2 seconds after a change and backing
-off to every 15 seconds while nothing changes. A Controller that sends no
-execution ID, or refuses `GetExecution`, gets no polls; the call itself is never
-affected by progress. The environment build shows only on a Controller whose
+sends in `Execute`'s initial metadata, 5 seconds after a change and backing off to
+every 30 seconds while nothing changes, at most once every 5 seconds per process,
+and never again once the call is running. Polls count against the Controller's
+rate limits, so any refusal (`RESOURCE_EXHAUSTED` included) ends them. A
+Controller that sends no execution ID, or refuses `GetExecution`, gets no polls;
+the call itself is never affected by progress. The environment build shows only on a Controller whose
 `ExecutionStatus` carries `stage`; an older one reports "Preparing" until the job
 is queued.
 
@@ -49,11 +51,20 @@ logger = get_logger("nest.progress")
 
 __all__ = ["Progress", "duration", "run_url"]
 
-FIRST_POLL = 2.0
+FIRST_POLL = 5.0
 """Seconds before the first `GetExecution` poll, and after every phase change."""
 
-MAX_POLL = 15.0
+MAX_POLL = 30.0
 """Most seconds between polls while the phase stays the same."""
+
+PROCESS_GAP = 5.0
+"""Fewest seconds between any two polls of this process, however many calls wait at
+once: polls count against the Controller's per-User and per-address rate limits
+(`NEST_GRPC_RATE_LIMIT_PER_USER`, 300 a minute by default), which the calls
+themselves need."""
+
+_gap_lock = threading.Lock()
+_last_poll = [float("-inf")]
 
 POLL_BACKOFF = 1.5
 """Factor by which the poll interval grows while the phase stays the same."""
@@ -332,10 +343,21 @@ class Progress:
                 thread.join(timeout=FRAME * 2)
         self._threads = [thread for thread in self._threads if thread.is_alive()]
 
+    def _turn(self, stop: threading.Event) -> bool:
+        """Waits for this process's next poll slot; `False` when stopped meanwhile."""
+        while True:
+            with _gap_lock:
+                wait = _last_poll[0] + PROCESS_GAP - time.monotonic()
+                if wait <= 0:
+                    _last_poll[0] = time.monotonic()
+                    return not stop.is_set()
+            if stop.wait(wait):
+                return False
+
     def _poll(self, poll: Callable[[], Any]) -> None:
         stop = self._stop
         interval = FIRST_POLL
-        while not stop.wait(interval):
+        while not stop.wait(interval) and self._turn(stop):
             try:
                 status = poll()
             except grpc.RpcError as exc:
@@ -352,6 +374,9 @@ class Progress:
             if status.terminal:
                 return
             changed = self.observe(status)
+            if status.state == "RUNNING":
+                # Nothing is reported after this until the call itself ends.
+                return
             interval = FIRST_POLL if changed else min(interval * POLL_BACKOFF, MAX_POLL)
 
     def _spin(self) -> None:
