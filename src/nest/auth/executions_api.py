@@ -551,6 +551,8 @@ def _row(
         "submitted_at": _iso(attempt.submitted_at if attempt is not None else None),
         "finished_at": _iso(finished),
         "resources": _resources(execution, attempt),
+        "function": _function(attempt),
+        "python_version": attempt.call.python_version if attempt is not None else None,
         "owner": owner,
         "mine": mine,
     }
@@ -577,8 +579,17 @@ def _attempt(execution: Execution, attempt: Attempt) -> dict[str, object]:
         "runtime_digest": attempt.runtime_digest,
         "source_digest": attempt.source_digest,
         "worker_protocol": attempt.worker_protocol,
+        "function": _function(attempt),
+        "python_version": attempt.call.python_version,
         "resources": _resources(execution, attempt),
     }
+
+
+def _function(attempt: Attempt | None) -> dict[str, str] | None:
+    """The called function's name as the attempt recorded it, or `None` (not recorded)."""
+    if attempt is None or attempt.call.function_name is None:
+        return None
+    return {"module": attempt.call.function_module or "", "qualname": attempt.call.function_name}
 
 
 def _bound(value: str | None, name: str) -> datetime | None:

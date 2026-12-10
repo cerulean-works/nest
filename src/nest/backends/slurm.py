@@ -311,6 +311,10 @@ class SlurmAccounting:
 FINAL_JOB_STATES = frozenset({*_FAILED_STATES, "COMPLETED", "TIMEOUT"})
 """Slurm states after which a job's `ExitCode` no longer changes."""
 
+# Runtime image digests by (login node host, port, image path): the image's stat
+# key and its digest (see `SlurmBackend.runtime_digest`).
+_RUNTIME_DIGESTS: dict[tuple[str, int | None, str], tuple[str, str]] = {}
+
 _EXIT_CODE = re.compile(r"([0-9]{1,3}):([0-9]{1,3})")
 
 
@@ -2304,6 +2308,46 @@ class SlurmBackend:
         )
 
         return self._run_remote(command)
+
+    def runtime_digest(self) -> str:
+        """
+        The `sha256:` digest of the deployed worker runtime image
+        (`images/uv-python314.sif`), the value `gpu_types.RuntimeArtifact` and the
+        image manifest's `sif_sha256` name.
+
+        Hashing the image takes a while, so the digest is remembered per login node
+        and image path with the file's device, inode, size, modification and change
+        times: a replaced image (a new inode) or a rewrite (a new change time) is
+        hashed again, all in the same single SSH command.
+
+        Raises:
+            `ValueError`: If `worker_workdir` is missing or the output is malformed.
+            [`errors.InfrastructureError`]: If the image cannot be read.
+            [`errors.SSHTimeoutError`]: If the SSH command exceeds `ssh_timeout`.
+        """
+        if not self.config.worker_workdir:
+            raise ValueError("worker_workdir is not configured")
+        self._require_session(Operation.SUBMIT)
+        image = f"{self.config.worker_workdir.rstrip('/')}/images/uv-python314.sif"
+        cache_key = (self.config.ssh_host, self.config.ssh_port, image)
+        cached = _RUNTIME_DIGESTS.get(cache_key)
+        quoted = shlex.quote(image)
+        known = shlex.quote(cached[0]) if cached is not None else "''"
+        output = self._run_remote(
+            f"test -r {quoted} && key=$(stat -L -c '%d:%i:%s:%.9Y:%.9Z' {quoted}) && "
+            """printf '%s\\n' "$key" && """
+            f'if [ "$key" != {known} ]; then sha256sum {quoted} | cut -d" " -f1; fi'
+        )
+        lines = output.split()
+        if not lines or not re.fullmatch(r"[0-9]+:[0-9]+:[0-9]+:[0-9.]+:[0-9.]+", lines[0]):
+            raise ValueError("Malformed runtime image identity")
+        if len(lines) == 1 and cached is not None and cached[0] == lines[0]:
+            return cached[1]
+        if len(lines) != 2 or not re.fullmatch(r"[0-9a-f]{64}", lines[1]):
+            raise ValueError("Malformed runtime image digest")
+        digest = f"sha256:{lines[1]}"
+        _RUNTIME_DIGESTS[cache_key] = (lines[0], digest)
+        return digest
 
     def environment_ready(self, env_dir: str) -> bool:
         """

@@ -201,12 +201,15 @@
 									class="relative z-10"
 								/>
 							</div>
-							{#if r.resources.job_name || r.kind === 'batch'}
+							{#if r.function || r.resources.job_name || r.kind === 'batch'}
 								<span class="block truncate text-xs text-muted-foreground"
-									>{r.kind === 'batch' ? 'Batch job' : ''}{r.kind === 'batch' &&
-									r.resources.job_name
-										? ' · '
-										: ''}{r.resources.job_name ?? ''}</span
+									>{[
+										r.kind === 'batch' ? 'Batch job' : '',
+										r.function?.qualname ?? '',
+										r.resources.job_name ?? ''
+									]
+										.filter(Boolean)
+										.join(' · ')}</span
 								>
 							{/if}
 						{:else if col === 'state'}

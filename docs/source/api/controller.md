@@ -26,7 +26,7 @@ are set, bounded and guarded as described in
 | `SubmitJob` | `workdir`, `script`, `account`, `partition`, `time` (strings), `gpu` and `cpu` (int32), `script_args` (repeated string) | `job_id` (int64) |
 | `CancelJob` | `job_id` (int64) | Empty response |
 | `ListEligibleProjects` | Empty | `projects` (repeated `id`, `name`, `role`), `projects_required` (bool) |
-| `GetExecution` | `execution_id` or `idempotency_key` | `ExecutionStatus`, including `exit_code_known`, `exit_code`, `exit_signal` (fields 15 to 17) and `outcome` (18) |
+| `GetExecution` | `execution_id` or `idempotency_key` | `ExecutionStatus`, including `exit_code_known`, `exit_code`, `exit_signal` (fields 15 to 17), `outcome` (18), and what the latest attempt recorded: `python_version` (19), `function` (20, `module` and `qualname`) and `runtime_digest` (21), each empty when not recorded |
 | `GetExecutionLog` | `execution_id`, optional `offset` (int64), `limit` (int64, 0 for 64 KiB, at most 1 MiB) | `exists`, `data` (bytes), `offset`, `next_offset`, `size`, `slurm_job_id`, `state`, `terminal` |
 | `ListExecutions` | `states` (repeated string), `limit` (int32, 0 for 50, at most 200), `created_after` and `created_before` (RFC 3339 strings), `page_token`, in the `x-nest-project-id` Project | `executions` (repeated `ExecutionSummary`: `status` (`ExecutionStatus`), `stage`, `owner_kind`, `owner_user_id`, `owner_name`, `kind`, `gpu`, `nodes`), `next_page_token` |
 
@@ -44,6 +44,15 @@ is authorized or recorded. They are separate RPCs so that a Controller that
 predates distributed calls answers `UNIMPLEMENTED`, which the SDK reports as
 `DistributedUnsupportedError`, instead of dropping the unknown field and running
 the call as one process.
+
+`ExecuteRequest.python_version` (field 13) and `ExecuteRequest.function` (field 14,
+a `FunctionName` with `module` and `qualname`) are sent by the SDK on every call
+and need no feature: an older Controller drops them, which only means nothing is
+recorded. A Controller that reads them refuses a malformed value with
+`INVALID_ARGUMENT` (`invalid_python_version`, `invalid_function_name`) before
+anything is recorded. It records valid values with the attempt, outside the
+request digest, so retrying under one idempotency key with or without them is the
+same request.
 
 `GetCapabilities` lists the request features this Controller honors: fields an
 older Controller would drop without an error (`distributed` for `nodes`,
