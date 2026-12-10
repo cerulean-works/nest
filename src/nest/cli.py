@@ -1163,6 +1163,10 @@ def _print_status(status) -> None:
         print(f"  outcome:    {status.outcome}")
     if status.error_kind is not None:
         print(f"  error:      {status.error_kind}: {status.error_message or ''}".rstrip())
+    if status.build_log_tail:
+        print("  build log (last lines):")
+        for line in status.build_log_tail.splitlines():
+            print(f"    {line}".rstrip())
     print(f"  evidence:   {status.evidence}")
 
 

@@ -9,6 +9,7 @@ real worker writes the function's own output to `user.out` (#287).
 """
 
 import dataclasses
+import os
 import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -463,6 +464,27 @@ class BackendPathTests(_LogBase):
         for kwargs in cases:
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 backend.read_log_window(**kwargs)
+
+
+class BuildLogTailTests(_LogBase):
+    """The end of a failed build's log returned to the caller (#234) is read symlink-safely."""
+
+    def test_only_a_regular_build_log_is_read(self):
+        secret = self.hpc.base.parent / "service-user-secret"
+        secret.write_bytes(b"canary-91c2: id_ed25519\n")
+        log = self.hpc.base / "env-4242.out"
+        log.write_bytes(b"error: no solution for demo\n")
+        self.assertEqual(self.backend.build_log_tail(4242), "error: no solution for demo")
+        log.unlink()
+        log.symlink_to(secret)
+        self.assertIsNone(self.backend.build_log_tail(4242))
+        log.unlink()
+        os.mkfifo(log)
+        self.assertIsNone(self.backend.build_log_tail(4242))
+        log.unlink()
+        log.mkdir()
+        self.assertIsNone(self.backend.build_log_tail(4242))
+        self.assertIsNone(self.backend.build_log_tail(4243))
 
 
 class BatchJobLogTests(_LogBase):

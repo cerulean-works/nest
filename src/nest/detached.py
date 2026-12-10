@@ -398,6 +398,7 @@ def environment_build_message(build: EnvironmentBuild) -> execution_pb2.Environm
         started_at=_timestamp(build.started_at),
         finished_at=_timestamp(build.finished_at),
         failure_reason=build.failure_reason or "",
+        log_tail=build.log_tail or "",
     )
 
 

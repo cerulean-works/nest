@@ -14,7 +14,7 @@ from .. import outcome, user_output
 from .. import partition_discovery as discovery
 from .. import python_version as nest_python
 from .. import source as nest_source
-from .._logging import current_request_id, get_logger, operation
+from .._logging import current_request_id, get_logger, operation, redact
 from ..config import DEFAULT_PARTITION, JobShapePolicy, load_log_level, slurm_job_name
 from ..config import ENVIRONMENT_BUILD_TIME as _ENVIRONMENT_BUILD_TIME
 from ..errors import (
@@ -914,6 +914,87 @@ class BundleStatus:
     detail: str
 
 
+BUILD_LOG_TAIL_BYTES = 8 * 1024
+"""Bytes read from the end of a failed environment build's log for its excerpt."""
+
+BUILD_LOG_TAIL_LINES = 40
+"""Most lines a build log excerpt keeps (see [`backends.slurm.build_log_excerpt`])."""
+
+BUILD_LOG_TAIL_CHARS = 2000
+"""Most characters a build log excerpt keeps."""
+
+_TERMINAL_CONTROL = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]|[\x00-\x08\x0b-\x1f\x7f]")
+_URL_USERINFO = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+@")
+_GITHUB_TOKEN = re.compile(r"(gh[opsur]_|github_pat_)[A-Za-z0-9_]+")
+_AUTHORIZATION_HEADER = re.compile(r"(?im)\b((?:proxy-)?authorization\s*[:=]\s*)\S.*$")
+_QUERY_CREDENTIAL = re.compile(
+    r"(?i)([?&;](?:[a-z0-9_.-]*(?:token|password|passwd|secret|signature|sig|key|auth|"
+    r"credential)s?)=)[^&;#\s'\"]+"
+)
+_HOME_DIRECTORY = re.compile(r"/(home|Users)/[^/\s:'\"]+")
+
+
+def build_log_excerpt(
+    data: bytes,
+    *,
+    truncated: bool,
+    paths: tuple[str, ...] = (),
+    names: tuple[str, ...] = (),
+) -> str | None:
+    """
+    The last lines of a failed environment build's log (`env-<job>.out`) as they
+    may be returned to the call's own Project (#234): never the whole log.
+
+    The build runs as the Platform's service user in its shared work directory, so
+    the excerpt hides what is not the caller's: each of `paths` (the work
+    directories) becomes `<workdir>`, any `/home/<name>` becomes `/home/<user>`,
+    and each of `names` (the Slurm accounts and the HPC user) becomes `<hidden>`
+    where it stands as a word. URL credentials and GitHub tokens are masked as the
+    build script masks them, as are `Authorization` header values and credential
+    query parameters (`?token=`, `&password=`, `api_key=` and the like), and every
+    secret this Controller knows of (see
+    [`_logging.redact`]) as `***`. Terminal control sequences are removed.
+
+    Args:
+        data (`bytes`): The end of the log as read.
+        truncated (`bool`): The log is longer than `data`, so its first line may be
+            partial and is dropped.
+        paths (`tuple[str, ...]`, *optional*): Directories to hide.
+        names (`tuple[str, ...]`, *optional*): Account and user names to hide.
+
+    Returns:
+        `str | None`: At most [`backends.slurm.BUILD_LOG_TAIL_LINES`] whole lines
+            and [`backends.slurm.BUILD_LOG_TAIL_CHARS`] characters, or `None` when
+            nothing is left.
+    """
+    text = data.decode("utf-8", errors="replace")
+    if truncated:
+        text = text.partition("\n")[2]
+    text = _TERMINAL_CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
+    for path in sorted({p.rstrip("/") for p in paths if p and p.strip("/")}, key=len, reverse=True):
+        text = text.replace(path, "<workdir>")
+    text = _HOME_DIRECTORY.sub(r"/\1/<user>", text)
+    for name in sorted({n for n in names if n and len(n) > 1}, key=len, reverse=True):
+        text = re.sub(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", "<hidden>", text)
+    text = _URL_USERINFO.sub(r"\1***@", text)
+    text = _GITHUB_TOKEN.sub(r"\1***", text)
+    text = _AUTHORIZATION_HEADER.sub(r"\1***", text)
+    text = _QUERY_CREDENTIAL.sub(r"\1***", text)
+    text = redact(text)
+    lines = [line.rstrip() for line in text.split("\n")]
+    while lines and not lines[-1]:
+        lines.pop()
+    lines = lines[-BUILD_LOG_TAIL_LINES:]
+    while lines and sum(len(line) + 1 for line in lines) - 1 > BUILD_LOG_TAIL_CHARS:
+        lines.pop(0)
+    while lines and not lines[0]:
+        lines.pop(0)
+    if not lines:
+        last = text.strip()[-BUILD_LOG_TAIL_CHARS:]
+        return last or None
+    return "\n".join(lines)
+
+
 @dataclass(frozen=True)
 class BuildEvent:
     """
@@ -929,12 +1010,16 @@ class BuildEvent:
         environment_id (`str`): The environment's 64-hex directory name.
         job_id (`int | None`): The build job, once known.
         reason (`str | None`): Why it failed, for `failed`.
+        log_tail (`str | None`): The sanitized last lines of the build's log
+            ([`backends.slurm.build_log_excerpt`]), for a `failed` build Slurm
+            reported, when they could be read.
     """
 
     kind: str
     environment_id: str
     job_id: int | None = None
     reason: str | None = None
+    log_tail: str | None = None
 
 
 class BuildProgress:
@@ -968,11 +1053,11 @@ class BuildProgress:
         self.done = False
         self.environment_id: str | None = None
 
-    def _notify(self, kind: str, reason: str | None = None) -> None:
+    def _notify(self, kind: str, reason: str | None = None, log_tail: str | None = None) -> None:
         if self.observer is None or self.environment_id is None:
             return
         try:
-            self.observer(BuildEvent(kind, self.environment_id, self.job_id, reason))
+            self.observer(BuildEvent(kind, self.environment_id, self.job_id, reason, log_tail))
         except Exception:
             logger.exception("Environment build observer failed event=%s", kind)
 
@@ -1001,8 +1086,8 @@ class BuildProgress:
     def succeeded(self) -> None:
         self._notify("succeeded")
 
-    def failed(self, reason: str) -> None:
-        self._notify("failed", reason)
+    def failed(self, reason: str, log_tail: str | None = None) -> None:
+        self._notify("failed", reason, log_tail)
 
     @property
     def may_be_running(self) -> bool:
@@ -3265,6 +3350,40 @@ class SlurmBackend:
             script_args=(env_id, self.config.worker_workdir),
         )
 
+    def build_log_tail(self, job_id: int, *, account: str | None = None) -> str | None:
+        """
+        The sanitized last lines of an environment build's log (`env-<job_id>.out`)
+        for its failure to be explained to the call's Project (#234), as
+        [`backends.slurm.build_log_excerpt`] makes them. Best effort: a log that
+        is missing, empty, not a regular file (a symbolic link, a FIFO or a
+        directory is never followed or read), or cannot be read now is `None`, and
+        nothing is raised.
+
+        Args:
+            job_id (`int`): The build job.
+            account (`str`, *optional*): The Slurm account it was charged to,
+                hidden from the excerpt like the Platform's default account.
+        """
+        # The build runs code the caller's lockfile pulls in, as the service user, in
+        # the shared work directory: it could put a link where its log goes. The
+        # windowed read never follows one and reads only a regular file.
+        try:
+            window = self.read_log_window(job_id, job="environment", limit=BUILD_LOG_TAIL_BYTES)
+        except (InfrastructureError, ValueError) as exc:
+            logger.warning(
+                "Environment build log not read job_id=%s error=%s", job_id, type(exc).__name__
+            )
+            return None
+        if window is None or not window.data:
+            return None
+        config = self.config
+        return build_log_excerpt(
+            window.data,
+            truncated=window.offset > 0,
+            paths=tuple(p for p in (config.worker_workdir, config.work_root) if p),
+            names=tuple(n for n in (account, config.account, config.ssh_user) if n),
+        )
+
     @operation(logger, "Slurm wait_environment")
     def wait_environment(
         self,
@@ -3554,8 +3673,9 @@ class SlurmBackend:
         except SlurmJobError as exc:
             # Slurm reported a final failure state; any other error leaves the
             # build's outcome unknown, so nothing more is reported.
+            exc.log_tail = self.build_log_tail(job_id, account=account)
             if progress is not None:
-                progress.failed(str(exc))
+                progress.failed(str(exc), exc.log_tail)
             raise
         if progress is not None:
             progress.finished()

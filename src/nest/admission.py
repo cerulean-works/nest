@@ -2621,7 +2621,8 @@ class RegistryAdmission:
     def record_build(self, admission: Admission, event: BuildEvent) -> None:
         """
         Records one step of the attempt's environment build (0032) for the Console
-        and `GetExecution`: a [`backends.slurm.BuildProgress`] observer.
+        and `GetExecution`: a [`backends.slurm.BuildProgress`] observer. A failed
+        build Slurm reported also keeps the sanitized end of its log (#234).
 
         Best effort, like [`admission.RegistryAdmission.record_runtime_digest`]: the
         record describes the build and never decides whether it or the worker runs,
@@ -2647,6 +2648,7 @@ class RegistryAdmission:
                     attempt_id,
                     succeeded=event.kind == "succeeded",
                     reason=redact(event.reason) if event.reason else None,
+                    log_tail=redact(event.log_tail) if event.log_tail else None,
                 )
         except (DatabaseError, ExecutionRegistryError, ValueError) as exc:
             logger.warning(
@@ -2755,11 +2757,15 @@ class RegistryAdmission:
         `unknown`. Afterwards only a Slurm job failure, or a result too large to
         return from a job that completed, settles the attempt; a timeout or a lost
         status query leaves it `submitted`, since the job may still run.
+
+        Before the worker's `sbatch`, a job an error names is the environment
+        build's (#298): it stays on the build's record (0032) and never becomes
+        the attempt's Slurm job or state, so nothing takes the build for the worker.
         """
         kind = exc.kind if isinstance(exc, InfrastructureError) else "internal"
-        job_id = exc.job_id if isinstance(exc, InfrastructureError) else None
+        job_id = exc.job_id if isinstance(exc, InfrastructureError) and submitted else None
         message = str(exc)
-        slurm_state = exc.slurm_state if isinstance(exc, SlurmJobError) else None
+        slurm_state = exc.slurm_state if isinstance(exc, SlurmJobError) and submitted else None
         if submitted and slurm_state is not None and slurm_state.startswith("CANCELLED"):
             # Slurm reported the job cancelled: record what happened, not a failure.
             self._write(
