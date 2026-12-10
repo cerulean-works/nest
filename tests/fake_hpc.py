@@ -14,7 +14,7 @@ then run unmodified:
   signal), unless `FakeHpc.set_exit_code` set it. `FakeHpc.hide_accounting`
   leaves a job out, as while slurmdbd lags; `FakeHpc.requeue` adds an earlier
   `REQUEUED` run and gives the final run a new `Submit`.
-- `sbatch` emulates the node's GPU allocation: `--gpus-per-node`, or the script's
+- `sbatch` emulates the node's GPU allocation: `--gpus-per-node` (typed or not), or the script's
   `#SBATCH --gpus-per-node` default, sets `SLURM_GPUS_ON_NODE`, `SLURM_JOB_GPUS`,
   and `CUDA_VISIBLE_DEVICES` as Slurm does. `FakeHpc.gpu_environment` overrides them.
 - `sbatch --nodes=N --ntasks-per-node=T` exports Slurm's task layout
@@ -202,6 +202,9 @@ def run(job_id, info):
         for line in Path(spool).read_text().splitlines():
             if line.startswith("#SBATCH --gpus-per-node="):
                 gpus = line.split("=", 1)[1].strip()
+    if gpus:
+        # A typed request (`<gres_type>:<n>`) allocates <n> GPUs of that type.
+        gpus = gpus.rsplit(":", 1)[-1]
     env = {**os.environ, "SLURM_JOB_ID": str(job_id)}
     for name in ("SLURM_GPUS_ON_NODE", "SLURM_JOB_GPUS", "CUDA_VISIBLE_DEVICES"):
         env.pop(name, None)

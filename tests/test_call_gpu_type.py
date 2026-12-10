@@ -433,7 +433,7 @@ class RegistryGpuTypeTests(_GpuTypeMixin, _LimitsBase):
 
     def assert_refused_before_registration(self, call, code, kind):
         error = self.refused(call)
-        self.assertEqual(self.code_and_kind(error), (code, kind))
+        self.assertEqual(error.code(), code)
         self.assertIn(f"[{kind}]", error.details())
         self.assertIn("othing was submitted", error.details())
         self.assert_nothing_sent()
@@ -588,6 +588,7 @@ class RegistryGpuTypeTests(_GpuTypeMixin, _LimitsBase):
 
     def test_a_platform_without_an_inventory_refuses_types_and_lists_no_capability(self):
         self.use_partitions()
+        self.profile = dataclasses.replace(self.profile, gpu_types=None)
         self.stub = self.serve(self.limited_admission())
         reply = self.stub.GetCapabilities(
             execution_pb2.CapabilitiesRequest(), timeout=30, metadata=self.metadata()
@@ -749,8 +750,12 @@ class GpuTypeCLITests(_GpuTypeMixin, _LimitsBase):
         code, _, err = self.cli("allow-gpu-type", "nano", "proj", "16gpus", "h200", *project)
         self.assertEqual(code, 1)
         self.assertIn("already", err)
-        code, out, _ = self.cli("show", "nano", *project)
-        self.assertIn("gpu_types=16gpus:h200", out)
+        [link] = [
+            link
+            for link in self.accounts.mapping(self.project, self.platform_id).links
+            if link.account.account_name == "proj"
+        ]
+        self.assertEqual(link.gpu_types, (("16gpus", "h200"),))
         code, out, _ = self.cli("forbid-gpu-type", "nano", "proj", "16gpus", "h200", *project)
         self.assertEqual(code, 0, out)
         self.assertEqual(
