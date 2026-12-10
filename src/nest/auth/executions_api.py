@@ -156,10 +156,10 @@ class LogView:
     Attributes:
         status (`str`): `available`, `not_started` (no Slurm job yet),
             `not_yet_written` (the file does not exist yet), `missing` (it ended
-            and its file does not exist: never written, or removed since) or, for
-            the `output` stream,
-            `not_separated` (an attempt whose worker predates
-            [`outcome.USER_OUTPUT_PROTOCOL`]: its output is only in the worker log).
+            and its file does not exist: never written, or removed since) or,
+            for the `output` stream, `not_separated` (an attempt whose worker
+            predates [`outcome.USER_OUTPUT_PROTOCOL`]: its output is only in the
+            worker log).
         text (`str`): The redacted text shown.
         offset (`int`): Where the text starts in the log.
         size (`int`): The log's size when it was read.
