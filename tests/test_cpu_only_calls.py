@@ -363,6 +363,31 @@ def test_the_legacy_path_refuses_when_the_platform_says_so(start, hpc):
     assert gpu.remote() == "gpu"
 
 
+def test_the_legacy_path_checks_the_default_shape_despite_a_cpu_partition(start, hpc):
+    # The legacy path never routes to a non-default CPU partition, so a CPU-only
+    # call is checked against the default partition's shape like any other.
+    start(
+        NEST_SLURM_PARTITIONS="cpu",
+        NEST_SLURM_CPU_PARTITION="cpu",
+        NEST_SLURM_CPUS_PER_NODE="8",
+    )
+
+    @nest.remote(cpu=16)
+    def wide():
+        return 1
+
+    @nest.remote(nodes=2)
+    def spread():
+        return 1
+
+    for function, kind in ((wide, "shape_cpus_per_node"), (spread, "shape_memory_unset")):
+        with pytest.raises(grpc.RpcError) as caught:
+            function.remote()
+        error = cast(grpc.Call, caught.value)
+        assert dict(error.trailing_metadata() or ())[ERROR_KIND_METADATA] == kind
+    assert hpc.calls("sbatch") == []
+
+
 # Registry-backed Controller -----------------------------------------------------------
 
 

@@ -1506,8 +1506,15 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             return
         if not isinstance(policy, JobShapePolicy):
             return  # No backend (_require_slurm_backend refuses it) or no site values
-        if request.gpu == 0 and policy.cpu_partition is not None and not policy.gpu_free:
-            # Admission routes it to the CPU partition and checks that one's shape.
+        if (
+            self.admission is not None
+            and request.gpu == 0
+            and policy.cpu_partition is not None
+            and not policy.gpu_free
+        ):
+            # Registry admission routes it to the CPU partition and checks that
+            # one's shape. The legacy path never routes: it runs on the default
+            # partition, so its shape is checked here as for any other call.
             return
         try:
             check_worker_shape(
