@@ -491,6 +491,26 @@ class ResolvedSlurmOptions:
         return json.dumps(self.record(), sort_keys=True, separators=(",", ":"))
 
 
+def is_step_flag(flag: str) -> bool:
+    """
+    Whether `flag` is one `srun` flag as [`slurm_options.ResolvedSlurmOptions.srun_args`]
+    lowers it, such as `--cpu-bind=cores`: a supported step option with a value from
+    its vocabulary. The backend checks every flag again before it reaches a command
+    line, and the worker script repeats the check with the same vocabulary.
+    """
+    if not isinstance(flag, str):
+        return False
+    name, sep, value = flag.partition("=")
+    if not sep:
+        return False
+    for option, spec in SPECS[SRUN].items():
+        if spec.flag == name:
+            if option == "distribution" and _REORDERS_RANKS.fullmatch(value.split(":")[0]):
+                return False
+            return spec.accepts(value)
+    return False
+
+
 def requested_digest_options(requested: SlurmOptions) -> dict[str, Any]:
     """
     What the idempotency digest includes: the requested options only, and nothing at

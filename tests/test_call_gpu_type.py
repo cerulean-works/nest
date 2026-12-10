@@ -42,6 +42,7 @@ from nest.gpu_types import (
     parse_inventory,
 )
 from nest.proto import execution_pb2
+from nest.slurm_options import SlurmOptions
 
 FAKE_IMAGE = "sha256:" + hashlib.sha256(b"fake apptainer image").hexdigest()
 OTHER_IMAGE = "sha256:" + "0" * 64
@@ -747,6 +748,31 @@ class RegistryGpuTypeTests(_GpuTypeMixin, _LimitsBase):
         assert admitted.gpu is not None
         self.assertEqual(admitted.gpu.sbatch_args(), ("--gpus-per-node=nvidia_h200:8",))
         self.assertEqual(admitted.gpu.gpus_per_node, 8)
+
+    def test_a_typed_call_keeps_its_srun_step_options(self):
+        _, session_id = self.session(self.member)
+        user = Principal(self.member, "cli", frozenset({"jobs:run"}), session_id)
+        admitted = self.admission.admit(
+            user,
+            self.project,
+            SubmissionRequest(
+                "execution",
+                gpu=8,
+                nodes=2,
+                partition="16gpus",
+                gpu_type="h200",
+                slurm=SlurmOptions.parse({"srun": {"cpu_bind": "cores"}}),
+            ),
+            execution_id=uuid.uuid4().hex,
+        )
+        assert admitted.gpu is not None and admitted.slurm is not None
+        self.assertEqual(admitted.gpu.sbatch_args(), ("--gpus-per-node=nvidia_h200:8",))
+        self.assertEqual(admitted.slurm.srun_args(), ("--cpu-bind=cores",))
+        self.assertEqual(admitted.attempt.options["gpu_type"].value, "h200")
+        self.assertIn("slurm.profile", admitted.attempt.options)
+        requested = admitted.execution.requested_options
+        self.assertEqual(requested["gpu_type"], "h200")
+        self.assertEqual(requested["slurm"], {"srun": {"cpu_bind": "cores"}})
 
 
 class DetachedGpuTypeTests(_GpuTypeMixin, _Limited):

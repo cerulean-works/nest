@@ -393,6 +393,10 @@ REQUEST_FEATURES = {
         "source=",
         "a Nest Controller from v0.1.0a5 or later, whose Platform runs worker protocol 4",
     ),
+    "slurm": (
+        "slurm=",
+        "a Nest Controller with structured Slurm options and the Execution Registry",
+    ),
 }
 """
 Each request feature an older Controller would silently drop, as `GetCapabilities`

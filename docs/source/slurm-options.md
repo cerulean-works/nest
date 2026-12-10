@@ -5,10 +5,11 @@ and `srun` options, which ones it accepts, and how each value is chosen from the
 request, the Project and the Platform's Slurm profile.
 
 > [!NOTE]
-> This option model is not available in calls yet. The validator and resolver,
-> [`slurm_options`](./api/slurm-options), exist, but `nest.remote` does not accept
-> `slurm=`, and no job's command line changes. The example below shows the
-> intended form.
+> Calls accept `srun` step options of a distributed call today, with `.remote()` and
+> `.submit()`, through a Controller that admits calls with the Execution Registry
+> (see [In calls](#in-calls)). Allocation (`sbatch`) options, Project defaults and
+> tuned Platform profiles are not available yet: the Controller resolves against
+> the `native` profile only, so each option is the caller's own or omitted.
 
 Nest-managed jobs follow progressive disclosure. A simple call sets only the
 portable `gpu`, `cpu`, `nodes`, `memory` and `time` fields and gets the Platform's
@@ -36,7 +37,7 @@ shape the request Nest submits; they never schedule.
 | `srun.mem_bind` | `none`, `local` | `--mem-bind` |
 | `srun.distribution` | `block` or `*` at the node level, then up to two of `block`, `cyclic`, `fcyclic`, `*` (`block:cyclic`) | `--distribution` |
 | `srun.hint` | `compute_bound`, `memory_bound`, `multithread`, `nomultithread` | `--hint` |
-| `sbatch.qos` | A QoS name the Project is granted on the Platform | `--qos` |
+| `sbatch.qos` | A QoS name the Project is granted on the Platform (not accepted in calls yet) | `--qos` |
 
 Names may be written with `_` or `-`. Values are exact, case-sensitive words from
 the table, so a value can never carry a second flag, a shell metacharacter or a
@@ -103,12 +104,57 @@ request for `hint` replaces a profile's `cpu_bind` instead of combining with it.
 
 Project and profile step defaults do not apply to a single-process call.
 
-## Idempotency and provenance
+## In calls
 
-Once calls accept these options, only the requested options enter the request
-digest, and nothing enters it when no option is requested, so existing idempotency
-keys keep their digests. Each attempt will record the requested options, every resolved option with its origin, and the
-profile ID and version ([`ResolvedSlurmOptions.record`](./api/slurm-options)).
+`@nest.remote(slurm=...)` validates the mapping when the function is decorated, so
+a refused option (any reason above, or `no_step` for step options without `nodes=`)
+raises [`SlurmOptionError`](./api/slurm-options) before anything is sent. The SDK
+sends the options in `ExecuteRequest.slurm` (field 8) with `.remote()` and
+`.submit()` alike, and only to a Controller whose `GetCapabilities` lists `slurm`.
+With any other Controller the call fails with `UnsupportedFeatureError` and nothing
+is submitted: the options are never dropped silently.
+
+The Controller parses the options again with the same vocabulary, before anything
+is authorized or recorded, and refuses what it cannot enforce:
+
+| Reason | Status | When |
+|---|---|---|
+| `invalid_slurm_option` | `INVALID_ARGUMENT` | Any refusal above, a `hint` and `cpu_bind` conflict, or step options on a single-process call. |
+| `slurm_option_unsupported` | `FAILED_PRECONDITION` | Any `sbatch` option: this Controller does not enforce allocation options yet. |
+| `slurm_options_unavailable` | `FAILED_PRECONDITION` | The Controller has no Execution Registry (legacy Slurm path or local executor). |
+| `slurm_option_not_permitted` | `PERMISSION_DENIED` | The Platform's profile does not permit or grant the option (only with a tuned profile). |
+
+An admitted call's flags reach only the worker's `srun` for the ranks, as its
+thirteenth argument, such as `--cpu-bind=cores --mem-bind=local`; never `sbatch`,
+and never the interconnect probe. The backend checks every flag again, and the
+worker script repeats the check with the same vocabulary before any rank starts. A
+worker script that does not declare `# nest-worker-srun-options: 1` would ignore
+the argument, so such a call is refused (`WorkerProtocolError`) before the
+environment build, staging or `sbatch`.
+
+### Idempotency and provenance
+
+Only the requested options enter the request digest, and nothing enters it when no
+option is requested, so existing idempotency keys keep their digests. The two
+spellings of a name (`cpu-bind`, `cpu_bind`) are one request; other options under
+the same idempotency key are a conflict.
+
+Each attempt records, in its resolved options, every resolved option by its
+qualified name (`srun.cpu_bind`), with origin `request` (or the layer whose default
+it is), and `slurm.profile`, the profile ID and version it was resolved against
+(`{"id": "native", "version": 0}` today). A call without options records nothing
+new.
+
+### Mixed versions, rollout and rollback
+
+- An older SDK never sends the field; nothing changes for it.
+- A new SDK refuses to send options to a Controller without the `slurm` capability.
+- A new Controller refuses options when the Platform's worker script predates them.
+  Roll out the Controller and the worker bundle together (a bundled Controller stages
+  its own worker script); unset calls run unchanged on either.
+- Rolling the Controller back stops it listing `slurm`, so a new SDK refuses such
+  calls instead of running them without their options. Attempts already recorded
+  keep their `srun.*` and `slurm.profile` options; no schema change is involved.
 
 ## Validating a tuned profile on real Slurm
 
