@@ -32,7 +32,6 @@ from test_service_execution import _ServiceBase
 from nest import _logging
 from nest.auth import INSECURE_SESSION_COOKIE, GoogleSignIn, executions_api, start_auth_service
 from nest.auth.executions_api import LOG_VIEW_BYTES
-from nest.authz import Action, Decision
 from nest.backends.slurm import SlurmBackend
 from nest.config import load_controller_config
 from nest.db.identity import hash_token
@@ -1000,25 +999,66 @@ class CISubmitterTests(_ServiceBase, _ConsoleExecutionsBase):
         self.assertEqual((ci["run_id"], ci["sha"]), (None, None))
         self.assertEqual((ci["repository"], ci["requested_by"]), (REPOSITORY, "admin"))
 
-    def test_a_viewer_without_ci_access_permission_gets_the_label_without_the_link(self):
+    def bearer(self, path, user_id, scope) -> tuple[int, dict]:
+        """`GET path` with a CLI session's bearer token, as `nest` sends it."""
+        request = urllib.request.Request(
+            self.base + path, headers={"Authorization": f"Bearer {self.token(user_id, scope)}"}
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            with exc:
+                return exc.code, json.loads(exc.read() or b"{}")
+
+    def test_a_caller_who_may_not_see_ci_access_gets_the_label_only(self):
         self.approve(self.principal.id, self.policy.id, self.grant.id)
         execution_id = self.submit_ci_run()
-        real = executions_api.decide
-
-        def no_ci_access(who, role, action, *args):
-            if action == Action.CI_ACCESS_MANAGE:
-                return Decision(False, "role")
-            return real(who, role, action, *args)
-
-        with mock.patch.object(executions_api, "decide", no_ci_access):
-            listed = self.owner_of(execution_id, self.owner)
-            detail = self.owner_of(execution_id, self.owner, detail=True)
+        # An Owner's CLI session reads runs, but CI access is browser-only: no
+        # request ID, GitHub run, commit or who requested and approved it.
         label = {"repository": REPOSITORY, "workflow": "nest.yml", "ref": REF, "request_id": None}
-        self.assertEqual(listed["ci"], label)
+        status, answer = self.bearer(self.path(), self.owner, "projects:read jobs:run")
+        self.assertEqual(status, 200, answer)
+        [row] = answer["executions"]
+        self.assertEqual(row["owner"]["ci"], label)
+        status, answer = self.bearer(self.path(execution_id), self.owner, "projects:read jobs:run")
+        self.assertEqual(status, 200, answer)
         self.assertEqual(
-            detail["ci"],
-            {**label, "requested_by": "admin", "approved_by": None, "run_id": None, "sha": None},
+            answer["execution"]["owner"]["ci"],
+            {**label, "requested_by": None, "approved_by": None, "run_id": None, "sha": None},
         )
+        # Without projects:read, no submitter is shown at all, as before.
+        status, answer = self.bearer(self.path(), self.owner, "jobs:run")
+        self.assertEqual(status, 200, answer)
+        self.assertIsNone(answer["executions"][0]["owner"])
+
+    def test_a_request_of_another_project_does_not_label_this_projects_run(self):
+        # The principal's CI access request belongs to another Project: a run
+        # here shows the principal's name, never that Project's request.
+        [row] = self.sql(
+            "INSERT INTO ci_access_requests (project_id, requested_by_user_id, repository, "
+            "repository_id, repository_owner_id, ref, workflow, event_names, capabilities, "
+            "platform_id, status, expires_at, decided_at, decided_by_user_id, decision_reason, "
+            "service_principal_id, trust_policy_id, grant_id) VALUES (%s, %s, 'other-org/x', "
+            "'1', '2', %s, %s, ARRAY['push'], ARRAY['run.submit'], %s, 'approved', "
+            "now() + interval '1 day', now(), %s, 'ok', %s, %s, %s) RETURNING id",
+            self.other,
+            self.outsider,
+            REF,
+            WORKFLOW,
+            self.platform_id,
+            self.approver,
+            self.principal.id,
+            self.policy.id,
+            self.grant.id,
+        )
+        execution_id = self.submit_ci_run()
+        expected = {"kind": "service", "user_id": None, "name": "nest-ci", "ci": None}
+        self.assertEqual(self.owner_of(execution_id, self.owner), expected)
+        self.assertEqual(self.owner_of(execution_id, self.owner, detail=True), expected)
+        text = json.dumps(self.ok("GET", self.path(execution_id), self.owner))
+        for hidden in ("other-org", str(row["id"])):
+            self.assertNotIn(hidden, text)
 
     def test_an_operator_created_principal_is_named_by_its_name(self):
         execution_id = self.submit_ci_run()

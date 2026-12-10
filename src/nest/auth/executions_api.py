@@ -38,8 +38,9 @@ role the Project's runs (see the permission matrix in [`authz.decide`]).
 - A run a service principal submitted names its submitter by the approved CI
   access request that created the principal: its repository, workflow file and
   ref; one an operator created (`nest-db service-principal`), by its name. The
-  request's ID (for the Console's link) and the GitHub run and commit the run
-  came from go only to a caller who may see the Project's CI access; no
+  request's ID (for the Console's link), the GitHub run and commit the run
+  came from, and who requested and approved the access go only to a caller who
+  may see the Project's CI access (an Owner's or Admin's browser session); no
   principal, trust policy or grant ID is returned.
 - A result is never read, downloaded or unpickled here: the page says whether
   one exists, and the SDK fetches it.
@@ -541,12 +542,12 @@ class ExecutionConsole:
 
         A principal an approved CI access request created (in the execution's
         Project) is shown as that request's repository, workflow and ref. Anyone
-        else is shown by the name an operator gave it. The request's ID, and on
-        `detail` the GitHub run and commit the run was submitted from, are only
-        for a caller who may see the Project's CI access (`ci_access`). On
-        `detail`, who requested and approved the access are named while they are
-        members of the Project, as any member's name is shown. No principal,
-        trust policy or grant ID is ever returned.
+        else is shown by the name an operator gave it. The request's ID and, on
+        `detail`, the GitHub run and commit the run was submitted from and who
+        requested and approved the access (named while they are members of the
+        Project) are only for a caller who may see the Project's CI access
+        (`ci_access`, browser sessions of Owners and Admins). No principal, trust
+        policy or grant ID is ever returned.
         """
         owned = [e for e in executions if e.owner_service_principal_id is not None]
         if not owned:
@@ -565,7 +566,7 @@ class ExecutionConsole:
             ).fetchall()
             names: dict[UUID, str] = {}
             run: dict[str, Any] | None = None
-            if detail:
+            if detail and ci_access:
                 people = {
                     u
                     for r in rows
@@ -597,8 +598,8 @@ class ExecutionConsole:
                 "request_id": str(row["request_id"]) if ci_access else None,
             }
             if detail:
-                ci["requested_by"] = names.get(row["requested_by_user_id"])
-                ci["approved_by"] = names.get(row["decided_by_user_id"])
+                ci["requested_by"] = names.get(row["requested_by_user_id"]) if ci_access else None
+                ci["approved_by"] = names.get(row["decided_by_user_id"]) if ci_access else None
                 ci["run_id"] = run["run_id"] if run else None
                 ci["sha"] = run["sha"] if run else None
             shown[row["id"]] = {"name": None, "ci": ci}
