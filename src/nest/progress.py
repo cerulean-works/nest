@@ -56,7 +56,7 @@ import grpc
 
 from ._logging import get_logger
 from .config import CONSOLE_PATH
-from .errors import RemoteExecutionError
+from .errors import RemoteExecutionError, check_executions_hint, is_unconfirmed
 
 logger = get_logger("nest.progress")
 
@@ -397,6 +397,11 @@ class Progress:
                 return f"{message} See {self._url}"
             if self._execution_id is not None:
                 return f"{message} See `nest execution status {self._execution_id}`."
+            if is_unconfirmed(error):
+                return (
+                    f"{message} No execution ID was received, so the Controller may or may not "
+                    f"have received the call. {check_executions_hint()}"
+                )
             return message
 
         self._end(line)

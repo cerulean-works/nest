@@ -8,6 +8,13 @@
 
 ## SDK
 
+- **A failed call says what happened to it.** A timeout reports the deadline of
+  the request that failed (the capability check's 30 s, not `NEST_RPC_TIMEOUT`).
+  A transport error or timeout on a submission names the execution ID when one
+  arrived, and otherwise says the Controller may or may not have received the
+  call (#321).
+- **`nest execution list`** prints your Project's newest executions and their IDs
+  (#321).
 - **`nest limits` and `nest.project_limits()`** show the limits admission enforces
   for your Project (GPUs, CPUs, active Runs and the per-request bounds) and what
   its live Runs hold now, for a User's session or a CI service identity with

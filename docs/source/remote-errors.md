@@ -131,11 +131,33 @@ connection never cancels a Slurm job:
 - In every other case the Controller may already have submitted a Slurm job that is
   still running, and the message says so. That includes a TLS error, a reset or a
   timeout on a connection that was already open, such as a `keepalive watchdog
-  timeout` while `.remote()` waits for a long job. Note the time of the call and
-  check with your operator before calling again, as after an `RpcTimeoutError`.
-- A call that only reads, such as listing your Projects before a call or in
-  `nest projects`, says instead that it is safe to try again. Detached-execution
-  calls (`status`, `logs`, `cancel`, ...) still show the job warning.
+  timeout` while `.remote()` waits for a long job. Check before calling again, as
+  [below](#after-a-lost-call).
+- A call that submits nothing, such as listing your Projects before a call or in
+  `nest projects`, or reading or cancelling a detached execution, says instead
+  that it is safe to try again.
+
+### After a lost call
+
+When a call that was sent ends with a transport error or a timeout, the message
+says whether the Controller had sent its execution ID:
+
+- **With an ID**, the message names it (and the progress line gives its Console
+  link when there is one). Check it with `nest execution status <ID>`.
+- **Without one**, the Controller may or may not have received the call. Run
+  `nest execution list`, which prints your Project's newest executions on that
+  Controller, before calling again. A call missing from that listing may still have
+  arrived. A detached submission's `SubmissionNotAcknowledgedError` is recovered
+  with its `recover()` or `nest.Execution.find(key)`, and has `execution_id` when a
+  failed send carried one.
+
+A gRPC status Nest does not turn into its own exception, such as `INTERNAL`, carries
+the same advice as a note on the `grpc.RpcError`.
+
+An `RpcTimeoutError` names the deadline of the request that failed. The capability
+check (`GetCapabilities`, 30 s), the Project listing (30 s at most) and status or
+log reads (60 s) have their own deadlines, which `NEST_RPC_TIMEOUT` does not
+raise. A failed capability check or Project listing submitted nothing.
 
 ## Access and onboarding errors
 
