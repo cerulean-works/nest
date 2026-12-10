@@ -1623,9 +1623,10 @@ ASCII letters, digits, `_`, `.` and `-`, starting with a letter or digit. A list
 
 AUTO_PARTITION = "auto"
 """The partition value that asks the Controller to place a call itself. The SDK sends
-it only to a Controller whose `GetCapabilities` lists `partition_auto`, which none
-does yet; anywhere else the call is refused before anything is sent, never run on
-the default partition instead."""
+it only to a Controller whose `GetCapabilities` lists `partition_auto` (one that
+admits through the Execution Registry against a verified capability inventory);
+anywhere else the call is refused before anything is sent, never run on the default
+partition instead."""
 
 
 def check_call_partition(value: str) -> str:

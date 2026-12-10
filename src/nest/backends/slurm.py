@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from .. import outcome, user_output
+from .. import partition_discovery as discovery
 from .. import python_version as nest_python
 from .. import source as nest_source
 from .._logging import current_request_id, get_logger, operation
@@ -1474,6 +1475,25 @@ class SlurmBackend:
             [`errors.RemoteCommandError`]: If the remote command exits unsuccessfully.
         """
         return self._ssh(command).decode(errors="replace").strip()
+
+    def partition_query(self, command: str) -> str:
+        """
+        Runs one of the fixed, read-only partition discovery queries
+        ([`partition_discovery.SINFO_COMMAND`] or
+        [`partition_discovery.SCONTROL_COMMAND`]) for automatic placement, reading at
+        most [`partition_discovery.MAX_OUTPUT_BYTES`] of its output. Any other command
+        is refused, so no caller text ever reaches the login node through it.
+
+        Raises:
+            `ValueError`: If `command` is not one of the two queries.
+            [`errors.ResultTooLargeError`]: If the output is larger than the bound.
+            [`errors.SSHTimeoutError`], [`errors.SSHError`],
+            [`errors.RemoteCommandError`]: As [`backends.slurm.SlurmBackend._ssh`].
+        """
+        if command not in (discovery.SINFO_COMMAND, discovery.SCONTROL_COMMAND):
+            raise ValueError("Not a partition discovery query")
+        self._require_session(Operation.STATUS)
+        return self._ssh_bounded(command, discovery.MAX_OUTPUT_BYTES).decode(errors="replace")
 
     @operation(logger, "Slurm submit")
     def submit(
