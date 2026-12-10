@@ -1,5 +1,7 @@
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any, ClassVar
 
 import grpc
@@ -628,6 +630,9 @@ class SubmissionNotAcknowledgedError(ConnectionError):
     Attributes:
         idempotency_key (`str`): The key the submission was sent with.
         project_id (`str | None`): The Project it was sent to.
+
+    When a failed send carried the execution ID, the error also has it as
+    `execution_id`.
     """
 
     def __init__(
@@ -728,6 +733,74 @@ def _connection_phase(details: str | None) -> tuple[str | None, bool]:
     return None, False
 
 
+@dataclass(frozen=True)
+class FailedRpc:
+    """
+    The RPC a `grpc.RpcError` came from, when it is not a blocking call's own
+    `Execute`: its deadline and what a user can conclude from its failure.
+
+    Attributes:
+        name (`str`): What the call was, used in messages.
+        timeout (`float`): The deadline sent with it, in seconds.
+        submits (`bool`): Whether it can submit a Slurm job.
+    """
+
+    name: str
+    timeout: float
+    submits: bool = False
+
+
+_FAILED_RPC_ATTRIBUTE = "nest_failed_rpc"
+
+
+@contextmanager
+def rpc_context(name: str, timeout: float, *, submits: bool = False) -> Generator[None]:
+    """
+    Records on a `grpc.RpcError` raised inside the block which RPC failed and the
+    deadline that applied to it, so its message does not report another call's.
+    The innermost block wins.
+    """
+    try:
+        yield
+    except grpc.RpcError as exc:
+        if failed_rpc(exc) is None:
+            setattr(exc, _FAILED_RPC_ATTRIBUTE, FailedRpc(name, timeout, submits))
+        raise
+
+
+def failed_rpc(exc: BaseException) -> FailedRpc | None:
+    """The [`errors.FailedRpc`] that [`errors.rpc_context`] recorded on `exc`, if any."""
+    found = getattr(exc, _FAILED_RPC_ATTRIBUTE, None)
+    return found if isinstance(found, FailedRpc) else None
+
+
+_UNCONFIRMED_ATTRIBUTE = "nest_submission_unconfirmed"
+
+
+def mark_unconfirmed(error: BaseException) -> None:
+    """Records that a sent call ended without saying whether the Controller got it."""
+    setattr(error, _UNCONFIRMED_ATTRIBUTE, True)
+
+
+def is_unconfirmed(error: BaseException | None) -> bool:
+    """Whether [`errors.mark_unconfirmed`] marked `error`."""
+    return getattr(error, _UNCONFIRMED_ATTRIBUTE, False)
+
+
+def check_executions_hint(project_id: str | None = None) -> str:
+    """How to find a submission whose execution ID never arrived."""
+    where = f" (Project {project_id})" if project_id else ""
+    return (
+        f"Check `nest execution list`{where} before calling again. It shows the newest "
+        "executions only, so a call missing there may still have arrived."
+    )
+
+
+def never_sent(details: str | None) -> bool:
+    """Whether gRPC's details show no connection was established, so nothing was sent."""
+    return _connection_phase(details)[1]
+
+
 def connection_error(
     address: str,
     details: str | None,
@@ -735,6 +808,9 @@ def connection_error(
     hosted_profile: bool,
     tls: bool,
     submits: bool = True,
+    execution_id: str | None = None,
+    execution_url: str | None = None,
+    project_id: str | None = None,
 ) -> ConnectionError:
     """
     The `ConnectionError` for a Controller call that ended `UNAVAILABLE` without a
@@ -761,11 +837,15 @@ def connection_error(
         submits (`bool`): Whether the RPC can submit a Slurm job. A read-only call
             (listing Projects, a status query) says it is safe to try again
             instead of warning about a job that may still be running.
+        execution_id (`str`, *optional*): The execution ID the Controller sent
+            for this call before the connection failed.
+        execution_url (`str`, *optional*): That execution's Console page.
+        project_id (`str`, *optional*): The Project the call was sent in.
     """
     from .config import DEFAULT_CONTROLLER_ADDRESS, _same_address, hosted_deployment
 
     cause = _one_line_cause(details)
-    phase, never_sent = _connection_phase(details)
+    phase, never_sent_ = _connection_phase(details)
     deployment = hosted_deployment(address=address)
     gateway = deployment is not None and any(
         _same_address(address, known) for known in deployment.tls_addresses
@@ -773,17 +853,26 @@ def connection_error(
     custom = not hosted_profile and not _same_address(address, DEFAULT_CONTROLLER_ADDRESS)
     how = f": {phase}" if phase else ""
 
-    if never_sent:
+    if execution_id is not None:
+        page = f" ({execution_url})" if execution_url else ""
+        job = (
+            f"The Controller had accepted this call as execution {execution_id}{page}. Its "
+            "Slurm job may still be running: a lost connection does not cancel it, and Nest "
+            f"never resends a call. Check `nest execution status {execution_id}` before "
+            "calling again."
+        )
+    elif never_sent_:
         job = (
             "gRPC reports no connection was established, so this call did not reach the Controller."
         )
     elif not submits:
-        job = "This call only reads from the Controller, so it is safe to try again."
+        job = "This call submits nothing, so it is safe to try again."
     else:
         job = (
-            "If the call had already been sent, the Controller may have submitted a Slurm job "
-            "that is still running: a lost connection does not cancel it, and Nest never "
-            "resends a call. Note the time and check with your operator before calling again."
+            "No execution ID was received, so the Controller may or may not have received "
+            "this call. If it did, it may have submitted a Slurm job that is still running: a "
+            "lost connection does not cancel it, and Nest never resends a call. "
+            f"{check_executions_hint(project_id)}"
         )
 
     if gateway and not tls and not hosted_profile:

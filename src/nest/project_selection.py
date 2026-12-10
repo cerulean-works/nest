@@ -53,7 +53,7 @@ import grpc
 
 from ._logging import current_request_id, get_logger
 from .config import ClientConfig
-from .errors import AUTHORIZATION_METADATA, ProjectSelectionError
+from .errors import AUTHORIZATION_METADATA, ProjectSelectionError, rpc_context
 from .proto import execution_pb2, execution_pb2_grpc
 
 logger = get_logger("nest.project_selection")
@@ -247,14 +247,15 @@ def list_eligible(
     """
     stub = execution_pb2_grpc.ExecutionServiceStub(channel)
     try:
-        response = stub.ListEligibleProjects(
-            execution_pb2.ListEligibleProjectsRequest(),
-            timeout=timeout,
-            metadata=(
-                ("x-nest-request-id", current_request_id()),
-                (AUTHORIZATION_METADATA, f"Bearer {token}"),
-            ),
-        )
+        with rpc_context("the Project listing (ListEligibleProjects)", timeout):
+            response = stub.ListEligibleProjects(
+                execution_pb2.ListEligibleProjectsRequest(),
+                timeout=timeout,
+                metadata=(
+                    ("x-nest-request-id", current_request_id()),
+                    (AUTHORIZATION_METADATA, f"Bearer {token}"),
+                ),
+            )
     except grpc.RpcError as exc:
         if cast(grpc.Call, exc).code() == grpc.StatusCode.UNIMPLEMENTED:
             raise ProjectSelectionError(

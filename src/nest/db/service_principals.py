@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -316,6 +316,24 @@ def _exact_list(values: Iterable[str], pattern: re.Pattern[str], name: str, *, e
     if len(items) > 20:
         raise ValueError(f"{name} may name at most 20 values")
     return items
+
+
+@dataclass(frozen=True)
+class ProjectPrincipal:
+    """
+    A service principal as one Project holding a grant to it sees it.
+
+    Attributes:
+        principal ([`db.ServicePrincipal`]): The principal.
+        shared (`bool`): Whether it also holds an active grant on another live
+            Project, so only the operator may change its limits.
+        repository (`str | None`): The repository of the Console request that
+            created it, if one of this Project's did.
+    """
+
+    principal: ServicePrincipal
+    shared: bool
+    repository: str | None
 
 
 @dataclass(frozen=True)
@@ -642,12 +660,7 @@ class ServicePrincipalStore:
             ):
                 return found
             with audit_context(cursor, operator=operator, reason=reason):
-                row = cursor.execute(
-                    "UPDATE service_principals SET max_active_sessions = %s, "
-                    f"max_exchanges_per_hour = %s WHERE id = %s RETURNING {_PRINCIPAL_COLUMNS}",
-                    (spec.max_active_sessions, spec.max_exchanges_per_hour, found.id),
-                ).fetchone()
-        assert row is not None
+                changed = self._write_limits(cursor, found.id, spec)
         logger.info(
             "Service principal limits changed id=%s max_active_sessions=%d "
             "max_exchanges_per_hour=%d",
@@ -655,6 +668,97 @@ class ServicePrincipalStore:
             spec.max_active_sessions,
             spec.max_exchanges_per_hour,
         )
+        return changed
+
+    # A Project's own principals ----------------------------------------------
+    #
+    # Called by [`authz.CIAccessService`], which authorizes the Project's Owner or
+    # Admin and runs these in its transaction.
+
+    @staticmethod
+    def project_principals(
+        cursor: psycopg.Cursor[dict[str, Any]], project_id: UUID
+    ) -> list[ProjectPrincipal]:
+        """Active principals holding an active grant on the Project, by name."""
+        rows = cursor.execute(
+            f"SELECT {_PRINCIPAL_COLUMNS}, EXISTS ("
+            "SELECT 1 FROM service_principal_grants o JOIN projects j ON j.id = o.project_id "
+            "WHERE o.service_principal_id = s.id AND o.status = 'active' "
+            "AND j.deleted_at IS NULL AND o.project_id <> %(pid)s) AS shared, "
+            "(SELECT repository FROM ci_access_requests r WHERE r.service_principal_id = s.id "
+            "AND r.project_id = %(pid)s) AS repository "
+            "FROM service_principals s WHERE status = 'active' AND EXISTS ("
+            "SELECT 1 FROM service_principal_grants g WHERE g.service_principal_id = s.id "
+            "AND g.project_id = %(pid)s AND g.status = 'active') ORDER BY name",
+            {"pid": project_id},
+        ).fetchall()
+        return [ProjectPrincipal(_principal(r), r["shared"], r["repository"]) for r in rows]
+
+    def set_session_limit_in(
+        self,
+        cursor: psycopg.Cursor[dict[str, Any]],
+        project_id: UUID,
+        principal_id: UUID,
+        max_active_sessions: int,
+        *,
+        ceiling: int,
+        user_id: UUID,
+        reason: str | None,
+    ) -> ProjectPrincipal:
+        """
+        Changes `max_active_sessions` of one of the Project's principals, naming the
+        User as the operator in the audit log. A value above `ceiling` is accepted
+        only if it does not raise the current one.
+
+        Raises:
+            [`db.ServicePrincipalNotFoundError`]: If the Project has no such active
+                principal.
+            [`db.ServicePrincipalError`]: If it also acts in another Project.
+            `ValueError`: If the value is out of bounds.
+        """
+        # Locked before its grants are read: a grant insert takes the same lock.
+        cursor.execute("SELECT 1 FROM service_principals WHERE id = %s FOR UPDATE", (principal_id,))
+        held = next(
+            (
+                p
+                for p in self.project_principals(cursor, project_id)
+                if p.principal.id == principal_id
+            ),
+            None,
+        )
+        if held is None:
+            raise ServicePrincipalNotFoundError("No such service principal in this Project")
+        if held.shared:
+            raise ServicePrincipalError(
+                "This service principal also acts in another Project: "
+                "ask the operator to change its limit"
+            )
+        found = held.principal
+        spec = validate_principal(
+            found.name,
+            max_active_sessions=max_active_sessions,
+            max_exchanges_per_hour=found.max_exchanges_per_hour,
+        )
+        if spec.max_active_sessions == found.max_active_sessions:
+            return held
+        if spec.max_active_sessions > max(ceiling, found.max_active_sessions):
+            raise ValueError(f"max_active_sessions must be at most {ceiling} on this Nest")
+        with audit_context(
+            cursor, actor_user_id=user_id, operator=f"console:{user_id}", reason=reason
+        ):
+            changed = self._write_limits(cursor, found.id, spec)
+        return replace(held, principal=changed)
+
+    @staticmethod
+    def _write_limits(
+        cursor: psycopg.Cursor[dict[str, Any]], principal_id: UUID, spec: PrincipalSpec
+    ) -> ServicePrincipal:
+        row = cursor.execute(
+            "UPDATE service_principals SET max_active_sessions = %s, "
+            f"max_exchanges_per_hour = %s WHERE id = %s RETURNING {_PRINCIPAL_COLUMNS}",
+            (spec.max_active_sessions, spec.max_exchanges_per_hour, principal_id),
+        ).fetchone()
+        assert row is not None
         return _principal(row)
 
     # The writes every operator change shares ---------------------------------

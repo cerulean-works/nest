@@ -37,7 +37,12 @@ from .errors import (
     ResultLoadError,
     RpcTimeoutError,
     UnsupportedFeatureError,
+    check_executions_hint,
     connection_error,
+    failed_rpc,
+    mark_unconfirmed,
+    never_sent,
+    rpc_context,
     unsupported_features,
 )
 from .gpu_type_selection import GpuTypeChoice, resolve_gpu_type_choice
@@ -281,6 +286,30 @@ def _log_unmatched_internal(call: grpc.Call, timeout: float, elapsed: float | No
     )
 
 
+_TRANSPORT_CODES = frozenset(
+    {
+        grpc.StatusCode.UNAVAILABLE,
+        grpc.StatusCode.DEADLINE_EXCEEDED,
+        grpc.StatusCode.INTERNAL,
+        grpc.StatusCode.UNKNOWN,
+        grpc.StatusCode.CANCELLED,
+    }
+)
+
+
+def _may_have_arrived(call: grpc.Call) -> bool:
+    """
+    Whether a sent submission ended in a way that does not say whether the
+    Controller got it: a transport status with no Nest error kind, unless gRPC
+    reports that no connection was established.
+    """
+    if any(key == ERROR_KIND_METADATA for key, _ in call.trailing_metadata() or ()):
+        return False
+    if call.code() == grpc.StatusCode.UNAVAILABLE and never_sent(call.details()):
+        return False
+    return call.code() in _TRANSPORT_CODES
+
+
 def _controller_error(
     exc: grpc.RpcError,
     address: str,
@@ -291,6 +320,9 @@ def _controller_error(
     tls: bool = False,
     submits: bool = True,
     elapsed: float | None = None,
+    execution_id: str | None = None,
+    execution_url: str | None = None,
+    project_id: str | None = None,
 ) -> Exception | None:
     """
     Converts a Controller RPC error into a typed Nest exception when possible.
@@ -310,6 +342,13 @@ def _controller_error(
             `timeout`, or at the gateway's own limit below it, is then reported as
             the timeout (see [`client._reset_at_deadline`] and
             [`client._ended_at_gateway_cap`]).
+        execution_id (`str`, *optional*): The execution ID the Controller sent
+            for the failed call.
+        execution_url (`str`, *optional*): That execution's Console page.
+        project_id (`str`, *optional*): The Project the call was sent in.
+
+    An error [`errors.rpc_context`] marked is reported with that RPC's own
+    deadline, in place of `timeout`.
 
     Returns:
         `Exception | None`: The exception to raise, or `None` to re-raise `exc`.
@@ -328,6 +367,9 @@ def _controller_error(
         return error_class(message, job_id=parsed_id)
 
     status = call.code()
+    failed = failed_rpc(exc)
+    if failed is not None:
+        timeout, submits = failed.timeout, failed.submits
     if status == grpc.StatusCode.UNAUTHENTICATED:
         if auth_url is None:
             return AuthenticationRequiredError(
@@ -347,26 +389,55 @@ def _controller_error(
             "Check NEST_PROJECT_ID and your role in that Project. Nothing was run."
         )
 
+    if not submits:
+        outcome = ""
+    elif execution_id is not None:
+        page = f" ({execution_url})" if execution_url else ""
+        outcome = (
+            f"The Controller had accepted this call as execution {execution_id}{page}: check "
+            f"`nest execution status {execution_id}`."
+        )
+    else:
+        outcome = (
+            "No execution ID was received, so the Controller may or may not have received "
+            f"this call. {check_executions_hint(project_id)}"
+        )
+
     if _ended_at_gateway_cap(call, timeout, elapsed):
         return RpcTimeoutError(
             f"The call to Nest Controller at {address} was ended after "
             f"{PUBLIC_GATEWAY_DEADLINE_MAX:g} seconds while NEST_RPC_TIMEOUT ({timeout:g} "
             f"seconds) still had time left. That is the public gateway's longest deadline, "
-            f"so a gateway in front of this Controller likely ended it. Any Slurm job it "
-            f"submitted was not cancelled. Set NEST_RPC_TIMEOUT to at most "
+            f"so a gateway in front of this Controller likely ended it. "
+            f"{outcome + ' ' if outcome else ''}"
+            f"Any Slurm job it submitted was not cancelled. Set NEST_RPC_TIMEOUT to at most "
             f"{PUBLIC_GATEWAY_DEADLINE_MAX:g} seconds for this Controller."
         )
     if status == grpc.StatusCode.DEADLINE_EXCEEDED or _reset_at_deadline(call, timeout, elapsed):
+        if not submits:
+            request = failed.name if failed is not None else "a read-only request"
+            return RpcTimeoutError(
+                f"Nest Controller at {address} did not reply to {request} within "
+                f"{timeout:g} seconds. That request submits nothing, so it is safe to try again."
+            )
+        # A detached submission's own deadline is capped, whatever the setting says.
+        longer = "" if failed is not None else " Set NEST_RPC_TIMEOUT to allow longer calls."
         return RpcTimeoutError(
             f"Nest Controller at {address} did not reply within {timeout:g} seconds. "
-            "Any Slurm job it submitted was not cancelled. Set NEST_RPC_TIMEOUT to "
-            "allow longer calls."
+            f"{outcome} Any Slurm job it submitted was not cancelled.{longer}"
         )
     _log_unmatched_internal(call, timeout, elapsed)
 
     if status == grpc.StatusCode.UNAVAILABLE:
         return connection_error(
-            address, call.details(), hosted_profile=hosted, tls=tls, submits=submits
+            address,
+            call.details(),
+            hosted_profile=hosted,
+            tls=tls,
+            submits=submits,
+            execution_id=execution_id,
+            execution_url=execution_url,
+            project_id=project_id,
         )
 
     return None
@@ -674,11 +745,12 @@ class ControllerFeatures:
         if self._honored is not None:
             return
         try:
-            reply = stub.GetCapabilities(
-                execution_pb2.CapabilitiesRequest(),
-                timeout=CAPABILITIES_TIMEOUT,
-                metadata=metadata,
-            )
+            with rpc_context("the capability check (GetCapabilities)", CAPABILITIES_TIMEOUT):
+                reply = stub.GetCapabilities(
+                    execution_pb2.CapabilitiesRequest(),
+                    timeout=CAPABILITIES_TIMEOUT,
+                    metadata=metadata,
+                )
         except grpc.RpcError as exc:
             if cast(grpc.Call, exc).code() != grpc.StatusCode.UNIMPLEMENTED:
                 raise
@@ -1066,6 +1138,7 @@ def execute_remote(
             # Errors raised by stub calls are also `grpc.Call`s, which carry the status.
             status = cast(grpc.Call, exc).code()
             learn(cast(grpc.Call, exc).trailing_metadata())
+            project = choice.project_id if choice is not None else None
             logger.error("Controller RPC failed address=%s status=%s", address, status.name)
             if distributed and status == grpc.StatusCode.UNIMPLEMENTED:
                 raise unsupported_features(
@@ -1079,8 +1152,26 @@ def execute_remote(
                 hosted=config.profile == "hosted",
                 tls=config.tls,
                 elapsed=elapsed,
+                execution_id=execution_id,
+                execution_url=run_url(config.auth_url, project, execution_id)
+                if execution_id is not None
+                else None,
+                project_id=project,
+            )
+            # The Execute was sent but no ID came back: say it may have arrived.
+            unconfirmed = (
+                execution_id is None
+                and sent_at is not None
+                and failed_rpc(exc) is None
+                and _may_have_arrived(cast(grpc.Call, exc))
             )
             if error is None:
+                if unconfirmed:
+                    mark_unconfirmed(exc)
+                    exc.add_note(
+                        "Nest: no execution ID was received, so the Controller may or may not "
+                        f"have received this call. {check_executions_hint(project)}"
+                    )
                 _attach_execution_id(exc, execution_id)
                 raise
             if (
@@ -1099,6 +1190,8 @@ def execute_remote(
                         else "."
                     )
                 )
+            if unconfirmed:
+                mark_unconfirmed(error)
             _attach_execution_id(error, execution_id)
             raise error from exc
 
