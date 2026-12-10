@@ -732,6 +732,9 @@ class EmailTestBrowserTests(_EmailBrowserBase):
         page = self.page
         recipient = page.get_by_label("Recipient")
         recipient.fill("draft@example.org")
+        # The shell read that follows every navigation has finished: only the refocus check
+        # meets the outage below.
+        page.wait_for_load_state("networkidle")
         visible = "document.dispatchEvent(new Event('visibilitychange'))"
         # Back to the tab while Nest can't be reached (a laptop waking): the page and the draft
         # stay, with no "Nest is unavailable".

@@ -119,6 +119,9 @@
 	/** The last unprompted check couldn't reach Nest. */
 	let unreachable = false;
 	const RECHECK_MS = 15_000;
+	/** The unprompted check in flight, and the reason a signed-out answer is shown with. */
+	let checking: Promise<void> | null = null;
+	let checkWhy: string | null = null;
 
 	/**
 	 * The session may have ended elsewhere (another tab or window, the CLI, a revocation). A check
@@ -126,7 +129,17 @@
 	 * answer: signed out, or signed in as someone else. Unreachable, it keeps the page and whatever
 	 * was typed on it; a navigation or Try again reads the whole shell as before.
 	 */
-	async function recheck(why: string | null = null) {
+	function recheck(why: string | null = null): Promise<void> {
+		// One at a time: a check asked for meanwhile shares the one in flight, keeping its reason.
+		if (why) checkWhy = why;
+		checking ??= probe().finally(() => {
+			checking = null;
+			checkWhy = null;
+		});
+		return checking;
+	}
+
+	async function probe() {
 		const shell = data.shell;
 		if (!shell || signedOut) return;
 		let session: Session | null;
@@ -144,7 +157,7 @@
 		if (signedOut || data.shell !== shell) return;
 		if (session?.user_id === shell.session.user_id) return;
 		if (!session) {
-			notice = why;
+			notice = checkWhy;
 			signedOut = true;
 		}
 		await invalidate(SHELL);
