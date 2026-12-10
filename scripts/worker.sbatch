@@ -76,7 +76,8 @@ if [[ "${13-}" == *$'\n'* ]]; then
 fi
 read -r -a STEP_OPTIONS <<< "${13-}" || true
 DISTRIBUTION_LEVEL='(block|cyclic|fcyclic|\*)'
-for option in "${STEP_OPTIONS[@]}"; do
+# Guarded: bash before 4.4 treats an empty "${a[@]}" as unbound under set -u.
+for option in ${STEP_OPTIONS[@]+"${STEP_OPTIONS[@]}"}; do
     if [[ ! "$option" =~ ^--(cpu-bind=(none|cores|threads|sockets|ldoms)|mem-bind=(none|local)|gpu-bind=none|hint=(compute_bound|memory_bound|multithread|nomultithread))$ &&
         ! "$option" =~ ^--distribution=(block|\*)(:$DISTRIBUTION_LEVEL){0,2}$ ]]; then
         printf 'Invalid srun step option: %q\n' "$option"
