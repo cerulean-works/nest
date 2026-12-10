@@ -407,7 +407,9 @@ class ResolvedGpuType:
     Attributes:
         requested (`str | None`): The caller's `gpu_type`, as sent.
         gpu_type (`str | None`): The enforced type; `None` when untyped.
-        origin (`str`): `request` for an explicit type, `native` otherwise.
+        origin (`str`): `request` for an explicit type, `default` for the
+            inventory's `default_gpu_type` that automatic placement applied to a call
+            without one (`requested` is then `None`), `native` for untyped GPUs.
         partition (`str`): The partition it was validated against.
         gpus_per_node (`int`): GPUs per node.
         capability ([`gpu_types.GpuTypeCapability`] or `None`): How Slurm enforces it.
@@ -432,8 +434,10 @@ class ResolvedGpuType:
         if self.origin == "native":
             if self.gpu_type is not None or self.capability is not None:
                 raise ValueError("A native GPU request has no type")
-        elif self.origin == "request":
+        elif self.origin in ("request", "default"):
             _check(_GPU_TYPE, self.gpu_type, "GPU type")
+            if (self.origin == "default") != (self.requested is None):
+                raise ValueError("Only a default GPU type has no requested type")
             if self.gpus_per_node == 0 or not isinstance(self.capability, GpuTypeCapability):
                 raise ValueError("A typed GPU request needs GPUs and a GpuTypeCapability")
         else:

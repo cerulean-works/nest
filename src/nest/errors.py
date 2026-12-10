@@ -412,7 +412,10 @@ name here. A new optional request field adds its own name.
 RESERVED_FEATURES = {
     "partition_auto": (
         "partition='auto'",
-        "a Nest Controller that places calls on a partition itself (no release yet)",
+        (
+            "a Nest Controller that places calls on a partition itself (E09), with the "
+            "Execution Registry and a GPU type inventory"
+        ),
     ),
     "gpu_type/v1": (
         "gpu_type=",
@@ -422,8 +425,8 @@ RESERVED_FEATURES = {
 """
 Request features the SDK knows that a Controller lists only when it can honor them,
 unlike [`errors.REQUEST_FEATURES`]: `partition_auto` is `partition="auto"` (from
-`@nest.remote`, `NEST_PARTITION` or `nest partitions use auto`), which no Controller
-lists yet, and `gpu_type/v1` (`gpu_types.PROTOCOL_CAPABILITY`) is an explicit GPU type
+`@nest.remote`, `NEST_PARTITION` or `nest partitions use auto`), which a Controller
+lists only when it can place calls against a verified inventory, and `gpu_type/v1` (`gpu_types.PROTOCOL_CAPABILITY`) is an explicit GPU type
 (from `@nest.remote`, `NEST_GPU_TYPE` or `nest gpu-types use`), which a Controller lists
 only when its Platform has a GPU type inventory. The SDK refuses such a call before
 anything is sent to a Controller that does not list it; an older Controller would

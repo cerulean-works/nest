@@ -1293,8 +1293,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         Refuses empty environment files, negative resource counts, a time limit
         that is not a bounded, positive Slurm time (`invalid_time`: unparsable, `0`
         or `UNLIMITED`), a memory size that is not a bounded, positive Slurm size
-        (`invalid_memory`), the reserved partition `auto`
-        (`partition_auto_unavailable`, `FAILED_PRECONDITION`), a partition that is
+        (`invalid_memory`), the partition `auto` where this Controller does not
+        place calls (`partition_auto_unavailable`, `FAILED_PRECONDITION`), a partition that is
         not one Slurm partition name (`invalid_partition`) and a job name that is not 1-64 letters, digits, `.`,
         `_` or `-` after the `nest-` prefix (`invalid_job_name`), a Python version
         that is not a major.minor such as `3.14` (`invalid_python_version`), a
@@ -1320,12 +1320,12 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                     grpc.StatusCode.INVALID_ARGUMENT,
                     _status_details(f"{exc}; nothing was submitted [invalid_time]"),
                 )
-        if request.partition == AUTO_PARTITION:
-            # `auto` is the reserved automatic-placement request (partition_auto),
-            # which this Controller does not advertise. Never read it as a literal
-            # name, which would run the call on a partition that happens to be
-            # called `auto` (a default may be). An unset partition still runs on
-            # the default, whatever its name.
+        if request.partition == AUTO_PARTITION and not self._partition_auto():
+            # `auto` is the automatic-placement request (partition_auto), which this
+            # Controller does not advertise. Never read it as a literal name, which
+            # would run the call on a partition that happens to be called `auto` (a
+            # default may be). An unset partition still runs on the default,
+            # whatever its name.
             context.set_trailing_metadata(((ERROR_KIND_METADATA, "partition_auto_unavailable"),))
             context.abort(
                 grpc.StatusCode.FAILED_PRECONDITION,
@@ -1431,6 +1431,17 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             return None
         assert self.admission is not None
         return self.admission.profile.gpu_types
+
+    def _partition_auto(self) -> bool:
+        """
+        Whether this Controller places `partition="auto"` calls itself (E09): it
+        admits through the Execution Registry on Slurm, against a verified capability
+        inventory of one CPU architecture. Each Project still needs the operator's
+        `partition_auto` grant for its Slurm account (see
+        [`admission.RegistryAdmission`]).
+        """
+        inventory = self._gpu_type_inventory()
+        return inventory is not None and inventory.architecture is not None
 
     def _check_gpu_type(self, request, context) -> None:
         """
@@ -2330,7 +2341,9 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         ([`errors.REQUEST_FEATURES`]), so the SDK never sends a field such as
         `time` or `nodes` to a Controller that would silently drop it. A Controller
         older than this RPC answers `UNIMPLEMENTED`. `gpu_type/v1` is listed only
-        when explicit GPU types can be enforced (see `_gpu_type_inventory`).
+        when explicit GPU types can be enforced (see `_gpu_type_inventory`), and
+        `partition_auto` only when calls can be placed automatically (see
+        `_partition_auto`).
 
         `platform` names the Platform calls run on when they are admitted through
         the Execution Registry (the SDK keys a saved partition choice by it), and
@@ -2345,6 +2358,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         features = set(REQUEST_FEATURES)
         if self._gpu_type_inventory() is not None:
             features.add(GPU_TYPE_CAPABILITY)
+        if self._partition_auto():
+            features.add("partition_auto")
         return execution_pb2.Capabilities(
             features=sorted(features), platform=self._registry_platform()
         )

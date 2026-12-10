@@ -65,11 +65,19 @@ caller's rate limit, but reveals nothing about a Project. Its `platform` names t
 Platform the Controller admits calls on through the Execution Registry (empty
 without the registry, where no call can select a partition); the SDK keys a saved
 partition choice by it. A new optional request field adds its own feature name.
-`partition_auto` (`partition: "auto"`, automatic placement) is reserved: no
-Controller lists it yet, so the SDK refuses such a call before sending it. A
-client that sends `partition: "auto"` anyway is refused by `Execute`,
-`ExecuteDistributed`, `SubmitExecution` and `SubmitDistributed` before anything
-is authorized or recorded (`FAILED_PRECONDITION`, `partition_auto_unavailable`).
+`partition_auto` (`partition: "auto"`, automatic placement, see
+[Automatic placement](../partitions#automatic-placement-auto)) is listed only by a
+Controller with the Execution Registry and a verified capability inventory of one
+CPU architecture; the SDK refuses such a call before sending it elsewhere. Any
+other Controller refuses a client that sends `partition: "auto"` anyway in
+`Execute`, `ExecuteDistributed`, `SubmitExecution` and `SubmitDistributed` before
+anything is authorized or recorded (`FAILED_PRECONDITION`,
+`partition_auto_unavailable`). A placing Controller refuses it as
+`partition_auto_not_permitted` without the Project's grant,
+`partition_auto_discovery_unavailable` when Slurm cannot be read,
+`partition_auto_no_candidates` when nothing fits and `partition_auto_invalid` for
+a call without GPUs, always before `sbatch`; `GetExecution` returns the recorded
+decision as `placement`.
 `auto` is never read as a literal partition name, even on a Platform whose
 default partition is called `auto`; an unset partition still runs there.
 `SubmitJob` keeps passing its `partition` to `sbatch` as written.

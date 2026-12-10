@@ -704,6 +704,64 @@ def _check_effective_request(effective: list[EffectiveLimit], reservation: Reser
             )
 
 
+@dataclass(frozen=True)
+class LimitPreflight:
+    """
+    A read-only snapshot of the effective limits (F02c) and the Project's live CPU
+    and GPU reservations, for choosing among candidate allocations before one is
+    admitted (E09 `partition="auto"`).
+
+    It filters only: nothing is reserved or locked past the read, and the one
+    chosen allocation is checked again, atomically, by
+    [`db.ExecutionRegistry.begin_attempt`]. A limit lowered or usage added after
+    the read refuses there, never admits more.
+
+    Attributes:
+        effective (`tuple[db.limits.EffectiveLimit, ...]`): The effective limits.
+        usage (`Mapping[str, int]`): `project_cpu`, `project_gpu`,
+            `project_platform_cpu` and `project_platform_gpu` of live attempts.
+    """
+
+    effective: tuple[EffectiveLimit, ...]
+    usage: Mapping[str, int]
+
+    def check(self, reservation: Reservation) -> None:
+        """
+        Refuses an allocation the effective per-request limits, or the per-Project
+        CPU and GPU limits with the snapshot's usage, would refuse.
+
+        Raises:
+            [`db.AdmissionLimitError`]: As [`db.ExecutionRegistry.begin_attempt`]
+                would for the same limit.
+        """
+        _check_effective_request(list(self.effective), reservation)
+        per_project = {
+            "cpu_per_project": ("cpu", reservation.cpu, "CPUs reserved by the Project"),
+            "gpu_per_project": ("gpu", reservation.gpu, "GPUs reserved by the Project"),
+        }
+        for limit in self.effective:
+            if limit.name not in per_project:
+                continue
+            column, requested, what = per_project[limit.name]
+            if limit.scope == "platform":
+                current = self.usage[f"project_platform_{column}"]
+                what += " on this Platform"
+            else:
+                current = self.usage[f"project_{column}"]
+            if requested and current + requested > limit.value:
+                above = _LIMIT_SOURCE_TEXT[limit.source].format(limit=limit.value)
+                raise AdmissionLimitError(
+                    limit.name,
+                    limit.value,
+                    int(current),
+                    requested,
+                    f"Admission limit reached: {what} would be {int(current) + requested}, "
+                    f"above {above}. Nothing was submitted; retry once a Run finishes",
+                    source=limit.source,
+                    scope=limit.scope,
+                )
+
+
 def _gpu_type_occupancy(
     cursor: Any,
     project_id: UUID,
@@ -1525,6 +1583,23 @@ def _check_partition(
         )
 
 
+def _entitlement_pairs(
+    value: tuple[str, str] | tuple[tuple[str, str], ...] | None,
+) -> tuple[tuple[str, str], ...]:
+    """One `(partition, gpu_type)` pair, or several, as a tuple of pairs."""
+    if value is None:
+        return ()
+    pairs: list[tuple[str, str]] = []
+    if len(value) == 2 and all(isinstance(item, str) for item in value):
+        partition, gpu_type = value
+        pairs.append((str(partition), str(gpu_type)))
+    else:
+        for item in value:
+            partition, gpu_type = item
+            pairs.append((str(partition), str(gpu_type)))
+    return tuple(pairs)
+
+
 def _check_gpu_type(
     cursor: Any,
     endpoint: LoginEndpoint,
@@ -1775,8 +1850,8 @@ class ExecutionRegistry:
         reservation: Reservation | None = None,
         limits: AdmissionLimits | None = None,
         authority: AuthorityPin | None = None,
-        partition_entitlement: str | None = None,
-        gpu_type_entitlement: tuple[str, str] | None = None,
+        partition_entitlement: str | tuple[str, ...] | None = None,
+        gpu_type_entitlement: tuple[str, str] | tuple[tuple[str, str], ...] | None = None,
         slurm_grants: tuple[tuple[str, str], ...] = (),
         gpu_type_cap: GpuTypeCap | None = None,
     ) -> Attempt:
@@ -1869,11 +1944,14 @@ class ExecutionRegistry:
                 must still be entitled to it on the endpoint's Platform (0028), and
                 that row is share-locked like the account link, so a concurrent
                 `forbid-partition` either waits or refuses this attempt
-                ([`db.executions.PartitionNotPermittedError`]).
+                ([`db.executions.PartitionNotPermittedError`]). A tuple names every
+                non-default partition of an automatic placement's native
+                `--partition` list; each is checked.
             gpu_type_entitlement (`tuple[str, str]`, *optional*): The `(partition,
                 gpu_type)` an explicit GPU type was admitted under. The charged
                 account must still be entitled to it (0033), share-locked the same
-                way ([`db.executions.GpuTypeNotPermittedError`]).
+                way ([`db.executions.GpuTypeNotPermittedError`]). A tuple of pairs
+                names one per submitted partition of an automatic placement.
             slurm_grants (`tuple[tuple[str, str], ...]`, *optional*): The `(option,
                 value)` Slurm grants the call's resolved options need (0035). The
                 charged account must still hold each, share-locked the same way
@@ -1960,21 +2038,26 @@ class ExecutionRegistry:
                 slurm_account_id,
                 slurm_account_origin,
             )
-            if partition_entitlement is not None:
+            partitions = (
+                (partition_entitlement,)
+                if isinstance(partition_entitlement, str)
+                else partition_entitlement or ()
+            )
+            for partition in partitions:
                 _check_partition(
                     cursor,
                     endpoint,
                     execution["project_id"],
                     slurm_account_id,
-                    partition_entitlement,
+                    partition,
                 )
-            if gpu_type_entitlement is not None:
+            for pair in _entitlement_pairs(gpu_type_entitlement):
                 _check_gpu_type(
                     cursor,
                     endpoint,
                     execution["project_id"],
                     slurm_account_id,
-                    gpu_type_entitlement,
+                    pair,
                 )
             for grant in slurm_grants:
                 _check_slurm_grant(
@@ -2941,6 +3024,34 @@ class ExecutionRegistry:
                 "SELECT kind FROM executions WHERE execution_id = %s", (execution_id,)
             ).fetchone()
         return row["kind"] if row else None
+
+    def limit_preflight(
+        self, project_id: UUID, platform_id: UUID, limits: AdmissionLimits
+    ) -> LimitPreflight:
+        """
+        Reads the effective limits of `project_id` on `platform_id` and the
+        Project's live CPU and GPU reservations, without the admission lock, to
+        filter candidate allocations (see [`db.LimitPreflight`]).
+        """
+        with transaction(self.database, None, "read admission limits") as cursor:
+            effective = effective_limits(cursor, project_id, platform_id, limits)
+            usage = cursor.execute(
+                "SELECT COALESCE(sum(r.cpu), 0) AS project_cpu, "
+                "COALESCE(sum(r.gpu), 0) AS project_gpu, "
+                "COALESCE(sum(r.cpu) FILTER (WHERE r.platform_id = %(platform)s), 0) "
+                "AS project_platform_cpu, "
+                "COALESCE(sum(r.gpu) FILTER (WHERE r.platform_id = %(platform)s), 0) "
+                "AS project_platform_gpu "
+                "FROM execution_reservations r JOIN execution_attempts a ON a.id = r.attempt_id "
+                "WHERE a.status = ANY(%(live)s) AND r.project_id = %(project)s",
+                {
+                    "project": project_id,
+                    "platform": platform_id,
+                    "live": list(LIVE_ATTEMPT_STATUSES),
+                },
+            ).fetchone()
+        # An aggregate without GROUP BY always returns one row.
+        return LimitPreflight(tuple(effective), {k: int(v) for k, v in (usage or {}).items()})
 
     def get_attempt(self, attempt_id: int) -> Attempt | None:
         """

@@ -819,9 +819,10 @@ def _partitions(args) -> int:
     )
     if name == AUTO_PARTITION:
         print(
-            "nest: no Nest Controller places calls automatically yet, so calls are refused "
-            "(nothing is run on another partition) until yours can; `nest partitions "
-            "forget` goes back to the Platform's default.",
+            "nest: calls are placed automatically only by a Controller that lists "
+            "partition_auto, for a Project an operator enabled; elsewhere they are refused "
+            "(nothing is run on another partition). `nest partitions forget` goes back to "
+            "the Platform's default.",
             file=sys.stderr,
         )
     if client.partition is not None:

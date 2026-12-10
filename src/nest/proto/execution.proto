@@ -96,8 +96,10 @@ message Capabilities {
     // "job_name" (ExecuteRequest.job_name). A feature
     // added later gets a new name; the SDK
     // refuses to send a field whose feature is missing. "partition_auto"
-    // (ExecuteRequest.partition "auto": the Controller places the call) is
-    // reserved: no Controller lists it yet. "gpu_type/v1" (ExecuteRequest.gpu_type)
+    // (ExecuteRequest.partition "auto": the Controller places the call, E09) is
+    // listed only by a Controller that admits through the Execution Registry
+    // against a verified capability inventory; each Project still needs the
+    // operator's partition_auto grant. "gpu_type/v1" (ExecuteRequest.gpu_type)
     // is listed only by a Controller that enforces GPU types against a verified
     // operator capability inventory (<prefix>GPU_TYPES).
     repeated string features = 1;
@@ -165,6 +167,18 @@ message ExecuteRequest {
     // can't select one. A Controller older than this field would ignore it, so
     // the SDK sends it only to a Controller whose GetCapabilities lists
     // "partition".
+    //
+    // "auto" (explicit opt-in, E09) asks the Controller to place the call: it
+    // discovers the Platform's partitions with read-only Slurm queries and keeps
+    // those its inventory verifies for the call's GPU type (gpu_type, else the
+    // inventory's default type), shape, time, account, QoS and runtime image that
+    // the Project is entitled to and admission allows, then submits once: to one
+    // native "p1,p2" list when the site supports it and every candidate shares one
+    // contract, otherwise to the single preferred candidate. Nothing is switched
+    // (GPU type, account, Platform or shape) and no second job is submitted; no
+    // candidate is refused before submission (partition_auto_no_candidates). The
+    // SDK sends it only to a Controller whose GetCapabilities lists
+    // "partition_auto"; any other refuses it (partition_auto_unavailable).
     string partition = 9;
 
     // The GPU type every GPU of the call's worker job must be, such as "h200": a
@@ -393,6 +407,41 @@ message ExecutionStatus {
     // seen through the Controller's own channel, or an attempt recorded before
     // this field).
     ObservedSlurm observed_slurm = 26;
+    // How the Controller placed a partition="auto" call (E09): the candidates
+    // and the partitions it submitted to, never where the job ran (that is
+    // observed_slurm.partition, once Slurm reports one). Unset for fixed
+    // placement and from a Controller older than this field.
+    PartitionPlacement placement = 27;
+}
+
+// One automatic placement decision, as recorded with the attempt. Candidates are
+// eligible partitions, not a promise that the job starts on any of them soon.
+message PartitionPlacement {
+    // "native" (one sbatch --partition=p1,p2; Slurm picks one) or "single".
+    string mode = 1;
+    // Every eligible partition, in the operator's preference order.
+    repeated string candidates = 2;
+    // The partitions of the one submission.
+    repeated string submitted_partitions = 3;
+    // The GPU type every candidate enforces, and "request" or "default" (the
+    // inventory's default_gpu_type for a call without one).
+    string gpu_type = 4;
+    string gpu_type_origin = 5;
+    // The Slurm evidence used: its source (such as "sinfo+scontrol") and when it
+    // was read (RFC 3339).
+    string observation_source = 6;
+    string observed_at = 7;
+    // The operator's capability inventory version.
+    int32 inventory_version = 8;
+    // Why partitions the Project may use were not candidates. Partitions the
+    // operator did not approve or the Project is not granted are never listed.
+    repeated PlacementExclusion exclusions = 9;
+}
+
+message PlacementExclusion {
+    string partition = 1;
+    // A stable code, such as "nodes", "time", "gpu_type" or "admission:<kind>".
+    string reason = 2;
 }
 
 // One attempt's allocation as Slurm reported it, never filled in from what was
