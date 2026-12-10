@@ -190,7 +190,8 @@ class DeletionImpact:
         organization_memberships (`int`): Organizations they belong to, likewise.
         active_executions (`int`): Their executions with an attempt in flight.
             Deletion cancels none of them; operator reconciliation still works.
-        active_sessions (`int`): Browser and CLI sessions deletion revokes.
+        active_sessions (`int`): Browser and CLI sessions deletion revokes: every
+            unrevoked one, an idle one past its expiry included.
         pending_invitations (`int`): Email invitations they sent that are still
             pending, and live invite links they created. Deletion revokes them all.
         hpc_bindings (`int`): Claimed or verified HPC account bindings, kept for
@@ -741,8 +742,10 @@ class AdminService:
                 "  AS organization_memberships, "
                 "(SELECT count(*) FROM executions WHERE owner_user_id = %(u)s "
                 "  AND status = 'active') AS active_executions, "
+                # Every session the deletion revokes (identity.delete_user), each recorded
+                # as session.revoked: an idle one past its expiry included.
                 "(SELECT count(*) FROM user_sessions WHERE user_id = %(u)s "
-                "  AND revoked_at IS NULL AND expires_at > now()) AS active_sessions, "
+                "  AND revoked_at IS NULL) AS active_sessions, "
                 "(SELECT count(*) FROM project_email_invitations WHERE invited_by_user_id = %(u)s "
                 "  AND status = 'pending' AND expires_at > now()) "
                 "+ (SELECT count(*) FROM project_invite_links WHERE created_by_user_id = %(u)s "
@@ -950,7 +953,7 @@ class AdminService:
                                     )
                             live = cursor.execute(
                                 "SELECT count(*) AS n FROM user_sessions "
-                                "WHERE user_id = %s AND revoked_at IS NULL AND expires_at > now()",
+                                "WHERE user_id = %s AND revoked_at IS NULL",
                                 (uid,),
                             ).fetchone()
                             revoked = live["n"] if live else 0

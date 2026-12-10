@@ -285,7 +285,8 @@ shows. It returns:
 - `sole_org_admin` (Organization IDs) and `sole_org_admin_organizations` (`id`,
   `name`)
 - counts of `project_memberships`, `organization_memberships`,
-  `active_executions` (an attempt in flight), `active_sessions`,
+  `active_executions` (an attempt in flight), `active_sessions` (every unrevoked
+  session the deletion revokes, an idle one past its expiry included),
   `pending_invitations` (pending email invitations they sent, plus live invite
   links they created, which the deletion revokes) and `hpc_bindings`
 - `blockers`: any of `self_deletion`, `already_deleted`, `project_owner`,

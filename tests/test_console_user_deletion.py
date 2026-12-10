@@ -81,7 +81,7 @@ class ConsoleUserDeletionTests(_AdminBrowserBase):
         dialog = self.open_delete()
         text = dialog.inner_text()
         self.assertIn("Delete Bob Builder?", text)
-        self.assertIn("1 active session", text)
+        self.assertIn("1 session to revoke", text)
         self.assertIn("1 Project", text)
         self.assertIn("none is in flight now, and none would be cancelled", text)
         self.assertIn("No Project is deleted or given a new Owner.", text)
