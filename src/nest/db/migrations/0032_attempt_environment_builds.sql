@@ -19,7 +19,9 @@
 --   slurm_job_id    the build job; NULL for a cache hit, or while sbatch has not
 --                   answered. Set once.
 --   queued_at       when the build was submitted (or the cache was checked)
---   started_at      when the Controller first saw the job running
+--   started_at      when the Controller first saw the job running; stays NULL
+--                   when it never did (it is never filled in after the build
+--                   is final, so the recorded duration never changes)
 --   finished_at     when it reached a final state
 --   failure_reason  why it failed, as the Controller reported it (redacted);
 --                   only for 'failed'
@@ -82,6 +84,7 @@ BEGIN
     END IF;
     IF OLD.state IN ('succeeded', 'failed') AND (
         NEW.finished_at IS DISTINCT FROM OLD.finished_at
+        OR NEW.started_at IS DISTINCT FROM OLD.started_at
         OR NEW.failure_reason IS DISTINCT FROM OLD.failure_reason
         OR NEW.slurm_job_id IS DISTINCT FROM OLD.slurm_job_id
     ) THEN

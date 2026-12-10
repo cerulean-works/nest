@@ -188,6 +188,29 @@ class TransitionTests(_BuildBase):
             ):
                 self.sql(statement, attempt)
 
+    def test_a_build_final_without_a_start_keeps_no_start_time(self):
+        registry = self.admission.registry
+        for succeeded in (True, False):
+            with self.subTest(succeeded=succeeded):
+                attempt = self.attempt_id()
+                self.assertTrue(registry.record_build_submitting(attempt, "e" * 64))
+                self.assertTrue(registry.record_build_submitted(attempt, 81))
+                # pending -> final without the Controller ever seeing it running.
+                self.assertTrue(registry.record_build_finished(attempt, succeeded=succeeded))
+                self.assertFalse(registry.record_build_running(attempt))
+                with self.assertRaises(psycopg.errors.CheckViolation) as raised:
+                    self.sql(
+                        "UPDATE attempt_environment_builds SET started_at = now() - interval '1 hour' "
+                        "WHERE attempt_id = %s",
+                        attempt,
+                    )
+                self.assertEqual(
+                    raised.exception.diag.constraint_name, "attempt_environment_builds_final"
+                )
+                build = registry.environment_build(attempt)
+                assert build is not None
+                self.assertIsNone(build.started_at)
+
     def test_a_cache_hit_has_no_job_and_is_final(self):
         registry = self.admission.registry
         attempt = self.attempt_id()
@@ -290,7 +313,11 @@ class BuildLogAccessTests(_BuildBase):
         hit = self.submit_env(self.member)
         self.finish(hit)
         answer = self.ok("GET", self.path(hit, "/build-log"), self.owner)
-        self.assertEqual(answer["status"], "not_started")
+        # A completed cache hit is final, never shown as a build log still to come.
+        self.assertEqual(
+            (answer["status"], answer["state"], answer["terminal"]),
+            ("cache_hit", "succeeded", True),
+        )
 
 
 class BuildBrowserTests(_BuildBase, _BrowserBase):

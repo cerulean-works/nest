@@ -181,7 +181,7 @@ export interface ExecutionDetail {
 }
 
 export interface ExecutionLog {
-	status: 'available' | 'not_started' | 'not_yet_written' | 'missing';
+	status: 'available' | 'not_started' | 'cache_hit' | 'not_yet_written' | 'missing';
 	text: string;
 	offset: number;
 	size: number;
@@ -291,6 +291,9 @@ export function bytes(n: number): string {
  * ended leaves no file when the job never wrote one or the file was removed since.
  */
 export function noLog(log: Pick<ExecutionLog, 'status' | 'terminal'>): string {
+	if (log.status === 'cache_hit') {
+		return 'The environment was ready already (cache hit), so no build job ran and there is no build log.';
+	}
 	if (log.status === 'not_started') {
 		return log.terminal
 			? 'This run ended before a Slurm job started, so there is no log.'

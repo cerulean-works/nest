@@ -86,6 +86,7 @@ from ..db.accounting import AccountingQueue, AttemptAccounting
 from ..db.executions import Attempt, EnvironmentBuild, Execution, ListingTimeoutError
 from ..detached import (
     STATES,
+    TERMINAL_STATES,
     attempt_statuses,
     execution_status,
     latest_attempt,
@@ -153,6 +154,8 @@ class LogView:
 
     Attributes:
         status (`str`): `available`, `not_started` (no Slurm job yet),
+            `cache_hit` (build log only: the environment was ready, so no build
+            job ran),
             `not_yet_written` (the job's output file does not exist yet) or
             `missing` (it ended and its output file does not exist: never written,
             or removed since).
@@ -476,9 +479,14 @@ class ExecutionConsole:
                 "execution_no_log", "A batch job's output is wherever its own script writes it."
             )
         build = admission.registry.environment_build(attempt.id) if attempt is not None else None
+        if build is not None and build.source == "cache_hit":
+            # Final: the environment was ready, so no build job ever ran.
+            return LogView("cache_hit", state=build.state, terminal=True)
         job_id = build.slurm_job_id if build is not None else None
         if build is None or job_id is None:
-            return LogView("not_started", state=build.state if build else "", terminal=False)
+            # No build job (yet): it can still come only while the run has not ended.
+            ended = execution.status.upper() in TERMINAL_STATES
+            return LogView("not_started", state=build.state if build else "", terminal=ended)
         refusal = admission.operable(attempt) if attempt is not None else None
         if refusal is not None:
             raise LogRefusedError(

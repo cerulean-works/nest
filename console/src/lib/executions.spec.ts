@@ -37,6 +37,12 @@ describe('executions', () => {
 		}
 	});
 
+	it('says a cache hit ran no build job instead of a log still to come', () => {
+		const text = noLog({ status: 'cache_hit', terminal: true });
+		expect(text).toMatch(/cache hit/);
+		expect(text).not.toMatch(/\b(yet|appears once)\b/);
+	});
+
 	it('says states plainly and never guesses an unknown one', () => {
 		expect(stateLabel('SUCCEEDED')).toBe('Succeeded');
 		expect(stateLabel('UNKNOWN')).toBe('Unknown');
