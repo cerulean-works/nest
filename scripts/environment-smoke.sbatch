@@ -16,7 +16,7 @@ set -euo pipefail
 ENV_ID="${1:?Missing environment ID}"
 BASE="${2:?Missing Nest work directory}"
 # The Controller's ENV_LINK_MODE for this Platform.
-LINK_MODE="${3:-hardlink}"
+LINK_MODE="${3:-copy}"
 
 if [[ "$LINK_MODE" != hardlink && "$LINK_MODE" != copy ]]; then
     echo "Link mode must be hardlink or copy: $LINK_MODE"
@@ -85,6 +85,9 @@ READY="$RUNTIME_DIR/.ready"
 # The content of .ready says the runtime was built with the deployment's own home
 # (container_exec). The Controller rebuilds a runtime whose .ready lacks it.
 READY_MARK="nest-runtime-home: workdir"
+# A second line in .ready: the venv holds files hardlinked with the uv cache. The
+# Controller submits a build for such a runtime when ENV_LINK_MODE is copy.
+SHARED_MARK="nest-venv-files: shared"
 
 mkdir -p "$RUNTIME_DIR"
 
@@ -107,8 +110,32 @@ runtime_usable() {
     return 1
 }
 
+# A copy keeps the read-only mode of a cache file that was ever hardlinked.
+make_private_writable() {
+    find "$RUNTIME_DIR/.venv" -type f -links 1 ! -perm -u+w -exec chmod u+w {} +
+}
+
+# Gives the venv its own copy of every shared file, without rebuilding it. Each file
+# is replaced by an atomic rename, so jobs using the environment keep running, and
+# the cache and other environments keep theirs.
+unshare_files() {
+    find "$RUNTIME_DIR/.venv" -type f -links +1 -exec sh -c '
+        set -e
+        for file; do
+            cp -p -- "$file" "$file.nest-copy"
+            chmod u+w "$file.nest-copy"
+            mv -f -- "$file.nest-copy" "$file"
+        done' sh {} +
+    make_private_writable
+}
+
 if [[ -f "$READY" && -d "$RUNTIME_DIR/.venv/lib" ]] && runtime_usable; then
     echo "Environment cache hit"
+    if [[ "$LINK_MODE" == copy ]] && grep -qxF "$SHARED_MARK" "$READY"; then
+        unshare_files
+        printf '%s\n' "$READY_MARK" > "$READY"
+        echo "Environment files are no longer shared with the uv cache"
+    fi
 else
     echo "Environment cache miss"
 
@@ -190,6 +217,7 @@ else
     # Without write permission such a write fails. Replacing or deleting the file
     # (uv, `uv cache clean`, rm) still works and leaves the other links as they are.
     find "$RUNTIME_DIR/.venv" -type f -links +1 -exec chmod a-w {} +
+    make_private_writable
 
     # For operators; a failure to measure does not fail the build.
     find "$RUNTIME_DIR/.venv" -type f -printf '%n %b\n' |
@@ -198,7 +226,12 @@ else
                   total / 1024, shared / 1024 }' || true
 
     # Only mark ready after successful installation
-    printf '%s\n' "$READY_MARK" > "$READY"
+    {
+        printf '%s\n' "$READY_MARK"
+        if [[ -n "$(find "$RUNTIME_DIR/.venv" -type f -links +1 -print -quit)" ]]; then
+            printf '%s\n' "$SHARED_MARK"
+        fi
+    } > "$READY"
     echo "Environment ready"
 fi
 

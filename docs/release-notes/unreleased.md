@@ -107,13 +107,15 @@
 
 ## Operators
 
-- **Environment builds hardlink packages from the uv cache** instead of copying
-  them, about halving the disk a new environment takes. Hardlinked files are
-  read-only, so a function that edits an installed package's file in place now gets
-  `PermissionError`. Set `NEST_SLURM_ENV_LINK_MODE=copy` (or
-  `NEST_PLATFORM_<ID>_ENV_LINK_MODE`) to keep the old behavior; remove it before
-  rolling back, as an older Controller refuses the unknown setting. Existing
-  environments are not rebuilt. The build log reports each environment's size
+- **Environment builds can hardlink packages from the uv cache** (opt-in). Set
+  `NEST_SLURM_ENV_LINK_MODE=hardlink` (or `NEST_PLATFORM_<ID>_ENV_LINK_MODE`) to
+  store each package once instead of twice, after verifying it on the Platform's
+  filesystem. The default, `copy`, is the earlier behavior, and existing
+  environments are not rebuilt. Hardlinked files are read-only, so a function that
+  edits an installed package's file in place gets `PermissionError`. Setting `copy`
+  again converts hardlinked environments in place on their next call. Before rolling
+  back, convert them and remove the setting, which an older Controller refuses. The
+  build log reports each environment's size
   ([Environment disk use](https://docs.cerulean.works/nest/main/guide/deploy#environment-disk-use))
   (#322).
 - **CPU-only calls and the CPU partition (#315).** A CPU-only call (`gpu=0`,

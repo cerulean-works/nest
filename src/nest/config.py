@@ -695,8 +695,9 @@ DEFAULT_ENV_BUILD_CPUS = 4
 """CPUs per task of an environment build when the Platform sets no `ENV_BUILD_CPUS`."""
 ENV_LINK_MODES = ("hardlink", "copy")
 """How an environment build puts packages from the uv cache into a venv."""
-DEFAULT_ENV_LINK_MODE = "hardlink"
-"""`ENV_LINK_MODE` when the Platform sets none; uv copies when it cannot hardlink."""
+DEFAULT_ENV_LINK_MODE = "copy"
+"""`ENV_LINK_MODE` when the Platform sets none. `hardlink` is the operator's opt-in
+until it is verified on the Platform's filesystem."""
 CPU_ONLY_POLICIES = ("refuse", "hold_gpu")
 """Values of `<prefix>CPU_ONLY_ON_GPU_PARTITION`: what a CPU-only call (`gpu=0`) gets
 on a partition other than the Platform's `CPU_PARTITION`."""
@@ -767,10 +768,10 @@ class JobShapePolicy:
         env_build_partition (`str | None`): `<prefix>ENV_BUILD_PARTITION`: partition
             for environment build jobs, such as a CPU partition the call's account may
             use. Unset submits the build to the call's own partition.
-        env_link_mode (`str`): `<prefix>ENV_LINK_MODE`: `hardlink` (default) stores
-            each package once, shared by the uv cache and the venvs, and uv copies
-            where the filesystem cannot hardlink; `copy` gives every venv its own
-            copy, about twice the disk.
+        env_link_mode (`str`): `<prefix>ENV_LINK_MODE`: `copy` (default) gives every
+            venv its own copy, about twice the disk of one; `hardlink` stores each
+            package once, shared by the uv cache and the venvs, and uv copies where
+            the filesystem cannot hardlink.
     """
 
     cpus_per_node: int | None = None

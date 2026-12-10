@@ -517,7 +517,7 @@ def _runtimes(hpc):
     return sorted((hpc.base / "environments").glob("*/runtimes/*"))
 
 
-@pytest.mark.parametrize("link_mode", [None, "copy"])
+@pytest.mark.parametrize("link_mode", [None, "hardlink"])
 def test_environment_build_link_mode(start_slurm_controller, hpc, project, link_mode):
     start_slurm_controller(**({} if link_mode is None else {"NEST_SLURM_ENV_LINK_MODE": link_mode}))
 
@@ -527,13 +527,13 @@ def test_environment_build_link_mode(start_slurm_controller, hpc, project, link_
 
     assert ping.remote() == "pong"
     [sync] = [c for c in hpc.calls("uv") if c["argv"][0] == "sync"]
-    assert sync["env"]["UV_LINK_MODE"] == (link_mode or "hardlink")
+    assert sync["env"]["UV_LINK_MODE"] == (link_mode or "copy")
     [runtime] = _runtimes(hpc)
     cached = hpc.base / "cache" / "uv" / "fake_package.py"
     installed = runtime / ".venv" / "lib" / "fake_package.py"
     # A file shared with the cache loses write permission, so it cannot be edited in
     # place; a copy stays as uv left it.
-    shared = link_mode is None
+    shared = link_mode == "hardlink"
     assert installed.samefile(cached) is shared
     assert bool(installed.stat().st_mode & 0o222) is not shared
     output = hpc.job_output(_build_jobs(hpc)[0]["job_id"])
@@ -546,6 +546,40 @@ def test_environment_build_link_mode(start_slurm_controller, hpc, project, link_
     assert installed.read_text().startswith("VALUE = 1\n")
     assert ping.remote() == "pong"
     assert len(_build_jobs(hpc)) == 1
+
+
+def test_switching_to_copy_unshares_a_built_environment_in_place(
+    start_slurm_controller, hpc, project
+):
+    def ping():
+        return "pong"
+
+    start_slurm_controller(NEST_SLURM_ENV_LINK_MODE="hardlink")
+    assert nest.remote(project=project)(ping).remote() == "pong"
+    [runtime] = _runtimes(hpc)
+    cached = hpc.base / "cache" / "uv" / "fake_package.py"
+    installed = runtime / ".venv" / "lib" / "fake_package.py"
+    assert installed.samefile(cached)
+    assert (runtime / ".ready").read_text().splitlines()[1] == "nest-venv-files: shared"
+
+    # A running job holds the old file open across the switch.
+    with installed.open() as held:
+        start_slurm_controller(NEST_SLURM_ENV_LINK_MODE="copy")
+        assert nest.remote(project=project)(ping).remote() == "pong"
+        assert held.read().startswith("VALUE = 1\n")
+
+    # Same environment and runtime, not reinstalled, now private and writable.
+    assert _runtimes(hpc) == [runtime]
+    assert len([c for c in hpc.calls("uv") if c["argv"][0] == "sync"]) == 1
+    assert not installed.samefile(cached)
+    assert installed.read_bytes() == cached.read_bytes()
+    assert installed.stat().st_mode & 0o200
+    assert not list(installed.parent.glob("*.nest-copy"))
+    assert (runtime / ".ready").read_text() == "nest-runtime-home: workdir\n"
+
+    # Converted once; the next call is a plain cache hit.
+    assert nest.remote(project=project)(ping).remote() == "pong"
+    assert len(_build_jobs(hpc)) == 2
 
 
 def _remove_git_from_image(hpc):
@@ -734,7 +768,7 @@ def test_controller_ssh_and_sbatch_commands_are_stable(slurm_controller, hpc, pr
         assert job["cwd"] == str(hpc.base)
 
     # Positional contract with scripts/environment-smoke.sbatch and worker.sbatch.
-    assert build["args"] == [build["args"][0], str(hpc.base), "hardlink"]
+    assert build["args"] == [build["args"][0], str(hpc.base), "copy"]
     for job, environment_id, gpus in ((gpu_job, build["args"][0], "1"), (cpu_job, "", "0")):
         execution_id, env, workdir, request_id, log_level, gpu, attempt = job["args"][:7]
         assert job["args"][7:] == ["", "", "", "", hpc.bundle_id]

@@ -123,6 +123,8 @@ ENVIRONMENT_BUILD_TIME = _ENVIRONMENT_BUILD_TIME
 RUNTIME_READY_MARK = "nest-runtime-home: workdir"
 """The line `scripts/environment-smoke.sbatch` writes to a runtime's `.ready`: the
 runtime was built with the deployment's own home directory, not the host home."""
+RUNTIME_SHARED_MARK = "nest-venv-files: shared"
+"""The line it adds when the venv holds files hardlinked with the uv cache."""
 
 PENDING_QUEUED = "queued"
 """Pending reason category: normal queue congestion that clears on its own."""
@@ -3576,10 +3578,16 @@ class SlurmBackend:
         ready = f"{runtime_dir}/.ready"
         python = f"{runtime_dir}/.venv/bin/python"
 
+        # Under ENV_LINK_MODE=copy a runtime with hardlinked files is not ready: the
+        # build job gives it its own copies first.
+        private = ""
+        if self.config.shape.env_link_mode == "copy":
+            private = f" && ! grep -qxF {shlex.quote(RUNTIME_SHARED_MARK)} {shlex.quote(ready)}"
+
         command = (
             f"if grep -qxF {shlex.quote(RUNTIME_READY_MARK)} {shlex.quote(ready)} && "
             f"( test -L {shlex.quote(python)} || "
-            f"test -f {shlex.quote(python)} ); then "
+            f"test -f {shlex.quote(python)} ){private}; then "
             "printf ready; "
             "else printf missing; fi"
         )

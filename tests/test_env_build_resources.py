@@ -173,7 +173,7 @@ def test_default_build_sbatch_has_no_gpu_flag():
         "project/scripts/environment-smoke.sbatch",
         ENV_ID,
         WORKDIR,
-        "hardlink",
+        "copy",
     ]
 
 
@@ -227,10 +227,10 @@ def test_default_build_cpus_fit_a_small_node():
 
 
 def test_link_mode_is_a_platform_setting_that_reaches_the_build_script():
-    assert _legacy_shape().env_link_mode == "hardlink"
-    shape = _legacy_shape(NEST_SLURM_ENV_LINK_MODE="Copy")
-    assert shape.env_link_mode == "copy"
-    assert _sbatch_args(shape, account="proj", partition="h200_256gpu")[-1] == "copy"
+    assert _legacy_shape().env_link_mode == "copy"
+    shape = _legacy_shape(NEST_SLURM_ENV_LINK_MODE="Hardlink")
+    assert shape.env_link_mode == "hardlink"
+    assert _sbatch_args(shape, account="proj", partition="h200_256gpu")[-1] == "hardlink"
     with pytest.raises(ConfigError) as caught:
         load_controller_config(_legacy(NEST_SLURM_ENV_LINK_MODE="symlink"))
     assert "NEST_SLURM_ENV_LINK_MODE must be one of hardlink, copy" in str(caught.value)

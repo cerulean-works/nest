@@ -112,14 +112,15 @@ The Controller passes the configured working directory to Slurm jobs. Inside App
 ### Environment disk use
 
 An environment's size is mostly the unpacked size of its dependencies. The uv cache
-under `cache/uv` also keeps every package a build installed. With the default
-`ENV_LINK_MODE=hardlink` ([Environment build](configuration#environment-build)) the
-two share the same files:
+under `cache/uv` also keeps every package a build installed. The default,
+`ENV_LINK_MODE=copy`, gives each environment its own copy. Opting in to
+`ENV_LINK_MODE=hardlink` ([Environment build](configuration#environment-build))
+lets the two share the same files:
 
 | Link mode | First environment with a package | Each further environment with the same package |
 | --- | --- | --- |
+| `copy` (default), or a filesystem without hardlinks | About twice its unpacked size | About its unpacked size again |
 | `hardlink` | About once its unpacked size, for cache and environment together | Almost nothing for that package |
-| `copy` (or a filesystem without hardlinks) | About twice its unpacked size | About its unpacked size again |
 
 A PyTorch environment with CUDA wheels takes about 5 GiB, so about 10 GiB with
 copies. Each runtime image has its own environments (`runtimes/<runtime ID>`).
@@ -139,6 +140,12 @@ total, measure both directories in one command, which counts a shared file once:
 du -sh "$NEST_SLURM_WORKDIR"/cache/uv "$NEST_SLURM_WORKDIR"/environments
 ```
 
+**Before relying on `hardlink`.** The cache and environments must be on one
+filesystem that supports hardlinks, which they are when both are under the work
+directory on an ordinary shared filesystem. Verify it there: set the mode, build one
+environment, and check that the size line reports most of it hardlinked and that a
+second call is a cache hit.
+
 **Shared files are read-only.** Writing into a hardlinked file would change the
 cache and every environment that holds it, so the build removes write permission
 from those files. A function that edits an installed package's file in place gets
@@ -146,6 +153,30 @@ from those files. A function that edits an installed package's file in place get
 accidents, not intent: jobs run as the Controller's Slurm account, which can restore
 the permission and can write the cache itself, as before
 (see [Security](security)).
+
+**Changing back to copies.** With `ENV_LINK_MODE=copy` or unset, the next call that uses a
+hardlinked environment submits a build job that replaces its shared files with
+writable copies. It keeps the environment ID, downloads nothing, and replaces each
+file atomically, so running jobs are not disturbed. Switching to `hardlink` does
+not convert existing environments.
+
+**Rolling back the Controller.** An older Controller does not convert, and uses
+hardlinked environments as they are, read-only. To roll back with private copies,
+set `ENV_LINK_MODE=copy` (or unset it) first and run one call per environment, or, on the cluster,
+unshare them all:
+
+```bash
+find "$NEST_SLURM_WORKDIR"/environments -path '*/.venv/*' -type f -links +1 -exec sh -c '
+  set -e
+  for file; do
+    cp -p -- "$file" "$file.nest-copy"
+    chmod u+w "$file.nest-copy"
+    mv -f -- "$file.nest-copy" "$file"
+  done' sh {} +
+```
+
+Then remove the `ENV_LINK_MODE` setting and deploy the older Controller. Either way
+needs room for the copies.
 
 **Reclaiming space.** Clearing the uv cache does not damage existing environments:
 removing a hardlinked file from the cache leaves it in each environment. It frees
@@ -159,8 +190,8 @@ apptainer exec --cleanenv --home "$NEST_SLURM_WORKDIR/home" \
   "$NEST_SLURM_WORKDIR/images/uv-python314.sif" uv cache clean
 ```
 
-Environments built before the link mode default keep their own copies until they
-are rebuilt; clearing the cache reclaims the cache's copy. Nest never removes the
+Environments built with copies keep them until they are rebuilt; clearing the cache
+reclaims the cache's copy. Nest never removes the
 cache or an environment on its own.
 
 Most of the space in `hardlink` mode is held by environments. An operator can delete

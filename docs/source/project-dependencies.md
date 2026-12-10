@@ -77,8 +77,8 @@ Environment creation and queueing count toward the client's RPC deadline. See
 
 ## Installed files are read-only
 
-Do not edit installed packages from your function. On most hosts their files are
-shared between environments and read-only, so writing into one raises
+Do not edit installed packages from your function. On a host that shares their files
+between environments to save disk, they are read-only, and writing into one raises
 `PermissionError`. Copy what you need to change, for example into the working
 directory. See [Environment disk use](deploy#environment-disk-use).
 
