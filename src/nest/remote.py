@@ -1,11 +1,12 @@
 import math
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from datetime import timedelta
 from functools import update_wrapper
 from pathlib import Path
 from typing import Any
 
+from . import slurm_options
 from .client import SourceSetting, execute_remote, source_setting
 from .config import check_call_job_name, check_call_memory, check_call_partition, check_call_time
 from .execution import Execution, submit_call
@@ -53,6 +54,9 @@ class Resources:
             [`gpu_type_selection`]). Sent only to a Controller that enforces GPU
             types (`gpu_types.PROTOCOL_CAPABILITY`); otherwise the call is refused
             before anything is sent.
+        slurm ([`slurm_options.SlurmOptions`], *optional*): Structured Slurm
+            options, validated from the `slurm=` mapping given to [`remote.remote`].
+            Empty (the default) sends none. Step (`srun`) options need `nodes`.
     """
 
     gpu: int = 0
@@ -63,6 +67,7 @@ class Resources:
     partition: str | None = None
     job_name: str | None = None
     gpu_type: str | None = None
+    slurm: slurm_options.SlurmOptions = field(default_factory=slurm_options.SlurmOptions)
 
     def __post_init__(self):
         """
@@ -78,6 +83,8 @@ class Resources:
                 partition name, `job_name` is not a valid job name (see
                 [`config.slurm_job_name`]), or `gpu_type` is not a GPU type name
                 ([`gpu_types.GpuTypeError`], code `invalid`).
+            [`slurm_options.SlurmOptionError`]: If `slurm` holds an option Nest
+                refuses, or step (`srun`) options without `nodes` (code `no_step`).
         """
         for name in ("gpu", "cpu", "nodes"):
             value = getattr(self, name)
@@ -109,6 +116,15 @@ class Resources:
             if not isinstance(self.gpu_type, str):
                 raise TypeError("gpu_type must be a GPU type name (a string)")
             parse_gpu_type(self.gpu_type)
+        object.__setattr__(self, "slurm", slurm_options.SlurmOptions.parse(self.slurm))
+        if self.slurm.srun and self.nodes is None:
+            first = slurm_options.SRUN + "." + self.slurm.srun[0][0]
+            raise slurm_options.SlurmOptionError(
+                "no_step",
+                f"{first} needs an srun step, which only a distributed call (`nodes=`) has; "
+                "a single-process call runs without one",
+                first,
+            )
 
 
 def slurm_time(value: str | timedelta) -> str:
@@ -330,6 +346,7 @@ def remote(
     partition: str | None = None,
     job_name: str | None = None,
     gpu_type: str | None = None,
+    slurm: Mapping[str, Mapping[str, str]] | None = None,
     project: str | Path | None = None,
     source: SourceSetting = None,
 ):
@@ -391,6 +408,16 @@ def remote(
             operator's capability inventory; with any other Controller the call is
             refused before anything is sent, never run on another type. See
             [`gpu_types`].
+        slurm (`dict`, *optional*): Structured Slurm options for experienced users,
+            such as `{"srun": {"cpu_bind": "cores", "mem_bind": "local"}}`. Only
+            `srun` step options of a distributed call (`nodes=`) are honored today:
+            `cpu_bind`, `mem_bind`, `distribution` (node level `block` or `*`),
+            `hint` and `gpu_bind` (`none` only). Values come from a closed
+            vocabulary; raw flags, unknown options and options Nest manages are
+            refused here, before anything is sent. Omit it to keep the Platform's
+            behavior, as before. Sent only to a Controller that supports it, which
+            enforces it or refuses the call; it is never silently dropped. See
+            [`slurm_options`].
         project (`str | Path`, *optional*): Directory containing `pyproject.toml`
             and `uv.lock`. Remote calls send these dependency files to the
             Controller, which prepares the remote environment from them. It does
@@ -415,6 +442,7 @@ def remote(
             positive Slurm time, `memory` is not a bounded, positive Slurm memory
             size, `partition` is not one Slurm partition name, `job_name` is not
             a valid job name, or `gpu_type` is not a GPU type name.
+        [`slurm_options.SlurmOptionError`]: If `slurm` holds an option Nest refuses.
 
     Example:
 
@@ -436,6 +464,7 @@ def remote(
         partition=partition,
         job_name=job_name,
         gpu_type=gpu_type,
+        slurm=slurm_options.SlurmOptions.parse(slurm),
     )
 
     def decorator(func: Callable) -> RemoteFunction:

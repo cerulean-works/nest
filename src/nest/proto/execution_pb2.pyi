@@ -19,7 +19,7 @@ class Capabilities(_message.Message):
     def __init__(self, features: _Optional[_Iterable[str]] = ..., platform: _Optional[str] = ...) -> None: ...
 
 class ExecuteRequest(_message.Message):
-    __slots__ = ("payload", "gpu", "cpu", "environment", "nodes", "source", "time", "partition", "gpu_type", "memory", "job_name", "python_version", "function")
+    __slots__ = ("payload", "gpu", "cpu", "environment", "nodes", "source", "time", "slurm", "partition", "gpu_type", "memory", "job_name", "python_version", "function")
     PAYLOAD_FIELD_NUMBER: _ClassVar[int]
     GPU_FIELD_NUMBER: _ClassVar[int]
     CPU_FIELD_NUMBER: _ClassVar[int]
@@ -27,6 +27,7 @@ class ExecuteRequest(_message.Message):
     NODES_FIELD_NUMBER: _ClassVar[int]
     SOURCE_FIELD_NUMBER: _ClassVar[int]
     TIME_FIELD_NUMBER: _ClassVar[int]
+    SLURM_FIELD_NUMBER: _ClassVar[int]
     PARTITION_FIELD_NUMBER: _ClassVar[int]
     GPU_TYPE_FIELD_NUMBER: _ClassVar[int]
     MEMORY_FIELD_NUMBER: _ClassVar[int]
@@ -40,13 +41,36 @@ class ExecuteRequest(_message.Message):
     nodes: int
     source: SourceArchive
     time: str
+    slurm: SlurmOptions
     partition: str
     gpu_type: str
     memory: str
     job_name: str
     python_version: str
     function: FunctionName
-    def __init__(self, payload: _Optional[bytes] = ..., gpu: _Optional[int] = ..., cpu: _Optional[int] = ..., environment: _Optional[_Union[EnvironmentFiles, _Mapping]] = ..., nodes: _Optional[int] = ..., source: _Optional[_Union[SourceArchive, _Mapping]] = ..., time: _Optional[str] = ..., partition: _Optional[str] = ..., gpu_type: _Optional[str] = ..., memory: _Optional[str] = ..., job_name: _Optional[str] = ..., python_version: _Optional[str] = ..., function: _Optional[_Union[FunctionName, _Mapping]] = ...) -> None: ...
+    def __init__(self, payload: _Optional[bytes] = ..., gpu: _Optional[int] = ..., cpu: _Optional[int] = ..., environment: _Optional[_Union[EnvironmentFiles, _Mapping]] = ..., nodes: _Optional[int] = ..., source: _Optional[_Union[SourceArchive, _Mapping]] = ..., time: _Optional[str] = ..., slurm: _Optional[_Union[SlurmOptions, _Mapping]] = ..., partition: _Optional[str] = ..., gpu_type: _Optional[str] = ..., memory: _Optional[str] = ..., job_name: _Optional[str] = ..., python_version: _Optional[str] = ..., function: _Optional[_Union[FunctionName, _Mapping]] = ...) -> None: ...
+
+class SlurmOptions(_message.Message):
+    __slots__ = ("sbatch", "srun")
+    class SbatchEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    class SrunEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    SBATCH_FIELD_NUMBER: _ClassVar[int]
+    SRUN_FIELD_NUMBER: _ClassVar[int]
+    sbatch: _containers.ScalarMap[str, str]
+    srun: _containers.ScalarMap[str, str]
+    def __init__(self, sbatch: _Optional[_Mapping[str, str]] = ..., srun: _Optional[_Mapping[str, str]] = ...) -> None: ...
 
 class FunctionName(_message.Message):
     __slots__ = ("module", "qualname")

@@ -30,6 +30,7 @@ from ..errors import (
     WorkerBundleError,
     WorkerProtocolError,
 )
+from ..slurm_options import is_step_flag
 from ..worker_bundle import KEEP_PREVIOUS, RELEASES, WorkerBundle
 from .transport import (
     ControllerSSHTransport,
@@ -2048,7 +2049,12 @@ class SlurmBackend:
         return int(output) if output.isdigit() else 1
 
     def require_worker_features(
-        self, *, distributed: bool, source: bool, worker_protocol: int | None = None
+        self,
+        *,
+        distributed: bool,
+        source: bool,
+        worker_protocol: int | None = None,
+        step_options: bool = False,
     ) -> int | None:
         """
         Refuses a call the deployed worker script cannot run: a distributed call
@@ -2062,6 +2068,10 @@ class SlurmBackend:
             worker_protocol (`int`, *optional*): The protocol, when the caller
                 already read it; read here otherwise (only when either feature is
                 asked for).
+            step_options (`bool`, *optional*, defaults to `False`): The call sets
+                structured `srun` step options, which need a worker script that
+                declares them (see
+                [`backends.slurm.SlurmBackend.worker_step_options`]).
 
         Returns:
             `int` | `None`: The protocol read or given, or `None` when neither
@@ -2072,6 +2082,12 @@ class SlurmBackend:
                 call needs; nothing was staged or submitted.
             [`errors.InfrastructureError`]: If the script cannot be read.
         """
+        if step_options and not self.worker_step_options():
+            raise WorkerProtocolError(
+                "The call sets structured Slurm step options (slurm={'srun': ...}), but the "
+                "deployed worker script does not apply them; update the Platform's Nest "
+                "checkout. Nothing was staged or submitted"
+            )
         if not (distributed or source):
             return worker_protocol
         protocol = worker_protocol if worker_protocol is not None else self.worker_protocol()
@@ -2100,16 +2116,29 @@ class SlurmBackend:
         Raises:
             Like [`backends.slurm.SlurmBackend.worker_protocol`].
         """
+        return self._worker_declares("nest-worker-interconnect-preflight")
+
+    def worker_step_options(self) -> bool:
+        """
+        Whether the deployed worker script applies structured `srun` step options
+        (`# nest-worker-srun-options: 1`, its thirteenth argument), read before a
+        call that sets any. A script without the line would ignore them.
+
+        Raises:
+            Like [`backends.slurm.SlurmBackend.worker_protocol`].
+        """
+        return self._worker_declares("nest-worker-srun-options")
+
+    def _worker_declares(self, marker: str) -> bool:
+        """Whether the deployed worker script has the line `# <marker>: 1`."""
         if not self.config.worker_workdir:
             raise ValueError("worker_workdir is not configured")
         if self.config.worker_bundle is not None:
             text = self.config.worker_bundle.read_script("worker.sbatch")
-            return "\n# nest-worker-interconnect-preflight: 1\n" in f"\n{text}"
+            return f"\n# {marker}: 1\n" in f"\n{text}"
         self._require_session(Operation.SUBMIT)
         script = shlex.quote(f"{self.config.worker_workdir.rstrip('/')}/{WORKER_SCRIPT}")
-        output = self._run_remote(
-            f"grep -c '^# nest-worker-interconnect-preflight: 1$' {script} || true"
-        )
+        output = self._run_remote(f"grep -c '^# {marker}: 1$' {script} || true")
         return output.strip() not in ("", "0")
 
     @operation(logger, "Slurm stage_payload")
@@ -2232,6 +2261,7 @@ class SlurmBackend:
         memory_mb: int | None = None,
         job_name: str | None = None,
         python_version: str | None = None,
+        step_options: tuple[str, ...] = (),
     ) -> tuple[int, str]:
         """
         Stages a serialized call and submits the deployed worker batch script once.
@@ -2297,6 +2327,14 @@ class SlurmBackend:
                 (`ExecuteRequest.python_version`), staged beside the payload (see
                 [`backends.slurm.SlurmBackend.stage_payload`]) so the worker refuses
                 to unpickle the call with another version. Unset checks nothing.
+            step_options (`tuple[str, ...]`, *optional*): `srun` flags of the
+                ranks' step, as lowered by
+                [`slurm_options.ResolvedSlurmOptions.srun_args`] (such as
+                `--cpu-bind=cores`). Each must be one
+                [`slurm_options.is_step_flag`] accepts. Only a distributed call has
+                a step, and the worker must declare the thirteenth argument (see
+                [`backends.slurm.SlurmBackend.worker_step_options`]). Empty passes
+                nothing, as before.
 
         Every worker job also requests `--mem` per node when the call sets
         `memory_mb` or the Platform (or the selected partition) sets
@@ -2329,6 +2367,10 @@ class SlurmBackend:
             job_name = slurm_job_name(job_name)
         if python_version is not None and not nest_python.is_version(python_version):
             raise ValueError(f"Invalid Python version {python_version!r}")
+        if isinstance(step_options, str) or not all(map(is_step_flag, step_options)):
+            raise ValueError("Invalid srun step options")
+        if step_options and nodes <= 0:
+            raise ValueError("srun step options need a distributed call")
         execution_id = execution_id or new_execution_id()
         self.attempt_dir(execution_id, attempt)
         shape = worker_shape(gpu, cpu, nodes, partition_shape or self.config.shape, memory_mb)
@@ -2337,6 +2379,7 @@ class SlurmBackend:
             distributed=shape.distributed,
             source=source is not None,
             worker_protocol=worker_protocol,
+            step_options=bool(step_options),
         )
         preflight = self.config.shape.interconnect_preflight
         if shape.distributed:
@@ -2383,10 +2426,16 @@ class SlurmBackend:
                 str(self.config.shape.interconnect_preflight_timeout),
                 self.config.platform_id,
             )
-        if bundle is not None:
+        if bundle is not None or step_options:
             # The twelfth argument pins the job to its bundle; a single-process call
             # leaves the distributed arguments empty, which the script reads as unset.
-            script_args += ("",) * (11 - len(script_args)) + (bundle.bundle_id,)
+            script_args += ("",) * (11 - len(script_args)) + (
+                bundle.bundle_id if bundle is not None else "",
+            )
+        if step_options:
+            # The thirteenth: the ranks' srun flags, one word each, which the script
+            # checks against the same closed vocabulary before using them.
+            script_args += (" ".join(step_options),)
 
         if before_submit is not None:
             before_submit()

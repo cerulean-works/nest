@@ -120,7 +120,18 @@ message ExecuteRequest {
     // GetCapabilities lists "walltime".
     string time = 7;
 
-    // Field 8 is left for the structured Slurm options of #166.
+    // Structured Slurm options (E04, #166): typed `srun` step options of a
+    // distributed call, such as {"srun": {"cpu_bind": "cores"}}. Each value comes
+    // from a closed vocabulary (see nest.slurm_options) and never reaches a command
+    // line as a raw flag. Unset (or empty) sends nothing, as before this field
+    // existed, and leaves the request digest unchanged. The Controller admits it
+    // only through the Execution Registry and refuses (never drops) an option it
+    // cannot enforce: unknown, unsupported, not permitted on the Platform, or a
+    // step option of a single-process call (INVALID_ARGUMENT or
+    // FAILED_PRECONDITION, invalid_slurm_option or slurm_options_unavailable). An
+    // older Controller would drop it, so the SDK sends it only to a Controller
+    // whose GetCapabilities lists "slurm".
+    SlurmOptions slurm = 8;
 
     // The one Slurm partition (`sbatch --partition`) the call selects, such as
     // "16gpus". Empty (unset) runs on the Platform's default partition, as before
@@ -190,6 +201,14 @@ message ExecuteRequest {
     // (INVALID_ARGUMENT, invalid_function_name). A Controller older than this
     // field drops it, which is harmless, so the SDK always sends it.
     FunctionName function = 14;
+}
+
+// Typed Slurm options of one call, by section, keyed by option name (such as
+// "cpu_bind") with string values. `sbatch` holds allocation options and `srun`
+// step options; see nest.slurm_options for the vocabulary.
+message SlurmOptions {
+    map<string, string> sbatch = 1;
+    map<string, string> srun = 2;
 }
 
 // A Python function's name: `module` is its `__module__` (such as "train" or

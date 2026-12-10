@@ -17,6 +17,9 @@
 # The twelfth argument names the worker bundle the job runs: the Controller staged it
 # at <work directory>/releases/<bundle ID>/ and submitted this script from there.
 # Unset or empty (a Controller without a bundle) runs the legacy project/ checkout.
+# The next line says this script applies the thirteenth argument: the structured srun
+# step options of a distributed call's ranks (see nest.slurm_options).
+# nest-worker-srun-options: 1
 
 set -euo pipefail
 
@@ -59,6 +62,29 @@ PLATFORM_ID="${11-}"
 if [[ ! "$PREFLIGHT_MODE" =~ ^(off|warn|fail)$ || ! "$PREFLIGHT_TIMEOUT" =~ ^[1-9][0-9]{0,2}$ ||
     ! "$PLATFORM_ID" =~ ^[a-z0-9_-]{0,64}$ ]]; then
     printf 'Invalid interconnect preflight: %q %q %q\n' "$PREFLIGHT_MODE" "$PREFLIGHT_TIMEOUT" "$PLATFORM_ID"
+    exit 1
+fi
+
+# Structured srun options of the ranks' step, space-separated, such as
+# "--cpu-bind=cores --mem-bind=local". Unset or empty passes none. Each word must be
+# one of the closed vocabulary of nest.slurm_options; anything else stops the job
+# before a rank starts. read -a never globs, so "*" in a distribution stays literal.
+STEP_OPTIONS=()
+if [[ "${13-}" == *$'\n'* ]]; then
+    echo "Invalid srun step options: more than one line"
+    exit 1
+fi
+read -r -a STEP_OPTIONS <<< "${13-}" || true
+DISTRIBUTION_LEVEL='(block|cyclic|fcyclic|\*)'
+for option in "${STEP_OPTIONS[@]}"; do
+    if [[ ! "$option" =~ ^--(cpu-bind=(none|cores|threads|sockets|ldoms)|mem-bind=(none|local)|gpu-bind=none|hint=(compute_bound|memory_bound|multithread|nomultithread))$ &&
+        ! "$option" =~ ^--distribution=(block|\*)(:$DISTRIBUTION_LEVEL){0,2}$ ]]; then
+        printf 'Invalid srun step option: %q\n' "$option"
+        exit 1
+    fi
+done
+if (( ${#STEP_OPTIONS[@]} )) && [[ "$MODE" != distributed ]]; then
+    echo "srun step options need a distributed call"
     exit 1
 fi
 
@@ -488,10 +514,16 @@ else
     # includes a rank whose function raised: it records the error, then exits with
     # nest.outcome.RANK_RAISED_EXIT. A non-zero srun status therefore does not fail
     # the job by itself; the merge below decides.
+    # The call's structured step options, validated above, apply to the ranks only,
+    # never to the interconnect probe.
     SRUN_STATUS=0
+    if (( ${#STEP_OPTIONS[@]} )); then
+        echo "Rank step options: ${STEP_OPTIONS[*]}"
+    fi
     srun --kill-on-bad-exit=1 \
         --ntasks-per-node="$NEST_TASKS_PER_NODE" \
         --cpus-per-task="${SLURM_CPUS_PER_TASK:-1}" \
+        ${STEP_OPTIONS[@]+"${STEP_OPTIONS[@]}"} \
         bash -c "set -euo pipefail; $(declare -f container_exec gpu_error gpu_setup nest_python run_worker run_rank); run_rank" ||
         SRUN_STATUS=$?
     echo "Ranks finished srun_status=$SRUN_STATUS"

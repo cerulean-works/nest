@@ -127,6 +127,7 @@ from .mail import start_email_service
 from .outcome import WORKER_PROTOCOL, InvalidOutcomeError
 from .proto import execution_pb2, execution_pb2_grpc
 from .rpc_guard import RpcGuard, current_client, server_options
+from .slurm_options import SBATCH, SlurmOptionError, SlurmOptions
 from .source import InvalidSourceError
 from .source import verify as verify_source
 from .worker_bundle import BundleError, WorkerBundle
@@ -336,6 +337,25 @@ def _python_version(request) -> str | None:
     `_validate_execute` already checked, or `None` from a client older than the field.
     """
     return request.python_version or None
+
+
+def _request_slurm(request) -> SlurmOptions:
+    """
+    The call's structured Slurm options (`ExecuteRequest.slurm`), parsed again with
+    the closed vocabulary of [`slurm_options`]; empty when unset or empty.
+
+    Raises:
+        [`slurm_options.SlurmOptionError`]: If an option is refused.
+    """
+    if not request.HasField("slurm"):
+        return SlurmOptions()
+    return SlurmOptions.parse(
+        {
+            section: dict(getattr(request.slurm, section))
+            for section in ("sbatch", "srun")
+            if getattr(request.slurm, section)
+        }
+    )
 
 
 def _single_metadata(context, key: str) -> str | None:
@@ -745,6 +765,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             memory=request.memory or None,
             partition=request.partition or None,
             job_name=request.job_name or None,
+            slurm=_request_slurm(request),
             source_digest=digest(request.payload),
             environment_digest=environment_digest,
             # The source changes what runs, so a retry under the same key with
@@ -816,14 +837,17 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             return hook
 
         build = BuildProgress(before_submit=before("the environment build's sbatch"))
+        step_options = admission.slurm.srun_args() if admission.slurm is not None else ()
         environment = None
         if request.HasField("environment"):
             env = request.environment
             check("the environment build")
             # A worker that cannot run this call refuses it before the build, not after.
-            if request.nodes > 0 or request.HasField("source"):
+            if request.nodes > 0 or request.HasField("source") or step_options:
                 backend.require_worker_features(
-                    distributed=request.nodes > 0, source=request.HasField("source")
+                    distributed=request.nodes > 0,
+                    source=request.HasField("source"),
+                    step_options=bool(step_options),
                 )
             logger.info("Preparing Python environment")
             try:
@@ -876,6 +900,8 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             worker_protocol=protocol,
             source=_staged_source(request),
             python_version=_python_version(request),
+            # Resolved and recorded with the attempt; empty passes nothing.
+            step_options=step_options,
         )
         logger.info("Worker submitted job_id=%s job_dir=%s", job_id, job_dir)
         return job_id, job_dir, protocol
@@ -1202,6 +1228,42 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         return self.slurm_backend
 
     @staticmethod
+    def _validate_slurm(request, context) -> None:
+        """
+        Refuses structured Slurm options outside the closed vocabulary
+        (`invalid_slurm_option`, `INVALID_ARGUMENT`), step options of a
+        single-process call (the same), and any allocation (`sbatch`) option, which
+        this Controller does not enforce yet (`slurm_option_unsupported`,
+        `FAILED_PRECONDITION`): never dropped, never passed through.
+        """
+        try:
+            options = _request_slurm(request)
+            if options.srun and request.nodes <= 0:
+                first = f"srun.{options.srun[0][0]}"
+                raise SlurmOptionError(
+                    "no_step",
+                    f"{first} needs an srun step, which only a distributed call (nodes) has",
+                    first,
+                )
+        except SlurmOptionError as exc:
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "invalid_slurm_option"),))
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                _status_details(f"{exc}; nothing was submitted [invalid_slurm_option]"),
+            )
+            raise AssertionError("context.abort raises") from None
+        if options.sbatch:
+            first = f"{SBATCH}.{options.sbatch[0][0]}"
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "slurm_option_unsupported"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                _status_details(
+                    f"{first}: this Controller does not enforce allocation (sbatch) options "
+                    "yet; nothing was submitted [slurm_option_unsupported]"
+                ),
+            )
+
+    @staticmethod
     def _validate_execute(request, context) -> None:
         """
         Refuses empty environment files, negative resource counts, a time limit
@@ -1291,6 +1353,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             )
         if request.gpu_type:
             ExecutionService._refuse_gpu_type(request, context)
+        ExecutionService._validate_slurm(request, context)
         if request.HasField("environment"):
             env = request.environment
 
@@ -1527,6 +1590,16 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 "This Controller selects partitions only with the Execution Registry "
                 "(NEST_EXECUTOR=slurm with a database); nothing was run [partition_unavailable]",
             )
+        if _request_slurm(request) and not registry:
+            # Only registry admission resolves, records and enforces them; never
+            # silently dropped on the legacy path or the local executor.
+            context.set_trailing_metadata(((ERROR_KIND_METADATA, "slurm_options_unavailable"),))
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "This Controller applies structured Slurm options only with the Execution "
+                "Registry (NEST_EXECUTOR=slurm with a database); nothing was run "
+                "[slurm_options_unavailable]",
+            )
         if isinstance(principal, ServiceCaller) and not registry:
             # D10: a service principal runs only through registry admission, which
             # rechecks its grant with the attempt; never the legacy path or the
@@ -1567,6 +1640,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 **({"memory": request.memory} if request.memory else {}),
                 **({"partition": request.partition} if request.partition else {}),
                 **({"job_name": request.job_name} if request.job_name else {}),
+                **({"slurm": _request_slurm(request).to_dict()} if _request_slurm(request) else {}),
             },
             # The registry's admission selects and authorizes the Platform itself.
             platform_bound=mode == "slurm" and self.admission is None,
@@ -2122,6 +2196,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
                 **({"memory": request.memory} if request.memory else {}),
                 **({"partition": request.partition} if request.partition else {}),
                 **({"job_name": request.job_name} if request.job_name else {}),
+                **({"slurm": _request_slurm(request).to_dict()} if _request_slurm(request) else {}),
             },
         )
         # A repeat of an accepted submission is answered before any capacity check:
