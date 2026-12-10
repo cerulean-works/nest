@@ -64,6 +64,7 @@ from uuid import UUID
 from .._logging import get_logger
 from ..audit import AuditLog
 from ..config import ALL_PROJECTS
+from ..db._transaction import transaction
 from ..db.accounts import SlurmAccountStore
 from ..db.approvals import ProviderApprovalStore
 from ..db.connection import Database
@@ -75,7 +76,7 @@ from .accounts import AccountResolutionError, HPCIdentity, resolve_account
 from .hpc_access import AuthorityRefusedError
 from .platforms import PlatformCatalog
 from .policy import Action, Decision, Principal, Target, decide
-from .service import AccessDeniedError, Authorizer, ProviderAuthority
+from .service import AccessDeniedError, Authorizer, ProviderAuthority, is_platform_admin
 from .workload import ServiceAccess, ServiceCaller, ServiceDeniedError, is_service_token
 
 logger = get_logger("nest.authz.execution")
@@ -349,6 +350,7 @@ class ExecutionAccess:
         service_execution: bool = False,
     ):
         self.service_execution = workload and service_execution
+        self.database = database
         self.audit = audit or AuditLog(database)
         self.authorizer = Authorizer(database, providers, self.audit)
         self.platforms = PlatformCatalog(database, self.audit)
@@ -359,6 +361,36 @@ class ExecutionAccess:
         self.services = ServiceAccess(database, self.audit) if workload else None
         self.provider_id = provider_id
         self._log_only = AuditLog(None)
+
+    def require_platform_admin(
+        self, principal: Principal, project_id: UUID, *, execution_id: str, read: str
+    ) -> None:
+        """
+        Refuses a read reserved for Platform administrators, such as an execution's
+        whole worker job log (#287), unless `principal` is an active
+        `platform_admin` now, read from the database. Being one grants nothing
+        else: the caller must also be allowed the execution's output
+        ([`authz.ExecutionAccess.authorize_execution`] with `output`), checked
+        separately. A refusal is `platform_admin_required`, recorded in the security
+        audit log.
+
+        Raises:
+            [`authz.AccessDeniedError`]: `platform_admin_required`.
+            [`errors.DatabaseUnavailableError`]: If the role cannot be read.
+        """
+        with transaction(self.database, None, "read the platform_admin role") as cursor:
+            allowed = is_platform_admin(cursor, principal.user_id)
+        if allowed:
+            return
+        decision = Decision(False, "platform_admin_required")
+        self.authorizer.denied(
+            principal,
+            str(Action.ARTIFACT_READ_SENSITIVE),
+            project_id,
+            decision.reason,
+            {"provider": self.provider_id, "execution_id": execution_id, "read": read},
+        )
+        raise AccessDeniedError(Action.ARTIFACT_READ_SENSITIVE, decision)
 
     def require_legacy_authority(
         self, principal: Principal, project_id: UUID, *, execution_id: str

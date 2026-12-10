@@ -5,7 +5,7 @@ The Console's Executions routes (G01/G02b), served by the auth listener.
 | --- | --- | --- |
 | `GET` | `/api/projects/<id>/executions` | A page of the Project's executions on this Controller's Platform |
 | `GET` | `/api/projects/<id>/executions/<eid>` | One execution: its state, attempts (with their stored Slurm accounting), identity digests and what the caller may do |
-| `GET` | `/api/projects/<id>/executions/<eid>/logs` | The end of its worker job log, redacted (`?download=1`: as a text file) |
+| `GET` | `/api/projects/<id>/executions/<eid>/logs` | The end of its function's output (`?stream=output`, the default) or, for a Platform administrator, its whole worker job log (`?stream=worker`), redacted (`?download=1`: as a text file) |
 | `POST` | `/api/projects/<id>/executions/<eid>/cancel` | Cancels it, as `CancelExecution` does |
 
 They use the Controller's own execution checks on the same records (see
@@ -25,16 +25,30 @@ role the Project's runs (see the permission matrix in [`authz.decide`]).
   from Slurm as `GetExecution` does ([`detached.observed_status`]). An execution
   of another Project, or one in a Project the caller is not in, is `404`: the
   record's Project must be the route's, so no ID leaks across Projects.
-- Its log is a sensitive artifact, as for `GetExecutionLog`: an Owner or Admin
+- Its logs are sensitive artifacts, as for `GetExecutionLog`: an Owner or Admin
   reads any execution's, a member only their own, and a viewer none (`403`
-  `forbidden`). Every allowed read is recorded in the audit log (`run.read`,
-  `read: logs`) before anything is read. The bytes are decoded as UTF-8 with
+  `forbidden`). There are two (#287): `output`, what the function wrote to
+  stdout and stderr (`user.out`, rank 0 of a distributed call unless `?rank=`
+  says otherwise), and `worker`, the whole worker job log with the platform's
+  own lines, which also needs an active `platform_admin` (`403`
+  `platform_admin_required` otherwise). An attempt whose worker predates
+  [`outcome.USER_OUTPUT_PROTOCOL`] has no separate output (`not_separated`).
+  Both paths are fixed by the backend; nothing in the request becomes part of
+  one. Every allowed read is recorded in the audit log (`run.read`, `read:
+  output` or `read: worker_log`) before anything is read. The bytes are decoded as UTF-8 with
   replacement and every secret the Controller registered for masking is
   replaced with `***` (see [`_logging.register_secret`]); the Console renders
   them as text, never markup. While the job is live, a last line without its
   newline is held back until it is complete. At most [`auth.executions_api.LOG_VIEW_BYTES`] are
   answered from the log's end (`truncated` says when more came before), and a
   download at most [`backends.slurm.SlurmBackend.MAX_LOG_BYTES`].
+- A run a service principal submitted names its submitter by the approved CI
+  access request that created the principal: its repository, workflow file and
+  ref; one an operator created (`nest-db service-principal`), by its name. The
+  request's ID (for the Console's link), the GitHub run and commit the run
+  came from, and who requested and approved the access go only to a caller who
+  may see the Project's CI access (an Owner's or Admin's browser session); no
+  principal, trust policy or grant ID is returned.
 - A result is never read, downloaded or unpickled here: the page says whether
   one exists, and the SDK fetches it.
 - Cancellation is `run.cancel` on the caller's own execution, recorded in the
@@ -54,8 +68,9 @@ asked now; nothing is guessed) and `503 unavailable` (the database).
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -71,6 +86,7 @@ from ..authz import (
     decide,
     session_allows,
 )
+from ..authz.service import is_platform_admin
 from ..backends.slurm import SlurmBackend
 from ..db._transaction import transaction
 from ..db.accounting import AccountingQueue, AttemptAccounting
@@ -86,6 +102,7 @@ from ..detached import (
     preparation_stage,
 )
 from ..errors import DatabaseUnavailableError, InfrastructureError
+from ..outcome import MAX_RANK, separates_output
 
 if TYPE_CHECKING:
     from ..admission import RegistryAdmission
@@ -105,6 +122,9 @@ MAX_LIST_LIMIT = 200
 
 LOG_VIEW_BYTES = 256 * 1024
 """Most bytes of a log's end the Console shows; the download gives up to 1 MiB."""
+
+LOG_STREAMS = ("output", "worker")
+"""The logs of an execution: the function's own output, and the whole worker job log (#287)."""
 
 MANAGERS = ("owner", "admin")
 """Roles that read every run of their Project."""
@@ -143,13 +163,19 @@ class LogView:
 
     Attributes:
         status (`str`): `available`, `not_started` (no Slurm job yet),
-            `not_yet_written` (the job's output file does not exist yet) or
-            `missing` (it ended and its output file does not exist: never written,
-            or removed since).
+            `not_yet_written` (the file does not exist yet), `missing` (it ended
+            and its file does not exist: never written, or removed since) or,
+            for the `output` stream, `not_separated` (an attempt whose worker
+            predates [`outcome.USER_OUTPUT_PROTOCOL`]: its output is only in the
+            worker log).
         text (`str`): The redacted text shown.
         offset (`int`): Where the text starts in the log.
         size (`int`): The log's size when it was read.
         state (`str`), terminal (`bool`): The execution's state, refreshed first.
+        stream (`str`): `output` (the function's stdout and stderr) or `worker`
+            (the whole worker job log).
+        rank (`int`, *optional*): The rank whose output this is, for a
+            distributed call.
     """
 
     status: str
@@ -159,6 +185,8 @@ class LogView:
     state: str = ""
     terminal: bool = False
     slurm_job_id: int | None = None
+    stream: str = "output"
+    rank: int | None = None
 
     @property
     def truncated(self) -> bool:
@@ -278,11 +306,23 @@ class ExecutionConsole:
         )
         truncated = len(listed) > limit
         owners = bool(session_allows(who, Action.MEMBER_LIST))
+        ci_access = bool(decide(who, role, Action.CI_ACCESS_MANAGE))
+        services = (
+            self._services([row.execution for row in listed[:limit]], ci_access=ci_access)
+            if owners
+            else {}
+        )
         rows = [
             _row(
                 row.execution,
                 row.attempt,
-                owner=_owner(row.execution, row.owner_member, row.owner_name, owners),
+                owner=_owner(
+                    row.execution,
+                    row.owner_member,
+                    row.owner_name,
+                    owners,
+                    services.get(row.execution.owner_service_principal_id),
+                ),
                 mine=row.execution.owner_user_id == who.user_id,
             )
             for row in listed[:limit]
@@ -333,13 +373,28 @@ class ExecutionConsole:
         target = Target(run_submitted_by=execution.owner_user_id, provider=self.access.provider_id)
         # What the page offers. Each route decides again, from the role read then.
         read_output = bool(decide(who, role, Action.ARTIFACT_READ_SENSITIVE, target))
+        # Offered, not granted: the worker log route checks the role again.
+        read_worker_log = read_output and self._platform_admin(who)
         cancel = bool(decide(who, role, Action.RUN_CANCEL, target)) and not status.terminal
         owners = bool(session_allows(who, Action.MEMBER_LIST))
         name = self._owner_name(execution) if owners else None
+        services = (
+            self._services(
+                [execution], ci_access=bool(decide(who, role, Action.CI_ACCESS_MANAGE)), detail=True
+            )
+            if owners
+            else {}
+        )
         row = _row(
             execution,
             latest,
-            owner=_owner(execution, name is not None, name, owners),
+            owner=_owner(
+                execution,
+                name is not None,
+                name,
+                owners,
+                services.get(execution.owner_service_principal_id),
+            ),
             mine=execution.owner_user_id == who.user_id,
         )
         # As GetExecutionResult decides it; the result itself is never read here.
@@ -366,9 +421,16 @@ class ExecutionConsole:
             "attempts": [
                 _attempt(execution, a, accounting.get(a.attempt_number)) for a in attempts
             ],
-            "permissions": {"read_output": read_output, "cancel": cancel},
+            "permissions": {
+                "read_output": read_output,
+                "read_worker_log": read_worker_log,
+                "cancel": cancel,
+            },
             "output": {
                 "log": "available" if execution.kind == "execution" else "batch",
+                # Whether the latest attempt keeps the function's output apart (#287).
+                "separated": latest is not None and separates_output(latest.worker_protocol),
+                "distributed": bool(execution.requested_options.get("nodes")),
                 "result": (
                     "available"
                     if has_result and execution.kind == "execution"
@@ -377,16 +439,39 @@ class ExecutionConsole:
             },
         }
 
-    def log(self, who: Principal, project_id: UUID, execution_id: str, *, limit: int) -> LogView:
+    def log(
+        self,
+        who: Principal,
+        project_id: UUID,
+        execution_id: str,
+        *,
+        limit: int,
+        stream: str = "output",
+        rank: int | None = None,
+    ) -> LogView:
         """
-        The end of the execution's worker job log, at most `limit` bytes, redacted.
+        The end of one of the execution's logs, at most `limit` bytes, redacted.
+
+        - `output`: what the function wrote to stdout and stderr (#287), for anyone
+          who may read the run's output. A distributed call's rank 0, or `rank`.
+          An attempt whose worker predates [`outcome.USER_OUTPUT_PROTOCOL`] has no
+          separate output: `not_separated`.
+        - `worker`: the whole worker job log (`worker-<job>.out`), which also holds
+          the platform's own lines. Only for an active `platform_admin` who may
+          also read the run's output; anyone else is `403`
+          `platform_admin_required`.
 
         Raises:
             [`authz.AccessDeniedError`]: Not found, or `403` for a caller who may
-                see the execution but not its output.
+                see the execution but not this log.
             LogRefusedError: A batch job, or an attempt this Controller cannot read.
             [`errors.InfrastructureError`]: The login node could not be asked.
+            `ValueError`: An unknown `stream`, or a `rank` for the worker log.
         """
+        if stream not in LOG_STREAMS:
+            raise ValueError(f"stream must be one of {', '.join(LOG_STREAMS)}")
+        if rank is not None and (stream != "output" or not 0 <= rank <= MAX_RANK):
+            raise ValueError("rank applies to the output of a distributed call only")
         admission = self._admission()
         self._limit(who)
         record = self._record(who, project_id, execution_id, Action.RUN_READ, output=True)
@@ -397,30 +482,58 @@ class ExecutionConsole:
                 "execution_no_log", "A batch job's output is wherever its own script writes it."
             )
         self._refuse_inoperable(admission, attempt)
+        if stream == "worker":
+            self.access.require_platform_admin(
+                who, project_id, execution_id=execution_id, read="worker_log"
+            )
+        distributed = bool(execution.requested_options.get("nodes"))
+        if stream == "output" and distributed:
+            rank = rank or 0
+        elif rank is not None:
+            raise ValueError("rank applies to the output of a distributed call only")
         # Recorded before anything is read, and refused when it cannot be.
         # Authorizing again also covers access revoked meanwhile.
+        audited: dict[str, object] = {
+            "read": "worker_log" if stream == "worker" else "output",
+            "offset": None,
+            "limit": limit,
+            "via": "console",
+        }
+        if rank is not None:
+            audited["rank"] = rank
         record = self._record(
-            who,
-            project_id,
-            execution_id,
-            Action.RUN_READ,
-            audited={"read": "logs", "offset": None, "limit": limit, "via": "console"},
-            output=True,
+            who, project_id, execution_id, Action.RUN_READ, audited=audited, output=True
         )
         state = observed_status(admission, record, exit_code=False)
         _, attempt = latest_attempt(admission, record)
         self._refuse_inoperable(admission, attempt)
         job_id = attempt.slurm_job_id if attempt is not None else None
-        if job_id is None:
-            return LogView("not_started", state=state.state, terminal=state.terminal)
-        window = admission.backend.read_log_window(job_id, limit=limit)
-        if window is None:
+
+        def shown(status: str, text: str = "", offset: int = 0, size: int = 0) -> LogView:
             return LogView(
-                "missing" if state.terminal else "not_yet_written",
+                status,
+                text,
+                offset,
+                size,
                 state=state.state,
                 terminal=state.terminal,
                 slurm_job_id=job_id,
+                stream=stream,
+                rank=rank,
             )
+
+        if job_id is None or attempt is None:
+            return shown("not_started")
+        if stream == "worker":
+            window = admission.backend.read_log_window(job_id, limit=limit)
+        elif not separates_output(attempt.worker_protocol):
+            return shown("not_separated")
+        else:
+            window = admission.backend.read_output_window(
+                execution_id, attempt.attempt_number, rank=rank, job_id=job_id, limit=limit
+            )
+        if window is None:
+            return shown("missing" if state.terminal else "not_yet_written")
         data = window.data
         if window.offset > 0:
             # Shown from the first whole line, so no part of a line (or of a secret
@@ -437,15 +550,7 @@ class ExecutionConsole:
             cut = data.rfind(b"\n")
             data = data[: cut + 1] if cut >= 0 else b""
         text = redact(data.decode("utf-8", errors="replace"))
-        return LogView(
-            "available",
-            text,
-            offset,
-            window.size,
-            state=state.state,
-            terminal=state.terminal,
-            slurm_job_id=job_id,
-        )
+        return shown("available", text, offset, window.size)
 
     @staticmethod
     def _refuse_inoperable(admission: RegistryAdmission, attempt: Attempt | None) -> None:
@@ -492,6 +597,10 @@ class ExecutionConsole:
         with transaction(self.access.authorizer.database, None, "read a Project role") as cursor:
             return Authorizer.role_in(cursor, project_id, who.user_id)
 
+    def _platform_admin(self, who: Principal) -> bool:
+        with transaction(self.access.authorizer.database, None, "read a platform role") as cursor:
+            return is_platform_admin(cursor, who.user_id)
+
     def _owner_name(self, execution: Execution) -> str | None:
         """The owner's display name while they are a member and not deleted."""
         if execution.owner_user_id is None:
@@ -505,19 +614,127 @@ class ExecutionConsole:
             ).fetchone()
         return row["name"] if row else None
 
+    def _services(
+        self, executions: Sequence[Execution], *, ci_access: bool, detail: bool = False
+    ) -> dict[UUID, dict[str, object]]:
+        """
+        How each service-principal owner among `executions` is shown, by principal ID.
+
+        A principal an approved CI access request created (in the execution's
+        Project) is shown as that request's repository, workflow and ref. Anyone
+        else is shown by the name an operator gave it. The request's ID and, on
+        `detail`, the GitHub run and commit the run was submitted from and who
+        requested and approved the access (named while they are members of the
+        Project) are only for a caller who may see the Project's CI access
+        (`ci_access`, browser sessions of Owners and Admins). No principal, trust
+        policy or grant ID is ever returned.
+        """
+        owned = [e for e in executions if e.owner_service_principal_id is not None]
+        if not owned:
+            return {}
+        ids = list({e.owner_service_principal_id for e in owned})
+        project_id = owned[0].project_id
+        with transaction(self.access.authorizer.database, None, "read CI submitters") as cursor:
+            rows = cursor.execute(
+                "SELECT p.id, p.name, r.id AS request_id, r.repository, r.workflow, r.ref, "
+                "r.requested_by_user_id, r.decided_by_user_id "
+                "FROM service_principals p "
+                "LEFT JOIN ci_access_requests r "
+                "ON r.service_principal_id = p.id AND r.project_id = %s "
+                "WHERE p.id = ANY(%s)",
+                (project_id, ids),
+            ).fetchall()
+            names: dict[UUID, str] = {}
+            run: dict[str, Any] | None = None
+            if detail and ci_access:
+                people = {
+                    u
+                    for r in rows
+                    for u in (r["requested_by_user_id"], r["decided_by_user_id"])
+                    if u is not None
+                }
+                if people:
+                    names = {
+                        n["id"]: n["name"]
+                        for n in cursor.execute(
+                            "SELECT u.id, u.display_name AS name FROM users u "
+                            "JOIN project_memberships m ON m.user_id = u.id "
+                            "WHERE u.id = ANY(%s) AND m.project_id = %s "
+                            "AND u.status <> 'deleted' AND u.display_name IS NOT NULL",
+                            (list(people), project_id),
+                        ).fetchall()
+                    }
+                if ci_access and any(r["request_id"] for r in rows):
+                    run = _ci_run(cursor, owned[0])
+        shown: dict[UUID, dict[str, object]] = {}
+        for row in rows:
+            if row["request_id"] is None:
+                shown[row["id"]] = {"name": row["name"], "ci": None}
+                continue
+            ci: dict[str, object] = {
+                "repository": row["repository"],
+                "workflow": row["workflow"].removeprefix(".github/workflows/"),
+                "ref": row["ref"],
+                "request_id": str(row["request_id"]) if ci_access else None,
+            }
+            if detail:
+                ci["requested_by"] = names.get(row["requested_by_user_id"]) if ci_access else None
+                ci["approved_by"] = names.get(row["decided_by_user_id"]) if ci_access else None
+                ci["run_id"] = run["run_id"] if run else None
+                ci["sha"] = run["sha"] if run else None
+            shown[row["id"]] = {"name": None, "ci": ci}
+        return shown
+
+
+def _ci_run(cursor: Any, execution: Execution) -> dict[str, Any] | None:
+    """
+    The GitHub run and commit a service-owned execution was submitted from: the
+    provenance of the service session its admission was recorded through.
+    Bounded by time, so only a few audit events are read.
+    """
+    return cursor.execute(
+        "SELECT s.provenance ->> 'run_id' AS run_id, s.provenance ->> 'sha' AS sha "
+        "FROM security_audit_events e "
+        "JOIN service_sessions s ON s.id = e.session_id AND s.service_principal_id = %s "
+        "WHERE e.event = 'execution.admit' AND e.outcome = 'succeeded' "
+        "AND e.resource_type = 'execution' AND e.resource_id = %s AND e.project_id = %s "
+        "AND e.occurred_at >= %s AND e.occurred_at < %s + interval '1 hour' "
+        "ORDER BY e.occurred_at, e.id LIMIT 1",
+        (
+            execution.owner_service_principal_id,
+            execution.execution_id,
+            execution.project_id,
+            execution.created_at - timedelta(minutes=1),
+            execution.created_at,
+        ),
+    ).fetchone()
+
 
 def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
 
 
 def _owner(
-    execution: Execution, member: bool, name: str | None, visible: bool
+    execution: Execution,
+    member: bool,
+    name: str | None,
+    visible: bool,
+    service: dict[str, object] | None = None,
 ) -> dict[str, object] | None:
-    """Who owns it, as `ListExecutions` shows it: a User only while still a member."""
+    """
+    Who owns it, as `ListExecutions` shows it: a User only while still a member;
+    a service principal as its CI access (`ci`) or its operator-given name.
+    """
     if not visible:
         return None
     if execution.owner_user_id is None:
-        return {"kind": "service", "user_id": None, "name": None}
+        service = service or {}
+        return {
+            "kind": "service",
+            "user_id": None,
+            "name": service.get("name"),
+            "ci": service.get("ci"),
+        }
     if not member:
         return {"kind": "user", "user_id": None, "name": None}
     return {"kind": "user", "user_id": str(execution.owner_user_id), "name": name or None}
@@ -740,7 +957,22 @@ def _list(handler: _Handler, service: ExecutionConsole, who: Principal, pid: UUI
 def _log(handler: _Handler, service: ExecutionConsole, who: Principal, pid: UUID, eid: str) -> None:
     download = handler._query_value("download") in ("1", "true")
     limit = SlurmBackend.MAX_LOG_BYTES if download else LOG_VIEW_BYTES
-    view = service.log(who, pid, eid, limit=limit)
+    stream = handler._query_value("stream") or "output"
+    raw_rank = handler._query_value("rank")
+    try:
+        if stream not in LOG_STREAMS:
+            raise ValueError(f"stream must be one of {', '.join(LOG_STREAMS)}")
+        rank = None
+        if raw_rank:
+            if not raw_rank.isascii() or not raw_rank.isdigit() or len(raw_rank) > 7:
+                raise ValueError(f"rank must be an integer from 0 to {MAX_RANK}")
+            rank = int(raw_rank)
+            if rank > MAX_RANK:
+                raise ValueError(f"rank must be an integer from 0 to {MAX_RANK}")
+        view = service.log(who, pid, eid, limit=limit, stream=stream, rank=rank)
+    except ValueError as exc:
+        handler._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_request", "message": str(exc)})
+        return
     if download:
         if view.status != "available":
             handler._json(HTTPStatus.NOT_FOUND, {"error": "log_unavailable", "status": view.status})
@@ -753,7 +985,7 @@ def _log(handler: _Handler, service: ExecutionConsole, who: Principal, pid: UUID
         handler._send(
             HTTPStatus.OK,
             head + view.text,
-            {"Content-Disposition": f'attachment; filename="execution-{eid}.log"'},
+            {"Content-Disposition": f'attachment; filename="execution-{eid}-{stream}.log"'},
             content_type="text/plain; charset=utf-8",
         )
         return
@@ -769,5 +1001,7 @@ def _log(handler: _Handler, service: ExecutionConsole, who: Principal, pid: UUID
             "state": view.state,
             "terminal": view.terminal,
             "slurm_job_id": view.slurm_job_id,
+            "stream": view.stream,
+            "rank": view.rank,
         },
     )

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+	accessPeople,
 	bytes,
 	cpuUse,
 	elapsed,
@@ -7,15 +8,55 @@ import {
 	listQuery,
 	memoryUse,
 	noLog,
+	refLabel,
 	shape,
 	since,
 	span,
 	stateLabel,
+	submitter,
 	toneOf,
 	type Accounting
 } from './executions.ts';
 
 describe('executions', () => {
+	it('names a CI run by its repository and workflow, and an operator principal by its name', () => {
+		const ci = {
+			repository: 'example-org/pipeline',
+			workflow: 'nest.yml',
+			ref: 'refs/heads/main',
+			request_id: null
+		};
+		const service = { kind: 'service' as const, user_id: null };
+		expect(submitter({ mine: false, owner: { ...service, name: null, ci } })).toBe(
+			'CI · example-org/pipeline (nest.yml)'
+		);
+		expect(submitter({ mine: false, owner: { ...service, name: 'nightly', ci: null } })).toBe(
+			'nightly'
+		);
+		expect(submitter({ mine: false, owner: { ...service, name: null } })).toBe('Service');
+		expect(submitter({ mine: false, owner: { kind: 'user', user_id: 'u', name: 'Ada' } })).toBe(
+			'Ada'
+		);
+		expect(submitter({ mine: false, owner: { kind: 'user', user_id: null, name: null } })).toBe(
+			'Former member'
+		);
+		expect(submitter({ mine: true, owner: null })).toBe('You');
+		expect(submitter({ mine: false, owner: null })).toBe('—');
+		expect(refLabel('refs/heads/main')).toBe('main');
+		// A name the server doesn't give is never guessed.
+		expect(accessPeople({ requested_by: 'Ada', approved_by: 'Root' })).toBe(
+			'Access requested by Ada, approved by Root'
+		);
+		expect(accessPeople({ requested_by: 'Ada', approved_by: null })).toBe(
+			'Access requested by Ada; approver not shown'
+		);
+		expect(accessPeople({ requested_by: null, approved_by: 'Root' })).toBe(
+			'Access approved by Root; requester not shown'
+		);
+		expect(accessPeople({ requested_by: null, approved_by: null })).toBe('');
+		expect(refLabel('refs/tags/v1.2')).toBe('tag v1.2');
+	});
+
 	it('never tells a run that ended its log is still coming', () => {
 		expect(noLog({ status: 'not_started', terminal: false })).toBe(
 			'No Slurm job yet, so there is no log. It appears once the job starts writing.'
@@ -34,6 +75,15 @@ describe('executions', () => {
 		for (const status of ['not_started', 'not_yet_written', 'missing'] as const) {
 			expect(noLog({ status, terminal: true })).not.toMatch(/\b(yet|appears once)\b/);
 		}
+	});
+
+	it('tells an older run apart, and points only an administrator to the worker log', () => {
+		const member = noLog({ status: 'not_separated', terminal: true });
+		expect(member).toContain('isn’t available here');
+		expect(member).not.toContain('Worker log');
+		expect(noLog({ status: 'not_separated', terminal: true }, true)).toContain(
+			'only in the Worker log'
+		);
 	});
 
 	it('says states plainly and never guesses an unknown one', () => {

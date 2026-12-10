@@ -19,11 +19,12 @@
 		since,
 		STATES,
 		stateLabel,
+		submitter,
 		toneOf,
 		type ExecutionList,
 		type ExecutionRow
 	} from '#lib/executions.ts';
-	import { describe, title, when } from '#lib/messages.ts';
+	import { clock, day, describe, title } from '#lib/messages.ts';
 	import { labelOf, MANAGERS } from '#lib/projects.ts';
 	import type { PageProps } from './$types';
 
@@ -85,13 +86,6 @@
 		{ id: 'shape', label: 'Resources', from: 'lg' },
 		{ id: 'job', label: 'Slurm job', align: 'end', from: 'lg' }
 	];
-
-	const owner = (r: ExecutionRow) => {
-		if (r.mine) return 'You';
-		if (!r.owner) return '—';
-		if (r.owner.kind === 'service') return 'CI workflow';
-		return r.owner.name || 'Former member';
-	};
 </script>
 
 {#if data.first && !data.first.ok && data.first.why === 'refused'}
@@ -218,11 +212,25 @@
 								<span class="block font-mono text-xs text-muted-foreground">{r.error_kind}</span>
 							{/if}
 						{:else if col === 'owner'}
-							{owner(r)}
-						{:else if col === 'created'}
-							{when(r.created_at)}
-						{:else if col === 'finished'}
-							{when(r.finished_at)}
+							{#if !r.mine && r.owner?.ci?.request_id}
+								<a
+									class="relative z-10 underline-offset-4 hover:underline"
+									href={resolve('/projects/[id]/ci-access/[rid]', {
+										id: data.id,
+										rid: r.owner.ci.request_id
+									})}>{submitter(r)}</a
+								>
+							{:else}
+								{submitter(r)}
+							{/if}
+						{:else if col === 'created' || col === 'finished'}
+							<!-- The day over its time: two short lines leave the row room for every column. -->
+							{@const at = col === 'created' ? r.created_at : r.finished_at}
+							<time datetime={at ?? undefined}
+								>{day(at)}{#if at}<span class="block text-xs text-muted-foreground"
+										>{clock(at)}</span
+									>{/if}</time
+							>
 						{:else if col === 'elapsed'}
 							{elapsed(r)}
 						{:else if col === 'shape'}

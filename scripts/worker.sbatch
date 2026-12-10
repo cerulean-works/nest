@@ -10,7 +10,9 @@
 # The Controller reads the next line before submitting; see nest.outcome.WORKER_PROTOCOL.
 # Protocol 3 adds distributed calls (the eighth argument); see nest.outcome.DISTRIBUTED_PROTOCOL.
 # Protocol 4 adds the caller's source archive; see nest.outcome.SOURCE_PROTOCOL.
-# nest-worker-protocol: 4
+# Protocol 5: the worker writes the function's own output to jobs/<path>/user.out (per
+# rank ranks/<rank>/user.out); see nest.outcome.USER_OUTPUT_PROTOCOL.
+# nest-worker-protocol: 5
 # The next line says this script honors the interconnect preflight arguments (ninth
 # to eleventh); see nest.interconnect.
 # nest-worker-interconnect-preflight: 1

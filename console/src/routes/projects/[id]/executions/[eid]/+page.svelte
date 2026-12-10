@@ -16,7 +16,9 @@
 	import Section from '#lib/components/Section.svelte';
 	import Status from '#lib/components/Status.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
+	import * as Tabs from '#lib/components/ui/tabs/index.js';
 	import {
+		accessPeople,
 		bytes,
 		cpuUse,
 		elapsed,
@@ -24,15 +26,18 @@
 		gpuUse,
 		memoryUse,
 		noLog,
+		refLabel,
 		shape,
 		span,
 		STAGES,
 		stateLabel,
+		submitter,
 		toneOf,
 		type Attempt,
 		type CancelOutcome,
 		type ExecutionDetail,
-		type ExecutionLog
+		type ExecutionLog,
+		type LogStream
 	} from '#lib/executions.ts';
 	import { describe, when } from '#lib/messages.ts';
 	import { labelOf } from '#lib/projects.ts';
@@ -61,26 +66,33 @@
 	let cancelOpen = $state(false);
 	let refreshing = $state(false);
 
-	// The log: read on its own, so the page shows even when the HPC system can't be reached.
-	let log = $state<ExecutionLog | null>(null);
-	let logError = $state<string | null>(null);
-	let logLoading = $state(false);
+	// The logs: each read on its own, so the page shows even when the HPC system can't be
+	// reached. `output` is what the function printed; `worker`, the whole worker job log,
+	// is offered to Platform administrators only, and the listener checks that again.
+	let stream = $state<LogStream>('output');
+	let logs = $state<Record<LogStream, ExecutionLog | null>>({ output: null, worker: null });
+	let logErrors = $state<Record<LogStream, string | null>>({ output: null, worker: null });
+	let logLoading = $state<Record<LogStream, boolean>>({ output: false, worker: false });
 	const readsLog = $derived(
 		!!detail && detail.permissions.read_output && detail.output.log === 'available'
 	);
+	const readsWorker = $derived(readsLog && !!detail?.permissions.read_worker_log);
+	const shown = $derived<LogStream>(readsWorker ? stream : 'output');
+	const log = $derived(logs[shown]);
+	const logError = $derived(logErrors[shown]);
 
-	async function readLog() {
-		logLoading = true;
+	async function readLog(which: LogStream) {
+		logLoading[which] = true;
 		try {
-			const read = await get<ExecutionLog>(`${path}/logs`);
+			const read = await get<ExecutionLog>(`${path}/logs?stream=${which}`);
 			if (gone) return;
-			log = read;
-			logError = null;
+			logs[which] = read;
+			logErrors[which] = null;
 		} catch (error) {
 			if (gone) return;
-			logError = describe(error);
+			logErrors[which] = describe(error);
 		} finally {
-			logLoading = false;
+			logLoading[which] = false;
 		}
 	}
 
@@ -103,20 +115,28 @@
 				}
 				if (error instanceof ApiError && [403, 404, 410].includes(error.status)) {
 					fresh = null;
-					log = null;
+					logs = { output: null, worker: null };
 					await invalidateAll();
 					return;
 				}
 				refreshError = describe(error);
 			}
-			if (readsLog && !gone) await readLog();
+			if (readsLog && !gone) {
+				// The other log is read again when it is next shown.
+				const other: LogStream = shown === 'output' ? 'worker' : 'output';
+				logs[other] = null;
+				logErrors[other] = null;
+				await readLog(shown);
+			}
 		} finally {
 			refreshing = false;
 		}
 	}
 
 	$effect(() => {
-		if (readsLog && log === null && !logLoading && logError === null) readLog();
+		const which = shown;
+		if (readsLog && logs[which] === null && !logLoading[which] && logErrors[which] === null)
+			readLog(which);
 	});
 
 	// A live run is polled every 10 seconds while the page is open and shown; never once final.
@@ -286,9 +306,33 @@
 				</dd>
 			{/if}
 			<dt class="text-muted-foreground">Submitter</dt>
-			<dd>
-				{#if run.mine}You{:else if run.owner?.kind === 'service'}CI workflow{:else if run.owner}{run
-						.owner.name || 'Former member'}{:else}—{/if}
+			<dd class="min-w-0">
+				{#if !run.mine && run.owner?.ci}
+					{@const ci = run.owner.ci}
+					{#if ci.request_id}
+						<a
+							class="underline-offset-4 hover:underline"
+							href={resolve('/projects/[id]/ci-access/[rid]', { id: data.id, rid: ci.request_id })}
+							>{submitter(run)}</a
+						>
+					{:else}
+						{submitter(run)}
+					{/if}
+					<span class="block text-xs break-words text-muted-foreground"
+						>{[
+							refLabel(ci.ref),
+							ci.run_id ? `GitHub run ${ci.run_id}` : '',
+							ci.sha ? `commit ${ci.sha.slice(0, 12)}` : ''
+						]
+							.filter(Boolean)
+							.join(' · ')}</span
+					>
+					{#if accessPeople(ci)}
+						<span class="block text-xs text-muted-foreground">{accessPeople(ci)}</span>
+					{/if}
+				{:else}
+					{submitter(run)}
+				{/if}
 			</dd>
 			<dt class="text-muted-foreground">Kind</dt>
 			<dd>{kindOf()}</dd>
@@ -503,16 +547,29 @@
 				</div>
 
 				<div class="mb-2 flex items-center gap-2">
-					<h3 class="flex-1 text-[13px] font-medium">Log</h3>
+					{#if readsWorker}
+						<Tabs.Root
+							bind:value={() => stream, (v) => (stream = v === 'worker' ? 'worker' : 'output')}
+							class="flex-1"
+						>
+							<Tabs.List aria-label="Logs">
+								<Tabs.Trigger value="output">Output</Tabs.Trigger>
+								<Tabs.Trigger value="worker">Worker log</Tabs.Trigger>
+							</Tabs.List>
+						</Tabs.Root>
+					{:else}
+						<h3 class="flex-1 text-[13px] font-medium">Output</h3>
+					{/if}
 					{#if log?.status === 'available'}
 						<!-- The listener's own file download, not a Console page: resolve() doesn't apply. -->
 						<!-- eslint-disable svelte/no-navigation-without-resolve -->
 						<a
-							href="{path}/logs?download=1"
+							href="{path}/logs?stream={shown}&download=1"
 							class="inline-flex items-center gap-1 text-[13px] text-link underline-offset-3 hover:underline [&_svg]:size-3.5"
-							download="execution-{run.execution_id}.log"
+							download="execution-{run.execution_id}-{shown}.log"
 						>
-							<DownloadIcon aria-hidden="true" /> Download log
+							<DownloadIcon aria-hidden="true" />
+							{shown === 'worker' ? 'Download worker log' : 'Download output'}
 						</a>
 						<!-- eslint-enable svelte/no-navigation-without-resolve -->
 					{/if}
@@ -524,15 +581,25 @@
 				{:else if logError}
 					<Callout tone="bad">{logError}</Callout>
 				{:else if !log}
-					<p class="text-[13px] text-muted-foreground" aria-live="polite">Reading the log…</p>
+					<p class="text-[13px] text-muted-foreground" aria-live="polite">
+						{shown === 'worker' ? 'Reading the worker log…' : 'Reading the output…'}
+					</p>
 				{:else if log.status !== 'available'}
-					<p class="text-[13px] text-muted-foreground">{noLog(log)}</p>
+					<p class="text-[13px] text-muted-foreground">{noLog(log, readsWorker)}</p>
 				{:else}
+					{#if shown === 'output' && log.rank !== null}
+						<p class="mb-2 text-xs text-muted-foreground">
+							Rank {log.rank} of this distributed run. Read another rank with
+							<code class="font-mono">nest execution logs --rank N</code>.
+						</p>
+					{/if}
 					{#if log.truncated}
 						<p class="mb-2 text-xs text-muted-foreground">
 							Showing the last {bytes(log.size - log.offset)} of {bytes(log.size)}, from the first
 							whole line. The download has up to 1 MiB;
-							<code class="font-mono">nest execution logs</code>
+							<code class="font-mono"
+								>nest execution logs{shown === 'worker' ? ' --worker' : ''}</code
+							>
 							reads all of it.
 						</p>
 					{/if}
@@ -542,13 +609,17 @@
 						<pre
 							class="max-h-[32rem] overflow-auto rounded-md border border-divider bg-muted/50 p-3 font-mono text-[12px] leading-[1.5] break-words whitespace-pre-wrap"
 							tabindex="0"
-							aria-label="Execution log">{log.text}</pre>
+							aria-label={shown === 'worker' ? 'Worker log' : 'Function output'}>{log.text}</pre>
 					{:else}
-						<p class="text-[13px] text-muted-foreground">The log is empty.</p>
+						<p class="text-[13px] text-muted-foreground">
+							{shown === 'worker' ? 'The worker log is empty.' : 'The function printed nothing.'}
+						</p>
 					{/if}
 					<p class="mt-2 text-xs text-muted-foreground">
-						Secrets this Nest knows of are shown as ***. Anything else your code printed is shown as
-						printed.
+						{shown === 'worker'
+							? 'The worker job’s own lines and, for runs before separate output, the function’s. Shown to Platform administrators only.'
+							: 'What the function wrote to stdout and stderr.'}
+						Secrets this Nest knows of are shown as ***. Anything else is shown as printed.
 					</p>
 				{/if}
 			{/if}

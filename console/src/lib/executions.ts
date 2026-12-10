@@ -17,10 +17,26 @@ export type State = (typeof STATES)[number];
 /** Rows a listing page asks for. */
 export const PAGE_SIZE = 50;
 
+/**
+ * The CI access a service principal's run came from. `request_id` (for the link) and, on one
+ * run, `run_id` and `sha` are given only to those who may see the Project's CI access.
+ */
+export interface CISubmitter {
+	repository: string;
+	workflow: string;
+	ref: string;
+	request_id: string | null;
+	requested_by?: string | null;
+	approved_by?: string | null;
+	run_id?: string | null;
+	sha?: string | null;
+}
+
 export interface Owner {
 	kind: 'user' | 'service';
 	user_id: string | null;
 	name: string | null;
+	ci?: CISubmitter | null;
 }
 
 /** The job's shape as resolved (or requested): only what the server shows. */
@@ -158,12 +174,23 @@ export interface ExecutionDetail {
 		updated_at: string | null;
 	};
 	attempts: Attempt[];
-	permissions: { read_output: boolean; cancel: boolean };
-	output: { log: 'available' | 'batch'; result: 'available' | 'pending' | 'none' };
+	permissions: { read_output: boolean; read_worker_log: boolean; cancel: boolean };
+	output: {
+		log: 'available' | 'batch';
+		/** Whether the latest attempt keeps the function's output apart from the worker log. */
+		separated: boolean;
+		distributed: boolean;
+		result: 'available' | 'pending' | 'none';
+	};
 }
 
+/** `output`: what the function wrote to stdout and stderr. `worker`: the whole worker job log. */
+export type LogStream = 'output' | 'worker';
+
 export interface ExecutionLog {
-	status: 'available' | 'not_started' | 'not_yet_written' | 'missing';
+	status: 'available' | 'not_started' | 'not_yet_written' | 'missing' | 'not_separated';
+	stream: LogStream;
+	rank: number | null;
 	text: string;
 	offset: number;
 	size: number;
@@ -179,6 +206,41 @@ export interface CancelOutcome {
 	signalled: boolean;
 	state: State;
 	terminal: boolean;
+}
+
+/**
+ * Who submitted a run, in words: "You", a member's name, "CI · owner/name (workflow.yml)" for
+ * approved CI access, or a service principal's operator-given name ("Service" without one).
+ */
+export function submitter(row: Pick<ExecutionRow, 'mine' | 'owner'>): string {
+	if (row.mine) return 'You';
+	const owner = row.owner;
+	if (!owner) return '—';
+	if (owner.kind === 'service') {
+		if (owner.ci) return `CI · ${owner.ci.repository} (${owner.ci.workflow})`;
+		return owner.name || 'Service';
+	}
+	return owner.name || 'Former member';
+}
+
+/**
+ * Who requested and approved CI access, as far as the server names them. A name it doesn't give
+ * (no longer a member, or no display name) is said as not shown, never guessed.
+ */
+export function accessPeople(ci: Pick<CISubmitter, 'requested_by' | 'approved_by'>): string {
+	const requested = ci.requested_by;
+	const approved = ci.approved_by;
+	if (requested && approved) return `Access requested by ${requested}, approved by ${approved}`;
+	if (requested) return `Access requested by ${requested}; approver not shown`;
+	if (approved) return `Access approved by ${approved}; requester not shown`;
+	return '';
+}
+
+/** The pinned branch or tag of CI access, as "main" or "tag v1.2". */
+export function refLabel(ref: string): string {
+	if (ref.startsWith('refs/heads/')) return ref.slice('refs/heads/'.length);
+	if (ref.startsWith('refs/tags/')) return `tag ${ref.slice('refs/tags/'.length)}`;
+	return ref;
 }
 
 /** A state's dot (see `Status`): finished, failed, in progress, or not known. */
@@ -271,7 +333,12 @@ export function bytes(n: number): string {
  * coming: one that ended before Slurm had a job never gets a log, and one whose job
  * ended leaves no file when the job never wrote one or the file was removed since.
  */
-export function noLog(log: Pick<ExecutionLog, 'status' | 'terminal'>): string {
+export function noLog(log: Pick<ExecutionLog, 'status' | 'terminal'>, workerLog = false): string {
+	if (log.status === 'not_separated') {
+		return workerLog
+			? 'This run started before Nest kept a function’s output apart from the worker’s own lines. Its output is only in the Worker log.'
+			: 'This run started before Nest kept a function’s output apart from the worker’s own lines, so its output isn’t available here.';
+	}
 	if (log.status === 'not_started') {
 		return log.terminal
 			? 'This run ended before a Slurm job started, so there is no log.'
