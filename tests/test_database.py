@@ -105,6 +105,31 @@ class DatabaseConfigTests(unittest.TestCase):
                 self.assertIn(message, text)
                 self.assertNotIn(PASSWORD, text)
 
+    def test_empty_host_parameter_is_rejected(self):
+        for query in ("host=", "host=&sslmode=require", "host=db1,", "host=,db1"):
+            with self.subTest(query=query):
+                url = f"postgresql://nest:{PASSWORD}@/nest?{query}"
+                text = self.problems({"NEST_DATABASE_URL": url})
+                self.assertIn("empty host=", text)
+                self.assertNotIn(PASSWORD, text)
+        # An empty host= does not hide behind a URL host either.
+        self.assertIn(
+            "empty host=",
+            self.problems({"NEST_DATABASE_URL": f"postgresql://nest:{PASSWORD}@db/nest?host="}),
+        )
+
+    def test_unix_socket_and_hostless_host_forms_stay_valid(self):
+        for url in (
+            "postgresql://nest@/nest?host=/var/run/postgresql",
+            "postgresql://nest@%2Fvar%2Frun%2Fpostgresql/nest",
+            "postgresql://nest@db1:5432/nest?host=db2,db3",
+            "postgresql://nest@db/nest",
+        ):
+            with self.subTest(url=url):
+                config = load_controller_config({"NEST_DATABASE_URL": url})
+                assert config.database is not None
+                self.assertEqual(config.database.url.reveal(), url)
+
     def test_valid_url_is_wrapped_and_redacted(self):
         url = f"postgresql://nest:{PASSWORD}@db.internal:5432/nest?sslmode=verify-full"
         config = load_controller_config({"NEST_DATABASE_URL": url})

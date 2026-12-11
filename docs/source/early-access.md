@@ -16,7 +16,7 @@ themselves are in the [Quickstart](quickstart).
 
 | Item | Value |
 | --- | --- |
-| SDK to install | Release `v0.1.0a5` of `cerulean-works/nest` (package version `0.1.0a5`), once it is listed on the [Releases page](https://github.com/cerulean-works/nest/releases), with Python 3.14 and uv |
+| SDK to install | Release `v0.1.0a5` of `cerulean-works/nest` (package version `0.1.0a5`), listed on the [Releases page](https://github.com/cerulean-works/nest/releases), with Python 3.14 and uv |
 | Sign-in and Console | `https://nest.cerulean.works` |
 | gRPC endpoint | `grpc.nest.cerulean.works:443`, verified TLS against public roots |
 | Connection setting | None: `v0.1.0a5` makes the hosted profile the SDK's default (H09, #90). The Early Access commit `5aeb74a` predates the hosted default and needs `export NEST_PROFILE=hosted` in each terminal |
@@ -25,8 +25,7 @@ themselves are in the [Quickstart](quickstart).
 exact commit it names is checked against the Release deployment running that same
 commit; the [release notes](https://github.com/cerulean-works/nest/releases) record
 that check. It is a check made before the release, not a live one made when you
-read this page. Do not install `v0.1.0a5` until it is listed on the Releases page:
-until then it is only planned, and the install may fail.
+read this page.
 
 **Earlier pilot SDK.** Before `v0.1.0a5`, the pilot installed the Early Access
 commit `5aeb74a`, confirmed on the Release deployment on 2026-11-29. It has no
@@ -243,8 +242,7 @@ untested for you.
 ## Move from the Early Access commit
 
 If you installed the Early Access commit `5aeb74a` before `v0.1.0a5`, change it in
-`pyproject.toml` to `v0.1.0a5` once the release is listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases), as described in
+`pyproject.toml` to `v0.1.0a5`, as described in
 [Install with uv](installation#install-with-uv), and remove
 `export NEST_PROFILE=hosted` from your shell profile: `v0.1.0a5` uses the hosted
 profile without it.

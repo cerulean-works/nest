@@ -3068,7 +3068,14 @@ def _database(reader: _Reader) -> DatabaseConfig | None:
             "NEST_DATABASE_URL must start with postgresql:// (Nest supports only PostgreSQL), "
             f"such as {_DATABASE_URL_EXAMPLE}"
         )
-    if not parts.hostname and "host" not in query:
+    # `host=` with no value would make libpq fall back to its default local socket.
+    blank_hosts = parse_qs(parts.query, keep_blank_values=True).get("host", [])
+    if any(not h.strip() for value in blank_hosts for h in value.split(",")):
+        reader.fail(
+            "NEST_DATABASE_URL has an empty host= in its query string; give the database host "
+            "(or a Unix socket directory such as host=/var/run/postgresql) or remove it"
+        )
+    elif not parts.hostname and "host" not in query:
         reader.fail(
             "NEST_DATABASE_URL must name the database host; Nest never uses an implicit local "
             "server"
@@ -3166,10 +3173,17 @@ def _require_verified_tls(
     disagree. Nothing is defaulted: a missing piece is an error, never a weaker mode.
     """
     prefix = "NEST_DATABASE_TLS_REQUIRED=true requires"
+    # An invalid URL sslmode is reported on its own and never echoed (the query may
+    # carry secrets).
+    shown = (
+        sslmode
+        if sslmode in DATABASE_SSLMODES
+        else ("an invalid value (not shown)" if sslmode else "the libpq default (prefer)")
+    )
     if sslmode != "verify-full":
         reader.fail(
             f"{prefix} sslmode=verify-full (server certificate and host name verified), "
-            f"not {sslmode or 'the libpq default (prefer)'}; set NEST_DATABASE_SSLMODE=verify-full "
+            f"not {shown}; set NEST_DATABASE_SSLMODE=verify-full "
             "or set only NEST_DATABASE_SSLROOTCERT"
         )
     if not ca_given and not query.get("sslrootcert"):

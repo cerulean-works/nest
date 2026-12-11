@@ -873,6 +873,11 @@ class IsolationPreflightTests(unittest.TestCase):
             with_image(main_deployment(), "nest-controller:local"), dict(RELEASE_ENV)
         )
         self.assertEqual(checks["controller_image"][0], "FAIL")
+        # An implicit :latest and docker.io/library/ name the same image (#343).
+        env_bare = {**RELEASE_ENV, "NEST_CONTROLLER_IMAGE": "nest-controller"}
+        for spelled in ("nest-controller:latest", "docker.io/library/nest-controller:latest"):
+            _, checks = self.preflight(with_image(main_deployment(), spelled), env_bare)
+            self.assertEqual(checks["controller_image"][0], "FAIL", spelled)
         # Only a stopped deployment's migrate container has it: a warning.
         stopped = with_image(
             main_deployment(running=False), "nest-controller:release", migrate_running=False
