@@ -839,6 +839,31 @@ def test_local_packages_import_roots_come_before_the_root(
     assert "no entry points, no compiled extensions" in err
 
 
+@pytest.mark.parametrize("layout", ["src", "flat"])
+def test_a_locally_imported_package_still_comes_first(tmp_path, layout):
+    # Case 2 of #366: the client imported mylib, so discovery already lists its root.
+    root, expected = _local_package_project(tmp_path / "proj", "workspace", layout)
+    packaged = package(SourceRoot(root, (".", expected)))
+    assert packaged.python_paths == (expected, ".")
+    assert package(SourceRoot(root, (".",))).python_paths == packaged.python_paths
+
+
+def test_an_in_root_virtual_member_is_not_called_unsent(tmp_path, load, hints, capsys):
+    root, _ = _local_package_project(tmp_path / "proj", "workspace", "src")
+    with (root / "uv.lock").open("a") as handle:
+        handle.write(
+            '\n[[package]]\nname = "tools"\nversion = "0"\nsource = { virtual = "libs/tools" }\n'
+            '\n[[package]]\nname = "far"\nversion = "0"\nsource = { directory = "../far" }\n'
+        )
+    _write(root / "libs/tools/pyproject.toml", '[project]\nname = "tools"\nversion = "0"\n')
+    module = load(_write(root / "job.py", JOB))
+    client.build_request(module.f, Resources(), None, (), {})
+    err = capsys.readouterr().err
+    assert "dependencies) (libs/mylib), which" in err
+    assert "Local packages (../far) are not sent" in err
+    assert "libs/tools" not in err
+
+
 def test_the_request_names_no_absolute_path(tmp_path, load, hints):
     root, _ = _local_package_project(tmp_path / "proj", "path", "src")
     module = load(_write(root / "job.py", JOB))

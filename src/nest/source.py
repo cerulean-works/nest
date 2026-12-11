@@ -849,10 +849,13 @@ def package(source: SourceRoot) -> SourcePackage:
             f"{MAX_ARCHIVE_BYTES}-byte limit. {hint}"
         )
     directories = _directories(name for name, *_ in entries)
-    found = [p for p in source.python_paths if p in directories][:MAX_PYTHON_PATHS]
     lock = next((d for n, d, _, _ in entries if n == "uv.lock" and d is not None), None)
     regular = {name for name, data, _, _ in entries if data is not None}
-    local = [p for p in local_import_roots(lock or b"", directories, regular) if p not in found]
+    local = local_import_roots(lock or b"", directories, regular)
+    # Discovered paths keep priority for the cap; a local root is never among them,
+    # so its place does not depend on what the client process imported.
+    found = [p for p in source.python_paths if p in directories and p not in local]
+    found = found[:MAX_PYTHON_PATHS]
     local = local[: MAX_PYTHON_PATHS - len(found)]
     # Ahead of the root, so a project directory named like its module (which would
     # import as an empty namespace package) cannot shadow the package (#366).
@@ -922,6 +925,18 @@ def packaged_file(package: SourcePackage, name: str) -> bytes | None:
             return None
         handle = tar.extractfile(member)
         return handle.read() if handle is not None else None
+
+
+def unsent_local_packages(package: SourcePackage, local: Iterable[str]) -> list[str]:
+    """
+    The entries of `local` (`uv.lock` source paths, see [`source.local_packages`])
+    that `package` does not hold: outside the root, or a directory or file the
+    source left out.
+    """
+    with tarfile.open(fileobj=io.BytesIO(package.archive), mode="r:gz") as tar:
+        names = tar.getnames()
+    present = _directories(names) | set(names)
+    return [v for v in local if (d := local_package_dir(v)) is None or d not in present]
 
 
 def verify(archive: bytes, digest: str, python_paths: Iterable[str]) -> VerifiedSource:

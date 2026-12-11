@@ -690,7 +690,8 @@ def _local_packages_hint(package: nest_source.SourcePackage, local: list[str]) -
             "uv workspace members, which an environment build cannot install; remote calls "
             "run without the project environment. Its source is still sent."
         )
-    others = [v for v in local if v not in shipped]
+    # An in-root virtual member or wheel is sent but has no import root: not named.
+    others = nest_source.unsent_local_packages(package, local)
     return (
         f"the uv.lock of {package.root} installs local packages (workspace members or "
         f"path/directory dependencies) {_named(shipped)}, which an environment build cannot "
