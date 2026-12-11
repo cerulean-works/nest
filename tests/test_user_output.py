@@ -221,12 +221,23 @@ def test_an_older_sdks_caller_path_is_found_in_the_project(tmp_path, monkeypatch
     _assert_no_host_path(traceback_text, tmp_path)
 
 
-def test_without_the_projects_file_only_its_name_is_shown(tmp_path):
-    # No source shipped: the caller's path is not shown, the line number is.
+def test_without_the_projects_file_its_path_is_shown_without_lines(tmp_path):
+    # No source shipped: the path in the project and the line number, no source line.
     _, traceback_text, _ = _shown(tmp_path, _client_function("explode"), user_python=False)
-    assert '  File "boom.py", line 10, in explode\n' in traceback_text
-    assert '  File "boom.py", line 5, in helper\n' in traceback_text
+    assert '  File "pkg/boom.py", line 10, in explode\n' in traceback_text
+    assert '  File "pkg/boom.py", line 5, in helper\nZeroDivisionError' in traceback_text
     _assert_no_host_path(traceback_text, tmp_path)
+
+
+def test_a_project_relative_name_is_read_only_from_that_file(tmp_path):
+    # `pkg/boom.py` was left out of the archive: another `boom.py` is not its source.
+    (tmp_path / "source").mkdir()
+    (tmp_path / "source" / "boom.py").write_text("# another file\n" * 20)
+    _, traceback_text, _ = _shown(tmp_path, _client_function("explode"), user_python=False)
+    assert '  File "pkg/boom.py", line 10, in explode\n  File "pkg/boom.py", line 5' in (
+        traceback_text
+    )
+    assert "another file" not in traceback_text
 
 
 def test_a_name_that_is_not_a_file_is_kept(tmp_path):

@@ -93,8 +93,11 @@ def format_exception(
       chained to it.
     - A file of the caller's source project shows its path relative to the project:
       one extracted in `source_dir`, or one named by the caller's own path (a
-      function pickled by value keeps the file name it had on the caller's machine)
-      whose project-relative tail exists in `source_dir`; its lines are read there.
+      function an older SDK pickled by value keeps the file name it had on the
+      caller's machine) whose project-relative tail exists in `source_dir`; its
+      lines are read there. A relative name (the SDK names a function's file so
+      since #327, see `code_files`) is shown as it is, with lines only from that
+      exact file in `source_dir`.
     - Another file below a `sys.path` directory (the standard library, an
       environment's packages) shows its path relative to that directory; any other
       file only its name. Names such as `<string>` are kept.
@@ -135,6 +138,8 @@ def format_exception(
 
 
 _SEPARATORS = re.compile(r"[\\/]+")
+_HOST_PATH = re.compile(r"(?:[A-Za-z]:)?[\\/]")
+"""An absolute path, POSIX or Windows: a caller's (older SDK) or this host's."""
 
 
 class _Paths:
@@ -154,6 +159,9 @@ class _Paths:
         parts = [p for p in _SEPARATORS.split(filename) if p]
         if not parts:
             return filename, None
+        if not _HOST_PATH.match(filename):
+            # Already relative to the caller's project (#327): only that file is its.
+            return "/".join(parts), self._exact(parts)
         if os.path.isabs(filename) and os.path.exists(filename):
             path = os.path.realpath(filename)
             for root in (self.source, *self.roots):
@@ -161,11 +169,20 @@ class _Paths:
                     return Path(os.path.relpath(path, root)).as_posix(), path
         else:
             path = None
-        # The caller's own path, not this host's: find its tail in the project.
+        # The caller's own path, from an older SDK, not this host's: find its tail in
+        # the project.
         found = self._in_source(parts)
         if found is not None:
             return found
         return parts[-1], path
+
+    def _exact(self, parts: list[str]) -> str | None:
+        if self.source is None or any(p in (".", "..") for p in parts):
+            return None
+        candidate = os.path.join(self.source, *parts)
+        if os.path.isfile(candidate) and _below(os.path.realpath(candidate), self.source):
+            return candidate
+        return None
 
     def _in_source(self, parts: list[str]) -> tuple[str, str] | None:
         if self.source is None:

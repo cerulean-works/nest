@@ -59,7 +59,9 @@ ZeroDivisionError: division by zero
 - **Your file's name, not your machine's paths.** A function sent by value (one
   defined in the script you ran, a closure, a lambda) carries its file's path in
   the project, or only the file's name when the file is outside the project or no
-  project is sent. The call never carries a directory of your machine, also not
+  project is sent. Its lines are shown only from that same file as sent, when it
+  holds exactly that code; a file you edited after it was imported shows as
+  `boom.py (changed since it was imported)`, without lines. The call never carries a directory of your machine, also not
   as the module's `__file__` that such a function's globals keep. Code compiled
   from a string (`exec`, `python -`, a heredoc) has a name such as `<stdin>`
   instead of a file: it shows the project file that holds exactly that code at

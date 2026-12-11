@@ -283,3 +283,74 @@ def test_nested_code_and_lambdas_are_renamed(tmp_path):
 def test_a_function_sent_by_reference_is_pickled_as_cloudpickle_does(tmp_path):
     value = (os.path.join, (1, "a"), {"k": [1.5]})
     assert code_files.dumps(value, tmp_path, {}) == cloudpickle.dumps(value)
+
+
+def test_a_nested_function_with_another_body_is_not_a_match(tmp_path):
+    sent_text = textwrap.dedent("""\
+        def explode():
+            def inner():
+                return 1 / 0
+            return inner()
+    """)
+    archived = sent_text.replace("1 / 0", "2 / 0")
+    func = _defined(sent_text, "<dynamic-code>")
+    sent = _sent(func, tmp_path, {"boom.py": archived.encode()})
+    assert _code_filenames(sent.__code__) == {"<dynamic-code>"}
+
+
+def test_a_closure_with_other_free_variables_is_not_a_match(tmp_path):
+    sent_text = "def make(a):\n    def explode():\n        return a / 0\n    return explode\n"
+    archived = "def make(b):\n    def explode():\n        return b / 0\n    return explode\n"
+    func = _defined(sent_text, "<stdin>", "make")(1)
+    assert _sent(func, tmp_path, {"boom.py": archived.encode()}).__code__.co_filename == "<stdin>"
+    matched = _sent(func, tmp_path, {"boom.py": sent_text.encode()})
+    assert matched.__code__.co_filename == "boom.py"
+
+
+def test_a_relative_name_is_kept_as_it_is():
+    # As the Controller's local executor pickles again what the SDK sent.
+    func = _defined(BOOM, "pkg/boom.py")
+    sent = _sent(func, None, {})
+    assert _code_filenames(sent.__code__) == {"pkg/boom.py"}
+    again = cloudpickle.loads(code_files.dumps((sent, (), {}), None, {}))[0]
+    assert _code_filenames(again.__code__) == {"pkg/boom.py"}
+    for unsafe in ("../boom.py", "./pkg/../boom.py"):
+        assert _sent(_defined(BOOM, unsafe), None, {}).__code__.co_filename == "boom.py"
+
+
+def test_functions_sharing_globals_all_keep_the_projects_paths(tmp_path):
+    namespace = {"__name__": "__main__", "__file__": str(tmp_path / "pkg" / "boom.py")}
+    exec(compile(BOOM, str(tmp_path / "pkg" / "boom.py"), "exec"), namespace)  # noqa: S102
+    first, second = cloudpickle.loads(
+        code_files.dumps((namespace["explode"], namespace["parse"]), tmp_path, {})
+    )
+    for func in (first, second):
+        assert func.__code__.co_filename == "pkg/boom.py"
+        assert func.__globals__["__file__"] == "pkg/boom.py"
+    payload = code_files.dumps((namespace["explode"], namespace["parse"]), tmp_path, {})
+    assert os.fsencode(tmp_path) not in payload
+
+
+def test_a_file_changed_since_import_never_takes_the_archived_lines(tmp_path):
+    func = _defined(BOOM, str(tmp_path / "pkg" / "boom.py"))
+    changed = {"pkg/boom.py": ("# edited\n" + BOOM).encode()}
+    sent = _sent(func, tmp_path, changed)
+    assert sent.__code__.co_filename == "pkg/boom.py (changed since it was imported)"
+    same = _sent(func, tmp_path, {"pkg/boom.py": BOOM.encode()})
+    assert same.__code__.co_filename == "pkg/boom.py"
+    # A file of that name outside the project is not the archived one either.
+    outside = _sent(_defined(BOOM, "/elsewhere/boom.py"), tmp_path, {"boom.py": b"x = 1\n"})
+    assert outside.__code__.co_filename == "boom.py (outside the project)"
+
+
+def test_the_local_executor_keeps_the_name_the_sdk_sent():
+    from nest.executor import execute
+
+    func = cloudpickle.loads(
+        code_files.dumps(
+            _defined(BOOM, "/Users/someone/proj/pkg/boom.py"), Path("/Users/someone/proj"), {}
+        )
+    )
+    record = execute(func)
+    assert '  File "pkg/boom.py", line 11, in explode\n' in record["traceback"]
+    assert "/Users/someone" not in record["traceback"]

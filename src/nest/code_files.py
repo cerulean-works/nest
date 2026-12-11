@@ -9,16 +9,21 @@ that was not read from a file (`exec`, `python -`, a heredoc) has a pseudo-name
 such as `<stdin>` already.
 
 [`code_files.dumps`] pickles like `cloudpickle.dumps`, but each code object it sends
-names its file:
+names its file, without any directory of the caller's machine:
 
-- relative to the caller's source project when the file is in it. The worker finds
-  it in the extracted `source/` directory and shows it with its lines;
-- by its name alone when the file is outside the project, or no project is sent:
-  no directory of the caller's machine is sent. The module `__file__` (and a
-  package's `__path__`) that cloudpickle keeps in such a function's globals is
-  named the same way;
-- for a pseudo-name, as the project file that, compiled, holds the identical code
-  at the same line, when exactly one does. Otherwise the pseudo-name is kept.
+- a file of the caller's source project by its path in the project. When the
+  archive sent holds that file and it compiles to the identical code, the worker
+  shows the file's lines from it. When it holds that path but not that code (the
+  file changed since it was imported), the name says so, so the worker never shows
+  another version's lines; a file left out of the archive shows without lines;
+- a file outside the project, or any file when no project is sent, by its name
+  alone (qualified the same way if the archive holds another file of that name);
+- a name that is already relative (as this module sent it before) as it is;
+- a pseudo-name, as the project file that, compiled, holds the identical code at
+  the same line, when exactly one archived file does. Otherwise it is kept.
+
+The module `__file__` (and a package's `__path__`) that cloudpickle keeps in a
+by-value function's globals is named by the same rules, without the qualifier.
 """
 
 from __future__ import annotations
@@ -53,17 +58,31 @@ def _filename_argument() -> int | None:
 
 _FILENAME = _filename_argument()
 
-_Key = tuple[str, int, bytes, tuple[object, ...], tuple[str, ...]]
-"""What identifies a code object in a file: qualified name, first line, bytecode,
-constants (a nested code object by its qualified name) and names."""
+_Key = tuple[object, ...]
+"""What identifies a code object, and every code object nested in it: compiled from
+the same source at the same line, two are equal."""
 
 
 def _key(code: types.CodeType) -> _Key:
     consts = tuple(
-        ("<code>", c.co_qualname) if isinstance(c, types.CodeType) else (type(c), c)
-        for c in code.co_consts
+        _key(c) if isinstance(c, types.CodeType) else (type(c), c) for c in code.co_consts
     )
-    return (code.co_qualname, code.co_firstlineno, code.co_code, consts, code.co_names)
+    return (
+        code.co_qualname,
+        code.co_firstlineno,
+        code.co_flags,
+        code.co_argcount,
+        code.co_posonlyargcount,
+        code.co_kwonlyargcount,
+        code.co_code,
+        consts,
+        code.co_names,
+        code.co_varnames,
+        code.co_freevars,
+        code.co_cellvars,
+        code.co_linetable,
+        code.co_exceptiontable,
+    )
 
 
 def dumps(obj: object, root: Path | None, sources: Mapping[str, bytes]) -> bytes:
@@ -115,9 +134,20 @@ def _pseudo(filename: str) -> bool:
     return filename.startswith("<") and filename.endswith(">")
 
 
-def _name(filename: str) -> str:
-    """The last part of a path, with either separator."""
-    return filename.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] or filename
+def _parts(filename: str) -> list[str]:
+    return [p for p in filename.replace("\\", "/").split("/") if p]
+
+
+def _absolute(filename: str) -> bool:
+    """A POSIX or Windows absolute path, wherever this runs."""
+    return os.path.isabs(filename) or filename[1:3] in (":\\", ":/") or filename[:1] in ("\\", "/")
+
+
+CHANGED = "changed since it was imported"
+"""Says a project file's code is not the archived file's (see the module)."""
+
+ELSEWHERE = "outside the project"
+"""Says a file outside the project is not the archived file of that name."""
 
 
 class _Names:
@@ -130,16 +160,33 @@ class _Names:
         self._compiled: dict[str, set[_Key]] = {}
 
     def filename(self, code: types.CodeType) -> str:
+        """The name `code` is sent with: see the module."""
         filename = code.co_filename
         if _pseudo(filename):
             return self._match(code) or filename
-        return self.path(filename)
+        name, in_project = self._named(filename)
+        data = self._sources.get(name)
+        if data is None or _key(code) in self._index(name, data):
+            return name
+        # The worker would show the archived file's lines for this code: they are not its.
+        return f"{name} ({CHANGED if in_project else ELSEWHERE})"
 
     def path(self, filename: str) -> str:
         """A path relative to the project when in it, else its last part."""
+        return self._named(filename)[0]
+
+    def _named(self, filename: str) -> tuple[str, bool]:
         if _pseudo(filename):
-            return filename
-        return self._relative(filename) or _name(filename)
+            return filename, False
+        if not _absolute(filename):
+            parts = _parts(filename)
+            if parts and ".." not in parts and "." not in parts:
+                return "/".join(parts), True
+        relative = self._relative(filename)
+        if relative is not None:
+            return relative, True
+        parts = _parts(filename)
+        return (parts[-1] if parts else filename), False
 
     def _relative(self, filename: str) -> str | None:
         if not self._roots or not os.path.isabs(filename):
@@ -155,7 +202,7 @@ class _Names:
         return None
 
     def _match(self, code: types.CodeType) -> str | None:
-        """The one project file whose compiled code holds `code`, at its line."""
+        """The one archived file whose compiled code holds `code`, at its line."""
         key = _key(code)
         name = code.co_name.encode()
         found = [
