@@ -3,7 +3,6 @@ import re
 import stat
 import sys
 import time
-import tomllib
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -660,35 +659,6 @@ def _check_project(project: Path | None, found: nest_source.SourceRoot | None) -
 
 _hinted_unlocked: set[Path] = set()
 
-_LOCAL_SOURCES = ("editable", "path", "directory", "virtual")
-"""`uv.lock` package source kinds that name a local directory."""
-
-
-def _local_packages(uv_lock: bytes) -> list[str]:
-    """
-    The directories other than the root (`.`) that `uv.lock` installs packages
-    from: workspace members and path dependencies. The Controller builds an
-    environment from `pyproject.toml` and `uv.lock` alone, without them, so such
-    a lock cannot be built there. An unreadable lock names none.
-    """
-    try:
-        lock = tomllib.loads(uv_lock.decode("utf-8"))
-    except UnicodeDecodeError, tomllib.TOMLDecodeError:
-        return []
-    packages = lock.get("package", [])
-    if not isinstance(packages, list):
-        return []
-    found = set()
-    for package in packages:
-        source = package.get("source") if isinstance(package, dict) else None
-        if not isinstance(source, dict):
-            continue
-        for kind in _LOCAL_SOURCES:
-            value = source.get(kind)
-            if isinstance(value, str) and value != ".":
-                found.add(value)
-    return sorted(found)
-
 
 def _hint(root: Path, why: str) -> None:
     """Prints a one-line hint about `root`'s environment, once per root."""
@@ -696,6 +666,43 @@ def _hint(root: Path, why: str) -> None:
         return
     _hinted_unlocked.add(root)
     print(f"nest: {why}", file=sys.stderr)
+
+
+def _named(packages: list[str]) -> str:
+    return f"({', '.join(packages[:3])}{', ...' if len(packages) > 3 else ''})"
+
+
+def _local_packages_hint(package: nest_source.SourcePackage, local: list[str]) -> str:
+    """
+    Why a call sends no environment for a lock that installs `local` packages,
+    and how those packages import on the worker: from the shipped source, through
+    the import roots [`source.package`] puts on `sys.path` (#366).
+    """
+    paths = set(package.python_paths)
+    shipped = []
+    for value in local:
+        inside = nest_source.local_package_dir(value)
+        if inside is not None and (inside in paths or f"{inside}/src" in paths):
+            shipped.append(value)
+    if not shipped:
+        return (
+            f"the uv.lock of {package.root} installs local packages {_named(local)}, such as "
+            "uv workspace members, which an environment build cannot install; remote calls "
+            "run without the project environment. Its source is still sent."
+        )
+    others = [v for v in local if v not in shipped]
+    return (
+        f"the uv.lock of {package.root} installs local packages (workspace members or "
+        f"path/directory dependencies) {_named(shipped)}, which an environment build cannot "
+        "install; remote calls run without the project environment. They import from the "
+        "shipped source but are not installed: no entry points, no compiled extensions, and "
+        "no dependencies beyond the worker environment."
+        + (
+            f" Local packages {_named(others)} are not sent: outside the source root or excluded."
+            if others
+            else ""
+        )
+    )
 
 
 def _environment_files(
@@ -709,7 +716,8 @@ def _environment_files(
     bytes sent as source: both must be regular files at its root. A
     `pyproject.toml` without a packaged `uv.lock`, or a lock that installs local
     packages (uv workspace members, path dependencies; see
-    `_local_packages`), sends none and prints a one-line hint, once per root. Otherwise, the deprecated `project=` (`project`) reads
+    [`source.local_packages`]), sends none and prints a one-line hint, once per
+    root. Otherwise, the deprecated `project=` (`project`) reads
     them from that directory, as before, up to [`source.MAX_FILE_BYTES`] each, and
     warns on stderr when the source left one of them out.
 
@@ -724,10 +732,10 @@ def _environment_files(
             environment = execution_pb2.EnvironmentFiles(
                 pyproject_toml=pyproject_toml, uv_lock=uv_lock
             )
-            local = _local_packages(uv_lock)
+            local = nest_source.local_packages(uv_lock)
             if not local:
                 return environment
-            named = f"({', '.join(local[:3])}{', ...' if len(local) > 3 else ''})"
+            named = _named(local)
             if project is not None:
                 # The deprecated project= keeps sending them, as before, from the snapshot.
                 print(
@@ -737,12 +745,7 @@ def _environment_files(
                     file=sys.stderr,
                 )
                 return environment
-            _hint(
-                package.root,
-                f"the uv.lock of {package.root} installs local packages {named}, such as uv "
-                "workspace members, which an environment build cannot install; remote calls "
-                "run without the project environment. Its source is still sent.",
-            )
+            _hint(package.root, _local_packages_hint(package, local))
             return None
         elif project is None:
             if pyproject_toml is not None:

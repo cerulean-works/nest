@@ -63,6 +63,10 @@ Remote calls send the caller's local source project; see
 
 [[autodoc]] source.SourcePackage
 
+[[autodoc]] source.local_packages
+
+[[autodoc]] source.local_import_roots
+
 [[autodoc]] source.SourcePackagingError
 
 [[autodoc]] client.session_metadata
