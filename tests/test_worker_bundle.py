@@ -800,3 +800,124 @@ def test_the_controller_refuses_to_start_with_a_broken_bundle(tmp_path):
     )
     assert result.returncode == 3
     assert "NEST_WORKER_BUNDLE is unusable" in result.stdout + result.stderr
+
+
+# Precompiled bytecode
+
+
+def _compiled_bundle(directory: Path) -> Path:
+    """A bundle whose `site/` holds `nest` and `cloudpickle`, sealed with bytecode."""
+    root = directory
+    (root / "scripts").mkdir(parents=True)
+    for name in worker_bundle.SCRIPTS:
+        shutil.copy2(REPOSITORY / "scripts" / name, root / "scripts" / name)
+    for package in (nest, cloudpickle):
+        shutil.copytree(
+            Path(package.__file__).parent,
+            root / "site" / package.__name__,
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+    seal(root, machine="x86_64", python=sys.implementation.cache_tag, precompile=True)
+    return root
+
+
+def test_a_compiled_bundle_lists_and_verifies_its_bytecode(tmp_path):
+    root = _compiled_bundle(tmp_path / "bundle")
+    bundle = WorkerBundle.load(root)
+    tag = sys.implementation.cache_tag
+    for module in ("nest/worker", "cloudpickle/cloudpickle"):
+        directory, name = module.split("/")
+        assert f"site/{directory}/__pycache__/{name}.{tag}.pyc" in bundle.files
+    assert worker_bundle.main(["verify", str(root)]) == 0
+    # Changing a pyc is a changed bundle.
+    pyc = next((root / "site" / "nest" / "__pycache__").glob("worker.*.pyc"))
+    pyc.write_bytes(pyc.read_bytes() + b"\0")
+    with pytest.raises(BundleError, match="checksum"):
+        WorkerBundle.load(root)
+
+
+def test_compiled_bundles_are_reproducible(tmp_path):
+    first = WorkerBundle.load(_compiled_bundle(tmp_path / "first"))
+    second = WorkerBundle.load(_compiled_bundle(tmp_path / "elsewhere" / "second"))
+    assert first.bundle_id == second.bundle_id
+    assert first.archive() == second.archive()
+    # Neither the build path nor a timestamp is in the bytecode.
+    for path in (tmp_path / "first" / "site" / "nest" / "__pycache__").glob("*.pyc"):
+        assert str(tmp_path).encode() not in path.read_bytes()
+
+
+_IMPORT_FROM_BUNDLE = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import nest.worker, cloudpickle
+assert sys.dont_write_bytecode
+print(nest.worker.__file__, nest.worker.__cached__)
+print(cloudpickle.__file__, cloudpickle.__cached__)
+"""
+
+
+def test_a_compiled_bundle_is_imported_from_its_bytecode(tmp_path):
+    root = _compiled_bundle(tmp_path / "bundle")
+    site = root / "site"
+    # `unchecked-hash` bytecode is never revalidated, so a source that would fail
+    # proves the import ran the bundle's bytecode, not the source.
+    (site / "nest" / "worker.py").write_text("raise RuntimeError('source was used')\n")
+    (site / "cloudpickle" / "__init__.py").write_text("raise RuntimeError('source was used')\n")
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", _IMPORT_FROM_BUNDLE, str(site)],
+        check=False,
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+    )
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert len(lines) == 2
+    for line in lines:
+        source, cached = line.split()
+        assert Path(source).is_relative_to(site)
+        assert Path(cached).is_relative_to(site)
+        assert cached.endswith(".pyc")
+
+
+def test_compiling_refuses_an_unsafe_bundle_before_writing(tmp_path):
+    root = tmp_path / "bundle"
+    (root / "scripts").mkdir(parents=True)
+    (root / "site").mkdir()
+    (root / "site" / "m.py").write_text("")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / "site" / "link").symlink_to(outside)
+    with pytest.raises(BundleError, match="not a regular file"):
+        seal(root, machine="x86_64", python=sys.implementation.cache_tag, precompile=True)
+    assert not list(tmp_path.rglob("*.pyc"))
+
+
+def test_compiling_refuses_a_symlinked_bundle_directory(tmp_path):
+    real = tmp_path / "real"
+    (real / "scripts").mkdir(parents=True)
+    (real / "site").mkdir()
+    (real / "site" / "m.py").write_text("")
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    with pytest.raises(BundleError, match="symlink"):
+        seal(link, machine="x86_64", python=sys.implementation.cache_tag, precompile=True)
+    assert not list(tmp_path.rglob("*.pyc"))
+    assert not (real / "SHA256SUMS").exists()
+
+
+def test_bytecode_is_not_written_for_another_python(tmp_path):
+    root = tmp_path / "bundle"
+    (root / "scripts").mkdir(parents=True)
+    (root / "site").mkdir()
+    (root / "site" / "m.py").write_text("")
+    with pytest.raises(BundleError, match="runtime image's Python"):
+        seal(root, machine="x86_64", python="cpython-299", precompile=True)
+    assert not list(root.rglob("*.pyc"))
+    assert not (root / "SHA256SUMS").exists()
+
+
+def test_the_build_script_precompiles():
+    script = (REPOSITORY / "scripts" / "build-worker-bundle.sh").read_text()
+    assert "--compile" in script
+    assert "--no-compile" in script

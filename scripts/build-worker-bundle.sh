@@ -14,7 +14,9 @@
 #   NEST_WORKER_PLATFORM  uv target platform (default: <machine>-manylinux_2_28).
 #   NEST_WORKER_PYTHON    Runtime image's Python version (default: 3.14).
 #   PYTHON                Python that runs `nest.worker_bundle seal`
-#                         (default: `uv run --frozen --no-dev python`).
+#                         (default: `uv run --frozen --no-dev python`). It
+#                         precompiles site/ into .pyc files, so it must be the
+#                         runtime image's Python version (sealing fails otherwise).
 
 set -euo pipefail
 
@@ -60,4 +62,4 @@ mkdir -p "$out/scripts"
 cp scripts/worker.sbatch scripts/environment-smoke.sbatch "$out/scripts/"
 
 ${PYTHON:-uv run --frozen --no-dev python} -m nest.worker_bundle seal "$out" \
-    --machine "$machine" --python "$cache_tag"
+    --machine "$machine" --python "$cache_tag" --compile
