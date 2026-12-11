@@ -235,11 +235,19 @@ terminal and prints plain lines elsewhere, `plain` always prints plain lines, an
 
 
 DEFAULT_HOSTED_KEEPALIVE = 30.0
-"""Seconds between HTTP/2 keepalive PINGs on a hosted connection, within a call
-(H06 contract: 30 to 60 seconds; the Controller accepts one every 20 seconds)."""
+"""Seconds between HTTP/2 keepalive PINGs on a connection through a Cerulean-hosted
+public gateway (H06 contract: 30 to 60 seconds; the Controller accepts one every 20
+seconds)."""
 
 MIN_KEEPALIVE = 20.0
 MAX_KEEPALIVE = 300.0
+
+DEFAULT_KEEPALIVE_TIMEOUT = 10.0
+"""Seconds the SDK waits for the answer to a keepalive PING before it closes the
+connection, failing the calls on it with `UNAVAILABLE`; the next call reconnects."""
+
+MIN_KEEPALIVE_TIMEOUT = 5.0
+MAX_KEEPALIVE_TIMEOUT = 60.0
 
 
 @dataclass(frozen=True)
@@ -2105,10 +2113,16 @@ class ClientConfig:
         auth_url_source (`str | None`): Where `auth_url` came from, one of
             [`config.AUTH_URL_SOURCES`].
         profile (`str`): One of [`config.CLIENT_PROFILE_SOURCES`].
-        keepalive (`float`): Seconds between HTTP/2 keepalive PINGs during a call;
-            `0` sends none. `NEST_CONTROLLER_KEEPALIVE`, else
-            [`config.DEFAULT_HOSTED_KEEPALIVE`] for the hosted profile and `0`
-            otherwise.
+        keepalive (`float`): Seconds between HTTP/2 keepalive PINGs; `0` sends none.
+            `NEST_CONTROLLER_KEEPALIVE`, else [`config.DEFAULT_HOSTED_KEEPALIVE`]
+            through a Cerulean-hosted public gateway (the hosted profile included)
+            and `0` otherwise.
+        keepalive_timeout (`float`): `NEST_CONTROLLER_KEEPALIVE_TIMEOUT`, seconds to
+            wait for a PING's answer before the connection counts as dead, by
+            default [`config.DEFAULT_KEEPALIVE_TIMEOUT`].
+        keepalive_without_calls (`bool`): Whether PINGs continue while the channel
+            has no open call. Only through a Cerulean-hosted public gateway, whose
+            Envoy answers them; a Controller reached directly refuses them (H06).
         tls_root_certificates (`bytes | None`): PEM roots of the hosted profile
             (see [`config.HostedProfile`]); `None` everywhere else.
         preferences_file (`str | None`): `NEST_PREFERENCES_FILE`, where the SDK
@@ -2147,6 +2161,8 @@ class ClientConfig:
     auth_url_source: str | None = None
     profile: str = "local"
     keepalive: float = 0.0
+    keepalive_timeout: float = DEFAULT_KEEPALIVE_TIMEOUT
+    keepalive_without_calls: bool = False
     tls_root_certificates: bytes | None = field(default=None, repr=False)
     preferences_file: str | None = None
     partition: str | None = None
@@ -4731,9 +4747,8 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
             "NEST_HOSTED_SESSION_ADDRESS applies only to a custom NEST_CONTROLLER_ADDRESS "
             f"with NEST_AUTH_URL={HOSTED_AUTH_URL}; unset it"
         )
-    if timeout > PUBLIC_GATEWAY_DEADLINE_MAX and (
-        profile == "hosted" or (address_is_valid and _through_public_gateway(reader, address))
-    ):
+    gateway = profile == "hosted" or (address_is_valid and _through_public_gateway(reader, address))
+    if timeout > PUBLIC_GATEWAY_DEADLINE_MAX and gateway:
         reader.fail(
             f"NEST_RPC_TIMEOUT must be at most {PUBLIC_GATEWAY_DEADLINE_MAX:g} seconds with "
             f"{address}, a Cerulean-hosted public gateway, which ends every call after "
@@ -4745,7 +4760,8 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
                 else ""
             )
         )
-    keepalive = _keepalive(reader, hosted.keepalive if profile == "hosted" else 0.0)
+    keepalive = _keepalive(reader, hosted.keepalive if gateway else 0.0)
+    keepalive_timeout = _keepalive_timeout(reader)
     # A CI token goes only to a Nest named explicitly, never to the zero-env default.
     service_origin = None if by_default and reader.get("NEST_AUTH_URL") is None else auth_url
     service_token, service_principal, audience, github_oidc = _service_identity(
@@ -4763,6 +4779,8 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
         auth_url_source=source,
         profile=profile,
         keepalive=keepalive,
+        keepalive_timeout=keepalive_timeout,
+        keepalive_without_calls=gateway and keepalive > 0,
         tls_root_certificates=roots,
         preferences_file=preferences,
         partition=partition,
@@ -4788,6 +4806,18 @@ def _keepalive(reader: _Reader, default: float) -> float:
             "20 seconds"
         )
         return default
+    return value
+
+
+def _keepalive_timeout(reader: _Reader) -> float:
+    """Reads `NEST_CONTROLLER_KEEPALIVE_TIMEOUT`: 5 to 60 seconds."""
+    value = reader.seconds("NEST_CONTROLLER_KEEPALIVE_TIMEOUT", DEFAULT_KEEPALIVE_TIMEOUT)
+    if not MIN_KEEPALIVE_TIMEOUT <= value <= MAX_KEEPALIVE_TIMEOUT:
+        reader.fail(
+            f"NEST_CONTROLLER_KEEPALIVE_TIMEOUT must be {MIN_KEEPALIVE_TIMEOUT:g} to "
+            f"{MAX_KEEPALIVE_TIMEOUT:g} seconds, got {value:g}"
+        )
+        return DEFAULT_KEEPALIVE_TIMEOUT
     return value
 
 

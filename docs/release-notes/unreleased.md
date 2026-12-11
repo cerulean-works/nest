@@ -21,6 +21,17 @@
   A transport error or timeout on a submission names the execution ID when one
   arrived, and otherwise says the Controller may or may not have received the
   call (#321).
+- **A dead connection fails fast and reconnects.** Through a Cerulean-hosted
+  public gateway (the hosted profile, or Main's `grpc.main.nest.cerulean.works:443`
+  as a custom Controller) the SDK sends an HTTP/2 keepalive PING every 30 s while
+  it holds a connection, even between calls, and closes the connection when one
+  goes unanswered for 10 s. A call on a dead connection then fails with
+  `UNAVAILABLE` within about 40 s instead of at its deadline, and the next call
+  opens a new connection. Before, Main had no keepalive, and the hosted profile
+  waited up to a minute for an answer (grpc's PING timeout overrode its 20 s). `NEST_CONTROLLER_KEEPALIVE_TIMEOUT` (5 to 60 s)
+  tunes the wait; `NEST_CONTROLLER_KEEPALIVE=0` turns it off. To a Controller
+  reached directly, PINGs stay off unless set, and then only during a call. No
+  gateway or Controller change (#350).
 - **`nest execution list`** prints your Project's newest executions and their IDs
   (#321).
 - **`nest limits` and `nest.project_limits()`** show the limits admission enforces

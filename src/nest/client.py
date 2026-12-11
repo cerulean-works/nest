@@ -123,17 +123,28 @@ def channel_options(config: ClientConfig) -> list[tuple[str, int]]:
     The channel options of a Controller connection.
 
     Retries are off, so the channel never sends a call twice: an `Execute` reaches
-    the Controller at most once per attempt the SDK makes. With a keepalive (the
-    hosted profile, or `NEST_CONTROLLER_KEEPALIVE`), HTTP/2 PINGs keep NAT and
-    firewall state alive during a silent call, at an interval the Controller and
-    the gateway accept, and never while no call is open.
+    the Controller at most once per attempt the SDK makes. With a keepalive (by
+    default through a Cerulean-hosted public gateway, or `NEST_CONTROLLER_KEEPALIVE`),
+    HTTP/2 PINGs keep NAT and firewall state alive during a silent call, and a PING
+    unanswered for `keepalive_timeout` closes a dead connection: its calls fail
+    with `UNAVAILABLE` then, not at their deadline, and the next call reconnects.
+    The interval is one the Controller and the gateway accept. PINGs continue
+    while no call is open only through the gateway, whose Envoy answers them; a
+    Controller reached directly refuses them (H06). Every SDK channel lives only
+    for one operation, such as a `.remote()` call or one status read, so such PINGs
+    never outlast the wait they guard.
     """
     options = [("grpc.enable_retries", 0)]
     if config.keepalive > 0:
         options += [
             ("grpc.keepalive_time_ms", int(config.keepalive * 1000)),
-            ("grpc.keepalive_timeout_ms", 20_000),
-            ("grpc.keepalive_permit_without_calls", 0),
+            ("grpc.keepalive_timeout_ms", int(config.keepalive_timeout * 1000)),
+            # grpc 1.8x bounds a keepalive PING's answer by the general PING
+            # timeout (one minute by default), so both are set.
+            ("grpc.http2.ping_timeout_ms", int(config.keepalive_timeout * 1000)),
+            ("grpc.keepalive_permit_without_calls", int(config.keepalive_without_calls)),
+            # Unlimited: a silent call (a queued or running job) sends no data for
+            # minutes, and grpc's default stops PINGing after two.
             ("grpc.http2.max_pings_without_data", 0),
         ]
     return options

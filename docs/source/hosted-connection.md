@@ -66,7 +66,7 @@ print(compute.remote(21))
 | Controller | `grpc.nest.cerulean.works:443` |
 | Transport | TLS 1.2+ verified against the system's public roots, for that name. A failed handshake, an untrusted or expired certificate, or another name is an error; the SDK **never** falls back to plaintext and never overrides the expected name. |
 | Session | Only the session of `https://nest.cerulean.works`. Another `NEST_AUTH_URL` is a configuration error; a session from the retired origin `https://auth.nest.cerulean.works` is never moved over, so run `nest login` again. |
-| Keepalive | HTTP/2 PINGs every 30 seconds during a call (`NEST_CONTROLLER_KEEPALIVE`), never while idle |
+| Keepalive | HTTP/2 PINGs every 30 seconds while the SDK holds a connection for an operation, such as a `.remote()` call (`NEST_CONTROLLER_KEEPALIVE`). One unanswered for 10 seconds (`NEST_CONTROLLER_KEEPALIVE_TIMEOUT`) closes the dead connection, so the call fails then instead of at its deadline, and the next call reconnects. |
 | Retries | None: the channel never sends a call twice |
 | Deadline | `NEST_RPC_TIMEOUT` (900 s), at most 1200 s, the gateway's longest deadline (`grpc_timeout_header_max`) and idle limit. The SDK refuses a longer value. |
 
