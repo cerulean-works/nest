@@ -64,7 +64,7 @@ describe('eventRefWarning', () => {
 describe('statusOf', () => {
 	it('says an approved request is active only while its principal is', () => {
 		expect(statusOf({ status: 'approved', effective: true }).text).toBe('Active');
-		expect(statusOf({ status: 'approved', effective: false }).tone).toBe('warn');
+		expect(statusOf({ status: 'approved', effective: false }).tone).toBe('preempting');
 		expect(statusOf({ status: 'pending', effective: false }).text).toBe('Waiting for approval');
 	});
 });

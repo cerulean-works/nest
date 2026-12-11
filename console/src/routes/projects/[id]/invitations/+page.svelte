@@ -1,19 +1,24 @@
 <script lang="ts">
+	import {
+		Button,
+		Checkbox,
+		ConfirmDialog,
+		CopyButton,
+		EmptyState,
+		FormError,
+		Input,
+		Label,
+		Section,
+		Select
+	} from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { post, q, type Shell } from '#lib/api.ts';
-	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
-	import CopyButton from '#lib/components/CopyButton.svelte';
-	import DataTable, { type Column } from '#lib/components/DataTable.svelte';
-	import FormError from '#lib/components/FormError.svelte';
 	import Page from '#lib/components/Page.svelte';
-	import Section from '#lib/components/Section.svelte';
-	import { Button } from '#lib/components/ui/button/index.js';
-	import { Input } from '#lib/components/ui/input/index.js';
 	import InviteeField from '#lib/components/project/InviteeField.svelte';
-	import NativeSelect from '#lib/components/project/NativeSelect.svelte';
 	import { ROLE_HINT, ROLE_OPTIONS } from '#lib/components/project/roles.ts';
 	import ShownOnce from '#lib/components/project/ShownOnce.svelte';
 	import Unavailable from '#lib/components/project/Unavailable.svelte';
+	import Table, { type Column } from '#lib/components/Table.svelte';
 	import { change } from '#lib/change.ts';
 	import {
 		MAX_BATCH,
@@ -37,7 +42,7 @@
 			? labelOf({ id: project.id, name: project.name, role: project.role ?? '' }, shell.projects)
 			: ''
 	);
-	const trail = $derived([{ label, href: resolve('/projects/[id]', { id: data.id }) }]);
+	const breadcrumbs = $derived([{ label, href: resolve('/projects/[id]', { id: data.id }) }]);
 	const manager = $derived(!!project?.role && MANAGERS.includes(project.role));
 	const invitations = $derived(data.lists?.ok ? data.lists.value[0].invitations : []);
 	const links = $derived(data.lists?.ok ? data.lists.value[1].invite_links : []);
@@ -162,26 +167,88 @@
 	let closing = $state<InviteLink | null>(null);
 	let closeOpen = $state(false);
 
-	const INVITES: Column[] = [
-		{ id: 'email', label: 'Email', fill: true },
-		{ id: 'role', label: 'Role' },
-		{ id: 'status', label: 'Status', from: 'sm' },
-		{ id: 'expires', label: 'Expires', align: 'end', from: 'md' },
-		{ id: 'actions', label: 'Actions', quiet: true, align: 'end' }
+	const INVITES: Column<ProjectInvitation>[] = [
+		{ id: 'email', label: 'Email', minWidth: 160, format: (i) => i.email },
+		{ id: 'role', label: 'Role', width: 110, format: (i) => title(i.role) },
+		{
+			id: 'status',
+			label: 'Status',
+			from: 'sm',
+			format: (i) =>
+				i.delivery ? `${title(i.status)} (email ${i.delivery.status})` : title(i.status)
+		},
+		{ id: 'expires', label: 'Expires', from: 'md', align: 'end', format: (i) => day(i.expires_at) },
+		{ id: 'actions', label: '', align: 'end', minWidth: 140, cell: inviteActions }
 	];
-	const RESULTS: Column[] = [
-		{ id: 'email', label: 'Email', fill: true },
-		{ id: 'outcome', label: 'Outcome' },
-		{ id: 'link', label: 'Link', quiet: true, align: 'end' }
+	const RESULTS: Column<InviteOutcome>[] = [
+		{ id: 'email', label: 'Email', minWidth: 140, format: (r) => r.email },
+		{ id: 'outcome', label: 'Outcome', cell: outcomeCell },
+		{ id: 'link', label: '', align: 'end', minWidth: 48, cell: resultLink }
 	];
-	const LINKS: Column[] = [
-		{ id: 'role', label: 'Role', fill: true },
-		{ id: 'used', label: 'Used', align: 'end' },
-		{ id: 'status', label: 'Status', from: 'sm' },
-		{ id: 'expires', label: 'Expires', align: 'end', from: 'md' },
-		{ id: 'actions', label: 'Actions', quiet: true, align: 'end' }
+	const LINKS: Column<InviteLink>[] = [
+		{ id: 'role', label: 'Role', format: (l) => title(l.role) },
+		{ id: 'used', label: 'Used', align: 'end', format: (l) => `${l.use_count} / ${l.max_uses}` },
+		{ id: 'status', label: 'Status', from: 'sm', width: 110, format: (l) => title(l.status) },
+		{ id: 'expires', label: 'Expires', from: 'md', align: 'end', format: (l) => day(l.expires_at) },
+		{ id: 'actions', label: '', align: 'end', minWidth: 80, cell: linkActions }
 	];
 </script>
+
+{#snippet inviteActions(i: ProjectInvitation)}
+	<Button
+		size="xs"
+		variant="ghost"
+		aria-label="Resend invitation to {i.email}"
+		onclick={() => resend(i)}>Resend</Button
+	>
+	<Button
+		size="xs"
+		variant="ghost"
+		class="text-destructive"
+		aria-label="Revoke invitation to {i.email}"
+		onclick={() => {
+			revoking = i;
+			revokeOpen = true;
+		}}>Revoke</Button
+	>
+{/snippet}
+
+{#snippet outcomeCell(r: InviteOutcome)}
+	<span
+		class={['min-w-0 truncate', r.status !== 'created' && 'text-muted-foreground']}
+		data-cell-hint
+	>
+		{r.status === 'created' && r.emailed ? 'Invited, email queued' : OUTCOME[r.status]}
+	</span>
+{/snippet}
+
+{#snippet resultLink(r: InviteOutcome)}
+	{#if r.link}
+		<CopyButton text={r.link} label="Copy invitation link for {r.email}" size="icon-xs" />
+	{/if}
+{/snippet}
+
+{#snippet linkActions(l: InviteLink)}
+	<Button
+		size="xs"
+		variant="ghost"
+		class="text-destructive"
+		aria-label="Revoke Invite Link for {title(l.role)}, {l.use_count} of {l.max_uses} used"
+		onclick={() => {
+			closing = l;
+			closeOpen = true;
+		}}>Revoke</Button
+	>
+{/snippet}
+
+{#snippet roles(id: string, value: string, set: (role: string) => void)}
+	<Select.Root type="single" bind:value={() => value, set} items={ROLE_OPTIONS}>
+		<Select.Trigger {id} class="w-full" />
+		<Select.Content>
+			{#each ROLE_OPTIONS as r (r.value)}<Select.Item value={r.value} label={r.label} />{/each}
+		</Select.Content>
+	</Select.Root>
+{/snippet}
 
 {#if !data.project.ok}
 	<Unavailable why={data.project.why} />
@@ -189,171 +256,89 @@
 	<Unavailable
 		why={data.lists && !data.lists.ok && data.lists.why !== 'refused' ? data.lists.why : 'refused'}
 		title="Invitations"
-		{trail}
+		{breadcrumbs}
 	/>
 {:else}
-	<Page title="Invitations" {trail} width="narrow">
+	<Page title="Invitations" {breadcrumbs} width="narrow">
 		{#if shown}
 			<div class="mb-6"><ShownOnce label={shown.label} link={shown.link} lead={shown.lead} /></div>
 		{/if}
 
-		<Section
-			title="Email invitations"
-			lead="They accept by signing in with the Google account of that address. Joining grants a Project role only, never HPC access."
-			id="inv-h"
-		>
+		<Section title="Email invitations" id="inv-h">
 			<form class="grid gap-3" onsubmit={invite}>
 				<div class="grid gap-3 sm:grid-cols-[1fr_10rem]">
 					<InviteeField id="inv-email" bind:text={email} />
 					<div class="grid content-start gap-1.5">
-						<label for="inv-role" class="text-[13px] font-medium">Role</label>
-						<NativeSelect id="inv-role" bind:value={role} options={ROLE_OPTIONS} />
+						<Label for="inv-role">Role</Label>
+						{@render roles('inv-role', role, (r) => (role = r))}
 					</div>
 				</div>
-				<p class="text-xs text-muted-foreground">
+				<p class="text-small text-muted-foreground">
 					{ROLE_HINT} One role applies to everyone in this invitation, up to {MAX_BATCH} addresses.
 				</p>
-				<label class="flex items-center gap-2 text-[13px]">
-					<input type="checkbox" bind:checked={send} />
+				<Label>
+					<Checkbox bind:checked={send} />
 					Email the invitations (otherwise copy the links and send them yourself)
-				</label>
+				</Label>
 				<FormError error={inviteError} />
 				<div>
-					<Button type="submit" pending={inviting}>
+					<Button type="submit" variant="primary" pending={inviting}>
 						{addresses.length > 1 ? `Invite ${addresses.length} people` : 'Invite'}
 					</Button>
 				</div>
 			</form>
 
 			{#if results}
-				<h3 class="mt-6 mb-1 text-[13px] font-medium">Results</h3>
+				<h3 class="mt-6 mb-1 text-body font-medium">Results</h3>
 				{#if results.some((r) => r.status === 'created')}
-					<p class="mb-2 text-xs text-muted-foreground">
+					<p class="mb-2 text-small text-muted-foreground">
 						Each link is shown only once: copy the ones you’ll send yourself now.
 					</p>
 				{/if}
-				<DataTable
-					label="Invitation results"
-					columns={RESULTS}
-					rows={results}
-					key={(r: InviteOutcome) => r.email}
-				>
-					{#snippet cell(r: InviteOutcome, col: string)}
-						{#if col === 'email'}
-							{r.email}
-						{:else if col === 'outcome'}
-							<span class={r.status === 'created' ? '' : 'text-muted-foreground'}>
-								{r.status === 'created' && r.emailed ? 'Invited, email queued' : OUTCOME[r.status]}
-							</span>
-						{:else if r.link}
-							<CopyButton text={r.link} label="Copy invitation link for {r.email}" />
-						{/if}
-					{/snippet}
-				</DataTable>
+				<Table label="Invitation results" columns={RESULTS} rows={results} key={(r) => r.email} />
 				{#if results.some((r) => r.status === 'invalid' || r.status === 'rate_limited')}
-					<p class="mt-2 text-xs text-muted-foreground" role="status">
+					<p class="mt-2 text-small text-muted-foreground" role="status">
 						The addresses not invited are back in the field: fix or remove them, then invite again.
 					</p>
 				{/if}
 			{/if}
 
-			<h3 class="mt-6 mb-1 text-[13px] font-medium">Pending</h3>
-			<DataTable
+			<h3 class="mt-6 mb-1 text-body font-medium">Pending</h3>
+			<Table
 				label="Pending email invitations"
 				columns={INVITES}
 				rows={invitations}
-				key={(i: ProjectInvitation) => String(i.id)}
+				key={(i) => String(i.id)}
 			>
-				{#snippet cell(i: ProjectInvitation, col: string)}
-					{#if col === 'email'}
-						{i.email}
-					{:else if col === 'role'}
-						{title(i.role)}
-					{:else if col === 'status'}
-						{i.delivery ? `${title(i.status)} (email ${i.delivery.status})` : title(i.status)}
-					{:else if col === 'expires'}
-						{day(i.expires_at)}
-					{:else}
-						<span class="inline-flex gap-1">
-							<Button
-								size="xs"
-								variant="ghost"
-								aria-label="Resend invitation to {i.email}"
-								onclick={() => resend(i)}>Resend</Button
-							>
-							<Button
-								size="xs"
-								variant="ghost"
-								class="text-destructive"
-								aria-label="Revoke invitation to {i.email}"
-								onclick={() => {
-									revoking = i;
-									revokeOpen = true;
-								}}>Revoke</Button
-							>
-						</span>
-					{/if}
-				{/snippet}
-				{#snippet empty()}No pending invitations.{/snippet}
-			</DataTable>
+				{#snippet empty()}<EmptyState title="No pending invitations" class="py-4" />{/snippet}
+			</Table>
 		</Section>
 
-		<Section
-			title="Invite Links"
-			lead="Anyone with the link who signs in can join, up to the number of uses."
-			id="links-h"
-		>
+		<Section title="Invite Links" id="links-h">
 			<form class="grid gap-3" onsubmit={createLink}>
 				<div class="grid gap-3 sm:grid-cols-[10rem_8rem]">
 					<div class="grid gap-1.5">
-						<label for="link-role" class="text-[13px] font-medium">Role</label>
-						<NativeSelect id="link-role" bind:value={linkRole} options={ROLE_OPTIONS} />
+						<Label for="link-role">Role</Label>
+						{@render roles('link-role', linkRole, (r) => (linkRole = r))}
 					</div>
 					<div class="grid gap-1.5">
-						<label for="link-uses" class="text-[13px] font-medium">Uses</label>
+						<Label for="link-uses">Uses</Label>
 						<Input id="link-uses" type="number" min={1} max={1000} required bind:value={uses} />
 					</div>
 				</div>
-				<p class="text-xs text-muted-foreground">
+				<p class="text-small text-muted-foreground">
 					How many people can join with this link, 1 to 1000.
 				</p>
 				<FormError error={linkError} />
-				<div><Button type="submit" pending={creating}>Create Invite Link</Button></div>
+				<div>
+					<Button type="submit" variant="primary" pending={creating}>Create Invite Link</Button>
+				</div>
 			</form>
 
-			<h3 class="mt-6 mb-1 text-[13px] font-medium">Active</h3>
-			<DataTable
-				label="Invite Links"
-				columns={LINKS}
-				rows={links}
-				key={(l: InviteLink) => String(l.id)}
-			>
-				{#snippet cell(l: InviteLink, col: string)}
-					{#if col === 'role'}
-						{title(l.role)}
-					{:else if col === 'used'}
-						{l.use_count} / {l.max_uses}
-					{:else if col === 'status'}
-						{title(l.status)}
-					{:else if col === 'expires'}
-						{day(l.expires_at)}
-					{:else}
-						<Button
-							size="xs"
-							variant="ghost"
-							class="text-destructive"
-							aria-label="Revoke Invite Link for {title(
-								l.role
-							)}, {l.use_count} of {l.max_uses} used"
-							onclick={() => {
-								closing = l;
-								closeOpen = true;
-							}}>Revoke</Button
-						>
-					{/if}
-				{/snippet}
-				{#snippet empty()}No active Invite Links.{/snippet}
-			</DataTable>
+			<h3 class="mt-6 mb-1 text-body font-medium">Active</h3>
+			<Table label="Invite Links" columns={LINKS} rows={links} key={(l) => String(l.id)}>
+				{#snippet empty()}<EmptyState title="No active Invite Links" class="py-4" />{/snippet}
+			</Table>
 		</Section>
 	</Page>
 
@@ -362,16 +347,18 @@
 		title="Revoke this invitation?"
 		description="The link sent to {revoking?.email ??
 			'them'} stops working. They can be invited again."
-		confirm="Revoke invitation"
-		run={() =>
+		confirmLabel="Revoke invitation"
+		danger
+		onconfirm={() =>
 			change(() => post(`${path}/invitations/${revoking!.id}/revoke`), 'Invitation revoked.')}
 	/>
 	<ConfirmDialog
 		bind:open={closeOpen}
 		title="Revoke this Invite Link?"
 		description="Nobody else can join with it. People who already joined keep their role."
-		confirm="Revoke link"
-		run={() =>
+		confirmLabel="Revoke link"
+		danger
+		onconfirm={() =>
 			change(() => post(`${path}/invite-links/${closing!.id}/revoke`), 'Invite Link revoked.')}
 	/>
 {/if}

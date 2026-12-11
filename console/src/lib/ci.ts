@@ -3,6 +3,8 @@
  * the server's; these only describe what it decided.
  */
 
+import type { StateTone } from '@cerulean-works/ui';
+
 export type CIStatus = 'pending' | 'approved' | 'rejected' | 'withdrawn' | 'expired' | 'revoked';
 
 export interface CIPerson {
@@ -187,24 +189,24 @@ export function eventRefWarning(events: readonly string[], ref: string): string 
 
 /** "Waiting for approval", "Active", ...; an approved request that can't be used says so. */
 export function statusOf(r: Pick<CIRequest, 'status' | 'effective'>): {
-	tone: 'ok' | 'warn' | 'bad' | 'plain' | 'info';
+	tone: StateTone;
 	text: string;
 } {
 	switch (r.status) {
 		case 'pending':
-			return { tone: 'info', text: 'Waiting for approval' };
+			return { tone: 'running', text: 'Waiting for approval' };
 		case 'approved':
 			return r.effective
-				? { tone: 'ok', text: 'Active' }
-				: { tone: 'warn', text: 'Approved, not active' };
+				? { tone: 'finished', text: 'Active' }
+				: { tone: 'preempting', text: 'Approved, not active' };
 		case 'rejected':
-			return { tone: 'bad', text: 'Rejected' };
+			return { tone: 'failed', text: 'Rejected' };
 		case 'revoked':
-			return { tone: 'bad', text: 'Revoked' };
+			return { tone: 'failed', text: 'Revoked' };
 		case 'withdrawn':
-			return { tone: 'plain', text: 'Withdrawn' };
+			return { tone: 'idle', text: 'Withdrawn' };
 		case 'expired':
-			return { tone: 'plain', text: 'Expired' };
+			return { tone: 'idle', text: 'Expired' };
 	}
 }
 

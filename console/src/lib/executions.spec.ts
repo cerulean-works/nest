@@ -100,10 +100,10 @@ describe('executions', () => {
 		expect(stateLabel('UNKNOWN')).toBe('Unknown');
 		expect(stateLabel('RUNNING', true)).toBe('Running · cancel requested');
 		expect(stateLabel('CANCELLED', true)).toBe('Cancelled');
-		expect(toneOf('SUCCEEDED')).toBe('ok');
-		expect(toneOf('FAILED')).toBe('bad');
-		expect(toneOf('UNKNOWN')).toBe('warn');
-		expect(toneOf('RUNNING')).toBe('info');
+		expect(toneOf('SUCCEEDED')).toBe('finished');
+		expect(toneOf('FAILED')).toBe('failed');
+		expect(toneOf('UNKNOWN')).toBe('preempting');
+		expect(toneOf('RUNNING')).toBe('running');
 	});
 
 	it('formats spans, sizes and shapes', () => {
@@ -158,7 +158,7 @@ describe('executions', () => {
 		).toEqual({
 			at: base.queued_at,
 			text: 'Environment ready (cache hit)',
-			tone: 'ok'
+			tone: 'finished'
 		});
 		const built = {
 			...base,
@@ -181,7 +181,7 @@ describe('executions', () => {
 		);
 		expect(failed).toMatchObject({
 			text: 'Environment build failed (job 41): Environment build 41 failed: FAILED',
-			tone: 'bad'
+			tone: 'failed'
 		});
 		const now = new Date('2026-12-10T00:03:05+00:00').getTime();
 		expect(buildStep({ ...built, state: 'running' }, false, now).text).toBe(
@@ -193,7 +193,7 @@ describe('executions', () => {
 		// An attempt that ended without the build's outcome: unknown, never guessed.
 		expect(buildStep({ ...built, state: 'running' }, true)).toMatchObject({
 			text: 'Environment build (job 41): last seen running, outcome not recorded',
-			tone: 'warn'
+			tone: 'preempting'
 		});
 	});
 
@@ -419,8 +419,10 @@ describe('Executions table Resources cell', () => {
 			new URL('../routes/projects/[id]/executions/+page.svelte', import.meta.url),
 			'utf8'
 		);
-		const cell = page.slice(page.indexOf("col === 'shape'"), page.indexOf("col === 'shape'") + 900);
-		expect(cell).toContain('whitespace-nowrap');
-		expect(cell).toContain('<span aria-hidden="true">·</span>');
+		const start = page.indexOf('{#snippet shapeCell(');
+		const cell = page.slice(start, page.indexOf('{/snippet}', start));
+		// One text that truncates (nowrap), so the separator can't land on a line of its own.
+		expect(cell).toContain('truncate');
+		expect(cell).toContain("join(' · ')");
 	});
 });

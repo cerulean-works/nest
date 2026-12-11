@@ -40,13 +40,15 @@ The sidebar lists Home, Invitations (with the number pending) and Connect, then
 your Projects. The Project you are viewing opens in place with its pages. Platform
 administrators also see a **+** (*New project*) on the Projects heading, shown on
 hover or keyboard focus, and always on touch screens and in the phone menu, and a
-*Platform* section. **Cmd+K** (Ctrl+K elsewhere), or
+*Platform* section. **Cmd+K** on a Mac (Ctrl+K elsewhere), or
 *Search* at the top of the sidebar, opens a command menu that finds any page, any
 of your Projects and the theme by name; for a platform administrator it also offers
 *New project* and searches every Project and every person on the server as you
 type. In lists, **j**
 and **k** (then the arrow keys) move through the rows, **Enter** opens one and
-**Escape** lets go. **[** hides and shows the sidebar.
+**Escape** lets go. **[** hides and shows the sidebar. **G** then a letter jumps to
+a page (**G H** Home, **G I** Invitations, **G C** Connect, **G P** your Projects),
+and **?** lists every shortcut.
 
 Names several of your Projects share are told apart by the start of their ID
 (`Shared lab (3f0c1a2b)`), never by guessing. There is no global "current Project":
@@ -317,7 +319,7 @@ browser ──HTTPS──▶ TLS reverse proxy ──HTTP──▶ Controller au
   The Console needs no extra origin, no extra service and no new setting. It is
   served wherever sign-in already is.
 - **A static app, built ahead.** The Console is a SvelteKit app in `console/`
-  (Svelte 5, Tailwind 4, shadcn-svelte, on Flock's design system), built with
+  (Svelte 5, Tailwind 4, on Cerulean's shared `@cerulean-works/ui` library), built with
   `adapter-static` into `nest/auth/console_assets/app/` and committed, so the
   `nest` package and the Controller image need no Node at run time. Pages live in
   the address's hash (`/console#/projects/<id>`), so the server needs no route per
@@ -375,17 +377,32 @@ browser ──HTTPS──▶ TLS reverse proxy ──HTTP──▶ Controller au
 
 ## Design system
 
-The Console uses Flock's design system unchanged (`console/src/routes/layout.css`
-is Flock's token file), with Nest's accent: Nest blue `#8db8e4` as the wash on the
-current row. Links and focus keep Flock's blues. The shell is Flock's: a resizable
-sidebar, a 40px breadcrumb header, Light, Dark and System themes.
+The Console is built from `@cerulean-works/ui`, the component library Cerulean's
+apps share. `console/src/routes/layout.css` imports the library's theme and sets
+one variable, Nest's accent (Nest blue `#8db8e4`); every colour, the type scale,
+the fonts and the focus ring come from the library. The shell is the Console's
+own: a resizable sidebar, a 44px breadcrumb header, Light, Dark and System themes.
 
-- **Components.** shadcn-svelte primitives in `console/src/lib/components/ui`
-  (button, dialog, alert dialog, input, select, dropdown menu, sheet and others),
-  and the Console's own in `console/src/lib/components`: `Page`, `Section`,
-  `DataTable` (a table with j/k keys), `ActionDialog` (a change with its fields and
-  reason), `ConfirmDialog`, `PersonPicker` (search people by name or email),
-  `CopyBlock`, `CopyButton`, `Status` and `Notes` (the messages after a change).
+- **Components.** Buttons, dialogs, menus, fields, `Section`, `DataTable` (a
+  table with j/k keys), `ConfirmDialog`, `EmptyState`, `StateMark`, `CopyBlock`,
+  `CopyButton`, hover hints (`hint`), toasts (`toast`, the messages after a
+  change), the command palette and the keyboard shortcuts all come from the
+  library. The Console keeps only what is its own in
+  `console/src/lib/components`: the shell (`Sidebar`, `AccountMenu`,
+  `CommandMenu`, which fills the palette with Nest's places), `Page` (the
+  library's page with the tab title), `Table` (the library's table, leaving out
+  columns that don't fit its own width), `Notice` (a warning or note in the
+  page's flow), `ActionDialog` (a change with its fields and reason) and
+  `PersonPicker` (search people on the server by name or email).
+- **The listener's own pages.** CLI approval, sign-in results and invitations link
+  the same built stylesheet; `console/src/lib/listener.css` styles them from the
+  library's tokens. They run no script, so it repeats the library's dark tokens
+  under the operating system's setting, and `tests/test_listener_pages.py` fails
+  when the two differ: copy the library's `.dark` blocks again after an upgrade
+  that changes them.
+- **Keys.** The Console declares its places once, in `CommandMenu`: the palette's
+  *Go to* rows, the `G` then letter jumps and the `?` sheet of shortcuts all read
+  them.
 - **Patterns.** One title per page in the header; a polite live region for
   outcomes; empty, denied, not-available and failure states on every page;
   destructive changes go through a confirmation that says what changes; a refused
@@ -393,8 +410,9 @@ sidebar, a 40px breadcrumb header, Light, Dark and System themes.
   has a visible label and a placeholder that is an example, never an instruction to
   paste an ID. Content is inserted as text only.
 
-When adding a page, build it from these components, and never insert markup from
-data.
+When adding a page, build it from the library's components, use its type scale
+(`text-micro|small|body|large|title|display`) and never insert markup from data.
+A component the library lacks is proposed there, not copied here.
 
 ## Develop the Console
 

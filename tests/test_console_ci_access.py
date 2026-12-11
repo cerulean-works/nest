@@ -496,7 +496,7 @@ class CIAccessBrowserTests(_BrowserBase, _CIBase):
         self.go(f"/projects/{pid}/ci-access", "CI access")
         self.page.get_by_role("link", name="example-org/pipeline").click()
         self.page.get_by_role("heading", name="example-org/pipeline", level=1).wait_for()
-        yaml = self.page.get_by_label("GitHub Actions workflow", exact=True).inner_text()
+        yaml = self.page.get_by_role("region", name="Workflow").locator("pre").inner_text()
         for value in (AUDIENCE, str(principal), str(pid), "id-token: write"):
             self.assertIn(value, yaml)
         self.page.get_by_role("button", name="Copy: GitHub Actions workflow").wait_for()
@@ -550,7 +550,7 @@ class CIAccessBrowserTests(_BrowserBase, _CIBase):
         dialog.get_by_label("Reason", exact=True).fill("wrong repository")
         dialog.get_by_role("button", name="Reject", exact=True).click()
         self.note("Request rejected.")
-        self.page.get_by_text("No requests are waiting.").wait_for()
+        self.page.get_by_text("No requests are waiting").wait_for()
         self.assertEqual(
             self.conn.execute("SELECT status, decision_reason FROM ci_access_requests").fetchall(),
             [("rejected", "wrong repository")],

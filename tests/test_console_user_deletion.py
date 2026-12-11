@@ -134,7 +134,7 @@ class ConsoleUserDeletionTests(_AdminBrowserBase):
         # Gone from the directory and the people picker; listed in the Deleted view.
         self.nav.get_by_role("link", name="Users").click()
         self.page.get_by_label("Find a person").fill("builder")
-        self.page.get_by_text("Nobody matches “builder”.").wait_for()
+        self.page.get_by_text("Nobody matches “builder”").wait_for()
         self.page.get_by_role("button", name="Deleted").click()
         self.page.get_by_test_id("deleted-view").wait_for()
         deleted = self.page.get_by_role("table", name="Deleted users matching builder")

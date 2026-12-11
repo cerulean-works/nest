@@ -1,7 +1,7 @@
+import { toast } from '@cerulean-works/ui';
 import { invalidate, invalidateAll } from '$app/navigation';
 import { ApiError, SHELL, SignedOut } from './api.ts';
 import { describe } from './messages.ts';
-import { notify } from './notify.svelte.ts';
 
 /**
  * Whether a refusal means the caller's access changed under the page: the Project is gone or
@@ -24,13 +24,14 @@ export async function change<T>(run: () => Promise<T>, done?: string | ((r: T) =
 	try {
 		const result = await run();
 		await invalidateAll();
-		if (done) notify(typeof done === 'function' ? done(result) : done);
+		if (done) toast.success(typeof done === 'function' ? done(result) : done);
 		return result;
 	} catch (error) {
 		const message = describe(error);
 		if (error instanceof SignedOut) await invalidate(SHELL);
 		else if (accessChanged(error)) {
-			notify(message, 'bad');
+			// Long enough to read: the form it was about may be gone.
+			toast.error(message, { duration: 8000 });
 			await invalidateAll();
 		}
 		throw new Error(message, { cause: error });

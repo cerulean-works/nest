@@ -40,7 +40,7 @@
 						: `${name} wasn’t a platform administrator.`
 		)}
 >
-	<div class="grid gap-2 rounded-md border border-divider p-3 text-[13px]" data-testid="role-scope">
+	<div class="grid gap-2 rounded-md border border-divider p-3 text-body" data-testid="role-scope">
 		<p class="font-medium">What this changes</p>
 		{#if grant}
 			<p>

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { hint } from '#lib/hint.svelte.ts';
+	import { hint } from '@cerulean-works/ui';
 	import { clampWidth, type Width } from '#lib/widths.ts';
 
 	interface Props {
@@ -112,8 +112,8 @@
 	class={[
 		'group/resize absolute z-10 touch-none outline-none',
 		axis === 'y'
-			? 'inset-x-0 -bottom-[4px] h-[7px] cursor-row-resize'
-			: ['inset-y-0 w-[7px] cursor-col-resize', edge === 'left' ? '-left-[4px]' : '-right-[4px]'],
+			? 'inset-x-0 -bottom-1 h-[7px] cursor-row-resize'
+			: ['inset-y-0 w-[7px] cursor-col-resize', edge === 'left' ? '-left-1' : '-right-1'],
 		className
 	]}
 	{onpointerdown}
@@ -123,7 +123,7 @@
 >
 	<div
 		class={[
-			'absolute transition-colors',
+			'absolute',
 			axis === 'y' ? 'inset-x-0 top-[3px] h-px' : 'inset-y-0 left-[3px] w-px',
 			dragging
 				? 'bg-ring'

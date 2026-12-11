@@ -1,6 +1,5 @@
 <script lang="ts">
-	import CheckIcon from '@lucide/svelte/icons/circle-check';
-	import CircleIcon from '@lucide/svelte/icons/circle-dashed';
+	import { Button, CopyButton, EmptyState, Icon, Section, StateMark } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import type { Shell } from '#lib/api.ts';
@@ -18,12 +17,8 @@
 	import JoinSupportDialog from '#lib/components/admin/JoinSupportDialog.svelte';
 	import LinkAccountDialog from '#lib/components/admin/LinkAccountDialog.svelte';
 	import { effectOf, policyLine } from '#lib/components/admin/provider.ts';
-	import CopyButton from '#lib/components/CopyButton.svelte';
-	import DataTable, { type Column } from '#lib/components/DataTable.svelte';
 	import Page from '#lib/components/Page.svelte';
-	import Section from '#lib/components/Section.svelte';
-	import Status from '#lib/components/Status.svelte';
-	import { Button } from '#lib/components/ui/button/index.js';
+	import Table, { type Column } from '#lib/components/Table.svelte';
 	import { day, title } from '#lib/messages.ts';
 	import { supportLabel } from '#lib/projects.ts';
 	import type {
@@ -40,6 +35,7 @@
 	const access = $derived(data.access);
 	const project = $derived(access?.project);
 	const readiness = $derived(access ? readinessOf(access) : null);
+	const ready = $derived(!!readiness?.evaluated && !readiness.missing.length);
 
 	// Each requirement in place, as the server judges it; where it can't, what is recorded.
 	const done = (k: Requirement) => {
@@ -49,7 +45,6 @@
 		if (k === 'account') return access.accounts.some((l) => l.is_default);
 		return access.provider_approvals.some((a) => a.status === 'approved');
 	};
-	const ready = $derived(!!readiness?.evaluated && !readiness.missing.length);
 	/** The caller's own membership, from the shell: administering a Project doesn't make it theirs. */
 	const membership = $derived(
 		(page.data.shell as Shell).projects.find((p) => p.id === project?.id) ?? null
@@ -89,32 +84,80 @@
 		account: { label: 'Link an account', open: () => (linking = true) }
 	};
 
-	const MEMBER_COLUMNS: Column[] = [
-		{ id: 'name', label: 'Name', fill: true },
-		{ id: 'email', label: 'Email', from: 'sm' },
-		{ id: 'role', label: 'Role' },
-		{ id: 'added', label: 'Added', align: 'end', from: 'md' }
+	const MEMBER_COLUMNS: Column<AdminMember>[] = [
+		{ id: 'name', label: 'Name', minWidth: 160, cell: memberCell },
+		{ id: 'email', label: 'Email', from: 'sm', cell: emailCell },
+		{ id: 'role', label: 'Role', width: 110, cell: roleCell },
+		{ id: 'added', label: 'Added', from: 'md', align: 'end', format: (m) => day(m.created_at) }
 	];
-	const APPROVAL_COLUMNS: Column[] = [
-		{ id: 'provider', label: 'Provider' },
-		{ id: 'status', label: 'Record' },
-		{ id: 'effect', label: 'Effect here', fill: true, from: 'sm' },
-		{ id: 'updated', label: 'Updated', align: 'end', from: 'md' },
-		{ id: 'actions', label: 'Actions', quiet: true, align: 'end' }
+	const APPROVAL_COLUMNS: Column<ProviderApproval>[] = [
+		{ id: 'provider', label: 'Provider', width: 160, cell: providerCell },
+		{ id: 'status', label: 'Record', width: 120, cell: recordCell },
+		{ id: 'effect', label: 'Effect here', from: 'sm', cell: effectCell },
+		{ id: 'updated', label: 'Updated', from: 'md', align: 'end', format: (a) => day(a.updated_at) },
+		{ id: 'actions', label: '', align: 'end', minWidth: 80, cell: approvalActionsCell }
 	];
-	const BUTTON_ROW =
-		'flex items-center gap-3 border-b border-divider py-2 text-[13px] last:border-b-0';
+	const BUTTON_ROW = 'flex items-center gap-3 border-b border-divider py-2 last:border-b-0';
 </script>
+
+{#snippet memberCell(m: AdminMember)}
+	<span class="min-w-0 truncate font-medium" data-cell-hint>{nameOf(m)}</span>
+{/snippet}
+
+{#snippet emailCell(m: AdminMember)}
+	<span class="min-w-0 truncate text-muted-foreground" data-cell-hint>{m.email}</span>
+{/snippet}
+
+{#snippet roleCell(m: AdminMember)}
+	<span class="min-w-0 truncate" data-cell-hint>
+		{title(m.role)}
+		{#if supportLabel(m.support_expires_at)}
+			<span class="text-muted-foreground">· {supportLabel(m.support_expires_at)}</span>
+		{/if}
+	</span>
+{/snippet}
+
+{#snippet providerCell(a: ProviderApproval)}
+	<span class="min-w-0 truncate font-mono" data-cell-hint>{a.provider}</span>
+{/snippet}
+
+{#snippet recordCell(a: ProviderApproval)}
+	<StateMark
+		state={a.status === 'approved' ? 'finished' : a.status === 'revoked' ? 'failed' : 'idle'}
+		label={title(a.status)}
+	/>
+{/snippet}
+
+{#snippet effectCell(a: ProviderApproval)}
+	<span class="min-w-0 truncate text-muted-foreground" data-cell-hint>
+		{access && effectOf(a, access.policy)}
+	</span>
+{/snippet}
+
+{#snippet approvalActionsCell(a: ProviderApproval)}
+	{#if a.status === 'approved'}
+		<Button
+			size="xs"
+			variant="ghost"
+			class="text-destructive"
+			aria-label="Revoke the {a.provider} approval"
+			onclick={() => {
+				revokingApproval = a;
+				revokeApprovalOpen = true;
+			}}>Revoke</Button
+		>
+	{/if}
+{/snippet}
 
 {#if access && project && readiness}
 	<Page
 		title={project.name}
-		trail={[
+		breadcrumbs={[
 			{ label: 'Platform', href: resolve('/admin') },
 			{ label: 'All projects', href: resolve('/admin') }
 		]}
 	>
-		<p class="flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px] text-muted-foreground">
+		<p class="flex flex-wrap items-center gap-x-4 gap-y-1 text-body text-muted-foreground">
 			<span>
 				Owner: <span class="text-foreground"
 					>{project.owner
@@ -124,16 +167,16 @@
 			</span>
 			<span>Created {day(project.created_at)}</span>
 			<span class="inline-flex items-center gap-0.5">
-				ID <span class="font-mono text-[12px]">{project.id}</span>
-				<CopyButton text={project.id} label="Copy Project ID" />
+				ID <span class="font-mono text-small">{project.id}</span>
+				<CopyButton text={project.id} label="Copy Project ID" size="icon-xs" />
 			</span>
 		</p>
-		<p class="mt-1 text-[13px] text-muted-foreground">
+		<p class="mt-1 text-body text-muted-foreground">
 			{#if membership}
 				You’re its {title(membership.role)}.
 				<a
 					href={resolve('/projects/[id]', { id: project.id })}
-					class="text-link underline-offset-3 hover:underline">Open it in your Projects</a
+					class="text-link underline-offset-4 hover:underline">Open it in your Projects</a
 				>
 			{:else}
 				You aren’t a member, so it isn’t in your Projects. Administering it here gives you no
@@ -141,94 +184,74 @@
 			{/if}
 		</p>
 		{#if !membership && !project.deleted_at}
-			<div class="mt-2">
-				<Button size="sm" variant="outline" onclick={() => (joining = true)}>Join as support</Button
-				>
-				<span class="ml-2 text-xs text-muted-foreground"
-					>Time-limited and audited; the Owner and Admins are told.</span
-				>
+			<div class="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1">
+				<Button size="sm" onclick={() => (joining = true)}>Join as support</Button>
+				<span class="text-small text-muted-foreground">
+					Time-limited and audited; the Owner and Admins are told.
+				</span>
 			</div>
 		{/if}
 
 		<div class="mt-6">
-			<Section
-				id="ready-h"
-				title="Ready to run"
-				lead={ready
-					? 'Everything is in place. Members with the Member role or above can run work.'
-					: 'Its members can run work once all three are in place. Each is granted on its own.'}
-			>
+			<Section id="ready-h" title="Ready to run">
+				<!-- The section's state in words, not a caption: it changes with the checklist. -->
+				<p class="mb-3 text-muted-foreground">
+					{ready
+						? 'Everything is in place. Members with the Member role or above can run work.'
+						: 'Its members can run work once all three are in place. Each is granted on its own.'}
+				</p>
 				<ul class="rounded-md border border-divider px-3">
 					{#each ORDER as k (k)}
 						{@const ok = done(k)}
 						<li class={BUTTON_ROW}>
 							{#if ok}
-								<CheckIcon class="size-4 flex-none text-state-finished" aria-hidden="true" />
+								<Icon name="circle-check" class="text-state-finished" />
 							{:else}
-								<CircleIcon class="size-4 flex-none text-faint" aria-hidden="true" />
+								<Icon name="circle-dashed" class="text-faint" />
 							{/if}
 							<div class="min-w-0 flex-1">
 								<p class="font-medium">
 									{REQUIREMENTS[k].label}
 									<span class="sr-only">{ok ? '(in place)' : '(missing)'}</span>
 								</p>
-								<p class="text-xs text-muted-foreground">{REQUIREMENTS[k].gloss}</p>
+								<p class="text-small text-muted-foreground">{REQUIREMENTS[k].gloss}</p>
 							</div>
 							{#if !ok}
-								<Button size="sm" onclick={ACTION[k].open}>{ACTION[k].label}</Button>
+								<Button size="sm" variant="primary" onclick={ACTION[k].open}
+									>{ACTION[k].label}</Button
+								>
 							{/if}
 						</li>
 					{/each}
 				</ul>
 				{#if !readiness.evaluated}
-					<p class="mt-2 text-xs text-muted-foreground">
+					<p class="mt-2 text-small text-muted-foreground">
 						This Nest doesn’t report whether the Project can run here, so these show what is
 						recorded. The Controller still checks on every call.
 					</p>
 				{/if}
 			</Section>
 
-			<Section
-				id="members-h"
-				title="Members ({members.length})"
-				lead="The Owner and Admins invite and manage members from the Project’s own page. Being a platform administrator doesn’t make you one."
-			>
+			<Section id="members-h" title="Members" count={members.length}>
 				{#if access.members}
-					<DataTable
+					<Table
 						columns={MEMBER_COLUMNS}
 						rows={members}
-						key={(m: AdminMember) => m.user_id}
+						key={(m) => m.user_id}
 						label="Members"
+						href={(m) => resolve('/admin/users/[id]', { id: m.user_id })}
+						rowLabel={nameOf}
 					>
-						{#snippet cell(m, id)}
-							{#if id === 'name'}
-								<a
-									class="font-medium hover:underline"
-									href={resolve('/admin/users/[id]', { id: m.user_id })}>{nameOf(m)}</a
-								>
-							{:else if id === 'email'}
-								<span class="text-muted-foreground">{m.email ?? '—'}</span>
-							{:else if id === 'role'}
-								{title(m.role)}
-								{#if supportLabel(m.support_expires_at)}
-									<span class="block text-xs text-muted-foreground"
-										>{supportLabel(m.support_expires_at)}</span
-									>
-								{/if}
-							{:else}
-								<span class="text-muted-foreground">{day(m.created_at)}</span>
-							{/if}
-						{/snippet}
-						{#snippet empty()}No members.{/snippet}
-					</DataTable>
+						{#snippet empty()}<EmptyState title="No members" class="py-4" />{/snippet}
+					</Table>
 				{:else}
-					<p class="text-[13px] text-muted-foreground">This Nest doesn’t list members here yet.</p>
+					<p class="text-body text-muted-foreground">This Nest doesn’t list members here yet.</p>
 				{/if}
 			</Section>
 
-			<Section id="platforms-h" title="Platforms" lead={REQUIREMENTS.platform.gloss}>
-				{#snippet action()}
-					<Button size="sm" variant="outline" onclick={() => (granting = true)}>Grant</Button>
+			<Section id="platforms-h" title="Platforms">
+				{#snippet actions()}
+					<Button size="sm" onclick={() => (granting = true)}>Grant</Button>
 				{/snippet}
 				{#each access.platforms as p (p.id)}
 					<div class={BUTTON_ROW}>
@@ -248,20 +271,22 @@
 						>
 					</div>
 				{:else}
-					<p class="text-[13px] text-muted-foreground">No Platform granted yet.</p>
+					<p class="text-body text-muted-foreground">No Platform granted yet.</p>
 				{/each}
 			</Section>
 
-			<Section id="accounts-h" title="Slurm accounts" lead={REQUIREMENTS.account.gloss}>
-				{#snippet action()}
-					<Button size="sm" variant="outline" onclick={() => (linking = true)}>Link</Button>
+			<Section id="accounts-h" title="Slurm accounts">
+				{#snippet actions()}
+					<Button size="sm" onclick={() => (linking = true)}>Link</Button>
 				{/snippet}
 				{#each access.accounts as l (`${l.platform_id}:${l.account.account_name}`)}
 					<div class={BUTTON_ROW}>
 						<span class="min-w-0 flex-1">
 							<span class="font-mono font-medium">{l.account.account_name}</span>
 							<span class="text-muted-foreground">on {platformName(l.platform_id)}</span>
-							{#if l.is_default}<span class="ml-1"><Status tone="info">Default</Status></span>{/if}
+							{#if l.is_default}
+								<StateMark state="running" label="Default" class="ml-1 align-middle" />
+							{/if}
 						</span>
 						<Button
 							size="sm"
@@ -275,54 +300,31 @@
 						>
 					</div>
 				{:else}
-					<p class="text-[13px] text-muted-foreground">No Slurm account linked yet.</p>
+					<p class="text-body text-muted-foreground">No Slurm account linked yet.</p>
 				{/each}
 			</Section>
 
-			<Section id="provider-h" title="Provider approvals" lead={policyLine(access.policy)}>
-				{#snippet action()}
-					<Button size="sm" variant="outline" onclick={() => (approving = true)}>Approve</Button>
+			<Section id="provider-h" title="Provider approvals">
+				{#snippet actions()}
+					<Button size="sm" onclick={() => (approving = true)}>Approve</Button>
 				{/snippet}
-				<DataTable
+				<!-- Which rule decides here, which the records below may or may not change. -->
+				<p class="mb-3 text-muted-foreground">{policyLine(access.policy)}</p>
+				<Table
 					columns={APPROVAL_COLUMNS}
 					rows={access.provider_approvals}
 					key={(a) => a.provider}
 					label="Provider approvals"
 				>
-					{#snippet cell(a, id)}
-						{#if id === 'provider'}
-							<span class="font-mono">{a.provider}</span>
-						{:else if id === 'status'}
-							<Status
-								tone={a.status === 'approved' ? 'ok' : a.status === 'revoked' ? 'bad' : 'plain'}
-								>{title(a.status)}</Status
-							>
-						{:else if id === 'effect'}
-							<span class="text-muted-foreground">{effectOf(a, access.policy)}</span>
-						{:else if id === 'updated'}
-							<span class="text-muted-foreground">{day(a.updated_at)}</span>
-						{:else if a.status === 'approved'}
-							<Button
-								size="sm"
-								variant="ghost"
-								class="text-destructive"
-								aria-label="Revoke the {a.provider} approval"
-								onclick={() => {
-									revokingApproval = a;
-									revokeApprovalOpen = true;
-								}}>Revoke</Button
-							>
-						{/if}
-					{/snippet}
-					{#snippet empty()}No approval recorded yet.{/snippet}
-				</DataTable>
+					{#snippet empty()}<EmptyState title="No approval recorded yet" class="py-4" />{/snippet}
+				</Table>
 			</Section>
 
-			<Section id="activity-h" title="Recent changes" lead="From the security audit log.">
+			<Section id="activity-h" title="Recent changes">
 				{#if data.events}
 					<ActivityList events={data.events} names={data.names ?? {}} label="Recent changes" />
 				{:else}
-					<p class="text-[13px] text-muted-foreground">The audit log couldn’t be read.</p>
+					<p class="text-body text-muted-foreground">The audit log couldn’t be read.</p>
 				{/if}
 			</Section>
 		</div>

@@ -1089,6 +1089,11 @@ class _ExecutionsBrowserBase(_ConsoleExecutionsBase):
             page,
         )
 
+    def pick(self, label: str, option: str):
+        """Chooses an option in one of the listing's filter menus."""
+        self.page.get_by_label(label).click()
+        self.page.get_by_role("option", name=option, exact=True).click()
+
     def shoot(self, name: str, page=None):
         page = page or self.page
         for label, width in (("desktop", 1440), ("laptop", 1024), ("mobile", 390)):
@@ -1101,6 +1106,9 @@ class _ExecutionsBrowserBase(_ConsoleExecutionsBase):
                 ".map((e) => e.scrollWidth - e.clientWidth))"
             )
             self.assertLessEqual(overflow, 0, f"{name} scrolls sideways at {width} px")
+            # Nor does the document grow below the window: only the page's own pane scrolls.
+            below = page.evaluate("document.documentElement.scrollHeight - window.innerHeight")
+            self.assertLessEqual(below, 0, f"{name} stretches the document at {width} px")
         page.set_viewport_size({"width": 1280, "height": 900})
 
 
@@ -1131,9 +1139,9 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         self.assertEqual(
             pages.get_by_role("link", name="Executions").get_attribute("aria-current"), "page"
         )
-        self.page.get_by_label("State").select_option("FAILED")
-        table.get_by_text("No Executions match these filters.").wait_for()
-        self.page.get_by_label("State").select_option("")
+        self.pick("State", "Failed")
+        table.get_by_text("No Executions match these filters").wait_for()
+        self.pick("State", "All states")
         table.get_by_role("link", name=mine[:12]).click()
         self.page.get_by_role("heading", name=f"Execution {mine[:12]}", level=1).wait_for()
         log = self.page.get_by_label("Function output")
@@ -1253,7 +1261,7 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         self.listing()
         self.page.get_by_role("heading", name="No Executions yet").wait_for()
         self.platforms.revoke_project(self.platform_id, self.project, **OPS)
-        self.page.get_by_label("State").select_option("FAILED")
+        self.pick("State", "Failed")
         self.page.get_by_role("heading", name="Not set up to run here").wait_for()
         self.assertEqual(self.problems, [])
 
@@ -1412,7 +1420,7 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         self.shoot("executions-cancel")
         dialog.get_by_role("button", name="Cancel run").click()
         dialog.wait_for(state="detached")
-        self.page.get_by_role("status").get_by_text("Cancellation requested.").first.wait_for()
+        self.page.locator("[data-sonner-toast]").get_by_text("Cancellation requested.").wait_for()
         self.assertEqual(len(self.hpc.calls("scancel")), 1)
         # FakeHpc's scancel ends the job at once: the page shows the state Slurm reports.
         self.page.get_by_label("Execution summary").get_by_text("Cancelled", exact=True).wait_for()
