@@ -492,15 +492,20 @@ class RecoveryTests(_Base):
     def test_worker_sbatch_time_is_recorded_once_and_only_for_the_worker(self):
         execution, _ = self.register()
         attempt = self.begin(execution.execution_id)
-        self.assertIsNone(self.registry.get_attempt(attempt.id).worker_sbatch_at)
+        self.assertIsNone(self.worker_sbatch_at(attempt.id))
         # An environment build's fence is not the worker's.
         self.assertTrue(self.registry.pass_sbatch_fence(attempt.id))
-        self.assertIsNone(self.registry.get_attempt(attempt.id).worker_sbatch_at)
+        self.assertIsNone(self.worker_sbatch_at(attempt.id))
         self.assertTrue(self.registry.pass_sbatch_fence(attempt.id, worker=True))
-        first = self.registry.get_attempt(attempt.id).worker_sbatch_at
+        first = self.worker_sbatch_at(attempt.id)
         self.assertIsNotNone(first)
         self.assertTrue(self.registry.pass_sbatch_fence(attempt.id, worker=True))
-        self.assertEqual(self.registry.get_attempt(attempt.id).worker_sbatch_at, first)
+        self.assertEqual(self.worker_sbatch_at(attempt.id), first)
+
+    def worker_sbatch_at(self, attempt_id):
+        current = self.registry.get_attempt(attempt_id)
+        assert current is not None
+        return current.worker_sbatch_at
 
     def test_interrupted_submissions_become_unknown_and_block_blind_retry(self):
         execution, _ = self.register()

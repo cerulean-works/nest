@@ -271,7 +271,7 @@ describe('executions', () => {
 				'Accepted by Nest',
 				'Environment build submitted (job 41)',
 				'Environment built in 1 min 42 s (job 41)',
-				'Sent to Slurm (sbatch)',
+				'Slurm submission started (sbatch)',
 				'Slurm job 42 recorded'
 			]);
 			// The build's sbatch time is on the build row, not the worker's.
@@ -292,12 +292,34 @@ describe('executions', () => {
 			);
 			expect(built[3]).toMatchObject({
 				at: '2026-12-10T06:02:55+00:00',
-				text: 'Sent to Slurm (sbatch)'
+				text: 'Slurm submission started (sbatch)'
 			});
 			const plain = submissionSteps(
 				attempt({ sbatch_started_at: '2026-12-10T06:01:00+00:00', slurm_job_id: 7 })
 			);
-			expect(plain.find((s) => s.text.startsWith('Sent to Slurm'))?.text).toBe(built[3].text);
+			expect(plain.find((s) => s.text.startsWith('Slurm submission started'))?.text).toBe(
+				built[3].text
+			);
+		});
+
+		it('says only that submission started when the fence passed but no job was recorded', () => {
+			const steps = submissionSteps(
+				attempt({
+					state: 'UNKNOWN',
+					sbatch_started_at: '2026-12-10T06:01:00+00:00',
+					worker_sbatch_at: '2026-12-10T06:02:55+00:00',
+					submitted_at: null,
+					slurm_job_id: null,
+					environment_build: { ...env, source: 'build', state: 'succeeded' }
+				})
+			);
+			expect(steps.map((s) => s.text)).toEqual([
+				'Accepted by Nest',
+				'Environment build submitted (job 41)',
+				'Environment built in 1 min 42 s (job 41)',
+				'Slurm submission started (sbatch)'
+			]);
+			expect(steps[3].at).toBe('2026-12-10T06:02:55+00:00');
 		});
 
 		it('puts a cache hit in the same place, before the worker sbatch', () => {
@@ -312,7 +334,7 @@ describe('executions', () => {
 			expect(steps.map((s) => s.text)).toEqual([
 				'Accepted by Nest',
 				'Environment ready (cache hit)',
-				'Sent to Slurm (sbatch)',
+				'Slurm submission started (sbatch)',
 				'Slurm job 42 recorded'
 			]);
 			expect(steps[2].at).toBe('2026-12-10T06:01:05+00:00');
@@ -375,7 +397,7 @@ describe('executions', () => {
 			);
 			expect(steps.map((s) => s.text)).toEqual([
 				'Accepted by Nest',
-				'Sent to Slurm (sbatch)',
+				'Slurm submission started (sbatch)',
 				'Slurm job recorded'
 			]);
 		});

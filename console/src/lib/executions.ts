@@ -114,7 +114,7 @@ export interface Attempt {
 	error_message: string | null;
 	created_at: string | null;
 	sbatch_started_at: string | null;
-	/** When the worker's own `sbatch` ran; null for older records, never estimated. */
+	/** When the Controller passed its fence for the worker's `sbatch` (submission began, not proof Slurm accepted a job); null for older records, never estimated. */
 	worker_sbatch_at?: string | null;
 	submitted_at: string | null;
 	finished_at: string | null;
@@ -512,7 +512,7 @@ export function submissionSteps(a: Attempt): TimelineStep[] {
 	if (workerSent)
 		out.push({
 			at: workerAt,
-			text: 'Sent to Slurm (sbatch)',
+			text: 'Slurm submission started (sbatch)',
 			tone: 'plain'
 		});
 	if (a.submitted_at)
