@@ -5,6 +5,7 @@ The doctor is checked against recorded `docker` answers (the states seen in the
 daemon is available, against a real never-started container of a throwaway project.
 """
 
+import contextlib
 import importlib.util
 import io
 import json
@@ -764,7 +765,7 @@ class PreflightTests(unittest.TestCase):
         values = doctor.read_env_file(handle.name)
         self.assertEqual(values["NEST_GRPC_ORIGIN_SUBNET"], ("10.253.250.0/28", False))
         self.assertEqual(values["NEST_GRPC_GATEWAY_ADDRESS"], ("10.253.250.2", False))
-        self.assertNotIn("NEST_DATABASE_PASSWORD", values)
+        self.assertEqual(values["NEST_DATABASE_PASSWORD"][0], "set")  # presence only
         fake = FakeDocker()
         code, out = run(["preflight", "--env-file", handle.name], fake)
         Path(handle.name).unlink()
@@ -819,8 +820,8 @@ class DatabaseTLSCheckTests(unittest.TestCase):
 
     def test_incomplete_required_settings_fail(self):
         cases = {
-            "sslmode is require": {"NEST_DATABASE_SSLMODE": "require"},
-            "no CA": {"NEST_DATABASE_SSLROOTCERT_DATA": None},
+            "not require": {"NEST_DATABASE_SSLMODE": "require"},
+            "the CA that signed": {"NEST_DATABASE_SSLROOTCERT_DATA": None},
             "NEST_POSTGRES_TLS_KEY unset: the local-db server would not start": {
                 "NEST_POSTGRES_TLS_KEY": None
             },
@@ -951,6 +952,361 @@ class DatabaseTLSCheckTests(unittest.TestCase):
         self.assertTrue(line.startswith("PASS"), out)
         self.assertNotIn("secret-key-marker", out)
         self.assertNotIn("MIIBbase64line", out)
+
+
+class DatabaseTLSLoaderTests(unittest.TestCase):
+    """`database_tls` reuses `load_database_config` (#343) and stays credential-safe."""
+
+    PASSWORD = "hunter2-not-printed"
+    PEM = "-----BEGIN CERTIFICATE-----"
+
+    def check(self, url, **extra):
+        env = {
+            "NEST_DATABASE_URL": url,
+            "NEST_DATABASE_TLS_REQUIRED": "true",
+            "NEST_DATABASE_SSLROOTCERT_DATA": self.PEM,
+            **extra,
+        }
+        result = doctor.database_tls_check(env, {"migrate"})
+        self.assertNotIn(self.PASSWORD, result.detail)
+        return result
+
+    def test_the_loader_decides_and_its_messages_are_used(self):
+        self.assertIsNotNone(doctor.nest_database_problems({"NEST_DATABASE_URL": "x"}))
+        result = self.check(f"postgresql://nest:{self.PASSWORD}@db.example/nest?sslmode=require")
+        self.assertEqual(result.status, "FAIL")
+        self.assertIn("Controller's loader refuses", result.detail)
+
+    def test_passes_exactly_when_the_loader_accepts(self):
+        result = self.check(f"postgresql://nest:{self.PASSWORD}@db.example/nest")
+        self.assertEqual(result.status, "PASS", result.detail)
+
+    def test_a_ca_file_path_of_the_container_is_not_read_on_the_host(self):
+        env = {
+            "NEST_DATABASE_URL": f"postgresql://nest:{self.PASSWORD}@db.example/nest",
+            "NEST_DATABASE_TLS_REQUIRED": "true",
+            "NEST_DATABASE_SSLROOTCERT": "/run/secrets/not-on-this-host.crt",
+        }
+        result = doctor.database_tls_check(env, {"migrate"})
+        self.assertEqual(result.status, "PASS", result.detail)
+
+    def test_empty_host_is_rejected_without_printing_the_url(self):
+        for query in ("host=", "host=db1,"):
+            with self.subTest(query=query):
+                result = self.check(f"postgresql://nest:{self.PASSWORD}@/nest?{query}")
+                self.assertEqual(result.status, "FAIL")
+                self.assertIn("empty host=", result.detail)
+        # Rejected even when TLS is not required.
+        result = doctor.database_tls_check(
+            {"NEST_DATABASE_URL": f"postgresql://nest:{self.PASSWORD}@db/nest?host="}, {"migrate"}
+        )
+        self.assertEqual(result.status, "FAIL")
+        self.assertNotIn(self.PASSWORD, result.detail)
+
+    def test_a_unix_socket_host_is_not_an_empty_host(self):
+        for url in (
+            "postgresql://nest@/nest?host=/var/run/postgresql",
+            "postgresql://nest@db.example/nest",
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(doctor.database_url_empty_host(urllib_query(url)))
+        result = doctor.database_tls_check(
+            {"NEST_DATABASE_URL": "postgresql://nest@/nest?host=/var/run/postgresql"}, {"migrate"}
+        )
+        self.assertNotIn("empty host=", result.detail)
+
+    def test_without_nest_the_doctor_falls_back_to_its_own_reading(self):
+        with mock.patch.object(doctor, "nest_database_problems", return_value=None):
+            result = self.check(
+                f"postgresql://nest:{self.PASSWORD}@db.example/nest?sslmode=require"
+            )
+        self.assertEqual(result.status, "FAIL")
+        self.assertNotIn("loader refuses", result.detail)
+
+    def test_loader_failures_never_print_credentials_or_query_values(self):
+        url = f"postgresql://nest:{self.PASSWORD}@db.example/nest?sslmode=secret-marker&password={self.PASSWORD}"
+        result = self.check(url)
+        self.assertEqual(result.status, "FAIL")
+        self.assertNotIn("secret-marker", result.detail)
+
+
+class DatabaseLoaderScopeTests(unittest.TestCase):
+    """Review of #345: the loader is fed no host file access and no raw echo."""
+
+    URL = "postgresql://nest@db.example/nest"
+
+    def problems(self, **env):
+        return doctor.nest_database_problems(
+            {"NEST_DATABASE_URL": self.URL, "NEST_DATABASE_TLS_REQUIRED": "true", **env}
+        )
+
+    def test_container_paths_are_never_opened_on_the_host(self):
+        canary = "/run/secrets/canary-not-on-this-host"
+        env = {
+            "NEST_DATABASE_SSLROOTCERT": canary + "-ca",
+            "NEST_DATABASE_SSLCERT": canary + "-cert",
+            "NEST_DATABASE_SSLKEY": canary + "-key",
+            "NEST_DATABASE_PASSWORD_FILE": canary + "-pw",
+        }
+        with (
+            mock.patch("builtins.open", side_effect=AssertionError("host file read")),
+            mock.patch("os.path.isfile", side_effect=AssertionError("host file probe")),
+        ):
+            self.assertEqual(self.problems(**env), [])
+
+    def test_blank_data_with_a_file_ca_is_a_file_ca(self):
+        self.assertEqual(
+            self.problems(
+                NEST_DATABASE_SSLROOTCERT="/run/secrets/ca.crt", NEST_DATABASE_SSLROOTCERT_DATA=" "
+            ),
+            [],
+        )
+
+    def test_two_ca_sources_and_url_conflicts_are_still_refused(self):
+        both = self.problems(
+            NEST_DATABASE_SSLROOTCERT="/run/secrets/ca.crt", NEST_DATABASE_SSLROOTCERT_DATA="x"
+        )
+        self.assertTrue(any("Set only one of" in p for p in both), both)
+        conflict = doctor.nest_database_problems(
+            {
+                "NEST_DATABASE_URL": self.URL + "?sslmode=verify-full",
+                "NEST_DATABASE_SSLMODE": "verify-full",
+                "NEST_DATABASE_TLS_REQUIRED": "true",
+                "NEST_DATABASE_SSLROOTCERT": "/run/secrets/ca.crt",
+            }
+        )
+        self.assertTrue(any("both NEST_DATABASE_URL" in p for p in conflict), conflict)
+
+    def test_invalid_values_are_not_echoed(self):
+        canary = "canary-value-not-printed"
+        for env in (
+            {"NEST_DATABASE_SSLMODE": canary},
+            {"NEST_DATABASE_TLS_REQUIRED": canary},
+        ):
+            with self.subTest(env=env):
+                found = self.problems(**env)
+                self.assertTrue(found)
+                self.assertNotIn(canary, " ".join(found))
+        result = doctor.database_tls_check(
+            {
+                "NEST_DATABASE_URL": self.URL,
+                "NEST_DATABASE_TLS_REQUIRED": "true",
+                "NEST_DATABASE_SSLMODE": canary,
+            },
+            {"migrate"},
+        )
+        self.assertNotIn(canary, result.detail)
+
+    def test_known_errors_in_unreadable_file_settings_are_still_found(self):
+        cases = {
+            "unpaired client cert": {"NEST_DATABASE_SSLCERT": "/run/secrets/c.crt"},
+            "unpaired client key": {
+                "NEST_DATABASE_SSLKEY_DATA": "-----BEGIN " + "PRIVATE KEY-----"
+            },
+            "password twice": {
+                "NEST_DATABASE_PASSWORD": "pw",
+                "NEST_DATABASE_PASSWORD_FILE": "/run/secrets/pw",
+            },
+            "URL password and file": {"NEST_DATABASE_PASSWORD_FILE": "/run/secrets/pw"},
+            "duplicate client cert": {
+                "NEST_DATABASE_SSLCERT": "/run/secrets/c.crt",
+                "NEST_DATABASE_SSLCERT_DATA": "-----BEGIN CERTIFICATE-----",
+                "NEST_DATABASE_SSLKEY": "/run/secrets/c.key",
+            },
+            "URL and env client cert": {
+                "NEST_DATABASE_SSLCERT": "/run/secrets/c.crt",
+                "NEST_DATABASE_SSLKEY": "/run/secrets/c.key",
+            },
+        }
+        ca = {"NEST_DATABASE_SSLROOTCERT": "/run/secrets/ca.crt"}
+        for name, extra in cases.items():
+            url = self.URL
+            if name == "URL password and file":
+                url = "postgresql://nest:url-pw-canary@db.example/nest"
+            if name == "URL and env client cert":
+                url = self.URL + "?sslcert=/x/c.crt&sslkey=/x/c.key"
+            env = {
+                "NEST_DATABASE_URL": url,
+                "NEST_DATABASE_TLS_REQUIRED": "true",
+                **ca,
+                **extra,
+            }
+            with self.subTest(case=name):
+                loader = doctor.database_tls_check(env, {"migrate"})
+                with mock.patch.object(doctor, "nest_database_problems", return_value=None):
+                    fallback = doctor.database_tls_check(env, {"migrate"})
+                for result in (loader, fallback):
+                    self.assertEqual(result.status, "FAIL", result.detail)
+                    self.assertNotIn("url-pw-canary", result.detail)
+
+    def test_blank_values_are_unset_on_both_paths(self):
+        env = {
+            "NEST_DATABASE_URL": self.URL,
+            "NEST_DATABASE_TLS_REQUIRED": "true",
+            "NEST_DATABASE_SSLROOTCERT": "/run/secrets/ca.crt",
+            "NEST_DATABASE_SSLROOTCERT_DATA": "  ",
+        }
+        blank_only = {**env, "NEST_DATABASE_SSLROOTCERT": " "}
+        for source in ("loader", "fallback"):
+            with self.subTest(source=source):
+                patch = (
+                    mock.patch.object(doctor, "nest_database_problems", return_value=None)
+                    if source == "fallback"
+                    else contextlib.nullcontext()
+                )
+                with patch:
+                    self.assertEqual(doctor.database_tls_check(env, {"migrate"}).status, "PASS")
+                    self.assertEqual(
+                        doctor.database_tls_check(blank_only, {"migrate"}).status, "FAIL"
+                    )
+
+    def test_blank_password_in_an_env_file_is_unset_and_a_secret_is_never_kept(self):
+        for blank in ("", "'  '", '""', "   "):
+            for source in ("loader", "fallback"):
+                with self.subTest(blank=blank, source=source), tempfile.TemporaryDirectory() as d:
+                    env_file = Path(d) / ".env"
+                    env_file.write_text(
+                        f"NEST_DATABASE_URL={self.URL}\n"
+                        "NEST_DATABASE_TLS_REQUIRED=true\n"
+                        "NEST_DATABASE_SSLROOTCERT=/run/secrets/ca.crt\n"
+                        f"NEST_DATABASE_PASSWORD={blank}\n"
+                        "NEST_DATABASE_PASSWORD_FILE=/run/secrets/pw\n"
+                    )
+                    values, _ = doctor.settings(str(env_file), {})
+                    self.assertNotIn("NEST_DATABASE_PASSWORD", values)
+                    patch = (
+                        mock.patch.object(doctor, "nest_database_problems", return_value=None)
+                        if source == "fallback"
+                        else contextlib.nullcontext()
+                    )
+                    with patch:
+                        result = doctor.database_tls_check(values, {"migrate"})
+                    self.assertEqual(result.status, "PASS", result.detail)
+
+    def test_a_blank_shell_override_of_the_password_is_unset(self):
+        with tempfile.TemporaryDirectory() as d:
+            env_file = Path(d) / ".env"
+            env_file.write_text("NEST_DATABASE_PASSWORD=real-password-canary\n")
+            values, checks = doctor.settings(str(env_file), {"NEST_DATABASE_PASSWORD": ""})
+            self.assertNotIn("NEST_DATABASE_PASSWORD", values)
+            # A set value in both places is the same presence, not a different value.
+            values, checks = doctor.settings(
+                str(env_file), {"NEST_DATABASE_PASSWORD": "another-password-canary"}
+            )
+            self.assertEqual(values["NEST_DATABASE_PASSWORD"], "set")
+            self.assertEqual([c for c in checks if "overrides" in c.detail], [])
+            for check in checks:
+                self.assertNotIn("password-canary", check.detail)
+
+    def test_an_invalid_tls_required_is_a_failure_not_false(self):
+        result = doctor.database_tls_check(
+            {"NEST_DATABASE_URL": self.URL, "NEST_DATABASE_TLS_REQUIRED": "canary-flag"},
+            {"migrate"},
+        )
+        self.assertEqual(result.status, "FAIL")
+        self.assertNotIn("canary-flag", result.detail)
+        off = doctor.database_tls_check(
+            {"NEST_DATABASE_URL": self.URL, "NEST_DATABASE_TLS_REQUIRED": "false"}, {"migrate"}
+        )
+        self.assertNotEqual(off.status, "FAIL")
+
+    def test_a_pass_says_what_was_not_checked(self):
+        result = doctor.database_tls_check(
+            {
+                "NEST_DATABASE_URL": self.URL,
+                "NEST_DATABASE_TLS_REQUIRED": "true",
+                "NEST_DATABASE_SSLROOTCERT": "/run/secrets/ca.crt",
+            },
+            {"migrate"},
+        )
+        self.assertEqual(result.status, "PASS", result.detail)
+        self.assertIn("only that they are set was checked", result.detail)
+        with mock.patch.object(doctor, "nest_database_problems", return_value=None):
+            result = doctor.database_tls_check(
+                {
+                    "NEST_DATABASE_URL": self.URL,
+                    "NEST_DATABASE_TLS_REQUIRED": "true",
+                    "NEST_DATABASE_SSLROOTCERT_DATA": "-----BEGIN CERTIFICATE-----",
+                },
+                {"migrate"},
+            )
+        self.assertEqual(result.status, "PASS", result.detail)
+        self.assertIn("Nest is not importable", result.detail)
+
+    def test_fallback_agrees_with_the_loader(self):
+        cases = (
+            {
+                "NEST_DATABASE_SSLMODE": "require",
+                "NEST_DATABASE_SSLROOTCERT_DATA": "-----BEGIN CERTIFICATE-----",
+            },
+            {"NEST_DATABASE_SSLROOTCERT_DATA": "-----BEGIN CERTIFICATE-----"},
+            {},
+        )
+        for extra in cases:
+            env = {"NEST_DATABASE_URL": self.URL, "NEST_DATABASE_TLS_REQUIRED": "true", **extra}
+            with self.subTest(extra=extra):
+                with_loader = doctor.database_tls_check(env, {"migrate"}).status
+                with mock.patch.object(doctor, "nest_database_problems", return_value=None):
+                    fallback = doctor.database_tls_check(env, {"migrate"}).status
+                self.assertEqual(with_loader, fallback)
+
+
+def urllib_query(url):
+    import urllib.parse
+
+    return urllib.parse.urlsplit(url).query
+
+
+class NormalizeImageTests(unittest.TestCase):
+    def test_implicit_tag_and_registry_are_filled_in(self):
+        canonical = "docker.io/library/nest-controller:latest"
+        for reference in (
+            "nest-controller",
+            "nest-controller:latest",
+            "library/nest-controller",
+            "docker.io/nest-controller",
+            "docker.io/library/nest-controller",
+            "index.docker.io/library/nest-controller:latest",
+            "registry-1.docker.io/library/nest-controller",
+        ):
+            with self.subTest(reference=reference):
+                self.assertEqual(doctor.normalize_image(reference), canonical)
+
+    def test_distinct_images_stay_distinct(self):
+        pairs = (
+            ("nest-controller:local", "nest-controller:release"),
+            ("nest-controller:latest", "nest-controller:Latest"),
+            ("nest-controller", "someone/nest-controller"),
+            ("ghcr.io/acme/app", "docker.io/acme/app"),
+        )
+        for a, b in pairs:
+            with self.subTest(a=a, b=b):
+                self.assertNotEqual(doctor.normalize_image(a), doctor.normalize_image(b))
+
+    def test_a_registry_port_is_not_a_tag_and_a_tag_is_not_a_registry(self):
+        self.assertEqual(
+            doctor.normalize_image("registry.example:5000/team/app"),
+            "registry.example:5000/team/app:latest",
+        )
+        self.assertEqual(
+            doctor.normalize_image("registry.example:5000/team/app:v1"),
+            "registry.example:5000/team/app:v1",
+        )
+        self.assertEqual(doctor.normalize_image("localhost:5000/app"), "localhost:5000/app:latest")
+        self.assertEqual(doctor.normalize_image("app:5000"), "docker.io/library/app:5000")
+
+    def test_a_digest_gets_no_latest(self):
+        digest = "sha256:" + "a" * 64
+        self.assertEqual(
+            doctor.normalize_image(f"nest@{digest}"), f"docker.io/library/nest@{digest}"
+        )
+        self.assertEqual(
+            doctor.normalize_image(f"registry.example:5000/nest:v1@{digest}"),
+            f"registry.example:5000/nest:v1@{digest}",
+        )
+        self.assertNotEqual(
+            doctor.normalize_image(f"nest@{digest}"), doctor.normalize_image("nest")
+        )
 
 
 class ServiceExecutionCheckTests(unittest.TestCase):
