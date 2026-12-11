@@ -846,45 +846,51 @@ def test_compiled_bundles_are_reproducible(tmp_path):
         assert str(tmp_path).encode() not in path.read_bytes()
 
 
+_IMPORT_FROM_BUNDLE = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import nest.worker, cloudpickle
+assert sys.dont_write_bytecode
+print(nest.worker.__file__, nest.worker.__cached__)
+print(cloudpickle.__file__, cloudpickle.__cached__)
+"""
+
+
 def test_a_compiled_bundle_is_imported_from_its_bytecode(tmp_path):
     root = _compiled_bundle(tmp_path / "bundle")
-    code = "import nest.worker, cloudpickle; print(nest.worker.__cached__, cloudpickle.__cached__)"
+    site = root / "site"
+    # `unchecked-hash` bytecode is never revalidated, so a source that would fail
+    # proves the import ran the bundle's bytecode, not the source.
+    (site / "nest" / "worker.py").write_text("raise RuntimeError('source was used')\n")
+    (site / "cloudpickle" / "__init__.py").write_text("raise RuntimeError('source was used')\n")
     result = subprocess.run(
-        [sys.executable, "-I", "-c", code],
+        [sys.executable, "-I", "-B", "-c", _IMPORT_FROM_BUNDLE, str(site)],
         check=False,
         capture_output=True,
         text=True,
-        env={**os.environ, "PYTHONPATH": str(root / "site"), "PYTHONDONTWRITEBYTECODE": "1"},
         cwd=tmp_path,
     )
     assert result.returncode == 0, result.stderr
-    cached = result.stdout.split()
-    assert len(cached) == 2
-    for path in cached:
-        assert path.startswith(str(root / "site")) and path.endswith(".pyc")
-        assert Path(path).is_file()
-    # Nothing was written at run time: the bundle still verifies.
-    WorkerBundle.load(root)
+    lines = result.stdout.splitlines()
+    assert len(lines) == 2
+    for line in lines:
+        source, cached = line.split()
+        assert Path(source).is_relative_to(site)
+        assert Path(cached).is_relative_to(site)
+        assert cached.endswith(".pyc")
 
 
-def test_a_stale_bytecode_is_never_recompiled_under_dontwritebytecode(tmp_path):
-    """`unchecked-hash` pycs are used even when the source differs: that is the point
-    of verifying the checksums instead."""
-    root = _compiled_bundle(tmp_path / "bundle")
-    marker = root / "site" / "nest" / "worker.py"
-    original = marker.read_text()
-    marker.write_text("raise RuntimeError('source was used')\n")
-    result = subprocess.run(
-        [sys.executable, "-c", "import nest.worker; print('ok')"],
-        check=False,
-        capture_output=True,
-        text=True,
-        env={**os.environ, "PYTHONPATH": str(root / "site"), "PYTHONDONTWRITEBYTECODE": "1"},
-        cwd=tmp_path,
-    )
-    marker.write_text(original)
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "ok"
+def test_compiling_refuses_an_unsafe_bundle_before_writing(tmp_path):
+    root = tmp_path / "bundle"
+    (root / "scripts").mkdir(parents=True)
+    (root / "site").mkdir()
+    (root / "site" / "m.py").write_text("")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / "site" / "link").symlink_to(outside)
+    with pytest.raises(BundleError, match="not a regular file"):
+        seal(root, machine="x86_64", python=sys.implementation.cache_tag, precompile=True)
+    assert not list(tmp_path.rglob("*.pyc"))
 
 
 def test_bytecode_is_not_written_for_another_python(tmp_path):

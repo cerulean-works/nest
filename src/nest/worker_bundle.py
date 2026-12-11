@@ -261,15 +261,19 @@ def compile_bytecode(directory: str | os.PathLike[str], *, python: str) -> None:
             `cpython-314`. Must equal the running interpreter's.
 
     Raises:
-        `BundleError`: If the running interpreter is not `python`, or a file does
-            not compile.
+        `BundleError`: If the running interpreter is not `python`, the bundle holds
+            anything but regular files and directories, or a file does not compile.
     """
     if sys.implementation.cache_tag != python:
         raise BundleError(
             f"Cannot precompile a {python} bundle with {sys.implementation.cache_tag}; "
             f"run it with the runtime image's Python"
         )
+    # Refuses symlinks and other unsafe entries before anything is written.
+    _walk(Path(directory))
     site = Path(directory) / "site"
+    if not site.is_dir():
+        raise BundleError(f"Worker bundle {str(directory)!r} has no site/ directory")
     # Paths are made relative to `site/` so that the output does not depend on where
     # the bundle was built; the import system rewrites them to the real source path.
     done = compileall.compile_dir(

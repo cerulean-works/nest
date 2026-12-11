@@ -340,7 +340,13 @@ The build also precompiles `site/` into `unchecked-hash` `.pyc` files (`seal
 file. Jobs keep `PYTHONDONTWRITEBYTECODE=1`, so nothing is written at run time, yet
 `nest` and its dependencies are no longer recompiled from source in every
 container. The bytecode only fits the interpreter that wrote it, so sealing fails
-unless the Python running it is the runtime image's (`NEST_WORKER_PYTHON`).
+unless the Python running it is the runtime image's (`NEST_WORKER_PYTHON`). The
+check compares the interpreter's cache tag (`cpython-314`), which names only the
+major and minor version: the bytecode format can change between pre-releases, so
+build the bundle with the same Python build as the runtime image, as the
+Controller image does. Python rejects a `.pyc` whose magic number does not match
+and compiles the source instead (without writing), so a mismatch costs start-up
+time, not correctness.
 
 ### Worker start-up cost on contended nodes
 
