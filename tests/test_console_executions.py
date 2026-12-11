@@ -16,10 +16,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import UTC, datetime, timedelta
-from typing import NoReturn
+from typing import NoReturn, cast
 from unittest import mock
 
 import cloudpickle
+import grpc
 from fake_github_oidc import AUDIENCE, OWNER_ID, REF, REPOSITORY, REPOSITORY_ID, WORKFLOW
 from fake_oidc import CLIENT_ID, CLIENT_SECRET, FakeGoogle
 from test_call_identity import FAKE_IMAGE_DIGEST
@@ -189,33 +190,36 @@ class _ConsoleExecutionsBase(_LogBase):
 
 
 class ListingTests(_ConsoleExecutionsBase):
-    def test_managers_list_every_run_members_their_own_and_viewers_none(self):
+    def test_every_role_lists_every_run_and_mine_narrows_it(self):
         mine = self.submit_as(self.member, say("member's run"))
         owners = self.submit_as(self.owner)
-        for user in (self.owner, self.admin):
+        # One rule (#338): every role with run.read lists every run, as ListExecutions.
+        for user in (self.owner, self.admin, self.member, self.viewer):
             with self.subTest(user=user):
                 answer = self.ok("GET", self.path(), user)
                 listed = [row["execution_id"] for row in answer["executions"]]
                 self.assertEqual(listed, [owners, mine])
                 self.assertEqual(answer["platform"], "nano")
                 self.assertIsNone(answer["next_page_token"])
-        # A member lists only their own runs, with or without mine=1.
-        for query in ("", "?mine=1", "?mine=0"):
-            with self.subTest(query=query):
-                own = self.ok("GET", self.path() + query, self.member)["executions"]
-                self.assertEqual([r["execution_id"] for r in own], [mine])
-        # mine=1 narrows a manager's listing to their own.
-        owned = self.ok("GET", self.path() + "?mine=1", self.owner)["executions"]
-        self.assertEqual([r["execution_id"] for r in owned], [owners])
-        # A viewer lists nothing, and the refusal is recorded.
-        code, answer = self.api("GET", self.path(), self.viewer)
-        self.assertEqual((code, answer), (403, {"error": "forbidden", "reason": "role"}))
+                self.assertIsNone(answer["reason"])
+                rpc = self.stub.ListExecutions(
+                    execution_pb2.ListExecutionsRequest(),
+                    timeout=30,
+                    metadata=self.metadata(self.token(user)),
+                )
+                self.assertEqual([e.status.execution_id for e in rpc.executions], listed)
+        # mine=1 narrows anyone's listing to their own.
+        for user, own in ((self.owner, [owners]), (self.member, [mine]), (self.viewer, [])):
+            with self.subTest(user=user, mine=True):
+                rows = self.ok("GET", self.path() + "?mine=1", user)["executions"]
+                self.assertEqual([r["execution_id"] for r in rows], own)
+        # Listing reads no output, so nothing is refused or recorded as a read.
         denied = self.sql(
-            "SELECT event, details FROM security_audit_events "
-            "WHERE outcome = 'denied' AND actor_user_id = %s",
-            self.viewer,
+            "SELECT event FROM security_audit_events "
+            "WHERE outcome = 'denied' AND actor_user_id = ANY(%s)",
+            [self.member, self.viewer],
         )
-        self.assertIn("artifact.read_sensitive", [d["event"] for d in denied])
+        self.assertEqual(denied, [])
         rows = {r["execution_id"]: r for r in self.ok("GET", self.path(), self.owner)["executions"]}
         row = rows[mine]
         self.assertEqual(row["state"], "SUCCEEDED")
@@ -231,6 +235,28 @@ class ListingTests(_ConsoleExecutionsBase):
         # Never shown: the account, HPC identity, work directory or script.
         for hidden in ("account", "workdir", "script", "execution_authority"):
             self.assertNotIn(hidden, row["resources"])
+
+    def test_a_project_without_the_platforms_grant_lists_nothing_and_says_why(self):
+        self.submit_as(self.member)
+        self.projects.add_member(browser(self.outsider), self.other, self.member, "viewer")
+        self.platforms.revoke_project(self.platform_id, self.other, **OPS)
+        # Its members (Owner or not) get an empty page that says why, not a 404.
+        for user in (self.outsider, self.member):
+            with self.subTest(user=user):
+                self.assertEqual(
+                    self.ok("GET", self.path(project=self.other), user),
+                    {
+                        "platform": "nano",
+                        "executions": [],
+                        "next_page_token": None,
+                        "reason": "platform_not_granted",
+                    },
+                )
+        # A non-member still learns nothing about it.
+        code, answer = self.api("GET", self.path(project=self.other), self.admin)
+        self.assertEqual((code, answer), (404, {"error": "not_found"}))
+        # A granted Project's listing has no reason.
+        self.assertIsNone(self.ok("GET", self.path(), self.member)["reason"])
 
     def test_outsiders_and_other_projects_see_nothing(self):
         self.submit_as(self.member)
@@ -285,6 +311,89 @@ class ListingTests(_ConsoleExecutionsBase):
         self.assertEqual((status, answer), (409, {"error": "executions_unavailable"}))
 
 
+class RunReadRuleTests(_ConsoleExecutionsBase):
+    """
+    One rule for reading another member's run (#338), on every surface: the CLI's
+    `nest execution status` (`GetExecution`) and `nest execution logs`
+    (`GetExecutionLog`), the Console's run page and the API's output. Every role
+    sees a run's metadata; its output and result stay with its submitter and the
+    Project's Owner and Admins (`artifact.read_sensitive`); the worker log with
+    Platform administrators (#287); a non-member learns nothing (not found).
+    """
+
+    def test_each_surface_decides_the_same_for_each_role(self):
+        execution_id = self.submit_as(self.member, say("private 4f1a"))
+        other = self.identities.create_user(display_name="other").id
+        self.projects.add_member(browser(self.owner), self.project, other, "member")
+        roles = {
+            "submitter": (self.member, True, True),
+            "other member": (other, True, False),
+            "viewer": (self.viewer, True, False),
+            "admin": (self.admin, True, True),
+            "owner": (self.owner, True, True),
+            "non-member": (self.outsider, False, False),
+        }
+        for name, (user, sees, reads) in roles.items():
+            with self.subTest(role=name):
+                token = self.token(user)
+                # CLI `nest execution status`.
+                if sees:
+                    self.assertEqual(self.get(execution_id, token=token).state, "SUCCEEDED")
+                else:
+                    with self.assertRaises(grpc.RpcError) as raised:
+                        self.get(execution_id, token=token)
+                    self.assertEqual(
+                        cast(grpc.Call, raised.exception).code(), grpc.StatusCode.NOT_FOUND
+                    )
+                # CLI `nest execution logs` and the result.
+                for read in (self.log, self.result):
+                    if reads:
+                        read(execution_id, token=token)
+                        continue
+                    with self.assertRaises(grpc.RpcError) as raised:
+                        read(execution_id, token=token)
+                    self.assertEqual(
+                        cast(grpc.Call, raised.exception).code(),
+                        grpc.StatusCode.PERMISSION_DENIED if sees else grpc.StatusCode.NOT_FOUND,
+                    )
+                # The Console's run page.
+                code, detail = self.api("GET", self.path(execution_id), user)
+                if sees:
+                    self.assertEqual(code, 200)
+                    self.assertEqual(detail["execution"]["state"], "SUCCEEDED")
+                    self.assertIsNotNone(detail["execution"]["resources"])
+                    self.assertEqual(detail["permissions"]["read_output"], reads)
+                    self.assertFalse(detail["permissions"]["read_worker_log"])
+                    self.assertNotIn("private 4f1a", json.dumps(detail))
+                else:
+                    self.assertEqual((code, detail), (404, {"error": "not_found"}))
+                # The API's output, shown and downloaded.
+                for query in ("", "?download=1"):
+                    status, _, body = self.raw(
+                        "GET", self.path(execution_id, "/logs" + query), user
+                    )
+                    if reads:
+                        self.assertEqual(status, 200)
+                        self.assertIn(b"private 4f1a", body)
+                    elif sees:
+                        self.assertEqual(
+                            (status, json.loads(body)),
+                            (403, {"error": "forbidden", "reason": "role"}),
+                        )
+                    else:
+                        self.assertEqual((status, json.loads(body)), (404, {"error": "not_found"}))
+                # The worker log: Platform administrators only, whatever the role.
+                code, _ = self.api("GET", self.path(execution_id, "/logs?stream=worker"), user)
+                self.assertEqual(code, 403 if sees else 404)
+        # Seeing a run's metadata is not a read of its output: nothing is recorded as one.
+        readers = self.sql(
+            "SELECT actor_user_id FROM security_audit_events "
+            "WHERE event = 'run.read' AND outcome = 'succeeded' AND actor_user_id = ANY(%s)",
+            [other, self.viewer],
+        )
+        self.assertEqual(readers, [])
+
+
 class DetailTests(_ConsoleExecutionsBase):
     def test_a_run_shows_its_attempts_identity_and_what_the_caller_may_do(self):
         execution_id = self.submit_as(self.member)
@@ -335,15 +444,27 @@ class DetailTests(_ConsoleExecutionsBase):
         self.make_admin(self.owner)
         seen = self.ok("GET", self.path(execution_id), self.owner)
         self.assertTrue(seen["permissions"]["read_worker_log"])
-        # A viewer, and a member who didn't submit it, open nothing: not its error
-        # message, attempts or whether it has a result. The refusal says why.
+        # A viewer, and a member who didn't submit it, see the same run (#338),
+        # but may not open its output, the worker log or the build log, or cancel it.
         other = self.identities.create_user(display_name="other").id
         self.projects.add_member(browser(self.owner), self.project, other, "member")
+        self.make_admin(other)
         for user in (self.viewer, other):
             with self.subTest(user=user):
-                code, answer = self.api("GET", self.path(execution_id), user)
-                self.assertEqual((code, answer), (403, {"error": "forbidden", "reason": "role"}))
-                self.assertEqual(self.api("GET", self.path(), user)[1].get("executions", []), [])
+                seen = self.ok("GET", self.path(execution_id), user)
+                self.assertEqual(seen["execution"], {**execution, "mine": False})
+                self.assertEqual(seen["attempts"], answer["attempts"])
+                self.assertEqual(
+                    seen["permissions"],
+                    {
+                        "read_output": False,
+                        "read_worker_log": False,
+                        "cancel": False,
+                        "build_log": False,
+                    },
+                )
+                listed = self.ok("GET", self.path(), user)["executions"]
+                self.assertEqual([r["execution_id"] for r in listed], [execution_id])
 
     def test_a_run_shows_its_function_python_and_runtime(self):
         execution_id = self.submit_named(self.member)
@@ -358,9 +479,10 @@ class DetailTests(_ConsoleExecutionsBase):
         )
         [row] = self.ok("GET", self.path(), self.member)["executions"]
         self.assertEqual((row["function"], row["python_version"]), (function, "3.14"))
-        # Authorization is unchanged: who may not open the run sees none of it.
-        code, refused = self.api("GET", self.path(execution_id), self.viewer)
-        self.assertEqual((code, refused), (403, {"error": "forbidden", "reason": "role"}))
+        # The function's name is run metadata: a viewer sees it too (#338).
+        seen = self.ok("GET", self.path(execution_id), self.viewer)
+        self.assertEqual(seen["execution"]["function"], function)
+        self.assertEqual(seen["attempts"][0]["function"], function)
 
     def test_slurm_accounting_shows_after_collection_without_account_or_unix_user(self):
         execution_id = self.submit_as(self.member)
@@ -950,12 +1072,15 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         owner.get_by_label("Only mine").check()
         listed.get_by_role("link", name=mine[:12]).wait_for(state="detached")
         listed.get_by_role("link", name=theirs[:12]).wait_for()
-        # The member lists only their own run, and isn't offered the filter.
+        # The member lists every run too (#338), and narrows them to their own.
         self.listing()
         table = self.page.get_by_role("table", name="Executions")
-        table.get_by_role("link", name=mine[:12]).wait_for()
+        table.get_by_role("link", name=theirs[:12]).wait_for()
+        self.assertEqual(table.get_by_role("row").count(), 3)
+        self.page.get_by_label("Only mine").check()
+        table.get_by_role("link", name=theirs[:12]).wait_for(state="detached")
         self.assertEqual(table.get_by_role("row").count(), 2)
-        self.assertEqual(self.page.get_by_label("Only mine").count(), 0)
+        self.page.get_by_label("Only mine").uncheck()
         pages = self.page.get_by_role("group", name="Project pages")
         self.assertEqual(
             pages.get_by_role("link", name="Executions").get_attribute("aria-current"), "page"
@@ -1043,24 +1168,41 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         self.shoot("executions-detail-accounting")
         self.assertEqual(self.problems, [])
 
-    def test_a_viewer_sees_no_runs_and_another_member_not_this_one(self):
-        execution_id = self.submit_as(self.member)
-        page = self.open_as(self.viewer)
-        self.go(f"/projects/{self.project}", "Members", page)
-        pages = page.get_by_role("group", name="Project pages")
-        self.assertEqual(pages.get_by_role("link", name="Executions").count(), 0)
-        self.listing(page)
-        page.get_by_role("heading", name="Runs are private").wait_for()
-        self.go(f"/projects/{self.project}/executions/{execution_id}", "Execution", page)
-        page.get_by_role("heading", name="This run is private").wait_for()
+    def test_a_viewer_and_another_member_see_the_run_but_not_its_output(self):
+        execution_id = self.submit_as(self.member, say("private 0b7d"))
         other = self.identities.create_user(display_name="other").id
         self.projects.add_member(browser(self.owner), self.project, other, "member")
-        page = self.open_as(other)
-        self.listing(page)
-        page.get_by_role("heading", name="No Executions yet").wait_for()
-        self.go(f"/projects/{self.project}/executions/{execution_id}", "Execution", page)
-        page.get_by_role("heading", name="This run is private").wait_for()
-        self.assertFalse(any(r.endswith("/logs") for r in self.requests))
+        for user in (self.viewer, other):
+            with self.subTest(user=user):
+                page = self.open_as(user)
+                self.go(f"/projects/{self.project}", "Members", page)
+                pages = page.get_by_role("group", name="Project pages")
+                pages.get_by_role("link", name="Executions").click()
+                page.get_by_role("heading", name="Executions", level=1).wait_for()
+                table = page.get_by_role("table", name="Executions")
+                table.get_by_role("link", name=execution_id[:12]).click()
+                page.get_by_role(
+                    "heading", name=f"Execution {execution_id[:12]}", level=1
+                ).wait_for()
+                self.assertIn("Succeeded", page.get_by_label("Execution summary").inner_text())
+                page.get_by_text(
+                    "Output is visible to the submitter and Project admins."
+                ).wait_for()
+                self.assertEqual(page.get_by_label("Function output").count(), 0)
+                self.assertEqual(page.get_by_role("button", name="Cancel run").count(), 0)
+                self.assertNotIn("private 0b7d", page.content())
+        self.shoot("executions-detail-other-member", page)
+        self.assertFalse(any("/logs" in r for r in self.requests))
+        self.assertEqual(self.problems, [])
+
+    def test_a_project_without_the_platforms_grant_explains_its_empty_executions(self):
+        self.platforms.revoke_project(self.platform_id, self.other, **OPS)
+        page = self.open_as(self.outsider)
+        page.goto(f"{self.base}/console#/projects/{self.other}/executions")
+        page.get_by_role("heading", name="Executions", level=1).wait_for()
+        page.get_by_role("heading", name="Not set up to run here").wait_for()
+        self.assertIn("nano", page.get_by_text("isn’t granted").inner_text())
+        self.shoot("executions-not-granted", page)
         self.assertEqual(self.problems, [])
 
     def test_managers_read_any_runs_log_and_outsiders_see_nothing(self):
@@ -1138,19 +1280,18 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         self.page.get_by_text("Too many requests for now").wait_for(state="detached")
         self.assertEqual(self.problems, [])
 
-    def test_a_refresh_that_finds_access_gone_shows_the_run_as_private(self):
+    def test_a_refresh_that_finds_access_gone_shows_the_run_as_gone(self):
         execution_id, _ = self.held_job()
         self.detail(execution_id)
+        # Removed from the Project meanwhile: the run is not found, like any other.
         self.page.route(
             f"**/api/projects/{self.project}/executions/{execution_id}",
             lambda r: r.fulfill(
-                status=403,
-                content_type="application/json",
-                body=json.dumps({"error": "forbidden", "reason": "role"}),
+                status=404, content_type="application/json", body=json.dumps({"error": "not_found"})
             ),
         )
         self.page.get_by_role("button", name="Refresh").click()
-        self.page.get_by_role("heading", name="This run is private").wait_for()
+        self.page.get_by_role("heading", name="Project not available", level=1).wait_for()
         self.assertEqual(self.page.get_by_label("Execution summary").count(), 0)
         self.assertEqual(self.page.get_by_role("button", name="Cancel run").count(), 0)
         self.assertEqual(self.problems, [])
@@ -1309,13 +1450,32 @@ class CISubmitterTests(_ServiceBase, _ConsoleExecutionsBase):
         # The grant ID is a small integer, so its key is checked rather than its value.
         for key in ("grant_id", "service_principal_id", "trust_policy_id", "session_id"):
             self.assertNotIn(f'"{key}"', text)
-        # A member sees no CI run at all, so nothing of its CI access; a viewer no run.
-        self.assertEqual(self.ok("GET", self.path(), self.member)["executions"], [])
+        # A member or viewer sees the run (#338) and which workflow submitted it,
+        # but nothing of its CI access: no request, requester, approver or run.
         for user in (self.member, self.viewer):
             with self.subTest(user=user):
-                code, answer = self.api("GET", self.path(execution_id), user)
-                self.assertEqual((code, answer), (403, {"error": "forbidden", "reason": "role"}))
-        self.assertEqual(self.api("GET", self.path(), self.viewer)[0], 403)
+                self.assertEqual(
+                    self.owner_of(execution_id, user),
+                    {
+                        "kind": "service",
+                        "user_id": None,
+                        "name": None,
+                        "ci": {**label, "request_id": None},
+                    },
+                )
+                self.assertEqual(
+                    self.owner_of(execution_id, user, detail=True)["ci"],
+                    {
+                        **label,
+                        "request_id": None,
+                        "requested_by": None,
+                        "approved_by": None,
+                        "run_id": None,
+                        "sha": None,
+                    },
+                )
+                answer = self.ok("GET", self.path(execution_id), user)
+                self.assertFalse(answer["permissions"]["read_output"])
 
     def test_revoked_ci_access_still_names_the_run_and_missing_provenance_is_null(self):
         request_id = self.approve(self.principal.id, self.policy.id, self.grant.id)

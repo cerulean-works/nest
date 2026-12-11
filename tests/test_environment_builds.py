@@ -14,6 +14,7 @@ from unittest import mock
 import psycopg
 from test_console_executions import _ConsoleExecutionsBase, _ExecutionsBrowserBase
 from test_detached import payload
+from test_registry_admission import browser
 
 from nest import _logging
 from nest.auth.executions_api import ExecutionConsole
@@ -163,6 +164,22 @@ class BuildStepTests(_BuildBase):
         seen = self.get(execution_id, self.token(self.viewer)).environment_build
         self.assertEqual((seen.state, seen.slurm_job_id), ("failed", build["slurm_job_id"]))
         self.assertEqual(seen.log_tail, "")
+        # The Console's run page decides the same (#338): every role sees the
+        # build's state and reason, only who may read the output its log.
+        other = self.identities.create_user(display_name="other").id
+        self.projects.add_member(browser(self.owner), self.project, other, "member")
+        for user, shown in (
+            (self.member, tail),
+            (self.owner, tail),
+            (self.admin, tail),
+            (other, None),
+            (self.viewer, None),
+        ):
+            with self.subTest(user=user):
+                [attempt] = self.ok("GET", self.path(execution_id), user)["attempts"]
+                step = attempt["environment_build"]
+                self.assertEqual((step["state"], step["log_tail"]), ("failed", shown))
+                self.assertEqual(step["slurm_job_id"], build["slurm_job_id"])
 
     def test_a_build_seen_running_records_when_it_started(self):
         self.hpc.hold_jobs("RUNNING")
