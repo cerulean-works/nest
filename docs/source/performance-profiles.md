@@ -247,11 +247,16 @@ For example, a reviewed profile whose measured `cpu_bind` is `cores` and
 }
 ```
 
-Leaving `default` as `native` means only calls that select `slurm={"profile":
-"tuned"}` use it; setting `default` to `tuned` applies it to every call on the
-Platform, including distributed calls without `slurm=`, so roll the worker bundle
-out first. Setting `default` back to `native` or removing the profile is the
-rollback.
+Leaving `default` as `native` means calls get today's launch unless they select
+the profile with `slurm={"profile": "tuned"}`, which the SDK sends only to a
+Controller that lists the `slurm_profile` capability (the `slurm` capability alone
+covers step and allocation options). Setting `default` to `tuned` applies its step
+defaults to every distributed call without `slurm=`, so roll the worker bundle out
+first; a single-process call never gets step defaults. `native` always exists
+unless the operator redefines it. To roll back, set `default` back to `native`.
+Removing the profile from `SLURM_PROFILES` also stops it applying, but a caller
+that still selects it by name is then refused (`slurm_profile_unknown`) instead of
+running native, so move those callers off it first.
 
 ## Operator runbook
 

@@ -56,26 +56,31 @@ the design, see [Public gRPC transport](public-grpc-transport).
 | D2. Approved cohort, HPC workload policy and public ingress | Operator approval: **PENDING** |
 | D3. `HOSTED_PROFILE_DEFAULT=True` (default activation) and access beyond the approved cohort | Default activation for the trusted cohort: **APPROVED** by the maintainer in [#90](https://github.com/cerulean-works/nest/issues/90#issuecomment-7548063534) with the staging evidence accepted as incomplete; the switch is [#222](https://github.com/cerulean-works/nest/pull/222) (merged), shipped in the published `v0.1.0a5`; it reaches users with an SDK that contains it, not the Early Access commit `5aeb74a` the pilot installed before `v0.1.0a5`. Access beyond the approved cohort, and broad or untrusted use: **BLOCKED** until every step below has passed on the live deployment and the approval above is given |
 
-Validated on **Main**, from the recorded acceptance runs (not repeated on
-Release):
+Validated on **Main**, in part, from the recorded acceptance runs (not repeated
+on Release). These are historical results at the revisions named, not a check of
+the current deployment:
 
-- **R1, deployment preflight and migration:** the deployed Main revision and
-  migration head were read from the Dokploy host
+- **R1, deployment preflight and migration: partial.** The deployed Main revision
+  and migration head were read from the Dokploy host
   ([#118](https://github.com/cerulean-works/nest/issues/118#issuecomment-7444233655)),
-  and the preflight after the Main gateway restore was reported by the operator as
-  passing except the known `hpc_account` and `database_tls` warnings
+  and the preflight after the Main gateway restore was reported by the operator
   ([#90](https://github.com/cerulean-works/nest/issues/90#issuecomment-7444616299)).
-  The warnings stay open.
-- **R8, deadlines and cancellation:** cancel before `sbatch` ends `CANCELLED` with
-  no Slurm job, and cancel after `sbatch` signals `scancel`, holds the reservation
-  until Slurm reports `CANCELLED`, and a second cancel is `ALREADY_FINAL`
+  R1 expects every preflight line `PASS` and a completed migration; that report is
+  operator-reported, passing except the known `hpc_account` and `database_tls`
+  warnings, which stay open. Rerun R1 for the revision deployed now.
+- **R8, deadlines and cancellation: cancellation subset only.** Validated on Main:
+  cancel before `sbatch` ends `CANCELLED` with no Slurm job, and cancel after
+  `sbatch` signals `scancel`, holds the reservation until Slurm reports
+  `CANCELLED`, and a second cancel is `ALREADY_FINAL`
   ([#90](https://github.com/cerulean-works/nest/issues/90#issuecomment-7452891761),
   one authorized job on Main at `ce6d195`). Cancellation after `sbatch` is
-  **pending on Release**.
+  **pending on Release**. The other R8 cases are **pending** everywhere: the
+  `NEST_RPC_TIMEOUT` deadline, the long silent call through the gateway, and an
+  interrupt during upload or admission.
 
 Not yet validated on a live deployment: the edge route and certificate renewal on
 Release (R2, R3), the check from a cloud network (R4), the audit and log checks
-(R5), the refusals (R6), the limits (R7), R1 and R8 on Release, the Tailnet
+(R5), the refusals (R6), the limits (R7), R1 and R8 on Release, the remaining R8 cases, the Tailnet
 regression and rollback (R9), and monitoring (R10). The remaining live checks are
 tracked in [#329](https://github.com/cerulean-works/nest/issues/329).
 
