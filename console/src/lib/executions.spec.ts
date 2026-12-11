@@ -411,18 +411,3 @@ describe('executions', () => {
 		expect(shape({})).toBe('—');
 	});
 });
-
-describe('Executions table Resources cell', () => {
-	it('keeps the separator on the same line as its neighbours', async () => {
-		const { readFileSync } = await import('node:fs');
-		const page = readFileSync(
-			new URL('../routes/projects/[id]/executions/+page.svelte', import.meta.url),
-			'utf8'
-		);
-		const start = page.indexOf('{#snippet shapeCell(');
-		const cell = page.slice(start, page.indexOf('{/snippet}', start));
-		// One text that truncates (nowrap), so the separator can't land on a line of its own.
-		expect(cell).toContain('truncate');
-		expect(cell).toContain("join(' · ')");
-	});
-});

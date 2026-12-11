@@ -11,6 +11,7 @@
 	} from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { get, q, type Shell } from '#lib/api.ts';
+	import ResourcesCell from '#lib/components/executions/ResourcesCell.svelte';
 	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import Unavailable from '#lib/components/project/Unavailable.svelte';
@@ -20,8 +21,6 @@
 		listQuery,
 		PAGE_SIZE,
 		RANGES,
-		shape,
-		shapeCore,
 		since,
 		STATES,
 		stateLabel,
@@ -168,11 +167,8 @@
 	{/if}
 {/snippet}
 
-<!-- "—" where Nest has no record of a value: a blank cell could pass for a display fault. -->
 {#snippet shapeCell(r: ExecutionRow)}
-	<span class="min-w-0 truncate" {@attach hint(shape(r.resources))}>
-		{[shapeCore(r.resources), r.resources.partition].filter(Boolean).join(' · ') || '—'}
-	</span>
+	<ResourcesCell resources={r.resources} />
 {/snippet}
 
 {#snippet jobCell(r: ExecutionRow)}

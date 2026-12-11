@@ -3,6 +3,7 @@ import { defineConfig } from 'vitest/config';
 import { playwright } from '@vitest/browser-playwright';
 import adapter from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
+import { svelte } from '@sveltejs/vite-plugin-svelte';
 
 // The built Console is committed into the Python package, which serves it at /console with no
 // Node at run time. CI rebuilds it and fails if the committed files differ.
@@ -38,7 +39,17 @@ export default defineConfig({
 		expect: { requireAssertions: true },
 		projects: [
 			{
-				extends: './vite.config.ts',
+				// Components in a real browser, without SvelteKit: its plugin has no test page to serve.
+				plugins: [
+					tailwindcss(),
+					svelte({
+						compilerOptions: {
+							runes: ({ filename }) =>
+								filename.split(/[/\\]/).includes('node_modules') ? undefined : true
+						}
+					})
+				],
+				resolve: { conditions: ['browser'] },
 				test: {
 					name: 'client',
 					browser: {
