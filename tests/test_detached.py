@@ -689,6 +689,15 @@ class RecoveryTests(_Limited):
             execution_pb2.ListExecutionsRequest(limit=50), timeout=30, metadata=self.metadata()
         )
         self.assertNotIn(eid, [row.status.execution_id for row in listed.executions])
+        # Settling grants nothing: outside its Project the ID names nothing, for
+        # reading, results and cancellation alike, and the registry agrees.
+        for call in (self.get, self.result, self.cancel):
+            with self.subTest(rpc=call.__name__):
+                refused = self.refused(lambda call=call: call(eid, token=self.token_outsider))
+                self.assertEqual(refused.code(), grpc.StatusCode.NOT_FOUND)
+        self.assertIsNone(self.registry.get(eid, project_id=self.other))
+        self.assertEqual(self.registry.attempts(eid, project_id=self.other), [])
+        self.assertEqual(self.get(eid).state, "FAILED")
 
     def test_a_controller_lost_before_any_sbatch_fails_known_and_releases(self):
         # The Controller stops while staging: its thread never reaches the fence.
