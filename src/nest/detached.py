@@ -16,6 +16,7 @@ state a client sees, from the per-attempt evidence only:
 | Attempt | State | Acknowledgement |
 | --- | --- | --- |
 | none yet, or `submitting` | `PREPARING` | `ACCEPTED` |
+| none, admission abandoned | `FAILED` (`admission_abandoned`) | `ACCEPTED` |
 | `submitted` | `QUEUED` | `CONFIRMED` |
 | `running` | `RUNNING` | `CONFIRMED` |
 | `succeeded` | `SUCCEEDED` | `CONFIRMED` |
@@ -54,6 +55,7 @@ from .admission import REMOTE_APPLICATION_ERROR
 from .backends.slurm import FINAL_JOB_STATES, parse_exit_code
 from .db.accounting import AccountingQueue, AttemptAccounting
 from .db.executions import (
+    ADMISSION_ABANDONED,
     FINAL_ATTEMPT_STATUSES,
     Attempt,
     EnvironmentBuild,
@@ -105,6 +107,11 @@ _STATE_OF_ATTEMPT = {
     "cancelled": "CANCELLED",
     "unknown": "UNKNOWN",
 }
+
+_ADMISSION_ABANDONED_MESSAGE = (
+    "Admission never completed, so nothing was submitted; the execution was settled "
+    "after its grace period (NEST_ADMISSION_ABANDON_AFTER)"
+)
 
 
 STAGES = ("preparing", "environment_build", "staging", "submitting")
@@ -272,11 +279,20 @@ def execution_status(
     if evidence not in EVIDENCE:
         raise ValueError(f"Unknown evidence {evidence!r}")
     if attempt is None:
-        state = "CANCELLED" if execution.status == "cancelled" else "PREPARING"
+        abandoned = execution.status == "failed" and execution.error_kind == ADMISSION_ABANDONED
+        state = (
+            "CANCELLED"
+            if execution.status == "cancelled"
+            else "FAILED"
+            if abandoned
+            else "PREPARING"
+        )
         return execution_pb2.ExecutionStatus(
             execution_id=execution.execution_id,
             state=state,
             acknowledgement="ACCEPTED",
+            error_kind=ADMISSION_ABANDONED if abandoned else "",
+            error_message=_ADMISSION_ABANDONED_MESSAGE if abandoned else "",
             evidence=evidence,
             terminal=state in TERMINAL_STATES,
             created_at=_timestamp(execution.created_at),

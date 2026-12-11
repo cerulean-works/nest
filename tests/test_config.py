@@ -160,6 +160,19 @@ class ValidationTests(unittest.TestCase):
             self.assertIn(name, text)
         self.assertIn("NEST_PLATFORMS", text, "the error points at the alternative")
 
+    def test_admission_abandon_after_is_bounded(self):
+        self.assertEqual(load_controller_config({}).admission_abandon_after, 86400)
+        for value in ("3600", "2592000", "172800.5"):
+            with self.subTest(value=value):
+                config = load_controller_config({"NEST_ADMISSION_ABANDON_AFTER": value})
+                self.assertEqual(config.admission_abandon_after, float(value))
+        for value in ("0", "-1", "3599", "2592001", "inf", "nan", "a day"):
+            with self.subTest(value=value):
+                self.assertIn(
+                    "NEST_ADMISSION_ABANDON_AFTER",
+                    self.problems({"NEST_ADMISSION_ABANDON_AFTER": value}),
+                )
+
     def test_executor_must_be_known(self):
         self.assertIn("NEST_EXECUTOR", self.problems({"NEST_EXECUTOR": "Slurm"}))
         with self.assertRaises(ConfigError):

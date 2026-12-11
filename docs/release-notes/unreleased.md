@@ -235,6 +235,18 @@
   `job_submit` plugin rejects or rewrites `--comment` should check this before
   upgrading
   ([Reconcile an unknown attempt](https://docs.cerulean.works/nest/main/guide/execution-registry#reconcile-an-unknown-attempt)).
+- **Abandoned admissions are settled (#349).** A `pending` execution with no
+  attempt (its admission was refused, or stopped before recording one) used to
+  stay `pending` for good. The recovery sweep now settles it `failed` with
+  `error_kind` `admission_abandoned` and `finished_at` once it has been unchanged
+  for `NEST_ADMISSION_ABANDON_AFTER` (default 24 hours, 1 hour to 30 days), and
+  audits each as `execution.settled` in the same transaction. It never touches an execution with an
+  attempt and deletes nothing; a later repeat with the same idempotency key still
+  starts its first attempt (back to `active`, `finished_at` and error kind
+  cleared, audited as `execution.revived`). **Migration `0042_abandoned_admission`** adds
+  `executions.error_kind` and allows exactly this transition (no existing row
+  changes). The first sweep after the upgrade settles the backlog, 100 per sweep
+  ([Executions with no attempt](https://docs.cerulean.works/nest/main/guide/execution-registry#executions-with-no-attempt)).
 - **Public gateway address clash (#111).** The Controller's dynamic `grpc-origin`
   address could be the gateway's fixed one (default `.2`), and the gateway then
   failed to start. New optional `NEST_GRPC_ORIGIN_IP_RANGE` keeps dynamic
