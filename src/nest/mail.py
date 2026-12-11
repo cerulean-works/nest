@@ -420,7 +420,7 @@ def render_support_access(
         "",
         f"The support access ends {when}, and is then removed automatically.",
         "As the Project's Owner or an Admin, you can remove it sooner from the Members page:",
-        public_link(config.public_url, f"{CONSOLE_PATH}/projects/{project_id}"),
+        public_link(config.public_url, f"{CONSOLE_PATH}/", fragment=f"/projects/{project_id}"),
         "",
         "Every support access is recorded in the Project's Activity and the platform audit log.",
         "",

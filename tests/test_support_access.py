@@ -239,7 +239,7 @@ class NotificationTests(_Support):
         self.assertIn("helper, a platform administrator", body)
         self.assertIn("Member role", body)
         self.assertIn("Reason: Investigate the failed run 42", body)
-        self.assertIn(f"/console/projects/{self.project}", body)
+        self.assertIn(f"https://nest.example.com/console/#/projects/{self.project}\n", body)
 
     def test_nothing_is_sent_when_the_grant_is_refused(self):
         with self.assertRaises(ValueError):
