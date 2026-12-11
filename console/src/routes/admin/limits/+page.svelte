@@ -1,16 +1,14 @@
 <script lang="ts">
+	import { Button, EmptyState, hint, Input, Label, Section } from '@cerulean-works/ui';
+	import type { Snippet } from 'svelte';
 	import { invalidateAll } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { ApiError, q } from '#lib/api.ts';
 	import { adminChange } from '#lib/components/admin/admin.ts';
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
-	import DataTable, { type Column, ROW_LINK } from '#lib/components/DataTable.svelte';
+	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
-	import Callout from '#lib/components/project/Callout.svelte';
-	import Section from '#lib/components/Section.svelte';
-	import { Button } from '#lib/components/ui/button/index.js';
-	import { Input } from '#lib/components/ui/input/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
+	import Table, { type Column } from '#lib/components/Table.svelte';
 	import {
 		ceilingOf,
 		formatLimit,
@@ -28,17 +26,53 @@
 	const view = $derived(data.limits);
 
 	type Row = (typeof LIMITS)[number];
-	const COLUMNS: Column[] = [
-		{ id: 'limit', label: 'Limit', fill: true },
-		{ id: 'ceiling', label: 'Ceiling' },
-		{ id: 'deployment', label: 'This Nest', from: 'sm' },
-		{ id: 'changed', label: 'Last changed', from: 'lg' },
-		{ id: 'actions', label: 'Actions', quiet: true }
+	type ProjectRow = AdminLimits['projects'][number];
+	const PROJECT_COLUMNS: Column<ProjectRow>[] = [
+		{ id: 'name', label: 'Project', minWidth: 160, format: (p) => p.name },
+		{ id: 'limits', label: 'Limits set', align: 'end', format: (p) => String(p.limits) },
+		{
+			id: 'changed',
+			label: 'Last changed',
+			from: 'sm',
+			width: 170,
+			format: (p) => when(p.updated_at)
+		}
 	];
-	const PROJECT_COLUMNS: Column[] = [
-		{ id: 'name', label: 'Project', fill: true },
-		{ id: 'limits', label: 'Limits set', align: 'end' },
-		{ id: 'changed', label: 'Last changed', from: 'sm' }
+	/** One Platform's table: each row reads and changes that Platform's ceiling. */
+	const columnsFor = (
+		v: AdminLimits,
+		platform: Platform,
+		actionsCell: Snippet<[Row]>
+	): Column<Row>[] => [
+		{ id: 'limit', label: 'Limit', minWidth: 130, cell: limitCell },
+		{
+			id: 'ceiling',
+			label: 'Ceiling',
+			width: 110,
+			format: (r) => {
+				const c = ceilingOf(v.ceilings, platform.id, r.name);
+				return c ? formatLimit(r.name, c.value) : 'None';
+			}
+		},
+		{
+			id: 'deployment',
+			label: 'This Nest',
+			from: 'sm',
+			width: 110,
+			format: (r) =>
+				v.deployment[r.name] === null ? 'None' : formatLimit(r.name, v.deployment[r.name])
+		},
+		{
+			id: 'changed',
+			label: 'Last changed',
+			from: 'lg',
+			width: 170,
+			format: (r) => {
+				const c = ceilingOf(v.ceilings, platform.id, r.name);
+				return c ? when(c.updated_at) : '';
+			}
+		},
+		{ id: 'actions', label: '', align: 'end', minWidth: 110, cell: actionsCell }
 	];
 
 	interface Editing {
@@ -103,13 +137,17 @@
 	const editingLabel = $derived(editing ? labelOfLimit(editing.name) : '');
 </script>
 
-<Page title="Usage limits" trail={[{ label: 'Platform', href: resolve('/admin') }]}>
+{#snippet limitCell(r: Row)}
+	<span class="min-w-0 truncate" {@attach hint(r.gloss)}>{r.label}</span>
+{/snippet}
+
+<Page title="Usage limits" breadcrumbs={[{ label: 'Platform', href: resolve('/admin') }]}>
 	{#if view}
-		<div class="mb-6 grid max-w-[44rem] gap-2 text-[13px] text-muted-foreground">
+		<div class="grid max-w-2xl gap-2 text-body text-muted-foreground">
 			<p>
 				A ceiling is the most any Project may use on a Platform. Project Owners and Admins set their
 				own limits up to it; admission applies the smallest of the Project’s value, the ceiling and
-				this Nest’s own setting (<code>NEST_LIMIT_*</code>).
+				this Nest’s own setting (<code class="font-mono text-small">NEST_LIMIT_*</code>).
 			</p>
 			<p>
 				Lowering a ceiling keeps Projects’ stored values and stops no running work: it only refuses
@@ -117,94 +155,62 @@
 			</p>
 		</div>
 		{#if view.admission_policy === 'slurm'}
-			<div class="mb-6 max-w-[44rem]">
-				<Callout
-					>This Nest leaves its own compute quotas to Slurm (<code>NEST_ADMISSION_POLICY=slurm</code
-					>). Ceilings and Projects’ own limits still apply.</Callout
-				>
-			</div>
+			<Notice class="mt-4 max-w-2xl">
+				This Nest leaves its own compute quotas to Slurm (<code class="font-mono text-small"
+					>NEST_ADMISSION_POLICY=slurm</code
+				>). Ceilings and Projects’ own limits still apply.
+			</Notice>
 		{/if}
 
 		{#each view.platforms as platform (platform.id)}
-			<Section title={platform.display_name} id={`ceilings-${platform.slug}`} lead={platform.slug}>
-				<DataTable
-					label={`Ceilings on ${platform.display_name}`}
-					columns={COLUMNS}
-					rows={LIMITS as Row[]}
-					key={(r: Row) => r.name}
+			{#snippet actionsCell(r: Row)}
+				{@const c = ceilingOf(view.ceilings, platform.id, r.name)}
+				<Button
+					variant="ghost"
+					size="xs"
+					aria-label={`Set the ceiling of ${r.label.toLowerCase()} on ${platform.display_name}`}
+					onclick={() => {
+						open(view, platform, r.name);
+						editOpen = true;
+					}}>{c ? 'Change' : 'Set'}</Button
 				>
-					{#snippet cell(r: Row, col: string)}
-						{@const c = ceilingOf(view.ceilings, platform.id, r.name)}
-						{#if col === 'limit'}
-							<span>{r.label}</span>
-							<span class="block text-xs text-muted-foreground">{r.gloss}</span>
-						{:else if col === 'ceiling'}
-							{#if c}{formatLimit(r.name, c.value)}{:else}<span class="text-muted-foreground"
-									>None</span
-								>{/if}
-						{:else if col === 'deployment'}
-							<span class="text-muted-foreground"
-								>{view.deployment[r.name] === null
-									? 'None'
-									: formatLimit(r.name, view.deployment[r.name])}</span
-							>
-						{:else if col === 'changed'}
-							<span class="text-muted-foreground">{c ? when(c.updated_at) : '—'}</span>
-						{:else}
-							<div class="flex justify-end gap-1">
-								<Button
-									variant="ghost"
-									size="sm"
-									class="relative z-10"
-									aria-label={`Set the ceiling of ${r.label.toLowerCase()} on ${platform.display_name}`}
-									onclick={() => {
-										open(view, platform, r.name);
-										editOpen = true;
-									}}>{c ? 'Change' : 'Set'}</Button
-								>
-								{#if c}
-									<Button
-										variant="ghost"
-										size="sm"
-										class="relative z-10"
-										aria-label={`Clear the ceiling of ${r.label.toLowerCase()} on ${platform.display_name}`}
-										onclick={() => {
-											open(view, platform, r.name);
-											clearOpen = true;
-										}}>Clear</Button
-									>
-								{/if}
-							</div>
-						{/if}
-					{/snippet}
-				</DataTable>
+				{#if c}
+					<Button
+						variant="ghost"
+						size="xs"
+						aria-label={`Clear the ceiling of ${r.label.toLowerCase()} on ${platform.display_name}`}
+						onclick={() => {
+							open(view, platform, r.name);
+							clearOpen = true;
+						}}>Clear</Button
+					>
+				{/if}
+			{/snippet}
+			<Section title={platform.display_name} count={platform.slug} id={`ceilings-${platform.slug}`}>
+				<Table
+					label={`Ceilings on ${platform.display_name}`}
+					columns={columnsFor(view, platform, actionsCell)}
+					rows={LIMITS}
+					key={(r) => r.name}
+				/>
 			</Section>
 		{:else}
-			<p class="text-[13px] text-muted-foreground">No HPC Platform is registered yet.</p>
+			<EmptyState title="No HPC Platform is registered yet" />
 		{/each}
 
-		<Section
-			title="Projects with their own limits"
-			id="limits-projects"
-			lead="Their Owners and Admins set these on the Project’s Usage limits page."
-		>
-			<DataTable
+		<Section title="Projects with their own limits" id="limits-projects">
+			<Table
 				label="Projects with their own limits"
 				columns={PROJECT_COLUMNS}
 				rows={view.projects}
 				key={(p) => p.id}
+				href={(p) => resolve('/admin/projects/[id]', { id: p.id })}
+				rowLabel={(p) => p.name}
 			>
-				{#snippet cell(p, col)}
-					{#if col === 'name'}
-						<a class={ROW_LINK} href={resolve('/admin/projects/[id]', { id: p.id })}>{p.name}</a>
-					{:else if col === 'limits'}
-						{p.limits}
-					{:else}
-						<span class="text-muted-foreground">{when(p.updated_at)}</span>
-					{/if}
+				{#snippet empty()}
+					<EmptyState title="No Project has set limits of its own" class="py-4" />
 				{/snippet}
-				{#snippet empty()}No Project has set limits of its own.{/snippet}
-			</DataTable>
+			</Table>
 		</Section>
 	{/if}
 </Page>
@@ -228,7 +234,7 @@
 				autocomplete="off"
 				aria-describedby="ceiling-help"
 			/>
-			<p id="ceiling-help" class="text-xs text-muted-foreground">
+			<p id="ceiling-help" class="text-small text-muted-foreground">
 				{typed && typedCheck && 'error' in typedCheck
 					? typedCheck.error
 					: 'A whole number, 1 or more.'}

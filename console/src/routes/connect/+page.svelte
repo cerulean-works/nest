@@ -1,13 +1,11 @@
 <script lang="ts">
+	import { CopyBlock, EmptyState, Label, Section, Select } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import type { Shell } from '#lib/api.ts';
-	import CopyBlock from '#lib/components/CopyBlock.svelte';
+	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
-	import Section from '#lib/components/Section.svelte';
-	import Callout from '#lib/components/project/Callout.svelte';
 	import { eligibility } from '#lib/components/project/eligibility.ts';
 	import { lastProject, rememberProject } from '#lib/components/project/load.ts';
-	import NativeSelect from '#lib/components/project/NativeSelect.svelte';
 	import SignedOutGate from '#lib/components/project/SignedOutGate.svelte';
 	import { INELIGIBLE } from '#lib/messages.ts';
 	import { labelOf, UUID } from '#lib/projects.ts';
@@ -76,57 +74,69 @@
 	<SignedOutGate />
 {:else}
 	<Page title="Connect" width="narrow">
-		<p class="text-[14px] text-muted-foreground">
-			Set up your computer once, then connect and choose the Project your remote functions run in.
-		</p>
-
 		{#if !info}
-			<div class="mt-6" id="connect-unavailable">
-				<Callout tone="bad">
-					{#if data.refused}
-						This session isn’t allowed to read the connection settings. Sign out and sign in again
-						in the Console.
-					{:else}
-						Nest couldn’t load the connection settings. Reload the page to try again.
-					{/if}
-				</Callout>
+			<div id="connect-unavailable">
+				<EmptyState
+					tone="error"
+					icon="cloud-off"
+					title="Nest couldn’t load the connection settings"
+					description={data.refused
+						? 'This session isn’t allowed to read the connection settings. Sign out and sign in again in the Console.'
+						: 'Reload the page to try again.'}
+				/>
 			</div>
 		{:else}
 			<Section title="Your Project" id="connect-project-h">
 				<div class="grid gap-4">
 					{#if list.length}
 						<div class="grid gap-1.5">
-							<label for="connect-project" class="text-[13px] font-medium">Project</label>
-							<NativeSelect id="connect-project" bind:value={chosen} {options} />
-							<p class="text-xs text-muted-foreground">
+							<Label for="connect-project">Project</Label>
+							<Select.Root type="single" bind:value={chosen} items={options}>
+								<Select.Trigger id="connect-project" class="w-full" />
+								<Select.Content>
+									{#each options as o (o.value)}<Select.Item
+											value={o.value}
+											label={o.label}
+										/>{/each}
+								</Select.Content>
+							</Select.Root>
+							<p class="text-small text-muted-foreground">
 								Projects that can’t run on this Controller yet say what’s missing.
 							</p>
 						</div>
 					{:else}
-						<Callout>
-							You aren’t in any Project yet. You can still install Nest and sign in;
-							<a href={resolve('/invitations')} class="text-link underline-offset-3 hover:underline"
-								>accept an invitation</a
-							> to run work.
-						</Callout>
+						<div class="grid gap-2 text-body" role="status">
+							<p>
+								You aren’t in any Project yet.
+								<span class="text-muted-foreground">
+									You can still install Nest and sign in;
+									<a
+										href={resolve('/invitations')}
+										class="text-link underline-offset-4 hover:underline">accept an invitation</a
+									> to run work.
+								</span>
+							</p>
+						</div>
 					{/if}
 
 					{#if project && e?.known && !e.eligible}
-						<Callout tone="warn">
-							<p class="font-medium">{name} can’t run on this Controller yet.</p>
-							<ul class="mt-1 list-disc pl-5">
+						<Notice tone="warn">
+							{name} can’t run on this Controller yet.
+							<ul class="mt-1 list-disc pl-5 text-muted-foreground">
 								{#each e.reasons as r (r)}<li>
 										{INELIGIBLE[r] ?? 'A requirement is missing.'}
 									</li>{/each}
 							</ul>
-						</Callout>
+						</Notice>
 					{:else if project && e?.eligible}
-						<Callout tone="ok">{name} can run on this Controller.</Callout>
+						<Notice tone="ok">{name} can run on this Controller.</Notice>
 					{/if}
 
 					{#if profiles.length > 1}
 						<fieldset class="grid gap-2">
-							<legend class="mb-1.5 text-[13px] font-medium">How do you connect?</legend>
+							<legend class="mb-1.5 text-small font-medium text-muted-foreground"
+								>How do you connect?</legend
+							>
 							{#each profiles as p (p.id)}
 								<label
 									class="flex cursor-pointer items-start gap-2.5 rounded-md border border-divider px-3 py-2.5 has-checked:border-ring"
@@ -138,9 +148,9 @@
 										bind:group={profileId}
 										class="mt-1"
 									/>
-									<span class="text-[13px]">
+									<span class="text-body">
 										<span class="font-medium">{p.label}</span>
-										{#if p.status === 'pilot'}<span class="ml-1 text-xs text-state-preempting"
+										{#if p.status === 'pilot'}<span class="ml-1 text-small text-state-preempting"
 												>Pilot</span
 											>{/if}
 										<span class="block text-muted-foreground">{p.summary}</span>
@@ -149,49 +159,44 @@
 							{/each}
 						</fieldset>
 					{:else if profiles.length === 1}
-						<p class="text-[13px] text-muted-foreground">
+						<p class="text-body text-muted-foreground">
 							<span class="font-medium text-foreground">{profiles[0].label}:</span>
 							{#if profiles[0].status === 'pilot'}<span class="text-state-preempting">Pilot.</span
 								>{/if}
 							{profiles[0].summary}
 						</p>
-					{:else if missing.reason === 'pilot_unavailable'}
-						<Callout tone="warn">
-							<span id="connect-no-profile" data-reason={missing.reason}>
-								Nest couldn’t check your access to the hosted gateway just now. You can install Nest
-								and sign in below; reload this page in a moment to see the connection settings.
-							</span>
-						</Callout>
-					{:else if missing.reason === 'pilot_not_approved'}
-						<Callout tone="warn">
-							<span id="connect-no-profile" data-reason={missing.reason}>
-								This Nest offers its hosted gateway as a pilot, and your account isn’t in it yet.
-								You can install Nest and sign in below; ask the operator to add you to the pilot to
-								choose a Project and run work.
-							</span>
-						</Callout>
 					{:else}
-						<Callout tone="warn">
+						<Notice tone="warn">
 							<span id="connect-no-profile" data-reason={missing.reason}>
-								This Nest doesn’t offer its connection settings in the Console yet, so commands to
-								choose a Project and run aren’t shown. You can install Nest and sign in below.
+								{#if missing.reason === 'pilot_unavailable'}
+									Nest couldn’t check your access to the hosted gateway just now. You can install
+									Nest and sign in below; reload this page in a moment to see the connection
+									settings.
+								{:else if missing.reason === 'pilot_not_approved'}
+									This Nest offers its hosted gateway as a pilot, and your account isn’t in it yet.
+									You can install Nest and sign in below; ask the operator to add you to the pilot
+									to choose a Project and run work.
+								{:else}
+									This Nest doesn’t offer its connection settings in the Console yet, so commands to
+									choose a Project and run aren’t shown. You can install Nest and sign in below.
+								{/if}
 							</span>
-							{#if operatorLines.length}
+							{#if operatorLines.length && !['pilot_unavailable', 'pilot_not_approved'].includes(missing.reason)}
 								<details class="mt-2" id="connect-operator">
 									<summary class="cursor-pointer font-medium">For the operator</summary>
-									<p class="mt-1">
+									<p class="mt-1 mb-2 text-muted-foreground">
 										{#if missing.reason === 'pilot_elsewhere'}
 											NEST_CONSOLE_HOSTED_PROFILE=pilot has no effect on this Nest.
 										{/if}
 										Set these in the Controller’s environment and redeploy it:
 									</p>
 									<code
-										class="mt-1 block overflow-x-auto rounded bg-muted px-2 py-1.5 font-mono text-xs whitespace-pre"
+										class="block overflow-x-auto rounded-md bg-muted px-3 py-2 font-mono text-small whitespace-pre"
 										>{operatorLines.join('\n')}</code
 									>
 								</details>
 							{/if}
-						</Callout>
+						</Notice>
 					{/if}
 				</div>
 			</Section>
@@ -199,21 +204,21 @@
 			<Section title="Set up your computer" id="steps-h">
 				<ol class="grid gap-6">
 					<li class="grid gap-2">
-						<h3 class="text-[13px] font-medium">1. Install Nest (once per uv project)</h3>
-						<p class="text-[13px] text-muted-foreground">
+						<h3 class="text-body font-medium">1. Install Nest (once per uv project)</h3>
+						<p class="text-body text-muted-foreground">
 							In your uv project directory. Nest needs Python 3.14 or later.
 						</p>
-						<CopyBlock label="Install Nest" lines={[info.install]} />
+						<CopyBlock label="Copy: Install Nest" text={info.install} />
 					</li>
 					<li class="grid gap-2">
-						<h3 class="text-[13px] font-medium">
+						<h3 class="text-body font-medium">
 							2. {profile?.status === 'default'
 								? 'Sign in'
 								: profile
 									? 'Connect and sign in (each new terminal)'
 									: 'Sign in (each new terminal)'}
 						</h3>
-						<p class="text-[13px] text-muted-foreground">
+						<p class="text-body text-muted-foreground">
 							{#if profile?.status === 'default'}
 								Nest connects to Cerulean-hosted Nest by default, so no setting is needed. Sign-in
 								opens a browser approval page; no password is typed in the terminal.
@@ -229,14 +234,14 @@
 							{/if}
 						</p>
 						<CopyBlock
-							label="Connection settings and sign-in"
-							lines={[...exports, ...info.setup.map((s) => s.command)]}
+							label="Copy: Connection settings and sign-in"
+							text={[...exports, ...info.setup.map((s) => s.command)].join('\n')}
 						/>
 					</li>
 					{#if !profile}
 						<li class="grid gap-2" id="connect-needs-controller">
-							<h3 class="text-[13px] font-medium">3. Choose the Project and run</h3>
-							<Callout tone="warn">
+							<h3 class="text-body font-medium">3. Choose the Project and run</h3>
+							<Notice tone="warn">
 								{#if missing.reason === 'pilot_unavailable'}
 									The commands to choose a Project and run appear here once Nest can check your
 									access; reload this page to try again.
@@ -247,12 +252,12 @@
 									The commands to choose a Project and run appear here once this Nest offers its
 									connection settings in the Console (see above).
 								{/if}
-							</Callout>
+							</Notice>
 						</li>
 					{:else if !runnable}
 						<li class="grid gap-2" id="connect-not-runnable">
-							<h3 class="text-[13px] font-medium">3. Choose the Project and run</h3>
-							<Callout tone="warn">
+							<h3 class="text-body font-medium">3. Choose the Project and run</h3>
+							<Notice tone="warn">
 								{#if !project}
 									Join a Project to run work: accept an invitation, then come back to this page for
 									the commands.
@@ -260,38 +265,42 @@
 									{name} has no valid Project ID, so no commands are offered for it.
 								{:else if !e?.known}
 									Nest couldn’t confirm that {name} can run on this Controller, so no commands that would
-									run work are offered. Reload this page to check again.
+									run work are offered.
+									<span class="text-muted-foreground">Reload this page to check again.</span>
 								{:else}
 									The commands to choose and run appear here once {name} can run on this Controller (see
-									what’s missing above). Running now could use another of your Projects instead.
+									what’s missing above).
+									<span class="text-muted-foreground">
+										Running now could use another of your Projects instead.
+									</span>
 								{/if}
-							</Callout>
+							</Notice>
 						</li>
 					{:else}
 						<li class="grid gap-2">
-							<h3 class="text-[13px] font-medium">3. Choose the Project</h3>
-							<p class="text-[13px] text-muted-foreground">
+							<h3 class="text-body font-medium">3. Choose the Project</h3>
+							<p class="text-body text-muted-foreground">
 								{several
 									? 'Saves this Project for this Controller and account. To pick from a list instead, run: uv run nest projects select'
 									: 'Optional: with exactly one Project that can run here, the SDK uses it automatically. Saving it keeps that choice if you join more Projects.'}
 							</p>
 							<CopyBlock
-								label="Choose the Project"
-								lines={[`uv run nest projects use ${pid}`, 'uv run nest projects current']}
+								label="Copy: Choose the Project"
+								text={`uv run nest projects use ${pid}\nuv run nest projects current`}
 							/>
-							<p class="text-xs text-muted-foreground">
+							<p class="text-small text-muted-foreground">
 								An exported NEST_PROJECT_ID always takes precedence over the saved choice.
 							</p>
 						</li>
 						<li class="grid gap-2">
-							<h3 class="text-[13px] font-medium">4. Run a remote function</h3>
-							<p class="text-[13px] text-muted-foreground">
+							<h3 class="text-body font-medium">4. Run a remote function</h3>
+							<p class="text-body text-muted-foreground">
 								Save this as main.py, then run it. The Controller checks your access again on every
 								call.
 							</p>
 							<CopyBlock
-								label="Example main.py"
-								lines={[
+								label="Copy: Example main.py"
+								text={[
 									'import nest',
 									'',
 									'',
@@ -301,13 +310,13 @@
 									'',
 									'',
 									'print(add.remote(40, 2))  # 42'
-								]}
+								].join('\n')}
 							/>
 							<CopyBlock
-								label="Run the example"
-								lines={[`NEST_PROJECT_ID=${pid} uv run python main.py`]}
+								label="Copy: Run the example"
+								text={`NEST_PROJECT_ID=${pid} uv run python main.py`}
 							/>
-							<p class="text-xs text-muted-foreground">
+							<p class="text-small text-muted-foreground">
 								NEST_PROJECT_ID on this one command runs the example in {name}, even if another
 								Project is saved or NEST_PROJECT_ID is exported. It changes no saved or shell
 								setting.

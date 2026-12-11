@@ -1,4 +1,16 @@
 <script lang="ts">
+	import {
+		Button,
+		Checkbox,
+		CopyBlock,
+		EmptyState,
+		FormError,
+		Input,
+		Label,
+		Section,
+		Select,
+		StateMark
+	} from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { ApiError, post, q, type Shell } from '#lib/api.ts';
 	import {
@@ -18,17 +30,10 @@
 		type CIRequest
 	} from '#lib/ci.ts';
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
-	import CopyBlock from '#lib/components/CopyBlock.svelte';
-	import DataTable, { type Column, ROW_LINK } from '#lib/components/DataTable.svelte';
-	import FormError from '#lib/components/FormError.svelte';
+	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
-	import Callout from '#lib/components/project/Callout.svelte';
-	import NativeSelect from '#lib/components/project/NativeSelect.svelte';
 	import Unavailable from '#lib/components/project/Unavailable.svelte';
-	import Section from '#lib/components/Section.svelte';
-	import Status from '#lib/components/Status.svelte';
-	import { Button } from '#lib/components/ui/button/index.js';
-	import { Input } from '#lib/components/ui/input/index.js';
+	import Table, { type Column } from '#lib/components/Table.svelte';
 	import { change } from '#lib/change.ts';
 	import { day } from '#lib/messages.ts';
 	import { labelOf } from '#lib/projects.ts';
@@ -40,7 +45,7 @@
 	const view = $derived(data.ci.ok ? data.ci.value : null);
 	const project = $derived(shell.projects.find((p) => p.id === data.id));
 	const label = $derived(project ? labelOf(project, shell.projects) : 'Project');
-	const trail = $derived([{ label, href: resolve('/projects/[id]', { id: data.id }) }]);
+	const breadcrumbs = $derived([{ label, href: resolve('/projects/[id]', { id: data.id }) }]);
 	const path = $derived(`/api/projects/${q(data.id)}/ci-access`);
 
 	// ---- The request form ------------------------------------------------------------------
@@ -65,14 +70,20 @@
 	const repoValid = $derived(REPOSITORY.test(repository.trim()));
 	const command = $derived(ghCommand(view?.gh_command ?? '', repository.trim()));
 	const platformNeeded = $derived(needsPlatform(capabilities));
+	/** The menu's word for no Platform: a select can't hold an empty value. */
+	const NONE = 'none';
 	const platformOptions = $derived([
-		{ value: '', label: platformNeeded ? 'Choose a Platform' : 'None' },
+		...(platformNeeded ? [] : [{ value: NONE, label: 'None' }]),
 		...(view?.platforms ?? []).map((p) => ({ value: p.id, label: p.display_name }))
 	]);
 	$effect(() => {
 		// The only granted Platform is the obvious choice.
 		if (view && view.platforms.length === 1 && !platform) platform = view.platforms[0].id;
 	});
+
+	/** `list` with `value` in or out, in the order the form offers them. */
+	const toggled = (all: readonly string[], list: string[], value: string, on: boolean) =>
+		all.filter((x) => (x === value ? on : list.includes(x)));
 
 	/** What's wrong before sending: a hint only, as the server checks every value again. */
 	const problem = $derived.by(() => {
@@ -158,12 +169,17 @@
 
 	// ---- The list --------------------------------------------------------------------------
 
-	const COLUMNS: Column[] = [
-		{ id: 'repository', label: 'Repository', fill: true },
-		{ id: 'status', label: 'Status' },
-		{ id: 'capabilities', label: 'Can', from: 'md' },
-		{ id: 'created', label: 'Requested', align: 'end', from: 'sm' },
-		{ id: 'actions', label: 'Actions', quiet: true, align: 'end' }
+	const COLUMNS: Column<CIRequest>[] = [
+		{ id: 'repository', label: 'Repository', minWidth: 150, cell: requestCell },
+		{ id: 'status', label: 'Status', width: 160, cell: statusCell },
+		{
+			id: 'created',
+			label: 'Requested',
+			align: 'end',
+			from: 'sm',
+			format: (r) => day(r.created_at)
+		},
+		{ id: 'actions', label: '', align: 'end', minWidth: 80, cell: requestActions }
 	];
 
 	let acting = $state<CIRequest | null>(null);
@@ -172,10 +188,15 @@
 
 	// ---- Session limits --------------------------------------------------------------------
 
-	const PRINCIPALS: Column[] = [
-		{ id: 'principal', label: 'Service principal', fill: true },
-		{ id: 'sessions', label: 'Sessions at once', align: 'end' },
-		{ id: 'actions', label: 'Actions', quiet: true, align: 'end' }
+	const PRINCIPALS: Column<CIPrincipal>[] = [
+		{ id: 'principal', label: 'Service principal', minWidth: 160, cell: principalCell },
+		{
+			id: 'sessions',
+			label: 'Sessions at once',
+			align: 'end',
+			format: (p) => String(p.max_active_sessions)
+		},
+		{ id: 'actions', label: '', align: 'end', minWidth: 80, cell: principalActions }
 	];
 
 	let limiting = $state<CIPrincipal | null>(null);
@@ -198,37 +219,96 @@
 	}
 </script>
 
+{#snippet requestCell(r: CIRequest)}
+	<span class="min-w-0 truncate" data-cell-hint>
+		<span class="font-medium">{r.repository}</span>
+		<span class="text-muted-foreground">{r.ref} · {r.workflow} · {r.capabilities.join(', ')}</span>
+	</span>
+{/snippet}
+
+{#snippet statusCell(r: CIRequest)}
+	{@const s = statusOf(r)}
+	<StateMark state={s.tone} label={s.text} />
+{/snippet}
+
+{#snippet requestActions(r: CIRequest)}
+	{#if r.status === 'pending'}
+		<Button
+			size="xs"
+			variant="ghost"
+			aria-label="Withdraw the request for {r.repository}"
+			onclick={() => {
+				acting = r;
+				withdrawOpen = true;
+			}}>Withdraw</Button
+		>
+	{:else if r.status === 'approved'}
+		<Button
+			size="xs"
+			variant="ghost"
+			class="text-destructive"
+			aria-label="Revoke CI access for {r.repository}"
+			onclick={() => {
+				acting = r;
+				revokeOpen = true;
+			}}>Revoke</Button
+		>
+	{/if}
+{/snippet}
+
+{#snippet principalCell(p: CIPrincipal)}
+	<span class="min-w-0 truncate" data-cell-hint>
+		{p.repository ?? p.name}
+		<span class="text-muted-foreground">
+			{p.shared
+				? 'Also in another Project: the operator changes its limit'
+				: p.repository
+					? p.name
+					: (p.description ?? 'Added by the operator')}
+		</span>
+	</span>
+{/snippet}
+
+{#snippet principalActions(p: CIPrincipal)}
+	{#if !p.shared}
+		<Button
+			size="xs"
+			variant="ghost"
+			aria-label="Change the session limit of {p.repository ?? p.name}"
+			onclick={() => {
+				limiting = p;
+				limit = String(p.max_active_sessions);
+				limitOpen = true;
+			}}>Change</Button
+		>
+	{/if}
+{/snippet}
+
 {#if !data.ci.ok || !view}
-	<Unavailable why={data.ci.ok ? 'missing' : data.ci.why} title="CI access" {trail} />
+	<Unavailable why={data.ci.ok ? 'missing' : data.ci.why} title="CI access" {breadcrumbs} />
 {:else}
-	<Page title="CI access" {trail} width="narrow">
-		<div class="mb-6 grid gap-2 text-[13px] text-muted-foreground">
-			<p>
-				Let a GitHub Actions workflow run work in this Project, signed in as its own service
-				principal: no person’s account and no stored secret. You ask here; a platform administrator
-				approves. Until then the request grants nothing.
-			</p>
-		</div>
+	<Page title="CI access" {breadcrumbs} width="narrow">
+		<p class="text-body text-muted-foreground">
+			Let a GitHub Actions workflow run work in this Project, signed in as its own service
+			principal: no person’s account and no stored secret. You ask here; a platform administrator
+			approves. Until then the request grants nothing.
+		</p>
 
 		{#if !view.enabled}
-			<div class="mb-6">
-				<Callout tone="warn">
-					CI access isn’t enabled on this Nest: {view.missing.map((m) => MISSING[m]).join(' and ')}
-					{view.missing.length > 1 ? 'are' : 'is'} off. Requests can’t be made or approved until the operator
-					turns {view.missing.length > 1 ? 'them' : 'it'} on.
-				</Callout>
-			</div>
-		{/if}
-
-		{#if view.enabled}
-			<Section
-				title="Request CI access"
-				lead={`One repository, branch or tag, and workflow file. A request waits ${view.request_ttl_days} days for approval, then expires.`}
-				id="ci-new-h"
-			>
+			<Notice tone="warn" class="mt-4">
+				CI access isn’t enabled on this Nest: {view.missing.map((m) => MISSING[m]).join(' and ')}
+				{view.missing.length > 1 ? 'are' : 'is'} off. Requests can’t be made or approved until the operator
+				turns {view.missing.length > 1 ? 'them' : 'it'} on.
+			</Notice>
+		{:else}
+			<Section title="Request CI access" id="ci-new-h">
+				<p class="mb-4 text-body text-muted-foreground">
+					One repository, branch or tag, and workflow file. A request waits {view.request_ttl_days} days
+					for approval, then expires.
+				</p>
 				<form class="grid gap-4" onsubmit={submit} novalidate>
 					<div class="grid gap-1.5">
-						<label for="ci-repo" class="text-[13px] font-medium">Repository</label>
+						<Label for="ci-repo">Repository</Label>
 						<div class="flex gap-2">
 							<Input
 								id="ci-repo"
@@ -244,16 +324,11 @@
 								}}
 							/>
 							{#if view.lookup_available}
-								<Button
-									type="button"
-									variant="outline"
-									pending={looking}
-									disabled={!repoValid}
-									onclick={lookup}>Look up IDs</Button
+								<Button pending={looking} disabled={!repoValid} onclick={lookup}>Look up IDs</Button
 								>
 							{/if}
 						</div>
-						<p class="text-xs text-muted-foreground">
+						<p class="text-small text-muted-foreground">
 							{#if looked?.found}
 								GitHub’s numeric IDs for {looked.repository} are filled in below.
 							{:else}
@@ -265,15 +340,15 @@
 
 					{#if askIds || !view.lookup_available || (looked && !looked.found)}
 						<div class="grid gap-2">
-							<p class="text-[13px]">
+							<p class="text-body">
 								Run this with the GitHub CLI and paste the two numbers it prints:
 							</p>
-							<CopyBlock label="GitHub CLI command" lines={[command]} />
+							<CopyBlock label="Copy: GitHub CLI command" text={command} />
 						</div>
 					{/if}
 					<div class="grid gap-3 sm:grid-cols-2">
 						<div class="grid gap-1.5">
-							<label for="ci-repo-id" class="text-[13px] font-medium">Repository ID</label>
+							<Label for="ci-repo-id">Repository ID</Label>
 							<Input
 								id="ci-repo-id"
 								inputmode="numeric"
@@ -283,7 +358,7 @@
 							/>
 						</div>
 						<div class="grid gap-1.5">
-							<label for="ci-owner-id" class="text-[13px] font-medium">Owner ID</label>
+							<Label for="ci-owner-id">Owner ID</Label>
 							<Input
 								id="ci-owner-id"
 								inputmode="numeric"
@@ -296,14 +371,14 @@
 
 					<div class="grid gap-3 sm:grid-cols-2">
 						<div class="grid gap-1.5">
-							<label for="ci-ref" class="text-[13px] font-medium">Branch or tag</label>
+							<Label for="ci-ref">Branch or tag</Label>
 							<Input id="ci-ref" required autocomplete="off" spellcheck="false" bind:value={ref} />
-							<p class="text-xs text-muted-foreground">
+							<p class="text-small text-muted-foreground">
 								refs/heads/&lt;branch&gt; or refs/tags/&lt;tag&gt;
 							</p>
 						</div>
 						<div class="grid gap-1.5">
-							<label for="ci-workflow" class="text-[13px] font-medium">Workflow file</label>
+							<Label for="ci-workflow">Workflow file</Label>
 							<Input
 								id="ci-workflow"
 								required
@@ -311,47 +386,71 @@
 								spellcheck="false"
 								bind:value={workflow}
 							/>
-							<p class="text-xs text-muted-foreground">Its path in the repository.</p>
+							<p class="text-small text-muted-foreground">Its path in the repository.</p>
 						</div>
 					</div>
 
-					<fieldset class="grid gap-1.5">
-						<legend class="mb-1 text-[13px] font-medium">Runs when</legend>
+					<fieldset class="grid justify-items-start gap-2">
+						<legend class="mb-2 text-body font-medium">Runs when</legend>
 						{#each view.events as e (e)}
-							<label class="flex items-center gap-2 text-[13px]">
-								<input type="checkbox" value={e} bind:group={events} />
+							<Label class="font-normal">
+								<Checkbox
+									bind:checked={
+										() => events.includes(e), (on) => (events = toggled(view.events, events, e, on))
+									}
+								/>
 								{EVENTS[e] ?? e}
-							</label>
+							</Label>
 						{/each}
-						<p class="text-xs text-muted-foreground">
+						<p class="text-small text-muted-foreground">
 							Pull requests never can: code from a fork must not run with this Project’s access.
 						</p>
 						{#if eventRefWarning(events, ref.trim())}
-							<p class="text-xs text-state-preempting">
+							<p class="text-small text-state-preempting">
 								{eventRefWarning(events, ref.trim())}
 							</p>
 						{/if}
 					</fieldset>
 
-					<fieldset class="grid gap-1.5">
-						<legend class="mb-1 text-[13px] font-medium">The workflow can</legend>
+					<fieldset class="grid justify-items-start gap-2">
+						<legend class="mb-2 text-body font-medium">The workflow can</legend>
 						{#each view.capabilities as c (c)}
-							<label class="flex items-center gap-2 text-[13px]">
-								<input type="checkbox" value={c} bind:group={capabilities} />
-								{CAPABILITIES[c] ?? c} <span class="text-muted-foreground">({c})</span>
-							</label>
+							<Label class="font-normal">
+								<Checkbox
+									bind:checked={
+										() => capabilities.includes(c),
+										(on) => (capabilities = toggled(view.capabilities, capabilities, c, on))
+									}
+								/>
+								<span>
+									{CAPABILITIES[c] ?? c} <span class="text-muted-foreground">({c})</span>
+								</span>
+							</Label>
 						{/each}
 					</fieldset>
 
 					<div class="grid gap-1.5">
-						<label for="ci-platform" class="text-[13px] font-medium">Platform</label>
-						<NativeSelect
-							id="ci-platform"
-							class="max-w-[20rem]"
-							bind:value={platform}
-							options={platformOptions}
-						/>
-						<p class="text-xs text-muted-foreground">
+						<Label for="ci-platform">Platform</Label>
+						<Select.Root
+							type="single"
+							bind:value={
+								() => platform || (platformNeeded ? '' : NONE),
+								(v) => (platform = v === NONE ? '' : v)
+							}
+							items={platformOptions}
+						>
+							<Select.Trigger
+								id="ci-platform"
+								class="w-full max-w-80"
+								placeholder="Choose a Platform"
+							/>
+							<Select.Content>
+								{#each platformOptions as o (o.value)}
+									<Select.Item value={o.value} label={o.label} />
+								{/each}
+							</Select.Content>
+						</Select.Root>
+						<p class="text-small text-muted-foreground">
 							{#if !view.platforms.length}
 								No Platform is granted to this Project yet, so it can only ask to read the Project.
 							{:else}
@@ -361,104 +460,46 @@
 					</div>
 
 					<div class="grid gap-1.5">
-						<label for="ci-note" class="text-[13px] font-medium">Note for the approver</label>
+						<Label for="ci-note">Note for the approver</Label>
 						<Input id="ci-note" autocomplete="off" maxlength={1000} bind:value={note} />
 					</div>
 
 					<FormError error={formError} />
-					<div><Button type="submit" pending={sending}>Request CI access</Button></div>
+					<div>
+						<Button type="submit" variant="primary" pending={sending}>Request CI access</Button>
+					</div>
 				</form>
 			</Section>
 		{/if}
 
 		<Section title="Requests" id="ci-list-h">
-			<DataTable
+			<Table
 				label="CI access requests"
 				columns={COLUMNS}
 				rows={view.requests}
-				key={(r: CIRequest) => r.id}
+				key={(r) => r.id}
+				href={(r) => resolve('/projects/[id]/ci-access/[rid]', { id: data.id, rid: r.id })}
+				rowLabel={(r) => r.repository}
 			>
-				{#snippet cell(r: CIRequest, col: string)}
-					{@const s = statusOf(r)}
-					{#if col === 'repository'}
-						<a
-							class={ROW_LINK}
-							href={resolve('/projects/[id]/ci-access/[rid]', { id: data.id, rid: r.id })}
-							>{r.repository}</a
-						>
-						<span class="block truncate text-xs text-muted-foreground">{r.ref} · {r.workflow}</span>
-					{:else if col === 'status'}
-						<Status tone={s.tone}>{s.text}</Status>
-					{:else if col === 'capabilities'}
-						{r.capabilities.join(', ')}
-					{:else if col === 'created'}
-						{day(r.created_at)}
-					{:else if r.status === 'pending'}
-						<Button
-							size="xs"
-							variant="ghost"
-							class="relative z-10"
-							aria-label="Withdraw the request for {r.repository}"
-							onclick={() => {
-								acting = r;
-								withdrawOpen = true;
-							}}>Withdraw</Button
-						>
-					{:else if r.status === 'approved'}
-						<Button
-							size="xs"
-							variant="ghost"
-							class="relative z-10 text-destructive"
-							aria-label="Revoke CI access for {r.repository}"
-							onclick={() => {
-								acting = r;
-								revokeOpen = true;
-							}}>Revoke</Button
-						>
-					{/if}
-				{/snippet}
-				{#snippet empty()}No CI access requests yet.{/snippet}
-			</DataTable>
+				{#snippet empty()}<EmptyState title="No CI access requests yet" class="py-4" />{/snippet}
+			</Table>
 		</Section>
 
-		<Section
-			title="Service principals"
-			lead="Each workflow run holds a session until it expires, ten minutes unless the operator changed it. A run that signs in while all are held is refused."
-			id="ci-principals-h"
-		>
-			<DataTable
+		<Section title="Service principals" id="ci-principals-h">
+			<p class="mb-2 text-body text-muted-foreground">
+				Each workflow run holds a session until it expires, ten minutes unless the operator changed
+				it. A run that signs in while all are held is refused.
+			</p>
+			<Table
 				label="Service principals"
 				columns={PRINCIPALS}
 				rows={view.service_principals}
-				key={(p: CIPrincipal) => p.id}
+				key={(p) => p.id}
 			>
-				{#snippet cell(p: CIPrincipal, col: string)}
-					{#if col === 'principal'}
-						{p.repository ?? p.name}
-						<span class="block truncate text-xs text-muted-foreground">
-							{p.shared
-								? 'Also in another Project: the operator changes its limit'
-								: p.repository
-									? p.name
-									: (p.description ?? 'Added by the operator')}
-						</span>
-					{:else if col === 'sessions'}
-						{p.max_active_sessions}
-					{:else if !p.shared}
-						<Button
-							size="xs"
-							variant="ghost"
-							aria-label="Change the session limit of {p.repository ?? p.name}"
-							onclick={() => {
-								limiting = p;
-								limit = String(p.max_active_sessions);
-								limitOpen = true;
-							}}>Change</Button
-						>
-					{/if}
+				{#snippet empty()}
+					<EmptyState title="No service principal can act in this Project yet" class="py-4" />
 				{/snippet}
-				{#snippet empty()}No service principal can act in this Project yet.{/snippet}
-			</DataTable>
+			</Table>
 		</Section>
 	</Page>
 
@@ -491,9 +532,9 @@
 		run={saveLimit}
 	>
 		<div class="grid gap-1.5">
-			<label for="ci-limit" class="text-[13px] font-medium">Sessions at once</label>
+			<Label for="ci-limit">Sessions at once</Label>
 			<Input id="ci-limit" inputmode="numeric" autocomplete="off" bind:value={limit} />
-			<p class="text-xs text-muted-foreground">1 to {limitTop}.</p>
+			<p class="text-small text-muted-foreground">1 to {limitTop}.</p>
 		</div>
 	</ActionDialog>
 {/if}

@@ -4,13 +4,61 @@
  * script and no inline style, and links this same stylesheet, so they take the Console's tokens,
  * type and components from one build.
  *
- * Each rule mirrors a Console component: the card is SignIn.svelte's, the buttons are Button's
- * `default` and `outline` variants at the sign-in card's 40px height, the callout is Callout's,
- * and fields are Input and Label. Change them together. tests/test_listener_pages.py fails if a
- * class the templates use is missing here, or if the pages stop linking the Console's stylesheet.
+ * Each rule mirrors a Console component: the card is SignIn.svelte's, and the buttons, fields and
+ * labels are the shared library's Button (`primary` and `outline`, at `lg`), Input and Label. Change
+ * them together. tests/test_listener_pages.py fails if a class the templates use is missing here,
+ * or if the pages stop linking the Console's stylesheet.
  *
  * Everything is scoped under `body.listener-page`, a class the Console never uses.
  */
+
+/*
+ * Dark, with no script to set `.dark` on <html>: these pages carry `.scheme-auto` and follow the
+ * operating system. The shared tokens know only `.dark` (ui 0.1.3), so its two blocks are repeated
+ * here under the media query; every other role derives from them on `:root`. The same test fails
+ * when the library's `.dark` and this copy differ.
+ */
+@media (prefers-color-scheme: dark) {
+	.scheme-auto {
+		color-scheme: dark;
+		--theme-background: #17181b;
+		--theme-pole: oklch(0.95 0.004 265);
+		--theme-accent-l: 0.76;
+		--theme-wash-l: 0.34;
+		--destructive: oklch(0.71 0.15 25);
+		--state-running: oklch(0.7 0.12 252);
+		--state-finished: oklch(0.73 0.12 155);
+		--state-preempting: oklch(0.77 0.13 75);
+		--series-1: #3d8be6;
+		--series-6: #2fa82f;
+		--series-7: #8b7cf0;
+		--series-8: #ec5f5e;
+		--series-9: #14a3b8;
+		--series-10: #b06d2c;
+		--series-11: #5f74c9;
+		--series-12: #8aa400;
+		--series-other: #6b7079;
+		--ansi-red: #f07167;
+		--ansi-green: #6fcf97;
+		--ansi-yellow: #e6c271;
+		--ansi-blue: #7ab4f5;
+		--ansi-magenta: #d9a2dd;
+		--ansi-cyan: #6fd0d6;
+		--overlay: oklch(0 0 0 / 0.5);
+		--elevation-popover:
+			0 0 0 1px oklch(1 0 0 / 0.06), 0 4px 12px -2px oklch(0 0 0 / 0.4),
+			0 12px 32px -8px oklch(0 0 0 / 0.5);
+		--card: color-mix(in oklch, var(--theme-pole) calc(2.5% * var(--k)), var(--background));
+		--muted: color-mix(in oklch, var(--theme-pole) calc(6% * var(--k)), var(--background));
+		--popover: color-mix(in oklch, var(--theme-pole) calc(4.5% * var(--k)), var(--background));
+		--sidebar: color-mix(in oklch, black calc(30% * var(--k)), var(--background));
+		--sidebar-accent: color-mix(in oklch, var(--theme-pole) calc(3% * var(--k)), var(--sidebar));
+		--border: color-mix(in oklch, var(--theme-pole) calc(13% * var(--k)), var(--background));
+		--divider: color-mix(in oklch, var(--theme-pole) calc(7% * var(--k)), var(--background));
+		--primary-foreground: oklch(0.16 0.01 265);
+	}
+}
+
 @layer components {
 	/* The base plane, as behind the sign-in card. html and body never scroll (the Console's base
 	   layer); the page's main does. */
@@ -23,11 +71,11 @@
 	}
 
 	.listener-page .page-card {
-		@apply m-auto w-full max-w-100 rounded-2xl bg-background px-6 pt-10 pb-8 text-[14px] leading-[1.45] shadow-[0_1px_2px_rgb(0_0_0/0.06),0_16px_48px_-12px_rgb(0_0_0/0.18)] ring-1 ring-foreground/8 sm:px-8;
+		@apply m-auto w-full max-w-100 rounded-xl bg-background px-6 pt-10 pb-8 text-body shadow-popover sm:px-8;
 	}
 
 	.listener-page .page-brand {
-		@apply mx-auto flex w-fit rounded-full outline-none focus-visible:ring-3 focus-visible:ring-ring/50;
+		@apply mx-auto flex w-fit rounded-full;
 	}
 
 	.listener-page .page-brand img {
@@ -35,7 +83,7 @@
 	}
 
 	.listener-page h1 {
-		@apply mt-5 text-center text-[22px] leading-7 font-medium tracking-[-0.015em] text-balance;
+		@apply mt-5 text-center text-title font-medium text-balance;
 	}
 
 	.listener-page p {
@@ -51,7 +99,7 @@
 	}
 
 	.listener-page a:not(.btn, .page-brand) {
-		@apply rounded-sm text-link underline-offset-4 outline-none hover:underline focus-visible:ring-3 focus-visible:ring-ring/50;
+		@apply rounded-sm text-link underline-offset-4 hover:underline;
 	}
 
 	.listener-page code,
@@ -60,29 +108,29 @@
 	}
 
 	.listener-page code {
-		@apply rounded-sm bg-foreground/6 px-1 py-px text-[0.92em];
+		@apply rounded-xs bg-muted px-1 py-px text-small;
 	}
 
 	.listener-page .page-foot {
-		@apply mt-6 text-center text-xs text-balance text-muted-foreground;
+		@apply mt-6 text-center text-small text-balance text-muted-foreground;
 	}
 
-	/* The code the terminal shows, to compare: a panel, as the Console's chart and log panels. */
+	/* The code the terminal shows, to compare: a flat tint, as the Console's log panels. */
 	.listener-page .code-check {
-		@apply mt-6 flex flex-col items-center gap-1 rounded-lg bg-card px-4 py-4 ring-1 ring-divider;
+		@apply mt-6 flex flex-col items-center gap-1 rounded-lg bg-card px-4 py-4;
 	}
 
 	.listener-page .code-check-label {
-		@apply text-xs font-medium tracking-[0.08em] text-muted-foreground uppercase;
+		@apply text-small font-medium text-muted-foreground;
 	}
 
 	.listener-page .code-check-value {
-		@apply font-mono text-[26px] leading-8 font-semibold tracking-[0.12em] break-all;
+		@apply font-mono text-display font-semibold tracking-[0.12em] break-all;
 	}
 
 	/* Label and value pairs, as the Console's detail rows. */
 	.listener-page .facts {
-		@apply mt-4 grid grid-cols-[max-content_minmax(0,1fr)] gap-x-5 gap-y-1.5 text-[13px];
+		@apply mt-4 grid grid-cols-[max-content_minmax(0,1fr)] gap-x-5 gap-y-1.5;
 	}
 
 	.listener-page .facts dt {
@@ -105,38 +153,37 @@
 		@apply absolute left-0 font-semibold text-state-finished content-['✓'];
 	}
 
-	/* Callout.svelte: `plain`, and `warn` for the approval page's caution. */
+	/* A note in the card: a flat tint, and an amber one for the approval page's caution. */
 	.listener-page .callout {
-		@apply mt-5 rounded-md border border-divider bg-muted/50 px-3 py-2.5 text-[13px] leading-[1.45];
+		@apply mt-5 rounded-md bg-card px-3 py-2.5;
 	}
 
 	.listener-page .callout.warn {
-		@apply border-state-preempting/40 bg-state-preempting/8;
+		@apply bg-state-preempting/10;
 	}
 
 	.listener-page .callout p {
 		@apply m-0;
 	}
 
-	/* Input and Label, at the card's 40px control height. */
 	.listener-page .stack {
 		@apply mt-6;
 	}
 
 	.listener-page .field {
-		@apply flex flex-col gap-2;
+		@apply flex flex-col gap-1.5;
 	}
 
 	.listener-page .field label {
-		@apply text-sm leading-none font-medium;
+		@apply font-medium;
 	}
 
 	.listener-page .field input {
-		@apply h-10 w-full min-w-0 rounded-lg border border-input bg-transparent px-2.5 py-1 text-base transition-colors outline-none placeholder:text-faint focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 md:text-sm dark:bg-input/30;
+		@apply h-9 w-full min-w-0 rounded-md border border-input bg-background px-2.5 text-foreground transition-colors placeholder:text-faint;
 	}
 
 	.listener-page .hint {
-		@apply text-xs text-muted-foreground;
+		@apply text-small text-muted-foreground;
 	}
 
 	/* Buttons: one per line fills the card, as on the sign-in card; two share it. */
@@ -145,14 +192,14 @@
 	}
 
 	.listener-page .btn {
-		@apply inline-flex h-10 min-w-0 flex-1 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-transparent bg-clip-padding px-2.5 text-sm font-medium whitespace-nowrap no-underline transition-all outline-none select-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 active:translate-y-px;
+		@apply inline-flex h-9 min-w-0 flex-1 items-center justify-center gap-2 rounded-md border border-transparent px-3 font-medium whitespace-nowrap no-underline transition-colors select-none;
 	}
 
 	.listener-page .btn.primary {
-		@apply bg-primary text-primary-foreground hover:bg-primary/80;
+		@apply bg-primary text-primary-foreground hover:bg-primary/85;
 	}
 
 	.listener-page .btn.secondary {
-		@apply border-border bg-background hover:bg-muted hover:text-foreground dark:border-input dark:bg-input/30 dark:hover:bg-input/50;
+		@apply border-border bg-background hover:bg-muted;
 	}
 }
