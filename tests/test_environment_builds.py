@@ -143,8 +143,8 @@ class BuildStepTests(_BuildBase):
         self.assertEqual(attempt["state"], "FAILED")
         self.assertEqual((attempt["slurm_job_id"], attempt["slurm_state"]), (None, None))
         self.assertIsNone(attempt["submitted_at"])
-        # The recorded error is the message alone: GetExecution shows it to anyone
-        # who may see the run.
+        # The recorded error is the message alone, shown only to who may read the
+        # run's output (#338).
         self.assertNotIn("no solution", attempt["error_message"])
         self.assertEqual(
             self.sql(

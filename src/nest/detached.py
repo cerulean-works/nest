@@ -165,7 +165,7 @@ def withhold_output(status: execution_pb2.ExecutionStatus) -> execution_pb2.Exec
 
 
 def execution_summary(
-    listed: ListedExecution, *, owners_visible: bool, output: bool = True
+    listed: ListedExecution, *, owners_visible: bool, output: bool
 ) -> execution_pb2.ExecutionSummary:
     """
     One `ListExecutions` row: the recorded state (no Slurm query and no exit
@@ -178,7 +178,7 @@ def execution_summary(
             service principal, which lists only its own. Otherwise every owner
             field is empty. A User owner is named only while still a member and not
             deleted ([`db.ListedExecution`]).
-        output (`bool`, *optional*): Whether the caller may read this run's output;
+        output (`bool`): Whether the caller may read this run's output;
             otherwise its status is shown without it ([`detached.withhold_output`]).
     """
     execution, attempt = listed.execution, listed.attempt
