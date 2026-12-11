@@ -783,6 +783,14 @@ def test_project_files_are_bounded(tmp_path, load, monkeypatch):
         client.build_request(module.f, Resources(), root, (), {})
 
 
+def test_a_project_lock_that_is_a_fifo_is_refused_without_blocking(tmp_path, load):
+    root = _project(tmp_path / "proj")
+    os.mkfifo(root / "uv.lock")
+    module = load(_write(tmp_path / "loose" / "job.py", "def f():\n    return 1\n"))
+    with client.source_setting(False), pytest.raises(SourcePackagingError, match="not a regular"):
+        client.build_request(module.f, Resources(), root, (), {})
+
+
 def test_an_oversized_lock_is_refused_before_anything_is_sent(tmp_path, load, monkeypatch):
     root = _project(tmp_path / "proj", {"uv.lock": _LOCK + "#" * 4096})
     module = load(_write(root / "job.py", "def f():\n    return 1\n"))

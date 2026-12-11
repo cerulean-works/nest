@@ -1,4 +1,6 @@
+import os
 import re
+import stat
 import sys
 import time
 from collections.abc import Callable, Generator
@@ -712,14 +714,21 @@ def _environment_files(
 
 def _read_bounded(path: Path) -> bytes:
     """
-    A dependency file of the deprecated `project=`, at most
-    [`source.MAX_FILE_BYTES`] long.
+    A dependency file of the deprecated `project=`: a regular file (a symlink to
+    one is followed, as before), at most [`source.MAX_FILE_BYTES`] long. It is
+    opened without blocking, so a FIFO or device is refused, never waited on.
 
     Raises:
         `OSError`: If it cannot be read.
-        [`source.SourcePackagingError`]: If it is longer; nothing was sent.
+        [`source.SourcePackagingError`]: If it is not a regular file or is longer;
+            nothing was sent.
     """
-    with path.open("rb") as handle:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise nest_source.SourcePackagingError(
+                f"{path} is not a regular file. Nothing was sent"
+            )
         data = handle.read(nest_source.MAX_FILE_BYTES + 1)
     if len(data) > nest_source.MAX_FILE_BYTES:
         raise nest_source.SourcePackagingError(

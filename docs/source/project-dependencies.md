@@ -93,7 +93,8 @@ future release; remove it. Until then:
   `source=False`, and decorating a function with it emits a `DeprecationWarning`
   that names the discovered source root. When it names the source root, the
   packaged files are sent if the source holds both, else that directory's files
-  as before.
+  as before, with a warning on stderr. Those must be regular files (a symlink to
+  one is followed) of at most 16 MiB each.
 - When a source root is discovered and `project=` names another directory, the
   remote call is refused with `nest.client.ProjectConflictError`, a `ValueError`,
   before anything is sent. Remove `project=`, or choose the root with `source=`.
