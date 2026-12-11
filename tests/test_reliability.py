@@ -731,7 +731,14 @@ class ClientClassificationTests(unittest.TestCase):
         opened = mock.MagicMock()
         opened.__enter__.return_value = channel
         request = SimpleNamespace(
-            payload=b"", nodes=0, time="", memory="", partition="", job_name="", gpu_type=""
+            payload=b"",
+            nodes=0,
+            time="",
+            memory="",
+            partition="",
+            job_name="",
+            gpu_type="",
+            HasField=lambda _name: False,
         )
         config = load_client_config({"NEST_RPC_TIMEOUT": "5"})
         with (
