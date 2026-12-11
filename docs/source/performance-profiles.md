@@ -15,9 +15,10 @@ only worth using if measurements on the target Platform show it helps.
 > unchanged. Running the benchmark needs separate operator approval. The
 > [structured Slurm option model](slurm-options) is wired into calls: a Controller
 > that lists the `slurm` capability applies the operator's
-> [Platform Slurm profile](slurm-options#platform-slurm-profiles) to every call.
-> Until an operator defines a tuned profile for a Platform, its default stays
-> `native`, which sets nothing, so a benchmark result changes no call by itself.
+> [Platform Slurm profile](slurm-options#platform-slurm-profiles) default to calls
+> that select none, and a call can select a profile by name (which needs the
+> `slurm_profile` capability). Until an operator defines a tuned profile for a
+> Platform, its default stays `native`, which sets nothing unless redefined, so a benchmark result changes no call by itself.
 
 ## What Nest launches today
 
@@ -206,8 +207,8 @@ Two profiles ship:
 **Profile names.** A profile's `id` is chosen by the operator in the Platform's
 `SLURM_PROFILES` setting, see
 [Platform Slurm profiles](slurm-options#platform-slurm-profiles); the Platform's
-`default` names the one calls get without `slurm=`, and `native` always exists and
-sets nothing. Names this work may propose, if measurements show distinct winners
+`default` names the one calls get without `slurm=`, and `native` exists unless the
+operator redefines it; by default it sets nothing. Names this work may propose, if measurements show distinct winners
 for compute throughput and small-message collectives, are `throughput` and
 `latency`, with the Platform's `default` staying `native` until evidence justifies
 a change. These are proposals, not shipped names. No universal best setting is
@@ -217,8 +218,8 @@ assumed.
 
 A `nest.bench.profile/v1` file is evidence about one Platform; an operator profile
 is the configuration the Controller reads. The operator writes the profile entry
-by hand from a **reviewed** bench profile (`status` is `reviewed`, not `proposed`
-or `synthetic`); no tool converts one into the other.
+by hand from a **reviewed** bench profile (`status` is `reviewed`, not `proposed`;
+a `synthetic` profile can never be reviewed); no tool converts one into the other.
 
 | `nest.bench.profile/v1` | Operator profile entry | Rule |
 | --- | --- | --- |

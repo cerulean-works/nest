@@ -78,8 +78,8 @@ the current deployment:
   `NEST_RPC_TIMEOUT` deadline, the long silent call through the gateway, and an
   interrupt during upload or admission.
 
-Not yet validated on a live deployment: the edge route and certificate renewal on
-Release (R2, R3), the check from a cloud network (R4), the audit and log checks
+Not yet validated on a live deployment: the edge route and certificate renewal
+(R2, R3), the check from a cloud network (R4), the audit and log checks
 (R5), the refusals (R6), the limits (R7), R1 and R8 on Release, the remaining R8 cases, the Tailnet
 regression and rollback (R9), and monitoring (R10). The remaining live checks are
 tracked in [#329](https://github.com/cerulean-works/nest/issues/329).
