@@ -1161,8 +1161,8 @@ class AdminService:
             counts = {
                 row["project_id"]: row["n"]
                 for row in cursor.execute(
-                    "SELECT project_id, count(*) AS n FROM project_memberships "
-                    "WHERE project_id = ANY(%s) GROUP BY project_id",
+                    "SELECT project_id, count(*) AS n FROM project_memberships m "
+                    f"WHERE project_id = ANY(%s) AND {LIVE_MEMBERSHIP} GROUP BY project_id",
                     (list(by_id),),
                 ).fetchall()
             }

@@ -299,8 +299,8 @@ class ProjectService:
             member_role = None
             if member_user_id is not None:
                 row = cursor.execute(
-                    "SELECT role FROM project_memberships WHERE project_id = %s AND user_id = %s "
-                    "FOR UPDATE",
+                    "SELECT role FROM project_memberships m WHERE project_id = %s AND user_id = %s "
+                    f"AND {LIVE_MEMBERSHIP} FOR UPDATE",
                     (pid, member_user_id),
                 ).fetchone()
                 member_role = row["role"] if row else None

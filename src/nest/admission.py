@@ -3398,12 +3398,14 @@ class RecoverySweeper:
 
     Each sweep first runs `expire_support_access`, when given: the Project store's
     removal of expired support access ([`db.ProjectStore.expire_support_access`]).
-    Its failure is logged and does not stop the rest of the sweep.
+    Its failure is logged and does not stop the rest of the sweep. Without
+    `admission` (a Controller without the execution registry) that is all a sweep
+    does.
     """
 
     def __init__(
         self,
-        admission: RegistryAdmission,
+        admission: RegistryAdmission | None,
         older_than: timedelta,
         interval: float,
         *,
@@ -3426,6 +3428,8 @@ class RecoverySweeper:
                 self.expire_support_access()
             except DatabaseError as exc:
                 logger.error("Support access expiry sweep failed: %s", exc)
+        if self.admission is None:
+            return
         try:
             self.admission.recover(self.older_than)
         except DatabaseError as exc:

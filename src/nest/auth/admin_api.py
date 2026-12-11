@@ -123,7 +123,7 @@ from ..db.approvals import ProviderApproval
 from ..db.bootstrap import AuditEvent
 from ..db.limits import LIMIT_NAMES, PlatformCeiling, ProjectLimit, UsageTotals, max_value
 from ..db.platforms import Platform
-from ..db.projects import Project
+from ..db.projects import SUPPORT_MAX_DURATION, Project
 from .ci_access_api import ADMIN_CI_ROUTES, admin_ci_access_api
 
 if TYPE_CHECKING:
@@ -620,6 +620,9 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
         hours = body.get("expires_in_hours", 24)
         if isinstance(hours, bool) or not isinstance(hours, int):
             raise TypeError("expires_in_hours must be a whole number of hours")
+        # Checked before the conversion, which would overflow on a huge integer.
+        if not 1 <= hours <= SUPPORT_MAX_DURATION // timedelta(hours=1):
+            raise ValueError("expires_in_hours must be 1 to 168")
         role = body.get("role", "viewer")
         if not isinstance(role, str):
             raise TypeError("role must be a string")

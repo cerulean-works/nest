@@ -161,19 +161,26 @@ projects** in the [Console](console) and use **Join as support**, or
   168). The database refuses a later expiry from any writer, and the expiry and
   reason can't be changed afterwards. From the moment it expires the access confers
   nothing: every authorization check compares the expiry with the database clock.
-  Deleting the row is the job of the Controller's recovery sweep
-  (`RecoverySweeper`), which runs at start and every five minutes on
-  every Controller with `NEST_EXECUTION_REGISTRY=required`, and records
-  the end. A Controller without the registry runs no sweep: an
-  expired grant then stays as a row that grants nothing until a registry-backed
-  Controller on the same database sweeps it.
+  Invitations and Invite Links you issued while it lasted can't be accepted after
+  it expires. Deleting the row is the job of the Controller's recovery sweep
+  (`RecoverySweeper`), which runs at start and every five minutes on every
+  Controller with a database, with or without the execution registry, and records
+  the end. An expired grant the sweep hasn't reached yet never blocks anything:
+  joining again, adding you as an ordinary member or accepting an invitation
+  removes it first, recorded the same way.
 - **Visible.** The Project's active Owner and Admins are emailed when email
   delivery is enabled (the message is queued in the same transaction as the grant).
   Their member list shows the grant as *Support access (expires …)*, and its
   Activity shows *Support access granted* with your reason.
 - **Removal.** The Owner and Admins can remove it at any time like any other
-  member, and you can leave it from the Project's page. Each end is recorded with
-  how it ended: `expired`, `left` or `removed`.
+  member, and you can leave it from the Project's page. Losing `platform_admin`,
+  however it is revoked, ends every support grant you hold. Each end is recorded
+  with how it ended: `expired`, `platform_role_revoked`, `left` or `removed`.
+- **What lasts.** Changes you make with an `admin` support role are ordinary
+  Project changes and outlive your access: a member you added or whose invitation
+  was accepted while your access lasted stays a member, and a CI access request
+  you made stays a request that only a platform administrator's approval turns
+  into access. Choose `admin` only when you need to manage the Project.
 - **Nothing else changes.** Support access is an ordinary Project membership while
   it lasts: Provider approval, Platform grants and Slurm accounts still decide
   whether you can run anything, and the administrator-only reads (such as the
@@ -369,7 +376,7 @@ and truncate. It records:
 | `platform_role_granted`, `platform_role_revoked` | Any change to `platform_role_assignments`, however it was made, including plain SQL and the cascade when a User row is deleted. |
 | `support_access_granted` | An administrator joined a Project as [support](#join-a-project-as-support). `target_user_id` is the administrator, `reason` their reason; `details` holds `project_id`, `role` and `expires_at`. |
 | `support_access_role_changed` | A support grant's role changed. `details` holds `project_id`, `old_role`, `role` and `expires_at`. |
-| `support_access_ended` | A support grant was removed. `details.ended` is `expired` (the periodic sweep), `left` (the administrator) or `removed` (anyone else). |
+| `support_access_ended` | A support grant was removed. `details.ended` is `expired` (past its expiry), `platform_role_revoked` (the holder lost `platform_admin`), `left` (the administrator) or `removed` (anyone else). |
 
 Each entry has `target_user_id`, `actor_user_id` (an administrator acting through
 Nest, such as in the Console), `actor_operator` (from `nest-db admin` only),

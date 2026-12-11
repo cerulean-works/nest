@@ -279,6 +279,7 @@ class CIAccessService:
             "SELECT u.id, COALESCE(u.display_name, u.email) AS name FROM users u "
             "WHERE u.id = ANY(%(ids)s) AND (%(pid)s::uuid IS NULL OR EXISTS ("
             "SELECT 1 FROM project_memberships m WHERE m.project_id = %(pid)s "
+            "AND (m.support_expires_at IS NULL OR m.support_expires_at > now()) "
             "AND m.user_id = u.id))",
             {"ids": ids, "pid": members_of},
         ).fetchall()

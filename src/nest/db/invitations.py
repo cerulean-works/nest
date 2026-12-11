@@ -38,7 +38,14 @@ from ._transaction import as_uuid, audit_context, transaction
 from .connection import Database
 from .identity import normalize_email
 from .outbox import DeliveryStatus, normalize_recipient
-from .projects import ASSIGNABLE_ROLES, DuplicateMemberError, Membership, OwnerRuleError
+from .projects import (
+    ASSIGNABLE_ROLES,
+    LIVE_MEMBERSHIP,
+    DuplicateMemberError,
+    Membership,
+    OwnerRuleError,
+    drop_expired_support,
+)
 
 logger = get_logger("nest.db.invitations")
 
@@ -72,7 +79,8 @@ _MEMBERSHIP_COLUMNS = "project_id, user_id, role, added_by_user_id, created_at, 
 _ISSUER_MAY_INVITE = (
     "SELECT 1 FROM project_memberships im JOIN users iu ON iu.id = im.user_id "
     "WHERE im.project_id = i.project_id AND im.user_id = i.invited_by_user_id "
-    "AND im.role = ANY(%s) AND iu.status = 'active'"
+    "AND im.role = ANY(%s) AND iu.status = 'active' "
+    "AND (im.support_expires_at IS NULL OR im.support_expires_at > now())"
 )
 
 # The User's current verified addresses, in normalized form.
@@ -364,7 +372,7 @@ class InvitationStore:
         row = cursor.execute(
             "SELECT 1 FROM project_memberships m JOIN users u ON u.id = m.user_id "
             "WHERE m.project_id = %s AND m.user_id = %s AND m.role = ANY(%s) "
-            "AND u.status = 'active'",
+            f"AND u.status = 'active' AND {LIVE_MEMBERSHIP}",
             (project_id, issuer, list(_MANAGERS)),
         ).fetchone()
         return row is not None
@@ -394,7 +402,11 @@ class InvitationStore:
         role: str,
         added_by: UUID,
     ) -> tuple[Membership, bool]:
-        """Adds the membership, or returns the existing one unchanged."""
+        """
+        Adds the membership, or returns the existing one unchanged. An expired support
+        grant the sweep has not removed yet is removed first, so it never stands in.
+        """
+        drop_expired_support(cursor, project_id, user_id)
         row = cursor.execute(
             "INSERT INTO project_memberships (project_id, user_id, role, added_by_user_id) "
             "VALUES (%s, %s, %s, %s) ON CONFLICT (project_id, user_id) DO NOTHING "
@@ -464,7 +476,8 @@ class InvitationStore:
             )
             member = cursor.execute(
                 "SELECT 1 FROM project_memberships m JOIN user_identities u "
-                "ON u.user_id = m.user_id WHERE m.project_id = %s AND u.email_verified "
+                f"ON u.user_id = m.user_id WHERE m.project_id = %s AND {LIVE_MEMBERSHIP} "
+                "AND u.email_verified "
                 "AND lower(btrim(u.email)) = %s LIMIT 1",
                 (pid, address),
             ).fetchone()
@@ -1022,7 +1035,8 @@ class InvitationStore:
             if not self._issuer_may_invite(cursor, link["project_id"], link["created_by_user_id"]):
                 raise InvitationUnavailableError("issuer_not_authorized")
             member = cursor.execute(
-                "SELECT 1 FROM project_memberships WHERE project_id = %s AND user_id = %s",
+                "SELECT 1 FROM project_memberships m WHERE project_id = %s AND user_id = %s "
+                f"AND {LIVE_MEMBERSHIP}",
                 (link["project_id"], uid),
             ).fetchone()
             if member is not None:

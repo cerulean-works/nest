@@ -463,7 +463,7 @@ and a database upgraded release by release end with the same schema.
 | 0037 | `invitation_budget` | `project_invitation_resends`, one row per resent email invitation, so resends count against the hourly invitation limit; an index on `project_email_invitations (invited_by_user_id, created_at)` for that limit's count. Additive: earlier resends are not counted |
 | 0038 | `environment_build_log_tail` | **Why a build failed (#234):** `attempt_environment_builds.log_tail`, the sanitized last lines (at most 40 lines and 2,000 characters as written; 4,000 allowed) of a build job's log that Slurm reported failed, read once by the Controller and written with the final state; only for `failed`, never changed afterwards (the 0032 trigger now also freezes it). Shown by `GetExecution` and the Console only to callers who may read the run's output. Additive: earlier builds keep NULL |
 | 0039 | `failed_execution_finished_at` | **Every terminal execution has `finished_at` (#323):** `executions.finished_at` is also set for `failed` (a function that raised, a submission that failed, a job Slurm failed or timed out), and cleared when a retry starts; the check is now `executions_finished_at`. Existing `failed` executions are backfilled with their latest attempt's `finished_at`. Changes no other row |
-| 0040 | `support_access` | **Support access (#335):** `project_memberships.support_expires_at` and `support_reason`, set exactly together on a platform administrator's time-limited support membership (never `owner`, expiry at most seven days after the write, both fixed once written); `project_audit_events.support_expires_at`; `platform_audit_events` events `support_access_granted`, `support_access_role_changed` and `support_access_ended`, and the security audit events `project.support_access.*`, all written by triggers. An expired grant grants nothing from its expiry; the Controller's recovery sweep (`NEST_EXECUTION_REGISTRY=required` only) deletes it. Additive: every existing membership keeps NULL |
+| 0040 | `support_access` | **Support access (#335):** `project_memberships.support_expires_at` and `support_reason`, set exactly together on a platform administrator's time-limited support membership (never `owner`, expiry at most seven days after the write, both fixed once written); `project_audit_events.support_expires_at`; `platform_audit_events` events `support_access_granted`, `support_access_role_changed` and `support_access_ended`, and the security audit events `project.support_access.*`, all written by triggers. An expired grant grants nothing from its expiry; every Controller's recovery sweep deletes it. Revoking `platform_admin` deletes the holder's support grants. Additive: every existing membership keeps NULL |
 
 The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
 login nodes and its Project grants. The Slurm Account Registry (0013) owns Slurm
@@ -481,7 +481,9 @@ expiry outside the next seven days and any later change to it or to the reason,
 and one nullable column to `project_audit_events`. It replaces the 0008 membership
 audit trigger function (it now also records `support_expires_at` and, for a
 support grant, its reason) and the event check of `platform_audit_events`, and adds
-a trigger that writes the support events to the platform and security audit logs.
+a trigger that writes the support events to the platform and security audit logs,
+and a trigger on `platform_role_assignments` that deletes a User's support grants
+when their `platform_admin` role is revoked.
 No row is changed. Adding the checks scans `project_memberships` under an `ACCESS
 EXCLUSIVE` lock, so membership changes wait until the migration commits; the table
 is small (one row per Project member).

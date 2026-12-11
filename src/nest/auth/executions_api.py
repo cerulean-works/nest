@@ -691,7 +691,8 @@ class ExecutionConsole:
             row = cursor.execute(
                 "SELECT coalesce(u.display_name, '') AS name FROM users u "
                 "JOIN project_memberships m ON m.user_id = u.id "
-                "WHERE u.id = %s AND m.project_id = %s AND u.status <> 'deleted'",
+                "WHERE u.id = %s AND m.project_id = %s AND u.status <> 'deleted' "
+                "AND (m.support_expires_at IS NULL OR m.support_expires_at > now())",
                 (execution.owner_user_id, execution.project_id),
             ).fetchone()
         return row["name"] if row else None
@@ -742,7 +743,9 @@ class ExecutionConsole:
                             "SELECT u.id, u.display_name AS name FROM users u "
                             "JOIN project_memberships m ON m.user_id = u.id "
                             "WHERE u.id = ANY(%s) AND m.project_id = %s "
-                            "AND u.status <> 'deleted' AND u.display_name IS NOT NULL",
+                            "AND u.status <> 'deleted' AND u.display_name IS NOT NULL "
+                            "AND (m.support_expires_at IS NULL "
+                            "OR m.support_expires_at > now())",
                             (list(people), project_id),
                         ).fetchall()
                     }

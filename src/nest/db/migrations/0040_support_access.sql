@@ -24,10 +24,14 @@
 --                          member_removed, now with support_expires_at set;
 --   platform_audit_events  as support_access_granted, support_access_role_changed
 --                          or support_access_ended (details: project_id, role,
---                          expires_at, and for an end whether it expired, the
+--                          expires_at, and for an end whether it expired, ended
+--                          with the administrator's platform_admin role, the
 --                          administrator left, or someone removed it);
 --   security_audit_events  as project.support_access.granted, .role_changed or
 --                          .ended.
+--
+-- Support access exists only because its holder is a platform administrator:
+-- revoking platform_admin, however it is done, ends every support grant they hold.
 --
 -- No existing row changes: every current membership keeps NULL in both columns.
 
@@ -164,7 +168,10 @@ BEGIN
         RETURN NULL;
     END IF;
     ended := CASE
-        WHEN actor IS NULL AND operator IS NULL AND OLD.support_expires_at <= now() THEN 'expired'
+        WHEN OLD.support_expires_at <= now() THEN 'expired'
+        WHEN NOT EXISTS (SELECT 1 FROM platform_role_assignments
+                         WHERE user_id = OLD.user_id AND role = 'platform_admin')
+            THEN 'platform_role_revoked'
         WHEN actor = OLD.user_id THEN 'left'
         ELSE 'removed'
     END;
@@ -184,3 +191,19 @@ $$;
 CREATE TRIGGER project_memberships_support_audit
     AFTER INSERT OR UPDATE OR DELETE ON project_memberships
     FOR EACH ROW EXECUTE FUNCTION nest_audit_support_access();
+
+-- Revoking platform_admin ends the support access it was the reason for.
+CREATE FUNCTION nest_end_support_access_with_role() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF OLD.role = 'platform_admin' THEN
+        DELETE FROM project_memberships
+            WHERE user_id = OLD.user_id AND support_expires_at IS NOT NULL;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER platform_role_assignments_end_support_access
+    AFTER DELETE ON platform_role_assignments
+    FOR EACH ROW EXECUTE FUNCTION nest_end_support_access_with_role();

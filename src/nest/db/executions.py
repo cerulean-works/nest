@@ -3327,6 +3327,7 @@ class ExecutionRegistry:
                     "LEFT JOIN LATERAL (SELECT true AS member, u.display_name FROM users u "
                     "JOIN project_memberships m ON m.user_id = u.id "
                     "WHERE u.id = executions.owner_user_id AND m.project_id = executions.project_id "
+                    f"AND {LIVE_MEMBERSHIP} "
                     "AND u.status <> 'deleted') owner ON true "
                     "WHERE project_id = %(project)s AND latest_platform_id = %(platform)s "
                     "AND (%(statuses)s::text[] IS NULL OR latest_status = ANY(%(statuses)s)) "

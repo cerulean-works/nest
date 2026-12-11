@@ -3677,12 +3677,13 @@ def main():
             recovery_threshold(config),
             interval=300,
             settle_after=settle_threshold(config),
-            reconciler=build_reconciler(config, admission),
+            reconciler=build_reconciler(config, admission) if admission is not None else None,
             expire_support_access=(
                 ProjectStore(database).expire_support_access if database is not None else None
             ),
         )
-        if admission is not None
+        # Without the registry the sweep only removes expired support access.
+        if admission is not None or database is not None
         else None
     )
 

@@ -14,6 +14,7 @@ real HTTP (`POST /api/admin/projects/<id>/support`):
 - it never becomes the Owner and never counts as the Admin who would remain.
 """
 
+import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 from unittest import mock
@@ -35,6 +36,7 @@ from nest.db import (
     SupportAccessExistsError,
 )
 from nest.db.executions import Submitter, SubmitterNotAuthorizedError, _check_submitter
+from nest.db.invitations import InvitationStore, InvitationUnavailableError
 from nest.mail import SUPPORT_ACCESS_KIND, EmailService, render_support_access
 
 
@@ -387,6 +389,139 @@ class ExpiryTests(_Support):
             )
 
 
+class ExpiredIssuerTests(_Support):
+    """Invitations and links issued by support access stop working when it expires."""
+
+    def setUp(self):
+        super().setUp()
+        self.inv = InvitationStore(self.db)
+        self.join(role="admin", elevated=True)
+        self.invitee = self.user("invitee")
+        self.identities.link_identity(
+            self.invitee,
+            issuer="https://accounts.google.com",
+            subject=secrets.token_hex(8),
+            email="invitee@example.com",
+            email_verified=True,
+        )
+
+    def test_an_expired_issuers_email_invitation_cannot_be_accepted(self):
+        invitation = self.inv.create_email_invitation(
+            self.project,
+            "invitee@example.com",
+            "member",
+            invited_by_user_id=self.helper,
+            token_hash=secrets.token_bytes(32),
+            ttl_seconds=3600,
+        )
+        self.assertEqual(len(self.inv.pending_for_user(self.invitee)), 1)
+        self.expire_now(self.helper)
+        self.assertEqual(self.inv.pending_for_user(self.invitee), [])
+        with self.assertRaises(InvitationUnavailableError) as caught:
+            self.inv.accept_email_invitation(self.invitee, invitation_id=invitation.id)
+        self.assertEqual(caught.exception.reason, "issuer_not_authorized")
+        self.assertIsNone(self.store.role_of(self.project, self.invitee))
+
+    def test_an_expired_issuers_invite_link_cannot_be_redeemed(self):
+        token = secrets.token_bytes(32)
+        self.inv.create_invite_link(
+            self.project,
+            "member",
+            created_by_user_id=self.helper,
+            token_hash=token,
+            ttl_seconds=3600,
+            max_uses=5,
+        )
+        self.expire_now(self.helper)
+        with self.assertRaises(InvitationUnavailableError) as caught:
+            self.inv.redeem_invite_link(self.invitee, token_hash=token)
+        self.assertEqual(caught.exception.reason, "issuer_not_authorized")
+        self.assertIsNone(self.store.role_of(self.project, self.invitee))
+
+
+class StaleRowTests(_Support):
+    """An expired grant the sweep has not removed never stands in for a membership."""
+
+    def test_the_administrator_can_join_again_before_the_sweep(self):
+        self.join()
+        self.expire_now(self.helper)
+        m = self.join(reason="again").membership
+        self.assertEqual(self.store.role_of(self.project, self.helper), m.role)
+        ended = [d["ended"] for *_, d in self.platform_events("support_access_ended")]
+        self.assertEqual(ended, ["expired"])
+
+    def test_an_ordinary_invitation_or_add_replaces_an_expired_grant(self):
+        self.join()
+        self.expire_now(self.helper)
+        m = self.store.add_member(self.project, self.helper, "member")
+        self.assertFalse(m.support)
+        self.assertEqual(self.store.role_of(self.project, self.helper), "member")
+        # The caller's audit settings are kept for its own change.
+        added = self.store.audit_history(self.project, limit=2)
+        self.assertEqual(
+            [(e.event, e.reason) for e in added],
+            [("member_added", None), ("member_removed", "Support access expired")],
+        )
+
+    def test_an_invitation_acceptance_is_not_a_no_op_on_an_expired_grant(self):
+        inv = InvitationStore(self.db)
+        self.identities.link_identity(
+            self.helper,
+            issuer="https://accounts.google.com",
+            subject=secrets.token_hex(8),
+            email="helper@example.com",
+            email_verified=True,
+        )
+        self.join()
+        self.expire_now(self.helper)
+        invitation = inv.create_email_invitation(
+            self.project,
+            "helper@example.com",
+            "member",
+            invited_by_user_id=self.owner,
+            token_hash=secrets.token_bytes(32),
+            ttl_seconds=3600,
+        )
+        accepted = inv.accept_email_invitation(self.helper, invitation_id=invitation.id)
+        self.assertEqual(accepted.membership.role, "member")
+        self.assertFalse(accepted.already_member)
+        self.assertEqual(self.store.role_of(self.project, self.helper), "member")
+
+    def test_an_expired_grant_is_no_member_to_change_and_is_not_counted(self):
+        self.join()
+        self.expire_now(self.helper)
+        self.denied(
+            lambda: self.projects.change_role(
+                browser(self.owner), self.project, self.helper, "admin"
+            ),
+            "member_not_found",
+        )
+        project = self.store.get_project(self.project)
+        assert project is not None
+        summary = self.admin_service.project_summaries(browser(self.root), [project])
+        self.assertEqual(summary[self.project].member_count, 3)  # owner, manager, runner
+
+
+class RevocationTests(_Support):
+    def test_revoking_platform_admin_ends_support_access(self):
+        self.join(role="member", elevated=True)
+        self.admin_service.revoke_platform_admin(
+            browser(self.root), self.helper, reason="left the team"
+        )
+        self.assertIsNone(self.store.role_of(self.project, self.helper))
+        [(target, actor, reason, details)] = self.platform_events("support_access_ended")
+        self.assertEqual((target, actor, reason), (self.helper, self.root, "left the team"))
+        self.assertEqual(details["ended"], "platform_role_revoked")
+
+    def test_the_sweeper_without_a_registry_only_expires_support_access(self):
+        expire = mock.Mock(return_value=0)
+        sweeper = RecoverySweeper(
+            None, timedelta(minutes=5), interval=300, expire_support_access=expire
+        )
+        sweeper.sweep()
+        expire.assert_called_once_with()
+
+
 class OwnerRuleTests(_Support):
     def test_support_access_never_becomes_the_owner(self):
         self.join(role="admin", elevated=True)
@@ -468,6 +603,7 @@ class SupportHTTPTests(_HTTP):
             {"reason": "x", "role": "admin"},
             {"reason": "x", "expires_in_hours": 169},
             {"reason": "x", "expires_in_hours": 0},
+            {"reason": "x", "expires_in_hours": 10**30},
             {"reason": "x", "expires_in_hours": "24"},
             {"reason": "x", "elevated": "yes"},
         ):

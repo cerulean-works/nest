@@ -203,6 +203,44 @@ class Membership:
         return self.support_expires_at is not None
 
 
+def drop_expired_support(cursor: psycopg.Cursor[Any], project_id: UUID, user_id: UUID) -> bool:
+    """
+    Removes the User's support access to the Project if it has expired, recorded as
+    ended by expiry, so a grant the sweep has not reached yet never blocks a new
+    membership. Runs in the caller's transaction and restores the caller's audit
+    settings afterwards. Returns whether it removed one.
+    """
+    saved = cursor.execute(
+        "SELECT current_setting('nest.audit_actor_user_id', true) AS a, "
+        "current_setting('nest.audit_operator', true) AS o, "
+        "current_setting('nest.audit_reason', true) AS r"
+    ).fetchone()
+    assert saved is not None
+    values = saved if isinstance(saved, dict) else dict(zip("aor", saved, strict=True))
+    cursor.execute(
+        "SELECT set_config('nest.audit_actor_user_id', '', true), "
+        "set_config('nest.audit_operator', '', true), "
+        "set_config('nest.audit_reason', %s, true)",
+        (SUPPORT_EXPIRED_REASON,),
+    )
+    try:
+        gone = cursor.execute(
+            "DELETE FROM project_memberships WHERE project_id = %s AND user_id = %s "
+            "AND support_expires_at <= now() RETURNING user_id",
+            (project_id, user_id),
+        ).fetchone()
+    finally:
+        cursor.execute(
+            "SELECT set_config('nest.audit_actor_user_id', %s, true), "
+            "set_config('nest.audit_operator', %s, true), "
+            "set_config('nest.audit_reason', %s, true)",
+            (values["a"] or "", values["o"] or "", values["r"] or ""),
+        )
+    if gone is not None:
+        logger.info("Support access expired project_id=%s user_id=%s", project_id, user_id)
+    return gone is not None
+
+
 def _assignable(role: str) -> str:
     if role == "owner":
         raise OwnerRuleError("The owner role cannot be granted directly; use transfer_ownership")
@@ -470,6 +508,7 @@ class ProjectStore:
             if cursor.execute("SELECT 1 FROM users WHERE id = %s", (uid,)).fetchone() is None:
                 raise UserNotFoundError("The User does not exist")
             self._refuse_deleted(cursor, uid)
+            drop_expired_support(cursor, pid, uid)
             row = cursor.execute(
                 "INSERT INTO project_memberships (project_id, user_id, role, added_by_user_id) "
                 "VALUES (%s, %s, %s, %s) ON CONFLICT (project_id, user_id) DO NOTHING "
@@ -516,6 +555,7 @@ class ProjectStore:
             if cursor.execute("SELECT 1 FROM users WHERE id = %s", (uid,)).fetchone() is None:
                 raise UserNotFoundError("The User does not exist")
             self._refuse_deleted(cursor, uid)
+            drop_expired_support(cursor, pid, uid)
             row = cursor.execute(
                 "INSERT INTO project_memberships (project_id, user_id, role, added_by_user_id, "
                 "support_expires_at, support_reason) VALUES (%s, %s, %s, %s, %s, %s) "
