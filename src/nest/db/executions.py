@@ -97,6 +97,12 @@ LIVE_ATTEMPT_STATUSES = ("submitting", "submitted", "running", "unknown")
 
 FINAL_ATTEMPT_STATUSES = ("succeeded", "failed", "cancelled")
 
+ADMISSION_ABANDONED = "admission_abandoned"
+"""
+The `error_kind` of an execution settled `failed` because its admission never
+recorded an attempt (0042, see [`db.ExecutionRegistry.settle_abandoned`]).
+"""
+
 # Attempt states Slurm must have accepted, so they always carry a Slurm job ID.
 _NEEDS_SLURM_JOB = frozenset({"submitted", "running", "succeeded"})
 
@@ -115,7 +121,9 @@ _EXECUTION_COLUMNS = (
     "(to_jsonb(executions) ->> 'owner_service_principal_id')::uuid "
     "AS owner_service_principal_id, kind, "
     "idempotency_key, request_digest, requested_options, status, created_at, updated_at, "
-    "finished_at"
+    "finished_at, "
+    # Added by 0042. Read through to_jsonb so a database not yet upgraded reads NULL.
+    "to_jsonb(executions) ->> 'error_kind' AS error_kind"
 )
 _ATTEMPT_COLUMNS = (
     "a.id, a.execution_id, a.attempt_number, a.platform_id, p.slug AS platform_slug, "
@@ -137,6 +145,8 @@ _ATTEMPT_COLUMNS = (
     # Added by 0023, read the same way.
     "to_jsonb(a) ->> 'sbatch_fence' AS sbatch_fence, "
     "(to_jsonb(a) ->> 'sbatch_started_at')::timestamptz AS sbatch_started_at, "
+    # Added by 0041, read the same way.
+    "(to_jsonb(a) ->> 'worker_sbatch_at')::timestamptz AS worker_sbatch_at, "
     "(to_jsonb(a) ->> 'cancel_requested_at')::timestamptz AS cancel_requested_at, "
     "(to_jsonb(a) ->> 'cancel_requested_by')::uuid AS cancel_requested_by, "
     "(to_jsonb(a) ->> 'cancel_signalled_at')::timestamptz AS cancel_signalled_at, "
@@ -1203,10 +1213,14 @@ class Execution:
         status (`str`): One of [`db.executions.EXECUTION_STATUSES`].
         created_at, updated_at (`datetime`): Row timestamps.
         finished_at (`datetime | None`): When its latest attempt ended `succeeded`,
-            `failed` or `cancelled`; cleared when a retry starts a new attempt.
-            `None` while `pending` or `active`.
+            `failed` or `cancelled`, or when its abandoned admission was settled
+            (`error_kind`); cleared when a retry starts a new attempt. `None` while
+            `pending` or `active`.
         owner_service_principal_id (`UUID | None`): The service principal that
             owns it (D10), or `None` when a User does. Exactly one owner is set.
+        error_kind (`str | None`): `admission_abandoned` while it is `failed`
+            because its admission never recorded an attempt (see
+            [`db.ExecutionRegistry.settle_abandoned`]); `None` otherwise.
     """
 
     execution_id: str
@@ -1221,6 +1235,7 @@ class Execution:
     updated_at: datetime
     finished_at: datetime | None
     owner_service_principal_id: UUID | None = None
+    error_kind: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1287,6 +1302,9 @@ class Attempt:
     for an attempt recorded before migration 0023 (see
     [`db.ExecutionRegistry.pass_sbatch_fence`])."""
     sbatch_started_at: datetime | None = None
+    worker_sbatch_at: datetime | None = None
+    """When the Controller passed the fence for the worker's own `sbatch` (0041);
+    `None` before it, and for an attempt recorded earlier, which is not estimated."""
     cancel_requested_at: datetime | None = None
     cancel_requested_by: UUID | None = None
     cancel_signalled_at: datetime | None = None
@@ -1373,6 +1391,7 @@ def _execution(row: dict[str, Any]) -> Execution:
         updated_at=row["updated_at"],
         finished_at=row["finished_at"],
         owner_service_principal_id=row.get("owner_service_principal_id"),
+        error_kind=row.get("error_kind"),
     )
 
 
@@ -1430,6 +1449,7 @@ def _attempt(
         worker_protocol=row.get("worker_protocol"),
         sbatch_fence=row.get("sbatch_fence"),
         sbatch_started_at=row.get("sbatch_started_at"),
+        worker_sbatch_at=row.get("worker_sbatch_at"),
         cancel_requested_at=row.get("cancel_requested_at"),
         cancel_requested_by=row.get("cancel_requested_by"),
         cancel_signalled_at=row.get("cancel_signalled_at"),
@@ -2412,7 +2432,7 @@ class ExecutionRegistry:
             ).fetchall()
         return {row["attempt_id"]: EnvironmentBuild(**row) for row in rows}
 
-    def pass_sbatch_fence(self, attempt_id: int) -> bool:
+    def pass_sbatch_fence(self, attempt_id: int, *, worker: bool = False) -> bool:
         """
         Durably records, immediately before an `sbatch` (an environment build's or
         the worker's), that one may now run for the attempt.
@@ -2424,6 +2444,7 @@ class ExecutionRegistry:
         same lock, so either the fence passes first and the attempt is from then on
         treated as possibly submitted, or they win and no `sbatch` may follow.
         Passing it again (the worker after its environment build) is allowed.
+        With `worker`, the time is also kept as `worker_sbatch_at` (once).
 
         Returns:
             `bool`: Whether the caller may run `sbatch`. `False` means it must not:
@@ -2432,10 +2453,12 @@ class ExecutionRegistry:
         with transaction(self.database, None, "pass an attempt's sbatch fence") as cursor:
             row = cursor.execute(
                 "UPDATE execution_attempts SET sbatch_fence = 'passed', "
-                "sbatch_started_at = COALESCE(sbatch_started_at, now()), updated_at = now() "
+                "sbatch_started_at = COALESCE(sbatch_started_at, now()), "
+                "worker_sbatch_at = CASE WHEN %s THEN COALESCE(worker_sbatch_at, now()) "
+                "ELSE worker_sbatch_at END, updated_at = now() "
                 "WHERE id = %s AND status = 'submitting' AND cancel_requested_at IS NULL "
                 "AND sbatch_fence IS NOT NULL RETURNING id",
-                (attempt_id,),
+                (worker, attempt_id),
             ).fetchone()
         return row is not None
 
@@ -2859,6 +2882,79 @@ class ExecutionRegistry:
                     attempt.platform_id,
                 )
         return attempts
+
+    ABANDON_BATCH = 100
+    """Most executions one [`db.ExecutionRegistry.settle_abandoned`] settles."""
+
+    def settle_abandoned(self, older_than: timedelta) -> list[Execution]:
+        """
+        Settles `pending` executions that have no attempt and were last updated
+        more than `older_than` ago: their admission stopped before recording an
+        attempt (the call was refused, the client went away or the Controller
+        restarted), so nothing was submitted for them. Each becomes `failed` with
+        error kind `admission_abandoned` and its `finished_at` set. A later retry
+        with the same idempotency key may still start its first attempt, as for
+        any failed execution.
+
+        One conditional `UPDATE` re-checks `pending` and the absence of an attempt
+        on each row it changes. An admission recording the first attempt holds the
+        execution's row lock (see [`db.ExecutionRegistry.begin_attempt`]): such a
+        row is skipped, or, when the admission commits first, no longer matches.
+        A row this sweep settles first is retried by that admission instead (a
+        trigger records `execution.revived`). Each settlement is recorded in the
+        security audit log as `execution.settled` by a trigger in the same
+        transaction, so none is ever settled without its record. An
+        execution with an attempt, or updated within `older_than`, is never
+        touched, and no row is deleted. Repeating the sweep changes nothing more.
+
+        At most `ABANDON_BATCH` executions, oldest first, are settled per call.
+
+        Controller-internal, like [`db.ExecutionRegistry.mark_interrupted`]: it
+        spans every Project and must never be exposed to a User.
+
+        Returns:
+            `list[Execution]`: The executions settled, as they now are.
+        """
+        if older_than <= timedelta(0):
+            raise ValueError("older_than must be positive")
+        with transaction(self.database, None, "settle abandoned executions") as cursor:
+            # Read by the 0042 trigger that audits each settlement in this transaction.
+            cursor.execute(
+                "SELECT set_config('nest.abandon_grace_seconds', %s, true)",
+                (str(int(older_than.total_seconds())),),
+            )
+            rows = cursor.execute(
+                f"""
+                UPDATE executions SET status = 'failed', error_kind = %s,
+                    finished_at = now(), updated_at = now()
+                WHERE execution_id IN (
+                    SELECT e.execution_id FROM executions e
+                    WHERE e.status = 'pending' AND e.updated_at < now() - %s
+                      AND NOT EXISTS (
+                          SELECT 1 FROM execution_attempts a
+                          WHERE a.execution_id = e.execution_id)
+                    ORDER BY e.updated_at, e.execution_id
+                    LIMIT %s
+                    FOR UPDATE SKIP LOCKED)
+                  AND status = 'pending' AND updated_at < now() - %s
+                  AND NOT EXISTS (
+                      SELECT 1 FROM execution_attempts a
+                      WHERE a.execution_id = executions.execution_id)
+                RETURNING {_EXECUTION_COLUMNS}
+                """,
+                (ADMISSION_ABANDONED, older_than, self.ABANDON_BATCH, older_than),
+            ).fetchall()
+        settled = sorted((_execution(row) for row in rows), key=lambda e: e.created_at)
+        for execution in settled:
+            logger.warning(
+                "Execution admission abandoned; settled failed execution_id=%s project_id=%s "
+                "kind=%s created_at=%s",
+                execution.execution_id,
+                execution.project_id,
+                execution.kind,
+                execution.created_at.isoformat(),
+            )
+        return settled
 
     def reconcile(
         self,

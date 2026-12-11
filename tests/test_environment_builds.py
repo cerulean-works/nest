@@ -14,6 +14,7 @@ from unittest import mock
 import psycopg
 from test_console_executions import _ConsoleExecutionsBase, _ExecutionsBrowserBase
 from test_detached import payload
+from test_registry_admission import browser
 
 from nest import _logging
 from nest.auth.executions_api import ExecutionConsole
@@ -142,8 +143,8 @@ class BuildStepTests(_BuildBase):
         self.assertEqual(attempt["state"], "FAILED")
         self.assertEqual((attempt["slurm_job_id"], attempt["slurm_state"]), (None, None))
         self.assertIsNone(attempt["submitted_at"])
-        # The recorded error is the message alone: GetExecution shows it to anyone
-        # who may see the run.
+        # The recorded error is the message alone, shown only to who may read the
+        # run's output (#338).
         self.assertNotIn("no solution", attempt["error_message"])
         self.assertEqual(
             self.sql(
@@ -163,6 +164,29 @@ class BuildStepTests(_BuildBase):
         seen = self.get(execution_id, self.token(self.viewer)).environment_build
         self.assertEqual((seen.state, seen.slurm_job_id), ("failed", build["slurm_job_id"]))
         self.assertEqual(seen.log_tail, "")
+        # The Console's run page decides the same (#338): every role sees the
+        # build's state and reason, only who may read the output its log.
+        other = self.identities.create_user(display_name="other").id
+        self.projects.add_member(browser(self.owner), self.project, other, "member")
+        for user, shown in (
+            (self.member, tail),
+            (self.owner, tail),
+            (self.admin, tail),
+            (other, None),
+            (self.viewer, None),
+        ):
+            with self.subTest(user=user):
+                [attempt] = self.ok("GET", self.path(execution_id), user)["attempts"]
+                step = attempt["environment_build"]
+                self.assertEqual((step["state"], step["log_tail"]), ("failed", shown))
+                self.assertEqual(step["slurm_job_id"], build["slurm_job_id"])
+                # Its failure reason is free-form text too (#338).
+                reason = step["failure_reason"]
+                self.assertEqual(reason, build["failure_reason"] if shown else None)
+                self.assertEqual(
+                    self.get(execution_id, self.token(user)).environment_build.failure_reason,
+                    reason or "",
+                )
 
     def test_a_build_seen_running_records_when_it_started(self):
         self.hpc.hold_jobs("RUNNING")

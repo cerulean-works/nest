@@ -93,11 +93,13 @@ class TestDecoratorConstruction:
         assert fn.project is None
 
     def test_project_is_resolved(self):
-        """A ``project`` argument is expanded and resolved to an absolute path."""
+        """A deprecated ``project`` argument is expanded and resolved to an absolute path."""
 
-        @remote(project="~/some/project")
-        def fn():
-            return None
+        with pytest.warns(DeprecationWarning, match="project= is deprecated"):
+
+            @remote(project="~/some/project")
+            def fn():
+                return None
 
         expected = Path("~/some/project").expanduser().resolve()
         assert fn.project == expected
@@ -226,9 +228,11 @@ class TestRemoteCall:
 
         monkeypatch.setattr(remote_module, "execute_remote", fake_execute_remote)
 
-        @remote(gpu=1, cpu=2, project="~/proj")
-        def add(a, b):
-            return a + b
+        with pytest.warns(DeprecationWarning, match="project= is deprecated"):
+
+            @remote(gpu=1, cpu=2, project="~/proj")
+            def add(a, b):
+                return a + b
 
         result = add.remote(3, 4, flag=True)
 

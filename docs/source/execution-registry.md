@@ -141,18 +141,47 @@ counts against no limit, and it has no `finished_at`. A repeat with the same
 idempotency key, detached or not, starts its first attempt; without a key it is
 never used again.
 
-It stays `pending`: the schema allows a `pending` execution only to become
-`active` (0014), and executions are never deleted, so it does not expire. To list
-them, for example to explain an old `pending` row in the Console, an operator can
-run this read-only query:
+At start, and every five minutes, the Controller's recovery sweep settles such an
+execution once it has been unchanged for `NEST_ADMISSION_ABANDON_AFTER` (24 hours
+by default; see [Configuration](configuration)): it becomes `failed` with
+`error_kind` `admission_abandoned` and its `finished_at` set, and `GetExecution`
+(by execution ID or idempotency key) shows it as `FAILED` and final. It has no
+attempt and so no Platform, so `ListExecutions` and the Console's run list, which
+list a Platform's executions by their latest attempt, do not show it, before or
+after it is settled; nothing about a Platform is assumed for it.
+Each is recorded in the security audit log as `execution.settled` (reason
+`admission_abandoned`) by a trigger in the same transaction, so a settlement is
+never committed without its record, and logged as a warning. The rule (migration 0042):
+
+- Only a `pending` execution with no attempt that is older than the grace period
+  is settled. An execution with an attempt, or updated within the grace period,
+  is never touched, and no row is deleted.
+- One conditional `UPDATE` re-checks `pending` and the absence of an attempt on
+  every row it changes, and skips a row an admission holds locked while it
+  records the first attempt. If the admission commits first, the row no longer
+  matches; if the sweep commits first, the admission starts the first attempt of
+  a `failed` execution, as a retry does, and the execution becomes `active`
+  again: `finished_at` and `error_kind` are cleared, and a trigger records
+  `execution.revived` in the security audit log in the same transaction. A
+  repeated sweep changes nothing.
+- A later repeat with the same idempotency key still starts its first attempt,
+  as for any `failed` execution, and is audited as `execution.revived`.
+- Only the status changes: no row is ever deleted.
+- Each sweep settles at most 100, oldest first; the rest follow at the next sweep.
+  Every replica sweeps; they never settle the same row twice.
+
+The schema allows a `pending` execution to become `failed` only with this error
+kind, and a `failed` execution without an attempt only with it.
+
+To see what the next sweeps will settle, an operator can run this read-only query:
 
 ```sql
 SELECT e.execution_id, e.project_id, e.kind, e.created_at
 FROM executions e
 WHERE e.status = 'pending'
   AND NOT EXISTS (SELECT 1 FROM execution_attempts a WHERE a.execution_id = e.execution_id)
-  AND e.created_at < now() - interval '1 day'
-ORDER BY e.created_at;
+  AND e.updated_at < now() - interval '1 day'
+ORDER BY e.updated_at;
 ```
 
 The refusal itself is in the Controller log and, for policy refusals, the

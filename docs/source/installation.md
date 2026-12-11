@@ -7,20 +7,16 @@ it from the GitHub repository. The recommended way is to add it to a
 
 | You are | Install |
 | --- | --- |
-| A member of the [hosted Early Access pilot](early-access), or another user of the Release deployment | The release `v0.1.0a5` once it is listed on the Releases page, see [Install with uv](#install-with-uv) |
+| A member of the [hosted Early Access pilot](early-access), or another user of the Release deployment | The release `v0.1.0a5`, see [Install with uv](#install-with-uv) |
 | A developer, or an operator of the Main deployment | The development build, see [Releases and `@main`](#releases-and-main) |
 | A user of a self-hosted Nest | The version your operator names |
 
 ## Install with uv
 
 These docs describe the release `v0.1.0a5`, the first pre-release that includes
-sign-in, and the SDK the hosted Early Access pilot installs. **First check** that `v0.1.0a5` is listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases), and do not
-install it until it is: until then it is only *planned*, and the command below may
-fail with `failed to fetch branch or tag v0.1.0a5`. That error means the release
-is not published yet, not that your setup is wrong: wait until it is listed, or,
-for development, see [Releases and `@main`](#releases-and-main). Once it is listed,
-in a new or existing uv project:
+sign-in, and the SDK the hosted Early Access pilot installs. It is listed on the
+[Releases page](https://github.com/cerulean-works/nest/releases). In a new or
+existing uv project:
 
 ```bash
 uv init --python 3.14 my-project   # only for a new project
@@ -74,7 +70,7 @@ or after the commit the Controller was deployed from (see
 ### Releases and `@main`
 
 **Release `v0.1.0a5`** (above) is what members of the hosted Early Access pilot
-and other users of the Release deployment install, once it is listed on the
+and other users of the Release deployment install. It is listed on the
 [Releases page](https://github.com/cerulean-works/nest/releases).
 
 **Development build (`@main`).** `main` always exists and gets every fix first,
@@ -111,8 +107,9 @@ with a shared Controller. See [Release checklist](releasing).
 
 ### Install with pip
 
-Without uv, install into a Python 3.14 virtual environment, again once
-`v0.1.0a5` is listed on the [Releases page](https://github.com/cerulean-works/nest/releases):
+Without uv, install the release `v0.1.0a5` from the
+[Releases page](https://github.com/cerulean-works/nest/releases) into a Python 3.14
+virtual environment:
 
 ```bash
 pip install "git+https://github.com/cerulean-works/nest.git@v0.1.0a5"
@@ -125,9 +122,8 @@ updates it.
 ## Update the SDK
 
 Before `v0.1.0a5`, the hosted pilot installed the Early Access commit `5aeb74a`
-(no `.submit()`). Once the release is listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases), replace it with
-`@v0.1.0a5` in `pyproject.toml`. With a release pin, update by changing the tag in `pyproject.toml` (see
+(no `.submit()`). Replace it with the tag `v0.1.0a5` from the
+[Releases page](https://github.com/cerulean-works/nest/releases), `@v0.1.0a5`, in `pyproject.toml`. With a release pin, update by changing the tag in `pyproject.toml` (see
 [Install with uv](#install-with-uv)). With the development build,
 `rev = "main"` names a branch, but `uv.lock` pins the commit that `main` pointed
 to when the lock was last resolved. `uv sync` and `uv run` keep installing that
@@ -174,8 +170,9 @@ so redeploying the Controller upgrades them too, and no Nest checkout is
 installed on the cluster.
 
 Keep your SDK at or after the commit the Controller was deployed from. Your own
-`uv.lock` only describes the environment on your machine and, with
-`project=`, the dependencies installed for your function on HPC; it never
+`uv.lock` only describes the environment on your machine and, when it is in the
+function's [source root](project-dependencies), the dependencies installed for your
+function on HPC; it never
 updates the Controller or the HPC runtime image.
 
 ## Next steps

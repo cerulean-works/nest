@@ -156,7 +156,9 @@ def test_remote_user_error_preserves_error_and_logs_traceback(controller, caplog
     with pytest.raises(RemoteExecutionError, match="worker failure marker") as error:
         execute_remote(fail, Resources(), None)
     assert error.value.remote_type == "builtins.ValueError"
-    assert "raise ValueError" in error.value.remote_traceback
+    # The call carries only the file's name, never the caller's path (#327).
+    assert 'File "test_logging.py", line ' in error.value.remote_traceback
+    assert ", in fail\n" in error.value.remote_traceback
     assert "Remote execution failed elapsed_ms=" in caplog.text
     output = capfd.readouterr().err
     assert "User function failed" in output

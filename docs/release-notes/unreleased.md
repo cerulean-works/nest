@@ -8,6 +8,24 @@
 
 ## SDK
 
+- **Dependency files come from the source root; `project=` is deprecated.** A
+  remote call now sends the `pyproject.toml` and `uv.lock` of its discovered source
+  root (the same root whose source it sends, taken from that packaged source, so
+  `.gitignore`, `[tool.nest.source] exclude`, symlink and size rules apply) and
+  runs in the environment built from them, without `project=`. A source root with a `pyproject.toml` but no
+  `uv.lock` runs in the standard runtime as before, with a one-line hint to run
+  `uv lock`. A lock that installs local packages (uv workspace members, path
+  dependencies) builds no environment either, with a hint, since the build gets
+  only the two files; the workspace is still sent as source. `source=False` sends
+  neither source nor dependency files. **Behaviour
+  change:** a project with a `uv.lock` that used no `project=` now builds and uses
+  its environment, and is refused before anything is sent when its
+  `requires-python` excludes the client's Python; pass `source=False` to keep the
+  old behaviour. `project=` keeps working in this release with a
+  `DeprecationWarning` naming the discovered root, and a call whose `project=` is
+  not the discovered source root is refused with `nest.client.ProjectConflictError`.
+  **`project=` will be removed in a future release.** The same files give the same
+  environment ID, so environments built with `project="."` are reused (#354).
 - **A remote traceback shows your code, not Nest's.** The exception's
   `remote_traceback` and message, and the run's output, leave out the worker's
   own frames and show your files relative to your project, with their lines, and
@@ -15,12 +33,31 @@
   tail after a line saying how many were left out. The worker log keeps the
   complete traceback. The run's output changes once each Platform's worker
   checkout is updated; the SDK applies the same rules to an older worker's
-  traceback (#327).
+  traceback (#327). A function defined in the script you ran shows its file
+  (`boom.py`), not `<dynamic-code>`: cloudpickle 3.1.3 sends every such function
+  under that name, so the SDK now names the file itself, relative to your project
+  or by its name alone, and no longer sends your machine's paths with the call.
+  This needs only the updated SDK.
 - **A failed call says what happened to it.** A timeout reports the deadline of
   the request that failed (the capability check's 30 s, not `NEST_RPC_TIMEOUT`).
   A transport error or timeout on a submission names the execution ID when one
   arrived, and otherwise says the Controller may or may not have received the
   call (#321).
+- **A dead connection fails fast and reconnects.** Through a Cerulean-hosted
+  public gateway (the hosted profile, or Main's `grpc.main.nest.cerulean.works:443`
+  as a custom Controller) the SDK sends an HTTP/2 keepalive PING every 30 s while
+  it holds a connection, even between calls, and closes the connection when one
+  goes unanswered for 10 s. A call on a dead connection then fails with
+  `UNAVAILABLE` within about 40 s instead of at its deadline, and the next call
+  opens a new connection. Before, Main had no keepalive, and the hosted profile
+  waited up to a minute for an answer (grpc's PING timeout overrode its 20 s). `NEST_CONTROLLER_KEEPALIVE_TIMEOUT` (5 to 60 s)
+  tunes the wait; `NEST_CONTROLLER_KEEPALIVE=0` turns it off. To a Controller
+  reached directly (a Tailnet name) or a staging gateway named only in
+  `NEST_HOSTED_SESSION_ADDRESS`, PINGs stay off unless set, and then go only
+  during a call, now with the same 10 s timeout (before, up to 60 s). A call that
+  fails this way is a lost connection, as before: a job the Controller accepted
+  keeps running, and the SDK never resends the call. No gateway or Controller
+  change (#350).
 - **`nest execution list`** prints your Project's newest executions and their IDs
   (#321).
 - **`nest limits` and `nest.project_limits()`** show the limits admission enforces
@@ -113,6 +150,14 @@
   failed with the reason. Platform administrators get an **Environment build
   log** tab (`env-<job>.out`, masked and audited like the worker log); other
   roles see only the state and reason.
+- **A run's timeline shows when the worker's `sbatch` started, with one label.**
+  Runs with and without an environment both say "Slurm submission started
+  (sbatch)". The time is recorded when the Controller passes its durable fence
+  immediately before the worker's `sbatch`, so it is when submission began, not proof
+  Slurm accepted a job: the "Slurm job … recorded" row stays the evidence of that.
+  Runs from before the upgrade show no time on that row. Needs the Controller
+  database at schema `0041_attempt_worker_sbatch_at` (additive column, no backfill;
+  run `nest-db upgrade`) (#352).
 
 ## Documentation
 
@@ -190,6 +235,18 @@
   `job_submit` plugin rejects or rewrites `--comment` should check this before
   upgrading
   ([Reconcile an unknown attempt](https://docs.cerulean.works/nest/main/guide/execution-registry#reconcile-an-unknown-attempt)).
+- **Abandoned admissions are settled (#349).** A `pending` execution with no
+  attempt (its admission was refused, or stopped before recording one) used to
+  stay `pending` for good. The recovery sweep now settles it `failed` with
+  `error_kind` `admission_abandoned` and `finished_at` once it has been unchanged
+  for `NEST_ADMISSION_ABANDON_AFTER` (default 24 hours, 1 hour to 30 days), and
+  audits each as `execution.settled` in the same transaction. It never touches an execution with an
+  attempt and deletes nothing; a later repeat with the same idempotency key still
+  starts its first attempt (back to `active`, `finished_at` and error kind
+  cleared, audited as `execution.revived`). **Migration `0042_abandoned_admission`** adds
+  `executions.error_kind` and allows exactly this transition (no existing row
+  changes). The first sweep after the upgrade settles the backlog, 100 per sweep
+  ([Executions with no attempt](https://docs.cerulean.works/nest/main/guide/execution-registry#executions-with-no-attempt)).
 - **Public gateway address clash (#111).** The Controller's dynamic `grpc-origin`
   address could be the gateway's fixed one (default `.2`), and the gateway then
   failed to start. New optional `NEST_GRPC_ORIGIN_IP_RANGE` keeps dynamic

@@ -1,6 +1,9 @@
+import os
 import re
+import stat
 import sys
 import time
+import tomllib
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -11,7 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 import cloudpickle
 import grpc
 
-from . import function_name, python_version
+from . import code_files, function_name, python_version
 from . import source as nest_source
 from ._logging import current_request_id, get_logger, operation, request_context
 from .config import (
@@ -123,17 +126,28 @@ def channel_options(config: ClientConfig) -> list[tuple[str, int]]:
     The channel options of a Controller connection.
 
     Retries are off, so the channel never sends a call twice: an `Execute` reaches
-    the Controller at most once per attempt the SDK makes. With a keepalive (the
-    hosted profile, or `NEST_CONTROLLER_KEEPALIVE`), HTTP/2 PINGs keep NAT and
-    firewall state alive during a silent call, at an interval the Controller and
-    the gateway accept, and never while no call is open.
+    the Controller at most once per attempt the SDK makes. With a keepalive (by
+    default through a Cerulean-hosted public gateway, or `NEST_CONTROLLER_KEEPALIVE`),
+    HTTP/2 PINGs keep NAT and firewall state alive during a silent call, and a PING
+    unanswered for `keepalive_timeout` closes a dead connection: its calls fail
+    with `UNAVAILABLE` then, not at their deadline, and the next call reconnects.
+    The interval is one the Controller and the gateway accept. PINGs continue
+    while no call is open only through the gateway, whose Envoy answers them; a
+    Controller reached directly refuses them (H06). Every SDK channel lives only
+    for one operation, such as a `.remote()` call or one status read, so such PINGs
+    never outlast the wait they guard.
     """
     options = [("grpc.enable_retries", 0)]
     if config.keepalive > 0:
         options += [
             ("grpc.keepalive_time_ms", int(config.keepalive * 1000)),
-            ("grpc.keepalive_timeout_ms", 20_000),
-            ("grpc.keepalive_permit_without_calls", 0),
+            ("grpc.keepalive_timeout_ms", int(config.keepalive_timeout * 1000)),
+            # grpc 1.8x bounds a keepalive PING's answer by the general PING
+            # timeout (one minute by default), so both are set.
+            ("grpc.http2.ping_timeout_ms", int(config.keepalive_timeout * 1000)),
+            ("grpc.keepalive_permit_without_calls", int(config.keepalive_without_calls)),
+            # Unlimited: a silent call (a queued or running job) sends no data for
+            # minutes, and grpc's default stops PINGing after two.
             ("grpc.http2.max_pings_without_data", 0),
         ]
     return options
@@ -386,7 +400,9 @@ def _controller_error(
     if status in (grpc.StatusCode.PERMISSION_DENIED, grpc.StatusCode.NOT_FOUND):
         return RemoteAccessDeniedError(
             f"Nest Controller at {address} refused the call: {call.details() or status.name}. "
-            "Check NEST_PROJECT_ID and your role in that Project. Nothing was run."
+            "Check NEST_PROJECT_ID and your role in that Project."
+            # "Nothing was run" fits a refused submit only, not a read.
+            + (" Nothing was run." if submits else "")
         )
 
     if not submits:
@@ -588,22 +604,30 @@ def source_setting(setting: SourceSetting) -> Generator[None]:
         _source_setting.reset(token)
 
 
-def _source_archive(func: Callable) -> execution_pb2.SourceArchive | None:
+def discover_source(func: Callable, setting: SourceSetting) -> nest_source.SourceRoot | None:
     """
-    The caller's packaged source project for a remote call of `func` (see
-    [`source`]), or `None` when `source=False` or no project is found.
+    The source root of a remote call of `func` under its `source=` setting: the
+    one definition of the source root, shared by the source archive, the
+    dependency files (see [`client.build_request`]) and the deprecated `project=`.
+    `None` when `setting` is `False` or no project is found.
+
+    Raises:
+        [`source.SourcePackagingError`]: If `setting` names a path that is not a
+            directory.
+    """
+    if setting is False:
+        return None
+    root = None if setting is None or setting is True else Path(setting)
+    return nest_source.discover(func, root)
+
+
+def _source_package(found: nest_source.SourceRoot) -> nest_source.SourcePackage:
+    """
+    The packaged source project `found` (see [`source`]).
 
     Raises:
         [`source.SourcePackagingError`]: If the project cannot be packaged safely.
     """
-    setting = _source_setting.get()
-    if setting is False:
-        return None
-    root = None if setting is None or setting is True else Path(setting)
-    found = nest_source.discover(func, root)
-    if found is None:
-        logger.debug("No source project found; sending no source")
-        return None
     package = nest_source.package(found)
     logger.info(
         "Source packaged digest=%s files=%s bytes=%s archive_bytes=%s",
@@ -612,9 +636,166 @@ def _source_archive(func: Callable) -> execution_pb2.SourceArchive | None:
         package.size,
         len(package.archive),
     )
-    return execution_pb2.SourceArchive(
-        archive=package.archive, digest=package.digest, python_paths=package.python_paths
+    return package
+
+
+class ProjectConflictError(ValueError):
+    """The deprecated `project=` names another directory than the discovered source root."""
+
+
+def _check_project(project: Path | None, found: nest_source.SourceRoot | None) -> None:
+    """
+    Raises:
+        [`client.ProjectConflictError`]: If `project` and the discovered source
+            root disagree; nothing was sent.
+    """
+    if project is not None and found is not None and found.root != project:
+        raise ProjectConflictError(
+            f"project={str(project)!r} differs from the discovered source root "
+            f"{str(found.root)!r}. project= is deprecated: remove it to use the source "
+            "root's pyproject.toml and uv.lock, or choose the root with source=<directory>. "
+            "Nothing was sent"
+        )
+
+
+_hinted_unlocked: set[Path] = set()
+
+_LOCAL_SOURCES = ("editable", "path", "directory", "virtual")
+"""`uv.lock` package source kinds that name a local directory."""
+
+
+def _local_packages(uv_lock: bytes) -> list[str]:
+    """
+    The directories other than the root (`.`) that `uv.lock` installs packages
+    from: workspace members and path dependencies. The Controller builds an
+    environment from `pyproject.toml` and `uv.lock` alone, without them, so such
+    a lock cannot be built there. An unreadable lock names none.
+    """
+    try:
+        lock = tomllib.loads(uv_lock.decode("utf-8"))
+    except UnicodeDecodeError, tomllib.TOMLDecodeError:
+        return []
+    packages = lock.get("package", [])
+    if not isinstance(packages, list):
+        return []
+    found = set()
+    for package in packages:
+        source = package.get("source") if isinstance(package, dict) else None
+        if not isinstance(source, dict):
+            continue
+        for kind in _LOCAL_SOURCES:
+            value = source.get(kind)
+            if isinstance(value, str) and value != ".":
+                found.add(value)
+    return sorted(found)
+
+
+def _hint(root: Path, why: str) -> None:
+    """Prints a one-line hint about `root`'s environment, once per root."""
+    if root in _hinted_unlocked:
+        return
+    _hinted_unlocked.add(root)
+    print(f"nest: {why}", file=sys.stderr)
+
+
+def _environment_files(
+    project: Path | None, package: nest_source.SourcePackage | None
+) -> execution_pb2.EnvironmentFiles | None:
+    """
+    The `pyproject.toml` and `uv.lock` that build the call's remote environment.
+
+    With a source package they are taken from it ([`source.packaged_file`]), so
+    they obey the source's exclusions, symlink and size rules and are the very
+    bytes sent as source: both must be regular files at its root. A
+    `pyproject.toml` without a packaged `uv.lock`, or a lock that installs local
+    packages (uv workspace members, path dependencies; see
+    `_local_packages`), sends none and prints a one-line hint, once per root. Otherwise, the deprecated `project=` (`project`) reads
+    them from that directory, as before, up to [`source.MAX_FILE_BYTES`] each, and
+    warns on stderr when the source left one of them out.
+
+    Raises:
+        `OSError`: If `project`'s files cannot be read.
+        [`source.SourcePackagingError`]: If one of `project`'s files is too long.
+    """
+    if package is not None:
+        pyproject_toml = nest_source.packaged_file(package, "pyproject.toml")
+        uv_lock = nest_source.packaged_file(package, "uv.lock")
+        if pyproject_toml is not None and uv_lock is not None:
+            environment = execution_pb2.EnvironmentFiles(
+                pyproject_toml=pyproject_toml, uv_lock=uv_lock
+            )
+            local = _local_packages(uv_lock)
+            if not local:
+                return environment
+            named = f"({', '.join(local[:3])}{', ...' if len(local) > 3 else ''})"
+            if project is not None:
+                # The deprecated project= keeps sending them, as before, from the snapshot.
+                print(
+                    f"nest: project= sends the uv.lock of {package.root} although it installs "
+                    f"local packages {named}, which an environment build cannot install; "
+                    "remove project= to run without the project environment.",
+                    file=sys.stderr,
+                )
+                return environment
+            _hint(
+                package.root,
+                f"the uv.lock of {package.root} installs local packages {named}, such as uv "
+                "workspace members, which an environment build cannot install; remote calls "
+                "run without the project environment. Its source is still sent.",
+            )
+            return None
+        elif project is None:
+            if pyproject_toml is not None:
+                why = (
+                    "is not sent: it is excluded from the source or not a regular file"
+                    if (package.root / "uv.lock").exists()
+                    else "is missing"
+                )
+                _hint(
+                    package.root,
+                    f"the uv.lock of {package.root} {why}; remote calls run without the "
+                    "project environment. Run `uv lock` there to use its dependencies.",
+                )
+            return None
+    if project is None:
+        return None
+    if package is not None:
+        # Only reached when the source left one of the two files out.
+        print(
+            f"nest: project= sends {project}'s pyproject.toml and uv.lock although the "
+            "source leaves one out (excluded or not a regular file); remove project= to "
+            "follow the source's rules.",
+            file=sys.stderr,
+        )
+    return execution_pb2.EnvironmentFiles(
+        pyproject_toml=_read_bounded(project / "pyproject.toml"),
+        uv_lock=_read_bounded(project / "uv.lock"),
     )
+
+
+def _read_bounded(path: Path) -> bytes:
+    """
+    A dependency file of the deprecated `project=`: a regular file (a symlink to
+    one is followed, as before), at most [`source.MAX_FILE_BYTES`] long. It is
+    opened without blocking, so a FIFO or device is refused, never waited on.
+
+    Raises:
+        `OSError`: If it cannot be read.
+        [`source.SourcePackagingError`]: If it is not a regular file or is longer;
+            nothing was sent.
+    """
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise nest_source.SourcePackagingError(
+                f"{path} is not a regular file. Nothing was sent"
+            )
+        data = handle.read(nest_source.MAX_FILE_BYTES + 1)
+    if len(data) > nest_source.MAX_FILE_BYTES:
+        raise nest_source.SourcePackagingError(
+            f"{path} is over {nest_source.MAX_FILE_BYTES} bytes. Nothing was sent"
+        )
+    return data
 
 
 def build_request(
@@ -626,17 +807,36 @@ def build_request(
 ) -> execution_pb2.ExecuteRequest:
     """
     The `ExecuteRequest` of `func(*args, **kwargs)`: the serialized call, its
-    resources, the dependency files of `project` when given, and the caller's
-    source project (see [`source`]) unless the function's `source=` is `False`.
+    resources, and, unless the function's `source=` is `False`, the caller's
+    source project (see [`source`]) with its dependency files: the source root's
+    `pyproject.toml` and `uv.lock` when the packaged source holds both as regular
+    files. The deprecated `project=` (`project`) still sends its dependency files;
+    it must name the discovered source root when there is one.
 
     Raises:
         `OSError`: If project environment files cannot be read.
+        [`client.ProjectConflictError`]: If `project` is not the discovered source
+            root.
         [`errors.PythonVersionMismatchError`]: If the project's `requires-python`
             excludes this interpreter's version (see [`python_version`]).
         [`source.SourcePackagingError`]: If the source project cannot be packaged.
     """
+    if project is not None:
+        project = project.expanduser().resolve()
+    found = discover_source(func, _source_setting.get())
+    if found is None:
+        logger.debug("No source project found; sending no source")
+    _check_project(project, found)
+    package = _source_package(found) if found is not None else None
+    # Code sent by value names its file relative to the project, as the worker
+    # extracts it, so a remote traceback shows that file and its lines (#327).
+    payload = code_files.dumps(
+        (func, args, kwargs),
+        package.root if package is not None else None,
+        package.python_sources if package is not None else {},
+    )
     request = execution_pb2.ExecuteRequest(
-        payload=cloudpickle.dumps((func, args, kwargs)),
+        payload=payload,
         gpu=resources.gpu,
         cpu=resources.cpu,
         nodes=resources.nodes or 0,
@@ -664,22 +864,22 @@ def build_request(
     name = function_name.describe(func)
     if name is not None:
         request.function.module, request.function.qualname = name
-    if project is not None:
-        pyproject_toml = (project / "pyproject.toml").read_bytes()
-        uv_lock = (project / "uv.lock").read_bytes()
-        python_version.check_project(pyproject_toml, uv_lock)
-        request.environment.CopyFrom(
-            execution_pb2.EnvironmentFiles(pyproject_toml=pyproject_toml, uv_lock=uv_lock)
+    environment = _environment_files(project, package)
+    if environment is not None:
+        python_version.check_project(environment.pyproject_toml, environment.uv_lock)
+        request.environment.CopyFrom(environment)
+    if package is not None:
+        request.source.CopyFrom(
+            execution_pb2.SourceArchive(
+                archive=package.archive, digest=package.digest, python_paths=package.python_paths
+            )
         )
-    archive = _source_archive(func)
-    if archive is not None:
-        request.source.CopyFrom(archive)
         # The archive shares the Controller's (and gateway's) 4 MiB message limit
         # with the arguments: say so here rather than as an opaque RESOURCE_EXHAUSTED.
         if request.ByteSize() > DEFAULT_GRPC_MAX_MESSAGE_BYTES:
             raise nest_source.SourcePackagingError(
                 f"The call is {request.ByteSize()} bytes with its source archive "
-                f"({len(archive.archive)} bytes) and pickled arguments "
+                f"({len(package.archive)} bytes) and pickled arguments "
                 f"({len(request.payload)} bytes), over the {DEFAULT_GRPC_MAX_MESSAGE_BYTES}-byte "
                 "message limit. Exclude large files from the source ([tool.nest.source] "
                 "exclude), pass large data by path on the HPC filesystem, or call with "
@@ -941,8 +1141,10 @@ def execute_remote(
         resources (`Any`): Object with `gpu` and `cpu` resource counts, and
             `nodes` (`None` or at least 1); a call with `nodes` is sent through
             `ExecuteDistributed`, any other through `Execute`.
-        project (`Path | None`): Directory whose `pyproject.toml` and `uv.lock`
-            are sent with the request. `None` omits environment files.
+        project (`Path | None`): The deprecated `project=` directory whose
+            `pyproject.toml` and `uv.lock` are sent with the request. `None`
+            takes them from the discovered source root (see
+            [`client.build_request`]).
         *args (`Any`): Positional arguments for the function.
         **kwargs (`Any`): Keyword arguments for the function.
 
@@ -1068,7 +1270,7 @@ def execute_remote(
         )
         sent_at = time.monotonic()
         call = send(request, timeout=timeout, metadata=metadata)
-        progress.start()
+        progress.start(environment=request.HasField("environment"))
         # A Controller with the Execution Registry sends the execution ID in its
         # initial metadata once it admitted the call, before it waits for the job,
         # and again in its trailing metadata; an older one only in the trailing

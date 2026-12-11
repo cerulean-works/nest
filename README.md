@@ -21,10 +21,8 @@ approves your Project. See
 limits and troubleshooting.
 
 The Quickstart installs the pre-release `v0.1.0a5` (package version `0.1.0a5`),
-the first release with sign-in, `.remote()` and `.submit()`. Check that it is
-listed on the [Releases page](https://github.com/cerulean-works/nest/releases)
-first, and do not install `@v0.1.0a5` until it is: until then it is only planned,
-and the install may fail. The development build `@main` is for developers and the
+the first release with sign-in, `.remote()` and `.submit()`. It is listed on the
+[Releases page](https://github.com/cerulean-works/nest/releases). The development build `@main` is for developers and the
 Main deployment, and can be incompatible with the hosted deployment. The older tags (`v0.1.0a1` to
 `v0.1.0a4`) predate sign-in, so the authenticated Controller refuses them. See
 [Install Nest](docs/source/installation.md#releases-and-main) and
@@ -38,7 +36,7 @@ approval; see [Who can join](docs/source/early-access.md#who-can-join)) and a
 terminal without `NEST_*` settings from another connection. No Tailscale,
 Controller address, certificate or Project ID is needed.
 
-**1. Install** the release `v0.1.0a5`, once it is listed on the
+**1. Install** the release `v0.1.0a5` from the
 [Releases page](https://github.com/cerulean-works/nest/releases):
 
 ```bash
@@ -118,13 +116,14 @@ my-project/
 └── main.py
 ```
 
-Use the `project` parameter:
+Nest finds it from where the function is defined, as it finds the source it
+sends: no parameter is needed.
 
 ```python
 import nest
 
 
-@nest.remote(gpu=1, project=".")
+@nest.remote(gpu=1)
 def compute():
     """Formats a number with the project's humanize dependency."""
     import humanize
@@ -135,9 +134,11 @@ def compute():
 print(compute.remote())
 ```
 
-Nest transfers the project's `pyproject.toml` and `uv.lock` to the Controller.
-`project=` names this uv project directory; it is unrelated to the Nest Project
-your calls run in.
+When the nearest `pyproject.toml` above the calling code (or its uv workspace) has a
+`uv.lock` that installs no local packages, Nest transfers both to the Controller. Without a `uv.lock` the call runs
+in the standard runtime and Nest prints a hint; `source=False` sends neither source
+nor dependency files. This uv project directory is unrelated to the Nest Project
+your calls run in. `project=` is deprecated: remove it.
 
 The HPC backend prepares an isolated Python environment and caches it for reuse.
 

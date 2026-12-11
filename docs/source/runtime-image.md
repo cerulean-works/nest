@@ -266,7 +266,7 @@ runs only on an image whose interpreter is `python3.14`.
 The job prints the image's SHA-256 and checks Python, uv, Git, the SSH client,
 the CA bundle and the C compiler, which must build and import a CPython extension
 module the way Triton does. To test a Git dependency end to end, stage a project that pins one,
-such as `tests/fixtures/git-dependency`, and call it with `project=` after the
+such as `tests/fixtures/git-dependency`, and call a function defined in it after the
 rollout below. Its build log, `env-<job>.out` in the work directory, should show
 `+ six==1.17.0 (from git+https://github.com/benjaminp/six@...)`.
 
@@ -294,7 +294,7 @@ runtime directories are left in place.
    sha256sum uv-python314.sif
    ```
 
-3. Run a call with `project=` from a trusted client. The first call for each
+3. Run a call with [project dependencies](project-dependencies) from a trusted client. The first call for each
    project is a cache miss and takes longer while its environment rebuilds.
 4. To roll back, rename `uv-python314.sif.previous` back to `uv-python314.sif`.
    The old runtime directories are still ready, so calls hit their caches again.
@@ -355,8 +355,8 @@ masks URL credentials, GitHub tokens, `Authorization` header values, credential
 query parameters (`?token=`, `api_key=`, …) and the secrets the Controller knows
 of. A log path that is a symbolic link, FIFO or directory is never read. The
 excerpt is kept with the build: `nest execution status`, `GetExecution`
-(`EnvironmentBuild.log_tail`) and the Console show it to whoever may read the
-run's output. The attempt itself records no Slurm job for a failed build; the
+(`EnvironmentBuild.log_tail`) and the Console show it, with the build's failure
+reason, to whoever may read the run's output; others see the build's state. The attempt itself records no Slurm job for a failed build; the
 build job's ID stays with the build.
 
 | Message | Cause | Fix |

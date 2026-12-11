@@ -55,8 +55,8 @@ import sysconfig
 import tarfile
 import tomllib
 import zlib
-from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 
@@ -315,6 +315,8 @@ class SourcePackage:
         python_paths (`tuple[str, ...]`): Archive directories for `sys.path`.
         files (`int`): Members in the archive.
         size (`int`): Bytes of file content, before compression.
+        python_sources (`Mapping[str, bytes]`): The archive's regular `.py` files
+            by path, as sent (see `code_files`).
     """
 
     root: Path
@@ -323,6 +325,7 @@ class SourcePackage:
     python_paths: tuple[str, ...]
     files: int
     size: int
+    python_sources: Mapping[str, bytes] = field(default_factory=dict, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -779,6 +782,9 @@ def package(source: SourceRoot) -> SourcePackage:
         python_paths=python_paths,
         files=len(entries),
         size=total,
+        python_sources={
+            name: data for name, data, _, _ in entries if data is not None and name.endswith(".py")
+        },
     )
 
 
@@ -807,6 +813,25 @@ def _check_name(name: object, what: str) -> str:
     if posixpath.normpath(name) != name or any(p in ("", ".", "..") for p in name.split("/")):
         raise InvalidSourceError(f"The source archive's {what} {shown!r} is not a normalized path")
     return name
+
+
+def packaged_file(package: SourcePackage, name: str) -> bytes | None:
+    """
+    The bytes of the regular file `name` (a POSIX path relative to the root) as
+    packaged in `package`, or `None` when the package does not hold it as a
+    regular file: missing, excluded from the source, or a symlink. Reading the
+    package, not the disk, keeps every exclusion, symlink and size rule of
+    [`source.package`] and the exact bytes sent as source.
+    """
+    with tarfile.open(fileobj=io.BytesIO(package.archive), mode="r:gz") as tar:
+        try:
+            member = tar.getmember(name)
+        except KeyError:
+            return None
+        if not member.isfile():
+            return None
+        handle = tar.extractfile(member)
+        return handle.read() if handle is not None else None
 
 
 def verify(archive: bytes, digest: str, python_paths: Iterable[str]) -> VerifiedSource:

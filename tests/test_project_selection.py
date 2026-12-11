@@ -69,7 +69,7 @@ class _Selection(HostedCase):
     def config(self, **extra):
         return load_client_config({**os.environ, **self.env, **extra})
 
-    def select(self, *, interactive=False, answers=(), user=None, **extra):
+    def select(self, *, interactive=False, answers=(), user=None, submits=True, **extra):
         config = self.config(**extra)
         replies = iter(answers)
         out = io.StringIO()
@@ -82,6 +82,7 @@ class _Selection(HostedCase):
                 interactive=interactive,
                 out=out,
                 read=lambda _prompt: next(replies),
+                submits=submits,
             )
         self.out = out.getvalue()
         return choice
@@ -108,6 +109,23 @@ class PrecedenceTests(_Selection):
             self.select()
         self.assertEqual(caught.exception.reason, "none_eligible")
         self.assertIn("invite you", str(caught.exception))
+        self.assertIn("Nothing was run.", str(caught.exception))
+
+    def test_a_read_that_finds_no_project_does_not_say_nothing_was_run(self):
+        self.controller()
+        with self.assertRaises(ProjectSelectionError) as caught:
+            self.select(submits=False)
+        self.assertIn("invite you", str(caught.exception))
+        self.assertNotIn("run", str(caught.exception).lower())
+
+    def test_a_read_with_several_projects_does_not_say_nothing_was_run(self):
+        self.controller((self.alpha, "alpha"), (self.beta, "beta"))
+        with self.assertRaises(ProjectSelectionError) as caught:
+            self.select(submits=False)
+        self.assertNotIn("Nothing was run", str(caught.exception))
+        with self.assertRaises(ProjectSelectionError) as submitted:
+            self.select()
+        self.assertIn("Nothing was run.", str(submitted.exception))
 
     def test_several_without_a_terminal_fail_and_list_them(self):
         self.controller((self.alpha, "alpha"), (self.beta, "beta\x1b[31m"))

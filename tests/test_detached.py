@@ -663,6 +663,42 @@ class RecoveryTests(_Limited):
     def age(self):
         self.sql("UPDATE execution_attempts SET updated_at = now() - interval '2 hours'")
 
+    def test_an_abandoned_admission_reads_failed_and_final(self):
+        # Registered, then admission stopped before recording an attempt (#349).
+        execution, _ = self.registry.register(self.project, self.member, "execution", {})
+        eid = execution.execution_id
+        self.assertEqual(self.get(eid).state, "PREPARING")
+        self.sql(
+            "UPDATE executions SET updated_at = now() - interval '2 days' WHERE execution_id = %s",
+            eid,
+        )
+        RecoverySweeper(
+            self.restart(), timedelta(hours=1), interval=3600, abandon_after=timedelta(hours=24)
+        ).start().stop()
+        status = self.get(eid)
+        self.assertEqual(
+            (status.state, status.acknowledgement, status.error_kind, status.terminal),
+            ("FAILED", "ACCEPTED", "admission_abandoned", True),
+        )
+        self.assertIn("nothing was submitted", status.error_message)
+        self.assertEqual((status.attempt, status.slurm_job_id), (0, 0))
+        self.assertEqual(self.sbatch_calls(), [])
+        # No attempt means no Platform: ListExecutions, which lists a Platform's
+        # executions, never showed it and still does not (#349 keeps that).
+        listed = self.stub.ListExecutions(
+            execution_pb2.ListExecutionsRequest(limit=50), timeout=30, metadata=self.metadata()
+        )
+        self.assertNotIn(eid, [row.status.execution_id for row in listed.executions])
+        # Settling grants nothing: outside its Project the ID names nothing, for
+        # reading, results and cancellation alike, and the registry agrees.
+        for call in (self.get, self.result, self.cancel):
+            with self.subTest(rpc=call.__name__):
+                refused = self.refused(lambda call=call: call(eid, token=self.token_outsider))
+                self.assertEqual(refused.code(), grpc.StatusCode.NOT_FOUND)
+        self.assertIsNone(self.registry.get(eid, project_id=self.other))
+        self.assertEqual(self.registry.attempts(eid, project_id=self.other), [])
+        self.assertEqual(self.get(eid).state, "FAILED")
+
     def test_a_controller_lost_before_any_sbatch_fails_known_and_releases(self):
         # The Controller stops while staging: its thread never reaches the fence.
         gate = self.gate(SlurmBackend, "stage_payload")

@@ -26,7 +26,7 @@
 		type ExecutionRow
 	} from '#lib/executions.ts';
 	import { describe, short, title, when } from '#lib/messages.ts';
-	import { labelOf, MANAGERS } from '#lib/projects.ts';
+	import { labelOf } from '#lib/projects.ts';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -36,8 +36,6 @@
 	const label = $derived(project ? labelOf(project, shell.projects) : 'Project');
 	const trail = $derived([{ label, href: resolve('/projects/[id]', { id: data.id }) }]);
 	const path = $derived(`/api/projects/${q(data.id)}/executions`);
-	// Managers list every run; a member's listing is always their own (the server decides).
-	const manager = $derived(!!project && MANAGERS.includes(project.role));
 
 	// The first page comes with the page; filters and further pages are read in place.
 	const first = $derived(data.first?.ok ? data.first.value : null);
@@ -47,12 +45,17 @@
 	let rows = $state<ExecutionRow[] | null>(null);
 	let next = $state<string | null | undefined>(undefined);
 	let platform = $state<string | null>(null);
+	// Read again with each filter or page: the grant can be revoked while the page is open.
+	let reason = $state<ExecutionList['reason'] | undefined>(undefined);
 	let loading = $state(false);
 	let failure = $state<string | null>(null);
 
 	const shown = $derived(rows ?? first?.executions ?? []);
 	const more = $derived(next === undefined ? (first?.next_page_token ?? null) : next);
 	const served = $derived(platform ?? first?.platform ?? '');
+	const notGranted = $derived(
+		(reason === undefined ? first?.reason : reason) === 'platform_not_granted'
+	);
 	const filtered = $derived(stateFilter !== '' || range !== '0' || mine);
 
 	async function read(page: string | null) {
@@ -65,6 +68,7 @@
 			rows = page ? [...shown, ...answer.executions] : answer.executions;
 			next = answer.next_page_token;
 			platform = answer.platform;
+			reason = answer.reason;
 		} catch (error) {
 			failure = describe(error);
 		} finally {
@@ -88,12 +92,12 @@
 	];
 </script>
 
-{#if data.first && !data.first.ok && data.first.why === 'refused'}
+{#if notGranted}
 	<Page title="Executions" {trail}>
-		<EmptyState variant="onboarding" title="Runs are private">
+		<EmptyState variant="onboarding" title="Not set up to run here">
 			{#snippet lead()}
-				A Project’s Owner and Admins see all of its runs, and each member sees their own. A viewer
-				sees none.
+				This Project isn’t granted {served ? `the ${served} Platform` : 'the Platform'}
+				this Nest runs on, so it has no runs here. The operator grants a Project its Platforms.
 			{/snippet}
 		</EmptyState>
 	</Page>
@@ -111,10 +115,9 @@
 {:else}
 	<Page title="Executions" {trail}>
 		<p class="mb-4 text-[13px] text-muted-foreground">
-			{manager ? 'Every run in this Project' : 'Your runs in this Project'}{#if served}&nbsp;on <span
-					class="font-medium">{served}</span
-				>{/if}, newest first. The list shows Nest’s records; open a run to ask Slurm for its current
-			state.
+			Every run in this Project{#if served}&nbsp;on <span class="font-medium">{served}</span>{/if},
+			newest first. The list shows Nest’s records; open a run to ask Slurm for its current state. A
+			run’s output is visible to its submitter and the Project’s admins.
 		</p>
 
 		<form
@@ -143,17 +146,15 @@
 					onchange={() => read(null)}
 				/>
 			</label>
-			{#if manager}
-				<label class="flex h-8 items-center gap-2 text-[13px]">
-					<input
-						type="checkbox"
-						class="size-4 accent-nest"
-						bind:checked={mine}
-						onchange={() => read(null)}
-					/>
-					Only mine
-				</label>
-			{/if}
+			<label class="flex h-8 items-center gap-2 text-[13px]">
+				<input
+					type="checkbox"
+					class="size-4 accent-nest"
+					bind:checked={mine}
+					onchange={() => read(null)}
+				/>
+				Only mine
+			</label>
 		</form>
 
 		{#if failure}

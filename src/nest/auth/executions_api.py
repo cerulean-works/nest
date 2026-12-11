@@ -10,19 +10,22 @@ The Console's Executions routes (G01/G02b), served by the auth listener.
 | `POST` | `/api/projects/<id>/executions/<eid>/cancel` | Cancels it, as `CancelExecution` does |
 
 They use the Controller's own execution checks on the same records (see
-[`authz.ExecutionAccess`]), never a second rule set, with one boundary for every
-route (#238): a caller sees exactly the runs whose output they may read
-(`artifact.read_sensitive`). An Owner or Admin sees every run of the Project, a
-member only their own, and a viewer none (`403` `forbidden`, `role`). This is
-narrower than the `ListExecutions` and `GetExecution` RPCs, which show every
-role the Project's runs (see the permission matrix in [`authz.decide`]).
+[`authz.ExecutionAccess`]), never a second rule set, with one rule for reading
+another member's run on every surface (#338): every role with `run.read` sees
+every run's metadata (state, timeline, resources, Slurm accounting, function
+name), as the `ListExecutions` and `GetExecution` RPCs show it, and only who may
+read its output (`artifact.read_sensitive`: its submitter, an Owner or an Admin)
+reads its output, its result, or its free-form text: the run's and its attempts'
+`error_message` and a build's `failure_reason` and `log_tail` (`null` otherwise;
+`error_kind` stays).
 
 - The listing needs `run.read` in the Project and the served Platform's grant,
-  as `ListExecutions`, then the boundary above: a member's listing is always
-  their own runs, and `mine=1` narrows an Owner's or Admin's. Rows come from the
-  registry only; nothing is asked of Slurm.
-- One execution needs `run.read` and `artifact.read_sensitive` on it, as
-  `GetExecutionResult`; another member's run is `403`. Its state is refreshed
+  as `ListExecutions`; `mine=1` narrows it to the caller's own runs. A member of
+  a Project the served Platform is not granted to gets an empty page with
+  `reason` `platform_not_granted`. Rows come from the registry only; nothing is
+  asked of Slurm.
+- One execution needs `run.read` on it, as `GetExecution`; `permissions` says
+  what the caller may do with it. Its state is refreshed
   from Slurm as `GetExecution` does ([`detached.observed_status`]). An execution
   of another Project, or one in a Project the caller is not in, is `404`: the
   record's Project must be the route's, so no ID leaks across Projects.
@@ -44,7 +47,8 @@ role the Project's runs (see the permission matrix in [`authz.decide`]).
   answered from the log's end (`truncated` says when more came before), and a
   download at most [`backends.slurm.SlurmBackend.MAX_LOG_BYTES`].
 - Each attempt shows its environment build step (#288): a cache hit, or the
-  build job's state, times and failure reason, to everyone who may open the run.
+  build job's state and times to everyone who may open the run (its failure
+  reason and `log_tail` only to who may read the output).
   The build log itself (`<worker_workdir>/env-<job_id>.out`, the same fixed
   path, redaction and windowing as the worker log) is read only by an active
   `platform_admin` (browser or CLI session, read from the database per request)
@@ -91,7 +95,6 @@ from ..authz import (
     AccessDeniedError,
     Action,
     Authorizer,
-    Decision,
     Target,
     decide,
     session_allows,
@@ -136,9 +139,6 @@ LOG_VIEW_BYTES = 256 * 1024
 
 LOG_STREAMS = ("output", "worker")
 """The logs of an execution: the function's own output, and the whole worker job log (#287)."""
-
-MANAGERS = ("owner", "admin")
-"""Roles that read every run of their Project."""
 
 _EXECUTION_ID = re.compile(r"[0-9a-f]{32}")
 
@@ -271,15 +271,17 @@ class ExecutionConsole:
         """
         A page of the Project's executions on the served Platform, newest first.
 
-        Narrower than `ListExecutions` (#238): an Owner or Admin lists every run, a
-        member only their own (whatever `mine` says), and a viewer none. These are
-        exactly the runs whose output the caller may read
-        (`artifact.read_sensitive`), so nothing listed here is a run the caller
-        could not open.
+        As `ListExecutions` (#338): every role with `run.read` lists every run of
+        the Project, and `mine=1` narrows it to the caller's own. Rows are run
+        metadata only; opening a run's output still needs `artifact.read_sensitive`.
+
+        A Project the served Platform is not granted to (or no longer active for)
+        has nothing here to list: a member gets an empty page with `reason`
+        `platform_not_granted`, not a refusal. A non-member is refused as not
+        found before the Platform is looked at.
 
         Raises:
-            [`authz.AccessDeniedError`]: Without `run.read` or the Platform's grant,
-                or `role` for a viewer.
+            [`authz.AccessDeniedError`]: Without `run.read`.
             `ValueError`: For an invalid filter or page token.
         """
         admission = self._admission()
@@ -287,24 +289,19 @@ class ExecutionConsole:
             raise ValueError(f"limit must be between 1 and {MAX_LIST_LIMIT}")
         statuses = attempt_statuses(states)
         older_than = page_position(page) if page else None
-        self.access.authorize_list(who, project_id)
+        try:
+            self.access.authorize_list(who, project_id)
+        except AccessDeniedError as exc:
+            # `run.read` passed, so the caller is a member: say why nothing is listed.
+            if exc.reason != "platform_not_authorized":
+                raise
+            return {
+                "platform": admission.profile.id,
+                "executions": [],
+                "next_page_token": None,
+                "reason": "platform_not_granted",
+            }
         role = self._role(who, project_id)
-        if role in MANAGERS:
-            everyone = True
-        elif decide(
-            who, role, Action.ARTIFACT_READ_SENSITIVE, Target(run_submitted_by=who.user_id)
-        ):
-            everyone = False  # A member: their own runs only.
-        else:
-            decision = Decision(False, "role")
-            self.access.authorizer.denied(
-                who,
-                str(Action.ARTIFACT_READ_SENSITIVE),
-                project_id,
-                decision.reason,
-                {"provider": self.access.provider_id, "read": "list", "via": "console"},
-            )
-            raise AccessDeniedError(Action.ARTIFACT_READ_SENSITIVE, decision)
         platform_id = self.access.platform_id
         assert platform_id is not None
         listed = admission.registry.list_latest(
@@ -315,7 +312,7 @@ class ExecutionConsole:
             created_after=created_after,
             created_before=created_before,
             older_than=older_than,
-            owner_user_id=who.user_id if mine or not everyone else None,
+            owner_user_id=who.user_id if mine else None,
         )
         truncated = len(listed) > limit
         owners = bool(session_allows(who, Action.MEMBER_LIST))
@@ -344,6 +341,7 @@ class ExecutionConsole:
             "platform": admission.profile.id,
             "executions": rows,
             "next_page_token": page_token(listed[limit - 1].execution) if truncated else None,
+            "reason": None,
         }
 
     def _record(self, who: Principal, project_id: UUID, execution_id: str, action: Action, **kw):
@@ -364,18 +362,20 @@ class ExecutionConsole:
         One execution: its state refreshed from Slurm as `GetExecution` does, every
         attempt's recorded evidence, and what the caller may do with it.
 
-        Needs what reading its output needs (#238): `run.read` and
-        `artifact.read_sensitive`, so an Owner or Admin opens any run, a member
-        only their own, and a viewer none. Its error message, attempts and result
-        availability are therefore never shown to anyone who may not read its log.
+        Needs `run.read`, as `GetExecution` (#338): every role sees any run's
+        metadata (state, timeline, resources, Slurm accounting, function name).
+        What is the run's output stays with `artifact.read_sensitive` (its
+        submitter and the Project's Owners and Admins): its free-form
+        `error_message`s and a build's `failure_reason` and `log_tail` are `None`
+        otherwise, as `GetExecution` withholds them, and `permissions.read_output`
+        says whether its log may be opened.
 
         Raises:
-            [`authz.AccessDeniedError`]: Not found, or `403` for a caller who may
-                see the Project's runs but not this one's output.
+            [`authz.AccessDeniedError`]: Not found.
         """
         admission = self._admission()
         self._limit(who)
-        record = self._record(who, project_id, execution_id, Action.RUN_READ, output=True)
+        record = self._record(who, project_id, execution_id, Action.RUN_READ)
         status = observed_status(admission, record)
         execution = admission.registry.get(execution_id, project_id=project_id)
         attempts = admission.registry.attempts(execution_id, project_id=project_id)
@@ -426,7 +426,8 @@ class ExecutionConsole:
                 "evidence": status.evidence,
                 "terminal": status.terminal,
                 "slurm_state": status.slurm_state or None,
-                "error_message": status.error_message or None,
+                # Free-form text is output (#338): the state and error_kind are not.
+                "error_message": (status.error_message or None) if read_output else None,
                 "exit_code": status.exit_code if status.exit_code_known else None,
                 "exit_signal": status.exit_signal if status.exit_code_known else None,
                 "outcome": status.outcome or None,
@@ -436,7 +437,13 @@ class ExecutionConsole:
         return {
             "execution": row,
             "attempts": [
-                _attempt(execution, a, accounting.get(a.attempt_number), builds.get(a.id))
+                _attempt(
+                    execution,
+                    a,
+                    accounting.get(a.attempt_number),
+                    builds.get(a.id),
+                    output=read_output,
+                )
                 for a in attempts
             ],
             "permissions": {
@@ -920,6 +927,8 @@ def _attempt(
     attempt: Attempt,
     accounting: AttemptAccounting | None = None,
     build: EnvironmentBuild | None = None,
+    *,
+    output: bool = False,
 ) -> dict[str, object]:
     status = execution_status(execution, attempt, "recorded")
     return {
@@ -929,9 +938,10 @@ def _attempt(
         "slurm_job_id": attempt.slurm_job_id,
         "slurm_state": attempt.slurm_state,
         "error_kind": attempt.error_kind,
-        "error_message": attempt.error_message,
+        "error_message": attempt.error_message if output else None,
         "created_at": _iso(attempt.created_at),
         "sbatch_started_at": _iso(attempt.sbatch_started_at),
+        "worker_sbatch_at": _iso(attempt.worker_sbatch_at),
         "submitted_at": _iso(attempt.submitted_at),
         "finished_at": _iso(attempt.finished_at),
         "cancel_requested_at": _iso(attempt.cancel_requested_at),
@@ -945,12 +955,16 @@ def _attempt(
         "python_version": attempt.call.python_version,
         "resources": _resources(execution, attempt),
         "accounting": _accounting(accounting),
-        "environment_build": _build(build),
+        "environment_build": _build(build, output=output),
     }
 
 
-def _build(build: EnvironmentBuild | None) -> dict[str, object] | None:
-    """An attempt's environment build step; `None` when none is recorded."""
+def _build(build: EnvironmentBuild | None, *, output: bool) -> dict[str, object] | None:
+    """
+    An attempt's environment build step; `None` when none is recorded. Its
+    `failure_reason` and `log_tail` are part of the run's output (#234, #338), so
+    they are `None` unless `output` (the caller may read the output).
+    """
     if build is None:
         return None
     return {
@@ -961,9 +975,8 @@ def _build(build: EnvironmentBuild | None) -> dict[str, object] | None:
         "queued_at": _iso(build.queued_at),
         "started_at": _iso(build.started_at),
         "finished_at": _iso(build.finished_at),
-        "failure_reason": build.failure_reason,
-        # Shown with the run's detail, which needs its output (#238, #234).
-        "log_tail": build.log_tail,
+        "failure_reason": build.failure_reason if output else None,
+        "log_tail": build.log_tail if output else None,
     }
 
 

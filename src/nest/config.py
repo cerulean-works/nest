@@ -235,11 +235,19 @@ terminal and prints plain lines elsewhere, `plain` always prints plain lines, an
 
 
 DEFAULT_HOSTED_KEEPALIVE = 30.0
-"""Seconds between HTTP/2 keepalive PINGs on a hosted connection, within a call
-(H06 contract: 30 to 60 seconds; the Controller accepts one every 20 seconds)."""
+"""Seconds between HTTP/2 keepalive PINGs on a connection through a Cerulean-hosted
+public gateway (H06 contract: 30 to 60 seconds; the Controller accepts one every 20
+seconds)."""
 
 MIN_KEEPALIVE = 20.0
 MAX_KEEPALIVE = 300.0
+
+DEFAULT_KEEPALIVE_TIMEOUT = 10.0
+"""Seconds the SDK waits for the answer to a keepalive PING before it closes the
+connection, failing the calls on it with `UNAVAILABLE`; the next call reconnects."""
+
+MIN_KEEPALIVE_TIMEOUT = 5.0
+MAX_KEEPALIVE_TIMEOUT = 60.0
 
 
 @dataclass(frozen=True)
@@ -1885,6 +1893,13 @@ DEFAULT_ACCOUNTING_BATCH = 100
 MAX_ACCOUNTING_BATCH = 500
 DEFAULT_ACCOUNTING_DEADLINE = 86400.0
 """Seconds after a job ends that its accounting is retried before it is `unavailable`."""
+DEFAULT_ADMISSION_ABANDON_AFTER = 86400.0
+"""
+Seconds a `pending` execution without an attempt stays unchanged before the
+recovery sweep settles it `failed` (`admission_abandoned`, #349).
+"""
+MIN_ADMISSION_ABANDON_AFTER = 3600.0
+MAX_ADMISSION_ABANDON_AFTER = 30 * 86400.0
 
 
 @dataclass(frozen=True)
@@ -2003,6 +2018,7 @@ class ControllerConfig:
     accounting_batch: int = DEFAULT_ACCOUNTING_BATCH
     accounting_deadline: float = DEFAULT_ACCOUNTING_DEADLINE
     submission_reconcile: bool = True
+    admission_abandon_after: float = DEFAULT_ADMISSION_ABANDON_AFTER
     warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -2077,6 +2093,7 @@ class ControllerConfig:
             "accounting_batch": self.accounting_batch,
             "accounting_deadline": self.accounting_deadline,
             "submission_reconcile": self.submission_reconcile,
+            "admission_abandon_after": self.admission_abandon_after,
             "execution_registry": self.execution_registry,
             "legacy_workers": self.legacy_workers,
             "execution_authorities": list(self.execution_authorities),
@@ -2105,10 +2122,18 @@ class ClientConfig:
         auth_url_source (`str | None`): Where `auth_url` came from, one of
             [`config.AUTH_URL_SOURCES`].
         profile (`str`): One of [`config.CLIENT_PROFILE_SOURCES`].
-        keepalive (`float`): Seconds between HTTP/2 keepalive PINGs during a call;
-            `0` sends none. `NEST_CONTROLLER_KEEPALIVE`, else
-            [`config.DEFAULT_HOSTED_KEEPALIVE`] for the hosted profile and `0`
-            otherwise.
+        keepalive (`float`): Seconds between HTTP/2 keepalive PINGs; `0` sends none.
+            `NEST_CONTROLLER_KEEPALIVE`, else [`config.DEFAULT_HOSTED_KEEPALIVE`]
+            for the hosted profile or a public gateway the SDK knows
+            ([`config.is_public_gateway`]) and `0` otherwise.
+        keepalive_timeout (`float`): `NEST_CONTROLLER_KEEPALIVE_TIMEOUT`, seconds to
+            wait for a PING's answer before the connection counts as dead, by
+            default [`config.DEFAULT_KEEPALIVE_TIMEOUT`].
+        keepalive_without_calls (`bool`): Whether PINGs continue while the channel
+            has no open call. Only through the hosted profile or a public gateway
+            the SDK knows ([`config.is_public_gateway`]), whose Envoy answers them;
+            a Controller reached directly refuses them (H06), and a staging gateway
+            named only in `NEST_HOSTED_SESSION_ADDRESS` is treated as direct.
         tls_root_certificates (`bytes | None`): PEM roots of the hosted profile
             (see [`config.HostedProfile`]); `None` everywhere else.
         preferences_file (`str | None`): `NEST_PREFERENCES_FILE`, where the SDK
@@ -2147,6 +2172,8 @@ class ClientConfig:
     auth_url_source: str | None = None
     profile: str = "local"
     keepalive: float = 0.0
+    keepalive_timeout: float = DEFAULT_KEEPALIVE_TIMEOUT
+    keepalive_without_calls: bool = False
     tls_root_certificates: bytes | None = field(default=None, repr=False)
     preferences_file: str | None = None
     partition: str | None = None
@@ -3052,7 +3079,14 @@ def _database(reader: _Reader) -> DatabaseConfig | None:
             "NEST_DATABASE_URL must start with postgresql:// (Nest supports only PostgreSQL), "
             f"such as {_DATABASE_URL_EXAMPLE}"
         )
-    if not parts.hostname and "host" not in query:
+    # `host=` with no value would make libpq fall back to its default local socket.
+    blank_hosts = parse_qs(parts.query, keep_blank_values=True).get("host", [])
+    if any(not h.strip() for value in blank_hosts for h in value.split(",")):
+        reader.fail(
+            "NEST_DATABASE_URL has an empty host= in its query string; give the database host "
+            "(or a Unix socket directory such as host=/var/run/postgresql) or remove it"
+        )
+    elif not parts.hostname and "host" not in query:
         reader.fail(
             "NEST_DATABASE_URL must name the database host; Nest never uses an implicit local "
             "server"
@@ -3150,10 +3184,17 @@ def _require_verified_tls(
     disagree. Nothing is defaulted: a missing piece is an error, never a weaker mode.
     """
     prefix = "NEST_DATABASE_TLS_REQUIRED=true requires"
+    # An invalid URL sslmode is reported on its own and never echoed (the query may
+    # carry secrets).
+    shown = (
+        sslmode
+        if sslmode in DATABASE_SSLMODES
+        else ("an invalid value (not shown)" if sslmode else "the libpq default (prefer)")
+    )
     if sslmode != "verify-full":
         reader.fail(
             f"{prefix} sslmode=verify-full (server certificate and host name verified), "
-            f"not {sslmode or 'the libpq default (prefer)'}; set NEST_DATABASE_SSLMODE=verify-full "
+            f"not {shown}; set NEST_DATABASE_SSLMODE=verify-full "
             "or set only NEST_DATABASE_SSLROOTCERT"
         )
     if not ca_given and not query.get("sslrootcert"):
@@ -3762,6 +3803,14 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         )
     accounting_deadline = reader.seconds("NEST_ACCOUNTING_DEADLINE", DEFAULT_ACCOUNTING_DEADLINE)
     submission_reconcile = reader.boolean("NEST_SUBMISSION_RECONCILE", True)
+    admission_abandon_after = reader.seconds(
+        "NEST_ADMISSION_ABANDON_AFTER", DEFAULT_ADMISSION_ABANDON_AFTER
+    )
+    if not MIN_ADMISSION_ABANDON_AFTER <= admission_abandon_after <= MAX_ADMISSION_ABANDON_AFTER:
+        reader.fail(
+            f"NEST_ADMISSION_ABANDON_AFTER must be between {MIN_ADMISSION_ABANDON_AFTER:.0f} and "
+            f"{MAX_ADMISSION_ABANDON_AFTER:.0f} seconds, got {admission_abandon_after:g}"
+        )
 
     platforms, default_platform, platform_warnings = _platforms(reader, executor)
 
@@ -3881,6 +3930,7 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         accounting_batch=accounting_batch,
         accounting_deadline=accounting_deadline,
         submission_reconcile=submission_reconcile,
+        admission_abandon_after=admission_abandon_after,
         **timeouts,
     )
 
@@ -4745,7 +4795,11 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
                 else ""
             )
         )
-    keepalive = _keepalive(reader, hosted.keepalive if profile == "hosted" else 0.0)
+    # Only a gateway known to be Envoy answers PINGs with no call open. A staging
+    # gateway named in NEST_HOSTED_SESSION_ADDRESS binds the session, not that.
+    envoy = profile == "hosted" or (address_is_valid and _known_public_gateway(address))
+    keepalive = _keepalive(reader, hosted.keepalive if envoy else 0.0)
+    keepalive_timeout = _keepalive_timeout(reader)
     # A CI token goes only to a Nest named explicitly, never to the zero-env default.
     service_origin = None if by_default and reader.get("NEST_AUTH_URL") is None else auth_url
     service_token, service_principal, audience, github_oidc = _service_identity(
@@ -4763,6 +4817,8 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
         auth_url_source=source,
         profile=profile,
         keepalive=keepalive,
+        keepalive_timeout=keepalive_timeout,
+        keepalive_without_calls=envoy and keepalive > 0,
         tls_root_certificates=roots,
         preferences_file=preferences,
         partition=partition,
@@ -4791,6 +4847,18 @@ def _keepalive(reader: _Reader, default: float) -> float:
     return value
 
 
+def _keepalive_timeout(reader: _Reader) -> float:
+    """Reads `NEST_CONTROLLER_KEEPALIVE_TIMEOUT`: 5 to 60 seconds."""
+    value = reader.seconds("NEST_CONTROLLER_KEEPALIVE_TIMEOUT", DEFAULT_KEEPALIVE_TIMEOUT)
+    if not MIN_KEEPALIVE_TIMEOUT <= value <= MAX_KEEPALIVE_TIMEOUT:
+        reader.fail(
+            f"NEST_CONTROLLER_KEEPALIVE_TIMEOUT must be {MIN_KEEPALIVE_TIMEOUT:g} to "
+            f"{MAX_KEEPALIVE_TIMEOUT:g} seconds, got {value:g}"
+        )
+        return DEFAULT_KEEPALIVE_TIMEOUT
+    return value
+
+
 def default_preferences_file(environ: Mapping[str, str] | None = None) -> str:
     """Returns `$XDG_CONFIG_HOME/nest/preferences.json`, or under `~/.config`."""
     return os.path.join(os.path.dirname(default_credentials_file(environ)), "preferences.json")
@@ -4811,6 +4879,15 @@ def is_public_gateway(address: str) -> bool:
     return is_hosted_gateway(address) or any(
         _same_address(address, known) for d in HOSTED_DEPLOYMENTS for known in d.tls_addresses
     )
+
+
+def _known_public_gateway(address: str) -> bool:
+    """Whether `address` is a Cerulean-hosted public gateway the SDK knows
+    ([`config.is_public_gateway`]) and none of the Tailnet names that reach a
+    Controller directly ([`config.HOSTED_CONTROLLER_ALIASES`]), which win."""
+    if any(_same_address(address, alias) for alias in HOSTED_CONTROLLER_ALIASES):
+        return False
+    return is_public_gateway(address)
 
 
 def _through_public_gateway(reader: _Reader, address: str) -> bool:

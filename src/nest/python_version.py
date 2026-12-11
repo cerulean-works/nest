@@ -102,7 +102,8 @@ def check_interpreter(expected: str | None, actual: str, *, user_environment: bo
             `None` (an older client or Controller) checks nothing.
         actual (`str`): The major.minor of the interpreter that would run the call.
         user_environment (`bool`, *optional*, defaults to `True`): Whether that
-            interpreter is the call's project environment (`project=`), whose
+            interpreter is the call's project environment (its source root's
+            `uv.lock`), whose
             `requires-python` the caller can change, rather than the Platform's
             Nest worker.
 
@@ -120,7 +121,7 @@ def check_interpreter(expected: str | None, actual: str, *, user_environment: bo
         )
     else:
         remedy = (
-            f"Without project=, the call runs in the Platform's Nest worker, which runs "
+            f"Without a project environment, the call runs in the Platform's Nest worker, which runs "
             f"Python {actual}: call from a Python {actual} client, or ask the Platform "
             f"operator to update its worker"
         )
