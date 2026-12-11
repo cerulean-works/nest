@@ -1,29 +1,34 @@
 name: Release
 
-# Publishes one version everywhere at once: to PyPI, as a GitHub Release, and as
-# `version` in pyproject.toml (and uv.lock) on the default branch.
+# Publishes one version everywhere at once: to PyPI, as a GitHub Release and as
+# `version` in pyproject.toml. Every version change is a reviewed pull request; the
+# workflow never pushes to main.
 #
-# Two ways to start it:
+# 1. Run it by hand (Actions > Release > Run workflow) on main, with a bump (patch,
+#    minor, major) or an exact version. It opens a pull request from `release/v<version>`
+#    that sets the version (and moves the docs' release pins with VERSION_HOOK).
+# 2. Merging a pull request from a `release/v<version>` branch tags the merge commit
+#    `v<version>`. A maintainer may also push such a tag by hand.
+# 3. A `v<version>` tag publishes, once the tagged commit is on main, names exactly
+#    that version in pyproject.toml, and every other check on it has passed; the
+#    `pypi` environment's reviewers approve the upload.
 #
-# - Push a `v<version>` tag on a commit of the default branch. The run builds that
-#   commit at the tag's version, publishes it to PyPI and GitHub Releases, and, if
-#   the default branch still names an older version, commits the new one there.
-# - Run it by hand (Actions > Release > Run workflow) from the default branch, with
-#   a bump (patch, minor, major) or an exact version. The run commits the new
-#   version to the default branch, tags that commit `v<version>` and pushes both;
-#   the tag starts the run that publishes it.
-#
-# Setup, once per repository (see docs/source/releasing.md, "The Release workflow"):
+# Setup, once per repository (see the docs' "The Release workflow" section):
 #
 # - PyPI: a trusted publisher for this repository, workflow `release.yml` and
 #   environment `pypi` (a "pending publisher" until the first upload).
-# - A deploy key with write access, its private key in the `RELEASE_DEPLOY_KEY`
-#   secret, and "Deploy keys" allowed to bypass the default branch's rulesets: the
-#   version commit goes straight to the protected branch, and pushes made with the
-#   key, unlike `GITHUB_TOKEN`'s, start the tag's own workflows.
+# - The `pypi` environment, with required reviewers.
+# - A GitHub App installed on the repository with Contents and Pull requests
+#   (read and write): its client ID in the `RELEASE_APP_CLIENT_ID` variable and its
+#   private key in the `RELEASE_APP_PRIVATE_KEY` secret. It opens the release pull
+#   request and pushes the tag: unlike `GITHUB_TOKEN`'s, its pull requests run CI
+#   and its tags start the tag's own workflows. It bypasses no ruleset.
 
 on:
   push:
+    branches: [main]
+    # Path filters do not apply to tags: every `v*` tag starts a run.
+    paths: [pyproject.toml]
     tags: ["v*"]
   workflow_dispatch:
     inputs:
@@ -33,7 +38,7 @@ on:
         options: [patch, minor, major]
         default: patch
       version:
-        description: Or release exactly this version, without the leading v (e.g. 0.2.0 or 0.1.0a7)
+        description: Or prepare exactly this version, without the leading v (e.g. 0.2.0 or 0.1.0a7)
         type: string
         required: false
 
@@ -41,56 +46,51 @@ permissions: {}
 
 # One release at a time; a release in progress is never cancelled.
 concurrency:
-  group: release
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 env:
   # The PyPI distribution.
   DIST: cerulean-nest
-  # Run from a clean environment with only the built wheel installed.
+  # Run from a clean environment with only the built wheel installed (optional).
   SMOKE_TEST: nest --version
-  # Run with `<old> <new>` after `uv version` sets a new version, to move pins
+  # Run with `<old> <new>` after `uv version` sets a new version, to move the pins
   # that name the current release (optional).
   VERSION_HOOK: scripts/release/set_version.py
-  # Must pass at the new version before anything is pushed or published (optional).
-  RELEASE_CHECK: >-
-    uv run --frozen --group test python -m pytest -q
-    tests/test_docs_release.py tests/test_docs_channel.py tests/test_version.py
   # `<NOTES_DIR>/v<version>.md` is the GitHub Release text when it exists; otherwise
-  # GitHub generates notes from the merged pull requests.
+  # GitHub generates notes from the merged pull requests (optional).
   NOTES_DIR: docs/release-notes
+  # Exact versions of the tools the release runs.
+  UV_VERSION: "0.13.14"
+  PACKAGING: packaging==26.4
+  TWINE: twine==7.0.0
 
 jobs:
-  bump:
-    name: Bump the version and tag it
+  prepare:
+    name: Open the release pull request
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
     steps:
-      - name: Check the run's branch and the deploy key
+      - name: Check the run's branch
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          HAS_KEY: ${{ secrets.RELEASE_DEPLOY_KEY != '' }}
         run: |
           if [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
             echo "::error::Run Release from $DEFAULT_BRANCH, not $GITHUB_REF_NAME."
             exit 1
           fi
-          if [ "$HAS_KEY" != true ]; then
-            echo "::error::The RELEASE_DEPLOY_KEY secret is not set; see the comment at the top of release.yml."
-            exit 1
-          fi
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
-          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
+          persist-credentials: false
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
+          version: ${{ env.UV_VERSION }}
           python-version: "3.14"
 
       - name: Choose the version
@@ -105,7 +105,7 @@ jobs:
           else
             next=$(uv version --bump "$BUMP" --dry-run --short)
           fi
-          uv run --no-project --quiet --with 'packaging>=24' python - "$current" "$next" <<'PY'
+          uv run --no-project --quiet --with "$PACKAGING" python - "$current" "$next" <<'PY'
           import subprocess
           import sys
 
@@ -118,8 +118,8 @@ jobs:
               sys.exit(f"::error::{wanted!r} is not a PEP 440 version.")
           if str(version) != wanted:
               sys.exit(f"::error::Write {wanted} in its normal form, {version}.")
-          if version < Version(current):
-              sys.exit(f"::error::{wanted} is older than {current}, the version on the default branch.")
+          if version <= Version(current):
+              sys.exit(f"::error::{wanted} is not newer than {current}, the version on the default branch.")
           tags = subprocess.run(
               ["git", "tag", "--list", "v*"], capture_output=True, text=True, check=True
           ).stdout.split()
@@ -129,17 +129,17 @@ jobs:
                   released.append(Version(tag[1:]))
               except InvalidVersion:
                   pass
-          if version in released:
-              sys.exit(f"::error::v{wanted} is already tagged.")
-          if released and version < max(released):
-              sys.exit(f"::error::{wanted} is older than the latest release, v{max(released)}.")
+          if released and version <= max(released):
+              sys.exit(f"::error::{wanted} is not newer than the latest release, v{max(released)}.")
           PY
+          if git ls-remote --exit-code --heads origin "release/v$next" >/dev/null; then
+            echo "::error::The branch release/v$next already exists: merge or close its pull request first."
+            exit 1
+          fi
           echo "current=$current" >> "$GITHUB_OUTPUT"
           echo "next=$next" >> "$GITHUB_OUTPUT"
-          echo "Releasing \`$next\` (the default branch names \`$current\`)." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Set the version
-        if: steps.version.outputs.next != steps.version.outputs.current
         env:
           CURRENT: ${{ steps.version.outputs.current }}
           NEXT: ${{ steps.version.outputs.next }}
@@ -148,39 +148,123 @@ jobs:
           if [ -n "$VERSION_HOOK" ]; then
             uv run --no-project python "$VERSION_HOOK" "$CURRENT" "$NEXT"
           fi
-          git diff --stat
+          git add --all
+          git status --short
 
-      - name: Check the release
-        if: env.RELEASE_CHECK != ''
-        run: ${{ env.RELEASE_CHECK }}
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
 
-      - name: Commit the version and push its tag
+      - name: Push the branch and open the pull request
         env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          CURRENT: ${{ steps.version.outputs.current }}
           NEXT: ${{ steps.version.outputs.next }}
+        run: |
+          branch="release/v$NEXT"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch --create "$branch"
+          git commit --message "chore(release): v$NEXT"
+          git push "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY.git" "HEAD:refs/heads/$branch"
+          url=$(gh pr create --base "$DEFAULT_BRANCH" --head "$branch" \
+            --title "chore(release): v$NEXT" --body "$(cat <<EOF
+          Sets the version to \`$NEXT\` (from \`$CURRENT\`), opened by the [Release workflow]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID).
+
+          Before merging, add what this release needs to this branch (for example its release notes in \`$NOTES_DIR/v$NEXT.md\`). Merging tags the merge commit \`v$NEXT\`; the tag publishes it to PyPI and GitHub Releases once every check on that commit has passed and the \`pypi\` environment's reviewers approve. Close the pull request and delete the branch to drop the release.
+          EOF
+          )")
+          echo "Opened $url for \`v$NEXT\`." >> "$GITHUB_STEP_SUMMARY"
+
+  tag:
+    name: Tag the merged release
+    # A push to main that changes pyproject.toml: only the merge of a release pull
+    # request is tagged.
+    if: github.event_name == 'push' && github.ref_type == 'branch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Find the merged release pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          branch=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+            --jq '[.[] | select(.merged_at != null and (.head.ref | startswith("release/v"))) | .head.ref][0] // ""')
+          if [ -z "$branch" ]; then
+            echo "Not the merge of a release pull request: nothing to tag." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "version=${branch#release/v}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.pr.outputs.version != ''
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        if: steps.pr.outputs.version != ''
+        with:
+          version: ${{ env.UV_VERSION }}
+
+      - name: Check the version
+        if: steps.pr.outputs.version != ''
+        env:
+          VERSION: ${{ steps.pr.outputs.version }}
+        run: |
+          current=$(uv version --short)
+          if [ "$current" != "$VERSION" ]; then
+            echo "::error::The merged release pull request is for $VERSION, but pyproject.toml names $current."
+            exit 1
+          fi
+          if git rev-parse --verify --quiet "refs/tags/v$VERSION" >/dev/null; then
+            echo "::error::v$VERSION is already tagged."
+            exit 1
+          fi
+
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        if: steps.pr.outputs.version != ''
+        id: app
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Push the tag
+        if: steps.pr.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          VERSION: ${{ steps.pr.outputs.version }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add --update
-          if ! git diff --cached --quiet; then
-            git commit --message "chore(release): v$NEXT"
-          fi
-          git tag --annotate "v$NEXT" --message "v$NEXT"
-          # Both or neither: a moved branch refuses the push, and the run can be retried.
-          git push --atomic origin "HEAD:refs/heads/$DEFAULT_BRANCH" "refs/tags/v$NEXT"
-          echo "Pushed \`v$NEXT\` on \`$(git rev-parse --short HEAD)\`; its own Release run publishes it." >> "$GITHUB_STEP_SUMMARY"
+          git tag --annotate "v$VERSION" --message "v$VERSION" "$GITHUB_SHA"
+          git push "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY.git" "refs/tags/v$VERSION"
+          echo "Tagged \`v$VERSION\` on \`$GITHUB_SHA\`; its own Release run publishes it." >> "$GITHUB_STEP_SUMMARY"
 
-  build:
-    name: Build the tagged commit
-    if: github.event_name == 'push'
+  verify:
+    name: Check the tagged commit
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Waits for the tag's other workflows (Tests, and for Nest the HPC runtime image
+    # promotion) to finish on the same commit.
+    timeout-minutes: 120
     permissions:
       contents: read
+      checks: read
+      actions: read
     outputs:
       version: ${{ steps.tag.outputs.version }}
       prerelease: ${{ steps.tag.outputs.prerelease }}
-      matches: ${{ steps.tag.outputs.matches }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -189,7 +273,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
-          python-version: "3.14"
+          version: ${{ env.UV_VERSION }}
 
       - name: Check the tag
         id: tag
@@ -201,52 +285,106 @@ jobs:
             echo "::error::$GITHUB_REF_NAME is not on $DEFAULT_BRANCH; only its commits are released."
             exit 1
           fi
+          tagged=${GITHUB_REF_NAME#v}
           current=$(uv version --short)
-          uv run --no-project --quiet --with 'packaging>=24' python - "${GITHUB_REF_NAME#v}" "$current" <<'PY' >> "$GITHUB_OUTPUT"
+          if [ "$tagged" != "$current" ]; then
+            echo "::error::$GITHUB_REF_NAME is on a commit whose pyproject.toml names $current. Set the version in a pull request first (run Release by hand), then tag the merged commit."
+            exit 1
+          fi
+          uv run --no-project --quiet --with "$PACKAGING" python - "$tagged" <<'PY' >> "$GITHUB_OUTPUT"
           import sys
 
-          from packaging.version import InvalidVersion, Version
+          from packaging.version import Version
 
-          tagged, current = sys.argv[1:]
-          try:
-              version = Version(tagged)
-          except InvalidVersion:
-              sys.exit(f"::error::v{tagged} does not name a PEP 440 version.")
-          if str(version) != tagged:
-              sys.exit(f"::error::Tag the normal form of the version, v{version}.")
-          if version < Version(current):
-              sys.exit(f"::error::The tagged commit already names {current}, newer than v{tagged}.")
+          (tagged,) = sys.argv[1:]
+          if str(Version(tagged)) != tagged:
+              sys.exit(f"::error::Tag the normal form of the version, v{Version(tagged)}.")
           print(f"version={tagged}")
-          print(f"prerelease={str(version.is_prerelease).lower()}")
-          print(f"matches={str(tagged == current).lower()}")
-          print(f"current={current}")
+          print(f"prerelease={str(Version(tagged).is_prerelease).lower()}")
           PY
 
-      - name: Set the tag's version
-        if: steps.tag.outputs.matches != 'true'
+      - name: Wait for every other check on the commit to pass
         env:
-          CURRENT: ${{ steps.tag.outputs.current }}
-          VERSION: ${{ steps.tag.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          echo "::notice::The tagged commit names $CURRENT: building it as $VERSION, and committing $VERSION to the default branch after publishing."
-          uv version "$VERSION" --no-sync
-          if [ -n "$VERSION_HOOK" ]; then
-            uv run --no-project python "$VERSION_HOOK" "$CURRENT" "$VERSION"
+          sha=$(git rev-parse HEAD)
+          own=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .check_suite_id)
+          while :; do
+            runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?per_page=100" \
+              --jq ".check_runs[] | select(.check_suite.id != $own) | [.name, .status, (.conclusion // \"\")] | @tsv")
+            if [ -z "$runs" ]; then
+              echo "::error::No checks ran on $sha."
+              exit 1
+            fi
+            pending=$(printf '%s\n' "$runs" | awk -F'\t' '$2 != "completed"' | wc -l)
+            if [ "$pending" -eq 0 ]; then
+              break
+            fi
+            echo "Waiting for $pending check(s) on $sha..."
+            sleep 60
+          done
+          printf '%s\n' "$runs" | sort
+          failed=$(printf '%s\n' "$runs" | awk -F'\t' '$3 != "success" && $3 != "skipped" && $3 != "neutral"')
+          if [ -n "$failed" ]; then
+            echo "::error::Checks on $sha did not pass:"
+            printf '%s\n' "$failed"
+            exit 1
           fi
 
-      - name: Check the release
-        if: env.RELEASE_CHECK != ''
-        run: ${{ env.RELEASE_CHECK }}
+  build:
+    name: Build the tagged commit
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.14"
+
+      # Only uv runs in this job, so nothing else can touch what is uploaded.
       - name: Build
-        run: uv build --no-sources --out-dir dist
+        run: |
+          uv build --no-sources --out-dir dist
+          rm -f dist/.gitignore
+          (cd dist && sha256sum -- *) | tee "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" dist/SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  check:
+    name: Check the distributions
+    needs: [verify, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.14"
 
       - name: Check the distributions
         env:
-          VERSION: ${{ steps.tag.outputs.version }}
+          VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          ls -l dist
-          uvx twine check --strict dist/*
+          (cd dist && sha256sum --check SHA256SUMS)
+          uv tool run --quiet --from "$TWINE" twine check --strict dist/*.whl dist/*.tar.gz
           uv run --no-project --quiet python - dist <<'PY'
           import email
           import os
@@ -256,7 +394,6 @@ jobs:
 
           dist, version, name = sys.argv[1], os.environ["VERSION"], os.environ["DIST"]
           found = []
-          # `uv build` also writes a `.gitignore` into the directory.
           for file in sorted(f for f in os.listdir(dist) if f.endswith((".whl", ".tar.gz"))):
               path = os.path.join(dist, file)
               if file.endswith(".whl"):
@@ -282,20 +419,14 @@ jobs:
             env -i PATH="$RUNNER_TEMP/smoke/bin:/usr/bin:/bin" HOME="$RUNNER_TEMP" sh -c "$SMOKE_TEST"
           fi
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: dist
-          path: dist/
-          if-no-files-found: error
-
   pypi:
     name: Publish to PyPI
-    needs: build
+    needs: [verify, build, check]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment:
       name: pypi
-      url: https://pypi.org/project/${{ env.DIST }}/${{ needs.build.outputs.version }}/
+      url: https://pypi.org/project/${{ env.DIST }}/${{ needs.verify.outputs.version }}/
     permissions:
       id-token: write
     steps:
@@ -305,16 +436,20 @@ jobs:
           path: dist/
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: ${{ env.UV_VERSION }}
 
       # Trusted publishing: PyPI accepts this repository's `release.yml` in the `pypi`
       # environment, with no token stored here. `--check-url` skips files already
-      # uploaded, so a re-run after a partial failure completes the release.
+      # uploaded with the same contents, so a re-run completes a partial release.
       - name: Publish
-        run: uv publish --trusted-publishing always --check-url https://pypi.org/simple/ dist/*
+        run: |
+          (cd dist && sha256sum --check SHA256SUMS)
+          uv publish --trusted-publishing always --check-url https://pypi.org/simple/ dist/*.whl dist/*.tar.gz
 
   github-release:
     name: Publish the GitHub Release
-    needs: [build, pypi]
+    needs: [verify, pypi]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -329,16 +464,31 @@ jobs:
           name: dist
           path: dist/
 
-      - name: Create or update the release
+      - name: Create the release, or add its missing files
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.build.outputs.version }}
-          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
         run: |
+          (cd dist && sha256sum --check SHA256SUMS)
           tag="v$VERSION"
+          files=(dist/*.whl dist/*.tar.gz dist/SHA256SUMS)
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" dist/* --clobber
-            echo "Updated the files of the existing release \`$tag\`." >> "$GITHUB_STEP_SUMMARY"
+            # Never replace a published file: one that is already there must be identical.
+            existing="$RUNNER_TEMP/existing"
+            mkdir -p "$existing"
+            for file in "${files[@]}"; do
+              name=$(basename "$file")
+              if gh release download "$tag" --pattern "$name" --dir "$existing" 2>/dev/null; then
+                if ! cmp --silent "$file" "$existing/$name"; then
+                  echo "::error::$tag already has a different $name."
+                  exit 1
+                fi
+              else
+                gh release upload "$tag" "$file"
+              fi
+            done
+            echo "The release \`$tag\` already existed; added its missing files." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           args=(--verify-tag --title "$tag")
@@ -351,61 +501,5 @@ jobs:
           if [ "$PRERELEASE" = true ]; then
             args+=(--prerelease)
           fi
-          gh release create "$tag" "${args[@]}" dist/*
+          gh release create "$tag" "${args[@]}" "${files[@]}"
           echo "Published [\`$tag\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$tag) and [\`$DIST $VERSION\`](https://pypi.org/project/$DIST/$VERSION/)." >> "$GITHUB_STEP_SUMMARY"
-
-  sync-version:
-    name: Commit the version to the default branch
-    # Only for a tag whose commit named an older version: a tag from a manual run
-    # was made on the version commit itself.
-    needs: [build, pypi]
-    if: needs.build.outputs.matches != 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
-
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          python-version: "3.14"
-
-      - name: Set the version if the branch names an older one
-        id: set
-        env:
-          VERSION: ${{ needs.build.outputs.version }}
-        run: |
-          current=$(uv version --short)
-          newer=$(uv run --no-project --quiet --with 'packaging>=24' python -c \
-            'import sys; from packaging.version import Version as V; print(str(V(sys.argv[1]) > V(sys.argv[2])).lower())' \
-            "$VERSION" "$current")
-          if [ "$newer" != true ]; then
-            echo "The default branch already names $current." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          uv version "$VERSION" --no-sync
-          if [ -n "$VERSION_HOOK" ]; then
-            uv run --no-project python "$VERSION_HOOK" "$current" "$VERSION"
-          fi
-          echo "changed=true" >> "$GITHUB_OUTPUT"
-
-      - name: Check the release
-        if: steps.set.outputs.changed == 'true' && env.RELEASE_CHECK != ''
-        run: ${{ env.RELEASE_CHECK }}
-
-      - name: Commit and push
-        if: steps.set.outputs.changed == 'true'
-        env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          VERSION: ${{ needs.build.outputs.version }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add --update
-          git commit --message "chore(release): v$VERSION"
-          git push origin "HEAD:refs/heads/$DEFAULT_BRANCH"
-          echo "Committed \`$VERSION\` to \`$DEFAULT_BRANCH\`." >> "$GITHUB_STEP_SUMMARY"

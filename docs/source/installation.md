@@ -108,7 +108,12 @@ of them has no `nest` command and sends no session, so an authenticated
 Controller refuses it. They also all report version `0.1.0a1`. Do not use them
 with a shared Controller. They and `v0.1.0a5` predate the PyPI package: they build a
 distribution named `nest`, so they install only from Git, as
-`nest @ git+https://github.com/cerulean-works/nest@<tag>`. See [Release checklist](releasing).
+`nest @ git+https://github.com/cerulean-works/nest@<tag>`.
+
+**Moving from a Git install.** A project that installed `nest @ git+…` must remove
+it before adding `cerulean-nest`: both install the same `nest` package and command.
+Run `uv remove nest`, then the `uv add` above (with pip, `pip uninstall nest` before
+installing `cerulean-nest`). See [Release checklist](releasing).
 
 ### Install with pip
 

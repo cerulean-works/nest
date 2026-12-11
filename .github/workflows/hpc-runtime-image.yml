@@ -279,9 +279,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           COMMIT: ${{ steps.commit.outputs.sha }}
         run: |
-          # The Release workflow pushes its version commit to main and the tag together,
-          # so the tag can arrive while main's run of the same commit is still building:
-          # wait for it (its build job times out after 30 minutes).
+          # The Release workflow tags a release pull request's merge commit as soon as it
+          # lands on main, while main's run of the same commit is still building: wait
+          # for it (its build job times out after 30 minutes).
           deadline=$((SECONDS + 45 * 60))
           until raw=$(skopeo inspect --raw "docker://$IMAGE:sha-$COMMIT" 2>/dev/null); do
             if [ "$SECONDS" -ge "$deadline" ]; then
