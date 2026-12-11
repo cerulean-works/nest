@@ -941,6 +941,7 @@ def _attempt(
         "error_message": attempt.error_message if output else None,
         "created_at": _iso(attempt.created_at),
         "sbatch_started_at": _iso(attempt.sbatch_started_at),
+        "worker_sbatch_at": _iso(attempt.worker_sbatch_at),
         "submitted_at": _iso(attempt.submitted_at),
         "finished_at": _iso(attempt.finished_at),
         "cancel_requested_at": _iso(attempt.cancel_requested_at),

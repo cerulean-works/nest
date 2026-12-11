@@ -114,6 +114,8 @@ export interface Attempt {
 	error_message: string | null;
 	created_at: string | null;
 	sbatch_started_at: string | null;
+	/** When the worker's own `sbatch` ran; null for older records, never estimated. */
+	worker_sbatch_at?: string | null;
 	submitted_at: string | null;
 	finished_at: string | null;
 	cancel_requested_at: string | null;
@@ -477,8 +479,9 @@ export interface TimelineStep {
  * then the worker's `sbatch`, then the Slurm job Nest recorded. That time is when Nest recorded the job ID, which a
  * reconciliation after a lost answer sets later than Slurm's own submit, so it is not called
  * Slurm's acceptance. `sbatch_started_at` is the attempt's
- * first `sbatch`, so with a build it is the build job's, and Nest records no separate time for
- * the worker's own `sbatch`: that row is shown without one, never with a guessed time.
+ * first `sbatch`, so with a build it is the build job's; the worker's own time is
+ * `worker_sbatch_at`, absent on attempts from before it was recorded: that row is then
+ * shown without a time, never with a guessed one.
  */
 export function submissionSteps(a: Attempt): TimelineStep[] {
 	const out: TimelineStep[] = [{ at: a.created_at, text: 'Accepted by Nest', tone: 'plain' }];
@@ -502,12 +505,14 @@ export function submissionSteps(a: Attempt): TimelineStep[] {
 	}
 	// "Worker" only where the environment step says there was one; batch and older records
 	// have no such evidence, so the row is neutral.
-	const workerAt = built ? null : a.sbatch_started_at;
-	const workerSent = built ? env?.state === 'succeeded' && !!a.submitted_at : !!workerAt;
+	const workerAt = a.worker_sbatch_at ?? (built ? null : a.sbatch_started_at);
+	const workerSent = built
+		? !!a.worker_sbatch_at || (env?.state === 'succeeded' && !!a.submitted_at)
+		: !!workerAt;
 	if (workerSent)
 		out.push({
 			at: workerAt,
-			text: env ? 'Worker sent to Slurm' : 'Sent to Slurm (sbatch)',
+			text: 'Sent to Slurm (sbatch)',
 			tone: 'plain'
 		});
 	if (a.submitted_at)

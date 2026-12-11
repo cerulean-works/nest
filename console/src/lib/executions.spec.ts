@@ -271,13 +271,33 @@ describe('executions', () => {
 				'Accepted by Nest',
 				'Environment build submitted (job 41)',
 				'Environment built in 1 min 42 s (job 41)',
-				'Worker sent to Slurm',
+				'Sent to Slurm (sbatch)',
 				'Slurm job 42 recorded'
 			]);
 			// The build's sbatch time is on the build row, not the worker's.
 			expect(steps[1].at).toBe('2026-12-10T06:01:00+00:00');
 			expect(steps[3].at).toBeNull();
 			expect(steps[4].at).toBe('2026-12-10T06:03:00+00:00');
+		});
+
+		it('shows the worker sbatch time on a built run, with the same label as a run without one', () => {
+			const built = submissionSteps(
+				attempt({
+					sbatch_started_at: '2026-12-10T06:01:00+00:00',
+					worker_sbatch_at: '2026-12-10T06:02:55+00:00',
+					submitted_at: '2026-12-10T06:03:00+00:00',
+					slurm_job_id: 42,
+					environment_build: { ...env, source: 'build', state: 'succeeded' }
+				})
+			);
+			expect(built[3]).toMatchObject({
+				at: '2026-12-10T06:02:55+00:00',
+				text: 'Sent to Slurm (sbatch)'
+			});
+			const plain = submissionSteps(
+				attempt({ sbatch_started_at: '2026-12-10T06:01:00+00:00', slurm_job_id: 7 })
+			);
+			expect(plain.find((s) => s.text.startsWith('Sent to Slurm'))?.text).toBe(built[3].text);
 		});
 
 		it('puts a cache hit in the same place, before the worker sbatch', () => {
@@ -292,7 +312,7 @@ describe('executions', () => {
 			expect(steps.map((s) => s.text)).toEqual([
 				'Accepted by Nest',
 				'Environment ready (cache hit)',
-				'Worker sent to Slurm',
+				'Sent to Slurm (sbatch)',
 				'Slurm job 42 recorded'
 			]);
 			expect(steps[2].at).toBe('2026-12-10T06:01:05+00:00');
@@ -367,5 +387,18 @@ describe('executions', () => {
 		expect(shape(r)).toBe('8 CPU · 8 × H100 · gpu-long-priority-queue');
 		expect(shapeCore({ partition: 'gpu' })).toBe('');
 		expect(shape({})).toBe('—');
+	});
+});
+
+describe('Executions table Resources cell', () => {
+	it('keeps the separator on the same line as its neighbours', async () => {
+		const { readFileSync } = await import('node:fs');
+		const page = readFileSync(
+			new URL('../routes/projects/[id]/executions/+page.svelte', import.meta.url),
+			'utf8'
+		);
+		const cell = page.slice(page.indexOf("col === 'shape'"), page.indexOf("col === 'shape'") + 900);
+		expect(cell).toContain('whitespace-nowrap');
+		expect(cell).toContain('<span aria-hidden="true">·</span>');
 	});
 });

@@ -489,6 +489,19 @@ class RecoveryTests(_Base):
         # The Controller that was still working on it may not sbatch any more.
         self.assertFalse(self.registry.pass_sbatch_fence(attempt.id))
 
+    def test_worker_sbatch_time_is_recorded_once_and_only_for_the_worker(self):
+        execution, _ = self.register()
+        attempt = self.begin(execution.execution_id)
+        self.assertIsNone(self.registry.get_attempt(attempt.id).worker_sbatch_at)
+        # An environment build's fence is not the worker's.
+        self.assertTrue(self.registry.pass_sbatch_fence(attempt.id))
+        self.assertIsNone(self.registry.get_attempt(attempt.id).worker_sbatch_at)
+        self.assertTrue(self.registry.pass_sbatch_fence(attempt.id, worker=True))
+        first = self.registry.get_attempt(attempt.id).worker_sbatch_at
+        self.assertIsNotNone(first)
+        self.assertTrue(self.registry.pass_sbatch_fence(attempt.id, worker=True))
+        self.assertEqual(self.registry.get_attempt(attempt.id).worker_sbatch_at, first)
+
     def test_interrupted_submissions_become_unknown_and_block_blind_retry(self):
         execution, _ = self.register()
         attempt = self.begin(execution.execution_id)
