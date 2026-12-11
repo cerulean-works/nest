@@ -242,6 +242,11 @@ class ClientMetadataTests(unittest.TestCase):
         )
         for code in (grpc.StatusCode.PERMISSION_DENIED, grpc.StatusCode.NOT_FOUND):
             self.assertIsInstance(_controller_error(Call(code), "c:1", 1), RemoteAccessDeniedError)
+            # Only a refused submit says nothing was run; a read says nothing about running.
+            refused_read = _controller_error(Call(code), "c:1", 1, submits=False)
+            self.assertIsInstance(refused_read, RemoteAccessDeniedError)
+            self.assertNotIn("run", str(refused_read).lower().replace("your role", ""))
+            self.assertIn("Nothing was run.", str(_controller_error(Call(code), "c:1", 1)))
 
 
 class _DatabaseCase(PostgresTestCase):

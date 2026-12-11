@@ -276,8 +276,14 @@ class Progress:
 
     # Lifecycle, called by the client.
 
-    def start(self) -> None:
-        """The `Execute` call was sent; starts the clock (and the spinner)."""
+    def start(self, environment: bool = True) -> None:
+        """
+        The `Execute` call was sent; starts the clock (and the spinner).
+
+        Args:
+            environment (`bool`): Whether the call sends an environment. A call
+                without one never reports how an environment became ready.
+        """
         if not self.enabled:
             return
         self._halt()
@@ -285,6 +291,8 @@ class Progress:
             self._stop = threading.Event()
             self._started = self._clock()
             self._reset()
+            # Marking it reported keeps every environment line from being printed.
+            self._environment_reported = not environment
         if self.tty:
             with self._lock:
                 if self not in _waiting:
