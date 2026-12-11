@@ -171,7 +171,7 @@ def project_limits(*, project_id: str | None = None) -> ProjectLimits:
         if chosen is None:
             with _channel(config) as channel:
                 choice = select_project(
-                    config, channel, token, session.user_id if session else None
+                    config, channel, token, session.user_id if session else None, submits=False
                 )
             chosen = choice.project_id if choice is not None else None
         if chosen is None:

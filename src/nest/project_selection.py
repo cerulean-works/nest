@@ -58,6 +58,9 @@ from .proto import execution_pb2, execution_pb2_grpc
 
 logger = get_logger("nest.project_selection")
 
+# A refusal to submit says nothing ran; a read has nothing to say about running.
+_NOTHING_RUN = {True: " Nothing was run.", False: ""}
+
 PREFERENCES_KIND = "nest-preferences"
 PREFERENCES_VERSION = 1
 LIST_TIMEOUT = 30.0
@@ -396,6 +399,7 @@ def select_project(
     interactive: bool | None = None,
     out: IO[str] | None = None,
     read: Callable[[str], str] | None = None,
+    submits: bool = True,
 ) -> ProjectChoice | None:
     """
     Decides the Project a call runs in; see the module documentation.
@@ -411,6 +415,8 @@ def select_project(
             [`project_selection.is_interactive`].
         out, read: Where the prompt is written and how the answer is read;
             standard error and `input` by default.
+        submits (`bool`): Whether the call can submit a job. Only a refusal to submit
+            says "Nothing was run."; a read's refusal does not mention running.
 
     Returns:
         [`project_selection.ProjectChoice`] or `None`: `None` when no Project
@@ -425,7 +431,7 @@ def select_project(
     if config.project_id is not None:
         return ProjectChoice(config.project_id, "NEST_PROJECT_ID")
     if config.service_identity and config.auth_url is not None and token is not None:
-        return _select_service_project(config, channel, token)
+        return _select_service_project(config, channel, token, submits=submits)
     if config.auth_url is None or token is None or user_id is None:
         return None
     try:
@@ -456,9 +462,9 @@ def select_project(
         return ProjectChoice(projects[0].id, "only eligible")
     if not projects:
         raise ProjectSelectionError(
-            "You have no Nest Project that may run on this Controller. Ask a Project "
+            "You have no Nest Project that may use this Controller. Ask a Project "
             "Owner or Admin to invite you (or to approve the Project for this HPC "
-            "Platform), then try again. Nothing was run.",
+            "Platform), then try again." + _NOTHING_RUN[submits],
             "none_eligible",
         )
     if not (is_interactive() if interactive is None else interactive):
@@ -470,7 +476,7 @@ def select_project(
             "You can run in several Nest Projects and there is no terminal to ask which. "
             "Set NEST_PROJECT_ID to one of them, or save a choice with "
             "`nest projects use <ID>` (or `nest projects use <NAME>` for a name only one "
-            "of them has). Nothing was run.\n" + listed + more,
+            "of them has)." + _NOTHING_RUN[submits] + "\n" + listed + more,
             "ambiguous",
             tuple(p.id for p in projects),
         )
@@ -487,7 +493,7 @@ def select_project(
 
 
 def _select_service_project(
-    config: ClientConfig, channel: grpc.Channel, token: str
+    config: ClientConfig, channel: grpc.Channel, token: str, *, submits: bool = True
 ) -> ProjectChoice | None:
     """
     The Project of a CI service session (D10) without `NEST_PROJECT_ID`: the only
@@ -507,13 +513,13 @@ def _select_service_project(
         raise ProjectSelectionError(
             "This service principal has no grant to run on this Controller's HPC "
             "Platform. An operator grants `run.submit` to it with "
-            "`nest-db service-principal grant`. Nothing was run.",
+            "`nest-db service-principal grant`." + _NOTHING_RUN[submits],
             "none_eligible",
         )
     listed = "\n".join(f"  {describe(p)}" for p in projects[:_MAX_LISTED])
     raise ProjectSelectionError(
         "This service principal may run in several Nest Projects. Set NEST_PROJECT_ID "
-        "in the workflow to the one this job runs in. Nothing was run.\n" + listed,
+        "in the workflow to the one this job runs in." + _NOTHING_RUN[submits] + "\n" + listed,
         "ambiguous",
         tuple(p.id for p in projects),
     )

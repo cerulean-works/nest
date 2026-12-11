@@ -386,7 +386,9 @@ def _controller_error(
     if status in (grpc.StatusCode.PERMISSION_DENIED, grpc.StatusCode.NOT_FOUND):
         return RemoteAccessDeniedError(
             f"Nest Controller at {address} refused the call: {call.details() or status.name}. "
-            "Check NEST_PROJECT_ID and your role in that Project. Nothing was run."
+            "Check NEST_PROJECT_ID and your role in that Project."
+            # "Nothing was run" fits a refused submit only, not a read.
+            + (" Nothing was run." if submits else "")
         )
 
     if not submits:
@@ -1068,7 +1070,7 @@ def execute_remote(
         )
         sent_at = time.monotonic()
         call = send(request, timeout=timeout, metadata=metadata)
-        progress.start()
+        progress.start(environment=request.HasField("environment"))
         # A Controller with the Execution Registry sends the execution ID in its
         # initial metadata once it admitted the call, before it waits for the job,
         # and again in its trailing metadata; an older one only in the trailing

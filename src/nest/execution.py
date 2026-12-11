@@ -653,7 +653,7 @@ def list_executions(limit: int = 0, page_token: str = "") -> execution_pb2.ListE
         token = session.access_token if session is not None else None
         user_id = session.user_id if session is not None else None
         with _channel(config) as channel:
-            choice = select_project(config, channel, token, user_id)
+            choice = select_project(config, channel, token, user_id, submits=False)
         project = choice.project_id if choice is not None else None
         with rpc_context("the execution listing (ListExecutions)", STATUS_TIMEOUT):
             return stub.ListExecutions(
@@ -712,7 +712,7 @@ class Execution:
             if chosen is None:
                 with _channel(config) as channel:
                     choice = select_project(
-                        config, channel, token, session.user_id if session else None
+                        config, channel, token, session.user_id if session else None, submits=False
                     )
                 chosen = choice.project_id if choice is not None else None
             try:

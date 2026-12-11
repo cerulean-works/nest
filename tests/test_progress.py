@@ -12,9 +12,11 @@ import io
 import itertools
 import os
 import socket
+import tempfile
 import threading
 import time
 from concurrent import futures
+from pathlib import Path
 from typing import Any
 
 import cloudpickle
@@ -786,9 +788,16 @@ def controller(monkeypatch, fast_polls):
     server.stop(0).wait()
 
 
-def call():
-    with source_setting(False):
-        return execute_remote(lambda: 0, Resources(), None)
+def call(environment=True):
+    """Calls through `execute_remote`, sending a project's environment unless told not to."""
+    with source_setting(False), tempfile.TemporaryDirectory() as directory:
+        project = Path(directory) if environment else None
+        if project is not None:
+            (project / "pyproject.toml").write_text(
+                '[project]\nname = "x"\nversion = "0"\nrequires-python = ">=3.12"\n'
+            )
+            (project / "uv.lock").write_text('version = 1\nrequires-python = ">=3.12"\n')
+        return execute_remote(lambda: 0, Resources(), project)
 
 
 def test_a_remote_call_reports_progress_on_stderr_only(controller, capfd):
@@ -1147,3 +1156,26 @@ def test_an_ascii_stream_gets_every_line_in_ascii():
     assert progress.enabled is True
     assert "nest: Building Python environment... (first run for this lockfile" in text
     assert text.splitlines()[-1] == "nest: Finished in 0s"
+
+
+def test_a_call_without_an_environment_never_reports_one():
+    progress, stream = plain()
+    progress.start(environment=False)
+    progress.accepted(EXECUTION_ID)
+    progress.observe(status("PREPARING", "staging"))
+    progress.observe(recorded("QUEUED", built(source="cache_hit"), job=7))
+    progress.finished()
+    assert not any("Environment" in line for line in lines(stream))
+    assert "nest: Queued on Slurm (job 7)" in lines(stream)
+
+
+def test_a_remote_call_without_an_environment_reports_no_environment(controller, capfd):
+    controller.answers = [
+        status("PREPARING", "staging"),
+        status("QUEUED", job=31),
+        status("RUNNING", job=31),
+    ]
+    assert call(environment=False) == 42
+    _, err = capfd.readouterr()
+    assert "Environment" not in err
+    assert "nest: Queued on Slurm (job 31)" in err.splitlines()
