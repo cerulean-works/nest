@@ -59,7 +59,7 @@ the cluster are unchanged by anything here.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -1004,6 +1004,24 @@ class ExecutionAccess:
         with transaction(self.authorizer.database, None, "read a Project role") as cursor:
             role = self.authorizer.role_in(cursor, project_id, principal.user_id)
         return bool(decide(principal, role, Action.ARTIFACT_READ_SENSITIVE, target))
+
+    def output_reader(
+        self, principal: Principal, project_id: UUID
+    ) -> Callable[[UUID | None], bool]:
+        """
+        Whether `principal` may read the output of a run of `project_id` submitted
+        by a given User, decided from their current role read once now, as
+        [`authz.ExecutionAccess.reads_output`] decides it run by run: for
+        withholding the sensitive parts of a listing (#338).
+        """
+        with transaction(self.authorizer.database, None, "read a Project role") as cursor:
+            role = self.authorizer.role_in(cursor, project_id, principal.user_id)
+
+        def reads(submitted_by: UUID | None) -> bool:
+            target = Target(run_submitted_by=submitted_by, provider=self.provider_id)
+            return bool(decide(principal, role, Action.ARTIFACT_READ_SENSITIVE, target))
+
+        return reads
 
     def authorize_list(self, principal: Principal, project_id: UUID, *, read: str = "list") -> None:
         """

@@ -30,7 +30,11 @@
   tail after a line saying how many were left out. The worker log keeps the
   complete traceback. The run's output changes once each Platform's worker
   checkout is updated; the SDK applies the same rules to an older worker's
-  traceback (#327).
+  traceback (#327). A function defined in the script you ran shows its file
+  (`boom.py`), not `<dynamic-code>`: cloudpickle 3.1.3 sends every such function
+  under that name, so the SDK now names the file itself, relative to your project
+  or by its name alone, and no longer sends your machine's paths with the call.
+  This needs only the updated SDK.
 - **A failed call says what happened to it.** A timeout reports the deadline of
   the request that failed (the capability check's 30 s, not `NEST_RPC_TIMEOUT`).
   A transport error or timeout on a submission names the execution ID when one

@@ -74,6 +74,14 @@ API:
 - A call without an accepted session is refused with `UNAUTHENTICATED`. Browser
   session tokens are not accepted, and a revoked session, a disabled User or a
   removed member is refused from the next call on: nothing is cached.
+- Reading a Run is one rule on every surface (gRPC, CLI and Console): `run.read`
+  shows any member, viewers included, every Run's metadata (state, timeline,
+  resources, Slurm accounting, function name, error kind). Its output and result,
+  and its free-form text (error messages, a build's failure reason and last log
+  lines), need `artifact.read_sensitive` (its
+  submitter, or the Project's Owner or Admin; `PERMISSION_DENIED` or `403`
+  otherwise, recorded), and its worker and build logs an active `platform_admin`
+  as well. A non-member is refused as not found.
 - Each submission records its Project and submitter with the job. A job recorded
   without a Project, such as one from before authentication, cannot be read or
   cancelled through an authenticated Controller.

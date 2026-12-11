@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 import cloudpickle
 import grpc
 
-from . import function_name, python_version
+from . import code_files, function_name, python_version
 from . import source as nest_source
 from ._logging import current_request_id, get_logger, operation, request_context
 from .config import (
@@ -658,10 +658,12 @@ def _environment_files(
     bytes sent as source: both must be regular files at its root. A
     `pyproject.toml` without a packaged `uv.lock` sends none and prints a one-line
     hint, once per root. Otherwise, the deprecated `project=` (`project`) reads
-    them from that directory, as before.
+    them from that directory, as before, up to [`source.MAX_FILE_BYTES`] each, and
+    warns on stderr when the source left one of them out.
 
     Raises:
         `OSError`: If `project`'s files cannot be read.
+        [`source.SourcePackagingError`]: If one of `project`'s files is too long.
     """
     if package is not None:
         pyproject_toml = nest_source.packaged_file(package, "pyproject.toml")
@@ -684,10 +686,35 @@ def _environment_files(
             return None
     if project is None:
         return None
+    if package is not None:
+        print(
+            f"nest: project= sends {project}'s pyproject.toml and uv.lock although the "
+            "source leaves one out (excluded or not a regular file); remove project= to "
+            "follow the source's rules.",
+            file=sys.stderr,
+        )
     return execution_pb2.EnvironmentFiles(
-        pyproject_toml=(project / "pyproject.toml").read_bytes(),
-        uv_lock=(project / "uv.lock").read_bytes(),
+        pyproject_toml=_read_bounded(project / "pyproject.toml"),
+        uv_lock=_read_bounded(project / "uv.lock"),
     )
+
+
+def _read_bounded(path: Path) -> bytes:
+    """
+    A dependency file of the deprecated `project=`, at most
+    [`source.MAX_FILE_BYTES`] long.
+
+    Raises:
+        `OSError`: If it cannot be read.
+        [`source.SourcePackagingError`]: If it is longer; nothing was sent.
+    """
+    with path.open("rb") as handle:
+        data = handle.read(nest_source.MAX_FILE_BYTES + 1)
+    if len(data) > nest_source.MAX_FILE_BYTES:
+        raise nest_source.SourcePackagingError(
+            f"{path} is over {nest_source.MAX_FILE_BYTES} bytes. Nothing was sent"
+        )
+    return data
 
 
 def build_request(
@@ -713,8 +740,22 @@ def build_request(
             excludes this interpreter's version (see [`python_version`]).
         [`source.SourcePackagingError`]: If the source project cannot be packaged.
     """
+    if project is not None:
+        project = project.expanduser().resolve()
+    found = discover_source(func, _source_setting.get())
+    if found is None:
+        logger.debug("No source project found; sending no source")
+    _check_project(project, found)
+    package = _source_package(found) if found is not None else None
+    # Code sent by value names its file relative to the project, as the worker
+    # extracts it, so a remote traceback shows that file and its lines (#327).
+    payload = code_files.dumps(
+        (func, args, kwargs),
+        package.root if package is not None else None,
+        package.python_sources if package is not None else {},
+    )
     request = execution_pb2.ExecuteRequest(
-        payload=cloudpickle.dumps((func, args, kwargs)),
+        payload=payload,
         gpu=resources.gpu,
         cpu=resources.cpu,
         nodes=resources.nodes or 0,
@@ -742,11 +783,6 @@ def build_request(
     name = function_name.describe(func)
     if name is not None:
         request.function.module, request.function.qualname = name
-    found = discover_source(func, _source_setting.get())
-    if found is None:
-        logger.debug("No source project found; sending no source")
-    _check_project(project, found)
-    package = _source_package(found) if found is not None else None
     environment = _environment_files(project, package)
     if environment is not None:
         python_version.check_project(environment.pyproject_toml, environment.uv_lock)

@@ -750,6 +750,39 @@ def test_a_lock_the_source_does_not_hold_as_a_file_is_not_sent(tmp_path, load, h
     assert "excluded from the source or not a regular file" in capsys.readouterr().err
 
 
+def test_an_excluded_lock_symlink_leaving_the_root_is_neither_read_nor_sent(
+    tmp_path, load, hints, capsys
+):
+    outside = _write(tmp_path / "secret" / "uv.lock", _LOCK)
+    root = _project(tmp_path / "proj")
+    with (root / "pyproject.toml").open("a") as handle:
+        handle.write('\n[tool.nest.source]\nexclude = ["uv.lock"]\n')
+    (root / "uv.lock").symlink_to(outside)
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    request = client.build_request(module.f, Resources(), None, (), {})
+    assert not request.HasField("environment")
+    assert _LOCK.encode() not in request.SerializeToString()
+    assert "excluded from the source" in capsys.readouterr().err
+
+
+def test_project_sending_files_the_source_excludes_warns(tmp_path, load, capsys):
+    root = _project(tmp_path / "proj", {"uv.lock": _LOCK})
+    with (root / "pyproject.toml").open("a") as handle:
+        handle.write('\n[tool.nest.source]\nexclude = ["uv.lock"]\n')
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    request = client.build_request(module.f, Resources(), root, (), {})
+    assert request.environment.uv_lock == _LOCK.encode()
+    assert "project= sends" in capsys.readouterr().err
+
+
+def test_project_files_are_bounded(tmp_path, load, monkeypatch):
+    root = _project(tmp_path / "proj", {"uv.lock": _LOCK + "#" * 4096})
+    module = load(_write(tmp_path / "loose" / "job.py", "def f():\n    return 1\n"))
+    monkeypatch.setattr(source, "MAX_FILE_BYTES", 1024)
+    with client.source_setting(False), pytest.raises(SourcePackagingError, match="uv.lock is over"):
+        client.build_request(module.f, Resources(), root, (), {})
+
+
 def test_an_oversized_lock_is_refused_before_anything_is_sent(tmp_path, load, monkeypatch):
     root = _project(tmp_path / "proj", {"uv.lock": _LOCK + "#" * 4096})
     module = load(_write(root / "job.py", "def f():\n    return 1\n"))

@@ -82,6 +82,7 @@ __all__ = [
     "observed_status",
     "preparation_stage",
     "remote_outcome",
+    "withhold_output",
 ]
 
 STATES = ("PREPARING", "QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED", "UNKNOWN")
@@ -148,8 +149,23 @@ def preparation_stage(kind: str, attempt: Attempt) -> str:
     return ""
 
 
+def withhold_output(status: execution_pb2.ExecutionStatus) -> execution_pb2.ExecutionStatus:
+    """
+    Clears what of `status` is the run's output rather than its metadata (#338),
+    for a caller with `run.read` but not `artifact.read_sensitive`: the free-form
+    `error_message` and a build's `failure_reason` and `log_tail`, which can carry
+    what the function, its environment or the scheduler wrote. The state, its
+    `error_kind`, times, resources and accounting stay.
+    """
+    status.ClearField("error_message")
+    if status.HasField("environment_build"):
+        status.environment_build.ClearField("failure_reason")
+        status.environment_build.ClearField("log_tail")
+    return status
+
+
 def execution_summary(
-    listed: ListedExecution, *, owners_visible: bool
+    listed: ListedExecution, *, owners_visible: bool, output: bool
 ) -> execution_pb2.ExecutionSummary:
     """
     One `ListExecutions` row: the recorded state (no Slurm query and no exit
@@ -162,13 +178,16 @@ def execution_summary(
             service principal, which lists only its own. Otherwise every owner
             field is empty. A User owner is named only while still a member and not
             deleted ([`db.ListedExecution`]).
+        output (`bool`): Whether the caller may read this run's output;
+            otherwise its status is shown without it ([`detached.withhold_output`]).
     """
     execution, attempt = listed.execution, listed.attempt
     options = execution.requested_options
     member = execution.owner_user_id if owners_visible and listed.owner_member else None
+    status = execution_status(execution, attempt, "recorded")
     kind = "user" if execution.owner_user_id is not None else "service"
     return execution_pb2.ExecutionSummary(
-        status=execution_status(execution, attempt, "recorded"),
+        status=status if output else withhold_output(status),
         stage=preparation_stage(execution.kind, attempt),
         owner_kind=kind if owners_visible else "",
         owner_user_id=str(member or ""),
