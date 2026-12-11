@@ -40,6 +40,21 @@
   A transport error or timeout on a submission names the execution ID when one
   arrived, and otherwise says the Controller may or may not have received the
   call (#321).
+- **A dead connection fails fast and reconnects.** Through a Cerulean-hosted
+  public gateway (the hosted profile, or Main's `grpc.main.nest.cerulean.works:443`
+  as a custom Controller) the SDK sends an HTTP/2 keepalive PING every 30 s while
+  it holds a connection, even between calls, and closes the connection when one
+  goes unanswered for 10 s. A call on a dead connection then fails with
+  `UNAVAILABLE` within about 40 s instead of at its deadline, and the next call
+  opens a new connection. Before, Main had no keepalive, and the hosted profile
+  waited up to a minute for an answer (grpc's PING timeout overrode its 20 s). `NEST_CONTROLLER_KEEPALIVE_TIMEOUT` (5 to 60 s)
+  tunes the wait; `NEST_CONTROLLER_KEEPALIVE=0` turns it off. To a Controller
+  reached directly (a Tailnet name) or a staging gateway named only in
+  `NEST_HOSTED_SESSION_ADDRESS`, PINGs stay off unless set, and then go only
+  during a call, now with the same 10 s timeout (before, up to 60 s). A call that
+  fails this way is a lost connection, as before: a job the Controller accepted
+  keeps running, and the SDK never resends the call. No gateway or Controller
+  change (#350).
 - **`nest execution list`** prints your Project's newest executions and their IDs
   (#321).
 - **`nest limits` and `nest.project_limits()`** show the limits admission enforces
@@ -132,6 +147,14 @@
   failed with the reason. Platform administrators get an **Environment build
   log** tab (`env-<job>.out`, masked and audited like the worker log); other
   roles see only the state and reason.
+- **A run's timeline shows when the worker's `sbatch` started, with one label.**
+  Runs with and without an environment both say "Slurm submission started
+  (sbatch)". The time is recorded when the Controller passes its durable fence
+  immediately before the worker's `sbatch`, so it is when submission began, not proof
+  Slurm accepted a job: the "Slurm job … recorded" row stays the evidence of that.
+  Runs from before the upgrade show no time on that row. Needs the Controller
+  database at schema `0041_attempt_worker_sbatch_at` (additive column, no backfill;
+  run `nest-db upgrade`) (#352).
 
 ## Documentation
 

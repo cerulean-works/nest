@@ -2970,7 +2970,7 @@ class RegistryAdmission:
 
     # Fence and cancellation (C03/C04) -----------------------------------------
 
-    def fence(self, admission: Admission, step: str) -> None:
+    def fence(self, admission: Admission, step: str, *, worker: bool = False) -> None:
         """
         Passes the attempt's durable `sbatch` fence immediately before an `sbatch`
         ([`db.ExecutionRegistry.pass_sbatch_fence`]).
@@ -2983,7 +2983,7 @@ class RegistryAdmission:
                 may be submitted then either.
         """
         try:
-            passed = self.registry.pass_sbatch_fence(admission.attempt.id)
+            passed = self.registry.pass_sbatch_fence(admission.attempt.id, worker=worker)
         except (DatabaseError, ExecutionRegistryError) as exc:
             raise DatabaseUnavailableError(
                 f"The Controller could not record that {step} was about to run ({exc}); "
