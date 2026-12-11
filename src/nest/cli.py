@@ -107,7 +107,7 @@ from .config import (
     load_client_config,
 )
 from .errors import ProjectSelectionError
-from .execution import DEFAULT_LOG_BYTES, MAX_LOG_BYTES, NO_MESSAGE_SHOWN
+from .execution import DEFAULT_LOG_BYTES, MAX_LOG_BYTES, error_text
 from .login import (
     AuthError,
     CredentialsFileError,
@@ -1169,11 +1169,6 @@ def _outcome_status(status) -> int:
     if status.terminal or status.state == "UNKNOWN":
         return EXIT_NOT_SUCCEEDED
     return EXIT_NOT_FINAL
-
-
-def error_text(kind: str, message: str | None) -> str:
-    """`kind: message`, or the kind with a note when the message is empty (#338)."""
-    return f"{kind}: {message}" if message else f"{kind} ({NO_MESSAGE_SHOWN})"
 
 
 def _print_status(status) -> None:

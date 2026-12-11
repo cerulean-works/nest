@@ -1017,8 +1017,8 @@ def test_an_unreachable_controller_prints_no_progress(monkeypatch, capfd):
     out, err = capfd.readouterr()
     assert out == ""
     assert err.splitlines() == [
-        "nest: Failed after 0s, before the Controller assigned an execution ID. "
-        "Error: ConnectionError: " + caught.value.args[0].splitlines()[0] + "."
+        "nest: Failed after 0s; no execution ID was received. "
+        "Error: ConnectionError: " + caught.value.args[0].splitlines()[0].rstrip(".") + "."
     ]
 
 
@@ -1189,13 +1189,12 @@ def test_a_remote_call_without_an_environment_reports_no_environment(controller,
     assert "nest: Queued on Slurm (job 31)" in err.splitlines()
 
 
-def test_a_failure_before_an_execution_id_says_so_and_gives_the_reason():
+def test_a_failure_without_an_execution_id_says_so_and_gives_the_reason():
     progress, stream = plain()
     progress.start()
-    progress.failed(ValueError("submit refused\nsecond line"))
+    progress.failed(ValueError("submit refused.\nsecond line"))
     assert lines(stream)[-1] == (
-        "nest: Failed after 0s, before the Controller assigned an execution ID. "
-        "Error: ValueError: submit refused."
+        "nest: Failed after 0s; no execution ID was received. Error: ValueError: submit refused."
     )
 
 

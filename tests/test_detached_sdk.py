@@ -177,12 +177,12 @@ def test_a_failure_message_is_shown_or_the_absence_is_noted(controller):
     with pytest.raises(ExecutionFailedError) as caught:
         Execution.attach(EXECUTION_ID).result()
     assert str(caught.value) == (
-        f"Execution {EXECUTION_ID} failed (slurm_job_failed) ({NO_MESSAGE_SHOWN})"
+        f"Execution {EXECUTION_ID} failed: slurm_job_failed ({NO_MESSAGE_SHOWN})"
     )
     controller.states = [status("FAILED", error_kind="slurm_job_failed", error_message="OOM")]
     with pytest.raises(ExecutionFailedError) as caught:
         Execution.attach(EXECUTION_ID).result()
-    assert str(caught.value) == f"Execution {EXECUTION_ID} failed (slurm_job_failed): OOM"
+    assert str(caught.value) == f"Execution {EXECUTION_ID} failed: slurm_job_failed: OOM"
 
 
 def test_a_function_that_raised_raises_its_remote_error(controller):

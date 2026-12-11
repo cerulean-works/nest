@@ -122,6 +122,12 @@ covers both without claiming either.
 """
 
 
+def error_text(kind: str | None, message: str | None) -> str:
+    """`kind: message`, or the kind with a note when the message is empty."""
+    kind = kind or "unknown_error"
+    return f"{kind}: {message}" if message else f"{kind} ({NO_MESSAGE_SHOWN})"
+
+
 @dataclass(frozen=True)
 class ExecutionStatus:
     """
@@ -905,12 +911,7 @@ class Execution:
             raise ExecutionCancelledError(f"Execution {self.id} was cancelled", **details)
         if status.state == "FAILED" and status.error_kind != "remote_application_error":
             raise ExecutionFailedError(
-                f"Execution {self.id} failed ({status.error_kind})"
-                + (
-                    f": {status.error_message}"
-                    if status.error_message
-                    else f" ({NO_MESSAGE_SHOWN})"
-                ),
+                f"Execution {self.id} failed: {error_text(status.error_kind, status.error_message)}",
                 **details,
             )
         config = load_client_config()

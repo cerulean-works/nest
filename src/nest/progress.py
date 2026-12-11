@@ -163,7 +163,7 @@ def _reason(error: BaseException | None) -> str | None:
     if isinstance(error, ResultLoadError):
         return None
     text = str(error).strip()
-    first = text.splitlines()[0].strip() if text else ""
+    first = text.splitlines()[0].strip().rstrip(".") if text else ""
     if len(first) > _REASON_LIMIT:
         first = first[: _REASON_LIMIT - 1] + "…"
     kind = type(error).__name__
@@ -462,8 +462,10 @@ class Progress:
             elif self._execution_id is None:
                 # No admission seen (or a Controller that never says): no phase is known.
                 message = f"{ended} after {elapsed}"
+                # Not "before an ID was assigned": a missing header or a malformed reply
+                # does not prove the Controller assigned none.
                 if not is_unconfirmed(error) and not isinstance(error, KeyboardInterrupt):
-                    message += ", before the Controller assigned an execution ID"
+                    message += "; no execution ID was received"
                 message += "."
             elif self._lost:
                 message = f"{ended} after {elapsed} (last seen: {doing})."
