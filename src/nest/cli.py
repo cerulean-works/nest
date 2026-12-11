@@ -107,7 +107,7 @@ from .config import (
     load_client_config,
 )
 from .errors import ProjectSelectionError
-from .execution import DEFAULT_LOG_BYTES, MAX_LOG_BYTES
+from .execution import DEFAULT_LOG_BYTES, MAX_LOG_BYTES, MESSAGE_HIDDEN
 from .login import (
     AuthError,
     CredentialsFileError,
@@ -1171,6 +1171,11 @@ def _outcome_status(status) -> int:
     return EXIT_NOT_FINAL
 
 
+def error_text(kind: str, message: str | None) -> str:
+    """`kind: message`, or the kind with a note when the Controller withheld the message (#338)."""
+    return f"{kind}: {message}" if message else f"{kind} ({MESSAGE_HIDDEN})"
+
+
 def _print_status(status) -> None:
     print(f"{status.execution_id}  {status.state}")
     if status.slurm_job_id is not None:
@@ -1182,7 +1187,7 @@ def _print_status(status) -> None:
     if status.outcome is not None:
         print(f"  outcome:    {status.outcome}")
     if status.error_kind is not None:
-        print(f"  error:      {status.error_kind}: {status.error_message or ''}".rstrip())
+        print(f"  error:      {error_text(status.error_kind, status.error_message)}")
     if status.build_log_tail:
         print("  build log (last lines):")
         for line in status.build_log_tail.splitlines():

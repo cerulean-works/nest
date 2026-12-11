@@ -149,6 +149,27 @@ def duration(seconds: float) -> str:
     return f"{hours}h {minutes:02d}m"
 
 
+_REASON_LIMIT = 300
+
+
+def _reason(error: BaseException | None) -> str | None:
+    """
+    The error kind and the first line of its message, for the closing line; `None`
+    for an interrupt, a remote function's own exception (its traceback is raised
+    right after) and an error without a message.
+    """
+    if error is None or isinstance(error, KeyboardInterrupt | RemoteExecutionError):
+        return None
+    if isinstance(error, ResultLoadError):
+        return None
+    text = str(error).strip()
+    first = text.splitlines()[0].strip() if text else ""
+    if len(first) > _REASON_LIMIT:
+        first = first[: _REASON_LIMIT - 1] + "…"
+    kind = type(error).__name__
+    return f"{kind}: {first}" if first else kind
+
+
 def run_url(auth_url: str | None, project_id: str | None, execution_id: str) -> str | None:
     """
     The Console page of an execution on the Nest origin `auth_url`, or `None` when
@@ -440,13 +461,20 @@ class Progress:
                 )
             elif self._execution_id is None:
                 # No admission seen (or a Controller that never says): no phase is known.
-                message = f"{ended} after {elapsed}."
+                message = f"{ended} after {elapsed}"
+                if not is_unconfirmed(error) and not isinstance(error, KeyboardInterrupt):
+                    message += ", before the Controller assigned an execution ID"
+                message += "."
             elif self._lost:
                 message = f"{ended} after {elapsed} (last seen: {doing})."
             else:
                 message = f"{ended} while {doing} after {elapsed}."
+            reason = _reason(error)
+            if reason is not None:
+                message = f"{message} Error: {reason}."
             if self._url is not None:
-                return f"{message} See {self._url}"
+                # The CLI hint below names the ID itself; a Console link does not.
+                return f"{message} Execution {self._execution_id}. See {self._url}"
             if self._execution_id is not None:
                 return f"{message} See `nest execution status {self._execution_id}`."
             if is_unconfirmed(error):

@@ -112,6 +112,10 @@ SUBMIT_RETRIES = 3
 _RETRYABLE = frozenset({grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED})
 
 
+MESSAGE_HIDDEN = "message hidden: visible to the submitter and Project admins"
+"""Said in place of an `error_message` the Controller withheld (#338); the Console's Output notice words it alike."""
+
+
 @dataclass(frozen=True)
 class ExecutionStatus:
     """
@@ -895,7 +899,8 @@ class Execution:
             raise ExecutionCancelledError(f"Execution {self.id} was cancelled", **details)
         if status.state == "FAILED" and status.error_kind != "remote_application_error":
             raise ExecutionFailedError(
-                f"Execution {self.id} failed ({status.error_kind}): {status.error_message or ''}",
+                f"Execution {self.id} failed ({status.error_kind})"
+                + (f": {status.error_message}" if status.error_message else f" ({MESSAGE_HIDDEN})"),
                 **details,
             )
         config = load_client_config()
