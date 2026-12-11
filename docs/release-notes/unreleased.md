@@ -30,8 +30,12 @@
   opens a new connection. Before, Main had no keepalive, and the hosted profile
   waited up to a minute for an answer (grpc's PING timeout overrode its 20 s). `NEST_CONTROLLER_KEEPALIVE_TIMEOUT` (5 to 60 s)
   tunes the wait; `NEST_CONTROLLER_KEEPALIVE=0` turns it off. To a Controller
-  reached directly, PINGs stay off unless set, and then only during a call. No
-  gateway or Controller change (#350).
+  reached directly (a Tailnet name) or a staging gateway named only in
+  `NEST_HOSTED_SESSION_ADDRESS`, PINGs stay off unless set, and then go only
+  during a call, now with the same 10 s timeout (before, up to 60 s). A call that
+  fails this way is a lost connection, as before: a job the Controller accepted
+  keeps running, and the SDK never resends the call. No gateway or Controller
+  change (#350).
 - **`nest execution list`** prints your Project's newest executions and their IDs
   (#321).
 - **`nest limits` and `nest.project_limits()`** show the limits admission enforces

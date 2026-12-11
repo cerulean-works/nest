@@ -22,14 +22,18 @@ import time
 import unittest
 from collections.abc import Callable
 from concurrent import futures
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
+from unittest import mock
 
+import cloudpickle
 import grpc
 from hosted_fixture import CertificateAuthority, envoy_ports
 from test_public_gateway import CLIENT, _edge_bind_address, _proxy_v2_header, render
 
-from nest.client import channel_options
+from nest import client as nest_client
+from nest.client import channel_options, execute_remote, source_setting
 from nest.config import (
     DEFAULT_HOSTED_KEEPALIVE,
     DEFAULT_KEEPALIVE_TIMEOUT,
@@ -38,6 +42,10 @@ from nest.config import (
     RpcPolicy,
     load_client_config,
 )
+from nest.errors import EXECUTION_ID_METADATA
+from nest.execution import Execution
+from nest.proto import execution_pb2, execution_pb2_grpc
+from nest.remote import Resources
 from nest.rpc_guard import server_options
 
 KEEPALIVE = 1.0
@@ -405,6 +413,109 @@ class GatewayKeepaliveTests(_ProxiedServer):
         self.release.set()
         self.assertEqual(self.call(channel, b"", 10), b"ok")
         self.assertEqual(self.proxy.accepted, 2)
+
+
+EXECUTION_ID = "4795d3a88c544e069e0be05db9626b03"
+
+
+class _SilentController(execution_pb2_grpc.ExecutionServiceServicer):
+    """Admits `Execute` (sends its execution ID) and then waits, as for a long
+    job; `GetExecution` waits once `silent` is set."""
+
+    def __init__(self):
+        self.executes = 0
+        self.started = threading.Event()
+        self.silent = threading.Event()
+        self.release = threading.Event()
+
+    def Execute(self, request, context):
+        self.executes += 1
+        context.send_initial_metadata(((EXECUTION_ID_METADATA, EXECUTION_ID),))
+        self.started.set()
+        self.release.wait(60)
+        return execution_pb2.ExecuteResponse(result=cloudpickle.dumps(None))
+
+    def GetExecution(self, request, context):
+        if self.silent.is_set():
+            self.started.set()
+            self.release.wait(60)
+        return execution_pb2.ExecutionStatus(execution_id=EXECUTION_ID, state="RUNNING")
+
+
+class SdkBlackholeTests(unittest.TestCase):
+    """
+    The SDK's own calls on a connection that dies under them: they fail as a lost
+    connection within about keepalive + timeout, are never sent again, and say
+    the job may still run (#321's wording, not a cancellation).
+    """
+
+    def setUp(self):
+        self.controller = _SilentController()
+        server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
+        execution_pb2_grpc.add_ExecutionServiceServicer_to_server(self.controller, server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        self.addCleanup(server.stop, 0)
+        self.addCleanup(self.controller.release.set)
+        self.proxy = BlackholeProxy(("127.0.0.1", port))
+        self.addCleanup(self.proxy.close)
+        environment = {k: v for k, v in os.environ.items() if not k.startswith("NEST_")}
+        environment.update(
+            NEST_CONTROLLER_ADDRESS=self.proxy.address,
+            NEST_PROJECT_ID="00000000-0000-0000-0000-000000000001",
+            NEST_PROGRESS="off",
+            NEST_CONTROLLER_KEEPALIVE="30",
+        )
+        self.enterContext(mock.patch.dict(os.environ, environment, clear=True))
+        # The configured 30 s, shortened for the test; in-call PINGs only, as to
+        # a Controller reached directly.
+        options = nest_client.channel_options
+        self.enterContext(
+            mock.patch.object(
+                nest_client,
+                "channel_options",
+                lambda config: options(
+                    replace(config, keepalive=KEEPALIVE, keepalive_timeout=KEEPALIVE_TIMEOUT)
+                ),
+            )
+        )
+
+    def blackhole_when_started(self) -> None:
+        def cut():
+            if self.controller.started.wait(10):
+                # Let what the Controller sent (the execution ID) reach the client.
+                time.sleep(QUIET)
+                self.proxy.blackholed.set()
+
+        threading.Thread(target=cut, daemon=True).start()
+
+    def test_a_remote_call_reports_a_lost_connection_and_is_not_resent(self):
+        self.blackhole_when_started()
+        started = time.monotonic()
+        with source_setting(False), self.assertRaises(ConnectionError) as caught:
+            execute_remote(lambda: None, Resources(), None)
+        self.assertLess(time.monotonic() - started, QUIET + KEEPALIVE + KEEPALIVE_TIMEOUT + SLACK)
+        message = str(caught.exception)
+        self.assertIn("the connection timed out", message)
+        self.assertIn("Its Slurm job may still be running", message)
+        self.assertIn("a lost connection does not cancel it", message)
+        self.assertIn("Nest never resends a call", message)
+        self.assertIn(f"accepted this call as execution {EXECUTION_ID}", message)
+        self.assertEqual(getattr(caught.exception, "execution_id", None), EXECUTION_ID)
+        self.assertEqual(self.controller.executes, 1)
+        self.assertEqual(self.proxy.accepted, 1)
+
+    def test_a_status_read_fails_fast_and_says_it_submitted_nothing(self):
+        self.controller.silent.set()
+        self.blackhole_when_started()
+        started = time.monotonic()
+        with self.assertRaises(ConnectionError) as caught:
+            Execution(EXECUTION_ID).status()
+        self.assertLess(time.monotonic() - started, QUIET + KEEPALIVE + KEEPALIVE_TIMEOUT + SLACK)
+        message = str(caught.exception)
+        self.assertIn("the connection timed out", message)
+        self.assertIn("submits nothing", message)
+        self.assertNotIn("Slurm job", message)
 
 
 class ControllerPingPolicyTests(unittest.TestCase):

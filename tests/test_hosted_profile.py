@@ -367,6 +367,50 @@ class HostedSettingsTests(HostedCase):
         hosted = dict(channel_options(load_client_config({})))
         self.assertNotIn("grpc.ssl_target_name_override", hosted)
 
+    def test_a_session_binding_does_not_make_an_address_a_gateway(self):
+        # NEST_HOSTED_SESSION_ADDRESS says where the hosted session may go, not
+        # that Envoy answers PINGs there: a Tailnet name bound to its own origin is
+        # a Controller reached directly, and a staging gateway the SDK does not
+        # know is treated the same way.
+        bound = (
+            {
+                "NEST_CONTROLLER_ADDRESS": MAIN_TAILNET_ADDRESS,
+                "NEST_CONTROLLER_TLS": "false",
+                "NEST_AUTH_URL": MAIN_AUTH_URL,
+                "NEST_HOSTED_SESSION_ADDRESS": MAIN_TAILNET_ADDRESS,
+            },
+            {
+                "NEST_CONTROLLER_ADDRESS": "grpc.staging.example:443",
+                "NEST_CONTROLLER_TLS": "true",
+                "NEST_AUTH_URL": HOSTED_AUTH_URL,
+                "NEST_HOSTED_SESSION_ADDRESS": "grpc.staging.example:443",
+            },
+        )
+        for env in bound:
+            with self.subTest(env=env):
+                config = load_client_config(env)
+                self.assertEqual(config.keepalive, 0)
+                self.assertFalse(config.keepalive_without_calls)
+                self.assertEqual(channel_options(config), [("grpc.enable_retries", 0)])
+                # Opting in PINGs only during a call.
+                opted = dict(
+                    channel_options(load_client_config({**env, "NEST_CONTROLLER_KEEPALIVE": "30"}))
+                )
+                self.assertEqual(opted["grpc.keepalive_time_ms"], 30_000)
+                self.assertEqual(opted["grpc.keepalive_permit_without_calls"], 0)
+        # Every hosted Tailnet name stays direct, whatever else is set.
+        for alias in HOSTED_CONTROLLER_ALIASES:
+            with self.subTest(alias=alias):
+                config = load_client_config(
+                    {"NEST_CONTROLLER_ADDRESS": alias, "NEST_CONTROLLER_TLS": "false"}
+                )
+                self.assertFalse(config.keepalive_without_calls)
+        # The gateway's own deadline cap still applies to the bound staging gateway.
+        with self.assertRaisesRegex(ConfigError, "NEST_RPC_TIMEOUT must be at most"):
+            load_client_config(
+                {**bound[1], "NEST_RPC_TIMEOUT": str(PUBLIC_GATEWAY_DEADLINE_MAX + 1)}
+            )
+
 
 class HostedTransportTests(HostedCase):
     """Verified TLS to the hosted profile, with no plaintext fallback."""

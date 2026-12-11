@@ -2115,14 +2115,16 @@ class ClientConfig:
         profile (`str`): One of [`config.CLIENT_PROFILE_SOURCES`].
         keepalive (`float`): Seconds between HTTP/2 keepalive PINGs; `0` sends none.
             `NEST_CONTROLLER_KEEPALIVE`, else [`config.DEFAULT_HOSTED_KEEPALIVE`]
-            through a Cerulean-hosted public gateway (the hosted profile included)
-            and `0` otherwise.
+            for the hosted profile or a public gateway the SDK knows
+            ([`config.is_public_gateway`]) and `0` otherwise.
         keepalive_timeout (`float`): `NEST_CONTROLLER_KEEPALIVE_TIMEOUT`, seconds to
             wait for a PING's answer before the connection counts as dead, by
             default [`config.DEFAULT_KEEPALIVE_TIMEOUT`].
         keepalive_without_calls (`bool`): Whether PINGs continue while the channel
-            has no open call. Only through a Cerulean-hosted public gateway, whose
-            Envoy answers them; a Controller reached directly refuses them (H06).
+            has no open call. Only through the hosted profile or a public gateway
+            the SDK knows ([`config.is_public_gateway`]), whose Envoy answers them;
+            a Controller reached directly refuses them (H06), and a staging gateway
+            named only in `NEST_HOSTED_SESSION_ADDRESS` is treated as direct.
         tls_root_certificates (`bytes | None`): PEM roots of the hosted profile
             (see [`config.HostedProfile`]); `None` everywhere else.
         preferences_file (`str | None`): `NEST_PREFERENCES_FILE`, where the SDK
@@ -4761,8 +4763,9 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
             "NEST_HOSTED_SESSION_ADDRESS applies only to a custom NEST_CONTROLLER_ADDRESS "
             f"with NEST_AUTH_URL={HOSTED_AUTH_URL}; unset it"
         )
-    gateway = profile == "hosted" or (address_is_valid and _through_public_gateway(reader, address))
-    if timeout > PUBLIC_GATEWAY_DEADLINE_MAX and gateway:
+    if timeout > PUBLIC_GATEWAY_DEADLINE_MAX and (
+        profile == "hosted" or (address_is_valid and _through_public_gateway(reader, address))
+    ):
         reader.fail(
             f"NEST_RPC_TIMEOUT must be at most {PUBLIC_GATEWAY_DEADLINE_MAX:g} seconds with "
             f"{address}, a Cerulean-hosted public gateway, which ends every call after "
@@ -4774,7 +4777,10 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
                 else ""
             )
         )
-    keepalive = _keepalive(reader, hosted.keepalive if gateway else 0.0)
+    # Only a gateway known to be Envoy answers PINGs with no call open. A staging
+    # gateway named in NEST_HOSTED_SESSION_ADDRESS binds the session, not that.
+    envoy = profile == "hosted" or (address_is_valid and _known_public_gateway(address))
+    keepalive = _keepalive(reader, hosted.keepalive if envoy else 0.0)
     keepalive_timeout = _keepalive_timeout(reader)
     # A CI token goes only to a Nest named explicitly, never to the zero-env default.
     service_origin = None if by_default and reader.get("NEST_AUTH_URL") is None else auth_url
@@ -4794,7 +4800,7 @@ def load_client_config(environ: Mapping[str, str] | None = None) -> ClientConfig
         profile=profile,
         keepalive=keepalive,
         keepalive_timeout=keepalive_timeout,
-        keepalive_without_calls=gateway and keepalive > 0,
+        keepalive_without_calls=envoy and keepalive > 0,
         tls_root_certificates=roots,
         preferences_file=preferences,
         partition=partition,
@@ -4855,6 +4861,15 @@ def is_public_gateway(address: str) -> bool:
     return is_hosted_gateway(address) or any(
         _same_address(address, known) for d in HOSTED_DEPLOYMENTS for known in d.tls_addresses
     )
+
+
+def _known_public_gateway(address: str) -> bool:
+    """Whether `address` is a Cerulean-hosted public gateway the SDK knows
+    ([`config.is_public_gateway`]) and none of the Tailnet names that reach a
+    Controller directly ([`config.HOSTED_CONTROLLER_ALIASES`]), which win."""
+    if any(_same_address(address, alias) for alias in HOSTED_CONTROLLER_ALIASES):
+        return False
+    return is_public_gateway(address)
 
 
 def _through_public_gateway(reader: _Reader, address: str) -> bool:
