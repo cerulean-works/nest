@@ -819,8 +819,8 @@ class DatabaseTLSCheckTests(unittest.TestCase):
 
     def test_incomplete_required_settings_fail(self):
         cases = {
-            "sslmode is require": {"NEST_DATABASE_SSLMODE": "require"},
-            "no CA": {"NEST_DATABASE_SSLROOTCERT_DATA": None},
+            "not require": {"NEST_DATABASE_SSLMODE": "require"},
+            "the CA that signed": {"NEST_DATABASE_SSLROOTCERT_DATA": None},
             "NEST_POSTGRES_TLS_KEY unset: the local-db server would not start": {
                 "NEST_POSTGRES_TLS_KEY": None
             },
@@ -951,6 +951,140 @@ class DatabaseTLSCheckTests(unittest.TestCase):
         self.assertTrue(line.startswith("PASS"), out)
         self.assertNotIn("secret-key-marker", out)
         self.assertNotIn("MIIBbase64line", out)
+
+
+class DatabaseTLSLoaderTests(unittest.TestCase):
+    """`database_tls` reuses `load_database_config` (#343) and stays credential-safe."""
+
+    PASSWORD = "hunter2-not-printed"
+    PEM = "-----BEGIN CERTIFICATE-----"
+
+    def check(self, url, **extra):
+        env = {
+            "NEST_DATABASE_URL": url,
+            "NEST_DATABASE_TLS_REQUIRED": "true",
+            "NEST_DATABASE_SSLROOTCERT_DATA": self.PEM,
+            **extra,
+        }
+        result = doctor.database_tls_check(env, {"migrate"})
+        self.assertNotIn(self.PASSWORD, result.detail)
+        return result
+
+    def test_the_loader_decides_and_its_messages_are_used(self):
+        self.assertIsNotNone(doctor.nest_database_problems({"NEST_DATABASE_URL": "x"}))
+        result = self.check(f"postgresql://nest:{self.PASSWORD}@db.example/nest?sslmode=require")
+        self.assertEqual(result.status, "FAIL")
+        self.assertIn("Controller's loader refuses", result.detail)
+
+    def test_passes_exactly_when_the_loader_accepts(self):
+        result = self.check(f"postgresql://nest:{self.PASSWORD}@db.example/nest")
+        self.assertEqual(result.status, "PASS", result.detail)
+
+    def test_a_ca_file_path_of_the_container_is_not_read_on_the_host(self):
+        env = {
+            "NEST_DATABASE_URL": f"postgresql://nest:{self.PASSWORD}@db.example/nest",
+            "NEST_DATABASE_TLS_REQUIRED": "true",
+            "NEST_DATABASE_SSLROOTCERT": "/run/secrets/not-on-this-host.crt",
+        }
+        result = doctor.database_tls_check(env, {"migrate"})
+        self.assertEqual(result.status, "PASS", result.detail)
+
+    def test_empty_host_is_rejected_without_printing_the_url(self):
+        for query in ("host=", "host=db1,"):
+            with self.subTest(query=query):
+                result = self.check(f"postgresql://nest:{self.PASSWORD}@/nest?{query}")
+                self.assertEqual(result.status, "FAIL")
+                self.assertIn("empty host=", result.detail)
+        # Rejected even when TLS is not required.
+        result = doctor.database_tls_check(
+            {"NEST_DATABASE_URL": f"postgresql://nest:{self.PASSWORD}@db/nest?host="}, {"migrate"}
+        )
+        self.assertEqual(result.status, "FAIL")
+        self.assertNotIn(self.PASSWORD, result.detail)
+
+    def test_a_unix_socket_host_is_not_an_empty_host(self):
+        for url in (
+            "postgresql://nest@/nest?host=/var/run/postgresql",
+            "postgresql://nest@db.example/nest",
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(doctor.database_url_empty_host(urllib_query(url)))
+        result = doctor.database_tls_check(
+            {"NEST_DATABASE_URL": "postgresql://nest@/nest?host=/var/run/postgresql"}, {"migrate"}
+        )
+        self.assertNotIn("empty host=", result.detail)
+
+    def test_without_nest_the_doctor_falls_back_to_its_own_reading(self):
+        with mock.patch.object(doctor, "nest_database_problems", return_value=None):
+            result = self.check(
+                f"postgresql://nest:{self.PASSWORD}@db.example/nest?sslmode=require"
+            )
+        self.assertEqual(result.status, "FAIL")
+        self.assertNotIn("loader refuses", result.detail)
+
+    def test_loader_failures_never_print_credentials_or_query_values(self):
+        url = f"postgresql://nest:{self.PASSWORD}@db.example/nest?sslmode=secret-marker&password={self.PASSWORD}"
+        result = self.check(url)
+        self.assertEqual(result.status, "FAIL")
+        self.assertNotIn("secret-marker", result.detail)
+
+
+def urllib_query(url):
+    import urllib.parse
+
+    return urllib.parse.urlsplit(url).query
+
+
+class NormalizeImageTests(unittest.TestCase):
+    def test_implicit_tag_and_registry_are_filled_in(self):
+        canonical = "docker.io/library/nest-controller:latest"
+        for reference in (
+            "nest-controller",
+            "nest-controller:latest",
+            "library/nest-controller",
+            "docker.io/nest-controller",
+            "docker.io/library/nest-controller",
+            "index.docker.io/library/nest-controller:latest",
+            "registry-1.docker.io/library/nest-controller",
+        ):
+            with self.subTest(reference=reference):
+                self.assertEqual(doctor.normalize_image(reference), canonical)
+
+    def test_distinct_images_stay_distinct(self):
+        pairs = (
+            ("nest-controller:local", "nest-controller:release"),
+            ("nest-controller:latest", "nest-controller:Latest"),
+            ("nest-controller", "someone/nest-controller"),
+            ("ghcr.io/acme/app", "docker.io/acme/app"),
+        )
+        for a, b in pairs:
+            with self.subTest(a=a, b=b):
+                self.assertNotEqual(doctor.normalize_image(a), doctor.normalize_image(b))
+
+    def test_a_registry_port_is_not_a_tag_and_a_tag_is_not_a_registry(self):
+        self.assertEqual(
+            doctor.normalize_image("registry.example:5000/team/app"),
+            "registry.example:5000/team/app:latest",
+        )
+        self.assertEqual(
+            doctor.normalize_image("registry.example:5000/team/app:v1"),
+            "registry.example:5000/team/app:v1",
+        )
+        self.assertEqual(doctor.normalize_image("localhost:5000/app"), "localhost:5000/app:latest")
+        self.assertEqual(doctor.normalize_image("app:5000"), "docker.io/library/app:5000")
+
+    def test_a_digest_gets_no_latest(self):
+        digest = "sha256:" + "a" * 64
+        self.assertEqual(
+            doctor.normalize_image(f"nest@{digest}"), f"docker.io/library/nest@{digest}"
+        )
+        self.assertEqual(
+            doctor.normalize_image(f"registry.example:5000/nest:v1@{digest}"),
+            f"registry.example:5000/nest:v1@{digest}",
+        )
+        self.assertNotEqual(
+            doctor.normalize_image(f"nest@{digest}"), doctor.normalize_image("nest")
+        )
 
 
 class ServiceExecutionCheckTests(unittest.TestCase):

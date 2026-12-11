@@ -3,7 +3,8 @@
 Read-only deployment checks and a bounded migrate recovery for `compose.dokploy.yaml`.
 
 Run it on the Docker host as a user who may use the Docker CLI. It needs only Python
-3.9+ and `docker` (and `ip` for the route check); it does not import Nest.
+3.9+ and `docker` (and `ip` for the route check); it does not need Nest, but in a checkout (or with Nest installed) the database_tls
+check reuses `nest.config.load_database_config`, so it reads the URL as the Controller does.
 
     python3 scripts/nest-deploy-doctor.py preflight      --project APP --env-file .env
     python3 scripts/nest-deploy-doctor.py migrate-status --project APP [--logs 40]
@@ -1252,6 +1253,49 @@ def database_tls_client_problems(values: dict[str, str], parts, query: dict) -> 
     return problems
 
 
+def nest_database_problems(values: dict[str, str]) -> list[str] | None:
+    """What the Controller's own loader, `nest.config.load_database_config`, refuses in
+    these `NEST_DATABASE_*` settings; `None` when Nest cannot be imported here (this
+    tool otherwise needs no Nest install), so the caller uses its own reading. Its
+    messages never carry a secret value. A CA given as a file names a path inside the
+    Controller container that this host cannot read, so it is replaced by a
+    placeholder of the same kind; nothing is read from disk."""
+    import os
+
+    try:
+        try:
+            from nest import config
+        except ImportError:
+            src = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "src")
+            if not os.path.isdir(os.path.join(src, "nest")):
+                return None
+            sys.path.insert(0, src)
+            try:
+                from nest import config
+            finally:
+                sys.path.remove(src)
+    except (ImportError, SyntaxError):
+        return None
+    env = {k: v for k, v in values.items() if k.startswith("NEST_DATABASE_")}
+    if env.get("NEST_DATABASE_SSLROOTCERT") and "NEST_DATABASE_SSLROOTCERT_DATA" not in env:
+        env["NEST_DATABASE_SSLROOTCERT_DATA"] = "-----BEGIN CERTIFICATE-----"
+        del env["NEST_DATABASE_SSLROOTCERT"]
+    try:
+        config.load_database_config(env)
+    except config.ConfigError as error:
+        return list(error.problems)
+    return []
+
+
+def database_url_empty_host(query_string: str) -> bool:
+    """Whether the URL's query has an empty `host=`, which libpq reads as its default
+    local socket (`nest.config` refuses it too). A Unix socket directory is fine."""
+    import urllib.parse
+
+    blank = urllib.parse.parse_qs(query_string, keep_blank_values=True).get("host", [])
+    return any(not h.strip() for value in blank for h in value.split(","))
+
+
 def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
     """Whether this deployment's database connection is configured for verified TLS
     (#127, docs/source/database-tls.md). Reads only whether each setting is set and
@@ -1276,6 +1320,13 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
         query = urllib.parse.parse_qs(parts.query)
     except ValueError:
         return Check("database_tls", "FAIL", "NEST_DATABASE_URL does not parse (not printed)")
+    if database_url_empty_host(parts.query):
+        return Check(
+            "database_tls",
+            "FAIL",
+            "NEST_DATABASE_URL has an empty host= in its query string (value not printed): "
+            "libpq would use its default local socket instead of the database host",
+        )
     alias = values.get("NEST_POSTGRES_TLS_HOSTNAME", "")
     if alias and not EDGE_ALIAS_PATTERN.fullmatch(alias):
         return Check(
@@ -1301,7 +1352,11 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
                 "See docs/source/database-tls.md",
             )
         return Check("database_tls", "SKIP", "NEST_DATABASE_TLS_REQUIRED is not set")
-    problems = database_tls_client_problems(values, parts, query)
+    loader_problems = nest_database_problems(values)
+    if loader_problems is None:
+        problems = database_tls_client_problems(values, parts, query)
+    else:
+        problems = loader_problems
     if local_db:
         if len(server) != 2:
             missing = {"NEST_POSTGRES_TLS_CERT", "NEST_POSTGRES_TLS_KEY"} - set(server)
@@ -1318,7 +1373,11 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
             )
     if problems:
         return Check(
-            "database_tls", "FAIL", "NEST_DATABASE_TLS_REQUIRED=true but " + "; ".join(problems)
+            "database_tls",
+            "FAIL",
+            "NEST_DATABASE_TLS_REQUIRED=true but "
+            + ("the Controller's loader refuses it: " if loader_problems else "")
+            + "; ".join(problems),
         )
     if local_db and host == "postgres":
         return Check(
@@ -1398,6 +1457,32 @@ def service_execution_check(values: dict[str, str]) -> Check:
     )
 
 
+def normalize_image(reference: str) -> str:
+    """The canonical form of an image reference, so `nest-controller`,
+    `nest-controller:latest` and `docker.io/library/nest-controller:latest` compare
+    equal: an implicit `:latest` (only without a tag and a digest), and an implicit
+    `docker.io/` (plus `library/` for a single-component name). A registry host is
+    the first component when a `/` follows and it has a `.` or `:` or is `localhost`,
+    so `registry:5000/app` keeps its port and `app:5000` is a tag."""
+    name, at, digest = reference.strip().partition("@")
+    first, slash, rest = name.partition("/")
+    if slash and ("." in first or ":" in first or first == "localhost"):
+        registry, path = first, rest
+    else:
+        registry, path = "docker.io", name
+    if registry in ("index.docker.io", "registry-1.docker.io"):
+        registry = "docker.io"
+    last = path.rsplit("/", 1)[-1]
+    tag = ""
+    if ":" in last:
+        path, _, tag = path.rpartition(":")
+    if registry == "docker.io" and "/" not in path:
+        path = "library/" + path
+    if not tag and not at:
+        tag = "latest"
+    return f"{registry}/{path}" + (f":{tag}" if tag else "") + (f"@{digest}" if at else "")
+
+
 def controller_image_checks(values, project, docker, others, verdict, projects) -> list[Check]:
     """The Controller and migrate image of this deployment is its revision. Both
     services build `NEST_CONTROLLER_IMAGE` from the deployment's own checkout, but an
@@ -1424,7 +1509,7 @@ def controller_image_checks(values, project, docker, others, verdict, projects) 
             c
             for service in ("controller", "migrate")
             for c in others(service)
-            if (c.get("Config") or {}).get("Image") == image
+            if normalize_image((c.get("Config") or {}).get("Image") or "") == normalize_image(image)
         ]
         if same:
             checks.append(
