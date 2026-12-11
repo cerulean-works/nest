@@ -178,8 +178,9 @@ the Controller's own state, so the local executor never does.
   Controller is upgraded; a call without source makes no extra RPC and runs as
   before.
 - **Dependency files come from the same root.** When the source root has a
-  `uv.lock`, its `pyproject.toml` and `uv.lock` build the remote environment (see
-  [Use project dependencies](project-dependencies)); `source=False` sends neither.
+  `uv.lock`, its `pyproject.toml` and `uv.lock`, as packaged here, build the remote
+  environment (see [Use project dependencies](project-dependencies)); an excluded
+  or symlinked `uv.lock` is not sent. `source=False` sends neither.
   `project=` is deprecated: it must name the source root when one is found, and
   will be removed in a future release.
 

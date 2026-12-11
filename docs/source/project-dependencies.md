@@ -56,13 +56,23 @@ uv add humanize
 
 Nest reads `pyproject.toml` and `uv.lock` from the source root when the remote
 call is made. In a uv workspace both come from the workspace root, where uv keeps
-the lockfile. To use another directory, name it with `source=` (for example
+the lockfile. They are taken from the packaged source, so they follow its rules:
+both must be regular files at the root and included in the source. A `uv.lock`
+that is a symlink, listed in `.gitignore` or in `[tool.nest.source] exclude` is
+not sent; a symlink that leaves the root or a file over the size limit refuses
+the call before anything is sent (see
+[Send your local source code](source-packaging)).
+
+Both files are sent as written, like the rest of the source; Nest does not scan
+them for secrets. Keep credentials out of them, for example out of index URLs:
+environment builds on the HPC use no host or operator credentials anyway. To use another directory, name it with `source=` (for example
 `@nest.remote(source="~/my-project")`); its dependency files and its source are
 sent together.
 
-If the source root has a `pyproject.toml` but no `uv.lock`, the call runs without
-a project environment, in the standard Nest runtime, and Nest prints a one-line
-hint once: run `uv lock` there to use the dependencies.
+If the source root has a `pyproject.toml` but no `uv.lock` (or one that is not
+sent, as above), the call runs without a project environment, in the standard Nest
+runtime, and Nest prints a one-line hint once: run `uv lock` there to use the
+dependencies. A source root without a `pyproject.toml` builds no environment.
 
 ## Run without the project environment
 
@@ -71,6 +81,7 @@ the call runs in the standard Nest runtime, with the modules the runtime itself
 provides. Use it for a self-contained function, or when the project's lockfile is
 not meant for the HPC (for example a `requires-python` that excludes your client's
 Python; see below). A directory without a `pyproject.toml` sends neither as well.
+The deprecated `project=` is the one exception: it still sends its own files.
 
 ## Migrate from `project=`
 
@@ -78,9 +89,11 @@ Earlier releases took the dependency files only from `project=`, such as
 `@nest.remote(project=".")`. `project=` is **deprecated** and will be removed in a
 future release; remove it. Until then:
 
-- It still sends that directory's `pyproject.toml` and `uv.lock`, and decorating a
-  function with it emits a `DeprecationWarning` that names the discovered source
-  root.
+- It still sends that directory's `pyproject.toml` and `uv.lock`, also with
+  `source=False`, and decorating a function with it emits a `DeprecationWarning`
+  that names the discovered source root. When it names the source root, the
+  packaged files are sent if the source holds both, else that directory's files
+  as before.
 - When a source root is discovered and `project=` names another directory, the
   remote call is refused with `nest.client.ProjectConflictError`, a `ValueError`,
   before anything is sent. Remove `project=`, or choose the root with `source=`.

@@ -10,8 +10,9 @@
 
 - **Dependency files come from the source root; `project=` is deprecated.** A
   remote call now sends the `pyproject.toml` and `uv.lock` of its discovered source
-  root (the same root whose source it sends) and runs in the environment built
-  from them, without `project=`. A source root with a `pyproject.toml` but no
+  root (the same root whose source it sends, taken from that packaged source, so
+  `.gitignore`, `[tool.nest.source] exclude`, symlink and size rules apply) and
+  runs in the environment built from them, without `project=`. A source root with a `pyproject.toml` but no
   `uv.lock` runs in the standard runtime as before, with a one-line hint to run
   `uv lock`. `source=False` sends neither source nor dependency files. **Behaviour
   change:** a project with a `uv.lock` that used no `project=` now builds and uses

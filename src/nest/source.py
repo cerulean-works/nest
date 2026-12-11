@@ -809,6 +809,25 @@ def _check_name(name: object, what: str) -> str:
     return name
 
 
+def packaged_file(package: SourcePackage, name: str) -> bytes | None:
+    """
+    The bytes of the regular file `name` (a POSIX path relative to the root) as
+    packaged in `package`, or `None` when the package does not hold it as a
+    regular file: missing, excluded from the source, or a symlink. Reading the
+    package, not the disk, keeps every exclusion, symlink and size rule of
+    [`source.package`] and the exact bytes sent as source.
+    """
+    with tarfile.open(fileobj=io.BytesIO(package.archive), mode="r:gz") as tar:
+        try:
+            member = tar.getmember(name)
+        except KeyError:
+            return None
+        if not member.isfile():
+            return None
+        handle = tar.extractfile(member)
+        return handle.read() if handle is not None else None
+
+
 def verify(archive: bytes, digest: str, python_paths: Iterable[str]) -> VerifiedSource:
     """
     Checks a source archive completely, without writing anything.

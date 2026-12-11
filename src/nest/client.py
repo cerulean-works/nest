@@ -607,7 +607,7 @@ def discover_source(func: Callable, setting: SourceSetting) -> nest_source.Sourc
     return nest_source.discover(func, root)
 
 
-def _source_archive(found: nest_source.SourceRoot) -> execution_pb2.SourceArchive:
+def _source_package(found: nest_source.SourceRoot) -> nest_source.SourcePackage:
     """
     The packaged source project `found` (see [`source`]).
 
@@ -622,50 +622,72 @@ def _source_archive(found: nest_source.SourceRoot) -> execution_pb2.SourceArchiv
         package.size,
         len(package.archive),
     )
-    return execution_pb2.SourceArchive(
-        archive=package.archive, digest=package.digest, python_paths=package.python_paths
-    )
+    return package
 
 
 class ProjectConflictError(ValueError):
     """The deprecated `project=` names another directory than the discovered source root."""
 
 
-_hinted_unlocked: set[Path] = set()
-
-
-def _environment_root(project: Path | None, found: nest_source.SourceRoot | None) -> Path | None:
+def _check_project(project: Path | None, found: nest_source.SourceRoot | None) -> None:
     """
-    The directory whose `pyproject.toml` and `uv.lock` build the call's remote
-    environment: the discovered source root when it has both files, else the
-    deprecated `project=` when given. A `pyproject.toml` without a `uv.lock` sends
-    none and prints a one-line hint, once per root.
-
     Raises:
         [`client.ProjectConflictError`]: If `project` and the discovered source
             root disagree; nothing was sent.
     """
-    if project is not None:
-        if found is not None and found.root != project:
-            raise ProjectConflictError(
-                f"project={str(project)!r} differs from the discovered source root "
-                f"{str(found.root)!r}. project= is deprecated: remove it to use the source "
-                "root's pyproject.toml and uv.lock, or choose the root with source=<directory>. "
-                "Nothing was sent"
-            )
-        return project
-    if found is None:
-        return None
-    if (found.root / "uv.lock").is_file():
-        return found.root
-    if (found.root / "pyproject.toml").is_file() and found.root not in _hinted_unlocked:
-        _hinted_unlocked.add(found.root)
-        print(
-            f"nest: {found.root} has a pyproject.toml but no uv.lock; remote calls run "
-            "without the project environment. Run `uv lock` there to use its dependencies.",
-            file=sys.stderr,
+    if project is not None and found is not None and found.root != project:
+        raise ProjectConflictError(
+            f"project={str(project)!r} differs from the discovered source root "
+            f"{str(found.root)!r}. project= is deprecated: remove it to use the source "
+            "root's pyproject.toml and uv.lock, or choose the root with source=<directory>. "
+            "Nothing was sent"
         )
-    return None
+
+
+_hinted_unlocked: set[Path] = set()
+
+
+def _environment_files(
+    project: Path | None, package: nest_source.SourcePackage | None
+) -> execution_pb2.EnvironmentFiles | None:
+    """
+    The `pyproject.toml` and `uv.lock` that build the call's remote environment.
+
+    With a source package they are taken from it ([`source.packaged_file`]), so
+    they obey the source's exclusions, symlink and size rules and are the very
+    bytes sent as source: both must be regular files at its root. A
+    `pyproject.toml` without a packaged `uv.lock` sends none and prints a one-line
+    hint, once per root. Otherwise, the deprecated `project=` (`project`) reads
+    them from that directory, as before.
+
+    Raises:
+        `OSError`: If `project`'s files cannot be read.
+    """
+    if package is not None:
+        pyproject_toml = nest_source.packaged_file(package, "pyproject.toml")
+        uv_lock = nest_source.packaged_file(package, "uv.lock")
+        if pyproject_toml is not None and uv_lock is not None:
+            return execution_pb2.EnvironmentFiles(pyproject_toml=pyproject_toml, uv_lock=uv_lock)
+        if project is None:
+            if pyproject_toml is not None and package.root not in _hinted_unlocked:
+                _hinted_unlocked.add(package.root)
+                why = (
+                    "is not sent: it is excluded from the source or not a regular file"
+                    if (package.root / "uv.lock").exists()
+                    else "is missing"
+                )
+                print(
+                    f"nest: the uv.lock of {package.root} {why}; remote calls run without "
+                    "the project environment. Run `uv lock` there to use its dependencies.",
+                    file=sys.stderr,
+                )
+            return None
+    if project is None:
+        return None
+    return execution_pb2.EnvironmentFiles(
+        pyproject_toml=(project / "pyproject.toml").read_bytes(),
+        uv_lock=(project / "uv.lock").read_bytes(),
+    )
 
 
 def build_request(
@@ -679,9 +701,9 @@ def build_request(
     The `ExecuteRequest` of `func(*args, **kwargs)`: the serialized call, its
     resources, and, unless the function's `source=` is `False`, the caller's
     source project (see [`source`]) with its dependency files: the source root's
-    `pyproject.toml` and `uv.lock` when it has both. The deprecated `project=`
-    (`project`) still sends its dependency files; it must name the discovered
-    source root when there is one.
+    `pyproject.toml` and `uv.lock` when the packaged source holds both as regular
+    files. The deprecated `project=` (`project`) still sends its dependency files;
+    it must name the discovered source root when there is one.
 
     Raises:
         `OSError`: If project environment files cannot be read.
@@ -723,23 +745,24 @@ def build_request(
     found = discover_source(func, _source_setting.get())
     if found is None:
         logger.debug("No source project found; sending no source")
-    environment = _environment_root(project, found)
+    _check_project(project, found)
+    package = _source_package(found) if found is not None else None
+    environment = _environment_files(project, package)
     if environment is not None:
-        pyproject_toml = (environment / "pyproject.toml").read_bytes()
-        uv_lock = (environment / "uv.lock").read_bytes()
-        python_version.check_project(pyproject_toml, uv_lock)
-        request.environment.CopyFrom(
-            execution_pb2.EnvironmentFiles(pyproject_toml=pyproject_toml, uv_lock=uv_lock)
+        python_version.check_project(environment.pyproject_toml, environment.uv_lock)
+        request.environment.CopyFrom(environment)
+    if package is not None:
+        request.source.CopyFrom(
+            execution_pb2.SourceArchive(
+                archive=package.archive, digest=package.digest, python_paths=package.python_paths
+            )
         )
-    if found is not None:
-        archive = _source_archive(found)
-        request.source.CopyFrom(archive)
         # The archive shares the Controller's (and gateway's) 4 MiB message limit
         # with the arguments: say so here rather than as an opaque RESOURCE_EXHAUSTED.
         if request.ByteSize() > DEFAULT_GRPC_MAX_MESSAGE_BYTES:
             raise nest_source.SourcePackagingError(
                 f"The call is {request.ByteSize()} bytes with its source archive "
-                f"({len(archive.archive)} bytes) and pickled arguments "
+                f"({len(package.archive)} bytes) and pickled arguments "
                 f"({len(request.payload)} bytes), over the {DEFAULT_GRPC_MAX_MESSAGE_BYTES}-byte "
                 "message limit. Exclude large files from the source ([tool.nest.source] "
                 "exclude), pass large data by path on the HPC filesystem, or call with "

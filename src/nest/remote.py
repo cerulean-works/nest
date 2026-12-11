@@ -469,9 +469,11 @@ def remote(
             importable on the worker. When the root also has a `uv.lock`, its
             `pyproject.toml` and `uv.lock` build the remote environment; without
             a `uv.lock` the call runs without one, and a one-line hint is
-            printed. Without a `pyproject.toml` no source is sent. `False` sends
-            neither source nor dependency files; a directory path uses that root
-            instead. See [`source`].
+            printed. Both files are taken from the packaged source, under its
+            exclusion, symlink and size rules. Without a `pyproject.toml` no
+            source is sent. `False` sends neither source nor dependency files
+            (the deprecated `project=` still sends its own); a directory path
+            uses that root instead. See [`source`].
 
     Returns:
         `Callable`: A decorator that wraps a function in [`remote.RemoteFunction`].

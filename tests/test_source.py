@@ -704,8 +704,68 @@ def test_without_a_lock_the_call_has_no_environment_and_hints_once(tmp_path, loa
     assert request.HasField("source") and not request.HasField("environment")
     err = capsys.readouterr().err
     assert err.count("\n") == 1
-    assert f"{root} has a pyproject.toml but no uv.lock" in err and "uv lock" in err
+    assert f"the uv.lock of {root} is missing" in err and "uv lock" in err
     client.build_request(module.f, Resources(), None, (), {})
+    assert capsys.readouterr().err == ""
+
+
+def test_the_environment_is_the_packaged_snapshot(tmp_path, load):
+    root = _project(tmp_path / "proj", {"uv.lock": _LOCK})
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    request = client.build_request(module.f, Resources(), None, (), {})
+    with tarfile.open(fileobj=io.BytesIO(request.source.archive), mode="r:gz") as tar:
+        for name, sent in (
+            ("pyproject.toml", request.environment.pyproject_toml),
+            ("uv.lock", request.environment.uv_lock),
+        ):
+            handle = tar.extractfile(name)
+            assert handle is not None and handle.read() == sent
+
+
+def test_a_lock_symlink_leaving_the_root_sends_nothing(tmp_path, load):
+    outside = _write(tmp_path / "secret" / "uv.lock", _LOCK)
+    root = _project(tmp_path / "proj")
+    (root / "uv.lock").symlink_to(outside)
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    with pytest.raises(SourcePackagingError, match="uv.lock is a symlink"):
+        client.build_request(module.f, Resources(), None, (), {})
+
+
+@pytest.mark.parametrize("how", ["symlink", "exclude", "gitignore"])
+def test_a_lock_the_source_does_not_hold_as_a_file_is_not_sent(tmp_path, load, hints, capsys, how):
+    root = _project(tmp_path / "proj", {"real.lock": _LOCK})
+    if how == "symlink":
+        (root / "uv.lock").symlink_to(root / "real.lock")
+    else:
+        _write(root / "uv.lock", _LOCK)
+    if how == "exclude":
+        with (root / "pyproject.toml").open("a") as handle:
+            handle.write('\n[tool.nest.source]\nexclude = ["uv.lock"]\n')
+    if how == "gitignore":
+        _write(root / ".gitignore", "uv.lock\n")
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    request = client.build_request(module.f, Resources(), None, (), {})
+    assert request.HasField("source") and not request.HasField("environment")
+    assert "excluded from the source or not a regular file" in capsys.readouterr().err
+
+
+def test_an_oversized_lock_is_refused_before_anything_is_sent(tmp_path, load, monkeypatch):
+    root = _project(tmp_path / "proj", {"uv.lock": _LOCK + "#" * 4096})
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    monkeypatch.setattr(source, "MAX_FILE_BYTES", 1024)
+    with pytest.raises(SourcePackagingError, match="uv.lock"):
+        client.build_request(module.f, Resources(), None, (), {})
+
+
+def test_a_lock_without_a_pyproject_builds_no_environment(tmp_path, load, hints, capsys):
+    other = tmp_path / "other"
+    _write(other / "uv.lock", _LOCK)
+    _write(other / "lib.py")
+    module = load(_write(tmp_path / "loose" / "job.py", "def f():\n    return 1\n"))
+    with client.source_setting(other):
+        request = client.build_request(module.f, Resources(), None, (), {})
+    assert request.HasField("source") and not request.HasField("environment")
     assert capsys.readouterr().err == ""
 
 
