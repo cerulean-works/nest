@@ -32,6 +32,7 @@ from .._logging import get_logger
 from ..config import PlatformProfile
 from ._transaction import as_uuid, audit_context, transaction
 from .connection import Database, DatabaseError
+from .projects import LIVE_MEMBERSHIP
 
 logger = get_logger("nest.db.platforms")
 
@@ -470,7 +471,7 @@ class PlatformStore:
                 " JOIN projects pr ON pr.id = g.project_id AND pr.deleted_at IS NULL"
                 " JOIN project_memberships m ON m.project_id = g.project_id"
                 " JOIN users u ON u.id = m.user_id AND u.status = 'active'"
-                " WHERE g.platform_id = p.id AND m.user_id = %s"
+                f" WHERE g.platform_id = p.id AND m.user_id = %s AND {LIVE_MEMBERSHIP}"
                 " AND (%s::uuid IS NULL OR g.project_id = %s::uuid)"
                 ") ORDER BY p.slug",
                 (uid, pid, pid),
@@ -499,6 +500,7 @@ class PlatformStore:
                 "JOIN hpc_platforms p ON p.id = g.platform_id "
                 "JOIN projects pr ON pr.id = g.project_id AND pr.deleted_at IS NULL "
                 "JOIN project_memberships m ON m.project_id = g.project_id AND m.user_id = %s "
+                f"AND {LIVE_MEMBERSHIP} "
                 "JOIN users u ON u.id = m.user_id AND u.status = 'active' "
                 "LEFT JOIN project_default_platforms d "
                 " ON d.project_id = g.project_id AND d.platform_id = g.platform_id "

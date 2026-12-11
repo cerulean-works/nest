@@ -65,7 +65,8 @@ class ConsoleUserDeletionTests(_AdminBrowserBase):
         return dialog
 
     def test_admin_reviews_impact_cancels_then_deletes_with_a_reason(self):
-        # An invite link Bob created is revoked by the deletion.
+        # An invite link Bob created as the lab's Admin is revoked by the deletion.
+        ProjectStore(self.db).set_role(self.lab, self.bob, "admin")
         link = InvitationStore(self.db).create_invite_link(
             self.lab,
             "viewer",

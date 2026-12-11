@@ -15,6 +15,7 @@
 	} from '#lib/components/admin/admin.ts';
 	import ApproveProviderDialog from '#lib/components/admin/ApproveProviderDialog.svelte';
 	import GrantPlatformDialog from '#lib/components/admin/GrantPlatformDialog.svelte';
+	import JoinSupportDialog from '#lib/components/admin/JoinSupportDialog.svelte';
 	import LinkAccountDialog from '#lib/components/admin/LinkAccountDialog.svelte';
 	import { effectOf, policyLine } from '#lib/components/admin/provider.ts';
 	import CopyButton from '#lib/components/CopyButton.svelte';
@@ -24,6 +25,7 @@
 	import Status from '#lib/components/Status.svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { day, title } from '#lib/messages.ts';
+	import { supportLabel } from '#lib/projects.ts';
 	import type {
 		AccountLink,
 		AdminMember,
@@ -70,6 +72,7 @@
 
 	// Which dialog is open, and what it acts on.
 	let granting = $state(false);
+	let joining = $state(false);
 	let linking = $state(false);
 	let approving = $state(false);
 	let revokingPlatform = $state<Platform | null>(null);
@@ -137,6 +140,15 @@
 				compute access in it.
 			{/if}
 		</p>
+		{#if !membership && !project.deleted_at}
+			<div class="mt-2">
+				<Button size="sm" variant="outline" onclick={() => (joining = true)}>Join as support</Button
+				>
+				<span class="ml-2 text-xs text-muted-foreground"
+					>Time-limited and audited; the Owner and Admins are told.</span
+				>
+			</div>
+		{/if}
 
 		<div class="mt-6">
 			<Section
@@ -198,6 +210,11 @@
 								<span class="text-muted-foreground">{m.email ?? '—'}</span>
 							{:else if id === 'role'}
 								{title(m.role)}
+								{#if supportLabel(m.support_expires_at)}
+									<span class="block text-xs text-muted-foreground"
+										>{supportLabel(m.support_expires_at)}</span
+									>
+								{/if}
 							{:else}
 								<span class="text-muted-foreground">{day(m.created_at)}</span>
 							{/if}
@@ -311,6 +328,7 @@
 		</div>
 	</Page>
 
+	<JoinSupportDialog bind:open={joining} projectId={project.id} projectName={project.name} />
 	<GrantPlatformDialog
 		bind:open={granting}
 		projectId={project.id}

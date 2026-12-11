@@ -26,6 +26,7 @@ from ..audit import AuditLog
 from ..db._transaction import as_uuid, audit_context, transaction
 from ..db.connection import Database
 from ..db.projects import (
+    LIVE_MEMBERSHIP,
     Membership,
     NoAccountForEmailError,
     Project,
@@ -54,7 +55,7 @@ _ROLE_QUERY = (
     "SELECT m.role FROM project_memberships m "
     "JOIN projects p ON p.id = m.project_id AND p.deleted_at IS NULL "
     "JOIN users u ON u.id = m.user_id AND u.status = 'active' "
-    "WHERE m.project_id = %s AND m.user_id = %s"
+    "WHERE m.project_id = %s AND m.user_id = %s AND " + LIVE_MEMBERSHIP
 )
 
 
@@ -298,8 +299,8 @@ class ProjectService:
             member_role = None
             if member_user_id is not None:
                 row = cursor.execute(
-                    "SELECT role FROM project_memberships WHERE project_id = %s AND user_id = %s "
-                    "FOR UPDATE",
+                    "SELECT role FROM project_memberships m WHERE project_id = %s AND user_id = %s "
+                    f"AND {LIVE_MEMBERSHIP} FOR UPDATE",
                     (pid, member_user_id),
                 ).fetchone()
                 member_role = row["role"] if row else None

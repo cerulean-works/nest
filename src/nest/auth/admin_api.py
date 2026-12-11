@@ -20,6 +20,7 @@ session, identity subject, host, port, host key or HPC credential is returned.
 | `GET` | `/api/admin/projects?limit&after&include_deleted&q` | Every Project |
 | `POST` | `/api/admin/projects` | Create a Project with an explicit Owner |
 | `GET` | `/api/admin/projects/<id>/access` | Its members, Platform grants, account links and Provider approvals |
+| `POST` | `/api/admin/projects/<id>/support` | Join it yourself as time-limited support access: `{"reason", "role" ("viewer"), "expires_in_hours" (24, at most 168), "elevated"}` |
 | `POST` | `/api/admin/projects/<id>/platforms/grant`, `/revoke` | Platform grant |
 | `POST` | `/api/admin/projects/<id>/accounts/link`, `/unlink` | Slurm account link |
 | `GET` | `/api/admin/platforms` | The Platform catalog |
@@ -66,6 +67,13 @@ deletion impact answers the User, `owned_projects`, `sole_admin_projects`,
 `active_sessions`, `pending_invitations` (revoked by the deletion) and
 `hpc_bindings`, and `blockers`.
 
+Joining as support answers `201` with `{"membership": {...}, "notified": int}`: the
+caller's new membership (`role`, `support_expires_at`) and how many of the Project's
+Owner and Admins were emailed. `member` and `admin` need `"elevated": true`.
+Refusals: `403 forbidden` with `reason` `browser_only`, `platform_admin_required` or
+`owner_by_transfer_only` (all recorded in the security audit log), `404 not_found`
+(no such live Project), `409 already_member` and `400 invalid_request`.
+
 `changes=true` on the audit log returns changes only: events whose name ends in
 `.list`, `.read`, `.policy` or `.preview` (reads) are left out before `limit`
 applies ([`audit.READ_EVENT_PATTERN`]).
@@ -84,6 +92,7 @@ serves no Platform.
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import timedelta
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -114,7 +123,7 @@ from ..db.approvals import ProviderApproval
 from ..db.bootstrap import AuditEvent
 from ..db.limits import LIMIT_NAMES, PlatformCeiling, ProjectLimit, UsageTotals, max_value
 from ..db.platforms import Platform
-from ..db.projects import Project
+from ..db.projects import SUPPORT_MAX_DURATION, Project
 from .ci_access_api import ADMIN_CI_ROUTES, admin_ci_access_api
 
 if TYPE_CHECKING:
@@ -133,6 +142,7 @@ ADMIN_ROUTES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("users", "{id}", "delete"): ("POST",),
     ("projects",): ("GET", "POST"),
     ("projects", "{id}", "access"): ("GET",),
+    ("projects", "{id}", "support"): ("POST",),
     ("projects", "{id}", "platforms", "grant"): ("POST",),
     ("projects", "{id}", "platforms", "revoke"): ("POST",),
     ("projects", "{id}", "accounts", "link"): ("POST",),
@@ -262,6 +272,7 @@ def member_json(member: ProjectMember) -> dict[str, object]:
         "email": member.email,
         "role": member.role,
         "created_at": _iso(member.created_at),
+        "support_expires_at": _iso(member.support_expires_at),
     }
 
 
@@ -605,6 +616,41 @@ def admin_api(handler: _Handler, method: str, path: str, who: Principal, body: d
             "readiness": readiness_json(_readiness(handler, who, found.project.id)),
         }
         handler._json(HTTPStatus.OK, {**access, "policy": policy_json(service.policy)})
+    elif route == ("projects", "{id}", "support"):
+        hours = body.get("expires_in_hours", 24)
+        if isinstance(hours, bool) or not isinstance(hours, int):
+            raise TypeError("expires_in_hours must be a whole number of hours")
+        # Checked before the conversion, which would overflow on a huge integer.
+        if not 1 <= hours <= SUPPORT_MAX_DURATION // timedelta(hours=1):
+            raise ValueError("expires_in_hours must be 1 to 168")
+        role = body.get("role", "viewer")
+        if not isinstance(role, str):
+            raise TypeError("role must be a string")
+        elevated = body.get("elevated", False)
+        if not isinstance(elevated, bool):
+            raise TypeError("elevated must be true or false")
+        joined = service.join_as_support(
+            who,
+            parts[1],
+            reason=_optional_text(body, "reason"),
+            role=role,
+            duration=timedelta(hours=hours),
+            elevated=elevated,
+        )
+        m = joined.membership
+        handler._json(
+            HTTPStatus.CREATED,
+            {
+                "membership": {
+                    "project_id": str(m.project_id),
+                    "user_id": str(m.user_id),
+                    "role": m.role,
+                    "created_at": _iso(m.created_at),
+                    "support_expires_at": _iso(m.support_expires_at),
+                },
+                "notified": joined.notified,
+            },
+        )
     elif route[:3] == ("projects", "{id}", "platforms"):
         change = service.grant_platform if route[3] == "grant" else service.revoke_platform
         changed = change(

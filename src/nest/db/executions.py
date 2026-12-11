@@ -71,6 +71,7 @@ from .limits import (
     project_usage,
 )
 from .platforms import DEFAULT_SSH_PORT, EndpointNotApprovedError, LoginEndpoint
+from .projects import LIVE_MEMBERSHIP
 
 logger = get_logger("nest.db.executions")
 
@@ -633,7 +634,8 @@ def _check_submitter(
     member = cursor.execute(
         "SELECT 1 FROM project_memberships m "
         "JOIN projects p ON p.id = m.project_id AND p.deleted_at IS NULL "
-        "WHERE m.project_id = %s AND m.user_id = %s AND m.role = ANY(%s) FOR SHARE OF m",
+        "WHERE m.project_id = %s AND m.user_id = %s AND m.role = ANY(%s) "
+        f"AND {LIVE_MEMBERSHIP} FOR SHARE OF m",
         (project_id, submitter.user_id, _SUBMIT_ROLES),
     ).fetchone()
     if member is None:
@@ -3325,6 +3327,7 @@ class ExecutionRegistry:
                     "LEFT JOIN LATERAL (SELECT true AS member, u.display_name FROM users u "
                     "JOIN project_memberships m ON m.user_id = u.id "
                     "WHERE u.id = executions.owner_user_id AND m.project_id = executions.project_id "
+                    f"AND {LIVE_MEMBERSHIP} "
                     "AND u.status <> 'deleted') owner ON true "
                     "WHERE project_id = %(project)s AND latest_platform_id = %(platform)s "
                     "AND (%(statuses)s::text[] IS NULL OR latest_status = ANY(%(statuses)s)) "

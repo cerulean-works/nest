@@ -28,13 +28,16 @@ from typing import Protocol
 from urllib.parse import quote
 
 from ._logging import get_logger, register_secret
-from .config import INVITATION_PAGE_PATH, EmailConfig, SMTPConfig
+from .config import CONSOLE_PATH, INVITATION_PAGE_PATH, EmailConfig, SMTPConfig
 from .db.connection import DatabaseError
 from .db.outbox import EmailOutbox, QueuedEmail
 
 logger = get_logger("nest.mail")
 
 INVITATION_KIND = "project_invitation"
+SUPPORT_ACCESS_KIND = "support_access"
+"""Kind of the notice to a Project's Owner and Admins that a platform administrator
+joined it as support ([`authz.AdminService.join_as_support`])."""
 TEST_EMAIL_KIND = "test_email"
 """Kind of the administrators' test messages ([`authz.EmailTestService`])."""
 
@@ -372,6 +375,59 @@ def render_invitation(
     ]
     return RenderedEmail(
         subject=f"Invitation to join {project} on Nest"[:200], body_text="\n".join(lines) + "\n"
+    )
+
+
+def render_support_access(
+    config: EmailConfig,
+    *,
+    project_id: str,
+    project_name: str,
+    administrator_name: str | None,
+    role: str,
+    expires: datetime,
+    reason: str,
+) -> RenderedEmail:
+    """
+    Renders the notice to a Project's Owner and Admins that a platform administrator
+    joined the Project as support.
+
+    Values are flattened to one line, so neither the Project name nor the reason can
+    add headers or forge content.
+
+    Args:
+        config ([`config.EmailConfig`]): Enabled email settings.
+        project_id (`str`): The Project, for the link to its Members page.
+        project_name (`str`): Project display name.
+        administrator_name (`str`, *optional*): Who joined.
+        role (`str`): The role they joined with, such as `Viewer`.
+        expires (`datetime`): When the support access ends.
+        reason (`str`): The reason they gave.
+
+    Returns:
+        [`mail.RenderedEmail`]: Subject and body.
+    """
+    project = _one_line(project_name) or "a Nest Project"
+    who = _one_line(administrator_name) if administrator_name else "A platform administrator"
+    when = email_time(expires, config.timezone, seconds=False, layout="on {date} at {time}")
+    lines = [
+        (
+            f"{who}, a platform administrator, joined the Nest Project {project!r} as support "
+            f"with the {_one_line(role, 40)} role."
+        ),
+        "",
+        f"Reason: {_one_line(reason, 1000)}",
+        "",
+        f"The support access ends {when}, and is then removed automatically.",
+        "As the Project's Owner or an Admin, you can remove it sooner from the Members page:",
+        public_link(config.public_url, f"{CONSOLE_PATH}/", fragment=f"/projects/{project_id}"),
+        "",
+        "Every support access is recorded in the Project's Activity and the platform audit log.",
+        "",
+        f"Sent by Nest ({config.public_url}) from {config.sender_address}.",
+    ]
+    return RenderedEmail(
+        subject=f"Support access to {project} on Nest"[:200], body_text="\n".join(lines) + "\n"
     )
 
 

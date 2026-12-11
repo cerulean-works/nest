@@ -49,7 +49,13 @@
 			? 'Made platform administrator'
 			: e.event === 'platform_role_revoked'
 				? 'Platform administrator role removed'
-				: e.event;
+				: e.event === 'support_access_granted'
+					? 'Joined a Project as support'
+					: e.event === 'support_access_role_changed'
+						? 'Support access role changed'
+						: e.event === 'support_access_ended'
+							? 'Support access ended'
+							: e.event;
 
 	const COLUMNS: Column[] = [
 		{ id: 'name', label: 'Project', fill: true },

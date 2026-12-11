@@ -154,6 +154,8 @@ from .platforms import (
 from .projects import (
     ASSIGNABLE_ROLES,
     PROJECT_ROLES,
+    SUPPORT_DEFAULT_DURATION,
+    SUPPORT_MAX_DURATION,
     DuplicateMemberError,
     MemberNotFoundError,
     Membership,
@@ -164,6 +166,7 @@ from .projects import (
     ProjectError,
     ProjectNotFoundError,
     ProjectStore,
+    SupportAccessExistsError,
     UserNotFoundError,
 )
 from .service_principals import (
@@ -195,6 +198,8 @@ __all__ = [
     "PILOT_STATUSES",
     "PROJECT_ROLES",
     "SERVICE_CAPABILITIES",
+    "SUPPORT_DEFAULT_DURATION",
+    "SUPPORT_MAX_DURATION",
     "TRANSPORT_MODES",
     "VERIFICATION_METHODS",
     "Acceptance",
@@ -320,6 +325,7 @@ __all__ = [
     "SlurmObservation",
     "Submitter",
     "SubmitterNotAuthorizedError",
+    "SupportAccessExistsError",
     "TooManyPendingCLILoginsError",
     "TooManyPendingSignInsError",
     "Transport",

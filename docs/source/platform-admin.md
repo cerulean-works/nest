@@ -1,8 +1,9 @@
 # Bootstrap and recover platform administration
 
 This page is for operators of a Nest deployment. It covers creating the first
-platform administrator, managing and deleting Users as an administrator, and
-recovering administration when no usable administrator is left.
+platform administrator, managing and deleting Users as an administrator, joining a
+Project as support, and recovering administration when no usable administrator is
+left.
 
 `platform_admin` is the service-wide role that manages Nest itself. It grants no
 Project role and no Provider or HPC access (see
@@ -115,7 +116,10 @@ The policy is deliberately narrower than the operator CLI:
   [Revoke sessions](authentication#revoke-sessions).
 - **Nothing else changes.** `platform_admin` grants no Project role, HPC Platform,
   Slurm account, Provider approval, HPC identity or service principal authority,
-  and granting or removing it changes none of those.
+  and granting it changes none of those. The one way for an administrator to
+  take a Project role without its Owner is the audited, time-limited
+  [support access](#join-a-project-as-support), and removing `platform_admin`
+  ends every support grant the User holds; it changes nothing else.
 - **Audited as the administrator.** Each change writes
   `platform_role_granted` or `platform_role_revoked` to `platform_audit_events`
   with the administrator as `actor_user_id`, the target, the reason, the time and
@@ -131,6 +135,60 @@ The policy is deliberately narrower than the operator CLI:
 The one-time bootstrap and the recovery below are unchanged: removing every
 administrator through any path never reopens the bootstrap, and `nest-db admin`
 remains the way to recover when no usable administrator is left.
+
+## Join a Project as support
+
+Being a platform administrator gives you no role in a Project. When you need to help
+one (look at a failed run, check its limits, reproduce a problem) and its Owner
+can't add you, join it as **support**: open the Project from **Platform > All
+projects** in the [Console](console) and use **Join as support**, or
+`POST /api/admin/projects/<id>/support` (see [privileged API](privileged-api)).
+
+- **Who.** An active `platform_admin` through a browser session, re-checked in the
+  joining transaction. CLI tokens, service principals and other Users are refused
+  (`browser_only`, `platform_admin_required`), and each refusal is recorded in the
+  security audit log. You can't join a Project you are already a member of
+  (`409 already_member`).
+- **A reason is required.** It is kept in the platform audit log, the Project's
+  Activity (its audit history) and the security audit log, and is included in the
+  email to the Project's Owner and Admins.
+- **Role.** `viewer` by default. `member` (which can run work charged to the
+  Project's HPC allocation) and `admin` (which can also manage its members) need a
+  separate explicit choice (`"elevated": true`, a checkbox in the Console), and the
+  role is audited. `owner` is never granted (`owner_by_transfer_only`), support
+  access can't receive an ownership transfer, and it never counts as the Owner or
+  as the remaining Admin in the [deletion rules](#delete-a-user).
+- **Expiry.** 24 hours by default, at most seven days (`expires_in_hours`, 1 to
+  168). The database refuses a later expiry from any writer, and the expiry and
+  reason can't be changed afterwards. From the moment it expires the access confers
+  nothing: every authorization check compares the expiry with the database clock.
+  Invitations and Invite Links you issued while it lasted can't be accepted after
+  it expires, and once the grant ends for any reason, or its role drops below
+  `admin`, the pending ones are revoked in the same transaction (recorded as
+  `invitation.revoked` and `invite_link.revoked`), so a later grant or membership
+  never revives them. Deleting the row is the job of the Controller's recovery sweep
+  (`RecoverySweeper`), which runs at start and every five minutes on every
+  Controller with a database, with or without the execution registry, and records
+  the end. An expired grant the sweep hasn't reached yet never blocks anything:
+  joining again, adding you as an ordinary member or accepting an invitation
+  removes it first, recorded the same way.
+- **Visible.** The Project's active Owner and Admins are emailed when email
+  delivery is enabled (the message is queued in the same transaction as the grant).
+  Their member list shows the grant as *Support access (expires …)*, and its
+  Activity shows *Support access granted* with your reason.
+- **Removal.** The Owner and Admins can remove it at any time like any other
+  member, and you can leave it from the Project's page. Losing `platform_admin`,
+  however it is revoked, ends every support grant you hold. Each end is recorded
+  with how it ended: `expired`, `platform_role_revoked`, `left` or `removed`.
+- **What lasts.** Changes you make with an `admin` support role are ordinary
+  Project changes and outlive your access: a member you added or whose invitation
+  was accepted while your access lasted stays a member, and a CI access request
+  you made stays a request that only a platform administrator's approval turns
+  into access. Choose `admin` only when you need to manage the Project.
+- **Nothing else changes.** Support access is an ordinary Project membership while
+  it lasts: Provider approval, Platform grants and Slurm accounts still decide
+  whether you can run anything, and the administrator-only reads (such as the
+  worker log) stay as they are.
 
 ## Delete a user
 
@@ -320,6 +378,9 @@ and truncate. It records:
 | `bootstrap_completed` | The bootstrap row was written. `details.method` says how; for `google_first_login`, `details.issuer` and `details.subject` name the claiming identity. |
 | `bootstrap_refused` | An identity with the configured address could not claim. `details.outcome` is `email_not_verified`, `not_google`, `user_not_active` or `already_completed`. Ordinary sign-ins, and the first administrator signing in again, are not recorded. |
 | `platform_role_granted`, `platform_role_revoked` | Any change to `platform_role_assignments`, however it was made, including plain SQL and the cascade when a User row is deleted. |
+| `support_access_granted` | An administrator joined a Project as [support](#join-a-project-as-support). `target_user_id` is the administrator, `reason` their reason; `details` holds `project_id`, `role` and `expires_at`. |
+| `support_access_role_changed` | A support grant's role changed. `details` holds `project_id`, `old_role`, `role` and `expires_at`. |
+| `support_access_ended` | A support grant was removed. `details.ended` is `expired` (past its expiry), `platform_role_revoked` (the holder lost `platform_admin`), `left` (the administrator) or `removed` (anyone else). |
 
 Each entry has `target_user_id`, `actor_user_id` (an administrator acting through
 Nest, such as in the Console), `actor_operator` (from `nest-db admin` only),

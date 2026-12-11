@@ -38,7 +38,14 @@ from ._transaction import as_uuid, audit_context, transaction
 from .connection import Database
 from .identity import normalize_email
 from .outbox import DeliveryStatus, normalize_recipient
-from .projects import ASSIGNABLE_ROLES, DuplicateMemberError, Membership, OwnerRuleError
+from .projects import (
+    ASSIGNABLE_ROLES,
+    LIVE_MEMBERSHIP,
+    DuplicateMemberError,
+    Membership,
+    OwnerRuleError,
+    drop_expired_support,
+)
 
 logger = get_logger("nest.db.invitations")
 
@@ -72,7 +79,8 @@ _MEMBERSHIP_COLUMNS = "project_id, user_id, role, added_by_user_id, created_at, 
 _ISSUER_MAY_INVITE = (
     "SELECT 1 FROM project_memberships im JOIN users iu ON iu.id = im.user_id "
     "WHERE im.project_id = i.project_id AND im.user_id = i.invited_by_user_id "
-    "AND im.role = ANY(%s) AND iu.status = 'active'"
+    "AND im.role = ANY(%s) AND iu.status = 'active' "
+    "AND (im.support_expires_at IS NULL OR im.support_expires_at > now())"
 )
 
 # The User's current verified addresses, in normalized form.
@@ -364,13 +372,15 @@ class InvitationStore:
         row = cursor.execute(
             "SELECT 1 FROM project_memberships m JOIN users u ON u.id = m.user_id "
             "WHERE m.project_id = %s AND m.user_id = %s AND m.role = ANY(%s) "
-            "AND u.status = 'active'",
+            f"AND u.status = 'active' AND {LIVE_MEMBERSHIP}",
             (project_id, issuer, list(_MANAGERS)),
         ).fetchone()
         return row is not None
 
     @staticmethod
-    def _lock_issuer(cursor: psycopg.Cursor[dict[str, Any]], issuer: UUID) -> None:
+    def _lock_issuer(
+        cursor: psycopg.Cursor[dict[str, Any]], project_id: UUID, issuer: UUID
+    ) -> None:
         # FOR SHARE conflicts with a User deletion's row lock: an invitation either
         # commits first, and the deletion revokes it, or waits for the deletion and
         # is refused here, so none outlives its deleted issuer as pending.
@@ -378,6 +388,18 @@ class InvitationStore:
             "SELECT status FROM users WHERE id = %s FOR SHARE", (issuer,)
         ).fetchone()
         if row is None or row["status"] != "active":
+            raise InvitationUnavailableError("issuer_not_authorized")
+        # The same for the issuer's membership, re-read under the lock: a removal,
+        # a role change or the end of support access (by any path, including the
+        # platform role revocation cascade and plain SQL) either waits for this
+        # invitation to commit and then revokes it with the rest, or commits first
+        # and the invitation is refused here.
+        row = cursor.execute(
+            "SELECT 1 FROM project_memberships m WHERE m.project_id = %s AND m.user_id = %s "
+            f"AND m.role = ANY(%s) AND {LIVE_MEMBERSHIP} FOR SHARE",
+            (project_id, issuer, list(_MANAGERS)),
+        ).fetchone()
+        if row is None:
             raise InvitationUnavailableError("issuer_not_authorized")
 
     @staticmethod
@@ -394,7 +416,11 @@ class InvitationStore:
         role: str,
         added_by: UUID,
     ) -> tuple[Membership, bool]:
-        """Adds the membership, or returns the existing one unchanged."""
+        """
+        Adds the membership, or returns the existing one unchanged. An expired support
+        grant the sweep has not removed yet is removed first, so it never stands in.
+        """
+        drop_expired_support(cursor, project_id, user_id)
         row = cursor.execute(
             "INSERT INTO project_memberships (project_id, user_id, role, added_by_user_id) "
             "VALUES (%s, %s, %s, %s) ON CONFLICT (project_id, user_id) DO NOTHING "
@@ -445,7 +471,8 @@ class InvitationStore:
                 reports the address.
             [`db.OwnerRuleError`]: If `role` is `owner`.
             [`db.InvitationUnavailableError`]: If the Project was deleted, or
-                `issuer_not_authorized` if the issuer is not an active User.
+                `issuer_not_authorized` if the issuer is not an active User with a
+                live `owner` or `admin` membership of the Project.
             `ValueError`: If the address, role or lifetime is invalid.
         """
         pid = as_uuid(project_id, "project_id")
@@ -455,7 +482,7 @@ class InvitationStore:
         ttl = _ttl(ttl_seconds)
         with transaction(self.database, conn, "create an email invitation") as cursor:
             self._lock_project(cursor, pid)
-            self._lock_issuer(cursor, issuer)
+            self._lock_issuer(cursor, pid, issuer)
             cursor.execute(
                 "UPDATE project_email_invitations SET status = 'expired', updated_at = now() "
                 "WHERE project_id = %s AND invited_email_normalized = %s "
@@ -464,7 +491,8 @@ class InvitationStore:
             )
             member = cursor.execute(
                 "SELECT 1 FROM project_memberships m JOIN user_identities u "
-                "ON u.user_id = m.user_id WHERE m.project_id = %s AND u.email_verified "
+                f"ON u.user_id = m.user_id WHERE m.project_id = %s AND {LIVE_MEMBERSHIP} "
+                "AND u.email_verified "
                 "AND lower(btrim(u.email)) = %s LIMIT 1",
                 (pid, address),
             ).fetchone()
@@ -901,7 +929,8 @@ class InvitationStore:
         Raises:
             [`db.OwnerRuleError`]: If `role` is `owner`.
             [`db.InvitationUnavailableError`]: If the Project was deleted, or
-                `issuer_not_authorized` if the issuer is not an active User.
+                `issuer_not_authorized` if the issuer is not an active User with a
+                live `owner` or `admin` membership of the Project.
             `ValueError`: If the role, lifetime or use limit is invalid.
         """
         pid = as_uuid(project_id, "project_id")
@@ -912,7 +941,7 @@ class InvitationStore:
             raise ValueError(f"max_uses must be 1 to {MAX_LINK_USES}")
         with transaction(self.database, conn, "create an Invite Link") as cursor:
             self._lock_project(cursor, pid)
-            self._lock_issuer(cursor, creator)
+            self._lock_issuer(cursor, pid, creator)
             row = cursor.execute(
                 "INSERT INTO project_invite_links AS l (project_id, role, created_by_user_id, "
                 "token_hash, expires_at, max_uses) "
@@ -1022,7 +1051,8 @@ class InvitationStore:
             if not self._issuer_may_invite(cursor, link["project_id"], link["created_by_user_id"]):
                 raise InvitationUnavailableError("issuer_not_authorized")
             member = cursor.execute(
-                "SELECT 1 FROM project_memberships WHERE project_id = %s AND user_id = %s",
+                "SELECT 1 FROM project_memberships m WHERE project_id = %s AND user_id = %s "
+                f"AND {LIVE_MEMBERSHIP}",
                 (link["project_id"], uid),
             ).fetchone()
             if member is not None:
