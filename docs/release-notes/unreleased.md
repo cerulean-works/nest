@@ -15,7 +15,11 @@
   tail after a line saying how many were left out. The worker log keeps the
   complete traceback. The run's output changes once each Platform's worker
   checkout is updated; the SDK applies the same rules to an older worker's
-  traceback (#327).
+  traceback (#327). A function defined in the script you ran shows its file
+  (`boom.py`), not `<dynamic-code>`: cloudpickle 3.1.3 sends every such function
+  under that name, so the SDK now names the file itself, relative to your project
+  or by its name alone, and no longer sends your machine's paths with the call.
+  This needs only the updated SDK.
 - **A failed call says what happened to it.** A timeout reports the deadline of
   the request that failed (the capability check's 30 s, not `NEST_RPC_TIMEOUT`).
   A transport error or timeout on a submission names the execution ID when one
@@ -113,6 +117,14 @@
   failed with the reason. Platform administrators get an **Environment build
   log** tab (`env-<job>.out`, masked and audited like the worker log); other
   roles see only the state and reason.
+- **A run's timeline shows when the worker's `sbatch` started, with one label.**
+  Runs with and without an environment both say "Slurm submission started
+  (sbatch)". The time is recorded when the Controller passes its durable fence
+  immediately before the worker's `sbatch`, so it is when submission began, not proof
+  Slurm accepted a job: the "Slurm job … recorded" row stays the evidence of that.
+  Runs from before the upgrade show no time on that row. Needs the Controller
+  database at schema `0041_attempt_worker_sbatch_at` (additive column, no backfill;
+  run `nest-db upgrade`) (#352).
 
 ## Documentation
 
@@ -195,10 +207,10 @@
   stay `pending` for good. The recovery sweep now settles it `failed` with
   `error_kind` `admission_abandoned` and `finished_at` once it has been unchanged
   for `NEST_ADMISSION_ABANDON_AFTER` (default 24 hours, 1 hour to 30 days), and
-  audits each as `execution.settled`. It never touches an execution with an
+  audits each as `execution.settled` in the same transaction. It never touches an execution with an
   attempt and deletes nothing; a later repeat with the same idempotency key still
   starts its first attempt (back to `active`, `finished_at` and error kind
-  cleared, audited as `execution.revived`). **Migration `0041_abandoned_admission`** adds
+  cleared, audited as `execution.revived`). **Migration `0042_abandoned_admission`** adds
   `executions.error_kind` and allows exactly this transition (no existing row
   changes). The first sweep after the upgrade settles the backlog, 100 per sweep
   ([Executions with no attempt](https://docs.cerulean.works/nest/main/guide/execution-registry#executions-with-no-attempt)).

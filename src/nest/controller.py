@@ -847,10 +847,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         """
         backend = admission.backend
 
-        def before(step: str):
+        def before(step: str, worker: bool = False):
             def hook() -> None:
                 check(step)
-                admission_service.fence(admission, step)
+                admission_service.fence(admission, step, worker=worker)
 
             return hook
 
@@ -928,7 +928,7 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
             # The selected partition's shape; None keeps the Platform's.
             partition_shape=admission.shape,
             # Staging takes time: check again right before the worker's sbatch.
-            before_submit=before("the worker's sbatch"),
+            before_submit=before("the worker's sbatch", worker=True),
             # Its own directory: a retry under the same key never touches it.
             attempt=(admission.attempt.attempt_number if protocol >= WORKER_PROTOCOL else None),
             nodes=request.nodes,

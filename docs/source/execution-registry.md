@@ -144,10 +144,14 @@ never used again.
 At start, and every five minutes, the Controller's recovery sweep settles such an
 execution once it has been unchanged for `NEST_ADMISSION_ABANDON_AFTER` (24 hours
 by default; see [Configuration](configuration)): it becomes `failed` with
-`error_kind` `admission_abandoned` and its `finished_at` set, and
-`GetExecution`, `ListExecutions` and the Console show it as `FAILED` and final.
+`error_kind` `admission_abandoned` and its `finished_at` set, and `GetExecution`
+(by execution ID or idempotency key) shows it as `FAILED` and final. It has no
+attempt and so no Platform, so `ListExecutions` and the Console's run list, which
+list a Platform's executions by their latest attempt, do not show it, before or
+after it is settled; nothing about a Platform is assumed for it.
 Each is recorded in the security audit log as `execution.settled` (reason
-`admission_abandoned`) and logged as a warning. The rule (migration 0041):
+`admission_abandoned`) by a trigger in the same transaction, so a settlement is
+never committed without its record, and logged as a warning. The rule (migration 0042):
 
 - Only a `pending` execution with no attempt that is older than the grace period
   is settled. An execution with an attempt, or updated within the grace period,

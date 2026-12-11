@@ -55,9 +55,17 @@ ZeroDivisionError: division by zero
   defined in the script you ran. A file of the standard library or an
   environment's packages shows its path there (`json/decoder.py`); any other
   file shows only its name. No frame shows a path of the HPC host (the worker's
-  directory, the job's directory or a home directory). A name such as `<string>` or
-  `<stdin>`, for code compiled from a string, is kept as it is: Nest cannot know
-  which file it came from.
+  directory, the job's directory or a home directory).
+- **Your file's name, not your machine's paths.** A function sent by value (one
+  defined in the script you ran, a closure, a lambda) carries its file's path in
+  the project, or only the file's name when the file is outside the project or no
+  project is sent. Its lines are shown only from that same file as sent, when it
+  holds exactly that code; a file you edited after it was imported shows as
+  `boom.py (changed since it was imported)`, without lines. The call never carries a directory of your machine, also not
+  as the module's `__file__` that such a function's globals keep. Code compiled
+  from a string (`exec`, `python -`, a heredoc) has a name such as `<stdin>`
+  instead of a file: it shows the project file that holds exactly that code at
+  that line, when exactly one does, and otherwise the name as it is.
 - **A bounded message.** When the traceback is longer than 60 lines, the
   exception's message shows its last 60 after a line saying how many were left
   out; `remote_traceback` keeps them all.

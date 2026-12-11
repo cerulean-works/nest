@@ -1,4 +1,4 @@
--- 0041: Settle executions whose admission never completed (#349).
+-- 0042: Settle executions whose admission never completed (#349).
 --
 -- Applied migrations are immutable: never edit this file. Change the schema by
 -- adding the next numbered file (see "Database migrations" in the docs).
@@ -108,3 +108,28 @@ CREATE TRIGGER executions_audit_revived AFTER UPDATE OF status ON executions
     FOR EACH ROW
     WHEN (OLD.error_kind = 'admission_abandoned' AND NEW.status = 'active')
     EXECUTE FUNCTION nest_security_audit_execution_revived();
+
+-- The settlement itself is recorded as 'execution.settled' in the same
+-- transaction, so a crash or failed audit write can never leave a settled
+-- execution without its record. The sweep passes the grace period it applied in
+-- the transaction-local setting nest.abandon_grace_seconds.
+CREATE FUNCTION nest_security_audit_execution_settled() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM nest_security_audit(
+        'execution.settled', p_project => NEW.project_id,
+        p_resource_type => 'execution', p_resource_id => NEW.execution_id,
+        p_reason => 'admission_abandoned',
+        p_details => jsonb_build_object(
+            'kind', NEW.kind, 'created_at', NEW.created_at,
+            'last_updated_at', OLD.updated_at,
+            'grace_seconds',
+            NULLIF(current_setting('nest.abandon_grace_seconds', true), '')::bigint));
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER executions_audit_settled AFTER UPDATE OF status ON executions
+    FOR EACH ROW
+    WHEN (OLD.status = 'pending' AND NEW.status = 'failed')
+    EXECUTE FUNCTION nest_security_audit_execution_settled();

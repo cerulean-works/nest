@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 import cloudpickle
 import grpc
 
-from . import function_name, python_version
+from . import code_files, function_name, python_version
 from . import source as nest_source
 from ._logging import current_request_id, get_logger, operation, request_context
 from .config import (
@@ -590,7 +590,7 @@ def source_setting(setting: SourceSetting) -> Generator[None]:
         _source_setting.reset(token)
 
 
-def _source_archive(func: Callable) -> execution_pb2.SourceArchive | None:
+def _source_package(func: Callable) -> nest_source.SourcePackage | None:
     """
     The caller's packaged source project for a remote call of `func` (see
     [`source`]), or `None` when `source=False` or no project is found.
@@ -614,9 +614,7 @@ def _source_archive(func: Callable) -> execution_pb2.SourceArchive | None:
         package.size,
         len(package.archive),
     )
-    return execution_pb2.SourceArchive(
-        archive=package.archive, digest=package.digest, python_paths=package.python_paths
-    )
+    return package
 
 
 def build_request(
@@ -637,8 +635,16 @@ def build_request(
             excludes this interpreter's version (see [`python_version`]).
         [`source.SourcePackagingError`]: If the source project cannot be packaged.
     """
+    package = _source_package(func)
+    # Code sent by value names its file relative to the project, as the worker
+    # extracts it, so a remote traceback shows that file and its lines (#327).
+    payload = code_files.dumps(
+        (func, args, kwargs),
+        package.root if package is not None else None,
+        package.python_sources if package is not None else {},
+    )
     request = execution_pb2.ExecuteRequest(
-        payload=cloudpickle.dumps((func, args, kwargs)),
+        payload=payload,
         gpu=resources.gpu,
         cpu=resources.cpu,
         nodes=resources.nodes or 0,
@@ -673,8 +679,10 @@ def build_request(
         request.environment.CopyFrom(
             execution_pb2.EnvironmentFiles(pyproject_toml=pyproject_toml, uv_lock=uv_lock)
         )
-    archive = _source_archive(func)
-    if archive is not None:
+    if package is not None:
+        archive = execution_pb2.SourceArchive(
+            archive=package.archive, digest=package.digest, python_paths=package.python_paths
+        )
         request.source.CopyFrom(archive)
         # The archive shares the Controller's (and gateway's) 4 MiB message limit
         # with the arguments: say so here rather than as an opaque RESOURCE_EXHAUSTED.

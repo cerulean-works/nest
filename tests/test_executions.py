@@ -489,6 +489,24 @@ class RecoveryTests(_Base):
         # The Controller that was still working on it may not sbatch any more.
         self.assertFalse(self.registry.pass_sbatch_fence(attempt.id))
 
+    def test_worker_sbatch_time_is_recorded_once_and_only_for_the_worker(self):
+        execution, _ = self.register()
+        attempt = self.begin(execution.execution_id)
+        self.assertIsNone(self.worker_sbatch_at(attempt.id))
+        # An environment build's fence is not the worker's.
+        self.assertTrue(self.registry.pass_sbatch_fence(attempt.id))
+        self.assertIsNone(self.worker_sbatch_at(attempt.id))
+        self.assertTrue(self.registry.pass_sbatch_fence(attempt.id, worker=True))
+        first = self.worker_sbatch_at(attempt.id)
+        self.assertIsNotNone(first)
+        self.assertTrue(self.registry.pass_sbatch_fence(attempt.id, worker=True))
+        self.assertEqual(self.worker_sbatch_at(attempt.id), first)
+
+    def worker_sbatch_at(self, attempt_id):
+        current = self.registry.get_attempt(attempt_id)
+        assert current is not None
+        return current.worker_sbatch_at
+
     def test_interrupted_submissions_become_unknown_and_block_blind_retry(self):
         execution, _ = self.register()
         attempt = self.begin(execution.execution_id)
@@ -1330,6 +1348,44 @@ class AbandonedAdmissionTests(_Base):
         stored = self.registry.get(eid, project_id=self.project)
         self.assertEqual(stored, settled)
         self.assertEqual(self.registry.attempts(eid, project_id=self.project), [])
+        # Audited by the 0042 trigger in the settling transaction.
+        [event] = self.conn.execute(
+            "SELECT outcome, interface, project_id, resource_type, reason, details "
+            "FROM security_audit_events WHERE event = 'execution.settled' AND resource_id = %s",
+            (eid,),
+        ).fetchall()
+        self.assertEqual(
+            event[:5], ("succeeded", "database", self.project, "execution", "admission_abandoned")
+        )
+        self.assertEqual((event[5]["kind"], event[5]["grace_seconds"]), ("execution", 86400))
+
+    def test_no_settlement_without_its_audit_record(self):
+        execution, _ = self.register()
+        eid = execution.execution_id
+        self.age(eid, 48)
+        # A failing audit write fails the whole settlement, which a later sweep retries.
+        self.conn.execute(
+            "CREATE FUNCTION test_refuse_audit() RETURNS trigger LANGUAGE plpgsql AS "
+            "$$ BEGIN RAISE EXCEPTION 'audit unavailable'; END $$"
+        )
+        self.conn.execute(
+            "CREATE TRIGGER test_refuse_audit BEFORE INSERT ON security_audit_events "
+            "FOR EACH ROW EXECUTE FUNCTION test_refuse_audit()"
+        )
+        with self.assertRaises(DatabaseError):
+            self.registry.settle_abandoned(self.GRACE)
+        self.assertEqual(self.row(eid)[:3], ("pending", None, None))
+        self.conn.execute("DROP TRIGGER test_refuse_audit ON security_audit_events")
+        [settled] = self.registry.settle_abandoned(self.GRACE)
+        self.assertEqual(settled.execution_id, eid)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT count(*) FROM security_audit_events "
+                "WHERE event = 'execution.settled' AND resource_id = %s",
+                (eid,),
+            ).fetchone(),
+            (1,),
+        )
 
     def test_untouched_within_the_grace_period(self):
         fresh, _ = self.register()
@@ -1424,18 +1480,17 @@ class AbandonedAdmissionTests(_Base):
         self.age(eid, 48)
         self.registry.settle_abandoned(self.GRACE)
         # active with finished_at is refused (0039), so a writer must clear it.
-        with self.assertRaises(psycopg.errors.IntegrityError):
-            with self.conn.transaction():
-                self.conn.execute(
-                    "UPDATE executions SET status = 'active' WHERE execution_id = %s", (eid,)
-                )
+        with self.assertRaises(psycopg.errors.IntegrityError), self.conn.transaction():
+            self.conn.execute(
+                "UPDATE executions SET status = 'active' WHERE execution_id = %s", (eid,)
+            )
         self.assertEqual(self.row(eid)[:2], ("failed", "admission_abandoned"))
 
     def test_the_schema_allows_only_this_settlement(self):
         execution, _ = self.register()
         eid = execution.execution_id
         refused = psycopg.errors.IntegrityError
-        # Not without the kind (as before 0041), nor any other kind or status.
+        # Not without the kind (as before 0042), nor any other kind or status.
         for status, kind in (
             ("failed", None),
             ("failed", "interrupted_before_sbatch"),
@@ -1545,14 +1600,22 @@ class AbandonedAdmissionConcurrencyTests(_Base):
                 "SELECT resource_id FROM security_audit_events WHERE event = 'execution.revived'"
             ).fetchall()
         ]
-        # Every execution the sweep settled before its admission won is revived, once.
+        # Every execution the sweep settled before its admission won is revived, once,
+        # and audited as settled once.
         self.assertEqual(sorted(revived), sorted(settled))
+        audited = [
+            row[0]
+            for row in self.conn.execute(
+                "SELECT resource_id FROM security_audit_events WHERE event = 'execution.settled'"
+            ).fetchall()
+        ]
+        self.assertEqual(sorted(audited), sorted(settled))
 
 
 class AbandonedAdmissionUpgradeTests(_Base):
-    """0041 changes no existing row: pending executions are settled only by the sweep."""
+    """0042 changes no existing row: pending executions are settled only by the sweep."""
 
-    UP_TO = "0040_support_access"
+    UP_TO = "0041_attempt_worker_sbatch_at"
 
     def test_upgrade_changes_no_row(self):
         stale, _ = self.register()
@@ -1566,7 +1629,7 @@ class AbandonedAdmissionUpgradeTests(_Base):
         query = "SELECT execution_id, status, finished_at, updated_at FROM executions ORDER BY 1"
         before = self.conn.execute(query).fetchall()
         with connect(self.url) as conn:
-            self.assertEqual(next(m.label for m in upgrade(conn)), "0041_abandoned_admission")
+            self.assertEqual(next(m.label for m in upgrade(conn)), "0042_abandoned_admission")
             verify(conn)
         self.assertEqual(self.conn.execute(query).fetchall(), before)
         self.assertEqual(

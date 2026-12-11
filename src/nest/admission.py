@@ -149,7 +149,6 @@ from .config import (
 )
 from .db.connection import Database, DatabaseError
 from .db.executions import (
-    ADMISSION_ABANDONED,
     FINAL_ATTEMPT_STATUSES,
     AccountNotPermittedError,
     AdmissionLimitError,
@@ -2971,7 +2970,7 @@ class RegistryAdmission:
 
     # Fence and cancellation (C03/C04) -----------------------------------------
 
-    def fence(self, admission: Admission, step: str) -> None:
+    def fence(self, admission: Admission, step: str, *, worker: bool = False) -> None:
         """
         Passes the attempt's durable `sbatch` fence immediately before an `sbatch`
         ([`db.ExecutionRegistry.pass_sbatch_fence`]).
@@ -2984,7 +2983,7 @@ class RegistryAdmission:
                 may be submitted then either.
         """
         try:
-            passed = self.registry.pass_sbatch_fence(admission.attempt.id)
+            passed = self.registry.pass_sbatch_fence(admission.attempt.id, worker=worker)
         except (DatabaseError, ExecutionRegistryError) as exc:
             raise DatabaseUnavailableError(
                 f"The Controller could not record that {step} was about to run ({exc}); "
@@ -3371,31 +3370,14 @@ class RegistryAdmission:
     def settle_abandoned(self, older_than: timedelta) -> list[Execution]:
         """
         Settles executions whose admission never recorded an attempt, once
-        unchanged for `older_than` (see [`db.ExecutionRegistry.settle_abandoned`]),
-        and records each in the security audit log as `execution.settled` with
-        reason `admission_abandoned`.
+        unchanged for `older_than` (see [`db.ExecutionRegistry.settle_abandoned`]).
+        Each is recorded in the security audit log as `execution.settled` with
+        reason `admission_abandoned`, in the same transaction.
 
         Returns:
             `list[Execution]`: The executions settled.
         """
-        settled = self.registry.settle_abandoned(older_than)
-        for execution in settled:
-            self.audit.record(
-                "execution.settled",
-                "succeeded",
-                project_id=execution.project_id,
-                resource_type="execution",
-                resource_id=execution.execution_id,
-                interface="controller",
-                reason=ADMISSION_ABANDONED,
-                details={
-                    "status": execution.status,
-                    "kind": execution.kind,
-                    "created_at": execution.created_at.isoformat(),
-                    "grace_seconds": int(older_than.total_seconds()),
-                },
-            )
-        return settled
+        return self.registry.settle_abandoned(older_than)
 
     def recover(self, older_than: timedelta) -> list[Attempt]:
         """

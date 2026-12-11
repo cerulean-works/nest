@@ -683,6 +683,12 @@ class RecoveryTests(_Limited):
         self.assertIn("nothing was submitted", status.error_message)
         self.assertEqual((status.attempt, status.slurm_job_id), (0, 0))
         self.assertEqual(self.sbatch_calls(), [])
+        # No attempt means no Platform: ListExecutions, which lists a Platform's
+        # executions, never showed it and still does not (#349 keeps that).
+        listed = self.stub.ListExecutions(
+            execution_pb2.ListExecutionsRequest(limit=50), timeout=30, metadata=self.metadata()
+        )
+        self.assertNotIn(eid, [row.status.execution_id for row in listed.executions])
 
     def test_a_controller_lost_before_any_sbatch_fails_known_and_releases(self):
         # The Controller stops while staging: its thread never reaches the fence.
