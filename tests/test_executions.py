@@ -1474,6 +1474,46 @@ class AbandonedAdmissionTests(_Base):
             (1,),
         )
 
+    def test_no_revival_without_its_audit_record(self):
+        execution, _ = self.register(key="revive-audit")
+        eid = execution.execution_id
+        self.age(eid, 48)
+        self.registry.settle_abandoned(self.GRACE)
+        settled = self.row(eid)
+        # A failing audit write fails the whole revival: no attempt, nothing changed.
+        self.conn.execute(
+            "CREATE FUNCTION test_refuse_audit() RETURNS trigger LANGUAGE plpgsql AS "
+            "$$ BEGIN RAISE EXCEPTION 'audit unavailable'; END $$"
+        )
+        self.conn.execute(
+            "CREATE TRIGGER test_refuse_audit BEFORE INSERT ON security_audit_events "
+            "FOR EACH ROW EXECUTE FUNCTION test_refuse_audit()"
+        )
+        with self.assertRaises(DatabaseError):
+            self.begin(eid)
+        self.assertEqual(self.row(eid), settled)
+        self.assertEqual(self.registry.attempts(eid, project_id=self.project), [])
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT count(*) FROM execution_reservations r JOIN execution_attempts a "
+                "ON a.id = r.attempt_id WHERE a.execution_id = %s",
+                (eid,),
+            ).fetchone(),
+            (0,),
+        )
+        self.conn.execute("DROP TRIGGER test_refuse_audit ON security_audit_events")
+        # The retry that follows revives it, audited once.
+        self.assertEqual(self.begin(eid).attempt_number, 1)
+        self.assertEqual(self.row(eid)[:3], ("active", None, None))
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT count(*) FROM security_audit_events "
+                "WHERE event = 'execution.revived' AND resource_id = %s",
+                (eid,),
+            ).fetchone(),
+            (1,),
+        )
+
     def test_a_revived_execution_never_keeps_finished_at(self):
         execution, _ = self.register()
         eid = execution.execution_id
