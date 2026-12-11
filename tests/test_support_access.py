@@ -15,6 +15,8 @@ real HTTP (`POST /api/admin/projects/<id>/support`):
 """
 
 import secrets
+import threading
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from unittest import mock
@@ -546,6 +548,146 @@ class EndedGrantInvitationTests(_Support):
         self.assertEqual(pending.id, self.invitation.id)
         self.inv.redeem_invite_link(self.invitee, token_hash=self.link_token)
         self.assertEqual(self.store.role_of(self.project, self.invitee), "member")
+
+
+class ConcurrentIssuanceTests(_Support):
+    """Issuing an invitation and ending the grant serialize on the membership row.
+
+    The grant ends through plain SQL on `platform_role_assignments` (the operator
+    path), whose trigger cascades to the support membership without the Project
+    lock. Each test holds one side's transaction open, waits until the other side
+    is blocked on a lock, and only then commits.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.inv = InvitationStore(self.db)
+        self.join(role="admin", elevated=True)
+        self.invitee = self.user("invitee")
+        self.identities.link_identity(
+            self.invitee,
+            issuer="https://accounts.google.com",
+            subject=secrets.token_hex(8),
+            email="invitee@example.com",
+            email_verified=True,
+        )
+
+    def wait_until_blocked(self) -> None:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            [(waiting,)] = self.sql(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                "AND wait_event_type = 'Lock'"
+            )
+            if waiting:
+                return
+            time.sleep(0.02)
+        self.fail("the other transaction never waited for the lock")
+
+    def issue(self, kind: str, conn=None):
+        if kind == "email":
+            return self.inv.create_email_invitation(
+                self.project,
+                "invitee@example.com",
+                "member",
+                invited_by_user_id=self.helper,
+                token_hash=secrets.token_bytes(32),
+                ttl_seconds=3600,
+                conn=conn,
+            )
+        return self.inv.create_invite_link(
+            self.project,
+            "member",
+            created_by_user_id=self.helper,
+            token_hash=secrets.token_bytes(32),
+            ttl_seconds=3600,
+            max_uses=5,
+            conn=conn,
+        )
+
+    def revoke_by_sql(self, conn) -> None:
+        conn.execute(
+            "DELETE FROM platform_role_assignments WHERE user_id = %s AND role = 'platform_admin'",
+            (self.helper,),
+        )
+
+    def regrant_and_rejoin(self) -> None:
+        self.admin_service.grant_platform_admin(browser(self.root), self.helper, reason="back")
+        self.join(role="admin", elevated=True, reason="again")
+
+    def pending(self) -> tuple[int, int]:
+        [(emails,)] = self.sql(
+            "SELECT count(*) FROM project_email_invitations WHERE project_id = %s "
+            "AND invited_by_user_id = %s AND status = 'pending'",
+            self.project,
+            self.helper,
+        )
+        [(links,)] = self.sql(
+            "SELECT count(*) FROM project_invite_links WHERE project_id = %s "
+            "AND created_by_user_id = %s AND revoked_at IS NULL",
+            self.project,
+            self.helper,
+        )
+        return emails, links
+
+    def issuance_first(self, kind: str) -> None:
+        errors: list[BaseException] = []
+        with connect(self.url) as issuing, connect(self.url) as revoking:
+            issuing.autocommit = False
+            self.issue(kind, conn=issuing)
+
+            def revoke():
+                try:
+                    with revoking.transaction():
+                        self.revoke_by_sql(revoking)
+                except BaseException as exc:  # noqa: BLE001 - surfaced below
+                    errors.append(exc)
+
+            thread = threading.Thread(target=revoke)
+            thread.start()
+            self.wait_until_blocked()
+            issuing.commit()
+            thread.join(30)
+        self.assertEqual(errors, [])
+        self.assertIsNone(self.store.role_of(self.project, self.helper))
+        self.assertEqual(self.pending(), (0, 0))
+        self.regrant_and_rejoin()
+        self.assertEqual(self.pending(), (0, 0))
+        self.assertEqual(self.inv.pending_for_user(self.invitee), [])
+
+    def revocation_first(self, kind: str) -> None:
+        outcome: list[object] = []
+        with connect(self.url) as revoking:
+            revoking.autocommit = False
+            self.revoke_by_sql(revoking)
+
+            def issue():
+                try:
+                    outcome.append(self.issue(kind))
+                except InvitationUnavailableError as exc:
+                    outcome.append(exc.reason)
+
+            thread = threading.Thread(target=issue)
+            thread.start()
+            self.wait_until_blocked()
+            revoking.commit()
+            thread.join(30)
+        self.assertEqual(outcome, ["issuer_not_authorized"])
+        self.assertEqual(self.pending(), (0, 0))
+        self.regrant_and_rejoin()
+        self.assertEqual(self.pending(), (0, 0))
+
+    def test_an_email_invitation_first_is_revoked_by_the_waiting_revocation(self):
+        self.issuance_first("email")
+
+    def test_an_invite_link_first_is_revoked_by_the_waiting_revocation(self):
+        self.issuance_first("link")
+
+    def test_a_revocation_first_refuses_the_waiting_email_invitation(self):
+        self.revocation_first("email")
+
+    def test_a_revocation_first_refuses_the_waiting_invite_link(self):
+        self.revocation_first("link")
 
 
 class StaleRowTests(_Support):
