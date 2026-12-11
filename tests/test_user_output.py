@@ -3,17 +3,24 @@
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import cloudpickle
 import pytest
 
-from nest import outcome, user_output
+from nest import code_files, outcome, user_output
+
+CLIENT_ROOT = Path("/Users/someone/work/proj")
+"""The caller's source project, on the caller's machine."""
 
 
 def run_worker(tmp_path, func, *, user_python: bool) -> subprocess.CompletedProcess:
-    """Runs `nest.worker` as the worker script does; its stdout and stderr are the job log."""
+    """
+    Runs `nest.worker` as the worker script does; its stdout and stderr are the job
+    log. The call is pickled as the SDK does, for a caller's project at `CLIENT_ROOT`.
+    """
     input_path, output_path = tmp_path / "input.pkl", tmp_path / "output.pkl"
-    input_path.write_bytes(cloudpickle.dumps((func, (), {})))
+    input_path.write_bytes(code_files.dumps((func, (), {}), CLIENT_ROOT, {}))
     argv = [sys.executable, "-m", "nest.worker", str(input_path), str(output_path)]
     if user_python:
         argv.append(sys.executable)
@@ -125,7 +132,7 @@ def chained():
         raise ValueError("wrapped") from exc
 """
 
-CLIENT_FILE = "/Users/someone/work/proj/pkg/boom.py"
+CLIENT_FILE = str(CLIENT_ROOT / "pkg" / "boom.py")
 """Where the function was defined on the caller's machine; not a path on the worker."""
 
 
@@ -205,12 +212,32 @@ def test_chained_exceptions_lose_the_worker_frames_too(tmp_path, user_python):
     _assert_no_host_path(traceback_text, tmp_path)
 
 
-def test_without_the_projects_file_only_its_name_is_shown(tmp_path):
-    # No source shipped: the caller's path is not shown, the line number is.
+def test_an_older_sdks_caller_path_is_found_in_the_project(tmp_path, monkeypatch):
+    # An SDK before #327 with cloudpickle 3.1.2 sent the caller's absolute path.
+    monkeypatch.setattr(code_files._Names, "filename", lambda self, code: code.co_filename)
+    _ship_source(tmp_path)
     _, traceback_text, _ = _shown(tmp_path, _client_function("explode"), user_python=False)
-    assert '  File "boom.py", line 10, in explode\n' in traceback_text
-    assert '  File "boom.py", line 5, in helper\n' in traceback_text
+    assert '  File "pkg/boom.py", line 10, in explode\n    return helper()\n' in traceback_text
     _assert_no_host_path(traceback_text, tmp_path)
+
+
+def test_without_the_projects_file_its_path_is_shown_without_lines(tmp_path):
+    # No source shipped: the path in the project and the line number, no source line.
+    _, traceback_text, _ = _shown(tmp_path, _client_function("explode"), user_python=False)
+    assert '  File "pkg/boom.py", line 10, in explode\n' in traceback_text
+    assert '  File "pkg/boom.py", line 5, in helper\nZeroDivisionError' in traceback_text
+    _assert_no_host_path(traceback_text, tmp_path)
+
+
+def test_a_project_relative_name_is_read_only_from_that_file(tmp_path):
+    # `pkg/boom.py` was left out of the archive: another `boom.py` is not its source.
+    (tmp_path / "source").mkdir()
+    (tmp_path / "source" / "boom.py").write_text("# another file\n" * 20)
+    _, traceback_text, _ = _shown(tmp_path, _client_function("explode"), user_python=False)
+    assert '  File "pkg/boom.py", line 10, in explode\n  File "pkg/boom.py", line 5' in (
+        traceback_text
+    )
+    assert "another file" not in traceback_text
 
 
 def test_a_name_that_is_not_a_file_is_kept(tmp_path):
@@ -256,7 +283,7 @@ def test_a_project_file_named_like_the_worker_keeps_its_frames_through_the_sdk(
 
     (tmp_path / "source" / "nest").mkdir(parents=True)
     (tmp_path / "source" / "nest" / "worker.py").write_text(BOOM)
-    func = _client_function("chained", "/Users/someone/work/proj/nest/worker.py")
+    func = _client_function("chained", str(CLIENT_ROOT / "nest" / "worker.py"))
     _, traceback_text, _ = _shown(tmp_path, func, user_python=user_python)
     for line in (19, 21):
         assert f'  File "nest/worker.py", line {line}, in chained\n' in traceback_text
