@@ -107,7 +107,7 @@ from .config import (
     load_client_config,
 )
 from .errors import ProjectSelectionError
-from .execution import DEFAULT_LOG_BYTES, MAX_LOG_BYTES
+from .execution import DEFAULT_LOG_BYTES, MAX_LOG_BYTES, error_text
 from .login import (
     AuthError,
     CredentialsFileError,
@@ -1182,7 +1182,7 @@ def _print_status(status) -> None:
     if status.outcome is not None:
         print(f"  outcome:    {status.outcome}")
     if status.error_kind is not None:
-        print(f"  error:      {status.error_kind}: {status.error_message or ''}".rstrip())
+        print(f"  error:      {error_text(status.error_kind, status.error_message)}")
     if status.build_log_tail:
         print("  build log (last lines):")
         for line in status.build_log_tail.splitlines():
