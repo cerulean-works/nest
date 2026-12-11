@@ -644,7 +644,7 @@ class ConsoleInstallRefTests(unittest.TestCase):
         assert google is not None
         self.assertEqual(
             connect_payload(google.console, "https://nest.example.com", None)["install"],
-            "uv add 'nest @ git+https://github.com/cerulean-works/nest@main'",
+            "uv add 'cerulean-nest @ git+https://github.com/cerulean-works/nest@main'",
         )
         google = self.load(NEST_CONSOLE_INSTALL_REF="v0.1.0a5")
         assert google is not None
@@ -652,6 +652,13 @@ class ConsoleInstallRefTests(unittest.TestCase):
         self.assertEqual(
             connect_payload(google.console, "https://nest.example.com", None)["install"],
             "uv add 'nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5'",
+        )
+        # A tag released to PyPI installs from there.
+        google = self.load(NEST_CONSOLE_INSTALL_REF="v0.1.0a6")
+        assert google is not None
+        self.assertEqual(
+            connect_payload(google.console, "https://nest.example.com", None)["install"],
+            "uv add cerulean-nest==0.1.0a6",
         )
 
     def test_anything_but_main_or_a_release_tag_is_refused(self):

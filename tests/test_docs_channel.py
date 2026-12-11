@@ -39,9 +39,9 @@ EARLY_ACCESS_PIN = "5aeb74acf464f80ad6da9433dfad79c9b64af486"
 
 
 def release_install() -> str:
-    """The release install this checkout's docs give: `@v<package version>`."""
+    """The release install this checkout's docs give: `cerulean-nest==<package version>`."""
     version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
-    return f"cerulean-works/nest@v{version}"
+    return f"cerulean-nest=={version}"
 
 
 # The hosted profile is the SDK's default (H09), so Release's login needs no setting.

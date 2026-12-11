@@ -46,7 +46,7 @@ def release_tag() -> str:
 
 
 def release_install() -> str:
-    return f'uv add "nest @ git+https://github.com/cerulean-works/nest@{release_tag()}"'
+    return f'uv add "cerulean-nest=={release_tag().removeprefix("v")}"'
 
 
 FENCE = re.compile(r"```(\w*)\n(.*?)```", re.DOTALL)
@@ -178,7 +178,7 @@ class QuickstartTests(unittest.TestCase):
         example = (ROOT / "examples" / "hosted_remote.py").read_text()
         self.assertIn("@nest.remote(cpu=1)\ndef compute(x):", example)
         self.assertIn("return x * 2", example)
-        self.assertIn(f"cerulean-works/nest@{release_tag()}", example)
+        self.assertIn(f"cerulean-nest=={release_tag().removeprefix('v')}", example)
         self.assertNotIn(EARLY_ACCESS_PIN, example)
 
 

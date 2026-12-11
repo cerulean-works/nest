@@ -18,7 +18,7 @@ step; this page collects the settings.
 | Sign-in and Web Console origin | `https://main.nest.cerulean.works` |
 | Web Console | `https://main.nest.cerulean.works/console` |
 | Public gRPC gateway | `grpc.main.nest.cerulean.works:443`, verified TLS with a publicly trusted certificate |
-| SDK to install | the development build, `nest @ git+https://github.com/cerulean-works/nest@main`, or the exact commit Main runs (ask its operator) |
+| SDK to install | the development build, `cerulean-nest @ git+https://github.com/cerulean-works/nest@main`, or the exact commit Main runs (ask its operator) |
 
 ## Connect
 

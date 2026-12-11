@@ -1,14 +1,14 @@
-# Run this only once v0.1.0a5 is listed on https://github.com/cerulean-works/nest/releases
+# Run this only once v0.1.0a6 is listed on https://github.com/cerulean-works/nest/releases
 # /// script
 # requires-python = ">=3.14"
-# dependencies = ["nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"]
+# dependencies = ["cerulean-nest==0.1.0a6"]
 # ///
 """
 The smallest program that runs a function on Cerulean-hosted Nest, with uv.
 
 Hosted Early Access profile (public gateway with verified TLS, no Tailscale; see
 docs/source/quickstart.md and docs/source/early-access.md). The dependency above
-installs the release v0.1.0a5: run this only once v0.1.0a5 is listed on
+installs the release v0.1.0a6: run this only once v0.1.0a6 is listed on
 https://github.com/cerulean-works/nest/releases. In a terminal without settings
 from another connection:
 

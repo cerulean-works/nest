@@ -4,13 +4,14 @@ This page is for maintainers. It explains how a tagged Early Access release diff
 from `main` and lists what to check before creating the next pre-release tag.
 Creating a tag, changing the package version, publishing a release and deploying
 are explicit maintainer and operator actions; nothing in this repository does them
-on its own initiative.
+on its own initiative. The [Release workflow](#the-release-workflow) carries out
+the first three once a maintainer starts it.
 
 ## Four kinds of version
 
 | Kind | Where it lives | What it tells you |
 | --- | --- | --- |
-| **Source package version** | `version` in `pyproject.toml` (and the `nest` entry of `uv.lock`) | The version string Python reports. It is changed only by a reviewed commit, so many commits share it |
+| **Source package version** | `version` in `pyproject.toml` (and the `cerulean-nest` entry of `uv.lock`) | The version string Python reports. It is changed only by a reviewed commit or by the [Release workflow](#the-release-workflow), so many commits share it |
 | **Release tag** | A `v*` Git tag and its GitHub Release | An immutable commit that a maintainer chose to publish |
 | **Commit** | The SHA pinned in a user's `uv.lock`, or the Controller's checkout | What is actually installed or running. Compare commits, not version strings |
 | **Deployed revision** | The commit, schema and HPC runtime digest of a running Controller | Ask the operator; `nest-db status` shows the schema and [the runtime image page](runtime-image) shows the digest |
@@ -29,7 +30,7 @@ the `release` branch at
 own version of the docs.
 
 **What users install:** the [Quickstart](quickstart) and
-[Install Nest](installation) install the release `v0.1.0a5` once it is listed on
+[Install Nest](installation) install the release `v0.1.0a6` once it is listed on
 the Releases page; nobody installs it before it is listed there. Developers install the
 development build from `main`, labeled as such. Before `v0.1.0a5`, members of the
 hosted Early Access pilot installed the Early Access commit `5aeb74a` (no
@@ -146,6 +147,7 @@ To turn it off again, delete the variable and rebuild `main`.
 | `Docs` (`.github/workflows/docs.yml`) | Builds and publishes a separate docs version for the tag |
 | `HPC runtime image` (`.github/workflows/hpc-runtime-image.yml`) | Adds the tag to the digest `main` already published for that commit; fails if the commit is not on `main` or its `sha-` image is missing (see [Published images](runtime-image#published-images)) |
 | Dokploy (configured outside this repository) | Nothing. The Release application deploys the head of the `release` branch, only when the operator presses Deploy (see [Release branch docs](#release-branch-docs)). It is a separate Compose application from the Main deployment, which follows `main` |
+| `Release` (`.github/workflows/release.yml`) | Builds the tagged commit at the tag's version, publishes it to PyPI as `cerulean-nest` and as a GitHub Release, and commits the version to `main` if `main` names an older one (see [The Release workflow](#the-release-workflow)) |
 | `Tests` (`.github/workflows/tests.yml`) | Runs the test suite again on the tagged commit |
 | `Controller container`, `Code Quality` | Not triggered by tags; they run on `main` and pull requests |
 
@@ -175,7 +177,7 @@ order below follows from that.
      [Quickstart](quickstart), [Connect to Cerulean-hosted Nest](hosted-connection),
      the docs landing page and the README. Each first says to check that the
      target is listed on the Releases page, then gives the pinned command
-     `uv add "nest @ git+https://github.com/cerulean-works/nest@<target-tag>"` as
+     `uv add "cerulean-nest==<target-version>"` as
      the ordinary install (see [How `main` and tagged docs differ](#how-main-and-tagged-docs-differ)),
      with the example `uv.lock` entry and upgrade output that show the version
      string;
@@ -328,16 +330,18 @@ For `v0.1.0a5`, the tag waits for all of these:
 
 **The tag.**
 
-6. **Pushes the tag** on the commit checked in step 3, and publishes the GitHub
-   Release as a pre-release.
+6. **Starts the Release workflow** on the commit checked in step 3: pushes the tag,
+   or runs the workflow with the exact version (see
+   [The Release workflow](#the-release-workflow)). It publishes the package to PyPI
+   and the GitHub Release, a pre-release for an `a`, `b` or `rc` version.
 
 **After the tag.**
 
 7. **Verifies the published release:** the tag's docs version exists and its
    Install page shows the pinned command for this tag (the docs site is behind
    Cloudflare Access, so a signed-in operator makes this check); a fresh
-   `uv add "nest @ git+https://github.com/cerulean-works/nest@<tag>"` resolves in
-   `uv.lock` to the commit verified before the tag, installs the package version
+   `uv add "cerulean-nest==<version>"` installs from PyPI the wheel the `Release`
+   workflow built from the commit verified before the tag, installs the package version
    that matches the tag, and `uv run nest --help` works; the same install from a
    clean client completes the hosted run checked before the tag; the runtime image
    tag points at the reviewed digest; and the operator confirms the deployed
@@ -356,3 +360,48 @@ Pushing a tag does not switch on the hosted profile default
 those are separate, reviewed actions in the [rollout runbook](hosted-rollout).
 When a release depends on them, as `v0.1.0a5` does, they are completed and
 verified **before** the tag, as release-specific gates.
+
+## The Release workflow
+
+`.github/workflows/release.yml` publishes one version everywhere at once: to PyPI as
+[`cerulean-nest`](https://pypi.org/project/cerulean-nest/), as a GitHub Release
+(its text is `docs/release-notes/v<version>.md`), and as `version` in
+`pyproject.toml` and `uv.lock` on `main`. A maintainer starts it in one of two ways:
+
+- **Run it by hand** (*Actions* > *Release* > *Run workflow*, on `main`) with a bump
+  (`patch`, `minor` or `major`) or an exact version. It sets the version with
+  `uv version`, moves the docs' release pins with `scripts/release/set_version.py`,
+  checks the docs with `tests/test_docs_release.py`, then commits the version to
+  `main`, tags that commit `v<version>` and pushes both. The tag starts the run that
+  publishes it. To release the version `main` already names (after a release-prep
+  pull request that set it), give that exact version: nothing is committed, only
+  tagged.
+- **Push a `v<version>` tag** on a commit of `main`. The run builds that commit at
+  the tag's version, publishes it, and commits the version to `main` if `main`
+  still names an older one.
+
+Either way the docs check runs at the new version before anything is pushed or
+published, so a release whose notes (`docs/release-notes/v<version>.md`) or
+release-prep docs are missing is refused, with the failing test naming what is
+missing. `set_version.py` moves only the phrases that name the current release
+(`cerulean-nest==<version>`, "the release `v<version>`", the Install page's example
+lock entries); everything else a release changes is the release-prep pull request.
+`deploy/environments/release.env.example` (`NEST_CONSOLE_INSTALL_REF`) is the
+operator's, and the workflow leaves it alone.
+
+The workflow never deploys. A version commit pushed by the workflow to `main` runs
+`main`'s workflows like any other commit, and `HPC runtime image` waits for that
+commit's image before promoting the tag.
+
+**Setup, once:**
+
+1. On PyPI, add a trusted publisher for `cerulean-nest` (a *pending publisher*
+   until the first upload): owner `cerulean-works`, repository `nest`, workflow
+   `release.yml`, environment `pypi`.
+2. In the repository settings, create the `pypi` environment; add required
+   reviewers to it to approve every upload.
+3. Add a deploy key with write access and store its private key as the
+   `RELEASE_DEPLOY_KEY` Actions secret. Allow *Deploy keys* to bypass the rulesets
+   of `main`, so the version commit can be pushed without a pull request. Pushes
+   made with the key, unlike those made with `GITHUB_TOKEN`, start the tag's own
+   workflows (`Release`, `Docs`, `HPC runtime image`, `Tests`).

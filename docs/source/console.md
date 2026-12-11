@@ -118,7 +118,8 @@ comes first.
 The *Connect* page is the onboarding path from the browser to a first remote call.
 It shows, for the Project chosen on the page:
 
-1. **Install Nest** (once per uv project): `uv add 'nest @ git+…'`.
+1. **Install Nest** (once per uv project): `uv add 'cerulean-nest==<version>'` on a Release
+   deployment, the development build from Git on a Main one.
 2. **Connect and sign in** (each new terminal): the `export` lines of the chosen
    connection profile, `uv run nest login` and `uv run nest auth status --check`.
 3. **Select the Project**: `uv run nest projects use <id>` with the Project's ID
