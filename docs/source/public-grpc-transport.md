@@ -277,8 +277,9 @@ A gateway in between therefore has to meet all of these conditions:
    allows about 100–125 s, so this condition rules it out.
 2. **Survive idle timeouts in NAT and firewalls on the client's network.** gRPC
    keepalive PINGs (`grpc.keepalive_time_ms`) refresh the client-to-gateway hop.
-   Envoy PINGs the client every 30 s, and the SDK's hosted profile sends a
-   keepalive every 30 s during a call. The gateway must not PING the Controller;
+   Envoy PINGs the client every 30 s, and the SDK PINGs the gateway every 30 s
+   while it holds a connection, and closes one whose PING goes unanswered for
+   10 s. The gateway must not PING the Controller;
    the Controller accepts at most one PING without data every 20 seconds (see
    [Public API security](public-api-security#bounds)).
 3. **Accept that a cut call does not cancel a submitted job.** The Controller
@@ -389,8 +390,14 @@ of the keepalive, message-size, origin and header-trust points is described in
     1200 s.
 - **Keepalive:**
   - The gateway PINGs clients every 30 s.
-  - The SDK's hosted profile sets `grpc.keepalive_time_ms` to 30 s with
-    `keepalive_permit_without_calls=0`. Envoy accepts that (measured).
+  - Through a Cerulean-hosted gateway the SDK sets `grpc.keepalive_time_ms` to
+    30 s and `grpc.keepalive_timeout_ms` and `grpc.http2.ping_timeout_ms` to 10 s,
+    with `keepalive_permit_without_calls=1` and no limit on PINGs without data.
+    Envoy answers PINGs with or without a call and has no PING rate limit of its
+    own; it never passes them to the Controller. `tests/test_keepalive.py` checks
+    this against the rendered configuration, and that a connection blackholed
+    between the client and the gateway fails within the keepalive interval plus
+    its timeout.
   - The gateway must **not** PING the Controller. The Controller sets
     `grpc.http2.min_recv_ping_interval_without_data_ms` (20 s) and
     `grpc.http2.max_ping_strikes` (2) explicitly; a sender that PINGs more often

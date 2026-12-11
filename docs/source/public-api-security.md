@@ -77,7 +77,7 @@ the network-level controls: the Controller still publishes no port, and the
 | Request metadata | 16 KiB | A session token, Project and request ID are well under 1 KiB. |
 | RPC worker threads | 4 | |
 | RPCs running or queued | 32 | Excess calls are refused at once instead of queueing without limit; memory is bounded by this times the message size. |
-| HTTP/2 PING without data | one per 20 s, 2 strikes | An explicit policy that accepts the SDK's 30 to 60 s keepalive; the gateway still must not PING the Controller upstream. |
+| HTTP/2 PING without data | one per 20 s, 2 strikes | An explicit policy that accepts the SDK's 30 to 60 s keepalive during a call; with no call open none is accepted, so the SDK PINGs between calls only through the gateway, whose Envoy answers them. The gateway still must not PING the Controller upstream. |
 | Calls per minute per client address | 600 (burst 60) | Before authentication: unauthenticated callers cost a database lookup each. |
 | Calls per minute per Nest User | 300 (burst 30) | After authentication, across all of a User's sessions. The SDK's status polling is well under it. |
 
