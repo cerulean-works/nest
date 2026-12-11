@@ -91,7 +91,6 @@ class ReleaseVersionTests(unittest.TestCase):
         self.assertIn(f'version = "{package_version()}"', install)
         # The condition comes before the command, so nobody runs it without reading it.
         self.assertLess(install.index(RELEASES_PAGE), install.index(f"nest@{tag}"))
-        self.assertIn("planned", install)
         pip = section(text, "### Install with pip")
         self.assertLess(
             pip.index(RELEASES_PAGE),

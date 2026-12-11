@@ -12,9 +12,12 @@ only worth using if measurements on the target Platform show it helps.
 
 > [!NOTE]
 > No benchmark has run on real hardware yet, and Nest's launch defaults are
-> unchanged. Running the benchmark needs separate operator approval. Profile
-> defaults do not reach real calls yet: the
-> [structured Slurm option model](slurm-options) is not wired into calls.
+> unchanged. Running the benchmark needs separate operator approval. The
+> [structured Slurm option model](slurm-options) is wired into calls: a Controller
+> that lists the `slurm` capability applies the operator's
+> [Platform Slurm profile](slurm-options#platform-slurm-profiles) to every call.
+> Until an operator defines a tuned profile for a Platform, its default stays
+> `native`, which sets nothing, so a benchmark result changes no call by itself.
 
 ## What Nest launches today
 
@@ -200,11 +203,55 @@ Two profiles ship:
   variants resolve differently on contrasting Platforms. Every binding and hint
   variant is unsupported there, so its only step default is native.
 
-**Proposed profile names** (not final, not implemented): `native` (today's launch),
-`throughput` and `latency` (if measurements show distinct winners for compute
-throughput and small-message collectives), and `auto` (the reviewed default for a
-Platform, which stays `native` until evidence justifies a change). No universal best
-setting is assumed.
+**Profile names.** A profile's `id` is chosen by the operator in the Platform's
+`SLURM_PROFILES` setting, see
+[Platform Slurm profiles](slurm-options#platform-slurm-profiles); the Platform's
+`default` names the one calls get without `slurm=`, and `native` always exists and
+sets nothing. Names this work may propose, if measurements show distinct winners
+for compute throughput and small-message collectives, are `throughput` and
+`latency`, with the Platform's `default` staying `native` until evidence justifies
+a change. These are proposals, not shipped names. No universal best setting is
+assumed.
+
+### Map a benchmark profile to an operator profile
+
+A `nest.bench.profile/v1` file is evidence about one Platform; an operator profile
+is the configuration the Controller reads. The operator writes the profile entry
+by hand from a **reviewed** bench profile (`status` is `reviewed`, not `proposed`
+or `synthetic`); no tool converts one into the other.
+
+| `nest.bench.profile/v1` | Operator profile entry | Rule |
+| --- | --- | --- |
+| `platform` | The Platform in the setting's name, `NEST_PLATFORM_<ID>_SLURM_PROFILES` | The profile applies to that Platform only |
+| `profile` | `id` | Choose the `id`; it is not copied automatically |
+| `version` | `version` | Bump it on every change; it is recorded with every attempt |
+| `srun.cpu_bind`, `mem_bind`, `distribution`, `hint` with a `value` | `defaults.srun.<option>` | Copy the `value`, which uses the vocabulary of [Supported options](slurm-options#supported-options) |
+| `srun.<option>` with `value: null` (native) | Omit the option | Nothing is passed to Slurm |
+| `srun.gpu_bind` | `defaults.srun.gpu_bind`, only `none` | Other values are refused |
+| `threads_per_core`, `cpus_per_task` | None | Benchmark variables only; a finding on CPUs per rank informs the Platform's `DISTRIBUTED_CPUS` |
+| `origin`, `evidence`, `note` on each field | None | Keep the report digest in the change request that adds the profile |
+| `applicability`, `capabilities`, `status`, `synthetic` | None | Check that the Platform still matches before enabling |
+| none (not benchmarked) | `defaults.sbatch`, `overridable`, `restricted`, `exclusive_nodes` | Operator policy; the harness neither measures nor sets them |
+
+For example, a reviewed profile whose measured `cpu_bind` is `cores` and
+`mem_bind` is `local`, with the other options native, becomes:
+
+```json
+{
+  "default": "native",
+  "profiles": [
+    {"id": "tuned", "version": 1,
+     "defaults": {"srun": {"cpu_bind": "cores", "mem_bind": "local"}},
+     "overridable": ["srun.cpu_bind", "srun.mem_bind"]}
+  ]
+}
+```
+
+Leaving `default` as `native` means only calls that select `slurm={"profile":
+"tuned"}` use it; setting `default` to `tuned` applies it to every call on the
+Platform, including distributed calls without `slurm=`, so roll the worker bundle
+out first. Setting `default` back to `native` or removing the profile is the
+rollback.
 
 ## Operator runbook
 
@@ -272,10 +319,12 @@ Main or Release capacity without that approval.
    silently or expand the budget.
 7. **Propose defaults.** A profile change cites the report digest for each
    measured value, states where it applies, keeps override precedence and a
-   rollback to `native`, and is reviewed separately from the harness. Profile
-   defaults reach real calls only once the profile layer of
-   [`nest.slurm_options`](slurm-options) is wired into the SDK, admission and
-   worker, and the benchmark evidence has been reviewed.
+   rollback to `native`, and is reviewed separately from the harness. Write the
+   entry as described in
+   [Platform Slurm profiles](slurm-options#platform-slurm-profiles) (see
+   [the mapping](#map-a-benchmark-profile-to-an-operator-profile)); it reaches calls
+   only when the operator sets it in the Platform's `SLURM_PROFILES` and, for a
+   restricted profile, grants it to a Project's account.
 
 ## Develop and test
 
