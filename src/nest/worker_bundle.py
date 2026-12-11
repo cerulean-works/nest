@@ -269,7 +269,10 @@ def compile_bytecode(directory: str | os.PathLike[str], *, python: str) -> None:
             f"Cannot precompile a {python} bundle with {sys.implementation.cache_tag}; "
             f"run it with the runtime image's Python"
         )
-    # Refuses symlinks and other unsafe entries before anything is written.
+    # Refuses symlinks (the bundle directory itself included) and other unsafe
+    # entries before anything is written.
+    if Path(directory).is_symlink():
+        raise BundleError(f"Worker bundle {str(directory)!r} is a symlink")
     _walk(Path(directory))
     site = Path(directory) / "site"
     if not site.is_dir():

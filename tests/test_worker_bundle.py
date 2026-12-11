@@ -893,6 +893,19 @@ def test_compiling_refuses_an_unsafe_bundle_before_writing(tmp_path):
     assert not list(tmp_path.rglob("*.pyc"))
 
 
+def test_compiling_refuses_a_symlinked_bundle_directory(tmp_path):
+    real = tmp_path / "real"
+    (real / "scripts").mkdir(parents=True)
+    (real / "site").mkdir()
+    (real / "site" / "m.py").write_text("")
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    with pytest.raises(BundleError, match="symlink"):
+        seal(link, machine="x86_64", python=sys.implementation.cache_tag, precompile=True)
+    assert not list(tmp_path.rglob("*.pyc"))
+    assert not (real / "SHA256SUMS").exists()
+
+
 def test_bytecode_is_not_written_for_another_python(tmp_path):
     root = tmp_path / "bundle"
     (root / "scripts").mkdir(parents=True)
