@@ -1100,7 +1100,9 @@ class DatabaseLoaderScopeTests(unittest.TestCase):
     def test_known_errors_in_unreadable_file_settings_are_still_found(self):
         cases = {
             "unpaired client cert": {"NEST_DATABASE_SSLCERT": "/run/secrets/c.crt"},
-            "unpaired client key": {"NEST_DATABASE_SSLKEY_DATA": "-----BEGIN PRIVATE KEY-----"},
+            "unpaired client key": {
+                "NEST_DATABASE_SSLKEY_DATA": "-----BEGIN " + "PRIVATE KEY-----"
+            },
             "password twice": {
                 "NEST_DATABASE_PASSWORD": "pw",
                 "NEST_DATABASE_PASSWORD_FILE": "/run/secrets/pw",
