@@ -9,7 +9,7 @@ return value.
 import nest
 
 
-@nest.remote(gpu=8, nodes=2, project=".")
+@nest.remote(gpu=8, nodes=2)
 def train():
     import os
 

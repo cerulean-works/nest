@@ -76,10 +76,12 @@ def _client(tmp_path: Path, how: str) -> execution_pb2.ExecuteRequest:
         (project / "boom.py").write_text(script)
         argv = [sys.executable, "-u", "boom.py", str(out)]
         stdin = None
-    elif how == "project":  # The same, with project=".": its dependency files too.
+    elif how in ("project", "discovered"):
+        # With a uv.lock, its dependency files too: from the source root, or named
+        # by the deprecated project=".".
         (project / "boom.py").write_text(script)
         (project / "uv.lock").write_text("version = 1\n")
-        argv = [sys.executable, "-u", "boom.py", str(out), "."]
+        argv = [sys.executable, "-u", "boom.py", str(out), *(["."] if how == "project" else [])]
         stdin = None
     elif how == "exec":  # A runner that execs the file's text under a pseudo-name.
         (project / "boom.py").write_text(script)
@@ -116,7 +118,7 @@ def _client(tmp_path: Path, how: str) -> execution_pb2.ExecuteRequest:
     request = execution_pb2.ExecuteRequest()
     request.ParseFromString(out.read_bytes())
     assert request.HasField("source") == (how != "loose")
-    assert request.HasField("environment") == (how == "project")
+    assert request.HasField("environment") == (how in ("project", "discovered"))
     # No directory of the caller's machine is sent: not in the pickled call, not
     # anywhere in the request, not in the source archive's names.
     sent = request.SerializeToString() + gzip.decompress(request.source.archive)
@@ -161,7 +163,9 @@ def _worker(tmp_path: Path, request, *, user_python: bool) -> tuple[str, str]:
 
 
 @pytest.mark.parametrize("user_python", [False, True])
-@pytest.mark.parametrize("how", ["script", "project", "exec", "stdin", "bundle", "loose"])
+@pytest.mark.parametrize(
+    "how", ["script", "project", "discovered", "exec", "stdin", "bundle", "loose"]
+)
 def test_the_rendered_traceback_names_the_users_file(tmp_path, how, user_python):
     request = _client(tmp_path, how)
     console, cli = _worker(tmp_path, request, user_python=user_python)
@@ -194,6 +198,16 @@ def test_the_rendered_traceback_names_the_users_file(tmp_path, how, user_python)
         assert "<dynamic-code>" not in text and "<stdin>" not in text
         for leaked in (str(tmp_path), "/hpc/jobs/", CANARY, "nest/worker.py", "cloudpickle"):
             assert leaked not in text
+
+
+def test_project_and_discovery_send_the_same_root_and_names(tmp_path):
+    """The deprecated `project="."` and discovery share one source root (#354)."""
+    legacy = _client(tmp_path / "legacy", "project")
+    discovered = _client(tmp_path / "discovered", "discovered")
+    assert legacy.environment == discovered.environment
+    assert legacy.source.digest == discovered.source.digest
+    assert _code_filenames(cloudpickle.loads(legacy.payload)[0].__code__) == {"boom.py"}
+    assert _code_filenames(cloudpickle.loads(discovered.payload)[0].__code__) == {"boom.py"}
 
 
 # The request as sent: which file names the code carries.

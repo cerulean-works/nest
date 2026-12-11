@@ -7,7 +7,7 @@ exactly the GPUs Slurm allocated to the job.
 import nest
 
 
-@nest.remote(gpu=1, project=".")
+@nest.remote(gpu=1)
 def matmul():
     """Multiplies two matrices on the allocated GPU."""
     import torch
@@ -22,7 +22,8 @@ print(matmul.remote())  # (1, 32768.0)
 ```
 
 `gpu` is the number of GPUs per node, passed to Slurm as `--gpus-per-node`. Install
-a CUDA build of your framework through the [project's dependencies](project-dependencies);
+a CUDA build of your framework through the [project's dependencies](project-dependencies)
+(the `pyproject.toml` and `uv.lock` of the project the function is defined in);
 the driver comes from the compute node.
 
 ## How the worker exposes GPUs

@@ -1,7 +1,7 @@
 import nest
 
 
-@nest.remote(gpu=1, project="examples/uv_demo")
+@nest.remote(gpu=1)
 def compute():
     """
     Formats a number with a project dependency and reports the Python prefix.

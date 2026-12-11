@@ -136,7 +136,7 @@ subclass of `PythonVersionMismatchError`, but `remote_type` is a string that nam
 only the exact class. The Controller records both as `remote_application_error`;
 the attempt's error message names the type.
 
-A call without `project=` runs in the Platform's Nest worker, which has no
+A call without a [project environment](project-dependencies) runs in the Platform's Nest worker, which has no
 `requires-python` of yours to change. For a mismatch there, call from a client on
 the Python minor version the message names, or ask the Platform operator to update
 the worker.

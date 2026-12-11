@@ -3,7 +3,7 @@ Choosing the Nest Project a call runs in when `NEST_PROJECT_ID` is unset (E07).
 
 A *Nest Project* is the server-side group whose membership, Provider approval and
 Platform grants decide who may run what. It is unrelated to the local directory a
-call's Python environment comes from (`remote(project=...)`).
+call's Python environment comes from (its source root).
 
 [`project_selection.select_project`] decides, in this order:
 

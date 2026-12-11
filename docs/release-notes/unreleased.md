@@ -8,6 +8,24 @@
 
 ## SDK
 
+- **Dependency files come from the source root; `project=` is deprecated.** A
+  remote call now sends the `pyproject.toml` and `uv.lock` of its discovered source
+  root (the same root whose source it sends, taken from that packaged source, so
+  `.gitignore`, `[tool.nest.source] exclude`, symlink and size rules apply) and
+  runs in the environment built from them, without `project=`. A source root with a `pyproject.toml` but no
+  `uv.lock` runs in the standard runtime as before, with a one-line hint to run
+  `uv lock`. A lock that installs local packages (uv workspace members, path
+  dependencies) builds no environment either, with a hint, since the build gets
+  only the two files; the workspace is still sent as source. `source=False` sends
+  neither source nor dependency files. **Behaviour
+  change:** a project with a `uv.lock` that used no `project=` now builds and uses
+  its environment, and is refused before anything is sent when its
+  `requires-python` excludes the client's Python; pass `source=False` to keep the
+  old behaviour. `project=` keeps working in this release with a
+  `DeprecationWarning` naming the discovered root, and a call whose `project=` is
+  not the discovered source root is refused with `nest.client.ProjectConflictError`.
+  **`project=` will be removed in a future release.** The same files give the same
+  environment ID, so environments built with `project="."` are reused (#354).
 - **A remote traceback shows your code, not Nest's.** The exception's
   `remote_traceback` and message, and the run's output, leave out the worker's
   own frames and show your files relative to your project, with their lines, and
