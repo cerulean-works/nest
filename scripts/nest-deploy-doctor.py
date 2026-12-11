@@ -1253,37 +1253,63 @@ def database_tls_client_problems(values: dict[str, str], parts, query: dict) -> 
     return problems
 
 
+DATABASE_LOADER_SETTINGS = (
+    "NEST_DATABASE_URL",
+    "NEST_DATABASE_TLS_REQUIRED",
+    "NEST_DATABASE_SSLMODE",
+    "NEST_DATABASE_SSLROOTCERT",
+    "NEST_DATABASE_SSLROOTCERT_DATA",
+)
+CA_PLACEHOLDER = "-----BEGIN CERTIFICATE-----"
+DATABASE_FILES_NOT_CHECKED = (
+    "the CA, client certificate, key and password files are paths inside the Controller "
+    "container and were not read or verified here"
+)
+
+
+def _nest_config():
+    """`nest.config` of this checkout, else an installed Nest, else `None`."""
+    import os
+
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "src")
+    paths = [src] if os.path.isdir(os.path.join(src, "nest")) else []
+    for extra in (paths, []):
+        added = [p for p in extra if p not in sys.path]
+        sys.path[:0] = added
+        try:
+            from nest import config
+
+            return config
+        except (ImportError, SyntaxError):
+            sys.modules.pop("nest", None)
+        finally:
+            for p in added:
+                sys.path.remove(p)
+    return None
+
+
 def nest_database_problems(values: dict[str, str]) -> list[str] | None:
     """What the Controller's own loader, `nest.config.load_database_config`, refuses in
     these `NEST_DATABASE_*` settings; `None` when Nest cannot be imported here (this
-    tool otherwise needs no Nest install), so the caller uses its own reading. Its
-    messages never carry a secret value. A CA given as a file names a path inside the
-    Controller container that this host cannot read, so it is replaced by a
-    placeholder of the same kind; nothing is read from disk."""
-    import os
+    tool otherwise needs no Nest install), so the caller uses its own reading.
 
-    try:
-        try:
-            from nest import config
-        except ImportError:
-            src = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "src")
-            if not os.path.isdir(os.path.join(src, "nest")):
-                return None
-            sys.path.insert(0, src)
-            try:
-                from nest import config
-            finally:
-                sys.path.remove(src)
-    except (ImportError, SyntaxError):
+    Only the settings in DATABASE_LOADER_SETTINGS go in, blank ones as absent. A CA
+    given as a file is a path inside the Controller container, which this host cannot
+    read, so a placeholder of the same kind stands in for it: the loader still sees
+    that a CA is given, rejects a second source, and applies its TLS rules, but no
+    file is opened. The password, client certificate and key files are never passed.
+    The loader's own echo of an invalid setting value is cut off."""
+    config = _nest_config()
+    if config is None:
         return None
-    env = {k: v for k, v in values.items() if k.startswith("NEST_DATABASE_")}
+    env = {k: values[k].strip() for k in DATABASE_LOADER_SETTINGS if values.get(k, "").strip()}
     if env.get("NEST_DATABASE_SSLROOTCERT") and "NEST_DATABASE_SSLROOTCERT_DATA" not in env:
-        env["NEST_DATABASE_SSLROOTCERT_DATA"] = "-----BEGIN CERTIFICATE-----"
+        env["NEST_DATABASE_SSLROOTCERT_DATA"] = CA_PLACEHOLDER
         del env["NEST_DATABASE_SSLROOTCERT"]
     try:
         config.load_database_config(env)
     except config.ConfigError as error:
-        return list(error.problems)
+        return [re.sub(r", got .*$", " (value not shown)", p) for p in error.problems]
     return []
 
 
@@ -1387,7 +1413,12 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
             "NEST_POSTGRES_TLS_HOSTNAME (such as nest-postgres-main) and its own CA",
         )
     where = f"local-db server {host}" if local_db else f"external database {host}"
-    return Check("database_tls", "PASS", f"verify-full with a configured CA to the {where}")
+    scope = (
+        f"; {DATABASE_FILES_NOT_CHECKED}"
+        if loader_problems is not None
+        else "; Nest is not importable here, so the doctor's own reading was used, not the loader"
+    )
+    return Check("database_tls", "PASS", f"verify-full with a configured CA to the {where}{scope}")
 
 
 def service_execution_check(values: dict[str, str]) -> Check:
