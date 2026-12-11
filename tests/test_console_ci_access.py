@@ -508,6 +508,23 @@ class CIAccessBrowserTests(_BrowserBase, _CIBase):
         self.page.get_by_role("table", name="Recent sign-ins").get_by_role(
             "cell", name="42", exact=True
         ).wait_for()
+
+        # A sign-in GitHub's token said less about: not recorded, never a blank cell.
+        def unrecorded(route):
+            response = route.fetch()
+            body = response.json()
+            body["exchanges"] = [
+                {**e, "run_id": None, "run_attempt": None, "event_name": None}
+                for e in body["exchanges"]
+            ]
+            route.fulfill(response=response, json=body)
+
+        self.page.route("**/ci-access/requests/*", unrecorded)
+        self.page.reload()
+        sign_ins = self.page.get_by_role("table", name="Recent sign-ins")
+        sign_ins.get_by_role("cell", name="—", exact=True).first.wait_for()
+        self.assertEqual(sign_ins.get_by_role("cell", name="—", exact=True).count(), 2)
+        self.page.unroute("**/ci-access/requests/*")
         self.page.get_by_role("button", name="Revoke", exact=True).click()
         dialog = self.dialog()
         dialog.get_by_label("Reason", exact=True).fill("rotating")

@@ -233,6 +233,10 @@
 			</Section>
 
 			<Section id="members-h" title="Members" count={members.length}>
+				<p class="mb-3 max-w-2xl text-body text-muted-foreground">
+					The Owner and Admins invite and manage members from the Project’s own page. Being a
+					platform administrator doesn’t make you one.
+				</p>
 				{#if access.members}
 					<Table
 						columns={MEMBER_COLUMNS}

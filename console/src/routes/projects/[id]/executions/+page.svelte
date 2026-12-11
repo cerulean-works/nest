@@ -64,7 +64,11 @@
 	);
 	const filtered = $derived(stateFilter !== ANY || range !== '0' || mine);
 
+	/** The newest read: an earlier one that lands after it is for filters no longer chosen. */
+	let latest = 0;
+
 	async function read(page: string | null) {
+		const id = ++latest;
 		loading = true;
 		failure = null;
 		try {
@@ -78,14 +82,15 @@
 						page
 					})
 			);
+			if (id !== latest) return;
 			rows = page ? [...shown, ...answer.executions] : answer.executions;
 			next = answer.next_page_token;
 			platform = answer.platform;
 			reason = answer.reason;
 		} catch (error) {
-			failure = describe(error);
+			if (id === latest) failure = describe(error);
 		} finally {
-			loading = false;
+			if (id === latest) loading = false;
 		}
 	}
 
@@ -103,11 +108,11 @@
 
 	const COLUMNS: Column<ExecutionRow>[] = [
 		{ id: 'id', label: 'Execution', minWidth: 160, cell: runCell },
-		{ id: 'state', label: 'State', width: 130, cell: stateCell },
-		{ id: 'created', label: 'Accepted', from: 'sm', width: 120, cell: createdCell },
+		{ id: 'state', label: 'State', width: 150, cell: stateCell },
+		{ id: 'created', label: 'Accepted', from: 'sm', width: 140, cell: createdCell },
 		{ id: 'elapsed', label: 'Duration', align: 'end', from: 'md', format: (r) => elapsed(r) },
-		{ id: 'owner', label: 'Submitter', from: 'lg', width: 160, cell: ownerCell },
-		{ id: 'shape', label: 'Resources', from: 'lg', width: 190, cell: shapeCell },
+		{ id: 'owner', label: 'Submitter', from: 'lg', width: 140, cell: ownerCell },
+		{ id: 'shape', label: 'Resources', from: 'lg', width: 170, cell: shapeCell },
 		{ id: 'job', label: 'Slurm job', align: 'end', from: 'lg', cell: jobCell }
 	];
 </script>
@@ -133,9 +138,12 @@
 {/snippet}
 
 {#snippet stateCell(r: ExecutionRow)}
-	<span class="flex min-w-0" {@attach hint(r.error_kind)}>
-		<StateMark state={toneOf(r.state)} label={stateLabel(r.state, r.cancel_requested)} />
+	{@const label = stateLabel(r.state, r.cancel_requested)}
+	<span class="flex min-w-0" {@attach hint(r.error_kind ?? (r.cancel_requested ? label : null))}>
+		<StateMark state={toneOf(r.state)} {label} />
 	</span>
+	<!-- Why the run failed, as text: the hint needs a pointer, and the row's link covers it. -->
+	{#if r.error_kind}<span class="sr-only">({r.error_kind})</span>{/if}
 {/snippet}
 
 {#snippet createdCell(r: ExecutionRow)}
@@ -160,14 +168,15 @@
 	{/if}
 {/snippet}
 
+<!-- "—" where Nest has no record of a value: a blank cell could pass for a display fault. -->
 {#snippet shapeCell(r: ExecutionRow)}
 	<span class="min-w-0 truncate" {@attach hint(shape(r.resources))}>
-		{[shapeCore(r.resources), r.resources.partition].filter(Boolean).join(' · ')}
+		{[shapeCore(r.resources), r.resources.partition].filter(Boolean).join(' · ') || '—'}
 	</span>
 {/snippet}
 
 {#snippet jobCell(r: ExecutionRow)}
-	<span class="font-mono text-small">{r.slurm_job_id ?? ''}</span>
+	<span class="font-mono text-small">{r.slurm_job_id ?? '—'}</span>
 {/snippet}
 
 {#if notGranted}

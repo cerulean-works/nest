@@ -53,10 +53,10 @@
 			id: 'run',
 			label: 'Run',
 			format: (e) =>
-				(e.run_id ?? '') +
+				(e.run_id ?? '—') +
 				(e.run_attempt && e.run_attempt !== '1' ? ` (attempt ${e.run_attempt})` : '')
 		},
-		{ id: 'event', label: 'Event', from: 'sm', width: 140, format: (e) => e.event_name ?? '' },
+		{ id: 'event', label: 'Event', from: 'sm', width: 140, format: (e) => e.event_name ?? '—' },
 		{ id: 'state', label: 'Session', from: 'sm', width: 90, format: sessionState }
 	];
 	const EXECUTIONS: Column<CIExecution>[] = [

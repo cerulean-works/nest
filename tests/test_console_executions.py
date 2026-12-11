@@ -1166,6 +1166,134 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         self.shoot("executions-list")
         self.assertEqual(self.problems, [])
 
+    def rows(self, page, *changes: dict) -> list[str]:
+        """Lists the one real run once per change, each edited, under an ID of its own."""
+        execution_id = self.submit_as(self.member)
+        ids = [f"{n}{execution_id[1:]}" for n in range(len(changes))]
+
+        def answer(route):
+            response = route.fetch()
+            body = response.json()
+            [run] = body["executions"]
+            body["executions"] = [
+                {**run, "execution_id": i, **change} for i, change in zip(ids, changes, strict=True)
+            ]
+            route.fulfill(response=response, json=body)
+
+        page.route("**/executions?*", answer)
+        return ids
+
+    def test_the_list_says_why_a_run_failed_and_what_is_not_recorded(self):
+        ids = self.rows(
+            self.page,
+            {"state": "FAILED", "error_kind": "WORKER_LOST"},
+            {"state": "UNKNOWN", "slurm_job_id": None, "resources": {}},
+        )
+        self.listing()
+        table = self.page.get_by_role("table", name="Executions")
+        failed, unknown = (
+            table.get_by_role("row").filter(has=self.page.get_by_role("link", name=i[:12]))
+            for i in ids
+        )
+        # Columns: execution, state, accepted, duration, submitter, resources, Slurm job.
+        # The reason is text, which a screen reader reads without a pointer's hint.
+        self.assertIn("(WORKER_LOST)", failed.get_by_role("cell").nth(1).text_content() or "")
+        # An unknown run stays unknown, and no job or resources are made up for it.
+        self.assertEqual(
+            (unknown.get_by_role("cell").nth(1).text_content() or "").strip(), "Unknown"
+        )
+        self.assertEqual(unknown.get_by_role("cell").nth(5).inner_text().strip(), "—")
+        self.assertEqual(unknown.get_by_role("cell").nth(6).inner_text().strip(), "—")
+        # On a phone the state and its reason are still there, and the keyboard opens the run.
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        table.get_by_role("columnheader", name="Slurm job").wait_for(state="detached")
+        state = failed.get_by_role("cell").nth(1)
+        self.assertIn("Failed", state.inner_text())
+        self.assertIn("(WORKER_LOST)", state.text_content() or "")
+        link = failed.get_by_role("link", name=ids[0][:12])
+        link.focus()
+        self.page.keyboard.press("Enter")
+        self.page.wait_for_url(f"**/executions/{ids[0]}")
+
+    def test_the_list_is_usable_beside_the_sidebar_at_each_width(self):
+        ids = self.rows(
+            self.page,
+            {
+                "function": {"module": "train", "qualname": "Trainer.fit_with_a_long_name" * 3},
+                "state": "RUNNING",
+                "cancel_requested": True,
+                "slurm_job_id": 123456789,
+                "resources": {"gpus": 8, "gpu_type": "h100", "partition": "a-long-partition-name"},
+            },
+            {},
+        )
+        page = self.page
+        page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+        self.listing()
+        table = page.get_by_role("table", name="Executions")
+        rows = table.get_by_role("row")
+        for width in (1280, 1440, 1920):
+            page.set_viewport_size({"width": width, "height": 900})
+            for sidebar in ("open", "closed"):
+                with self.subTest(width=width, sidebar=sidebar):
+                    if sidebar == "closed":
+                        page.get_by_role("button", name="Hide sidebar").click()
+                    else:
+                        page.get_by_role("button", name="Hide sidebar").wait_for()
+                    page.wait_for_timeout(200)
+                    self.assertEqual(table.get_by_role("columnheader").count(), 7)
+                    # Every column fits: the table has nothing to scroll to, and the cells that
+                    # don't truncate (accepted, duration, Slurm job) show their whole value.
+                    self.assertLessEqual(
+                        table.evaluate(
+                            "t => t.parentElement.scrollWidth - t.parentElement.clientWidth"
+                        ),
+                        0,
+                    )
+                    for column in (2, 3, 6):
+                        cell = rows.nth(1).get_by_role("cell").nth(column)
+                        self.assertLessEqual(
+                            cell.evaluate("c => c.scrollWidth - c.clientWidth"), 0, column
+                        )
+                    # The copy button sits over the row's link: it copies and opens nothing.
+                    page.get_by_role("button", name=f"Copy execution ID {ids[0]}").click()
+                    self.assertEqual(page.evaluate("navigator.clipboard.readText()"), ids[0])
+                    self.assertTrue(page.url.endswith("/executions"), page.url)
+                    # The rest of the row opens the run.
+                    box = rows.nth(1).get_by_role("cell").nth(5).bounding_box()
+                    assert box is not None
+                    page.mouse.click(box["x"] + 20, box["y"] + box["height"] / 2)
+                    page.wait_for_url(f"**/executions/{ids[0]}")
+                    page.go_back()
+                    table.wait_for()
+                    if sidebar == "closed":
+                        page.get_by_role("button", name="Show sidebar").first.click()
+
+    def test_a_late_answer_for_the_last_filter_never_replaces_the_newest(self):
+        execution_id = self.submit_as(self.member)
+        self.listing()
+        table = self.page.get_by_role("table", name="Executions")
+        held = []
+        self.page.route("**/executions?*state=FAILED*", lambda route: held.append(route))
+        self.pick("State", "Failed")
+        # The newest filter's answer lands first; only then does the older one.
+        with self.page.expect_event(
+            "requestfinished", lambda request: "state=SUCCEEDED" in request.url
+        ):
+            self.pick("State", "Succeeded")
+        self.page.wait_for_timeout(500)
+        self.assertEqual(len(held), 1)
+        with self.page.expect_event(
+            "requestfinished", lambda request: "state=FAILED" in request.url
+        ):
+            held[0].fulfill(
+                json={"platform": "nano", "executions": [], "next_page_token": None, "reason": None}
+            )
+        self.page.wait_for_timeout(500)  # the page has had time to act on it
+        self.page.get_by_text("1 shown, filtered by succeeded").wait_for()
+        table.get_by_role("link", name=execution_id[:12]).wait_for()
+        self.assertEqual(self.problems, [])
+
     def test_a_run_shows_what_it_ran_and_an_older_run_says_not_recorded(self):
         named = self.submit_named(self.member)
         older = self.submit_as(self.member)

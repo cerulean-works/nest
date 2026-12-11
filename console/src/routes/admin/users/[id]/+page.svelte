@@ -152,6 +152,10 @@
 					{/if}
 				{/if}
 			{/snippet}
+			<p class="mb-3 max-w-2xl text-body text-muted-foreground">
+				Platform administrators manage this whole Nest. This is separate from Project roles and
+				grants no compute access.
+			</p>
 			<p class="mb-3 text-body text-muted-foreground" data-testid="service-role-note">
 				{#if deleted}
 					Deleted users have no service role.
