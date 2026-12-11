@@ -1,4 +1,5 @@
 import math
+import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -7,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from . import slurm_options
-from .client import SourceSetting, execute_remote, source_setting
+from .client import SourceSetting, discover_source, execute_remote, source_setting
 from .config import check_call_job_name, check_call_memory, check_call_partition, check_call_time
 from .execution import Execution, submit_call
 from .gpu_types import parse_gpu_type
@@ -155,6 +156,32 @@ def slurm_time(value: str | timedelta) -> str:
     return check_call_time(value)
 
 
+def _warn_project_deprecated(func: Callable, project: Path, source: SourceSetting) -> None:
+    """Emits the `DeprecationWarning` of `project=`, naming the discovered source root."""
+    try:
+        found = discover_source(func, source)
+    except ValueError:
+        found = None
+    if found is None:
+        hint = (
+            "no source root is discovered for this function; choose one with "
+            "source=<directory> instead"
+        )
+    elif found.root == project:
+        hint = f"remove it: the discovered source root {str(found.root)!r} is used"
+    else:
+        hint = (
+            f"it differs from the discovered source root {str(found.root)!r}, so remote "
+            "calls are refused; remove it, or choose the root with source=<directory>"
+        )
+    warnings.warn(
+        f"project= is deprecated and will be removed in a future release. Nest reads "
+        f"pyproject.toml and uv.lock from the source root; {hint}.",
+        DeprecationWarning,
+        skip_file_prefixes=(str(Path(__file__).parent),),
+    )
+
+
 class RemoteFunction:
     """
     Wraps a function with local and remote execution methods.
@@ -162,7 +189,7 @@ class RemoteFunction:
     Attributes:
         func (`Callable`): Original function.
         resources ([`remote.Resources`]): Resource counts for remote requests.
-        project (`Path`, *optional*): Resolved project directory, if provided.
+        project (`Path`, *optional*): The deprecated `project=` directory, resolved.
         source (`bool | str | Path | None`): Which local source project remote
             calls send; see [`remote.remote`].
     """
@@ -180,8 +207,9 @@ class RemoteFunction:
         Args:
             func (`Callable`): Function to wrap.
             resources ([`remote.Resources`]): Resource counts for remote requests.
-            project (`str | Path`, *optional*): Project directory. Expands `~` and
-                resolves the path without checking for environment files.
+            project (`str | Path`, *optional*): Deprecated; see [`remote.remote`].
+                Expands `~` and resolves the path without checking for
+                environment files, and emits a `DeprecationWarning`.
             source (`bool | str | Path`, *optional*): See [`remote.remote`].
 
         Raises:
@@ -194,6 +222,8 @@ class RemoteFunction:
         self.source = source
 
         self.project = Path(project).expanduser().resolve() if project is not None else None
+        if self.project is not None:
+            _warn_project_deprecated(func, self.project, source)
 
         update_wrapper(self, func)
 
@@ -240,6 +270,8 @@ class RemoteFunction:
 
         Raises:
             `OSError`: If project environment files cannot be read.
+            [`client.ProjectConflictError`]: If the deprecated `project=` is not
+                the discovered source root. Nothing was sent.
             [`errors.PythonVersionMismatchError`]: If the project's `requires-python`
                 excludes this client's Python minor version. Nothing was sent.
             [`source.SourcePackagingError`]: If the source project cannot be
@@ -278,6 +310,8 @@ class RemoteFunction:
 
         Raises:
             `OSError`: If project environment files cannot be read.
+            [`client.ProjectConflictError`]: If the deprecated `project=` is not
+                the discovered source root. Nothing was sent.
             [`errors.PythonVersionMismatchError`]: If the project's `requires-python`
                 excludes this client's Python minor version. Nothing was sent.
             `ConnectionError`: If the Controller stays unreachable.
@@ -420,18 +454,23 @@ def remote(
             behavior, as before. Sent only to a Controller that supports it, which
             enforces it or refuses the call; it is never silently dropped. See
             [`slurm_options`].
-        project (`str | Path`, *optional*): Directory containing `pyproject.toml`
-            and `uv.lock`. Remote calls send these dependency files to the
-            Controller, which prepares the remote environment from them. It does
-            not choose the source sent; see `source`.
+        project (`str | Path`, *optional*): Deprecated and to be removed in a
+            future release; remove it. Remote calls now take `pyproject.toml` and
+            `uv.lock` from the source root (see `source`). Until removal it still
+            sends that directory's dependency files with a `DeprecationWarning`,
+            and a call is refused ([`client.ProjectConflictError`]) when it is
+            not the discovered source root.
         source (`bool | str | Path`, *optional*): The local source project remote
             calls send. By default (`None`) Nest discovers it from where the
             function is defined (else the `__main__` script, else the working
             directory): the nearest directory with a `pyproject.toml`, or the uv
             workspace that lists it. Its files are packaged without `.git`,
             virtual environments, caches, credentials or data files, and are
-            importable on the worker. Without a `pyproject.toml` no source is
-            sent. `False` sends none; a directory path packages that root
+            importable on the worker. When the root also has a `uv.lock`, its
+            `pyproject.toml` and `uv.lock` build the remote environment; without
+            a `uv.lock` the call runs without one, and a one-line hint is
+            printed. Without a `pyproject.toml` no source is sent. `False` sends
+            neither source nor dependency files; a directory path uses that root
             instead. See [`source`].
 
     Returns:

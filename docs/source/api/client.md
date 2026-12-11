@@ -33,6 +33,10 @@ stub.SubmitJob(request, timeout=30, metadata=session_metadata())
 
 [[autodoc]] client.build_request
 
+[[autodoc]] client.discover_source
+
+[[autodoc]] client.ProjectConflictError
+
 ## Usage limits
 
 [Read the limits and current use](../admission-limits#read-the-limits-and-current-use)

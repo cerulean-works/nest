@@ -590,22 +590,30 @@ def source_setting(setting: SourceSetting) -> Generator[None]:
         _source_setting.reset(token)
 
 
-def _source_archive(func: Callable) -> execution_pb2.SourceArchive | None:
+def discover_source(func: Callable, setting: SourceSetting) -> nest_source.SourceRoot | None:
     """
-    The caller's packaged source project for a remote call of `func` (see
-    [`source`]), or `None` when `source=False` or no project is found.
+    The source root of a remote call of `func` under its `source=` setting: the
+    one definition of the source root, shared by the source archive, the
+    dependency files (see [`client.build_request`]) and the deprecated `project=`.
+    `None` when `setting` is `False` or no project is found.
+
+    Raises:
+        [`source.SourcePackagingError`]: If `setting` names a path that is not a
+            directory.
+    """
+    if setting is False:
+        return None
+    root = None if setting is None or setting is True else Path(setting)
+    return nest_source.discover(func, root)
+
+
+def _source_archive(found: nest_source.SourceRoot) -> execution_pb2.SourceArchive:
+    """
+    The packaged source project `found` (see [`source`]).
 
     Raises:
         [`source.SourcePackagingError`]: If the project cannot be packaged safely.
     """
-    setting = _source_setting.get()
-    if setting is False:
-        return None
-    root = None if setting is None or setting is True else Path(setting)
-    found = nest_source.discover(func, root)
-    if found is None:
-        logger.debug("No source project found; sending no source")
-        return None
     package = nest_source.package(found)
     logger.info(
         "Source packaged digest=%s files=%s bytes=%s archive_bytes=%s",
@@ -619,6 +627,47 @@ def _source_archive(func: Callable) -> execution_pb2.SourceArchive | None:
     )
 
 
+class ProjectConflictError(ValueError):
+    """The deprecated `project=` names another directory than the discovered source root."""
+
+
+_hinted_unlocked: set[Path] = set()
+
+
+def _environment_root(project: Path | None, found: nest_source.SourceRoot | None) -> Path | None:
+    """
+    The directory whose `pyproject.toml` and `uv.lock` build the call's remote
+    environment: the discovered source root when it has both files, else the
+    deprecated `project=` when given. A `pyproject.toml` without a `uv.lock` sends
+    none and prints a one-line hint, once per root.
+
+    Raises:
+        [`client.ProjectConflictError`]: If `project` and the discovered source
+            root disagree; nothing was sent.
+    """
+    if project is not None:
+        if found is not None and found.root != project:
+            raise ProjectConflictError(
+                f"project={str(project)!r} differs from the discovered source root "
+                f"{str(found.root)!r}. project= is deprecated: remove it to use the source "
+                "root's pyproject.toml and uv.lock, or choose the root with source=<directory>. "
+                "Nothing was sent"
+            )
+        return project
+    if found is None:
+        return None
+    if (found.root / "uv.lock").is_file():
+        return found.root
+    if (found.root / "pyproject.toml").is_file() and found.root not in _hinted_unlocked:
+        _hinted_unlocked.add(found.root)
+        print(
+            f"nest: {found.root} has a pyproject.toml but no uv.lock; remote calls run "
+            "without the project environment. Run `uv lock` there to use its dependencies.",
+            file=sys.stderr,
+        )
+    return None
+
+
 def build_request(
     func: Callable,
     resources: Any,
@@ -628,11 +677,16 @@ def build_request(
 ) -> execution_pb2.ExecuteRequest:
     """
     The `ExecuteRequest` of `func(*args, **kwargs)`: the serialized call, its
-    resources, the dependency files of `project` when given, and the caller's
-    source project (see [`source`]) unless the function's `source=` is `False`.
+    resources, and, unless the function's `source=` is `False`, the caller's
+    source project (see [`source`]) with its dependency files: the source root's
+    `pyproject.toml` and `uv.lock` when it has both. The deprecated `project=`
+    (`project`) still sends its dependency files; it must name the discovered
+    source root when there is one.
 
     Raises:
         `OSError`: If project environment files cannot be read.
+        [`client.ProjectConflictError`]: If `project` is not the discovered source
+            root.
         [`errors.PythonVersionMismatchError`]: If the project's `requires-python`
             excludes this interpreter's version (see [`python_version`]).
         [`source.SourcePackagingError`]: If the source project cannot be packaged.
@@ -666,15 +720,19 @@ def build_request(
     name = function_name.describe(func)
     if name is not None:
         request.function.module, request.function.qualname = name
-    if project is not None:
-        pyproject_toml = (project / "pyproject.toml").read_bytes()
-        uv_lock = (project / "uv.lock").read_bytes()
+    found = discover_source(func, _source_setting.get())
+    if found is None:
+        logger.debug("No source project found; sending no source")
+    environment = _environment_root(project, found)
+    if environment is not None:
+        pyproject_toml = (environment / "pyproject.toml").read_bytes()
+        uv_lock = (environment / "uv.lock").read_bytes()
         python_version.check_project(pyproject_toml, uv_lock)
         request.environment.CopyFrom(
             execution_pb2.EnvironmentFiles(pyproject_toml=pyproject_toml, uv_lock=uv_lock)
         )
-    archive = _source_archive(func)
-    if archive is not None:
+    if found is not None:
+        archive = _source_archive(found)
         request.source.CopyFrom(archive)
         # The archive shares the Controller's (and gateway's) 4 MiB message limit
         # with the arguments: say so here rather than as an opaque RESOURCE_EXHAUSTED.
@@ -943,8 +1001,10 @@ def execute_remote(
         resources (`Any`): Object with `gpu` and `cpu` resource counts, and
             `nodes` (`None` or at least 1); a call with `nodes` is sent through
             `ExecuteDistributed`, any other through `Execute`.
-        project (`Path | None`): Directory whose `pyproject.toml` and `uv.lock`
-            are sent with the request. `None` omits environment files.
+        project (`Path | None`): The deprecated `project=` directory whose
+            `pyproject.toml` and `uv.lock` are sent with the request. `None`
+            takes them from the discovered source root (see
+            [`client.build_request`]).
         *args (`Any`): Positional arguments for the function.
         **kwargs (`Any`): Keyword arguments for the function.
 

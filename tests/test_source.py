@@ -655,14 +655,126 @@ def test_the_request_carries_the_source_unless_disabled(tmp_path, load):
     _write(root / "uv.lock", "version = 1\n")
     module = load(_write(root / "job.py", "def f():\n    return 1\n"))
     request = client.build_request(module.f, Resources(), None, (), {})
-    assert request.HasField("source") and not request.HasField("environment")
+    assert request.HasField("source") and request.HasField("environment")
     assert "helpers.py" in _members(request.source.archive)
     verify(request.source.archive, request.source.digest, request.source.python_paths)
     with client.source_setting(False):
         assert not client.build_request(module.f, Resources(), None, (), {}).HasField("source")
-    # `project=` still sends only dependency metadata, and leaves the source to discovery.
+    # The deprecated `project=` naming the source root sends the same request.
     both = client.build_request(module.f, Resources(), root, (), {})
-    assert both.HasField("environment") and both.HasField("source")
+    assert both.environment == request.environment and both.HasField("source")
+
+
+# Dependency files from the source root (#354)
+
+_LOCK = 'version = 1\nrequires-python = ">=3.14"\n'
+
+
+@pytest.fixture
+def hints(monkeypatch):
+    """Forgets which roots were already hinted about, so each test sees its own hint."""
+    monkeypatch.setattr(client, "_hinted_unlocked", set())
+
+
+def test_the_source_root_lock_builds_the_environment(tmp_path, load):
+    root = _project(tmp_path / "proj", {"uv.lock": _LOCK})
+    module = load(_write(root / "pkg" / "job.py", "def f():\n    return 1\n"))
+    request = client.build_request(module.f, Resources(), None, (), {})
+    assert request.environment.pyproject_toml == (root / "pyproject.toml").read_bytes()
+    assert request.environment.uv_lock == (root / "uv.lock").read_bytes()
+    assert request.HasField("source")
+
+
+def test_a_workspace_member_uses_the_workspace_lock(tmp_path, load):
+    workspace = _project(tmp_path / "ws", {"uv.lock": _LOCK})
+    (workspace / "pyproject.toml").write_text(
+        '[project]\nname = "ws"\nversion = "0"\n\n[tool.uv.workspace]\nmembers = ["packages/*"]\n'
+    )
+    member = _project(workspace / "packages" / "a")
+    module = load(_write(member / "job.py", "def f():\n    return 1\n"))
+    request = client.build_request(module.f, Resources(), None, (), {})
+    assert request.environment.uv_lock == (workspace / "uv.lock").read_bytes()
+    assert request.environment.pyproject_toml == (workspace / "pyproject.toml").read_bytes()
+
+
+def test_without_a_lock_the_call_has_no_environment_and_hints_once(tmp_path, load, hints, capsys):
+    root = _project(tmp_path / "proj")
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    request = client.build_request(module.f, Resources(), None, (), {})
+    assert request.HasField("source") and not request.HasField("environment")
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1
+    assert f"{root} has a pyproject.toml but no uv.lock" in err and "uv lock" in err
+    client.build_request(module.f, Resources(), None, (), {})
+    assert capsys.readouterr().err == ""
+
+
+def test_source_false_sends_neither_source_nor_dependency_files(tmp_path, load, capsys):
+    root = _project(tmp_path / "proj", {"uv.lock": _LOCK})
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    with client.source_setting(False):
+        request = client.build_request(module.f, Resources(), None, (), {})
+    assert not request.HasField("source") and not request.HasField("environment")
+    assert capsys.readouterr().err == ""
+
+
+def test_an_explicit_source_root_brings_its_lock(tmp_path, load):
+    other = _project(tmp_path / "other", {"uv.lock": _LOCK, "lib.py": ""})
+    module = load(_write(tmp_path / "loose" / "job.py", "def f():\n    return 1\n"))
+    with client.source_setting(other):
+        request = client.build_request(module.f, Resources(), None, (), {})
+    assert request.environment.uv_lock == (other / "uv.lock").read_bytes()
+    assert "lib.py" in _members(request.source.archive)
+
+
+def test_the_environment_id_matches_the_project_form(tmp_path, load):
+    from nest.backends.slurm import environment_id
+
+    root = _project(tmp_path / "proj", {"uv.lock": _LOCK})
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    discovered = client.build_request(module.f, Resources(), None, (), {}).environment
+    legacy = client.build_request(module.f, Resources(), root, (), {}).environment
+    assert discovered == legacy
+    assert environment_id(discovered.pyproject_toml, discovered.uv_lock) == environment_id(
+        (root / "pyproject.toml").read_bytes(), (root / "uv.lock").read_bytes()
+    )
+
+
+def test_project_is_deprecated_and_names_the_discovered_root(tmp_path, load):
+    root = _project(tmp_path / "proj", {"uv.lock": _LOCK})
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    with pytest.warns(DeprecationWarning, match="project= is deprecated") as caught:
+        fn = nest.remote(project=root)(module.f)
+    [warning] = caught
+    assert repr(str(root)) in str(warning.message) and "remove it" in str(warning.message)
+    assert warning.filename == __file__
+    assert fn.project == root
+
+
+def test_project_without_a_discovered_root_still_sends_its_files(tmp_path, load):
+    root = _project(tmp_path / "proj", {"uv.lock": _LOCK})
+    module = load(_write(tmp_path / "loose" / "job.py", "def f():\n    return 1\n"))
+    with pytest.warns(DeprecationWarning, match="source=<directory>"):
+        fn = nest.remote(project=root, source=False)(module.f)
+    with client.source_setting(fn.source):
+        request = client.build_request(fn.func, Resources(), fn.project, (), {})
+    assert request.environment.uv_lock == (root / "uv.lock").read_bytes()
+    assert not request.HasField("source")
+
+
+def test_a_project_other_than_the_source_root_is_refused(tmp_path, load, monkeypatch):
+    root = _project(tmp_path / "proj", {"uv.lock": _LOCK})
+    other = _project(tmp_path / "other", {"uv.lock": _LOCK})
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    with pytest.warns(DeprecationWarning, match="calls are refused"):
+        fn = nest.remote(project=other)(module.f)
+    monkeypatch.setattr(
+        client, "_channel", lambda *a: (_ for _ in ()).throw(AssertionError("connected"))
+    )
+    with pytest.raises(client.ProjectConflictError, match="differs from the discovered") as error:
+        fn.remote()
+    assert str(other) in str(error.value) and str(root) in str(error.value)
+    assert fn.local() == 1
 
 
 def test_a_call_over_the_message_limit_names_both_sizes(tmp_path, load, monkeypatch):

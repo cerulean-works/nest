@@ -3,7 +3,8 @@
 Every call to a Controller with session authentication runs in a **Nest Project**:
 the server-side group whose membership, Provider approval and Platform grants
 decide who may run what. A Nest Project is unrelated to the local directory whose
-`pyproject.toml` and `uv.lock` a call sends (`remote(project=...)`).
+`pyproject.toml` and `uv.lock` a call sends (its
+[source root](project-dependencies)).
 
 You do not have to set `NEST_PROJECT_ID`. When it is unset, the SDK asks the
 Controller which of your Projects it would accept a call from now, and chooses:

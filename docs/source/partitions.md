@@ -190,7 +190,7 @@ submitted:
 - The call's time limit, which is the Platform default when you set no `time=`,
   is within the partition's maximum when the operator sets one
   (`partition_walltime`). Nest never shortens a time limit for you.
-- For a call with dependencies (`project=`), the partition its environment build
+- For a call with [dependencies](project-dependencies), the partition its environment build
   would run on can hold the build (`partition_build_incompatible`), whether or not
   the environment is already cached.
 - Admission limits and Project limits apply as they do for every call.

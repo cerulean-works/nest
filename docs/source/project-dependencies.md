@@ -11,13 +11,18 @@ my-project/
 └── main.py
 ```
 
-Use the `project` parameter:
+Nest finds this project for you, the same way it finds the
+[source it sends](source-packaging#how-nest-finds-the-project): from the file that
+defines the function, it walks up to the nearest `pyproject.toml` (or the uv
+workspace that lists it). When that **source root** also has a `uv.lock`, remote
+calls send its `pyproject.toml` and `uv.lock`, and the remote function runs in an
+environment built from them:
 
 ```python
 import nest
 
 
-@nest.remote(gpu=1, project=".")
+@nest.remote(gpu=1)
 def compute():
     """Formats a number with the project's humanize dependency."""
     import humanize
@@ -28,16 +33,14 @@ def compute():
 print(compute.remote())
 ```
 
-Nest transfers the project's `pyproject.toml` and `uv.lock` to the Controller.
-
-`project=` names a **uv project directory** on your machine. It is unrelated to
+The source root is a **uv project directory** on your machine. It is unrelated to
 the Nest Project named by `NEST_PROJECT_ID`, which decides who may run and which
-Slurm account is charged; an authenticated Controller needs both settings when
-you use dependencies.
+Slurm account is charged; an authenticated Controller needs both when you use
+dependencies.
 
 The HPC backend prepares an isolated Python environment and caches it for reuse.
 
-Your project's own modules are sent separately and automatically; see
+Your project's own modules are sent with the call too; see
 [Send your local source code](source-packaging). Dataset and output directories and
 data, media and model files are left out by default (the guide lists the rules and
 how to change them): keep data on the HPC filesystem.
@@ -51,10 +54,39 @@ above, run this in `my-project/`:
 uv add humanize
 ```
 
-Run your script from that directory when using `project="."`, or pass an explicit
-project path. Nest resolves the path when the function is decorated and reads
-`pyproject.toml` and `uv.lock` when the remote call is made. Both files must exist
-and be nonempty.
+Nest reads `pyproject.toml` and `uv.lock` from the source root when the remote
+call is made. In a uv workspace both come from the workspace root, where uv keeps
+the lockfile. To use another directory, name it with `source=` (for example
+`@nest.remote(source="~/my-project")`); its dependency files and its source are
+sent together.
+
+If the source root has a `pyproject.toml` but no `uv.lock`, the call runs without
+a project environment, in the standard Nest runtime, and Nest prints a one-line
+hint once: run `uv lock` there to use the dependencies.
+
+## Run without the project environment
+
+`@nest.remote(source=False)` sends neither the source nor the dependency files:
+the call runs in the standard Nest runtime, with the modules the runtime itself
+provides. Use it for a self-contained function, or when the project's lockfile is
+not meant for the HPC (for example a `requires-python` that excludes your client's
+Python; see below). A directory without a `pyproject.toml` sends neither as well.
+
+## Migrate from `project=`
+
+Earlier releases took the dependency files only from `project=`, such as
+`@nest.remote(project=".")`. `project=` is **deprecated** and will be removed in a
+future release; remove it. Until then:
+
+- It still sends that directory's `pyproject.toml` and `uv.lock`, and decorating a
+  function with it emits a `DeprecationWarning` that names the discovered source
+  root.
+- When a source root is discovered and `project=` names another directory, the
+  remote call is refused with `nest.client.ProjectConflictError`, a `ValueError`,
+  before anything is sent. Remove `project=`, or choose the root with `source=`.
+- The environment is identified by the bytes of the dependency files, so the same
+  `pyproject.toml` and `uv.lock` give the same environment ID with or without
+  `project=`: an environment already built is reused, not rebuilt.
 
 Import optional dependencies inside the remote function, as in the example.
 The user environment is created from the lockfile without installing the project

@@ -187,9 +187,9 @@ The first `42` was computed on your machine, the second on the cluster:
   See
   [Run functions on GPUs](gpus#limitations) and
   [What is reserved](admission-limits#what-is-reserved).
-- This call sends no dependency files, so it builds no environment. A call with
-  `@nest.remote(project=...)` whose `pyproject.toml` and `uv.lock` are new to the
-  cluster first builds their Python environment in a **separate Slurm job**, before
+- Outside a uv project this call sends no dependency files, so it builds no
+  environment. A call from a project whose `pyproject.toml` and `uv.lock` (found
+  from the calling code, like the source) are new to the cluster first builds their Python environment in a **separate Slurm job**, before
   the call's own job. That build job uses the resources of the deployed build script,
   whatever the call requests: one GPU and 12 CPUs, for up to 10 minutes, with the
   default `scripts/environment-smoke.sbatch`. It is charged to the same Project

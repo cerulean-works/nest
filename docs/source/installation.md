@@ -170,8 +170,9 @@ so redeploying the Controller upgrades them too, and no Nest checkout is
 installed on the cluster.
 
 Keep your SDK at or after the commit the Controller was deployed from. Your own
-`uv.lock` only describes the environment on your machine and, with
-`project=`, the dependencies installed for your function on HPC; it never
+`uv.lock` only describes the environment on your machine and, when it is in the
+function's [source root](project-dependencies), the dependencies installed for your
+function on HPC; it never
 updates the Controller or the HPC runtime image.
 
 ## Next steps
