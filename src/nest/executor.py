@@ -8,6 +8,7 @@ from typing import Any
 
 import cloudpickle
 
+from . import code_files
 from ._logging import current_request_id, get_logger
 from .config import child_environ
 
@@ -38,9 +39,9 @@ def execute(func: Callable, *args: Any, **kwargs: Any) -> Any:
         input_path = Path(tmpdir) / "input.pkl"
         output_path = Path(tmpdir) / "output.pkl"
 
-        # Serialize function and arguments
-        with open(input_path, "wb") as f:
-            cloudpickle.dump((func, args, kwargs), f)
+        # Serialize function and arguments, keeping the file names its code had
+        # when unpickled here (cloudpickle alone sends `<dynamic-code>`, #327).
+        input_path.write_bytes(code_files.dumps((func, args, kwargs), None, {}))
 
         # Execute in another Python process
         started = time.monotonic()
