@@ -76,6 +76,8 @@ class BlackholeProxy:
         self.address = f"127.0.0.1:{self.listener.getsockname()[1]}"
         self.blackholed = threading.Event()
         self.accepted = 0
+        self.closed = threading.Semaphore(0)
+        """Released once for each relayed connection either side has closed."""
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._accept, daemon=True)
         self._thread.start()
@@ -117,6 +119,13 @@ class BlackholeProxy:
             finally:
                 client.close()
                 upstream.close()
+                self.closed.release()
+
+    def await_close(self, timeout: float = 10) -> bool:
+        """Waits until a relayed connection is closed, such as the dead one the
+        client dropped: grpc finishes closing it shortly after the failed call
+        returns, and a call sent before then can still land on it."""
+        return self.closed.acquire(timeout=timeout)
 
     def close(self) -> None:
         self._stop.set()
@@ -241,6 +250,7 @@ class KeepaliveTests(_ProxiedServer):
         # Far from the call's own deadline.
         self.assertLess(elapsed, deadline / 4)
         # The next call on the same channel opens a new connection and succeeds.
+        self.assertTrue(self.proxy.await_close())
         self.proxy.blackholed.clear()
         accepted = self.proxy.accepted
         started = time.monotonic()
@@ -271,6 +281,7 @@ class KeepaliveTests(_ProxiedServer):
         dropped = self.idle_blackholed_connection(channel)
         # No call is open, yet the dead connection is noticed and closed.
         self.assertTrue(dropped.wait(KEEPALIVE + KEEPALIVE_TIMEOUT + SLACK))
+        self.assertTrue(self.proxy.await_close())
         self.proxy.blackholed.clear()
         accepted = self.proxy.accepted
         started = time.monotonic()
@@ -389,6 +400,7 @@ class GatewayKeepaliveTests(_ProxiedServer):
         error, elapsed = self.silent_call_on_a_blackholed_connection(channel, 60.0)
         self.assertEqual(error.code(), grpc.StatusCode.UNAVAILABLE, error)
         self.assertLess(elapsed, KEEPALIVE + KEEPALIVE_TIMEOUT + SLACK)
+        self.assertTrue(self.proxy.await_close())
         self.proxy.blackholed.clear()
         self.release.set()
         self.assertEqual(self.call(channel, b"", 10), b"ok")
