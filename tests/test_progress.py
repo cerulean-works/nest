@@ -30,8 +30,10 @@ from nest.config import load_client_config
 from nest.errors import (
     EXECUTION_ID_METADATA,
     AuthenticationRequiredError,
+    QueueTimeoutError,
     RemoteExecutionError,
     ResultLoadError,
+    check_executions_hint,
 )
 from nest.progress import BUILD_LINE, Progress, duration, run_url
 from nest.proto import execution_pb2, execution_pb2_grpc
@@ -1018,7 +1020,9 @@ def test_an_unreachable_controller_prints_no_progress(monkeypatch, capfd):
     assert out == ""
     assert err.splitlines() == [
         "nest: Failed after 0s; no execution ID was received. "
-        "Error: ConnectionError: " + caught.value.args[0].splitlines()[0].rstrip(".") + "."
+        "Error: ConnectionError: "
+        + caught.value.args[0].splitlines()[0].rstrip(".")
+        + f". {check_executions_hint()}"
     ]
 
 
@@ -1194,7 +1198,8 @@ def test_a_failure_without_an_execution_id_says_so_and_gives_the_reason():
     progress.start()
     progress.failed(ValueError("submit refused.\nsecond line"))
     assert lines(stream)[-1] == (
-        "nest: Failed after 0s; no execution ID was received. Error: ValueError: submit refused."
+        "nest: Failed after 0s; no execution ID was received. "
+        f"Error: ValueError: submit refused. {check_executions_hint()}"
     )
 
 
@@ -1208,3 +1213,19 @@ def test_a_failure_with_an_id_and_a_console_names_id_kind_and_reason():
         f"nest: Failed while preparing after 0s. Error: RuntimeError. Execution {EXECUTION_ID}. "
         f"See {url}"
     )
+
+
+def test_a_post_admission_error_without_an_id_does_not_claim_it_never_arrived():
+    # A classified error (the job was queued) or a malformed reply carries no ID here.
+    for error in (
+        QueueTimeoutError("The job never started before the deadline."),
+        RuntimeError("Nest Controller at x answered Execute without one reply"),
+    ):
+        progress, stream = plain()
+        progress.start()
+        progress.failed(error)
+        line = lines(stream)[-1]
+        assert "before the Controller assigned" not in line
+        assert "no execution ID was received" in line
+        assert ".." not in line
+        assert line.endswith(check_executions_hint())

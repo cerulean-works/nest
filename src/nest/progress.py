@@ -484,7 +484,10 @@ class Progress:
                     f"{message} No execution ID was received, so the Controller may or may not "
                     f"have received the call. {check_executions_hint()}"
                 )
-            return message
+            if isinstance(error, KeyboardInterrupt):
+                return message
+            # No ID arrived, and that does not prove the Controller ran nothing.
+            return f"{message} {check_executions_hint()}"
 
         self._end(line)
 
