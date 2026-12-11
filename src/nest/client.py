@@ -675,8 +675,11 @@ def _local_packages(uv_lock: bytes) -> list[str]:
         lock = tomllib.loads(uv_lock.decode("utf-8"))
     except UnicodeDecodeError, tomllib.TOMLDecodeError:
         return []
+    packages = lock.get("package", [])
+    if not isinstance(packages, list):
+        return []
     found = set()
-    for package in lock.get("package", []):
+    for package in packages:
         source = package.get("source") if isinstance(package, dict) else None
         if not isinstance(source, dict):
             continue
@@ -718,20 +721,29 @@ def _environment_files(
         pyproject_toml = nest_source.packaged_file(package, "pyproject.toml")
         uv_lock = nest_source.packaged_file(package, "uv.lock")
         if pyproject_toml is not None and uv_lock is not None:
+            environment = execution_pb2.EnvironmentFiles(
+                pyproject_toml=pyproject_toml, uv_lock=uv_lock
+            )
             local = _local_packages(uv_lock)
             if not local:
-                return execution_pb2.EnvironmentFiles(
-                    pyproject_toml=pyproject_toml, uv_lock=uv_lock
+                return environment
+            named = f"({', '.join(local[:3])}{', ...' if len(local) > 3 else ''})"
+            if project is not None:
+                # The deprecated project= keeps sending them, as before, from the snapshot.
+                print(
+                    f"nest: project= sends the uv.lock of {package.root} although it installs "
+                    f"local packages {named}, which an environment build cannot install; "
+                    "remove project= to run without the project environment.",
+                    file=sys.stderr,
                 )
-            if project is None:
-                _hint(
-                    package.root,
-                    f"the uv.lock of {package.root} installs local packages "
-                    f"({', '.join(local[:3])}{', ...' if len(local) > 3 else ''}), such as uv "
-                    "workspace members, which an environment build cannot install; remote "
-                    "calls run without the project environment. Its source is still sent.",
-                )
-                return None
+                return environment
+            _hint(
+                package.root,
+                f"the uv.lock of {package.root} installs local packages {named}, such as uv "
+                "workspace members, which an environment build cannot install; remote calls "
+                "run without the project environment. Its source is still sent.",
+            )
+            return None
         elif project is None:
             if pyproject_toml is not None:
                 why = (
@@ -748,6 +760,7 @@ def _environment_files(
     if project is None:
         return None
     if package is not None:
+        # Only reached when the source left one of the two files out.
         print(
             f"nest: project= sends {project}'s pyproject.toml and uv.lock although the "
             "source leaves one out (excluded or not a regular file); remove project= to "

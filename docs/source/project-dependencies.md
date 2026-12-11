@@ -80,9 +80,12 @@ rest of your project, so it cannot install a package from a local directory. Whe
 the source root's `uv.lock` installs one (a uv workspace member, which uv locks as
 `editable = "packages/a"`, or a `path`/`directory` dependency), no environment is
 built: the call runs in the standard Nest runtime and Nest prints a one-line hint
-naming those directories. The whole workspace is still sent as source, so its
-members' modules import on the worker; their third-party dependencies are not
-installed. Only the project itself (`.`) may be a local source.
+naming those directories. The whole workspace is still sent as source, and a
+member's modules import on the worker when they are on the source's import paths
+(see [Send your local source code](source-packaging)); third-party dependencies
+are not installed. Only the project itself (`.`) may be a local source. Building
+workspaces is not supported yet. The deprecated `project=` still sends such a lock,
+as before, with a warning.
 
 ## Run without the project environment
 

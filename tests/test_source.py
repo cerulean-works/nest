@@ -733,6 +733,42 @@ def test_a_lock_with_local_packages_builds_no_environment(
     assert err.count("\n") == 1 and f"installs local packages ({local})" in err
 
 
+def test_project_with_local_packages_sends_the_snapshot_and_says_why(
+    tmp_path, load, capsys, monkeypatch
+):
+    workspace = _project(tmp_path / "ws", {"uv.lock": _WORKSPACE_LOCK})
+    (workspace / "pyproject.toml").write_text(
+        '[project]\nname = "ws"\nversion = "0"\n\n[tool.uv.workspace]\nmembers = ["packages/*"]\n'
+    )
+    member = _project(workspace / "packages" / "a")
+    module = load(_write(member / "job.py", "def f():\n    return 1\n"))
+    packaged = client._source_package
+
+    def package_then_edit(found):
+        result = packaged(found)
+        # Edited on disk after packaging: the snapshot is what is sent.
+        (workspace / "uv.lock").write_text(_WORKSPACE_LOCK + "# edited\n")
+        (workspace / "pyproject.toml").write_text("# edited\n")
+        return result
+
+    monkeypatch.setattr(client, "_source_package", package_then_edit)
+    request = client.build_request(module.f, Resources(), workspace, (), {})
+    with tarfile.open(fileobj=io.BytesIO(request.source.archive), mode="r:gz") as tar:
+        for name, sent in (
+            ("uv.lock", request.environment.uv_lock),
+            ("pyproject.toml", request.environment.pyproject_toml),
+        ):
+            handle = tar.extractfile(name)
+            assert handle is not None and handle.read() == sent
+    err = capsys.readouterr().err
+    assert "installs local packages (packages/a)" in err and "leaves one out" not in err
+
+
+@pytest.mark.parametrize("lock", ["package = 1\n", "[[package]]\nsource = 1\n", "\\xff"])
+def test_a_malformed_lock_names_no_local_packages(lock):
+    assert client._local_packages(lock.encode()) == []
+
+
 def test_only_the_root_as_a_local_source_still_builds(tmp_path, load):
     lock = _LOCK + '\n[[package]]\nname = "demo"\nversion = "0"\nsource = { editable = "." }\n'
     root = _project(tmp_path / "proj", {"uv.lock": lock})
