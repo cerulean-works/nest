@@ -497,7 +497,12 @@ def _projects(args) -> int:
             if args.action == "current":
                 try:
                     choice = selection.select_project(
-                        client, channel, session.access_token, session.user_id, interactive=False
+                        client,
+                        channel,
+                        session.access_token,
+                        session.user_id,
+                        interactive=False,
+                        submits=False,
                     )
                 except ProjectSelectionError as exc:
                     if (
@@ -856,7 +861,9 @@ def _listing(client, channel, token, user_id):
     from . import partition_selection as partitions
     from . import project_selection as selection
 
-    choice = selection.select_project(client, channel, token, user_id, interactive=False)
+    choice = selection.select_project(
+        client, channel, token, user_id, interactive=False, submits=False
+    )
     project = choice.project_id if choice is not None else None
     return partitions.list_partitions(channel, _cli_metadata(client, token, project))
 
@@ -1058,7 +1065,9 @@ def _gpu_listing(client, channel, token, user_id):
     from . import gpu_type_selection as gpu_types
     from . import project_selection as selection
 
-    choice = selection.select_project(client, channel, token, user_id, interactive=False)
+    choice = selection.select_project(
+        client, channel, token, user_id, interactive=False, submits=False
+    )
     project = choice.project_id if choice is not None else None
     return gpu_types.list_gpu_types(channel, _cli_metadata(client, token, project))
 
