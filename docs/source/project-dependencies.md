@@ -55,8 +55,7 @@ uv add humanize
 ```
 
 Nest reads `pyproject.toml` and `uv.lock` from the source root when the remote
-call is made. In a uv workspace both come from the workspace root, where uv keeps
-the lockfile. They are taken from the packaged source, so they follow its rules:
+call is made. They are taken from the packaged source, so they follow its rules:
 both must be regular files at the root and included in the source. A `uv.lock`
 that is a symlink, listed in `.gitignore` or in `[tool.nest.source] exclude` is
 not sent; a symlink that leaves the root or a file over the size limit refuses
@@ -73,6 +72,17 @@ If the source root has a `pyproject.toml` but no `uv.lock` (or one that is not
 sent, as above), the call runs without a project environment, in the standard Nest
 runtime, and Nest prints a one-line hint once: run `uv lock` there to use the
 dependencies. A source root without a `pyproject.toml` builds no environment.
+
+### uv workspaces and local path dependencies
+
+The environment is built from `pyproject.toml` and `uv.lock` alone, without the
+rest of your project, so it cannot install a package from a local directory. When
+the source root's `uv.lock` installs one (a uv workspace member, which uv locks as
+`editable = "packages/a"`, or a `path`/`directory` dependency), no environment is
+built: the call runs in the standard Nest runtime and Nest prints a one-line hint
+naming those directories. The whole workspace is still sent as source, so its
+members' modules import on the worker; their third-party dependencies are not
+installed. Only the project itself (`.`) may be a local source.
 
 ## Run without the project environment
 

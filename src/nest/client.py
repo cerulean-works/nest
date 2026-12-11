@@ -3,6 +3,7 @@ import re
 import stat
 import sys
 import time
+import tomllib
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -659,6 +660,40 @@ def _check_project(project: Path | None, found: nest_source.SourceRoot | None) -
 
 _hinted_unlocked: set[Path] = set()
 
+_LOCAL_SOURCES = ("editable", "path", "directory", "virtual")
+"""`uv.lock` package source kinds that name a local directory."""
+
+
+def _local_packages(uv_lock: bytes) -> list[str]:
+    """
+    The directories other than the root (`.`) that `uv.lock` installs packages
+    from: workspace members and path dependencies. The Controller builds an
+    environment from `pyproject.toml` and `uv.lock` alone, without them, so such
+    a lock cannot be built there. An unreadable lock names none.
+    """
+    try:
+        lock = tomllib.loads(uv_lock.decode("utf-8"))
+    except UnicodeDecodeError, tomllib.TOMLDecodeError:
+        return []
+    found = set()
+    for package in lock.get("package", []):
+        source = package.get("source") if isinstance(package, dict) else None
+        if not isinstance(source, dict):
+            continue
+        for kind in _LOCAL_SOURCES:
+            value = source.get(kind)
+            if isinstance(value, str) and value != ".":
+                found.add(value)
+    return sorted(found)
+
+
+def _hint(root: Path, why: str) -> None:
+    """Prints a one-line hint about `root`'s environment, once per root."""
+    if root in _hinted_unlocked:
+        return
+    _hinted_unlocked.add(root)
+    print(f"nest: {why}", file=sys.stderr)
+
 
 def _environment_files(
     project: Path | None, package: nest_source.SourcePackage | None
@@ -669,8 +704,9 @@ def _environment_files(
     With a source package they are taken from it ([`source.packaged_file`]), so
     they obey the source's exclusions, symlink and size rules and are the very
     bytes sent as source: both must be regular files at its root. A
-    `pyproject.toml` without a packaged `uv.lock` sends none and prints a one-line
-    hint, once per root. Otherwise, the deprecated `project=` (`project`) reads
+    `pyproject.toml` without a packaged `uv.lock`, or a lock that installs local
+    packages (uv workspace members, path dependencies; see
+    `_local_packages`), sends none and prints a one-line hint, once per root. Otherwise, the deprecated `project=` (`project`) reads
     them from that directory, as before, up to [`source.MAX_FILE_BYTES`] each, and
     warns on stderr when the source left one of them out.
 
@@ -682,19 +718,31 @@ def _environment_files(
         pyproject_toml = nest_source.packaged_file(package, "pyproject.toml")
         uv_lock = nest_source.packaged_file(package, "uv.lock")
         if pyproject_toml is not None and uv_lock is not None:
-            return execution_pb2.EnvironmentFiles(pyproject_toml=pyproject_toml, uv_lock=uv_lock)
-        if project is None:
-            if pyproject_toml is not None and package.root not in _hinted_unlocked:
-                _hinted_unlocked.add(package.root)
+            local = _local_packages(uv_lock)
+            if not local:
+                return execution_pb2.EnvironmentFiles(
+                    pyproject_toml=pyproject_toml, uv_lock=uv_lock
+                )
+            if project is None:
+                _hint(
+                    package.root,
+                    f"the uv.lock of {package.root} installs local packages "
+                    f"({', '.join(local[:3])}{', ...' if len(local) > 3 else ''}), such as uv "
+                    "workspace members, which an environment build cannot install; remote "
+                    "calls run without the project environment. Its source is still sent.",
+                )
+                return None
+        elif project is None:
+            if pyproject_toml is not None:
                 why = (
                     "is not sent: it is excluded from the source or not a regular file"
                     if (package.root / "uv.lock").exists()
                     else "is missing"
                 )
-                print(
-                    f"nest: the uv.lock of {package.root} {why}; remote calls run without "
-                    "the project environment. Run `uv lock` there to use its dependencies.",
-                    file=sys.stderr,
+                _hint(
+                    package.root,
+                    f"the uv.lock of {package.root} {why}; remote calls run without the "
+                    "project environment. Run `uv lock` there to use its dependencies.",
                 )
             return None
     if project is None:

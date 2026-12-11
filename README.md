@@ -135,7 +135,7 @@ print(compute.remote())
 ```
 
 When the nearest `pyproject.toml` above the calling code (or its uv workspace) has a
-`uv.lock`, Nest transfers both to the Controller. Without a `uv.lock` the call runs
+`uv.lock` that installs no local packages, Nest transfers both to the Controller. Without a `uv.lock` the call runs
 in the standard runtime and Nest prints a hint; `source=False` sends neither source
 nor dependency files. This uv project directory is unrelated to the Nest Project
 your calls run in. `project=` is deprecated: remove it.

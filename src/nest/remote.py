@@ -468,7 +468,8 @@ def remote(
             virtual environments, caches, credentials or data files, and are
             importable on the worker. When the root also has a `uv.lock`, its
             `pyproject.toml` and `uv.lock` build the remote environment; without
-            a `uv.lock` the call runs without one, and a one-line hint is
+            a `uv.lock`, or with one that installs local packages (uv workspace
+            members, path dependencies), the call runs without one, and a one-line hint is
             printed. Both files are taken from the packaged source, under its
             exclusion, symlink and size rules. Without a `pyproject.toml` no
             source is sent. `False` sends neither source nor dependency files

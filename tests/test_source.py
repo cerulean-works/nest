@@ -685,16 +685,60 @@ def test_the_source_root_lock_builds_the_environment(tmp_path, load):
     assert request.HasField("source")
 
 
-def test_a_workspace_member_uses_the_workspace_lock(tmp_path, load):
-    workspace = _project(tmp_path / "ws", {"uv.lock": _LOCK})
+_WORKSPACE_LOCK = """\
+version = 1
+requires-python = ">=3.14"
+
+[manifest]
+members = ["a", "ws"]
+
+[[package]]
+name = "a"
+version = "0"
+source = { editable = "packages/a" }
+
+[[package]]
+name = "ws"
+version = "0"
+source = { virtual = "." }
+dependencies = [{ name = "a" }]
+"""
+
+
+@pytest.mark.parametrize(
+    "lock, local",
+    [
+        (_WORKSPACE_LOCK, "packages/a"),
+        (
+            _WORKSPACE_LOCK.replace('editable = "packages/a"', 'directory = "../libs/a"'),
+            "../libs/a",
+        ),
+    ],
+)
+def test_a_lock_with_local_packages_builds_no_environment(
+    tmp_path, load, hints, capsys, lock, local
+):
+    workspace = _project(tmp_path / "ws", {"uv.lock": lock})
     (workspace / "pyproject.toml").write_text(
         '[project]\nname = "ws"\nversion = "0"\n\n[tool.uv.workspace]\nmembers = ["packages/*"]\n'
     )
     member = _project(workspace / "packages" / "a")
     module = load(_write(member / "job.py", "def f():\n    return 1\n"))
     request = client.build_request(module.f, Resources(), None, (), {})
-    assert request.environment.uv_lock == (workspace / "uv.lock").read_bytes()
-    assert request.environment.pyproject_toml == (workspace / "pyproject.toml").read_bytes()
+    # The whole workspace is sent as source, but no environment the Controller
+    # could not build from the two files alone.
+    assert request.HasField("source") and not request.HasField("environment")
+    assert "packages/a/job.py" in _members(request.source.archive)
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1 and f"installs local packages ({local})" in err
+
+
+def test_only_the_root_as_a_local_source_still_builds(tmp_path, load):
+    lock = _LOCK + '\n[[package]]\nname = "demo"\nversion = "0"\nsource = { editable = "." }\n'
+    root = _project(tmp_path / "proj", {"uv.lock": lock})
+    module = load(_write(root / "job.py", "def f():\n    return 1\n"))
+    request = client.build_request(module.f, Resources(), None, (), {})
+    assert request.environment.uv_lock == lock.encode()
 
 
 def test_without_a_lock_the_call_has_no_environment_and_hints_once(tmp_path, load, hints, capsys):
@@ -994,9 +1038,9 @@ def test_a_remote_call_imports_a_local_helper_module(start, hpc, tasks):
 
 def test_a_user_environment_imports_the_source_too(start, hpc, tasks):
     start()
-    root, _ = tasks()
+    # Discovered from the source root: no project= needed.
+    root, module = tasks()
     _write(root / "uv.lock", "version = 1\n")
-    _, module = tasks(f"project={str(root)!r}")
     value, helper_file, _, _ = module.compute.remote(4)
     assert value == 8
     [job] = _workers(hpc)

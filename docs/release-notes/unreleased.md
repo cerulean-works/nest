@@ -14,7 +14,10 @@
   `.gitignore`, `[tool.nest.source] exclude`, symlink and size rules apply) and
   runs in the environment built from them, without `project=`. A source root with a `pyproject.toml` but no
   `uv.lock` runs in the standard runtime as before, with a one-line hint to run
-  `uv lock`. `source=False` sends neither source nor dependency files. **Behaviour
+  `uv lock`. A lock that installs local packages (uv workspace members, path
+  dependencies) builds no environment either, with a hint, since the build gets
+  only the two files; the workspace is still sent as source. `source=False` sends
+  neither source nor dependency files. **Behaviour
   change:** a project with a `uv.lock` that used no `project=` now builds and uses
   its environment, and is refused before anything is sent when its
   `requires-python` excludes the client's Python; pass `source=False` to keep the

@@ -9,6 +9,7 @@ interpreter that would unpickle the call, reporting
 uses the image's own Python, and environment IDs do not change.
 """
 
+import contextlib
 import pickle
 import sys
 from pathlib import Path
@@ -137,9 +138,11 @@ def test_mismatched_project_is_refused_before_anything_is_sent(slurm_controller,
         tmp_path, PYPROJECT.format(spec=f"=={OTHER}.*"), LOCK.format(spec=f"=={OTHER}.*")
     )
 
-    @nest.remote(project=project)
-    def ping():
-        return "pong"
+    with pytest.warns(DeprecationWarning, match="project= is deprecated"):
+
+        @nest.remote(project=project)
+        def ping():
+            return "pong"
 
     with pytest.raises(PythonVersionMismatchError):
         ping.remote()
@@ -155,9 +158,11 @@ def test_matching_project_runs_with_an_unchanged_environment_id(slurm_controller
     lock = LOCK.format(spec=f">={CLIENT}")
     project = _project(tmp_path, pyproject, lock)
 
-    @nest.remote(project=project)
-    def version():
-        return f"{sys.version_info.major}.{sys.version_info.minor}"
+    with pytest.warns(DeprecationWarning, match="project= is deprecated"):
+
+        @nest.remote(project=project)
+        def version():
+            return f"{sys.version_info.major}.{sys.version_info.minor}"
 
     assert version.remote() == CLIENT
     [build] = _jobs(hpc, BUILD_SCRIPT)
@@ -190,10 +195,17 @@ def test_worker_reports_a_mismatch_before_unpickling(
     # The client claims another minor version than the remote interpreter runs.
     monkeypatch.setattr(python_version, "client_version", lambda: OTHER)
 
-    @nest.remote(project=project)
-    def touch():
-        marker.write_text("ran")
-        return "ran"
+    deprecated = (
+        pytest.warns(DeprecationWarning, match="project= is deprecated")
+        if with_project
+        else contextlib.nullcontext()
+    )
+    with deprecated:
+
+        @nest.remote(project=project)
+        def touch():
+            marker.write_text("ran")
+            return "ran"
 
     with pytest.raises(RemoteExecutionError) as caught:
         touch.remote()
