@@ -82,6 +82,8 @@ export interface ExecutionList {
 	platform: string;
 	executions: ExecutionRow[];
 	next_page_token: string | null;
+	/** `platform_not_granted`: the Project may not run on this Controller's Platform, so none are listed. */
+	reason: 'platform_not_granted' | null;
 }
 
 /**

@@ -39,10 +39,9 @@ No Tailscale, VPN, Controller address, certificate file or Project ID is needed.
 
 <!-- channel:install -->
 
-First check that the release `v0.1.0a5` is listed on the
-[Releases page](https://github.com/cerulean-works/nest/releases), and do not
-install it until it is: until then it is only planned, and the install may fail.
-Then create a project and add the Nest SDK at that release:
+The release `v0.1.0a5` is listed on the
+[Releases page](https://github.com/cerulean-works/nest/releases). Create a project
+and add the Nest SDK at that release:
 
 ```bash
 uv init --python 3.14 hello-nest

@@ -142,7 +142,7 @@
 				if (gone) return;
 				// Only a passing failure keeps the run last read. A session that ended
 				// reads the shell again (sign-in); lost access reads the page again, which
-				// then shows it as private or gone.
+				// then shows it as gone.
 				if (error instanceof SignedOut) {
 					await invalidate(SHELL);
 					return;
@@ -254,15 +254,7 @@
 	};
 </script>
 
-{#if data.detail && !data.detail.ok && data.detail.why === 'refused'}
-	<Page title="Execution" {trail}>
-		<EmptyState variant="onboarding" title="This run is private">
-			{#snippet lead()}
-				Only the member who submitted it and the Project’s Owner and Admins can see it.
-			{/snippet}
-		</EmptyState>
-	</Page>
-{:else if data.detail && !data.detail.ok}
+{#if data.detail && !data.detail.ok}
 	<Unavailable why={data.detail.why} title="Execution" trail={trail.slice(0, 1)} />
 {:else if data.unavailable || !detail || !run}
 	<Page title="Execution" {trail}>
@@ -562,10 +554,7 @@
 
 		<Section title="Output" id="output-h">
 			{#if !detail.permissions.read_output}
-				<Callout>
-					A run’s output is private to the member who submitted it and the Project’s Owner and
-					Admins.
-				</Callout>
+				<Callout>Output is visible to the submitter and Project admins.</Callout>
 			{:else}
 				<h3 class="mb-2 text-[13px] font-medium">Result</h3>
 				<div class="mb-6 text-[13px]">

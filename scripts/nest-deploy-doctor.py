@@ -3,7 +3,8 @@
 Read-only deployment checks and a bounded migrate recovery for `compose.dokploy.yaml`.
 
 Run it on the Docker host as a user who may use the Docker CLI. It needs only Python
-3.9+ and `docker` (and `ip` for the route check); it does not import Nest.
+3.9+ and `docker` (and `ip` for the route check); it does not need Nest, but in a checkout (or with Nest installed) the database_tls
+check reuses `nest.config.load_database_config`, so it reads the URL as the Controller does.
 
     python3 scripts/nest-deploy-doctor.py preflight      --project APP --env-file .env
     python3 scripts/nest-deploy-doctor.py migrate-status --project APP [--logs 40]
@@ -189,11 +190,19 @@ HPC_SETTINGS = (
     "NEST_DATABASE_URL",
 )
 
+SECRET_SETTINGS = ("NEST_DATABASE_PASSWORD",)
+
 DATABASE_TLS_SETTINGS = (
     "NEST_DATABASE_TLS_REQUIRED",
     "NEST_DATABASE_SSLMODE",
     "NEST_DATABASE_SSLROOTCERT",
     "NEST_DATABASE_SSLROOTCERT_DATA",
+    "NEST_DATABASE_SSLCERT",
+    "NEST_DATABASE_SSLCERT_DATA",
+    "NEST_DATABASE_SSLKEY",
+    "NEST_DATABASE_SSLKEY_DATA",
+    "NEST_DATABASE_PASSWORD",
+    "NEST_DATABASE_PASSWORD_FILE",
     "NEST_POSTGRES_TLS_CERT",
     "NEST_POSTGRES_TLS_KEY",
     "NEST_POSTGRES_TLS_HOSTNAME",
@@ -405,7 +414,10 @@ def read_env_file(path: str | None) -> dict[str, tuple[str, bool]]:
             elif " #" in value:
                 value = value.split(" #", 1)[0].rstrip()
             if key in SETTINGS:
-                values[key] = (value, "$" in value and not literal)
+                interpolated = "$" in value and not literal
+                # Only whether a secret is set is kept, never what it is.
+                masked = "set" if key in SECRET_SETTINGS and value.strip() else value
+                values[key] = (masked, interpolated)
     return values
 
 
@@ -422,7 +434,9 @@ def settings(env_file: str | None, environ: dict[str, str]) -> tuple[dict[str, s
     for key in SETTINGS:
         if key in environ:
             value = environ[key]
-            if key in from_file and from_file[key][0] != value:
+            if key in from_file and from_file[key][0] != (
+                "set" if key in SECRET_SETTINGS and value.strip() else value
+            ):
                 overridden.append(key)
         elif key in from_file:
             value, interpolated = from_file[key]
@@ -439,7 +453,7 @@ def settings(env_file: str | None, environ: dict[str, str]) -> tuple[dict[str, s
         else:
             continue
         if value.strip():
-            values[key] = value.strip()
+            values[key] = "set" if key in SECRET_SETTINGS else value.strip()
     if overridden:
         checks.append(
             Check(
@@ -1207,6 +1221,8 @@ def database_host_check(
     )
 
 
+TRUE_WORDS = ("1", "true", "yes", "on")
+FALSE_WORDS = ("0", "false", "no", "off")
 DATABASE_SSLMODES = ("disable", "allow", "prefer", "require", "verify-ca", "verify-full")
 
 
@@ -1221,11 +1237,37 @@ def database_tls_client_problems(values: dict[str, str], parts, query: dict) -> 
     env_mode = values.get("NEST_DATABASE_SSLMODE", "")
     url_mode = (query.get("sslmode") or [""])[-1]
     ca_env = [
-        n for n in ("NEST_DATABASE_SSLROOTCERT", "NEST_DATABASE_SSLROOTCERT_DATA") if n in values
+        n
+        for n in ("NEST_DATABASE_SSLROOTCERT", "NEST_DATABASE_SSLROOTCERT_DATA")
+        if values.get(n, "").strip()
     ]
     ca_url = bool(query.get("sslrootcert"))
     if env_mode and url_mode:
         problems.append("sslmode is set in both NEST_DATABASE_URL and NEST_DATABASE_SSLMODE")
+    given = {
+        key: [
+            n
+            for n in (f"NEST_DATABASE_{key}_DATA", f"NEST_DATABASE_{key}")
+            if values.get(n, "").strip()
+        ]
+        for key in ("SSLCERT", "SSLKEY")
+    }
+    for key, names in given.items():
+        if len(names) == 2:
+            problems.append(f"both {names[0]} and {names[1]} are set")
+        if names and query.get(key.lower()):
+            problems.append(f"{key.lower()} is set in both NEST_DATABASE_URL and {names[0]}")
+    if bool(given["SSLCERT"]) != bool(given["SSLKEY"]):
+        problems.append("set both NEST_DATABASE_SSLCERT and NEST_DATABASE_SSLKEY, or neither")
+    passwords = [
+        n
+        for n in ("NEST_DATABASE_PASSWORD", "NEST_DATABASE_PASSWORD_FILE")
+        if values.get(n, "").strip()
+    ]
+    if len(passwords) == 2:
+        problems.append("both NEST_DATABASE_PASSWORD and NEST_DATABASE_PASSWORD_FILE are set")
+    if passwords and (parts.password or query.get("password")):
+        problems.append("the password is set in both NEST_DATABASE_URL and " + passwords[0])
     if len(ca_env) == 2:
         problems.append("both NEST_DATABASE_SSLROOTCERT and NEST_DATABASE_SSLROOTCERT_DATA are set")
     if ca_env and ca_url:
@@ -1252,6 +1294,90 @@ def database_tls_client_problems(values: dict[str, str], parts, query: dict) -> 
     return problems
 
 
+DATABASE_LOADER_SETTINGS = (
+    "NEST_DATABASE_URL",
+    "NEST_DATABASE_TLS_REQUIRED",
+    "NEST_DATABASE_SSLMODE",
+    "NEST_DATABASE_PASSWORD",
+    "NEST_DATABASE_PASSWORD_FILE",
+    "NEST_DATABASE_SSLROOTCERT",
+    "NEST_DATABASE_SSLROOTCERT_DATA",
+    "NEST_DATABASE_SSLCERT",
+    "NEST_DATABASE_SSLCERT_DATA",
+    "NEST_DATABASE_SSLKEY",
+    "NEST_DATABASE_SSLKEY_DATA",
+)
+# (inline setting, file setting, placeholder content of the same kind)
+DATABASE_FILE_SOURCES = (
+    ("NEST_DATABASE_PASSWORD", "NEST_DATABASE_PASSWORD_FILE", "placeholder"),
+    ("NEST_DATABASE_SSLROOTCERT_DATA", "NEST_DATABASE_SSLROOTCERT", "-----BEGIN CERTIFICATE-----"),
+    ("NEST_DATABASE_SSLCERT_DATA", "NEST_DATABASE_SSLCERT", "-----BEGIN CERTIFICATE-----"),
+    ("NEST_DATABASE_SSLKEY_DATA", "NEST_DATABASE_SSLKEY", "-----BEGIN " + "PRIVATE KEY-----"),
+)
+DATABASE_FILES_NOT_CHECKED = (
+    "the CA, client certificate, key and password files are paths inside the Controller "
+    "container: only that they are set was checked, not that they exist or are valid"
+)
+
+
+def _nest_config():
+    """`nest.config` of this checkout, else an installed Nest, else `None`."""
+    import os
+
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "src")
+    paths = [src] if os.path.isdir(os.path.join(src, "nest")) else []
+    for extra in (paths, []):
+        added = [p for p in extra if p not in sys.path]
+        sys.path[:0] = added
+        try:
+            from nest import config
+
+            return config
+        except (ImportError, SyntaxError):
+            sys.modules.pop("nest", None)
+        finally:
+            for p in added:
+                sys.path.remove(p)
+    return None
+
+
+def nest_database_problems(values: dict[str, str]) -> list[str] | None:
+    """What the Controller's own loader, `nest.config.load_database_config`, refuses in
+    these `NEST_DATABASE_*` settings; `None` when Nest cannot be imported here (this
+    tool otherwise needs no Nest install), so the caller uses its own reading.
+
+    Only the settings in DATABASE_LOADER_SETTINGS go in, blank ones as absent. A CA
+    given as a file (CA, client certificate, key, password) is a path inside the
+    Controller container, which this host cannot read, so a placeholder of the same
+    kind stands in for it: the loader still sees that it is given, rejects a second
+    source, an unpaired certificate or key and a password set twice, and applies its
+    TLS rules, but no file is opened.
+    The loader's own echo of an invalid setting value is cut off. A partial check of
+    the Controller's configuration, not an exact validation of it."""
+    config = _nest_config()
+    if config is None:
+        return None
+    env = {k: values[k].strip() for k in DATABASE_LOADER_SETTINGS if values.get(k, "").strip()}
+    for inline, file, placeholder in DATABASE_FILE_SOURCES:
+        if file in env and inline not in env:
+            env[inline] = placeholder
+            del env[file]
+    try:
+        config.load_database_config(env)
+    except config.ConfigError as error:
+        return [re.sub(r", got .*$", " (value not shown)", p) for p in error.problems]
+    return []
+
+
+def database_url_empty_host(query_string: str) -> bool:
+    """Whether the URL's query has an empty `host=`, which libpq reads as its default
+    local socket (`nest.config` refuses it too). A Unix socket directory is fine."""
+    import urllib.parse
+
+    blank = urllib.parse.parse_qs(query_string, keep_blank_values=True).get("host", [])
+    return any(not h.strip() for value in blank for h in value.split(","))
+
+
 def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
     """Whether this deployment's database connection is configured for verified TLS
     (#127, docs/source/database-tls.md). Reads only whether each setting is set and
@@ -1259,7 +1385,16 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
     deployment without it is reported, not failed: the policy is the operator's."""
     import urllib.parse
 
-    required = values.get("NEST_DATABASE_TLS_REQUIRED", "").lower() in ("1", "true", "yes", "on")
+    values = {k: v for k, v in values.items() if v.strip()}  # blank is unset, as in Nest
+    raw_required = values.get("NEST_DATABASE_TLS_REQUIRED", "").lower()
+    if raw_required and raw_required not in TRUE_WORDS + FALSE_WORDS:
+        return Check(
+            "database_tls",
+            "FAIL",
+            "NEST_DATABASE_TLS_REQUIRED must be true or false (value not shown); the "
+            "Controller refuses to start with it",
+        )
+    required = raw_required in TRUE_WORDS
     local_db = "local-db" in profiles
     # `none` is the Compose placeholder the server treats as unset.
     server = [
@@ -1276,6 +1411,13 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
         query = urllib.parse.parse_qs(parts.query)
     except ValueError:
         return Check("database_tls", "FAIL", "NEST_DATABASE_URL does not parse (not printed)")
+    if database_url_empty_host(parts.query):
+        return Check(
+            "database_tls",
+            "FAIL",
+            "NEST_DATABASE_URL has an empty host= in its query string (value not printed): "
+            "libpq would use its default local socket instead of the database host",
+        )
     alias = values.get("NEST_POSTGRES_TLS_HOSTNAME", "")
     if alias and not EDGE_ALIAS_PATTERN.fullmatch(alias):
         return Check(
@@ -1301,7 +1443,11 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
                 "See docs/source/database-tls.md",
             )
         return Check("database_tls", "SKIP", "NEST_DATABASE_TLS_REQUIRED is not set")
-    problems = database_tls_client_problems(values, parts, query)
+    loader_problems = nest_database_problems(values)
+    if loader_problems is None:
+        problems = database_tls_client_problems(values, parts, query)
+    else:
+        problems = loader_problems
     if local_db:
         if len(server) != 2:
             missing = {"NEST_POSTGRES_TLS_CERT", "NEST_POSTGRES_TLS_KEY"} - set(server)
@@ -1318,7 +1464,11 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
             )
     if problems:
         return Check(
-            "database_tls", "FAIL", "NEST_DATABASE_TLS_REQUIRED=true but " + "; ".join(problems)
+            "database_tls",
+            "FAIL",
+            "NEST_DATABASE_TLS_REQUIRED=true but "
+            + ("the Controller's loader refuses it: " if loader_problems else "")
+            + "; ".join(problems),
         )
     if local_db and host == "postgres":
         return Check(
@@ -1328,7 +1478,12 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
             "NEST_POSTGRES_TLS_HOSTNAME (such as nest-postgres-main) and its own CA",
         )
     where = f"local-db server {host}" if local_db else f"external database {host}"
-    return Check("database_tls", "PASS", f"verify-full with a configured CA to the {where}")
+    scope = (
+        f"; {DATABASE_FILES_NOT_CHECKED}"
+        if loader_problems is not None
+        else "; Nest is not importable here, so the doctor's own reading was used, not the loader"
+    )
+    return Check("database_tls", "PASS", f"verify-full with a configured CA to the {where}{scope}")
 
 
 def service_execution_check(values: dict[str, str]) -> Check:
@@ -1398,6 +1553,32 @@ def service_execution_check(values: dict[str, str]) -> Check:
     )
 
 
+def normalize_image(reference: str) -> str:
+    """The canonical form of an image reference, so `nest-controller`,
+    `nest-controller:latest` and `docker.io/library/nest-controller:latest` compare
+    equal: an implicit `:latest` (only without a tag and a digest), and an implicit
+    `docker.io/` (plus `library/` for a single-component name). A registry host is
+    the first component when a `/` follows and it has a `.` or `:` or is `localhost`,
+    so `registry:5000/app` keeps its port and `app:5000` is a tag."""
+    name, at, digest = reference.strip().partition("@")
+    first, slash, rest = name.partition("/")
+    if slash and ("." in first or ":" in first or first == "localhost"):
+        registry, path = first, rest
+    else:
+        registry, path = "docker.io", name
+    if registry in ("index.docker.io", "registry-1.docker.io"):
+        registry = "docker.io"
+    last = path.rsplit("/", 1)[-1]
+    tag = ""
+    if ":" in last:
+        path, _, tag = path.rpartition(":")
+    if registry == "docker.io" and "/" not in path:
+        path = "library/" + path
+    if not tag and not at:
+        tag = "latest"
+    return f"{registry}/{path}" + (f":{tag}" if tag else "") + (f"@{digest}" if at else "")
+
+
 def controller_image_checks(values, project, docker, others, verdict, projects) -> list[Check]:
     """The Controller and migrate image of this deployment is its revision. Both
     services build `NEST_CONTROLLER_IMAGE` from the deployment's own checkout, but an
@@ -1424,7 +1605,7 @@ def controller_image_checks(values, project, docker, others, verdict, projects) 
             c
             for service in ("controller", "migrate")
             for c in others(service)
-            if (c.get("Config") or {}).get("Image") == image
+            if normalize_image((c.get("Config") or {}).get("Image") or "") == normalize_image(image)
         ]
         if same:
             checks.append(

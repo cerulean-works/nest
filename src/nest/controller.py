@@ -107,6 +107,7 @@ from .detached import (
     observed_status,
     page_position,
     page_token,
+    withhold_output,
 )
 from .errors import (
     ERROR_KIND_METADATA,
@@ -2683,8 +2684,10 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         whose every `SubmitExecution` reply was lost recovers it (and never needs
         to submit again under a new key).
 
-        A failed environment build's `log_tail` is returned only to a caller who
-        may also read the execution's output (`artifact.read_sensitive`).
+        Its `error_message` and a failed environment build's `failure_reason` and
+        `log_tail` are returned only to a caller who may also read the execution's
+        output (`artifact.read_sensitive`); everyone else sees the state,
+        `error_kind`, times and resources (#338).
         """
         principal = self._authenticate(context, "GetExecution")
         admission = self._require_registry(context, "GetExecution")
@@ -2700,11 +2703,12 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
     ) -> execution_pb2.ExecutionStatus:
         """
         [`controller.ExecutionService._observed_status`] as `principal` may see it:
-        a failed build's `log_tail` is part of the run's output (#234).
+        its error message and a build's failure reason and `log_tail` are part of
+        the run's output (#234, #338), withheld without `artifact.read_sensitive`.
         """
         status = self._observed_status(context, record)
-        if status.environment_build.log_tail and not self._reads_output(context, principal, record):
-            status.environment_build.ClearField("log_tail")
+        if not self._reads_output(context, principal, record):
+            withhold_output(status)
         return status
 
     def _reads_output(
@@ -3134,9 +3138,19 @@ class ExecutionService(execution_pb2_grpc.ExecutionServiceServicer):
         owners_visible = service is not None or bool(
             user is not None and session_allows(user, Action.MEMBER_LIST)
         )
+        # Free-form error text is output (#338): only for who may read each run's.
+        if user is not None:
+            reads = self._guarded(context, lambda: access.output_reader(user, project_id))
+        else:
+            reads = lambda _: True  # A service principal lists only its own runs.
         return execution_pb2.ListExecutionsResponse(
             executions=[
-                execution_summary(row, owners_visible=owners_visible) for row in listed[:limit]
+                execution_summary(
+                    row,
+                    owners_visible=owners_visible,
+                    output=reads(row.execution.owner_user_id),
+                )
+                for row in listed[:limit]
             ],
             next_page_token=page_token(listed[limit - 1].execution) if truncated else "",
         )

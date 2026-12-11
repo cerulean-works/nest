@@ -91,7 +91,12 @@ class ReleaseVersionTests(unittest.TestCase):
         self.assertIn(f'version = "{package_version()}"', install)
         # The condition comes before the command, so nobody runs it without reading it.
         self.assertLess(install.index(RELEASES_PAGE), install.index(f"nest@{tag}"))
-        self.assertIn("planned", install)
+        # a5 is published: the install section points to the listed release and no
+        # longer tells users to wait for it. The general rule stays in releasing.md.
+        self.assertIn(RELEASES_PAGE, install)
+        self.assertNotIn("only *planned*", install)
+        self.assertNotIn("is not published yet", install)
+        self.assertIn("is only planned", RELEASING.read_text())
         pip = section(text, "### Install with pip")
         self.assertLess(
             pip.index(RELEASES_PAGE),
