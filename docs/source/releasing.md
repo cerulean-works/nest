@@ -5,8 +5,8 @@ from `main` and lists what to check before creating the next pre-release tag.
 Creating a tag, changing the package version, publishing a release and deploying
 are explicit maintainer and operator actions; nothing in this repository does them
 on its own initiative. The [Release workflow](#the-release-workflow) opens the
-version change as a pull request and publishes a tag that a maintainer made or
-approved.
+version change as a pull request, and publishes only what an admin merged or a
+maintainer tagged.
 
 ## Four kinds of version
 
@@ -148,7 +148,7 @@ To turn it off again, delete the variable and rebuild `main`.
 | `Docs` (`.github/workflows/docs.yml`) | Builds and publishes a separate docs version for the tag |
 | `HPC runtime image` (`.github/workflows/hpc-runtime-image.yml`) | Adds the tag to the digest `main` already published for that commit; fails if the commit is not on `main` or its `sha-` image is missing (see [Published images](runtime-image#published-images)) |
 | Dokploy (configured outside this repository) | Nothing. The Release application deploys the head of the `release` branch, only when the operator presses Deploy (see [Release branch docs](#release-branch-docs)). It is a separate Compose application from the Main deployment, which follows `main` |
-| `Release` (`.github/workflows/release.yml`) | Refuses a tag whose commit is not on `main` or does not name the tag's version; waits for every other check on the commit to pass; then, after the `pypi` environment's approval, publishes the commit to PyPI as `cerulean-nest` and as a GitHub Release (see [The Release workflow](#the-release-workflow)) |
+| `Release` (`.github/workflows/release.yml`) | For a tag pushed by hand: refuses it unless its commit is on `main` and names the tag's version, waits for every other check on the commit to pass, then, after the `pypi` environment's approval, publishes it to PyPI as `cerulean-nest` and as a GitHub Release. A tag the workflow creates itself starts no workflow: the workflow starts `Docs` and `HPC runtime image` on it (see [The Release workflow](#the-release-workflow)) |
 | `Tests` (`.github/workflows/tests.yml`) | Runs the test suite again on the tagged commit |
 | `Controller container`, `Code Quality` | Not triggered by tags; they run on `main` and pull requests |
 
@@ -366,31 +366,35 @@ verified **before** the tag, as release-specific gates.
 ## The Release workflow
 
 `.github/workflows/release.yml` publishes one version everywhere at once: to PyPI as
-[`cerulean-nest`](https://pypi.org/project/cerulean-nest/), as a GitHub Release
-(its text is `docs/release-notes/v<version>.md`) and as `version` in `pyproject.toml`.
-It never pushes to `main`: every version change is a reviewed pull request.
+[`cerulean-nest`](https://pypi.org/project/cerulean-nest/), as a GitHub Release and
+its tag (the text is `docs/release-notes/v<version>.md`), and as `version` in
+`pyproject.toml`. It never pushes to `main`: every version change is a pull request.
 
 1. **Prepare.** Run it by hand (*Actions* > *Release* > *Run workflow*, on `main`)
    with a bump (`patch`, `minor` or `major`) or an exact version. It sets the
    version with `uv version`, moves the docs' release pins with
    `scripts/release/set_version.py` (which also turns
    `docs/release-notes/unreleased.md` into `v<version>.md`), and opens the result
-   as a pull request from `release/v<version>` into `main`. Add the rest of the
-   release-prep changes to that branch; its CI, including
-   `tests/test_docs_release.py`, fails until they are there. Closing the pull
-   request drops the release.
-2. **Tag.** Merging a pull request from a `release/v<version>` branch tags the merge
-   commit `v<version>`. A release-prep pull request from any other branch is tagged
-   by the maintainer, by pushing the tag on the merged commit (step 6).
-3. **Publish.** The tag's run refuses a tag that is not on `main`, or whose commit's
-   `pyproject.toml` names another version, so what is published is always the tagged
-   tree. It waits for every other check on that commit (the push to `main`, and the
-   tag's own `Tests`, `Docs` and `HPC runtime image` runs) and stops if one did not
-   pass. Then it builds the wheel and sdist in a job that runs nothing but uv,
-   checks them in another, and, once the `pypi` environment's reviewers approve,
-   uploads them to PyPI and publishes the GitHub Release. A re-run adds missing
-   files and never replaces a published one.
+   as a pull request from `release/v<version>` into `main`. `GITHUB_TOKEN` opens
+   it, so no checks run on it: an admin reviews it, adds the rest of the
+   release-prep changes to the branch, and merges it with the ruleset bypass.
+   Closing the pull request drops the release.
+2. **Publish.** The merge's own run waits for every other check on the merge commit
+   on `main`, including `tests/test_docs_release.py`, and stops if one did not
+   pass: a release whose notes or docs are incomplete fails there, after the merge,
+   and nothing is published. Then it builds the wheel and sdist in a job that runs
+   nothing but uv, checks them in another, and, once the `pypi` environment's
+   reviewers approve, uploads them to PyPI and publishes the GitHub Release, which
+   creates the tag `v<version>` on the merge commit. A tag created with
+   `GITHUB_TOKEN` starts no workflow, so the run then starts `Docs` and
+   `HPC runtime image` on it; the tag's `Tests` run is not repeated, since the same
+   commit's checks have just passed.
+3. **Or tag by hand.** A maintainer can push `v<version>` on a commit of `main` whose
+   `pyproject.toml` already names that version (step 6 of the checklist). The tag's
+   run checks and publishes it the same way. It refuses a tag that is not on `main`
+   or names another version, so what is published is always the tagged tree.
 
+A re-run adds a release's missing files and never replaces a published one.
 Merging the release pull request into `main` redeploys the Main deployment like any
 other merge. The Release deployment is unaffected: it changes only when an operator
 presses Deploy (see [Release branch docs](#release-branch-docs)).
@@ -402,9 +406,7 @@ presses Deploy (see [Release branch docs](#release-branch-docs)).
    `release.yml`, environment `pypi`.
 2. In the repository settings, create the `pypi` environment with required
    reviewers: their approval is the last gate before an upload.
-3. Install a GitHub App on the repository with *Contents* and *Pull requests* read
-   and write, and store its client ID as the `RELEASE_APP_CLIENT_ID` Actions variable
-   and its private key as the `RELEASE_APP_PRIVATE_KEY` secret. The workflow opens
-   the release pull request and pushes the tag with it: unlike `GITHUB_TOKEN`'s,
-   its pull requests run CI and its tags start the tag's own workflows. It bypasses
-   no ruleset.
+3. Under *Settings* > *Actions* > *General*, allow GitHub Actions to create and
+   approve pull requests, so the workflow can open the release pull request.
+4. In the rulesets of `main`, add *Repository admin* as a bypass actor, *for pull
+   requests only*, so an admin can merge the release pull request without checks.

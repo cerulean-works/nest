@@ -239,8 +239,11 @@ jobs:
     name: Promote a release tag to its published digest
     # A release tag never rebuilds: it re-tags the digest main published for the
     # same commit, after checking the commit is on main and the digest's provenance.
+    # The Release workflow starts this by hand on the tag it creates, since a tag
+    # made with GITHUB_TOKEN starts no workflow.
     if: >-
-      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      startsWith(github.ref, 'refs/tags/v') &&
       github.repository == 'cerulean-works/nest'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -279,9 +282,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           COMMIT: ${{ steps.commit.outputs.sha }}
         run: |
-          # The Release workflow tags a release pull request's merge commit as soon as it
-          # lands on main, while main's run of the same commit is still building: wait
-          # for it (its build job times out after 30 minutes).
+          # A tag pushed by hand can arrive while main's run of the same commit is
+          # still building: wait for it (its build job times out after 30 minutes).
           deadline=$((SECONDS + 45 * 60))
           until raw=$(skopeo inspect --raw "docker://$IMAGE:sha-$COMMIT" 2>/dev/null); do
             if [ "$SECONDS" -ge "$deadline" ]; then
