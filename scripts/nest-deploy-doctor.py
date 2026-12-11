@@ -416,7 +416,8 @@ def read_env_file(path: str | None) -> dict[str, tuple[str, bool]]:
             if key in SETTINGS:
                 interpolated = "$" in value and not literal
                 # Only whether a secret is set is kept, never what it is.
-                values[key] = ("set" if key in SECRET_SETTINGS else value, interpolated)
+                masked = "set" if key in SECRET_SETTINGS and value.strip() else value
+                values[key] = (masked, interpolated)
     return values
 
 
@@ -433,7 +434,9 @@ def settings(env_file: str | None, environ: dict[str, str]) -> tuple[dict[str, s
     for key in SETTINGS:
         if key in environ:
             value = environ[key]
-            if key in from_file and from_file[key][0] != value:
+            if key in from_file and from_file[key][0] != (
+                "set" if key in SECRET_SETTINGS and value.strip() else value
+            ):
                 overridden.append(key)
         elif key in from_file:
             value, interpolated = from_file[key]

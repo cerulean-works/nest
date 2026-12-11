@@ -1160,6 +1160,44 @@ class DatabaseLoaderScopeTests(unittest.TestCase):
                         doctor.database_tls_check(blank_only, {"migrate"}).status, "FAIL"
                     )
 
+    def test_blank_password_in_an_env_file_is_unset_and_a_secret_is_never_kept(self):
+        for blank in ("", "'  '", '""', "   "):
+            for source in ("loader", "fallback"):
+                with self.subTest(blank=blank, source=source), tempfile.TemporaryDirectory() as d:
+                    env_file = Path(d) / ".env"
+                    env_file.write_text(
+                        f"NEST_DATABASE_URL={self.URL}\n"
+                        "NEST_DATABASE_TLS_REQUIRED=true\n"
+                        "NEST_DATABASE_SSLROOTCERT=/run/secrets/ca.crt\n"
+                        f"NEST_DATABASE_PASSWORD={blank}\n"
+                        "NEST_DATABASE_PASSWORD_FILE=/run/secrets/pw\n"
+                    )
+                    values, _ = doctor.settings(str(env_file), {})
+                    self.assertNotIn("NEST_DATABASE_PASSWORD", values)
+                    patch = (
+                        mock.patch.object(doctor, "nest_database_problems", return_value=None)
+                        if source == "fallback"
+                        else contextlib.nullcontext()
+                    )
+                    with patch:
+                        result = doctor.database_tls_check(values, {"migrate"})
+                    self.assertEqual(result.status, "PASS", result.detail)
+
+    def test_a_blank_shell_override_of_the_password_is_unset(self):
+        with tempfile.TemporaryDirectory() as d:
+            env_file = Path(d) / ".env"
+            env_file.write_text("NEST_DATABASE_PASSWORD=real-password-canary\n")
+            values, checks = doctor.settings(str(env_file), {"NEST_DATABASE_PASSWORD": ""})
+            self.assertNotIn("NEST_DATABASE_PASSWORD", values)
+            # A set value in both places is the same presence, not a different value.
+            values, checks = doctor.settings(
+                str(env_file), {"NEST_DATABASE_PASSWORD": "another-password-canary"}
+            )
+            self.assertEqual(values["NEST_DATABASE_PASSWORD"], "set")
+            self.assertEqual([c for c in checks if "overrides" in c.detail], [])
+            for check in checks:
+                self.assertNotIn("password-canary", check.detail)
+
     def test_an_invalid_tls_required_is_a_failure_not_false(self):
         result = doctor.database_tls_check(
             {"NEST_DATABASE_URL": self.URL, "NEST_DATABASE_TLS_REQUIRED": "canary-flag"},
