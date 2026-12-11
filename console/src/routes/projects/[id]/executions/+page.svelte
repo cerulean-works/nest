@@ -16,6 +16,7 @@
 		PAGE_SIZE,
 		RANGES,
 		shape,
+		shapeCore,
 		since,
 		STATES,
 		stateLabel,
@@ -24,7 +25,7 @@
 		type ExecutionList,
 		type ExecutionRow
 	} from '#lib/executions.ts';
-	import { clock, day, describe, title } from '#lib/messages.ts';
+	import { describe, short, title, when } from '#lib/messages.ts';
 	import { labelOf, MANAGERS } from '#lib/projects.ts';
 	import type { PageProps } from './$types';
 
@@ -77,12 +78,11 @@
 	];
 
 	const COLUMNS: Column[] = [
-		{ id: 'id', label: 'Execution', fill: true },
+		{ id: 'id', label: 'Execution', fill: true, clip: true },
 		{ id: 'state', label: 'State' },
-		{ id: 'owner', label: 'Submitter', from: 'md' },
 		{ id: 'created', label: 'Accepted', from: 'sm' },
-		{ id: 'finished', label: 'Finished', from: 'lg' },
 		{ id: 'elapsed', label: 'Duration', align: 'end', from: 'md' },
+		{ id: 'owner', label: 'Submitter', from: 'lg' },
 		{ id: 'shape', label: 'Resources', from: 'lg' },
 		{ id: 'job', label: 'Slurm job', align: 'end', from: 'lg' }
 	];
@@ -180,61 +180,75 @@
 				>
 					{#snippet cell(r: ExecutionRow, col: string)}
 						{#if col === 'id'}
-							<div class="flex min-w-0 items-center gap-1">
-								<a
-									class={[ROW_LINK, 'truncate font-mono text-[12.5px]']}
-									href={resolve('/projects/[id]/executions/[eid]', {
-										id: data.id,
-										eid: r.execution_id
-									})}
-									title={r.execution_id}>{r.execution_id.slice(0, 12)}</a
-								>
-								<CopyButton
-									text={r.execution_id}
-									label="Copy execution ID {r.execution_id}"
-									class="relative z-10"
-								/>
-							</div>
-							{#if r.function || r.resources.job_name || r.kind === 'batch'}
-								<span class="block truncate text-xs text-muted-foreground"
-									>{[
-										r.kind === 'batch' ? 'Batch job' : '',
-										r.function?.qualname ?? '',
-										r.resources.job_name ?? ''
-									]
-										.filter(Boolean)
-										.join(' · ')}</span
-								>
+							{@const name = r.function?.qualname || r.resources.job_name || ''}
+							{@const href = resolve('/projects/[id]/executions/[eid]', {
+								id: data.id,
+								eid: r.execution_id
+							})}
+							<!-- The function is the label; the short id and its copy button sit under it. -->
+							{#if name}
+								<a class={[ROW_LINK, 'block truncate font-medium']} {href} title={name}>
+									{r.kind === 'batch' ? 'Batch job · ' : ''}{name}
+								</a>
+								<div class="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
+									<span class="truncate font-mono" title={r.execution_id}
+										>{r.execution_id.slice(0, 12)}</span
+									>
+									<CopyButton
+										text={r.execution_id}
+										label="Copy execution ID {r.execution_id}"
+										class="relative z-10"
+									/>
+								</div>
+							{:else}
+								<div class="flex min-w-0 items-center gap-1">
+									<a
+										class={[ROW_LINK, 'truncate font-mono text-[12.5px]']}
+										{href}
+										title={r.execution_id}
+										>{r.kind === 'batch' ? 'Batch job · ' : ''}{r.execution_id.slice(0, 12)}</a
+									>
+									<CopyButton
+										text={r.execution_id}
+										label="Copy execution ID {r.execution_id}"
+										class="relative z-10"
+									/>
+								</div>
 							{/if}
 						{:else if col === 'state'}
-							<Status tone={toneOf(r.state)}>{stateLabel(r.state, r.cancel_requested)}</Status>
-							{#if r.error_kind}
-								<span class="block font-mono text-xs text-muted-foreground">{r.error_kind}</span>
-							{/if}
+							<span title={r.error_kind ?? undefined}>
+								<Status tone={toneOf(r.state)}>{stateLabel(r.state, r.cancel_requested)}</Status>
+								{#if r.error_kind}<span class="sr-only">({r.error_kind})</span>{/if}
+							</span>
 						{:else if col === 'owner'}
+							{@const who = submitter(r)}
 							{#if !r.mine && r.owner?.ci?.request_id}
 								<a
-									class="relative z-10 underline-offset-4 hover:underline"
+									class="relative z-10 block max-w-[10rem] truncate underline-offset-4 hover:underline"
+									title={who}
 									href={resolve('/projects/[id]/ci-access/[rid]', {
 										id: data.id,
 										rid: r.owner.ci.request_id
-									})}>{submitter(r)}</a
+									})}>{who}</a
 								>
 							{:else}
-								{submitter(r)}
+								<span class="block max-w-[10rem] truncate" title={who}>{who}</span>
 							{/if}
-						{:else if col === 'created' || col === 'finished'}
-							<!-- The day over its time: two short lines leave the row room for every column. -->
-							{@const at = col === 'created' ? r.created_at : r.finished_at}
-							<time datetime={at ?? undefined}
-								>{day(at)}{#if at}<span class="block text-xs text-muted-foreground"
-										>{clock(at)}</span
-									>{/if}</time
+						{:else if col === 'created'}
+							<time datetime={r.created_at ?? undefined} title={when(r.created_at)}
+								>{short(r.created_at)}</time
 							>
 						{:else if col === 'elapsed'}
 							{elapsed(r)}
 						{:else if col === 'shape'}
-							{shape(r.resources)}
+							{@const core = shapeCore(r.resources)}
+							{@const part = r.resources.partition}
+							<span class="flex items-baseline gap-1 whitespace-nowrap" title={shape(r.resources)}>
+								{#if core}<span class="max-w-[12rem] truncate">{core}</span>{/if}
+								{#if core && part}<span aria-hidden="true">·</span>{/if}
+								{#if part}<span class="max-w-[8rem] truncate">{part}</span>{/if}
+								{#if !core && !part}—{/if}
+							</span>
 						{:else}
 							<span class="font-mono text-[12.5px]">{r.slurm_job_id ?? '—'}</span>
 						{/if}

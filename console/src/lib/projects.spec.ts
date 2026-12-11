@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Project } from './api.ts';
-import { labelOf, UUID } from './projects.ts';
+import { labelOf, supportLabel, UUID } from './projects.ts';
 
 const project = (id: string, name: string): Project => ({ id, name, role: 'member' });
 
@@ -38,5 +38,17 @@ describe('UUID', () => {
 		expect(UUID.test('569E07A8-9F6F-4065-B8C8-4463D28DAA87')).toBe(true);
 		expect(UUID.test('not-a-uuid')).toBe(false);
 		expect(UUID.test('569e07a8-9f6f-4065-b8c8-4463d28daa87/x')).toBe(false);
+	});
+});
+
+describe('supportLabel', () => {
+	it('names the expiry of support access', () => {
+		const label = supportLabel('2026-12-12T03:00:00+00:00');
+		expect(label).toMatch(/^Support access \(expires .*2026.*\)$/);
+	});
+
+	it('is nothing for an ordinary membership', () => {
+		expect(supportLabel(null)).toBeNull();
+		expect(supportLabel(undefined)).toBeNull();
 	});
 });

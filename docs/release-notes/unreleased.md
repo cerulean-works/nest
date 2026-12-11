@@ -8,6 +8,33 @@
 
 ## SDK
 
+- **A remote traceback shows your code, not Nest's.** The exception's
+  `remote_traceback` and message, and the run's output, leave out the worker's
+  own frames and show your files relative to your project, with their lines, and
+  never a path of the HPC host. A traceback longer than 60 lines is shown as its
+  tail after a line saying how many were left out. The worker log keeps the
+  complete traceback. The run's output changes once each Platform's worker
+  checkout is updated; the SDK applies the same rules to an older worker's
+  traceback (#327).
+- **A failed call says what happened to it.** A timeout reports the deadline of
+  the request that failed (the capability check's 30 s, not `NEST_RPC_TIMEOUT`).
+  A transport error or timeout on a submission names the execution ID when one
+  arrived, and otherwise says the Controller may or may not have received the
+  call (#321).
+- **`nest execution list`** prints your Project's newest executions and their IDs
+  (#321).
+- **`nest limits` and `nest.project_limits()`** show the limits admission enforces
+  for your Project (GPUs, CPUs, active Runs and the per-request bounds) and what
+  its live Runs hold now, for a User's session or a CI service identity with
+  `run.read`. They need a Controller with `GetProjectLimits` and the Execution
+  Registry (#233).
+- **A Python version the worker cannot verify** (the interpreter cannot be
+  started, times out, fails or reports no version, or the client's recorded version
+  cannot be read) is now reported with `remote_type`
+  `nest.errors.PythonVersionUnverifiedError`, a subclass of
+  `PythonVersionMismatchError`, instead of the mismatch type. Code that compares
+  `remote_type` with the mismatch name should accept both. It takes effect once
+  each Platform's worker checkout is updated (#251).
 - **`nest --version`, `nest version` and `nest.__version__`** print the installed
   SDK version, read from the package metadata. They need no settings or network.
   `v0.1.0a5` and earlier have neither: use
@@ -44,9 +71,24 @@
   record: `Environment ready (cached)` for a cache hit, and `Environment built in …`
   with the recorded time of the build job. Against a Controller without the record
   it says `Environment ready` or `Environment built (about …)` as before (#289).
+- **A result that cannot be loaded locally raises `nest.errors.ResultLoadError`**
+  instead of the raw unpickling error (such as `ModuleNotFoundError` for a
+  `torch` type in a client without torch). The message says the remote call
+  succeeded, names the missing module, and suggests returning plain Python types
+  or installing the package locally; the original error is `__cause__`. Progress
+  no longer blames the environment build: it reports the phases the polls missed
+  (how the environment became ready, the Slurm job), then
+  `The remote call succeeded after …, but its result could not be loaded here.`
+  Code that caught the raw unpickling error should catch `ResultLoadError`
+  (#320).
 
 ## Console
 
+- **A Project's Owners and Admins set how many sessions a CI service principal
+  holds at once** (`max_active_sessions`) on the *CI access* page, or with
+  `POST /api/projects/<id>/ci-access/principals/<id>/limits`, up to the new
+  `NEST_SERVICE_SESSION_LIMIT_MAX` (default 20). A principal that also acts in
+  another Project stays the operator's (#235).
 - **A run's Output shows only what the function printed.** The worker writes the
   function's stdout and stderr, with an uncaught exception's traceback, to its
   own file per attempt (per rank for a distributed call), and Nest's own lines
@@ -79,6 +121,9 @@
 
 ## gRPC
 
+- **`GetProjectLimits`** is a new RPC with new messages (`ProjectLimit`,
+  `ResourceUsage`); no existing field changes. Older Controllers answer
+  `UNIMPLEMENTED`. No migration (#233).
 - **`ExecutionStatus.environment_build`** (field 24, message `EnvironmentBuild`)
   carries the latest attempt's environment build: source (`cache_hit` or
   `build`), state, build job ID, environment ID, queued, started and finished
@@ -87,6 +132,79 @@
 
 ## Operators
 
+- **Environment builds can hardlink packages from the uv cache** (opt-in). Set
+  `NEST_SLURM_ENV_LINK_MODE=hardlink` (or `NEST_PLATFORM_<ID>_ENV_LINK_MODE`) to
+  store each package once instead of twice, after verifying it on the Platform's
+  filesystem. The default, `copy`, is the earlier behavior, and existing
+  environments are not rebuilt. Hardlinked files are read-only, so a function that
+  edits an installed package's file in place gets `PermissionError`. Setting `copy`
+  again converts hardlinked environments in place on their next call. Before rolling
+  back, convert them and remove the setting, which an older Controller refuses. The
+  build log reports each environment's size
+  ([Environment disk use](https://docs.cerulean.works/nest/main/guide/deploy#environment-disk-use))
+  (#322).
+- **CPU-only calls and the CPU partition (#315).** A CPU-only call (`gpu=0`,
+  such as the Quickstart's `@nest.remote(cpu=1)`) used to hold the worker
+  script's default GPU and `MEMORY_PER_GPU` of memory on the default partition.
+  Three new optional Platform settings (`NEST_SLURM_*` or
+  `NEST_PLATFORM_<ID>_*`):
+  - `CPU_PARTITION`: the default partition or one listed in `PARTITIONS`. CPU-only
+    calls that name no partition run there with `--gpus-per-node=0`, holding and
+    charged no GPU; every Project may use it for CPU-only calls (no
+    `allow-partition` needed). A non-default CPU partition needs the Execution
+    Registry.
+  - `MEMORY_PER_CPU` (also per partition, `PARTITION_<KEY>_MEMORY_PER_CPU`):
+    CPU-only calls without `memory=` ask for their CPUs times it per node.
+  - `CPU_ONLY_ON_GPU_PARTITION`: `hold_gpu` (default) keeps the earlier behavior
+    for a CPU-only call off the CPU partition; `refuse` refuses it with
+    `FAILED_PRECONDITION` (`cpu_only_on_gpu_partition`).
+
+  The attempt records what a CPU-only call holds (option `cpu_only`), and the
+  admission audit carries `cpu_only` and `partition_origin=cpu_partition`. No
+  migration, protobuf or worker protocol change.
+
+  **Upgrade notes.** With none of the three set, nothing changes: CPU-only calls
+  still hold one GPU (reserved, counted against GPU limits and per-type caps, and
+  charged by Slurm) and `MEMORY_PER_GPU` (one GPU's worth) of memory, and the
+  Controller now logs a startup warning saying so. To stop that, list a CPU
+  partition the Projects' Slurm accounts may use and set, for example,
+  `NEST_SLURM_PARTITIONS=cpu`, `NEST_SLURM_CPU_PARTITION=cpu`,
+  `NEST_SLURM_PARTITION_CPU_CPUS_PER_NODE`, `NEST_SLURM_PARTITION_CPU_MEMORY_PER_CPU`
+  and `NEST_SLURM_PARTITION_CPU_MAX_TIME` from `scontrol show partition`; then
+  consider `NEST_SLURM_CPU_ONLY_ON_GPU_PARTITION=refuse` so CPU-only work never
+  holds a GPU. Verify with one small approved job that the site accepts
+  `--gpus-per-node=0` there (`ReqTRES` without `gres/gpu`). Rollback: unset the
+  settings (or deploy the previous Controller); nothing is stored that an older
+  Controller cannot read.
+- **Unknown submissions are matched from `sacct` (#314).** For a
+  `submission_unknown` attempt (its `sbatch` SSH call timed out), the Controller
+  now records the job when exactly one job in Slurm accounting carries the
+  attempt's Nest identifier and nothing else mentions the execution. Anything
+  else, including no job at all, stays `unknown` for an operator: absence is
+  never taken as proof that nothing was submitted. Read-only on the cluster (one
+  bounded `sacct` search per attempt), audited as `execution.reconciled` with
+  `via: automatic` and allowlisted evidence only; `NEST_SUBMISSION_RECONCILE=false`
+  turns it off. `nest-db execution reconcile` stays the override and now records
+  `via: manual`. Every attempt's `sbatch` now also carries
+  `--comment=nest-attempt:<execution ID>:<attempt number>`; a site whose
+  `job_submit` plugin rejects or rewrites `--comment` should check this before
+  upgrading
+  ([Reconcile an unknown attempt](https://docs.cerulean.works/nest/main/guide/execution-registry#reconcile-an-unknown-attempt)).
+- **Public gateway address clash (#111).** The Controller's dynamic `grpc-origin`
+  address could be the gateway's fixed one (default `.2`), and the gateway then
+  failed to start. New optional `NEST_GRPC_ORIGIN_IP_RANGE` keeps dynamic
+  addresses inside a range you choose; `preflight` warns when the gateway's
+  address is unreserved and fails when another container holds it, and
+  `gateway-runtime` names the holder. Upgrading changes nothing: the default is
+  empty and no address changes. Setting it on an existing deployment recreates
+  `grpc-origin`
+  ([Keep the gateway's address free](https://docs.cerulean.works/nest/main/guide/deployment-recovery#keep-the-gateways-address-free)).
+- **Migration `0037_invitation_budget`** adds the `project_invitation_resends`
+  table and an index on `project_email_invitations` (additive; no existing row
+  changes; invitation writes wait while the index builds). Run `nest-db upgrade`
+  before deploying a Controller with it. Resending an invitation now counts against
+  the 200-an-hour invitation limit and is refused with `429 rate_limited` past it
+  (#226, #227).
 - **Migration `0032_attempt_environment_builds`** adds the
   `attempt_environment_builds` table (additive; no existing row changes). Run
   `nest-db upgrade` before deploying a Controller with it (#288).

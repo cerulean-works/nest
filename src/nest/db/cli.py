@@ -599,6 +599,7 @@ def _record_reconciliation(
         resource_id=str(attempt.id),
         interface="cli",
         details={
+            "via": "manual",
             "operator": args.operator.strip()[:200],
             "evidence": args.reason.strip()[:500],
             "execution_id": attempt.execution_id,
@@ -931,7 +932,10 @@ def _account_parser(commands) -> None:
     for name, verb in (
         (
             "allow-slurm-grant",
-            "let calls charging an account use a QoS, exclusive nodes or a restricted profile",
+            (
+                "let calls charging an account use a QoS, exclusive nodes, a restricted "
+                "profile or automatic partition placement (partition_auto)"
+            ),
         ),
         ("forbid-slurm-grant", "remove a Slurm grant of an account"),
     ):
@@ -944,7 +948,7 @@ def _account_parser(commands) -> None:
             metavar="VALUE",
             nargs="?",
             default="",
-            help="the QoS name or profile ID (none for exclusive)",
+            help="the QoS name or profile ID (none for exclusive or partition_auto)",
         )
     defaults = actions.add_parser(
         "slurm-defaults",

@@ -75,6 +75,13 @@ dependencies.
 Environment creation and queueing count toward the client's RPC deadline. See
 [Environment variables and defaults](configuration) for the current limits.
 
+## Installed files are read-only
+
+Do not edit installed packages from your function. On a host that shares their files
+between environments to save disk, they are read-only, and writing into one raises
+`PermissionError`. Copy what you need to change, for example into the working
+directory. See [Environment disk use](deploy#environment-disk-use).
+
 ## Python version
 
 Nest ships the function and its arguments with cloudpickle, which only loads in
@@ -92,7 +99,9 @@ run the same Python minor version as your client (Python 3.14 today):
 - Before the function is unpickled, the worker compares the remote interpreter's
   version with the one your client recorded when it submitted the call. If they
   differ, the call does not run and raises `RemoteExecutionError` with
-  `remote_type` `nest.errors.PythonVersionMismatchError`. See
+  `remote_type` `nest.errors.PythonVersionMismatchError`
+  (`nest.errors.PythonVersionUnverifiedError` when the version cannot be
+  verified). See
   [Handle remote errors](remote-errors#python-version-mismatch).
 
 This check does not change environment IDs, so an existing environment is not

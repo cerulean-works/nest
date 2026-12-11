@@ -13,6 +13,8 @@
 		quiet?: boolean;
 		/** Takes the spare width (names). */
 		fill?: boolean;
+		/** With `fill`: the cell gives way (its text truncates) rather than widening the table. */
+		clip?: boolean;
 	}
 
 	/** On the link in a row's main cell: it covers the whole row. */
@@ -48,13 +50,13 @@
 		'px-2 first:pl-0 last:pr-0',
 		c.from && SHOWN[c.from],
 		c.align === 'end' && 'text-right tabular-nums',
-		c.fill ? 'w-full' : 'whitespace-nowrap'
+		c.fill ? ['w-full', c.clip && 'max-w-0'] : 'whitespace-nowrap'
 	];
 </script>
 
 <!-- Flock's list: a quiet header, hairline rows, j/k to move and Enter to open. Its columns
      follow the table's own width; a table still too wide scrolls inside its box, never the page. -->
-<div class="@container w-full overflow-x-auto">
+<div class="@container w-full [scrollbar-width:thin] overflow-x-auto">
 	<table class="w-full border-collapse text-[13px]" aria-label={label}>
 		<thead>
 			<tr class="h-9 border-b border-divider text-left text-xs font-medium text-muted-foreground">

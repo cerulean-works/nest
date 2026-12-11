@@ -21,7 +21,7 @@
 	import { change } from '#lib/change.ts';
 	import { describe, INELIGIBLE, title, when, day } from '#lib/messages.ts';
 	import { notify } from '#lib/notify.svelte.ts';
-	import { labelOf, MANAGERS } from '#lib/projects.ts';
+	import { labelOf, MANAGERS, supportLabel } from '#lib/projects.ts';
 	import type { Member } from '#lib/types.ts';
 	import type { PageProps } from './$types';
 
@@ -187,6 +187,11 @@
 						{#if m.user_id === me}<span class="text-muted-foreground"> (you)</span>{/if}
 					{:else if col === 'role'}
 						{title(m.role)}
+						{#if supportLabel(m.support_expires_at)}
+							<span class="block text-xs text-muted-foreground" data-testid="support-access"
+								>{supportLabel(m.support_expires_at)}</span
+							>
+						{/if}
 					{:else if col === 'added'}
 						{day(m.created_at)}
 					{:else if m.role !== 'owner' && m.user_id !== me}

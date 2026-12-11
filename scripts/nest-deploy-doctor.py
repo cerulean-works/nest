@@ -21,7 +21,9 @@ preflight
     Before a deploy that creates or changes `grpc-origin`. Checks that
     `NEST_GRPC_ORIGIN_SUBNET` is a valid IPv4 network that no other Docker network and
     no host route overlaps, that `NEST_GRPC_GATEWAY_ADDRESS` is a usable host address
-    in it, and, with the `public-grpc` profile, that `NEST_GRPC_TRUSTED_PROXIES` is
+    in it, that `NEST_GRPC_ORIGIN_IP_RANGE`, when set, lies inside the subnet, and,
+    with the `public-grpc` profile, that no other container holds the gateway's
+    address, whether Docker could give it to the Controller, that `NEST_GRPC_TRUSTED_PROXIES` is
     exactly the gateway's /32, `NEST_GRPC_ALLOWED_PEERS` admits the gateway and the
     Tailnet bridge, `NEST_GRPC_EDGE_PROXY` is the running edge proxy's /32 or, when it
     is unset, that `NEST_GRPC_EDGE_PROXY_NAME` (default dokploy-traefik) names that
@@ -201,6 +203,7 @@ DATABASE_TLS_SETTINGS = (
 SETTINGS = (
     "COMPOSE_PROFILES",
     "NEST_GRPC_ORIGIN_SUBNET",
+    "NEST_GRPC_ORIGIN_IP_RANGE",
     "NEST_GRPC_GATEWAY_ADDRESS",
     "NEST_GRPC_TRUSTED_PROXIES",
     "NEST_GRPC_ALLOWED_PEERS",
@@ -220,6 +223,7 @@ SETTINGS = (
     "NEST_SERVICE_EXECUTION",
     "NEST_WORKLOAD_OIDC_AUDIENCE",
     "NEST_WORKLOAD_TOKEN_TTL",
+    "NEST_SERVICE_SESSION_LIMIT_MAX",
     "NEST_GOOGLE_CLIENT_ID",
     "NEST_CONTROLLER_AUTH",
 )
@@ -492,6 +496,42 @@ def _bridge_name(network: dict) -> str:
     return options.get("com.docker.network.bridge.name") or "br-" + network.get("Id", "")[:12]
 
 
+def _ip_range(values: dict[str, str]) -> ipaddress.IPv4Network | None:
+    """`NEST_GRPC_ORIGIN_IP_RANGE`, or None when unset; ValueError when it is not
+    a network."""
+    text = values.get("NEST_GRPC_ORIGIN_IP_RANGE", "")
+    return ipaddress.IPv4Network(text, strict=True) if text else None
+
+
+def _same_ipam(network: dict, subnet, ip_range) -> bool:
+    """Whether an existing network was created with this subnet and allocation range."""
+    for config in (network.get("IPAM") or {}).get("Config") or []:
+        if config.get("Subnet") == str(subnet):
+            return (config.get("IPRange") or "") == (str(ip_range) if ip_range else "")
+    return False
+
+
+def _holders(network: dict, address, skip: set[str]) -> list[str]:
+    """Names of the running containers, other than `skip` (IDs), that have `address`
+    on `network`."""
+    return sorted(
+        found.get("Name") or container_id[:12]
+        for container_id, found in (network.get("Containers") or {}).items()
+        if container_id not in skip
+        and (found.get("IPv4Address") or "").partition("/")[0] == str(address)
+    )
+
+
+def gateway_held(address, network_name: str, holders: list[str]) -> Check:
+    return Check(
+        "origin_gateway_free",
+        "FAIL",
+        f"{address}, the gateway's address on {network_name}, is held by {', '.join(holders)}, "
+        "so the gateway cannot start; set NEST_GRPC_ORIGIN_IP_RANGE to a range without it "
+        "(docs/source/deployment-recovery.md)",
+    )
+
+
 def check_origin(
     values: dict[str, str], project: str, networks: list[dict], routes: list[dict] | None
 ) -> list[Check]:
@@ -536,6 +576,25 @@ def check_origin(
         else:
             checks.append(Check("gateway_address", "PASS", f"{gateway} in {subnet}"))
 
+    try:
+        ip_range = _ip_range(values)
+    except ValueError as error:
+        ip_range = None
+        checks.append(Check("origin_ip_range", "FAIL", f"NEST_GRPC_ORIGIN_IP_RANGE: {error}"))
+    else:
+        if ip_range is not None:
+            if ip_range.subnet_of(subnet) and ip_range.prefixlen <= 30:
+                checks.append(Check("origin_ip_range", "PASS", f"{ip_range} in {subnet}"))
+            else:
+                checks.append(
+                    Check(
+                        "origin_ip_range",
+                        "FAIL",
+                        f"NEST_GRPC_ORIGIN_IP_RANGE={ip_range} must be a /30 or larger "
+                        f"range inside {subnet}",
+                    )
+                )
+
     own_name = f"{project}_grpc-origin"
     own_bridges = set()
     collisions = []
@@ -546,9 +605,18 @@ def check_origin(
                 continue
             if name == own_name:
                 own_bridges.add(_bridge_name(network))
-                if existing == subnet:
+                if existing == subnet and _same_ipam(network, subnet, ip_range):
                     checks.append(
                         Check("origin_network", "PASS", f"{name} already exists with {subnet}")
+                    )
+                elif existing == subnet:
+                    checks.append(
+                        Check(
+                            "origin_network",
+                            "WARN",
+                            f"{name} exists with another allocation range than "
+                            f"{ip_range or 'none'}; Compose will recreate it, restarting the Controller",
+                        )
                     )
                 else:
                     checks.append(
@@ -632,6 +700,35 @@ def check_gateway(
         return [
             Check("gateway_settings", "FAIL", "fix the origin subnet and gateway address first")
         ]
+
+    try:
+        ip_range = _ip_range(values)
+    except ValueError:
+        ip_range = None  # check_origin reports it
+    else:
+        address = gateway.network_address
+        if ip_range is not None and address not in ip_range:
+            checks.append(
+                Check("gateway_reserved", "PASS", f"{address} is outside {ip_range}, so reserved")
+            )
+        else:
+            checks.append(
+                Check(
+                    "gateway_reserved",
+                    "WARN",
+                    f"Docker can give {address} to the Controller when it starts before the "
+                    "gateway; set NEST_GRPC_ORIGIN_IP_RANGE to a range inside the subnet "
+                    "without it (docs/source/deployment-recovery.md)",
+                )
+            )
+    # Only while the deploy keeps the network: a recreated one hands out afresh.
+    origin_name = f"{project}_grpc-origin"
+    listed = next((n for n in networks if n.get("Name") == origin_name), None)
+    if listed is not None and _same_ipam(listed, subnet, ip_range):
+        own = {c["Id"] for c in docker.containers(project, "grpc-gateway")}
+        holders = _holders(listed, gateway.network_address, own)
+        if holders:
+            checks.append(gateway_held(gateway.network_address, origin_name, holders))
 
     if values.get("NEST_PUBLIC_PILOT", "").lower() in ("1", "true", "yes", "on"):
         checks.append(Check("public_pilot", "PASS", "NEST_PUBLIC_PILOT is on"))
@@ -1246,6 +1343,7 @@ def service_execution_check(values: dict[str, str]) -> Check:
     schema, the Execution Registry, Mode A access or any grant."""
     mode = values.get("NEST_SERVICE_EXECUTION", "").strip()
     audience = values.get("NEST_WORKLOAD_OIDC_AUDIENCE", "").strip()
+    session_limit = values.get("NEST_SERVICE_SESSION_LIMIT_MAX", "").strip()
     problems = []
     if mode not in ("", "disabled", "enabled"):
         problems.append(f"NEST_SERVICE_EXECUTION must be enabled or disabled, got {mode!r}")
@@ -1257,7 +1355,11 @@ def service_execution_check(values: dict[str, str]) -> Check:
             )
         if values.get("NEST_WORKLOAD_TOKEN_TTL", "").strip():
             problems.append("NEST_WORKLOAD_TOKEN_TTL needs NEST_WORKLOAD_OIDC_AUDIENCE")
+        if session_limit:
+            problems.append("NEST_SERVICE_SESSION_LIMIT_MAX needs NEST_WORKLOAD_OIDC_AUDIENCE")
     else:
+        if session_limit and not (session_limit.isdecimal() and 1 <= int(session_limit) <= 100):
+            problems.append("NEST_SERVICE_SESSION_LIMIT_MAX must be a whole number from 1 to 100")
         if not re.fullmatch(r"[\x21-\x7e]{1,255}", audience):
             problems.append(
                 "NEST_WORKLOAD_OIDC_AUDIENCE must be 1 to 255 printable ASCII characters"
@@ -2342,6 +2444,24 @@ def _one_running(docker: Docker, project: str, service: str) -> tuple[dict | Non
     return None, Check(f"{service}_container", "FAIL", detail)
 
 
+def gateway_address_clash(docker: Docker, project: str) -> Check | None:
+    """Why a gateway that is not running cannot start: another container has the
+    address its configuration asks for."""
+    origin_name = f"{project}_grpc-origin"
+    gateways = docker.containers(project, "grpc-gateway")
+    network = docker.network(origin_name)
+    if network is None:
+        return None
+    own = {c["Id"] for c in gateways}
+    for gateway in gateways:
+        configured = (_attachments(gateway).get(origin_name) or {}).get("IPAMConfig") or {}
+        address = configured.get("IPv4Address")
+        holders = _holders(network, address, own) if address else []
+        if holders:
+            return gateway_held(address, origin_name, holders)
+    return None
+
+
 def private_path(
     docker: Docker,
     gateway_id: str,
@@ -2744,6 +2864,9 @@ def gateway_runtime(args, docker: Docker, sleep: Callable[[float], None] | None 
     controller, problem2 = _one_running(docker, args.project, "controller")
     checks += [c for c in (problem, problem2) if c]
     if gateway is None or controller is None:
+        clash = gateway_address_clash(docker, args.project) if gateway is None else None
+        if clash is not None:
+            checks.append(clash)
         emit(checks, args.json)
         return 1
     started = parse_time((gateway.get("State") or {}).get("StartedAt", ""))

@@ -1130,6 +1130,7 @@ class AdminHTTPTests(_Base):
             ("GET", "/api/admin/projects", None),
             ("POST", "/api/admin/projects", {"name": "x", "reason": "r"}),
             ("GET", f"/api/admin/projects/{pid}/access", None),
+            ("POST", f"/api/admin/projects/{pid}/support", {"reason": "r"}),
             (
                 "POST",
                 f"/api/admin/projects/{pid}/platforms/grant",

@@ -20,9 +20,11 @@ another one, whichever step chose it.
 
 `auto` (see [`config.AUTO_PARTITION`]) asks the Controller to place the call itself.
 It may be chosen at any step, but it is sent only to a Controller whose
-`GetCapabilities` lists `partition_auto`, which none does yet: until then the call
-is refused before anything is sent ([`errors.UnsupportedFeatureError`]), never run
-on the default partition instead.
+`GetCapabilities` lists `partition_auto`; anywhere else the call is refused before
+anything is sent ([`errors.UnsupportedFeatureError`]), never run on the default
+partition instead. The Controller then places it only when the operator enabled
+automatic placement for the Project's Slurm account (see
+[`partition_discovery`]).
 
 Saved choices live in `partitions.json` beside `NEST_PREFERENCES_FILE` (by default
 `~/.config/nest/partitions.json`), readable only by their owner. They hold no

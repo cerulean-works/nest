@@ -18,6 +18,7 @@ from nest.config import load_database_config
 from nest.db import (
     EXECUTION_AUTHORITIES,
     AccountNotPermittedError,
+    AlreadyFinalError,
     AttemptInFlightError,
     AuthorityPin,
     Database,
@@ -57,11 +58,17 @@ ALICE = HPCPrincipal("alice", 1001, binding_id="binding-1", binding_version=3)
 
 
 class _Base(PostgresTestCase):
+    # The schema the test starts at: every packaged migration unless overridden.
+    UP_TO: str | None = None
+
     def setUp(self):
         super().setUp()
         self.url = self.database()
         with connect(self.url) as conn:
-            upgrade(conn)
+            migrations = load_migrations()
+            if self.UP_TO is not None:
+                migrations = migrations[: [m.label for m in migrations].index(self.UP_TO) + 1]
+            upgrade(conn, migrations)
         self.db = self.open_database()
         self.registry = ExecutionRegistry(self.db)
         identities = IdentityStore(self.db)
@@ -899,6 +906,308 @@ class SlurmIdentityTests(_Base):
         self.assertIsNotNone(done.submitted_at)
 
 
+class TerminalStateTests(_Base):
+    """Every terminal path stamps `finished_at`, and a repeated final status is a no-op (#323)."""
+
+    def finished(self, execution_id):
+        execution = self.registry.get(execution_id, project_id=self.project)
+        assert execution is not None
+        [*_, attempt] = self.registry.attempts(execution_id, project_id=self.project)
+        return execution, attempt
+
+    def submitted(self):
+        execution, _ = self.register()
+        attempt = self.begin(execution.execution_id)
+        self.registry.record_submission(attempt.id, 4242, slurm_state="PENDING")
+        return execution.execution_id, attempt.id
+
+    def test_every_terminal_path_stamps_finished_at(self):
+        def raised():
+            eid, aid = self.submitted()
+            self.registry.record_running(aid, ["gpu01"])
+            self.registry.finish_attempt(
+                aid, "failed", slurm_state="COMPLETED", error_kind="application_error"
+            )
+            return eid, "failed"
+
+        def submission_failed():
+            execution, _ = self.register()
+            attempt = self.begin(execution.execution_id)
+            self.registry.finish_attempt(attempt.id, "failed", error_kind="ssh_unreachable")
+            return execution.execution_id, "failed"
+
+        def timed_out():
+            eid, aid = self.submitted()
+            self.registry.finish_attempt(
+                aid, "failed", slurm_state="TIMEOUT", error_kind="slurm_job_failed"
+            )
+            return eid, "failed"
+
+        def cancelled_by_slurm():
+            eid, aid = self.submitted()
+            self.registry.finish_attempt(aid, "cancelled", slurm_state="CANCELLED")
+            return eid, "cancelled"
+
+        def cancelled_before_sbatch():
+            execution, _ = self.register()
+            self.begin(execution.execution_id)
+            result = self.registry.request_cancel(
+                execution.execution_id, project_id=self.project, user_id=self.owner
+            )
+            self.assertEqual(result.outcome, "cancelled")
+            return execution.execution_id, "cancelled"
+
+        def cancelled_after_build():
+            execution, _ = self.register()
+            attempt = self.begin(execution.execution_id)
+            self.assertTrue(self.registry.pass_sbatch_fence(attempt.id))
+            self.registry.request_cancel(
+                execution.execution_id, project_id=self.project, user_id=self.owner
+            )
+            self.registry.cancel_before_sbatch(attempt.id, "cancelled after the build")
+            return execution.execution_id, "cancelled"
+
+        def interrupted_before_sbatch():
+            execution, _ = self.register()
+            attempt = self.begin(execution.execution_id)
+            self.conn.execute(
+                "UPDATE execution_attempts SET updated_at = now() - interval '1 hour' "
+                "WHERE id = %s",
+                (attempt.id,),
+            )
+            self.registry.mark_interrupted(timedelta(minutes=5))
+            return execution.execution_id, "failed"
+
+        def reconciled_not_submitted():
+            execution, _ = self.register()
+            attempt = self.begin(execution.execution_id)
+            self.registry.finish_attempt(attempt.id, "unknown", error_kind="ssh_lost")
+            self.registry.reconcile(attempt.id, evidence="squeue shows no job", not_submitted=True)
+            return execution.execution_id, "failed"
+
+        def succeeded():
+            eid, aid = self.submitted()
+            self.registry.finish_attempt(aid, "succeeded", slurm_state="COMPLETED")
+            return eid, "succeeded"
+
+        for path in (
+            raised,
+            submission_failed,
+            timed_out,
+            cancelled_by_slurm,
+            cancelled_before_sbatch,
+            cancelled_after_build,
+            interrupted_before_sbatch,
+            reconciled_not_submitted,
+            succeeded,
+        ):
+            with self.subTest(path=path.__name__):
+                eid, status = path()
+                execution, attempt = self.finished(eid)
+                self.assertEqual((execution.status, attempt.status), (status, status))
+                self.assertIsNotNone(execution.finished_at)
+                # Written in the attempt's own transaction, so the times agree.
+                self.assertEqual(execution.finished_at, attempt.finished_at)
+
+    def test_a_retry_clears_finished_at_until_it_finishes(self):
+        execution, _ = self.register()
+        eid = execution.execution_id
+        first = self.begin(eid)
+        self.registry.finish_attempt(first.id, "failed", error_kind="ssh_unreachable")
+        failed_at = self.finished(eid)[0].finished_at
+        self.assertIsNotNone(failed_at)
+        second = self.begin(eid, endpoint=self.A2)
+        self.assertEqual(self.finished(eid)[0].status, "active")
+        self.assertIsNone(self.finished(eid)[0].finished_at)
+        self.registry.record_submission(second.id, 77)
+        self.registry.finish_attempt(second.id, "succeeded", slurm_state="COMPLETED")
+        execution, attempt = self.finished(eid)
+        self.assertEqual(execution.status, "succeeded")
+        self.assertEqual(execution.finished_at, attempt.finished_at)
+        assert failed_at is not None and execution.finished_at is not None
+        self.assertGreaterEqual(execution.finished_at, failed_at)
+
+    def test_repeating_the_final_status_changes_nothing(self):
+        cases: tuple[tuple[str, dict[str, Any]], ...] = (
+            ("succeeded", {"slurm_state": "COMPLETED", "output_ref": "/w/out.pkl"}),
+            ("failed", {"slurm_state": "COMPLETED", "error_kind": "application_error"}),
+            ("cancelled", {"slurm_state": "CANCELLED"}),
+        )
+        for final, kwargs in cases:
+            with self.subTest(final=final):
+                eid, aid = self.submitted()
+                self.registry.finish_attempt(aid, final, **kwargs)
+                before = self.finished(eid)
+                queued = self.conn.execute(
+                    "SELECT count(*) FROM execution_attempt_accounting WHERE attempt_id = %s",
+                    (aid,),
+                ).fetchone()
+                # The second path (a status sweep, say) reports the same outcome.
+                with self.assertRaises(AlreadyFinalError):
+                    self.registry.finish_attempt(
+                        aid, final, slurm_state="COMPLETED", error_message="seen again"
+                    )
+                self.assertEqual(self.finished(eid), before)
+                self.assertEqual(
+                    self.conn.execute(
+                        "SELECT count(*) FROM execution_attempt_accounting WHERE attempt_id = %s",
+                        (aid,),
+                    ).fetchone(),
+                    queued,
+                )
+
+    def test_a_repeated_cancellation_before_sbatch_changes_nothing(self):
+        execution, _ = self.register()
+        attempt = self.begin(execution.execution_id)
+        self.assertTrue(self.registry.pass_sbatch_fence(attempt.id))
+        self.registry.request_cancel(
+            execution.execution_id, project_id=self.project, user_id=self.owner
+        )
+        self.registry.cancel_before_sbatch(attempt.id, "cancelled after the build")
+        before = self.finished(execution.execution_id)
+        with self.assertRaises(AlreadyFinalError):
+            self.registry.cancel_before_sbatch(attempt.id, "seen again")
+        self.assertEqual(self.finished(execution.execution_id), before)
+
+    def test_a_conflicting_final_status_is_still_refused(self):
+        eid, aid = self.submitted()
+        self.registry.finish_attempt(aid, "succeeded", slurm_state="COMPLETED")
+        before = self.finished(eid)
+        for other in ("failed", "cancelled", "unknown"):
+            with self.subTest(other=other):
+                with self.assertRaises(InvalidTransitionError) as raised:
+                    self.registry.finish_attempt(aid, other)
+                self.assertNotIsInstance(raised.exception, AlreadyFinalError)
+        self.assertEqual(self.finished(eid), before)
+
+    def test_concurrent_settlements_of_one_outcome_write_once(self):
+        eid, aid = self.submitted()
+        barrier = threading.Barrier(4)
+        written, repeated = [], []
+
+        def settle():
+            barrier.wait()
+            try:
+                written.append(
+                    self.registry.finish_attempt(aid, "failed", error_kind="application_error")
+                )
+            except AlreadyFinalError as exc:
+                repeated.append(exc)
+
+        threads = [threading.Thread(target=settle) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual((len(written), len(repeated)), (1, 3))
+        execution, attempt = self.finished(eid)
+        self.assertEqual(execution.finished_at, attempt.finished_at)
+        self.assertEqual(attempt.finished_at, written[0].finished_at)
+
+    def test_a_refused_admission_leaves_a_pending_execution_that_holds_nothing(self):
+        """
+        Registration commits before the attempt, so an attempt refused at admission
+        (a limit, a revoked grant) leaves the execution `pending` with no attempt.
+        It holds no reservation, never reached Slurm and has no `finished_at`; the
+        same idempotency key admits it later, and the schema allows no other move.
+        """
+        execution, _ = self.register(key="refused-then-retried")
+        eid = execution.execution_id
+        with self.assertRaises(AccountNotPermittedError):
+            # An account ID registered on another Platform than the endpoint's.
+            self.begin(
+                eid,
+                account_fields={
+                    **self.account(self.A1, "shared"),
+                    "slurm_account_id": self.account_ids[self.beta.id, "shared"],
+                },
+            )
+        self.assertEqual(self.registry.attempts(eid, project_id=self.project), [])
+        pending = self.registry.get(eid, project_id=self.project)
+        assert pending is not None
+        self.assertEqual((pending.status, pending.finished_at), ("pending", None))
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT count(*) FROM execution_reservations r "
+                "JOIN execution_attempts a ON a.id = r.attempt_id WHERE a.execution_id = %s",
+                (eid,),
+            ).fetchone(),
+            (0,),
+        )
+        for status in ("failed", "cancelled"):
+            with self.subTest(status=status), self.assertRaises(psycopg.errors.IntegrityError):
+                self.conn.execute(
+                    "UPDATE executions SET status = %s, finished_at = now() "
+                    "WHERE execution_id = %s",
+                    (status, eid),
+                )
+        again, created = self.register(key="refused-then-retried")
+        self.assertEqual((again.execution_id, created), (eid, False))
+        self.assertEqual(self.begin(eid).attempt_number, 1)
+
+
+class FailedFinishedAtUpgradeTests(_Base):
+    """0039 backfills a failed execution's `finished_at` from its latest attempt."""
+
+    UP_TO = "0038_environment_build_log_tail"
+
+    def fail_at_0038(self, attempt_id, eid, hours_ago):
+        # As the 0038 registry wrote it: the attempt finished, the execution not.
+        with self.conn.transaction():
+            self.conn.execute(
+                "UPDATE execution_attempts SET status = 'failed', updated_at = now(), "
+                "finished_at = now() - make_interval(hours => %s) WHERE id = %s",
+                (hours_ago, attempt_id),
+            )
+            self.conn.execute(
+                "UPDATE executions SET status = 'failed' WHERE execution_id = %s", (eid,)
+            )
+
+    def test_upgrade_backfills_failed_executions_from_their_latest_attempt(self):
+        retried, _ = self.register()
+        first = self.begin(retried.execution_id)
+        self.fail_at_0038(first.id, retried.execution_id, 3)
+        second = self.begin(retried.execution_id, endpoint=self.A2)
+        self.fail_at_0038(second.id, retried.execution_id, 1)
+        done, _ = self.register()
+        ok = self.begin(done.execution_id)
+        self.registry.record_submission(ok.id, 5)
+        self.registry.finish_attempt(ok.id, "succeeded", slurm_state="COMPLETED")
+        live, _ = self.register()
+        self.begin(live.execution_id)
+        never, _ = self.register()
+
+        def rows():
+            rows = self.conn.execute(
+                "SELECT execution_id, status, finished_at, updated_at FROM executions"
+            ).fetchall()
+            return {row[0]: tuple(row[1:]) for row in rows}
+
+        before = rows()
+        self.assertIsNone(before[retried.execution_id][1])
+        with connect(self.url) as conn:
+            # Every later migration applies too; 0039 is the one under test.
+            self.assertEqual(
+                next(m.label for m in upgrade(conn)), "0039_failed_execution_finished_at"
+            )
+            verify(conn)
+        after = rows()
+        latest = self.registry.attempts(retried.execution_id, project_id=self.project)[-1]
+        self.assertEqual(
+            after[retried.execution_id],
+            ("failed", latest.finished_at, before[retried.execution_id][2]),
+        )
+        for unchanged in (done, live, never):
+            self.assertEqual(after[unchanged.execution_id], before[unchanged.execution_id])
+        self.assertEqual(len(after), len(before))
+        # The tightened check holds from now on.
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            self.conn.execute(
+                "UPDATE executions SET finished_at = NULL WHERE execution_id = %s",
+                (retried.execution_id,),
+            )
+
+
 class ExecutionLifecycleTests(_Base):
     """The database keeps an execution's status consistent with its attempts."""
 
@@ -960,7 +1269,10 @@ class ExecutionLifecycleTests(_Base):
         eid = execution.execution_id
         attempt = self.begin(eid)
         # An active execution cannot be marked failed while its attempt is in flight.
-        self.refused("UPDATE executions SET status = 'failed' WHERE execution_id = %s", (eid,))
+        self.refused(
+            "UPDATE executions SET status = 'failed', finished_at = now() WHERE execution_id = %s",
+            (eid,),
+        )
         # Nor can an attempt finish without its execution following.
         self.refused(
             "UPDATE execution_attempts SET status = 'failed', finished_at = now() WHERE id = %s",
@@ -969,6 +1281,8 @@ class ExecutionLifecycleTests(_Base):
         self.assertEqual(self.status(eid)[0], "active")
         # The registry moves both together, and a retry reopens a failed one.
         self.registry.finish_attempt(attempt.id, "failed")
-        self.assertEqual(self.status(eid)[0], "failed")
+        status, finished_at = self.status(eid)
+        self.assertEqual(status, "failed")
+        self.assertIsNotNone(finished_at)
         self.assertEqual(self.begin(eid, self.A2).attempt_number, 2)
-        self.assertEqual(self.status(eid)[0], "active")
+        self.assertEqual(self.status(eid), ("active", None))

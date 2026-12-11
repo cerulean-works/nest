@@ -31,6 +31,20 @@ other Controller refuses `.submit()` with `FAILED_PRECONDITION`
 > whether they were validated on the live Release deployment is stated in the
 > [release notes](https://github.com/cerulean-works/nest/releases).
 
+## Which Slurm account is charged
+
+A detached execution charges the same Slurm account as the same call sent with
+`.remote()`. That is the account the call names with
+`slurm={"sbatch": {"account": ...}}` (see [Slurm options](slurm-options); a
+service identity cannot name one), or else the Project's default account on the
+Platform, or else the Platform's Mode A operator default. If none applies, the call
+is refused (see
+[How the account is chosen](slurm-accounts#how-the-account-is-chosen)). It is
+chosen when the Controller accepts the call and recorded on the attempt, so the
+environment build and the worker job charge it even if the Project's links change
+before they are submitted. The Controller's `NEST_SLURM_ACCOUNT` is not charged
+unless it is registered and linked like any other account.
+
 ## What `.submit()` guarantees
 
 - **Durable acceptance.** When `.submit()` returns, the Controller has already
@@ -186,7 +200,7 @@ Reading needs `run.read` in the execution's Project; cancelling needs
 | `SUCCEEDED` | The function returned. `result()` returns its value. |
 | `FAILED` | The function raised (`error_kind` `remote_application_error`: `result()` raises [`errors.RemoteExecutionError`] with its traceback), or something outside it failed (`result()` raises [`errors.ExecutionFailedError`]). |
 | `CANCELLED` | Cancelled. `result()` raises [`errors.ExecutionCancelledError`]. |
-| `UNKNOWN` | `sbatch` may have run, but no Slurm job ID arrived (for example SSH timed out during `sbatch`). Nest never resubmits it; an operator reconciles it from Slurm's records. `result()` raises [`errors.ExecutionOutcomeUnknownError`]. |
+| `UNKNOWN` | `sbatch` may have run, but no Slurm job ID arrived (for example SSH timed out during `sbatch`). Nest never resubmits it. The Controller records its job from Slurm accounting when exactly one job carries the attempt's Nest identifier; otherwise, including when no job is found, an operator reconciles it (see [Reconcile an unknown attempt](execution-registry#reconcile-an-unknown-attempt)). `result()` raises [`errors.ExecutionOutcomeUnknownError`]. |
 
 `status().acknowledgement` tells how far the submission got: `ACCEPTED` (Nest
 recorded it, no Slurm job yet), `CONFIRMED` (Slurm accepted it, and
@@ -241,8 +255,9 @@ print(part.text, end="")
   `logs()` reads rank 0's, `logs(rank=N)` another's (0 to 999999).
 - Only the call itself is captured: from just before your function runs until it
   returns or raises. An exception it raises is written there with its
-  traceback. Output of C extensions and of processes the function starts is
-  captured too.
+  traceback, shown as in [Handle remote errors](remote-errors#the-remote-traceback):
+  your frames only, with paths relative to your project. Output of C extensions
+  and of processes the function starts is captured too.
 - `stream="worker"` reads the whole worker job log instead: Nest's own lines, and
   for runs from before this separation your function's output too. Only an
   active Platform administrator who may also read the run's output may read it
@@ -286,8 +301,8 @@ audit row per poll: 720 an hour at the default 5-second interval.
 
 ### Use it in CI
 
-`nest execution` reads one execution by ID from the configured Controller, so a CI
-job can decide pass or fail:
+`nest execution` lists executions and reads one by ID from the configured
+Controller, so a CI job can decide pass or fail:
 
 ```bash
 nest execution status "$EXECUTION_ID" --wait --timeout 3600 --json > status.json
@@ -298,7 +313,8 @@ exit $status
 
 | Command | Prints | Exit status |
 | --- | --- | --- |
-| `nest execution status ID [--json]` | State, Slurm job, exit code and signal, outcome, error | `0` `SUCCEEDED`; `4` `FAILED`, `CANCELLED` or `UNKNOWN`; `5` not final yet |
+| `nest execution list [--limit N] [--page CURSOR] [--json]` | The selected Project's newest executions on this Controller's Platform: ID, recorded state and Slurm job (default 20, at most 200). The same permission as `status`; a service principal sees only its own | `0` once listed |
+| `nest execution status ID [--json]` | State, Slurm job, exit code and signal, outcome, error, and a failed environment build's last log lines (for who may read the output) | `0` `SUCCEEDED`; `4` `FAILED`, `CANCELLED` or `UNKNOWN`; `5` not final yet |
 | `nest execution status ID --wait [--timeout S]` | The same, once final (or `UNKNOWN`) | As above; `5` if the timeout passed first (nothing is cancelled) |
 | `nest execution logs ID [--rank N] [--tail BYTES] [--offset N] [--json]` | What the function printed, as raw bytes, or one JSON object with `text`, `data_base64`, `stream` and the offsets | `0` once read |
 | `nest execution logs ID --worker [...]` | The whole worker job log (Platform administrators only) | `0` once read |
@@ -364,6 +380,9 @@ job.wait()
   execution stays `QUEUED` or `RUNNING`, with its resources still reserved, until
   Slurm reports a final state. If the job finished before the cancellation took
   effect, it keeps the state Slurm reported (for example `SUCCEEDED`).
+  Once Slurm reports the job cancelled, the execution is `CANCELLED` with
+  `slurm_state` `CANCELLED` and no `error_kind` or `error_message`, and the
+  Controller logs `Execution cancelled execution_id=... job_id=...`.
 - **While `sbatch` is in flight**: the request is recorded, and the job is
   signalled as soon as its ID arrives.
 - **`UNKNOWN`**: the request is recorded, nothing is released, and no job can be
@@ -400,8 +419,10 @@ credentials. Such executions are refused at admission today.
 
 ## Operator notes
 
-- `nest-db execution list` shows live attempts. An `unknown` attempt is
-  resolved with `nest-db execution reconcile` (see
+- `nest-db execution list` shows live attempts. A `submission_unknown`
+  attempt whose job `sacct` shows unambiguously is recorded by the Controller;
+  any `unknown` attempt can be resolved with
+  `nest-db execution reconcile`, which stays the override (see
   [Reconcile an unknown attempt](execution-registry#reconcile-an-unknown-attempt)).
   If its cancellation had been requested and the operator confirms that Slurm
   has no job (`--not-submitted`), it becomes `cancelled`.
@@ -472,8 +493,10 @@ execution IDs and Slurm job IDs only.
      `Cancellation signalled ... job_id=` shows.
    - While Slurm still reports the job, `status()` stays `QUEUED` or `RUNNING`
      and the reservation stays held.
-   - After Slurm reports it, `status()` is `CANCELLED` and `sacct` shows the
-     job `CANCELLED`. Only then is the reservation released.
+   - After Slurm reports it, `status()` is `CANCELLED` with no `error_kind`
+     (`cancelled_before_sbatch` is only for step 2), `sacct` shows the job
+     `CANCELLED`, and the Controller logs `Execution cancelled ... job_id=`.
+     Only then is the reservation released.
 
    Calling `cancel()` again returns `ALREADY_FINAL` and sends no new `scancel`.
 4. **Terminal accounting and release.** Check `sacct` for both executions'

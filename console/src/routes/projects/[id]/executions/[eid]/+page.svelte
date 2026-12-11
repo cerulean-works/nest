@@ -19,7 +19,7 @@
 	import * as Tabs from '#lib/components/ui/tabs/index.js';
 	import {
 		accessPeople,
-		buildStep,
+		submissionSteps,
 		bytes,
 		cpuUse,
 		elapsed,
@@ -220,29 +220,7 @@
 
 	/** An attempt's recorded evidence, in order: only what Nest wrote down, nothing inferred. */
 	function steps(a: Attempt): Step[] {
-		const out: Step[] = [{ at: a.created_at, text: 'Accepted by Nest', tone: 'plain' }];
-		if (a.sbatch_started_at)
-			out.push({ at: a.sbatch_started_at, text: 'Sent to Slurm (sbatch)', tone: 'plain' });
-		if (a.submitted_at)
-			out.push({
-				at: a.submitted_at,
-				text: a.slurm_job_id ? `Slurm accepted job ${a.slurm_job_id}` : 'Slurm accepted it',
-				tone: 'info'
-			});
-		if (a.cancel_requested_at)
-			out.push({ at: a.cancel_requested_at, text: 'Cancellation requested', tone: 'warn' });
-		if (a.cancel_signalled_at)
-			out.push({ at: a.cancel_signalled_at, text: 'scancel sent', tone: 'warn' });
-		// The build step goes where its time puts it: a build's sbatch is the first one sent.
-		if (a.environment_build) {
-			const b = buildStep(
-				a.environment_build,
-				['SUCCEEDED', 'FAILED', 'CANCELLED', 'UNKNOWN'].includes(a.state)
-			);
-			const t = b.at ? Date.parse(b.at) : Infinity;
-			const i = out.findIndex((s) => s.at !== null && Date.parse(s.at) > t);
-			out.splice(i < 0 ? out.length : i, 0, b);
-		}
+		const out: Step[] = submissionSteps(a);
 		if (a.state === 'UNKNOWN')
 			out.push({
 				at: a.finished_at,
@@ -352,6 +330,21 @@
 						>{/if}
 				</dd>
 			{/if}
+			{#if latestBuild?.state === 'failed' && latestBuild.log_tail}
+				<dt class="text-muted-foreground">Build log</dt>
+				<dd>
+					<!-- Text, never markup: Svelte escapes it. Focusable, so the keyboard scrolls it (WCAG 2.1.1). -->
+					<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+					<pre
+						class="max-h-[20rem] overflow-auto rounded-md border border-divider bg-muted/50 p-3 font-mono text-[12px] leading-[1.5] break-words whitespace-pre-wrap"
+						tabindex="0"
+						aria-label="Last lines of the environment build log">{latestBuild.log_tail}</pre>
+					<span class="block text-xs text-muted-foreground"
+						>The last lines of the failed environment build’s log, with the HPC system’s paths,
+						accounts and known secrets hidden.</span
+					>
+				</dd>
+			{/if}
 			{#if run.exit_code !== null}
 				<dt class="text-muted-foreground">Exit code</dt>
 				<dd>
@@ -422,7 +415,7 @@
 			</dd>
 			<dt class="text-muted-foreground">Accepted</dt>
 			<dd>{when(run.created_at)}</dd>
-			<dt class="text-muted-foreground">Submitted to Slurm</dt>
+			<dt class="text-muted-foreground">Slurm job recorded</dt>
 			<dd>{when(run.submitted_at)}</dd>
 			<dt class="text-muted-foreground">Finished</dt>
 			<dd>{when(run.finished_at)}</dd>

@@ -29,6 +29,7 @@ from nest.errors import (
     EXECUTION_ID_METADATA,
     AuthenticationRequiredError,
     RemoteExecutionError,
+    ResultLoadError,
 )
 from nest.progress import BUILD_LINE, Progress, duration, run_url
 from nest.proto import execution_pb2, execution_pb2_grpc
@@ -86,7 +87,7 @@ def test_durations_are_short_and_readable():
 
 def test_the_console_link_needs_the_origin_and_the_project():
     assert run_url("https://nest.example/", PROJECT, EXECUTION_ID) == (
-        f"https://nest.example/console#/projects/{PROJECT}/executions/{EXECUTION_ID}"
+        f"https://nest.example/console/#/projects/{PROJECT}/executions/{EXECUTION_ID}"
     )
     assert run_url(None, PROJECT, EXECUTION_ID) is None
     assert run_url("https://nest.example", None, EXECUTION_ID) is None
@@ -513,6 +514,130 @@ def test_polling_ends_once_the_call_runs(fast_polls):
     assert lines(stream)[-2] == "nest: Running (job 2)"
 
 
+# #316: a call with an environment still shows its worker job queued and running.
+
+BUILT = built(started="2026-12-10T04:01:00+00:00", finished="2026-12-10T04:01:30+00:00")
+BUILDING = built(state="running", started="2026-12-10T04:01:00+00:00")
+CACHED = built(source="cache_hit")
+
+
+def environment_call(answers, finish=True):
+    polls = Polls(*answers)
+    progress, stream = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID, poll=polls)
+    assert polls.done.wait(2)
+    threading.Event().wait(0.1)
+    if finish:
+        progress.finished()
+    progress.close()
+    return polls, lines(stream)[1:]
+
+
+def test_a_built_environment_then_the_worker_queued_running_and_finished(fast_polls):
+    _, shown = environment_call(
+        [
+            recorded("PREPARING", BUILDING, "environment_build"),
+            recorded("PREPARING", BUILT, "staging"),
+            recorded("QUEUED", BUILT, job=21),
+            recorded("RUNNING", BUILT, job=21),
+        ]
+    )
+    assert shown == [
+        f"nest: {BUILD_LINE}",
+        "nest: Environment built in 30s",
+        "nest: Queued on Slurm (job 21)",
+        "nest: Running (job 21)",
+        "nest: Finished in 0s",
+    ]
+
+
+def test_a_cached_environment_then_the_worker_queued_running_and_finished(fast_polls):
+    _, shown = environment_call(
+        [
+            recorded("PREPARING", CACHED, "preparing"),
+            recorded("QUEUED", CACHED, job=22),
+            recorded("RUNNING", CACHED, job=22),
+        ]
+    )
+    assert shown == [
+        "nest: Environment ready (cached)",
+        "nest: Queued on Slurm (job 22)",
+        "nest: Running (job 22)",
+        "nest: Finished in 0s",
+    ]
+
+
+def test_first_seeing_how_the_environment_became_ready_is_a_change():
+    progress, _ = plain()
+    progress.start()
+    progress.accepted(EXECUTION_ID)
+    # The cache hit is recorded while the call is still preparing: the next poll
+    # comes FIRST_POLL later, not backed off, since the worker job follows at once.
+    assert progress.observe(recorded("PREPARING", CACHED, "preparing")) is True
+    assert progress.observe(recorded("PREPARING", CACHED, "preparing")) is False
+
+
+def test_polls_never_back_off_past_build_poll_while_building(fast_polls, monkeypatch):
+    # Backing off to MAX_POLL during a long build would miss a short worker job.
+    monkeypatch.setattr(progress_module, "MAX_POLL", 60.0)
+    monkeypatch.setattr(progress_module, "BUILD_POLL", 0.02)
+    building = [recorded("PREPARING", BUILDING, "environment_build")] * 30
+    polls, shown = environment_call([*building, recorded("RUNNING", BUILT, job=24)])
+    assert polls.count == 31
+    assert shown[-2:] == ["nest: Running (job 24)", "nest: Finished in 0s"]
+
+
+@pytest.mark.parametrize("build", [BUILT, CACHED], ids=["built", "cached"])
+def test_a_worker_job_that_ended_between_polls_is_still_named(fast_polls, build):
+    first = (
+        recorded("PREPARING", BUILDING, "environment_build")
+        if build is BUILT
+        else recorded("PREPARING", CACHED, "preparing")
+    )
+    done = recorded("SUCCEEDED", build, job=23)
+    done.terminal = True
+    _, shown = environment_call([first, done])
+    ready = (
+        "nest: Environment built in 30s" if build is BUILT else "nest: Environment ready (cached)"
+    )
+    assert shown[-3:] == [ready, "nest: Ran on Slurm (job 23)", "nest: Finished in 0s"]
+
+
+def test_a_build_job_is_never_named_as_the_worker(fast_polls):
+    # A Controller older than #298 records a failed build's job as the attempt's.
+    failed = recorded("FAILED", built(state="failed", started="2026-12-10T04:01:00+00:00"), job=25)
+    failed.environment_build.slurm_job_id = 25
+    failed.terminal = True
+    _, shown = environment_call(
+        [recorded("PREPARING", BUILDING, "environment_build"), failed], finish=False
+    )
+    assert not any("job 25" in line for line in shown)
+
+
+def test_without_a_build_record_a_failure_while_building_names_no_job(fast_polls):
+    # A Controller with stages but no build record, older than #298, records a
+    # failed build's job as the attempt's (#317 review).
+    failed = status("FAILED", job=27, terminal=True)
+    _, shown = environment_call([status("PREPARING", "environment_build"), failed], finish=False)
+    assert not any("job 27" in line for line in shown)
+    # One that succeeded did run a worker job, whatever the Controller records.
+    done = status("SUCCEEDED", job=28, terminal=True)
+    _, shown = environment_call([status("PREPARING", "environment_build"), done])
+    assert shown[-2:] == ["nest: Ran on Slurm (job 28)", "nest: Finished in 0s"]
+
+
+def test_a_job_seen_queued_is_not_named_again_when_it_ends(fast_polls):
+    done = recorded("SUCCEEDED", CACHED, job=26)
+    done.terminal = True
+    _, shown = environment_call([recorded("QUEUED", CACHED, job=26), done])
+    assert shown == [
+        "nest: Environment ready (cached)",
+        "nest: Queued on Slurm (job 26)",
+        "nest: Finished in 0s",
+    ]
+
+
 def test_concurrent_calls_share_one_poll_slot_per_process(fast_polls, monkeypatch):
     monkeypatch.setattr(progress_module, "PROCESS_GAP", 0.1)
     monkeypatch.setattr(progress_module, "_last_poll", [float("-inf")])
@@ -612,6 +737,11 @@ class FakeController(execution_pb2_grpc.ExecutionServiceServicer):
             status("QUEUED", job=12345),
             status("RUNNING", job=12345),
         ]
+        # Answered once `Execute` returned, as the execution's final status.
+        self.final: Any = None
+        self.returned = threading.Event()
+        # Ends `Execute` with this status after admission, instead of a reply.
+        self.abort: grpc.StatusCode | None = None
         self.polled = threading.Event()
         self.metadata: list[dict[str, str]] = []
         self.refs: list[str] = []
@@ -622,11 +752,16 @@ class FakeController(execution_pb2_grpc.ExecutionServiceServicer):
         # The last answer reaches the client before the call ends.
         threading.Event().wait(0.2)
         context.set_trailing_metadata(((EXECUTION_ID_METADATA, EXECUTION_ID),))
+        if self.abort is not None:
+            context.abort(self.abort, "connection lost")
+        self.returned.set()
         return execution_pb2.ExecuteResponse(result=self.result)
 
     def GetExecution(self, request, context):
         self.refs.append(request.execution_id)
         self.metadata.append(dict(context.invocation_metadata()))
+        if self.final is not None and self.returned.is_set():
+            return self.final
         if not self.answers:
             context.abort(grpc.StatusCode.UNAVAILABLE, "no more answers")
         answer = self.answers.pop(0)
@@ -676,6 +811,35 @@ def test_a_remote_call_reports_progress_on_stderr_only(controller, capfd):
         assert metadata["x-nest-request-id"]
 
 
+@pytest.mark.parametrize("cached", [False, True])
+def test_a_remote_call_with_an_environment_reports_its_worker_job(controller, capfd, cached):
+    # #316: the build or cache hit, then the worker job queued and running.
+    build = CACHED if cached else BUILT
+    controller.answers = (
+        [recorded("PREPARING", CACHED, "preparing")]
+        if cached
+        else [
+            recorded("PREPARING", BUILDING, "environment_build"),
+            recorded("PREPARING", BUILT, "staging"),
+        ]
+    ) + [recorded("QUEUED", build, job=31), recorded("RUNNING", build, job=31)]
+    assert call() == 42
+    out, err = capfd.readouterr()
+    assert out == ""
+    ready = (
+        ["nest: Environment ready (cached)"]
+        if cached
+        else [f"nest: {BUILD_LINE}", "nest: Environment built in 30s"]
+    )
+    assert err.splitlines() == [
+        f"nest: Submitted to Nest (execution {EXECUTION_ID})",
+        *ready,
+        "nest: Queued on Slurm (job 31)",
+        "nest: Running (job 31)",
+        "nest: Finished in 0s",
+    ]
+
+
 def test_a_remote_exception_reports_where_it_failed(controller, capfd):
     controller.result = cloudpickle.dumps(
         {
@@ -692,6 +856,130 @@ def test_a_remote_exception_reports_where_it_failed(controller, capfd):
     assert err.splitlines()[-1] == (
         f"nest: The remote function raised after 0s. See `nest execution status {EXECUTION_ID}`."
     )
+
+
+# #320: a result that cannot be loaded here is not blamed on a remote phase.
+
+# Unpickling it imports a module this Python lacks, like a `torch` type would.
+UNLOADABLE = b"\x80\x04cnest_missing_320.version\nTorchVersion\n."
+UNLOADED = (
+    "nest: The remote call succeeded after 0s, but its result could not be loaded here. "
+    f"See `nest execution status {EXECUTION_ID}`."
+)
+
+
+def test_a_result_that_cannot_be_loaded_says_the_remote_call_succeeded(controller, capfd):
+    # The worker built the environment, then ran and returned between two polls.
+    controller.result = UNLOADABLE
+    controller.answers = [recorded("PREPARING", BUILDING, "environment_build")]
+    controller.final = recorded("SUCCEEDED", BUILT, job=41)
+    controller.final.terminal = True
+    with pytest.raises(ResultLoadError) as raised:
+        call()
+    error = raised.value
+    assert error.module == "nest_missing_320"
+    assert isinstance(error.__cause__, ModuleNotFoundError)
+    assert getattr(error, "execution_id", None) == EXECUTION_ID
+    message = str(error)
+    assert message.startswith("The remote call succeeded, but its result could not be loaded")
+    assert "No module named 'nest_missing_320'" in message
+    assert "return plain Python types" in message
+    assert "provides 'nest_missing_320' here" in message
+    assert "building" not in message and "build" not in message
+    out, err = capfd.readouterr()
+    assert out == ""
+    # The phases the polls missed come first, then how the call ended.
+    assert err.splitlines() == [
+        f"nest: Submitted to Nest (execution {EXECUTION_ID})",
+        f"nest: {BUILD_LINE}",
+        "nest: Environment built in 30s",
+        "nest: Ran on Slurm (job 41)",
+        UNLOADED,
+    ]
+    assert "building" not in err
+
+
+def test_a_transport_failure_is_not_a_result_load_failure(controller, capfd):
+    # The same call losing its connection instead: no result arrived, so nothing
+    # says the remote call succeeded, and no catch-up poll names a worker job.
+    controller.result = UNLOADABLE
+    controller.answers = [recorded("PREPARING", BUILDING, "environment_build")]
+    controller.final = recorded("SUCCEEDED", BUILT, job=45)
+    controller.final.terminal = True
+    controller.abort = grpc.StatusCode.UNAVAILABLE
+    with pytest.raises(Exception) as raised:
+        call()
+    assert not isinstance(raised.value, (ResultLoadError, RemoteExecutionError))
+    assert "result could not be loaded" not in str(raised.value)
+    out, err = capfd.readouterr()
+    assert out == ""
+    assert "succeeded" not in err
+    assert "job 45" not in err
+
+
+def test_a_failing_catch_up_never_replaces_the_calls_error(controller, capfd):
+    controller.result = UNLOADABLE
+    controller.answers = [recorded("PREPARING", BUILDING, "environment_build")]
+    # Not an ExecutionStatus: reporting it raises inside the catch-up.
+    controller.final = execution_pb2.ExecuteResponse()
+    with pytest.raises(ResultLoadError):
+        call()
+    out, err = capfd.readouterr()
+    assert out == ""
+    assert err.splitlines()[-1] == UNLOADED
+
+
+def _caught_up(answer, *, seen=None, lost=False):
+    """A call last seen building (or `seen`) whose worker returned before a poll saw it."""
+    polls = Polls(answer)
+    progress, stream = plain()
+    progress.start()
+    # FIRST_POLL is 5 s: the poller thread never polls during the test.
+    progress.accepted(EXECUTION_ID, poll=polls)
+    progress.observe(seen or recorded("PREPARING", BUILDING, "environment_build"))
+    if lost:
+        progress._lose()
+    progress.catch_up()
+    progress.failed(ResultLoadError(ModuleNotFoundError("No module named 'x'", name="x")))
+    progress.close()
+    return polls.count, lines(stream)[1:]
+
+
+def test_progress_catches_up_with_the_final_state_before_the_error(monkeypatch):
+    monkeypatch.setattr(progress_module, "PROCESS_GAP", 0.0)
+    done = recorded("SUCCEEDED", BUILT, job=42)
+    done.terminal = True
+    count, shown = _caught_up(done)
+    assert count == 1
+    assert shown == [
+        f"nest: {BUILD_LINE}",
+        "nest: Environment built in 30s",
+        "nest: Ran on Slurm (job 42)",
+        UNLOADED,
+    ]
+    # A status that is not final yet is reported like any poll.
+    count, shown = _caught_up(recorded("RUNNING", BUILT, job=43))
+    assert shown[1:3] == ["nest: Environment built in 30s", "nest: Running (job 43)"]
+
+
+def test_catching_up_polls_only_while_the_worker_job_is_unseen(monkeypatch):
+    monkeypatch.setattr(progress_module, "PROCESS_GAP", 0.0)
+    done = recorded("SUCCEEDED", CACHED, job=44)
+    done.terminal = True
+    # Already seen queued: nothing to catch up with.
+    count, shown = _caught_up(done, seen=recorded("QUEUED", CACHED, job=44))
+    assert count == 0
+    assert shown[-2] == "nest: Queued on Slurm (job 44)"
+    # Polling was refused (rate limit, session): no poll is sent again.
+    count, _ = _caught_up(done, lost=True)
+    assert count == 0
+    # A poll that fails leaves progress as it was, and the call still ends.
+    count, shown = _caught_up(_Rpc(grpc.StatusCode.UNAVAILABLE))
+    assert count == 1
+    assert shown == [
+        f"nest: {BUILD_LINE}",
+        UNLOADED,
+    ]
 
 
 def test_off_sends_no_poll_and_prints_nothing(controller, capfd, monkeypatch):

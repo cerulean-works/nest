@@ -32,6 +32,71 @@ A `gpu=` function whose allocated GPUs are unusable does not run; it raises
 `RemoteExecutionError` with `remote_type` `nest.gpu.GpuUnavailableError`. See
 [GPU errors](gpus#gpu-errors).
 
+## The remote traceback
+
+`remote_traceback`, the exception's message and the run's output (`nest execution
+logs`, the Console's Output tab) show the traceback as your function raised it:
+
+```text
+Traceback (most recent call last):
+  File "pkg/boom.py", line 10, in explode
+    return helper()
+  File "pkg/boom.py", line 5, in helper
+    return 1 / 0
+           ~~^~~
+ZeroDivisionError: division by zero
+```
+
+- **Only your frames.** The frames of Nest's worker that called your function
+  are left out. The worker log, which only Platform administrators read, keeps
+  the complete traceback.
+- **Paths relative to your project.** A file of the [source project](source-packaging)
+  Nest sent shows its path in the project and its lines, even for a function
+  defined in the script you ran. A file of the standard library or an
+  environment's packages shows its path there (`json/decoder.py`); any other
+  file shows only its name. No frame shows a path of the HPC host (the worker's
+  directory, the job's directory or a home directory). A name such as `<string>` or
+  `<stdin>`, for code compiled from a string, is kept as it is: Nest cannot know
+  which file it came from.
+- **A bounded message.** When the traceback is longer than 60 lines, the
+  exception's message shows its last 60 after a line saying how many were left
+  out; `remote_traceback` keeps them all.
+
+The SDK applies the same rules to a traceback from a worker that predates them,
+except that their frames' lines stay as that worker sent them. It leaves out only
+frames that follow such a worker's own entry frame, so a project file that happens
+to be named `nest/worker.py` is never dropped. Only file names are rewritten: the
+exception's own text (`remote_message`) is your code's and is never changed or
+redacted. If the worker cannot format a traceback, it sends only the exception's
+last line, as Python formats it.
+
+## Results that cannot be loaded locally
+
+`.remote()` and `job.result()` unpickle the function's return value in your
+Python. A value that refers to a module your Python lacks cannot be loaded, even
+though the remote call succeeded: for example, `torch.__version__` is a
+`TorchVersion` (a `str` subclass), so returning it to a client without torch fails.
+Nest raises `nest.errors.ResultLoadError` then, with the unpickling error as
+`exc.__cause__` and the missing module, if any, as `exc.module`:
+
+```text
+nest.errors.ResultLoadError: The remote call succeeded, but its result could not be
+loaded in this Python (ModuleNotFoundError: No module named 'torch'). The result
+refers to the module 'torch', which this Python cannot import: return plain Python
+types (str, int, float, list, dict) from the remote function, or install the trusted
+distribution that provides 'torch' here (its name may differ from the module's), at
+the version the remote environment uses.
+```
+
+Nothing failed remotely: the execution is `SUCCEEDED`, and progress shows the
+phases it passed before `The remote call succeeded after …, but its result could
+not be loaded here.` Return plain types (such as `str(torch.__version__)`), or
+install the package where you call from, at the remote environment's version. A
+module's name is not always its distribution's (`sklearn` is `scikit-learn`):
+install the one your project's dependencies name, from a source you trust.
+Loading a result still unpickles it, which runs code: accept results only from
+executions you trust.
+
 ## Python version mismatch
 
 Nest unpickles a call only with the Python minor version of the client that
@@ -48,9 +113,20 @@ unpickling or bytecode error:
   `RemoteExecutionError` with `remote_type`
   `nest.errors.PythonVersionMismatchError`. The message names both versions. The
   Controller records it as an application failure, like any other remote
-  exception. The check fails closed: if the environment's interpreter cannot be
-  started, times out or does not report its version, the call also does not run
-  and raises the same error, naming the reason. Calling again is safe.
+  exception.
+- **The worker cannot verify the version.** The check fails closed: if the
+  environment's interpreter cannot be started, times out, fails or does not report
+  its version, or the client's recorded version cannot be read or is malformed,
+  the call does not run and raises `RemoteExecutionError` with `remote_type`
+  `nest.errors.PythonVersionUnverifiedError`. No mismatch was observed, so calling
+  again is safe. Releases before this type reported these cases as
+  `PythonVersionMismatchError`.
+
+To tell the two apart in a script, compare `exc.remote_type`: a mismatch is
+deterministic, so retrying it fails again. `PythonVersionUnverifiedError` is a
+subclass of `PythonVersionMismatchError`, but `remote_type` is a string that names
+only the exact class. The Controller records both as `remote_application_error`;
+the attempt's error message names the type.
 
 A call without `project=` runs in the Platform's Nest worker, which has no
 `requires-python` of yours to change. For a mismatch there, call from a client on
@@ -78,6 +154,7 @@ Controller:
 | Exception | What to inspect |
 | --- | --- |
 | `RemoteExecutionError` | The function's remote type, message, and traceback. |
+| `ResultLoadError` | The call succeeded, but its result could not be unpickled here; see [Results that cannot be loaded locally](#results-that-cannot-be-loaded-locally). |
 | `AuthenticationRequiredError` | The Controller needs a Nest session and none was accepted (`UNAUTHENTICATED`). See [Access and onboarding errors](#access-and-onboarding-errors). |
 | `RemoteAccessDeniedError` | The Controller's Project, Provider, Platform or Slurm account policy refused the call (`PERMISSION_DENIED` or `NOT_FOUND`). Nothing ran. |
 | `ConnectionError` | The connection to the Controller failed (`UNAVAILABLE`). The message is worded for your connection; see [Connection failures](#connection-failures). |
@@ -120,11 +197,33 @@ connection never cancels a Slurm job:
 - In every other case the Controller may already have submitted a Slurm job that is
   still running, and the message says so. That includes a TLS error, a reset or a
   timeout on a connection that was already open, such as a `keepalive watchdog
-  timeout` while `.remote()` waits for a long job. Note the time of the call and
-  check with your operator before calling again, as after an `RpcTimeoutError`.
-- A call that only reads, such as listing your Projects before a call or in
-  `nest projects`, says instead that it is safe to try again. Detached-execution
-  calls (`status`, `logs`, `cancel`, ...) still show the job warning.
+  timeout` while `.remote()` waits for a long job. Check before calling again, as
+  [below](#after-a-lost-call).
+- A call that submits nothing, such as listing your Projects before a call or in
+  `nest projects`, or reading or cancelling a detached execution, says instead
+  that it is safe to try again.
+
+### After a lost call
+
+When a call that was sent ends with a transport error or a timeout, the message
+says whether the Controller had sent its execution ID:
+
+- **With an ID**, the message names it (and the progress line gives its Console
+  link when there is one). Check it with `nest execution status <ID>`.
+- **Without one**, the Controller may or may not have received the call. Run
+  `nest execution list`, which prints your Project's newest executions on that
+  Controller, before calling again. A call missing from that listing may still have
+  arrived. A detached submission's `SubmissionNotAcknowledgedError` is recovered
+  with its `recover()` or `nest.Execution.find(key)`, and has `execution_id` when a
+  failed send carried one.
+
+A gRPC status Nest does not turn into its own exception, such as `INTERNAL`, carries
+the same advice as a note on the `grpc.RpcError`.
+
+An `RpcTimeoutError` names the deadline of the request that failed. The capability
+check (`GetCapabilities`, 30 s), the Project listing (30 s at most) and status or
+log reads (60 s) have their own deadlines, which `NEST_RPC_TIMEOUT` does not
+raise. A failed capability check or Project listing submitted nothing.
 
 ## Access and onboarding errors
 

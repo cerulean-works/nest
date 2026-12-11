@@ -40,6 +40,7 @@ services:
       NEST_ACCOUNTING_INTERVAL: ${NEST_ACCOUNTING_INTERVAL:-}
       NEST_ACCOUNTING_BATCH: ${NEST_ACCOUNTING_BATCH:-}
       NEST_ACCOUNTING_DEADLINE: ${NEST_ACCOUNTING_DEADLINE:-}
+      NEST_SUBMISSION_RECONCILE: ${NEST_SUBMISSION_RECONCILE:-}
       NEST_SLURM_LOGIN_NODES: ${NEST_SLURM_LOGIN_NODES:-}
       NEST_SLURM_SSH_MODE: ${NEST_SLURM_SSH_MODE:-}
       NEST_SLURM_SSH_USER: ${NEST_SLURM_SSH_USER:-}
@@ -47,6 +48,9 @@ services:
       NEST_SLURM_TIME: ${NEST_SLURM_TIME:-}
       NEST_SLURM_CPUS_PER_NODE: ${NEST_SLURM_CPUS_PER_NODE:-}
       NEST_SLURM_MEMORY_PER_GPU: ${NEST_SLURM_MEMORY_PER_GPU:-}
+      NEST_SLURM_MEMORY_PER_CPU: ${NEST_SLURM_MEMORY_PER_CPU:-}
+      NEST_SLURM_CPU_PARTITION: ${NEST_SLURM_CPU_PARTITION:-}
+      NEST_SLURM_CPU_ONLY_ON_GPU_PARTITION: ${NEST_SLURM_CPU_ONLY_ON_GPU_PARTITION:-}
       NEST_SLURM_DISTRIBUTED_CPUS: ${NEST_SLURM_DISTRIBUTED_CPUS:-}
       NEST_SLURM_MAX_GPUS: ${NEST_SLURM_MAX_GPUS:-}
       NEST_SLURM_MAX_NODES: ${NEST_SLURM_MAX_NODES:-}
@@ -55,6 +59,7 @@ services:
       NEST_SLURM_ENV_BUILD_GPUS: ${NEST_SLURM_ENV_BUILD_GPUS:-}
       NEST_SLURM_ENV_BUILD_CPUS: ${NEST_SLURM_ENV_BUILD_CPUS:-}
       NEST_SLURM_ENV_BUILD_PARTITION: ${NEST_SLURM_ENV_BUILD_PARTITION:-}
+      NEST_SLURM_ENV_LINK_MODE: ${NEST_SLURM_ENV_LINK_MODE:-}
       NEST_SSH_MODES_ALLOWED: ${NEST_SSH_MODES_ALLOWED:-}
       NEST_SSH_KNOWN_HOSTS: ${NEST_SSH_KNOWN_HOSTS:-}
       NEST_SSH_KNOWN_HOSTS_DATA: ${NEST_SSH_KNOWN_HOSTS_DATA:-}
@@ -147,6 +152,7 @@ services:
       NEST_WORKLOAD_TOKEN_TTL: ${NEST_WORKLOAD_TOKEN_TTL:-}
       # CI Executions by granted service principals (D10): needs the audience above.
       NEST_SERVICE_EXECUTION: ${NEST_SERVICE_EXECUTION:-disabled}
+      NEST_SERVICE_SESSION_LIMIT_MAX: ${NEST_SERVICE_SESSION_LIMIT_MAX:-}
       NEST_BOOTSTRAP_ADMIN_GOOGLE_EMAIL: ${NEST_BOOTSTRAP_ADMIN_GOOGLE_EMAIL:-}
       # The Console's Connect to Project profiles (G02c); none by default.
       NEST_CONSOLE_CONTROLLER_ADDRESS: ${NEST_CONSOLE_CONTROLLER_ADDRESS:-}
@@ -599,6 +605,11 @@ networks:
     ipam:
       config:
         - subnet: ${NEST_GRPC_ORIGIN_SUBNET:-172.31.250.0/28}
+          # Optional. Where the Controller's dynamic address comes from. A range
+          # inside the subnet that leaves out NEST_GRPC_GATEWAY_ADDRESS keeps the
+          # Controller from taking the gateway's address when it starts first (#111).
+          # Empty is no restriction; changing it recreates this network.
+          ip_range: ${NEST_GRPC_ORIGIN_IP_RANGE:-}
   # Where Dokploy's Traefik reaches the gateway; used only by the public-grpc profile.
   edge:
     external: true

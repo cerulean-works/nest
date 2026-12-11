@@ -47,9 +47,12 @@ import grpc
 from ._logging import get_logger, operation, request_context
 from .client import (
     ControllerFeatures,
+    _attach_execution_id,
     _channel,
     _controller_error,
     _decode_remote_result,
+    _execution_id_from,
+    _may_have_arrived,
     _session,
     build_request,
     call_metadata,
@@ -65,11 +68,15 @@ from .errors import (
     ExecutionOutcomeUnknownError,
     RemoteAccessDeniedError,
     SubmissionNotAcknowledgedError,
+    check_executions_hint,
+    failed_rpc,
+    rpc_context,
     unsupported_features,
 )
 from .gpu_type_selection import GpuTypeChoice
 from .outcome import MAX_RANK
 from .partition_selection import PartitionChoice
+from .progress import run_url
 from .project_selection import ProjectChoice, forget_refused, select_project
 from .proto import execution_pb2, execution_pb2_grpc
 
@@ -133,6 +140,9 @@ class ExecutionStatus:
             known together with `exit_code`.
         outcome (`str | None`): `returned` or `raised`, from the worker's outcome
             record; `None` when unknown.
+        build_log_tail (`str | None`): When the call's environment build failed,
+            the sanitized last lines of its log, for a caller who may read the
+            execution's output; `None` otherwise.
     """
 
     execution_id: str
@@ -150,6 +160,7 @@ class ExecutionStatus:
     exit_code: int | None = None
     exit_signal: int | None = None
     outcome: str | None = None
+    build_log_tail: str | None = None
 
     @property
     def succeeded(self) -> bool:
@@ -179,6 +190,7 @@ class ExecutionStatus:
             exit_code=status.exit_code if known else None,
             exit_signal=status.exit_signal if known else None,
             outcome=status.outcome or None,
+            build_log_tail=status.environment_build.log_tail or None,
         )
 
 
@@ -279,6 +291,8 @@ def _connected[T](
     call: Callable[[Any, Any], T],
     *,
     project: Callable[[], ProjectChoice | None] = lambda: None,
+    project_id: str | None = None,
+    accepted: Callable[[], str | None] = lambda: None,
 ) -> T:
     """
     Runs `call(stub, session)` on a fresh channel, signing in once on a terminal
@@ -302,6 +316,9 @@ def _connected[T](
                 session = _session(config, interactive=True)
                 return call(stub, session)
     except grpc.RpcError as exc:
+        chosen = project()
+        sent_to = project_id or (chosen.project_id if chosen is not None else None)
+        execution_id = accepted()
         error = _controller_error(
             exc,
             config.address,
@@ -309,10 +326,14 @@ def _connected[T](
             auth_url=config.auth_url,
             hosted=config.profile == "hosted",
             tls=config.tls,
+            project_id=sent_to,
+            execution_id=execution_id,
+            execution_url=run_url(config.auth_url, sent_to, execution_id)
+            if execution_id is not None
+            else None,
         )
         if error is None:
             raise
-        chosen = project()
         if (
             isinstance(error, RemoteAccessDeniedError)
             and chosen is not None
@@ -423,6 +444,7 @@ def _send_submission(
     *,
     ambiguous: bool = False,
     owner: Any = _UNPINNED,
+    execution_id: str | None = None,
 ) -> Execution:
     """
     Sends one detached submission under `key`, resending the identical request
@@ -445,6 +467,8 @@ def _send_submission(
     # not disprove the earlier acceptance, so the key is never dropped.
     unacknowledged = ambiguous
     pinned = owner
+    # The ID of this key's execution, once any send's failure carried it.
+    accepted_id = execution_id
     timeout = min(config.rpc_timeout, SUBMIT_TIMEOUT)
     choice: ProjectChoice | None = None
     partition: PartitionChoice | None = None
@@ -457,7 +481,7 @@ def _send_submission(
     features = ControllerFeatures(config.address)  # this send's one channel
 
     def submit(stub, session) -> execution_pb2.ExecutionStatus:
-        nonlocal choice, unacknowledged, pinned, partition, gpu_type
+        nonlocal choice, unacknowledged, pinned, partition, gpu_type, accepted_id
         token = session.access_token if session is not None else None
         user_id = session.user_id if session is not None else None
         if pinned is not _UNPINNED and user_id != pinned:
@@ -494,19 +518,28 @@ def _send_submission(
         send = stub.SubmitDistributed if distributed else stub.SubmitExecution
         for retry in range(SUBMIT_RETRIES + 1):
             try:
-                return send(request, timeout=timeout, metadata=metadata)
+                with rpc_context("the submission", timeout, submits=True):
+                    return send(request, timeout=timeout, metadata=metadata)
             except grpc.RpcError as exc:
-                code = cast(grpc.Call, exc).code()
+                call = cast(grpc.Call, exc)
+                code = call.code()
+                received = _execution_id_from(call.initial_metadata()) or _execution_id_from(
+                    call.trailing_metadata()
+                )
+                accepted_id = received or accepted_id
                 if distributed and code == grpc.StatusCode.UNIMPLEMENTED:
                     raise unsupported_features(
                         config.address,
                         ("distributed",),
                         "it answered SubmitDistributed with UNIMPLEMENTED",
                     ) from exc
-                if code in _RETRYABLE and pinned is _UNPINNED:
+                # An ID with a transport status means it was accepted but not
+                # acknowledged, whatever the code: keep the key's recovery.
+                uncertain = code in _RETRYABLE or (received is not None and _may_have_arrived(call))
+                if uncertain and pinned is _UNPINNED:
                     # This send may have been accepted for this User: pin them.
                     pinned = user_id
-                unacknowledged = unacknowledged or code in _RETRYABLE
+                unacknowledged = unacknowledged or uncertain
                 if code not in _RETRYABLE or retry == SUBMIT_RETRIES:
                     raise
                 delay = min(2.0**retry, 10.0)
@@ -527,35 +560,72 @@ def _send_submission(
                         f"with nest.Execution.find({key!r}) in Project {project}, as the "
                         "same Nest User, never by submitting under a new key."
                     )
+                    _attach_execution_id(interrupt, accepted_id)
                     raise
         raise AssertionError("unreachable")
 
     with request_context():
         try:
-            status = ExecutionStatus.from_proto(_connected(config, submit, project=lambda: choice))
+            status = ExecutionStatus.from_proto(
+                _connected(
+                    config,
+                    submit,
+                    project=lambda: choice,
+                    project_id=project_id,
+                    accepted=lambda: accepted_id,
+                )
+            )
         except Exception as exc:
             if not unacknowledged:
+                failed = failed_rpc(exc)
+                if accepted_id is not None:
+                    _attach_execution_id(exc, accepted_id)
+                elif (
+                    failed is not None
+                    and failed.submits
+                    and _may_have_arrived(cast(grpc.Call, exc))
+                ):
+                    exc.add_note(
+                        "Nest: no execution ID was received, so the Controller may or may not "
+                        "have received this submission. "
+                        + check_executions_hint(choice.project_id if choice else project_id)
+                    )
                 raise
             sent_to = project_id or (choice.project_id if choice is not None else None)
             sent_as = pinned
             if isinstance(exc, _RecoveryIdentityError):
                 reason = f"Recovery refused: {exc}. Sign in as the original Nest User and"
+            elif accepted_id is not None:
+                reason = (
+                    f"The Controller had accepted this submission as execution {accepted_id} "
+                    f"(check `nest execution status {accepted_id}`) but did not acknowledge it "
+                    f"(last error: {exc}). Call this error's recover() (it resends the same "
+                    "request under the same key), or"
+                )
             else:
                 reason = (
                     "The Controller did not acknowledge the submission, and an earlier "
                     f"send may have been accepted (last error: {exc}). Call this error's "
                     "recover() (it resends the same request under the same key), or"
                 )
-            raise SubmissionNotAcknowledgedError(
+            unconfirmed = SubmissionNotAcknowledgedError(
                 f"{reason} call recover() again, or use "
                 f"nest.Execution.find({key!r}, project_id={sent_to!r}) on the same "
                 "Controller as the same Nest User; never submit again under a new key.",
                 idempotency_key=key,
                 project_id=sent_to,
                 recover=lambda: _send_submission(
-                    config, request, key, sent_to, ambiguous=True, owner=sent_as
+                    config,
+                    request,
+                    key,
+                    sent_to,
+                    ambiguous=True,
+                    owner=sent_as,
+                    execution_id=accepted_id,
                 ),
-            ) from exc
+            )
+            _attach_execution_id(unconfirmed, accepted_id)
+            raise unconfirmed from exc
     logger.info(
         "Detached execution accepted execution_id=%s state=%s acknowledgement=%s",
         status.execution_id,
@@ -563,6 +633,37 @@ def _send_submission(
         status.acknowledgement,
     )
     return Execution(status.execution_id, _last=status)
+
+
+def list_executions(limit: int = 0, page_token: str = "") -> execution_pb2.ListExecutionsResponse:
+    """
+    The newest executions of the selected Project on the Controller's Platform, as
+    the registry records them (`ListExecutions`): how to find a call whose
+    execution ID never arrived.
+
+    Args:
+        limit (`int`): Most executions to return; `0` is the Controller's default.
+        page_token (`str`): An earlier response's `next_page_token`.
+    """
+    config = load_client_config()
+    choice: ProjectChoice | None = None
+
+    def listing(stub, session):
+        nonlocal choice
+        token = session.access_token if session is not None else None
+        user_id = session.user_id if session is not None else None
+        with _channel(config) as channel:
+            choice = select_project(config, channel, token, user_id)
+        project = choice.project_id if choice is not None else None
+        with rpc_context("the execution listing (ListExecutions)", STATUS_TIMEOUT):
+            return stub.ListExecutions(
+                execution_pb2.ListExecutionsRequest(limit=limit, page_token=page_token),
+                timeout=STATUS_TIMEOUT,
+                metadata=call_metadata(config, token, project),
+            )
+
+    with request_context():
+        return _connected(config, listing, project=lambda: choice)
 
 
 class Execution:
@@ -615,11 +716,12 @@ class Execution:
                     )
                 chosen = choice.project_id if choice is not None else None
             try:
-                return stub.GetExecution(
-                    execution_pb2.ExecutionRef(idempotency_key=idempotency_key),
-                    timeout=STATUS_TIMEOUT,
-                    metadata=call_metadata(config, token, chosen),
-                )
+                with rpc_context("the status read (GetExecution)", STATUS_TIMEOUT):
+                    return stub.GetExecution(
+                        execution_pb2.ExecutionRef(idempotency_key=idempotency_key),
+                        timeout=STATUS_TIMEOUT,
+                        metadata=call_metadata(config, token, chosen),
+                    )
             except grpc.RpcError as exc:
                 if cast(grpc.Call, exc).code() == grpc.StatusCode.NOT_FOUND:
                     return None
@@ -649,9 +751,10 @@ class Execution:
 
         def get(stub, session):
             token = session.access_token if session is not None else None
-            return stub.GetExecution(
-                self._ref(), timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
-            )
+            with rpc_context("the status read (GetExecution)", STATUS_TIMEOUT):
+                return stub.GetExecution(
+                    self._ref(), timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
+                )
 
         with request_context():
             self._last = ExecutionStatus.from_proto(_connected(config, get))
@@ -721,9 +824,10 @@ class Execution:
 
         def read(stub, session):
             token = session.access_token if session is not None else None
-            return stub.GetExecutionLog(
-                request, timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
-            )
+            with rpc_context("the log read (GetExecutionLog)", STATUS_TIMEOUT):
+                return stub.GetExecutionLog(
+                    request, timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
+                )
 
         with request_context():
             log = ExecutionLog.from_proto(_connected(config, read))
@@ -798,9 +902,10 @@ class Execution:
 
         def fetch(stub, session):
             token = session.access_token if session is not None else None
-            return stub.GetExecutionResult(
-                self._ref(), timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
-            )
+            with rpc_context("the result read (GetExecutionResult)", STATUS_TIMEOUT):
+                return stub.GetExecutionResult(
+                    self._ref(), timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
+                )
 
         with request_context():
             response = _connected(config, fetch)
@@ -819,9 +924,10 @@ class Execution:
 
         def cancel(stub, session):
             token = session.access_token if session is not None else None
-            return stub.CancelExecution(
-                self._ref(), timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
-            )
+            with rpc_context("the cancellation request", STATUS_TIMEOUT):
+                return stub.CancelExecution(
+                    self._ref(), timeout=STATUS_TIMEOUT, metadata=call_metadata(config, token)
+                )
 
         with request_context():
             response = _connected(config, cancel)

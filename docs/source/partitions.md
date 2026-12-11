@@ -84,14 +84,89 @@ takes `--platform SLUG` to name a Platform instead of asking the Controller.
 ### Automatic placement (`auto`)
 
 `nest partitions use auto`, `NEST_PARTITION=auto` and `partition="auto"` ask the
-Controller to choose the partition. They are accepted and saved, but no Nest
-Controller places calls yet: the SDK sends `auto` only to a Controller whose
-`GetCapabilities` lists `partition_auto`, and refuses the call with
-[`errors.UnsupportedFeatureError`] before anything is sent otherwise. A call is
-never run on the default partition instead. `auto` is therefore not usable as the
-name of a real partition: the Controller refuses to start when `<prefix>PARTITIONS`
-lists one. A Platform's default partition may still be called `auto`, since calls
-on the default send no partition.
+Controller to choose the partition (E09). It is an explicit opt-in: a call that
+names no partition keeps running on the default, as before.
+
+```python
+@nest.remote(gpu=8, gpu_type="h200", partition="auto", nodes=2, time="02:00:00")
+def train(): ...
+```
+
+The SDK sends `auto` only to a Controller whose `GetCapabilities` lists
+`partition_auto`, and refuses the call with [`errors.UnsupportedFeatureError`]
+before anything is sent otherwise. A Controller lists it when it admits through
+the Execution Registry against a verified [GPU capability inventory](gpu-types)
+of one CPU architecture. Each Project still needs the operator's grant (see
+below); without it the call is refused as `partition_auto_not_permitted`.
+
+For an enabled Project the Controller:
+
+1. Reads the Platform's partitions with two fixed, read-only queries on the
+   attempt's login node (`sinfo` and `scontrol show partition`), and the deployed
+   runtime image digest. Evidence that cannot be read is refused as
+   `partition_auto_discovery_unavailable` (retry); evidence older than two minutes,
+   or dated in the future, is never used.
+2. Keeps only partitions that the inventory describes, the Project's Slurm
+   account is entitled to (the default partition, or `allow-partition`), and
+   granted the call's GPU type on (`allow-gpu-type`); whose Slurm limits allow the
+   account, QoS, node count and time; that verify the runtime image; whose usable
+   nodes (down, drained, maintenance or reserved nodes never count, nor nodes
+   without the GPU type's feature) fit the per-node GPUs, CPUs and memory the job
+   would actually ask that partition for (its own job shape defaults filled in);
+   and that this Controller's own admission checks accept (the partition's job
+   shape and time limit, environment build, GPU type grant, exclusive node size,
+   per-type caps, and the effective per-request limits, deployment, Project and
+   Platform ceiling alike, plus the Project's CPU and GPU limits against its live
+   use when placement reads them). The GPU type is the call's
+   `gpu_type`, else the inventory's `default_gpu_type`; it is never substituted.
+   What cannot be proven excludes a partition: a `scontrol` line missing
+   `MaxTime`, `MaxNodes` or its account or QoS list (`limits_unknown`), a QoS
+   restriction when the call uses the account's default QoS, which Nest cannot
+   see (`qos`), and a finite `MaxTime` for an unbounded time (`time`). Placement
+   reserves nothing: the chosen partition is admitted under the admission lock with
+   every limit and live count (active Runs, Project use, per-type use) checked
+   again, so a limit lowered meanwhile refuses the call rather than admitting it.
+3. Submits **once**: a native `--partition=p1,p2` list when the inventory verifies
+   that the site places such a job in one listed partition
+   (`native_multi_partition`) and every candidate shares one contract (GPU
+   enforcement, work directory, job shape, time limit and the allocation each
+   partition would get; with an environment,
+   only when the Platform builds on `ENV_BUILD_PARTITION`), otherwise the single
+   preferred candidate (the inventory's `priority`, then name). Slurm stays the
+   scheduler: candidates are eligible partitions, never a start-time promise.
+
+The account, QoS, Platform, HPC identity, GPU type and shape are never changed to
+make a call fit, no second job is ever submitted, and the call holds one
+reservation like any other. A call no partition can run is refused before
+`sbatch` as `partition_auto_no_candidates`, naming why each partition the Project
+may use was excluded. A call without GPUs (`gpu=0`) is refused as
+`partition_auto_invalid`: leave `partition` unset and it runs on the Platform's
+[CPU partition](configuration#cpu-only-calls), where it has one.
+
+The decision is recorded with the attempt (`partition_placement`: request,
+evidence source and time, inventory version, candidates, exclusions, submitted
+list) and returned as `ExecutionStatus.placement`; the partition the job actually
+ran on is `ExecutionStatus.observed_slurm.partition`, once Slurm reports one.
+Retries, lost `sbatch` acknowledgements, restarts and cancellation behave exactly
+as for a fixed partition: the attempt records the submitted list, and nothing is
+placed or submitted again under the same idempotency key.
+
+Operators enable it per Project and linked Slurm account on a Platform (`ops` holds
+the operator and reason flags, as in [Structured Slurm options](slurm-options)):
+
+```bash
+nest-db account allow-slurm-grant nano4 chem partition_auto --project-id "$PROJECT" "${ops[@]}"
+nest-db account forbid-slurm-grant nano4 chem partition_auto --project-id "$PROJECT" "${ops[@]}"
+```
+
+The grant (migration `0036`) enables discovery only: it grants no partition, GPU
+type or QoS, and is re-checked with every attempt. Live acceptance on a real site
+(its `sinfo`/`scontrol` output, native multi-partition behavior and placement) is
+a separate, operator-approved step.
+
+`auto` is not usable as the name of a real partition: the Controller refuses to
+start when `<prefix>PARTITIONS` lists one. A Platform's default partition may
+still be called `auto`, since calls on the default send no partition.
 
 ## What the Controller checks
 

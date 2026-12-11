@@ -22,6 +22,7 @@ Usage:
     nest gpu-types current [--platform SLUG] [--json]
     nest gpu-types use TYPE [--platform SLUG]         # save the GPU type calls require
     nest gpu-types forget [--platform SLUG]           # back to untyped GPUs
+    nest limits [--json]                     # your Project's usage limits and current use
     nest execution status ID [--wait [--timeout S]] [--json]
     nest execution logs ID [--worker | --rank N] [--tail BYTES] [--offset N] [--follow [--timeout S]] [--json]
 
@@ -54,6 +55,11 @@ so a name meant for one cluster never reaches another. `NEST_PARTITION` override
 it, and the decorator's `partition=` overrides both. `use auto` saves automatic
 placement, which calls get only from a Controller that offers it; until then they
 are refused. `nest partition` is the same command.
+
+`nest limits` asks the Controller the SDK is configured for what it enforces for
+your Project (chosen as the SDK chooses it) and what the Project's live Runs hold
+now; [`nest.project_limits`] is the same in Python. It works with a CI service
+identity too.
 
 `nest gpu-types` likewise saves, per Platform and account, the GPU type (such as
 `h200`) a call that names none in `@nest.remote(gpu_type=...)` requires.
@@ -267,13 +273,28 @@ def _parser() -> argparse.ArgumentParser:
         parents=[on_platform],
         help="forget the saved GPU type: calls ask for untyped GPUs again",
     )
+    limits = commands.add_parser(
+        "limits", help="show your Project's usage limits and what its live Runs hold"
+    )
+    limits.add_argument("--json", action="store_true", help="print JSON")
     execution = commands.add_parser(
-        "execution", help="read a detached execution's status or log by its ID"
+        "execution", help="list executions, or read one's status or log by its ID"
     )
     execution_actions = execution.add_subparsers(dest="action", required=True)
     target = argparse.ArgumentParser(add_help=False)
     target.add_argument("execution_id", metavar="ID", help="the Nest execution ID")
     target.add_argument("--json", action="store_true", help="print JSON")
+    list_runs = execution_actions.add_parser(
+        "list",
+        help="list your Project's newest executions on this Controller, with their IDs",
+    )
+    list_runs.add_argument(
+        "--limit", type=int, default=20, metavar="N", help="most executions (default 20, max 200)"
+    )
+    list_runs.add_argument(
+        "--page", default="", metavar="CURSOR", help="continue after an earlier listing"
+    )
+    list_runs.add_argument("--json", action="store_true", help="print JSON")
     show_execution = execution_actions.add_parser(
         "status",
         parents=[target],
@@ -809,9 +830,10 @@ def _partitions(args) -> int:
     )
     if name == AUTO_PARTITION:
         print(
-            "nest: no Nest Controller places calls automatically yet, so calls are refused "
-            "(nothing is run on another partition) until yours can; `nest partitions "
-            "forget` goes back to the Platform's default.",
+            "nest: calls are placed automatically only by a Controller that lists "
+            "partition_auto, for a Project an operator enabled; elsewhere they are refused "
+            "(nothing is run on another partition). `nest partitions forget` goes back to "
+            "the Platform's default.",
             file=sys.stderr,
         )
     if client.partition is not None:
@@ -1152,6 +1174,10 @@ def _print_status(status) -> None:
         print(f"  outcome:    {status.outcome}")
     if status.error_kind is not None:
         print(f"  error:      {status.error_kind}: {status.error_message or ''}".rstrip())
+    if status.build_log_tail:
+        print("  build log (last lines):")
+        for line in status.build_log_tail.splitlines():
+            print(f"    {line}".rstrip())
     print(f"  evidence:   {status.evidence}")
 
 
@@ -1175,12 +1201,82 @@ def _log_json(log) -> str:
     )
 
 
+_LIMIT_LABELS = {
+    "active_per_user": "your active Runs",
+    "active_per_project": "active Runs",
+    "cpu_per_project": "CPUs",
+    "gpu_per_project": "GPUs",
+    "cpu_per_request": "CPUs per call",
+    "gpu_per_request": "GPUs per call",
+    "nodes_per_request": "nodes per call",
+    "walltime_seconds": "walltime seconds per call",
+}
+
+
+def _limits(args) -> int:
+    """`nest limits`: the Project's usage limits and current use (see [`nest.project_limits`])."""
+    from .usage import project_limits
+
+    view = project_limits()
+    if args.json:
+        print(json.dumps(view.as_dict(), indent=2))
+        return 0
+    used = view.usage
+    here = view.platform_usage
+    print(
+        f"{view.platform}: the Project's live Runs hold {used.gpus} GPUs and {used.cpus} CPUs "
+        f"in {used.active_runs} active Runs on every Platform ({here.gpus}, {here.cpus} and "
+        f"{here.active_runs} here)"
+    )
+    if not view.limits:
+        print("  Nest caps nothing here; Slurm's own limits still apply.")
+    for entry in view.limits:
+        label = _LIMIT_LABELS.get(entry.name, entry.name)
+        if entry.scope == "platform":
+            label += " on this Platform"
+        if entry.in_use is None:
+            amount = f"at most {entry.limit}"
+        else:
+            amount = f"{entry.in_use} of {entry.limit} in use, {entry.remaining} left"
+        print(f"  {label:<36} {amount}  [{entry.source}]")
+    return 0
+
+
+def _list_executions(args) -> int:
+    """`nest execution list`: the Project's newest executions and their IDs."""
+    from .execution import ExecutionStatus, list_executions
+
+    if not 1 <= args.limit <= 200:
+        raise ValueError("--limit must be between 1 and 200")
+    response = list_executions(args.limit, args.page)
+    rows = [(row, ExecutionStatus.from_proto(row.status)) for row in response.executions]
+    if response.next_page_token:
+        print(
+            f"More executions matched; next page: --page {response.next_page_token}",
+            file=sys.stderr,
+        )
+    if args.json:
+        listed = [{**state.as_dict(), "kind": row.kind, "stage": row.stage} for row, state in rows]
+        print(json.dumps(listed, indent=2))
+        return 0
+    if not rows:
+        print("No executions.")
+        return 0
+    for row, state in rows:
+        job = f"  job {state.slurm_job_id}" if state.slurm_job_id is not None else ""
+        stage = f" ({row.stage})" if row.stage else ""
+        print(f"{state.execution_id}  {state.state}{stage}{job}")
+    return 0
+
+
 def _execution(args) -> int:
-    """`nest execution status|logs ID`: one detached execution, for scripts and CI."""
+    """`nest execution list|status|logs`: detached executions, for scripts and CI."""
     import time
 
     from .execution import Execution
 
+    if args.action == "list":
+        return _list_executions(args)
     job = Execution.attach(args.execution_id)
     if args.action == "status":
         if args.wait:
@@ -1244,9 +1340,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "version":
         print(_version_line())
         return 0
-    if args.command == "execution":
+    if args.command in ("execution", "limits"):
         try:
-            return _execution(args)
+            return _limits(args) if args.command == "limits" else _execution(args)
         except (ConfigError, ValueError) as exc:
             print(f"nest: {exc}", file=sys.stderr)
             return 2

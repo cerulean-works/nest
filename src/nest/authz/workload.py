@@ -75,6 +75,7 @@ SERVICE_EXECUTION_RPCS = frozenset(
         "ListEligibleProjects",
         "ListExecutions",
         "GetCapabilities",
+        "GetProjectLimits",
     }
 )
 """The gRPC methods a service principal may call at all (D10); each still needs

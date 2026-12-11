@@ -1,5 +1,7 @@
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any, ClassVar
 
 import grpc
@@ -49,6 +51,13 @@ class RemoteExecutionError(RuntimeError):
         """
         Stores remote exception details and formats the local exception message.
 
+        The traceback keeps only the function's own frames: the leading frames of
+        Nest's worker are left out, and a file outside the caller's project shows
+        only its name, never a path of the HPC host (#327). A current worker already
+        sends it so; this also applies to one that does not. The message shows the
+        traceback, or its last [`errors.REMOTE_TRACEBACK_LINES`] lines after a line
+        saying how many were left out; `remote_traceback` keeps it all.
+
         Args:
             remote_type (`str`): Fully qualified remote exception type.
             remote_message (`str`): Remote exception message.
@@ -56,10 +65,153 @@ class RemoteExecutionError(RuntimeError):
         """
         self.remote_type = remote_type
         self.remote_message = remote_message
-        self.remote_traceback = remote_traceback
+        self.remote_traceback = user_traceback(remote_traceback)
 
         super().__init__(
-            f"{remote_type}: {remote_message}\n\nRemote traceback:\n{remote_traceback}"
+            f"{remote_type}: {remote_message}\n\nRemote traceback:\n"
+            f"{_traceback_tail(self.remote_traceback)}"
+        )
+
+
+REMOTE_TRACEBACK_LINES = 60
+"""Most lines of a remote traceback that a `RemoteExecutionError` message shows."""
+
+# A frame's first line; inside an exception group it follows a `|` margin.
+_FRAME = re.compile(r'[ \t|]*File "(?P<file>[^"\n]*)", line (?:\d+|None)(?:, in (?P<name>\S+))?')
+_HOST_PATH = re.compile(r"(?:[A-Za-z]:)?[\\/]")
+# Where an older worker called the function: the first frame of the exception it
+# recorded (the last traceback printed). The group is the worker's bundle root.
+_WORKER_ENTRY = re.compile(
+    r"^(?P<root>(?:[A-Za-z]:)?[\\/].*?)(?:nest[\\/]worker\.py:main|nest[\\/]user_runner\.py:_execute)$"
+)
+# The worker's own copies in the job's bootstrap directory, and its cloudpickle.
+_BOOTSTRAP = re.compile(
+    r"[\\/]\.nest-bootstrap[\\/](?:nest_user_output\.py|cloudpickle[\\/][^\\/]+\.py)$"
+    r"|[\\/](?:site|dist)-packages[\\/]cloudpickle[\\/][^\\/]+\.py$"
+)
+_PACKAGE_ROOT = re.compile(r"(?<=[\\/])(?:(?:site|dist)-packages|lib[\\/]python[0-9.]+)[\\/]")
+
+
+def user_traceback(text: str) -> str:
+    """
+    A remote traceback as an older worker recorded it, without that worker's
+    leading frames, and with each absolute path shortened: below an environment's
+    packages or the standard library, to the path there; any other, to the file's
+    name.
+
+    Frames are left out only from the exception the worker recorded (the last
+    traceback in the text), and only when its first frame is where such a worker
+    called the function: an absolute path to `<bundle>/nest/worker.py` `main` or
+    `<bundle>/nest/user_runner.py` `_execute`. Then that frame goes, and so do the
+    frames right after it that are positively the worker's own: below the same
+    `<bundle>/nest/`, its job's `.nest-bootstrap` copies, or cloudpickle in an
+    environment's packages. The first other frame, and every frame after it, is
+    kept. A current worker's traceback has only relative paths, so it is returned
+    unchanged.
+    """
+    lines = text.splitlines(keepends=True)
+    headers = [i for i, line in enumerate(lines) if line.startswith("Traceback (most recent call")]
+    recorded = headers[-1] if headers else None
+    out: list[str] = []
+    first = False  # Right after the recorded exception's header.
+    worker_dir: str | None = None  # `<bundle>/nest/` while leaving out its frames.
+    skipping = False  # Inside a frame that is left out: its source lines go too.
+    for index, line in enumerate(lines):
+        frame = _FRAME.match(line)
+        if frame is None:
+            if skipping and line.startswith(" " * 4):
+                continue
+            skipping = False
+            first = index == recorded or (first and not line.strip())
+            if index in headers:
+                worker_dir = None
+            out.append(line)
+            continue
+        path = frame["file"]
+        absolute = _HOST_PATH.match(path) is not None
+        entry = _WORKER_ENTRY.match(f"{path}:{frame['name']}") if first and absolute else None
+        first = False
+        if entry is not None:
+            worker_dir = entry["root"] + "nest" + path[len(entry["root"]) + 4]
+            skipping = True
+            continue
+        if (
+            worker_dir is not None
+            and absolute
+            and (
+                (
+                    path.startswith(worker_dir)
+                    and "/" not in path[len(worker_dir) :].replace("\\", "/")
+                )
+                or _BOOTSTRAP.search(path)
+            )
+        ):
+            skipping = True
+            continue
+        worker_dir = None
+        skipping = False
+        if absolute:
+            roots = list(_PACKAGE_ROOT.finditer(path))
+            shown = path[roots[-1].end() :] if roots else re.split(r"[\\/]", path)[-1]
+            line = (
+                line[: frame.start("file")] + shown.replace("\\", "/") + line[frame.end("file") :]
+            )
+        out.append(line)
+    return "".join(out)
+
+
+def _traceback_tail(text: str) -> str:
+    lines = text.splitlines(keepends=True)
+    if len(lines) <= REMOTE_TRACEBACK_LINES:
+        return text
+    omitted = len(lines) - REMOTE_TRACEBACK_LINES
+    return (
+        f"[... {omitted} earlier lines of the remote traceback omitted; "
+        "the exception's remote_traceback has them all ...]\n"
+        + "".join(lines[-REMOTE_TRACEBACK_LINES:])
+    )
+
+
+class ResultLoadError(RuntimeError):
+    """
+    The remote function returned, but its result could not be loaded (unpickled)
+    in this Python (#320). Nothing failed remotely: the call succeeded, and only
+    deserializing its return value here failed, most often because the value
+    refers to a module that is not installed locally (such as a `torch` type).
+    The original error is chained as `__cause__`.
+
+    Attributes:
+        module (`str | None`): The missing module, when the cause is a
+            `ModuleNotFoundError` that names it.
+    """
+
+    def __init__(self, cause: BaseException):
+        """
+        Formats the message from the error unpickling raised.
+
+        Args:
+            cause (`BaseException`): The error raised while unpickling the result.
+        """
+        self.module = cause.name if isinstance(cause, ModuleNotFoundError) else None
+        detail = f"{type(cause).__name__}: {cause}"
+        if self.module:
+            package = self.module.split(".", 1)[0]
+            advice = (
+                f"The result refers to the module {self.module!r}, which this Python "
+                "cannot import: return plain Python types (str, int, float, list, "
+                "dict) from the remote function, or install the trusted distribution "
+                f"that provides {package!r} here (its name may differ from the module's), "
+                "at the version the remote environment uses."
+            )
+        else:
+            advice = (
+                "Return plain Python types (str, int, float, list, dict) from the remote "
+                "function, or install the trusted distributions its result refers to "
+                "here, at the versions the remote environment uses."
+            )
+        super().__init__(
+            "The remote call succeeded, but its result could not be loaded in this "
+            f"Python ({detail}). {advice}"
         )
 
 
@@ -75,7 +227,21 @@ class PythonVersionMismatchError(ValueError):
     records it, as a `RemoteExecutionError` with `remote_type`
     `nest.errors.PythonVersionMismatchError`, when the interpreter that would
     run the call has another minor version than the client recorded at
-    submission, or when it cannot verify that version (fails closed).
+    submission. When it cannot verify the version, it records the subclass
+    [`errors.PythonVersionUnverifiedError`] instead.
+    """
+
+
+class PythonVersionUnverifiedError(PythonVersionMismatchError):
+    """
+    The worker could not verify the Python version of the interpreter that would
+    unpickle the call, so it was not run (fails closed). No mismatch was
+    observed: calling again is safe.
+
+    The worker records it, as a `RemoteExecutionError` with `remote_type`
+    `nest.errors.PythonVersionUnverifiedError`, when the interpreter cannot be
+    started, times out, fails or reports no major.minor, or when the client's
+    staged version cannot be read or is malformed.
     """
 
 
@@ -159,10 +325,16 @@ class SlurmJobError(InfrastructureError):
 
     Attributes:
         slurm_state (`str | None`): The final state Slurm reported, when known.
+        log_tail (`str | None`): For an environment build, the sanitized last
+            lines of its log (see [`backends.slurm.build_log_excerpt`]). The
+            Controller adds them to the status it returns to the caller; they are
+            not part of the message, so the attempt's recorded error never holds
+            them.
     """
 
     kind = "slurm_job_failed"
     slurm_state: str | None = None
+    log_tail: str | None = None
 
 
 class SubmissionUnknownError(InfrastructureError):
@@ -412,7 +584,10 @@ name here. A new optional request field adds its own name.
 RESERVED_FEATURES = {
     "partition_auto": (
         "partition='auto'",
-        "a Nest Controller that places calls on a partition itself (no release yet)",
+        (
+            "a Nest Controller that places calls on a partition itself (E09), with the "
+            "Execution Registry and a GPU type inventory"
+        ),
     ),
     "gpu_type/v1": (
         "gpu_type=",
@@ -422,8 +597,8 @@ RESERVED_FEATURES = {
 """
 Request features the SDK knows that a Controller lists only when it can honor them,
 unlike [`errors.REQUEST_FEATURES`]: `partition_auto` is `partition="auto"` (from
-`@nest.remote`, `NEST_PARTITION` or `nest partitions use auto`), which no Controller
-lists yet, and `gpu_type/v1` (`gpu_types.PROTOCOL_CAPABILITY`) is an explicit GPU type
+`@nest.remote`, `NEST_PARTITION` or `nest partitions use auto`), which a Controller
+lists only when it can place calls against a verified inventory, and `gpu_type/v1` (`gpu_types.PROTOCOL_CAPABILITY`) is an explicit GPU type
 (from `@nest.remote`, `NEST_GPU_TYPE` or `nest gpu-types use`), which a Controller lists
 only when its Platform has a GPU type inventory. The SDK refuses such a call before
 anything is sent to a Controller that does not list it; an older Controller would
@@ -562,6 +737,9 @@ class SubmissionNotAcknowledgedError(ConnectionError):
     Attributes:
         idempotency_key (`str`): The key the submission was sent with.
         project_id (`str | None`): The Project it was sent to.
+
+    When a failed send carried the execution ID, the error also has it as
+    `execution_id`.
     """
 
     def __init__(
@@ -662,6 +840,74 @@ def _connection_phase(details: str | None) -> tuple[str | None, bool]:
     return None, False
 
 
+@dataclass(frozen=True)
+class FailedRpc:
+    """
+    The RPC a `grpc.RpcError` came from, when it is not a blocking call's own
+    `Execute`: its deadline and what a user can conclude from its failure.
+
+    Attributes:
+        name (`str`): What the call was, used in messages.
+        timeout (`float`): The deadline sent with it, in seconds.
+        submits (`bool`): Whether it can submit a Slurm job.
+    """
+
+    name: str
+    timeout: float
+    submits: bool = False
+
+
+_FAILED_RPC_ATTRIBUTE = "nest_failed_rpc"
+
+
+@contextmanager
+def rpc_context(name: str, timeout: float, *, submits: bool = False) -> Generator[None]:
+    """
+    Records on a `grpc.RpcError` raised inside the block which RPC failed and the
+    deadline that applied to it, so its message does not report another call's.
+    The innermost block wins.
+    """
+    try:
+        yield
+    except grpc.RpcError as exc:
+        if failed_rpc(exc) is None:
+            setattr(exc, _FAILED_RPC_ATTRIBUTE, FailedRpc(name, timeout, submits))
+        raise
+
+
+def failed_rpc(exc: BaseException) -> FailedRpc | None:
+    """The [`errors.FailedRpc`] that [`errors.rpc_context`] recorded on `exc`, if any."""
+    found = getattr(exc, _FAILED_RPC_ATTRIBUTE, None)
+    return found if isinstance(found, FailedRpc) else None
+
+
+_UNCONFIRMED_ATTRIBUTE = "nest_submission_unconfirmed"
+
+
+def mark_unconfirmed(error: BaseException) -> None:
+    """Records that a sent call ended without saying whether the Controller got it."""
+    setattr(error, _UNCONFIRMED_ATTRIBUTE, True)
+
+
+def is_unconfirmed(error: BaseException | None) -> bool:
+    """Whether [`errors.mark_unconfirmed`] marked `error`."""
+    return getattr(error, _UNCONFIRMED_ATTRIBUTE, False)
+
+
+def check_executions_hint(project_id: str | None = None) -> str:
+    """How to find a submission whose execution ID never arrived."""
+    where = f" (Project {project_id})" if project_id else ""
+    return (
+        f"Check `nest execution list`{where} before calling again. It shows the newest "
+        "executions only, so a call missing there may still have arrived."
+    )
+
+
+def never_sent(details: str | None) -> bool:
+    """Whether gRPC's details show no connection was established, so nothing was sent."""
+    return _connection_phase(details)[1]
+
+
 def connection_error(
     address: str,
     details: str | None,
@@ -669,6 +915,9 @@ def connection_error(
     hosted_profile: bool,
     tls: bool,
     submits: bool = True,
+    execution_id: str | None = None,
+    execution_url: str | None = None,
+    project_id: str | None = None,
 ) -> ConnectionError:
     """
     The `ConnectionError` for a Controller call that ended `UNAVAILABLE` without a
@@ -695,11 +944,15 @@ def connection_error(
         submits (`bool`): Whether the RPC can submit a Slurm job. A read-only call
             (listing Projects, a status query) says it is safe to try again
             instead of warning about a job that may still be running.
+        execution_id (`str`, *optional*): The execution ID the Controller sent
+            for this call before the connection failed.
+        execution_url (`str`, *optional*): That execution's Console page.
+        project_id (`str`, *optional*): The Project the call was sent in.
     """
     from .config import DEFAULT_CONTROLLER_ADDRESS, _same_address, hosted_deployment
 
     cause = _one_line_cause(details)
-    phase, never_sent = _connection_phase(details)
+    phase, never_sent_ = _connection_phase(details)
     deployment = hosted_deployment(address=address)
     gateway = deployment is not None and any(
         _same_address(address, known) for known in deployment.tls_addresses
@@ -707,17 +960,26 @@ def connection_error(
     custom = not hosted_profile and not _same_address(address, DEFAULT_CONTROLLER_ADDRESS)
     how = f": {phase}" if phase else ""
 
-    if never_sent:
+    if execution_id is not None:
+        page = f" ({execution_url})" if execution_url else ""
+        job = (
+            f"The Controller had accepted this call as execution {execution_id}{page}. Its "
+            "Slurm job may still be running: a lost connection does not cancel it, and Nest "
+            f"never resends a call. Check `nest execution status {execution_id}` before "
+            "calling again."
+        )
+    elif never_sent_:
         job = (
             "gRPC reports no connection was established, so this call did not reach the Controller."
         )
     elif not submits:
-        job = "This call only reads from the Controller, so it is safe to try again."
+        job = "This call submits nothing, so it is safe to try again."
     else:
         job = (
-            "If the call had already been sent, the Controller may have submitted a Slurm job "
-            "that is still running: a lost connection does not cancel it, and Nest never "
-            "resends a call. Note the time and check with your operator before calling again."
+            "No execution ID was received, so the Controller may or may not have received "
+            "this call. If it did, it may have submitted a Slurm job that is still running: a "
+            "lost connection does not cancel it, and Nest never resends a call. "
+            f"{check_executions_hint(project_id)}"
         )
 
     if gateway and not tls and not hosted_profile:

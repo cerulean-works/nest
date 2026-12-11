@@ -22,6 +22,7 @@ are set, bounded and guarded as described in
 | `SubmitDistributed` | As `SubmitExecution`, with `nodes` of at least 1 | `ExecutionStatus` |
 | `GetCapabilities` | Empty | `features` (repeated string): the request features honored, `distributed`, `job_name`, `memory`, `partition`, `source` and `walltime`; `platform` (field 2): the slug of the Platform calls run on through the Execution Registry, empty otherwise |
 | `ListPartitions` | Empty, in the `x-nest-project-id` Project | `platform`, `partitions` (repeated `PartitionInfo`: `name`, `is_default`, `entitled`, `cpus_per_node`, `max_gpus`, `max_nodes` (int32, 0 when unset), `max_time` (empty when unset)) |
+| `GetProjectLimits` | Empty, in the `x-nest-project-id` Project | `platform`, `admission_policy`, `limits` (repeated `ProjectLimit`: `name`, `limit` (int64), `scope`, `source`, optional `in_use` (int64)), `usage` and `platform_usage` (`ResourceUsage`: `active_runs`, `cpus`, `gpus`) |
 | `GetJobStatus` | `job_id` (int64) | `state` (string) |
 | `SubmitJob` | `workdir`, `script`, `account`, `partition`, `time` (strings), `gpu` and `cpu` (int32), `script_args` (repeated string) | `job_id` (int64) |
 | `CancelJob` | `job_id` (int64) | Empty response |
@@ -65,11 +66,19 @@ caller's rate limit, but reveals nothing about a Project. Its `platform` names t
 Platform the Controller admits calls on through the Execution Registry (empty
 without the registry, where no call can select a partition); the SDK keys a saved
 partition choice by it. A new optional request field adds its own feature name.
-`partition_auto` (`partition: "auto"`, automatic placement) is reserved: no
-Controller lists it yet, so the SDK refuses such a call before sending it. A
-client that sends `partition: "auto"` anyway is refused by `Execute`,
-`ExecuteDistributed`, `SubmitExecution` and `SubmitDistributed` before anything
-is authorized or recorded (`FAILED_PRECONDITION`, `partition_auto_unavailable`).
+`partition_auto` (`partition: "auto"`, automatic placement, see
+[Automatic placement](../partitions#automatic-placement-auto)) is listed only by a
+Controller with the Execution Registry and a verified capability inventory of one
+CPU architecture; the SDK refuses such a call before sending it elsewhere. Any
+other Controller refuses a client that sends `partition: "auto"` anyway in
+`Execute`, `ExecuteDistributed`, `SubmitExecution` and `SubmitDistributed` before
+anything is authorized or recorded (`FAILED_PRECONDITION`,
+`partition_auto_unavailable`). A placing Controller refuses it as
+`partition_auto_not_permitted` without the Project's grant,
+`partition_auto_discovery_unavailable` when Slurm cannot be read,
+`partition_auto_no_candidates` when nothing fits and `partition_auto_invalid` for
+a call without GPUs, always before `sbatch`; `GetExecution` returns the recorded
+decision as `placement`.
 `auto` is never read as a literal partition name, even on a Platform whose
 default partition is called `auto`; an unset partition still runs there.
 `SubmitJob` keeps passing its `partition` to `sbatch` as written.
@@ -91,6 +100,11 @@ User needs `run.read` in the Project and its grant of the Platform, as for
 `ListExecutions` (`NOT_FOUND` otherwise); a service principal is refused
 (`noninteractive_auth_unavailable`), and a Controller without the Execution
 Registry answers `FAILED_PRECONDITION` (`detached_unavailable`).
+
+`GetProjectLimits` answers `nest limits`: see
+[Read the limits and current use](../admission-limits#read-the-limits-and-current-use)
+for the values and who may ask.
+
 `SubmitJob` passes each `script_args` element to the script, after its path,
 verbatim as one argument, so an element is never an `sbatch` option. Slurm job
 operations require a configured backend, even when `Execute` uses local mode.
@@ -155,7 +169,7 @@ again. Without session authentication it answers `projects_required: false`.
 | Key | Value |
 | --- | --- |
 | `authorization` | `Bearer <access token>` of a Nest CLI session. Required with `NEST_CONTROLLER_AUTH=session`. |
-| `x-nest-project-id` | The Project a submission (`Execute`, `ExecuteDistributed`, `SubmitExecution`, `SubmitDistributed`, `SubmitJob`) runs in, or `ListExecutions` or `ListPartitions` lists for. Required with session authentication. The SDK sends `NEST_PROJECT_ID`, or the Project it [selected](../project-selection). |
+| `x-nest-project-id` | The Project a submission (`Execute`, `ExecuteDistributed`, `SubmitExecution`, `SubmitDistributed`, `SubmitJob`) runs in, or `ListExecutions`, `ListPartitions` or `GetProjectLimits` reads. Required with session authentication. The SDK sends `NEST_PROJECT_ID`, or the Project it [selected](../project-selection). |
 | `x-forwarded-for` | Read only from a peer in `NEST_GRPC_TRUSTED_PROXIES` (the public gateway), for rate limits, logs and the `client_address` of audit records. |
 | `x-nest-request-id` | Optional 32-character hex correlation ID, used in logs and audit records. |
 | `x-nest-platform` | Optional HPC Platform slug or ID for a registry-backed submission. It must be eligible for the Project; it is refused, never replaced. |

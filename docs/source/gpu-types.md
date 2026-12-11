@@ -185,7 +185,8 @@ any `gpu_type_limits`:
 - An untyped call on a partition with several types, one of them capped, is refused
   as `gpu_type_required` (`FAILED_PRECONDITION`): Slurm could place it on the capped
   type. The caller requires a type (`gpu_type=`, `NEST_GPU_TYPE` or `nest gpu-types
-  use`). A CPU-only call counts too, as it holds the worker's default GPU. Untyped
+  use`). A CPU-only call counts too, as it holds the worker's default GPU, except
+  on the Platform's CPU partition, where it holds none. Untyped
   calls where no cap applies (a single-type partition, or one without capped types)
   are admitted exactly as before.
 - A batch script (`SubmitJob`) on a partition offering a capped type is refused as
@@ -343,17 +344,19 @@ the capability and refuses a type that reaches it anyway: `invalid_gpu_type`
 apply to `.remote()` and `.submit()` and to distributed calls (`gpu` per node on
 every node). A service principal is refused a type.
 
-This contract is the eligibility input for automatic placement; it does not
-switch partitions or types itself. Once automatic placement (`partition="auto"`)
-is wired, it is meant to take the call's resolved GPU type as a constraint.
+This contract is the eligibility input for automatic placement
+([`partition="auto"`](partitions#automatic-placement-auto)), which takes the call's
+GPU type (or the inventory's `default_gpu_type`) as a strict constraint and uses the
+inventory's `priority` and `native_multi_partition`; fixed placement never switches
+partitions or types.
 
 ## Not yet supported
 
 - More than one CPU architecture per Platform (see
   [Architecture and caches](#architecture-and-caches)).
-- Automatic placement (`partition="auto"`) and a validated default type; the
-  inventory's `priority`, `default_gpu_type` and `native_multi_partition` are read
-  but unused by fixed placement.
+- A validated default type for fixed placement: the inventory's `priority`,
+  `default_gpu_type` and `native_multi_partition` are used by automatic placement
+  only.
 - Per-type limits set by a Project's own administrators, or shown in the Console's
   *Usage limits* page; the caps are operator configuration only.
 

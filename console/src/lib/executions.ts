@@ -98,6 +98,8 @@ export interface EnvironmentBuild {
 	started_at: string | null;
 	finished_at: string | null;
 	failure_reason: string | null;
+	/** A failed build's last log lines, sanitized by the Controller (#234); null when not read. */
+	log_tail?: string | null;
 }
 
 export interface Attempt {
@@ -337,14 +339,18 @@ export function elapsed(
 	return row.terminal ? '—' : span(now - start);
 }
 
-/** The shape in one line, such as "4 CPU · 2 × A100 · 2 nodes · gpu". */
-export function shape(r: Resources): string {
+/** The shape without its partition (the one part with no bound on its length), as "4 CPU · 2 × A100". */
+export function shapeCore(r: Resources): string {
 	const parts: string[] = [];
 	if (r.cpu) parts.push(`${r.cpu} CPU`);
 	if (r.gpu) parts.push(r.gpu_type ? `${r.gpu} × ${r.gpu_type}` : `${r.gpu} GPU`);
 	if (r.nodes && r.nodes > 1) parts.push(`${r.nodes} nodes`);
-	if (r.partition) parts.push(r.partition);
-	return parts.join(' · ') || '—';
+	return parts.join(' · ');
+}
+
+/** The shape in one line, such as "4 CPU · 2 × A100 · 2 nodes · gpu". */
+export function shape(r: Resources): string {
+	return [shapeCore(r), r.partition].filter(Boolean).join(' · ') || '—';
 }
 
 /** A byte count, as "812 B", "64.0 KiB" or "1.5 MiB". */
@@ -391,7 +397,7 @@ export function buildStep(
 ): { at: string | null; text: string; tone: 'ok' | 'bad' | 'warn' | 'info' } {
 	const job = b.slurm_job_id ? ` (job ${b.slurm_job_id})` : '';
 	if (b.source === 'cache_hit')
-		return { at: b.queued_at, text: 'Environment ready: cache hit, no build', tone: 'ok' };
+		return { at: b.queued_at, text: 'Environment ready (cache hit)', tone: 'ok' };
 	const from = b.started_at ?? b.queued_at;
 	const took = (end: number) => (from ? span(end - new Date(from).getTime()) : '—');
 	if (b.state === 'succeeded')
@@ -418,7 +424,11 @@ export function buildStep(
 			text: `Environment build running for ${took(now)}${job}`,
 			tone: 'info'
 		};
-	return { at: b.queued_at, text: `Environment build queued${job}`, tone: 'info' };
+	return {
+		at: b.queued_at,
+		text: b.slurm_job_id ? `Environment build submitted${job}` : 'Environment build pending',
+		tone: 'info'
+	};
 }
 
 /** Builds the listing's query: only what is set. */
@@ -451,4 +461,62 @@ export const RANGES = [
 export function since(hours: string, now = Date.now()): string | undefined {
 	const h = Number(hours);
 	return h > 0 ? new Date(now - h * 3_600_000).toISOString() : undefined;
+}
+
+export interface TimelineStep {
+	at: string | null;
+	text: string;
+	tone: 'ok' | 'bad' | 'warn' | 'info' | 'plain';
+}
+
+/**
+ * An attempt's timeline up to its outcome, in one order whether the environment was built or
+ * came from the cache: Accepted, then the environment (build submitted, built, or cache hit),
+ * then the worker's `sbatch`, then the Slurm job Nest recorded. That time is when Nest recorded the job ID, which a
+ * reconciliation after a lost answer sets later than Slurm's own submit, so it is not called
+ * Slurm's acceptance. `sbatch_started_at` is the attempt's
+ * first `sbatch`, so with a build it is the build job's, and Nest records no separate time for
+ * the worker's own `sbatch`: that row is shown without one, never with a guessed time.
+ */
+export function submissionSteps(a: Attempt): TimelineStep[] {
+	const out: TimelineStep[] = [{ at: a.created_at, text: 'Accepted by Nest', tone: 'plain' }];
+	const env = a.environment_build;
+	const ended = ['SUCCEEDED', 'FAILED', 'CANCELLED', 'UNKNOWN'].includes(a.state);
+	const built = env?.source === 'build';
+	if (built && env) {
+		// Only a recorded build job ID says Slurm has it; before that the fence has only passed.
+		const sent = a.sbatch_started_at ?? env.queued_at;
+		if (sent && env.slurm_job_id)
+			out.push({
+				at: sent,
+				text: `Environment build submitted (job ${env.slurm_job_id})`,
+				tone: 'plain'
+			});
+		const b = buildStep(env, ended);
+		// A build that Slurm has is already said by the row above; a pending one has no job yet.
+		if (!(env.state === 'pending' && env.slurm_job_id && !ended)) out.push(b);
+	} else if (env) {
+		out.push(buildStep(env, ended));
+	}
+	// "Worker" only where the environment step says there was one; batch and older records
+	// have no such evidence, so the row is neutral.
+	const workerAt = built ? null : a.sbatch_started_at;
+	const workerSent = built ? env?.state === 'succeeded' && !!a.submitted_at : !!workerAt;
+	if (workerSent)
+		out.push({
+			at: workerAt,
+			text: env ? 'Worker sent to Slurm' : 'Sent to Slurm (sbatch)',
+			tone: 'plain'
+		});
+	if (a.submitted_at)
+		out.push({
+			at: a.submitted_at,
+			text: a.slurm_job_id ? `Slurm job ${a.slurm_job_id} recorded` : 'Slurm job recorded',
+			tone: 'info'
+		});
+	if (a.cancel_requested_at)
+		out.push({ at: a.cancel_requested_at, text: 'Cancellation requested', tone: 'warn' });
+	if (a.cancel_signalled_at)
+		out.push({ at: a.cancel_signalled_at, text: 'scancel sent', tone: 'warn' });
+	return out;
 }

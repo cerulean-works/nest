@@ -132,6 +132,7 @@ from ..config import (
     CLI_SCOPES,
     CONNECT_API_PATH,
     CONSOLE_PATH,
+    DEFAULT_SERVICE_SESSION_LIMIT_MAX,
     INVITATION_PAGE_PATH,
     INVITATIONS_API_PATH,
     ORGANIZATIONS_API_PATH,
@@ -2474,6 +2475,7 @@ def _member_json(member: Membership, display_name: str | None = None) -> dict[st
         "role": member.role,
         "added_by_user_id": _id(member.added_by_user_id),
         "created_at": _iso(member.created_at),
+        "support_expires_at": _iso(member.support_expires_at),
     }
 
 
@@ -2487,6 +2489,8 @@ def _audit_json(event: ProjectAuditEvent) -> dict[str, object]:
         "new_role": event.new_role,
         "actor_user_id": _id(event.actor_user_id),
         "actor_operator": event.actor_operator,
+        "reason": event.reason,
+        "support_expires_at": _iso(event.support_expires_at),
     }
 
 
@@ -2701,7 +2705,9 @@ class AuthHTTPServer(ThreadingHTTPServer):
         self.invitations = invitations or InvitationService(
             sign_in.database, self.projects, email, link_base_url=self.origin
         )
-        self.admin = admin or AdminService(sign_in.database, self.projects, policy=provider_policy)
+        self.admin = admin or AdminService(
+            sign_in.database, self.projects, policy=provider_policy, email=email
+        )
         self.email_tests = EmailTestService(self.admin, email)
         self.limits = limits or LimitService(
             sign_in.database, self.projects, deployment=admission_limits
@@ -2712,6 +2718,9 @@ class AuthHTTPServer(ThreadingHTTPServer):
             settings=CIAccessSettings(
                 workload.config.audience if workload is not None else None,
                 workload is not None and workload.config.service_execution,
+                workload.config.session_limit_max
+                if workload is not None
+                else DEFAULT_SERVICE_SESSION_LIMIT_MAX,
             ),
             lookup=GitHubRepositoryLookup(),
         )

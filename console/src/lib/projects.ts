@@ -1,4 +1,5 @@
 import type { Project } from './api.ts';
+import { when } from './messages.ts';
 
 /** Roles that manage a Project's members and invitations. */
 export const MANAGERS: readonly string[] = ['owner', 'admin'];
@@ -20,3 +21,16 @@ export function labelOf(project: Project, all: readonly Project[]): string {
 }
 
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * How a platform administrator's time-limited support access (#335) is shown in a member list,
+ * "Support access (expires 12 Dec 2026, 14:05)"; `null` for an ordinary membership.
+ */
+export function supportLabel(expires: string | null | undefined): string | null {
+	return expires ? `Support access (expires ${when(expires)})` : null;
+}
+
+/** Longest support access, in hours: seven days, as the server enforces. */
+export const SUPPORT_MAX_HOURS = 168;
+/** Support access's default length, in hours. */
+export const SUPPORT_DEFAULT_HOURS = 24;

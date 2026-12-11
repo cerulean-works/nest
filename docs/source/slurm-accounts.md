@@ -75,7 +75,8 @@ decide which GPU types, per partition, those calls may require (see
 [Explicit GPU types](gpu-types#configure-the-inventory)).
 `allow-slurm-grant` and `forbid-slurm-grant` grant or remove a QoS
 (`qos NAME`), exclusive nodes (`exclusive`) or a restricted Slurm profile
-(`profile ID`) for calls charging the account, and `slurm-defaults --set JSON |
+(`profile ID`) for calls charging the account, or automatic partition placement
+(`partition_auto`, see [Automatic placement](partitions#automatic-placement-auto)), and `slurm-defaults --set JSON |
 --clear` sets the Project's default Slurm options on the Platform (see
 [Structured Slurm options](slurm-options)).
 

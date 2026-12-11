@@ -239,7 +239,19 @@ class AccountingCollector:
         """The logical GPU type Slurm allocated to `job`, or `None` when unknown."""
         if self.inventory is None or job.partition is None or not record.alloc_tres:
             return None
-        capability = self.inventory.partition(job.partition)
+        # An automatic placement submitted a list: map through the partition Slurm
+        # reports it ran on, and only when it is one of them.
+        submitted = job.partition.split(",")
+        name = (
+            submitted[0]
+            if len(submitted) == 1
+            else record.partition
+            if record.partition in submitted
+            else None
+        )
+        if name is None:
+            return None
+        capability = self.inventory.partition(name)
         if capability is None:
             return None
         return observed_gpu_type(record.alloc_tres, capability)

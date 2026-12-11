@@ -63,13 +63,23 @@ from .accounting import enqueue, queue_exists
 from .connection import Database
 from .hpc_access import AuthorityPin, effective_policy
 from .identity import lock_session_family
-from .limits import EffectiveLimit, effective_limits
+from .limits import (
+    EffectiveLimit,
+    UsageTotals,
+    effective_limits,
+    max_value,
+    project_usage,
+)
 from .platforms import DEFAULT_SSH_PORT, EndpointNotApprovedError, LoginEndpoint
+from .projects import LIVE_MEMBERSHIP
 
 logger = get_logger("nest.db.executions")
 
 EXECUTION_STATUSES = ("pending", "active", "succeeded", "failed", "cancelled")
-"""Logical execution states. `succeeded` and `cancelled` are final."""
+"""
+Logical execution states. `succeeded` and `cancelled` are final; `failed` is
+terminal until a retry starts a new attempt (back to `active`).
+"""
 
 ATTEMPT_STATUSES = (
     "submitting",
@@ -165,6 +175,14 @@ class ExecutionClosedError(ExecutionRegistryError):
 
 class InvalidTransitionError(ExecutionRegistryError):
     """The attempt cannot move to the requested status from its current one."""
+
+
+class AlreadyFinalError(InvalidTransitionError):
+    """
+    The attempt is already in the final status requested, as when two paths (the
+    call's completion and a status sweep) settle the same outcome. Nothing was
+    changed; the first record stands.
+    """
 
 
 class PlatformUnavailableError(ExecutionRegistryError):
@@ -304,6 +322,19 @@ class AdmissionLimitError(ExecutionRegistryError):
         self.source = source
         self.scope = scope
         super().__init__(message)
+
+
+@dataclass(frozen=True)
+class LimitUsage:
+    """
+    [`db.ExecutionRegistry.limit_usage`]: each enforced limit with what counts
+    against it (`None` for a per-request limit), and the Project's live use on
+    every Platform and on the asked one.
+    """
+
+    limits: tuple[tuple[EffectiveLimit, int | None], ...]
+    usage: UsageTotals
+    platform_usage: UsageTotals
 
 
 @dataclass(frozen=True)
@@ -603,7 +634,8 @@ def _check_submitter(
     member = cursor.execute(
         "SELECT 1 FROM project_memberships m "
         "JOIN projects p ON p.id = m.project_id AND p.deleted_at IS NULL "
-        "WHERE m.project_id = %s AND m.user_id = %s AND m.role = ANY(%s) FOR SHARE OF m",
+        "WHERE m.project_id = %s AND m.user_id = %s AND m.role = ANY(%s) "
+        f"AND {LIVE_MEMBERSHIP} FOR SHARE OF m",
         (project_id, submitter.user_id, _SUBMIT_ROLES),
     ).fetchone()
     if member is None:
@@ -683,6 +715,64 @@ def _check_effective_request(effective: list[EffectiveLimit], reservation: Reser
                 f"{value} {what} {per} is above {bound}. Nothing was submitted",
                 source=limit.source,
             )
+
+
+@dataclass(frozen=True)
+class LimitPreflight:
+    """
+    A read-only snapshot of the effective limits (F02c) and the Project's live CPU
+    and GPU reservations, for choosing among candidate allocations before one is
+    admitted (E09 `partition="auto"`).
+
+    It filters only: nothing is reserved or locked past the read, and the one
+    chosen allocation is checked again, atomically, by
+    [`db.ExecutionRegistry.begin_attempt`]. A limit lowered or usage added after
+    the read refuses there, never admits more.
+
+    Attributes:
+        effective (`tuple[db.limits.EffectiveLimit, ...]`): The effective limits.
+        usage (`Mapping[str, int]`): `project_cpu`, `project_gpu`,
+            `project_platform_cpu` and `project_platform_gpu` of live attempts.
+    """
+
+    effective: tuple[EffectiveLimit, ...]
+    usage: Mapping[str, int]
+
+    def check(self, reservation: Reservation) -> None:
+        """
+        Refuses an allocation the effective per-request limits, or the per-Project
+        CPU and GPU limits with the snapshot's usage, would refuse.
+
+        Raises:
+            [`db.AdmissionLimitError`]: As [`db.ExecutionRegistry.begin_attempt`]
+                would for the same limit.
+        """
+        _check_effective_request(list(self.effective), reservation)
+        per_project = {
+            "cpu_per_project": ("cpu", reservation.cpu, "CPUs reserved by the Project"),
+            "gpu_per_project": ("gpu", reservation.gpu, "GPUs reserved by the Project"),
+        }
+        for limit in self.effective:
+            if limit.name not in per_project:
+                continue
+            column, requested, what = per_project[limit.name]
+            if limit.scope == "platform":
+                current = self.usage[f"project_platform_{column}"]
+                what += " on this Platform"
+            else:
+                current = self.usage[f"project_{column}"]
+            if requested and current + requested > limit.value:
+                above = _LIMIT_SOURCE_TEXT[limit.source].format(limit=limit.value)
+                raise AdmissionLimitError(
+                    limit.name,
+                    limit.value,
+                    int(current),
+                    requested,
+                    f"Admission limit reached: {what} would be {int(current) + requested}, "
+                    f"above {above}. Nothing was submitted; retry once a Run finishes",
+                    source=limit.source,
+                    scope=limit.scope,
+                )
 
 
 def _gpu_type_occupancy(
@@ -992,6 +1082,7 @@ ENVIRONMENT_BUILD_STATES = ("pending", "running", "succeeded", "failed")
 """States of an attempt's environment build (0032); the last two are final."""
 
 _FAILURE_REASON_LIMIT = 2000
+_LOG_TAIL_LIMIT = 4000
 
 
 @dataclass(frozen=True)
@@ -1009,6 +1100,9 @@ class EnvironmentBuild:
         queued_at, started_at, finished_at: When it was submitted (or the cache
             was checked), first seen running, and finished.
         failure_reason (`str | None`): Why it failed, for `failed` only.
+        log_tail (`str | None`): The sanitized last lines of a failed build's log
+            (0038, #234); `None` when none were read. Shown only to callers who may
+            read the execution's output.
     """
 
     attempt_id: int
@@ -1020,6 +1114,7 @@ class EnvironmentBuild:
     started_at: datetime | None
     finished_at: datetime | None
     failure_reason: str | None
+    log_tail: str | None = None
 
     @property
     def final(self) -> bool:
@@ -1028,7 +1123,7 @@ class EnvironmentBuild:
 
 _BUILD_COLUMNS = (
     "b.attempt_id, b.environment_id, b.source, b.state, b.slurm_job_id, b.queued_at, "
-    "b.started_at, b.finished_at, b.failure_reason"
+    "b.started_at, b.finished_at, b.failure_reason, b.log_tail"
 )
 
 
@@ -1107,7 +1202,9 @@ class Execution:
         requested_options (`dict`): Options exactly as requested.
         status (`str`): One of [`db.executions.EXECUTION_STATUSES`].
         created_at, updated_at (`datetime`): Row timestamps.
-        finished_at (`datetime | None`): When it succeeded or was cancelled.
+        finished_at (`datetime | None`): When its latest attempt ended `succeeded`,
+            `failed` or `cancelled`; cleared when a retry starts a new attempt.
+            `None` while `pending` or `active`.
         owner_service_principal_id (`UUID | None`): The service principal that
             owns it (D10), or `None` when a User does. Exactly one owner is set.
     """
@@ -1506,6 +1603,23 @@ def _check_partition(
         )
 
 
+def _entitlement_pairs(
+    value: tuple[str, str] | tuple[tuple[str, str], ...] | None,
+) -> tuple[tuple[str, str], ...]:
+    """One `(partition, gpu_type)` pair, or several, as a tuple of pairs."""
+    if value is None:
+        return ()
+    pairs: list[tuple[str, str]] = []
+    if len(value) == 2 and all(isinstance(item, str) for item in value):
+        partition, gpu_type = value
+        pairs.append((str(partition), str(gpu_type)))
+    else:
+        for item in value:
+            partition, gpu_type = item
+            pairs.append((str(partition), str(gpu_type)))
+    return tuple(pairs)
+
+
 def _check_gpu_type(
     cursor: Any,
     endpoint: LoginEndpoint,
@@ -1756,8 +1870,8 @@ class ExecutionRegistry:
         reservation: Reservation | None = None,
         limits: AdmissionLimits | None = None,
         authority: AuthorityPin | None = None,
-        partition_entitlement: str | None = None,
-        gpu_type_entitlement: tuple[str, str] | None = None,
+        partition_entitlement: str | tuple[str, ...] | None = None,
+        gpu_type_entitlement: tuple[str, str] | tuple[tuple[str, str], ...] | None = None,
         slurm_grants: tuple[tuple[str, str], ...] = (),
         gpu_type_cap: GpuTypeCap | None = None,
     ) -> Attempt:
@@ -1850,11 +1964,14 @@ class ExecutionRegistry:
                 must still be entitled to it on the endpoint's Platform (0028), and
                 that row is share-locked like the account link, so a concurrent
                 `forbid-partition` either waits or refuses this attempt
-                ([`db.executions.PartitionNotPermittedError`]).
+                ([`db.executions.PartitionNotPermittedError`]). A tuple names every
+                non-default partition of an automatic placement's native
+                `--partition` list; each is checked.
             gpu_type_entitlement (`tuple[str, str]`, *optional*): The `(partition,
                 gpu_type)` an explicit GPU type was admitted under. The charged
                 account must still be entitled to it (0033), share-locked the same
-                way ([`db.executions.GpuTypeNotPermittedError`]).
+                way ([`db.executions.GpuTypeNotPermittedError`]). A tuple of pairs
+                names one per submitted partition of an automatic placement.
             slurm_grants (`tuple[tuple[str, str], ...]`, *optional*): The `(option,
                 value)` Slurm grants the call's resolved options need (0035). The
                 charged account must still hold each, share-locked the same way
@@ -1941,21 +2058,26 @@ class ExecutionRegistry:
                 slurm_account_id,
                 slurm_account_origin,
             )
-            if partition_entitlement is not None:
+            partitions = (
+                (partition_entitlement,)
+                if isinstance(partition_entitlement, str)
+                else partition_entitlement or ()
+            )
+            for partition in partitions:
                 _check_partition(
                     cursor,
                     endpoint,
                     execution["project_id"],
                     slurm_account_id,
-                    partition_entitlement,
+                    partition,
                 )
-            if gpu_type_entitlement is not None:
+            for pair in _entitlement_pairs(gpu_type_entitlement):
                 _check_gpu_type(
                     cursor,
                     endpoint,
                     execution["project_id"],
                     slurm_account_id,
-                    gpu_type_entitlement,
+                    pair,
                 )
             for grant in slurm_grants:
                 _check_slurm_grant(
@@ -2068,7 +2190,7 @@ class ExecutionRegistry:
                     gpu_type_cap,
                 )
             cursor.execute(
-                "UPDATE executions SET status = 'active', updated_at = now() "
+                "UPDATE executions SET status = 'active', updated_at = now(), finished_at = NULL "
                 "WHERE execution_id = %s",
                 (execution_id,),
             )
@@ -2194,23 +2316,31 @@ class ExecutionRegistry:
         return row is not None
 
     def record_build_finished(
-        self, attempt_id: int, *, succeeded: bool, reason: str | None = None
+        self,
+        attempt_id: int,
+        *,
+        succeeded: bool,
+        reason: str | None = None,
+        log_tail: str | None = None,
     ) -> bool:
         """
         Records the build's final state: `succeeded`, or `failed` with `reason`
-        (truncated to 2,000 characters). A final build never changes again.
+        (truncated to 2,000 characters) and, when it was read, the sanitized end
+        of its log, `log_tail` (its last 4,000 characters; 0038). A final build
+        never changes again.
         """
         if succeeded:
-            reason = None
+            reason = log_tail = None
         else:
             reason = (reason or "").strip()[:_FAILURE_REASON_LIMIT] or "The build failed"
+            log_tail = (log_tail or "").strip()[-_LOG_TAIL_LIMIT:] or None
         with transaction(self.database, None, "record an environment build outcome") as cursor:
             row = cursor.execute(
                 "UPDATE attempt_environment_builds SET state = %s, failure_reason = %s, "
-                "finished_at = now(), updated_at = now() "
+                "log_tail = %s, finished_at = now(), updated_at = now() "
                 "WHERE attempt_id = %s AND source = 'build' AND state IN ('pending', 'running') "
                 "RETURNING attempt_id",
-                ("succeeded" if succeeded else "failed", reason, attempt_id),
+                ("succeeded" if succeeded else "failed", reason, log_tail, attempt_id),
             ).fetchone()
         return row is not None
 
@@ -2508,8 +2638,13 @@ class ExecutionRegistry:
         checked under the row lock that makes the move, so an earlier snapshot or a
         concurrent observation can never shorten the wait.
 
-        A final status also updates the execution: `succeeded` and `cancelled` close
-        it, and `failed` leaves it open for a retry.
+        A final status also updates the execution and stamps its `finished_at`:
+        `succeeded` and `cancelled` close it, and `failed` leaves it open for a retry
+        (which clears `finished_at` again).
+
+        Repeating the final status the attempt already has changes nothing and
+        raises [`db.executions.AlreadyFinalError`], so a caller can tell a repeated
+        settlement from a conflicting one.
 
         `succeeded` needs a Slurm job ID, recorded earlier or given here (as when an
         `unknown` attempt is reconciled); `failed`, `cancelled` and `unknown` may
@@ -2517,9 +2652,10 @@ class ExecutionRegistry:
 
         Raises:
             [`db.executions.ExecutionNotFoundError`]: If the attempt does not exist.
-            [`db.executions.InvalidTransitionError`]: If the attempt is already final,
-                would be `succeeded` without a Slurm job ID, or (with `pending_for`)
-                is not pending, or not for long enough yet.
+            [`db.executions.AlreadyFinalError`]: If the attempt already has `status`.
+            [`db.executions.InvalidTransitionError`]: If the attempt is already final
+                with another status, would be `succeeded` without a Slurm job ID, or
+                (with `pending_for`) is not pending, or not for long enough yet.
         """
         if status not in (*FINAL_ATTEMPT_STATUSES, "unknown"):
             raise ValueError(f"Unknown final attempt status {status!r}")
@@ -2569,6 +2705,8 @@ class ExecutionRegistry:
             ).fetchone()
             if current is None:
                 raise ExecutionNotFoundError("The execution attempt does not exist")
+            if current["status"] in FINAL_ATTEMPT_STATUSES and status == current["status"]:
+                raise AlreadyFinalError(f"The attempt is already {status}")
             if pending_for is not None and not (
                 current["error_kind"] == "remote_outcome_pending" and current["aged"]
             ):
@@ -2618,8 +2756,8 @@ class ExecutionRegistry:
                 final = _EXECUTION_AFTER_ATTEMPT[status]
                 cursor.execute(
                     "UPDATE executions SET status = %s, updated_at = now(), "
-                    "finished_at = CASE WHEN %s THEN now() END WHERE execution_id = %s",
-                    (final, final in ("succeeded", "cancelled"), current["execution_id"]),
+                    "finished_at = now() WHERE execution_id = %s",
+                    (final, current["execution_id"]),
                 )
             attempt = self._load(cursor, row["id"])
         return attempt
@@ -2698,8 +2836,8 @@ class ExecutionRegistry:
                     final = _EXECUTION_AFTER_ATTEMPT[row["status"]]
                     cursor.execute(
                         "UPDATE executions SET status = %s, updated_at = now(), "
-                        "finished_at = CASE WHEN %s THEN now() END WHERE execution_id = %s",
-                        (final, final in ("succeeded", "cancelled"), row["execution_id"]),
+                        "finished_at = now() WHERE execution_id = %s",
+                        (final, row["execution_id"]),
                     )
             attempts = [self._load(cursor, row["id"]) for row in rows]
         for attempt in attempts:
@@ -2923,6 +3061,34 @@ class ExecutionRegistry:
             ).fetchone()
         return row["kind"] if row else None
 
+    def limit_preflight(
+        self, project_id: UUID, platform_id: UUID, limits: AdmissionLimits
+    ) -> LimitPreflight:
+        """
+        Reads the effective limits of `project_id` on `platform_id` and the
+        Project's live CPU and GPU reservations, without the admission lock, to
+        filter candidate allocations (see [`db.LimitPreflight`]).
+        """
+        with transaction(self.database, None, "read admission limits") as cursor:
+            effective = effective_limits(cursor, project_id, platform_id, limits)
+            usage = cursor.execute(
+                "SELECT COALESCE(sum(r.cpu), 0) AS project_cpu, "
+                "COALESCE(sum(r.gpu), 0) AS project_gpu, "
+                "COALESCE(sum(r.cpu) FILTER (WHERE r.platform_id = %(platform)s), 0) "
+                "AS project_platform_cpu, "
+                "COALESCE(sum(r.gpu) FILTER (WHERE r.platform_id = %(platform)s), 0) "
+                "AS project_platform_gpu "
+                "FROM execution_reservations r JOIN execution_attempts a ON a.id = r.attempt_id "
+                "WHERE a.status = ANY(%(live)s) AND r.project_id = %(project)s",
+                {
+                    "project": project_id,
+                    "platform": platform_id,
+                    "live": list(LIVE_ATTEMPT_STATUSES),
+                },
+            ).fetchone()
+        # An aggregate without GROUP BY always returns one row.
+        return LimitPreflight(tuple(effective), {k: int(v) for k, v in (usage or {}).items()})
+
     def get_attempt(self, attempt_id: int) -> Attempt | None:
         """
         Returns one attempt by its record ID, or `None`. Controller-internal, for
@@ -2991,6 +3157,77 @@ class ExecutionRegistry:
                 name: int(_gpu_type_occupancy(cursor, project, platform, name, cap)["project_gpu"])
                 for name, cap in caps.items()
             }
+
+    def limit_usage(
+        self,
+        project_id: UUID | str,
+        platform_id: UUID | str,
+        limits: AdmissionLimits | None,
+        *,
+        owner_user_id: UUID | str | None = None,
+        owner_service_principal_id: UUID | str | None = None,
+    ) -> LimitUsage:
+        """
+        The limits admission enforces for the Project on the Platform, each with
+        what counts against it now, and the Project's live use. Read in one
+        transaction with the same functions admission uses
+        ([`db.limits.effective_limits`], [`db.limits.project_usage`]).
+
+        Exactly one of `owner_user_id` and `owner_service_principal_id` names the
+        caller, whose own live attempts count against `active_per_user`. The
+        per-Platform cap on active Runs (`active_per_platform`) counts other
+        Projects, so it is not reported, nor are the submission rate and the
+        per-node memory limit. A deployment count limit left at its maximum is no
+        cap and has no entry. The deployment's walltime bound is reported whatever
+        its value: while enforced, it also refuses a submission with no bounded
+        time, so no value of it means uncapped. Without `limits` the Controller
+        enforces none, and only the use is reported.
+        """
+        if (owner_user_id is None) == (owner_service_principal_id is None):
+            raise ValueError("Name one owner")
+        project = as_uuid(project_id, "project_id")
+        platform = as_uuid(platform_id, "platform_id")
+        entries: list[tuple[EffectiveLimit, int | None]] = []
+        with transaction(self.database, None, "read a Project's limits and use") as cursor:
+            total, by_platform = project_usage(cursor, project)
+            here = by_platform.get(platform, UsageTotals())
+            if limits is None:
+                return LimitUsage((), total, here)
+            if limits.compute_quotas and limits.active_per_user < max_value("active_per_user"):
+                # As `_reserve` counts an owner's own live attempts.
+                column: LiteralString = (
+                    "r.owner_user_id"
+                    if owner_service_principal_id is None
+                    else "r.owner_service_principal_id"
+                )
+                held = cursor.execute(
+                    "SELECT count(*) AS n FROM execution_reservations r "
+                    "JOIN execution_attempts a ON a.id = r.attempt_id "
+                    f"WHERE {column} = %s AND a.status = ANY(%s)",
+                    (owner_user_id or owner_service_principal_id, list(LIVE_ATTEMPT_STATUSES)),
+                ).fetchone()
+                assert held is not None  # count(*) always answers one row
+                own = EffectiveLimit(
+                    "active_per_user", limits.active_per_user, "deployment", "caller"
+                )
+                entries.append((own, int(held["n"])))
+            for limit in effective_limits(cursor, project, platform, limits):
+                if (
+                    limit.source == "deployment"
+                    and limit.name != "walltime_seconds"
+                    and limit.value >= max_value(limit.name)
+                ):
+                    continue
+                in_use = None
+                if limit.scope != "request":
+                    usage = here if limit.scope == "platform" else total
+                    in_use = {
+                        "active_per_project": usage.active,
+                        "cpu_per_project": usage.cpu,
+                        "gpu_per_project": usage.gpu,
+                    }[limit.name]
+                entries.append((limit, in_use))
+        return LimitUsage(tuple(entries), total, here)
 
     def list_for_project(self, project_id: UUID | str, *, limit: int = 100) -> list[Execution]:
         """Returns a Project's executions, newest first."""
@@ -3090,6 +3327,7 @@ class ExecutionRegistry:
                     "LEFT JOIN LATERAL (SELECT true AS member, u.display_name FROM users u "
                     "JOIN project_memberships m ON m.user_id = u.id "
                     "WHERE u.id = executions.owner_user_id AND m.project_id = executions.project_id "
+                    f"AND {LIVE_MEMBERSHIP} "
                     "AND u.status <> 'deleted') owner ON true "
                     "WHERE project_id = %(project)s AND latest_platform_id = %(platform)s "
                     "AND (%(statuses)s::text[] IS NULL OR latest_status = ANY(%(statuses)s)) "
