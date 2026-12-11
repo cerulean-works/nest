@@ -28,7 +28,7 @@ def _pyproject(case: unittest.TestCase) -> dict:
 
 class VersionTests(unittest.TestCase):
     def test_dunder_version_reads_package_metadata(self):
-        self.assertEqual(nest.__version__, version("nest"))
+        self.assertEqual(nest.__version__, version("cerulean-nest"))
 
     def test_dunder_version_matches_the_source_tree(self):
         self.assertEqual(nest.__version__, _pyproject(self)["project"]["version"])
@@ -38,7 +38,7 @@ class VersionTests(unittest.TestCase):
             _ = nest.no_such_attribute
 
     def test_version_flag_and_subcommand_need_no_settings(self):
-        expected = f"nest {version('nest')}\n"
+        expected = f"nest {version('cerulean-nest')}\n"
         # A broken setting proves the version is printed before any configuration is read.
         with mock.patch.dict(os.environ, {"NEST_PROFILE": "not-a-profile"}):
             out = io.StringIO()
@@ -67,7 +67,7 @@ class RuntimeDependencyTests(unittest.TestCase):
             self.skipTest("needs the repository's uv.lock")
         with open(lock, "rb") as handle:
             packages = tomllib.load(handle)["package"]
-        (package,) = [p for p in packages if p["name"] == "nest"]
+        (package,) = [p for p in packages if p["name"] == "cerulean-nest"]
         runtime = {d["name"] for d in package["dependencies"]}
         self.assertFalse({n for n in runtime if n.startswith("pytest")})
         self.assertIn("pytest", {d["name"] for d in package["dev-dependencies"]["test"]})

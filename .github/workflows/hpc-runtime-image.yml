@@ -239,11 +239,14 @@ jobs:
     name: Promote a release tag to its published digest
     # A release tag never rebuilds: it re-tags the digest main published for the
     # same commit, after checking the commit is on main and the digest's provenance.
+    # The Release workflow starts this by hand on the tag it creates, since a tag
+    # made with GITHUB_TOKEN starts no workflow.
     if: >-
-      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      startsWith(github.ref, 'refs/tags/v') &&
       github.repository == 'cerulean-works/nest'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: write
@@ -279,10 +282,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           COMMIT: ${{ steps.commit.outputs.sha }}
         run: |
-          if ! raw=$(skopeo inspect --raw "docker://$IMAGE:sha-$COMMIT"); then
-            echo "::error::No published $IMAGE:sha-$COMMIT. Wait for the main run of $COMMIT to publish it, then re-run this job."
-            exit 1
-          fi
+          # A tag pushed by hand can arrive while main's run of the same commit is
+          # still building: wait for it (its build job times out after 30 minutes).
+          deadline=$((SECONDS + 45 * 60))
+          until raw=$(skopeo inspect --raw "docker://$IMAGE:sha-$COMMIT" 2>/dev/null); do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::No published $IMAGE:sha-$COMMIT. Wait for the main run of $COMMIT to publish it, then re-run this job."
+              exit 1
+            fi
+            echo "Waiting for main's run of $COMMIT to publish $IMAGE:sha-$COMMIT..."
+            sleep 60
+          done
           digest="sha256:$(printf '%s' "$raw" | sha256sum | cut -d' ' -f1)"
           gh attestation verify "oci://$IMAGE@$digest" --repo "$GITHUB_REPOSITORY" \
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/hpc-runtime-image.yml" \

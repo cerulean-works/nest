@@ -1,6 +1,6 @@
 [project]
-name = "nest"
-version = "0.1.0a5"
+name = "cerulean-nest"
+version = "0.1.0a6"
 description = "A Python SDK for remote function execution on HPC clusters"
 readme = "README.md"
 license = "Apache-2.0"
@@ -20,9 +20,18 @@ dependencies = [
 nest = "nest.cli:main"
 nest-db = "nest.db.cli:main"
 
+[project.urls]
+Homepage = "https://github.com/cerulean-works/nest"
+Repository = "https://github.com/cerulean-works/nest"
+Releases = "https://github.com/cerulean-works/nest/releases"
+
 [build-system]
 requires = ["uv_build>=0.13.0,<0.14.0"]
 build-backend = "uv_build"
+
+[tool.uv.build-backend]
+# The distribution is `cerulean-nest` (`nest` is taken on PyPI); the package it installs is `nest`.
+module-name = "nest"
 
 [dependency-groups]
 # The test runner, kept out of the installed package. The Controller image's own test

@@ -1898,7 +1898,8 @@ class ConnectAPITests(_ConsoleBase):
         self.assertEqual(body["auth_url"], self.base)
         self.assertEqual(body["auth_export"], f"export NEST_AUTH_URL={self.base}")
         self.assertEqual(
-            body["install"], "uv add 'nest @ git+https://github.com/cerulean-works/nest@main'"
+            body["install"],
+            "uv add 'cerulean-nest @ git+https://github.com/cerulean-works/nest@main'",
         )
         [profile] = body["profiles"]
         self.assertIsNone(body["missing_profile"])

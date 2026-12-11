@@ -23,20 +23,20 @@ API may change before 1.0. See [Hosted Early Access pilot](early-access).
 ## Quickstart
 
 **[Run your first remote function in four steps](quickstart):** install, log in,
-write `main.py`, run. `v0.1.0a5` is listed on the
+write `main.py`, run. `v0.1.0a6` is listed on the
 [Releases page](https://github.com/cerulean-works/nest/releases):
 
 ```bash
 uv init --python 3.14 hello-nest
 cd hello-nest
-uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
+uv add "cerulean-nest==0.1.0a6"
 uv run nest login
 uv run python main.py
 ```
 
 You need uv, a Google account and an eligible Project; no Tailscale, Controller
 address, Project ID or `NEST_*` setting: the hosted profile is the SDK's default
-(see [Install Nest](installation)).
+from `v0.1.0a5` on (see [Install Nest](installation)).
 
 No access yet? See [Who can join](early-access#who-can-join). Something wrong? See
 [Troubleshooting](early-access#troubleshooting). Working alone without a cluster?
