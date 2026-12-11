@@ -67,7 +67,7 @@
 	const current = (match: boolean) => (match ? ('page' as const) : undefined);
 </script>
 
-<!-- The Project open in the list: its pages, one step in. Every role reads Usage limits, and all but viewers their Executions (their own, or all for managers);
+<!-- The Project open in the list: its pages, one step in. Every role reads Usage limits and Executions (every run's metadata; output stays with its submitter and managers);
      Invitations, Activity and CI access are its managers' only, as the server allows. -->
 {#snippet children(id: string, role: string)}
 	<div class="ml-6 grid gap-px py-px" role="group" aria-label="Project pages">
@@ -78,15 +78,13 @@
 		>
 			<UsersIcon /> Members
 		</a>
-		{#if role !== 'viewer'}
-			<a
-				class={ITEM}
-				href={resolve('/projects/[id]/executions', { id })}
-				aria-current={current(!!route?.startsWith('/projects/[id]/executions'))}
-			>
-				<CpuIcon /> Executions
-			</a>
-		{/if}
+		<a
+			class={ITEM}
+			href={resolve('/projects/[id]/executions', { id })}
+			aria-current={current(!!route?.startsWith('/projects/[id]/executions'))}
+		>
+			<CpuIcon /> Executions
+		</a>
 		<a
 			class={ITEM}
 			href={resolve('/projects/[id]/limits', { id })}
