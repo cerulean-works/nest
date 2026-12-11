@@ -271,7 +271,7 @@ that restarts finds every execution and its in-flight attempt again.
   `platform_id`. The same account name on two Platforms stays two entitlements.
   Every read also takes the caller's Project, so a lookup by Slurm job ID, node
   or account never returns another Project's attempts. Only the restart recovery
-  methods (`live_attempts`, `mark_interrupted`) span all Projects; they are for
+  methods (`live_attempts`, `mark_interrupted`, `settle_abandoned`) span all Projects; they are for
   the Controller itself and are never exposed to Users.
 
 An execution's own `status` always follows its attempts, and the database checks
@@ -279,6 +279,18 @@ this at commit for every writer: `pending` with no attempt, `active` while its
 latest attempt is in flight, and otherwise that attempt's final status. A
 `succeeded` or `cancelled` execution is final, and only a `failed` one can become
 `active` again, through a new attempt.
+
+The one exception is an execution whose admission never recorded an attempt
+(0042). Once it has been `pending` and unchanged for `NEST_ADMISSION_ABANDON_AFTER`
+(24 hours by default), the Controller's recovery sweep settles it `failed` with
+`executions.error_kind` `admission_abandoned` and sets `finished_at`, and records
+`execution.settled` in the security audit log. The schema allows `pending` to
+become `failed` only with that error kind, a `failed` execution without an
+attempt only with it, and the error kind on no other execution; a retry that
+starts the first attempt clears it and `finished_at`, and is audited as
+`execution.revived`. An execution with an attempt is never
+settled this way, and no row is deleted. See
+[Executions with no attempt](execution-registry#executions-with-no-attempt).
 
 An attempt moves through these `status` values:
 
@@ -465,6 +477,7 @@ and a database upgraded release by release end with the same schema.
 | 0039 | `failed_execution_finished_at` | **Every terminal execution has `finished_at` (#323):** `executions.finished_at` is also set for `failed` (a function that raised, a submission that failed, a job Slurm failed or timed out), and cleared when a retry starts; the check is now `executions_finished_at`. Existing `failed` executions are backfilled with their latest attempt's `finished_at`. Changes no other row |
 | 0040 | `support_access` | **Support access (#335):** `project_memberships.support_expires_at` and `support_reason`, set exactly together on a platform administrator's time-limited support membership (never `owner`, expiry at most seven days after the write, both fixed once written); `project_audit_events.support_expires_at`; `platform_audit_events` events `support_access_granted`, `support_access_role_changed` and `support_access_ended`, and the security audit events `project.support_access.*`, all written by triggers. An expired grant grants nothing from its expiry; every Controller's recovery sweep deletes it. Revoking `platform_admin` deletes the holder's support grants. When an `admin` support grant ends or drops below `admin`, its pending invitations and Invite Links are revoked. Additive: every existing membership keeps NULL |
 | 0041 | `attempt_worker_sbatch_at` | **Worker sbatch time (#352):** nullable `execution_attempts.worker_sbatch_at`, set once when the Controller passes the sbatch fence immediately before the worker's own sbatch (not an environment build's): when submission began, not proof Slurm accepted a job. Additive; existing attempts keep NULL and no time is estimated |
+| 0042 | `abandoned_admission` | **Abandoned admissions are settled (#349):** `executions.error_kind`, `admission_abandoned` only while the execution is `failed` with no attempt (check `executions_error_kind`); `pending` may become `failed` only with it, and a retry back to `active` clears it and records `execution.revived` in the security audit log (triggers `executions_audit_settled` and `executions_audit_revived` record both moves in the same transaction). The 0014 transition and lifecycle functions are replaced to allow exactly this. A partial index on `executions (updated_at) WHERE status = 'pending'`. Changes no existing row: the Controller's recovery sweep settles `pending` executions with no attempt older than `NEST_ADMISSION_ABANDON_AFTER` |
 
 The Platform Catalog (0012) owns Platform identity: the Platform UUID and slug, its
 login nodes and its Project grants. The Slurm Account Registry (0013) owns Slurm
@@ -473,6 +486,40 @@ links, which reference the catalog's grant. Later
 migrations only reference these tables. Composite foreign keys keep every
 account link, job and execution attempt on its account's own Platform, and
 revoking a Project's grant removes its account links and default Platform.
+
+#### 0042: Abandoned admission
+
+**Upgrade.** `nest-db upgrade` adds the nullable column `executions.error_kind`
+with the check `executions_error_kind`, a partial index on the `updated_at` of
+`pending` executions, and replaces the 0014 functions `nest_execution_transition`
+(it also allows `pending` to `failed` with `error_kind` `admission_abandoned`, and
+clears the error kind when a retry moves a `failed` execution to `active`) and
+`nest_check_execution_lifecycle` (a `failed` execution without an attempt must
+carry that error kind, and no execution with an attempt may), and adds the trigger
+`executions_audit_settled` and `executions_audit_revived`, which record
+`execution.settled` and `execution.revived` in the security audit log, in the
+same transaction, when an execution is settled and when a settled one becomes
+`active` again. No row is changed,
+inserted or deleted. Adding the column and the check takes an `ACCESS EXCLUSIVE`
+lock on `executions` and scans it to validate the check (every row is NULL);
+building the index reads the `pending` rows. Admissions and status updates wait
+until the migration commits.
+
+Stop every Controller that uses the database, back up (see
+[Back up and restore](#back-up-and-restore)), run `nest-db upgrade` and
+`nest-db verify`, and start the new version. Once 0042 is applied, the previous
+version refuses to start, so every Controller on the database moves together.
+
+The new version's first recovery sweep, right after it starts, settles every
+`pending` execution with no attempt that has been unchanged for
+`NEST_ADMISSION_ABANDON_AFTER` (at most 100 per sweep, then 100 every five
+minutes). To see which executions that is beforehand, run the read-only query in
+[Executions with no attempt](execution-registry#executions-with-no-attempt).
+
+**Rollback.** Restore the backup taken before the upgrade and deploy the older
+version. Everything written after the upgrade is lost with the restore, including
+the settled executions' new status; they are `pending` again in the backup.
+Keeping the 0042 schema with the older version is not supported.
 
 #### 0041: Worker sbatch time
 
