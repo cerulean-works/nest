@@ -24,7 +24,7 @@ It needs no VPN or Tailnet.
 
 ## The flow
 
-Install the release `v0.1.0a5` once it is listed on the
+Install the release `v0.1.0a5`, listed on the
 [Releases page](https://github.com/cerulean-works/nest/releases) (see
 [Install with uv](installation#install-with-uv)); with no `NEST_*` settings it uses
 the hosted profile:
