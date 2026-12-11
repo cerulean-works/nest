@@ -335,7 +335,7 @@ For `v0.1.0a5`, the tag waits for all of these:
    that version in `pyproject.toml` (set by the release-prep pull request). The
    [Release workflow](#the-release-workflow) publishes it to PyPI and the GitHub
    Release (a pre-release for an `a`, `b` or `rc` version) once every check on it
-   has passed and the `pypi` environment's reviewers approve.
+   has passed.
 
 **After the tag.**
 
@@ -383,8 +383,8 @@ its tag (the text is `docs/release-notes/v<version>.md`), and as `version` in
    on `main`, including `tests/test_docs_release.py`, and stops if one did not
    pass: a release whose notes or docs are incomplete fails there, after the merge,
    and nothing is published. Then it builds the wheel and sdist in a job that runs
-   nothing but uv, checks them in another, and, once the `pypi` environment's
-   reviewers approve, uploads them to PyPI and publishes the GitHub Release, which
+   nothing but uv, checks them in another, uploads them to PyPI and publishes the
+   GitHub Release, which
    creates the tag `v<version>` on the merge commit. A tag created with
    `GITHUB_TOKEN` starts no workflow, so the run then starts `Docs` and
    `HPC runtime image` on it; the tag's `Tests` run is not repeated, since the same
@@ -404,8 +404,9 @@ presses Deploy (see [Release branch docs](#release-branch-docs)).
 1. On PyPI, add a trusted publisher for `cerulean-nest` (a *pending publisher*
    until the first upload): owner `cerulean-works`, repository `nest`, workflow
    `release.yml`, environment `pypi`.
-2. In the repository settings, create the `pypi` environment with required
-   reviewers: their approval is the last gate before an upload.
+2. Nothing for the `pypi` environment: GitHub creates it, unprotected, on the
+   first run, since merging the release pull request is the decision to publish.
+   Add required reviewers to it to approve every upload by hand.
 3. Under *Settings* > *Actions* > *General*, allow GitHub Actions to create and
    approve pull requests, so the workflow can open the release pull request.
 4. In the rulesets of `main`, add *Repository admin* as a bypass actor, *for pull

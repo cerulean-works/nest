@@ -10,8 +10,8 @@ name: Release
 #    with VERSION_HOOK). `GITHUB_TOKEN` opens it, so no checks run on it: an admin
 #    reviews it and merges it with a ruleset bypass.
 # 2. Merging that pull request publishes the merge commit, in the run of that push,
-#    once every other check on the commit has passed and the `pypi` environment's
-#    reviewers approve: PyPI first, then the GitHub Release, which creates the tag
+#    once every other check on the commit has passed: PyPI first, then the
+#    GitHub Release, which creates the tag
 #    `v<version>`. A tag made with `GITHUB_TOKEN` starts no workflow, so the run
 #    then starts TAG_WORKFLOWS on the tag itself.
 # 3. A maintainer may instead push a `v<version>` tag on a commit of main that
@@ -21,7 +21,8 @@ name: Release
 #
 # - PyPI: a trusted publisher for this repository, workflow `release.yml` and
 #   environment `pypi` (a "pending publisher" until the first upload).
-# - The `pypi` environment, with required reviewers.
+# - The `pypi` environment needs no setup: GitHub creates it, unprotected, on the
+#   first run. Add required reviewers to it to approve every upload by hand.
 # - Settings > Actions > General: "Allow GitHub Actions to create and approve pull
 #   requests", so the run can open the release pull request.
 # - The default branch's rulesets: "Repository admin" as a bypass actor, "for pull
@@ -174,7 +175,7 @@ jobs:
             --title "chore(release): v$NEXT" --body "$(cat <<EOF
           Sets the version to \`$NEXT\` (from \`$CURRENT\`), opened by the [Release workflow]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID).
 
-          The workflow opened this pull request with \`GITHUB_TOKEN\`, so no checks run on it: review it, add what the release needs (for example its release notes in \`$NOTES_DIR/v$NEXT.md\`), and merge it with the admin bypass. Merging publishes the merge commit to PyPI and as the GitHub Release \`v$NEXT\` once every check on that commit has passed on \`main\` and the \`pypi\` environment's reviewers approve. Close the pull request and delete the branch to drop the release.
+          The workflow opened this pull request with \`GITHUB_TOKEN\`, so no checks run on it: review it, add what the release needs (for example its release notes in \`$NOTES_DIR/v$NEXT.md\`), and merge it with the admin bypass. Merging publishes the merge commit to PyPI and as the GitHub Release \`v$NEXT\` once every check on that commit has passed on \`main\`. Close the pull request and delete the branch to drop the release.
           EOF
           )")
           echo "Opened $url for \`v$NEXT\`." >> "$GITHUB_STEP_SUMMARY"
