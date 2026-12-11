@@ -74,7 +74,9 @@ default) and a required reason:
 - It ends by itself: from its expiry it grants nothing (invitations and Invite
   Links its holder issued can no longer be accepted), and the Controller's periodic
   sweep then removes it, recorded with the reason *Support access expired*. It also
-  ends when its holder loses `platform_admin`.
+  ends when its holder loses `platform_admin`. However it ends, or if its role drops
+  below `admin`, the invitations and Invite Links it issued that are still pending
+  are revoked, and a later grant doesn't bring them back.
 - It is never the Owner, ownership can't be transferred to it, and it never counts
   as the remaining Owner or Admin when the platform's deletion rules ask whether
   someone else still manages the Project.

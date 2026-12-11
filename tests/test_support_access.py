@@ -439,6 +439,115 @@ class ExpiredIssuerTests(_Support):
         self.assertIsNone(self.store.role_of(self.project, self.invitee))
 
 
+class EndedGrantInvitationTests(_Support):
+    """What a support admin issued is revoked when the grant ends and never revives."""
+
+    def setUp(self):
+        super().setUp()
+        self.inv = InvitationStore(self.db)
+        self.join(role="admin", elevated=True)
+        self.invitee = self.user("invitee")
+        self.identities.link_identity(
+            self.invitee,
+            issuer="https://accounts.google.com",
+            subject=secrets.token_hex(8),
+            email="invitee@example.com",
+            email_verified=True,
+        )
+        self.invitation = self.inv.create_email_invitation(
+            self.project,
+            "invitee@example.com",
+            "member",
+            invited_by_user_id=self.helper,
+            token_hash=secrets.token_bytes(32),
+            ttl_seconds=3600,
+        )
+        self.link_token = secrets.token_bytes(32)
+        self.inv.create_invite_link(
+            self.project,
+            "member",
+            created_by_user_id=self.helper,
+            token_hash=self.link_token,
+            ttl_seconds=3600,
+            max_uses=5,
+        )
+        # An ordinary Admin's invitation is untouched by the support grant ending.
+        self.ordinary_token = secrets.token_bytes(32)
+        self.inv.create_invite_link(
+            self.project,
+            "viewer",
+            created_by_user_id=self.manager,
+            token_hash=self.ordinary_token,
+            ttl_seconds=3600,
+            max_uses=5,
+        )
+
+    def assert_revoked(self):
+        self.assertEqual(self.inv.pending_for_user(self.invitee), [])
+        self.assertEqual(self.inv.redeem_for_new_user(self.invitee), [])
+        with self.assertRaises(InvitationUnavailableError) as caught:
+            self.inv.accept_email_invitation(self.invitee, invitation_id=self.invitation.id)
+        self.assertEqual(caught.exception.reason, "revoked")
+        with self.assertRaises(InvitationUnavailableError) as caught:
+            self.inv.redeem_invite_link(self.invitee, token_hash=self.link_token)
+        self.assertEqual(caught.exception.reason, "revoked")
+        self.assertIsNone(self.store.role_of(self.project, self.invitee))
+        [(by,)] = self.sql(
+            "SELECT revoked_by_user_id FROM project_email_invitations WHERE id = %s",
+            self.invitation.id,
+        )
+        self.assertEqual(by, self.helper)
+        events = [
+            e
+            for (e,) in self.sql(
+                "SELECT event FROM security_audit_events WHERE project_id = %s "
+                "AND event IN ('invitation.revoked', 'invite_link.revoked') ORDER BY id",
+                self.project,
+            )
+        ]
+        self.assertEqual(sorted(events), ["invitation.revoked", "invite_link.revoked"])
+        self.inv.redeem_invite_link(self.invitee, token_hash=self.ordinary_token)
+        self.assertEqual(self.store.role_of(self.project, self.invitee), "viewer")
+
+    def test_expiry_then_joining_again_before_the_sweep(self):
+        self.expire_now(self.helper)
+        self.join(role="admin", elevated=True, reason="again")
+        self.assert_revoked()
+
+    def test_expiry_swept_then_joining_again(self):
+        self.expire_now(self.helper)
+        self.assertEqual(self.store.expire_support_access(), 1)
+        self.join(role="admin", elevated=True, reason="again")
+        self.assert_revoked()
+
+    def test_platform_role_revoked_then_granted_again(self):
+        self.admin_service.revoke_platform_admin(browser(self.root), self.helper, reason="r")
+        self.admin_service.grant_platform_admin(browser(self.root), self.helper, reason="g")
+        self.join(role="admin", elevated=True, reason="again")
+        self.assert_revoked()
+
+    def test_leaving_then_an_ordinary_admin_membership(self):
+        self.projects.remove_member(browser(self.helper), self.project, self.helper)
+        self.store.add_member(self.project, self.helper, "admin")
+        self.assert_revoked()
+
+    def test_removal_then_joining_again(self):
+        self.projects.remove_member(browser(self.manager), self.project, self.helper)
+        self.join(role="admin", elevated=True, reason="again")
+        self.assert_revoked()
+
+    def test_a_role_below_admin_then_admin_again(self):
+        self.projects.change_role(browser(self.manager), self.project, self.helper, "viewer")
+        self.projects.change_role(browser(self.manager), self.project, self.helper, "admin")
+        self.assert_revoked()
+
+    def test_an_active_grant_keeps_its_invitations(self):
+        [pending] = self.inv.pending_for_user(self.invitee)
+        self.assertEqual(pending.id, self.invitation.id)
+        self.inv.redeem_invite_link(self.invitee, token_hash=self.link_token)
+        self.assertEqual(self.store.role_of(self.project, self.invitee), "member")
+
+
 class StaleRowTests(_Support):
     """An expired grant the sweep has not removed never stands in for a membership."""
 

@@ -116,9 +116,10 @@ The policy is deliberately narrower than the operator CLI:
   [Revoke sessions](authentication#revoke-sessions).
 - **Nothing else changes.** `platform_admin` grants no Project role, HPC Platform,
   Slurm account, Provider approval, HPC identity or service principal authority,
-  and granting or removing it changes none of those. The one way for an
-  administrator to take a Project role without its Owner is the audited,
-  time-limited [support access](#join-a-project-as-support).
+  and granting it changes none of those. The one way for an administrator to
+  take a Project role without its Owner is the audited, time-limited
+  [support access](#join-a-project-as-support), and removing `platform_admin`
+  ends every support grant the User holds; it changes nothing else.
 - **Audited as the administrator.** Each change writes
   `platform_role_granted` or `platform_role_revoked` to `platform_audit_events`
   with the administrator as `actor_user_id`, the target, the reason, the time and
@@ -162,7 +163,10 @@ projects** in the [Console](console) and use **Join as support**, or
   reason can't be changed afterwards. From the moment it expires the access confers
   nothing: every authorization check compares the expiry with the database clock.
   Invitations and Invite Links you issued while it lasted can't be accepted after
-  it expires. Deleting the row is the job of the Controller's recovery sweep
+  it expires, and once the grant ends for any reason, or its role drops below
+  `admin`, the pending ones are revoked in the same transaction (recorded as
+  `invitation.revoked` and `invite_link.revoked`), so a later grant or membership
+  never revives them. Deleting the row is the job of the Controller's recovery sweep
   (`RecoverySweeper`), which runs at start and every five minutes on every
   Controller with a database, with or without the execution registry, and records
   the end. An expired grant the sweep hasn't reached yet never blocks anything:

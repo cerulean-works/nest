@@ -207,3 +207,34 @@ $$;
 CREATE TRIGGER platform_role_assignments_end_support_access
     AFTER DELETE ON platform_role_assignments
     FOR EACH ROW EXECUTE FUNCTION nest_end_support_access_with_role();
+
+-- Invitations and Invite Links a support grant issued end with its authority:
+-- when the grant ends for any reason (expiry, leaving, removal, platform role
+-- revocation) or drops below admin, its pending invitations and live links are
+-- revoked in the same transaction, so a later grant to the same user can never
+-- revive them.
+CREATE FUNCTION nest_revoke_support_invitations() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF OLD.support_expires_at IS NULL OR OLD.role <> 'admin' THEN
+        RETURN NULL;
+    END IF;
+    IF TG_OP = 'UPDATE' AND NEW.role = 'admin' THEN
+        RETURN NULL;
+    END IF;
+    UPDATE project_email_invitations
+        SET status = 'revoked', revoked_at = now(), revoked_by_user_id = OLD.user_id,
+            updated_at = now()
+        WHERE project_id = OLD.project_id AND invited_by_user_id = OLD.user_id
+          AND status = 'pending';
+    UPDATE project_invite_links
+        SET revoked_at = now(), revoked_by_user_id = OLD.user_id
+        WHERE project_id = OLD.project_id AND created_by_user_id = OLD.user_id
+          AND revoked_at IS NULL;
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER project_memberships_support_invitations
+    AFTER UPDATE OF role OR DELETE ON project_memberships
+    FOR EACH ROW EXECUTE FUNCTION nest_revoke_support_invitations();
