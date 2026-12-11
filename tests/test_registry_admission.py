@@ -1585,6 +1585,57 @@ class ConcurrencyAndRecoveryTests(_Base):
         self.assertEqual(retry.code(), grpc.StatusCode.ABORTED)
         self.assertEqual(self.sbatch_calls(), [])
 
+    def test_the_sweep_settles_abandoned_admissions_and_audits_each_once(self):
+        # Registered, then admission stopped before any attempt (#349).
+        stale, _ = self.registry.register(
+            self.project, self.member, "batch", {}, idempotency_key="gone"
+        )
+        fresh, _ = self.registry.register(self.project, self.member, "batch", {})
+        self.sql(
+            "UPDATE executions SET updated_at = now() - interval '25 hours' "
+            "WHERE execution_id = %s",
+            stale.execution_id,
+        )
+        sweeper = RecoverySweeper(
+            self.admission, timedelta(hours=1), interval=3600, abandon_after=timedelta(hours=24)
+        )
+        sweeper.sweep()
+        sweeper.sweep()
+        rows = {
+            row["execution_id"]: row
+            for row in self.sql(
+                "SELECT execution_id, status, error_kind, finished_at FROM executions"
+            )
+        }
+        settled = rows[stale.execution_id]
+        self.assertEqual(
+            (settled["status"], settled["error_kind"]), ("failed", "admission_abandoned")
+        )
+        self.assertIsNotNone(settled["finished_at"])
+        self.assertEqual(
+            (rows[fresh.execution_id]["status"], rows[fresh.execution_id]["error_kind"]),
+            ("pending", None),
+        )
+        [event] = self.audit.events(event="execution.settled")
+        self.assertEqual(
+            (event.outcome, event.reason, event.resource_type, event.resource_id),
+            ("succeeded", "admission_abandoned", "execution", stale.execution_id),
+        )
+        self.assertEqual(event.project_id, self.project)
+        self.assertEqual(event.details["grace_seconds"], 86400)
+        self.assertEqual(self.sbatch_calls(), [])
+        # Without abandon_after, the sweep leaves pending executions alone.
+        self.sql(
+            "UPDATE executions SET updated_at = now() - interval '25 hours' "
+            "WHERE execution_id = %s",
+            fresh.execution_id,
+        )
+        RecoverySweeper(self.admission, timedelta(hours=1), interval=3600).sweep()
+        [row] = self.sql(
+            "SELECT status FROM executions WHERE execution_id = %s", fresh.execution_id
+        )
+        self.assertEqual(row["status"], "pending")
+
 
 class AuthorizationTests(_Base):
     def test_missing_or_revoked_grants_and_accounts_submit_nothing(self):

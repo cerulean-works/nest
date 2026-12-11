@@ -1286,3 +1286,243 @@ class ExecutionLifecycleTests(_Base):
         self.assertIsNotNone(finished_at)
         self.assertEqual(self.begin(eid, self.A2).attempt_number, 2)
         self.assertEqual(self.status(eid), ("active", None))
+
+
+class AbandonedAdmissionTests(_Base):
+    """
+    A `pending` execution with no attempt is settled `failed` once it is older than
+    the grace period (#349); nothing else is touched and no row is deleted.
+    """
+
+    GRACE = timedelta(hours=24)
+
+    def age(self, execution_id, hours):
+        self.conn.execute(
+            "UPDATE executions SET updated_at = now() - make_interval(hours => %s) "
+            "WHERE execution_id = %s",
+            (hours, execution_id),
+        )
+
+    def row(self, execution_id):
+        return self.conn.execute(
+            "SELECT status, error_kind, finished_at, updated_at FROM executions "
+            "WHERE execution_id = %s",
+            (execution_id,),
+        ).fetchone()
+
+    def count(self):
+        row = self.conn.execute(
+            "SELECT (SELECT count(*) FROM executions), (SELECT count(*) FROM execution_attempts)"
+        ).fetchone()
+        assert row is not None
+        return tuple(row)
+
+    def test_settled_after_the_grace_period(self):
+        execution, _ = self.register(key="abandoned")
+        eid = execution.execution_id
+        self.age(eid, 25)
+        [settled] = self.registry.settle_abandoned(self.GRACE)
+        self.assertEqual(
+            (settled.execution_id, settled.status, settled.error_kind),
+            (eid, "failed", "admission_abandoned"),
+        )
+        self.assertIsNotNone(settled.finished_at)
+        stored = self.registry.get(eid, project_id=self.project)
+        self.assertEqual(stored, settled)
+        self.assertEqual(self.registry.attempts(eid, project_id=self.project), [])
+
+    def test_untouched_within_the_grace_period(self):
+        fresh, _ = self.register()
+        recent, _ = self.register()
+        self.age(recent.execution_id, 23)
+        before = {e: self.row(e) for e in (fresh.execution_id, recent.execution_id)}
+        self.assertEqual(self.registry.settle_abandoned(self.GRACE), [])
+        self.assertEqual({e: self.row(e) for e in before}, before)
+
+    def test_untouched_with_an_attempt(self):
+        active, _ = self.register()
+        self.begin(active.execution_id)
+        failed, _ = self.register()
+        attempt = self.begin(failed.execution_id)
+        self.registry.finish_attempt(attempt.id, "failed")
+        for execution in (active, failed):
+            self.age(execution.execution_id, 24 * 30)
+        before = {e.execution_id: self.row(e.execution_id) for e in (active, failed)}
+        self.assertEqual(self.registry.settle_abandoned(self.GRACE), [])
+        self.assertEqual({e: self.row(e) for e in before}, before)
+
+    def test_idempotent_across_sweeps_and_deletes_nothing(self):
+        execution, _ = self.register()
+        eid = execution.execution_id
+        self.age(eid, 48)
+        before = self.count()
+        self.assertEqual(len(self.registry.settle_abandoned(self.GRACE)), 1)
+        # Even once the settled row is past the grace period again.
+        self.age(eid, 48)
+        settled = self.row(eid)
+        for _ in range(3):
+            self.assertEqual(self.registry.settle_abandoned(self.GRACE), [])
+        self.assertEqual(self.row(eid), settled)
+        self.assertEqual(self.count(), before)
+
+    def test_a_batch_settles_the_oldest_first(self):
+        executions = [self.register()[0].execution_id for _ in range(3)]
+        for hours, eid in zip((30, 50, 40), executions, strict=True):
+            self.age(eid, hours)
+        self.registry.ABANDON_BATCH = 2
+        first = self.registry.settle_abandoned(self.GRACE)
+        self.assertEqual(
+            sorted(e.execution_id for e in first), sorted([executions[1], executions[2]])
+        )
+        [last] = self.registry.settle_abandoned(self.GRACE)
+        self.assertEqual(last.execution_id, executions[0])
+
+    def test_a_retry_starts_the_first_attempt_and_clears_the_kind(self):
+        execution, _ = self.register(key="came-back")
+        eid = execution.execution_id
+        self.age(eid, 48)
+        self.registry.settle_abandoned(self.GRACE)
+        again, created = self.register(key="came-back")
+        self.assertEqual((again.execution_id, again.status, created), (eid, "failed", False))
+        self.assertEqual(self.begin(eid).attempt_number, 1)
+        status, error_kind, finished_at, _ = self.row(eid)
+        self.assertEqual((status, error_kind, finished_at), ("active", None, None))
+
+    def test_the_schema_allows_only_this_settlement(self):
+        execution, _ = self.register()
+        eid = execution.execution_id
+        refused = psycopg.errors.IntegrityError
+        # Not without the kind (as before 0041), nor any other kind or status.
+        for status, kind in (
+            ("failed", None),
+            ("failed", "interrupted_before_sbatch"),
+            ("cancelled", "admission_abandoned"),
+            ("pending", "admission_abandoned"),
+        ):
+            with self.subTest(status=status, kind=kind), self.assertRaises(refused):
+                self.conn.execute(
+                    "UPDATE executions SET status = %s, error_kind = %s, "
+                    "finished_at = CASE WHEN %s = 'pending' THEN NULL ELSE now() END "
+                    "WHERE execution_id = %s",
+                    (status, kind, status, eid),
+                )
+        # Not on an execution that has an attempt.
+        other, _ = self.register()
+        attempt = self.begin(other.execution_id)
+        self.registry.finish_attempt(attempt.id, "failed")
+        with self.assertRaises(refused):
+            self.conn.execute(
+                "UPDATE executions SET error_kind = 'admission_abandoned' WHERE execution_id = %s",
+                (other.execution_id,),
+            )
+        self.assertEqual(self.row(eid)[:3], ("pending", None, None))
+
+    def test_needs_a_positive_grace(self):
+        with self.assertRaises(ValueError):
+            self.registry.settle_abandoned(timedelta(0))
+
+
+class AbandonedAdmissionConcurrencyTests(_Base):
+    """The settle sweep and an admission recording the first attempt never both win."""
+
+    def test_an_admission_in_progress_is_skipped_without_waiting(self):
+        execution, _ = self.register()
+        eid = execution.execution_id
+        self.conn.execute(
+            "UPDATE executions SET updated_at = now() - interval '2 days' WHERE execution_id = %s",
+            (eid,),
+        )
+        with connect(self.url) as admitting, admitting.transaction():
+            # As begin_attempt does before recording the attempt.
+            admitting.execute(
+                "SELECT status FROM executions WHERE execution_id = %s FOR UPDATE", (eid,)
+            )
+            self.assertEqual(self.registry.settle_abandoned(timedelta(hours=24)), [])
+        # Once that admission gave up, the next sweep settles it.
+        [settled] = self.registry.settle_abandoned(timedelta(hours=24))
+        self.assertEqual(settled.execution_id, eid)
+
+    def test_racing_admissions_and_sweeps_leave_consistent_records(self):
+        count = 12
+        eids = []
+        for _ in range(count):
+            execution, _ = self.register()
+            eids.append(execution.execution_id)
+        self.conn.execute(
+            "UPDATE executions SET updated_at = now() - interval '2 days' "
+            "WHERE execution_id = ANY(%s)",
+            (eids,),
+        )
+        settled: list[str] = []
+        admitted: list[str] = []
+        errors: list[BaseException] = []
+        start = threading.Barrier(count + 3)
+
+        def sweep():
+            start.wait()
+            try:
+                for _ in range(3):
+                    settled.extend(
+                        e.execution_id for e in self.registry.settle_abandoned(timedelta(hours=24))
+                    )
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                errors.append(exc)
+
+        def admit(eid):
+            start.wait()
+            try:
+                admitted.append(self.begin(eid).execution_id)
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=sweep) for _ in range(3)]
+        threads += [threading.Thread(target=admit, args=(eid,)) for eid in eids]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        # Every admission recorded its attempt (a settled execution is retried), and
+        # no execution was settled twice.
+        self.assertEqual(sorted(admitted), sorted(eids))
+        self.assertEqual(len(settled), len(set(settled)))
+        for eid in eids:
+            with self.subTest(eid=eid):
+                execution = self.registry.get(eid, project_id=self.project)
+                assert execution is not None
+                [attempt] = self.registry.attempts(eid, project_id=self.project)
+                self.assertEqual(
+                    (execution.status, execution.error_kind, execution.finished_at),
+                    ("active", None, None),
+                )
+                self.assertEqual(attempt.attempt_number, 1)
+
+
+class AbandonedAdmissionUpgradeTests(_Base):
+    """0041 changes no existing row: pending executions are settled only by the sweep."""
+
+    UP_TO = "0040_support_access"
+
+    def test_upgrade_changes_no_row(self):
+        stale, _ = self.register()
+        live, _ = self.register()
+        self.begin(live.execution_id)
+        self.conn.execute(
+            "UPDATE executions SET updated_at = now() - interval '14 days' "
+            "WHERE execution_id = ANY(%s)",
+            ([stale.execution_id, live.execution_id],),
+        )
+        query = "SELECT execution_id, status, finished_at, updated_at FROM executions ORDER BY 1"
+        before = self.conn.execute(query).fetchall()
+        with connect(self.url) as conn:
+            self.assertEqual(next(m.label for m in upgrade(conn)), "0041_abandoned_admission")
+            verify(conn)
+        self.assertEqual(self.conn.execute(query).fetchall(), before)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT count(*) FROM executions WHERE error_kind IS NOT NULL"
+            ).fetchone(),
+            (0,),
+        )
+        [settled] = self.registry.settle_abandoned(timedelta(hours=24))
+        self.assertEqual(settled.execution_id, stale.execution_id)

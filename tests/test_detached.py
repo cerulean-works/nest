@@ -663,6 +663,27 @@ class RecoveryTests(_Limited):
     def age(self):
         self.sql("UPDATE execution_attempts SET updated_at = now() - interval '2 hours'")
 
+    def test_an_abandoned_admission_reads_failed_and_final(self):
+        # Registered, then admission stopped before recording an attempt (#349).
+        execution, _ = self.registry.register(self.project, self.member, "execution", {})
+        eid = execution.execution_id
+        self.assertEqual(self.get(eid).state, "PREPARING")
+        self.sql(
+            "UPDATE executions SET updated_at = now() - interval '2 days' WHERE execution_id = %s",
+            eid,
+        )
+        RecoverySweeper(
+            self.restart(), timedelta(hours=1), interval=3600, abandon_after=timedelta(hours=24)
+        ).start().stop()
+        status = self.get(eid)
+        self.assertEqual(
+            (status.state, status.acknowledgement, status.error_kind, status.terminal),
+            ("FAILED", "ACCEPTED", "admission_abandoned", True),
+        )
+        self.assertIn("nothing was submitted", status.error_message)
+        self.assertEqual((status.attempt, status.slurm_job_id), (0, 0))
+        self.assertEqual(self.sbatch_calls(), [])
+
     def test_a_controller_lost_before_any_sbatch_fails_known_and_releases(self):
         # The Controller stops while staging: its thread never reaches the fence.
         gate = self.gate(SlurmBackend, "stage_payload")

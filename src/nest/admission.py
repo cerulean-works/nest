@@ -149,6 +149,7 @@ from .config import (
 )
 from .db.connection import Database, DatabaseError
 from .db.executions import (
+    ADMISSION_ABANDONED,
     FINAL_ATTEMPT_STATUSES,
     AccountNotPermittedError,
     AdmissionLimitError,
@@ -3367,6 +3368,35 @@ class RegistryAdmission:
             )
         return len(candidates)
 
+    def settle_abandoned(self, older_than: timedelta) -> list[Execution]:
+        """
+        Settles executions whose admission never recorded an attempt, once
+        unchanged for `older_than` (see [`db.ExecutionRegistry.settle_abandoned`]),
+        and records each in the security audit log as `execution.settled` with
+        reason `admission_abandoned`.
+
+        Returns:
+            `list[Execution]`: The executions settled.
+        """
+        settled = self.registry.settle_abandoned(older_than)
+        for execution in settled:
+            self.audit.record(
+                "execution.settled",
+                "succeeded",
+                project_id=execution.project_id,
+                resource_type="execution",
+                resource_id=execution.execution_id,
+                interface="controller",
+                reason=ADMISSION_ABANDONED,
+                details={
+                    "status": execution.status,
+                    "kind": execution.kind,
+                    "created_at": execution.created_at.isoformat(),
+                    "grace_seconds": int(older_than.total_seconds()),
+                },
+            )
+        return settled
+
     def recover(self, older_than: timedelta) -> list[Attempt]:
         """
         Marks attempts interrupted before a Slurm job ID arrived as `unknown`, for
@@ -3393,8 +3423,9 @@ class RecoverySweeper:
     Runs [`admission.RegistryAdmission.recover`] at start and then every `interval`
     seconds on a daemon thread, until stopped, followed by
     [`submission_reconcile.SubmissionReconciler.run`] when `reconciler` is given,
-    and by [`admission.RegistryAdmission.settle`] when `settle_after` is given. A
-    failed sweep is logged and retried.
+    by [`admission.RegistryAdmission.settle`] when `settle_after` is given, and by
+    [`admission.RegistryAdmission.settle_abandoned`] when `abandon_after` is given.
+    A failed sweep is logged and retried.
 
     Each sweep first runs `expire_support_access`, when given: the Project store's
     removal of expired support access ([`db.ProjectStore.expire_support_access`]).
@@ -3410,10 +3441,12 @@ class RecoverySweeper:
         interval: float,
         *,
         settle_after: timedelta | None = None,
+        abandon_after: timedelta | None = None,
         reconciler: SubmissionReconciler | None = None,
         expire_support_access: Callable[[], int] | None = None,
     ):
         self.admission = admission
+        self.abandon_after = abandon_after
         self.expire_support_access = expire_support_access
         self.older_than = older_than
         self.settle_after = settle_after
@@ -3444,6 +3477,11 @@ class RecoverySweeper:
                 self.reconciler.run()
             except DatabaseError as exc:
                 logger.error("Unknown submission reconciliation failed: %s", exc)
+        if self.abandon_after is not None:
+            try:
+                self.admission.settle_abandoned(self.abandon_after)
+            except DatabaseError as exc:
+                logger.error("Abandoned admission sweep failed: %s", exc)
         if self.settle_after is None:
             return
         try:

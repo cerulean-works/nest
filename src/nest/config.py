@@ -1885,6 +1885,13 @@ DEFAULT_ACCOUNTING_BATCH = 100
 MAX_ACCOUNTING_BATCH = 500
 DEFAULT_ACCOUNTING_DEADLINE = 86400.0
 """Seconds after a job ends that its accounting is retried before it is `unavailable`."""
+DEFAULT_ADMISSION_ABANDON_AFTER = 86400.0
+"""
+Seconds a `pending` execution without an attempt stays unchanged before the
+recovery sweep settles it `failed` (`admission_abandoned`, #349).
+"""
+MIN_ADMISSION_ABANDON_AFTER = 3600.0
+MAX_ADMISSION_ABANDON_AFTER = 30 * 86400.0
 
 
 @dataclass(frozen=True)
@@ -2003,6 +2010,7 @@ class ControllerConfig:
     accounting_batch: int = DEFAULT_ACCOUNTING_BATCH
     accounting_deadline: float = DEFAULT_ACCOUNTING_DEADLINE
     submission_reconcile: bool = True
+    admission_abandon_after: float = DEFAULT_ADMISSION_ABANDON_AFTER
     warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -2077,6 +2085,7 @@ class ControllerConfig:
             "accounting_batch": self.accounting_batch,
             "accounting_deadline": self.accounting_deadline,
             "submission_reconcile": self.submission_reconcile,
+            "admission_abandon_after": self.admission_abandon_after,
             "execution_registry": self.execution_registry,
             "legacy_workers": self.legacy_workers,
             "execution_authorities": list(self.execution_authorities),
@@ -3762,6 +3771,14 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         )
     accounting_deadline = reader.seconds("NEST_ACCOUNTING_DEADLINE", DEFAULT_ACCOUNTING_DEADLINE)
     submission_reconcile = reader.boolean("NEST_SUBMISSION_RECONCILE", True)
+    admission_abandon_after = reader.seconds(
+        "NEST_ADMISSION_ABANDON_AFTER", DEFAULT_ADMISSION_ABANDON_AFTER
+    )
+    if not MIN_ADMISSION_ABANDON_AFTER <= admission_abandon_after <= MAX_ADMISSION_ABANDON_AFTER:
+        reader.fail(
+            f"NEST_ADMISSION_ABANDON_AFTER must be between {MIN_ADMISSION_ABANDON_AFTER:.0f} and "
+            f"{MAX_ADMISSION_ABANDON_AFTER:.0f} seconds, got {admission_abandon_after:g}"
+        )
 
     platforms, default_platform, platform_warnings = _platforms(reader, executor)
 
@@ -3881,6 +3898,7 @@ def load_controller_config(environ: Mapping[str, str] | None = None) -> Controll
         accounting_batch=accounting_batch,
         accounting_deadline=accounting_deadline,
         submission_reconcile=submission_reconcile,
+        admission_abandon_after=admission_abandon_after,
         **timeouts,
     )
 

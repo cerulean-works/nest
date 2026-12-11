@@ -3677,6 +3677,7 @@ def main():
             recovery_threshold(config),
             interval=300,
             settle_after=settle_threshold(config),
+            abandon_after=timedelta(seconds=config.admission_abandon_after),
             reconciler=build_reconciler(config, admission) if admission is not None else None,
             expire_support_access=(
                 ProjectStore(database).expire_support_access if database is not None else None

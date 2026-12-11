@@ -97,6 +97,12 @@ LIVE_ATTEMPT_STATUSES = ("submitting", "submitted", "running", "unknown")
 
 FINAL_ATTEMPT_STATUSES = ("succeeded", "failed", "cancelled")
 
+ADMISSION_ABANDONED = "admission_abandoned"
+"""
+The `error_kind` of an execution settled `failed` because its admission never
+recorded an attempt (0041, see [`db.ExecutionRegistry.settle_abandoned`]).
+"""
+
 # Attempt states Slurm must have accepted, so they always carry a Slurm job ID.
 _NEEDS_SLURM_JOB = frozenset({"submitted", "running", "succeeded"})
 
@@ -115,7 +121,9 @@ _EXECUTION_COLUMNS = (
     "(to_jsonb(executions) ->> 'owner_service_principal_id')::uuid "
     "AS owner_service_principal_id, kind, "
     "idempotency_key, request_digest, requested_options, status, created_at, updated_at, "
-    "finished_at"
+    "finished_at, "
+    # Added by 0041. Read through to_jsonb so a database not yet upgraded reads NULL.
+    "to_jsonb(executions) ->> 'error_kind' AS error_kind"
 )
 _ATTEMPT_COLUMNS = (
     "a.id, a.execution_id, a.attempt_number, a.platform_id, p.slug AS platform_slug, "
@@ -1203,10 +1211,14 @@ class Execution:
         status (`str`): One of [`db.executions.EXECUTION_STATUSES`].
         created_at, updated_at (`datetime`): Row timestamps.
         finished_at (`datetime | None`): When its latest attempt ended `succeeded`,
-            `failed` or `cancelled`; cleared when a retry starts a new attempt.
-            `None` while `pending` or `active`.
+            `failed` or `cancelled`, or when its abandoned admission was settled
+            (`error_kind`); cleared when a retry starts a new attempt. `None` while
+            `pending` or `active`.
         owner_service_principal_id (`UUID | None`): The service principal that
             owns it (D10), or `None` when a User does. Exactly one owner is set.
+        error_kind (`str | None`): `admission_abandoned` while it is `failed`
+            because its admission never recorded an attempt (see
+            [`db.ExecutionRegistry.settle_abandoned`]); `None` otherwise.
     """
 
     execution_id: str
@@ -1221,6 +1233,7 @@ class Execution:
     updated_at: datetime
     finished_at: datetime | None
     owner_service_principal_id: UUID | None = None
+    error_kind: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1373,6 +1386,7 @@ def _execution(row: dict[str, Any]) -> Execution:
         updated_at=row["updated_at"],
         finished_at=row["finished_at"],
         owner_service_principal_id=row.get("owner_service_principal_id"),
+        error_kind=row.get("error_kind"),
     )
 
 
@@ -2859,6 +2873,71 @@ class ExecutionRegistry:
                     attempt.platform_id,
                 )
         return attempts
+
+    ABANDON_BATCH = 100
+    """Most executions one [`db.ExecutionRegistry.settle_abandoned`] settles."""
+
+    def settle_abandoned(self, older_than: timedelta) -> list[Execution]:
+        """
+        Settles `pending` executions that have no attempt and were last updated
+        more than `older_than` ago: their admission stopped before recording an
+        attempt (the call was refused, the client went away or the Controller
+        restarted), so nothing was submitted for them. Each becomes `failed` with
+        error kind `admission_abandoned` and its `finished_at` set. A later retry
+        with the same idempotency key may still start its first attempt, as for
+        any failed execution.
+
+        One conditional `UPDATE` re-checks `pending` and the absence of an attempt
+        on each row it changes. An admission recording the first attempt holds the
+        execution's row lock (see [`db.ExecutionRegistry.begin_attempt`]): such a
+        row is skipped, or, when the admission commits first, no longer matches.
+        A row this sweep settles first is retried by that admission instead. An
+        execution with an attempt, or updated within `older_than`, is never
+        touched, and no row is deleted. Repeating the sweep changes nothing more.
+
+        At most `ABANDON_BATCH` executions, oldest first, are settled per call.
+
+        Controller-internal, like [`db.ExecutionRegistry.mark_interrupted`]: it
+        spans every Project and must never be exposed to a User.
+
+        Returns:
+            `list[Execution]`: The executions settled, as they now are.
+        """
+        if older_than <= timedelta(0):
+            raise ValueError("older_than must be positive")
+        with transaction(self.database, None, "settle abandoned executions") as cursor:
+            rows = cursor.execute(
+                f"""
+                UPDATE executions SET status = 'failed', error_kind = %s,
+                    finished_at = now(), updated_at = now()
+                WHERE execution_id IN (
+                    SELECT e.execution_id FROM executions e
+                    WHERE e.status = 'pending' AND e.updated_at < now() - %s
+                      AND NOT EXISTS (
+                          SELECT 1 FROM execution_attempts a
+                          WHERE a.execution_id = e.execution_id)
+                    ORDER BY e.updated_at, e.execution_id
+                    LIMIT %s
+                    FOR UPDATE SKIP LOCKED)
+                  AND status = 'pending' AND updated_at < now() - %s
+                  AND NOT EXISTS (
+                      SELECT 1 FROM execution_attempts a
+                      WHERE a.execution_id = executions.execution_id)
+                RETURNING {_EXECUTION_COLUMNS}
+                """,
+                (ADMISSION_ABANDONED, older_than, self.ABANDON_BATCH, older_than),
+            ).fetchall()
+        settled = sorted((_execution(row) for row in rows), key=lambda e: e.created_at)
+        for execution in settled:
+            logger.warning(
+                "Execution admission abandoned; settled failed execution_id=%s project_id=%s "
+                "kind=%s created_at=%s",
+                execution.execution_id,
+                execution.project_id,
+                execution.kind,
+                execution.created_at.isoformat(),
+            )
+        return settled
 
     def reconcile(
         self,
