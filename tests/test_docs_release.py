@@ -23,6 +23,9 @@ README = ROOT / "README.md"
 RELEASING = DOCS / "releasing.md"
 WORKER_SCRIPT = ROOT / "scripts" / "worker.sbatch"
 RELEASES_PAGE = "https://github.com/cerulean-works/nest/releases"
+# A release installs from PyPI as `cerulean-nest==<version>`; a Git tag install is only
+# for the tags that predate the PyPI package (`nest.auth.console.GIT_ONLY_TAGS`).
+RELEASE_INSTALL = re.compile(r"cerulean-nest==(\d[\w.]*\w)")
 TAG_INSTALL = re.compile(r"cerulean-works/nest(?:\.git)?@(v\d[\w.]*)")
 COMMIT_INSTALL = re.compile(r"cerulean-works/nest(?:\.git)?@([0-9a-f]{40})\b")
 # The Early Access commit: operator-confirmed on the Release deployment on 2026-11-29
@@ -75,22 +78,23 @@ def user_facing_pages() -> list[Path]:
 class ReleaseVersionTests(unittest.TestCase):
     def test_uv_lock_matches_the_package_version(self):
         lock = tomllib.loads((ROOT / "uv.lock").read_text())
-        (entry,) = [p for p in lock["package"] if p["name"] == "nest"]
+        (entry,) = [p for p in lock["package"] if p["name"] == "cerulean-nest"]
         self.assertEqual(entry["version"], package_version())
         self.assertEqual(entry["source"], {"editable": "."})
 
-    def test_the_version_is_a_pep440_pre_release_matching_a_v_tag(self):
-        self.assertRegex(package_version(), r"^\d+\.\d+\.\d+a\d+$")
+    def test_the_version_is_a_pep440_release_matching_a_v_tag(self):
+        # The Release workflow tags `v<version>` and bumps major, minor or patch.
+        self.assertRegex(package_version(), r"^\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?$")
 
     def test_installation_pins_the_tag_of_this_version(self):
         text = INSTALLATION.read_text()
         install = section(text, "## Install with uv")
-        tag = f"v{package_version()}"
-        self.assertIn(f'uv add "nest @ git+https://github.com/cerulean-works/nest@{tag}"', install)
-        self.assertIn(f'rev = "{tag}"', install)
+        pin = f"cerulean-nest=={package_version()}"
+        self.assertIn(f'uv add "{pin}"', install)
+        self.assertIn(f'dependencies = ["{pin}"]', install)
         self.assertIn(f'version = "{package_version()}"', install)
         # The condition comes before the command, so nobody runs it without reading it.
-        self.assertLess(install.index(RELEASES_PAGE), install.index(f"nest@{tag}"))
+        self.assertLess(install.index(RELEASES_PAGE), install.index(pin))
         # a5 is published: the install section points to the listed release and no
         # longer tells users to wait for it. The general rule stays in releasing.md.
         self.assertIn(RELEASES_PAGE, install)
@@ -100,7 +104,7 @@ class ReleaseVersionTests(unittest.TestCase):
         pip = section(text, "### Install with pip")
         self.assertLess(
             pip.index(RELEASES_PAGE),
-            pip.index(f'pip install "git+https://github.com/cerulean-works/nest.git@{tag}"'),
+            pip.index(f'pip install "{pin}"'),
         )
 
     def test_example_lock_entries_show_the_package_version(self):
@@ -108,7 +112,7 @@ class ReleaseVersionTests(unittest.TestCase):
         self.assertEqual(
             set(re.findall(r'^version = "([^"]+)"$', text, re.MULTILINE)), {package_version()}
         )
-        self.assertIn(f"Updated nest v{package_version()} (", text)
+        self.assertIn(f"Updated cerulean-nest v{package_version()} (", text)
 
     def test_readme_names_the_version_and_the_condition(self):
         early_access = section(README.read_text(), "## Early Access")
@@ -124,17 +128,25 @@ class ReleaseVersionTests(unittest.TestCase):
 
 @requires_docs
 class TagInstallTests(unittest.TestCase):
-    def test_only_the_current_release_is_offered_as_a_tag_install(self):
-        tag = f"v{package_version()}"
+    def test_only_the_current_release_is_offered_as_a_release_install(self):
+        for page in user_facing_pages():
+            for found in RELEASE_INSTALL.findall(page.read_text()):
+                with self.subTest(page=page.name):
+                    self.assertEqual(found, package_version())
+
+    def test_no_page_installs_a_release_from_a_git_tag(self):
+        # Releases come from PyPI. Only the tags that predate it build from Git.
+        from nest.auth.console import GIT_ONLY_TAGS
+
         for page in user_facing_pages():
             for found in TAG_INSTALL.findall(page.read_text()):
-                with self.subTest(page=page.name):
-                    self.assertEqual(found, tag)
+                with self.subTest(page=page.name, tag=found):
+                    self.assertIn(found, GIT_ONLY_TAGS)
 
     def test_every_tag_install_names_the_published_condition_first(self):
-        # Within the section that offers the tag, the condition (the Releases page, or
-        # the Install section that names it) comes before the first `@<tag>`.
-        tag = f"@v{package_version()}"
+        # Within the section that offers the release, the condition (the Releases page,
+        # or the Install section that names it) comes before the first pin.
+        tag = f"cerulean-nest=={package_version()}"
         conditions = (RELEASES_PAGE, "installation#releases-and-main")
         for page in user_facing_pages():
             text = page.read_text()
@@ -175,7 +187,7 @@ class TagInstallTests(unittest.TestCase):
 
     def test_the_install_page_offers_main_only_as_the_development_build(self):
         text = INSTALLATION.read_text()
-        main = 'uv add "nest @ git+https://github.com/cerulean-works/nest@main"'
+        main = 'uv add "cerulean-nest @ git+https://github.com/cerulean-works/nest@main"'
         self.assertNotIn(main, section(text, "## Install with uv").split("### ", 1)[0])
         releases = section(text, "### Releases and `@main`")
         self.assertIn(main, releases)
@@ -202,7 +214,7 @@ class ReleaseInstallTests(unittest.TestCase):
     )
 
     def release_install(self) -> str:
-        return f'uv add "nest @ git+https://github.com/cerulean-works/nest@v{package_version()}"'
+        return f'uv add "cerulean-nest=={package_version()}"'
 
     def test_no_page_installs_a_commit_pin(self):
         for page in user_facing_pages():
@@ -210,7 +222,7 @@ class ReleaseInstallTests(unittest.TestCase):
                 self.assertEqual(COMMIT_INSTALL.findall(page.read_text()), [])
 
     def test_the_release_is_installed_wherever_the_hosted_path_is_installed(self):
-        tag = f"cerulean-works/nest@v{package_version()}"
+        tag = f"cerulean-nest=={package_version()}"
         for page in self.INSTALL_PAGES:
             with self.subTest(page=page.name):
                 self.assertIn(tag, page.read_text())
@@ -347,7 +359,9 @@ class ReleaseGateTests(unittest.TestCase):
     )
 
     def notes(self) -> str:
-        return (ROOT / "docs" / "release-notes" / f"v{package_version()}.md").read_text()
+        # These are v0.1.0a5's gates: later versions are released by the Release workflow,
+        # which requires their own notes (scripts/release/set_version.py).
+        return (ROOT / "docs" / "release-notes" / "v0.1.0a5.md").read_text()
 
     def test_draft_notes_are_blocked_on_every_gate(self):
         notes = self.notes()
@@ -368,7 +382,7 @@ class ReleaseGateTests(unittest.TestCase):
 
     def test_draft_notes_name_the_candidate_schema_head(self):
         # #152: the notes must not lag the migration chain of the candidate. v0.1.0a5
-        # is published, so a later head is named by the unreleased notes instead.
+        # is published, so a later head is named by the notes of this version instead.
         migrations = sorted((ROOT / "src" / "nest" / "db" / "migrations").glob("[0-9]*.sql"))
         head = migrations[-1].stem
         number = head.split("_", 1)[0]
@@ -379,8 +393,8 @@ class ReleaseGateTests(unittest.TestCase):
         if f"`{head}`" in facts:
             self.assertIn(f"schema `{number}`", notes)
             return
-        unreleased = (ROOT / "docs" / "release-notes" / "unreleased.md").read_text()
-        self.assertIn(f"`{head}`", unreleased)
+        current = ROOT / "docs" / "release-notes" / f"v{package_version()}.md"
+        self.assertIn(f"`{head}`", current.read_text())
 
     def test_the_tag_gate_is_not_circular(self):
         # #152 (G4): the candidate is checked before the tag from its commit, and the
@@ -445,14 +459,14 @@ class ReleaseGateTests(unittest.TestCase):
         # value is allowed only while a blocking gate names the Release value it needs.
         from nest.auth.console import INSTALL_COMMAND
 
-        release = f"cerulean-works/nest@v{package_version()}"
+        release = f"cerulean-nest=={package_version()}"
         if release in INSTALL_COMMAND:
             return
         self.assertIn("cerulean-works/nest@main", INSTALL_COMMAND)
         gates = section(self.notes(), "## Release status: BLOCKED")
         (g6,) = [line for line in gates.splitlines() if line.startswith("| G6 |")]
         self.assertIn("INSTALL_COMMAND", g6)
-        self.assertIn(f"`@v{package_version()}` on the Release deployment", g6)
+        self.assertIn("`@v0.1.0a5` on the Release deployment", g6)
 
     def test_the_checklist_prepares_release_first_installs(self):
         step = section(RELEASING.read_text(), "## Release-prep checklist")

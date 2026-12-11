@@ -20,8 +20,9 @@ approves your Project. See
 [Hosted Early Access pilot](docs/source/early-access.md) for who can join, current
 limits and troubleshooting.
 
-The Quickstart installs the pre-release `v0.1.0a5` (package version `0.1.0a5`),
-the first release with sign-in, `.remote()` and `.submit()`. It is listed on the
+The Quickstart installs the pre-release `v0.1.0a6` (package version `0.1.0a6`), published
+to PyPI as [`cerulean-nest`](https://pypi.org/project/cerulean-nest/), with sign-in,
+`.remote()` and `.submit()`. It is listed on the
 [Releases page](https://github.com/cerulean-works/nest/releases). The development build `@main` is for developers and the
 Main deployment, and can be incompatible with the hosted deployment. The older tags (`v0.1.0a1` to
 `v0.1.0a4`) predate sign-in, so the authenticated Controller refuses them. See
@@ -36,13 +37,13 @@ approval; see [Who can join](docs/source/early-access.md#who-can-join)) and a
 terminal without `NEST_*` settings from another connection. No Tailscale,
 Controller address, certificate or Project ID is needed.
 
-**1. Install** the release `v0.1.0a5` from the
+**1. Install** the release `v0.1.0a6` from PyPI, once it is listed on the
 [Releases page](https://github.com/cerulean-works/nest/releases):
 
 ```bash
 uv init --python 3.14 hello-nest
 cd hello-nest
-uv add "nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5"
+uv add "cerulean-nest==0.1.0a6"
 ```
 
 **2. Log in**, approving the CLI in a browser, then check your Project:
@@ -52,7 +53,7 @@ uv run nest login
 uv run nest projects current    # "<project-id> (only eligible)": no Project ID needed
 ```
 
-The hosted profile is the SDK's default: with no `NEST_*` settings, it connects to
+The hosted profile is the SDK's default (from `v0.1.0a5` on): with no `NEST_*` settings, it connects to
 `grpc.nest.cerulean.works:443` over verified TLS with the session from
 `https://nest.cerulean.works`. Private and
 self-hosted users set `NEST_PROFILE=local` or name their Controller with

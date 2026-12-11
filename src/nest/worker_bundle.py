@@ -317,11 +317,12 @@ def seal(
     for name in (SUMS, MANIFEST, PLATFORM):
         (root / name).unlink(missing_ok=True)
     try:
-        nest_version = version("nest")
+        nest_version = version("cerulean-nest")
     except PackageNotFoundError:
         nest_version = ""
-    for dist_info in sorted((root / "site").glob("nest-*.dist-info")):
-        nest_version = dist_info.name.removeprefix("nest-").removesuffix(".dist-info")
+    # The wheel of the `cerulean-nest` distribution installs `cerulean_nest-<version>.dist-info`.
+    for dist_info in sorted((root / "site").glob("cerulean_nest-*.dist-info")):
+        nest_version = dist_info.name.removeprefix("cerulean_nest-").removesuffix(".dist-info")
     (root / PLATFORM).write_text(f"{machine} {python}\n", encoding="ascii")
     manifest = {
         "format": BUNDLE_FORMAT,

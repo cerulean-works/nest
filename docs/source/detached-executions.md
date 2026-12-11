@@ -26,7 +26,7 @@ other Controller refuses `.submit()` with `FAILED_PRECONDITION`
 
 > [!NOTE]
 > The Early Access commit `5aeb74a`, which the hosted pilot installed before
-> `v0.1.0a5`, predates this page and has no `.submit()`. The release `v0.1.0a5`
+> `v0.1.0a5`, predates this page and has no `.submit()`. The release `v0.1.0a6`
 > includes detached executions (see [Install Nest](installation#install-with-uv));
 > whether they were validated on the live Release deployment is stated in the
 > [release notes](https://github.com/cerulean-works/nest/releases).

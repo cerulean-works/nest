@@ -16,7 +16,7 @@ themselves are in the [Quickstart](quickstart).
 
 | Item | Value |
 | --- | --- |
-| SDK to install | Release `v0.1.0a5` of `cerulean-works/nest` (package version `0.1.0a5`), listed on the [Releases page](https://github.com/cerulean-works/nest/releases), with Python 3.14 and uv |
+| SDK to install | The release `v0.1.0a6` of `cerulean-works/nest`, `cerulean-nest` on PyPI (package version `0.1.0a6`), listed on the [Releases page](https://github.com/cerulean-works/nest/releases), with Python 3.14 and uv |
 | Sign-in and Console | `https://nest.cerulean.works` |
 | gRPC endpoint | `grpc.nest.cerulean.works:443`, verified TLS against public roots |
 | Connection setting | None: `v0.1.0a5` makes the hosted profile the SDK's default (H09, #90). The Early Access commit `5aeb74a` predates the hosted default and needs `export NEST_PROFILE=hosted` in each terminal |
@@ -29,7 +29,7 @@ read this page.
 
 **Earlier pilot SDK.** Before `v0.1.0a5`, the pilot installed the Early Access
 commit `5aeb74a`, confirmed on the Release deployment on 2026-11-29. It has no
-`.submit()`; replace it with `@v0.1.0a5` as described in
+`.submit()`; replace it with the current release, installed from PyPI as described in
 [Install with uv](installation#install-with-uv).
 
 **Why not `@main`.** The development build `@main` moves with every merge and can
@@ -223,10 +223,10 @@ so agree on a time with the operator first.
    Tailnet; nothing in this check needs it.
 2. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and follow
    the [Quickstart](quickstart) exactly, with no extra settings and no Project ID.
-3. Check the installed commit:
+3. Check the installed release:
 
    ```bash
-   grep -A2 '^name = "nest"' uv.lock    # must show rev=v0.1.0a5 and the release's commit
+   grep -A2 '^name = "cerulean-nest"' uv.lock    # must show the release `v0.1.0a6`'s version, from PyPI
    ```
 
 4. After `uv run nest login`, `uv run nest projects current` ends in
@@ -241,8 +241,10 @@ untested for you.
 
 ## Move from the Early Access commit
 
-If you installed the Early Access commit `5aeb74a` before `v0.1.0a5`, change it in
-`pyproject.toml` to `v0.1.0a5`, as described in
+If you installed the Early Access commit `5aeb74a` before `v0.1.0a5`, replace the
+`nest @ git+…` dependency in `pyproject.toml` with the current release from PyPI,
+once it is listed on the [Releases page](https://github.com/cerulean-works/nest/releases)
+(`cerulean-nest==0.1.0a6`), as described in
 [Install with uv](installation#install-with-uv), and remove
-`export NEST_PROFILE=hosted` from your shell profile: `v0.1.0a5` uses the hosted
-profile without it.
+`export NEST_PROFILE=hosted` from your shell profile: releases from `v0.1.0a5` on
+use the hosted profile without it.

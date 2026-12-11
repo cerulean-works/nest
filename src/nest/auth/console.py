@@ -170,13 +170,26 @@ approval, invitations): the Console's stylesheet, its self-hosted fonts and the 
 script at all (the invitation page adds the hash of its one script)."""
 
 
+GIT_ONLY_TAGS = frozenset(f"v0.1.0a{n}" for n in range(1, 6))
+"""Release tags from before Nest was published to PyPI as `cerulean-nest`. They build a
+distribution named `nest`, so they install only from Git."""
+
+
 def install_command(ref: str = "main") -> str:
     """The one-time install step the Console shows, pinned to `ref`: the release tag
     (`NEST_CONSOLE_INSTALL_REF`) on a Release deployment, else the commit the Controller
     was built from (`NEST_BUILD_REVISION`), else `main` (see
-    [`config.ConsoleConnectConfig.install_pin`]). `ref` is validated by
-    [`config.load_controller_config`] and quoted here anyway."""
-    return shlex.join(["uv", "add", f"nest @ git+https://github.com/cerulean-works/nest@{ref}"])
+    [`config.ConsoleConnectConfig.install_pin`]). A release installs from PyPI
+    (`cerulean-nest==<version>`); a commit, `main` and the tags in [`GIT_ONLY_TAGS`]
+    install from Git. `ref` is validated by [`config.load_controller_config`] and quoted
+    here anyway."""
+    if ref in GIT_ONLY_TAGS:
+        spec = f"nest @ git+https://github.com/cerulean-works/nest@{ref}"
+    elif ref.startswith("v"):
+        spec = f"cerulean-nest=={ref.removeprefix('v')}"
+    else:
+        spec = f"cerulean-nest @ git+https://github.com/cerulean-works/nest@{ref}"
+    return shlex.join(["uv", "add", spec])
 
 
 INSTALL_COMMAND = install_command()

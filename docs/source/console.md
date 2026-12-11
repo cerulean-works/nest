@@ -143,9 +143,10 @@ comes first.
 The *Connect* page is the onboarding path from the browser to a first remote call.
 It shows, for the Project chosen on the page:
 
-1. **Install Nest** (once per uv project): `uv add 'nest @ git+…'`, pinned to the
-   SDK this deployment runs. On a Release deployment that is its release tag
-   (`NEST_CONSOLE_INSTALL_REF`); otherwise it is the commit the Controller was built
+1. **Install Nest** (once per uv project), pinned to the SDK this deployment runs.
+   On a Release deployment that is its release, `uv add 'cerulean-nest==<version>'`
+   (`NEST_CONSOLE_INSTALL_REF`); otherwise it is `uv add 'cerulean-nest @ git+…'` at
+   the commit the Controller was built
    from (`NEST_BUILD_REVISION`, recorded by the Controller image; see
    [Deploy](deploy#configuration)), which the page names. Only when the Controller
    does not know its commit does the page fall back to the development build,
