@@ -190,11 +190,19 @@ HPC_SETTINGS = (
     "NEST_DATABASE_URL",
 )
 
+SECRET_SETTINGS = ("NEST_DATABASE_PASSWORD",)
+
 DATABASE_TLS_SETTINGS = (
     "NEST_DATABASE_TLS_REQUIRED",
     "NEST_DATABASE_SSLMODE",
     "NEST_DATABASE_SSLROOTCERT",
     "NEST_DATABASE_SSLROOTCERT_DATA",
+    "NEST_DATABASE_SSLCERT",
+    "NEST_DATABASE_SSLCERT_DATA",
+    "NEST_DATABASE_SSLKEY",
+    "NEST_DATABASE_SSLKEY_DATA",
+    "NEST_DATABASE_PASSWORD",
+    "NEST_DATABASE_PASSWORD_FILE",
     "NEST_POSTGRES_TLS_CERT",
     "NEST_POSTGRES_TLS_KEY",
     "NEST_POSTGRES_TLS_HOSTNAME",
@@ -406,7 +414,9 @@ def read_env_file(path: str | None) -> dict[str, tuple[str, bool]]:
             elif " #" in value:
                 value = value.split(" #", 1)[0].rstrip()
             if key in SETTINGS:
-                values[key] = (value, "$" in value and not literal)
+                interpolated = "$" in value and not literal
+                # Only whether a secret is set is kept, never what it is.
+                values[key] = ("set" if key in SECRET_SETTINGS else value, interpolated)
     return values
 
 
@@ -440,7 +450,7 @@ def settings(env_file: str | None, environ: dict[str, str]) -> tuple[dict[str, s
         else:
             continue
         if value.strip():
-            values[key] = value.strip()
+            values[key] = "set" if key in SECRET_SETTINGS else value.strip()
     if overridden:
         checks.append(
             Check(
@@ -1208,6 +1218,8 @@ def database_host_check(
     )
 
 
+TRUE_WORDS = ("1", "true", "yes", "on")
+FALSE_WORDS = ("0", "false", "no", "off")
 DATABASE_SSLMODES = ("disable", "allow", "prefer", "require", "verify-ca", "verify-full")
 
 
@@ -1222,11 +1234,37 @@ def database_tls_client_problems(values: dict[str, str], parts, query: dict) -> 
     env_mode = values.get("NEST_DATABASE_SSLMODE", "")
     url_mode = (query.get("sslmode") or [""])[-1]
     ca_env = [
-        n for n in ("NEST_DATABASE_SSLROOTCERT", "NEST_DATABASE_SSLROOTCERT_DATA") if n in values
+        n
+        for n in ("NEST_DATABASE_SSLROOTCERT", "NEST_DATABASE_SSLROOTCERT_DATA")
+        if values.get(n, "").strip()
     ]
     ca_url = bool(query.get("sslrootcert"))
     if env_mode and url_mode:
         problems.append("sslmode is set in both NEST_DATABASE_URL and NEST_DATABASE_SSLMODE")
+    given = {
+        key: [
+            n
+            for n in (f"NEST_DATABASE_{key}_DATA", f"NEST_DATABASE_{key}")
+            if values.get(n, "").strip()
+        ]
+        for key in ("SSLCERT", "SSLKEY")
+    }
+    for key, names in given.items():
+        if len(names) == 2:
+            problems.append(f"both {names[0]} and {names[1]} are set")
+        if names and query.get(key.lower()):
+            problems.append(f"{key.lower()} is set in both NEST_DATABASE_URL and {names[0]}")
+    if bool(given["SSLCERT"]) != bool(given["SSLKEY"]):
+        problems.append("set both NEST_DATABASE_SSLCERT and NEST_DATABASE_SSLKEY, or neither")
+    passwords = [
+        n
+        for n in ("NEST_DATABASE_PASSWORD", "NEST_DATABASE_PASSWORD_FILE")
+        if values.get(n, "").strip()
+    ]
+    if len(passwords) == 2:
+        problems.append("both NEST_DATABASE_PASSWORD and NEST_DATABASE_PASSWORD_FILE are set")
+    if passwords and (parts.password or query.get("password")):
+        problems.append("the password is set in both NEST_DATABASE_URL and " + passwords[0])
     if len(ca_env) == 2:
         problems.append("both NEST_DATABASE_SSLROOTCERT and NEST_DATABASE_SSLROOTCERT_DATA are set")
     if ca_env and ca_url:
@@ -1257,13 +1295,25 @@ DATABASE_LOADER_SETTINGS = (
     "NEST_DATABASE_URL",
     "NEST_DATABASE_TLS_REQUIRED",
     "NEST_DATABASE_SSLMODE",
+    "NEST_DATABASE_PASSWORD",
+    "NEST_DATABASE_PASSWORD_FILE",
     "NEST_DATABASE_SSLROOTCERT",
     "NEST_DATABASE_SSLROOTCERT_DATA",
+    "NEST_DATABASE_SSLCERT",
+    "NEST_DATABASE_SSLCERT_DATA",
+    "NEST_DATABASE_SSLKEY",
+    "NEST_DATABASE_SSLKEY_DATA",
 )
-CA_PLACEHOLDER = "-----BEGIN CERTIFICATE-----"
+# (inline setting, file setting, placeholder content of the same kind)
+DATABASE_FILE_SOURCES = (
+    ("NEST_DATABASE_PASSWORD", "NEST_DATABASE_PASSWORD_FILE", "placeholder"),
+    ("NEST_DATABASE_SSLROOTCERT_DATA", "NEST_DATABASE_SSLROOTCERT", "-----BEGIN CERTIFICATE-----"),
+    ("NEST_DATABASE_SSLCERT_DATA", "NEST_DATABASE_SSLCERT", "-----BEGIN CERTIFICATE-----"),
+    ("NEST_DATABASE_SSLKEY_DATA", "NEST_DATABASE_SSLKEY", "-----BEGIN PRIVATE KEY-----"),
+)
 DATABASE_FILES_NOT_CHECKED = (
     "the CA, client certificate, key and password files are paths inside the Controller "
-    "container and were not read or verified here"
+    "container: only that they are set was checked, not that they exist or are valid"
 )
 
 
@@ -1294,18 +1344,21 @@ def nest_database_problems(values: dict[str, str]) -> list[str] | None:
     tool otherwise needs no Nest install), so the caller uses its own reading.
 
     Only the settings in DATABASE_LOADER_SETTINGS go in, blank ones as absent. A CA
-    given as a file is a path inside the Controller container, which this host cannot
-    read, so a placeholder of the same kind stands in for it: the loader still sees
-    that a CA is given, rejects a second source, and applies its TLS rules, but no
-    file is opened. The password, client certificate and key files are never passed.
-    The loader's own echo of an invalid setting value is cut off."""
+    given as a file (CA, client certificate, key, password) is a path inside the
+    Controller container, which this host cannot read, so a placeholder of the same
+    kind stands in for it: the loader still sees that it is given, rejects a second
+    source, an unpaired certificate or key and a password set twice, and applies its
+    TLS rules, but no file is opened.
+    The loader's own echo of an invalid setting value is cut off. A partial check of
+    the Controller's configuration, not an exact validation of it."""
     config = _nest_config()
     if config is None:
         return None
     env = {k: values[k].strip() for k in DATABASE_LOADER_SETTINGS if values.get(k, "").strip()}
-    if env.get("NEST_DATABASE_SSLROOTCERT") and "NEST_DATABASE_SSLROOTCERT_DATA" not in env:
-        env["NEST_DATABASE_SSLROOTCERT_DATA"] = CA_PLACEHOLDER
-        del env["NEST_DATABASE_SSLROOTCERT"]
+    for inline, file, placeholder in DATABASE_FILE_SOURCES:
+        if file in env and inline not in env:
+            env[inline] = placeholder
+            del env[file]
     try:
         config.load_database_config(env)
     except config.ConfigError as error:
@@ -1329,7 +1382,16 @@ def database_tls_check(values: dict[str, str], profiles: set[str]) -> Check:
     deployment without it is reported, not failed: the policy is the operator's."""
     import urllib.parse
 
-    required = values.get("NEST_DATABASE_TLS_REQUIRED", "").lower() in ("1", "true", "yes", "on")
+    values = {k: v for k, v in values.items() if v.strip()}  # blank is unset, as in Nest
+    raw_required = values.get("NEST_DATABASE_TLS_REQUIRED", "").lower()
+    if raw_required and raw_required not in TRUE_WORDS + FALSE_WORDS:
+        return Check(
+            "database_tls",
+            "FAIL",
+            "NEST_DATABASE_TLS_REQUIRED must be true or false (value not shown); the "
+            "Controller refuses to start with it",
+        )
+    required = raw_required in TRUE_WORDS
     local_db = "local-db" in profiles
     # `none` is the Compose placeholder the server treats as unset.
     server = [
