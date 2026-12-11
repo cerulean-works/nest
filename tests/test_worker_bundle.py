@@ -800,3 +800,105 @@ def test_the_controller_refuses_to_start_with_a_broken_bundle(tmp_path):
     )
     assert result.returncode == 3
     assert "NEST_WORKER_BUNDLE is unusable" in result.stdout + result.stderr
+
+
+# Precompiled bytecode
+
+
+def _compiled_bundle(directory: Path) -> Path:
+    """A bundle whose `site/` holds `nest` and `cloudpickle`, sealed with bytecode."""
+    root = directory
+    (root / "scripts").mkdir(parents=True)
+    for name in worker_bundle.SCRIPTS:
+        shutil.copy2(REPOSITORY / "scripts" / name, root / "scripts" / name)
+    for package in (nest, cloudpickle):
+        shutil.copytree(
+            Path(package.__file__).parent,
+            root / "site" / package.__name__,
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+    seal(root, machine="x86_64", python=sys.implementation.cache_tag, precompile=True)
+    return root
+
+
+def test_a_compiled_bundle_lists_and_verifies_its_bytecode(tmp_path):
+    root = _compiled_bundle(tmp_path / "bundle")
+    bundle = WorkerBundle.load(root)
+    tag = sys.implementation.cache_tag
+    for module in ("nest/worker", "cloudpickle/cloudpickle"):
+        directory, name = module.split("/")
+        assert f"site/{directory}/__pycache__/{name}.{tag}.pyc" in bundle.files
+    assert worker_bundle.main(["verify", str(root)]) == 0
+    # Changing a pyc is a changed bundle.
+    pyc = next((root / "site" / "nest" / "__pycache__").glob("worker.*.pyc"))
+    pyc.write_bytes(pyc.read_bytes() + b"\0")
+    with pytest.raises(BundleError, match="checksum"):
+        WorkerBundle.load(root)
+
+
+def test_compiled_bundles_are_reproducible(tmp_path):
+    first = WorkerBundle.load(_compiled_bundle(tmp_path / "first"))
+    second = WorkerBundle.load(_compiled_bundle(tmp_path / "elsewhere" / "second"))
+    assert first.bundle_id == second.bundle_id
+    assert first.archive() == second.archive()
+    # Neither the build path nor a timestamp is in the bytecode.
+    for path in (tmp_path / "first" / "site" / "nest" / "__pycache__").glob("*.pyc"):
+        assert str(tmp_path).encode() not in path.read_bytes()
+
+
+def test_a_compiled_bundle_is_imported_from_its_bytecode(tmp_path):
+    root = _compiled_bundle(tmp_path / "bundle")
+    code = "import nest.worker, cloudpickle; print(nest.worker.__cached__, cloudpickle.__cached__)"
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", code],
+        check=False,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(root / "site"), "PYTHONDONTWRITEBYTECODE": "1"},
+        cwd=tmp_path,
+    )
+    assert result.returncode == 0, result.stderr
+    cached = result.stdout.split()
+    assert len(cached) == 2
+    for path in cached:
+        assert path.startswith(str(root / "site")) and path.endswith(".pyc")
+        assert Path(path).is_file()
+    # Nothing was written at run time: the bundle still verifies.
+    WorkerBundle.load(root)
+
+
+def test_a_stale_bytecode_is_never_recompiled_under_dontwritebytecode(tmp_path):
+    """`unchecked-hash` pycs are used even when the source differs: that is the point
+    of verifying the checksums instead."""
+    root = _compiled_bundle(tmp_path / "bundle")
+    marker = root / "site" / "nest" / "worker.py"
+    original = marker.read_text()
+    marker.write_text("raise RuntimeError('source was used')\n")
+    result = subprocess.run(
+        [sys.executable, "-c", "import nest.worker; print('ok')"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(root / "site"), "PYTHONDONTWRITEBYTECODE": "1"},
+        cwd=tmp_path,
+    )
+    marker.write_text(original)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
+
+
+def test_bytecode_is_not_written_for_another_python(tmp_path):
+    root = tmp_path / "bundle"
+    (root / "scripts").mkdir(parents=True)
+    (root / "site").mkdir()
+    (root / "site" / "m.py").write_text("")
+    with pytest.raises(BundleError, match="runtime image's Python"):
+        seal(root, machine="x86_64", python="cpython-299", precompile=True)
+    assert not list(root.rglob("*.pyc"))
+    assert not (root / "SHA256SUMS").exists()
+
+
+def test_the_build_script_precompiles():
+    script = (REPOSITORY / "scripts" / "build-worker-bundle.sh").read_text()
+    assert "--compile" in script
+    assert "--no-compile" in script

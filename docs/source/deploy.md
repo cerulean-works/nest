@@ -335,6 +335,33 @@ Controller image runs at build time for `NEST_WORKER_MACHINE` (default `x86_64`;
 pass `--build-arg NEST_WORKER_MACHINE=aarch64` for ARM compute nodes). The
 bundle's Python must match the runtime image's (3.14).
 
+The build also precompiles `site/` into `unchecked-hash` `.pyc` files (`seal
+--compile`), listed in `SHA256SUMS` and covered by verification like every other
+file. Jobs keep `PYTHONDONTWRITEBYTECODE=1`, so nothing is written at run time, yet
+`nest` and its dependencies are no longer recompiled from source in every
+container. The bytecode only fits the interpreter that wrote it, so sealing fails
+unless the Python running it is the runtime image's (`NEST_WORKER_PYTHON`).
+
+### Worker start-up cost on contended nodes
+
+A worker starts two or three containers (environment preparation and the user
+call), and each one starts Apptainer and imports `nest` and its dependencies.
+On a healthy node that costs about a second or two; the bundle's bytecode removes
+roughly a fifth of the import time. On a node whose CPU is throttled or shared
+with other jobs, the same steps can be an order of magnitude slower: a bare
+`apptainer exec ... true` that takes about 0.1 s elsewhere can take a second or
+more, and `import nest` about ten times longer. Jobs run with `--cpus-per-task=1`
+by default, so they get a single core's share and feel this most; request more
+CPUs (`cpu=`) if start-up matters, and note that it does not help when the node
+itself is oversubscribed.
+
+To tell a slow node from a slow bundle, compare the worker log's timestamps
+between consecutive start-up lines (the batch script's first line, the end of
+environment preparation, the start of the call) for jobs on different nodes. Gaps
+that are long on one node and short on the others, with the same bundle ID and
+image, point to the node; gaps that are long everywhere point to the bundle or the
+image. Report a slow node to the site rather than changing Nest.
+
 ### Migrating from a Nest checkout
 
 Before worker bundles, each Platform needed an operator-maintained checkout at

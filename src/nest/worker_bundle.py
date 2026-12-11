@@ -13,6 +13,11 @@ A bundle is a directory:
   `x86_64 cpython-314`; the worker refuses to run on another machine.
 - `bundle.json`: the bundle format, Nest version and the same platform, for people
   and diagnostics.
+- `site/**/__pycache__/*.pyc`: bytecode of `site/`, when sealed with `--compile`.
+  Jobs set `PYTHONDONTWRITEBYTECODE=1`, so without it every container start would
+  recompile `nest` and its dependencies (slow on a throttled CPU). The files are
+  `unchecked-hash` pycs, which carry no timestamp and are never revalidated, and are
+  listed in `SHA256SUMS` like any other file.
 - `SHA256SUMS`: `sha256sum` lines for every other file, sorted by path.
 
 The bundle ID is the sha256 of `SHA256SUMS`, so it covers every file. On the
@@ -21,7 +26,8 @@ code from there, so jobs already queued keep their bundle when a new Controller
 rolls out.
 
 Run `python -m nest.worker_bundle seal DIR --machine x86_64 --python cpython-314`
-to seal a directory that holds `scripts/` and `site/`,
+to seal a directory that holds `scripts/` and `site/` (add `--compile` to precompile
+`site/` with the running interpreter, which must be the runtime image's Python),
 `python -m nest.worker_bundle verify DIR` to print a sealed bundle's ID, and
 `python -m nest.worker_bundle status [--stage]` where the Controller runs to report
 (or stage) its Platform's copy.
@@ -30,11 +36,13 @@ to seal a directory that holds `scripts/` and `site/`,
 from __future__ import annotations
 
 import argparse
+import compileall
 import gzip
 import hashlib
 import io
 import json
 import os
+import py_compile
 import re
 import shutil
 import stat
@@ -240,7 +248,46 @@ class WorkerBundle:
         )
 
 
-def seal(directory: str | os.PathLike[str], *, machine: str, python: str) -> WorkerBundle:
+def compile_bytecode(directory: str | os.PathLike[str], *, python: str) -> None:
+    """
+    Precompiles a bundle's `site/` into `unchecked-hash` `.pyc` files.
+
+    The files are only valid for the interpreter that wrote them, so this refuses to
+    run on any other Python than the bundle's.
+
+    Args:
+        directory: The bundle directory.
+        python (`str`): The runtime image's Python cache tag, for example
+            `cpython-314`. Must equal the running interpreter's.
+
+    Raises:
+        `BundleError`: If the running interpreter is not `python`, or a file does
+            not compile.
+    """
+    if sys.implementation.cache_tag != python:
+        raise BundleError(
+            f"Cannot precompile a {python} bundle with {sys.implementation.cache_tag}; "
+            f"run it with the runtime image's Python"
+        )
+    site = Path(directory) / "site"
+    # Paths are made relative to `site/` so that the output does not depend on where
+    # the bundle was built; the import system rewrites them to the real source path.
+    done = compileall.compile_dir(
+        site,
+        quiet=2,
+        force=True,
+        stripdir=str(site),
+        prependdir="/site",
+        invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
+        workers=1,
+    )
+    if not done:
+        raise BundleError(f"Could not precompile {str(site)!r}")
+
+
+def seal(
+    directory: str | os.PathLike[str], *, machine: str, python: str, precompile: bool = False
+) -> WorkerBundle:
     """
     Writes `platform`, `bundle.json` and `SHA256SUMS` into a directory that holds
     `scripts/` and `site/`, then loads it.
@@ -250,6 +297,7 @@ def seal(directory: str | os.PathLike[str], *, machine: str, python: str) -> Wor
         machine (`str`): The compute nodes' `uname -m`, for example `x86_64`.
         python (`str`): The runtime image's Python cache tag, for example
             `cpython-314`.
+        precompile (`bool`): Precompile `site/` first (see `compile_bytecode`).
 
     Raises:
         `BundleError`: If an argument or a path is invalid, or a script is missing.
@@ -257,6 +305,8 @@ def seal(directory: str | os.PathLike[str], *, machine: str, python: str) -> Wor
     root = Path(directory)
     if not _MACHINE.fullmatch(machine) or not _PYTHON.fullmatch(python):
         raise BundleError(f"Invalid worker bundle platform {machine!r} {python!r}")
+    if precompile:
+        compile_bytecode(root, python=python)
     for name in (SUMS, MANIFEST, PLATFORM):
         (root / name).unlink(missing_ok=True)
     try:
@@ -368,6 +418,9 @@ def main(argv: list[str] | None = None) -> int:
     sealing.add_argument("directory")
     sealing.add_argument("--machine", required=True, help="compute nodes' uname -m")
     sealing.add_argument("--python", required=True, help="Python cache tag, e.g. cpython-314")
+    sealing.add_argument(
+        "--compile", action="store_true", help="precompile site/ with this interpreter"
+    )
     verifying = commands.add_parser("verify", help="verify a bundle and print its ID")
     verifying.add_argument("directory")
     args = parser.parse_args(argv)
@@ -376,7 +429,12 @@ def main(argv: list[str] | None = None) -> int:
         return status(stage=args.stage)
     try:
         if args.command == "seal":
-            bundle = seal(args.directory, machine=args.machine, python=args.python)
+            bundle = seal(
+                args.directory,
+                machine=args.machine,
+                python=args.python,
+                precompile=args.compile,
+            )
         else:
             bundle = WorkerBundle.load(args.directory)
     except BundleError as exc:
