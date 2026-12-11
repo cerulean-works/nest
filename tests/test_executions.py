@@ -1186,8 +1186,9 @@ class FailedFinishedAtUpgradeTests(_Base):
         before = rows()
         self.assertIsNone(before[retried.execution_id][1])
         with connect(self.url) as conn:
+            # Every later migration applies too; 0039 is the one under test.
             self.assertEqual(
-                [m.label for m in upgrade(conn)], ["0039_failed_execution_finished_at"]
+                next(m.label for m in upgrade(conn)), "0039_failed_execution_finished_at"
             )
             verify(conn)
         after = rows()
