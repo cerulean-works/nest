@@ -45,12 +45,17 @@
 	let rows = $state<ExecutionRow[] | null>(null);
 	let next = $state<string | null | undefined>(undefined);
 	let platform = $state<string | null>(null);
+	// Read again with each filter or page: the grant can be revoked while the page is open.
+	let reason = $state<ExecutionList['reason'] | undefined>(undefined);
 	let loading = $state(false);
 	let failure = $state<string | null>(null);
 
 	const shown = $derived(rows ?? first?.executions ?? []);
 	const more = $derived(next === undefined ? (first?.next_page_token ?? null) : next);
 	const served = $derived(platform ?? first?.platform ?? '');
+	const notGranted = $derived(
+		(reason === undefined ? first?.reason : reason) === 'platform_not_granted'
+	);
 	const filtered = $derived(stateFilter !== '' || range !== '0' || mine);
 
 	async function read(page: string | null) {
@@ -63,6 +68,7 @@
 			rows = page ? [...shown, ...answer.executions] : answer.executions;
 			next = answer.next_page_token;
 			platform = answer.platform;
+			reason = answer.reason;
 		} catch (error) {
 			failure = describe(error);
 		} finally {
@@ -86,13 +92,11 @@
 	];
 </script>
 
-{#if first?.reason === 'platform_not_granted'}
+{#if notGranted}
 	<Page title="Executions" {trail}>
 		<EmptyState variant="onboarding" title="Not set up to run here">
 			{#snippet lead()}
-				This Project isn’t granted {first.platform
-					? `the ${first.platform} Platform`
-					: 'the Platform'}
+				This Project isn’t granted {served ? `the ${served} Platform` : 'the Platform'}
 				this Nest runs on, so it has no runs here. The operator grants a Project its Platforms.
 			{/snippet}
 		</EmptyState>

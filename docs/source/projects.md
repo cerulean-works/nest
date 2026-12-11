@@ -34,10 +34,11 @@ Owner.
 | Choose the default among eligible Platforms | yes | yes | no | no |
 
 - **Another member's Run.** Every role sees every Run of the Project: its state,
-  timeline, resources, Slurm accounting and function name, alike in the CLI
+  error kind, timeline, resources, Slurm accounting and function name, alike in the CLI
   (`nest execution status`), the Console and the API. Its output (what the
-  function wrote to stdout and stderr), its result and the end of a failed
-  environment build's log are sensitive artifacts: only its submitter and the
+  function wrote to stdout and stderr), its result and its free-form text (error
+  messages, a failed environment build's failure reason and last log lines) are
+  sensitive artifacts: only its submitter and the
   Project's Owner and Admins read them. The whole worker job log and environment
   build log are also for Platform administrators only. A non-member sees none of
   the Project's Runs, refused exactly as a Run that does not exist.

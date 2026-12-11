@@ -393,6 +393,52 @@ class RunReadRuleTests(_ConsoleExecutionsBase):
         )
         self.assertEqual(readers, [])
 
+    def test_a_failed_runs_error_text_is_output(self):
+        execution_id = self.submit_as(self.member, raises)
+        sentinel = "sentinel 7c2e: what the run wrote"
+        # Free-form text can carry anything the run or the scheduler wrote.
+        self.sql(
+            "UPDATE execution_attempts SET error_message = %s WHERE execution_id = %s",
+            sentinel,
+            execution_id,
+        )
+        other = self.identities.create_user(display_name="other").id
+        self.projects.add_member(browser(self.owner), self.project, other, "member")
+        roles = (
+            (self.member, True),
+            (self.owner, True),
+            (self.admin, True),
+            (other, False),
+            (self.viewer, False),
+        )
+        for user, reads in roles:
+            with self.subTest(user=user):
+                shown = sentinel if reads else ""
+                token = self.token(user)
+                # CLI `nest execution status`: the state and kind, the text only to readers.
+                status = self.get(execution_id, token=token)
+                self.assertEqual(status.state, "FAILED")
+                self.assertEqual(status.error_kind, "remote_application_error")
+                self.assertEqual(status.error_message, shown)
+                listed = self.stub.ListExecutions(
+                    execution_pb2.ListExecutionsRequest(),
+                    timeout=30,
+                    metadata=self.metadata(token),
+                )
+                [row] = [
+                    e.status for e in listed.executions if e.status.execution_id == execution_id
+                ]
+                self.assertEqual((row.error_kind, row.error_message), (status.error_kind, shown))
+                # The Console's run page and listing.
+                code, body = self.api("GET", self.path(execution_id), user)
+                self.assertEqual(code, 200)
+                self.assertEqual(body["execution"]["error_kind"], "remote_application_error")
+                self.assertEqual(body["execution"]["error_message"], shown or None)
+                self.assertEqual(body["attempts"][0]["error_message"], shown or None)
+                self.assertEqual(body["permissions"]["read_output"], reads)
+                text = json.dumps(body) + json.dumps(self.ok("GET", self.path(), user))
+                self.assertEqual(sentinel in text, reads)
+
 
 class DetailTests(_ConsoleExecutionsBase):
     def test_a_run_shows_its_attempts_identity_and_what_the_caller_may_do(self):
@@ -1203,6 +1249,12 @@ class ExecutionsBrowserTests(_ExecutionsBrowserBase):
         page.get_by_role("heading", name="Not set up to run here").wait_for()
         self.assertIn("nano", page.get_by_text("isn’t granted").inner_text())
         self.shoot("executions-not-granted", page)
+        # Revoked while the list is open: the next filter read says so too.
+        self.listing()
+        self.page.get_by_role("heading", name="No Executions yet").wait_for()
+        self.platforms.revoke_project(self.platform_id, self.project, **OPS)
+        self.page.get_by_label("State").select_option("FAILED")
+        self.page.get_by_role("heading", name="Not set up to run here").wait_for()
         self.assertEqual(self.problems, [])
 
     def test_managers_read_any_runs_log_and_outsiders_see_nothing(self):

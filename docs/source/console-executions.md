@@ -16,8 +16,8 @@ the API. The server decides on every route, using the Controller's own checks:
 
 | | Owner | Admin | Member | Viewer |
 | --- | --- | --- | --- | --- |
-| List runs and open one: state, timeline, resources, Slurm accounting, function name | every run | every run | every run | every run |
-| Read a run's **Output** (stdout and stderr) and result (`artifact.read_sensitive`) | every run | every run | own runs | no |
+| List runs and open one: state, error kind, timeline, resources, Slurm accounting, function name | every run | every run | every run | every run |
+| Read a run's **Output** (stdout and stderr), result and error text (`artifact.read_sensitive`) | every run | every run | own runs | no |
 | Cancel a run (`run.cancel`) | own runs | own runs | own runs | no |
 
 - Every role with `run.read` sees every run of the Project, as `nest execution
@@ -27,9 +27,10 @@ the API. The server decides on every route, using the Controller's own checks:
   and Admins. Anyone else sees the note "Output is visible to the submitter and
   Project admins" instead of the log, and `nest execution logs` and the output
   route refuse them (`403 forbidden`, `role`; recorded as a refused
-  `artifact.read_sensitive`). The last lines of a failed environment build's log
-  are part of the output too, so only those readers see them; everyone sees the
-  build's state and failure reason.
+  `artifact.read_sensitive`). Free-form text is treated as output too: a run's
+  and its attempts' error message, and a failed environment build's failure
+  reason and last log lines. Everyone else sees the state, the error kind, the
+  exit code and the times, without that text.
 - Admins can read other members' output, but they can't cancel their runs.
 - The **Worker log** and **Environment build log** are for Platform
   administrators who may also read the run's output, whatever their Project role.
@@ -157,8 +158,9 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
 - **Environment build log** (a tab beside **Output** and **Worker log**, for
   platform administrators only): the end of the latest attempt's build job log,
   `<NEST_SLURM_WORKDIR>/env-<build job ID>.out`, read, windowed and masked
-  exactly as the worker log. Members, Owners and Admins see the build's state,
-  failure reason and the sanitized last lines above, never the whole log. The tab is offered to an active platform
+  exactly as the worker log. Everyone who may open the run sees the build's
+  state; whoever may read its output also sees the failure reason and the
+  sanitized last lines above, never the whole log. The tab is offered to an active platform
   administrator who may also open the run; the server checks the role again
   on every read.
 - While a run is live, the page reads its state and log again every 10 seconds.

@@ -180,6 +180,13 @@ class BuildStepTests(_BuildBase):
                 step = attempt["environment_build"]
                 self.assertEqual((step["state"], step["log_tail"]), ("failed", shown))
                 self.assertEqual(step["slurm_job_id"], build["slurm_job_id"])
+                # Its failure reason is free-form text too (#338).
+                reason = step["failure_reason"]
+                self.assertEqual(reason, build["failure_reason"] if shown else None)
+                self.assertEqual(
+                    self.get(execution_id, self.token(user)).environment_build.failure_reason,
+                    reason or "",
+                )
 
     def test_a_build_seen_running_records_when_it_started(self):
         self.hpc.hold_jobs("RUNNING")

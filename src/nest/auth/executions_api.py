@@ -15,7 +15,9 @@ another member's run on every surface (#338): every role with `run.read` sees
 every run's metadata (state, timeline, resources, Slurm accounting, function
 name), as the `ListExecutions` and `GetExecution` RPCs show it, and only who may
 read its output (`artifact.read_sensitive`: its submitter, an Owner or an Admin)
-reads its output, its result or a failed build's `log_tail`.
+reads its output, its result, or its free-form text: the run's and its attempts'
+`error_message` and a build's `failure_reason` and `log_tail` (`null` otherwise;
+`error_kind` stays).
 
 - The listing needs `run.read` in the Project and the served Platform's grant,
   as `ListExecutions`; `mine=1` narrows it to the caller's own runs. A member of
@@ -45,8 +47,8 @@ reads its output, its result or a failed build's `log_tail`.
   answered from the log's end (`truncated` says when more came before), and a
   download at most [`backends.slurm.SlurmBackend.MAX_LOG_BYTES`].
 - Each attempt shows its environment build step (#288): a cache hit, or the
-  build job's state, times and failure reason, to everyone who may open the run
-  (its `log_tail` only to who may read the output).
+  build job's state and times to everyone who may open the run (its failure
+  reason and `log_tail` only to who may read the output).
   The build log itself (`<worker_workdir>/env-<job_id>.out`, the same fixed
   path, redaction and windowing as the worker log) is read only by an active
   `platform_admin` (browser or CLI session, read from the database per request)
@@ -363,9 +365,10 @@ class ExecutionConsole:
         Needs `run.read`, as `GetExecution` (#338): every role sees any run's
         metadata (state, timeline, resources, Slurm accounting, function name).
         What is the run's output stays with `artifact.read_sensitive` (its
-        submitter and the Project's Owners and Admins): a failed build's
-        `log_tail` is withheld otherwise, as `GetExecution` withholds it, and
-        `permissions.read_output` says whether its log may be opened.
+        submitter and the Project's Owners and Admins): its free-form
+        `error_message`s and a build's `failure_reason` and `log_tail` are `None`
+        otherwise, as `GetExecution` withholds them, and `permissions.read_output`
+        says whether its log may be opened.
 
         Raises:
             [`authz.AccessDeniedError`]: Not found.
@@ -423,7 +426,8 @@ class ExecutionConsole:
                 "evidence": status.evidence,
                 "terminal": status.terminal,
                 "slurm_state": status.slurm_state or None,
-                "error_message": status.error_message or None,
+                # Free-form text is output (#338): the state and error_kind are not.
+                "error_message": (status.error_message or None) if read_output else None,
                 "exit_code": status.exit_code if status.exit_code_known else None,
                 "exit_signal": status.exit_signal if status.exit_code_known else None,
                 "outcome": status.outcome or None,
@@ -438,7 +442,7 @@ class ExecutionConsole:
                     a,
                     accounting.get(a.attempt_number),
                     builds.get(a.id),
-                    log_tail=read_output,
+                    output=read_output,
                 )
                 for a in attempts
             ],
@@ -924,7 +928,7 @@ def _attempt(
     accounting: AttemptAccounting | None = None,
     build: EnvironmentBuild | None = None,
     *,
-    log_tail: bool = False,
+    output: bool = False,
 ) -> dict[str, object]:
     status = execution_status(execution, attempt, "recorded")
     return {
@@ -934,7 +938,7 @@ def _attempt(
         "slurm_job_id": attempt.slurm_job_id,
         "slurm_state": attempt.slurm_state,
         "error_kind": attempt.error_kind,
-        "error_message": attempt.error_message,
+        "error_message": attempt.error_message if output else None,
         "created_at": _iso(attempt.created_at),
         "sbatch_started_at": _iso(attempt.sbatch_started_at),
         "submitted_at": _iso(attempt.submitted_at),
@@ -950,15 +954,15 @@ def _attempt(
         "python_version": attempt.call.python_version,
         "resources": _resources(execution, attempt),
         "accounting": _accounting(accounting),
-        "environment_build": _build(build, log_tail=log_tail),
+        "environment_build": _build(build, output=output),
     }
 
 
-def _build(build: EnvironmentBuild | None, *, log_tail: bool) -> dict[str, object] | None:
+def _build(build: EnvironmentBuild | None, *, output: bool) -> dict[str, object] | None:
     """
     An attempt's environment build step; `None` when none is recorded. Its
-    `log_tail` is part of the run's output (#234), so it is `None` unless
-    `log_tail` (the caller may read the output).
+    `failure_reason` and `log_tail` are part of the run's output (#234, #338), so
+    they are `None` unless `output` (the caller may read the output).
     """
     if build is None:
         return None
@@ -970,8 +974,8 @@ def _build(build: EnvironmentBuild | None, *, log_tail: bool) -> dict[str, objec
         "queued_at": _iso(build.queued_at),
         "started_at": _iso(build.started_at),
         "finished_at": _iso(build.finished_at),
-        "failure_reason": build.failure_reason,
-        "log_tail": build.log_tail if log_tail else None,
+        "failure_reason": build.failure_reason if output else None,
+        "log_tail": build.log_tail if output else None,
     }
 
 
