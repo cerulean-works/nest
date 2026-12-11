@@ -86,3 +86,25 @@ BEGIN
     RETURN NULL;
 END;
 $$;
+
+-- A settled execution that a retry (or an admission that lost the race with the
+-- sweep) moves back to 'active' is recorded in the security audit log as
+-- 'execution.revived', in the same transaction, whoever writes it. Its
+-- finished_at is cleared by the writer (executions_finished_at requires it) and
+-- its error_kind by nest_execution_transition above.
+CREATE FUNCTION nest_security_audit_execution_revived() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM nest_security_audit(
+        'execution.revived', p_project => NEW.project_id,
+        p_resource_type => 'execution', p_resource_id => NEW.execution_id,
+        p_reason => 'admission_abandoned',
+        p_details => jsonb_build_object('kind', NEW.kind, 'settled_at', OLD.finished_at));
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER executions_audit_revived AFTER UPDATE OF status ON executions
+    FOR EACH ROW
+    WHEN (OLD.error_kind = 'admission_abandoned' AND NEW.status = 'active')
+    EXECUTE FUNCTION nest_security_audit_execution_revived();

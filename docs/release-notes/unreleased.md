@@ -197,7 +197,8 @@
   for `NEST_ADMISSION_ABANDON_AFTER` (default 24 hours, 1 hour to 30 days), and
   audits each as `execution.settled`. It never touches an execution with an
   attempt and deletes nothing; a later repeat with the same idempotency key still
-  starts its first attempt. **Migration `0041_abandoned_admission`** adds
+  starts its first attempt (back to `active`, `finished_at` and error kind
+  cleared, audited as `execution.revived`). **Migration `0041_abandoned_admission`** adds
   `executions.error_kind` and allows exactly this transition (no existing row
   changes). The first sweep after the upgrade settles the backlog, 100 per sweep
   ([Executions with no attempt](https://docs.cerulean.works/nest/main/guide/execution-registry#executions-with-no-attempt)).

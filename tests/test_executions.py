@@ -1387,6 +1387,49 @@ class AbandonedAdmissionTests(_Base):
         self.assertEqual(self.begin(eid).attempt_number, 1)
         status, error_kind, finished_at, _ = self.row(eid)
         self.assertEqual((status, error_kind, finished_at), ("active", None, None))
+        stored = self.registry.get(eid, project_id=self.project)
+        assert stored is not None
+        self.assertEqual(
+            (stored.status, stored.error_kind, stored.finished_at), ("active", None, None)
+        )
+        # The revival is audited in the same transaction, once.
+        events = self.conn.execute(
+            "SELECT outcome, interface, project_id, resource_type, reason, details "
+            "FROM security_audit_events WHERE event = 'execution.revived' AND resource_id = %s",
+            (eid,),
+        ).fetchall()
+        self.assertEqual(len(events), 1)
+        outcome, interface, project, resource_type, reason, details = events[0]
+        self.assertEqual(
+            (outcome, interface, project, resource_type, reason),
+            ("succeeded", "database", self.project, "execution", "admission_abandoned"),
+        )
+        self.assertEqual(details["kind"], "execution")
+        self.assertIn("settled_at", details)
+        # An ordinary retry of a failed execution is not a revival.
+        other, _ = self.register()
+        failed = self.begin(other.execution_id)
+        self.registry.finish_attempt(failed.id, "failed")
+        self.begin(other.execution_id, endpoint=self.A2)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT count(*) FROM security_audit_events WHERE event = 'execution.revived'"
+            ).fetchone(),
+            (1,),
+        )
+
+    def test_a_revived_execution_never_keeps_finished_at(self):
+        execution, _ = self.register()
+        eid = execution.execution_id
+        self.age(eid, 48)
+        self.registry.settle_abandoned(self.GRACE)
+        # active with finished_at is refused (0039), so a writer must clear it.
+        with self.assertRaises(psycopg.errors.IntegrityError):
+            with self.conn.transaction():
+                self.conn.execute(
+                    "UPDATE executions SET status = 'active' WHERE execution_id = %s", (eid,)
+                )
+        self.assertEqual(self.row(eid)[:2], ("failed", "admission_abandoned"))
 
     def test_the_schema_allows_only_this_settlement(self):
         execution, _ = self.register()
@@ -1496,6 +1539,14 @@ class AbandonedAdmissionConcurrencyTests(_Base):
                     ("active", None, None),
                 )
                 self.assertEqual(attempt.attempt_number, 1)
+        revived = [
+            row[0]
+            for row in self.conn.execute(
+                "SELECT resource_id FROM security_audit_events WHERE event = 'execution.revived'"
+            ).fetchall()
+        ]
+        # Every execution the sweep settled before its admission won is revived, once.
+        self.assertEqual(sorted(revived), sorted(settled))
 
 
 class AbandonedAdmissionUpgradeTests(_Base):

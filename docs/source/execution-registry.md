@@ -157,9 +157,12 @@ Each is recorded in the security audit log as `execution.settled` (reason
   records the first attempt. If the admission commits first, the row no longer
   matches; if the sweep commits first, the admission starts the first attempt of
   a `failed` execution, as a retry does, and the execution becomes `active`
-  again (`error_kind` cleared). A repeated sweep changes nothing.
+  again: `finished_at` and `error_kind` are cleared, and a trigger records
+  `execution.revived` in the security audit log in the same transaction. A
+  repeated sweep changes nothing.
 - A later repeat with the same idempotency key still starts its first attempt,
-  as for any `failed` execution.
+  as for any `failed` execution, and is audited as `execution.revived`.
+- Only the status changes: no row is ever deleted.
 - Each sweep settles at most 100, oldest first; the rest follow at the next sweep.
   Every replica sweeps; they never settle the same row twice.
 
