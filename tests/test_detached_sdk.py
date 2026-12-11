@@ -20,7 +20,7 @@ from nest.errors import (
     RemoteExecutionError,
     SubmissionNotAcknowledgedError,
 )
-from nest.execution import Execution
+from nest.execution import NO_MESSAGE_SHOWN, Execution
 from nest.proto import execution_pb2, execution_pb2_grpc
 
 EXECUTION_ID = uuid.uuid4().hex
@@ -169,6 +169,20 @@ def test_executions_without_a_result_raise_typed_errors(controller, state, field
         Execution.attach(EXECUTION_ID).result()
     assert caught.value.execution_id == EXECUTION_ID
     assert caught.value.state == state
+
+
+def test_a_failure_message_is_shown_or_the_absence_is_noted(controller):
+    # An empty message is a Slurm failure with none or a withheld one: neither is a colon.
+    controller.states = [status("FAILED", error_kind="slurm_job_failed")]
+    with pytest.raises(ExecutionFailedError) as caught:
+        Execution.attach(EXECUTION_ID).result()
+    assert str(caught.value) == (
+        f"Execution {EXECUTION_ID} failed (slurm_job_failed) ({NO_MESSAGE_SHOWN})"
+    )
+    controller.states = [status("FAILED", error_kind="slurm_job_failed", error_message="OOM")]
+    with pytest.raises(ExecutionFailedError) as caught:
+        Execution.attach(EXECUTION_ID).result()
+    assert str(caught.value) == f"Execution {EXECUTION_ID} failed (slurm_job_failed): OOM"
 
 
 def test_a_function_that_raised_raises_its_remote_error(controller):

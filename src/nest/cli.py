@@ -107,7 +107,7 @@ from .config import (
     load_client_config,
 )
 from .errors import ProjectSelectionError
-from .execution import DEFAULT_LOG_BYTES, MAX_LOG_BYTES, MESSAGE_HIDDEN
+from .execution import DEFAULT_LOG_BYTES, MAX_LOG_BYTES, NO_MESSAGE_SHOWN
 from .login import (
     AuthError,
     CredentialsFileError,
@@ -1172,8 +1172,8 @@ def _outcome_status(status) -> int:
 
 
 def error_text(kind: str, message: str | None) -> str:
-    """`kind: message`, or the kind with a note when the Controller withheld the message (#338)."""
-    return f"{kind}: {message}" if message else f"{kind} ({MESSAGE_HIDDEN})"
+    """`kind: message`, or the kind with a note when the message is empty (#338)."""
+    return f"{kind}: {message}" if message else f"{kind} ({NO_MESSAGE_SHOWN})"
 
 
 def _print_status(status) -> None:

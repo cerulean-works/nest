@@ -112,8 +112,14 @@ SUBMIT_RETRIES = 3
 _RETRYABLE = frozenset({grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED})
 
 
-MESSAGE_HIDDEN = "message hidden: visible to the submitter and Project admins"
-"""Said in place of an `error_message` the Controller withheld (#338); the Console's Output notice words it alike."""
+NO_MESSAGE_SHOWN = (
+    "no message shown: none was recorded, or it is visible only to the submitter and Project admins"
+)
+"""
+Said in place of an empty `error_message`. The wire carries no flag for "withheld"
+(#338), and a failure such as a Slurm timeout has no message at all, so the note
+covers both without claiming either.
+"""
 
 
 @dataclass(frozen=True)
@@ -900,7 +906,11 @@ class Execution:
         if status.state == "FAILED" and status.error_kind != "remote_application_error":
             raise ExecutionFailedError(
                 f"Execution {self.id} failed ({status.error_kind})"
-                + (f": {status.error_message}" if status.error_message else f" ({MESSAGE_HIDDEN})"),
+                + (
+                    f": {status.error_message}"
+                    if status.error_message
+                    else f" ({NO_MESSAGE_SHOWN})"
+                ),
                 **details,
             )
         config = load_client_config()
