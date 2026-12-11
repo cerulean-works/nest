@@ -367,16 +367,20 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertNotIn("If Main moves", retired)
 
     def test_draft_notes_name_the_candidate_schema_head(self):
-        # #152: the notes must not lag the migration chain of the candidate.
+        # #152: the notes must not lag the migration chain of the candidate. v0.1.0a5
+        # is published, so a later head is named by the unreleased notes instead.
         migrations = sorted((ROOT / "src" / "nest" / "db" / "migrations").glob("[0-9]*.sql"))
         head = migrations[-1].stem
+        number = head.split("_", 1)[0]
         notes = self.notes()
         (facts,) = [
             line for line in notes.splitlines() if "Minimum Controller database schema" in line
         ]
-        self.assertIn(f"`{head}`", facts)
-        number = head.split("_", 1)[0]
-        self.assertIn(f"schema `{number}`", notes)
+        if f"`{head}`" in facts:
+            self.assertIn(f"schema `{number}`", notes)
+            return
+        unreleased = (ROOT / "docs" / "release-notes" / "unreleased.md").read_text()
+        self.assertIn(f"`{head}`", unreleased)
 
     def test_the_tag_gate_is_not_circular(self):
         # #152 (G4): the candidate is checked before the tag from its commit, and the

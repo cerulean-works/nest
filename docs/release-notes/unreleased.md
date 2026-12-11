@@ -117,6 +117,14 @@
   failed with the reason. Platform administrators get an **Environment build
   log** tab (`env-<job>.out`, masked and audited like the worker log); other
   roles see only the state and reason.
+- **A run's timeline shows when the worker's `sbatch` started, with one label.**
+  Runs with and without an environment both say "Slurm submission started
+  (sbatch)". The time is recorded when the Controller passes its durable fence
+  immediately before the worker's `sbatch`, so it is when submission began, not proof
+  Slurm accepted a job: the "Slurm job … recorded" row stays the evidence of that.
+  Runs from before the upgrade show no time on that row. Needs the Controller
+  database at schema `0041_attempt_worker_sbatch_at` (additive column, no backfill;
+  run `nest-db upgrade`) (#352).
 
 ## Documentation
 
