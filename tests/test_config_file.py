@@ -324,6 +324,8 @@ class PrecedenceTests(FileTestCase):
             "NEST_PLATFORM_LAB_PARTITIONS": "gpu-long",
             "NEST_PLATFORM_LAB_PARTITION_GPU_LONG_MAX_TIME": "2-00:00:00",
             "NEST_PLATFORM_LAB_PARTITION_GPU_LONG_CPUS_PER_NODE": "8",
+            "NEST_PLATFORM_LAB_ENV_BUILD_EXCLUDE": "gpu[01-04],cpu12",
+            "NEST_PLATFORM_LAB_ENV_BUILD_CONSTRAINT": "h200",
             "NEST_PLATFORM_CAMPUS_SSH_MODE": "B",
             "NEST_PLATFORM_CAMPUS_SSH_USER": "svc",
             "NEST_PLATFORM_CAMPUS_LOGIN_NODES": "campus.example.edu",
@@ -344,6 +346,8 @@ account = "lab"
 workdir = "/home/svc/nest"
 partition = "gpu"
 partitions = ["gpu-long"]
+env_build_exclude = "gpu[01-04],cpu12"
+env_build_constraint = "h200"
 
 [platforms.partition_settings.gpu-long]
 max_time = "2-00:00:00"
@@ -363,6 +367,11 @@ name = "Campus cluster"
         from_env = load_controller_config({**environ, **native})
         self.assertEqual(from_file.summary()["platforms"], from_env.summary()["platforms"])
         self.assertEqual(from_file.default_platform, "campus")
+        # #404's environment build placement settings are keys too.
+        lab = from_file.platforms["lab"].shape
+        self.assertEqual(
+            (lab.env_build_exclude, lab.env_build_constraint), ("gpu[01-04],cpu12", "h200")
+        )
         # One variable of the environment form still overrides the file's value.
         override = self.resolve(text, **environ, NEST_PLATFORM_LAB_ACCOUNT="other")
         self.assertEqual(load_controller_config(override.environ).platforms["lab"].account, "other")
