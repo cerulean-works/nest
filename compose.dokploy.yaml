@@ -1,7 +1,9 @@
 # Environment-first deployment for Dokploy and similar platforms: use this file alone.
 # Every setting and credential comes from the deployment's Environment panel (the
-# .env next to this file); no host file or directory has to be mounted. Durable
-# state lives in named volumes that survive redeploys: the Tailscale node identity
+# .env next to this file); no host file or directory has to be mounted. The
+# Controller's non-secret settings may instead be given as one nest.toml document in
+# NEST_CONFIG_TOML (docs/source/controller-config-file.md); secrets stay in the panel.
+# Durable state lives in named volumes that survive redeploys: the Tailscale node identity
 # (tailscale-state) and, with the local-db profile, PostgreSQL (postgres-data).
 # Self-contained because Dokploy rewrites YAML before Compose resolves it.
 #
@@ -26,6 +28,15 @@ services:
     env_file:
       - path: ${NEST_PLATFORMS_ENV_FILE:-./platforms.env}
         required: false
+    # The Controller's configuration file (#393; docs/source/controller-config-file.md)
+    # at its default path, /etc/nest/nest.toml, from NEST_CONFIG_TOML. Unset leaves a
+    # file holding only a comment: no settings, so the environment below alone
+    # configures the Controller, as before. A non-empty variable below overrides the
+    # file's key for it.
+    configs:
+      - source: nest_config
+        target: /etc/nest/nest.toml
+        mode: 0444
     environment:
       NEST_CONTROLLER_BIND: 0.0.0.0:50051
       NEST_EXECUTOR: ${NEST_EXECUTOR:-slurm}
@@ -213,6 +224,11 @@ services:
     pull_policy: build
     command: ["nest-db", "upgrade"]
     restart: "no"
+    # The same configuration file as the Controller, for its [database] options.
+    configs:
+      - source: nest_config
+        target: /etc/nest/nest.toml
+        mode: 0444
     environment:
       NEST_DATABASE_URL: ${NEST_DATABASE_URL:-}
       NEST_DATABASE_TLS_REQUIRED: ${NEST_DATABASE_TLS_REQUIRED:-}
@@ -639,6 +655,11 @@ secrets:
     environment: NEST_GRPC_CLOUDFLARE_DNS_API_TOKEN
 
 configs:
+  # The Controller's nest.toml, from NEST_CONFIG_TOML. Secrets never belong in it: the
+  # Controller refuses them at startup. The default is a TOML comment, a valid empty
+  # file (an empty `content` would bind-mount the project directory; see below).
+  nest_config:
+    content: "${NEST_CONFIG_TOML:-# No configuration file: the environment configures Nest.}"
   # The local-db server's TLS certificate chain and private key (#127). Unset
   # leaves the server as it was, without TLS. Never let these be empty: Compose
   # treats an empty `content` as no source and bind-mounts the project directory

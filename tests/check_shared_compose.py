@@ -399,12 +399,33 @@ def check_local_db_tls_configs():
     assert labels["works.cerulean.nest.postgres-tls-cert"] == "none", "renewal recreates"
 
 
+def check_dokploy_config_file(dokploy):
+    """#393: the Controller and migrate read nest.toml at its default path from an
+    inline config. Unset, it is a valid TOML document with no settings."""
+    import tomllib
+
+    [mount] = dokploy["services"]["controller"]["configs"]
+    assert mount["source"] == "nest_config" and mount["target"] == "/etc/nest/nest.toml", mount
+    content = dokploy["configs"]["nest_config"]["content"]
+    assert tomllib.loads(content) == {}, "the default file must hold no settings"
+    configured = render(
+        "compose.dokploy.yaml",
+        profiles=("migrate",),
+        NEST_TAILSCALE_AUTHKEY="",
+        NEST_CONFIG_TOML="[controller]\nlog_level = 'DEBUG'\n",
+    )
+    assert "log_level" in configured["configs"]["nest_config"]["content"]
+    [migrate] = configured["services"]["migrate"]["configs"]
+    assert migrate["target"] == "/etc/nest/nest.toml", migrate
+
+
 def check_dokploy(dokploy):
     """The environment-first file needs no host file and keeps state in volumes."""
     services = dokploy["services"]
     assert set(services) == {"controller", "tailscale"}, "Optional services need a profile"
     controller, sidecar = services["controller"], services["tailscale"]
     assert not controller.get("volumes"), "The Controller must not need a host mount"
+    check_dokploy_config_file(dokploy)
     assert not controller.get("ports") and not sidecar.get("ports")
     assert not controller.get("secrets"), "Controller must not receive the Auth Key"
     assert not set(controller["environment"]) & SIDECAR_ONLY

@@ -52,6 +52,10 @@ without one, jobs run a legacy `project/` checkout on the cluster.
 
 The Controller listens on the configured network address.
 
+The same settings can instead live in a configuration file, `/etc/nest/nest.toml`
+or the file `NEST_CONFIG_FILE` names; see
+[Move to a configuration file](#move-to-a-configuration-file).
+
 The Tailscale binding example requires a locally configured Tailscale network interface.
 
 With a database and session authentication, a plaintext Tailnet listener also
@@ -410,6 +414,40 @@ rm -rf "$NEST_SLURM_WORKDIR/project"
 A Controller without `NEST_WORKER_BUNDLE` (a source checkout) still submits
 `project/scripts/worker.sbatch` and logs a warning at startup. Rolling back to a
 Controller release from before worker bundles needs that checkout again.
+
+## Move to a configuration file
+
+The Controller reads its non-secret settings from `nest.toml`
+([Controller configuration file](controller-config-file)). Environment-only
+deployments keep working unchanged: with no file at `/etc/nest/nest.toml` and no
+`NEST_CONFIG_FILE`, the Controller reads only its environment, and logs a
+deprecation warning naming each variable the file could hold. To move:
+
+1. Run `nest-controller config show` where the Controller runs (for example
+   `docker compose exec controller nest-controller config show`). It lists every
+   setting that is set, with its file key; secrets are redacted.
+2. Write those keys into `nest.toml`, starting from `nest.toml.example`. Leave
+   secrets out (the database password, Google client secret, SMTP password, private
+   keys and inline certificates): they stay in the environment, or in files the
+   `*_file` keys name. Replace `NEST_PLATFORMS`, `NEST_PLATFORM_<ID>_*` and
+   `NEST_PLATFORMS_ENV` with `[[platforms]]` tables.
+3. Put the file where the Controller reads it. With `compose.dokploy.yaml`, paste
+   it into the `NEST_CONFIG_TOML` variable: Compose mounts it read-only at
+   `/etc/nest/nest.toml` for the Controller and `migrate`. Elsewhere, mount or copy
+   it to `/etc/nest/nest.toml`, or set `NEST_CONFIG_FILE` to its absolute path.
+4. Validate it before the restart, in the Controller's environment:
+   `nest-controller config check --file <path>`. It exits 2 and names each problem.
+5. Remove each moved variable from the environment. A variable left set (and not
+   empty) still overrides the file's key; the startup log names every such
+   override. The Compose files always set a few variables, such as
+   `NEST_CONTROLLER_BIND` and `NEST_EXECUTOR`, so those stay in the environment
+   and in the warning (see [Precedence](controller-config-file#precedence)).
+   Restart (in Dokploy, **Deploy**) and confirm the log line
+   `Controller configuration file /etc/nest/nest.toml`.
+
+No database migration is involved. To roll back, restore the environment variables
+and remove the file (or unset `NEST_CONFIG_TOML`); a Controller release from before
+the configuration file ignores it, so restore the variables before downgrading.
 
 ## Verify the deployment
 

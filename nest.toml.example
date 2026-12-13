@@ -1,0 +1,87 @@
+# Example Controller configuration file (docs/source/controller-config-file.md).
+#
+# Copy it to /etc/nest/nest.toml (or point NEST_CONFIG_FILE at it), replace the
+# placeholders, and validate it with `nest-controller config check`. Every key is
+# optional; an unset key keeps its built-in default. A non-empty environment
+# variable overrides the key for it.
+#
+# Secrets never belong here: the Controller refuses them at startup. Give the
+# database password, Google client secret, SMTP password, private keys and inline
+# certificates as environment variables, or point the *_file keys below at files.
+
+[controller]
+bind = "0.0.0.0:50051"
+executor = "slurm"
+log_level = "INFO"
+public_url = "https://nest.example.com"
+# auth = "session"                        # the default with a database
+# allow_plaintext = true                  # only on an encrypted private network
+result_timeout = 600
+environment_timeout = 1800
+
+[tls]
+# cert_file = "/run/secrets/nest-tls.crt"
+# key_file = "/run/secrets/nest-tls.key"
+
+[grpc]
+max_workers = 4
+max_concurrent_rpcs = 32
+# allowed_peers = ["10.0.0.0/8"]
+# trusted_proxies = ["10.0.0.2"]
+
+[limits]
+admission_policy = "bounded"
+active_per_user = 8
+active_per_project = 32
+walltime = "1-00:00:00"
+
+[ssh]
+timeout = 60
+# identity_file = "/run/secrets/nest-ssh-key"
+# known_hosts = "/run/secrets/nest-known-hosts"
+
+[database]
+# The URL without a password; give the password as NEST_DATABASE_PASSWORD or
+# NEST_DATABASE_PASSWORD_FILE.
+url = "postgresql://nest@db.example.internal:5432/nest"
+tls_required = true
+sslmode = "verify-full"
+# sslrootcert = "/run/secrets/db-ca.crt"
+pool_max_size = 10
+
+[email]
+enabled = false
+# from = "Nest <nest@example.com>"
+
+[email.smtp]
+# host = "smtp.example.com"
+# port = 587
+# username = "nest"
+# password_file = "/run/secrets/smtp-password"
+
+[auth]
+http_bind = "0.0.0.0:8080"
+
+[auth.google]
+# client_id = "<client-id>.apps.googleusercontent.com"
+# client_secret_file = "/run/secrets/google-client-secret"
+# redirect_url = "https://nest.example.com/auth/google/callback"
+
+[console]
+# controller_address = "grpc.nest.example.com:443"
+# controller_tls = true
+
+[[platforms]]
+id = "example"
+name = "Example cluster"
+operator = "example-hpc"
+login_nodes = ["login1.example.org", "login2.example.org:2222"]
+ssh_user = "nest"
+account = "<slurm-account>"
+partition = "gpu"
+partitions = ["gpu-long"]
+time = "00:05:00"
+workdir = "/work/nest"
+
+[platforms.partition_settings.gpu-long]
+max_time = "2-00:00:00"

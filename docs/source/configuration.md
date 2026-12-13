@@ -3,10 +3,12 @@
 This page is the reference for every Nest setting, for users of the SDK and CLI
 and for operators of a Controller.
 
-Nest is configured only through environment variables. The same names work for a
+Nest is configured through environment variables. The same names work for a
 native process (`python -m nest.controller`), Docker Compose, and Dokploy. No project
-checkout, YAML or JSON configuration file, or `.env` file is required: Compose reads
-`.env` only as a convenience, and a native process reads only its own environment.
+checkout or `.env` file is required: Compose reads `.env` only as a convenience, and
+a native process reads only its own environment. A Controller can instead read its
+non-secret settings from a TOML file, with each environment variable still
+overriding its key; see [Controller configuration file](controller-config-file).
 Credentials can be given directly in the environment or as files; see
 [Credential sources](#credential-sources). They never belong in the repository.
 
