@@ -284,7 +284,11 @@ Fix it with one of these Platform settings (see
 - `ENV_BUILD_PARTITION`: a partition whose nodes all have `apptainer` on the
   batch job's `PATH`, when only some partitions do.
 
-The worker job (`scripts/worker.sbatch`) still runs `apptainer` from its `PATH`.
+`ENV_BUILD_APPTAINER` applies to the environment build only. The worker job
+(`scripts/worker.sbatch`) still runs `apptainer` from the batch job's `PATH` and has
+no such setting, so every node a call's worker may land on also needs `apptainer` on
+that `PATH`; a node without it fails the call with `apptainer: command not found` in
+the job log.
 
 ### Worker bundle
 
