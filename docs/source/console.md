@@ -166,8 +166,8 @@ run in. Like the SDK's listing, the answer is advice; every call is authorized a
 
 Each profile has an `id` in `GET /api/connect`: `private` (Private network), `public-gateway`
 (this deployment's own gateway over TLS, such as Main's), `direct-tls` (any other address over TLS)
-and `hosted`. Before #396 the three explicit-address profiles all used `private`; nothing else
-read it, and a browser that remembered it falls back to the first profile.
+and `hosted`. Before #396 the three explicit-address profiles all used `private`. Only the Console reads
+the id, and it does not store it.
 
 The private profile is listed first, but when the server offers the hosted gateway the
 page starts on it; the user can still choose the private network.

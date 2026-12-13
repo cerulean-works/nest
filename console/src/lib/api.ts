@@ -87,6 +87,13 @@ const send = (
 let refreshing: Promise<boolean> | null = null;
 
 /**
+ * How far this browser's clock runs ahead of the server's, in ms, from the last refresh answer's
+ * `Date` header. The expiry hint is the server's time, so a fast clock would otherwise make every
+ * request refresh first.
+ */
+let clockAhead = 0;
+
+/**
  * Renews the access token from the refresh cookie: true when renewed, false when the session has
  * ended. Any other failure (Nest unreachable, a 5xx) throws, so a valid session is never taken
  * for a signed-out one.
@@ -99,6 +106,8 @@ let refreshing: Promise<boolean> | null = null;
 function refresh(fetch: typeof globalThis.fetch): Promise<boolean> {
 	const renew = async () => {
 		const response = await send(fetch, 'POST', '/auth/session/refresh');
+		const served = Date.parse(response.headers.get('Date') ?? '');
+		if (!Number.isNaN(served)) clockAhead = Date.now() - served;
 		if (response.ok) return true;
 		if (response.status === 401) return false;
 		throw new ApiError(response.status, null);
@@ -123,7 +132,7 @@ async function renewAhead(fetch: typeof globalThis.fetch): Promise<void> {
 	if (typeof document === 'undefined') return;
 	const hint = document.cookie.split('; ').find((c) => c.startsWith('nest_access_exp='));
 	const expires = Number(hint?.slice('nest_access_exp='.length));
-	if (!expires || expires - Date.now() / 1000 > EXPIRY_MARGIN_S) return;
+	if (!expires || expires - (Date.now() - clockAhead) / 1000 > EXPIRY_MARGIN_S) return;
 	await refresh(fetch).catch(() => false);
 }
 

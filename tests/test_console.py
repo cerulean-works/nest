@@ -1495,15 +1495,46 @@ class ConsoleBrowserTests(_BrowserBase):
         )
         self.assert_clean()
 
+    def hint(self) -> Any:
+        [cookie] = [c for c in self.context.cookies() if c["name"] == "nest_access_exp"]
+        return cookie
+
+    def test_the_server_issues_a_readable_expiry_hint(self):
+        self.sign_in()
+        cookie = self.hint()
+        self.assertFalse(cookie["httpOnly"])
+        self.assertEqual((cookie["sameSite"], cookie["path"]), ("Lax", "/"))
+        self.assertFalse(cookie["secure"])  # the test origin is http://localhost
+        body = self.page.evaluate("fetch('/auth/session').then(r => r.json())")
+        expires = datetime.fromisoformat(body["access_expires_at"])
+        self.assertEqual(int(cookie["value"]), round(expires.timestamp()))
+        # It outlives the access token (it lasts as long as the refresh session).
+        self.assertGreater(cookie["expires"], expires.timestamp())
+        # A refresh issues a new one, and signing out clears it.
+        before = self.hint()["value"]
+        self.conn.execute("UPDATE session_access_tokens SET expires_at = now() + interval '1 min'")
+        self.page.evaluate("fetch('/auth/session/refresh', {method: 'POST'})")
+        self.page.wait_for_function(
+            "v => document.cookie.includes('nest_access_exp') "
+            "&& !document.cookie.includes('nest_access_exp=' + v)",
+            arg=before,
+        )
+        self.page.get_by_role("button", name=re.compile("^Account: ")).click()
+        self.page.get_by_role("menuitem", name="Sign out").click()
+        self.page.get_by_text("You have signed out.").wait_for()
+        self.assertEqual([c for c in self.context.cookies() if c["name"] == "nest_access_exp"], [])
+
     def expire_access_token(self):
-        """What a browser does once the access token lapses: its cookie is gone, and
-        only the readable expiry hint is left."""
+        """What a browser does once the access token lapses: its cookie is gone, and the
+        server's own hint is left, now in the past."""
         self.conn.execute(
             "UPDATE session_access_tokens SET created_at = now() - interval '10 min', expires_at = now() - interval '1 s'"
         )
+        hint = self.hint()
         self.context.clear_cookies(name="nest_session")
+        self.context.clear_cookies(name="nest_access_exp")
         self.context.add_cookies(
-            [{"name": "nest_access_exp", "value": "1", "url": self.base, "sameSite": "Lax"}]
+            [{"name": hint["name"], "value": str(int(hint["value"]) - 3600), "url": self.base}]
         )
 
     def test_expired_access_token_page_load_logs_no_console_error(self):
