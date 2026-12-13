@@ -95,6 +95,14 @@ export interface Connect {
 	/** The `NEST_AUTH_URL` line; null where the CLI's default already names this Nest. */
 	auth_export: string | null;
 	install: string;
+	/**
+	 * What `install` pins: the release `tag`, the `revision` this Controller was built from, or
+	 * `main` when the build recorded no commit. Optional: an older server always installed `@main`
+	 * (or its tag) and says neither.
+	 */
+	install_ref?: 'tag' | 'revision' | 'main' | string;
+	/** The full commit this Controller was built from, or null when unknown. */
+	build_revision?: string | null;
 	setup: { label: string; command: string }[];
 	profiles: ConnectProfile[];
 	/**

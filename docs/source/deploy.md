@@ -50,6 +50,19 @@ A Controller run from a source checkout, as above, has no bundle unless you buil
 one and point `NEST_WORKER_BUNDLE` at it (see [Worker bundle](#worker-bundle));
 without one, jobs run a legacy `project/` checkout on the cluster.
 
+The image also records the commit it was built from, and its entrypoint sets
+`NEST_BUILD_REVISION` to it, so the Console's *Connect* page installs the SDK of
+that exact commit ([Connect to a Project](console#connect-to-a-project)). The
+build reads the commit from the checkout's `.git` metadata (`HEAD` and its refs
+only; see `docker/build-revision.sh`), which a Compose or Dokploy build of a Git
+checkout has. A build context without it, such as a source archive or a `git
+worktree`, records nothing unless you pass `--build-arg NEST_BUILD_REVISION=<full
+commit>`; the Console then installs the development build and says so. Check the
+recorded value with `docker compose exec controller cat /opt/nest/REVISION`. A
+Controller run from a source checkout can set `NEST_BUILD_REVISION` itself; in the
+image, the recorded commit wins over the environment, so a stale setting cannot
+pin another commit.
+
 The Controller listens on the configured network address.
 
 The same settings can instead live in a configuration file, `/etc/nest/nest.toml`

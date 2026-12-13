@@ -100,7 +100,15 @@ source = { git = "https://github.com/cerulean-works/nest?rev=main#<commit>" }
 An SDK from `@main` can be newer than, and incompatible with, the Controller of
 the Release deployment, so do not use it there once the release is published.
 Choosing the Main deployment's endpoint stays an explicit setting. To pin a
-specific commit, replace `@main` with `@<commit>`.
+specific commit, replace `@main` with `@<commit>`. For the Main deployment, its
+Console's *Connect* page shows that command with the exact commit Main runs
+already filled in; it offers `@main` only when the Controller does not know its
+commit, and says so ([Connect to a Project](console#connect-to-a-project)).
+
+Inside a remote call that runs in your project's environment, the Platform
+supplies its own `nest` in place of the one your `uv.lock` pins, so
+`nest.__version__` and `importlib.metadata.version("nest")` there report the
+version of the Platform's worker, not of your lock.
 
 **Older tags.** `v0.1.0a1` to `v0.1.0a4` predate sign-in: an SDK installed from one
 of them has no `nest` command and sends no session, so an authenticated

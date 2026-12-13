@@ -34,6 +34,10 @@ jobs:
               docker compose -f compose.tailscale-shared.yaml config --quiet
               NEST_TAILSCALE_AUTHKEY= docker compose -f compose.dokploy.yaml config --quiet
               python tests/check_shared_compose.py
+              # The image records the commit it was built from, and its entrypoint
+              # exports it for the Console's install command (#395).
+              test "$(docker run --rm nest-controller:test sh -c 'echo "$NEST_BUILD_REVISION"')" \
+                = "$(git rev-parse HEAD)"
               # The image has no test runner (pytest is a development dependency), so
               # the run installs the locked `test` group, hash-checked, outside its venv.
               uv export --frozen --only-group test --no-emit-project \

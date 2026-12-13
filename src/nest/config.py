@@ -1331,12 +1331,35 @@ class ConsoleConnectConfig:
         install_ref (`str`): `NEST_CONSOLE_INSTALL_REF`, the Git ref of the install
             command the panel shows: `main` (the default, for a Main deployment) or a
             release tag such as `v0.1.0a5` (for a Release deployment).
+        build_revision (`str | None`): `NEST_BUILD_REVISION`, the full commit the
+            Controller image was built from (set by the image build, not by the
+            operator), or `None` when the build did not record it. With
+            `install_ref` left at `main`, the panel installs this commit instead.
     """
 
     controller_address: str | None = None
     controller_tls: bool | None = None
     hosted_profile: str = "off"
     install_ref: str = "main"
+    build_revision: str | None = None
+
+    @property
+    def install_pin(self) -> str:
+        """
+        The Git ref the panel's install command names: the release tag when
+        `install_ref` is one, else the Controller's own `build_revision`, else
+        `main` (the development build, which can be newer than this Controller).
+        """
+        if self.install_ref != "main":
+            return self.install_ref
+        return self.build_revision or "main"
+
+    @property
+    def install_source(self) -> str:
+        """What [`config.ConsoleConnectConfig.install_pin`] is: `tag`, `revision` or `main`."""
+        if self.install_ref != "main":
+            return "tag"
+        return "revision" if self.build_revision else "main"
 
     def summary(self) -> dict[str, object]:
         """Returns a log-safe description of the Console's connection profiles."""
@@ -1345,6 +1368,7 @@ class ConsoleConnectConfig:
             "controller_tls": self.controller_tls,
             "hosted_profile": self.hosted_profile,
             "install_ref": self.install_ref,
+            "build_revision": self.build_revision,
         }
 
 
@@ -3727,16 +3751,30 @@ def _console_connect(reader: _Reader, redirect_url: str | None) -> ConsoleConnec
             "NEST_CONSOLE_INSTALL_REF must be main or a release tag such as v0.1.0a5; "
             f"got {install_ref!r}"
         )
+    build_revision = reader.get("NEST_BUILD_REVISION")
+    if build_revision is not None and not _BUILD_REVISION.fullmatch(build_revision):
+        reader.fail(
+            "NEST_BUILD_REVISION must be the full 40-character commit the image was built "
+            f"from, or empty; got {build_revision[:48]!r}"
+        )
     if len(reader.problems) > before:
         return ConsoleConnectConfig()
     return ConsoleConnectConfig(
-        address, tls if address is not None else None, hosted, install_ref=install_ref
+        address,
+        tls if address is not None else None,
+        hosted,
+        install_ref=install_ref,
+        build_revision=build_revision,
     )
 
 
 _INSTALL_REF = re.compile(r"main|v\d{1,4}\.\d{1,4}\.\d{1,4}(?:(?:a|b|rc)\d{1,4})?")
 """`NEST_CONSOLE_INSTALL_REF`: `main` or a release tag. Nothing else can reach the
 copied install command."""
+
+_BUILD_REVISION = re.compile(r"[0-9a-f]{40}")
+"""`NEST_BUILD_REVISION`: a full lowercase commit ID, the only other ref the copied
+install command can name."""
 
 
 def load_database_config(environ: Mapping[str, str] | None = None) -> DatabaseConfig:

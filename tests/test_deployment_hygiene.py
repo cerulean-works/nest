@@ -7,6 +7,7 @@ checkout (for example inside the Controller image, where only `tests/` is mounte
 import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -148,6 +149,53 @@ class DeploymentHygieneTests(unittest.TestCase):
                     re.match(r"(?:\*\*/)?(?:\.env|ssh|secrets|files|tailscale-state)\b", rule),
                     f"{rule} would add deployment credentials to the image",
                 )
+        # Git metadata only to name the image's commit (#395): never `.git/config`,
+        # which can hold a credential-bearing remote URL, nor objects or hooks.
+        git = [rule for rule in included if rule.startswith(".git")]
+        self.assertEqual(
+            sorted(git), [".git/HEAD", ".git/packed-refs", ".git/refs/", ".git/refs/**"]
+        )
+
+
+class BuildRevisionTests(unittest.TestCase):
+    """`docker/build-revision.sh`: the commit the Controller image records (#395)."""
+
+    COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+    def revision(self, context: Path, given: str = "") -> str:
+        return subprocess.run(
+            ["sh", str(ROOT / "docker" / "build-revision.sh"), given, str(context)],
+            capture_output=True,
+            check=True,
+            text=True,
+        ).stdout
+
+    def test_reads_a_detached_head_a_branch_or_a_packed_ref(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            git = Path(tmp) / ".git"
+            (git / "refs" / "heads").mkdir(parents=True)
+            (git / "HEAD").write_text(f"{self.COMMIT}\n")
+            self.assertEqual(self.revision(Path(tmp)), f"{self.COMMIT}\n")
+            (git / "HEAD").write_text("ref: refs/heads/main\n")
+            self.assertEqual(self.revision(Path(tmp)), "")
+            other = "f" * 40
+            (git / "packed-refs").write_text(
+                f"# pack-refs with: peeled fully-peeled sorted\n{other} refs/heads/dev\n"
+                f"{self.COMMIT} refs/heads/main\n"
+            )
+            self.assertEqual(self.revision(Path(tmp)), f"{self.COMMIT}\n")
+            (git / "refs" / "heads" / "main").write_text(f"{other}\n")
+            self.assertEqual(self.revision(Path(tmp)), f"{other}\n")
+
+    def test_the_build_argument_wins_and_anything_but_a_full_commit_is_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.revision(Path(tmp)), "")  # No checkout.
+            (Path(tmp) / ".git").write_text("gitdir: /elsewhere\n")  # A worktree.
+            self.assertEqual(self.revision(Path(tmp)), "")
+            self.assertEqual(self.revision(Path(tmp), self.COMMIT), f"{self.COMMIT}\n")
+            for bad in ("0123456", self.COMMIT.upper(), self.COMMIT + "0", "$(id)", "main"):
+                with self.subTest(given=bad):
+                    self.assertEqual(self.revision(Path(tmp), bad), "")
 
 
 class HostKeyPatternTests(unittest.TestCase):
