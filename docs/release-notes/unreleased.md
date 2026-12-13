@@ -195,6 +195,21 @@
   build log reports each environment's size
   ([Environment disk use](https://docs.cerulean.works/nest/main/guide/deploy#environment-disk-use))
   (#322).
+- **The environment build finds Apptainer through a Platform setting (#376).**
+  `NEST_SLURM_ENV_BUILD_APPTAINER` (or `NEST_PLATFORM_<ID>_ENV_BUILD_APPTAINER`)
+  names the `apptainer` the build runs, an absolute path or a command on the
+  build job's `PATH` (default `apptainer`, the earlier behavior). A build on a node
+  without it now fails before `uv sync` with
+  `apptainer not found on <node> (looked for '<value>')` and a hint naming this
+  setting and `ENV_BUILD_PARTITION`, instead of `apptainer: command not found` and
+  `uv sync failed with exit status 127`. Older Controllers refuse
+  `NEST_PLATFORM_<ID>_ENV_BUILD_APPTAINER`; remove it before rolling back. See
+  [Apptainer on the build nodes](https://docs.cerulean.works/nest/main/guide/deploy#apptainer-on-the-build-nodes).
+- **A failed job's error names pending reasons only when it never started
+  (#376).** A build or worker that started and then failed or timed out no longer
+  ends its error with `Pending reasons seen: …`, which pointed at the queue
+  instead of the build's own error. A job that never left the queue (a queue
+  timeout, or a cancellation while pending) keeps them.
 - **CPU-only calls and the CPU partition (#315).** A CPU-only call (`gpu=0`,
   such as the Quickstart's `@nest.remote(cpu=1)`) used to hold the worker
   script's default GPU and `MEMORY_PER_GPU` of memory on the default partition.

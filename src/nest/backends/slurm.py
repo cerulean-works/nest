@@ -67,6 +67,9 @@ _STARTED_STATES = (
 )
 """Slurm states showing that a job left the queue and started on a node."""
 
+_RAN_STATES = ("FAILED", "OUT_OF_MEMORY", "TIMEOUT")
+"""Final states only a job that started can reach, even one that ended between polls."""
+
 _EXECUTION_ID = re.compile(r"[0-9a-f]{32}")
 """Execution IDs: a UUID4 as 32 lowercase hexadecimal characters."""
 
@@ -3019,7 +3022,9 @@ class SlurmBackend:
         Every change of state or pending reason is logged. A QoS or association
         limit, or a reason the job cannot outwait, is logged as a warning with the
         job's partition, QoS, account, and requested resources, plus a suggested fix.
-        Pending reasons seen while polling are kept in timeout messages. Normal
+        Pending reasons seen while polling are kept in the messages of a job that
+        never started (a queue timeout, or a failure such as a cancellation while
+        pending); a job that started reports how it ended without them. Normal
         congestion, such as `Priority` or `Resources`, only ever ends in the
         polling deadline.
 
@@ -3103,7 +3108,10 @@ class SlurmBackend:
             pending_category = info.pending_category
             if info.reason and pending_category is not None and info.reason not in reasons:
                 reasons.append(info.reason)
-            history = _pending_history(reasons)
+            # Reasons a job waited for before it ran do not explain how it ended (#376):
+            # they are reported only for a job that never started.
+            ran = started or state.startswith(_RAN_STATES)
+            history = "" if ran else _pending_history(reasons)
 
             if state.startswith("TIMEOUT"):
                 raise ExecutionTimeoutError(
@@ -3475,7 +3483,7 @@ class SlurmBackend:
         The build asks for the Platform's environment-build allocation
         ([`config.JobShapePolicy`] `env_build_*`): by default no GPU flag and
         `--cpus-per-task=4`, on the call's partition. The script is also told the
-        Platform's `ENV_LINK_MODE`. The time limit stays the one in
+        Platform's `ENV_LINK_MODE` and `ENV_BUILD_APPTAINER`. The time limit stays the one in
         `scripts/environment-smoke.sbatch`.
 
         Args:
@@ -3533,6 +3541,7 @@ class SlurmBackend:
                 env_id,
                 self.config.worker_workdir,
                 self.config.shape.env_link_mode,
+                self.config.shape.env_build_apptainer,
             ),
         )
 
