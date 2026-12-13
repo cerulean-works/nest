@@ -298,3 +298,102 @@ def test_a_build_on_a_node_without_apptainer_fails_fast_naming_the_node(tmp_path
     # It stopped before uv sync, and before it created anything in the work directory.
     assert "uv sync" not in result.stderr + result.stdout
     assert list((tmp_path / "nest").iterdir()) == []
+
+
+# Build placement: ENV_BUILD_EXCLUDE and ENV_BUILD_CONSTRAINT (#403)
+
+_GOOD_EXCLUDE = ["gpu01", "gpu[01-04,07]", "gpu[01-04],cpu12-a.example", "n1,n2"]
+_BAD_EXCLUDE = ["gpu01;id", "gpu[01-", "$(id)", "a b", "gpu[]", "gpu[a]", ",n1", "n1,", "`x`"]
+_GOOD_CONSTRAINT = ["a100", "a100&ib", "(a100|h100)&ib", "[rack1|rack2]", "gpu*2&ib", "a^b"]
+_BAD_CONSTRAINT = ["a100;id", "&a100", "a100&", "a&&b", "(a100", "a100)", "$(id)", "a b", "a|"]
+
+
+@pytest.mark.parametrize("value", _GOOD_EXCLUDE)
+def test_exclude_accepts_slurm_hostlists(value):
+    assert _legacy_shape(NEST_SLURM_ENV_BUILD_EXCLUDE=value).env_build_exclude == value
+    assert JobShapePolicy(env_build_exclude=value).env_build_exclude == value
+
+
+@pytest.mark.parametrize("value", _BAD_EXCLUDE)
+def test_exclude_refuses_anything_else_at_startup(value):
+    with pytest.raises(ConfigError, match="ENV_BUILD_EXCLUDE"):
+        load_controller_config(_legacy(NEST_SLURM_ENV_BUILD_EXCLUDE=value))
+    with pytest.raises(ConfigError, match="ENV_BUILD_EXCLUDE"):
+        load_controller_config(_platform(NEST_PLATFORM_LAB_ENV_BUILD_EXCLUDE=value))
+    with pytest.raises(ValueError, match="env_build_exclude"):
+        JobShapePolicy(env_build_exclude=value)
+
+
+@pytest.mark.parametrize("value", _GOOD_CONSTRAINT)
+def test_constraint_accepts_feature_expressions(value):
+    assert _legacy_shape(NEST_SLURM_ENV_BUILD_CONSTRAINT=value).env_build_constraint == value
+
+
+@pytest.mark.parametrize("value", _BAD_CONSTRAINT)
+def test_constraint_refuses_anything_else_at_startup(value):
+    with pytest.raises(ConfigError, match="ENV_BUILD_CONSTRAINT"):
+        load_controller_config(_legacy(NEST_SLURM_ENV_BUILD_CONSTRAINT=value))
+    with pytest.raises(ValueError, match="env_build_constraint"):
+        JobShapePolicy(env_build_constraint=value)
+
+
+def test_platform_form_reaches_the_shape_and_diagnostics():
+    platform = load_controller_config(
+        _platform(
+            NEST_PLATFORM_LAB_ENV_BUILD_EXCLUDE="gpu[01-02]",
+            NEST_PLATFORM_LAB_ENV_BUILD_CONSTRAINT="a100",
+        )
+    ).provider
+    assert platform is not None
+    summary = platform.shape.summary()
+    assert summary["env_build_exclude"] == "gpu[01-02]"
+    assert summary["env_build_constraint"] == "a100"
+
+
+def test_build_sbatch_has_exclude_and_constraint_only_when_set():
+    args = _sbatch_args(JobShapePolicy(), account="proj")
+    assert not [a for a in args if a.startswith(("--exclude", "--constraint"))]
+    shape = JobShapePolicy(env_build_exclude="gpu[01-02]", env_build_constraint="a100&ib")
+    args = _sbatch_args(shape, account="proj")
+    assert "--exclude=gpu[01-02]" in args or "'--exclude=gpu[01-02]'" in args
+    assert "--constraint=a100&ib" in args or "'--constraint=a100&ib'" in args
+
+
+def test_a_users_own_submission_never_gets_the_build_placement():
+    backend = SlurmBackend(
+        SlurmConfig(
+            ssh_host="hpc",
+            account="acct",
+            partition="p",
+            time="00:05:00",
+            shape=JobShapePolicy(env_build_exclude="gpu01", env_build_constraint="a100"),
+        )
+    )
+    result = mock.Mock(returncode=0, stdout=b"7\n", stderr=b"")
+    with (
+        mock.patch.object(backend, "_require_session"),
+        mock.patch.object(backend.transport, "run", return_value=result) as run,
+    ):
+        backend.submit(workdir="/w", script="worker.sbatch", gpu=1)
+    command = run.call_args.args[0]
+    assert "--exclude" not in command and "--constraint" not in command
+
+
+def test_missing_apptainer_node_is_recorded_and_exclude_suggested(caplog):
+    backend = SlurmBackend(SlurmConfig(ssh_host="hpc", account="a", partition="p"))
+    tail = "error: apptainer not found on node42 (looked for 'apptainer')."
+    with caplog.at_level("WARNING"):
+        out = backend._suggest_exclude(5, tail)
+    assert "node=node42" in caplog.text
+    assert out is not None and "ENV_BUILD_EXCLUDE to node42" in out
+    assert backend._suggest_exclude(5, "other failure") == "other failure"
+    assert backend._suggest_exclude(5, None) is None
+    excluded = SlurmBackend(
+        SlurmConfig(
+            ssh_host="hpc",
+            account="a",
+            partition="p",
+            shape=JobShapePolicy(env_build_exclude="node42"),
+        )
+    )
+    assert excluded._suggest_exclude(5, tail) == tail

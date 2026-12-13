@@ -232,6 +232,12 @@
   `uv sync failed with exit status 127`. Older Controllers refuse
   `NEST_PLATFORM_<ID>_ENV_BUILD_APPTAINER`; remove it before rolling back. See
   [Apptainer on the build nodes](https://docs.cerulean.works/nest/main/guide/deploy#apptainer-on-the-build-nodes).
+- `NEST_PLATFORM_<ID>_ENV_BUILD_EXCLUDE` (and the `NEST_SLURM_` form) passes a Slurm
+  node list to the environment build job as `--exclude`, and `ENV_BUILD_CONSTRAINT` a
+  feature expression as `--constraint`, so a build can avoid nodes without Apptainer.
+  Both are validated at startup, apply to the build only, and show in the Platform's
+  diagnostics. A build failing with `apptainer not found on <node>` now logs the node
+  and suggests the exclude setting (#403).
 - **A failed job's error names pending reasons only when it never started
   (#376).** A build or worker that started and then failed or timed out no longer
   ends its error with `Pending reasons seen: …`, which pointed at the queue
