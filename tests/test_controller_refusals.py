@@ -45,7 +45,19 @@ def test_refusal_without_reason():
     assert error.reason is None and str(error) == "bad"
 
 
-def test_unknown_status_falls_back_to_code_and_details():
-    error = _controller_error(FakeCall(grpc.StatusCode.INTERNAL, "boom"), "addr", 900)
-    assert isinstance(error, ControllerRefusalError)
-    assert error.status == "INTERNAL" and error.details == "boom"
+def test_unclassified_status_is_left_to_propagate():
+    assert _controller_error(FakeCall(grpc.StatusCode.INTERNAL, "boom"), "addr", 900) is None
+    assert _controller_error(FakeCall(grpc.StatusCode.UNKNOWN, "boom"), "addr", 900) is None
+
+
+def test_raw_rpc_error_prints_code_and_details_not_its_repr():
+    from nest.progress import _reason
+
+    reason = _reason(FakeCall(grpc.StatusCode.INTERNAL, "boom"))
+    assert reason == "INTERNAL: boom"
+
+
+def test_cli_text_for_an_unclassified_rpc_error():
+    from nest.cli import _rpc_text
+
+    assert _rpc_text(FakeCall(grpc.StatusCode.UNKNOWN, "boom")) == "UNKNOWN: boom"

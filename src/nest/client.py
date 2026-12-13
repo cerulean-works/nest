@@ -459,8 +459,7 @@ def _controller_error(
             project_id=project_id,
         )
 
-    # Any other status keeps its code and details; a grpc internal type is never shown.
-    return _refusal(call, status)
+    return None
 
 
 _REFUSAL_STATUSES = frozenset(

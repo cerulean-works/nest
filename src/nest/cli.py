@@ -545,7 +545,7 @@ def _projects(args) -> int:
             tls=client.tls,
             submits=False,  # listing Projects submits nothing
         )
-        print(f"nest: {error or exc}", file=sys.stderr)
+        print(f"nest: {error or _rpc_text(exc)}", file=sys.stderr)
         return 3 if isinstance(error, ConnectionError) else 1
     if eligible is None:
         print("This Controller needs no Project.")
@@ -784,7 +784,7 @@ def _partitions(args) -> int:
             tls=client.tls,
             submits=False,  # listing partitions submits nothing
         )
-        print(f"nest: {error or exc}", file=sys.stderr)
+        print(f"nest: {error or _rpc_text(exc)}", file=sys.stderr)
         return 3 if isinstance(error, ConnectionError) else 1
     assert platform is not None
     store = partitions.store_for(client)
@@ -990,7 +990,7 @@ def _gpu_types(args) -> int:
                 submits=False,  # asking capabilities submits nothing
             )
             if platform is None or args.action == "list":
-                print(f"nest: {error or exc}", file=sys.stderr)
+                print(f"nest: {error or _rpc_text(exc)}", file=sys.stderr)
                 return 3 if isinstance(error, ConnectionError) else 1
             served, features = "", frozenset()
         if platform is None and not served:
@@ -1341,6 +1341,13 @@ def _execution(args) -> int:
             rank=args.rank,
         )
     return _outcome_status(job.status())
+
+
+def _rpc_text(exc: grpc.RpcError) -> str:
+    """An unclassified gRPC error as `CODE: details`, never its internal repr."""
+    from .progress import _reason
+
+    return _reason(exc) or "request failed"
 
 
 def main(argv: list[str] | None = None) -> int:
