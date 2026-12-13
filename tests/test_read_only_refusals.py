@@ -15,7 +15,7 @@ from nest.errors import RemoteAccessDeniedError
 from nest.execution import _connected
 from nest.proto import execution_pb2, execution_pb2_grpc
 
-EXECUTION_ID = uuid.uuid4().hex
+EXECUTION_ID = "0" * 32
 
 
 class _Refusing(execution_pb2_grpc.ExecutionServiceServicer):
