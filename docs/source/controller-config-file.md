@@ -46,11 +46,21 @@ environment variable overrides the file's key for it; an empty one (such as Comp
 the Controller's process environment where it leaves them unset, so logging, workers
 and every other reader see one configuration.
 
-The Compose files set a few variables themselves, so those override the file there:
-`NEST_CONTROLLER_BIND` (`0.0.0.0:50051`), `NEST_EXECUTOR` (`slurm` unless set),
-`NEST_LOG_LEVEL` (`INFO`), `NEST_EMAIL_TIMEZONE` (`UTC`), `NEST_SERVICE_EXECUTION`
-(`disabled`) and, with Google sign-in, `NEST_AUTH_HTTP_BIND` (`0.0.0.0:8080`). Change
-those through the environment, not the file.
+Some variables are always set before the Controller reads the file, so they
+override it:
+
+- **The Controller image** sets `NEST_CONTROLLER_BIND=0.0.0.0:50051` and
+  `NEST_WORKER_BUNDLE=/opt/nest/worker-bundle`, in every container deployment,
+  including a plain `docker run`. `controller.bind` and `controller.worker_bundle` in
+  the file therefore apply only where the variable is set to empty (`-e
+  NEST_WORKER_BUNDLE=`), or outside the image.
+- **The Compose files** also set `NEST_EXECUTOR` (`slurm` unless set),
+  `NEST_LOG_LEVEL` (`INFO`), `NEST_EMAIL_TIMEZONE` (`UTC`), `NEST_SERVICE_EXECUTION`
+  (`disabled`) and, with Google sign-in, `NEST_AUTH_HTTP_BIND` (`0.0.0.0:8080`).
+
+Change those through the environment, not the file. They stay in the deprecation
+warning, and `config show` lists them as `env (overrides file)` when the file sets
+them too.
 
 At startup the Controller logs which file it read, then a deprecation warning that
 lists, by name, every environment variable it was given that the file could hold
@@ -97,7 +107,15 @@ nest-controller config show             # every setting that is set, with its so
 nest-controller config show --all       # include unset settings
 nest-controller config show --json
 nest-controller config check --file ./nest.toml   # a candidate file
+nest-controller config check --file ./nest.toml --unset NEST_PLATFORMS_ENV
 ```
+
+`--unset NAME` treats an environment variable as unset for the check, so a candidate
+can be checked while the variables it replaces are still set; see
+[Move to a configuration file](deploy#move-to-a-configuration-file). A configuration
+file, or its directory, that group or other users can write is reported in a
+startup warning, since its keys decide which login nodes, peers and proxies the
+Controller trusts.
 
 `config check` runs the same validation as startup without starting anything or
 contacting the database, SMTP server, Google or a Platform. It still checks that

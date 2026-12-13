@@ -53,8 +53,6 @@ google_secret="GOCSPX-env-smoke-$(openssl rand -hex 8)"
     printf "NEST_GOOGLE_CLIENT_ID='1234-env-smoke.apps.googleusercontent.com'\n"
     printf "NEST_GOOGLE_CLIENT_SECRET='%s'\n" "$google_secret"
     printf "NEST_GOOGLE_REDIRECT_URL='https://nest.example.com/auth/google/callback'\n"
-    # Non-secret settings from the configuration file content (#393), one line.
-    printf "NEST_CONFIG_TOML='%s'\n" '[grpc]\nmax_workers = 6\n[database]\npool_max_size = 4'
 } > "$fixture/.env"
 chmod 600 "$fixture/.env"
 
@@ -104,6 +102,23 @@ PY
 }
 check_controller
 echo "PASS: SSH files generated privately, TLS healthcheck, Google sign-in from a direct secret"
+
+# The first start is environment-only, as every deployment before #393: it reports no
+# configuration file and the deprecation warning, and starts unchanged.
+controller_logs=$("${compose[@]}" logs --no-color controller)
+grep -qF "Controller configuration file none (environment only)" <<<"$controller_logs" \
+    || fail "the env-only Controller did not report that it has no configuration file"
+grep -qF "Configuring the Controller through environment variables is deprecated" <<<"$controller_logs" \
+    || fail "the env-only Controller did not log the deprecation warning"
+echo "PASS: environment-only start, unchanged, with the deprecation warning"
+
+# The migration in docs/source/deploy.md: check the candidate content in the running
+# container, then add NEST_CONFIG_TOML and recreate.
+candidate=$'[grpc]\nmax_workers = 6\n[database]\npool_max_size = 4'
+"${compose[@]}" exec -T -e NEST_CONFIG_TOML="$candidate" controller nest-controller config check
+printf "NEST_CONFIG_TOML='%s'\n" '[grpc]\nmax_workers = 6\n[database]\npool_max_size = 4' >> "$fixture/.env"
+"${compose[@]}" up -d --no-build --pull never --no-deps --force-recreate --wait --wait-timeout 90 controller
+check_controller
 
 # The configuration file content reaches the Controller; `config show` names its
 # source and redacts every secret.

@@ -5205,6 +5205,9 @@ CHILD_EXCLUDED_SETTINGS = (
     "NEST_DATABASE_SSLCERT_DATA",
     "NEST_SMTP_CA",
     PLATFORMS_ENV,
+    # The configuration file's inline content (`nest.config_file`): the deployment's
+    # whole shape, of which children need nothing that its own variables do not carry.
+    "NEST_CONFIG_TOML",
 )
 """Settings removed from the environment of every child process the Controller starts."""
 

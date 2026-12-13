@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from urllib.parse import parse_qs, urlsplit
 
 from .config import (
+    CHILD_EXCLUDED_SETTINGS,
     PARTITION_SHAPE_SETTINGS,
     PLATFORM_FIELDS,
     PLATFORMS_ENV,
@@ -46,7 +47,10 @@ CONFIG_FILE_ENV = "NEST_CONFIG_FILE"
 CONFIG_TOML_ENV = "NEST_CONFIG_TOML"
 """The configuration file's content given inline, instead of a file: the direct form of
 `NEST_CONFIG_FILE`, for container platforms that cannot mount a file (such as a
-read-only Dokploy service). It is read only from the environment."""
+read-only Dokploy service). It is read only from the environment, and never passed to
+child processes (see [`config.child_environ`])."""
+
+assert CONFIG_TOML_ENV in CHILD_EXCLUDED_SETTINGS
 
 DEFAULT_CONFIG_FILE = "/etc/nest/nest.toml"
 """The configuration file read when `NEST_CONFIG_FILE` is unset, if it exists."""
@@ -328,6 +332,10 @@ class Resolution:
         if self.path == CONFIG_TOML_ENV:
             return CONFIG_TOML_ENV
         return os.path.basename(self.path) if self.path else "nest.toml"
+
+    writable: str | None = None
+    """Why the configuration file or its directory is writable by group or other users,
+    if it is; a startup warning, since its keys decide which hosts and peers are trusted."""
 
     def describe(self) -> str:
         """Where the settings came from, for the startup log and the commands."""
@@ -661,6 +669,8 @@ def resolve(environ: Mapping[str, str] | None = None) -> Resolution:
         name = path if path == CONFIG_TOML_ENV else os.path.basename(path)
         raise ConfigError([f"{name}: {p}" for p in problems])
     resolution = Resolution(path, environ)
+    if path != CONFIG_TOML_ENV:
+        resolution.writable = _writable_by_others(path)
     for name, (value, key) in values.items():
         if environ.get(name, "").strip():
             resolution.overridden[name] = key
@@ -671,6 +681,20 @@ def resolve(environ: Mapping[str, str] | None = None) -> Resolution:
     for name, key in resolution.overridden.items():
         resolution.keys[name] = key
     return resolution
+
+
+def _writable_by_others(path: str) -> str | None:
+    """Why `path`, or its directory, can be changed by another user, or `None`."""
+    for target in (path, os.path.dirname(path)):
+        try:
+            info = os.stat(target)
+        except OSError:
+            continue
+        # Ownership is not checked: a file mounted into a container is usually owned
+        # by a host user, which says nothing about who else can change it.
+        if info.st_mode & 0o022:
+            return f"{target!r} is writable by group or other users; chmod go-w it"
+    return None
 
 
 def _load(path: str) -> dict[str, object]:
@@ -705,6 +729,11 @@ def warnings(resolution: Resolution) -> list[str]:
     Names only; values are never included.
     """
     messages = []
+    if resolution.writable:
+        messages.append(
+            f"The configuration file can be changed by other users: {resolution.writable}. "
+            "Its keys decide which login nodes, peers and proxies the Controller trusts"
+        )
     replaceable = resolution.replaceable()
     if replaceable:
         target = (

@@ -42,6 +42,7 @@ class FileTestCase(unittest.TestCase):
     def write(self, text: str, name: str = "nest.toml") -> str:
         path = os.path.join(self.directory.name, name)
         Path(path).write_text(text, encoding="utf-8")
+        os.chmod(path, 0o644)  # whatever the umask: a group-writable file is warned about
         return path
 
     def resolve(self, text: str, **environ: str) -> config_file.Resolution:
@@ -90,6 +91,8 @@ class SchemaTests(FileTestCase):
         platforms = {"NEST_PLATFORMS", *config_file.REPLACED_BY_PLATFORMS}
         # The image build sets NEST_BUILD_REVISION; an operator never configures it.
         image = {"NEST_BUILD_REVISION"}
+        # The configuration file's own inline content is not a setting in it.
+        image |= {config_file.CONFIG_TOML_ENV, config_file.CONFIG_FILE_ENV}
         outside = client | platforms | image | set(RESERVED_SETTINGS) | {"NEST_TAILSCALE_AUTHKEY"}
         envs = [s.env for s in config_file.SETTINGS]
         self.assertEqual(len(envs), len(set(envs)), "a variable has two keys")
@@ -493,6 +496,61 @@ class CommandTests(FileTestCase):
         self.assertNotIn(CANARY, text)
         self.assertRegex(text, r"(?m)^ssh\.timeout +NEST_SSH_TIMEOUT +env \(overrides file\) +30$")
         self.assertRegex(text, r"(?m)^controller\.executor +NEST_EXECUTOR +default$")
+
+    PLATFORMS_ENV = (
+        "NEST_PLATFORMS=lab\nNEST_PLATFORM_LAB_LOGIN_NODES=lab-login.example.edu\n"
+        "NEST_PLATFORM_LAB_ACCOUNT=lab\nNEST_PLATFORM_LAB_WORKDIR=/home/svc/nest\n"
+    )
+    PLATFORMS_TOML = (
+        "[controller]\nexecutor = 'slurm'\n"
+        "[[platforms]]\nid = 'lab'\nlogin_nodes = ['lab-login.example.edu']\n"
+        "account = 'lab'\nworkdir = '/home/svc/nest'\n"
+    )
+
+    def test_a_migration_is_checked_with_the_moved_variables_unset(self):
+        # The deploy.md runbook: the old Platform variables are still set while the
+        # candidate file is checked, so they must be treated as unset.
+        path = self.write(self.PLATFORMS_TOML)
+        environ = {"NEST_PLATFORMS_ENV": self.PLATFORMS_ENV, "NEST_EXECUTOR": "slurm"}
+        code, _, err = self.run_cli("config", "check", "--file", path, **environ)
+        self.assertEqual(code, 2)
+        self.assertIn("is set both in NEST_PLATFORMS_ENV and as its own variable", err)
+        code, out, err = self.run_cli(
+            "config",
+            "check",
+            "--file",
+            path,
+            "--unset",
+            "NEST_PLATFORMS_ENV",
+            "--unset",
+            "NEST_EXECUTOR",
+            **environ,
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"Configuration is valid: {path}", out)
+        self.assertNotIn("NEST_EXECUTOR", err)  # no longer an override or a leftover
+
+    def test_inline_content_is_checked_with_the_moved_variables_blank(self):
+        # Dokploy's preflight: `docker compose exec -e NEST_CONFIG_TOML=... -e NAME= ...`.
+        code, out, err = self.run_cli(
+            "config",
+            "check",
+            NEST_CONFIG_TOML=self.PLATFORMS_TOML,
+            NEST_PLATFORMS_ENV="",
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("Configuration is valid: NEST_CONFIG_TOML (inline)", out)
+
+    def test_a_file_other_users_can_change_is_reported(self):
+        path = self.write("[ssh]\ntimeout = 30\n")
+        os.chmod(self.directory.name, 0o700)
+        os.chmod(path, 0o644)
+        resolution = config_file.resolve({config_file.CONFIG_FILE_ENV: path})
+        self.assertIsNone(resolution.writable)
+        os.chmod(path, 0o666)
+        resolution = config_file.resolve({config_file.CONFIG_FILE_ENV: path})
+        [warning] = [w for w in config_file.warnings(resolution) if "other users" in w]
+        self.assertIn("writable by group or other users", warning)
 
     def test_show_names_platform_variables_by_key(self):
         _, out, _ = self.run_cli(

@@ -444,27 +444,47 @@ deprecation warning naming each variable the file could hold. To move:
    keys and inline certificates): they stay in the environment, or in files the
    `*_file` keys name. Replace `NEST_PLATFORMS`, `NEST_PLATFORM_<ID>_*` and
    `NEST_PLATFORMS_ENV` with `[[platforms]]` tables.
-3. Put the file where the Controller reads it. With Dokploy, paste the whole file
+3. Check the candidate before anything restarts, in the running Controller
+   container, with the variables it replaces treated as unset. The old and new
+   Platform forms cannot both be set (`NEST_PLATFORMS_ENV` together with
+   `[[platforms]]` is refused), so a check that leaves them set fails even for a
+   correct file. With Compose and Dokploy, pass the candidate as `NEST_CONFIG_TOML`
+   and blank each moved variable; an empty value means unset:
+
+   ```bash
+   docker compose exec -T \
+     -e NEST_CONFIG_TOML="$(cat nest.toml)" \
+     -e NEST_PLATFORMS_ENV= -e NEST_GRPC_MAX_WORKERS= \
+     controller nest-controller config check
+   ```
+
+   On Dokploy, run it from the deployment's terminal (or the host with the Compose
+   project's `-p` name), with the candidate in a local `nest.toml`. Where the
+   candidate is a file the container can read, use
+   `nest-controller config check --file <path> --unset NEST_PLATFORMS_ENV --unset ...`
+   instead. Fix every problem it reports (exit status 2) before going on.
+4. Put the file where the Controller reads it. With Dokploy, paste the whole file
    into the **Environment** panel as `NEST_CONFIG_TOML`, with real line breaks or,
    like `NEST_PLATFORMS_ENV`, as one single-quoted line with `\n` between lines;
-   `compose.dokploy.yaml` passes it to the Controller and `migrate`.
-   Elsewhere, mount or copy it to `/etc/nest/nest.toml`, or set `NEST_CONFIG_FILE`
-   to its absolute path.
-4. Validate it before the restart, in the Controller's environment:
-   `nest-controller config check --file <path>` for a candidate file, or
-   `nest-controller config check` once it is in place. It exits 2 and names each
-   problem.
-5. Remove each moved variable from the environment. A variable left set (and not
-   empty) still overrides the file's key; the startup log names every such
-   override. The Compose files always set a few variables, such as
-   `NEST_CONTROLLER_BIND` and `NEST_EXECUTOR`, so those stay in the environment
-   and in the warning (see [Precedence](controller-config-file#precedence)).
-   Restart (in Dokploy, **Deploy**) and confirm the log line
-   `Controller configuration file /etc/nest/nest.toml`.
+   `compose.dokploy.yaml` passes it to the Controller and `migrate`. Elsewhere,
+   mount or copy it to `/etc/nest/nest.toml`, or set `NEST_CONFIG_FILE` to its
+   absolute path.
+5. In the same change, remove each moved variable from the environment, the same
+   ones you blanked in step 3. A variable left set (and not empty) still overrides
+   the file's key; the startup log names every such override. Some variables are
+   always set by the image or the Compose files, such as `NEST_CONTROLLER_BIND`,
+   `NEST_WORKER_BUNDLE` and `NEST_EXECUTOR`; those stay in the environment and in
+   the warning (see [Precedence](controller-config-file#precedence)).
+6. Restart (in Dokploy, **Deploy**) and confirm the startup log line
+   `Controller configuration file NEST_CONFIG_TOML (inline)` (Dokploy) or
+   `Controller configuration file /etc/nest/nest.toml` (a file), then
+   `nest-controller config show` for the sources.
 
-No database migration is involved. To roll back, restore the environment variables
-and remove the file (or unset `NEST_CONFIG_TOML`); a Controller release from before
-the configuration file ignores it, so restore the variables before downgrading.
+No database migration is involved. To roll back, restore the removed variables and
+unset `NEST_CONFIG_TOML` (or remove the file) in the same change, then restart: the
+Controller refuses the file and `NEST_PLATFORMS_ENV` together, so restore and unset
+at once. A Controller release from before the configuration file ignores it, so
+restore the variables before downgrading.
 
 ## Verify the deployment
 
