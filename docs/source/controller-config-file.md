@@ -14,16 +14,26 @@ cannot drift from the code.
 ## Where the file is read from
 
 The Controller (and `nest-db`, for its `[database]` options) reads the file named by
-`NEST_CONFIG_FILE`, or `/etc/nest/nest.toml` when that is unset.
+`NEST_CONFIG_FILE`, or `/etc/nest/nest.toml` when that is unset. `NEST_CONFIG_TOML`
+gives the same content inline instead, following the
+[credential-source rule](configuration#credential-sources) that the direct form drops
+`_FILE`.
 
-- **No file at the default path** means none: the environment alone configures the
-  Controller, exactly as before.
+- **No file at the default path** and no `NEST_CONFIG_TOML` means none: the
+  environment alone configures the Controller, exactly as before.
 - **A file named by `NEST_CONFIG_FILE`** must exist. A missing, unreadable or invalid
   file stops the Controller with status 2, before it listens.
-- `NEST_CONFIG_FILE` itself is read only from the environment.
-- With `compose.dokploy.yaml`, paste the file into the `NEST_CONFIG_TOML` variable;
-  Compose mounts it read-only at `/etc/nest/nest.toml` for the Controller and the
-  `migrate` service. Unset, the mounted file holds only a comment and no settings.
+- **`NEST_CONFIG_TOML`** holds the whole TOML document, with real line breaks. A value
+  on one line (a single-quoted `.env` value) may separate lines with `\n`, as
+  `NEST_PLATFORMS_ENV` does. Set it or a file, not both (a file at the default path
+  counts).
+- `NEST_CONFIG_FILE` and `NEST_CONFIG_TOML` are read only from the environment.
+- Every Compose file passes `NEST_CONFIG_TOML` to the Controller, and
+  `compose.dokploy.yaml` also to the `migrate` service. Compose cannot mount inline
+  content into these read-only services, so the content travels as a variable; with
+  Dokploy, paste the file into the **Environment** panel as `NEST_CONFIG_TOML`. With
+  the host-file Compose deployments, you can instead mount a file at
+  `/etc/nest/nest.toml` with an override file.
 
 To move an existing deployment, see
 [Move to a configuration file](deploy#move-to-a-configuration-file).

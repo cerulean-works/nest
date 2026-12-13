@@ -14,9 +14,10 @@ file forms (`NEST_DATABASE_PASSWORD_FILE`, `NEST_TLS_KEY_FILE`, ...), whose path
 file may hold.
 
 The file is `NEST_CONFIG_FILE`, or [`config_file.DEFAULT_CONFIG_FILE`] when that is
-unset. A missing default file means none: the Controller reads only its environment,
-as before. A named file that is missing, unreadable, not TOML, or has an unknown key,
-a secret, or a value of the wrong type is an error.
+unset; `NEST_CONFIG_TOML` may give the same content inline instead. A missing default
+file means none: the Controller reads only its environment, as before. A named file
+that is missing, unreadable, not TOML, or has an unknown key, a secret, or a value of
+the wrong type is an error.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ import json
 import os
 import re
 import tomllib
-from collections.abc import Iterable, Mapping, MutableMapping
+from collections.abc import Callable, Iterable, Mapping, MutableMapping
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs, urlsplit
 
@@ -41,6 +42,11 @@ from .config import (
 
 CONFIG_FILE_ENV = "NEST_CONFIG_FILE"
 """The variable naming the configuration file. It is read only from the environment."""
+
+CONFIG_TOML_ENV = "NEST_CONFIG_TOML"
+"""The configuration file's content given inline, instead of a file: the direct form of
+`NEST_CONFIG_FILE`, for container platforms that cannot mount a file (such as a
+read-only Dokploy service). It is read only from the environment."""
 
 DEFAULT_CONFIG_FILE = "/etc/nest/nest.toml"
 """The configuration file read when `NEST_CONFIG_FILE` is unset, if it exists."""
@@ -299,7 +305,8 @@ class Resolution:
     The Controller's settings after the file and the environment are combined.
 
     Attributes:
-        path (`str | None`): The configuration file read, or `None` without one.
+        path (`str | None`): The configuration file read, `NEST_CONFIG_TOML` for inline
+            content, or `None` without either.
         environ (`dict[str, str]`): The environment with each file value added where
             the environment leaves its variable unset or empty.
         from_file (`dict[str, str]`): Variable name to file key, for values taken
@@ -318,7 +325,15 @@ class Resolution:
 
     @property
     def label(self) -> str:
+        if self.path == CONFIG_TOML_ENV:
+            return CONFIG_TOML_ENV
         return os.path.basename(self.path) if self.path else "nest.toml"
+
+    def describe(self) -> str:
+        """Where the settings came from, for the startup log and the commands."""
+        if self.path == CONFIG_TOML_ENV:
+            return f"{CONFIG_TOML_ENV} (inline)"
+        return self.path or "none (environment only)"
 
     def replaceable(self) -> list[str]:
         """Environment variables set (not empty) that the file could hold instead."""
@@ -621,27 +636,29 @@ def resolve(environ: Mapping[str, str] | None = None) -> Resolution:
     """
     environ = dict(os.environ if environ is None else environ)
     path, named = config_path(environ)
-    if not os.path.exists(path) and not named:
+    inline = environ.get(CONFIG_TOML_ENV, "").strip()
+    if inline:
+        if named or os.path.exists(path):
+            raise ConfigError(
+                [f"Set only one of {CONFIG_TOML_ENV} and the configuration file {path!r}"]
+            )
+        if "\n" not in inline:
+            # One line, as a single-quoted .env value (Dokploy): `\n` separates lines.
+            inline = inline.replace("\\n", "\n")
+        document = _parse(lambda: tomllib.loads(inline), CONFIG_TOML_ENV)
+        path = CONFIG_TOML_ENV
+    elif not os.path.exists(path) and not named:
         return Resolution(None, environ, keys=_env_keys(environ))
-    label = f"{CONFIG_FILE_ENV} {path!r}" if named else f"The configuration file {path!r}"
-    if not os.path.isabs(path):
-        raise ConfigError([f"{CONFIG_FILE_ENV} must be an absolute path, got {path!r}"])
-    try:
-        with open(path, "rb") as handle:
-            document = tomllib.load(handle)
-    except FileNotFoundError:
-        raise ConfigError([f"{label} does not exist"]) from None
-    except IsADirectoryError:
-        raise ConfigError([f"{label} is a directory, not a file"]) from None
-    except OSError:
-        raise ConfigError([f"{label} cannot be read"]) from None
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
-        # The decoder's message names a line and column, never a value.
-        detail = str(exc) if isinstance(exc, tomllib.TOMLDecodeError) else "not UTF-8"
-        raise ConfigError([f"{label} is not valid TOML: {detail}"]) from None
+    else:
+        if not os.path.isabs(path):
+            raise ConfigError([f"{CONFIG_FILE_ENV} must be an absolute path, got {path!r}"])
+        document = _parse(
+            lambda: _load(path),
+            f"{CONFIG_FILE_ENV} {path!r}" if named else f"The configuration file {path!r}",
+        )
     values, problems = parse_file(document)
     if problems:
-        name = os.path.basename(path)
+        name = path if path == CONFIG_TOML_ENV else os.path.basename(path)
         raise ConfigError([f"{name}: {p}" for p in problems])
     resolution = Resolution(path, environ)
     for name, (value, key) in values.items():
@@ -654,6 +671,27 @@ def resolve(environ: Mapping[str, str] | None = None) -> Resolution:
     for name, key in resolution.overridden.items():
         resolution.keys[name] = key
     return resolution
+
+
+def _load(path: str) -> dict[str, object]:
+    with open(path, "rb") as handle:
+        return tomllib.load(handle)
+
+
+def _parse(read: Callable[[], dict[str, object]], label: str) -> dict[str, object]:
+    """Runs `read`, reporting an unusable file or invalid TOML without its content."""
+    try:
+        return read()
+    except FileNotFoundError:
+        raise ConfigError([f"{label} does not exist"]) from None
+    except IsADirectoryError:
+        raise ConfigError([f"{label} is a directory, not a file"]) from None
+    except OSError:
+        raise ConfigError([f"{label} cannot be read"]) from None
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        # The decoder's message names a line and column, never a value.
+        detail = str(exc) if isinstance(exc, tomllib.TOMLDecodeError) else "not UTF-8"
+        raise ConfigError([f"{label} is not valid TOML: {detail}"]) from None
 
 
 def _env_keys(environ: Mapping[str, str]) -> dict[str, str]:
@@ -669,7 +707,11 @@ def warnings(resolution: Resolution) -> list[str]:
     messages = []
     replaceable = resolution.replaceable()
     if replaceable:
-        target = resolution.path or f"{DEFAULT_CONFIG_FILE} (or {CONFIG_FILE_ENV})"
+        target = (
+            resolution.describe()
+            if resolution.path
+            else f"{DEFAULT_CONFIG_FILE} (or {CONFIG_FILE_ENV} or {CONFIG_TOML_ENV})"
+        )
         messages.append(
             "Configuring the Controller through environment variables is deprecated; move "
             f"these settings to the configuration file {target} (see `nest-controller "

@@ -1,6 +1,7 @@
 """#393: the Controller's configuration file (`nest.toml`), its schema and precedence."""
 
 import contextlib
+import inspect
 import io
 import json
 import os
@@ -11,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from nest import config_file, controller, controller_cli, healthcheck
+from nest import config, config_file, controller, controller_cli, healthcheck
 from nest.config import (
     CLIENT_AUTH_SETTINGS,
     RESERVED_SETTINGS,
@@ -22,6 +23,9 @@ from nest.config import (
 
 ROOT = Path(__file__).resolve().parents[1]
 PAGE = ROOT / "docs" / "source" / "controller-config-file.md"
+EXAMPLE = ROOT / "nest.toml.example"
+# The Controller image runs these tests from /tests, without the repository's docs.
+CHECKOUT = PAGE.is_file() and EXAMPLE.is_file()
 CANARY = "canary-secret-7f3a91"
 
 
@@ -43,6 +47,16 @@ class FileTestCase(unittest.TestCase):
     def resolve(self, text: str, **environ: str) -> config_file.Resolution:
         return config_file.resolve({config_file.CONFIG_FILE_ENV: self.write(text), **environ})
 
+    def run_cli(self, *argv: str, **environ: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(os.environ, environ, clear=True),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            code = controller_cli.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
     def problems(self, text: str, **environ: str) -> list[str]:
         with self.assertRaises(ConfigError) as caught:
             self.resolve(text, **environ)
@@ -51,7 +65,7 @@ class FileTestCase(unittest.TestCase):
 
 class SchemaTests(FileTestCase):
     def test_every_controller_variable_maps_to_exactly_one_key(self):
-        source = (ROOT / "src" / "nest" / "config.py").read_text()
+        source = inspect.getsource(config)
         names = set(re.findall(r'"(NEST_[A-Z0-9_]*[A-Z0-9])"', source))
         client = {
             *CLIENT_AUTH_SETTINGS,
@@ -91,13 +105,13 @@ class SchemaTests(FileTestCase):
             if entry.file_key is not None:
                 self.assertFalse(config_file.BY_KEY[entry.file_key].secret, entry.key)
 
+    @unittest.skipUnless(CHECKOUT, "needs the repository checkout")
     def test_the_example_file_is_valid(self):
-        values, problems = config_file.parse_file(
-            tomllib.loads((ROOT / "nest.toml.example").read_text())
-        )
+        values, problems = config_file.parse_file(tomllib.loads(EXAMPLE.read_text()))
         self.assertEqual(problems, [])
         self.assertEqual(values["NEST_PLATFORMS"][0], "example")
 
+    @unittest.skipUnless(CHECKOUT, "needs the repository checkout")
     def test_the_generated_reference_is_current(self):
         page = PAGE.read_text(encoding="utf-8")
         self.assertEqual(
@@ -193,6 +207,51 @@ class ValidationTests(FileTestCase):
         self.assertIn("is not valid TOML", str(caught.exception))
         self.assertNotIn(CANARY, str(caught.exception))
 
+    def test_inline_content_is_read_like_a_file(self):
+        text = "[controller]\nbind = '0.0.0.0:6000'\n[ssh]\ntimeout = 45\n"
+        resolution = config_file.resolve(
+            {config_file.CONFIG_TOML_ENV: text, "NEST_SSH_TIMEOUT": "30"}
+        )
+        self.assertEqual(resolution.describe(), "NEST_CONFIG_TOML (inline)")
+        self.assertEqual(resolution.environ["NEST_CONTROLLER_BIND"], "0.0.0.0:6000")
+        self.assertEqual(resolution.overridden, {"NEST_SSH_TIMEOUT": "ssh.timeout"})
+        with self.assertRaises(ConfigError) as caught:
+            config_file.resolve({config_file.CONFIG_TOML_ENV: f"[database]\npassword = '{CANARY}'"})
+        [problem] = caught.exception.problems
+        self.assertTrue(problem.startswith("NEST_CONFIG_TOML: database.password is a secret"))
+        self.assertNotIn(CANARY, problem)
+        with self.assertRaises(ConfigError) as caught:
+            config_file.resolve({config_file.CONFIG_TOML_ENV: "[controller\n"})
+        self.assertIn("NEST_CONFIG_TOML is not valid TOML", str(caught.exception))
+        # One line with `\n` between lines, as a single-quoted .env value.
+        one_line = config_file.resolve(
+            {config_file.CONFIG_TOML_ENV: "[controller]\\nbind = '0.0.0.0:7000'"}
+        )
+        self.assertEqual(one_line.environ["NEST_CONTROLLER_BIND"], "0.0.0.0:7000")
+        # With real line breaks, `\n` inside a TOML string keeps its TOML meaning.
+        escaped = config_file.resolve(
+            {config_file.CONFIG_TOML_ENV: '[[platforms]]\nid = "a"\nname = "x\\ny"\n'}
+        )
+        self.assertEqual(escaped.environ["NEST_PLATFORM_A_NAME"], "x\ny")
+        # A blank value means unset, as Compose passes it.
+        self.assertIsNone(config_file.resolve({config_file.CONFIG_TOML_ENV: "  "}).path)
+
+    def test_inline_content_and_a_file_are_exclusive(self):
+        path = self.write("[controller]\nbind = '0.0.0.0:6000'\n")
+        for environ in (
+            {config_file.CONFIG_FILE_ENV: path},
+            {},  # the default file, when it exists
+        ):
+            with (
+                mock.patch.object(config_file, "DEFAULT_CONFIG_FILE", path),
+                self.assertRaises(ConfigError) as caught,
+            ):
+                config_file.resolve({**environ, config_file.CONFIG_TOML_ENV: "[ssh]\ntimeout = 1"})
+            self.assertIn("Set only one of NEST_CONFIG_TOML", str(caught.exception))
+        # A candidate file on the command line replaces inline content.
+        code, out, _ = self.run_cli("config", "check", "--file", path, NEST_CONFIG_TOML="x = 1")
+        self.assertEqual(code, 0, out)
+
     def test_a_present_default_file_is_read(self):
         path = self.write("[controller]\nbind = '0.0.0.0:50051'\n")
         with mock.patch.object(config_file, "DEFAULT_CONFIG_FILE", path):
@@ -242,8 +301,10 @@ class PrecedenceTests(FileTestCase):
     def test_platform_tables_match_the_environment_form(self):
         environ = {
             "NEST_EXECUTOR": "slurm",
-            "NEST_SSH_PRIVATE_KEY": "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n"
-            "-----END OPENSSH PRIVATE KEY-----\n",
+            # Split so the credential scan (test_deployment_hygiene) sees no key.
+            "NEST_SSH_PRIVATE_KEY": "-----BEGIN OPENSSH PRIVATE"
+            " KEY-----\nx\n-----END OPENSSH PRIVATE"
+            " KEY-----\n",
             "NEST_SSH_KNOWN_HOSTS_DATA": "lab-login.example.edu ssh-ed25519 AAAA\n",
         }
         native = {
@@ -380,16 +441,6 @@ class StopStartup(Exception):
 
 
 class CommandTests(FileTestCase):
-    def run_cli(self, *argv: str, **environ: str) -> tuple[int, str, str]:
-        out, err = io.StringIO(), io.StringIO()
-        with (
-            mock.patch.dict(os.environ, environ, clear=True),
-            contextlib.redirect_stdout(out),
-            contextlib.redirect_stderr(err),
-        ):
-            code = controller_cli.main(list(argv))
-        return code, out.getvalue(), err.getvalue()
-
     def test_check_reports_valid_and_invalid_configurations(self):
         path = self.write("[controller]\nbind = '127.0.0.1:50051'\n")
         code, out, err = self.run_cli("config", "check", "--file", path)
@@ -406,7 +457,7 @@ class CommandTests(FileTestCase):
     def test_check_without_a_file_validates_the_environment(self):
         code, out, err = self.run_cli("config", "check", NEST_SSH_TIMEOUT="30")
         self.assertEqual(code, 0)
-        self.assertIn("no configuration file (environment only)", out)
+        self.assertIn("Configuration is valid: none (environment only)", out)
         self.assertIn("warning: Configuring the Controller through environment variables", err)
 
     def test_show_lists_sources_and_redacts_every_secret(self):

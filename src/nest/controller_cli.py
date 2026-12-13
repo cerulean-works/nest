@@ -40,8 +40,8 @@ def _parser() -> argparse.ArgumentParser:
         action.add_argument(
             "--file",
             metavar="PATH",
-            help=f"Configuration file to read instead of {config_file.CONFIG_FILE_ENV} "
-            f"(default {config_file.DEFAULT_CONFIG_FILE})",
+            help=f"Configuration file to read instead of {config_file.CONFIG_FILE_ENV} or "
+            f"{config_file.CONFIG_TOML_ENV} (default {config_file.DEFAULT_CONFIG_FILE})",
         )
         if name == "show":
             action.add_argument("--all", action="store_true", help="Include unset settings")
@@ -52,6 +52,8 @@ def _parser() -> argparse.ArgumentParser:
 def _environ(path: str | None) -> dict[str, str]:
     environ = dict(os.environ)
     if path is not None:
+        # A candidate file given on the command line replaces any inline content.
+        environ.pop(config_file.CONFIG_TOML_ENV, None)
         environ[config_file.CONFIG_FILE_ENV] = os.path.abspath(path)
     return environ
 
@@ -77,7 +79,7 @@ def check(path: str | None) -> int:
     resolution = _resolve(path)
     if resolution is None:
         return 2
-    source = resolution.path or "no configuration file (environment only)"
+    source = resolution.describe()
     problems = _validate(resolution)
     for message in config_file.warnings(resolution):
         print(f"warning: {message}", file=sys.stderr)
@@ -94,7 +96,7 @@ def show(path: str | None, *, include_unset: bool, as_json: bool) -> int:
         return 2
     rows = config_file.effective(resolution, include_unset=include_unset)
     if not as_json:
-        print(f"Configuration file: {resolution.path or 'none (environment only)'}")
+        print(f"Configuration file: {resolution.describe()}")
     print(config_file.render(rows, as_json=as_json), flush=True)
     problems = _validate(resolution)
     if problems:

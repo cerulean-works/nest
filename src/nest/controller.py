@@ -3655,7 +3655,7 @@ def main():
     # every reader (logging, workers, child processes) sees one configuration.
     config_file.apply(settings, os.environ)
     configure_logging()
-    logger.info("Controller configuration file %s", settings.path or "none (environment only)")
+    logger.info("Controller configuration file %s", settings.describe())
     for message in config_file.warnings(settings):
         logger.warning("Configuration warning: %s", message)
     try:

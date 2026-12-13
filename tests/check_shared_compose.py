@@ -14,6 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTROLLER_SETTINGS = {
+    "NEST_CONFIG_TOML",
     "NEST_CONTROLLER_BIND",
     "NEST_EXECUTOR",
     "NEST_SLURM_HOST",
@@ -400,23 +401,19 @@ def check_local_db_tls_configs():
 
 
 def check_dokploy_config_file(dokploy):
-    """#393: the Controller and migrate read nest.toml at its default path from an
-    inline config. Unset, it is a valid TOML document with no settings."""
-    import tomllib
-
-    [mount] = dokploy["services"]["controller"]["configs"]
-    assert mount["source"] == "nest_config" and mount["target"] == "/etc/nest/nest.toml", mount
-    content = dokploy["configs"]["nest_config"]["content"]
-    assert tomllib.loads(content) == {}, "the default file must hold no settings"
+    """#393: nest.toml reaches the Controller and migrate as inline content. Compose
+    cannot mount inline content into a read-only service, so it is a variable."""
+    assert not dokploy["services"]["controller"].get("configs")
+    assert "nest_config" not in (dokploy.get("configs") or {})
     configured = render(
         "compose.dokploy.yaml",
         profiles=("migrate",),
         NEST_TAILSCALE_AUTHKEY="",
-        NEST_CONFIG_TOML="[controller]\nlog_level = 'DEBUG'\n",
+        NEST_CONFIG_TOML="[database]\npool_max_size = 4\n",
     )
-    assert "log_level" in configured["configs"]["nest_config"]["content"]
-    [migrate] = configured["services"]["migrate"]["configs"]
-    assert migrate["target"] == "/etc/nest/nest.toml", migrate
+    for name in ("controller", "migrate"):
+        environment = configured["services"][name]["environment"]
+        assert "pool_max_size" in environment["NEST_CONFIG_TOML"], name
 
 
 def check_dokploy(dokploy):
@@ -477,7 +474,10 @@ def check_dokploy(dokploy):
     assert full["secrets"]["nest_database_password"]["environment"] == "NEST_DATABASE_PASSWORD"
     assert not postgres.get("ports"), "No host port: the server has no TLS"
     assert postgres["volumes"][0]["source"] == "postgres-data"
-    assert all(k.startswith("NEST_DATABASE_") for k in migrate["environment"])
+    # The configuration file content holds no secret; nest-db reads only [database].
+    assert all(
+        k.startswith("NEST_DATABASE_") or k == "NEST_CONFIG_TOML" for k in migrate["environment"]
+    )
     assert migrate["command"] == ["nest-db", "upgrade"]
     assert not migrate.get("secrets")
     assert full["services"]["controller"]["environment"]["NEST_DATABASE_PASSWORD"] == (

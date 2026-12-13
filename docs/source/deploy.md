@@ -431,12 +431,16 @@ deprecation warning naming each variable the file could hold. To move:
    keys and inline certificates): they stay in the environment, or in files the
    `*_file` keys name. Replace `NEST_PLATFORMS`, `NEST_PLATFORM_<ID>_*` and
    `NEST_PLATFORMS_ENV` with `[[platforms]]` tables.
-3. Put the file where the Controller reads it. With `compose.dokploy.yaml`, paste
-   it into the `NEST_CONFIG_TOML` variable: Compose mounts it read-only at
-   `/etc/nest/nest.toml` for the Controller and `migrate`. Elsewhere, mount or copy
-   it to `/etc/nest/nest.toml`, or set `NEST_CONFIG_FILE` to its absolute path.
+3. Put the file where the Controller reads it. With Dokploy, paste the whole file
+   into the **Environment** panel as `NEST_CONFIG_TOML`, with real line breaks or,
+   like `NEST_PLATFORMS_ENV`, as one single-quoted line with `\n` between lines;
+   `compose.dokploy.yaml` passes it to the Controller and `migrate`.
+   Elsewhere, mount or copy it to `/etc/nest/nest.toml`, or set `NEST_CONFIG_FILE`
+   to its absolute path.
 4. Validate it before the restart, in the Controller's environment:
-   `nest-controller config check --file <path>`. It exits 2 and names each problem.
+   `nest-controller config check --file <path>` for a candidate file, or
+   `nest-controller config check` once it is in place. It exits 2 and names each
+   problem.
 5. Remove each moved variable from the environment. A variable left set (and not
    empty) still overrides the file's key; the startup log names every such
    override. The Compose files always set a few variables, such as

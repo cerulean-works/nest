@@ -53,6 +53,8 @@ google_secret="GOCSPX-env-smoke-$(openssl rand -hex 8)"
     printf "NEST_GOOGLE_CLIENT_ID='1234-env-smoke.apps.googleusercontent.com'\n"
     printf "NEST_GOOGLE_CLIENT_SECRET='%s'\n" "$google_secret"
     printf "NEST_GOOGLE_REDIRECT_URL='https://nest.example.com/auth/google/callback'\n"
+    # Non-secret settings from the configuration file content (#393), one line.
+    printf "NEST_CONFIG_TOML='%s'\n" '[grpc]\nmax_workers = 6\n[database]\npool_max_size = 4'
 } > "$fixture/.env"
 chmod 600 "$fixture/.env"
 
@@ -102,6 +104,27 @@ PY
 }
 check_controller
 echo "PASS: SSH files generated privately, TLS healthcheck, Google sign-in from a direct secret"
+
+# The configuration file content reaches the Controller; `config show` names its
+# source and redacts every secret.
+"${compose[@]}" exec -T controller nest-controller config check
+shown=$("${compose[@]}" exec -T controller nest-controller config show --json)
+python3 - "$shown" <<'PY'
+import json, sys
+rows = {row["env"]: row for row in json.loads(sys.argv[1])}
+assert rows["NEST_GRPC_MAX_WORKERS"] == {
+    "key": "grpc.max_workers", "env": "NEST_GRPC_MAX_WORKERS", "source": "file", "value": "6"
+}, rows["NEST_GRPC_MAX_WORKERS"]
+assert rows["NEST_DATABASE_POOL_MAX_SIZE"]["source"] == "file"
+for name in ("NEST_DATABASE_PASSWORD", "NEST_GOOGLE_CLIENT_SECRET", "NEST_TLS_KEY", "NEST_SSH_PRIVATE_KEY"):
+    assert rows[name]["value"] == "<redacted>", name
+PY
+for secret in "$password" "$google_secret" "$(sed -n 2p "$fixture/id_ed25519")" "$(sed -n 2p "$fixture/tls.key")"; do
+    grep -qF -- "$secret" <<<"$shown" && fail "config show printed a secret"
+done
+"${compose[@]}" logs --no-color controller | grep -q "Controller configuration file NEST_CONFIG_TOML (inline)" \
+    || fail "the Controller did not report its configuration file"
+echo "PASS: settings from NEST_CONFIG_TOML; config check and show, secrets redacted"
 
 # Secrets stay out of the logs, and the inline TLS key is not on disk anywhere but
 # the runtime files Nest never writes for gRPC (it reads PEM bytes directly).
