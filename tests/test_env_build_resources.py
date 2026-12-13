@@ -303,9 +303,53 @@ def test_a_build_on_a_node_without_apptainer_fails_fast_naming_the_node(tmp_path
 # Build placement: ENV_BUILD_EXCLUDE and ENV_BUILD_CONSTRAINT (#403)
 
 _GOOD_EXCLUDE = ["gpu01", "gpu[01-04,07]", "gpu[01-04],cpu12-a.example", "n1,n2"]
-_BAD_EXCLUDE = ["gpu01;id", "gpu[01-", "$(id)", "a b", "gpu[]", "gpu[a]", ",n1", "n1,", "`x`"]
-_GOOD_CONSTRAINT = ["a100", "a100&ib", "(a100|h100)&ib", "[rack1|rack2]", "gpu*2&ib", "a^b"]
-_BAD_CONSTRAINT = ["a100;id", "&a100", "a100&", "a&&b", "(a100", "a100)", "$(id)", "a b", "a|"]
+_BAD_EXCLUDE = [
+    "-",
+    ".",
+    "-x",
+    "gpu[5-1]",
+    "gpu[1-2-3]",
+    "gpu[[1]]",
+    "gpu01;id",
+    "gpu[01-",
+    "$(id)",
+    "a b",
+    "gpu[]",
+    "gpu[a]",
+    ",n1",
+    "n1,",
+    "`x`",
+]
+_GOOD_CONSTRAINT = [
+    "[(rack1|rack2)*1&(rack3)*2]",
+    "(a|b)*2",
+    "a100",
+    "a100&ib",
+    "(a100|h100)&ib",
+    "[rack1|rack2]",
+    "gpu*2&ib",
+    "a^b",
+]
+_BAD_CONSTRAINT = [
+    "gpu?x",
+    "a100**2",
+    "a100*2foo",
+    "a100(foo)",
+    "a()b",
+    "a&(b)c",
+    "rack1*0",
+    "a|b)",
+    "[a|b",
+    "a100;id",
+    "&a100",
+    "a100&",
+    "a&&b",
+    "(a100",
+    "a100)",
+    "$(id)",
+    "a b",
+    "a|",
+]
 
 
 @pytest.mark.parametrize("value", _GOOD_EXCLUDE)
@@ -385,8 +429,11 @@ def test_missing_apptainer_node_is_recorded_and_exclude_suggested(caplog):
     with caplog.at_level("WARNING"):
         out = backend._suggest_exclude(5, tail)
     assert "node=node42" in caplog.text
-    assert out is not None and "ENV_BUILD_EXCLUDE to node42" in out
+    assert out is not None and "set node42 in the Platform" in out
     assert backend._suggest_exclude(5, "other failure") == "other failure"
+    # Build output (the Project's) naming a healthy node is not the script's own line.
+    spoof = "uv: apptainer not found on gpu07 (looked for 'x')"
+    assert backend._suggest_exclude(5, spoof) == spoof
     assert backend._suggest_exclude(5, None) is None
     excluded = SlurmBackend(
         SlurmConfig(
@@ -397,3 +444,14 @@ def test_missing_apptainer_node_is_recorded_and_exclude_suggested(caplog):
         )
     )
     assert excluded._suggest_exclude(5, tail) == tail
+    other = SlurmBackend(
+        SlurmConfig(
+            ssh_host="hpc",
+            account="a",
+            partition="p",
+            shape=JobShapePolicy(env_build_exclude="node[01-09],gpu1"),
+        )
+    )
+    assert "add node42 in" in (other._suggest_exclude(5, tail) or "")
+    ranged = "error: apptainer not found on node05 (looked for 'apptainer')."
+    assert other._suggest_exclude(5, ranged) == ranged

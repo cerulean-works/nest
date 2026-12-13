@@ -722,38 +722,126 @@ def _apptainer_command(value: str) -> bool:
     return bool(_APPTAINER_COMMAND.fullmatch(value)) and ".." not in value.split("/")
 
 
-_HOSTLIST_ITEM = r"(?:[A-Za-z0-9_.-]|\[\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*\])+"
-_HOSTLIST = re.compile(rf"{_HOSTLIST_ITEM}(?:,{_HOSTLIST_ITEM})*")
+_HOSTLIST_ITEM = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]|\[[0-9,-]+\])*")
+_HOSTLIST_RANGES = re.compile(r"\[([0-9,-]+)\]")
 """An `ENV_BUILD_EXCLUDE`: a Slurm hostlist such as `gpu[01-04,07],cpu12`."""
-_FEATURE_CHARS = re.compile(r"[A-Za-z0-9_.\-&|^()\[\]*?]+")
-_FEATURE_EDGE_OPEN = re.compile(r"[A-Za-z0-9_(\[]")
-_FEATURE_EDGE_CLOSE = re.compile(r"[A-Za-z0-9_)\]]")
+_FEATURE_NAME = re.compile(r"[A-Za-z0-9_.-]+")
+_FEATURE_COUNT = re.compile(r"\*[1-9][0-9]{0,5}")
+_FEATURE_OPERATORS = "&|^"
 _MAX_PLACEMENT_LENGTH = 1024
 
 
+def _split_hostlist(value: str) -> list[str] | None:
+    """The comma-separated items of a hostlist, not splitting inside `[...]`."""
+    items, depth, start = [], 0, 0
+    for index, char in enumerate(value):
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+        if depth < 0 or depth > 1:
+            return None
+        if char == "," and depth == 0:
+            items.append(value[start:index])
+            start = index + 1
+    if depth != 0:
+        return None
+    items.append(value[start:])
+    return items
+
+
+def _hostlist_ranges(item: str) -> list[tuple[int, int]] | None:
+    """The `(low, high)` numeric ranges in `item`'s brackets, or `None` if one is invalid."""
+    ranges = []
+    for body in _HOSTLIST_RANGES.findall(item):
+        for part in body.split(","):
+            low, sep, high = part.partition("-")
+            if not low.isdigit() or (sep and not high.isdigit()):
+                return None
+            if int(low) > int(high or low):
+                return None
+            ranges.append((int(low), int(high or low)))
+    return ranges
+
+
 def _hostlist(value: str) -> bool:
-    """Whether `value` is a valid `ENV_BUILD_EXCLUDE` (see `_HOSTLIST`)."""
-    return len(value) <= _MAX_PLACEMENT_LENGTH and bool(_HOSTLIST.fullmatch(value))
+    """Whether `value` is a valid `ENV_BUILD_EXCLUDE` (see `_HOSTLIST_ITEM`)."""
+    if len(value) > _MAX_PLACEMENT_LENGTH:
+        return False
+    items = _split_hostlist(value)
+    return bool(items) and all(
+        _HOSTLIST_ITEM.fullmatch(item) and _hostlist_ranges(item) is not None for item in items
+    )
+
+
+def hostlist_contains(value: str, node: str) -> bool:
+    """Whether the valid hostlist `value` names `node` (numeric ranges are expanded)."""
+    for item in _split_hostlist(value) or ():
+        pattern, position = "", 0
+        for match in _HOSTLIST_RANGES.finditer(item):
+            pattern += re.escape(item[position : match.start()]) + r"(\d+)"
+            position = match.end()
+        found = re.fullmatch(pattern + re.escape(item[position:]), node)
+        if found is None:
+            continue
+        brackets = _HOSTLIST_RANGES.findall(item)
+        if all(
+            any(low <= int(digits) <= high for low, high in _hostlist_ranges(f"[{body}]") or ())
+            for digits, body in zip(found.groups(), brackets, strict=True)
+        ):
+            return True
+    return False
 
 
 def _feature_expression(value: str) -> bool:
     """
-    Whether `value` is a valid `ENV_BUILD_CONSTRAINT`: Slurm feature names joined by
-    `&`, `|` and `^`, with parentheses, `[...]` option lists and `*count` suffixes,
-    and none of the characters a shell treats specially.
+    Whether `value` is a valid `ENV_BUILD_CONSTRAINT`, a Slurm feature expression:
+
+    ```
+    constraint := '[' expr ']' | expr
+    expr       := term (('&' | '|' | '^') term)*
+    term       := (name | '(' expr ')') ('*' count)?
+    ```
+
+    with `name` letters, digits, `_`, `.` and `-`, and a positive `count`. Nothing a
+    shell treats specially is accepted.
     """
-    if len(value) > _MAX_PLACEMENT_LENGTH or not _FEATURE_CHARS.fullmatch(value):
+    if not value or len(value) > _MAX_PLACEMENT_LENGTH:
         return False
-    if not (_FEATURE_EDGE_OPEN.match(value[0]) and _FEATURE_EDGE_CLOSE.match(value[-1])):
-        return False
-    stack: list[str] = []
-    pairs = {")": "(", "]": "["}
-    for char in value:
-        if char in "([":
-            stack.append(char)
-        elif char in pairs and (not stack or stack.pop() != pairs[char]):
+    if value[0] == "[" and value[-1] == "]":
+        value = value[1:-1]
+    position = 0
+
+    def expression(depth: int) -> bool:
+        nonlocal position
+        if not term(depth):
             return False
-    return not stack and not re.search(r"[&|^]{2}|[&|^][)\]]|[(\[][&|^]", value)
+        while position < len(value) and value[position] in _FEATURE_OPERATORS:
+            position += 1
+            if not term(depth):
+                return False
+        return True
+
+    def term(depth: int) -> bool:
+        nonlocal position
+        if position < len(value) and value[position] == "(":
+            if depth >= 8:
+                return False
+            position += 1
+            if not expression(depth + 1) or position >= len(value) or value[position] != ")":
+                return False
+            position += 1
+        else:
+            name = _FEATURE_NAME.match(value, position)
+            if name is None:
+                return False
+            position = name.end()
+        count = _FEATURE_COUNT.match(value, position)
+        if count is not None:
+            position = count.end()
+        return True
+
+    return expression(0) and position == len(value)
 
 
 CPU_ONLY_POLICIES = ("refuse", "hold_gpu")

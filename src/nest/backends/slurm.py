@@ -20,6 +20,7 @@ from ..config import (
     JobShapePolicy,
     _feature_expression,
     _hostlist,
+    hostlist_contains,
     load_log_level,
     slurm_job_name,
 )
@@ -749,7 +750,9 @@ def environment_id(pyproject_toml: bytes, uv_lock: bytes) -> str:
     return hasher.hexdigest()
 
 
-_APPTAINER_MISSING = re.compile(r"apptainer not found on ([A-Za-z0-9][A-Za-z0-9._-]{0,252})")
+_APPTAINER_MISSING = re.compile(
+    r"^error: apptainer not found on ([A-Za-z0-9][A-Za-z0-9._-]{0,252}) \(looked for ", re.MULTILINE
+)
 
 
 def environment_build_allocation(
@@ -3605,8 +3608,8 @@ class SlurmBackend:
 
     def _suggest_exclude(self, job_id: int, log_tail: str | None) -> str | None:
         """
-        Records the node of an `apptainer not found on <node>` build failure in the
-        Controller log and, when the Platform does not exclude it yet, adds a line to
+        Records the node of the build script's own `apptainer not found on <node>` line in
+        the Controller log and, when the Platform's `ENV_BUILD_EXCLUDE` lacks it, adds a line to
         the excerpt suggesting `ENV_BUILD_EXCLUDE`.
         """
         match = _APPTAINER_MISSING.search(log_tail or "")
@@ -3614,11 +3617,13 @@ class SlurmBackend:
             return log_tail
         node = match.group(1)
         logger.warning("Environment build found no apptainer job_id=%s node=%s", job_id, node)
-        if self.config.shape.env_build_exclude is not None:
+        exclude = self.config.shape.env_build_exclude
+        if exclude is not None and hostlist_contains(exclude, node):
             return log_tail
+        verb = "add" if exclude is not None else "set"
         return (
-            f"{log_tail}\nhint: to keep builds off this node, set the Platform's "
-            f"ENV_BUILD_EXCLUDE to {node} (NEST_SLURM_ENV_BUILD_EXCLUDE or "
+            f"{log_tail}\nhint: to keep builds off this node, {verb} {node} in the Platform's "
+            "ENV_BUILD_EXCLUDE (NEST_SLURM_ENV_BUILD_EXCLUDE or "
             "NEST_PLATFORM_<ID>_ENV_BUILD_EXCLUDE)."
         )
 
