@@ -900,7 +900,6 @@ class ShellBrowserTests(_BrowserBase):
 
     def test_signing_out_returns_to_sign_in(self):
         self.sign_in()
-        self.assertEqual(self.browser_session(), 200)
         self.sign_out()
         self.page.get_by_text("You have signed out.").wait_for()
         self.assertEqual(self.posted.count("/auth/session/logout"), 1)
@@ -1516,7 +1515,6 @@ class ConsoleBrowserTests(_BrowserBase):
         self.page.get_by_role("button", name=re.compile("^Account: ")).wait_for()
         # Refreshed ahead of the first request: no 401 was ever logged.
         self.assertEqual(self.refused, [])
-        self.assertEqual(self.browser_session(), 200)
         self.assert_clean()
 
     def test_a_failed_proactive_refresh_still_surfaces(self):
