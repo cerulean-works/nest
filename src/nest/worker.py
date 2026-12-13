@@ -20,7 +20,8 @@ def main() -> int:
 
     Reads `input_path` and `output_path` from `sys.argv`, followed by an optional
     `user_python` executable. With a user interpreter, copies cloudpickle beside
-    the input and runs `user_runner.py` in isolated mode. Otherwise, executes the
+    the input, links this worker's `nest` package beside it ([`worker.link_nest`]),
+    and runs `user_runner.py` in isolated mode. Otherwise, executes the
     call in this process. Writes the return value or a remote error record to the
     output file with cloudpickle, then the plain-JSON outcome sidecar
     (`outcome.json`, see [`outcome`]) saying whether the call returned or raised,
@@ -135,6 +136,7 @@ def main() -> int:
             Path(__file__).with_name("user_output.py"),
             bootstrap_dir / "nest_user_output.py",
         )
+        link_nest(bootstrap_dir)
         runner_path = Path(__file__).with_name("user_runner.py")
         logger.info(
             "User interpreter starting python=%s job_dir=%s", user_python, input_path.parent
@@ -282,6 +284,26 @@ def _probe_version(user_python: str) -> str:
         "again; if it persists, the environment may be broken: report it to the "
         "Platform operator, who can remove it so that it is rebuilt"
     )
+
+
+def link_nest(bootstrap_dir: Path) -> None:
+    """
+    Makes this worker's own `nest` package importable as `nest` in the user process:
+    a symbolic link `bootstrap_dir/nest` to it (in a bundle job, the bundle's
+    `site/nest`, which no job writes to), which `user_runner.py` puts first on
+    `sys.path`. User code that imports `nest` gets the worker's version, as a call
+    without an environment does, whatever `nest` the project's uv.lock pins: the
+    environment build never installs that one (`environment-smoke.sbatch`; #375).
+    A link costs no copy per call. A retry in the same directory replaces it.
+
+    Raises:
+        `OSError`: If the link cannot be created.
+    """
+    link = bootstrap_dir / "nest"
+    staged = bootstrap_dir / f".nest-{os.getpid()}"
+    staged.unlink(missing_ok=True)
+    staged.symlink_to(Path(__file__).resolve().parent, target_is_directory=True)
+    staged.replace(link)
 
 
 PYTHON_PROBE_TIMEOUT = 60.0

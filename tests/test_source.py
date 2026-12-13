@@ -1276,6 +1276,28 @@ def test_a_user_environment_imports_the_source_too(start, hpc, tasks):
     assert Path(helper_file) == _job_dir(hpc, job) / "source" / "helpers.py"
 
 
+def test_a_packaged_module_importing_nest_gets_the_workers_nest(start, hpc, tasks):
+    # #375: the build skips the uv.lock's Git-pinned nest; the worker supplies its own.
+    start()
+    root, module = tasks()
+    _write(root / "helpers.py", "import nest\n\n\ndef double(x):\n    return nest.__file__\n")
+    _write(
+        root / "uv.lock",
+        'version = 1\n\n[[package]]\nname = "nest"\nversion = "0.1.0a5"\n'
+        'source = { git = "https://github.com/cerulean-works/nest?rev=main#' + "0" * 40 + '" }\n',
+    )
+    (hpc.bin / "git").write_text("#!/bin/sh\nexit 127\n")
+    (hpc.bin / "git").chmod(0o755)
+    nest_file, helper_file, _, _ = module.compute.remote(4)
+    [job] = _workers(hpc)
+    assert job["args"][1]  # ran in the prepared user environment
+    assert Path(helper_file) == _job_dir(hpc, job) / "source" / "helpers.py"
+    bootstrap = Path(nest_file).parent.parent
+    assert bootstrap.name == ".nest-bootstrap" and bootstrap.is_relative_to(_job_dir(hpc, job))
+    bundled = hpc.base / "releases" / hpc.bundle_id / "site" / "nest"
+    assert Path(nest_file).parent.resolve() == bundled.resolve()
+
+
 def test_ranks_of_a_distributed_call_share_one_extraction(start, hpc, tasks):
     start(NEST_SLURM_MEMORY_PER_GPU="1G")
     _, module = tasks("nodes=2")

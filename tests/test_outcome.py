@@ -252,6 +252,20 @@ def test_the_repository_worker_script_declares_this_protocol():
     assert outcome.SCRIPT_PROTOCOL >= outcome.DISTRIBUTED_PROTOCOL > outcome.WORKER_PROTOCOL
 
 
+def test_the_script_protocol_supplies_nest_to_environments(tmp_path):
+    # #375: protocol 6 links the worker's nest for the user process; a retry in the
+    # same directory replaces the link.
+    from nest import worker
+
+    assert outcome.SCRIPT_PROTOCOL == outcome.SUPPLIED_NEST_PROTOCOL
+    assert outcome.SUPPLIED_NEST_PROTOCOL > outcome.USER_OUTPUT_PROTOCOL
+    worker.link_nest(tmp_path)
+    worker.link_nest(tmp_path)
+    assert (tmp_path / "nest").is_symlink()
+    assert (tmp_path / "nest").resolve() == Path(worker.__file__).resolve().parent
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["nest"]
+
+
 def test_read_outcome_reports_an_invalid_or_oversized_record():
     oversized = b"nest-outcome-present\n" + b"{" * (outcome.MAX_OUTCOME_BYTES + 1)
     for reply in (b"nest-outcome-present\n", oversized):

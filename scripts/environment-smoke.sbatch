@@ -66,9 +66,23 @@ redact() {
         -e 's#(gh[opsur]_|github_pat_)[A-Za-z0-9_]+#\1***#g'
 }
 
+# The worker supplies `nest` to every call from its own bundle, first on sys.path,
+# so the build never installs the `nest` a uv.lock pins (the Main quickstart pins it
+# from Git) and needs no git for it. Its dependencies are still installed.
+SUPPLIED_PACKAGE=nest
+
+# The uv.lock packages other than $SUPPLIED_PACKAGE that come from Git, one per line.
+git_packages() {
+    awk -v supplied="$SUPPLIED_PACKAGE" '
+        /^\[\[package\]\]$/ { name = "" }
+        /^name = "/ { name = $3; gsub(/"/, "", name) }
+        /^source = \{ git = / && name != supplied { print name }
+    ' "$ENV_DIR/uv.lock"
+}
+
 # uv clones Git dependencies with the image's git executable.
 uses_git() {
-    grep -Eq '^source = \{ git = ' "$ENV_DIR/uv.lock"
+    [[ -n "$(git_packages)" ]]
 }
 
 # Identify container runtime
@@ -149,6 +163,7 @@ else
 
     if uses_git && ! container_exec "$IMAGE" git --version >/dev/null 2>&1; then
         echo "error: uv.lock pins Git dependencies, but $IMAGE has no git executable." >&2
+        echo "hint: Git dependencies: $(git_packages | paste -sd, - | sed 's/,/, /g')." >&2
         echo "hint: rebuild the image from the Dockerfile's hpc-runtime target; see the" >&2
         echo "hint: Nest documentation, 'Build and roll out the HPC runtime image'." >&2
         echo "Environment build failed; the runtime was not marked ready." >&2
@@ -195,8 +210,8 @@ else
             export GIT_SSH_COMMAND="ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentityAgent=none -o PubkeyAuthentication=no -o HostbasedAuthentication=no -o GSSAPIAuthentication=no"
             unset SSH_AUTH_SOCK GIT_ASKPASS SSH_ASKPASS
 
-            uv sync --frozen --no-dev --no-install-project
-        ' sh "$ENV_ID" "$RUNTIME_ID" "$LINK_MODE" 2>&1 | redact || status=$?
+            uv sync --frozen --no-dev --no-install-project --no-install-package "$4"
+        ' sh "$ENV_ID" "$RUNTIME_ID" "$LINK_MODE" "$SUPPLIED_PACKAGE" 2>&1 | redact || status=$?
 
     rm -rf "$BUILD_HOME"
 

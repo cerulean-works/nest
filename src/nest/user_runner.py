@@ -8,7 +8,9 @@ def main() -> int:
     Runs a serialized call inside the user's Python environment.
 
     Reads input and output paths from `sys.argv`. Loads cloudpickle from the
-    `.nest-bootstrap` directory beside the output file, and puts the directories
+    `.nest-bootstrap` directory beside the output file, where the worker also linked
+    its own `nest` package, so user code that imports `nest` gets the worker's
+    version rather than one in the environment (#375), and puts the directories
     in `NEST_SOURCE_PATH` (the caller's extracted source) on `sys.path` after it.
     Runs the function with its stdout and stderr in `user.out` beside the output
     (`nest_user_output`, a copy of `nest.user_output`). Writes the return value
@@ -27,8 +29,8 @@ def main() -> int:
     input_path = Path(sys.argv[1])
     output_path = Path(sys.argv[2])
 
-    # Load the cloudpickle version provided by Nest, which the worker copied beside
-    # this process's output.
+    # Load the cloudpickle and `nest` provided by the worker, beside this process's
+    # output, ahead of the environment's own.
     bootstrap_dir = output_path.parent / ".nest-bootstrap"
     sys.path.insert(0, str(bootstrap_dir))
     # The caller's extracted source (`NEST_SOURCE_PATH`, set by the worker), importable

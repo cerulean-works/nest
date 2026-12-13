@@ -682,10 +682,28 @@ if args[0] == "sync":
     for name in ("pyproject.toml", "uv.lock"):
         if not Path(name).is_file():
             sys.exit(f"missing {name}")
+    import re
+
+    # Like uv, clone each Git package it installs with git, and fail without one.
+    skipped = {args[i + 1] for i, arg in enumerate(args[:-1]) if arg == "--no-install-package"}
+    locked = {}
+    for block in Path("uv.lock").read_text().split("[[package]]")[1:]:
+        name = re.search(r'^name = "([^"]+)"', block, re.M)
+        if name:
+            locked[name.group(1)] = re.search(r"^source = \\{ git = ", block, re.M) is not None
+    if any(git for name, git in locked.items() if name not in skipped):
+        if subprocess.run(["git", "--version"], capture_output=True).returncode != 0:
+            sys.exit("error: Git executable not found. Ensure that Git is installed and available.")
     target = os.environ["UV_PROJECT_ENVIRONMENT"]
     subprocess.run(
         [os.environ["FAKE_HPC_PYTHON"], "-m", "venv", "--without-pip", target], check=True
     )
+    if "nest" in locked:
+        # `nest`'s locked dependencies: the test interpreter's, without its `nest`,
+        # whose `.pth` a path line does not process.
+        import sysconfig
+        [site] = Path(target).glob("lib/python*/site-packages")
+        (site / "fake_nest_dependencies.pth").write_text(sysconfig.get_path("purelib") + "\\n")
     # One installed file, put in the venv from the cache as the link mode says.
     cached = Path(os.environ["UV_CACHE_DIR"]) / "fake_package.py"
     if not cached.exists():

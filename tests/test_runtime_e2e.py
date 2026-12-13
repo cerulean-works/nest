@@ -687,6 +687,73 @@ def test_git_dependency_without_git_in_image_fails_with_diagnostic(slurm_control
     assert _worker_jobs(hpc) == []
 
 
+NEST_GIT_LOCK = """\
+version = 1
+requires-python = ">=3.14"
+
+[[package]]
+name = "demo"
+version = "0"
+source = { virtual = "." }
+dependencies = [{ name = "nest" }, { name = "six" }]
+
+[[package]]
+name = "nest"
+version = "0.1.0a5"
+source = { git = "https://github.com/cerulean-works/nest?rev=main#c9e1b0e4f2a1d3c5b7e9f0a2c4d6e8f1a3b5c7d9" }
+
+[[package]]
+name = "six"
+version = "1.17.0"
+source = { registry = "https://pypi.org/simple" }
+"""
+"""A lock as the Main quickstart makes it: `nest` from Git, one PyPI package (#375)."""
+
+
+def test_git_pinned_nest_builds_without_git_in_image(slurm_controller, hpc, project):
+    (project / "uv.lock").write_text(NEST_GIT_LOCK)
+    _remove_git_from_image(hpc)
+
+    @nest.remote(project=project)
+    def where():
+        import sys
+
+        import nest
+
+        return nest.__file__, sys.prefix
+
+    nest_file, prefix = where.remote()
+    [sync] = [c for c in hpc.calls("uv") if c["argv"][0] == "sync"]
+    assert sync["argv"][-2:] == ["--no-install-package", "nest"]
+    assert "Environment ready" in hpc.job_output(_build_jobs(hpc)[0]["job_id"])
+    # The call ran in the project environment, importing the worker's own nest.
+    [runtime] = _runtimes(hpc)
+    assert Path(prefix) == runtime / ".venv"
+    assert Path(nest_file).parent.parent.name == ".nest-bootstrap"
+    bundled = hpc.base / "releases" / hpc.bundle_id / "site" / "nest"
+    assert Path(nest_file).parent.resolve() == bundled.resolve()
+    assert not list((runtime / ".venv").glob("lib/python*/site-packages/nest"))
+
+
+def test_another_git_dependency_beside_nest_still_needs_git(slurm_controller, hpc, project):
+    (project / "uv.lock").write_text(NEST_GIT_LOCK + GIT_LOCK.split("\n", 2)[2])
+    _remove_git_from_image(hpc)
+
+    @nest.remote(project=project)
+    def ping():
+        return "pong"
+
+    with pytest.raises(grpc.RpcError) as caught:
+        ping.remote()
+    assert "has no git executable" in cast(grpc.Call, caught.value).details()
+    output = hpc.job_output(_build_jobs(hpc)[0]["job_id"])
+    assert "uv.lock pins Git dependencies, but" in output
+    # Names the package that needs Git, not the nest the worker supplies.
+    assert "hint: Git dependencies: six." in output
+    assert [c for c in hpc.calls("uv") if c["argv"][0] == "sync"] == []
+    assert _worker_jobs(hpc) == []
+
+
 def test_pypi_only_environment_does_not_need_git(slurm_controller, hpc, project):
     _remove_git_from_image(hpc)
 
