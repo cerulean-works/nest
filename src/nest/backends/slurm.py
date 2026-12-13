@@ -15,7 +15,15 @@ from .. import partition_discovery as discovery
 from .. import python_version as nest_python
 from .. import source as nest_source
 from .._logging import current_request_id, get_logger, operation, redact
-from ..config import DEFAULT_PARTITION, JobShapePolicy, load_log_level, slurm_job_name
+from ..config import (
+    DEFAULT_PARTITION,
+    JobShapePolicy,
+    _feature_expression,
+    _hostlist,
+    hostlist_contains,
+    load_log_level,
+    slurm_job_name,
+)
 from ..config import ENVIRONMENT_BUILD_TIME as _ENVIRONMENT_BUILD_TIME
 from ..errors import (
     ExecutionTimeoutError,
@@ -740,6 +748,11 @@ def environment_id(pyproject_toml: bytes, uv_lock: bytes) -> str:
         hasher.update(len(content).to_bytes(8, "big"))
         hasher.update(content)
     return hasher.hexdigest()
+
+
+_APPTAINER_MISSING = re.compile(
+    r"^error: apptainer not found on ([A-Za-z0-9][A-Za-z0-9._-]{0,252}) \(looked for ", re.MULTILINE
+)
 
 
 def environment_build_allocation(
@@ -1668,6 +1681,8 @@ class SlurmBackend:
         allocation_options: tuple[str, ...] = (),
         comment: str | None = None,
         no_gpu: bool = False,
+        exclude: str | None = None,
+        constraint: str | None = None,
     ) -> int:
         """
         Submits a batch script from a remote working directory exactly once.
@@ -1799,6 +1814,16 @@ class SlurmBackend:
 
         if cpu > 0:
             args.append(f"--cpus-per-task={cpu}")
+
+        # Platform placement settings of the environment build; a user's job never sets them.
+        if exclude is not None:
+            if not _hostlist(exclude):
+                raise ValueError("Invalid Slurm node list")
+            args.append(f"--exclude={exclude}")
+        if constraint is not None:
+            if not _feature_expression(constraint):
+                raise ValueError("Invalid Slurm feature expression")
+            args.append(f"--constraint={constraint}")
 
         if memory_mb is not None:
             if memory_mb < 1:
@@ -3537,6 +3562,8 @@ class SlurmBackend:
             partition=partition,
             # The build script sets its own limit; the worker job default is often too short.
             inherit_time=False,
+            exclude=self.config.shape.env_build_exclude,
+            constraint=self.config.shape.env_build_constraint,
             script_args=(
                 env_id,
                 self.config.worker_workdir,
@@ -3577,6 +3604,27 @@ class SlurmBackend:
             truncated=window.offset > 0,
             paths=tuple(p for p in (config.worker_workdir, config.work_root) if p),
             names=tuple(n for n in (account, config.account, config.ssh_user) if n),
+        )
+
+    def _suggest_exclude(self, job_id: int, log_tail: str | None) -> str | None:
+        """
+        Records the node of the build script's own `apptainer not found on <node>` line in
+        the Controller log and, when the Platform's `ENV_BUILD_EXCLUDE` lacks it, adds a line to
+        the excerpt suggesting `ENV_BUILD_EXCLUDE`.
+        """
+        match = _APPTAINER_MISSING.search(log_tail or "")
+        if match is None:
+            return log_tail
+        node = match.group(1)
+        logger.warning("Environment build found no apptainer job_id=%s node=%s", job_id, node)
+        exclude = self.config.shape.env_build_exclude
+        if exclude is not None and hostlist_contains(exclude, node):
+            return log_tail
+        verb = "add" if exclude is not None else "set"
+        return (
+            f"{log_tail}\nhint: to keep builds off this node, {verb} {node} in the Platform's "
+            "ENV_BUILD_EXCLUDE (NEST_SLURM_ENV_BUILD_EXCLUDE or "
+            "NEST_PLATFORM_<ID>_ENV_BUILD_EXCLUDE)."
         )
 
     @operation(logger, "Slurm wait_environment")
@@ -3875,6 +3923,7 @@ class SlurmBackend:
             # Slurm reported a final failure state; any other error leaves the
             # build's outcome unknown, so nothing more is reported.
             exc.log_tail = self.build_log_tail(job_id, account=account)
+            exc.log_tail = self._suggest_exclude(job_id, exc.log_tail)
             if progress is not None:
                 progress.failed(str(exc), exc.log_tail)
             raise

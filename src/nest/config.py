@@ -313,6 +313,8 @@ SHAPE_FIELDS = (
     "ENV_BUILD_PARTITION",
     "ENV_LINK_MODE",
     "ENV_BUILD_APPTAINER",
+    "ENV_BUILD_EXCLUDE",
+    "ENV_BUILD_CONSTRAINT",
 )
 """Suffixes of a Platform's optional site values for job shapes; see `PlatformProfile`."""
 
@@ -720,6 +722,128 @@ def _apptainer_command(value: str) -> bool:
     return bool(_APPTAINER_COMMAND.fullmatch(value)) and ".." not in value.split("/")
 
 
+_HOSTLIST_ITEM = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]|\[[0-9,-]+\])*")
+_HOSTLIST_RANGES = re.compile(r"\[([0-9,-]+)\]")
+"""An `ENV_BUILD_EXCLUDE`: a Slurm hostlist such as `gpu[01-04,07],cpu12`."""
+_FEATURE_NAME = re.compile(r"[A-Za-z0-9_.-]+")
+_FEATURE_COUNT = re.compile(r"\*[1-9][0-9]{0,5}")
+_FEATURE_OPERATORS = "&|^"
+_MAX_PLACEMENT_LENGTH = 1024
+
+
+def _split_hostlist(value: str) -> list[str] | None:
+    """The comma-separated items of a hostlist, not splitting inside `[...]`."""
+    items, depth, start = [], 0, 0
+    for index, char in enumerate(value):
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+        if depth < 0 or depth > 1:
+            return None
+        if char == "," and depth == 0:
+            items.append(value[start:index])
+            start = index + 1
+    if depth != 0:
+        return None
+    items.append(value[start:])
+    return items
+
+
+def _hostlist_ranges(item: str) -> list[tuple[int, int]] | None:
+    """The `(low, high)` numeric ranges in `item`'s brackets, or `None` if one is invalid."""
+    ranges = []
+    for body in _HOSTLIST_RANGES.findall(item):
+        for part in body.split(","):
+            low, sep, high = part.partition("-")
+            if not low.isdigit() or (sep and not high.isdigit()):
+                return None
+            if int(low) > int(high or low):
+                return None
+            ranges.append((int(low), int(high or low)))
+    return ranges
+
+
+def _hostlist(value: str) -> bool:
+    """Whether `value` is a valid `ENV_BUILD_EXCLUDE` (see `_HOSTLIST_ITEM`)."""
+    if len(value) > _MAX_PLACEMENT_LENGTH:
+        return False
+    items = _split_hostlist(value)
+    return bool(items) and all(
+        _HOSTLIST_ITEM.fullmatch(item) and _hostlist_ranges(item) is not None for item in items
+    )
+
+
+def hostlist_contains(value: str, node: str) -> bool:
+    """Whether the valid hostlist `value` names `node` (numeric ranges are expanded)."""
+    for item in _split_hostlist(value) or ():
+        pattern, position = "", 0
+        for match in _HOSTLIST_RANGES.finditer(item):
+            pattern += re.escape(item[position : match.start()]) + r"(\d+)"
+            position = match.end()
+        found = re.fullmatch(pattern + re.escape(item[position:]), node)
+        if found is None:
+            continue
+        brackets = _HOSTLIST_RANGES.findall(item)
+        if all(
+            any(low <= int(digits) <= high for low, high in _hostlist_ranges(f"[{body}]") or ())
+            for digits, body in zip(found.groups(), brackets, strict=True)
+        ):
+            return True
+    return False
+
+
+def _feature_expression(value: str) -> bool:
+    """
+    Whether `value` is a valid `ENV_BUILD_CONSTRAINT`, a Slurm feature expression:
+
+    ```
+    constraint := '[' expr ']' | expr
+    expr       := term (('&' | '|' | '^') term)*
+    term       := (name | '(' expr ')') ('*' count)?
+    ```
+
+    with `name` letters, digits, `_`, `.` and `-`, and a positive `count`. Nothing a
+    shell treats specially is accepted.
+    """
+    if not value or len(value) > _MAX_PLACEMENT_LENGTH:
+        return False
+    if value[0] == "[" and value[-1] == "]":
+        value = value[1:-1]
+    position = 0
+
+    def expression(depth: int) -> bool:
+        nonlocal position
+        if not term(depth):
+            return False
+        while position < len(value) and value[position] in _FEATURE_OPERATORS:
+            position += 1
+            if not term(depth):
+                return False
+        return True
+
+    def term(depth: int) -> bool:
+        nonlocal position
+        if position < len(value) and value[position] == "(":
+            if depth >= 8:
+                return False
+            position += 1
+            if not expression(depth + 1) or position >= len(value) or value[position] != ")":
+                return False
+            position += 1
+        else:
+            name = _FEATURE_NAME.match(value, position)
+            if name is None:
+                return False
+            position = name.end()
+        count = _FEATURE_COUNT.match(value, position)
+        if count is not None:
+            position = count.end()
+        return True
+
+    return expression(0) and position == len(value)
+
+
 CPU_ONLY_POLICIES = ("refuse", "hold_gpu")
 """Values of `<prefix>CPU_ONLY_ON_GPU_PARTITION`: what a CPU-only call (`gpu=0`) gets
 on a partition other than the Platform's `CPU_PARTITION`."""
@@ -798,6 +922,11 @@ class JobShapePolicy:
             executable the environment build runs, an absolute path or a command name
             looked up on the build node's `PATH`. Defaults to `apptainer`. The build
             fails before `uv sync`, naming the node, when it is not found there.
+        env_build_exclude (`str | None`): `<prefix>ENV_BUILD_EXCLUDE`: a Slurm
+            hostlist passed to the environment build job only, as `--exclude`.
+        env_build_constraint (`str | None`): `<prefix>ENV_BUILD_CONSTRAINT`: a Slurm
+            feature expression passed to the environment build job only, as
+            `--constraint`.
     """
 
     cpus_per_node: int | None = None
@@ -812,6 +941,8 @@ class JobShapePolicy:
     env_build_partition: str | None = None
     env_link_mode: str = DEFAULT_ENV_LINK_MODE
     env_build_apptainer: str = DEFAULT_ENV_BUILD_APPTAINER
+    env_build_exclude: str | None = None
+    env_build_constraint: str | None = None
     memory_per_cpu_mb: int | None = None
     cpu_partition: str | None = None
     cpu_only_on_gpu_partition: str = DEFAULT_CPU_ONLY_POLICY
@@ -826,6 +957,17 @@ class JobShapePolicy:
             raise ValueError(
                 "env_build_apptainer must be an absolute path or a command name, got "
                 f"{self.env_build_apptainer!r}"
+            )
+        if self.env_build_exclude is not None and not _hostlist(self.env_build_exclude):
+            raise ValueError(
+                f"env_build_exclude must be a Slurm node list, got {self.env_build_exclude!r}"
+            )
+        if self.env_build_constraint is not None and not _feature_expression(
+            self.env_build_constraint
+        ):
+            raise ValueError(
+                "env_build_constraint must be a Slurm feature expression, got "
+                f"{self.env_build_constraint!r}"
             )
         if self.cpu_only_on_gpu_partition not in CPU_ONLY_POLICIES:
             raise ValueError(
@@ -846,6 +988,8 @@ class JobShapePolicy:
             "env_build_partition": self.env_build_partition,
             "env_link_mode": self.env_link_mode,
             "env_build_apptainer": self.env_build_apptainer,
+            "env_build_exclude": self.env_build_exclude,
+            "env_build_constraint": self.env_build_constraint,
             "memory_per_cpu_mb": self.memory_per_cpu_mb,
             "cpu_partition": self.cpu_partition,
             "cpu_only_on_gpu_partition": self.cpu_only_on_gpu_partition,
@@ -2850,6 +2994,20 @@ def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
             f"{apptainer[:120]!r}"
         )
         apptainer = DEFAULT_ENV_BUILD_APPTAINER
+    build_exclude = reader.get(prefix + "ENV_BUILD_EXCLUDE")
+    if build_exclude is not None and not _hostlist(build_exclude):
+        reader.fail(
+            f"{prefix}ENV_BUILD_EXCLUDE must be a Slurm node list such as gpu[01-04],cpu12, "
+            f"got {build_exclude[:120]!r}"
+        )
+        build_exclude = None
+    build_constraint = reader.get(prefix + "ENV_BUILD_CONSTRAINT")
+    if build_constraint is not None and not _feature_expression(build_constraint):
+        reader.fail(
+            f"{prefix}ENV_BUILD_CONSTRAINT must be a Slurm feature expression such as "
+            f"a100&ib, got {build_constraint[:120]!r}"
+        )
+        build_constraint = None
     return JobShapePolicy(
         cpus_per_node=cpus_per_node,
         memory_per_gpu_mb=memory_mb,
@@ -2863,6 +3021,8 @@ def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
         env_build_partition=build_partition,
         env_link_mode=link_mode,
         env_build_apptainer=apptainer,
+        env_build_exclude=build_exclude,
+        env_build_constraint=build_constraint,
         memory_per_cpu_mb=memory_per_cpu_mb,
         cpu_only_on_gpu_partition=reader.choice(
             prefix + "CPU_ONLY_ON_GPU_PARTITION",

@@ -47,7 +47,8 @@ if ! APPTAINER_PATH=$(command -v -- "$APPTAINER"); then
     echo "error: apptainer not found on $(hostname) (looked for '$APPTAINER')." >&2
     echo "hint: set the Platform's ENV_BUILD_APPTAINER (NEST_SLURM_ENV_BUILD_APPTAINER or" >&2
     echo "hint: NEST_PLATFORM_<ID>_ENV_BUILD_APPTAINER) to its absolute path on the compute" >&2
-    echo "hint: nodes, or ENV_BUILD_PARTITION to a partition whose nodes have it." >&2
+    echo "hint: nodes, or ENV_BUILD_PARTITION to a partition whose nodes have it, or" >&2
+    echo "hint: ENV_BUILD_EXCLUDE to keep builds off nodes that lack it." >&2
     echo "Environment build failed; the runtime was not marked ready." >&2
     exit 4
 fi

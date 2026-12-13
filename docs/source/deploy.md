@@ -300,8 +300,15 @@ Fix it with one of these Platform settings (see
   node of the partition.
 - `ENV_BUILD_PARTITION`: a partition whose nodes all have `apptainer` on the
   batch job's `PATH`, when only some partitions do.
+- `ENV_BUILD_EXCLUDE` (`NEST_SLURM_ENV_BUILD_EXCLUDE` or
+  `NEST_PLATFORM_<ID>_ENV_BUILD_EXCLUDE`): a Slurm node list, such as
+  `gpu[01-04]`, that the build job never runs on, when every usable partition has
+  some nodes without `apptainer`. The Controller logs the node of each
+  `apptainer not found on <node>` failure, and the error suggests this setting.
+  `ENV_BUILD_CONSTRAINT` (`--constraint`) instead requires a node feature that
+  the good nodes share.
 
-`ENV_BUILD_APPTAINER` applies to the environment build only. The worker job
+`ENV_BUILD_APPTAINER`, `ENV_BUILD_EXCLUDE` and `ENV_BUILD_CONSTRAINT` apply to the environment build only. The worker job
 (`scripts/worker.sbatch`) still runs `apptainer` from the batch job's `PATH` and has
 no such setting, so every node a call's worker may land on also needs `apptainer` on
 that `PATH`; a node without it fails the call with `apptainer: command not found` in
