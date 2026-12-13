@@ -47,8 +47,8 @@ page with `reason` `platform_not_granted`) instead of failing.
 
 The table has these columns: **Execution** (the ID, which you can copy; the
 function's name, or the call's Slurm job name, when recorded, comes first, with
-the ID after it where there is room), **State** (hover it for the error kind when
-the run failed), **Accepted** (when Nest accepted the run), **Duration**,
+the ID after it where there is room), **State** (the run's state; a failed run's error
+kind is on its run page), **Accepted** (when Nest accepted the run), **Duration**,
 **Submitter**, **Resources** (CPU, GPU count and type, nodes, partition) and
 **Slurm job** (the Slurm job ID). There is no separate finished-time column.
 On narrow screens the table drops columns as the width shrinks, until only

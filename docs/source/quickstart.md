@@ -5,7 +5,7 @@
 % The `main` docs build replaces each block with docs/channels/main/quickstart/
 % <name>.md (scripts/render_docs_channel.py). Edit both versions together.
 
-<!-- channel:intro -->
+% channel:intro
 
 Run a Python function on HPC with Cerulean-hosted Nest: install it, log in, write
 `main.py` and run it. This page is for a member of the approved
@@ -18,7 +18,7 @@ the [Operator guide](index#operator-guide) instead.
 > [Hosted Early Access pilot](early-access) for what is available and current
 > limits.
 
-<!-- /channel:intro -->
+% /channel:intro
 
 ## Before you start
 
@@ -29,15 +29,15 @@ the [Operator guide](index#operator-guide) instead.
 | An eligible Project | An invitation from the Project's Owner or an Admin, admission to the Early Access cohort, and the operator's Provider approval and Platform grant. See [Who can join](early-access#who-can-join) |
 | A fresh terminal | One without `NEST_*` settings from another connection. Otherwise see [Settings left over from another connection](early-access#settings-left-over-from-another-connection) |
 
-<!-- channel:no-settings -->
+% channel:no-settings
 
 No Tailscale, VPN, Controller address, certificate file or Project ID is needed.
 
-<!-- /channel:no-settings -->
+% /channel:no-settings
 
 ## 1. Install
 
-<!-- channel:install -->
+% channel:install
 
 The release `v0.1.0a5` is listed on the
 [Releases page](https://github.com/cerulean-works/nest/releases). Create a project
@@ -54,11 +54,11 @@ directory with `uv run`. Install the release, not `main`: the development build
 `@main` can be incompatible with the hosted deployment. See
 [Install with uv](installation#install-with-uv).
 
-<!-- /channel:install -->
+% /channel:install
 
 ## 2. Log in
 
-<!-- channel:login -->
+% channel:login
 
 Sign in:
 
@@ -82,7 +82,7 @@ Since `v0.1.0a5` the hosted profile is the SDK's default: with no `NEST_*`
 settings, it sends your calls to `grpc.nest.cerulean.works:443` over verified TLS with the session from
 `https://nest.cerulean.works`.
 
-<!-- /channel:login -->
+% /channel:login
 
 Open the link on any device, sign in with Google, check that the page shows the
 same code, and choose **Approve**. Then check which Project your calls will run in:
@@ -201,19 +201,19 @@ The first `42` was computed on your machine, the second on the cluster:
   `nest execution status` and `nest execution logs` take that ID; see
   [Follow a blocking call by its execution ID](remote-errors#follow-a-blocking-call-by-its-execution-id).
 
-<!-- channel:detached -->
+% channel:detached
 
 Use `.submit()` to submit a call now and collect its result later: its handle's
 `.id` is that execution ID. See [Submit detached executions](detached-executions).
 
-<!-- /channel:detached -->
+% /channel:detached
 
-<!-- channel:example -->
+% channel:example
 
 The same program, with the same release dependency declared inline, is
 [`examples/hosted_remote.py`](https://github.com/cerulean-works/nest/blob/main/examples/hosted_remote.py).
 
-<!-- /channel:example -->
+% /channel:example
 
 ## Several Projects, or none
 
@@ -253,25 +253,25 @@ issue.
 - [Run functions on GPUs](gpus) with `@nest.remote(gpu=1)`.
 - [Handle remote errors](remote-errors) in your application.
 
-<!-- channel:console -->
+% channel:console
 
 - [Manage Projects in the browser](console): members and invitations at
   `https://nest.cerulean.works/console`. Its *Connect* page shows the install
   command for this deployment; if it differs from this page, use this page.
 
-<!-- /channel:console -->
+% /channel:console
 
 - [Remote functions and resources](api/remote) for the full API.
 
 ## Other ways to connect
 
-<!-- channel:other-ways -->
+% channel:other-ways
 
 These are not part of the hosted Early Access path above. Use them only when they
 apply to you, in a terminal without `NEST_PROFILE=hosted`. Each names its
 Controller, which takes precedence over the hosted default:
 
-<!-- /channel:other-ways -->
+% /channel:other-ways
 
 - *Cerulean-hosted Nest over its private Tailnet:* for existing private users and
   rollback, with settings from your operator; see
