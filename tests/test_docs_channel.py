@@ -63,9 +63,15 @@ class ReleaseTextTest(unittest.TestCase):
         self.assertNotIn(EARLY_ACCESS_PIN, text)
         self.assertIn("https://nest.cerulean.works/console", text)
 
-    def test_quickstart_has_no_visible_html_comment(self):
-        # The renderer shows an HTML comment as text, so the markers are MyST (`%`) comments too.
-        self.assertNotIn("<!--", (DOCS / "quickstart.md").read_text())
+    def test_quickstart_comments_are_ones_the_builder_drops(self):
+        # doc-builder drops single-line HTML comments without inline code, and is not MyST:
+        # a `%` line would render as visible text.
+        text = (DOCS / "quickstart.md").read_text()
+        for comment in re.findall(r"<!--.*?-->", text, re.DOTALL):
+            self.assertNotIn("\n", comment)
+            self.assertNotIn("`", comment)
+        self.assertEqual(text.count("<!--"), len(re.findall(r"<!--.*?-->", text, re.DOTALL)))
+        self.assertNotRegex(text, r"(?m)^% ")
 
     def test_main_page_is_not_a_release_page(self):
         self.assertFalse((DOCS / "main-deployment.md").exists())
@@ -101,8 +107,8 @@ class MainRenderTest(unittest.TestCase):
         self.assertNotIn(release_install(), self.quickstart)
         self.assertNotIn("https://nest.cerulean.works/console", self.quickstart)
 
-    def test_rendered_quickstart_has_no_visible_html_comment(self):
-        self.assertNotIn("<!--", self.quickstart)
+    def test_rendered_quickstart_has_no_percent_lines(self):
+        self.assertNotRegex(self.quickstart, r"(?m)^% ")
 
     def test_shared_steps_are_unchanged(self):
         release = (DOCS / "quickstart.md").read_text()

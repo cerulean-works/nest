@@ -8,7 +8,7 @@ runs this script through doc-builder's `pre_command` before building:
 
 It edits that checkout of `docs/source` in place:
 
-- every `% channel:NAME` ... `% /channel:NAME` block of
+- every `<!-- channel:NAME -->` ... `<!-- /channel:NAME -->` block of
   `quickstart.md` is replaced by `docs/channels/main/quickstart/NAME.md`;
 - `docs/channels/main/main-deployment.md` is added as a page, and listed in
   `_toctree.yml` after the hosted-connection page.
@@ -44,7 +44,7 @@ MAIN_MARKERS = ("main.nest.cerulean.works", "grpc.main.nest.cerulean.works")
 """Strings only the Main docs may contain on user-facing pages."""
 
 BLOCK = re.compile(
-    r"(?P<open>% channel:(?P<name>[a-z0-9-]+)\n)(?P<body>.*?)(?P<close>% /channel:(?P=name))",
+    r"(?P<open><!-- channel:(?P<name>[a-z0-9-]+) -->\n)(?P<body>.*?)(?P<close><!-- /channel:(?P=name) -->)",
     re.DOTALL,
 )
 
@@ -56,8 +56,8 @@ class ChannelError(RuntimeError):
 def blocks(text: str) -> list[str]:
     """The block names of a page, in order. Unbalanced or repeated markers fail."""
     names = [m.group("name") for m in BLOCK.finditer(text)]
-    opened = re.findall(r"^% channel:([a-z0-9-]+)$", text, re.MULTILINE)
-    closed = re.findall(r"^% /channel:([a-z0-9-]+)$", text, re.MULTILINE)
+    opened = re.findall(r"<!-- channel:([a-z0-9-]+) -->", text)
+    closed = re.findall(r"<!-- /channel:([a-z0-9-]+) -->", text)
     if names != opened or names != closed:
         raise ChannelError(f"{PAGE}: unbalanced channel markers {opened} / {closed}")
     if len(set(names)) != len(names):
