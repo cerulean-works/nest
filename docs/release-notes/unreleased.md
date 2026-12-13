@@ -8,6 +8,15 @@
 
 ## SDK
 
+- **Connection profiles.** Named profiles in `~/.config/nest/config.toml`
+  (`$XDG_CONFIG_HOME/nest/config.toml`) hold the client settings for each Nest
+  (Controller, TLS, sign-in origin, Project, timeout, partition, GPU type,
+  progress), chosen with `nest profile use <name>` for every shell or
+  `NEST_PROFILE=<name>` for one process; `nest profile list` shows them. `hosted`
+  and `local` stay built in. Environment variables still win key by key, secrets
+  stay in the environment, and sessions stay in `credentials.json`. This replaces
+  the quickstart's `unset`/`export` blocks and their per-shell syntax (#374).
+  Without the file nothing changes (#393).
 - **Dependency files come from the source root; `project=` is deprecated.** A
   remote call now sends the `pyproject.toml` and `uv.lock` of its discovered source
   root (the same root whose source it sends, taken from that packaged source, so
