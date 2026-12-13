@@ -173,11 +173,13 @@ offers no Project selection or run commands, which could not reach the Controlle
 
 | `reason` | When | The page says |
 | --- | --- | --- |
-| `unpublished` | No `NEST_CONSOLE_CONTROLLER_ADDRESS`, and no hosted pilot here | This Nest doesn't offer its connection settings yet, with a *For the operator* box naming the settings to set |
+| `unpublished` | No `NEST_CONSOLE_CONTROLLER_ADDRESS`, and no hosted pilot here | This Nest doesn't offer its connection settings yet. A platform administrator also gets a *For the operator* box naming the settings to set; anyone else is asked to have the operator publish them |
 | `pilot_elsewhere` | `NEST_CONSOLE_HOSTED_PROFILE=pilot` on a sign-in origin other than Release's, such as Main, where the hosted profile never applies | The same, plus that the pilot setting has no effect on this Nest |
 | `pilot_not_approved` | The hosted pilot is offered here, but the operator has not approved this User | Ask the operator to add you to the pilot (no operator box) |
 | `pilot_unavailable` | The hosted pilot is offered here, but the database could not say whether this User is approved (nothing is offered: fail closed) | Nest couldn't check your access just now; reload in a moment (no operator box) |
 
+Only a platform administrator is sent the settings: for anyone else,
+`operator_settings` is an empty list, and the page names no variable or value.
 The *For the operator* box fills in values only for the deployment's own public
 gateway: on Main, `NEST_CONSOLE_CONTROLLER_ADDRESS=grpc.main.nest.cerulean.works:443`
 and `NEST_CONSOLE_CONTROLLER_TLS=true`. Elsewhere, Release included, it names the
@@ -209,9 +211,10 @@ another route, a direct database write or a client-side shortcut for these actio
 - A server without `/api/admin` (no `AuthHTTPServer.admin`) renders the page with
   `data-privileged-api="unavailable"`. The Console then shows no Platform section
   and no Project creation form to anyone.
-- A server with `/api/admin` renders `available`. The Console then calls
-  `GET /api/admin/users?limit=1` and shows the Platform section only if the server
-  answers 200. The server re-checks the `platform_admin` role on every request, so
+- A server with `/api/admin` renders `available`. The Console then shows the
+  Platform section only if `GET /auth/session` says `platform_admin: true` (whether
+  the caller is an active platform administrator now); it requests no admin-only
+  route to find out, so a member's page loads see no refusal. The server re-checks the `platform_admin` role on every request, so
   revoking the role takes effect on the next request, and the sidebar drops the
   section as soon as a Platform page is refused.
 
@@ -326,7 +329,9 @@ browser ──HTTPS──▶ TLS reverse proxy ──HTTP──▶ Controller au
   the address's hash (`/console#/projects/<id>`), so the server needs no route per
   page. The listener serves `index.html` at `/console` and only the files found in
   the build at import under `/console/_app/`, hashed ones with `immutable`
-  caching. It loads no third-party code, font or CDN; Host Grotesk and Geist are
+  caching. A page's address without its hash, such as `/console/connect`, is
+  redirected (303) to `/console#/connect`; a path with a dot, under `_app/`, or with
+  any character other than letters, digits, `-`, `_` and `/` stays 404. It loads no third-party code, font or CDN; Host Grotesk and Geist are
   self-hosted.
 - **Sign-in.** **Sign in with Google** opens `GET /auth/google/login?next=console`.
   That route sets a short-lived `nest_console_return` cookie (HttpOnly, scoped to

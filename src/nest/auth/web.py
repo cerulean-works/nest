@@ -202,6 +202,7 @@ from .console import (
     connect_payload,
     console_asset,
     console_page,
+    console_route,
 )
 from .executions_api import ExecutionConsole, project_executions_api
 from .google import SIGN_IN_TTL, GoogleSignIn, SignInError
@@ -929,6 +930,8 @@ class _Handler(BaseHTTPRequestHandler):
                 # The signed-in User's own name and address, for the account menu.
                 "display_name": user.display_name if user else None,
                 "email": user.email if user else None,
+                # Whether the Console offers its administration pages: the API checks again.
+                "platform_admin": self._platform_admin(Principal.from_session(grant.session)),
                 "access_expires_at": grant.access_expires_at.isoformat(),
                 "refresh_expires_at": grant.session.expires_at.isoformat(),
                 "session_expires_at": grant.session.family_expires_at.isoformat(),
@@ -1003,8 +1006,14 @@ class _Handler(BaseHTTPRequestHandler):
             # The previous Console's address while stage 2 ported its pages: now the Console.
             self._send(HTTPStatus.SEE_OTHER, headers={"Location": CONSOLE_PATH})
             return
-        asset = console_asset(path[len(CONSOLE_PATH) + 1 :])
+        name = path[len(CONSOLE_PATH) + 1 :]
+        asset = console_asset(name)
         if asset is None:
+            # A page's address typed or linked without its hash (#372): open that page.
+            route = console_route(name)
+            if route is not None:
+                self._send(HTTPStatus.SEE_OTHER, headers={"Location": route})
+                return
             self._fail(HTTPStatus.NOT_FOUND, "Not found", "There is nothing here.")
             return
         headers = {**CONSOLE_HEADERS, "Cache-Control": IMMUTABLE} if asset.immutable else None
@@ -1934,8 +1943,18 @@ class _Handler(BaseHTTPRequestHandler):
                 self.app.origin,
                 eligibility,
                 pilot_approved=self._pilot_approved(who),
+                operator=self._platform_admin(who),
             ),
         )
+
+    def _platform_admin(self, who: Principal) -> bool:
+        """
+        Whether the caller is an active platform admin of the management API this
+        listener serves (`False` where it serves none). What the Console offers, not
+        an authorization: the API checks again on every call.
+        """
+        admin = getattr(self.app, "admin", None)
+        return admin is not None and admin.is_admin(who)
 
     def _pilot_approved(self, who: Principal) -> bool | None:
         """

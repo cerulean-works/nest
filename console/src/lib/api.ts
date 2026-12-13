@@ -9,6 +9,8 @@ export interface Session {
 	user_id: string;
 	display_name: string | null;
 	email: string | null;
+	/** Whether the server counts the caller as an active platform administrator now. */
+	platform_admin?: boolean;
 }
 
 /** One of the caller's Projects, from `GET /api/projects`. */
@@ -155,25 +157,20 @@ export async function loadShell(
 ): Promise<Shell | null> {
 	const session = await read<Session>(fetch, '/auth/session');
 	if (!session) return null;
-	// Null from any of them: the session ended meanwhile. The counts and the admin check may
-	// fail on their own (undefined) without hiding the shell.
-	const [projects, invitations, admin] = await Promise.all([
+	// Null from either: the session ended meanwhile. The count may fail on its own (undefined)
+	// without hiding the shell.
+	const [projects, invitations] = await Promise.all([
 		read<{ projects: Project[] }>(fetch, '/api/projects'),
-		read<{ invitations: unknown[] }>(fetch, '/api/invitations').catch(() => undefined),
-		// The server's answer, not a guess: 200 for an active platform admin, 403 otherwise.
-		privileged
-			? read(fetch, '/api/admin/users?limit=1').then(
-					(r) => (r === null ? null : true),
-					() => false
-				)
-			: false
+		read<{ invitations: unknown[] }>(fetch, '/api/invitations').catch(() => undefined)
 	]);
-	if (projects === null || invitations === null || admin === null) return null;
+	if (projects === null || invitations === null) return null;
 	return {
 		session,
 		projects: projects.projects,
 		invitations: invitations ? invitations.invitations.length : null,
-		admin
+		// The server's answer in the session, not a probe of an admin-only route: a member's page
+		// loads never request one. The admin API checks again on every call.
+		admin: privileged && session.platform_admin === true
 	};
 }
 
