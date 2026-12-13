@@ -312,6 +312,7 @@ SHAPE_FIELDS = (
     "ENV_BUILD_CPUS",
     "ENV_BUILD_PARTITION",
     "ENV_LINK_MODE",
+    "ENV_BUILD_APPTAINER",
 )
 """Suffixes of a Platform's optional site values for job shapes; see `PlatformProfile`."""
 
@@ -706,6 +707,19 @@ ENV_LINK_MODES = ("hardlink", "copy")
 DEFAULT_ENV_LINK_MODE = "copy"
 """`ENV_LINK_MODE` when the Platform sets none. `hardlink` is the operator's opt-in
 until it is verified on the Platform's filesystem."""
+DEFAULT_ENV_BUILD_APPTAINER = "apptainer"
+"""`ENV_BUILD_APPTAINER` when the Platform sets none: `apptainer` found on the build
+node's `PATH`."""
+_APPTAINER_COMMAND = re.compile(r"/[A-Za-z0-9._+/-]+|[A-Za-z0-9_][A-Za-z0-9._+-]*")
+"""An `ENV_BUILD_APPTAINER`: an absolute path, or a bare command name looked up on
+`PATH`, of characters safe to pass to the build script."""
+
+
+def _apptainer_command(value: str) -> bool:
+    """Whether `value` is a valid `ENV_BUILD_APPTAINER` (see `_APPTAINER_COMMAND`)."""
+    return bool(_APPTAINER_COMMAND.fullmatch(value)) and ".." not in value.split("/")
+
+
 CPU_ONLY_POLICIES = ("refuse", "hold_gpu")
 """Values of `<prefix>CPU_ONLY_ON_GPU_PARTITION`: what a CPU-only call (`gpu=0`) gets
 on a partition other than the Platform's `CPU_PARTITION`."""
@@ -780,6 +794,10 @@ class JobShapePolicy:
             venv its own copy, about twice the disk of one; `hardlink` stores each
             package once, shared by the uv cache and the venvs, and uv copies where
             the filesystem cannot hardlink.
+        env_build_apptainer (`str`): `<prefix>ENV_BUILD_APPTAINER`: the Apptainer
+            executable the environment build runs, an absolute path or a command name
+            looked up on the build node's `PATH`. Defaults to `apptainer`. The build
+            fails before `uv sync`, naming the node, when it is not found there.
     """
 
     cpus_per_node: int | None = None
@@ -793,6 +811,7 @@ class JobShapePolicy:
     env_build_cpus: int = DEFAULT_ENV_BUILD_CPUS
     env_build_partition: str | None = None
     env_link_mode: str = DEFAULT_ENV_LINK_MODE
+    env_build_apptainer: str = DEFAULT_ENV_BUILD_APPTAINER
     memory_per_cpu_mb: int | None = None
     cpu_partition: str | None = None
     cpu_only_on_gpu_partition: str = DEFAULT_CPU_ONLY_POLICY
@@ -803,6 +822,11 @@ class JobShapePolicy:
             raise ValueError("Environment build needs no negative GPUs and at least one CPU")
         if self.env_link_mode not in ENV_LINK_MODES:
             raise ValueError(f"env_link_mode must be one of {', '.join(ENV_LINK_MODES)}")
+        if not _apptainer_command(self.env_build_apptainer):
+            raise ValueError(
+                "env_build_apptainer must be an absolute path or a command name, got "
+                f"{self.env_build_apptainer!r}"
+            )
         if self.cpu_only_on_gpu_partition not in CPU_ONLY_POLICIES:
             raise ValueError(
                 f"cpu_only_on_gpu_partition must be one of {', '.join(CPU_ONLY_POLICIES)}"
@@ -821,6 +845,7 @@ class JobShapePolicy:
             "env_build_cpus": self.env_build_cpus,
             "env_build_partition": self.env_build_partition,
             "env_link_mode": self.env_link_mode,
+            "env_build_apptainer": self.env_build_apptainer,
             "memory_per_cpu_mb": self.memory_per_cpu_mb,
             "cpu_partition": self.cpu_partition,
             "cpu_only_on_gpu_partition": self.cpu_only_on_gpu_partition,
@@ -2793,6 +2818,14 @@ def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
     link_mode = reader.choice(
         prefix + "ENV_LINK_MODE", ENV_LINK_MODES, DEFAULT_ENV_LINK_MODE, lower=True
     )
+    apptainer = reader.get(prefix + "ENV_BUILD_APPTAINER") or DEFAULT_ENV_BUILD_APPTAINER
+    if not _apptainer_command(apptainer):
+        reader.fail(
+            f"{prefix}ENV_BUILD_APPTAINER must be an absolute path (such as "
+            f"/usr/bin/apptainer) or a command name on the build node's PATH, got "
+            f"{apptainer[:120]!r}"
+        )
+        apptainer = DEFAULT_ENV_BUILD_APPTAINER
     return JobShapePolicy(
         cpus_per_node=cpus_per_node,
         memory_per_gpu_mb=memory_mb,
@@ -2805,6 +2838,7 @@ def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
         env_build_cpus=build_cpus,
         env_build_partition=build_partition,
         env_link_mode=link_mode,
+        env_build_apptainer=apptainer,
         memory_per_cpu_mb=memory_per_cpu_mb,
         cpu_only_on_gpu_partition=reader.choice(
             prefix + "CPU_ONLY_ON_GPU_PARTITION",

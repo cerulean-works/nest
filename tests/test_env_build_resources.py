@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import shutil
+import socket
+import subprocess
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -20,6 +24,7 @@ from nest.config import (
 )
 
 ENV_ID = "a" * 64
+BUILD_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "environment-smoke.sbatch"
 WORKDIR = "/nest"
 
 
@@ -104,6 +109,10 @@ def test_platform_fields_are_accepted_by_the_strict_name_check():
             {"NEST_SLURM_ENV_BUILD_PARTITION": "cpu;rm -rf"},
             "ENV_BUILD_PARTITION has unsupported characters",
         ),
+        *(
+            ({"NEST_SLURM_ENV_BUILD_APPTAINER": value}, "NEST_SLURM_ENV_BUILD_APPTAINER must be")
+            for value in ("bin/apptainer", "/opt/../apptainer", "$(id)", "-x", "/a b")
+        ),
     ],
 )
 def test_invalid_build_settings_are_refused(settings, message):
@@ -169,11 +178,12 @@ def test_default_build_sbatch_has_no_gpu_flag():
     assert not [arg for arg in args if arg.startswith(("--gpus", "--gres"))]
     # The build keeps its script's time limit, not the worker default.
     assert not [arg for arg in args if arg.startswith("--time")]
-    assert args[-4:] == [
+    assert args[-5:] == [
         "project/scripts/environment-smoke.sbatch",
         ENV_ID,
         WORKDIR,
         "copy",
+        "apptainer",
     ]
 
 
@@ -230,9 +240,59 @@ def test_link_mode_is_a_platform_setting_that_reaches_the_build_script():
     assert _legacy_shape().env_link_mode == "copy"
     shape = _legacy_shape(NEST_SLURM_ENV_LINK_MODE="Hardlink")
     assert shape.env_link_mode == "hardlink"
-    assert _sbatch_args(shape, account="proj", partition="h200_256gpu")[-1] == "hardlink"
+    assert _sbatch_args(shape, account="proj", partition="h200_256gpu")[-2] == "hardlink"
     with pytest.raises(ConfigError) as caught:
         load_controller_config(_legacy(NEST_SLURM_ENV_LINK_MODE="symlink"))
     assert "NEST_SLURM_ENV_LINK_MODE must be one of hardlink, copy" in str(caught.value)
     with pytest.raises(ValueError, match="env_link_mode"):
         JobShapePolicy(env_link_mode="symlink")
+
+
+def test_apptainer_is_a_platform_setting_that_reaches_the_build_script():
+    assert _legacy_shape().env_build_apptainer == "apptainer"
+    shape = _legacy_shape(NEST_SLURM_ENV_BUILD_APPTAINER="/opt/apptainer/bin/apptainer")
+    args = _sbatch_args(shape, account="proj", partition="h200_256gpu")
+    assert args[-1] == "/opt/apptainer/bin/apptainer"
+    platform = load_controller_config(
+        _platform(NEST_PLATFORM_LAB_ENV_BUILD_APPTAINER="/usr/local/bin/apptainer")
+    ).provider
+    assert platform is not None
+    assert platform.shape.env_build_apptainer == "/usr/local/bin/apptainer"
+    with pytest.raises(ValueError, match="env_build_apptainer"):
+        JobShapePolicy(env_build_apptainer="apptainer; id")
+
+
+# The build script on a node without apptainer (#376)
+
+
+def _run_build_script(tmp_path, apptainer: str | None) -> subprocess.CompletedProcess[str]:
+    workdir = tmp_path / "nest"
+    workdir.mkdir()
+    # A PATH with what the script runs before its check, and no apptainer.
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    (tools / "hostname").symlink_to(shutil.which("hostname"))
+    args = [ENV_ID, str(workdir), "copy"] + ([apptainer] if apptainer is not None else [])
+    return subprocess.run(
+        [shutil.which("bash"), str(BUILD_SCRIPT), *args],
+        env={"PATH": str(tools)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("apptainer", [None, "apptainer", "/nonexistent/bin/apptainer"])
+def test_a_build_on_a_node_without_apptainer_fails_fast_naming_the_node(tmp_path, apptainer):
+    result = _run_build_script(tmp_path, apptainer)
+    assert result.returncode == 4
+    looked_for = apptainer or "apptainer"
+    host = socket.gethostname()
+    assert result.stderr.splitlines()[0] == (
+        f"error: apptainer not found on {host} (looked for '{looked_for}')."
+    )
+    assert "NEST_SLURM_ENV_BUILD_APPTAINER" in result.stderr
+    assert "ENV_BUILD_PARTITION" in result.stderr
+    # It stopped before uv sync, and before it created anything in the work directory.
+    assert "uv sync" not in result.stderr + result.stdout
+    assert list((tmp_path / "nest").iterdir()) == []
