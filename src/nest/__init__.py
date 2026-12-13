@@ -14,8 +14,11 @@ def __getattr__(name: str) -> str:
     if name == "__version__":
         from importlib.metadata import PackageNotFoundError, version
 
-        try:
-            return version(__name__)
-        except PackageNotFoundError:
-            return "0+unknown"
+        # `nest` in a Git install, `cerulean-nest` on PyPI (`worker.NEST_DISTRIBUTIONS`).
+        for distribution in (__name__, "cerulean-nest"):
+            try:
+                return version(distribution)
+            except PackageNotFoundError:
+                continue
+        return "0+unknown"
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

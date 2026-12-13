@@ -50,9 +50,11 @@ uv run python main.py
 
 `uv run nest --version` (or `uv run nest version`) prints the installed SDK
 version as `nest <version>`; in Python it is `nest.__version__`. Both read the
-installed package's metadata. SDKs up to and including `v0.1.0a5` have neither:
+installed package's metadata. SDKs up to and including the `v0.1.0a5` tag have neither:
 there, `uv run python -c "import importlib.metadata as m; print(m.version('nest'))"`
-prints it.
+prints it. Commits after the `v0.1.0a5` tag have both, and `main` reports the
+last released version (`nest 0.1.0a5`) until a maintainer bumps it, so that output
+alone doesn't tell you that you installed the release.
 
 From `v0.1.0a5` on, the hosted profile is the SDK's default: with no `NEST_*`
 setting, Nest connects to Cerulean-hosted Nest (`grpc.nest.cerulean.works:443`,
@@ -98,7 +100,15 @@ source = { git = "https://github.com/cerulean-works/nest?rev=main#<commit>" }
 An SDK from `@main` can be newer than, and incompatible with, the Controller of
 the Release deployment, so do not use it there once the release is published.
 Choosing the Main deployment's endpoint stays an explicit setting. To pin a
-specific commit, replace `@main` with `@<commit>`.
+specific commit, replace `@main` with `@<commit>`. For the Main deployment, its
+Console's *Connect* page shows that command with the exact commit Main runs
+already filled in; it offers `@main` only when the Controller does not know its
+commit, and says so ([Connect to a Project](console#connect-to-a-project)).
+
+Inside a remote call that runs in your project's environment, the Platform
+supplies its own `nest` in place of the one your `uv.lock` pins, so
+`nest.__version__` and `importlib.metadata.version("nest")` there report the
+version of the Platform's worker, not of your lock.
 
 **Older tags.** `v0.1.0a1` to `v0.1.0a4` predate sign-in: an SDK installed from one
 of them has no `nest` command and sends no session, so an authenticated
@@ -160,7 +170,7 @@ Three separately deployed pieces must be compatible:
 
 | Piece | Who updates it | How to see its version |
 | --- | --- | --- |
-| **SDK** (`nest` package in your environment, including the `nest` command) | You, with `uv lock --upgrade-package nest` | The commit in `uv.lock`, as above; `uv run nest --version` shows the version after `v0.1.0a5` |
+| **SDK** (`nest` package in your environment, including the `nest` command) | You, with `uv lock --upgrade-package nest` | The commit in `uv.lock`, as above; `uv run nest --version` works on commits after the `v0.1.0a5` tag (it reports the last released version until the next bump) |
 | **Controller** (the gRPC service, sign-in listener and database schema) | The operator, by redeploying the Controller and running `nest-db upgrade` | Ask the operator; `nest-db status` shows the schema |
 | **HPC runtime image** (`images/uv-python314.sif`) | The operator, on the cluster | [Build and roll out the HPC runtime image](runtime-image) |
 

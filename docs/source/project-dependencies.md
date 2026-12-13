@@ -84,8 +84,9 @@ naming those directories. The whole workspace is still sent as source, and each
 local package inside the source root imports on the worker from that source, ahead
 of the root (see [Send your local source code](source-packaging)). They are not
 installed: no entry points, no compiled extensions, and no third-party
-dependencies beyond the standard runtime. Only the project itself (`.`) may be a local source. Building
-workspaces is not supported yet. The deprecated `project=` still sends such a lock,
+dependencies beyond the standard runtime. Path dependencies are not refused. What is restricted is building an
+environment: only the project itself (`.`) may be the local source of a build, and
+building workspaces is not supported yet. The deprecated `project=` still sends such a lock,
 as before, with a warning.
 
 ## Run without the project environment
@@ -127,6 +128,25 @@ from the lockfile like PyPI packages, provided the host's runtime image includes
 Git and compute nodes can reach the repository. Private Git repositories are not
 supported yet: builds use no host or operator credentials. See
 [Build and roll out the HPC runtime image](runtime-image#git-dependencies-supported-scope).
+
+### `nest` itself is supplied by the worker
+
+The Nest distribution that your `uv.lock` pins is never installed in the remote
+environment, whatever its source or name: `nest` from Git, as in
+`uv add "nest @ git+https://github.com/cerulean-works/nest@<commit>"` or a release
+tag, or `cerulean-nest`, from PyPI or Git. The build installs every other locked package, including `nest`'s own
+dependencies, so a Git-pinned `nest` needs no Git on the HPC. In the call, `import
+nest` loads the Nest version the Platform's worker runs; `nest.__version__` there
+reads `0+unknown`. That `nest` imports against the packages your lock installed,
+so the environment must meet its requirements: before running the call, the
+worker checks them and, if one is missing or at a version it excludes (a lock made
+for an older `nest`, after the Platform upgraded), fails it without running, as a
+`RemoteExecutionError` with `remote_type`
+`nest.errors.SuppliedNestRequirementsError` that names each unmet requirement.
+Update the lock to the Nest the Platform runs (`uv lock --upgrade-package <name>`,
+with the distribution name the message gives, or pin its commit) and call again. A lock without either name is not checked. Any
+other Git dependency is still installed from Git and needs the runtime image's
+Git, as below; without it the build fails and names those packages.
 
 Environment preparation applies to Slurm execution. A local Controller executes
 in its own Python environment and does not install the supplied project

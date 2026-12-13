@@ -8,7 +8,11 @@ import cloudpickle
 
 from . import outcome, python_version, source, user_output
 from ._logging import configure_logging, get_logger, operation, request_context
-from .errors import PythonVersionMismatchError, PythonVersionUnverifiedError
+from .errors import (
+    PythonVersionMismatchError,
+    PythonVersionUnverifiedError,
+    SuppliedNestRequirementsError,
+)
 from .gpu import GpuUnavailableError, check_gpu_access
 
 logger = get_logger("nest.worker")
@@ -20,7 +24,8 @@ def main() -> int:
 
     Reads `input_path` and `output_path` from `sys.argv`, followed by an optional
     `user_python` executable. With a user interpreter, copies cloudpickle beside
-    the input and runs `user_runner.py` in isolated mode. Otherwise, executes the
+    the input, links this worker's `nest` package beside it ([`worker.link_nest`]),
+    and runs `user_runner.py` in isolated mode. Otherwise, executes the
     call in this process. Writes the return value or a remote error record to the
     output file with cloudpickle, then the plain-JSON outcome sidecar
     (`outcome.json`, see [`outcome`]) saying whether the call returned or raised,
@@ -135,6 +140,14 @@ def main() -> int:
             Path(__file__).with_name("user_output.py"),
             bootstrap_dir / "nest_user_output.py",
         )
+        link_nest(bootstrap_dir)
+        # The linked nest imports against the environment's packages.
+        try:
+            check_supplied_nest(user_python)
+        except SuppliedNestRequirementsError as exc:
+            logger.error("Environment check failed job_dir=%s: %s", input_path.parent, exc)
+            _write_error(output_path, exc, source_dir)
+            return _raised_status()
         runner_path = Path(__file__).with_name("user_runner.py")
         logger.info(
             "User interpreter starting python=%s job_dir=%s", user_python, input_path.parent
@@ -282,6 +295,167 @@ def _probe_version(user_python: str) -> str:
         "again; if it persists, the environment may be broken: report it to the "
         "Platform operator, who can remove it so that it is rebuilt"
     )
+
+
+def link_nest(bootstrap_dir: Path) -> None:
+    """
+    Makes this worker's own `nest` package importable as `nest` in the user process:
+    a symbolic link `bootstrap_dir/nest` to it (in a bundle job, the bundle's
+    `site/nest`, which no job writes to), which `user_runner.py` puts first on
+    `sys.path`. User code that imports `nest` gets the worker's version, as a call
+    without an environment does, whatever `nest` the project's uv.lock pins: the
+    environment build never installs that one (`environment-smoke.sbatch`; #375).
+
+    Beside it, a link to the package's `.dist-info` directory installed next to it
+    (the bundle's), under either distribution name ([`worker.NEST_DISTRIBUTIONS`]),
+    so `nest.__version__` and `importlib.metadata.version("nest")` report the
+    worker's version there instead of `0+unknown` (#395). A package with no
+    `.dist-info` beside it (a source checkout) gets none. Links cost no copy per
+    call. A retry in the same directory replaces them, and drops a `.dist-info`
+    link an earlier worker left, so only one version is ever found.
+
+    Raises:
+        `OSError`: If a link cannot be created.
+    """
+    installed = Path(__file__).absolute().parent
+    links = {"nest": installed.resolve()}
+    metadata = _own_dist_info(installed)
+    if metadata is not None:
+        links[metadata.name] = metadata.resolve()
+    for stale in bootstrap_dir.glob("*.dist-info"):
+        if stale.name not in links and stale.is_symlink():
+            stale.unlink()
+    for name, target in links.items():
+        staged = bootstrap_dir / f".nest-{os.getpid()}"
+        staged.unlink(missing_ok=True)
+        staged.symlink_to(target, target_is_directory=True)
+        staged.replace(bootstrap_dir / name)
+
+
+def _own_dist_info(package: Path) -> Path | None:
+    """
+    The `.dist-info` directory installed beside `package` (this `nest`) for one of
+    [`worker.NEST_DISTRIBUTIONS`], in their order; None if there is none.
+    """
+    for name in NEST_DISTRIBUTIONS:
+        found = sorted(package.parent.glob(f"{name.replace('-', '_')}-*.dist-info"))
+        if found:
+            return found[-1]
+    return None
+
+
+def check_supplied_nest(user_python: str) -> None:
+    """
+    Checks that the environment of `user_python` meets the requirements of the
+    `nest` this worker supplies to it ([`worker.link_nest`]): every dependency in
+    this `nest`'s metadata (`Requires-Dist`, with markers for this interpreter, and
+    those of the extras it names) is installed there, at an allowed version.
+
+    Checks only when the environment's `uv.lock` pins a Nest distribution
+    ([`worker.NEST_DISTRIBUTIONS`]): the build skipped that one, and the environment holds its dependencies, which may be older or fewer
+    than this `nest`'s. Code in an environment whose lock does not pin `nest` never
+    imported it, so nothing is checked then. Nothing is checked either when this
+    `nest` has no metadata under either name (a checkout run without installing it).
+
+    The environment's packages are read from its `site-packages` and the
+    directories its `.pth` files add, as the user interpreter's `site` would.
+
+    Raises:
+        [`errors.SuppliedNestRequirementsError`]: If a requirement is unmet; the
+            message names each.
+    """
+    from importlib import metadata
+
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
+    venv = Path(user_python).parent.parent
+    # <environment>/runtimes/<runtime>/.venv: see environment-smoke.sbatch.
+    locked = _locked_nest(venv.parent.parent.parent / "uv.lock")
+    if locked is None:
+        return
+    own = None
+    for name in NEST_DISTRIBUTIONS:
+        try:
+            own = metadata.distribution(name)
+            break
+        except metadata.PackageNotFoundError:
+            continue
+    if own is None:
+        logger.warning("Supplied nest has no metadata; environment not checked")
+        return
+    installed = {
+        canonicalize_name(dist.metadata["Name"]): dist
+        for dist in metadata.distributions(path=[str(p) for p in _site_dirs(venv)])
+        if dist.metadata["Name"]
+    }
+
+    unmet: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    pending = [(Requirement(line), "") for line in own.requires or ()]
+    while pending:
+        requirement, extra = pending.pop(0)
+        if requirement.marker is not None and not requirement.marker.evaluate({"extra": extra}):
+            continue
+        name = canonicalize_name(requirement.name)
+        dist = installed.get(name)
+        if dist is None:
+            unmet.append(f"{requirement.name} (not installed)")
+            continue
+        found = dist.version
+        if not requirement.specifier.contains(found, prereleases=True):
+            unmet.append(f"{requirement.name}{requirement.specifier} (found {found})")
+            continue
+        for wanted in sorted(requirement.extras):
+            if (name, wanted) not in seen:
+                seen.add((name, wanted))
+                pending += [(Requirement(line), wanted) for line in dist.requires or ()]
+    if unmet:
+        raise SuppliedNestRequirementsError(
+            f"The project environment does not meet the requirements of Nest {own.version}, "
+            "which the Platform supplies to the call in place of the nest that uv.lock "
+            f"pins: {', '.join(unmet)}. Update the lock to the Nest the Platform runs "
+            f"(for example, `uv lock --upgrade-package {locked}`, or pin the commit it runs) "
+            "and call again; the call did not run"
+        )
+
+
+NEST_DISTRIBUTIONS = ("cerulean-nest", "nest")
+"""
+The distribution names of the `nest` package: `cerulean-nest` on PyPI, and `nest`
+in a Git install before the rename. `environment-smoke.sbatch` skips both.
+"""
+
+
+def _locked_nest(lock: Path) -> str | None:
+    """The Nest distribution the uv.lock at `lock` pins; None if none or unreadable."""
+    import tomllib
+
+    try:
+        packages = tomllib.loads(lock.read_text(encoding="utf-8")).get("package", [])
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        logger.warning("Environment lock unreadable path=%s: %s", lock, type(exc).__name__)
+        return None
+    names = {p.get("name") for p in packages if isinstance(p, dict)}
+    return next((name for name in NEST_DISTRIBUTIONS if name in names), None)
+
+
+def _site_dirs(venv: Path) -> list[Path]:
+    """`venv`'s site-packages and the existing directories its `.pth` files add."""
+    dirs = sorted(venv.glob("lib/python*/site-packages"))
+    for site_dir in list(dirs):
+        for pth in sorted(site_dir.glob("*.pth")):
+            try:
+                lines = pth.read_text(encoding="utf-8").splitlines()
+            except OSError, UnicodeDecodeError:
+                continue
+            for line in lines:
+                line = line.strip()
+                if line and not line.startswith(("#", "import ", "import\t")):
+                    path = site_dir / line
+                    if path.is_dir():
+                        dirs.append(path)
+    return dirs
 
 
 PYTHON_PROBE_TIMEOUT = 60.0

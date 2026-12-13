@@ -111,7 +111,7 @@
 		{ id: 'created', label: 'Accepted', from: 'sm', width: 140, cell: createdCell },
 		{ id: 'elapsed', label: 'Duration', align: 'end', from: 'md', format: (r) => elapsed(r) },
 		{ id: 'owner', label: 'Submitter', from: 'lg', width: 140, cell: ownerCell },
-		{ id: 'shape', label: 'Resources', from: 'lg', width: 170, cell: shapeCell },
+		{ id: 'shape', label: 'Resources', from: 'lg', minWidth: 170, cell: shapeCell },
 		{ id: 'job', label: 'Slurm job', align: 'end', from: 'lg', cell: jobCell }
 	];
 </script>
@@ -196,7 +196,7 @@
 		/>
 	</Page>
 {:else}
-	<Page title="Executions" {breadcrumbs}>
+	<Page title="Executions" {breadcrumbs} wide>
 		{#snippet toolbar()}
 			<Select.Root
 				type="single"

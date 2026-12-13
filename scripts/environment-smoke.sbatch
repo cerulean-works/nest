@@ -17,6 +17,9 @@ ENV_ID="${1:?Missing environment ID}"
 BASE="${2:?Missing Nest work directory}"
 # The Controller's ENV_LINK_MODE for this Platform.
 LINK_MODE="${3:-copy}"
+# The Controller's ENV_BUILD_APPTAINER for this Platform: an absolute path, or a
+# command name looked up on this node's PATH.
+APPTAINER="${4:-apptainer}"
 
 if [[ "$LINK_MODE" != hardlink && "$LINK_MODE" != copy ]]; then
     echo "Link mode must be hardlink or copy: $LINK_MODE"
@@ -38,6 +41,17 @@ if [[ ! -d "$BASE" ]]; then
     exit 1
 fi
 
+# A batch job gets no login shell, so a PATH entry or module that puts apptainer on
+# the login node's PATH may be missing here. Fail before anything else runs (#376).
+if ! APPTAINER_PATH=$(command -v -- "$APPTAINER"); then
+    echo "error: apptainer not found on $(hostname) (looked for '$APPTAINER')." >&2
+    echo "hint: set the Platform's ENV_BUILD_APPTAINER (NEST_SLURM_ENV_BUILD_APPTAINER or" >&2
+    echo "hint: NEST_PLATFORM_<ID>_ENV_BUILD_APPTAINER) to its absolute path on the compute" >&2
+    echo "hint: nodes, or ENV_BUILD_PARTITION to a partition whose nodes have it." >&2
+    echo "Environment build failed; the runtime was not marked ready." >&2
+    exit 4
+fi
+
 IMAGE="$BASE/images/uv-python314.sif"
 ENV_DIR="$BASE/environments/$ENV_ID"
 
@@ -48,7 +62,7 @@ ENV_DIR="$BASE/environments/$ENV_ID"
 # container, so --pwd starts it in /workspace.
 mkdir -p "$BASE/home" "$BASE/cache/uv"
 container_exec() {
-    apptainer exec \
+    "$APPTAINER_PATH" exec \
         --cleanenv \
         --home "$BASE/home" \
         --pwd /workspace \
@@ -66,9 +80,24 @@ redact() {
         -e 's#(gh[opsur]_|github_pat_)[A-Za-z0-9_]+#\1***#g'
 }
 
+# The worker supplies `nest` to every call from its own bundle, first on sys.path,
+# so the build never installs the Nest distribution a uv.lock pins (the Main
+# quickstart pins it from Git) and needs no git for it. Its dependencies are still
+# installed. Both of its distribution names: `nest`, and `cerulean-nest` on PyPI.
+SUPPLIED_PACKAGES=(nest cerulean-nest)
+
+# The uv.lock packages other than ${SUPPLIED_PACKAGES[*]} that come from Git, one per line.
+git_packages() {
+    awk -v supplied=" ${SUPPLIED_PACKAGES[*]} " '
+        /^\[\[package\]\]$/ { name = "" }
+        /^name = "/ { name = $3; gsub(/"/, "", name) }
+        /^source = \{ git = / && index(supplied, " " name " ") == 0 { print name }
+    ' "$ENV_DIR/uv.lock"
+}
+
 # uv clones Git dependencies with the image's git executable.
 uses_git() {
-    grep -Eq '^source = \{ git = ' "$ENV_DIR/uv.lock"
+    [[ -n "$(git_packages)" ]]
 }
 
 # Identify container runtime
@@ -149,6 +178,7 @@ else
 
     if uses_git && ! container_exec "$IMAGE" git --version >/dev/null 2>&1; then
         echo "error: uv.lock pins Git dependencies, but $IMAGE has no git executable." >&2
+        echo "hint: Git dependencies: $(git_packages | paste -sd, - | sed 's/,/, /g')." >&2
         echo "hint: rebuild the image from the Dockerfile's hpc-runtime target; see the" >&2
         echo "hint: Nest documentation, 'Build and roll out the HPC runtime image'." >&2
         echo "Environment build failed; the runtime was not marked ready." >&2
@@ -195,8 +225,11 @@ else
             export GIT_SSH_COMMAND="ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentityAgent=none -o PubkeyAuthentication=no -o HostbasedAuthentication=no -o GSSAPIAuthentication=no"
             unset SSH_AUTH_SOCK GIT_ASKPASS SSH_ASKPASS
 
-            uv sync --frozen --no-dev --no-install-project
-        ' sh "$ENV_ID" "$RUNTIME_ID" "$LINK_MODE" 2>&1 | redact || status=$?
+            # The rest of the arguments: the packages the worker supplies.
+            shift 3
+            for package; do set -- "$@" --no-install-package "$package"; shift; done
+            uv sync --frozen --no-dev --no-install-project "$@"
+        ' sh "$ENV_ID" "$RUNTIME_ID" "$LINK_MODE" "${SUPPLIED_PACKAGES[@]}" 2>&1 | redact || status=$?
 
     rm -rf "$BUILD_HOME"
 

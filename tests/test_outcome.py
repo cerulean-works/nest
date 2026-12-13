@@ -252,6 +252,94 @@ def test_the_repository_worker_script_declares_this_protocol():
     assert outcome.SCRIPT_PROTOCOL >= outcome.DISTRIBUTED_PROTOCOL > outcome.WORKER_PROTOCOL
 
 
+def test_the_script_protocol_supplies_nest_to_environments(tmp_path):
+    # #375: protocol 6 links the worker's nest for the user process; a retry in the
+    # same directory replaces the link.
+    from nest import worker
+
+    assert outcome.SCRIPT_PROTOCOL == outcome.SUPPLIED_NEST_PROTOCOL
+    assert outcome.SUPPLIED_NEST_PROTOCOL > outcome.USER_OUTPUT_PROTOCOL
+    worker.link_nest(tmp_path)
+    worker.link_nest(tmp_path)
+    assert (tmp_path / "nest").is_symlink()
+    assert (tmp_path / "nest").resolve() == Path(worker.__file__).resolve().parent
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["nest"]
+
+
+@pytest.mark.parametrize("distribution", ["nest", "cerulean_nest"])
+def test_the_supplied_nest_reports_the_bundle_version(tmp_path, monkeypatch, distribution):
+    # #395: a bundle's nest, linked for the user process, reports the bundle's
+    # version (its `.dist-info`, linked beside it) instead of `0+unknown`, under
+    # either distribution name; a retry drops a link an earlier bundle left.
+    from nest import worker
+
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "nest").symlink_to(Path(worker.__file__).resolve().parent)
+    metadata = site / f"{distribution}-9.8.7.dist-info"
+    metadata.mkdir()
+    name = distribution.replace("_", "-")
+    (metadata / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: 9.8.7\n")
+    monkeypatch.setattr(worker, "__file__", str(site / "nest" / "worker.py"))
+    bootstrap = tmp_path / ".nest-bootstrap"
+    bootstrap.mkdir()
+    old = tmp_path / "old" / "nest-1.0.dist-info"
+    old.mkdir(parents=True)
+    (bootstrap / old.name).symlink_to(old)
+
+    worker.link_nest(bootstrap)
+    worker.link_nest(bootstrap)
+    assert sorted(p.name for p in bootstrap.iterdir()) == sorted(["nest", metadata.name])
+    assert (bootstrap / metadata.name).resolve() == metadata
+    probe = (
+        "import sys; sys.path.insert(0, sys.argv[1]); import nest; "
+        "from importlib.metadata import version; "
+        "print(nest.__version__, version(sys.argv[2]), nest.__file__)"
+    )
+    shown = subprocess.run(
+        [sys.executable, "-c", probe, str(bootstrap), name],
+        capture_output=True,
+        check=True,
+        text=True,
+    ).stdout.split()
+    # This test's own environment also has the checkout's `nest` installed, which
+    # `nest.__version__` finds first under the `cerulean-nest` name; a worker's
+    # project environment has none (test_version.py covers the name fallback).
+    assert shown[1] == "9.8.7"
+    if name == "nest":
+        assert shown[0] == "9.8.7"
+    assert Path(shown[2]).parent == bootstrap / "nest"
+
+
+def test_the_supplied_nest_check_names_old_and_missing_requirements(tmp_path):
+    from nest import worker
+    from nest.errors import SuppliedNestRequirementsError
+
+    environment = tmp_path / "environments" / "e"
+    venv = environment / "runtimes" / "r" / ".venv"
+    site = venv / "lib" / "python3.14" / "site-packages"
+    added = tmp_path / "added"
+    for directory, name, version in ((site, "packaging", "1.0"), (added, "grpcio", "99")):
+        info = directory / f"{name}-{version}.dist-info"
+        info.mkdir(parents=True)
+        (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+    (site / "added.pth").write_text(f"# comment\nimport os\n{added}\n")
+    python = str(venv / "bin" / "python")
+
+    worker.check_supplied_nest(python)  # No uv.lock: not checked.
+    (environment / "uv.lock").write_text('version = 1\n\n[[package]]\nname = "nest"\n')
+    with pytest.raises(SuppliedNestRequirementsError) as caught:
+        worker.check_supplied_nest(python)
+    message = str(caught.value)
+    assert "packaging>=24.0 (found 1.0)" in message
+    assert "cloudpickle (not installed)" in message
+    assert "grpcio" not in message  # Found through the .pth file.
+    # The same for a lock that names Nest's distribution after its PyPI rename (#370).
+    (environment / "uv.lock").write_text('version = 1\n\n[[package]]\nname = "cerulean-nest"\n')
+    with pytest.raises(SuppliedNestRequirementsError):
+        worker.check_supplied_nest(python)
+
+
 def test_read_outcome_reports_an_invalid_or_oversized_record():
     oversized = b"nest-outcome-present\n" + b"{" * (outcome.MAX_OUTCOME_BYTES + 1)
     for reply in (b"nest-outcome-present\n", oversized):

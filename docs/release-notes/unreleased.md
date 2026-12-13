@@ -128,6 +128,13 @@
 
 ## Console
 
+- **The *Connect* page installs the SDK this deployment runs (#395).** Unless
+  `NEST_CONSOLE_INSTALL_REF` names a release tag, the install command pins the
+  commit the Controller image was built from (`NEST_BUILD_REVISION`, recorded at
+  build time from the checkout's `.git` metadata or a build argument), not
+  `@main`, and the page names that commit. Only when the image recorded none
+  does it fall back to `@main`, and it now says so. `GET /api/connect` adds
+  `install_ref` (`tag`, `revision` or `main`) and `build_revision`.
 - **A Project's Owners and Admins set how many sessions a CI service principal
   holds at once** (`max_active_sessions`) on the *CI access* page, or with
   `POST /api/projects/<id>/ci-access/principals/<id>/limits`, up to the new
@@ -184,6 +191,26 @@
 
 ## Operators
 
+- **`nest.__version__` is the worker's inside an environment call (#395).** The
+  worker links its bundle's `.dist-info` beside the `nest` it supplies, so
+  `nest.__version__` and `importlib.metadata.version("nest")` report the worker
+  bundle's version there instead of `0+unknown`. No copy per call and no new
+  worker protocol: it takes effect once the Controller delivers the new bundle.
+- **A Git-pinned `nest` no longer needs Git on the HPC (#375).** The environment
+  build skips the Nest distribution a project's `uv.lock` pins, under either name
+  (`uv sync --no-install-package nest --no-install-package cerulean-nest`, still
+  installing its dependencies), so a project
+  made as the Main quickstart says builds with a runtime image that has no Git.
+  The worker supplies its own `nest` to the call instead, first on `sys.path`:
+  user code importing `nest` gets the worker's version. When the lock pins `nest`,
+  the worker first checks that the environment meets that `nest`'s requirements
+  and otherwise fails the call before it runs with
+  `nest.errors.SuppliedNestRequirementsError`, naming each unmet requirement (a
+  lock made for an older `nest`). Worker protocol 6
+  (`nest.outcome.SUPPLIED_NEST_PROTOCOL`); the Controller requires nothing new.
+  Another Git dependency still needs Git, and the build's error now names it. A
+  legacy `project/` checkout needs `scripts/*.sbatch` and its Nest code updated
+  together.
 - **Environment builds can hardlink packages from the uv cache** (opt-in). Set
   `NEST_SLURM_ENV_LINK_MODE=hardlink` (or `NEST_PLATFORM_<ID>_ENV_LINK_MODE`) to
   store each package once instead of twice, after verifying it on the Platform's
@@ -195,6 +222,21 @@
   build log reports each environment's size
   ([Environment disk use](https://docs.cerulean.works/nest/main/guide/deploy#environment-disk-use))
   (#322).
+- **The environment build finds Apptainer through a Platform setting (#376).**
+  `NEST_SLURM_ENV_BUILD_APPTAINER` (or `NEST_PLATFORM_<ID>_ENV_BUILD_APPTAINER`)
+  names the `apptainer` the build runs, an absolute path or a command on the
+  build job's `PATH` (default `apptainer`, the earlier behavior). A build on a node
+  without it now fails before `uv sync` with
+  `apptainer not found on <node> (looked for '<value>')` and a hint naming this
+  setting and `ENV_BUILD_PARTITION`, instead of `apptainer: command not found` and
+  `uv sync failed with exit status 127`. Older Controllers refuse
+  `NEST_PLATFORM_<ID>_ENV_BUILD_APPTAINER`; remove it before rolling back. See
+  [Apptainer on the build nodes](https://docs.cerulean.works/nest/main/guide/deploy#apptainer-on-the-build-nodes).
+- **A failed job's error names pending reasons only when it never started
+  (#376).** A build or worker that started and then failed or timed out no longer
+  ends its error with `Pending reasons seen: …`, which pointed at the queue
+  instead of the build's own error. A job that never left the queue (a queue
+  timeout, or a cancellation while pending) keeps them.
 - **CPU-only calls and the CPU partition (#315).** A CPU-only call (`gpu=0`,
   such as the Quickstart's `@nest.remote(cpu=1)`) used to hold the worker
   script's default GPU and `MEMORY_PER_GPU` of memory on the default partition.

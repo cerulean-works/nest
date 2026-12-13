@@ -16,6 +16,7 @@ says against the admission authority the Controller would use.
 
 import base64
 import contextlib
+import dataclasses
 import hashlib
 import http.client
 import json
@@ -174,6 +175,9 @@ class _ConsoleBase(_Base):
         return status, json.loads(text or "{}")
 
 
+UUID_EXAMPLE = "0b8f1c9e-3f43-4c1a-9a57-5d1f0f7c2e11"
+
+
 class ConsoleHTTPTests(_ConsoleBase):
     def test_console_page_and_assets(self):
         status, headers, page = self.request("GET", "/console")
@@ -269,6 +273,34 @@ class ConsoleHTTPTests(_ConsoleBase):
             self.assertEqual((answer.status, answer.getheader("Location")), (303, "/console"), path)
         for name in ("legacy.html", "console.js"):
             self.assertFalse(ASSETS.joinpath(name).is_file(), name)
+
+    def test_a_page_address_without_its_hash_opens_the_page(self):
+        # #372: /console/connect is the page at /console#/connect, not a 404.
+        host = self.base.removeprefix("http://")
+        for path, location in (
+            ("/console/connect", "/console#/connect"),
+            ("/console/connect/", "/console#/connect"),
+            ("/console/projects/new", "/console#/projects/new"),
+            (
+                f"/console/projects/{UUID_EXAMPLE}/executions",
+                f"/console#/projects/{UUID_EXAMPLE}/executions",
+            ),
+            ("/console/connect?x=1", "/console#/connect"),
+        ):
+            connection = http.client.HTTPConnection(host, timeout=10)
+            self.addCleanup(connection.close)
+            connection.request("GET", path)
+            answer = connection.getresponse()
+            self.assertEqual((answer.status, answer.getheader("Location")), (303, location), path)
+        # Never a file, the built app's own directory, or another address.
+        for path in (
+            "/console/_app/x",
+            "/console/main.py",
+            "/console/connect%2F..%2Fapi",
+            "/console//evil.example",
+            "/console/a//b",
+        ):
+            self.assertEqual(self.request("GET", path)[0], 404, path)
 
     def test_api_routes_keep_their_strict_csp(self):
         for path in ("/api/projects", "/api/connect", "/auth/session"):
@@ -618,18 +650,19 @@ class _BrowserBase(_ConsoleBase):
         self.page = self.context.new_page()
         self.page.set_default_timeout(10_000)
         self.problems: list[str] = []
-        self.page.on(
-            "console",
-            # Chromium logs every 4xx answer; the Console expects those (a refusal, or
-            # the 401 that makes it refresh). Anything else, such as a CSP violation
-            # or a script error, is a problem.
-            lambda m: (
+        # Every refused answer Chromium logged: a refusal the Console expects (such as a
+        # 403) is not a problem, but a 401 on a page load is (see the expired-token test).
+        self.refused: list[str] = []
+
+        def on_console(m):
+            if m.type not in ("error", "warning"):
+                return
+            if m.text.startswith("Failed to load resource: the server responded"):
+                self.refused.append(m.text)
+            else:  # such as a CSP violation or a script error
                 self.problems.append(m.text)
-                if m.type in ("error", "warning")
-                and not m.text.startswith("Failed to load resource: the server responded")
-                else None
-            ),
-        )
+
+        self.page.on("console", on_console)
         self.page.on("pageerror", lambda e: self.problems.append(str(e)))
         self.posts: list[dict[str, str]] = []
         self.posted: list[str] = []
@@ -868,7 +901,6 @@ class ShellBrowserTests(_BrowserBase):
 
     def test_signing_out_returns_to_sign_in(self):
         self.sign_in()
-        self.assertEqual(self.browser_session(), 200)
         self.sign_out()
         self.page.get_by_text("You have signed out.").wait_for()
         self.assertEqual(self.posted.count("/auth/session/logout"), 1)
@@ -895,9 +927,6 @@ class ShellBrowserTests(_BrowserBase):
 
         for path, body in stale.items():
             self.page.route(path, answer(body))
-        # Not a platform admin: the admin probe's 403, not the 401 of the ended session.
-        admin = "**/api/admin/users?limit=1"
-        self.page.route(admin, lambda r: r.fulfill(status=403, body="{}"))
         self.page.get_by_role("button", name=re.compile("^Account: ")).click()
         self.page.get_by_role("menuitem", name="Sign out").click()
         self.page.get_by_text("You have signed out.").wait_for()
@@ -908,7 +937,7 @@ class ShellBrowserTests(_BrowserBase):
         self.page.wait_for_timeout(300)
         self.page.get_by_text("You have signed out.").wait_for()
         self.assertEqual(self.page.get_by_text("Welcome", exact=False).count(), 0)
-        for path in (*stale, admin):
+        for path in stale:
             self.page.unroute(path)
         self.assertEqual(self.browser_session(), 401)
 
@@ -1467,6 +1496,68 @@ class ConsoleBrowserTests(_BrowserBase):
         )
         self.assert_clean()
 
+    def hint(self) -> Any:
+        [cookie] = [c for c in self.context.cookies() if c["name"] == "nest_access_exp"]
+        return cookie
+
+    def test_the_server_issues_a_readable_expiry_hint(self):
+        self.sign_in()
+        cookie = self.hint()
+        self.assertFalse(cookie["httpOnly"])
+        self.assertEqual((cookie["sameSite"], cookie["path"]), ("Lax", "/"))
+        self.assertFalse(cookie["secure"])  # the test origin is http://localhost
+        body = self.page.evaluate("fetch('/auth/session').then(r => r.json())")
+        expires = datetime.fromisoformat(body["access_expires_at"])
+        self.assertEqual(int(cookie["value"]), round(expires.timestamp()))
+        # It outlives the access token (it lasts as long as the refresh session).
+        self.assertGreater(cookie["expires"], expires.timestamp())
+        # A refresh issues a new one, and signing out clears it.
+        refreshed = self.page.evaluate(
+            "fetch('/auth/session/refresh', {method: 'POST', body: '{}', "
+            "headers: {'Content-Type': 'application/json'}}).then(r => r.json())"
+        )
+        self.assertEqual(
+            int(self.hint()["value"]),
+            round(datetime.fromisoformat(refreshed["access_expires_at"]).timestamp()),
+        )
+        self.page.get_by_role("button", name=re.compile("^Account: ")).click()
+        self.page.get_by_role("menuitem", name="Sign out").click()
+        self.page.get_by_text("You have signed out.").wait_for()
+        self.assertEqual([c for c in self.context.cookies() if c["name"] == "nest_access_exp"], [])
+
+    def expire_access_token(self):
+        """What a browser does once the access token lapses: its cookie is gone, and the
+        server's own hint is left, now in the past."""
+        self.conn.execute(
+            "UPDATE session_access_tokens SET created_at = now() - interval '10 min', expires_at = now() - interval '1 s'"
+        )
+        hint = self.hint()
+        self.context.clear_cookies(name="nest_session")
+        self.context.clear_cookies(name="nest_access_exp")
+        self.context.add_cookies(
+            [{"name": hint["name"], "value": str(int(hint["value"]) - 3600), "url": self.base}]
+        )
+
+    def test_expired_access_token_page_load_logs_no_console_error(self):
+        self.sign_in()
+        self.expire_access_token()
+        self.refused.clear()
+        self.page.reload()
+        self.page.get_by_role("heading", name=HOME, level=1).wait_for()
+        self.page.get_by_role("button", name=re.compile("^Account: ")).wait_for()
+        # Refreshed ahead of the first request: no 401 was ever logged.
+        self.assertEqual(self.refused, [])
+        self.assert_clean()
+
+    def test_a_failed_proactive_refresh_still_surfaces(self):
+        self.sign_in()
+        self.expire_access_token()
+        self.page.route("**/auth/session/refresh", lambda r: r.fulfill(status=503, body="{}"))
+        self.refused.clear()
+        self.page.reload()
+        self.page.get_by_role("heading", name="Nest is unavailable").wait_for()
+        self.assertTrue(any("503" in m for m in self.refused), self.refused)
+
     def test_projects_list_searches_and_filters(self):
         me = self.sign_in()
         owner = self.user("pi")
@@ -1900,6 +1991,8 @@ class ConnectAPITests(_ConsoleBase):
         self.assertEqual(
             body["install"], "uv add 'nest @ git+https://github.com/cerulean-works/nest@main'"
         )
+        # This server's build recorded no commit, so the page says `@main` is a fallback.
+        self.assertEqual((body["install_ref"], body["build_revision"]), ("main", None))
         [profile] = body["profiles"]
         self.assertIsNone(body["missing_profile"])
         self.assertEqual((profile["id"], profile["status"]), ("private", "available"))
@@ -1918,6 +2011,27 @@ class ConnectAPITests(_ConsoleBase):
             ("nest-controller.example.ts.net:50051", False, self.base),
         )
         self.assertEqual(body["eligibility"], {"evaluated": True, "projects": []})
+
+    def test_the_install_is_pinned_to_the_commit_this_controller_was_built_from(self):
+        # #395: the image's commit (NEST_BUILD_REVISION), unless a release tag is set.
+        server = self.http.server
+        assert server is not None
+        revision = "0123456789abcdef0123456789abcdef01234567"
+        server.connect = dataclasses.replace(server.connect, build_revision=revision)
+        status, body = self.call("GET", "/api/connect", self.token(self.user("someone")))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(
+            body["install"],
+            f"uv add 'nest @ git+https://github.com/cerulean-works/nest@{revision}'",
+        )
+        self.assertEqual((body["install_ref"], body["build_revision"]), ("revision", revision))
+        server.connect = dataclasses.replace(server.connect, install_ref="v0.1.0a5")
+        status, body = self.call("GET", "/api/connect", self.token(self.user("other")))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(
+            body["install"], "uv add 'nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5'"
+        )
+        self.assertEqual(body["install_ref"], "tag")
 
     def test_eligibility_reasons_follow_each_grant_and_never_name_an_account(self):
         pid, users = self.team()
@@ -2034,6 +2148,7 @@ class ConnectProfileTests(unittest.TestCase):
     def test_a_custom_address_gets_the_hosted_session_only_when_named_twice_over_tls(self):
         connect = ConsoleConnectConfig("staging.example.org:443", True)
         [profile] = connection_profiles(connect, HOSTED_AUTH_URL)
+        self.assertEqual(profile["id"], "direct-tls")
         self.assertIn(
             ("NEST_HOSTED_SESSION_ADDRESS", "staging.example.org:443"),
             settings_of(profile).items(),
@@ -2045,6 +2160,7 @@ class ConnectProfileTests(unittest.TestCase):
         connect = ConsoleConnectConfig(MAIN_GRPC_ADDRESS, True)
         [profile] = connection_profiles(connect, MAIN_AUTH_URL)
         self.assertEqual((profile["label"], profile["transport"]), ("Public gateway", "tls"))
+        self.assertEqual(profile["id"], "public-gateway")
         self.assertEqual(
             settings_of(profile),
             {
@@ -2265,10 +2381,30 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         self.assert_runnable_for(first.id)
         self.assert_clean()
 
+    def test_the_install_names_the_deployed_commit_or_says_it_is_main(self):
+        # #395: pinned to the Controller's own commit, else `@main` with a visible note.
+        server = self.http.server
+        assert server is not None
+        self.sign_in()
+        self.open_connect()
+        self.assertIn("nest@main'", self.command("Install Nest"))
+        self.page.get_by_text("doesn’t report the commit it runs").wait_for()
+        revision = "0123456789abcdef0123456789abcdef01234567"
+        server.connect = dataclasses.replace(server.connect, build_revision=revision)
+        self.open_connect()
+        self.assertIn(f"nest@{revision}'", self.command("Install Nest"))
+        self.page.get_by_text("the one this Nest runs").wait_for()
+        self.assertEqual(self.page.get_by_text("doesn’t report the commit it runs").count(), 0)
+        self.assert_clean()
+
     def test_without_a_profile_only_install_and_sign_in_are_offered(self):
         server = self.http.server
         assert server is not None
         server.connect = ConsoleConnectConfig()  # the operator published no profile
+        admin_reads: list[str] = []
+        self.page.on(
+            "request", lambda r: admin_reads.append(r.url) if "/api/admin/" in r.url else None
+        )
         me = self.sign_in()
         owner = self.user("pi")
         project = owned_project(self.service, owner, "lab")
@@ -2278,7 +2414,19 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         why = self.page.locator("#connect-no-profile")
         why.get_by_text("doesn’t offer its connection settings in the Console yet").wait_for()
         self.assertEqual(why.get_attribute("data-reason"), "unpublished")
-        # The operator is told which settings publish one; only they know the values here.
+        # A member is told to ask the operator, never what the operator would set (#372),
+        # and no page load asks an admin-only route.
+        why.get_by_text("Ask your operator to publish them").wait_for()
+        self.page.locator("#connect-needs-controller").get_by_text(
+            "once your operator publishes"
+        ).wait_for()
+        self.assertEqual(self.page.locator("#connect-operator").count(), 0)
+        self.assertNotIn("NEST_CONSOLE_", self.page.locator("#main").inner_text())
+        self.assertEqual(admin_reads, [])
+        # A platform admin is told which settings publish one; only they know the values here.
+        self.identities.grant_platform_role(me, **OPS)
+        self.open_connect()
+        self.assertEqual(why.get_by_text("Ask your operator").count(), 0)
         operator = self.page.locator("#connect-operator")
         operator.get_by_text("For the operator").click()
         self.assertIn(
@@ -2301,6 +2449,10 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
     # `connect_payload` for Main's origin, around this backend's real eligibility.
 
     def serve_main_origin(self, connect: ConsoleConnectConfig):
+        # Whether the server would give the caller the operator settings: an active platform
+        # admin. This backend serves a profile, so its own answer can't say; tests set it.
+        self.main_operator = False
+
         def answer(route):
             response = route.fetch()
             if response.status != 200:  # signed out, refused: the server's own answer
@@ -2308,7 +2460,9 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
                 return
             body = response.json()
             projects = body["eligibility"]["projects"] if body["eligibility"]["evaluated"] else None
-            route.fulfill(json=connect_payload(connect, MAIN_AUTH_URL, projects))
+            route.fulfill(
+                json=connect_payload(connect, MAIN_AUTH_URL, projects, operator=self.main_operator)
+            )
 
         self.page.route("**/api/connect", answer)
 
@@ -2349,6 +2503,13 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         project = owned_project(self.service, owner, "lab")
         self.service.add_member(browser(owner), project.id, me, "member")
         self.make_ready(project.id)
+        self.open_connect()
+        # A member gets no operator box: only a platform admin is told the setting.
+        self.page.locator("#connect-no-profile").get_by_text("Ask your operator").wait_for()
+        self.assertEqual(self.page.locator("#connect-operator").count(), 0)
+        self.assertNotIn(MAIN_GRPC_ADDRESS, self.page.locator("#main").inner_text())
+        self.identities.grant_platform_role(me, **OPS)
+        self.main_operator = True
         self.open_connect()
         operator = self.page.locator("#connect-operator")
         operator.get_by_text("For the operator").click()

@@ -65,9 +65,10 @@ small, with a copy button.
 These are left out on purpose: renaming, transferring or deleting a Project (use
 the CLI or the API), disabling or re-enabling a User (operator CLI; deleting a User is in
 **Admin > Users**), changing your own
-platform role (another administrator, or `nest-db admin`), and Organizations. **Executions, usage accounting (GPU-hours), results, budgets and per-user HPC
+platform role (another administrator, or `nest-db admin`), and Organizations. **Usage accounting (GPU-hours), budgets and per-user HPC
 account binding** are not available in the Console: it has no navigation entry,
-count or placeholder data for them.
+count or placeholder data for them. A Project's runs and their results are on its
+Executions page (see [Console executions](console-executions)).
 
 ## Usage limits
 
@@ -118,7 +119,15 @@ comes first.
 The *Connect* page is the onboarding path from the browser to a first remote call.
 It shows, for the Project chosen on the page:
 
-1. **Install Nest** (once per uv project): `uv add 'nest @ git+…'`.
+1. **Install Nest** (once per uv project): `uv add 'nest @ git+…'`, pinned to the
+   SDK this deployment runs. On a Release deployment that is its release tag
+   (`NEST_CONSOLE_INSTALL_REF`); otherwise it is the commit the Controller was built
+   from (`NEST_BUILD_REVISION`, recorded by the Controller image; see
+   [Deploy](deploy#configuration)), which the page names. Only when the Controller
+   does not know its commit does the page fall back to the development build,
+   `main`, and it says so, since `main` can be newer than the Controller.
+   `GET /api/connect` reports which in `install_ref` (`tag`, `revision` or `main`)
+   and the commit in `build_revision`.
 2. **Connect and sign in** (each new terminal): the `export` lines of the chosen
    connection profile, `uv run nest login` and `uv run nest auth status --check`.
 3. **Select the Project**: `uv run nest projects use <id>` with the Project's ID
@@ -163,6 +172,11 @@ run in. Like the SDK's listing, the answer is advice; every call is authorized a
 | Hosted gateway, default | `NEST_CONSOLE_HOSTED_PROFILE=pilot` on the hosted sign-in origin (`https://nest.cerulean.works`, Release) only, still only to approved Users, while `HOSTED_PROFILE_DEFAULT` is on (from `v0.1.0a5`). The page says no setting is needed | None |
 | Hosted gateway, *Pilot* | The same, while `HOSTED_PROFILE_DEFAULT` is off (a Controller before `v0.1.0a5`, or a rollback) | `NEST_PROFILE=hosted` |
 
+Each profile has an `id` in `GET /api/connect`: `private` (Private network), `public-gateway`
+(this deployment's own gateway over TLS, such as Main's), `direct-tls` (any other address over TLS)
+and `hosted`. Before #396 the three explicit-address profiles all used `private`. Only the Console reads
+the id, and it does not store it.
+
 The private profile is listed first, but when the server offers the hosted gateway the
 page starts on it; the user can still choose the private network.
 
@@ -172,11 +186,13 @@ offers no Project selection or run commands, which could not reach the Controlle
 
 | `reason` | When | The page says |
 | --- | --- | --- |
-| `unpublished` | No `NEST_CONSOLE_CONTROLLER_ADDRESS`, and no hosted pilot here | This Nest doesn't offer its connection settings yet, with a *For the operator* box naming the settings to set |
+| `unpublished` | No `NEST_CONSOLE_CONTROLLER_ADDRESS`, and no hosted pilot here | This Nest doesn't offer its connection settings yet. A platform administrator also gets a *For the operator* box naming the settings to set; anyone else is asked to have the operator publish them |
 | `pilot_elsewhere` | `NEST_CONSOLE_HOSTED_PROFILE=pilot` on a sign-in origin other than Release's, such as Main, where the hosted profile never applies | The same, plus that the pilot setting has no effect on this Nest |
 | `pilot_not_approved` | The hosted pilot is offered here, but the operator has not approved this User | Ask the operator to add you to the pilot (no operator box) |
 | `pilot_unavailable` | The hosted pilot is offered here, but the database could not say whether this User is approved (nothing is offered: fail closed) | Nest couldn't check your access just now; reload in a moment (no operator box) |
 
+Only a platform administrator is sent the settings: for anyone else,
+`operator_settings` is an empty list, and the page names no variable or value.
 The *For the operator* box fills in values only for the deployment's own public
 gateway: on Main, `NEST_CONSOLE_CONTROLLER_ADDRESS=grpc.main.nest.cerulean.works:443`
 and `NEST_CONSOLE_CONTROLLER_TLS=true`. Elsewhere, Release included, it names the
@@ -208,9 +224,10 @@ another route, a direct database write or a client-side shortcut for these actio
 - A server without `/api/admin` (no `AuthHTTPServer.admin`) renders the page with
   `data-privileged-api="unavailable"`. The Console then shows no Platform section
   and no Project creation form to anyone.
-- A server with `/api/admin` renders `available`. The Console then calls
-  `GET /api/admin/users?limit=1` and shows the Platform section only if the server
-  answers 200. The server re-checks the `platform_admin` role on every request, so
+- A server with `/api/admin` renders `available`. The Console then shows the
+  Platform section only if `GET /auth/session` says `platform_admin: true` (whether
+  the caller is an active platform administrator now); it requests no admin-only
+  route to find out, so a member's page loads see no refusal. The server re-checks the `platform_admin` role on every request, so
   revoking the role takes effect on the next request, and the sidebar drops the
   section as soon as a Platform page is refused.
 
@@ -325,7 +342,9 @@ browser ──HTTPS──▶ TLS reverse proxy ──HTTP──▶ Controller au
   the address's hash (`/console#/projects/<id>`), so the server needs no route per
   page. The listener serves `index.html` at `/console` and only the files found in
   the build at import under `/console/_app/`, hashed ones with `immutable`
-  caching. It loads no third-party code, font or CDN; Host Grotesk and Geist are
+  caching. A page's address without its hash, such as `/console/connect`, is
+  redirected (303) to `/console#/connect`; a path with a dot, under `_app/`, or with
+  any character other than letters, digits, `-`, `_` and `/` stays 404. It loads no third-party code, font or CDN; Host Grotesk and Geist are
   self-hosted.
 - **Sign-in.** **Sign in with Google** opens `GET /auth/google/login?next=console`.
   That route sets a short-lived `nest_console_return` cookie (HttpOnly, scoped to

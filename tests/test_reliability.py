@@ -239,7 +239,7 @@ def job(state, reason=None, **fields):
 class Polling:
     remote: mock.Mock
 
-    def wait(self, states, timeout=1.0, scontrol="", **config):
+    def wait(self, states, timeout=1.0, scontrol="", label="Slurm job", **config):
         """Polls job 9 through `states`; each poll advances the clock by one second."""
         slurm = backend(**config)
         clock = iter(range(1000))
@@ -251,7 +251,7 @@ class Polling:
             mock.patch("nest.backends.slurm.time.sleep"),
             mock.patch("nest.backends.slurm.time.monotonic", side_effect=lambda: next(clock)),
         ):
-            slurm._wait_job(9, "Slurm job", timeout, 0.1)
+            slurm._wait_job(9, label, timeout, 0.1)
 
 
 class WaitTests(Polling, unittest.TestCase):
@@ -454,10 +454,39 @@ class PendingWaitTests(Polling, unittest.TestCase):
         self.assertEqual(caught.exception.pending_reason, "PartitionConfig")
         self.assertIn("Cancelling it failed, so it may still be queued", str(caught.exception))
 
-    def test_pending_reasons_are_kept_when_execution_times_out(self):
+    def test_a_job_that_started_reports_no_pending_reasons_when_it_times_out(self):
+        # Waiting in the queue before it ran does not explain a started job's end (#376).
         with self.assertRaises(ExecutionTimeoutError) as caught:
             self.wait([self.gpu_limit, job("RUNNING"), job("RUNNING"), job("RUNNING")], 3)
-        self.assertIn("Pending reasons seen: MaxGRESPerAccount.", str(caught.exception))
+        self.assertIn("did not finish within 3 seconds", str(caught.exception))
+        self.assertNotIn("Pending reasons seen", str(caught.exception))
+
+    def test_a_started_then_failed_build_leads_with_its_own_failure(self):
+        down = job("PENDING", "Priority")
+        for states in (
+            [down, job("RUNNING"), job("FAILED")],
+            # Ended between two polls: FAILED is reached only by a job that ran.
+            [down, job("FAILED")],
+            [down, job("OUT_OF_MEMORY")],
+        ):
+            with self.subTest(states=[s.state for s in states]):
+                with self.assertRaises(SlurmJobError) as caught:
+                    self.wait(states, 10, label="Environment build")
+                self.assertEqual(
+                    str(caught.exception), f"Environment build 9 failed: {states[-1].state}"
+                )
+
+    def test_a_started_job_past_its_time_limit_reports_no_pending_reasons(self):
+        with self.assertRaises(ExecutionTimeoutError) as caught:
+            self.wait([job("PENDING", "Priority"), job("TIMEOUT")], 10)
+        self.assertNotIn("Pending reasons seen", str(caught.exception))
+
+    def test_a_job_that_never_started_keeps_its_pending_reasons(self):
+        with self.assertRaises(SlurmJobError) as caught:
+            self.wait([self.gpu_limit, job("CANCELLED")], 10)
+        self.assertIn(
+            "failed: CANCELLED Pending reasons seen: MaxGRESPerAccount.", str(caught.exception)
+        )
 
     def test_zero_timeouts_from_the_environment_stop_at_the_first_observation(self):
         from nest.controller import build_backend

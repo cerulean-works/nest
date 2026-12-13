@@ -9,6 +9,8 @@ export interface Session {
 	user_id: string;
 	display_name: string | null;
 	email: string | null;
+	/** Whether the server counts the caller as an active platform administrator now. */
+	platform_admin?: boolean;
 }
 
 /** One of the caller's Projects, from `GET /api/projects`. */
@@ -85,6 +87,13 @@ const send = (
 let refreshing: Promise<boolean> | null = null;
 
 /**
+ * How far this browser's clock runs ahead of the server's, in ms, from the last refresh answer's
+ * `Date` header. The expiry hint is the server's time, so a fast clock would otherwise make every
+ * request refresh first.
+ */
+let clockAhead = 0;
+
+/**
  * Renews the access token from the refresh cookie: true when renewed, false when the session has
  * ended. Any other failure (Nest unreachable, a 5xx) throws, so a valid session is never taken
  * for a signed-out one.
@@ -97,6 +106,8 @@ let refreshing: Promise<boolean> | null = null;
 function refresh(fetch: typeof globalThis.fetch): Promise<boolean> {
 	const renew = async () => {
 		const response = await send(fetch, 'POST', '/auth/session/refresh');
+		const served = Date.parse(response.headers.get('Date') ?? '');
+		if (!Number.isNaN(served)) clockAhead = Date.now() - served;
 		if (response.ok) return true;
 		if (response.status === 401) return false;
 		throw new ApiError(response.status, null);
@@ -107,8 +118,27 @@ function refresh(fetch: typeof globalThis.fetch): Promise<boolean> {
 	return refreshing;
 }
 
+/** Renew this long before the access token lapses (clock skew, a slow request). */
+const EXPIRY_MARGIN_S = 30;
+
+/**
+ * Refreshes ahead of the access token's expiry, from the readable `nest_access_exp` hint the
+ * server sets beside the (HttpOnly) cookie. An expired token's cookie is gone, so asking with it
+ * is a 401 the browser logs as a console error before any refresh; refreshing first avoids that.
+ * Best effort: with no hint, or a refresh that fails, the request goes ahead and the 401 path
+ * below handles it, so a failed refresh still surfaces there.
+ */
+async function renewAhead(fetch: typeof globalThis.fetch): Promise<void> {
+	if (typeof document === 'undefined') return;
+	const hint = document.cookie.split('; ').find((c) => c.startsWith('nest_access_exp='));
+	const expires = Number(hint?.slice('nest_access_exp='.length));
+	if (!expires || expires - (Date.now() - clockAhead) / 1000 > EXPIRY_MARGIN_S) return;
+	await refresh(fetch).catch(() => false);
+}
+
 /** A GET of `path`, refreshing the session once on a 401. Null when signed out; throws otherwise. */
 export async function read<T>(fetch: typeof globalThis.fetch, path: string): Promise<T | null> {
+	await renewAhead(fetch);
 	let response = await send(fetch, 'GET', path);
 	if (response.status === 401 && (await refresh(fetch))) response = await send(fetch, 'GET', path);
 	if (response.status === 401) return null;
@@ -128,6 +158,7 @@ export async function call<T>(
 	body: Record<string, unknown> = {},
 	f: typeof globalThis.fetch = fetch
 ): Promise<T> {
+	await renewAhead(f);
 	let response = await send(f, method, path, body);
 	if (response.status === 401 && (await refresh(f))) response = await send(f, method, path, body);
 	if (response.status === 401) throw new SignedOut();
@@ -155,25 +186,20 @@ export async function loadShell(
 ): Promise<Shell | null> {
 	const session = await read<Session>(fetch, '/auth/session');
 	if (!session) return null;
-	// Null from any of them: the session ended meanwhile. The counts and the admin check may
-	// fail on their own (undefined) without hiding the shell.
-	const [projects, invitations, admin] = await Promise.all([
+	// Null from either: the session ended meanwhile. The count may fail on its own (undefined)
+	// without hiding the shell.
+	const [projects, invitations] = await Promise.all([
 		read<{ projects: Project[] }>(fetch, '/api/projects'),
-		read<{ invitations: unknown[] }>(fetch, '/api/invitations').catch(() => undefined),
-		// The server's answer, not a guess: 200 for an active platform admin, 403 otherwise.
-		privileged
-			? read(fetch, '/api/admin/users?limit=1').then(
-					(r) => (r === null ? null : true),
-					() => false
-				)
-			: false
+		read<{ invitations: unknown[] }>(fetch, '/api/invitations').catch(() => undefined)
 	]);
-	if (projects === null || invitations === null || admin === null) return null;
+	if (projects === null || invitations === null) return null;
 	return {
 		session,
 		projects: projects.projects,
 		invitations: invitations ? invitations.invitations.length : null,
-		admin
+		// The server's answer in the session, not a probe of an admin-only route: a member's page
+		// loads never request one. The admin API checks again on every call.
+		admin: privileged && session.platform_admin === true
 	};
 }
 

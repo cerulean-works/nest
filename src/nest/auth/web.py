@@ -202,6 +202,7 @@ from .console import (
     connect_payload,
     console_asset,
     console_page,
+    console_route,
 )
 from .executions_api import ExecutionConsole, project_executions_api
 from .google import SIGN_IN_TTL, GoogleSignIn, SignInError
@@ -237,6 +238,11 @@ so it is sent only to refresh and log out."""
 
 INSECURE_REFRESH_COOKIE = "nest_refresh"
 """Refresh cookie for an `http://localhost` redirect URL."""
+
+ACCESS_EXPIRY_COOKIE = "nest_access_exp"
+"""Readable (not `HttpOnly`) hint holding the access token's expiry, as Unix seconds. It
+holds no secret and confers nothing; it outlives the access cookie so the Console can
+refresh before the token lapses instead of provoking a 401. The server never reads it."""
 
 CLI_START_PATH = AUTH_CLI_PREFIX + "start"
 """CLI route that starts a browser-approved CLI sign-in."""
@@ -411,10 +417,19 @@ def _approval_csrf(access_token: str, request_id: object) -> str:
 
 
 def _cookie(
-    name: str, value: str, *, path: str, max_age: int, secure: bool, same_site: str = "Lax"
+    name: str,
+    value: str,
+    *,
+    path: str,
+    max_age: int,
+    secure: bool,
+    same_site: str = "Lax",
+    http_only: bool = True,
 ) -> str:
     # Lax by default: sent on Google's top-level redirect back and on navigations.
-    attributes = [f"{name}={value}", f"Path={path}", f"Max-Age={max_age}", "HttpOnly"]
+    attributes = [f"{name}={value}", f"Path={path}", f"Max-Age={max_age}"]
+    if http_only:
+        attributes.append("HttpOnly")
     attributes.append(f"SameSite={same_site}")
     if secure:
         attributes.append("Secure")
@@ -871,6 +886,16 @@ class _Handler(BaseHTTPRequestHandler):
         )
         self._set_cookies.append(
             _cookie(
+                ACCESS_EXPIRY_COOKIE,
+                str(round(access_expires_at.timestamp())),
+                path="/",
+                max_age=max(1, round((refresh_expires_at - now).total_seconds())),
+                secure=self.app.secure,
+                http_only=False,
+            )
+        )
+        self._set_cookies.append(
+            _cookie(
                 self.app.refresh_cookie,
                 refresh_token,
                 path=SESSION_PATH,
@@ -882,6 +907,16 @@ class _Handler(BaseHTTPRequestHandler):
         )
 
     def _clear_session_cookies(self):
+        self._set_cookies.append(
+            _cookie(
+                ACCESS_EXPIRY_COOKIE,
+                "",
+                path="/",
+                max_age=0,
+                secure=self.app.secure,
+                http_only=False,
+            )
+        )
         self._set_cookies.append(
             _cookie(self.app.session_cookie, "", path="/", max_age=0, secure=self.app.secure)
         )
@@ -929,6 +964,8 @@ class _Handler(BaseHTTPRequestHandler):
                 # The signed-in User's own name and address, for the account menu.
                 "display_name": user.display_name if user else None,
                 "email": user.email if user else None,
+                # Whether the Console offers its administration pages: the API checks again.
+                "platform_admin": self._platform_admin(Principal.from_session(grant.session)),
                 "access_expires_at": grant.access_expires_at.isoformat(),
                 "refresh_expires_at": grant.session.expires_at.isoformat(),
                 "session_expires_at": grant.session.family_expires_at.isoformat(),
@@ -1003,8 +1040,14 @@ class _Handler(BaseHTTPRequestHandler):
             # The previous Console's address while stage 2 ported its pages: now the Console.
             self._send(HTTPStatus.SEE_OTHER, headers={"Location": CONSOLE_PATH})
             return
-        asset = console_asset(path[len(CONSOLE_PATH) + 1 :])
+        name = path[len(CONSOLE_PATH) + 1 :]
+        asset = console_asset(name)
         if asset is None:
+            # A page's address typed or linked without its hash (#372): open that page.
+            route = console_route(name)
+            if route is not None:
+                self._send(HTTPStatus.SEE_OTHER, headers={"Location": route})
+                return
             self._fail(HTTPStatus.NOT_FOUND, "Not found", "There is nothing here.")
             return
         headers = {**CONSOLE_HEADERS, "Cache-Control": IMMUTABLE} if asset.immutable else None
@@ -1934,8 +1977,18 @@ class _Handler(BaseHTTPRequestHandler):
                 self.app.origin,
                 eligibility,
                 pilot_approved=self._pilot_approved(who),
+                operator=self._platform_admin(who),
             ),
         )
+
+    def _platform_admin(self, who: Principal) -> bool:
+        """
+        Whether the caller is an active platform admin of the management API this
+        listener serves (`False` where it serves none). What the Console offers, not
+        an authorization: the API checks again on every call.
+        """
+        admin = getattr(self.app, "admin", None)
+        return admin is not None and admin.is_admin(who)
 
     def _pilot_approved(self, who: Principal) -> bool | None:
         """

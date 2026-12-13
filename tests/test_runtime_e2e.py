@@ -12,12 +12,13 @@ import select
 import subprocess
 import sys
 from contextlib import ExitStack
+from importlib import metadata
 from pathlib import Path
 from typing import cast
 
 import grpc
 import pytest
-from fake_hpc import FakeHpc
+from fake_hpc import FakeHpc, build_worker_bundle, nest_git_lock
 from test_controller import controller_at_free_port
 
 import nest
@@ -37,6 +38,7 @@ from nest.errors import (
     SubmissionUnknownError,
 )
 from nest.proto import execution_pb2
+from nest.worker import NEST_DISTRIBUTIONS
 
 WORKER_SCRIPT = "project/scripts/worker.sbatch"
 BUILD_SCRIPT = "project/scripts/environment-smoke.sbatch"
@@ -687,6 +689,134 @@ def test_git_dependency_without_git_in_image_fails_with_diagnostic(slurm_control
     assert _worker_jobs(hpc) == []
 
 
+@pytest.mark.parametrize("distribution", ["nest", "cerulean-nest"])
+def test_git_pinned_nest_builds_without_git_in_image(slurm_controller, hpc, project, distribution):
+    # `cerulean-nest`: the distribution's name after its PyPI rename (#370).
+    (project / "uv.lock").write_text(nest_git_lock(distribution=distribution))
+    _remove_git_from_image(hpc)
+
+    @nest.remote(project=project)
+    def where():
+        import sys
+        from importlib import metadata
+
+        import nest
+
+        found = {}
+        for name in ("nest", "cerulean-nest"):
+            try:
+                found[name] = metadata.version(name)
+            except metadata.PackageNotFoundError:
+                pass
+        return nest.__file__, sys.prefix, nest.__version__, found
+
+    nest_file, prefix, dunder_version, metadata_versions = where.remote()
+    [sync] = [c for c in hpc.calls("uv") if c["argv"][0] == "sync"]
+    assert sync["argv"][-4:] == [
+        "--no-install-package",
+        "nest",
+        "--no-install-package",
+        "cerulean-nest",
+    ]
+    assert "Environment ready" in hpc.job_output(_build_jobs(hpc)[0]["job_id"])
+    # The call ran in the project environment, importing the worker's own nest.
+    [runtime] = _runtimes(hpc)
+    assert Path(prefix) == runtime / ".venv"
+    assert Path(nest_file).parent.parent.name == ".nest-bootstrap"
+    bundled = hpc.base / "releases" / hpc.bundle_id / "site" / "nest"
+    assert Path(nest_file).parent.resolve() == bundled.resolve()
+    assert not list((runtime / ".venv").glob("lib/python*/site-packages/nest"))
+    # #395: the supplied nest reports the bundle's version, not `0+unknown`, under
+    # the distribution name the bundle's own metadata has, whichever it is.
+    [bundled_metadata] = [
+        info
+        for name in NEST_DISTRIBUTIONS
+        for info in bundled.parent.glob(f"{name.replace('-', '_')}-*.dist-info")
+    ]
+    bundled_name = metadata.PathDistribution(bundled_metadata).metadata["Name"]
+    expected = metadata.PathDistribution(bundled_metadata).version
+    assert expected != "0+unknown"
+    assert metadata_versions == {bundled_name: expected}
+    assert dunder_version == expected
+
+
+def test_a_bundle_named_cerulean_nest_reports_its_version(start_slurm_controller, hpc, project):
+    # #395 with #370: a bundle whose metadata names the PyPI distribution.
+    hpc.bundle = build_worker_bundle(
+        hpc.state.parent / "bundle-renamed", distribution="cerulean-nest"
+    )
+    start_slurm_controller()
+    (project / "uv.lock").write_text(nest_git_lock(distribution="cerulean-nest"))
+
+    @nest.remote(project=project)
+    def versions():
+        from importlib import metadata
+
+        import nest
+
+        return nest.__version__, metadata.version("cerulean-nest")
+
+    dunder_version, metadata_version = versions.remote()
+    site = hpc.base / "releases" / hpc.bundle_id / "site"
+    [info] = site.glob("cerulean_nest-*.dist-info")
+    expected = metadata.PathDistribution(info).version
+    assert dunder_version == metadata_version == expected != "0+unknown"
+
+
+@pytest.mark.parametrize("distribution", ["nest", "cerulean-nest"])
+def test_an_environment_locked_for_an_older_nest_is_refused_before_the_call(
+    slurm_controller, hpc, project, distribution
+):
+    # Review of #391: a lock made for a nest before `packaging` lacks it; the
+    # worker's nest would fail to import mid-call. Under either distribution name.
+    _remove_git_from_image(hpc)
+    lock = nest_git_lock(without=("packaging",), distribution=distribution)
+    (project / "uv.lock").write_text(lock)
+
+    @nest.remote(project=project)
+    def ping():
+        return "pong"
+
+    with pytest.raises(RemoteExecutionError) as caught:
+        ping.remote()
+    assert caught.value.remote_type == "nest.errors.SuppliedNestRequirementsError"
+    message = caught.value.remote_message
+    assert "packaging (not installed)" in message
+    assert f"uv lock --upgrade-package {distribution}`" in message
+    assert "the call did not run" in message
+    assert "Environment ready" in hpc.job_output(_build_jobs(hpc)[0]["job_id"])
+
+
+def test_an_environment_without_nest_in_its_lock_is_not_checked(slurm_controller, hpc, project):
+    # Its code never imported nest before #375 either: nothing to refuse.
+    (project / "uv.lock").write_text('version = 1\n\n[[package]]\nname = "six"\nversion = "0"\n')
+
+    @nest.remote(project=project)
+    def ping():
+        return "pong"
+
+    assert ping.remote() == "pong"
+
+
+def test_another_git_dependency_beside_nest_still_needs_git(slurm_controller, hpc, project):
+    (project / "uv.lock").write_text(nest_git_lock() + GIT_LOCK.split("\n", 2)[2])
+    _remove_git_from_image(hpc)
+
+    @nest.remote(project=project)
+    def ping():
+        return "pong"
+
+    with pytest.raises(grpc.RpcError) as caught:
+        ping.remote()
+    assert "has no git executable" in cast(grpc.Call, caught.value).details()
+    output = hpc.job_output(_build_jobs(hpc)[0]["job_id"])
+    assert "uv.lock pins Git dependencies, but" in output
+    # Names the package that needs Git, not the nest the worker supplies.
+    assert "hint: Git dependencies: six." in output
+    assert [c for c in hpc.calls("uv") if c["argv"][0] == "sync"] == []
+    assert _worker_jobs(hpc) == []
+
+
 def test_pypi_only_environment_does_not_need_git(slurm_controller, hpc, project):
     _remove_git_from_image(hpc)
 
@@ -808,7 +938,7 @@ def test_controller_ssh_and_sbatch_commands_are_stable(slurm_controller, hpc, pr
         assert job["cwd"] == str(hpc.base)
 
     # Positional contract with scripts/environment-smoke.sbatch and worker.sbatch.
-    assert build["args"] == [build["args"][0], str(hpc.base), "copy"]
+    assert build["args"] == [build["args"][0], str(hpc.base), "copy", "apptainer"]
     for job, environment_id, gpus in ((gpu_job, build["args"][0], "1"), (cpu_job, "", "0")):
         execution_id, env, workdir, request_id, log_level, gpu, attempt = job["args"][:7]
         assert job["args"][7:] == ["", "", "", "", hpc.bundle_id]

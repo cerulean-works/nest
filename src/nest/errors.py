@@ -245,6 +245,21 @@ class PythonVersionUnverifiedError(PythonVersionMismatchError):
     """
 
 
+class SuppliedNestRequirementsError(RuntimeError):
+    """
+    The call's project environment does not meet the requirements of the `nest`
+    the Platform's worker supplies to it, so the call was not run.
+
+    The environment build never installs the `nest` a project's `uv.lock` pins; the
+    worker supplies its own, which imports against the packages the lock installed
+    for the pinned one (#375). When the lock pins `nest` and the environment lacks
+    one of the worker `nest`'s dependencies, or has a version it excludes, the
+    worker records it, as a `RemoteExecutionError` with `remote_type`
+    `nest.errors.SuppliedNestRequirementsError`, before unpickling. The message
+    names each unmet requirement. Update the lock to the Nest the Platform runs.
+    """
+
+
 class InfrastructureError(RuntimeError, grpc.RpcError):
     """
     A failure of SSH, Slurm, or the RPC itself rather than of the user's function.
@@ -547,6 +562,47 @@ class RemoteAccessDeniedError(PermissionError):
     A Project or job the caller is not a member of is reported as not found, so this
     does not reveal whether it exists.
     """
+
+
+class ControllerRefusalError(grpc.RpcError, RuntimeError):
+    """
+    The Controller refused or failed a call with a gRPC status that has no more
+    specific Nest error, such as `FAILED_PRECONDITION` for a limit.
+
+    Args:
+        status (`str`): The gRPC status name, such as `FAILED_PRECONDITION`.
+        details (`str`): The Controller's message, without the trailing `[reason]`.
+        reason (`str | None`): The stable reason the message ends with, such as
+            `limit_walltime`.
+    """
+
+    def __init__(
+        self,
+        status: str,
+        details: str,
+        reason: str | None = None,
+        original: grpc.RpcError | None = None,
+    ) -> None:
+        self.status = status
+        self.message = details
+        self.reason = reason
+        self.original = original
+        suffix = f" [{reason}]" if reason else ""
+        super().__init__(f"{details or status}{suffix}")
+
+    # Still a `grpc.RpcError`, so callers that read the status keep working.
+    def code(self) -> grpc.StatusCode:
+        """The gRPC status."""
+        return grpc.StatusCode[self.status]
+
+    def details(self) -> str:
+        """The Controller's message as sent, with its trailing `[reason]`."""
+        suffix = f" [{self.reason}]" if self.reason else ""
+        return f"{self.message}{suffix}"
+
+    def trailing_metadata(self) -> Any:
+        """The original call's trailing metadata."""
+        return getattr(self.original, "trailing_metadata", lambda: ())()
 
 
 REQUEST_FEATURES = {

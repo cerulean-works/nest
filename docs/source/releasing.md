@@ -139,6 +139,11 @@ maintainer or operator action:
 
 To turn it off again, delete the variable and rebuild `main`.
 
+Once the Main channel is on, `/nest/guide/` and `/nest/latest/` should point at
+Release (`/nest/release/`), not Main: they are the addresses pilot users and older
+links use, and Main is the development deployment. Set that in the docs
+host's redirect configuration, outside this repository, as part of step 3.
+
 ## What a `v*` tag triggers
 
 | Workflow or system | On a tag push |

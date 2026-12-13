@@ -16,6 +16,15 @@ COPY scripts/build-worker-bundle.sh scripts/worker.sbatch scripts/environment-sm
 RUN NEST_WORKER_MACHINE="$NEST_WORKER_MACHINE" PYTHON=/opt/nest/.venv/bin/python \
     bash scripts/build-worker-bundle.sh /opt/nest-worker-bundle
 
+# The commit this image is built from, for the Console's install command
+# (NEST_BUILD_REVISION): the build argument when given, else read from the build
+# context's `.git` metadata, else empty (the Console then offers `@main` and says
+# so). See docker/build-revision.sh and docs/source/deploy.md.
+FROM python:3.14-slim-bookworm AS build-revision
+ARG NEST_BUILD_REVISION=""
+RUN --mount=type=bind,target=/context \
+    sh /context/docker/build-revision.sh "$NEST_BUILD_REVISION" /context > /revision
+
 # HPC runtime image, converted to `images/uv-python314.sif` on the cluster. It runs
 # `uv sync` for user environments and `uv run` for the deployed Nest runtime, so it
 # carries the same Python and uv as the Controller, plus Git (uv's Git dependency
@@ -54,6 +63,7 @@ RUN apt-get update \
 WORKDIR /opt/nest
 COPY --from=builder /opt/nest/.venv/ /opt/nest/.venv/
 COPY --from=worker-bundle /opt/nest-worker-bundle/ /opt/nest/worker-bundle/
+COPY --from=build-revision /revision /opt/nest/REVISION
 COPY --chmod=755 docker/controller-entrypoint.sh /usr/local/bin/nest-controller-entrypoint
 
 ENV PATH="/opt/nest/.venv/bin:$PATH" \

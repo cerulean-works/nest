@@ -1,9 +1,6 @@
 # Quickstart
 
-<!-- Blocks between `channel:` markers are deployment-specific. This committed text
-     is the Release deployment's, published for the `release` branch and `v*` tags.
-     The `main` docs build replaces each block with docs/channels/main/quickstart/
-     <name>.md (scripts/render_docs_channel.py). Edit both versions together. -->
+<!-- Blocks between channel markers are deployment-specific. This committed text is the Release deployment's, published for the release branch and v* tags. The main docs build replaces each block with docs/channels/main/quickstart/NAME.md (scripts/render_docs_channel.py). Edit both versions together. -->
 
 <!-- channel:intro -->
 
@@ -292,6 +289,15 @@ export NEST_CONTROLLER_ADDRESS="controller.example.com:50051"
 export NEST_CONTROLLER_TLS=true                   # false only on a trusted private network
 ```
 
+In PowerShell:
+
+```powershell
+Remove-Item env:NEST_PROFILE, env:NEST_CONTROLLER_TLS_CA_FILE, env:NEST_HOSTED_SESSION_ADDRESS, env:NEST_PROJECT_ID -ErrorAction SilentlyContinue
+$env:NEST_AUTH_URL = "https://nest.example.com"   # or: nest login --url https://nest.example.com
+$env:NEST_CONTROLLER_ADDRESS = "controller.example.com:50051"
+$env:NEST_CONTROLLER_TLS = "true"                 # "false" only on a trusted private network
+```
+
 For a private CA, also set `NEST_CONTROLLER_TLS_CA_FILE=/path/to/ca.pem`. Then
 follow steps 1 to 4, installing the SDK version your operator names. With `NEST_AUTH_URL` set, `nest login`, `nest auth status`,
 `nest logout` and `.remote()` all use that Nest, and the Cerulean-hosted sign-in
@@ -310,11 +316,29 @@ export NEST_CONTROLLER_BIND=127.0.0.1:50051
 uv run python -m nest.controller
 ```
 
+In PowerShell:
+
+```powershell
+# terminal 1
+$env:NEST_EXECUTOR = "local"
+$env:NEST_CONTROLLER_BIND = "127.0.0.1:50051"
+uv run python -m nest.controller
+```
+
 ```bash
 # terminal 2: unset the shared Controller's settings first
 unset NEST_PROFILE NEST_CONTROLLER_ADDRESS NEST_CONTROLLER_TLS NEST_CONTROLLER_TLS_CA_FILE \
       NEST_AUTH_URL NEST_HOSTED_SESSION_ADDRESS NEST_PROJECT_ID
 export NEST_PROFILE=local    # the local Controller, not the hosted default
+uv run python main.py
+```
+
+In PowerShell:
+
+```powershell
+# terminal 2: clear the shared Controller's settings first
+Remove-Item env:NEST_PROFILE, env:NEST_CONTROLLER_ADDRESS, env:NEST_CONTROLLER_TLS, env:NEST_CONTROLLER_TLS_CA_FILE, env:NEST_AUTH_URL, env:NEST_HOSTED_SESSION_ADDRESS, env:NEST_PROJECT_ID -ErrorAction SilentlyContinue
+$env:NEST_PROFILE = "local"    # the local Controller, not the hosted default
 uv run python main.py
 ```
 

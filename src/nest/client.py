@@ -33,6 +33,7 @@ from .errors import (
     PENDING_REASON_METADATA,
     PROJECT_METADATA,
     AuthenticationRequiredError,
+    ControllerRefusalError,
     QueueTimeoutError,
     RemoteAccessDeniedError,
     RemoteExecutionError,
@@ -404,6 +405,11 @@ def _controller_error(
             + (" Nothing was run." if submits else "")
         )
 
+    # A fenced or cancelled submission keeps its own handling; every other refusal,
+    # tagged with a kind or not, is a ControllerRefusalError.
+    if status in _REFUSAL_STATUSES and metadata.get(ERROR_KIND_METADATA) not in _OWN_PATH_KINDS:
+        return _refusal(call, status)
+
     if not submits:
         outcome = ""
     elif execution_id is not None:
@@ -456,6 +462,38 @@ def _controller_error(
         )
 
     return None
+
+
+_REFUSAL_STATUSES = frozenset(
+    {
+        grpc.StatusCode.FAILED_PRECONDITION,
+        grpc.StatusCode.RESOURCE_EXHAUSTED,
+        grpc.StatusCode.INVALID_ARGUMENT,
+        grpc.StatusCode.OUT_OF_RANGE,
+        grpc.StatusCode.ABORTED,  # [outcome_unknown], [attempt_in_flight]
+        grpc.StatusCode.ALREADY_EXISTS,  # [execution_closed], a duplicate submission
+    }
+)
+"""Statuses the Controller returns when it refuses a request, a limit for example."""
+
+_OWN_PATH_KINDS = frozenset({"fenced", "execution_cancelled"})
+
+_REASON_SUFFIX = re.compile(r"\s*\[([a-z][a-z0-9_]*)\]\s*$")
+
+
+def _refusal(call: grpc.Call, status: grpc.StatusCode) -> ControllerRefusalError:
+    """
+    Builds the Nest error for a refusal status, splitting the Controller's
+    trailing `[reason]` (such as `[limit_walltime]`) from its message.
+    """
+    details = (call.details() or "").strip()
+    match = _REASON_SUFFIX.search(details)
+    reason = match.group(1) if match else None
+    if match:
+        details = details[: match.start()].rstrip()
+    return ControllerRefusalError(
+        status.name, details, reason, call if isinstance(call, grpc.RpcError) else None
+    )
 
 
 def _session(config: ClientConfig, *, interactive: bool) -> NestSession | ServiceCredential | None:

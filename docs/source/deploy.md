@@ -50,6 +50,19 @@ A Controller run from a source checkout, as above, has no bundle unless you buil
 one and point `NEST_WORKER_BUNDLE` at it (see [Worker bundle](#worker-bundle));
 without one, jobs run a legacy `project/` checkout on the cluster.
 
+The image also records the commit it was built from, and its entrypoint sets
+`NEST_BUILD_REVISION` to it, so the Console's *Connect* page installs the SDK of
+that exact commit ([Connect to a Project](console#connect-to-a-project)). The
+build reads the commit from the checkout's `.git` metadata (`HEAD` and its refs
+only; see `docker/build-revision.sh`), which a Compose or Dokploy build of a Git
+checkout has. A build context without it, such as a source archive or a `git
+worktree`, records nothing unless you pass `--build-arg NEST_BUILD_REVISION=<full
+commit>`; the Console then installs the development build and says so. Check the
+recorded value with `docker compose exec controller cat /opt/nest/REVISION`. A
+Controller run from a source checkout can set `NEST_BUILD_REVISION` itself; in the
+image, the recorded commit wins over the environment, so a stale setting cannot
+pin another commit.
+
 The Controller listens on the configured network address.
 
 The Tailscale binding example requires a locally configured Tailscale network interface.
@@ -262,6 +275,33 @@ Once per Platform (each deployment's work directory), on the login node:
 Nothing else is installed on the cluster: no Nest checkout, and no access to
 GitHub or PyPI for Nest's own code. User environments still resolve their own
 dependencies as before.
+
+### Apptainer on the build nodes
+
+The environment build is a batch job: it runs without a login shell, so it sees
+neither the login node's shell profile nor a `module load` done there. On a site
+where `apptainer` is on `PATH` only after one of those, or where some nodes of
+the build's partition lack it, a build fails with
+`apptainer not found on <node> (looked for 'apptainer')` before `uv sync` runs.
+The call's error is the build's failure, and its build log shows that line.
+
+Fix it with one of these Platform settings (see
+[Environment build](configuration#environment-build)):
+
+- `ENV_BUILD_APPTAINER` (`NEST_SLURM_ENV_BUILD_APPTAINER` or
+  `NEST_PLATFORM_<ID>_ENV_BUILD_APPTAINER`): the absolute path of `apptainer` on
+  the compute nodes. Find it on a compute node, for example
+  `srun --partition=<partition> --pty bash -lc 'command -v apptainer'` (with the
+  site's `module load` first where needed), and check that it is the same on every
+  node of the partition.
+- `ENV_BUILD_PARTITION`: a partition whose nodes all have `apptainer` on the
+  batch job's `PATH`, when only some partitions do.
+
+`ENV_BUILD_APPTAINER` applies to the environment build only. The worker job
+(`scripts/worker.sbatch`) still runs `apptainer` from the batch job's `PATH` and has
+no such setting, so every node a call's worker may land on also needs `apptainer` on
+that `PATH`; a node without it fails the call with `apptainer: command not found` in
+the job log.
 
 ### Worker bundle
 

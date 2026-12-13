@@ -654,6 +654,45 @@ class ConsoleInstallRefTests(unittest.TestCase):
             "uv add 'nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5'",
         )
 
+    def test_the_build_revision_pins_the_install_unless_a_tag_is_set(self):
+        # #395: NEST_BUILD_REVISION (set by the image build) replaces `@main`; a release
+        # tag still wins, for the Release deployment.
+        revision = "0123456789abcdef0123456789abcdef01234567"
+        google = self.load(NEST_BUILD_REVISION=revision)
+        assert google is not None
+        self.assertEqual(google.console.summary()["build_revision"], revision)
+        payload = connect_payload(google.console, "https://nest.example.com", None)
+        self.assertEqual(
+            payload["install"],
+            f"uv add 'nest @ git+https://github.com/cerulean-works/nest@{revision}'",
+        )
+        self.assertEqual(
+            (payload["install_ref"], payload["build_revision"]), ("revision", revision)
+        )
+        google = self.load(NEST_BUILD_REVISION=revision, NEST_CONSOLE_INSTALL_REF="v0.1.0a5")
+        assert google is not None
+        payload = connect_payload(google.console, "https://nest.example.com", None)
+        self.assertIn("nest@v0.1.0a5'", str(payload["install"]))
+        self.assertEqual((payload["install_ref"], payload["build_revision"]), ("tag", revision))
+        google = self.load(NEST_BUILD_REVISION="")
+        assert google is not None
+        payload = connect_payload(google.console, "https://nest.example.com", None)
+        self.assertEqual((payload["install_ref"], payload["build_revision"]), ("main", None))
+        self.assertIn("nest@main'", str(payload["install"]))
+
+    def test_anything_but_a_full_commit_is_refused_as_the_build_revision(self):
+        for revision in ("0123456", "0123456789ABCDEF0123456789ABCDEF01234567", "main", "$(id)"):
+            with (
+                self.subTest(revision=revision),
+                self.assertRaisesRegex(ConfigError, "NEST_BUILD_REVISION"),
+            ):
+                self.load(NEST_BUILD_REVISION=revision)
+
+    def test_the_build_revision_needs_no_sign_in(self):
+        # Every image records it, including one without Google sign-in.
+        config = load_controller_config({"NEST_BUILD_REVISION": "0" * 40})
+        self.assertIsNone(config.google)
+
     def test_anything_but_main_or_a_release_tag_is_refused(self):
         for ref in ("dev", "v0.1", "v0.1.0a5;id", "$(id)", "../main", "v0.1.0-a5"):
             with self.subTest(ref=ref), self.assertRaisesRegex(ConfigError, "INSTALL_REF"):

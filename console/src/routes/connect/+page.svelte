@@ -25,8 +25,12 @@
 	const missing = $derived(
 		info?.missing_profile ?? { reason: 'unpublished', operator_settings: [] }
 	);
+	// Only a platform admin is told what to set (the server sends the settings to no one else);
+	// a member is told to ask the operator.
 	const operatorLines = $derived(
-		missing.operator_settings.map(([n, v]) => `${n}=${v ?? PLACEHOLDER[n] ?? '…'}`)
+		shell.admin
+			? missing.operator_settings.map(([n, v]) => `${n}=${v ?? PLACEHOLDER[n] ?? '…'}`)
+			: []
 	);
 
 	// Connect's own choice of Project: the last one opened here, else the first that can run,
@@ -179,6 +183,7 @@
 								{:else}
 									This Nest doesn’t offer its connection settings in the Console yet, so commands to
 									choose a Project and run aren’t shown. You can install Nest and sign in below.
+									{#if !shell.admin}Ask your operator to publish them to run work.{/if}
 								{/if}
 							</span>
 							{#if operatorLines.length && !['pilot_unavailable', 'pilot_not_approved'].includes(missing.reason)}
@@ -209,6 +214,19 @@
 							In your uv project directory. Nest needs Python 3.14 or later.
 						</p>
 						<CopyBlock label="Copy: Install Nest" text={info.install} />
+						{#if info.install_ref === 'revision' && info.build_revision}
+							<p class="text-small text-muted-foreground">
+								This installs commit <code class="font-mono"
+									>{info.build_revision.slice(0, 12)}</code
+								>, the one this Nest runs.
+							</p>
+						{:else if info.install_ref === 'main'}
+							<p class="text-small text-muted-foreground">
+								This Nest doesn’t report the commit it runs, so this installs the development build
+								from <code class="font-mono">main</code>, which can be newer than this Nest. If a
+								call fails with a version error, ask the operator which commit to install.
+							</p>
+						{/if}
 					</li>
 					<li class="grid gap-2">
 						<h3 class="text-body font-medium">
@@ -248,9 +266,12 @@
 								{:else if missing.reason === 'pilot_not_approved'}
 									The commands to choose a Project and run appear here once the operator adds you to
 									the hosted pilot.
-								{:else}
+								{:else if shell.admin}
 									The commands to choose a Project and run appear here once this Nest offers its
 									connection settings in the Console (see above).
+								{:else}
+									The commands to choose a Project and run appear here once your operator publishes
+									this Nest’s connection settings.
 								{/if}
 							</Notice>
 						</li>
