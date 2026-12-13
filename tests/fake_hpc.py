@@ -80,7 +80,7 @@ def build_worker_bundle(directory: Path, *, marker: str | None = None) -> Path:
     """
     Builds a worker bundle from this checkout for the fake cluster.
 
-    Its `site/` holds a copy of the installed `nest` package; the fake runtime image's interpreter (the
+    Its `site/` holds a copy of the installed `nest` package and its metadata; the fake runtime image's interpreter (the
     test interpreter) supplies the dependencies. `marker` adds a file, which gives the
     bundle another ID, as a new Nest version would.
 
@@ -101,6 +101,14 @@ def build_worker_bundle(directory: Path, *, marker: str | None = None) -> Path:
         directory / "site" / "nest",
         ignore=shutil.ignore_patterns("__pycache__"),
     )
+    # Its metadata, as the wheel install in scripts/build-worker-bundle.sh leaves it
+    # beside the package (#395).
+    from importlib import metadata
+
+    installed = metadata.distribution("nest")
+    info = directory / "site" / f"nest-{installed.version}.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text(installed.read_text("METADATA") or "", encoding="utf-8")
     if marker is not None:
         (directory / "site" / "marker.txt").write_text(marker)
     seal(directory, machine=platform.machine(), python=sys.implementation.cache_tag)
