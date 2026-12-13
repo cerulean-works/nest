@@ -25,8 +25,12 @@
 	const missing = $derived(
 		info?.missing_profile ?? { reason: 'unpublished', operator_settings: [] }
 	);
+	// Only a platform admin is told what to set (the server sends the settings to no one else);
+	// a member is told to ask the operator.
 	const operatorLines = $derived(
-		missing.operator_settings.map(([n, v]) => `${n}=${v ?? PLACEHOLDER[n] ?? '…'}`)
+		shell.admin
+			? missing.operator_settings.map(([n, v]) => `${n}=${v ?? PLACEHOLDER[n] ?? '…'}`)
+			: []
 	);
 
 	// Connect's own choice of Project: the last one opened here, else the first that can run,
@@ -179,6 +183,7 @@
 								{:else}
 									This Nest doesn’t offer its connection settings in the Console yet, so commands to
 									choose a Project and run aren’t shown. You can install Nest and sign in below.
+									{#if !shell.admin}Ask your operator to publish them to run work.{/if}
 								{/if}
 							</span>
 							{#if operatorLines.length && !['pilot_unavailable', 'pilot_not_approved'].includes(missing.reason)}
@@ -261,9 +266,12 @@
 								{:else if missing.reason === 'pilot_not_approved'}
 									The commands to choose a Project and run appear here once the operator adds you to
 									the hosted pilot.
-								{:else}
+								{:else if shell.admin}
 									The commands to choose a Project and run appear here once this Nest offers its
 									connection settings in the Console (see above).
+								{:else}
+									The commands to choose a Project and run appear here once your operator publishes
+									this Nest’s connection settings.
 								{/if}
 							</Notice>
 						</li>

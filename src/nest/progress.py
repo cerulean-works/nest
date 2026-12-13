@@ -59,6 +59,7 @@ import grpc
 from ._logging import get_logger
 from .config import CONSOLE_PATH
 from .errors import (
+    ControllerRefusalError,
     RemoteExecutionError,
     ResultLoadError,
     check_executions_hint,
@@ -162,11 +163,24 @@ def _reason(error: BaseException | None) -> str | None:
         return None
     if isinstance(error, ResultLoadError):
         return None
-    text = str(error).strip()
+    if (
+        isinstance(error, grpc.RpcError)
+        and not isinstance(error, ControllerRefusalError)
+        and callable(getattr(error, "code", None))
+    ):
+        # A raw grpc error would print its internal repr: show its status and details.
+        call: Any = error
+        code = call.code()
+        details = (call.details() if callable(getattr(call, "details", None)) else "") or ""
+        text = f"{code.name}: {details}".strip().rstrip(":") if code else details
+        kind = ""
+    else:
+        text, kind = str(error).strip(), type(error).__name__
     first = text.splitlines()[0].strip().rstrip(".") if text else ""
     if len(first) > _REASON_LIMIT:
         first = first[: _REASON_LIMIT - 1] + "…"
-    kind = type(error).__name__
+    if not kind:
+        return first or None
     return f"{kind}: {first}" if first else kind
 
 

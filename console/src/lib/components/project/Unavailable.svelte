@@ -19,10 +19,10 @@
 	<SignedOutGate />
 {:else}
 	<Page title={why === 'missing' ? 'Project not available' : title} {breadcrumbs}>
+		<!-- The header already names the page: the body says why, so no heading shows twice. -->
 		<EmptyState
 			icon="lock"
-			title={why === 'missing' ? 'Project not available' : title}
-			description={why === 'missing'
+			title={why === 'missing'
 				? 'It doesn’t exist, or you no longer have access to it.'
 				: 'Only the Project’s Owner and Admins can see this.'}
 		>

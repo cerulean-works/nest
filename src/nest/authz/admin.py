@@ -495,6 +495,18 @@ class AdminService:
         if not allowed:
             raise self._deny(principal, action, "platform_admin_required", project_id, details)
 
+    def is_admin(self, principal: Principal) -> bool:
+        """
+        Whether the caller could use this API now: an active `platform_admin`
+        through a browser session. A description of the caller for the Console,
+        not an authorization: every call here checks again, and a `False` is not
+        recorded as a refusal.
+        """
+        if principal.session_kind != "browser":
+            return False
+        with transaction(self.database, None, "read a platform role") as cursor:
+            return is_platform_admin(cursor, principal.user_id)
+
     def _read(self, principal: Principal, action: str, what: str) -> None:
         with self._admin(principal, action, what):
             pass

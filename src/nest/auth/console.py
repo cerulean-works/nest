@@ -73,6 +73,7 @@ __all__ = [
     "connection_profiles",
     "console_asset",
     "console_page",
+    "console_route",
     "install_command",
     "missing_profile",
 ]
@@ -229,6 +230,22 @@ def console_page(*, privileged_api: bool) -> str:
 
 def _privileged(available: bool) -> str:
     return "available" if available else "unavailable"
+
+
+_ROUTE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9_-]+)*/?")
+
+
+def console_route(name: str) -> str | None:
+    """
+    Where a Console page's address without its hash goes: `connect` under
+    `CONSOLE_PATH/` is the page at `CONSOLE_PATH#/connect`. `None` for anything
+    that could be a file (a dot), the built app's own `_app/`, or any character
+    outside letters, digits, `-`, `_` and `/`, so the redirect only ever names a
+    page of this Console; the Console says *Page not found* for one it lacks.
+    """
+    if not _ROUTE.fullmatch(name):
+        return None
+    return f"{CONSOLE_PATH}#/{name.rstrip('/')}"
 
 
 def console_asset(name: str) -> ConsoleAsset | None:
@@ -400,6 +417,7 @@ def connect_payload(
     eligibility: list[dict[str, object]] | None,
     *,
     pilot_approved: bool | None = False,
+    operator: bool = False,
 ) -> dict[str, object]:
     """
     The `GET /api/connect` answer: install and sign-in steps, connection profiles,
@@ -411,13 +429,18 @@ def connect_payload(
     `pilot_approved` is the caller's hosted pilot approval, `None` when it could not
     be checked, which offers no pilot profile (see [`auth.connection_profiles`]).
     `missing_profile` says why no profile is offered
-    (see [`auth.missing_profile`]), or is `None`.
+    (see [`auth.missing_profile`]), or is `None`. Its `operator_settings` are
+    given only to an `operator` (an active platform admin); everyone else gets
+    an empty list, as the operator's settings are not theirs to change.
 
     `install` names [`config.ConsoleConnectConfig.install_pin`]; `install_ref` says
     which: `tag` (the release tag), `revision` (`build_revision`, the commit this
     Controller was built from) or `main` (the build recorded no commit, so the
     development build, which can be newer than this Controller, is installed).
     """
+    missing = missing_profile(connect, origin, pilot_approved=pilot_approved)
+    if missing is not None and not operator:
+        missing = {**missing, "operator_settings": []}
     return {
         "auth_url": origin,
         "auth_export": (
@@ -428,7 +451,7 @@ def connect_payload(
         "build_revision": connect.build_revision,
         "setup": [{"label": label, "command": command} for label, command in _SETUP_COMMANDS],
         "profiles": connection_profiles(connect, origin, pilot_approved=pilot_approved is True),
-        "missing_profile": missing_profile(connect, origin, pilot_approved=pilot_approved),
+        "missing_profile": missing,
         "eligibility": {
             "evaluated": eligibility is not None,
             "projects": eligibility or [],
