@@ -218,7 +218,7 @@ def test_status_strips_colour_from_a_failed_builds_log_tail(controller, capsys):
     assert Execution.attach(EXECUTION_ID).status().build_log_tail == plain
     code, out, _ = run(capsys, "status", EXECUTION_ID)
     assert "\x1b" not in out and "    error: no solution\n    hint: relax the pin" in out
-    code, out, _ = run(capsys, "status", EXECUTION_ID, "--json")
+    _, out, _ = run(capsys, "status", EXECUTION_ID, "--json")
     assert json.loads(out)["build_log_tail"] == plain
 
 
