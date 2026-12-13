@@ -65,7 +65,7 @@ On narrow screens the table drops columns as the width shrinks, until only
   started or ended since the last status read can still show its earlier state.
   To ask Slurm for the current state, open the run.
 - **Duration** runs from the time Nest accepted the run to the end, so it
-  includes time in the queue. Slurm's own start time isn't recorded.
+  includes time in the queue. The list doesn't use Slurm's start time; the run page shows the **Queue wait**.
 - Filter by state, by the time Nest accepted the run, and by **Only mine**. The
   list shows 50 runs at a time, newest first; **Show more** loads the next 50.
 - The function's name and the Python version are what the SDK sent with the
@@ -146,8 +146,8 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
 - **Worker log**: a second tab with the worker job's whole Slurm output file,
   shown only to Platform administrators who may also read the run's output.
   Anyone else doesn't get the tab, and the route answers `403`
-  (`platform_admin_required`). A run from before Nest kept the function's output
-  apart (worker protocol 5) has its output only here; its **Output** says so.
+  (`platform_admin_required`). A run from before worker protocol 5, which keeps the function's output
+  apart (a run of protocol 4 or earlier), has its output only here; its **Output** says so.
   Keeping the two apart is for readability, not isolation: in Mode A the job
   runs as the Controller's shared HPC identity, which can read and write both.
 - Both logs are shown as text, never as markup. Every secret the Controller
@@ -189,7 +189,7 @@ When no log can be shown, the page says why:
 | The Slurm job left no log file | The run ended and its output file doesn't exist: the job never wrote one (for example, cancelled while queued), or it was removed since (see below) |
 | The HPC login node couldn't be reached | The Controller couldn't read it now; nothing is guessed. Try again |
 | A batch job writes its output wherever its own script says | Batch jobs have no worker log |
-| This run started before Nest kept a function's output apart | Its worker predates protocol 5: the output is only in the worker log, which only Platform administrators see |
+| This run started before Nest kept a function's output apart | Its worker is protocol 4 or earlier, before protocol 5: the output is only in the worker log, which only Platform administrators see |
 
 ## For operators: Slurm accounting
 

@@ -50,9 +50,11 @@ uv run python main.py
 
 `uv run nest --version` (or `uv run nest version`) prints the installed SDK
 version as `nest <version>`; in Python it is `nest.__version__`. Both read the
-installed package's metadata. SDKs up to and including `v0.1.0a5` have neither:
+installed package's metadata. SDKs up to and including the `v0.1.0a5` tag have neither:
 there, `uv run python -c "import importlib.metadata as m; print(m.version('nest'))"`
-prints it.
+prints it. Commits after the `v0.1.0a5` tag have both, and `main` reports the
+last released version (`nest 0.1.0a5`) until a maintainer bumps it, so that output
+alone doesn't tell you that you installed the release.
 
 From `v0.1.0a5` on, the hosted profile is the SDK's default: with no `NEST_*`
 setting, Nest connects to Cerulean-hosted Nest (`grpc.nest.cerulean.works:443`,
@@ -160,7 +162,7 @@ Three separately deployed pieces must be compatible:
 
 | Piece | Who updates it | How to see its version |
 | --- | --- | --- |
-| **SDK** (`nest` package in your environment, including the `nest` command) | You, with `uv lock --upgrade-package nest` | The commit in `uv.lock`, as above; `uv run nest --version` shows the version after `v0.1.0a5` |
+| **SDK** (`nest` package in your environment, including the `nest` command) | You, with `uv lock --upgrade-package nest` | The commit in `uv.lock`, as above; `uv run nest --version` works on commits after the `v0.1.0a5` tag (it reports the last released version until the next bump) |
 | **Controller** (the gRPC service, sign-in listener and database schema) | The operator, by redeploying the Controller and running `nest-db upgrade` | Ask the operator; `nest-db status` shows the schema |
 | **HPC runtime image** (`images/uv-python314.sif`) | The operator, on the cluster | [Build and roll out the HPC runtime image](runtime-image) |
 
