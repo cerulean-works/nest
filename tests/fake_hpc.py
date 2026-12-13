@@ -63,6 +63,7 @@ Failure injection, for timeout and ambiguity regressions:
 import hashlib
 import json
 import os
+import re
 import select
 import shutil
 import signal
@@ -76,13 +77,16 @@ from pathlib import Path
 REPOSITORY = Path(__file__).resolve().parent.parent
 
 
-def build_worker_bundle(directory: Path, *, marker: str | None = None) -> Path:
+def build_worker_bundle(
+    directory: Path, *, marker: str | None = None, distribution: str = "nest"
+) -> Path:
     """
     Builds a worker bundle from this checkout for the fake cluster.
 
     Its `site/` holds a copy of the installed `nest` package and its metadata; the fake runtime image's interpreter (the
     test interpreter) supplies the dependencies. `marker` adds a file, which gives the
-    bundle another ID, as a new Nest version would.
+    bundle another ID, as a new Nest version would. `distribution` names the
+    package's metadata: `cerulean-nest` as after the PyPI rename (#370).
 
     Returns:
         `Path`: `directory`, sealed (see `nest.worker_bundle.seal`).
@@ -106,9 +110,11 @@ def build_worker_bundle(directory: Path, *, marker: str | None = None) -> Path:
     from importlib import metadata
 
     installed = metadata.distribution("nest")
-    info = directory / "site" / f"nest-{installed.version}.dist-info"
+    info = directory / "site" / f"{distribution.replace('-', '_')}-{installed.version}.dist-info"
     info.mkdir()
-    (info / "METADATA").write_text(installed.read_text("METADATA") or "", encoding="utf-8")
+    text = installed.read_text("METADATA") or ""
+    text = re.sub(r"(?m)^Name: .*$", f"Name: {distribution}", text, count=1)
+    (info / "METADATA").write_text(text, encoding="utf-8")
     if marker is not None:
         (directory / "site" / "marker.txt").write_text(marker)
     seal(directory, machine=platform.machine(), python=sys.implementation.cache_tag)

@@ -12,12 +12,13 @@ import select
 import subprocess
 import sys
 from contextlib import ExitStack
+from importlib import metadata
 from pathlib import Path
 from typing import cast
 
 import grpc
 import pytest
-from fake_hpc import FakeHpc, nest_git_lock
+from fake_hpc import FakeHpc, build_worker_bundle, nest_git_lock
 from test_controller import controller_at_free_port
 
 import nest
@@ -37,6 +38,7 @@ from nest.errors import (
     SubmissionUnknownError,
 )
 from nest.proto import execution_pb2
+from nest.worker import NEST_DISTRIBUTIONS
 
 WORKER_SCRIPT = "project/scripts/worker.sbatch"
 BUILD_SCRIPT = "project/scripts/environment-smoke.sbatch"
@@ -696,13 +698,19 @@ def test_git_pinned_nest_builds_without_git_in_image(slurm_controller, hpc, proj
     @nest.remote(project=project)
     def where():
         import sys
-        from importlib.metadata import version
+        from importlib import metadata
 
         import nest
 
-        return nest.__file__, sys.prefix, nest.__version__, version("nest")
+        found = {}
+        for name in ("nest", "cerulean-nest"):
+            try:
+                found[name] = metadata.version(name)
+            except metadata.PackageNotFoundError:
+                pass
+        return nest.__file__, sys.prefix, nest.__version__, found
 
-    nest_file, prefix, dunder_version, metadata_version = where.remote()
+    nest_file, prefix, dunder_version, metadata_versions = where.remote()
     [sync] = [c for c in hpc.calls("uv") if c["argv"][0] == "sync"]
     assert sync["argv"][-4:] == [
         "--no-install-package",
@@ -718,9 +726,40 @@ def test_git_pinned_nest_builds_without_git_in_image(slurm_controller, hpc, proj
     bundled = hpc.base / "releases" / hpc.bundle_id / "site" / "nest"
     assert Path(nest_file).parent.resolve() == bundled.resolve()
     assert not list((runtime / ".venv").glob("lib/python*/site-packages/nest"))
-    # #395: the supplied nest reports the bundle's version, not `0+unknown`.
-    [bundled_metadata] = bundled.parent.glob("nest-*.dist-info")
-    expected = bundled_metadata.name.removeprefix("nest-").removesuffix(".dist-info")
+    # #395: the supplied nest reports the bundle's version, not `0+unknown`, under
+    # the distribution name the bundle's own metadata has, whichever it is.
+    [bundled_metadata] = [
+        info
+        for name in NEST_DISTRIBUTIONS
+        for info in bundled.parent.glob(f"{name.replace('-', '_')}-*.dist-info")
+    ]
+    bundled_name = metadata.PathDistribution(bundled_metadata).metadata["Name"]
+    expected = metadata.PathDistribution(bundled_metadata).version
+    assert expected != "0+unknown"
+    assert metadata_versions == {bundled_name: expected}
+    assert dunder_version == expected
+
+
+def test_a_bundle_named_cerulean_nest_reports_its_version(start_slurm_controller, hpc, project):
+    # #395 with #370: a bundle whose metadata names the PyPI distribution.
+    hpc.bundle = build_worker_bundle(
+        hpc.state.parent / "bundle-renamed", distribution="cerulean-nest"
+    )
+    start_slurm_controller()
+    (project / "uv.lock").write_text(nest_git_lock(distribution="cerulean-nest"))
+
+    @nest.remote(project=project)
+    def versions():
+        from importlib import metadata
+
+        import nest
+
+        return nest.__version__, metadata.version("cerulean-nest")
+
+    dunder_version, metadata_version = versions.remote()
+    site = hpc.base / "releases" / hpc.bundle_id / "site"
+    [info] = site.glob("cerulean_nest-*.dist-info")
+    expected = metadata.PathDistribution(info).version
     assert dunder_version == metadata_version == expected != "0+unknown"
 
 
