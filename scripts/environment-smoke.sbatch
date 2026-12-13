@@ -218,6 +218,8 @@ else
             export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-$HOME/.local/share/uv/python}"
             export UV_PYTHON_PREFERENCE=only-system
             export UV_PYTHON_DOWNLOADS=never
+            # Colour for the Console build log (#381): this build only, never a user function.
+            export UV_COLOR=always FORCE_COLOR=1
 
             export HOME="/workspace/environments/$1/runtimes/$2/.build-home"
             export GIT_CONFIG_NOSYSTEM=1
