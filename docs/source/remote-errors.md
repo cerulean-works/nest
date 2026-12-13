@@ -259,7 +259,9 @@ records the same reason for the operator.
 
 `ControllerRefusalError` is a `RuntimeError` and a `grpc.RpcError`: `exc.status` is the gRPC status name, `exc.reason` the stable `[reason]` the message ends with (such as `limit_walltime`; `None` if there is none), and `exc.code()` and `exc.details()` still work. The same class carries `ABORTED` and `ALREADY_EXISTS` refusals (`[outcome_unknown]`, `[attempt_in_flight]`, `[execution_closed]`), `INVALID_ARGUMENT` and `OUT_OF_RANGE`. Statuses the Controller does not classify, such as `INTERNAL` or `UNKNOWN`, are not converted; the CLI shows them as `CODE: details`.
 
-Every error in this table is raised before a Slurm job is submitted. `provider_denied`
+`ABORTED` with `[outcome_unknown]` or `[attempt_in_flight]` is not proof that no job exists: an earlier attempt may have reached Slurm. Do not resubmit blindly; check the execution (`nest execution status <id>`) first.
+
+Every other error in this table is raised before a Slurm job is submitted. `provider_denied`
 in particular means the Project is not approved for the Controller's Provider:
 with `NEST_PROVIDER_APPROVALS=database` the next submission after an approval
 succeeds, with no redeploy; with the startup-only `NEST_PROVIDER_ALLOWED_PROJECTS`
