@@ -107,6 +107,58 @@ def build_worker_bundle(directory: Path, *, marker: str | None = None) -> Path:
     return directory
 
 
+def nest_git_lock(
+    *, without: tuple[str, ...] = (), extra: str = "", distribution: str = "nest"
+) -> str:
+    """
+    A uv.lock as the Main quickstart makes it (#375): `nest` from Git, its locked
+    runtime dependencies (the test interpreter's, transitively) and `six` from PyPI,
+    for the project `demo`. `without` leaves packages out, as a lock made for an
+    older `nest` would; `extra` is appended. `distribution` names Nest's package:
+    `cerulean-nest` after its PyPI rename.
+    """
+    from importlib import metadata
+
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
+    from nest.worker import NEST_DISTRIBUTIONS
+
+    # The installed Nest's dependencies, under whichever name it is installed (#370).
+    installed = []
+    for name in NEST_DISTRIBUTIONS:
+        try:
+            installed.append(canonicalize_name(metadata.distribution(name).metadata["Name"]))
+        except metadata.PackageNotFoundError:
+            continue
+    done: set[tuple[str, str]] = set()
+    pending = [(installed[0], "")]
+    while pending:
+        item = pending.pop()
+        if item in done:
+            continue
+        done.add(item)
+        for line in metadata.distribution(item[0]).requires or ():
+            requirement = Requirement(line)
+            if requirement.marker and not requirement.marker.evaluate({"extra": item[1]}):
+                continue
+            dependency = canonicalize_name(requirement.name)
+            pending += [(dependency, e) for e in ("", *requirement.extras)]
+    names = {name for name, _ in done} - {*NEST_DISTRIBUTIONS, *without}
+    lock = 'version = 1\nrequires-python = ">=3.14"\n\n'
+    lock += '[[package]]\nname = "demo"\nversion = "0"\nsource = { virtual = "." }\n\n'
+    lock += (
+        f'[[package]]\nname = "{distribution}"\nversion = "0.1.0a5"\nsource = {{ git = '
+        '"https://github.com/cerulean-works/nest?rev=main#c9e1b0e4f2a1d3c5b7e9f0a2c4d6e8f1a3b5c7d9" }\n'
+    )
+    for name in sorted(names | {"six"}):
+        lock += (
+            f'\n[[package]]\nname = "{name}"\nversion = "0"\n'
+            'source = { registry = "https://pypi.org/simple" }\n'
+        )
+    return lock + extra
+
+
 _COMMON = """\
 import json, os, subprocess, sys, time
 from pathlib import Path
@@ -682,10 +734,35 @@ if args[0] == "sync":
     for name in ("pyproject.toml", "uv.lock"):
         if not Path(name).is_file():
             sys.exit(f"missing {name}")
+    import re
+
+    # Like uv, clone each Git package it installs with git, and fail without one.
+    skipped = {args[i + 1] for i, arg in enumerate(args[:-1]) if arg == "--no-install-package"}
+    locked = {}
+    for block in Path("uv.lock").read_text().split("[[package]]")[1:]:
+        name = re.search(r'^name = "([^"]+)"', block, re.M)
+        if name:
+            locked[name.group(1)] = re.search(r"^source = \\{ git = ", block, re.M) is not None
+    if any(git for name, git in locked.items() if name not in skipped):
+        if subprocess.run(["git", "--version"], capture_output=True).returncode != 0:
+            sys.exit("error: Git executable not found. Ensure that Git is installed and available.")
     target = os.environ["UV_PROJECT_ENVIRONMENT"]
     subprocess.run(
         [os.environ["FAKE_HPC_PYTHON"], "-m", "venv", "--without-pip", target], check=True
     )
+    # Each locked package uv would install, if the test interpreter has it: its
+    # files, linked into the venv. A package the lock lacks is not there.
+    from importlib import metadata
+    [site] = Path(target).glob("lib/python*/site-packages")
+    for name in sorted(set(locked) - skipped):
+        try:
+            dist = metadata.distribution(name)
+        except metadata.PackageNotFoundError:
+            continue
+        for top in sorted({f.parts[0] for f in dist.files or () if f.parts[0] != ".."}):
+            source = Path(dist.locate_file(top))
+            if source.exists() and not (site / top).exists() and not top.endswith(".pth"):
+                (site / top).symlink_to(source)
     # One installed file, put in the venv from the cache as the link mode says.
     cached = Path(os.environ["UV_CACHE_DIR"]) / "fake_package.py"
     if not cached.exists():

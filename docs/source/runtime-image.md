@@ -32,7 +32,7 @@ visible in the container, but an older image had no `libibverbs.so.1` or
 should list the node's `mlx5_*` devices.
 
 An image without Git can install PyPI-only lockfiles but fails on a cold cache as
-soon as `uv.lock` pins a Git source, such as
+soon as `uv.lock` pins a Git source other than Nest, such as
 `six @ git+https://github.com/benjaminp/six@<commit>`. uv then reports
 `Git executable not found`. The build script detects this case before
 running uv; see [Diagnostics](#diagnostics).
@@ -402,7 +402,10 @@ file. Symptoms:
   `environment-smoke.sbatch` uses only for this check, before uv runs.
 
 PyPI-only lockfiles keep working with such an image, so the failure appears only
-for Projects that pin a Git source. Confirm it on the login node:
+for Projects that pin a Git source other than Nest: the build never installs Nest
+itself (`nest` or `cerulean-nest`; the worker supplies it), so a Git-pinned Nest
+alone needs no Git.
+The line after the error names the Git dependencies. Confirm it on the login node:
 
 ```bash
 apptainer exec --cleanenv images/uv-python314.sif git --version   # fails: no git

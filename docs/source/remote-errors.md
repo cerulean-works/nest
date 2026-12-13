@@ -105,6 +105,18 @@ install the one your project's dependencies name, from a source you trust.
 Loading a result still unpickles it, which runs code: accept results only from
 executions you trust.
 
+## Environment locked for another Nest
+
+In a project environment, `import nest` loads the Nest the Platform's worker runs,
+not the one `uv.lock` pins, which the build never installs (see
+[`nest` itself is supplied by the worker](project-dependencies)). When the lock
+pins `nest` and the environment lacks one of that Nest's dependencies, or has a
+version it excludes, the call does not run and raises `RemoteExecutionError` with
+`remote_type` `nest.errors.SuppliedNestRequirementsError`. The message names each
+unmet requirement. It is deterministic: update the lock to the Nest the Platform
+runs (`uv lock --upgrade-package <name>`, with the distribution name the message
+gives, or pin its commit), then call again.
+
 ## Python version mismatch
 
 Nest unpickles a call only with the Python minor version of the client that

@@ -252,6 +252,49 @@ def test_the_repository_worker_script_declares_this_protocol():
     assert outcome.SCRIPT_PROTOCOL >= outcome.DISTRIBUTED_PROTOCOL > outcome.WORKER_PROTOCOL
 
 
+def test_the_script_protocol_supplies_nest_to_environments(tmp_path):
+    # #375: protocol 6 links the worker's nest for the user process; a retry in the
+    # same directory replaces the link.
+    from nest import worker
+
+    assert outcome.SCRIPT_PROTOCOL == outcome.SUPPLIED_NEST_PROTOCOL
+    assert outcome.SUPPLIED_NEST_PROTOCOL > outcome.USER_OUTPUT_PROTOCOL
+    worker.link_nest(tmp_path)
+    worker.link_nest(tmp_path)
+    assert (tmp_path / "nest").is_symlink()
+    assert (tmp_path / "nest").resolve() == Path(worker.__file__).resolve().parent
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["nest"]
+
+
+def test_the_supplied_nest_check_names_old_and_missing_requirements(tmp_path):
+    from nest import worker
+    from nest.errors import SuppliedNestRequirementsError
+
+    environment = tmp_path / "environments" / "e"
+    venv = environment / "runtimes" / "r" / ".venv"
+    site = venv / "lib" / "python3.14" / "site-packages"
+    added = tmp_path / "added"
+    for directory, name, version in ((site, "packaging", "1.0"), (added, "grpcio", "99")):
+        info = directory / f"{name}-{version}.dist-info"
+        info.mkdir(parents=True)
+        (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+    (site / "added.pth").write_text(f"# comment\nimport os\n{added}\n")
+    python = str(venv / "bin" / "python")
+
+    worker.check_supplied_nest(python)  # No uv.lock: not checked.
+    (environment / "uv.lock").write_text('version = 1\n\n[[package]]\nname = "nest"\n')
+    with pytest.raises(SuppliedNestRequirementsError) as caught:
+        worker.check_supplied_nest(python)
+    message = str(caught.value)
+    assert "packaging>=24.0 (found 1.0)" in message
+    assert "cloudpickle (not installed)" in message
+    assert "grpcio" not in message  # Found through the .pth file.
+    # The same for a lock that names Nest's distribution after its PyPI rename (#370).
+    (environment / "uv.lock").write_text('version = 1\n\n[[package]]\nname = "cerulean-nest"\n')
+    with pytest.raises(SuppliedNestRequirementsError):
+        worker.check_supplied_nest(python)
+
+
 def test_read_outcome_reports_an_invalid_or_oversized_record():
     oversized = b"nest-outcome-present\n" + b"{" * (outcome.MAX_OUTCOME_BYTES + 1)
     for reply in (b"nest-outcome-present\n", oversized):

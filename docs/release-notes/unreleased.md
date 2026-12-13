@@ -184,6 +184,21 @@
 
 ## Operators
 
+- **A Git-pinned `nest` no longer needs Git on the HPC (#375).** The environment
+  build skips the Nest distribution a project's `uv.lock` pins, under either name
+  (`uv sync --no-install-package nest --no-install-package cerulean-nest`, still
+  installing its dependencies), so a project
+  made as the Main quickstart says builds with a runtime image that has no Git.
+  The worker supplies its own `nest` to the call instead, first on `sys.path`:
+  user code importing `nest` gets the worker's version. When the lock pins `nest`,
+  the worker first checks that the environment meets that `nest`'s requirements
+  and otherwise fails the call before it runs with
+  `nest.errors.SuppliedNestRequirementsError`, naming each unmet requirement (a
+  lock made for an older `nest`). Worker protocol 6
+  (`nest.outcome.SUPPLIED_NEST_PROTOCOL`); the Controller requires nothing new.
+  Another Git dependency still needs Git, and the build's error now names it. A
+  legacy `project/` checkout needs `scripts/*.sbatch` and its Nest code updated
+  together.
 - **Environment builds can hardlink packages from the uv cache** (opt-in). Set
   `NEST_SLURM_ENV_LINK_MODE=hardlink` (or `NEST_PLATFORM_<ID>_ENV_LINK_MODE`) to
   store each package once instead of twice, after verifying it on the Platform's

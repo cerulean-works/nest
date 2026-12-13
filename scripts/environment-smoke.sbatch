@@ -80,9 +80,24 @@ redact() {
         -e 's#(gh[opsur]_|github_pat_)[A-Za-z0-9_]+#\1***#g'
 }
 
+# The worker supplies `nest` to every call from its own bundle, first on sys.path,
+# so the build never installs the Nest distribution a uv.lock pins (the Main
+# quickstart pins it from Git) and needs no git for it. Its dependencies are still
+# installed. Both of its distribution names: `nest`, and `cerulean-nest` on PyPI.
+SUPPLIED_PACKAGES=(nest cerulean-nest)
+
+# The uv.lock packages other than ${SUPPLIED_PACKAGES[*]} that come from Git, one per line.
+git_packages() {
+    awk -v supplied=" ${SUPPLIED_PACKAGES[*]} " '
+        /^\[\[package\]\]$/ { name = "" }
+        /^name = "/ { name = $3; gsub(/"/, "", name) }
+        /^source = \{ git = / && index(supplied, " " name " ") == 0 { print name }
+    ' "$ENV_DIR/uv.lock"
+}
+
 # uv clones Git dependencies with the image's git executable.
 uses_git() {
-    grep -Eq '^source = \{ git = ' "$ENV_DIR/uv.lock"
+    [[ -n "$(git_packages)" ]]
 }
 
 # Identify container runtime
@@ -163,6 +178,7 @@ else
 
     if uses_git && ! container_exec "$IMAGE" git --version >/dev/null 2>&1; then
         echo "error: uv.lock pins Git dependencies, but $IMAGE has no git executable." >&2
+        echo "hint: Git dependencies: $(git_packages | paste -sd, - | sed 's/,/, /g')." >&2
         echo "hint: rebuild the image from the Dockerfile's hpc-runtime target; see the" >&2
         echo "hint: Nest documentation, 'Build and roll out the HPC runtime image'." >&2
         echo "Environment build failed; the runtime was not marked ready." >&2
@@ -209,8 +225,11 @@ else
             export GIT_SSH_COMMAND="ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentityAgent=none -o PubkeyAuthentication=no -o HostbasedAuthentication=no -o GSSAPIAuthentication=no"
             unset SSH_AUTH_SOCK GIT_ASKPASS SSH_ASKPASS
 
-            uv sync --frozen --no-dev --no-install-project
-        ' sh "$ENV_ID" "$RUNTIME_ID" "$LINK_MODE" 2>&1 | redact || status=$?
+            # The rest of the arguments: the packages the worker supplies.
+            shift 3
+            for package; do set -- "$@" --no-install-package "$package"; shift; done
+            uv sync --frozen --no-dev --no-install-project "$@"
+        ' sh "$ENV_ID" "$RUNTIME_ID" "$LINK_MODE" "${SUPPLIED_PACKAGES[@]}" 2>&1 | redact || status=$?
 
     rm -rf "$BUILD_HOME"
 

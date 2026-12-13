@@ -72,7 +72,19 @@ their own file per attempt (`user.out`, per rank `ranks/<rank>/user.out`; see
 combined job log. Protocol 5 keeps every protocol 4 behavior.
 """
 
-SCRIPT_PROTOCOL = USER_OUTPUT_PROTOCOL
+SUPPLIED_NEST_PROTOCOL = 6
+"""
+Lowest worker protocol whose worker supplies its own `nest` package to a call in a
+project environment (`worker.link_nest`), so the environment build
+(`environment-smoke.sbatch`) skips the `nest` a uv.lock pins and needs no git for a
+Git-pinned one (#375); when the lock pins `nest`, the worker first checks that the
+environment meets that `nest`'s requirements (`worker.check_supplied_nest`). Under
+an earlier worker, user code importing `nest` used the
+environment's copy. Protocol 6 keeps every protocol 5 behavior; the Controller
+requires nothing new of a worker for it.
+"""
+
+SCRIPT_PROTOCOL = SUPPLIED_NEST_PROTOCOL
 """The protocol `scripts/worker.sbatch` in this repository declares."""
 
 MAX_RANK = 999_999

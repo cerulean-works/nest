@@ -28,7 +28,7 @@ import pytest
 import test_detached as detached
 import test_multinode as multinode
 import test_registry_admission as registry
-from fake_hpc import FakeHpc
+from fake_hpc import FakeHpc, nest_git_lock
 from test_controller import controller_at_free_port
 
 import nest
@@ -1274,6 +1274,24 @@ def test_a_user_environment_imports_the_source_too(start, hpc, tasks):
     [job] = _workers(hpc)
     assert job["args"][1]  # ran in the prepared user environment
     assert Path(helper_file) == _job_dir(hpc, job) / "source" / "helpers.py"
+
+
+def test_a_packaged_module_importing_nest_gets_the_workers_nest(start, hpc, tasks):
+    # #375: the build skips the uv.lock's Git-pinned nest; the worker supplies its own.
+    start()
+    root, module = tasks()
+    _write(root / "helpers.py", "import nest\n\n\ndef double(x):\n    return nest.__file__\n")
+    _write(root / "uv.lock", nest_git_lock())
+    (hpc.bin / "git").write_text("#!/bin/sh\nexit 127\n")
+    (hpc.bin / "git").chmod(0o755)
+    nest_file, helper_file, _, _ = module.compute.remote(4)
+    [job] = _workers(hpc)
+    assert job["args"][1]  # ran in the prepared user environment
+    assert Path(helper_file) == _job_dir(hpc, job) / "source" / "helpers.py"
+    bootstrap = Path(nest_file).parent.parent
+    assert bootstrap.name == ".nest-bootstrap" and bootstrap.is_relative_to(_job_dir(hpc, job))
+    bundled = hpc.base / "releases" / hpc.bundle_id / "site" / "nest"
+    assert Path(nest_file).parent.resolve() == bundled.resolve()
 
 
 def test_ranks_of_a_distributed_call_share_one_extraction(start, hpc, tasks):

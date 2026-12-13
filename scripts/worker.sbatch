@@ -12,7 +12,9 @@
 # Protocol 4 adds the caller's source archive; see nest.outcome.SOURCE_PROTOCOL.
 # Protocol 5: the worker writes the function's own output to jobs/<path>/user.out (per
 # rank ranks/<rank>/user.out); see nest.outcome.USER_OUTPUT_PROTOCOL.
-# nest-worker-protocol: 5
+# Protocol 6: a call in a project environment imports the worker's own nest, not the
+# one its uv.lock pins; see nest.outcome.SUPPLIED_NEST_PROTOCOL.
+# nest-worker-protocol: 6
 # The next line says this script honors the interconnect preflight arguments (ninth
 # to eleventh); see nest.interconnect.
 # nest-worker-interconnect-preflight: 1
