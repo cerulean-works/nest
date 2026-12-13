@@ -150,6 +150,19 @@ Nest never infers a missing state. A run Nest could not confirm with Slurm stays
   apart (a run of protocol 4 or earlier), has its output only here; its **Output** says so.
   Keeping the two apart is for readability, not isolation: in Mode A the job
   runs as the Controller's shared HPC identity, which can read and write both.
+- **Colour and highlighting.** The Output, the Worker log and the Environment
+  build log show the colour a program wrote itself (ANSI SGR sequences: the 16,
+  256 and truecolor foregrounds, bold, dim, italic and underline), drawn in the
+  Console's own light and dark terminal colours. Backgrounds are ignored, and
+  every other control sequence, such as cursor movement or an OSC 8 link, is
+  dropped, never acted on. Jobs on Slurm have no terminal, so most tools write
+  no colour unless told to; Nest asks `uv` for colour in environment builds only,
+  never in your function. A **Highlight** toggle above the log, on by default and
+  remembered in this browser, also emphasises `Traceback (most recent call
+  last):` blocks and `ERROR`/`WARNING` line prefixes, and mutes Nest's own lines
+  in the Worker log. **Copy log** and the downloads give the log as written,
+  escape sequences included. A failed build's excerpt on the run page keeps colour
+  the same way.
 - Both logs are shown as text, never as markup. Every secret the Controller
   has registered for masking is replaced with `***`: its SSH key line by line, its TLS key, its database and OAuth
   secrets, and its SMTP password. This is the masking Nest's own log output

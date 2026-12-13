@@ -45,8 +45,34 @@ def test_hides_paths_accounts_users_and_credentials():
     assert "account <hidden> over its limit; GOV1130" in shown
     assert "hunter2" not in shown and "https://***@git.example/six/" in shown
     assert "abcdefghijklmnop" not in shown and "ghp_***" in shown
-    assert "\x1b" not in shown and "\x07" not in shown
-    assert shown.endswith("error: no solution")
+    assert "\x07" not in shown
+    assert shown.endswith("\x1b[31merror\x1b[0m: no solution")
+
+
+def test_keeps_colour_sequences_and_strips_every_other_control_sequence():
+    log = (
+        "\x1b[1;32mok\x1b[0m \x1b[38;5;196mred\x1b[m \x1b[38;2;1;2;3mtrue\x1b[39m\n"
+        "\x1b[2K\x1b[1Acursor\x1b[?25l moves\x1b[3;1H\n"
+        "\x1b]8;;https://evil.example\x1b\\link\x1b]8;;\x1b\\ \x1b]0;title\x07titled\n"
+        "\x1b(B charset \x1bM reverse \x1b[1;2 q odd \x00nul\x08bs\x7f\n"
+    )
+    shown = excerpt(log)
+    assert shown is not None
+    assert shown.split("\n") == [
+        "\x1b[1;32mok\x1b[0m \x1b[38;5;196mred\x1b[m \x1b[38;2;1;2;3mtrue\x1b[39m",
+        "cursor moves",
+        "link titled",
+        " charset  reverse  odd nulbs",
+    ]
+
+
+def test_a_secret_split_by_colour_is_still_masked():
+    log = "ok \x1b[32mfine\x1b[0m\nurl https://u:p\x1b[31massw\x1b[0mord@git.example/x\ntoken ghp_abc\x1b[1mdef0123456789\n"
+    shown = excerpt(log)
+    assert shown is not None
+    assert "ok \x1b[32mfine\x1b[0m" in shown
+    assert "assw" not in shown and "def0123456789" not in shown
+    assert "https://***@git.example/x" in shown and "ghp_***" in shown
 
 
 def test_masks_header_and_query_string_credentials():

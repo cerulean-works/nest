@@ -985,7 +985,23 @@ BUILD_LOG_TAIL_LINES = 40
 BUILD_LOG_TAIL_CHARS = 2000
 """Most characters a build log excerpt keeps."""
 
-_TERMINAL_CONTROL = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]|[\x00-\x08\x0b-\x1f\x7f]")
+_SGR = re.compile(r"\x1b\[[0-9;:]*m")
+"""A colour/weight sequence (`ESC [ … m`): the one terminal sequence a build log keeps (#381)."""
+_TERMINAL_CONTROL = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"  # CSI, SGR included (kept by `_strip_terminal_control`)
+    r"|\x1b[\]PX^_][^\x07\x1b\n]*(?:\x07|\x1b\\)?"  # OSC (links too), DCS, SOS, PM, APC
+    r"|\x1b[ -/]*[0-~]?"  # other escapes, or a lone ESC
+    r"|[\x00-\x08\x0b-\x1f\x7f]"
+)
+
+
+def _strip_terminal_control(text: str, *, keep_sgr: bool) -> str:
+    """`text` without terminal control sequences; SGR colour sequences stay when `keep_sgr`."""
+    return _TERMINAL_CONTROL.sub(
+        lambda m: m.group(0) if keep_sgr and _SGR.fullmatch(m.group(0)) else "", text
+    )
+
+
 _URL_USERINFO = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+@")
 _GITHUB_TOKEN = re.compile(r"(gh[opsur]_|github_pat_)[A-Za-z0-9_]+")
 _AUTHORIZATION_HEADER = re.compile(r"(?im)\b((?:proxy-)?authorization\s*[:=]\s*)\S.*$")
@@ -1015,7 +1031,8 @@ def build_log_excerpt(
     build script masks them, as are `Authorization` header values and credential
     query parameters (`?token=`, `&password=`, `api_key=` and the like), and every
     secret this Controller knows of (see
-    [`_logging.redact`]) as `***`. Terminal control sequences are removed.
+    [`_logging.redact`]) as `***`. Terminal control sequences are removed, except
+    SGR colour sequences (`ESC [ … m`), which the Console renders (#381).
 
     Args:
         data (`bytes`): The end of the log as read.
@@ -1035,17 +1052,34 @@ def build_log_excerpt(
     text = data.decode("utf-8", errors="replace")
     if truncated:
         text = text.partition("\n")[2]
-    text = _TERMINAL_CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
-    for path in sorted({p.rstrip("/") for p in paths if p and p.strip("/")}, key=len, reverse=True):
-        text = text.replace(path, "<workdir>")
-    text = _HOME_DIRECTORY.sub(r"/\1/<user>", text)
-    for name in sorted({n for n in names if n and len(n) > 1}, key=len, reverse=True):
-        text = re.sub(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", "<hidden>", text)
-    text = _URL_USERINFO.sub(r"\1***@", text)
-    text = _GITHUB_TOKEN.sub(r"\1***", text)
-    text = _AUTHORIZATION_HEADER.sub(r"\1***", text)
-    text = _QUERY_CREDENTIAL.sub(r"\1***", text)
-    text = redact(text)
+
+    def mask(text: str) -> str:
+        for path in sorted(
+            {p.rstrip("/") for p in paths if p and p.strip("/")}, key=len, reverse=True
+        ):
+            text = text.replace(path, "<workdir>")
+        text = _HOME_DIRECTORY.sub(r"/\1/<user>", text)
+        for name in sorted({n for n in names if n and len(n) > 1}, key=len, reverse=True):
+            text = re.sub(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", "<hidden>", text)
+        text = _URL_USERINFO.sub(r"\1***@", text)
+        text = _GITHUB_TOKEN.sub(r"\1***", text)
+        text = _AUTHORIZATION_HEADER.sub(r"\1***", text)
+        text = _QUERY_CREDENTIAL.sub(r"\1***", text)
+        text = redact(text)
+        return text
+
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    plain = mask(_strip_terminal_control(text, keep_sgr=False))
+    # Colour is kept (#381) only where masking leaves the same visible text: a secret that a colour
+    # sequence splits is not found in the coloured line, so that line falls back to the plain one.
+    coloured = mask(_strip_terminal_control(text, keep_sgr=True)).split("\n")
+    plain_lines = plain.split("\n")
+    if len(coloured) == len(plain_lines):
+        text = "\n".join(
+            c if _SGR.sub("", c) == p else p for c, p in zip(coloured, plain_lines, strict=True)
+        )
+    else:
+        text = plain
     lines = [line.rstrip() for line in text.split("\n")]
     while lines and not lines[-1]:
         lines.pop()
@@ -1055,7 +1089,7 @@ def build_log_excerpt(
     while lines and not lines[0]:
         lines.pop(0)
     if not lines:
-        last = text.strip()[-BUILD_LOG_TAIL_CHARS:]
+        last = plain.strip()[-BUILD_LOG_TAIL_CHARS:]
         return last or None
     return "\n".join(lines)
 

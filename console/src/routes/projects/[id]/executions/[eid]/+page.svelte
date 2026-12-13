@@ -47,6 +47,8 @@
 	import { WIDE_LABELS } from '#lib/facts.ts';
 	import { describe, when } from '#lib/messages.ts';
 	import { labelOf } from '#lib/projects.ts';
+	import LogText from '#lib/components/executions/LogText.svelte';
+	import { logHighlight } from '#lib/log-view.svelte.ts';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -113,6 +115,10 @@
 		if (!buildShown) stream = value === 'worker' ? 'worker' : 'output';
 	}
 	let buildLog = $state<ExecutionLog | null>(null);
+	// The log on show, as read: what Copy gives (escape sequences included), like the download.
+	const logText = $derived(
+		(logTab === 'build' ? buildLog : detail?.output.log === 'batch' ? null : log)?.text ?? ''
+	);
 	let buildLogError = $state<string | null>(null);
 	let buildLogLoading = $state(false);
 	const latestBuild = $derived(detail?.attempts.at(-1)?.environment_build ?? null);
@@ -574,6 +580,17 @@
 					{:else}
 						<h3 class="flex h-9 flex-1 items-center text-body font-medium">Output</h3>
 					{/if}
+					{#if logText}
+						<label class="flex items-center gap-1.5 text-small text-muted-foreground">
+							<input
+								type="checkbox"
+								checked={logHighlight.on}
+								onchange={(e) => logHighlight.set(e.currentTarget.checked)}
+							/>
+							<span class="max-sm:sr-only">Highlight</span>
+						</label>
+						<CopyButton text={logText} label="Copy log" size="icon-xs" />
+					{/if}
 					{#if logTab !== 'build' && log?.status === 'available'}
 						{@render download(
 							`${path}/logs?stream=${shown}&download=1`,
@@ -620,7 +637,12 @@
 						</p>
 					{/if}
 					{#if log.text}
-						{@render output(log.text, shown === 'worker' ? 'Worker log' : 'Function output')}
+						{@render output(
+							log.text,
+							shown === 'worker' ? 'Worker log' : 'Function output',
+							'max-h-128',
+							shown === 'worker'
+						)}
 					{:else}
 						<p class="text-body text-muted-foreground">
 							{shown === 'worker' ? 'The worker log is empty.' : 'The function printed nothing.'}
@@ -661,16 +683,9 @@
 	<span class="text-muted-foreground">{text}</span>
 {/snippet}
 
-<!-- Text, never markup: Svelte escapes it. Focusable, so the keyboard scrolls it (WCAG 2.1.1). -->
-{#snippet output(text: string, name: string, height = 'max-h-128')}
-	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-	<pre
-		class={[
-			'w-full overflow-auto rounded-md bg-card p-3 font-mono text-small leading-[1.5] break-words whitespace-pre-wrap',
-			height
-		]}
-		tabindex="0"
-		aria-label={name}>{text}</pre>
+<!-- Text, never markup: LogText renders text nodes and classes only. -->
+{#snippet output(text: string, name: string, height = 'max-h-128', platform = false)}
+	<LogText {text} {name} {height} {platform} />
 {/snippet}
 
 <!-- The listener's own file download, not a Console page. -->
