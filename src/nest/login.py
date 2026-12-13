@@ -513,6 +513,12 @@ def login(
     if previous is not None and previous.session_id != session.session_id:
         with contextlib.suppress(AuthError):
             client.request(LOGOUT_PATH, {"refresh_token": previous.refresh_token})
+    if previous is not None and previous.user_id != session.user_id:
+        print(
+            f"Replaced the session for user {previous.user_id} on {config.url}.",
+            file=out,
+            flush=True,
+        )
     print("Signed in to Nest.", file=out, flush=True)
     logger.info("Signed in to Nest user_id=%s session_id=%s", session.user_id, session.session_id)
     return session

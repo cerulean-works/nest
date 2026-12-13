@@ -292,6 +292,15 @@ export NEST_CONTROLLER_ADDRESS="controller.example.com:50051"
 export NEST_CONTROLLER_TLS=true                   # false only on a trusted private network
 ```
 
+In PowerShell:
+
+```powershell
+Remove-Item env:NEST_PROFILE, env:NEST_CONTROLLER_TLS_CA_FILE, env:NEST_HOSTED_SESSION_ADDRESS, env:NEST_PROJECT_ID -ErrorAction SilentlyContinue
+$env:NEST_AUTH_URL = "https://nest.example.com"   # or: nest login --url https://nest.example.com
+$env:NEST_CONTROLLER_ADDRESS = "controller.example.com:50051"
+$env:NEST_CONTROLLER_TLS = "true"                 # "false" only on a trusted private network
+```
+
 For a private CA, also set `NEST_CONTROLLER_TLS_CA_FILE=/path/to/ca.pem`. Then
 follow steps 1 to 4, installing the SDK version your operator names. With `NEST_AUTH_URL` set, `nest login`, `nest auth status`,
 `nest logout` and `.remote()` all use that Nest, and the Cerulean-hosted sign-in
