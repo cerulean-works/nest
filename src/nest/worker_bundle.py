@@ -339,8 +339,8 @@ def status(*, stage: bool = False) -> int:
     """
     Reports the default Platform's copy of the Controller's worker bundle.
 
-    Reads the Controller's settings from the environment, so run it where the
-    Controller runs, for example `docker compose exec controller python -m
+    Reads the Controller's settings from its configuration file and environment, so
+    run it where the Controller runs, for example `docker compose exec controller python -m
     nest.worker_bundle status`. Started as root there, the command runs itself as
     the Controller's user, so it reaches the Platform with the same SSH settings.
     With `stage`, stages the bundle first, as the Controller does at startup.
@@ -349,12 +349,17 @@ def status(*, stage: bool = False) -> int:
         `int`: `0` when the bundle is staged and verifies (or no bundle is set), `1`
             otherwise.
     """
+    from . import config_file
     from .config import ConfigError, load_controller_config
     from .controller import build_backend
     from .errors import InfrastructureError
 
     try:
-        config = load_controller_config()
+        settings = config_file.resolve()
+        try:
+            config = load_controller_config(settings.environ)
+        except ConfigError as exc:
+            raise ConfigError(settings.annotate(exc.problems)) from None
         backend = build_backend(config)
     except (ConfigError, BundleError) as exc:
         print(f"error: {exc}", file=sys.stderr)

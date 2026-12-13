@@ -156,6 +156,9 @@ services:
       NEST_CONSOLE_INSTALL_REF: ${NEST_CONSOLE_INSTALL_REF:-}
       # Inline HPC Platform Profiles: the lines of a platforms.env file in one value.
       NEST_PLATFORMS_ENV: ${NEST_PLATFORMS_ENV:-}
+      # The Controller's configuration file content (nest.toml), inline; see
+      # docs/source/controller-config-file.md. Variables above override its keys.
+      NEST_CONFIG_TOML: ${NEST_CONFIG_TOML:-}
     depends_on:
       tailscale:
         condition: service_healthy
