@@ -1,13 +1,11 @@
 <script lang="ts">
+	import { Button, EmptyState, FormError, StateMark } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
 	import { get, q } from '#lib/api.ts';
 	import { nameOf, revoked } from '#lib/components/admin/admin.ts';
 	import SearchBox from '#lib/components/admin/SearchBox.svelte';
-	import DataTable, { ROW_LINK, type Column } from '#lib/components/DataTable.svelte';
-	import FormError from '#lib/components/FormError.svelte';
 	import Page from '#lib/components/Page.svelte';
-	import Status from '#lib/components/Status.svelte';
-	import { Button } from '#lib/components/ui/button/index.js';
+	import Table, { type Column } from '#lib/components/Table.svelte';
 	import { day, describe, title } from '#lib/messages.ts';
 	import type { DirectoryUser } from '#lib/types.ts';
 	import type { PageProps } from './$types';
@@ -81,21 +79,34 @@
 		};
 	}
 
-	const COLUMNS: Column[] = [
-		{ id: 'name', label: 'Name', fill: true },
-		{ id: 'email', label: 'Email', from: 'sm' },
-		{ id: 'status', label: 'Status' },
-		{ id: 'roles', label: 'Service role', from: 'sm' },
-		{ id: 'joined', label: 'Joined', align: 'end', from: 'lg' }
+	const columns: Column<DirectoryUser>[] = [
+		{ id: 'name', label: 'Name', minWidth: 160, cell: nameCell },
+		{ id: 'email', label: 'Email', from: 'sm', format: (u) => u.email ?? '' },
+		{ id: 'status', label: 'Status', width: 110, cell: statusCell },
+		{ id: 'roles', label: 'Service role', from: 'sm', width: 140, cell: rolesCell },
+		{ id: 'joined', label: 'Joined', from: 'lg', align: 'end', format: (u) => day(u.created_at) }
 	];
 </script>
 
-<Page title="Users" trail={[{ label: 'Platform', href: resolve('/admin') }]}>
+{#snippet nameCell(u: DirectoryUser)}
+	<span class="min-w-0 truncate font-medium" data-cell-hint>{nameOf(u)}</span>
+{/snippet}
+
+{#snippet statusCell(u: DirectoryUser)}
+	<StateMark
+		state={u.status === 'active' ? 'finished' : u.status === 'deleted' ? 'idle' : 'failed'}
+		label={title(u.status)}
+	/>
+{/snippet}
+
+{#snippet rolesCell(u: DirectoryUser)}
+	{#if u.platform_roles.includes('platform_admin')}
+		<StateMark state={u.status === 'active' ? 'running' : 'idle'} label="Platform admin" />
+	{/if}
+{/snippet}
+
+<Page title="Users" breadcrumbs={[{ label: 'Platform', href: resolve('/admin') }]}>
 	{#if listing}
-		<p class="mb-4 max-w-[40rem] text-[13px] text-muted-foreground">
-			Everyone who has signed in to this Nest. Open someone to see their Projects and recent
-			activity. People appear here after their first sign-in.
-		</p>
 		<div class="mb-3 flex gap-1" role="group" aria-label="Which users">
 			<Button
 				size="sm"
@@ -111,11 +122,11 @@
 			>
 		</div>
 		{#if view === 'deleted'}
-			<p class="mb-3 max-w-[40rem] text-[13px] text-muted-foreground" data-testid="deleted-view">
+			<p class="mb-3 max-w-2xl text-body text-muted-foreground" data-testid="deleted-view">
 				Deleted users, kept as records. They can’t sign in and don’t appear anywhere else.
 			</p>
 		{/if}
-		<div class="mb-5">
+		<div class="mb-2">
 			<SearchBox
 				id="user-search"
 				label="Find a person"
@@ -123,47 +134,31 @@
 				onsearch={search}
 			/>
 		</div>
-		<DataTable
-			columns={COLUMNS}
-			rows={listing.users}
-			key={(u) => u.id}
+		<Table
 			label={(view === 'deleted' ? 'Deleted users' : 'Users') +
 				(applied ? ` matching ${applied}` : '')}
+			{columns}
+			rows={listing.users}
+			key={(u) => u.id}
+			href={(u) => resolve('/admin/users/[id]', { id: u.id })}
+			rowLabel={nameOf}
 		>
-			{#snippet cell(u, id)}
-				{#if id === 'name'}
-					<a href={resolve('/admin/users/[id]', { id: u.id })} class={[ROW_LINK, 'font-medium']}
-						>{nameOf(u)}</a
-					>
-				{:else if id === 'email'}
-					<span class="text-muted-foreground">{u.email ?? '—'}</span>
-				{:else if id === 'status'}
-					<Status tone={u.status === 'active' ? 'ok' : u.status === 'deleted' ? 'plain' : 'bad'}
-						>{title(u.status)}</Status
-					>
-				{:else if id === 'roles'}
-					{#if u.platform_roles.includes('platform_admin')}
-						<Status tone={u.status === 'active' ? 'info' : 'plain'}>Platform admin</Status>
-					{:else}
-						<span class="text-muted-foreground">—</span>
-					{/if}
-				{:else}
-					<span class="text-muted-foreground">{day(u.created_at)}</span>
-				{/if}
-			{/snippet}
 			{#snippet empty()}
-				{applied
-					? `Nobody matches “${applied}”.`
-					: view === 'deleted'
-						? 'No user has been deleted.'
-						: 'Nobody has signed in yet.'}
+				<EmptyState
+					title={applied
+						? `Nobody matches “${applied}”`
+						: view === 'deleted'
+							? 'No user has been deleted'
+							: 'Nobody has signed in yet'}
+					class="py-4"
+				/>
 			{/snippet}
-			{#snippet footer()}
-				{#if listing.next_after}
-					<Button variant="outline" size="sm" {pending} onclick={more}>Load more</Button>
-				{/if}
-				<FormError {error} />
-			{/snippet}
-		</DataTable>
+		</Table>
+		<div class="flex items-center gap-3 pt-3">
+			{#if listing.next_after}
+				<Button size="sm" {pending} onclick={more}>Load more</Button>
+			{/if}
+			<FormError {error} />
+		</div>
 	{/if}
 </Page>

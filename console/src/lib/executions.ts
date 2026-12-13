@@ -3,6 +3,8 @@
  * `auth.executions_api`). The server decides every read and change; these only say it plainly.
  */
 
+import type { StateTone } from '@cerulean-works/ui';
+
 export const STATES = [
 	'PREPARING',
 	'QUEUED',
@@ -275,13 +277,13 @@ export function refLabel(ref: string): string {
 	return ref;
 }
 
-/** A state's dot (see `Status`): finished, failed, in progress, or not known. */
-export function toneOf(state: string): 'ok' | 'bad' | 'warn' | 'info' | 'plain' {
-	if (state === 'SUCCEEDED') return 'ok';
-	if (state === 'FAILED') return 'bad';
-	if (state === 'UNKNOWN') return 'warn';
-	if (state === 'CANCELLED') return 'plain';
-	return 'info';
+/** A state's dot, as a StateMark's state: finished, failed, in progress, or not known. */
+export function toneOf(state: string): StateTone {
+	if (state === 'SUCCEEDED') return 'finished';
+	if (state === 'FAILED') return 'failed';
+	if (state === 'UNKNOWN') return 'preempting';
+	if (state === 'CANCELLED') return 'idle';
+	return 'running';
 }
 
 /** A state in words. `UNKNOWN` is said as it is: Nest never guesses an outcome. */
@@ -398,40 +400,40 @@ export function buildStep(
 	b: EnvironmentBuild,
 	ended: boolean,
 	now = Date.now()
-): { at: string | null; text: string; tone: 'ok' | 'bad' | 'warn' | 'info' } {
+): { at: string | null; text: string; tone: StateTone } {
 	const job = b.slurm_job_id ? ` (job ${b.slurm_job_id})` : '';
 	if (b.source === 'cache_hit')
-		return { at: b.queued_at, text: 'Environment ready (cache hit)', tone: 'ok' };
+		return { at: b.queued_at, text: 'Environment ready (cache hit)', tone: 'finished' };
 	const from = b.started_at ?? b.queued_at;
 	const took = (end: number) => (from ? span(end - new Date(from).getTime()) : '—');
 	if (b.state === 'succeeded')
 		return {
 			at: b.finished_at,
 			text: `Environment built in ${b.finished_at ? took(new Date(b.finished_at).getTime()) : '—'}${job}`,
-			tone: 'ok'
+			tone: 'finished'
 		};
 	if (b.state === 'failed')
 		return {
 			at: b.finished_at,
 			text: `Environment build failed${job}${b.failure_reason ? `: ${b.failure_reason}` : ''}`,
-			tone: 'bad'
+			tone: 'failed'
 		};
 	if (ended)
 		return {
 			at: null,
 			text: `Environment build${job}: last seen ${b.state === 'running' ? 'running' : 'queued'}, outcome not recorded`,
-			tone: 'warn'
+			tone: 'preempting'
 		};
 	if (b.state === 'running')
 		return {
 			at: b.started_at,
 			text: `Environment build running for ${took(now)}${job}`,
-			tone: 'info'
+			tone: 'running'
 		};
 	return {
 		at: b.queued_at,
 		text: b.slurm_job_id ? `Environment build submitted${job}` : 'Environment build pending',
-		tone: 'info'
+		tone: 'running'
 	};
 }
 
@@ -470,7 +472,7 @@ export function since(hours: string, now = Date.now()): string | undefined {
 export interface TimelineStep {
 	at: string | null;
 	text: string;
-	tone: 'ok' | 'bad' | 'warn' | 'info' | 'plain';
+	tone: StateTone;
 }
 
 /**
@@ -484,7 +486,7 @@ export interface TimelineStep {
  * shown without a time, never with a guessed one.
  */
 export function submissionSteps(a: Attempt): TimelineStep[] {
-	const out: TimelineStep[] = [{ at: a.created_at, text: 'Accepted by Nest', tone: 'plain' }];
+	const out: TimelineStep[] = [{ at: a.created_at, text: 'Accepted by Nest', tone: 'idle' }];
 	const env = a.environment_build;
 	const ended = ['SUCCEEDED', 'FAILED', 'CANCELLED', 'UNKNOWN'].includes(a.state);
 	const built = env?.source === 'build';
@@ -495,7 +497,7 @@ export function submissionSteps(a: Attempt): TimelineStep[] {
 			out.push({
 				at: sent,
 				text: `Environment build submitted (job ${env.slurm_job_id})`,
-				tone: 'plain'
+				tone: 'idle'
 			});
 		const b = buildStep(env, ended);
 		// A build that Slurm has is already said by the row above; a pending one has no job yet.
@@ -513,17 +515,17 @@ export function submissionSteps(a: Attempt): TimelineStep[] {
 		out.push({
 			at: workerAt,
 			text: 'Slurm submission started (sbatch)',
-			tone: 'plain'
+			tone: 'idle'
 		});
 	if (a.submitted_at)
 		out.push({
 			at: a.submitted_at,
 			text: a.slurm_job_id ? `Slurm job ${a.slurm_job_id} recorded` : 'Slurm job recorded',
-			tone: 'info'
+			tone: 'running'
 		});
 	if (a.cancel_requested_at)
-		out.push({ at: a.cancel_requested_at, text: 'Cancellation requested', tone: 'warn' });
+		out.push({ at: a.cancel_requested_at, text: 'Cancellation requested', tone: 'preempting' });
 	if (a.cancel_signalled_at)
-		out.push({ at: a.cancel_signalled_at, text: 'scancel sent', tone: 'warn' });
+		out.push({ at: a.cancel_signalled_at, text: 'scancel sent', tone: 'preempting' });
 	return out;
 }

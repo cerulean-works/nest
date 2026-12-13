@@ -1,18 +1,13 @@
 <script lang="ts">
+	import { Button, EmptyState, FormError, Input, Label, toast } from '@cerulean-works/ui';
 	import { afterNavigate, goto, invalidate } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import { post, SHELL, type Shell } from '#lib/api.ts';
 	import { nameOf, revoked } from '#lib/components/admin/admin.ts';
-	import EmptyState from '#lib/components/EmptyState.svelte';
-	import FormError from '#lib/components/FormError.svelte';
 	import Page from '#lib/components/Page.svelte';
 	import PersonPicker from '#lib/components/PersonPicker.svelte';
-	import { Button } from '#lib/components/ui/button/index.js';
-	import { Input } from '#lib/components/ui/input/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
 	import { describe } from '#lib/messages.ts';
-	import { notify } from '#lib/notify.svelte.ts';
 	import type { AdminProject, DirectoryUser } from '#lib/types.ts';
 
 	// Only platform administrators may create Projects: the server enforces it on submit, and the
@@ -54,7 +49,7 @@
 			});
 			const mine = owner.id === shell.session.user_id;
 			// Creating a Project grants no compute: its setup on the next page does, for its members.
-			notify(
+			toast.success(
 				mine
 					? `Created ${project.name}. You’re its Owner. Finish its setup below so its members can run work.`
 					: `Created ${project.name} for ${nameOf(owner)}. You aren’t a member, and nobody can run work in it until you finish its setup below.`
@@ -71,31 +66,30 @@
 </script>
 
 {#if !admin}
-	<Page title="New project" trail={[{ label: 'Projects', href: resolve('/projects') }]}>
-		<EmptyState variant="onboarding" title="Only platform administrators can create Projects">
-			{#snippet lead()}
-				Ask a platform administrator to create one for you, or a Project’s Owner to invite you.
-			{/snippet}
+	<Page title="New project" breadcrumbs={[{ label: 'Projects', href: resolve('/projects') }]}>
+		<EmptyState
+			icon="lock"
+			title="Only platform administrators can create Projects"
+			description="Ask a platform administrator to create one for you, or a Project’s Owner to invite you."
+		>
 			{#snippet actions()}
-				<a href={resolve('/projects')} class="text-link underline-offset-3 hover:underline"
-					>Back to Projects</a
-				>
+				<Button variant="link" href={resolve('/projects')}>Back to Projects</Button>
 			{/snippet}
 		</EmptyState>
 	</Page>
 {:else}
 	<Page
 		title="New project"
-		trail={[{ label: 'Projects', href: resolve('/projects') }]}
+		breadcrumbs={[{ label: 'Projects', href: resolve('/projects') }]}
 		width="narrow"
 	>
-		<p class="max-w-[36rem] text-[13px] text-muted-foreground">
+		<p class="max-w-xl text-muted-foreground">
 			A Project groups the people who run work together. You choose its Owner, who then invites
 			everyone else. Unless you name yourself, you don’t become a member. Creating a Project gives
 			nobody compute access: its members can run work only once you finish its setup on the next
 			page.
 		</p>
-		<form class="mt-6 grid max-w-[32rem] gap-5" {onsubmit}>
+		<form class="mt-6 grid max-w-lg gap-5" {onsubmit}>
 			<div class="grid gap-1.5">
 				<Label for="project-name">Project name</Label>
 				<Input
@@ -105,7 +99,7 @@
 					autocomplete="off"
 					placeholder="e.g. protein-folding"
 				/>
-				<p class="text-xs text-muted-foreground">
+				<p class="text-small text-muted-foreground">
 					What its members will see. You can have two with the same name.
 				</p>
 			</div>
@@ -119,14 +113,14 @@
 					maxlength={1000}
 					autocomplete="off"
 				/>
-				<p class="text-xs text-muted-foreground">
+				<p class="text-small text-muted-foreground">
 					Saved in the security audit log with your name. Edit it if there’s more to say.
 				</p>
 			</div>
 			<FormError {error} />
 			<div class="flex gap-2">
-				<Button type="submit" {pending}>Create project</Button>
-				<Button variant="outline" href={back}>Cancel</Button>
+				<Button type="submit" variant="primary" {pending}>Create project</Button>
+				<Button href={back}>Cancel</Button>
 			</div>
 		</form>
 	</Page>

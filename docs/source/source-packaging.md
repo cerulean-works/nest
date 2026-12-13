@@ -61,6 +61,17 @@ every project module your process has loaded. The function runs with the
 extracted project as its working directory, so relative paths to small files in
 the project work.
 
+Local packages that the root's `uv.lock` installs from inside the project
+(workspace members, `editable = "libs/mylib"`, or path/directory dependencies,
+`directory = "mylib"`) are importable too, whether or not your process imported
+them: their import root, `<package>/src` for a src layout or `<package>` otherwise,
+comes before the root on `sys.path`, so a project directory named like its module
+cannot hide the package. They import from the sent source and are not installed:
+they have no entry points or compiled extensions, and their own dependencies are
+only there if the worker environment has them. A local package outside the source
+root, or excluded from the source, is not sent. All these paths are relative to
+the source root.
+
 ## What is sent
 
 In a Git work tree Nest takes the files Git would track (tracked and untracked

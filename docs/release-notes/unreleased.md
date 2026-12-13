@@ -26,6 +26,13 @@
   not the discovered source root is refused with `nest.client.ProjectConflictError`.
   **`project=` will be removed in a future release.** The same files give the same
   environment ID, so environments built with `project="."` are reused (#354).
+- **Local packages import on the worker.** The local packages a source root's
+  `uv.lock` installs from inside the root (workspace members and path/directory
+  dependencies) are importable remotely even when your process never imported
+  them: their import root (`<package>/src` or `<package>`) is put on `sys.path`
+  ahead of the source root, relative to it. They import from the sent source and
+  are not installed (no entry points, compiled extensions or own dependencies),
+  as the hint now says (#366).
 - **A remote traceback shows your code, not Nest's.** The exception's
   `remote_traceback` and message, and the run's output, leave out the worker's
   own frames and show your files relative to your project, with their lines, and

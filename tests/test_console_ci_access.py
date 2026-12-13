@@ -496,7 +496,7 @@ class CIAccessBrowserTests(_BrowserBase, _CIBase):
         self.go(f"/projects/{pid}/ci-access", "CI access")
         self.page.get_by_role("link", name="example-org/pipeline").click()
         self.page.get_by_role("heading", name="example-org/pipeline", level=1).wait_for()
-        yaml = self.page.get_by_label("GitHub Actions workflow", exact=True).inner_text()
+        yaml = self.page.get_by_role("region", name="Workflow").locator("pre").inner_text()
         for value in (AUDIENCE, str(principal), str(pid), "id-token: write"):
             self.assertIn(value, yaml)
         self.page.get_by_role("button", name="Copy: GitHub Actions workflow").wait_for()
@@ -508,6 +508,23 @@ class CIAccessBrowserTests(_BrowserBase, _CIBase):
         self.page.get_by_role("table", name="Recent sign-ins").get_by_role(
             "cell", name="42", exact=True
         ).wait_for()
+
+        # A sign-in GitHub's token said less about: not recorded, never a blank cell.
+        def unrecorded(route):
+            response = route.fetch()
+            body = response.json()
+            body["exchanges"] = [
+                {**e, "run_id": None, "run_attempt": None, "event_name": None}
+                for e in body["exchanges"]
+            ]
+            route.fulfill(response=response, json=body)
+
+        self.page.route("**/ci-access/requests/*", unrecorded)
+        self.page.reload()
+        sign_ins = self.page.get_by_role("table", name="Recent sign-ins")
+        sign_ins.get_by_role("cell", name="—", exact=True).first.wait_for()
+        self.assertEqual(sign_ins.get_by_role("cell", name="—", exact=True).count(), 2)
+        self.page.unroute("**/ci-access/requests/*")
         self.page.get_by_role("button", name="Revoke", exact=True).click()
         dialog = self.dialog()
         dialog.get_by_label("Reason", exact=True).fill("rotating")
@@ -550,7 +567,7 @@ class CIAccessBrowserTests(_BrowserBase, _CIBase):
         dialog.get_by_label("Reason", exact=True).fill("wrong repository")
         dialog.get_by_role("button", name="Reject", exact=True).click()
         self.note("Request rejected.")
-        self.page.get_by_text("No requests are waiting.").wait_for()
+        self.page.get_by_text("No requests are waiting").wait_for()
         self.assertEqual(
             self.conn.execute("SELECT status, decision_reason FROM ci_access_requests").fetchall(),
             [("rejected", "wrong repository")],

@@ -1,7 +1,7 @@
 <script lang="ts">
+	import { Button } from '@cerulean-works/ui';
 	import { LOGIN_URL, RETURN_KEY } from '#lib/api.ts';
 	import Mark from '#lib/components/Mark.svelte';
-	import { Button } from '#lib/components/ui/button/index.js';
 
 	interface Props {
 		/** The page's one heading, centred under the mark. */
@@ -25,34 +25,32 @@
 	}
 </script>
 
-<!-- Signed out: Flock's sign-in card (360px, the mark and a 22px title centred at its head), on
+<!-- Signed out: Flock's sign-in card (360px, the mark and its title centred at its head), on
      the base plane. Signing in is a full navigation to Google and back to /console. -->
 <main class="flex h-full items-center justify-center overflow-y-auto bg-sidebar px-4 py-16">
-	<div
-		class="w-full max-w-90 rounded-2xl bg-background px-8 pt-10 pb-8 shadow-[0_1px_2px_rgb(0_0_0/0.06),0_16px_48px_-12px_rgb(0_0_0/0.18)] ring-1 ring-foreground/8"
-	>
+	<div class="w-full max-w-90 rounded-xl bg-background px-8 pt-10 pb-8 shadow-popover">
 		<div class="flex justify-center"><Mark class="size-8" /></div>
-		<h1 class="mt-5 text-center text-[22px] leading-7 font-medium tracking-[-0.015em] text-balance">
+		<h1 class="mt-5 text-center text-title font-medium text-balance">
 			{title}
 		</h1>
 		{#if message}
-			<p class="mt-2 text-center text-[14px] leading-[1.45] text-muted-foreground" role="status">
+			<p class="mt-2 text-center text-body text-muted-foreground" role="status">
 				{message}
 			</p>
 		{/if}
 		<div class="mt-7">
 			{#if onretry}
-				<Button variant="outline" class="h-10 w-full text-sm" onclick={onretry}>Try again</Button>
+				<Button size="lg" class="w-full" onclick={onretry}>Try again</Button>
 			{:else}
 				<Button
-					variant="outline"
-					class="h-10 w-full gap-2.5 text-sm"
+					size="lg"
+					class="w-full gap-2.5"
 					href={LOGIN_URL}
 					onclick={remember}
 					data-sveltekit-reload
 				>
 					<!-- Google's "G" mark, in its own colors, as Google's sign-in guidelines ask. -->
-					<svg viewBox="0 0 48 48" class="size-[18px]" aria-hidden="true">
+					<svg viewBox="0 0 48 48" class="size-4" aria-hidden="true">
 						<path
 							fill="#EA4335"
 							d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
@@ -72,7 +70,7 @@
 					</svg>
 					Continue with Google
 				</Button>
-				<p class="mt-4 text-center text-xs text-balance text-muted-foreground">
+				<p class="mt-4 text-center text-small text-balance text-muted-foreground">
 					Nest never asks for your HPC password or one-time code.
 				</p>
 			{/if}

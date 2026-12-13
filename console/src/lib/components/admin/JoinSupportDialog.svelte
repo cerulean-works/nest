@@ -1,8 +1,6 @@
 <script lang="ts">
+	import { Checkbox, Input, Label, Select } from '@cerulean-works/ui';
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
-	import NativeSelect from '#lib/components/project/NativeSelect.svelte';
-	import { Input } from '#lib/components/ui/input/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
 	import { title } from '#lib/messages.ts';
 	import { SUPPORT_DEFAULT_HOURS, SUPPORT_MAX_HOURS, supportLabel } from '#lib/projects.ts';
 	import { adminChange } from './admin.ts';
@@ -60,15 +58,18 @@
 	<div class="grid gap-3">
 		<div class="grid gap-1.5">
 			<Label for="support-role">Role</Label>
-			<NativeSelect id="support-role" bind:value={role} options={ROLES} />
+			<Select.Root type="single" bind:value={role} items={ROLES}>
+				<Select.Trigger id="support-role" class="w-full" />
+				<Select.Content>
+					{#each ROLES as r (r.value)}<Select.Item value={r.value} label={r.label} />{/each}
+				</Select.Content>
+			</Select.Root>
 		</div>
 		{#if role !== 'viewer'}
-			<label class="flex items-start gap-2 text-[13px]" data-testid="support-elevated">
-				<input type="checkbox" class="mt-0.5" bind:checked={elevated} />
-				<span>
-					{elevatedText}
-				</span>
-			</label>
+			<Label class="items-start" data-testid="support-elevated">
+				<Checkbox bind:checked={elevated} class="mt-0.5" />
+				<span>{elevatedText}</span>
+			</Label>
 		{/if}
 		<div class="grid gap-1.5">
 			<Label for="support-hours">Expires after (hours)</Label>
@@ -80,7 +81,7 @@
 				step="1"
 				bind:value={hours}
 			/>
-			<p class="text-xs text-muted-foreground">
+			<p class="text-small text-muted-foreground">
 				{SUPPORT_DEFAULT_HOURS} hours by default, at most {SUPPORT_MAX_HOURS} (seven days). It is removed
 				automatically when it expires, and you can leave sooner.
 			</p>

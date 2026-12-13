@@ -1,22 +1,25 @@
 <script lang="ts">
-	import DownloadIcon from '@lucide/svelte/icons/download';
-	import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
+	import {
+		Button,
+		ConfirmDialog,
+		CopyBlock,
+		CopyButton,
+		EmptyState,
+		Properties,
+		Property,
+		Section,
+		StateMark,
+		Tabs,
+		type StateTone
+	} from '@cerulean-works/ui';
 	import { onDestroy, untrack } from 'svelte';
 	import { invalidate, invalidateAll } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { ApiError, get, post, q, SHELL, SignedOut, type Shell } from '#lib/api.ts';
 	import { change } from '#lib/change.ts';
-	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
-	import CopyBlock from '#lib/components/CopyBlock.svelte';
-	import CopyButton from '#lib/components/CopyButton.svelte';
-	import EmptyState from '#lib/components/EmptyState.svelte';
+	import Notice from '#lib/components/Notice.svelte';
 	import Page from '#lib/components/Page.svelte';
-	import Callout from '#lib/components/project/Callout.svelte';
 	import Unavailable from '#lib/components/project/Unavailable.svelte';
-	import Section from '#lib/components/Section.svelte';
-	import Status from '#lib/components/Status.svelte';
-	import { Button } from '#lib/components/ui/button/index.js';
-	import * as Tabs from '#lib/components/ui/tabs/index.js';
 	import {
 		accessPeople,
 		submissionSteps,
@@ -38,8 +41,10 @@
 		type CancelOutcome,
 		type ExecutionDetail,
 		type ExecutionLog,
-		type LogStream
+		type LogStream,
+		type TimelineStep
 	} from '#lib/executions.ts';
+	import { WIDE_LABELS } from '#lib/facts.ts';
 	import { describe, when } from '#lib/messages.ts';
 	import { labelOf } from '#lib/projects.ts';
 	import type { PageProps } from './$types';
@@ -49,7 +54,7 @@
 	const shell = $derived(data.shell as Shell);
 	const project = $derived(shell.projects.find((p) => p.id === data.id));
 	const label = $derived(project ? labelOf(project, shell.projects) : 'Project');
-	const trail = $derived([
+	const breadcrumbs = $derived([
 		{ label, href: resolve('/projects/[id]', { id: data.id }) },
 		{ label: 'Executions', href: resolve('/projects/[id]/executions', { id: data.id }) }
 	]);
@@ -212,20 +217,14 @@
 		return run.detached ? 'Detached call (.submit())' : 'Blocking call (.remote())';
 	}
 
-	interface Step {
-		at: string | null;
-		text: string;
-		tone: 'ok' | 'bad' | 'warn' | 'info' | 'plain';
-	}
-
 	/** An attempt's recorded evidence, in order: only what Nest wrote down, nothing inferred. */
-	function steps(a: Attempt): Step[] {
-		const out: Step[] = submissionSteps(a);
+	function steps(a: Attempt): TimelineStep[] {
+		const out: TimelineStep[] = submissionSteps(a);
 		if (a.state === 'UNKNOWN')
 			out.push({
 				at: a.finished_at,
 				text: 'Unknown: Slurm’s answer never arrived. Nest never resubmits it; an operator reconciles it.',
-				tone: 'warn'
+				tone: 'preempting'
 			});
 		else if (['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(a.state))
 			out.push({
@@ -245,121 +244,113 @@
 		return out;
 	}
 
-	const DOT = {
-		ok: 'bg-state-finished',
-		warn: 'bg-state-preempting',
-		bad: 'bg-destructive',
-		plain: 'bg-faint',
-		info: 'bg-nest'
+	const DOT: Record<StateTone, string> = {
+		finished: 'bg-state-finished',
+		preempting: 'bg-state-preempting',
+		failed: 'bg-state-failed',
+		idle: 'bg-state-idle',
+		running: 'bg-state-running'
 	};
+	const CODE = 'font-mono text-small';
 </script>
 
 {#if data.detail && !data.detail.ok}
-	<Unavailable why={data.detail.why} title="Execution" trail={trail.slice(0, 1)} />
+	<Unavailable why={data.detail.why} title="Execution" breadcrumbs={breadcrumbs.slice(0, 1)} />
 {:else if data.unavailable || !detail || !run}
-	<Page title="Execution" {trail}>
-		<EmptyState variant="onboarding" title="Executions aren’t recorded here">
-			{#snippet lead()}
-				This Nest doesn’t keep an Execution Registry, so it has no execution history to show.
-			{/snippet}
-		</EmptyState>
+	<Page title="Execution" {breadcrumbs}>
+		<EmptyState
+			icon="database"
+			title="Executions aren’t recorded here"
+			description="This Nest doesn’t keep an Execution Registry, so it has no execution history to show."
+		/>
 	</Page>
 {:else}
-	<Page title="Execution {run.execution_id.slice(0, 12)}" {trail}>
+	<Page title="Execution {run.execution_id.slice(0, 12)}" {breadcrumbs}>
+		{#snippet badges()}
+			<StateMark state={toneOf(run.state)} label={stateLabel(run.state, run.cancel_requested)} />
+		{/snippet}
 		{#snippet actions()}
-			<Button size="sm" variant="ghost" pending={refreshing} onclick={refresh} aria-label="Refresh">
-				<RefreshCwIcon /> Refresh
-			</Button>
+			<Button size="bar" variant="quiet" icon="refresh-cw" pending={refreshing} onclick={refresh}
+				><span class="max-sm:sr-only">Refresh</span></Button
+			>
 			{#if detail.permissions.cancel}
 				<Button
-					size="sm"
-					variant="outline"
-					class="text-destructive"
+					size="bar"
+					variant="quiet"
+					class="text-destructive hover:text-destructive"
 					onclick={() => (cancelOpen = true)}>Cancel run</Button
 				>
 			{/if}
 		{/snippet}
 
 		{#if refreshError}
-			<div class="mb-5">
-				<Callout tone="warn">{refreshError} Showing the state last read.</Callout>
-			</div>
+			<Notice tone="warn" class="mb-4">{refreshError} Showing the state last read.</Notice>
 		{/if}
 		{#if run.state === 'UNKNOWN'}
-			<div class="mb-5">
-				<Callout tone="warn">
-					Nest can’t tell whether Slurm accepted this run: its answer never arrived. It is never
-					resubmitted, and its state stays unknown until an operator reconciles it.
-				</Callout>
-			</div>
+			<Notice tone="warn" class="mb-4">
+				Nest can’t tell whether Slurm accepted this run: its answer never arrived. It is never
+				resubmitted, and its state stays unknown until an operator reconciles it.
+			</Notice>
 		{/if}
 
-		<dl
-			class="mb-2 grid grid-cols-1 gap-x-4 gap-y-2 text-[13px] sm:grid-cols-[10rem_1fr]"
-			aria-label="Execution summary"
-		>
-			<dt class="text-muted-foreground">Execution ID</dt>
-			<dd class="flex min-w-0 items-center gap-1">
-				<span class="font-mono text-[12.5px] break-all">{run.execution_id}</span>
-				<CopyButton text={run.execution_id} label="Copy execution ID" />
-			</dd>
-			<dt class="text-muted-foreground">State</dt>
-			<dd>
-				<Status tone={toneOf(run.state)}>{stateLabel(run.state, run.cancel_requested)}</Status>
-				{#if run.stage}<span class="text-muted-foreground"
-						>{` · ${STAGES[run.stage] ?? run.stage}`}</span
-					>{/if}
-				<span class="block text-xs text-muted-foreground"
-					>{EVIDENCE[run.evidence] ?? run.evidence}</span
-				>
-			</dd>
+		<Properties label="Execution summary" class={WIDE_LABELS}>
+			<Property label="Execution ID" mono>
+				<span class="min-w-0 break-all">{run.execution_id}</span>
+				<CopyButton text={run.execution_id} label="Copy execution ID" size="icon-xs" />
+			</Property>
+			<Property label="State">
+				<StateMark state={toneOf(run.state)} label={stateLabel(run.state, run.cancel_requested)} />
+				{#if run.stage}
+					<span class="text-muted-foreground">· {STAGES[run.stage] ?? run.stage}</span>
+				{/if}
+				<span class="w-full text-small text-muted-foreground">
+					{EVIDENCE[run.evidence] ?? run.evidence}
+				</span>
+			</Property>
 			{#if run.error_kind}
-				<dt class="text-muted-foreground">Error</dt>
-				<dd>
-					<span class="font-mono text-[12.5px]">{run.error_kind}</span>
-					{#if run.error_message}<span class="block break-words whitespace-pre-wrap"
-							>{run.error_message}</span
-						>{/if}
-				</dd>
+				<Property label="Error">
+					<span class={CODE}>{run.error_kind}</span>
+					{#if run.error_message}
+						<span class="w-full min-w-0 break-words whitespace-pre-wrap">{run.error_message}</span>
+					{/if}
+				</Property>
 			{/if}
 			{#if latestBuild?.state === 'failed' && latestBuild.log_tail}
-				<dt class="text-muted-foreground">Build log</dt>
-				<dd>
-					<!-- Text, never markup: Svelte escapes it. Focusable, so the keyboard scrolls it (WCAG 2.1.1). -->
-					<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-					<pre
-						class="max-h-[20rem] overflow-auto rounded-md border border-divider bg-muted/50 p-3 font-mono text-[12px] leading-[1.5] break-words whitespace-pre-wrap"
-						tabindex="0"
-						aria-label="Last lines of the environment build log">{latestBuild.log_tail}</pre>
-					<span class="block text-xs text-muted-foreground"
-						>The last lines of the failed environment build’s log, with the HPC system’s paths,
-						accounts and known secrets hidden.</span
-					>
-				</dd>
+				<Property label="Build log" stack>
+					{@render output(
+						latestBuild.log_tail,
+						'Last lines of the environment build log',
+						'max-h-80'
+					)}
+					<span class="text-small text-muted-foreground">
+						The last lines of the failed environment build’s log, with the HPC system’s paths,
+						accounts and known secrets hidden.
+					</span>
+				</Property>
 			{/if}
 			{#if run.exit_code !== null}
-				<dt class="text-muted-foreground">Exit code</dt>
-				<dd>
+				<Property label="Exit code">
 					{run.exit_code}{#if run.exit_signal}, signal {run.exit_signal}{/if}
-					{#if run.outcome}<span class="text-muted-foreground"
-							>{` · the function ${run.outcome === 'raised' ? 'raised an exception' : 'returned'}`}</span
-						>{/if}
-				</dd>
+					{#if run.outcome}
+						<span class="text-muted-foreground">
+							· the function {run.outcome === 'raised' ? 'raised an exception' : 'returned'}
+						</span>
+					{/if}
+				</Property>
 			{/if}
-			<dt class="text-muted-foreground">Submitter</dt>
-			<dd class="min-w-0">
+			<Property label="Submitter">
 				{#if !run.mine && run.owner?.ci}
 					{@const ci = run.owner.ci}
 					{#if ci.request_id}
 						<a
-							class="underline-offset-4 hover:underline"
+							class="text-link underline-offset-4 hover:underline"
 							href={resolve('/projects/[id]/ci-access/[rid]', { id: data.id, rid: ci.request_id })}
 							>{submitter(run)}</a
 						>
 					{:else}
 						{submitter(run)}
 					{/if}
-					<span class="block text-xs break-words text-muted-foreground"
+					<span class="w-full text-small break-words text-muted-foreground"
 						>{[
 							refLabel(ci.ref),
 							ci.run_id ? `GitHub run ${ci.run_id}` : '',
@@ -369,209 +360,188 @@
 							.join(' · ')}</span
 					>
 					{#if accessPeople(ci)}
-						<span class="block text-xs text-muted-foreground">{accessPeople(ci)}</span>
+						<span class="w-full text-small text-muted-foreground">{accessPeople(ci)}</span>
 					{/if}
 				{:else}
 					{submitter(run)}
 				{/if}
-			</dd>
-			<dt class="text-muted-foreground">Kind</dt>
-			<dd>{kindOf()}</dd>
+			</Property>
+			<Property label="Kind" value={kindOf()} />
 			{#if run.kind === 'execution'}
-				<dt class="text-muted-foreground">Function</dt>
 				{#if run.function}
-					<dd class="min-w-0 font-mono text-[12.5px] break-all">
-						{run.function.qualname}<span class="text-muted-foreground"
-							>{` · ${run.function.module}`}</span
+					<Property label="Function" mono>
+						<span class="min-w-0 break-all"
+							>{run.function.qualname}<span class="text-muted-foreground"
+								>{` · ${run.function.module}`}</span
+							></span
 						>
-					</dd>
+					</Property>
 				{:else}
-					<dd class="text-muted-foreground">Not recorded</dd>
+					<Property label="Function">{@render missing('Not recorded')}</Property>
 				{/if}
-				<dt class="text-muted-foreground">Python</dt>
-				<dd class={run.python_version ? 'tabular-nums' : 'text-muted-foreground'}>
-					{run.python_version ?? 'Not recorded'}
-				</dd>
+				<Property label="Python">
+					{#if run.python_version}{run.python_version}{:else}{@render missing('Not recorded')}{/if}
+				</Property>
 			{/if}
 			{#if run.resources.job_name}
-				<dt class="text-muted-foreground">Job name</dt>
-				<dd class="font-mono text-[12.5px] break-all">{run.resources.job_name}</dd>
+				<Property label="Job name" mono>
+					<span class="min-w-0 break-all">{run.resources.job_name}</span>
+				</Property>
 			{/if}
-			<dt class="text-muted-foreground">Resources</dt>
-			<dd>
-				{shape(run.resources)}{#if run.resources.time}<span class="text-muted-foreground"
-						>{` · walltime ${run.resources.time}`}</span
-					>{/if}{#if run.resources.memory}<span class="text-muted-foreground"
-						>{` · memory ${run.resources.memory}`}</span
-					>{/if}
-			</dd>
-			<dt class="text-muted-foreground">Accepted</dt>
-			<dd>{when(run.created_at)}</dd>
-			<dt class="text-muted-foreground">Slurm job recorded</dt>
-			<dd>{when(run.submitted_at)}</dd>
-			<dt class="text-muted-foreground">Finished</dt>
-			<dd>{when(run.finished_at)}</dd>
-			<dt class="text-muted-foreground">Duration</dt>
-			<dd>
+			<Property label="Resources">
+				{shape(run.resources)}
+				{#if run.resources.time}
+					<span class="text-muted-foreground">· walltime {run.resources.time}</span>
+				{/if}
+				{#if run.resources.memory}
+					<span class="text-muted-foreground">· memory {run.resources.memory}</span>
+				{/if}
+			</Property>
+			<Property label="Accepted" value={when(run.created_at)} />
+			<Property label="Slurm job recorded" value={when(run.submitted_at)} />
+			<Property label="Finished" value={when(run.finished_at)} />
+			<Property label="Duration">
 				{elapsed(run)}
 				<span class="text-muted-foreground">(since accepted, including time queued)</span>
-			</dd>
-			<dt class="text-muted-foreground">Slurm job</dt>
-			<dd class="font-mono text-[12.5px]">
-				{run.slurm_job_id ?? '—'}{#if run.slurm_state}<span class="font-sans text-muted-foreground"
-						>{` · ${run.slurm_state}`}</span
-					>{/if}
-			</dd>
-		</dl>
+			</Property>
+			<Property label="Slurm job">
+				{#if run.slurm_job_id}<span class={CODE}>{run.slurm_job_id}</span>{:else}{@render missing(
+						'None yet'
+					)}{/if}
+				{#if run.slurm_state}<span class="text-muted-foreground">· {run.slurm_state}</span>{/if}
+			</Property>
+		</Properties>
 
-		<Section
-			title="Timeline"
-			lead="What Nest recorded for each attempt, oldest first. Nothing is inferred."
-			id="timeline-h"
-		>
+		<Section title="Timeline" id="timeline-h">
 			{#each detail.attempts as a (a.attempt)}
 				<div class="mb-4 last:mb-0">
 					{#if detail.attempts.length > 1}
-						<h3 class="mb-2 text-[13px] font-medium">Attempt {a.attempt}</h3>
+						<h3 class="mb-2 text-body font-medium">Attempt {a.attempt}</h3>
 					{/if}
-					<ol class="grid gap-1.5 text-[13px]" aria-label="Attempt {a.attempt} timeline">
+					<ol class="grid gap-1.5 text-body" aria-label="Attempt {a.attempt} timeline">
 						{#each steps(a) as s, i (i)}
 							<li
 								class="grid grid-cols-[0.75rem_1fr] items-baseline gap-2 sm:grid-cols-[0.75rem_11rem_1fr]"
 							>
 								<span
-									class={['size-1.5 translate-y-[-1px] rounded-full', DOT[s.tone]]}
+									class={['size-1.5 -translate-y-px rounded-full', DOT[s.tone]]}
 									aria-hidden="true"
 								></span>
 								<span class="hidden text-muted-foreground tabular-nums sm:inline">{when(s.at)}</span
 								>
-								<span class="break-words"
-									>{s.text}<span class="text-muted-foreground sm:hidden">
-										{s.at ? ` · ${when(s.at)}` : ''}</span
+								<span class="min-w-0 break-words"
+									>{s.text}<span class="text-muted-foreground sm:hidden"
+										>{s.at ? ` · ${when(s.at)}` : ''}</span
 									></span
 								>
 							</li>
 						{/each}
 					</ol>
 					{#if a.error_kind && a.attempt !== run.attempt}
-						<p class="mt-1 font-mono text-xs text-muted-foreground">{a.error_kind}</p>
+						<p class="mt-1 font-mono text-small text-muted-foreground">{a.error_kind}</p>
 					{/if}
 				</div>
 			{:else}
-				<p class="text-[13px] text-muted-foreground">No attempt recorded yet.</p>
+				<p class="text-body text-muted-foreground">No attempt recorded yet.</p>
 			{/each}
 		</Section>
 
 		{#if detail.attempts.length && run.terminal && run.slurm_job_id !== null}
 			{@const acct = detail.attempts[detail.attempts.length - 1].accounting}
-			<Section
-				title="Slurm accounting"
-				lead="What Slurm’s accounting reported for the latest attempt after its job ended. A value Slurm didn’t report is shown as not reported, never as zero."
-				id="accounting-h"
-			>
+			<Section title="Slurm accounting" id="accounting-h">
 				{#if !acct}
-					<p class="text-[13px] text-muted-foreground">
+					<p class="text-body text-muted-foreground">
 						Not collected: this run ended before Nest stored Slurm accounting.
 					</p>
 				{:else if acct.status === 'pending'}
-					<p class="text-[13px] text-muted-foreground" aria-live="polite">
+					<p class="text-body text-muted-foreground" aria-live="polite">
 						Waiting for Slurm’s accounting record. It usually appears within a few minutes of the
 						job ending; Nest keeps asking for up to a day.
 					</p>
 				{:else if acct.status === 'unavailable'}
-					<Callout tone="warn">
+					<Notice tone="warn">
 						Slurm reported no final accounting record before Nest stopped asking. Nothing is assumed
 						in its place.
-					</Callout>
+					</Notice>
 				{:else}
-					<dl
-						class="grid grid-cols-1 gap-x-4 gap-y-2 text-[13px] sm:grid-cols-[10rem_1fr]"
-						aria-label="Slurm accounting"
-					>
-						<dt class="text-muted-foreground">Queue wait</dt>
-						<dd class="tabular-nums">
-							{acct.queue_wait_seconds === null
-								? 'Not reported'
-								: span(acct.queue_wait_seconds * 1000)}
-						</dd>
-						<dt class="text-muted-foreground">Run time</dt>
-						<dd class="tabular-nums">
-							{acct.elapsed_seconds === null ? 'Not reported' : span(acct.elapsed_seconds * 1000)}
-						</dd>
-						<dt class="text-muted-foreground">Exit code</dt>
-						<dd>
-							<span class="font-mono text-[12.5px]">{acct.exit_code ?? 'Not reported'}</span>
-							{#if acct.slurm_state}<span class="text-muted-foreground"
-									>{` · ${acct.slurm_state}`}</span
+					<Properties label="Slurm accounting" class={WIDE_LABELS}>
+						<Property label="Queue wait">
+							{#if acct.queue_wait_seconds === null}{@render missing('Not reported')}{:else}{span(
+									acct.queue_wait_seconds * 1000
+								)}{/if}
+						</Property>
+						<Property label="Run time">
+							{#if acct.elapsed_seconds === null}{@render missing('Not reported')}{:else}{span(
+									acct.elapsed_seconds * 1000
+								)}{/if}
+						</Property>
+						<Property label="Exit code">
+							{#if acct.exit_code}<span class={CODE}>{acct.exit_code}</span>{:else}{@render missing(
+									'Not reported'
+								)}{/if}
+							{#if acct.slurm_state}<span class="text-muted-foreground">· {acct.slurm_state}</span
 								>{/if}
-						</dd>
-						<dt class="text-muted-foreground">CPUs</dt>
-						<dd>{cpuUse(acct)}</dd>
-						<dt class="text-muted-foreground">GPUs</dt>
-						<dd>{gpuUse(acct)}</dd>
-						<dt class="text-muted-foreground">Memory</dt>
-						<dd>{memoryUse(acct)}</dd>
-						<dt class="text-muted-foreground">Nodes</dt>
-						<dd
-							class={acct.node_list ? 'font-mono text-[12.5px] break-all' : 'text-muted-foreground'}
-						>
-							{acct.node_list ?? 'Not reported'}
-						</dd>
-					</dl>
+						</Property>
+						<Property label="CPUs" value={cpuUse(acct)} />
+						<Property label="GPUs" value={gpuUse(acct)} />
+						<Property label="Memory" value={memoryUse(acct)} />
+						<Property label="Nodes">
+							{#if acct.node_list}<span class="min-w-0 font-mono text-small break-all"
+									>{acct.node_list}</span
+								>{:else}{@render missing('Not reported')}{/if}
+						</Property>
+					</Properties>
 				{/if}
 			</Section>
 		{/if}
 
 		{#if detail.attempts.length}
 			{@const a = detail.attempts[detail.attempts.length - 1]}
-			<Section
-				title="Environment and runtime"
-				lead="The identity the latest attempt recorded. Runs from before Nest recorded a value show it as not recorded."
-				id="identity-h"
-			>
-				<dl class="grid grid-cols-1 gap-x-4 gap-y-2 text-[13px] sm:grid-cols-[10rem_1fr]">
-					<dt class="text-muted-foreground">Environment</dt>
-					<dd class="font-mono text-[12.5px] break-all">
-						{a.environment_digest ?? 'None sent (the worker’s own environment)'}
-					</dd>
-					<dt class="text-muted-foreground">Source</dt>
-					<dd class="font-mono text-[12.5px] break-all">{a.source_digest ?? 'None sent'}</dd>
-					<dt class="text-muted-foreground">Runtime image</dt>
-					{#if a.runtime_digest}
-						<dd class="font-mono text-[12.5px] break-all">{a.runtime_digest}</dd>
-					{:else}
-						<dd class="text-muted-foreground">Not recorded</dd>
-					{/if}
-					<dt class="text-muted-foreground">Worker protocol</dt>
-					<dd>{a.worker_protocol ?? 'Not recorded'}</dd>
+			<Section title="Environment and runtime" id="identity-h">
+				<Properties class={WIDE_LABELS}>
+					<Property label="Environment" mono={!!a.environment_digest}>
+						{#if a.environment_digest}<span class="min-w-0 break-all">{a.environment_digest}</span
+							>{:else}{@render missing('None sent (the worker’s own environment)')}{/if}
+					</Property>
+					<Property label="Source" mono={!!a.source_digest}>
+						{#if a.source_digest}<span class="min-w-0 break-all">{a.source_digest}</span
+							>{:else}{@render missing('None sent')}{/if}
+					</Property>
+					<Property label="Runtime image" mono={!!a.runtime_digest}>
+						{#if a.runtime_digest}<span class="min-w-0 break-all">{a.runtime_digest}</span
+							>{:else}{@render missing('Not recorded')}{/if}
+					</Property>
+					<Property label="Worker protocol">
+						{#if a.worker_protocol}{a.worker_protocol}{:else}{@render missing('Not recorded')}{/if}
+					</Property>
 					{#if a.nodes.length}
-						<dt class="text-muted-foreground">Nodes</dt>
-						<dd class="font-mono text-[12.5px] break-all">{a.nodes.join(', ')}</dd>
+						<Property label="Nodes" mono>
+							<span class="min-w-0 break-all">{a.nodes.join(', ')}</span>
+						</Property>
 					{/if}
-				</dl>
+				</Properties>
 			</Section>
 		{/if}
 
 		<Section title="Output" id="output-h">
 			{#if !detail.permissions.read_output}
-				<Callout>Output is visible to the submitter and Project admins.</Callout>
+				<Notice>Output is visible to the submitter and Project admins.</Notice>
 			{:else}
-				<h3 class="mb-2 text-[13px] font-medium">Result</h3>
-				<div class="mb-6 text-[13px]">
+				<h3 class="mb-2 text-body font-medium">Result</h3>
+				<div class="mb-6 text-body">
 					{#if detail.output.result === 'available'}
 						<p class="mb-2">
 							{run.outcome === 'raised' || run.state === 'FAILED'
 								? 'The function raised an exception; the SDK re-raises it, with its remote traceback.'
 								: 'The function returned a value.'}
-							The Console never opens it: a result is a pickled Python object, and opening one can run
-							code. Read it with the SDK:
+							<span class="text-muted-foreground">
+								The Console never opens it: a result is a pickled Python object, and opening one can
+								run code. Read it with the SDK:
+							</span>
 						</p>
 						<CopyBlock
-							label="Read the result"
-							lines={[
-								'import nest',
-								`value = nest.Execution.attach("${run.execution_id}").result()`
-							]}
+							label="Copy: Read the result"
+							text={`import nest\nvalue = nest.Execution.attach("${run.execution_id}").result()`}
 						/>
 					{:else if detail.output.result === 'pending'}
 						<p class="text-muted-foreground">No result yet: the run hasn’t finished.</p>
@@ -584,9 +554,13 @@
 					{/if}
 				</div>
 
-				<div class="mb-2 flex items-center gap-2">
+				<div class="mb-3 flex items-center gap-2 border-b border-divider">
 					{#if readsWorker || detail.permissions.build_log}
-						<Tabs.Root bind:value={() => logTab, pickLog} class="flex-1">
+						<!-- Narrow, the tabs scroll in their own box; the page never does. -->
+						<Tabs.Root
+							bind:value={() => logTab, pickLog}
+							class="min-w-0 flex-1 overflow-x-auto overflow-y-hidden"
+						>
 							<Tabs.List aria-label="Logs">
 								<Tabs.Trigger value="output">Output</Tabs.Trigger>
 								{#if readsWorker}
@@ -598,45 +572,45 @@
 							</Tabs.List>
 						</Tabs.Root>
 					{:else}
-						<h3 class="flex-1 text-[13px] font-medium">Output</h3>
+						<h3 class="flex h-9 flex-1 items-center text-body font-medium">Output</h3>
 					{/if}
 					{#if logTab !== 'build' && log?.status === 'available'}
-						<!-- The listener's own file download, not a Console page: resolve() doesn't apply. -->
-						<!-- eslint-disable svelte/no-navigation-without-resolve -->
-						<a
-							href="{path}/logs?stream={shown}&download=1"
-							class="inline-flex items-center gap-1 text-[13px] text-link underline-offset-3 hover:underline [&_svg]:size-3.5"
-							download="execution-{run.execution_id}-{shown}.log"
-						>
-							<DownloadIcon aria-hidden="true" />
-							{shown === 'worker' ? 'Download worker log' : 'Download output'}
-						</a>
-						<!-- eslint-enable svelte/no-navigation-without-resolve -->
+						{@render download(
+							`${path}/logs?stream=${shown}&download=1`,
+							`execution-${run.execution_id}-${shown}.log`,
+							shown === 'worker' ? 'Download worker log' : 'Download output'
+						)}
+					{:else if logTab === 'build' && buildLog?.status === 'available'}
+						{@render download(
+							`${path}/build-log?download=1`,
+							`execution-${run.execution_id}-build.log`,
+							'Download build log'
+						)}
 					{/if}
 				</div>
 				{#if logTab === 'build'}
 					{@render envLog()}
 				{:else if detail.output.log === 'batch'}
-					<p class="text-[13px] text-muted-foreground">
+					<p class="text-body text-muted-foreground">
 						A batch job writes its output wherever its own script says; Nest doesn’t keep it.
 					</p>
 				{:else if logError}
-					<Callout tone="bad">{logError}</Callout>
+					<Notice tone="bad">{logError}</Notice>
 				{:else if !log}
-					<p class="text-[13px] text-muted-foreground" aria-live="polite">
+					<p class="text-body text-muted-foreground" aria-live="polite">
 						{shown === 'worker' ? 'Reading the worker log…' : 'Reading the output…'}
 					</p>
 				{:else if log.status !== 'available'}
-					<p class="text-[13px] text-muted-foreground">{noLog(log, readsWorker)}</p>
+					<p class="text-body text-muted-foreground">{noLog(log, readsWorker)}</p>
 				{:else}
 					{#if shown === 'output' && log.rank !== null}
-						<p class="mb-2 text-xs text-muted-foreground">
+						<p class="mb-2 text-small text-muted-foreground">
 							Rank {log.rank} of this distributed run. Read another rank with
 							<code class="font-mono">nest execution logs --rank N</code>.
 						</p>
 					{/if}
 					{#if log.truncated}
-						<p class="mb-2 text-xs text-muted-foreground">
+						<p class="mb-2 text-small text-muted-foreground">
 							Showing the last {bytes(log.size - log.offset)} of {bytes(log.size)}, from the first
 							whole line. The download has up to 1 MiB;
 							<code class="font-mono"
@@ -646,18 +620,13 @@
 						</p>
 					{/if}
 					{#if log.text}
-						<!-- Text, never markup: Svelte escapes it. Focusable, so the keyboard scrolls it (WCAG 2.1.1). -->
-						<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-						<pre
-							class="max-h-[32rem] overflow-auto rounded-md border border-divider bg-muted/50 p-3 font-mono text-[12px] leading-[1.5] break-words whitespace-pre-wrap"
-							tabindex="0"
-							aria-label={shown === 'worker' ? 'Worker log' : 'Function output'}>{log.text}</pre>
+						{@render output(log.text, shown === 'worker' ? 'Worker log' : 'Function output')}
 					{:else}
-						<p class="text-[13px] text-muted-foreground">
+						<p class="text-body text-muted-foreground">
 							{shown === 'worker' ? 'The worker log is empty.' : 'The function printed nothing.'}
 						</p>
 					{/if}
-					<p class="mt-2 text-xs text-muted-foreground">
+					<p class="mt-2 text-small text-muted-foreground">
 						{shown === 'worker'
 							? 'The worker job’s own lines and, for runs before separate output, the function’s. Shown to Platform administrators only.'
 							: 'What the function wrote to stdout and stderr.'}
@@ -673,8 +642,10 @@
 		title="Cancel this run?"
 		description="Nest asks Slurm to cancel job {run.slurm_job_id ??
 			'(none yet)'}. Work it has done so far is lost, and it can’t be resumed."
-		confirm="Cancel run"
-		run={() =>
+		confirmLabel="Cancel run"
+		cancelLabel="Keep running"
+		danger
+		onconfirm={() =>
 			change(
 				async () => {
 					const outcome = await post<CancelOutcome>(`${path}/cancel`);
@@ -686,59 +657,60 @@
 	/>
 {/if}
 
-{#snippet logText(view: ExecutionLog, name: string)}
-	{#if view.truncated}
-		<p class="mb-2 text-xs text-muted-foreground">
-			Showing the last {bytes(view.size - view.offset)} of {bytes(view.size)}, from the first whole
-			line. The download has up to 1 MiB.
-		</p>
-	{/if}
-	{#if view.text}
-		<!-- Text, never markup: Svelte escapes it. Focusable, so the keyboard scrolls it (WCAG 2.1.1). -->
-		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-		<pre
-			class="max-h-[32rem] overflow-auto rounded-md border border-divider bg-muted/50 p-3 font-mono text-[12px] leading-[1.5] break-words whitespace-pre-wrap"
-			tabindex="0"
-			aria-label={name}>{view.text}</pre>
-	{:else}
-		<p class="text-[13px] text-muted-foreground">The log is empty.</p>
-	{/if}
+{#snippet missing(text: string)}
+	<span class="text-muted-foreground">{text}</span>
+{/snippet}
+
+<!-- Text, never markup: Svelte escapes it. Focusable, so the keyboard scrolls it (WCAG 2.1.1). -->
+{#snippet output(text: string, name: string, height = 'max-h-128')}
+	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+	<pre
+		class={[
+			'w-full overflow-auto rounded-md bg-card p-3 font-mono text-small leading-[1.5] break-words whitespace-pre-wrap',
+			height
+		]}
+		tabindex="0"
+		aria-label={name}>{text}</pre>
+{/snippet}
+
+<!-- The listener's own file download, not a Console page. -->
+{#snippet download(href: string, file: string, label: string)}
+	<Button size="bar" variant="quiet" icon="download" {href} download={file}>
+		<span class="max-sm:sr-only">{label}</span>
+	</Button>
 {/snippet}
 
 {#snippet envLog()}
-	{#if run}
-		<div class="mb-2 flex items-center gap-2">
-			<p class="flex-1 text-xs text-muted-foreground">
-				The latest attempt’s environment build job, for platform administrators. Members see only
-				its state and failure reason. Every read is audited.
+	<p class="mb-2 text-small text-muted-foreground">
+		The latest attempt’s environment build job, for platform administrators. Members see only its
+		state and failure reason. Every read is audited.
+	</p>
+	{#if !readsBuildLog}
+		<p class="text-body text-muted-foreground">
+			{latestBuild?.source === 'cache_hit'
+				? 'The environment was ready already (cache hit), so no build job ran.'
+				: 'No environment build recorded for the latest attempt.'}
+		</p>
+	{:else if buildLogError}
+		<Notice tone="bad">{buildLogError}</Notice>
+	{:else if !buildLog}
+		<p class="text-body text-muted-foreground" aria-live="polite">Reading the build log…</p>
+	{:else if buildLog.status !== 'available'}
+		<p class="text-body text-muted-foreground">{noLog(buildLog)}</p>
+	{:else}
+		{#if buildLog.truncated}
+			<p class="mb-2 text-small text-muted-foreground">
+				Showing the last {bytes(buildLog.size - buildLog.offset)} of {bytes(buildLog.size)}, from
+				the first whole line. The download has up to 1 MiB.
 			</p>
-			{#if buildLog?.status === 'available'}
-				<!-- eslint-disable svelte/no-navigation-without-resolve -->
-				<a
-					href="{path}/build-log?download=1"
-					class="inline-flex items-center gap-1 text-[13px] text-link underline-offset-3 hover:underline [&_svg]:size-3.5"
-					download="execution-{run.execution_id}-build.log"
-				>
-					<DownloadIcon aria-hidden="true" /> Download build log
-				</a>
-				<!-- eslint-enable svelte/no-navigation-without-resolve -->
-			{/if}
-		</div>
-		{#if !readsBuildLog}
-			<p class="text-[13px] text-muted-foreground">
-				{latestBuild?.source === 'cache_hit'
-					? 'The environment was ready already (cache hit), so no build job ran.'
-					: 'No environment build recorded for the latest attempt.'}
-			</p>
-		{:else if buildLogError}
-			<Callout tone="bad">{buildLogError}</Callout>
-		{:else if !buildLog}
-			<p class="text-[13px] text-muted-foreground" aria-live="polite">Reading the build log…</p>
-		{:else if buildLog.status !== 'available'}
-			<p class="text-[13px] text-muted-foreground">{noLog(buildLog)}</p>
-		{:else}
-			{@render logText(buildLog, 'Environment build log')}
-			<p class="mt-2 text-xs text-muted-foreground">Secrets this Nest knows of are shown as ***.</p>
 		{/if}
+		{#if buildLog.text}
+			{@render output(buildLog.text, 'Environment build log')}
+		{:else}
+			<p class="text-body text-muted-foreground">The log is empty.</p>
+		{/if}
+		<p class="mt-2 text-small text-muted-foreground">
+			Secrets this Nest knows of are shown as ***.
+		</p>
 	{/if}
 {/snippet}

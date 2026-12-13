@@ -16,7 +16,7 @@ from typing import Any, ClassVar
 
 from admin_fixture import owned_project
 from fake_smtp import FakeSMTPServer
-from test_console import OPS, _BrowserBase, _ConsoleBase
+from test_console import HOME, OPS, _BrowserBase, _ConsoleBase
 from test_email import CERTS, PASSWORD, email_config
 
 from nest.authz.email_test import TEST_EMAIL_LIMITS, TestEmailLimits
@@ -660,7 +660,7 @@ class _EmailBrowserBase(_EmailBase, _BrowserBase):
         me = self.sign_in()
         self.identities.grant_platform_role(me, **OPS)
         self.page.reload()
-        self.page.get_by_role("heading", name="Home", level=1).wait_for()
+        self.page.get_by_role("heading", name=HOME, level=1).wait_for()
         self.nav.get_by_role("link", name="Email").click()
         self.page.get_by_role("heading", name="Email", level=1).wait_for()
         return me
@@ -686,11 +686,13 @@ class EmailTestBrowserTests(_EmailBrowserBase):
         # The same address again, on purpose: a second message.
         page.get_by_role("button", name="Send test email").click()
         # The first notice can still be showing: wait for the second message itself.
-        page.wait_for_function("() => document.querySelectorAll('table tbody tr').length === 2")
+        page.wait_for_function(
+            "() => document.querySelectorAll('[role=table] [data-keyrow]').length === 2"
+        )
         self.deliver()
         page.wait_for_function(
-            "() => document.querySelectorAll('table tbody tr').length === 2"
-            " && [...document.querySelectorAll('table tbody tr')]"
+            "() => document.querySelectorAll('[role=table] [data-keyrow]').length === 2"
+            " && [...document.querySelectorAll('[role=table] [data-keyrow]')]"
             ".every(r => r.textContent.includes('Accepted by SMTP'))",
             timeout=15_000,
         )
@@ -720,11 +722,11 @@ class EmailTestBrowserTests(_EmailBrowserBase):
         # At a side-pane width the To column is hidden; the row still names the recipient.
         page.set_viewport_size({"width": 400, "height": 800})
         header = table.get_by_role("columnheader", name="To")
-        self.assertFalse(header.is_visible())
+        header.wait_for(state="hidden")
         self.assertTrue(table.get_by_text("to n•••@example.net").is_visible())
         page.set_viewport_size({"width": 1280, "height": 800})
+        header.wait_for()
         self.assertFalse(table.get_by_text("to n•••@example.net").is_visible())
-        self.assertTrue(header.is_visible())
         self.assert_clean()
 
     def test_a_refocus_check_keeps_the_page_unless_the_session_ended(self):
@@ -742,7 +744,7 @@ class EmailTestBrowserTests(_EmailBrowserBase):
         page.evaluate(visible)
         page.wait_for_timeout(500)
         # Said once, without taking the page away.
-        page.get_by_role("status").get_by_text("Nest couldn’t be reached").wait_for()
+        page.locator("[data-sonner-toast]").get_by_text("Nest couldn’t be reached").wait_for()
         self.context.set_offline(False)
         self.assertEqual(page.get_by_text("Nest is unavailable").count(), 0)
         page.get_by_role("heading", name="Email", level=1).wait_for()

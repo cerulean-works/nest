@@ -1,7 +1,6 @@
 <script lang="ts">
+	import { Input, Label, Select } from '@cerulean-works/ui';
 	import ActionDialog from '#lib/components/ActionDialog.svelte';
-	import { Input } from '#lib/components/ui/input/index.js';
-	import { Label } from '#lib/components/ui/label/index.js';
 	import type { Platform } from '#lib/types.ts';
 	import { adminChange } from './admin.ts';
 
@@ -20,6 +19,9 @@
 		if (open) platform = choices[0]?.slug ?? '';
 	});
 	const chosen = $derived(choices.find((p) => p.slug === platform));
+	const options = $derived(
+		choices.map((p) => ({ value: p.slug, label: `${p.display_name} (${p.slug})` }))
+	);
 </script>
 
 <ActionDialog
@@ -39,15 +41,12 @@
 	<div class="grid gap-1.5">
 		<Label for="grant-platform">Platform</Label>
 		{#if choices.length}
-			<select
-				id="grant-platform"
-				bind:value={platform}
-				class="h-8 rounded-md border border-input bg-transparent px-2 text-[13px] outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
-			>
-				{#each choices as p (p.id)}
-					<option value={p.slug}>{p.display_name} ({p.slug})</option>
-				{/each}
-			</select>
+			<Select.Root type="single" bind:value={platform} items={options}>
+				<Select.Trigger id="grant-platform" class="w-full" />
+				<Select.Content>
+					{#each options as o (o.value)}<Select.Item value={o.value} label={o.label} />{/each}
+				</Select.Content>
+			</Select.Root>
 		{:else}
 			<Input
 				id="grant-platform"
@@ -55,7 +54,7 @@
 				autocomplete="off"
 				placeholder="e.g. nano4"
 			/>
-			<p class="text-xs text-muted-foreground">
+			<p class="text-small text-muted-foreground">
 				This Nest didn’t list its Platforms, so type the Platform’s short name (its slug).
 			</p>
 		{/if}

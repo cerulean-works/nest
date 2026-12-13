@@ -1,36 +1,34 @@
 <script lang="ts">
+	import { Button, EmptyState, type BreadcrumbItem } from '@cerulean-works/ui';
 	import { resolve } from '$app/paths';
-	import type { Crumb } from '#lib/components/PageHeader.svelte';
-	import EmptyState from '#lib/components/EmptyState.svelte';
-	import PageHeader from '#lib/components/PageHeader.svelte';
+	import Page from '#lib/components/Page.svelte';
 	import SignedOutGate from './SignedOutGate.svelte';
 
 	interface Props {
 		why: 'missing' | 'refused' | 'signedOut';
 		/** The page's own title, kept when the caller just may not see it. */
 		title?: string;
-		trail?: Crumb[];
+		breadcrumbs?: readonly BreadcrumbItem[];
 	}
 
-	let { why, title = 'Project not available', trail = [] }: Props = $props();
+	let { why, title = 'Project not available', breadcrumbs = [] }: Props = $props();
 </script>
 
+<!-- What a Project's pages show in place of a read that gave nothing. -->
 {#if why === 'signedOut'}
 	<SignedOutGate />
 {:else}
-	<PageHeader title={why === 'missing' ? 'Project not available' : title} {trail} />
-	<main id="main" class="min-h-0 flex-1 overflow-y-auto" tabindex="-1">
-		<EmptyState variant="onboarding" title={why === 'missing' ? 'Project not available' : title}>
-			{#snippet lead()}
-				{why === 'missing'
-					? 'It doesn’t exist, or you no longer have access to it.'
-					: 'Only the Project’s Owner and Admins can see this.'}
-			{/snippet}
+	<Page title={why === 'missing' ? 'Project not available' : title} {breadcrumbs}>
+		<EmptyState
+			icon="lock"
+			title={why === 'missing' ? 'Project not available' : title}
+			description={why === 'missing'
+				? 'It doesn’t exist, or you no longer have access to it.'
+				: 'Only the Project’s Owner and Admins can see this.'}
+		>
 			{#snippet actions()}
-				<a href={resolve('/projects')} class="text-link underline-offset-3 hover:underline"
-					>Back to your Projects</a
-				>
+				<Button variant="link" href={resolve('/projects')}>Back to your Projects</Button>
 			{/snippet}
 		</EmptyState>
-	</main>
+	</Page>
 {/if}

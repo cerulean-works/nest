@@ -42,6 +42,10 @@ jobs:
       - name: Lint and format check
         run: pnpm run lint
 
+      # The component tests measure layout in a real browser.
+      - name: Install the test browser
+        run: pnpm exec playwright install --with-deps --only-shell chromium
+
       - name: Unit tests
         run: pnpm test
 

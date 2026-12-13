@@ -4,8 +4,8 @@ The CLI approval and code pages, the sign-in result and error page and the invit
 page (`_frame()` in `nest.auth.web`) link the Console's built stylesheet, whose
 `console/src/lib/listener.css` styles their classes from the Console's tokens. The
 first tests catch drift without a browser: a class the templates use but the
-stylesheet lacks, a page that links another stylesheet, or a built stylesheet whose
-tokens differ from `console/src/routes/layout.css`.
+stylesheet lacks, a page that links another stylesheet, or a dark theme that differs
+from the one `@cerulean-works/ui` gives the Console.
 
 The browser tests render each page in Chromium, under its real Content Security
 Policy, at desktop and phone widths in light and dark: the Console's tokens and
@@ -38,7 +38,6 @@ except ImportError:  # pragma: no cover - depends on the environment
 REQUIRED = os.environ.get("NEST_TEST_BROWSER_REQUIRED", "").strip() == "1"
 
 ROOT = Path(__file__).resolve().parents[1]
-LAYOUT = ROOT / "console" / "src" / "routes" / "layout.css"
 STYLESHEET = console_asset(CONSOLE_STYLESHEET.removeprefix("/console/"))
 assert STYLESHEET is not None
 CSS = STYLESHEET.content.decode()
@@ -107,27 +106,6 @@ PAGES = {
 }
 
 
-def _tokens(block: str) -> dict[str, str]:
-    return dict(re.findall(r"(--[\w-]+):\s*(#[0-9a-fA-F]{3,8})\b", block))
-
-
-def _short(color: str) -> str:
-    """`#aabbcc` as the minifier writes it, `#abc`."""
-    color = color.lower()
-    if len(color) == 7 and color[1::2] == color[2::2]:
-        return "#" + color[1::2]
-    return color
-
-
-def layout_tokens() -> tuple[dict[str, str], dict[str, str]]:
-    """The Console's light and dark color tokens, from its source stylesheet."""
-    text = LAYOUT.read_text(encoding="utf-8")
-    light = re.search(r"\n:root \{\n\tcolor-scheme: light;(.*?)\n\}", text, re.DOTALL)
-    dark = re.search(r"@variant theme-dark \{(.*?)\n\t\}", text, re.DOTALL)
-    assert light and dark
-    return _tokens(light.group(1)), _tokens(dark.group(1))
-
-
 class ListenerPagesShareTheConsoleStylesheet(unittest.TestCase):
     def test_every_page_links_the_console_stylesheet_and_runs_no_inline_style(self):
         self.assertIn(f'<link href="{CONSOLE_STYLESHEET}" rel="stylesheet">', console._INDEX)
@@ -178,24 +156,16 @@ class ListenerPagesShareTheConsoleStylesheet(unittest.TestCase):
         missing = sorted(n for n in used if not re.search(rf"\.{re.escape(n)}(?![\w-])", CSS))
         self.assertEqual(missing, [], "classes with no rule in console/src/lib/listener.css")
 
-    def test_built_stylesheet_carries_the_console_tokens(self):
-        if not LAYOUT.is_file():  # pragma: no cover - an installed package has no console/
-            self.skipTest("console/ sources are not present")
-        light, dark = layout_tokens()
-        self.assertEqual(light["--nest"], "#8db8e4")
-        self.assertEqual(light["--primary"], "#145a9a")
-        for tokens in (light, dark):
-            self.assertGreater(len(tokens), 30)
-            for name, value in tokens.items():
-                declared = re.findall(rf"{name}:(#[0-9a-f]+)", CSS.lower())
-                self.assertIn(_short(value), {_short(v) for v in declared}, name)
-        # The pages follow the operating system's appearance with the same dark tokens.
-        auto = re.search(
-            r"@media \(prefers-color-scheme:\s*dark\)\s*\{:root\.scheme-auto\{(.*?)\}", CSS
-        )
-        manual = re.search(r":root\.dark\{(.*?)\}", CSS)
-        assert auto and manual
-        self.assertEqual(auto.group(1), manual.group(1))
+    def test_the_pages_dark_theme_is_the_consoles(self):
+        # The library's dark tokens sit on `.dark`, which the Console's script sets. These pages
+        # run no script: listener.css repeats the tokens under the operating system's setting.
+        self.assertIn("--theme-accent:#8db8e4", CSS)
+        # Alone in its selector, and in order: the minifier splits each block by fallback.
+        manual = re.findall(r"(?<![\w,-])\.dark\{([^}]*)\}", CSS)
+        auto = re.findall(r"(?<![\w,-])\.scheme-auto\{([^}]*)\}", CSS)
+        self.assertIn("--theme-background:#17181b", ";".join(manual))
+        self.assertEqual(";".join(auto), ";".join(manual))
+        self.assertRegex(CSS, r"@media \(prefers-color-scheme:\s*dark\)\s*\{\.scheme-auto\{")
 
 
 # Runs in the page through the DevTools protocol, which the page's CSP does not govern.
@@ -243,15 +213,11 @@ _INSPECT = """
       ratio: contrast(over(rgba(getComputedStyle(el).color), bg), bg),
     });
   }
-  const root = getComputedStyle(document.documentElement);
   const card = document.querySelector('.page-card');
   return {
     texts,
-    sidebar: rgba(root.getPropertyValue('--sidebar')),
-    background: rgba(root.getPropertyValue('--background')),
     body: rgba(getComputedStyle(document.body).backgroundColor),
     card: rgba(getComputedStyle(card).backgroundColor),
-    primary: rgba(root.getPropertyValue('--primary')),
     button: (() => {
       const b = document.querySelector('.btn.primary');
       return b ? rgba(getComputedStyle(b).backgroundColor) : null;
@@ -264,6 +230,31 @@ _INSPECT = """
 }
 """
 
+# The Console's own theme, as its script sets it, read on the same page: what these must match.
+_CONSOLE_TOKENS = """
+(dark) => {
+  const root = document.documentElement;
+  const was = root.className;
+  root.className = dark ? 'dark' : '';
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 1;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const probe = document.body.appendChild(document.createElement('i'));
+  const read = (token) => {
+    probe.style.backgroundColor = `var(${token})`;
+    ctx.fillStyle = getComputedStyle(probe).backgroundColor;
+    ctx.fillRect(0, 0, 1, 1);
+    return [...ctx.getImageData(0, 0, 1, 1).data.slice(0, 3)];
+  };
+  const tokens = {
+    sidebar: read('--sidebar'), background: read('--background'), primary: read('--primary'),
+  };
+  probe.remove();
+  root.className = was;
+  return tokens;
+}
+"""
+
 _FOCUSED = """
 () => {
   const el = document.activeElement;
@@ -272,7 +263,6 @@ _FOCUSED = """
   return {
     tag: el.tagName.toLowerCase(),
     label: (el.getAttribute('aria-label') || el.textContent || el.name || '').trim(),
-    ring: style.boxShadow,
     outline: style.outlineStyle,
   };
 }
@@ -365,12 +355,8 @@ class ListenerPagesInABrowser(unittest.TestCase):
         return page, problems
 
     def test_pages_take_the_console_look_in_light_and_dark_at_both_widths(self):
-        light, dark = layout_tokens()
-        schemes: tuple[tuple[Literal["light", "dark"], dict[str, str]], ...] = (
-            ("light", light),
-            ("dark", dark),
-        )
-        for scheme, tokens in schemes:
+        schemes: tuple[Literal["light", "dark"], ...] = ("light", "dark")
+        for scheme in schemes:
             for width, height in ((1280, 860), (390, 844)):
                 page, problems = self.open(scheme, width, height)
                 for name in PAGES:
@@ -379,12 +365,15 @@ class ListenerPagesInABrowser(unittest.TestCase):
                         assert response is not None
                         page.evaluate("document.fonts.ready.then(() => true)")
                         seen = page.evaluate(_INSPECT)
+                        tokens = page.evaluate(_CONSOLE_TOKENS, scheme == "dark")
                         # The Console's planes: the card on the base plane, as its sign-in card.
-                        self.assertEqual(_hex(seen["sidebar"]), tokens["--sidebar"])
-                        self.assertEqual(_hex(seen["body"]), tokens["--sidebar"])
-                        self.assertEqual(_hex(seen["card"]), tokens["--background"])
+                        self.assertEqual(seen["body"][:3], tokens["sidebar"])
+                        self.assertEqual(seen["card"][:3], tokens["background"])
+                        self.assertEqual(
+                            _hex(tokens["background"]), "#17181b" if scheme == "dark" else "#ffffff"
+                        )
                         if seen["button"] is not None:
-                            self.assertEqual(_hex(seen["button"]), tokens["--primary"])
+                            self.assertEqual(seen["button"][:3], tokens["primary"])
                         self.assertIn("Host Grotesk", seen["font"])
                         self.assertTrue(seen["fontLoaded"], "the Console's font did not load")
                         self.assertLessEqual(seen["overflow"], 0, "the page scrolls sideways")
@@ -412,7 +401,7 @@ class ListenerPagesInABrowser(unittest.TestCase):
                         page.keyboard.press("Tab")
                         focused = page.evaluate(_FOCUSED)
                         assert focused is not None
-                        self.assertNotEqual(focused["ring"], "none", focused)
+                        self.assertEqual(focused["outline"], "solid", focused)
                         reached.append(focused["label"])
                     self.assertEqual(reached, labels)
             self.assertEqual(problems, [])

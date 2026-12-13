@@ -264,7 +264,10 @@ def test_a_failure_names_its_phase_and_the_console_page():
     progress.observe(status("RUNNING", job=12345))
     progress.finished()
     progress.close()
-    assert lines(stream)[-1] == f"nest: Failed while queued on Slurm after 12s. See {url}"
+    assert lines(stream)[-1] == (
+        "nest: Failed while queued on Slurm after 12s. Error: ConnectionError: gone. "
+        f"Execution {EXECUTION_ID}. See {url}"
+    )
     assert len(lines(stream)) == 3
 
 
@@ -276,6 +279,7 @@ def test_a_failure_without_a_console_points_at_the_cli():
     progress.failed(RuntimeError("build failed"))
     assert lines(stream)[-1] == (
         "nest: Failed while building the Python environment after 0s. "
+        "Error: RuntimeError: build failed. "
         f"See `nest execution status {EXECUTION_ID}`."
     )
 
@@ -501,6 +505,7 @@ def test_a_failure_after_polling_stopped_names_only_the_last_phase_seen(fast_pol
     progress.failed(ConnectionError("gone"))
     assert lines(stream)[-1] == (
         "nest: Failed after 1h 02m (last seen: queued on Slurm). "
+        "Error: ConnectionError: gone. "
         f"See `nest execution status {EXECUTION_ID}`."
     )
 
@@ -1007,11 +1012,14 @@ def test_an_unreachable_controller_prints_no_progress(monkeypatch, capfd):
         port = sock.getsockname()[1]
     monkeypatch.setenv("NEST_CONTROLLER_ADDRESS", f"127.0.0.1:{port}")
     monkeypatch.setenv("NEST_RPC_TIMEOUT", "5")
-    with pytest.raises(ConnectionError):
+    with pytest.raises(ConnectionError) as caught:
         call()
     out, err = capfd.readouterr()
     assert out == ""
-    assert err.splitlines() == ["nest: Failed after 0s."]
+    assert err.splitlines() == [
+        "nest: Failed after 0s; no execution ID was received. "
+        "Error: ConnectionError: " + caught.value.args[0].splitlines()[0].rstrip(".") + "."
+    ]
 
 
 def test_the_stage_field_keeps_its_number_beside_accounting():
@@ -1179,3 +1187,24 @@ def test_a_remote_call_without_an_environment_reports_no_environment(controller,
     _, err = capfd.readouterr()
     assert "Environment" not in err
     assert "nest: Queued on Slurm (job 31)" in err.splitlines()
+
+
+def test_a_failure_without_an_execution_id_says_so_and_gives_the_reason():
+    progress, stream = plain()
+    progress.start()
+    progress.failed(ValueError("submit refused.\nsecond line"))
+    assert lines(stream)[-1] == (
+        "nest: Failed after 0s; no execution ID was received. Error: ValueError: submit refused."
+    )
+
+
+def test_a_failure_with_an_id_and_a_console_names_id_kind_and_reason():
+    progress, stream = plain()
+    progress.start()
+    url = run_url("https://nest.example", PROJECT, EXECUTION_ID)
+    progress.accepted(EXECUTION_ID, url)
+    progress.failed(RuntimeError(""))
+    assert lines(stream)[-1] == (
+        f"nest: Failed while preparing after 0s. Error: RuntimeError. Execution {EXECUTION_ID}. "
+        f"See {url}"
+    )

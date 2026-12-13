@@ -26,10 +26,13 @@ export const NEED: Record<string, string> = {
 	account: 'a Slurm account'
 };
 
-/** The status line of a Project: its tone and words. */
-export function status(e: Eligibility): { tone: 'ok' | 'warn' | 'plain'; text: string } {
-	if (!e.known) return { tone: 'plain', text: 'Not reported' };
-	if (e.eligible) return { tone: 'ok', text: 'Can run here' };
+/** The status line of a Project: its state (a StateMark's) and words. */
+export function status(e: Eligibility): {
+	state: 'finished' | 'preempting' | 'idle';
+	text: string;
+} {
+	if (!e.known) return { state: 'idle', text: 'Not reported' };
+	if (e.eligible) return { state: 'finished', text: 'Can run here' };
 	const needs = e.reasons.map((r) => NEED[r] ?? 'a requirement');
-	return { tone: 'warn', text: needs.length ? `Needs ${list(needs)}` : 'Can’t run yet' };
+	return { state: 'preempting', text: needs.length ? `Needs ${list(needs)}` : 'Can’t run yet' };
 }

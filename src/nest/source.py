@@ -58,7 +58,7 @@ import zlib
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 logger = logging.getLogger(__name__)
 
@@ -312,7 +312,10 @@ class SourcePackage:
         root (`Path`): The project root it was taken from.
         archive (`bytes`): gzip-compressed deterministic tar.
         digest (`str`): `sha256:` of the uncompressed tar.
-        python_paths (`tuple[str, ...]`): Archive directories for `sys.path`.
+        python_paths (`tuple[str, ...]`): Archive directories for `sys.path`, in
+            order: the import roots of the local packages the packaged `uv.lock`
+            installs from inside the root (see [`source.local_import_roots`]),
+            then the discovered ones that the archive holds.
         files (`int`): Members in the archive.
         size (`int`): Bytes of file content, before compression.
         python_sources (`Mapping[str, bytes]`): The archive's regular `.py` files
@@ -530,6 +533,86 @@ def discover(func: Callable, root: Path | None = None) -> SourceRoot | None:
     if _inside(nest_dir, project) and not _is_installation(nest_dir, nest=False):
         return None
     return SourceRoot(project, tuple(_python_paths(project)))
+
+
+LOCAL_SOURCES = ("editable", "path", "directory", "virtual")
+"""`uv.lock` package source kinds that name a local directory."""
+
+_IMPORTABLE_SOURCES = ("editable", "path", "directory")
+"""Local source kinds whose package uv installs (a `virtual` one it does not)."""
+
+
+def _lock_sources(uv_lock: bytes, kinds: Iterable[str]) -> set[str]:
+    """The `source` values of `kinds` in `uv.lock`; an unreadable lock has none."""
+    try:
+        lock = tomllib.loads(uv_lock.decode("utf-8"))
+    except UnicodeDecodeError, tomllib.TOMLDecodeError:
+        return set()
+    packages = lock.get("package", [])
+    if not isinstance(packages, list):
+        return set()
+    found = set()
+    for package in packages:
+        source = package.get("source") if isinstance(package, dict) else None
+        if not isinstance(source, dict):
+            continue
+        for kind in kinds:
+            value = source.get(kind)
+            if isinstance(value, str) and value:
+                found.add(value)
+    return found
+
+
+def local_packages(uv_lock: bytes) -> list[str]:
+    """
+    The directories other than the root (`.`) that `uv.lock` installs packages
+    from, as the lock names them: workspace members and path dependencies. The
+    Controller builds an environment from `pyproject.toml` and `uv.lock` alone,
+    without them, so such a lock cannot be built there. An unreadable lock names
+    none.
+    """
+    return sorted(v for v in _lock_sources(uv_lock, LOCAL_SOURCES) if v != ".")
+
+
+def local_package_dir(value: str) -> str | None:
+    """
+    A `uv.lock` source path (relative to the root, where uv keeps the lock),
+    normalized, or `None` for the root itself or a path outside it.
+    """
+    if PureWindowsPath(value).is_absolute() or PurePosixPath(value).is_absolute():
+        return None
+    normalized = posixpath.normpath(value.replace("\\", "/"))
+    if normalized == "." or normalized == ".." or normalized.startswith("../"):
+        return None
+    return normalized
+
+
+def local_import_roots(uv_lock: bytes, directories: set[str], files: set[str]) -> list[str]:
+    """
+    The `sys.path` entries of the local packages `uv.lock` installs from inside
+    the root (workspace members and path/directory dependencies; see
+    [`source.local_packages`]): `<pkg>/src` when the archive has that directory
+    and it is not a package itself, otherwise `<pkg>`. A package outside the root,
+    or whose directory the archive does not hold (excluded, or a file such as a
+    wheel), adds none. The paths are relative to the root, like every Python path.
+
+    Args:
+        uv_lock (`bytes`): The root's `uv.lock` as packaged.
+        directories (`set[str]`): The archive's directories (`"."` and every parent
+            of a member).
+        files (`set[str]`): The archive's regular files.
+    """
+    found = []
+    for value in sorted(_lock_sources(uv_lock, _IMPORTABLE_SOURCES)):
+        package = local_package_dir(value)
+        if package is None:
+            continue
+        src = f"{package}/src"
+        if src in directories and f"{src}/__init__.py" not in files:
+            found.append(src)
+        elif package in directories:
+            found.append(package)
+    return sorted(set(found))
 
 
 # Packaging
@@ -766,7 +849,17 @@ def package(source: SourceRoot) -> SourcePackage:
             f"{MAX_ARCHIVE_BYTES}-byte limit. {hint}"
         )
     directories = _directories(name for name, *_ in entries)
-    python_paths = tuple(p for p in source.python_paths if p in directories)[:MAX_PYTHON_PATHS]
+    lock = next((d for n, d, _, _ in entries if n == "uv.lock" and d is not None), None)
+    regular = {name for name, data, _, _ in entries if data is not None}
+    local = local_import_roots(lock or b"", directories, regular)
+    # Discovered paths keep priority for the cap; a local root is never among them,
+    # so its place does not depend on what the client process imported.
+    found = [p for p in source.python_paths if p in directories and p not in local]
+    found = found[:MAX_PYTHON_PATHS]
+    local = local[: MAX_PYTHON_PATHS - len(found)]
+    # Ahead of the root, so a project directory named like its module (which would
+    # import as an empty namespace package) cannot shadow the package (#366).
+    python_paths = (*local, *found)
     if left_out:
         # A file the code needs may have matched a default rule: say which were left out.
         logger.debug(
@@ -832,6 +925,18 @@ def packaged_file(package: SourcePackage, name: str) -> bytes | None:
             return None
         handle = tar.extractfile(member)
         return handle.read() if handle is not None else None
+
+
+def unsent_local_packages(package: SourcePackage, local: Iterable[str]) -> list[str]:
+    """
+    The entries of `local` (`uv.lock` source paths, see [`source.local_packages`])
+    that `package` does not hold: outside the root, or a directory or file the
+    source left out.
+    """
+    with tarfile.open(fileobj=io.BytesIO(package.archive), mode="r:gz") as tar:
+        names = tar.getnames()
+    present = _directories(names) | set(names)
+    return [v for v in local if (d := local_package_dir(v)) is None or d not in present]
 
 
 def verify(archive: bytes, digest: str, python_paths: Iterable[str]) -> VerifiedSource:

@@ -112,6 +112,22 @@ SUBMIT_RETRIES = 3
 _RETRYABLE = frozenset({grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED})
 
 
+NO_MESSAGE_SHOWN = (
+    "no message shown: none was recorded, or it is visible only to the submitter and Project admins"
+)
+"""
+Said in place of an empty `error_message`. The wire carries no flag for "withheld"
+(#338), and a failure such as a Slurm timeout has no message at all, so the note
+covers both without claiming either.
+"""
+
+
+def error_text(kind: str | None, message: str | None) -> str:
+    """`kind: message`, or the kind with a note when the message is empty."""
+    kind = kind or "unknown_error"
+    return f"{kind}: {message}" if message else f"{kind} ({NO_MESSAGE_SHOWN})"
+
+
 @dataclass(frozen=True)
 class ExecutionStatus:
     """
@@ -895,7 +911,7 @@ class Execution:
             raise ExecutionCancelledError(f"Execution {self.id} was cancelled", **details)
         if status.state == "FAILED" and status.error_kind != "remote_application_error":
             raise ExecutionFailedError(
-                f"Execution {self.id} failed ({status.error_kind}): {status.error_message or ''}",
+                f"Execution {self.id} failed: {error_text(status.error_kind, status.error_message)}",
                 **details,
             )
         config = load_client_config()
