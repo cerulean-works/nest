@@ -1370,7 +1370,8 @@ def main(argv: list[str] | None = None) -> int:
             return 130
         except (PermissionError, RuntimeError, OSError, AuthError, grpc.RpcError) as exc:
             # Refused, not found, not signed in, or a Controller error: never a pass.
-            print(f"nest: {exc}", file=sys.stderr)
+            plain = isinstance(exc, grpc.RpcError) and not isinstance(exc, RuntimeError)
+            print(f"nest: {_rpc_text(exc) if plain else exc}", file=sys.stderr)
             return 1
     if args.command in ("projects", "project", "partitions", "partition", "gpu-types", "gpu-type"):
         try:

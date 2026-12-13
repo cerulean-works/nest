@@ -44,9 +44,11 @@ def is_version(value: str) -> bool:
 def _requires_python(content: bytes) -> str | None:
     """The top-level `requires-python` of a uv.lock, or of a pyproject.toml's `[project]`."""
     try:
-        data = tomllib.loads(content.decode())
+        data = tomllib.loads(content.decode("utf-8-sig"))
     except UnicodeDecodeError, tomllib.TOMLDecodeError:
-        return None  # uv reports an unreadable file itself
+        return (
+            None  # uv reports an unreadable file itself (it reads a UTF-8 BOM, as `utf-8-sig` does)
+        )
     value = data.get("requires-python")
     if value is None:
         project = data.get("project")

@@ -405,7 +405,9 @@ def _controller_error(
             + (" Nothing was run." if submits else "")
         )
 
-    if status in _REFUSAL_STATUSES:
+    # A call the Controller tagged with an error kind (such as a fenced submission)
+    # keeps its own handling.
+    if status in _REFUSAL_STATUSES and ERROR_KIND_METADATA not in metadata:
         return _refusal(call, status)
 
     if not submits:
@@ -468,6 +470,8 @@ _REFUSAL_STATUSES = frozenset(
         grpc.StatusCode.RESOURCE_EXHAUSTED,
         grpc.StatusCode.INVALID_ARGUMENT,
         grpc.StatusCode.OUT_OF_RANGE,
+        grpc.StatusCode.ABORTED,  # [outcome_unknown], [attempt_in_flight]
+        grpc.StatusCode.ALREADY_EXISTS,  # [execution_closed], a duplicate submission
     }
 )
 """Statuses the Controller returns when it refuses a request, a limit for example."""
