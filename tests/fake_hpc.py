@@ -107,12 +107,15 @@ def build_worker_bundle(directory: Path, *, marker: str | None = None) -> Path:
     return directory
 
 
-def nest_git_lock(*, without: tuple[str, ...] = (), extra: str = "") -> str:
+def nest_git_lock(
+    *, without: tuple[str, ...] = (), extra: str = "", distribution: str = "nest"
+) -> str:
     """
     A uv.lock as the Main quickstart makes it (#375): `nest` from Git, its locked
     runtime dependencies (the test interpreter's, transitively) and `six` from PyPI,
     for the project `demo`. `without` leaves packages out, as a lock made for an
-    older `nest` would; `extra` is appended.
+    older `nest` would; `extra` is appended. `distribution` names Nest's package:
+    `cerulean-nest` after its PyPI rename.
     """
     from importlib import metadata
 
@@ -136,7 +139,7 @@ def nest_git_lock(*, without: tuple[str, ...] = (), extra: str = "") -> str:
     lock = 'version = 1\nrequires-python = ">=3.14"\n\n'
     lock += '[[package]]\nname = "demo"\nversion = "0"\nsource = { virtual = "." }\n\n'
     lock += (
-        '[[package]]\nname = "nest"\nversion = "0.1.0a5"\nsource = { git = '
+        f'[[package]]\nname = "{distribution}"\nversion = "0.1.0a5"\nsource = {{ git = '
         '"https://github.com/cerulean-works/nest?rev=main#c9e1b0e4f2a1d3c5b7e9f0a2c4d6e8f1a3b5c7d9" }\n'
     )
     for name in sorted(names | {"six"}):

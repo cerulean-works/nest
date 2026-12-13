@@ -324,11 +324,11 @@ def check_supplied_nest(user_python: str) -> None:
     this `nest`'s metadata (`Requires-Dist`, with markers for this interpreter, and
     those of the extras it names) is installed there, at an allowed version.
 
-    Checks only when the environment's `uv.lock` pins `nest`: the build skipped that
-    one, and the environment holds its dependencies, which may be older or fewer
+    Checks only when the environment's `uv.lock` pins a Nest distribution
+    ([`worker.NEST_DISTRIBUTIONS`]): the build skipped that one, and the environment holds its dependencies, which may be older or fewer
     than this `nest`'s. Code in an environment whose lock does not pin `nest` never
     imported it, so nothing is checked then. Nothing is checked either when this
-    `nest` has no metadata (a checkout run without installing it).
+    `nest` has no metadata under either name (a checkout run without installing it).
 
     The environment's packages are read from its `site-packages` and the
     directories its `.pth` files add, as the user interpreter's `site` would.
@@ -346,9 +346,14 @@ def check_supplied_nest(user_python: str) -> None:
     # <environment>/runtimes/<runtime>/.venv: see environment-smoke.sbatch.
     if not _locks_nest(venv.parent.parent.parent / "uv.lock"):
         return
-    try:
-        own = metadata.distribution("nest")
-    except metadata.PackageNotFoundError:
+    own = None
+    for name in NEST_DISTRIBUTIONS:
+        try:
+            own = metadata.distribution(name)
+            break
+        except metadata.PackageNotFoundError:
+            continue
+    if own is None:
         logger.warning("Supplied nest has no metadata; environment not checked")
         return
     installed = {
@@ -387,8 +392,15 @@ def check_supplied_nest(user_python: str) -> None:
         )
 
 
+NEST_DISTRIBUTIONS = ("cerulean-nest", "nest")
+"""
+The distribution names of the `nest` package: `cerulean-nest` on PyPI, and `nest`
+in a Git install before the rename. `environment-smoke.sbatch` skips both.
+"""
+
+
 def _locks_nest(lock: Path) -> bool:
-    """Whether the uv.lock at `lock` has a package named `nest`; False if unreadable."""
+    """Whether the uv.lock at `lock` pins a Nest distribution; False if unreadable."""
     import tomllib
 
     try:
@@ -396,7 +408,7 @@ def _locks_nest(lock: Path) -> bool:
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         logger.warning("Environment lock unreadable path=%s: %s", lock, type(exc).__name__)
         return False
-    return any(isinstance(p, dict) and p.get("name") == "nest" for p in packages)
+    return any(isinstance(p, dict) and p.get("name") in NEST_DISTRIBUTIONS for p in packages)
 
 
 def _site_dirs(venv: Path) -> list[Path]:

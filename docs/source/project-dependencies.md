@@ -130,10 +130,10 @@ supported yet: builds use no host or operator credentials. See
 
 ### `nest` itself is supplied by the worker
 
-The `nest` that your `uv.lock` pins is never installed in the remote environment,
-whatever its source: the Main quickstart's
-`uv add "nest @ git+https://github.com/cerulean-works/nest@<commit>"`, a release
-tag, or PyPI. The build installs every other locked package, including `nest`'s own
+The Nest distribution that your `uv.lock` pins is never installed in the remote
+environment, whatever its source or name: `nest` from Git, as in
+`uv add "nest @ git+https://github.com/cerulean-works/nest@<commit>"` or a release
+tag, or `cerulean-nest`, from PyPI or Git. The build installs every other locked package, including `nest`'s own
 dependencies, so a Git-pinned `nest` needs no Git on the HPC. In the call, `import
 nest` loads the Nest version the Platform's worker runs; `nest.__version__` there
 reads `0+unknown`. That `nest` imports against the packages your lock installed,
@@ -143,7 +143,7 @@ for an older `nest`, after the Platform upgraded), fails it without running, as 
 `RemoteExecutionError` with `remote_type`
 `nest.errors.SuppliedNestRequirementsError` that names each unmet requirement.
 Update the lock to the Nest the Platform runs (`uv lock --upgrade-package nest`,
-or pin its commit) and call again. A lock without `nest` is not checked. Any
+or pin its commit) and call again. A lock without either name is not checked. Any
 other Git dependency is still installed from Git and needs the runtime image's
 Git, as below; without it the build fails and names those packages.
 

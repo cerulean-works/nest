@@ -687,12 +687,10 @@ def test_git_dependency_without_git_in_image_fails_with_diagnostic(slurm_control
     assert _worker_jobs(hpc) == []
 
 
-NEST_GIT_LOCK = nest_git_lock()
-"""A lock as the Main quickstart makes it: `nest` from Git, PyPI packages (#375)."""
-
-
-def test_git_pinned_nest_builds_without_git_in_image(slurm_controller, hpc, project):
-    (project / "uv.lock").write_text(NEST_GIT_LOCK)
+@pytest.mark.parametrize("distribution", ["nest", "cerulean-nest"])
+def test_git_pinned_nest_builds_without_git_in_image(slurm_controller, hpc, project, distribution):
+    # `cerulean-nest`: the distribution's name after its PyPI rename (#370).
+    (project / "uv.lock").write_text(nest_git_lock(distribution=distribution))
     _remove_git_from_image(hpc)
 
     @nest.remote(project=project)
@@ -705,7 +703,12 @@ def test_git_pinned_nest_builds_without_git_in_image(slurm_controller, hpc, proj
 
     nest_file, prefix = where.remote()
     [sync] = [c for c in hpc.calls("uv") if c["argv"][0] == "sync"]
-    assert sync["argv"][-2:] == ["--no-install-package", "nest"]
+    assert sync["argv"][-4:] == [
+        "--no-install-package",
+        "nest",
+        "--no-install-package",
+        "cerulean-nest",
+    ]
     assert "Environment ready" in hpc.job_output(_build_jobs(hpc)[0]["job_id"])
     # The call ran in the project environment, importing the worker's own nest.
     [runtime] = _runtimes(hpc)
@@ -716,12 +719,15 @@ def test_git_pinned_nest_builds_without_git_in_image(slurm_controller, hpc, proj
     assert not list((runtime / ".venv").glob("lib/python*/site-packages/nest"))
 
 
+@pytest.mark.parametrize("distribution", ["nest", "cerulean-nest"])
 def test_an_environment_locked_for_an_older_nest_is_refused_before_the_call(
-    slurm_controller, hpc, project
+    slurm_controller, hpc, project, distribution
 ):
     # Review of #391: a lock made for a nest before `packaging` lacks it; the
-    # worker's nest would fail to import mid-call.
-    (project / "uv.lock").write_text(nest_git_lock(without=("packaging",)))
+    # worker's nest would fail to import mid-call. Under either distribution name.
+    _remove_git_from_image(hpc)
+    lock = nest_git_lock(without=("packaging",), distribution=distribution)
+    (project / "uv.lock").write_text(lock)
 
     @nest.remote(project=project)
     def ping():
@@ -749,7 +755,7 @@ def test_an_environment_without_nest_in_its_lock_is_not_checked(slurm_controller
 
 
 def test_another_git_dependency_beside_nest_still_needs_git(slurm_controller, hpc, project):
-    (project / "uv.lock").write_text(NEST_GIT_LOCK + GIT_LOCK.split("\n", 2)[2])
+    (project / "uv.lock").write_text(nest_git_lock() + GIT_LOCK.split("\n", 2)[2])
     _remove_git_from_image(hpc)
 
     @nest.remote(project=project)

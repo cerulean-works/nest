@@ -289,6 +289,10 @@ def test_the_supplied_nest_check_names_old_and_missing_requirements(tmp_path):
     assert "packaging>=24.0 (found 1.0)" in message
     assert "cloudpickle (not installed)" in message
     assert "grpcio" not in message  # Found through the .pth file.
+    # The same for a lock that names Nest's distribution after its PyPI rename (#370).
+    (environment / "uv.lock").write_text('version = 1\n\n[[package]]\nname = "cerulean-nest"\n')
+    with pytest.raises(SuppliedNestRequirementsError):
+        worker.check_supplied_nest(python)
 
 
 def test_read_outcome_reports_an_invalid_or_oversized_record():

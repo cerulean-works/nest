@@ -185,8 +185,9 @@
 ## Operators
 
 - **A Git-pinned `nest` no longer needs Git on the HPC (#375).** The environment
-  build skips the `nest` a project's `uv.lock` pins (`uv sync
-  --no-install-package nest`, still installing its dependencies), so a project
+  build skips the Nest distribution a project's `uv.lock` pins, under either name
+  (`uv sync --no-install-package nest --no-install-package cerulean-nest`, still
+  installing its dependencies), so a project
   made as the Main quickstart says builds with a runtime image that has no Git.
   The worker supplies its own `nest` to the call instead, first on `sys.path`:
   user code importing `nest` gets the worker's version. When the lock pins `nest`,

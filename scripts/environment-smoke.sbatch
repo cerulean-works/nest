@@ -67,16 +67,17 @@ redact() {
 }
 
 # The worker supplies `nest` to every call from its own bundle, first on sys.path,
-# so the build never installs the `nest` a uv.lock pins (the Main quickstart pins it
-# from Git) and needs no git for it. Its dependencies are still installed.
-SUPPLIED_PACKAGE=nest
+# so the build never installs the Nest distribution a uv.lock pins (the Main
+# quickstart pins it from Git) and needs no git for it. Its dependencies are still
+# installed. Both of its distribution names: `nest`, and `cerulean-nest` on PyPI.
+SUPPLIED_PACKAGES=(nest cerulean-nest)
 
-# The uv.lock packages other than $SUPPLIED_PACKAGE that come from Git, one per line.
+# The uv.lock packages other than ${SUPPLIED_PACKAGES[*]} that come from Git, one per line.
 git_packages() {
-    awk -v supplied="$SUPPLIED_PACKAGE" '
+    awk -v supplied=" ${SUPPLIED_PACKAGES[*]} " '
         /^\[\[package\]\]$/ { name = "" }
         /^name = "/ { name = $3; gsub(/"/, "", name) }
-        /^source = \{ git = / && name != supplied { print name }
+        /^source = \{ git = / && index(supplied, " " name " ") == 0 { print name }
     ' "$ENV_DIR/uv.lock"
 }
 
@@ -210,8 +211,11 @@ else
             export GIT_SSH_COMMAND="ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentityAgent=none -o PubkeyAuthentication=no -o HostbasedAuthentication=no -o GSSAPIAuthentication=no"
             unset SSH_AUTH_SOCK GIT_ASKPASS SSH_ASKPASS
 
-            uv sync --frozen --no-dev --no-install-project --no-install-package "$4"
-        ' sh "$ENV_ID" "$RUNTIME_ID" "$LINK_MODE" "$SUPPLIED_PACKAGE" 2>&1 | redact || status=$?
+            # The rest of the arguments: the packages the worker supplies.
+            shift 3
+            for package; do set -- "$@" --no-install-package "$package"; shift; done
+            uv sync --frozen --no-dev --no-install-project "$@"
+        ' sh "$ENV_ID" "$RUNTIME_ID" "$LINK_MODE" "${SUPPLIED_PACKAGES[@]}" 2>&1 | redact || status=$?
 
     rm -rf "$BUILD_HOME"
 
