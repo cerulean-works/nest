@@ -271,10 +271,12 @@ def _run_build_script(tmp_path, apptainer: str | None) -> subprocess.CompletedPr
     # A PATH with what the script runs before its check, and no apptainer.
     tools = tmp_path / "bin"
     tools.mkdir()
-    (tools / "hostname").symlink_to(shutil.which("hostname"))
+    hostname, bash = shutil.which("hostname"), shutil.which("bash")
+    assert hostname is not None and bash is not None
+    (tools / "hostname").symlink_to(hostname)
     args = [ENV_ID, str(workdir), "copy"] + ([apptainer] if apptainer is not None else [])
     return subprocess.run(
-        [shutil.which("bash"), str(BUILD_SCRIPT), *args],
+        [bash, str(BUILD_SCRIPT), *args],
         env={"PATH": str(tools)},
         capture_output=True,
         text=True,
