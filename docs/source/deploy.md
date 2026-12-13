@@ -445,7 +445,9 @@ deprecation warning naming each variable the file could hold. To move:
    `*_file` keys name. Replace `NEST_PLATFORMS`, `NEST_PLATFORM_<ID>_*` and
    `NEST_PLATFORMS_ENV` with `[[platforms]]` tables.
 3. Check the candidate before anything restarts, in the running Controller
-   container, with the variables it replaces treated as unset. The old and new
+   container, with the variables it replaces treated as unset. That container must
+   already run a release with the configuration file: upgrade first, unchanged and
+   environment-only, then migrate in a separate change. The old and new
    Platform forms cannot both be set (`NEST_PLATFORMS_ENV` together with
    `[[platforms]]` is refused), so a check that leaves them set fails even for a
    correct file. With Compose and Dokploy, pass the candidate as `NEST_CONFIG_TOML`
