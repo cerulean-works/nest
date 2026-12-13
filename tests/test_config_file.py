@@ -88,7 +88,9 @@ class SchemaTests(FileTestCase):
         }
         # `[[platforms]]` replaces these; the Tailscale key belongs to the sidecar.
         platforms = {"NEST_PLATFORMS", *config_file.REPLACED_BY_PLATFORMS}
-        outside = client | platforms | set(RESERVED_SETTINGS) | {"NEST_TAILSCALE_AUTHKEY"}
+        # The image build sets NEST_BUILD_REVISION; an operator never configures it.
+        image = {"NEST_BUILD_REVISION"}
+        outside = client | platforms | image | set(RESERVED_SETTINGS) | {"NEST_TAILSCALE_AUTHKEY"}
         envs = [s.env for s in config_file.SETTINGS]
         self.assertEqual(len(envs), len(set(envs)), "a variable has two keys")
         keys = [s.key for s in config_file.SETTINGS]
