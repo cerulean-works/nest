@@ -164,8 +164,9 @@ def _reason(error: BaseException | None) -> str | None:
         return None
     if isinstance(error, grpc.RpcError) and callable(getattr(error, "code", None)):
         # A raw grpc error would print its internal repr: show its status and details.
-        code = error.code()
-        details = (error.details() if callable(getattr(error, "details", None)) else "") or ""
+        call: Any = error
+        code = call.code()
+        details = (call.details() if callable(getattr(call, "details", None)) else "") or ""
         text = f"{code.name}: {details}".strip().rstrip(":") if code else details
         kind = ""
     else:
