@@ -53,11 +53,21 @@ class DropMicrosoftAptSourceTest(unittest.TestCase):
             "microsoft.sources",
             "Types: deb\nURIs: https://packages.microsoft.com/ubuntu/26.04/prod\nSuites: resolute\n",
         )
-        commented = self.write("vscode.list", "# see https://example.com/docs\n" + MICROSOFT)
+        commented = self.write(
+            "vscode.list", "# see https://example.com/docs\n# deb file:/old main\n" + MICROSOFT
+        )
+        spaced_options = self.write(
+            "azure-cli.list",
+            "deb [ arch=amd64 signed-by=/usr/share/keyrings/microsoft.gpg ] "
+            "https://packages.microsoft.com/repos/azure-cli/ resolute main\n",
+        )
+        no_space = self.write(
+            "edge.sources", "Types: deb\nuris:https://packages.microsoft.com/repos/edge\n"
+        )
 
         out = self.run_script()
 
-        for path in (listed, deb822, commented):
+        for path in (listed, deb822, commented, spaced_options, no_space):
             self.assertFalse(path.exists(), path.name)
             self.assertIn(f"Removing {path}", out)
 
@@ -67,12 +77,49 @@ class DropMicrosoftAptSourceTest(unittest.TestCase):
             "mixed.sources",
             "Types: deb\nURIs: https://packages.microsoft.com/x http://archive.ubuntu.com/ubuntu\n",
         )
+        # Other sources count whatever their URI scheme.
+        local = self.write("local.list", MICROSOFT + "deb file:/opt/localrepo stable main\n")
+        cdrom = self.write("cdrom.list", MICROSOFT + "deb cdrom:[Ubuntu]/ noble main\n")
+        # A deb822 URIs field continues on indented lines.
+        continued = self.write(
+            "continued.sources",
+            "Types: deb\nURIs: https://packages.microsoft.com/x\n"
+            " http://archive.ubuntu.com/ubuntu\nSuites: resolute\n",
+        )
+        # A host that only starts with Microsoft's name is another source.
+        lookalike = self.write(
+            "lookalike.list",
+            MICROSOFT + "deb https://packages.microsoft.com.example.net/x r main\n",
+        )
 
         out = self.run_script()
 
-        for path in (mixed, deb822):
+        for path in (mixed, deb822, local, cdrom, continued, lookalike):
             self.assertTrue(path.exists(), path.name)
             self.assertIn(f"::warning::{path} also lists another apt source", out)
+
+    def test_a_microsoft_mention_only_in_comments_selects_nothing(self) -> None:
+        local = self.write(
+            "local.list",
+            "# MS reference: packages.microsoft.com\ndeb file:/opt/localrepo stable main\n",
+        )
+        disabled = self.write("old-microsoft.list", "# " + MICROSOFT)
+
+        self.assertEqual(self.run_script(), "")
+        self.assertTrue(local.exists())
+        self.assertTrue(disabled.exists())
+
+    def test_a_signed_by_key_block_does_not_count_as_a_source(self) -> None:
+        # Indented lines after a field other than URIs (an inline key) are not URIs.
+        inline_key = self.write(
+            "microsoft.sources",
+            "Types: deb\nURIs: https://packages.microsoft.com/x\nSigned-By:\n"
+            " -----BEGIN PGP PUBLIC KEY BLOCK-----\n .\n mQENBFxyz\n"
+            " -----END PGP PUBLIC KEY BLOCK-----\n",
+        )
+
+        self.assertIn(f"Removing {inline_key}", self.run_script())
+        self.assertFalse(inline_key.exists())
 
     def test_a_large_mixed_file_is_kept_under_pipefail(self) -> None:
         # The other source comes first and thousands of Microsoft lines follow it: an
