@@ -128,6 +128,13 @@
 
 ## Console
 
+- **The *Connect* page installs the SDK this deployment runs (#395).** Unless
+  `NEST_CONSOLE_INSTALL_REF` names a release tag, the install command pins the
+  commit the Controller image was built from (`NEST_BUILD_REVISION`, recorded at
+  build time from the checkout's `.git` metadata or a build argument), not
+  `@main`, and the page names that commit. Only when the image recorded none
+  does it fall back to `@main`, and it now says so. `GET /api/connect` adds
+  `install_ref` (`tag`, `revision` or `main`) and `build_revision`.
 - **A Project's Owners and Admins set how many sessions a CI service principal
   holds at once** (`max_active_sessions`) on the *CI access* page, or with
   `POST /api/projects/<id>/ci-access/principals/<id>/limits`, up to the new
@@ -184,6 +191,11 @@
 
 ## Operators
 
+- **`nest.__version__` is the worker's inside an environment call (#395).** The
+  worker links its bundle's `.dist-info` beside the `nest` it supplies, so
+  `nest.__version__` and `importlib.metadata.version("nest")` report the worker
+  bundle's version there instead of `0+unknown`. No copy per call and no new
+  worker protocol: it takes effect once the Controller delivers the new bundle.
 - **A Git-pinned `nest` no longer needs Git on the HPC (#375).** The environment
   build skips the Nest distribution a project's `uv.lock` pins, under either name
   (`uv sync --no-install-package nest --no-install-package cerulean-nest`, still
