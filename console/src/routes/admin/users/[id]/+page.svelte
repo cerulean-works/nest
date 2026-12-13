@@ -18,7 +18,7 @@
 	import Page from '#lib/components/Page.svelte';
 	import Table, { type Column } from '#lib/components/Table.svelte';
 	import { day, title, when } from '#lib/messages.ts';
-	import type { Membership, RoleEvent } from '#lib/types.ts';
+	import type { DirectoryUserDetail, Membership, RoleEvent } from '#lib/types.ts';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -36,6 +36,38 @@
 		dialogOpen = true;
 	}
 	let deleting = $state(false);
+
+	type Identity = NonNullable<DirectoryUserDetail['identities']>[number];
+	type LiveSession = NonNullable<DirectoryUserDetail['active_sessions']>[number];
+	/** Their sign-ins in the security audit log, through its existing filter. */
+	const signInAudit = $derived(
+		user ? `/api/admin/audit?event=session.created&target_user_id=${user.id}&limit=200` : ''
+	);
+	const identityColumns: Column<Identity>[] = [
+		{ id: 'issuer', label: 'Signs in with', minWidth: 160, cell: issuerCell },
+		{ id: 'linked', label: 'Linked', from: 'md', align: 'end', format: (i) => day(i.created_at) },
+		{
+			id: 'last',
+			label: 'Last sign-in',
+			align: 'end',
+			format: (i) => (i.last_login_at ? when(i.last_login_at) : 'Never')
+		}
+	];
+	const sessionColumns: Column<LiveSession>[] = [
+		{
+			id: 'kind',
+			label: 'Kind',
+			width: 110,
+			format: (s) => (s.kind === 'cli' ? 'CLI' : 'Console')
+		},
+		{ id: 'created', label: 'Created', from: 'sm', format: (s) => when(s.created_at) },
+		{
+			id: 'used',
+			label: 'Last used',
+			format: (s) => (s.last_used_at ? when(s.last_used_at) : 'Not yet')
+		},
+		{ id: 'expires', label: 'Expires', from: 'md', align: 'end', format: (s) => when(s.expires_at) }
+	];
 
 	const roleBy = (e: RoleEvent) =>
 		e.actor_user_id
@@ -82,6 +114,10 @@
 
 {#snippet reasonCell(e: RoleEvent)}
 	<span class="min-w-0 truncate text-muted-foreground" data-cell-hint>{e.reason}</span>
+{/snippet}
+
+{#snippet issuerCell(i: Identity)}
+	<span class="min-w-0 truncate font-mono text-small" data-cell-hint>{i.issuer}</span>
 {/snippet}
 
 {#snippet nameCell(m: Membership)}
@@ -136,6 +172,16 @@
 				</span>
 			</Property>
 			<Property label="Joined" value={day(user.created_at)} />
+			<Property label="Last sign-in">
+				<span data-testid="last-sign-in"
+					>{user.last_sign_in_at ? when(user.last_sign_in_at) : 'Never'}</span
+				>
+			</Property>
+			<Property label="Last active">
+				<span data-testid="last-active"
+					>{user.last_active_at ? when(user.last_active_at) : 'Never'}</span
+				>
+			</Property>
 			<Property label="User ID" mono>
 				{user.id}
 				<CopyButton text={user.id} label="Copy user ID" size="icon-xs" />
@@ -185,6 +231,45 @@
 			{:else}
 				<p class="text-body text-muted-foreground">The role history couldn’t be read.</p>
 			{/if}
+		</Section>
+		<Section id="sign-ins-h" title="Sign-ins and sessions">
+			{#snippet actions()}
+				<!-- The audit API's own filter, not a page of the Console. -->
+				<!-- eslint-disable svelte/no-navigation-without-resolve -->
+				<a
+					href={signInAudit}
+					target="_blank"
+					rel="noopener"
+					class="text-body text-link underline-offset-4 hover:underline"
+					data-testid="sign-in-audit">Sign-in audit entries</a
+				>
+				<!-- eslint-enable svelte/no-navigation-without-resolve -->
+			{/snippet}
+			<p class="mb-3 max-w-2xl text-body text-muted-foreground">
+				Last active is the latest sign-in or session refresh, not each request, so it can lag by up
+				to a session’s refresh interval.
+			</p>
+			<Table
+				label="Sign-in identities"
+				columns={identityColumns}
+				rows={user.identities ?? []}
+				key={(i) => i.issuer + (i.created_at ?? '')}
+			>
+				{#snippet empty()}
+					<EmptyState title="Never signed in" class="py-4" />
+				{/snippet}
+			</Table>
+			<h3 class="mt-4 mb-2 text-body font-medium">Active sessions</h3>
+			<Table
+				label="Active sessions"
+				columns={sessionColumns}
+				rows={user.active_sessions ?? []}
+				key={(s) => `${s.kind}-${s.created_at}-${s.expires_at}`}
+			>
+				{#snippet empty()}
+					<EmptyState title="No active sessions" class="py-4" />
+				{/snippet}
+			</Table>
 		</Section>
 		<Section id="projects-h" title="Projects">
 			{#if data.memberships}

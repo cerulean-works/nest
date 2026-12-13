@@ -224,6 +224,32 @@ class IdentityStore:
             ).fetchall()
         return {row["id"]: row["display_name"] for row in rows}
 
+    def last_active(
+        self, user_ids: list[UUID], *, conn: psycopg.Connection | None = None
+    ) -> dict[UUID, datetime]:
+        """
+        When each of `user_ids` was last active, in one query: the latest of their
+        sign-ins (`user_identities.last_login_at`) and session use (a session's
+        creation or its last refresh, revoked and expired sessions included, since
+        they were used too). Only as precise as the last refresh, not a per-request
+        time. Users never seen are absent. Callers must already be allowed to see
+        these Users' activity.
+        """
+        if not user_ids:
+            return {}
+        with transaction(self.database, conn, "read last activity") as cursor:
+            rows = cursor.execute(
+                "SELECT user_id, max(at) AS at FROM ("
+                "  SELECT user_id, last_login_at AS at FROM user_identities "
+                "  WHERE user_id = ANY(%(ids)s) "
+                "  UNION ALL "
+                "  SELECT user_id, GREATEST(created_at, last_used_at) FROM user_sessions "
+                "  WHERE user_id = ANY(%(ids)s)"
+                ") seen GROUP BY user_id HAVING max(at) IS NOT NULL",
+                {"ids": list(user_ids)},
+            ).fetchall()
+        return {row["user_id"]: row["at"] for row in rows}
+
     def link_identity(
         self,
         user_id: UUID | str,
