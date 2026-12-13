@@ -142,8 +142,8 @@ worker checks them and, if one is missing or at a version it excludes (a lock ma
 for an older `nest`, after the Platform upgraded), fails it without running, as a
 `RemoteExecutionError` with `remote_type`
 `nest.errors.SuppliedNestRequirementsError` that names each unmet requirement.
-Update the lock to the Nest the Platform runs (`uv lock --upgrade-package nest`,
-or pin its commit) and call again. A lock without either name is not checked. Any
+Update the lock to the Nest the Platform runs (`uv lock --upgrade-package <name>`,
+with the distribution name the message gives, or pin its commit) and call again. A lock without either name is not checked. Any
 other Git dependency is still installed from Git and needs the runtime image's
 Git, as below; without it the build fails and names those packages.
 

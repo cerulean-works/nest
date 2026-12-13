@@ -344,7 +344,8 @@ def check_supplied_nest(user_python: str) -> None:
 
     venv = Path(user_python).parent.parent
     # <environment>/runtimes/<runtime>/.venv: see environment-smoke.sbatch.
-    if not _locks_nest(venv.parent.parent.parent / "uv.lock"):
+    locked = _locked_nest(venv.parent.parent.parent / "uv.lock")
+    if locked is None:
         return
     own = None
     for name in NEST_DISTRIBUTIONS:
@@ -387,7 +388,7 @@ def check_supplied_nest(user_python: str) -> None:
             f"The project environment does not meet the requirements of Nest {own.version}, "
             "which the Platform supplies to the call in place of the nest that uv.lock "
             f"pins: {', '.join(unmet)}. Update the lock to the Nest the Platform runs "
-            "(for example, `uv lock --upgrade-package nest`, or pin the commit it runs) "
+            f"(for example, `uv lock --upgrade-package {locked}`, or pin the commit it runs) "
             "and call again; the call did not run"
         )
 
@@ -399,16 +400,17 @@ in a Git install before the rename. `environment-smoke.sbatch` skips both.
 """
 
 
-def _locks_nest(lock: Path) -> bool:
-    """Whether the uv.lock at `lock` pins a Nest distribution; False if unreadable."""
+def _locked_nest(lock: Path) -> str | None:
+    """The Nest distribution the uv.lock at `lock` pins; None if none or unreadable."""
     import tomllib
 
     try:
         packages = tomllib.loads(lock.read_text(encoding="utf-8")).get("package", [])
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         logger.warning("Environment lock unreadable path=%s: %s", lock, type(exc).__name__)
-        return False
-    return any(isinstance(p, dict) and p.get("name") in NEST_DISTRIBUTIONS for p in packages)
+        return None
+    names = {p.get("name") for p in packages if isinstance(p, dict)}
+    return next((name for name in NEST_DISTRIBUTIONS if name in names), None)
 
 
 def _site_dirs(venv: Path) -> list[Path]:

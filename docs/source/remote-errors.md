@@ -114,7 +114,8 @@ pins `nest` and the environment lacks one of that Nest's dependencies, or has a
 version it excludes, the call does not run and raises `RemoteExecutionError` with
 `remote_type` `nest.errors.SuppliedNestRequirementsError`. The message names each
 unmet requirement. It is deterministic: update the lock to the Nest the Platform
-runs (`uv lock --upgrade-package nest`, or pin its commit), then call again.
+runs (`uv lock --upgrade-package <name>`, with the distribution name the message
+gives, or pin its commit), then call again.
 
 ## Python version mismatch
 

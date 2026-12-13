@@ -738,7 +738,7 @@ def test_an_environment_locked_for_an_older_nest_is_refused_before_the_call(
     assert caught.value.remote_type == "nest.errors.SuppliedNestRequirementsError"
     message = caught.value.remote_message
     assert "packaging (not installed)" in message
-    assert "uv lock --upgrade-package nest" in message
+    assert f"uv lock --upgrade-package {distribution}`" in message
     assert "the call did not run" in message
     assert "Environment ready" in hpc.job_output(_build_jobs(hpc)[0]["job_id"])
 
