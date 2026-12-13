@@ -171,16 +171,18 @@ script at all (the invitation page adds the hash of its one script)."""
 
 
 def install_command(ref: str = "main") -> str:
-    """The one-time install step the Console shows, pinned to `ref`: `main` on a Main
-    deployment, the release tag (`NEST_CONSOLE_INSTALL_REF`) on a Release one. `ref`
-    is validated by [`config.load_controller_config`] and quoted here anyway."""
+    """The one-time install step the Console shows, pinned to `ref`: the release tag
+    (`NEST_CONSOLE_INSTALL_REF`) on a Release deployment, else the commit the Controller
+    was built from (`NEST_BUILD_REVISION`), else `main` (see
+    [`config.ConsoleConnectConfig.install_pin`]). `ref` is validated by
+    [`config.load_controller_config`] and quoted here anyway."""
     return shlex.join(["uv", "add", f"nest @ git+https://github.com/cerulean-works/nest@{ref}"])
 
 
 INSTALL_COMMAND = install_command()
-"""The install step with the default ref: the development build (`@main`), right for
-the Main deployment only. A Release deployment sets `NEST_CONSOLE_INSTALL_REF` to
-its tag (gate G6(d) in `docs/release-notes/`)."""
+"""The install step with the fallback ref: the development build (`@main`), shown only
+when the Controller does not know the commit it was built from. A Release deployment
+sets `NEST_CONSOLE_INSTALL_REF` to its tag (gate G6(d) in `docs/release-notes/`)."""
 
 _SETUP_COMMANDS = (
     ("Sign in", "uv run nest login"),
@@ -433,6 +435,11 @@ def connect_payload(
     (see [`auth.missing_profile`]), or is `None`. Its `operator_settings` are
     given only to an `operator` (an active platform admin); everyone else gets
     an empty list, as the operator's settings are not theirs to change.
+
+    `install` names [`config.ConsoleConnectConfig.install_pin`]; `install_ref` says
+    which: `tag` (the release tag), `revision` (`build_revision`, the commit this
+    Controller was built from) or `main` (the build recorded no commit, so the
+    development build, which can be newer than this Controller, is installed).
     """
     missing = missing_profile(connect, origin, pilot_approved=pilot_approved)
     if missing is not None and not operator:
@@ -442,7 +449,9 @@ def connect_payload(
         "auth_export": (
             None if origin == HOSTED_AUTH_URL else _exports([("NEST_AUTH_URL", origin)])[0]
         ),
-        "install": install_command(connect.install_ref),
+        "install": install_command(connect.install_pin),
+        "install_ref": connect.install_source,
+        "build_revision": connect.build_revision,
         "setup": [{"label": label, "command": command} for label, command in _SETUP_COMMANDS],
         "profiles": connection_profiles(connect, origin, pilot_approved=pilot_approved is True),
         "missing_profile": missing,

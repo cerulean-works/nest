@@ -58,6 +58,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
           cache-dependency-glob: uv.lock
+      # Hosted runners come with packages.microsoft.com as an apt source, which runners
+      # outside Azure sometimes get 403 from; see the script for what it removes.
+      - name: Drop the unused Microsoft apt source
+        run: sudo bash "$GITHUB_WORKSPACE/scripts/drop-microsoft-apt-source.sh"
       - name: Install PostgreSQL 17 client tools for the backup and restore test
         run: |
           sudo apt-get update

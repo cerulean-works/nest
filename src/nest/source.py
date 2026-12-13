@@ -416,7 +416,7 @@ def _workspace_root(project: Path) -> Path:
         if not pyproject.is_file():
             continue
         try:
-            config = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+            config = tomllib.loads(pyproject.read_text(encoding="utf-8-sig"))
         except OSError, UnicodeDecodeError, tomllib.TOMLDecodeError:
             continue
         workspace = config.get("tool", {}).get("uv", {}).get("workspace")
@@ -545,7 +545,7 @@ _IMPORTABLE_SOURCES = ("editable", "path", "directory")
 def _lock_sources(uv_lock: bytes, kinds: Iterable[str]) -> set[str]:
     """The `source` values of `kinds` in `uv.lock`; an unreadable lock has none."""
     try:
-        lock = tomllib.loads(uv_lock.decode("utf-8"))
+        lock = tomllib.loads(uv_lock.decode("utf-8-sig"))
     except UnicodeDecodeError, tomllib.TOMLDecodeError:
         return set()
     packages = lock.get("package", [])
@@ -629,7 +629,7 @@ class _Patterns:
 def _project_patterns(root: Path) -> _Patterns:
     """`[tool.nest.source] exclude` and `include` of the root's `pyproject.toml`."""
     try:
-        config = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+        config = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         return _Patterns()
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:

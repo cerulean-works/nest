@@ -14,6 +14,14 @@ materialize_ssh() {
     python -I -c 'import sys; from nest.runtime_files import main; sys.exit(main(sys.argv[1:]))' ssh "$@"
 }
 
+# The commit the image was built from (Dockerfile, docker/build-revision.sh), for
+# the Console's install command. The image's record wins over the environment, so a
+# stale setting cannot pin another commit; an image without one keeps the setting.
+if [ -s /opt/nest/REVISION ]; then
+    NEST_BUILD_REVISION=$(cat /opt/nest/REVISION)
+    export NEST_BUILD_REVISION
+fi
+
 if [ "$(id -u)" = 0 ]; then
     mkdir -p /home/nest/.ssh
     if [ -d /run/nest-ssh ]; then
