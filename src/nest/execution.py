@@ -309,11 +309,13 @@ def _connected[T](
     project: Callable[[], ProjectChoice | None] = lambda: None,
     project_id: str | None = None,
     accepted: Callable[[], str | None] = lambda: None,
+    submits: bool = False,
 ) -> T:
     """
     Runs `call(stub, session)` on a fresh channel, signing in once on a terminal
     when the Controller requires a session and none is stored (nothing ran then),
-    and turns RPC errors into the SDK's typed exceptions.
+    and turns RPC errors into the SDK's typed exceptions. `submits` says whether
+    the call can start work; only then does a refusal say "Nothing was run.".
     """
     session = _session(config, interactive=False)
     try:
@@ -342,6 +344,7 @@ def _connected[T](
             auth_url=config.auth_url,
             hosted=config.profile == "hosted",
             tls=config.tls,
+            submits=submits,
             project_id=sent_to,
             execution_id=execution_id,
             execution_url=run_url(config.auth_url, sent_to, execution_id)
@@ -589,6 +592,7 @@ def _send_submission(
                     project=lambda: choice,
                     project_id=project_id,
                     accepted=lambda: accepted_id,
+                    submits=True,
                 )
             )
         except Exception as exc:
