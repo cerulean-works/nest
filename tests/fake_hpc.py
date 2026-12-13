@@ -122,8 +122,17 @@ def nest_git_lock(
     from packaging.requirements import Requirement
     from packaging.utils import canonicalize_name
 
+    from nest.worker import NEST_DISTRIBUTIONS
+
+    # The installed Nest's dependencies, under whichever name it is installed (#370).
+    installed = []
+    for name in NEST_DISTRIBUTIONS:
+        try:
+            installed.append(canonicalize_name(metadata.distribution(name).metadata["Name"]))
+        except metadata.PackageNotFoundError:
+            continue
     done: set[tuple[str, str]] = set()
-    pending = [("nest", "")]
+    pending = [(installed[0], "")]
     while pending:
         item = pending.pop()
         if item in done:
@@ -135,7 +144,7 @@ def nest_git_lock(
                 continue
             dependency = canonicalize_name(requirement.name)
             pending += [(dependency, e) for e in ("", *requirement.extras)]
-    names = {name for name, _ in done} - {"nest", *without}
+    names = {name for name, _ in done} - {*NEST_DISTRIBUTIONS, *without}
     lock = 'version = 1\nrequires-python = ">=3.14"\n\n'
     lock += '[[package]]\nname = "demo"\nversion = "0"\nsource = { virtual = "." }\n\n'
     lock += (
