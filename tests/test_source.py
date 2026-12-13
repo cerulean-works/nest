@@ -1612,3 +1612,13 @@ class DetachedSourceIdentityTests(_SourceProject, detached._DetachedBase):
                 self.assertIn("idempotency_conflict", error.details() or "")
         self.idle()
         self.assertEqual(len(self.attempts()), 2)
+
+
+def test_pyproject_with_utf8_bom_is_packaged(tmp_path):
+    root = _project(tmp_path / "proj", {"train.py": "x = 1\n"})
+    # Windows PowerShell 5's `Set-Content -Encoding utf8` writes a BOM; uv reads it.
+    (root / "pyproject.toml").write_bytes(
+        b"\xef\xbb\xbf" + b'[project]\nname = "demo"\nversion = "0"\n'
+    )
+    packaged = package(SourceRoot(root, (".",)))
+    assert "pyproject.toml" in _members(packaged.archive)
