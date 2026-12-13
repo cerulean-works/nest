@@ -549,6 +549,26 @@ class RemoteAccessDeniedError(PermissionError):
     """
 
 
+class ControllerRefusalError(RuntimeError):
+    """
+    The Controller refused or failed a call with a gRPC status that has no more
+    specific Nest error, such as `FAILED_PRECONDITION` for a limit.
+
+    Args:
+        status (`str`): The gRPC status name, such as `FAILED_PRECONDITION`.
+        details (`str`): The Controller's message, without the trailing `[reason]`.
+        reason (`str | None`): The stable reason the message ends with, such as
+            `limit_walltime`.
+    """
+
+    def __init__(self, status: str, details: str, reason: str | None = None) -> None:
+        self.status = status
+        self.details = details
+        self.reason = reason
+        suffix = f" [{reason}]" if reason else ""
+        super().__init__(f"{details or status}{suffix}")
+
+
 REQUEST_FEATURES = {
     "distributed": (
         "nodes=",
