@@ -78,4 +78,14 @@ describe('LogText', () => {
 		const first = output.container.querySelector('pre > span') as HTMLElement;
 		expect(first.className).not.toContain('text-muted-foreground');
 	});
+
+	it('renders a 1 MiB coloured log promptly', () => {
+		const line = `${E}[32mok${E}[0m step ${'x'.repeat(40)} ${E}[31mERROR${E}[0m: y\n`;
+		const text = line.repeat(Math.ceil((1024 * 1024) / line.length));
+		const start = performance.now();
+		const view = render(LogText, { text, name: 'Function output' });
+		const elapsed = performance.now() - start;
+		expect(view.container.querySelectorAll('pre > span').length).toBeGreaterThan(10_000);
+		expect(elapsed).toBeLessThan(5000);
+	});
 });

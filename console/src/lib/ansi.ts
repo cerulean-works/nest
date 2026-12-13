@@ -175,7 +175,10 @@ const CSI = /^\x1b\[([0-?]*)([ -/]*)([@-~])/;
 // A string sequence's body runs to BEL or ST (`ESC \`); an unterminated one ends at its line.
 const STRING_END = /\x07|\x1b\\|\n/;
 const CONTROL = /[\x00-\x08\x0b-\x1f\x7f\x80-\x9f]/g;
-/** Most characters an unterminated sequence may swallow, so a stray ESC cannot hide a log. */
+/**
+ * Most characters an unterminated sequence may swallow, so a stray ESC cannot hide a log: past
+ * this, the rest of the line shows as text.
+ */
 const MAX_SEQUENCE = 4096;
 
 /**

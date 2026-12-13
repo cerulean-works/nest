@@ -45,6 +45,18 @@ describe('parseAnsi', () => {
 		expect(plain(parseAnsi(`${E}[38;5;999mx${E}[38;2;1mx${E}[38mx`))).toBe('xxx');
 	});
 
+	it('bounds an unterminated string sequence: the rest of its line, at most 4096 characters', () => {
+		// Ends at the line: the next line is untouched.
+		expect(plain(parseAnsi(`a${E}]8;;${'x'.repeat(100)}\nnext`))).toBe('a\nnext');
+		// A longer one on a single line is cut at 4096 characters; what follows shows as text, so a
+		// stray ESC can never hide a log.
+		const tail = 'visible tail';
+		const shown = plain(parseAnsi(`a${E}]${'x'.repeat(5000)}${tail}`));
+		expect(shown.startsWith('a')).toBe(true);
+		expect(shown.endsWith(tail)).toBe(true);
+		expect(shown.length).toBeLessThan(1000);
+	});
+
 	it('drops other control characters but keeps tabs and newlines', () => {
 		expect(plain(parseAnsi('a\x00b\x07c\x08d\te\r\nf\rg\x7f\x9bh'))).toBe('abcd\te\nfgh');
 	});
