@@ -24,6 +24,8 @@ step; this page collects the settings.
 
 In a terminal without settings from another connection:
 
+macOS, Linux and WSL (bash):
+
 ```bash
 unset NEST_PROFILE NEST_CONTROLLER_TLS_CA_FILE NEST_HOSTED_SESSION_ADDRESS NEST_PROJECT_ID
 export NEST_AUTH_URL=https://main.nest.cerulean.works
@@ -32,6 +34,21 @@ export NEST_CONTROLLER_TLS=true
 uv run nest login
 uv run nest projects current
 ```
+
+Windows (PowerShell):
+
+```powershell
+Remove-Item env:NEST_PROFILE, env:NEST_CONTROLLER_TLS_CA_FILE, env:NEST_HOSTED_SESSION_ADDRESS, env:NEST_PROJECT_ID -ErrorAction SilentlyContinue
+$env:NEST_AUTH_URL = "https://main.nest.cerulean.works"
+$env:NEST_CONTROLLER_ADDRESS = "grpc.main.nest.cerulean.works:443"
+$env:NEST_CONTROLLER_TLS = "true"
+uv run nest login
+uv run nest projects current
+```
+
+A second `nest login` to Main replaces the account signed in there for every
+terminal that shares the credentials file; see
+[One account per sign-in origin](cli-login#one-account-per-sign-in-origin).
 
 | Setting | Why |
 | --- | --- |
@@ -57,9 +74,18 @@ session goes where.
 
 ## Switch back to Release
 
+macOS, Linux and WSL (bash):
+
 ```bash
 unset NEST_AUTH_URL NEST_CONTROLLER_ADDRESS NEST_CONTROLLER_TLS
 export NEST_PROFILE=hosted
+```
+
+Windows (PowerShell):
+
+```powershell
+Remove-Item env:NEST_AUTH_URL, env:NEST_CONTROLLER_ADDRESS, env:NEST_CONTROLLER_TLS -ErrorAction SilentlyContinue
+$env:NEST_PROFILE = "hosted"
 ```
 
 Then follow the [Release Quickstart](https://docs.cerulean.works/nest/release/guide/quickstart)

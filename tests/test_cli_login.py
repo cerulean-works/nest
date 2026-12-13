@@ -922,6 +922,65 @@ class CLISessionLifecycleTests(_Flow):
         self.assertEqual(rows, [("logout",)])
 
 
+class ReplacedSessionNoticeTests(unittest.TestCase):
+    """`nest login` says whose session it replaced, without a database or a server."""
+
+    def login(self, tmp: str, previous_user: uuid.UUID | None, new_user: uuid.UUID) -> str:
+        url = "https://nest.example.com"
+        path = Path(tmp) / "credentials.json"
+        if previous_user is not None:
+            CredentialStore(str(path)).save(session_fixture(auth_url=url, user_id=previous_user))
+        now = datetime.now(UTC)
+        tokens = {
+            "user_id": str(new_user),
+            "session_id": str(uuid.uuid4()),
+            "scope": "jobs:run projects:read",
+            "access_token": "access-" + "b" * 40,
+            "refresh_token": "refresh-" + "s" * 40,
+            "access_expires_at": (now + timedelta(minutes=15)).isoformat(),
+            "refresh_expires_at": (now + timedelta(hours=24)).isoformat(),
+            "session_expires_at": (now + timedelta(days=7)).isoformat(),
+        }
+        started = {
+            "device_code": "d" * 40,
+            "user_code": "BCDF-GHJK",
+            "verification_uri_complete": f"{url}/auth/cli/approve?code=BCDF-GHJK",
+            "expires_in": 600,
+            "interval": 1,
+        }
+
+        def request(_self, route, payload=None, *, bearer=None):
+            if route == nest_login.START_PATH:
+                return 200, started
+            if route == nest_login.TOKEN_PATH:
+                return 200, tokens
+            return 200, {}
+
+        config = nest_login.load_cli_auth_config(
+            {"NEST_AUTH_URL": url, "NEST_CLI_CREDENTIALS_FILE": str(path)}
+        )
+        out = io.StringIO()
+        with unittest.mock.patch.object(nest_login.AuthClient, "request", request):
+            nest_login.login(config, open_browser=False, out=out, sleep=lambda _: None)
+        return out.getvalue()
+
+    def test_names_the_previous_user_when_a_different_account_signs_in(self):
+        previous, new = uuid.uuid4(), uuid.uuid4()
+        with tempfile.TemporaryDirectory() as tmp:
+            text = self.login(tmp, previous, new)
+        self.assertIn(
+            f"Replaced the session for user {previous} on https://nest.example.com.", text
+        )
+        self.assertLess(text.index("Replaced the session"), text.index("Signed in to Nest."))
+
+    def test_is_quiet_for_the_same_user_and_for_a_first_sign_in(self):
+        user = uuid.uuid4()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertNotIn("Replaced the session", self.login(tmp, user, user))
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertNotIn("Replaced the session", self.login(tmp, None, user))
+
+
 class HPCCredentialSeparationTests(unittest.TestCase):
     def test_hpc_code_never_reads_nest_sessions(self):
         """Nest sessions are not HPC credentials: the Controller, SSH and Slurm code

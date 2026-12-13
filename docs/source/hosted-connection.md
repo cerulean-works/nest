@@ -123,6 +123,16 @@ export NEST_CONTROLLER_ADDRESS="nest-controller-release.tail8e5ba1.ts.net:50051"
 export NEST_CONTROLLER_TLS=false    # plaintext gRPC, only inside the encrypted Tailnet
 ```
 
+In PowerShell:
+
+```powershell
+Remove-Item env:NEST_PROFILE, env:NEST_CONTROLLER_TLS_CA_FILE, env:NEST_HOSTED_SESSION_ADDRESS, env:NEST_PROJECT_ID -ErrorAction SilentlyContinue
+tailscale ping nest-controller-release.tail8e5ba1.ts.net    # the Controller must answer
+$env:NEST_AUTH_URL = "https://nest.cerulean.works"
+$env:NEST_CONTROLLER_ADDRESS = "nest-controller-release.tail8e5ba1.ts.net:50051"
+$env:NEST_CONTROLLER_TLS = "false"    # plaintext gRPC, only inside the encrypted Tailnet
+```
+
 Use exactly this MagicDNS name, never a Tailscale IP address copied from someone
 else: the SDK sends the hosted session only to the hosted Controller's own names,
 and refuses `NEST_AUTH_URL=https://nest.cerulean.works` together with any other
