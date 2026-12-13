@@ -8,8 +8,8 @@ Nest runs Python functions on HPC clusters without Slurm scripts: decorate a
 function, call `.local()` while you develop and `.remote()` to run it on the
 cluster.
 
-**Documentation:** [Quickstart](https://docs.cerulean.works/nest/main/guide/quickstart),
-[guides and API reference](https://docs.cerulean.works/nest/main/guide/)
+**Documentation:** [Quickstart](https://docs.cerulean.works/nest/release/guide/quickstart),
+[guides and API reference](https://docs.cerulean.works/nest/release/guide/)
 
 ## Early Access
 
@@ -178,7 +178,7 @@ The original exception type, message, and remote traceback are preserved.
 ## Operator Guide
 
 This section is for hosts who operate a Nest Controller; users do not need it.
-The [Operator guide](https://docs.cerulean.works/nest/main/guide/#operator-guide)
+The [Operator guide](https://docs.cerulean.works/nest/release/guide/#operator-guide)
 lists every runbook.
 
 - [Deploy on Dokploy from environment variables](docs/source/dokploy.md) with
