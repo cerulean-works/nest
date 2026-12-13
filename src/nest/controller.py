@@ -21,6 +21,7 @@ from ._logging import (
     get_logger,
     register_secret,
     request_context,
+    strip_sgr,
 )
 from .accounting import AccountingCollector
 from .admission import (
@@ -269,7 +270,7 @@ def _abort_infrastructure(context, exc: InfrastructureError, status=None, execut
     tail = exc.log_tail if isinstance(exc, SlurmJobError) else None
     if tail:
         # Only to this caller, whose call it was: the attempt records the message alone.
-        details += f"\nLast lines of the environment build log:\n{tail}"
+        details += f"\nLast lines of the environment build log:\n{strip_sgr(tail)}"
     context.abort(status or exc.status, _status_details(details))
 
 

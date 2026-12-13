@@ -57,6 +57,19 @@ describe('parseAnsi', () => {
 		expect(shown.length).toBeLessThan(1000);
 	});
 
+	it('ends an OSC or DCS at any ESC, which then begins what follows', () => {
+		expect(plain(parseAnsi(`a${E}]0;t${E}x after ${E}[38;5m z`))).toBe('a after  z');
+		const [, run] = parseAnsi(`a${E}]0;t${E}[31m red`);
+		expect(run).toMatchObject({ text: ' red', style: { color: 'red' } });
+		expect(plain(parseAnsi(`a${E}P1;2|data${E}[1m b`))).toBe('a b');
+	});
+
+	it('draws dim without opacity: the colour alone, or the muted role when uncoloured', () => {
+		expect(renderLog(`${E}[2mquiet`, off)[0].spans[0].cls).toBe('text-muted-foreground');
+		expect(renderLog(`${E}[2;31mquiet`, off)[0].spans[0].cls).toBe('text-ansi-red');
+		expect(renderLog(`${E}[2;31mquiet`, off)[0].spans[0].cls).not.toContain('opacity');
+	});
+
 	it('drops other control characters but keeps tabs and newlines', () => {
 		expect(plain(parseAnsi('a\x00b\x07c\x08d\te\r\nf\rg\x7f\x9bh'))).toBe('abcd\te\nfgh');
 	});

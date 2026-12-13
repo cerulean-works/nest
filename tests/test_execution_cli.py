@@ -203,6 +203,25 @@ def test_status_json_and_exit_code_for_ci(controller, capsys, state, fields, exp
     assert payload["outcome"] == fields.get("outcome")
 
 
+def test_status_strips_colour_from_a_failed_builds_log_tail(controller, capsys):
+    """The Controller keeps SGR for the Console (#381); the SDK, CLI and --json give plain text."""
+    coloured = "\x1b[1;31merror\x1b[0m: no solution\n\x1b[2mhint\x1b[22m: relax the pin"
+    controller.states = [
+        status(
+            "FAILED",
+            environment_build=execution_pb2.EnvironmentBuild(
+                source="build", state="failed", slurm_job_id=41, log_tail=coloured
+            ),
+        )
+    ]
+    plain = "error: no solution\nhint: relax the pin"
+    assert Execution.attach(EXECUTION_ID).status().build_log_tail == plain
+    code, out, _ = run(capsys, "status", EXECUTION_ID)
+    assert "\x1b" not in out and "    error: no solution\n    hint: relax the pin" in out
+    code, out, _ = run(capsys, "status", EXECUTION_ID, "--json")
+    assert json.loads(out)["build_log_tail"] == plain
+
+
 def test_status_wait_polls_until_final(controller, capsys):
     controller.states = [status("QUEUED"), status("RUNNING"), status("FAILED", outcome="raised")]
     code, out, _ = run(capsys, "status", EXECUTION_ID, "--wait")

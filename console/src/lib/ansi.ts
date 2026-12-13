@@ -163,7 +163,9 @@ export function classesOf(style: Style): string {
 	const cls: string[] = [];
 	if (style.color) cls.push(COLOR_CLASS[style.color]);
 	if (style.bold) cls.push('font-semibold');
-	if (style.dim) cls.push('opacity-70');
+	// Dim is not drawn with opacity, which takes the colour tokens below AA contrast; an uncoloured
+	// dim run takes the muted text role instead.
+	if (style.dim && !style.color) cls.push('text-muted-foreground');
 	if (style.italic) cls.push('italic');
 	if (style.underline) cls.push('underline');
 	return cls.join(' ');
@@ -172,8 +174,9 @@ export function classesOf(style: Style): string {
 const ESC = '\x1b';
 // A CSI sequence: parameter bytes, intermediate bytes, one final byte.
 const CSI = /^\x1b\[([0-?]*)([ -/]*)([@-~])/;
-// A string sequence's body runs to BEL or ST (`ESC \`); an unterminated one ends at its line.
-const STRING_END = /\x07|\x1b\\|\n/;
+// A string sequence's body runs to BEL or ST (`ESC \`); any other ESC cancels it (as in ECMA-48
+// and the Controller's sanitiser) and starts what follows, and an unterminated one ends at its line.
+const STRING_END = /\x07|\x1b\\?|\n/;
 const CONTROL = /[\x00-\x08\x0b-\x1f\x7f\x80-\x9f]/g;
 /**
  * Most characters an unterminated sequence may swallow, so a stray ESC cannot hide a log: past
@@ -224,8 +227,8 @@ export function parseAnsi(text: string): { text: string; style: Style }[] {
 			if (!end) {
 				at = esc + Math.min(rest.length, MAX_SEQUENCE);
 				if (text.length - esc <= MAX_SEQUENCE) at = text.length;
-			} else if (end[0] === '\n') {
-				at = esc + 2 + end.index; // The newline stays.
+			} else if (end[0] === '\n' || end[0] === ESC) {
+				at = esc + 2 + end.index; // The newline, or the ESC that cancelled it, stays.
 			} else at = esc + 2 + end.index + end[0].length;
 		} else if (kind !== undefined && kind >= ' ' && kind <= '/') {
 			// nF sequence (e.g. charset selection): intermediates, then one final byte.

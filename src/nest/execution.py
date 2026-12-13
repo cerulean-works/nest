@@ -44,7 +44,7 @@ from typing import Any, cast
 
 import grpc
 
-from ._logging import get_logger, operation, request_context
+from ._logging import get_logger, operation, request_context, strip_sgr
 from .client import (
     ControllerFeatures,
     _attach_execution_id,
@@ -157,7 +157,8 @@ class ExecutionStatus:
         outcome (`str | None`): `returned` or `raised`, from the worker's outcome
             record; `None` when unknown.
         build_log_tail (`str | None`): When the call's environment build failed,
-            the sanitized last lines of its log, for a caller who may read the
+            the sanitized last lines of its log, without colour sequences (the
+            Console shows them in colour), for a caller who may read the
             execution's output; `None` otherwise.
     """
 
@@ -206,7 +207,7 @@ class ExecutionStatus:
             exit_code=status.exit_code if known else None,
             exit_signal=status.exit_signal if known else None,
             outcome=status.outcome or None,
-            build_log_tail=status.environment_build.log_tail or None,
+            build_log_tail=strip_sgr(status.environment_build.log_tail) or None,
         )
 
 

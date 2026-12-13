@@ -7,7 +7,8 @@ const E = '\x1b';
 const SAMPLE = [
 	`${E}[31mred${E}[0m ${E}[32mgreen${E}[0m ${E}[33myellow${E}[0m ${E}[34mblue${E}[0m`,
 	`${E}[35mmagenta${E}[0m ${E}[36mcyan${E}[0m ${E}[90mgrey${E}[0m ${E}[1;91mbold red${E}[0m`,
-	`${E}[2mdim${E}[0m ${E}[38;5;208morange->red/yellow${E}[0m`,
+	`${E}[2mdim${E}[0m ${E}[38;5;208morange->red/yellow${E}[0m ${E}[2;30mdim black${E}[0m ${E}[2;37mdim white${E}[0m`,
+	[30, 31, 32, 33, 34, 35, 36, 37, 90, 97].map((c) => `${E}[2;${c}mdim ${c}${E}[0m`).join(' '),
 	'ERROR: failed',
 	'WARNING: careful'
 ].join('\n');
@@ -56,13 +57,10 @@ describe('LogText', () => {
 			const low: string[] = [];
 			for (const el of spans) {
 				const s = getComputedStyle(el);
-				const dim = Number(s.opacity) < 1;
-				const fg = rgbOf(s.color, '#808080');
-				const mixed = dim
-					? fg.map((c, i) => c * Number(s.opacity) + background[i] * (1 - Number(s.opacity)))
-					: fg;
-				const r = ratio(mixed, background);
-				if (r < 4.5 && !dim) low.push(`${el.textContent}: ${r.toFixed(2)}`);
+				const r = ratio(rgbOf(s.color, '#808080'), background);
+				if (r < 4.5) low.push(`${el.className} ${el.textContent}: ${r.toFixed(2)}`);
+				// Opacity would blend the colour toward the background, below what was measured.
+				expect(s.opacity).toBe('1');
 			}
 			expect(low).toEqual([]);
 		});
