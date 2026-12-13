@@ -74,10 +74,14 @@ session goes where.
 
 ## Switch back to Release
 
+macOS, Linux and WSL (bash):
+
 ```bash
 unset NEST_AUTH_URL NEST_CONTROLLER_ADDRESS NEST_CONTROLLER_TLS
 export NEST_PROFILE=hosted
 ```
+
+Windows (PowerShell):
 
 ```powershell
 Remove-Item env:NEST_AUTH_URL, env:NEST_CONTROLLER_ADDRESS, env:NEST_CONTROLLER_TLS -ErrorAction SilentlyContinue

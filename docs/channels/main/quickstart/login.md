@@ -48,10 +48,14 @@ Run `uv run nest auth status` to see who you are before you act.
 To use a second account at the same time, give that terminal its own credentials
 file (an absolute path) before you sign in:
 
+macOS, Linux and WSL (bash):
+
 ```bash
 export NEST_CLI_CREDENTIALS_FILE="$HOME/.config/nest/second-account.json"
 uv run nest login
 ```
+
+Windows (PowerShell):
 
 ```powershell
 $env:NEST_CLI_CREDENTIALS_FILE = "$HOME\.config\nest\second-account.json"

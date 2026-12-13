@@ -319,11 +319,29 @@ export NEST_CONTROLLER_BIND=127.0.0.1:50051
 uv run python -m nest.controller
 ```
 
+In PowerShell:
+
+```powershell
+# terminal 1
+$env:NEST_EXECUTOR = "local"
+$env:NEST_CONTROLLER_BIND = "127.0.0.1:50051"
+uv run python -m nest.controller
+```
+
 ```bash
 # terminal 2: unset the shared Controller's settings first
 unset NEST_PROFILE NEST_CONTROLLER_ADDRESS NEST_CONTROLLER_TLS NEST_CONTROLLER_TLS_CA_FILE \
       NEST_AUTH_URL NEST_HOSTED_SESSION_ADDRESS NEST_PROJECT_ID
 export NEST_PROFILE=local    # the local Controller, not the hosted default
+uv run python main.py
+```
+
+In PowerShell:
+
+```powershell
+# terminal 2: clear the shared Controller's settings first
+Remove-Item env:NEST_PROFILE, env:NEST_CONTROLLER_ADDRESS, env:NEST_CONTROLLER_TLS, env:NEST_CONTROLLER_TLS_CA_FILE, env:NEST_AUTH_URL, env:NEST_HOSTED_SESSION_ADDRESS, env:NEST_PROJECT_ID -ErrorAction SilentlyContinue
+$env:NEST_PROFILE = "local"    # the local Controller, not the hosted default
 uv run python main.py
 ```
 

@@ -91,12 +91,17 @@ new account, without any message there. When the new sign-in is a different acco
 `nest login` prints `Replaced the session for user <previous user ID> on <origin>.`
 
 To use a second account at the same time, give that terminal its own credentials
-file (an absolute path) or its own `XDG_CONFIG_HOME`, before you sign in:
+file (an absolute path) or its own absolute `XDG_CONFIG_HOME` (a relative one is ignored, and the terminal
+keeps using the shared file; this also moves `preferences.json`), before you sign in:
+
+macOS, Linux and WSL (bash):
 
 ```bash
 export NEST_CLI_CREDENTIALS_FILE="$HOME/.config/nest/second-account.json"
 nest login
 ```
+
+Windows (PowerShell):
 
 ```powershell
 $env:NEST_CLI_CREDENTIALS_FILE = "$HOME\.config\nest\second-account.json"
