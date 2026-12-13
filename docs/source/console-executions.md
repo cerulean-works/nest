@@ -45,11 +45,14 @@ page with `reason` `platform_not_granted`) instead of failing.
 
 ## The list
 
-Each row shows the execution ID (which you can copy), its state, the submitter,
-when Nest accepted it and when it finished, its duration, its resources
-(CPU, GPU count and type, nodes, partition), its Slurm job ID, and the error
-kind when it failed. The function's name and the call's Slurm job name, when
-recorded, appear under the ID.
+The table has these columns: **Execution** (the ID, which you can copy; the
+function's name, or the call's Slurm job name, when recorded, comes first, with
+the ID after it where there is room), **State** (hover it for the error kind when
+the run failed), **Accepted** (when Nest accepted the run), **Duration**,
+**Submitter**, **Resources** (CPU, GPU count and type, nodes, partition) and
+**Slurm job** (the Slurm job ID). There is no separate finished-time column.
+On narrow screens the table drops columns as the width shrinks, until only
+**Execution** and **State** are left; open a run to see the rest.
 
 - **Submitter** is "You", a member's name, or "Former member". A run submitted
   through [CI access](ci-access) shows `CI · owner/name (workflow.yml)`. In an

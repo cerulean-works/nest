@@ -63,6 +63,11 @@ class ReleaseTextTest(unittest.TestCase):
         self.assertNotIn(EARLY_ACCESS_PIN, text)
         self.assertIn("https://nest.cerulean.works/console", text)
 
+    def test_quickstart_has_no_visible_html_comment(self):
+        # The renderer shows an HTML comment as text; only the channel markers may remain.
+        text = re.sub(r"<!-- /?channel:[a-z0-9-]+ -->", "", (DOCS / "quickstart.md").read_text())
+        self.assertNotIn("<!--", text)
+
     def test_main_page_is_not_a_release_page(self):
         self.assertFalse((DOCS / "main-deployment.md").exists())
         self.assertNotIn("main-deployment", (DOCS / "_toctree.yml").read_text())
@@ -96,6 +101,10 @@ class MainRenderTest(unittest.TestCase):
         self.assertNotIn(EARLY_ACCESS_PIN, self.quickstart)
         self.assertNotIn(release_install(), self.quickstart)
         self.assertNotIn("https://nest.cerulean.works/console", self.quickstart)
+
+    def test_rendered_quickstart_has_no_visible_html_comment(self):
+        text = re.sub(r"<!-- /?channel:[a-z0-9-]+ -->", "", self.quickstart)
+        self.assertNotIn("<!--", text)
 
     def test_shared_steps_are_unchanged(self):
         release = (DOCS / "quickstart.md").read_text()

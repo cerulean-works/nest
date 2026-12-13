@@ -1,9 +1,9 @@
 # Quickstart
 
-<!-- Blocks between `channel:` markers are deployment-specific. This committed text
-     is the Release deployment's, published for the `release` branch and `v*` tags.
-     The `main` docs build replaces each block with docs/channels/main/quickstart/
-     <name>.md (scripts/render_docs_channel.py). Edit both versions together. -->
+% Blocks between `channel:` markers are deployment-specific. This committed text
+% is the Release deployment's, published for the `release` branch and `v*` tags.
+% The `main` docs build replaces each block with docs/channels/main/quickstart/
+% <name>.md (scripts/render_docs_channel.py). Edit both versions together.
 
 <!-- channel:intro -->
 
