@@ -17,7 +17,7 @@ from typing import cast
 
 import grpc
 import pytest
-from fake_hpc import FakeHpc
+from fake_hpc import FakeHpc, nest_git_lock
 from test_controller import controller_at_free_port
 
 import nest
@@ -687,27 +687,8 @@ def test_git_dependency_without_git_in_image_fails_with_diagnostic(slurm_control
     assert _worker_jobs(hpc) == []
 
 
-NEST_GIT_LOCK = """\
-version = 1
-requires-python = ">=3.14"
-
-[[package]]
-name = "demo"
-version = "0"
-source = { virtual = "." }
-dependencies = [{ name = "nest" }, { name = "six" }]
-
-[[package]]
-name = "nest"
-version = "0.1.0a5"
-source = { git = "https://github.com/cerulean-works/nest?rev=main#c9e1b0e4f2a1d3c5b7e9f0a2c4d6e8f1a3b5c7d9" }
-
-[[package]]
-name = "six"
-version = "1.17.0"
-source = { registry = "https://pypi.org/simple" }
-"""
-"""A lock as the Main quickstart makes it: `nest` from Git, one PyPI package (#375)."""
+NEST_GIT_LOCK = nest_git_lock()
+"""A lock as the Main quickstart makes it: `nest` from Git, PyPI packages (#375)."""
 
 
 def test_git_pinned_nest_builds_without_git_in_image(slurm_controller, hpc, project):
@@ -733,6 +714,38 @@ def test_git_pinned_nest_builds_without_git_in_image(slurm_controller, hpc, proj
     bundled = hpc.base / "releases" / hpc.bundle_id / "site" / "nest"
     assert Path(nest_file).parent.resolve() == bundled.resolve()
     assert not list((runtime / ".venv").glob("lib/python*/site-packages/nest"))
+
+
+def test_an_environment_locked_for_an_older_nest_is_refused_before_the_call(
+    slurm_controller, hpc, project
+):
+    # Review of #391: a lock made for a nest before `packaging` lacks it; the
+    # worker's nest would fail to import mid-call.
+    (project / "uv.lock").write_text(nest_git_lock(without=("packaging",)))
+
+    @nest.remote(project=project)
+    def ping():
+        return "pong"
+
+    with pytest.raises(RemoteExecutionError) as caught:
+        ping.remote()
+    assert caught.value.remote_type == "nest.errors.SuppliedNestRequirementsError"
+    message = caught.value.remote_message
+    assert "packaging (not installed)" in message
+    assert "uv lock --upgrade-package nest" in message
+    assert "the call did not run" in message
+    assert "Environment ready" in hpc.job_output(_build_jobs(hpc)[0]["job_id"])
+
+
+def test_an_environment_without_nest_in_its_lock_is_not_checked(slurm_controller, hpc, project):
+    # Its code never imported nest before #375 either: nothing to refuse.
+    (project / "uv.lock").write_text('version = 1\n\n[[package]]\nname = "six"\nversion = "0"\n')
+
+    @nest.remote(project=project)
+    def ping():
+        return "pong"
+
+    assert ping.remote() == "pong"
 
 
 def test_another_git_dependency_beside_nest_still_needs_git(slurm_controller, hpc, project):

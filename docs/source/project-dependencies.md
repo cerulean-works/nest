@@ -135,8 +135,15 @@ whatever its source: the Main quickstart's
 `uv add "nest @ git+https://github.com/cerulean-works/nest@<commit>"`, a release
 tag, or PyPI. The build installs every other locked package, including `nest`'s own
 dependencies, so a Git-pinned `nest` needs no Git on the HPC. In the call, `import
-nest` loads the Nest version the Platform's worker runs, as it does for a call
-without a project environment; `nest.__version__` there reads `0+unknown`. Any
+nest` loads the Nest version the Platform's worker runs; `nest.__version__` there
+reads `0+unknown`. That `nest` imports against the packages your lock installed,
+so the environment must meet its requirements: before running the call, the
+worker checks them and, if one is missing or at a version it excludes (a lock made
+for an older `nest`, after the Platform upgraded), fails it without running, as a
+`RemoteExecutionError` with `remote_type`
+`nest.errors.SuppliedNestRequirementsError` that names each unmet requirement.
+Update the lock to the Nest the Platform runs (`uv lock --upgrade-package nest`,
+or pin its commit) and call again. A lock without `nest` is not checked. Any
 other Git dependency is still installed from Git and needs the runtime image's
 Git, as below; without it the build fails and names those packages.
 

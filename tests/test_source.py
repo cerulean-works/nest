@@ -28,7 +28,7 @@ import pytest
 import test_detached as detached
 import test_multinode as multinode
 import test_registry_admission as registry
-from fake_hpc import FakeHpc
+from fake_hpc import FakeHpc, nest_git_lock
 from test_controller import controller_at_free_port
 
 import nest
@@ -1281,11 +1281,7 @@ def test_a_packaged_module_importing_nest_gets_the_workers_nest(start, hpc, task
     start()
     root, module = tasks()
     _write(root / "helpers.py", "import nest\n\n\ndef double(x):\n    return nest.__file__\n")
-    _write(
-        root / "uv.lock",
-        'version = 1\n\n[[package]]\nname = "nest"\nversion = "0.1.0a5"\n'
-        'source = { git = "https://github.com/cerulean-works/nest?rev=main#' + "0" * 40 + '" }\n',
-    )
+    _write(root / "uv.lock", nest_git_lock())
     (hpc.bin / "git").write_text("#!/bin/sh\nexit 127\n")
     (hpc.bin / "git").chmod(0o755)
     nest_file, helper_file, _, _ = module.compute.remote(4)

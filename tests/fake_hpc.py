@@ -107,6 +107,46 @@ def build_worker_bundle(directory: Path, *, marker: str | None = None) -> Path:
     return directory
 
 
+def nest_git_lock(*, without: tuple[str, ...] = (), extra: str = "") -> str:
+    """
+    A uv.lock as the Main quickstart makes it (#375): `nest` from Git, its locked
+    runtime dependencies (the test interpreter's, transitively) and `six` from PyPI,
+    for the project `demo`. `without` leaves packages out, as a lock made for an
+    older `nest` would; `extra` is appended.
+    """
+    from importlib import metadata
+
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
+    done: set[tuple[str, str]] = set()
+    pending = [("nest", "")]
+    while pending:
+        item = pending.pop()
+        if item in done:
+            continue
+        done.add(item)
+        for line in metadata.distribution(item[0]).requires or ():
+            requirement = Requirement(line)
+            if requirement.marker and not requirement.marker.evaluate({"extra": item[1]}):
+                continue
+            dependency = canonicalize_name(requirement.name)
+            pending += [(dependency, e) for e in ("", *requirement.extras)]
+    names = {name for name, _ in done} - {"nest", *without}
+    lock = 'version = 1\nrequires-python = ">=3.14"\n\n'
+    lock += '[[package]]\nname = "demo"\nversion = "0"\nsource = { virtual = "." }\n\n'
+    lock += (
+        '[[package]]\nname = "nest"\nversion = "0.1.0a5"\nsource = { git = '
+        '"https://github.com/cerulean-works/nest?rev=main#c9e1b0e4f2a1d3c5b7e9f0a2c4d6e8f1a3b5c7d9" }\n'
+    )
+    for name in sorted(names | {"six"}):
+        lock += (
+            f'\n[[package]]\nname = "{name}"\nversion = "0"\n'
+            'source = { registry = "https://pypi.org/simple" }\n'
+        )
+    return lock + extra
+
+
 _COMMON = """\
 import json, os, subprocess, sys, time
 from pathlib import Path
@@ -698,12 +738,19 @@ if args[0] == "sync":
     subprocess.run(
         [os.environ["FAKE_HPC_PYTHON"], "-m", "venv", "--without-pip", target], check=True
     )
-    if "nest" in locked:
-        # `nest`'s locked dependencies: the test interpreter's, without its `nest`,
-        # whose `.pth` a path line does not process.
-        import sysconfig
-        [site] = Path(target).glob("lib/python*/site-packages")
-        (site / "fake_nest_dependencies.pth").write_text(sysconfig.get_path("purelib") + "\\n")
+    # Each locked package uv would install, if the test interpreter has it: its
+    # files, linked into the venv. A package the lock lacks is not there.
+    from importlib import metadata
+    [site] = Path(target).glob("lib/python*/site-packages")
+    for name in sorted(set(locked) - skipped):
+        try:
+            dist = metadata.distribution(name)
+        except metadata.PackageNotFoundError:
+            continue
+        for top in sorted({f.parts[0] for f in dist.files or () if f.parts[0] != ".."}):
+            source = Path(dist.locate_file(top))
+            if source.exists() and not (site / top).exists() and not top.endswith(".pth"):
+                (site / top).symlink_to(source)
     # One installed file, put in the venv from the cache as the link mode says.
     cached = Path(os.environ["UV_CACHE_DIR"]) / "fake_package.py"
     if not cached.exists():

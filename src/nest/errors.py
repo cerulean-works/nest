@@ -245,6 +245,21 @@ class PythonVersionUnverifiedError(PythonVersionMismatchError):
     """
 
 
+class SuppliedNestRequirementsError(RuntimeError):
+    """
+    The call's project environment does not meet the requirements of the `nest`
+    the Platform's worker supplies to it, so the call was not run.
+
+    The environment build never installs the `nest` a project's `uv.lock` pins; the
+    worker supplies its own, which imports against the packages the lock installed
+    for the pinned one (#375). When the lock pins `nest` and the environment lacks
+    one of the worker `nest`'s dependencies, or has a version it excludes, the
+    worker records it, as a `RemoteExecutionError` with `remote_type`
+    `nest.errors.SuppliedNestRequirementsError`, before unpickling. The message
+    names each unmet requirement. Update the lock to the Nest the Platform runs.
+    """
+
+
 class InfrastructureError(RuntimeError, grpc.RpcError):
     """
     A failure of SSH, Slurm, or the RPC itself rather than of the user's function.

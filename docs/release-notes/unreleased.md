@@ -189,7 +189,11 @@
   --no-install-package nest`, still installing its dependencies), so a project
   made as the Main quickstart says builds with a runtime image that has no Git.
   The worker supplies its own `nest` to the call instead, first on `sys.path`:
-  user code importing `nest` gets the worker's version. Worker protocol 6
+  user code importing `nest` gets the worker's version. When the lock pins `nest`,
+  the worker first checks that the environment meets that `nest`'s requirements
+  and otherwise fails the call before it runs with
+  `nest.errors.SuppliedNestRequirementsError`, naming each unmet requirement (a
+  lock made for an older `nest`). Worker protocol 6
   (`nest.outcome.SUPPLIED_NEST_PROTOCOL`); the Controller requires nothing new.
   Another Git dependency still needs Git, and the build's error now names it. A
   legacy `project/` checkout needs `scripts/*.sbatch` and its Nest code updated
