@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import tailwindcss from '@tailwindcss/vite';
 import { defineConfig } from 'vitest/config';
 import { playwright } from '@vitest/browser-playwright';
@@ -49,7 +50,16 @@ export default defineConfig({
 						}
 					})
 				],
-				resolve: { conditions: ['browser'] },
+				resolve: {
+					conditions: ['browser'],
+					// SvelteKit's modules, which only its plugin provides.
+					alias: {
+						'$app/navigation': fileURLToPath(
+							new URL('./src/test-stubs/app-navigation.ts', import.meta.url)
+						),
+						'$app/paths': fileURLToPath(new URL('./src/test-stubs/app-paths.ts', import.meta.url))
+					}
+				},
 				test: {
 					name: 'client',
 					browser: {

@@ -174,6 +174,9 @@ class _ConsoleBase(_Base):
         return status, json.loads(text or "{}")
 
 
+UUID_EXAMPLE = "0b8f1c9e-3f43-4c1a-9a57-5d1f0f7c2e11"
+
+
 class ConsoleHTTPTests(_ConsoleBase):
     def test_console_page_and_assets(self):
         status, headers, page = self.request("GET", "/console")
@@ -269,6 +272,34 @@ class ConsoleHTTPTests(_ConsoleBase):
             self.assertEqual((answer.status, answer.getheader("Location")), (303, "/console"), path)
         for name in ("legacy.html", "console.js"):
             self.assertFalse(ASSETS.joinpath(name).is_file(), name)
+
+    def test_a_page_address_without_its_hash_opens_the_page(self):
+        # #372: /console/connect is the page at /console#/connect, not a 404.
+        host = self.base.removeprefix("http://")
+        for path, location in (
+            ("/console/connect", "/console#/connect"),
+            ("/console/connect/", "/console#/connect"),
+            ("/console/projects/new", "/console#/projects/new"),
+            (
+                f"/console/projects/{UUID_EXAMPLE}/executions",
+                f"/console#/projects/{UUID_EXAMPLE}/executions",
+            ),
+            ("/console/connect?x=1", "/console#/connect"),
+        ):
+            connection = http.client.HTTPConnection(host, timeout=10)
+            self.addCleanup(connection.close)
+            connection.request("GET", path)
+            answer = connection.getresponse()
+            self.assertEqual((answer.status, answer.getheader("Location")), (303, location), path)
+        # Never a file, the built app's own directory, or another address.
+        for path in (
+            "/console/_app/x",
+            "/console/main.py",
+            "/console/connect%2F..%2Fapi",
+            "/console//evil.example",
+            "/console/a//b",
+        ):
+            self.assertEqual(self.request("GET", path)[0], 404, path)
 
     def test_api_routes_keep_their_strict_csp(self):
         for path in ("/api/projects", "/api/connect", "/auth/session"):
@@ -895,9 +926,6 @@ class ShellBrowserTests(_BrowserBase):
 
         for path, body in stale.items():
             self.page.route(path, answer(body))
-        # Not a platform admin: the admin probe's 403, not the 401 of the ended session.
-        admin = "**/api/admin/users?limit=1"
-        self.page.route(admin, lambda r: r.fulfill(status=403, body="{}"))
         self.page.get_by_role("button", name=re.compile("^Account: ")).click()
         self.page.get_by_role("menuitem", name="Sign out").click()
         self.page.get_by_text("You have signed out.").wait_for()
@@ -908,7 +936,7 @@ class ShellBrowserTests(_BrowserBase):
         self.page.wait_for_timeout(300)
         self.page.get_by_text("You have signed out.").wait_for()
         self.assertEqual(self.page.get_by_text("Welcome", exact=False).count(), 0)
-        for path in (*stale, admin):
+        for path in stale:
             self.page.unroute(path)
         self.assertEqual(self.browser_session(), 401)
 
@@ -2269,6 +2297,10 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         server = self.http.server
         assert server is not None
         server.connect = ConsoleConnectConfig()  # the operator published no profile
+        admin_reads: list[str] = []
+        self.page.on(
+            "request", lambda r: admin_reads.append(r.url) if "/api/admin/" in r.url else None
+        )
         me = self.sign_in()
         owner = self.user("pi")
         project = owned_project(self.service, owner, "lab")
@@ -2278,7 +2310,19 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         why = self.page.locator("#connect-no-profile")
         why.get_by_text("doesn’t offer its connection settings in the Console yet").wait_for()
         self.assertEqual(why.get_attribute("data-reason"), "unpublished")
-        # The operator is told which settings publish one; only they know the values here.
+        # A member is told to ask the operator, never what the operator would set (#372),
+        # and no page load asks an admin-only route.
+        why.get_by_text("Ask your operator to publish them").wait_for()
+        self.page.locator("#connect-needs-controller").get_by_text(
+            "once your operator publishes"
+        ).wait_for()
+        self.assertEqual(self.page.locator("#connect-operator").count(), 0)
+        self.assertNotIn("NEST_CONSOLE_", self.page.locator("#main").inner_text())
+        self.assertEqual(admin_reads, [])
+        # A platform admin is told which settings publish one; only they know the values here.
+        self.identities.grant_platform_role(me, **OPS)
+        self.open_connect()
+        self.assertEqual(why.get_by_text("Ask your operator").count(), 0)
         operator = self.page.locator("#connect-operator")
         operator.get_by_text("For the operator").click()
         self.assertIn(
@@ -2301,6 +2345,10 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
     # `connect_payload` for Main's origin, around this backend's real eligibility.
 
     def serve_main_origin(self, connect: ConsoleConnectConfig):
+        # Whether the server would give the caller the operator settings: an active platform
+        # admin. This backend serves a profile, so its own answer can't say; tests set it.
+        self.main_operator = False
+
         def answer(route):
             response = route.fetch()
             if response.status != 200:  # signed out, refused: the server's own answer
@@ -2308,7 +2356,9 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
                 return
             body = response.json()
             projects = body["eligibility"]["projects"] if body["eligibility"]["evaluated"] else None
-            route.fulfill(json=connect_payload(connect, MAIN_AUTH_URL, projects))
+            route.fulfill(
+                json=connect_payload(connect, MAIN_AUTH_URL, projects, operator=self.main_operator)
+            )
 
         self.page.route("**/api/connect", answer)
 
@@ -2349,6 +2399,13 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         project = owned_project(self.service, owner, "lab")
         self.service.add_member(browser(owner), project.id, me, "member")
         self.make_ready(project.id)
+        self.open_connect()
+        # A member gets no operator box: only a platform admin is told the setting.
+        self.page.locator("#connect-no-profile").get_by_text("Ask your operator").wait_for()
+        self.assertEqual(self.page.locator("#connect-operator").count(), 0)
+        self.assertNotIn(MAIN_GRPC_ADDRESS, self.page.locator("#main").inner_text())
+        self.identities.grant_platform_role(me, **OPS)
+        self.main_operator = True
         self.open_connect()
         operator = self.page.locator("#connect-operator")
         operator.get_by_text("For the operator").click()
