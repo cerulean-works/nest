@@ -148,3 +148,29 @@ def test_cli_never_prints_a_grpc_repr(aborting_controller, capsys, argv):
 def test_unavailable_is_a_connection_error_not_a_refusal():
     error = _controller_error(FakeCall(grpc.StatusCode.UNAVAILABLE, "x"), "addr", 900)
     assert isinstance(error, ConnectionError)
+
+
+@pytest.mark.parametrize(
+    ("code", "kind", "details"),
+    [
+        (grpc.StatusCode.INVALID_ARGUMENT, "invalid_time", "Bad time [invalid_time]"),
+        (
+            grpc.StatusCode.FAILED_PRECONDITION,
+            "idempotency_conflict",
+            "Key reused [idempotency_conflict]",
+        ),
+        (
+            grpc.StatusCode.RESOURCE_EXHAUSTED,
+            "limit_detached_preparations",
+            "Too many [limit_detached_preparations]",
+        ),
+    ],
+)
+def test_a_tagged_refusal_is_still_a_refusal(code, kind, details):
+    class Tagged(FakeCall):
+        def trailing_metadata(self):
+            return (("nest-error-kind", kind),)
+
+    error = _controller_error(Tagged(code, details), "addr", 900)
+    assert isinstance(error, ControllerRefusalError)
+    assert error.reason == kind and error.status == code.name

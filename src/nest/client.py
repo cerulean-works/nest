@@ -405,9 +405,9 @@ def _controller_error(
             + (" Nothing was run." if submits else "")
         )
 
-    # A call the Controller tagged with an error kind (such as a fenced submission)
-    # keeps its own handling.
-    if status in _REFUSAL_STATUSES and ERROR_KIND_METADATA not in metadata:
+    # A fenced or cancelled submission keeps its own handling; every other refusal,
+    # tagged with a kind or not, is a ControllerRefusalError.
+    if status in _REFUSAL_STATUSES and metadata.get(ERROR_KIND_METADATA) not in _OWN_PATH_KINDS:
         return _refusal(call, status)
 
     if not submits:
@@ -475,6 +475,8 @@ _REFUSAL_STATUSES = frozenset(
     }
 )
 """Statuses the Controller returns when it refuses a request, a limit for example."""
+
+_OWN_PATH_KINDS = frozenset({"fenced", "execution_cancelled"})
 
 _REASON_SUFFIX = re.compile(r"\s*\[([a-z][a-z0-9_]*)\]\s*$")
 
