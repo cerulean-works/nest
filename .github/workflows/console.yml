@@ -42,23 +42,10 @@ jobs:
       - name: Lint and format check
         run: pnpm run lint
 
-      # Hosted runners come with packages.microsoft.com as an apt source. Nothing here
-      # installs from it, and runners hosted outside Azure sometimes get 403 from it,
-      # which fails the apt-get update in the browser install below. Only a file whose
-      # every source is Microsoft's is removed; a file that also lists another source is
-      # left in place with a warning. Same step as in tests.yml.
+      # Hosted runners come with packages.microsoft.com as an apt source, which runners
+      # outside Azure sometimes get 403 from; see the script for what it removes.
       - name: Drop the unused Microsoft apt source
-        run: |
-          for f in /etc/apt/sources.list.d/*; do
-            [ -f "$f" ] && grep -q 'packages\.microsoft\.com' "$f" || continue
-            if grep -v '^[[:space:]]*#' "$f" | grep -Eo 'https?://[^/[:space:]]+' \
-                | grep -Evq '^https?://packages\.microsoft\.com$'; then
-              echo "::warning::$f also lists another apt source; leaving it in place"
-            else
-              echo "Removing $f"
-              sudo rm -f -- "$f"
-            fi
-          done
+        run: sudo bash "$GITHUB_WORKSPACE/scripts/drop-microsoft-apt-source.sh"
 
       # The component tests measure layout in a real browser.
       - name: Install the test browser
