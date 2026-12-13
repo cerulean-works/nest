@@ -266,6 +266,51 @@ def test_the_script_protocol_supplies_nest_to_environments(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["nest"]
 
 
+@pytest.mark.parametrize("distribution", ["nest", "cerulean_nest"])
+def test_the_supplied_nest_reports_the_bundle_version(tmp_path, monkeypatch, distribution):
+    # #395: a bundle's nest, linked for the user process, reports the bundle's
+    # version (its `.dist-info`, linked beside it) instead of `0+unknown`, under
+    # either distribution name; a retry drops a link an earlier bundle left.
+    from nest import worker
+
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "nest").symlink_to(Path(worker.__file__).resolve().parent)
+    metadata = site / f"{distribution}-9.8.7.dist-info"
+    metadata.mkdir()
+    name = distribution.replace("_", "-")
+    (metadata / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: 9.8.7\n")
+    monkeypatch.setattr(worker, "__file__", str(site / "nest" / "worker.py"))
+    bootstrap = tmp_path / ".nest-bootstrap"
+    bootstrap.mkdir()
+    old = tmp_path / "old" / "nest-1.0.dist-info"
+    old.mkdir(parents=True)
+    (bootstrap / old.name).symlink_to(old)
+
+    worker.link_nest(bootstrap)
+    worker.link_nest(bootstrap)
+    assert sorted(p.name for p in bootstrap.iterdir()) == sorted(["nest", metadata.name])
+    assert (bootstrap / metadata.name).resolve() == metadata
+    probe = (
+        "import sys; sys.path.insert(0, sys.argv[1]); import nest; "
+        "from importlib.metadata import version; "
+        "print(nest.__version__, version(sys.argv[2]), nest.__file__)"
+    )
+    shown = subprocess.run(
+        [sys.executable, "-c", probe, str(bootstrap), name],
+        capture_output=True,
+        check=True,
+        text=True,
+    ).stdout.split()
+    # This test's own environment also has the checkout's `nest` installed, which
+    # `nest.__version__` finds first under the `cerulean-nest` name; a worker's
+    # project environment has none (test_version.py covers the name fallback).
+    assert shown[1] == "9.8.7"
+    if name == "nest":
+        assert shown[0] == "9.8.7"
+    assert Path(shown[2]).parent == bootstrap / "nest"
+
+
 def test_the_supplied_nest_check_names_old_and_missing_requirements(tmp_path):
     from nest import worker
     from nest.errors import SuppliedNestRequirementsError

@@ -16,6 +16,7 @@ says against the admission authority the Controller would use.
 
 import base64
 import contextlib
+import dataclasses
 import hashlib
 import http.client
 import json
@@ -1900,6 +1901,8 @@ class ConnectAPITests(_ConsoleBase):
         self.assertEqual(
             body["install"], "uv add 'nest @ git+https://github.com/cerulean-works/nest@main'"
         )
+        # This server's build recorded no commit, so the page says `@main` is a fallback.
+        self.assertEqual((body["install_ref"], body["build_revision"]), ("main", None))
         [profile] = body["profiles"]
         self.assertIsNone(body["missing_profile"])
         self.assertEqual((profile["id"], profile["status"]), ("private", "available"))
@@ -1918,6 +1921,27 @@ class ConnectAPITests(_ConsoleBase):
             ("nest-controller.example.ts.net:50051", False, self.base),
         )
         self.assertEqual(body["eligibility"], {"evaluated": True, "projects": []})
+
+    def test_the_install_is_pinned_to_the_commit_this_controller_was_built_from(self):
+        # #395: the image's commit (NEST_BUILD_REVISION), unless a release tag is set.
+        server = self.http.server
+        assert server is not None
+        revision = "0123456789abcdef0123456789abcdef01234567"
+        server.connect = dataclasses.replace(server.connect, build_revision=revision)
+        status, body = self.call("GET", "/api/connect", self.token(self.user("someone")))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(
+            body["install"],
+            f"uv add 'nest @ git+https://github.com/cerulean-works/nest@{revision}'",
+        )
+        self.assertEqual((body["install_ref"], body["build_revision"]), ("revision", revision))
+        server.connect = dataclasses.replace(server.connect, install_ref="v0.1.0a5")
+        status, body = self.call("GET", "/api/connect", self.token(self.user("other")))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(
+            body["install"], "uv add 'nest @ git+https://github.com/cerulean-works/nest@v0.1.0a5'"
+        )
+        self.assertEqual(body["install_ref"], "tag")
 
     def test_eligibility_reasons_follow_each_grant_and_never_name_an_account(self):
         pid, users = self.team()
@@ -2263,6 +2287,22 @@ class ConnectBrowserTests(_EligibilityBrowserBase):
         self.open_connect()
         self.assertEqual(self.picked(self.picker), str(first.id))
         self.assert_runnable_for(first.id)
+        self.assert_clean()
+
+    def test_the_install_names_the_deployed_commit_or_says_it_is_main(self):
+        # #395: pinned to the Controller's own commit, else `@main` with a visible note.
+        server = self.http.server
+        assert server is not None
+        self.sign_in()
+        self.open_connect()
+        self.assertIn("nest@main'", self.command("Install Nest"))
+        self.page.get_by_text("doesn’t report the commit it runs").wait_for()
+        revision = "0123456789abcdef0123456789abcdef01234567"
+        server.connect = dataclasses.replace(server.connect, build_revision=revision)
+        self.open_connect()
+        self.assertIn(f"nest@{revision}'", self.command("Install Nest"))
+        self.page.get_by_text("the one this Nest runs").wait_for()
+        self.assertEqual(self.page.get_by_text("doesn’t report the commit it runs").count(), 0)
         self.assert_clean()
 
     def test_without_a_profile_only_install_and_sign_in_are_offered(self):

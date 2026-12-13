@@ -209,6 +209,19 @@
 							In your uv project directory. Nest needs Python 3.14 or later.
 						</p>
 						<CopyBlock label="Copy: Install Nest" text={info.install} />
+						{#if info.install_ref === 'revision' && info.build_revision}
+							<p class="text-small text-muted-foreground">
+								This installs commit <code class="font-mono"
+									>{info.build_revision.slice(0, 12)}</code
+								>, the one this Nest runs.
+							</p>
+						{:else if info.install_ref === 'main'}
+							<p class="text-small text-muted-foreground">
+								This Nest doesn’t report the commit it runs, so this installs the development build
+								from <code class="font-mono">main</code>, which can be newer than this Nest. If a
+								call fails with a version error, ask the operator which commit to install.
+							</p>
+						{/if}
 					</li>
 					<li class="grid gap-2">
 						<h3 class="text-body font-medium">

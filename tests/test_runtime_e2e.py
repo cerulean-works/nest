@@ -696,12 +696,13 @@ def test_git_pinned_nest_builds_without_git_in_image(slurm_controller, hpc, proj
     @nest.remote(project=project)
     def where():
         import sys
+        from importlib.metadata import version
 
         import nest
 
-        return nest.__file__, sys.prefix
+        return nest.__file__, sys.prefix, nest.__version__, version("nest")
 
-    nest_file, prefix = where.remote()
+    nest_file, prefix, dunder_version, metadata_version = where.remote()
     [sync] = [c for c in hpc.calls("uv") if c["argv"][0] == "sync"]
     assert sync["argv"][-4:] == [
         "--no-install-package",
@@ -717,6 +718,10 @@ def test_git_pinned_nest_builds_without_git_in_image(slurm_controller, hpc, proj
     bundled = hpc.base / "releases" / hpc.bundle_id / "site" / "nest"
     assert Path(nest_file).parent.resolve() == bundled.resolve()
     assert not list((runtime / ".venv").glob("lib/python*/site-packages/nest"))
+    # #395: the supplied nest reports the bundle's version, not `0+unknown`.
+    [bundled_metadata] = bundled.parent.glob("nest-*.dist-info")
+    expected = bundled_metadata.name.removeprefix("nest-").removesuffix(".dist-info")
+    assert dunder_version == metadata_version == expected != "0+unknown"
 
 
 @pytest.mark.parametrize("distribution", ["nest", "cerulean-nest"])

@@ -33,6 +33,20 @@ class VersionTests(unittest.TestCase):
     def test_dunder_version_matches_the_source_tree(self):
         self.assertEqual(nest.__version__, _pyproject(self)["project"]["version"])
 
+    def test_dunder_version_reads_either_distribution_name(self):
+        # `cerulean-nest` after the PyPI rename (#370), e.g. a supplied bundle's (#395).
+        from importlib import metadata
+
+        def renamed(name):
+            if name == "cerulean-nest":
+                return "9.8.7"
+            raise metadata.PackageNotFoundError(name)
+
+        with mock.patch.object(metadata, "version", side_effect=renamed):
+            self.assertEqual(nest.__version__, "9.8.7")
+        with mock.patch.object(metadata, "version", side_effect=metadata.PackageNotFoundError):
+            self.assertEqual(nest.__version__, "0+unknown")
+
     def test_unknown_attribute_still_raises(self):
         with self.assertRaises(AttributeError):
             _ = nest.no_such_attribute

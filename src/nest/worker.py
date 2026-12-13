@@ -305,16 +305,43 @@ def link_nest(bootstrap_dir: Path) -> None:
     `sys.path`. User code that imports `nest` gets the worker's version, as a call
     without an environment does, whatever `nest` the project's uv.lock pins: the
     environment build never installs that one (`environment-smoke.sbatch`; #375).
-    A link costs no copy per call. A retry in the same directory replaces it.
+
+    Beside it, a link to the package's `.dist-info` directory installed next to it
+    (the bundle's), under either distribution name ([`worker.NEST_DISTRIBUTIONS`]),
+    so `nest.__version__` and `importlib.metadata.version("nest")` report the
+    worker's version there instead of `0+unknown` (#395). A package with no
+    `.dist-info` beside it (a source checkout) gets none. Links cost no copy per
+    call. A retry in the same directory replaces them, and drops a `.dist-info`
+    link an earlier worker left, so only one version is ever found.
 
     Raises:
-        `OSError`: If the link cannot be created.
+        `OSError`: If a link cannot be created.
     """
-    link = bootstrap_dir / "nest"
-    staged = bootstrap_dir / f".nest-{os.getpid()}"
-    staged.unlink(missing_ok=True)
-    staged.symlink_to(Path(__file__).resolve().parent, target_is_directory=True)
-    staged.replace(link)
+    installed = Path(__file__).absolute().parent
+    links = {"nest": installed.resolve()}
+    metadata = _own_dist_info(installed)
+    if metadata is not None:
+        links[metadata.name] = metadata.resolve()
+    for stale in bootstrap_dir.glob("*.dist-info"):
+        if stale.name not in links and stale.is_symlink():
+            stale.unlink()
+    for name, target in links.items():
+        staged = bootstrap_dir / f".nest-{os.getpid()}"
+        staged.unlink(missing_ok=True)
+        staged.symlink_to(target, target_is_directory=True)
+        staged.replace(bootstrap_dir / name)
+
+
+def _own_dist_info(package: Path) -> Path | None:
+    """
+    The `.dist-info` directory installed beside `package` (this `nest`) for one of
+    [`worker.NEST_DISTRIBUTIONS`], in their order; None if there is none.
+    """
+    for name in NEST_DISTRIBUTIONS:
+        found = sorted(package.parent.glob(f"{name.replace('-', '_')}-*.dist-info"))
+        if found:
+            return found[-1]
+    return None
 
 
 def check_supplied_nest(user_python: str) -> None:
