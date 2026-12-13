@@ -65,9 +65,10 @@ small, with a copy button.
 These are left out on purpose: renaming, transferring or deleting a Project (use
 the CLI or the API), disabling or re-enabling a User (operator CLI; deleting a User is in
 **Admin > Users**), changing your own
-platform role (another administrator, or `nest-db admin`), and Organizations. **Executions, usage accounting (GPU-hours), results, budgets and per-user HPC
+platform role (another administrator, or `nest-db admin`), and Organizations. **Usage accounting (GPU-hours), budgets and per-user HPC
 account binding** are not available in the Console: it has no navigation entry,
-count or placeholder data for them.
+count or placeholder data for them. A Project's runs and their results are on its
+Executions page (see [Console executions](console-executions)).
 
 ## Usage limits
 

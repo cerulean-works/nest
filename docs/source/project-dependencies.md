@@ -84,7 +84,8 @@ naming those directories. The whole workspace is still sent as source, and each
 local package inside the source root imports on the worker from that source, ahead
 of the root (see [Send your local source code](source-packaging)). They are not
 installed: no entry points, no compiled extensions, and no third-party
-dependencies beyond the standard runtime. Only the project itself (`.`) may be a local source. Building
+dependencies beyond the standard runtime. Path dependencies are not refused: what is restricted is an environment build,
+which only the project itself (`.`) may be the local source of, and building
 workspaces is not supported yet. The deprecated `project=` still sends such a lock,
 as before, with a warning.
 
