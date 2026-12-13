@@ -34,7 +34,8 @@ def test_refusal_status_keeps_kind_and_reason(code):
     assert isinstance(error, ControllerRefusalError)
     assert error.status == code.name
     assert error.reason == "limit_walltime"
-    assert error.details == "The time limit may be at most 86400 seconds per submission"
+    assert error.message == "The time limit may be at most 86400 seconds per submission"
+    assert isinstance(error, grpc.RpcError) and error.code() == code and error.details() == details
     assert str(error) == details
     assert "Rendezvous" not in str(error)
 

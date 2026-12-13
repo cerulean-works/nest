@@ -549,7 +549,7 @@ class RemoteAccessDeniedError(PermissionError):
     """
 
 
-class ControllerRefusalError(RuntimeError):
+class ControllerRefusalError(grpc.RpcError, RuntimeError):
     """
     The Controller refused or failed a call with a gRPC status that has no more
     specific Nest error, such as `FAILED_PRECONDITION` for a limit.
@@ -561,12 +561,33 @@ class ControllerRefusalError(RuntimeError):
             `limit_walltime`.
     """
 
-    def __init__(self, status: str, details: str, reason: str | None = None) -> None:
+    def __init__(
+        self,
+        status: str,
+        details: str,
+        reason: str | None = None,
+        original: grpc.RpcError | None = None,
+    ) -> None:
         self.status = status
-        self.details = details
+        self.message = details
         self.reason = reason
+        self.original = original
         suffix = f" [{reason}]" if reason else ""
         super().__init__(f"{details or status}{suffix}")
+
+    # Still a `grpc.RpcError`, so callers that read the status keep working.
+    def code(self) -> grpc.StatusCode:
+        """The gRPC status."""
+        return grpc.StatusCode[self.status]
+
+    def details(self) -> str:
+        """The Controller's message as sent, with its trailing `[reason]`."""
+        suffix = f" [{self.reason}]" if self.reason else ""
+        return f"{self.message}{suffix}"
+
+    def trailing_metadata(self) -> Any:
+        """The original call's trailing metadata."""
+        return getattr(self.original, "trailing_metadata", lambda: ())()
 
 
 REQUEST_FEATURES = {

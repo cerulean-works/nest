@@ -485,7 +485,9 @@ def _refusal(call: grpc.Call, status: grpc.StatusCode) -> ControllerRefusalError
     reason = match.group(1) if match else None
     if match:
         details = details[: match.start()].rstrip()
-    return ControllerRefusalError(status.name, details, reason)
+    return ControllerRefusalError(
+        status.name, details, reason, call if isinstance(call, grpc.RpcError) else None
+    )
 
 
 def _session(config: ClientConfig, *, interactive: bool) -> NestSession | ServiceCredential | None:
