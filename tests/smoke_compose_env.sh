@@ -122,7 +122,10 @@ PY
 for secret in "$password" "$google_secret" "$(sed -n 2p "$fixture/id_ed25519")" "$(sed -n 2p "$fixture/tls.key")"; do
     grep -qF -- "$secret" <<<"$shown" && fail "config show printed a secret"
 done
-"${compose[@]}" logs --no-color controller | grep -q "Controller configuration file NEST_CONFIG_TOML (inline)" \
+# Collected first: `grep -q` stops reading early, and under pipefail the writer's
+# SIGPIPE would fail the check.
+controller_logs=$("${compose[@]}" logs --no-color controller)
+grep -qF "Controller configuration file NEST_CONFIG_TOML (inline)" <<<"$controller_logs" \
     || fail "the Controller did not report its configuration file"
 echo "PASS: settings from NEST_CONFIG_TOML; config check and show, secrets redacted"
 
