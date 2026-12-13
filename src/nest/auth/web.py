@@ -239,6 +239,11 @@ so it is sent only to refresh and log out."""
 INSECURE_REFRESH_COOKIE = "nest_refresh"
 """Refresh cookie for an `http://localhost` redirect URL."""
 
+ACCESS_EXPIRY_COOKIE = "nest_access_exp"
+"""Readable (not `HttpOnly`) hint holding the access token's expiry, as Unix seconds. It
+holds no secret and confers nothing; it outlives the access cookie so the Console can
+refresh before the token lapses instead of provoking a 401. The server never reads it."""
+
 CLI_START_PATH = AUTH_CLI_PREFIX + "start"
 """CLI route that starts a browser-approved CLI sign-in."""
 
@@ -412,10 +417,19 @@ def _approval_csrf(access_token: str, request_id: object) -> str:
 
 
 def _cookie(
-    name: str, value: str, *, path: str, max_age: int, secure: bool, same_site: str = "Lax"
+    name: str,
+    value: str,
+    *,
+    path: str,
+    max_age: int,
+    secure: bool,
+    same_site: str = "Lax",
+    http_only: bool = True,
 ) -> str:
     # Lax by default: sent on Google's top-level redirect back and on navigations.
-    attributes = [f"{name}={value}", f"Path={path}", f"Max-Age={max_age}", "HttpOnly"]
+    attributes = [f"{name}={value}", f"Path={path}", f"Max-Age={max_age}"]
+    if http_only:
+        attributes.append("HttpOnly")
     attributes.append(f"SameSite={same_site}")
     if secure:
         attributes.append("Secure")
@@ -872,6 +886,16 @@ class _Handler(BaseHTTPRequestHandler):
         )
         self._set_cookies.append(
             _cookie(
+                ACCESS_EXPIRY_COOKIE,
+                str(round(access_expires_at.timestamp())),
+                path="/",
+                max_age=max(1, round((refresh_expires_at - now).total_seconds())),
+                secure=self.app.secure,
+                http_only=False,
+            )
+        )
+        self._set_cookies.append(
+            _cookie(
                 self.app.refresh_cookie,
                 refresh_token,
                 path=SESSION_PATH,
@@ -883,6 +907,16 @@ class _Handler(BaseHTTPRequestHandler):
         )
 
     def _clear_session_cookies(self):
+        self._set_cookies.append(
+            _cookie(
+                ACCESS_EXPIRY_COOKIE,
+                "",
+                path="/",
+                max_age=0,
+                secure=self.app.secure,
+                http_only=False,
+            )
+        )
         self._set_cookies.append(
             _cookie(self.app.session_cookie, "", path="/", max_age=0, secure=self.app.secure)
         )

@@ -172,6 +172,11 @@ run in. Like the SDK's listing, the answer is advice; every call is authorized a
 | Hosted gateway, default | `NEST_CONSOLE_HOSTED_PROFILE=pilot` on the hosted sign-in origin (`https://nest.cerulean.works`, Release) only, still only to approved Users, while `HOSTED_PROFILE_DEFAULT` is on (from `v0.1.0a5`). The page says no setting is needed | None |
 | Hosted gateway, *Pilot* | The same, while `HOSTED_PROFILE_DEFAULT` is off (a Controller before `v0.1.0a5`, or a rollback) | `NEST_PROFILE=hosted` |
 
+Each profile has an `id` in `GET /api/connect`: `private` (Private network), `public-gateway`
+(this deployment's own gateway over TLS, such as Main's), `direct-tls` (any other address over TLS)
+and `hosted`. Before #396 the three explicit-address profiles all used `private`. Only the Console reads
+the id, and it does not store it.
+
 The private profile is listed first, but when the server offers the hosted gateway the
 page starts on it; the user can still choose the private network.
 

@@ -310,6 +310,7 @@ def connection_profiles(
             and any(_config._same_address(address, known) for known in own.tls_addresses)
         )
         if private:
+            profile_id = "private"
             label = "Private network"
             summary = (
                 f"Connect to {address} over your organization's private network "
@@ -318,17 +319,19 @@ def connection_profiles(
             )
         elif gateway:
             # This deployment's own public gateway, such as Main's grpc.main name.
+            profile_id = "public-gateway"
             label = "Public gateway"
             summary = (
                 f"Connect to {address}, this Nest's public gateway, over verified TLS, "
                 "without a private network."
             )
         else:
+            profile_id = "direct-tls"
             label = "Direct (TLS)"
             summary = f"Connect to {address} over verified TLS."
         profiles.append(
             {
-                "id": "private",
+                "id": profile_id,
                 "label": label,
                 "status": "available",
                 "transport": "private-network" if private else "tls",
