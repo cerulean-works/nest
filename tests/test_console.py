@@ -1512,13 +1512,13 @@ class ConsoleBrowserTests(_BrowserBase):
         # It outlives the access token (it lasts as long as the refresh session).
         self.assertGreater(cookie["expires"], expires.timestamp())
         # A refresh issues a new one, and signing out clears it.
-        before = self.hint()["value"]
-        self.conn.execute("UPDATE session_access_tokens SET expires_at = now() + interval '1 min'")
-        self.page.evaluate("fetch('/auth/session/refresh', {method: 'POST'})")
-        self.page.wait_for_function(
-            "v => document.cookie.includes('nest_access_exp') "
-            "&& !document.cookie.includes('nest_access_exp=' + v)",
-            arg=before,
+        refreshed = self.page.evaluate(
+            "fetch('/auth/session/refresh', {method: 'POST', body: '{}', "
+            "headers: {'Content-Type': 'application/json'}}).then(r => r.json())"
+        )
+        self.assertEqual(
+            int(self.hint()["value"]),
+            round(datetime.fromisoformat(refreshed["access_expires_at"]).timestamp()),
         )
         self.page.get_by_role("button", name=re.compile("^Account: ")).click()
         self.page.get_by_role("menuitem", name="Sign out").click()
