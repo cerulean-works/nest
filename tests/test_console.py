@@ -649,18 +649,19 @@ class _BrowserBase(_ConsoleBase):
         self.page = self.context.new_page()
         self.page.set_default_timeout(10_000)
         self.problems: list[str] = []
-        self.page.on(
-            "console",
-            # Chromium logs every 4xx answer; the Console expects those (a refusal, or
-            # the 401 that makes it refresh). Anything else, such as a CSP violation
-            # or a script error, is a problem.
-            lambda m: (
+        # Every refused answer Chromium logged: a refusal the Console expects (such as a
+        # 403) is not a problem, but a 401 on a page load is (see the expired-token test).
+        self.refused: list[str] = []
+
+        def on_console(m):
+            if m.type not in ("error", "warning"):
+                return
+            if m.text.startswith("Failed to load resource: the server responded"):
+                self.refused.append(m.text)
+            else:  # such as a CSP violation or a script error
                 self.problems.append(m.text)
-                if m.type in ("error", "warning")
-                and not m.text.startswith("Failed to load resource: the server responded")
-                else None
-            ),
-        )
+
+        self.page.on("console", on_console)
         self.page.on("pageerror", lambda e: self.problems.append(str(e)))
         self.posts: list[dict[str, str]] = []
         self.posted: list[str] = []
@@ -1495,6 +1496,38 @@ class ConsoleBrowserTests(_BrowserBase):
         )
         self.assert_clean()
 
+    def expire_access_token(self):
+        """What a browser does once the access token lapses: its cookie is gone, and
+        only the readable expiry hint is left."""
+        self.conn.execute(
+            "UPDATE session_access_tokens SET created_at = now() - interval '10 min', expires_at = now() - interval '1 s'"
+        )
+        self.context.clear_cookies(name="nest_session")
+        self.context.add_cookies(
+            [{"name": "nest_access_exp", "value": "1", "url": self.base, "sameSite": "Lax"}]
+        )
+
+    def test_expired_access_token_page_load_logs_no_console_error(self):
+        self.sign_in()
+        self.expire_access_token()
+        self.refused.clear()
+        self.page.reload()
+        self.page.get_by_role("heading", name=HOME, level=1).wait_for()
+        self.page.get_by_role("button", name=re.compile("^Account: ")).wait_for()
+        # Refreshed ahead of the first request: no 401 was ever logged.
+        self.assertEqual(self.refused, [])
+        self.assertEqual(self.browser_session(), 200)
+        self.assert_clean()
+
+    def test_a_failed_proactive_refresh_still_surfaces(self):
+        self.sign_in()
+        self.expire_access_token()
+        self.page.route("**/auth/session/refresh", lambda r: r.fulfill(status=503, body="{}"))
+        self.refused.clear()
+        self.page.reload()
+        self.page.get_by_role("heading", name="Nest is unavailable").wait_for()
+        self.assertTrue(any("503" in m for m in self.refused), self.refused)
+
     def test_projects_list_searches_and_filters(self):
         me = self.sign_in()
         owner = self.user("pi")
@@ -2062,6 +2095,7 @@ class ConnectProfileTests(unittest.TestCase):
     def test_a_custom_address_gets_the_hosted_session_only_when_named_twice_over_tls(self):
         connect = ConsoleConnectConfig("staging.example.org:443", True)
         [profile] = connection_profiles(connect, HOSTED_AUTH_URL)
+        self.assertEqual(profile["id"], "direct-tls")
         self.assertIn(
             ("NEST_HOSTED_SESSION_ADDRESS", "staging.example.org:443"),
             settings_of(profile).items(),
@@ -2073,6 +2107,7 @@ class ConnectProfileTests(unittest.TestCase):
         connect = ConsoleConnectConfig(MAIN_GRPC_ADDRESS, True)
         [profile] = connection_profiles(connect, MAIN_AUTH_URL)
         self.assertEqual((profile["label"], profile["transport"]), ("Public gateway", "tls"))
+        self.assertEqual(profile["id"], "public-gateway")
         self.assertEqual(
             settings_of(profile),
             {
