@@ -18,8 +18,22 @@ gh api repos/cerulean-works/ui/contents/docs/design.md -H 'Accept: application/v
 Without `gh`, the repo is public: `https://raw.githubusercontent.com/cerulean-works/ui/main/<path>`.
 If neither works, say so and stop. Don't design from memory.
 
+Note the ui commit you fetched (`gh api repos/cerulean-works/ui/commits/main --jq .sha`) in your
+report, so a review can see which rules applied.
+
+Where the shared skill says to read the app's `AGENTS.md`, read `docs/source/console.md` (the Console's scope, roles and architecture) and the "Develop the Console" section of `docs/source/developing.md`; Nest has no `AGENTS.md`.
+
+## What comes first
+
+The shared guidance decides how screens look and behave. It sits under this repo's own rules: its
+product, security and authorization contract, its docs and agent files, and the scope of the task
+you were given. It doesn't widen what the task allows, authorize changes outside it, or waive any
+review, CI, release or deploy gate. When the shared skill says to open a pull request to
+`cerulean-works/ui` for a missing component, do that only within the task's approved scope, and
+otherwise propose it.
+
 ## In this repo
 
-- Gates: In `console/`: `pnpm check`, `pnpm lint`, `pnpm test`, `pnpm build`. The built Console is committed under `src/nest/auth/console_assets/app/`, and CI fails on a stale build, so rebuild after a UI change.
+- Gates: in `console/`: `pnpm check`, `pnpm lint`, `pnpm test`, `pnpm build`. The built Console is committed under `src/nest/auth/console_assets/app/`, and CI fails on a stale build, so rebuild after a UI change.
 - A missing component or panel goes to `cerulean-works/ui` as a pull request, never into this repo
   as a local copy.
