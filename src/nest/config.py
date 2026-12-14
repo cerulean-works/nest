@@ -341,6 +341,7 @@ SHAPE_FIELDS = (
     "ENV_BUILD_APPTAINER",
     "ENV_BUILD_EXCLUDE",
     "ENV_BUILD_CONSTRAINT",
+    "WORKER_EXCLUDE",
 )
 """Suffixes of a Platform's optional site values for job shapes; see `PlatformProfile`."""
 
@@ -953,6 +954,10 @@ class JobShapePolicy:
         env_build_constraint (`str | None`): `<prefix>ENV_BUILD_CONSTRAINT`: a Slurm
             feature expression passed to the environment build job only, as
             `--constraint`.
+        worker_exclude (`str | None`): `<prefix>WORKER_EXCLUDE`: a Slurm hostlist
+            passed to every worker job, as `--exclude`, for nodes where a worker
+            cannot run (for example, no `apptainer`). A user's options never add to
+            or override it. Environment builds use `ENV_BUILD_EXCLUDE` instead.
     """
 
     cpus_per_node: int | None = None
@@ -969,6 +974,7 @@ class JobShapePolicy:
     env_build_apptainer: str = DEFAULT_ENV_BUILD_APPTAINER
     env_build_exclude: str | None = None
     env_build_constraint: str | None = None
+    worker_exclude: str | None = None
     memory_per_cpu_mb: int | None = None
     cpu_partition: str | None = None
     cpu_only_on_gpu_partition: str = DEFAULT_CPU_ONLY_POLICY
@@ -995,6 +1001,10 @@ class JobShapePolicy:
                 "env_build_constraint must be a Slurm feature expression, got "
                 f"{self.env_build_constraint!r}"
             )
+        if self.worker_exclude is not None and not _hostlist(self.worker_exclude):
+            raise ValueError(
+                f"worker_exclude must be a Slurm node list, got {self.worker_exclude!r}"
+            )
         if self.cpu_only_on_gpu_partition not in CPU_ONLY_POLICIES:
             raise ValueError(
                 f"cpu_only_on_gpu_partition must be one of {', '.join(CPU_ONLY_POLICIES)}"
@@ -1016,6 +1026,7 @@ class JobShapePolicy:
             "env_build_apptainer": self.env_build_apptainer,
             "env_build_exclude": self.env_build_exclude,
             "env_build_constraint": self.env_build_constraint,
+            "worker_exclude": self.worker_exclude,
             "memory_per_cpu_mb": self.memory_per_cpu_mb,
             "cpu_partition": self.cpu_partition,
             "cpu_only_on_gpu_partition": self.cpu_only_on_gpu_partition,
@@ -3034,6 +3045,13 @@ def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
             f"a100&ib, got {build_constraint[:120]!r}"
         )
         build_constraint = None
+    worker_exclude = reader.get(prefix + "WORKER_EXCLUDE")
+    if worker_exclude is not None and not _hostlist(worker_exclude):
+        reader.fail(
+            f"{prefix}WORKER_EXCLUDE must be a Slurm node list such as gpu[01-04],cpu12, "
+            f"got {worker_exclude[:120]!r}"
+        )
+        worker_exclude = None
     return JobShapePolicy(
         cpus_per_node=cpus_per_node,
         memory_per_gpu_mb=memory_mb,
@@ -3049,6 +3067,7 @@ def _shape_policy(reader: _Reader, prefix: str) -> JobShapePolicy:
         env_build_apptainer=apptainer,
         env_build_exclude=build_exclude,
         env_build_constraint=build_constraint,
+        worker_exclude=worker_exclude,
         memory_per_cpu_mb=memory_per_cpu_mb,
         cpu_only_on_gpu_partition=reader.choice(
             prefix + "CPU_ONLY_ON_GPU_PARTITION",

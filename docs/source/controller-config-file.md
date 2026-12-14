@@ -279,6 +279,7 @@ A complete example is in `nest.toml.example` at the root of the repository.
 | `env_build_apptainer` | `NEST_SLURM_ENV_BUILD_APPTAINER` | string |
 | `env_build_exclude` | `NEST_SLURM_ENV_BUILD_EXCLUDE` | string |
 | `env_build_constraint` | `NEST_SLURM_ENV_BUILD_CONSTRAINT` | string |
+| `worker_exclude` | `NEST_SLURM_WORKER_EXCLUDE` | string |
 | `interconnect_preflight` | `NEST_SLURM_INTERCONNECT_PREFLIGHT` | string |
 | `interconnect_preflight_timeout` | `NEST_SLURM_INTERCONNECT_PREFLIGHT_TIMEOUT` | integer |
 | `partition_settings.<partition>.<setting>` | `NEST_SLURM_PARTITION_<KEY>_<SETTING>` | table; see below |
@@ -412,6 +413,7 @@ One table per HPC Platform, in order; the first is the default unless
 | `env_build_apptainer` | `NEST_PLATFORM_<ID>_ENV_BUILD_APPTAINER` | string |
 | `env_build_exclude` | `NEST_PLATFORM_<ID>_ENV_BUILD_EXCLUDE` | string |
 | `env_build_constraint` | `NEST_PLATFORM_<ID>_ENV_BUILD_CONSTRAINT` | string |
+| `worker_exclude` | `NEST_PLATFORM_<ID>_WORKER_EXCLUDE` | string |
 | `partition_settings.<partition>.<setting>` | `NEST_PLATFORM_<ID>_PARTITION_<KEY>_<SETTING>` | table; see below |
 
 ### `partition_settings.<partition>`

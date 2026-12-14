@@ -6,6 +6,7 @@ import shutil
 import socket
 import subprocess
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -455,3 +456,127 @@ def test_missing_apptainer_node_is_recorded_and_exclude_suggested(caplog):
     assert "add node42 in" in (other._suggest_exclude(5, tail) or "")
     ranged = "error: apptainer not found on node05 (looked for 'apptainer')."
     assert other._suggest_exclude(5, ranged) == ranged
+
+
+# Worker placement: WORKER_EXCLUDE (#410)
+
+
+@pytest.mark.parametrize("value", _GOOD_EXCLUDE)
+def test_worker_exclude_accepts_slurm_hostlists(value):
+    assert _legacy_shape(NEST_SLURM_WORKER_EXCLUDE=value).worker_exclude == value
+    platform = load_controller_config(_platform(NEST_PLATFORM_LAB_WORKER_EXCLUDE=value)).provider
+    assert platform is not None and platform.shape.worker_exclude == value
+    assert JobShapePolicy(worker_exclude=value).summary()["worker_exclude"] == value
+
+
+@pytest.mark.parametrize("value", _BAD_EXCLUDE)
+def test_worker_exclude_refuses_anything_else_at_startup(value):
+    with pytest.raises(ConfigError, match="WORKER_EXCLUDE"):
+        load_controller_config(_legacy(NEST_SLURM_WORKER_EXCLUDE=value))
+    with pytest.raises(ConfigError, match="WORKER_EXCLUDE"):
+        load_controller_config(_platform(NEST_PLATFORM_LAB_WORKER_EXCLUDE=value))
+    with pytest.raises(ValueError, match="worker_exclude"):
+        JobShapePolicy(worker_exclude=value)
+
+
+def test_worker_exclude_is_independent_of_the_build_exclude():
+    shape = JobShapePolicy(env_build_exclude="gpu01", worker_exclude="gpu02")
+    assert "--exclude=gpu01" in " ".join(_sbatch_args(shape, account="proj"))
+    assert "gpu02" not in " ".join(_sbatch_args(shape, account="proj"))
+    assert "worker_exclude" not in JobShapePolicy().summary() or (
+        JobShapePolicy().summary()["worker_exclude"] is None
+    )
+
+
+def _worker_submit_kwargs(shape: JobShapePolicy) -> dict[str, Any]:
+    """The keyword arguments `submit_payload` hands the worker `sbatch`."""
+    backend = SlurmBackend(
+        SlurmConfig(
+            ssh_host="hpc",
+            account="acct",
+            partition="p",
+            time="00:05:00",
+            worker_workdir=WORKDIR,
+            work_root=f"{WORKDIR}/jobs",
+            shape=shape,
+        )
+    )
+    with (
+        mock.patch.object(backend, "_require_session"),
+        mock.patch.object(backend, "_submit_pinned", return_value=9) as pinned,
+        mock.patch.object(
+            backend.transport, "run", return_value=mock.Mock(returncode=0, stdout=b"", stderr=b"")
+        ),
+    ):
+        backend.submit_payload(b"x", gpu=0)
+    return dict(pinned.call_args.kwargs)
+
+
+def test_worker_sbatch_gets_exclude_only_when_set():
+    assert "exclude" not in _worker_submit_kwargs(JobShapePolicy())
+    assert _worker_submit_kwargs(JobShapePolicy(worker_exclude="gpu[01-02]"))["exclude"] == (
+        "gpu[01-02]"
+    )
+
+
+def _submitted_command(shape: JobShapePolicy, **kwargs) -> str:
+    backend = SlurmBackend(
+        SlurmConfig(ssh_host="hpc", account="a", partition="p", time="00:05:00", shape=shape)
+    )
+    result = mock.Mock(returncode=0, stdout=b"7\n", stderr=b"")
+    with (
+        mock.patch.object(backend, "_require_session"),
+        mock.patch.object(backend.transport, "run", return_value=result) as run,
+    ):
+        backend.submit(workdir="/w", script="worker.sbatch", gpu=1, **kwargs)
+    return run.call_args.args[0]
+
+
+def test_submit_passes_the_worker_exclude_as_sbatch_exclude():
+    command = _submitted_command(JobShapePolicy(), exclude="gpu[01-02]")
+    assert "--exclude=gpu[01-02]" in command or "'--exclude=gpu[01-02]'" in command
+    assert "--exclude" not in _submitted_command(JobShapePolicy())
+
+
+@pytest.mark.parametrize(
+    "flag",
+    ["--exclude=gpu01", "-x", "--nodelist=gpu01", "-w", "--nodelist", "--exclude", "-x=gpu01"],
+)
+def test_a_user_exclude_or_nodelist_option_is_refused_never_merged(flag):
+    # No user option can carry an exclude or node list, so none can override the operator's.
+    from nest import slurm_options
+
+    assert not slurm_options.is_allocation_flag(flag)
+    with pytest.raises(ValueError, match="allocation options"):
+        _submitted_command(JobShapePolicy(worker_exclude="bad01"), allocation_options=(flag,))
+    for name in ("exclude", "nodelist", "nodes_exclude"):
+        with pytest.raises(slurm_options.SlurmOptionError):
+            slurm_options.SlurmOptions.parse({"sbatch": {name: "gpu01"}})
+
+
+def _record(exit_code: str | None, node: str | None, state: str = "FAILED"):
+    from nest.backends.slurm import SlurmJobAccounting
+
+    return SlurmJobAccounting(job_id=77, state=state, exit_code=exit_code, node_list=node)
+
+
+def test_a_worker_exiting_127_suggests_worker_exclude():
+    def backend(**shape):
+        return SlurmBackend(
+            SlurmConfig(ssh_host="hpc", account="a", partition="p", shape=JobShapePolicy(**shape))
+        )
+
+    hint = backend().suggest_worker_exclude(_record("127:0", "gpu07"))
+    assert hint is not None and "set gpu07 in the Platform's WORKER_EXCLUDE" in hint
+    hint = backend(worker_exclude="gpu[01-02]").suggest_worker_exclude(_record("127:0", "gpu07"))
+    assert hint is not None and "add gpu07 in the Platform" in hint
+    assert (
+        backend(worker_exclude="gpu[05-09]").suggest_worker_exclude(_record("127:0", "gpu07"))
+        is None
+    )
+    # Other exits, signals, unknown or listed nodes give no hint.
+    assert backend().suggest_worker_exclude(_record("1:0", "gpu07")) is None
+    assert backend().suggest_worker_exclude(_record("127:9", "gpu07")) is None
+    assert backend().suggest_worker_exclude(_record("127:0", None)) is None
+    assert backend().suggest_worker_exclude(_record("127:0", "gpu[07-08]")) is None
+    assert backend().suggest_worker_exclude(_record(None, "gpu07")) is None

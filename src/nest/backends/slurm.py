@@ -1849,7 +1849,8 @@ class SlurmBackend:
         if cpu > 0:
             args.append(f"--cpus-per-task={cpu}")
 
-        # Platform placement settings of the environment build; a user's job never sets them.
+        # Platform placement settings (`ENV_BUILD_*` for the build, `WORKER_EXCLUDE` for the
+        # worker); a user's options never reach them: `allocation_options` is a closed list.
         if exclude is not None:
             if not _hostlist(exclude):
                 raise ValueError("Invalid Slurm node list")
@@ -3006,6 +3007,9 @@ class SlurmBackend:
 
         # Only passed when set: a CPU-only job on the CPU partition holds no GPU.
         no_gpu = {"no_gpu": True} if shape.gpus_per_node == 0 else {}
+        # Only passed when set; the operator's exclude, which no user option can change.
+        worker_exclude = self.config.shape.worker_exclude
+        placement = {"exclude": worker_exclude} if worker_exclude is not None else {}
         # Submit Slurm job exactly once; an ambiguous outcome is reported, not retried.
         try:
             if shape.distributed:
@@ -3026,6 +3030,7 @@ class SlurmBackend:
                     allocation_options=allocation_options,
                     comment=submission_tag,
                     **no_gpu,
+                    **placement,
                 )
             else:
                 job_id = self._submit_pinned(
@@ -3044,6 +3049,7 @@ class SlurmBackend:
                     allocation_options=allocation_options,
                     comment=submission_tag,
                     **no_gpu,
+                    **placement,
                 )
         except SubmissionUnknownError as exc:
             logger.error(
@@ -3659,6 +3665,29 @@ class SlurmBackend:
             f"{log_tail}\nhint: to keep builds off this node, {verb} {node} in the Platform's "
             "ENV_BUILD_EXCLUDE (NEST_SLURM_ENV_BUILD_EXCLUDE or "
             "NEST_PLATFORM_<ID>_ENV_BUILD_EXCLUDE)."
+        )
+
+    def suggest_worker_exclude(self, record: SlurmJobAccounting) -> str | None:
+        """
+        The operator hint for a worker that exited 127 (command not found, such as a
+        missing `apptainer`): the node it ran on and the `WORKER_EXCLUDE` to set or
+        extend. `None` when the exit was not 127, the node is unknown, or the
+        Platform's `WORKER_EXCLUDE` already names it. Only a single, plain node name
+        is suggested; a node list is left to the operator.
+        """
+        if parse_exit_code(record.exit_code) != (127, 0):
+            return None
+        node = (record.node_list or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}", node):
+            return None
+        exclude = self.config.shape.worker_exclude
+        if exclude is not None and hostlist_contains(exclude, node):
+            return None
+        verb = "add" if exclude is not None else "set"
+        return (
+            f"worker job {record.job_id} exited 127 on node {node}; if the command not found "
+            f"is apptainer, {verb} {node} in the Platform's WORKER_EXCLUDE "
+            "(NEST_SLURM_WORKER_EXCLUDE or NEST_PLATFORM_<ID>_WORKER_EXCLUDE)."
         )
 
     @operation(logger, "Slurm wait_environment")

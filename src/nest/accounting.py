@@ -234,6 +234,9 @@ class AccountingCollector:
             )
         except (DatabaseError, ValueError) as exc:
             logger.warning("Slurm observation not recorded attempt_id=%s: %s", attempt_id, exc)
+        hint = self.backend.suggest_worker_exclude(record)
+        if hint is not None:
+            logger.warning("%s attempt_id=%s", hint, attempt_id)
 
     def observed(self, job: QueuedJob, record: SlurmJobAccounting) -> str | None:
         """The logical GPU type Slurm allocated to `job`, or `None` when unknown."""

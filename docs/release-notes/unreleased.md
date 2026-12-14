@@ -247,6 +247,12 @@
   Both are validated at startup, apply to the build only, and show in the Platform's
   diagnostics. A build failing with `apptainer not found on <node>` now logs the node
   and suggests the exclude setting (#403).
+- `NEST_PLATFORM_<ID>_WORKER_EXCLUDE` (and the `NEST_SLURM_` form) passes a Slurm node
+  list to every worker job as `--exclude`, so workers can avoid nodes without Apptainer
+  as builds do with `ENV_BUILD_EXCLUDE`. Validated at startup, worker jobs only, shown in
+  the Platform's diagnostics; users' options cannot change it. A worker exiting 127 on a
+  node logs that node and suggests the setting (#410). Older Controllers refuse
+  `NEST_PLATFORM_<ID>_WORKER_EXCLUDE`; remove it before rolling back.
 - **A failed job's error names pending reasons only when it never started
   (#376).** A build or worker that started and then failed or timed out no longer
   ends its error with `Pending reasons seen: …`, which pointed at the queue
