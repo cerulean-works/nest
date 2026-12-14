@@ -46,6 +46,7 @@ from nest.audit import AuditLog
 from nest.auth import INSECURE_SESSION_COOKIE, GoogleSignIn, start_auth_service
 from nest.authz import (
     AccessDeniedError,
+    ActiveSession,
     AdminService,
     AllowedProjects,
     Authorizer,
@@ -55,6 +56,7 @@ from nest.authz import (
     Principal,
     ProjectService,
     ProviderPolicy,
+    SignInIdentity,
 )
 from nest.authz.policy import Action
 from nest.config import ConfigError, load_controller_config, load_database_config
@@ -285,6 +287,7 @@ class AdminServiceTests(_Base):
                 "disabled_at",
                 "deleted_at",
                 "platform_roles",
+                "last_sign_in_at",
             },
         )
         found = self.admin_service.list_users(browser(self.root), email="USER3@example.com")
@@ -300,6 +303,161 @@ class AdminServiceTests(_Base):
         page = self.admin_service.list_projects(browser(self.root), limit=2)
         rest = self.admin_service.list_projects(browser(self.root), after=page.next_after)
         self.assertEqual([p.id for p in page.items + rest.items], made)
+
+    def signed_in(self, user: uuid.UUID, issuer: str, at: datetime) -> None:
+        self.identities.link_identity(user, issuer=issuer, subject=secrets.token_hex(8))
+        self.sql(
+            "UPDATE user_identities SET last_login_at = %s WHERE user_id = %s AND issuer = %s",
+            at,
+            user,
+            issuer,
+        )
+
+    def session(
+        self,
+        user: uuid.UUID,
+        kind: str,
+        created: datetime,
+        *,
+        used: datetime | None = None,
+        expires: datetime | None = None,
+        revoked: bool = False,
+    ) -> uuid.UUID:
+        later = datetime.now(UTC) + timedelta(hours=1)
+        expires = expires or later
+        sid = self.identities.create_session(
+            user,
+            kind=kind,
+            token_hash=hash_token(secrets.token_urlsafe()),
+            expires_at=later,
+            scope="projects:read" if kind == "cli" else None,
+        ).id
+        self.sql(
+            "UPDATE user_sessions SET created_at = %s, last_used_at = %s, expires_at = %s, "
+            "family_expires_at = %s WHERE id = %s",
+            created,
+            used,
+            expires,
+            expires,
+            sid,
+        )
+        if revoked:
+            self.identities.revoke_session(sid)
+        return sid
+
+    def test_directory_shows_sign_ins_activity_and_live_sessions(self):
+        now = datetime.now(UTC).replace(microsecond=0)
+        never = self.user("never")
+        multi = self.user("multi")
+        once = self.user("once")
+        self.signed_in(multi, "https://accounts.google.com", now - timedelta(days=3))
+        self.signed_in(multi, "https://login.example.org", now - timedelta(days=1))
+        self.signed_in(once, "https://accounts.google.com", now - timedelta(days=2))
+        live = now - timedelta(hours=5)
+        self.session(multi, "browser", live)
+        self.session(multi, "cli", now - timedelta(hours=6), used=now - timedelta(hours=4))
+        # Revoked and expired sessions were used, so they count for activity, but aren't live.
+        self.session(
+            multi, "browser", now - timedelta(days=1), used=now - timedelta(hours=2), revoked=True
+        )
+        self.session(
+            multi,
+            "cli",
+            now - timedelta(days=2),
+            used=now - timedelta(hours=3),
+            expires=now - timedelta(minutes=1),
+        )
+        admin = browser(self.root)
+
+        listed = {u.id: u for u in self.admin_service.list_users(admin).items}
+        self.assertIsNone(listed[never].last_sign_in_at)
+        self.assertEqual(listed[multi].last_sign_in_at, now - timedelta(days=1))
+        self.assertEqual(listed[once].last_sign_in_at, now - timedelta(days=2))
+
+        nothing = self.admin_service.user_activity(admin, never)
+        self.assertEqual((nothing.identities, nothing.active_sessions), ((), ()))
+        self.assertIsNone(nothing.last_active_at)
+
+        seen = self.admin_service.user_activity(admin, multi)
+        self.assertEqual(
+            [(i.issuer, i.last_login_at) for i in seen.identities],
+            [
+                ("https://login.example.org", now - timedelta(days=1)),
+                ("https://accounts.google.com", now - timedelta(days=3)),
+            ],
+        )
+        self.assertEqual(
+            [(s.kind, s.created_at, s.last_used_at) for s in seen.active_sessions],
+            [("browser", live, None), ("cli", now - timedelta(hours=6), now - timedelta(hours=4))],
+        )
+        self.assertEqual(seen.last_active_at, now - timedelta(hours=2))
+        # Never a subject, session ID, token or hash.
+        self.assertEqual(
+            {f.name for f in fields(SignInIdentity)}, {"issuer", "created_at", "last_login_at"}
+        )
+        self.assertEqual(
+            {f.name for f in fields(ActiveSession)},
+            {"kind", "created_at", "last_used_at", "expires_at"},
+        )
+        with self.assertRaises(LookupError):
+            self.admin_service.user_activity(admin, uuid.uuid4())
+
+        # Latest sign-in first, never-signed-in last, across pages, each User once.
+        order: list[uuid.UUID] = []
+        after = None
+        while True:
+            page = self.admin_service.list_users(admin, limit=1, after=after, sort="last_sign_in")
+            order.extend(u.id for u in page.items)
+            if page.next_after is None:
+                break
+            after = page.next_after
+        self.assertEqual(order[:2], [multi, once])
+        self.assertEqual(sorted(order[2:]), sorted([self.root, never]))
+        with self.assertRaises(ValueError):
+            self.admin_service.list_users(admin, sort="email")
+
+        # Platform administrators only, through a browser.
+        self.denied(
+            lambda: self.admin_service.user_activity(browser(once), multi),
+            "platform_admin_required",
+        )
+        cli = Principal(self.root, "cli", frozenset({"projects:read"}))
+        self.denied(lambda: self.admin_service.user_activity(cli, multi), "browser_only")
+
+    def test_project_admins_see_the_date_their_own_members_were_last_active(self):
+        now = datetime.now(UTC)
+        owner, admin, member, viewer, idle, outsider = (
+            self.user(n) for n in ("owner", "admin", "member", "viewer", "idle", "outsider")
+        )
+        pid = owned_project(self.projects, owner, "lab").id
+        for who, role in (
+            (admin, "admin"),
+            (member, "member"),
+            (viewer, "viewer"),
+            (idle, "member"),
+        ):
+            self.projects.add_member(browser(owner), pid, who, role)
+        other = owned_project(self.projects, outsider, "elsewhere").id
+        self.signed_in(member, "https://accounts.google.com", now - timedelta(days=3))
+        self.session(member, "cli", now - timedelta(days=2), used=now - timedelta(days=1))
+        self.signed_in(outsider, "https://accounts.google.com", now)
+
+        for manager in (owner, admin):
+            with self.subTest(manager=manager):
+                days = self.projects.member_activity(browser(manager), pid)
+                assert days is not None
+                self.assertEqual(days[member], (now - timedelta(days=1)).date())
+                self.assertNotIn(idle, days)
+                self.assertNotIn(outsider, days)
+        # Members and Viewers see none; nor does a CLI session or another Project's Owner.
+        for caller in (browser(member), browser(viewer), browser(outsider), browser(self.root)):
+            with self.subTest(caller=caller):
+                self.assertIsNone(self.projects.member_activity(caller, pid))
+        cli = Principal(owner, "cli", frozenset({"projects:read", "jobs:run"}))
+        self.assertIsNone(self.projects.member_activity(cli, pid))
+        self.assertEqual(
+            set(self.projects.member_activity(browser(outsider), other) or {}), {outsider}
+        )
 
     def test_grants_links_and_approvals_are_audited_with_actor_and_reason(self):
         owner = self.user("owner")
@@ -1085,6 +1243,7 @@ class AdminHTTPTests(_Base):
                 "disabled_at",
                 "deleted_at",
                 "platform_roles",
+                "last_sign_in_at",
             },
         )
         status, platforms = self.call("GET", "/api/admin/platforms", cookie=r)
@@ -1160,6 +1319,80 @@ class AdminHTTPTests(_Base):
         status, answer = self.call("POST", "/api/projects", cookie=a, body={"name": "x"})
         self.assertEqual((status, answer["reason"]), (403, "platform_admin_required"))
         self.assertEqual([p.id for p, _ in self.projects.list_projects(browser(alice))], [pid])
+
+    def test_activity_is_full_for_platform_admins_and_a_date_for_project_admins(self):
+        owner, member, idle, outsider = (
+            self.user(n) for n in ("owner", "member", "idle", "outsider")
+        )
+        pid = owned_project(self.projects, owner, "lab").id
+        self.projects.add_member(browser(owner), pid, member, "member")
+        self.projects.add_member(browser(owner), pid, idle, "viewer")
+        owned_project(self.projects, outsider, "elsewhere")
+        self.identities.link_identity(member, issuer="https://accounts.google.com", subject="m-1")
+        self.identities.link_identity(member, issuer="https://login.example.org", subject="m-2")
+        o, m, x, r = (self.token(u) for u in (owner, member, outsider, self.root))
+        self.identities.revoke_session(
+            self.identities.create_session(
+                member,
+                kind="browser",
+                token_hash=hash_token(secrets.token_urlsafe()),
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+            ).id
+        )
+
+        # Platform admin: sign-ins per issuer, last activity, live sessions; no secrets.
+        status, user = self.call("GET", f"/api/admin/users/{member}", cookie=r)
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            {i["issuer"] for i in user["identities"]},
+            {"https://accounts.google.com", "https://login.example.org"},
+        )
+        self.assertEqual(set(user["identities"][0]), {"issuer", "created_at", "last_login_at"})
+        self.assertIsNotNone(user["last_sign_in_at"])
+        self.assertIsNotNone(user["last_active_at"])
+        # The member's own token session is live; the revoked one is not listed.
+        self.assertEqual([s["kind"] for s in user["active_sessions"]], ["browser"])
+        self.assertEqual(
+            set(user["active_sessions"][0]), {"kind", "created_at", "last_used_at", "expires_at"}
+        )
+        raw = json.dumps(user)
+        for secret in ("m-1", "m-2", "subject", "token", "hash", "family"):
+            self.assertNotIn(secret, raw)
+        status, never = self.call("GET", f"/api/admin/users/{self.user('new')}", cookie=r)
+        self.assertEqual(
+            (never["last_sign_in_at"], never["last_active_at"], never["identities"]),
+            (None, None, []),
+        )
+        self.assertEqual(never["active_sessions"], [])
+        status, page = self.call("GET", "/api/admin/users?sort=last_sign_in&limit=1", cookie=r)
+        self.assertEqual((status, [u["id"] for u in page["users"]]), (200, [str(member)]))
+        status, answer = self.call("GET", "/api/admin/users?sort=nope", cookie=r)
+        self.assertEqual(status, 400)
+        # A project admin is not a platform admin.
+        status, answer = self.call("GET", f"/api/admin/users/{member}", cookie=o)
+        self.assertEqual((status, answer["reason"]), (403, "platform_admin_required"))
+
+        # Project Owner: a date per member, nothing finer.
+        status, listed = self.call("GET", f"/api/projects/{pid}/members", cookie=o)
+        self.assertEqual(status, 200)
+        days = {m["user_id"]: m["last_active_on"] for m in listed["members"]}
+        self.assertEqual(set(days), {str(owner), str(member), str(idle)})
+        self.assertIsNone(days[str(idle)])
+        self.assertRegex(days[str(member)], r"^\d{4}-\d{2}-\d{2}$")
+        for row in listed["members"]:
+            self.assertFalse({"last_sign_in_at", "last_active_at", "identities"} & set(row))
+        # A member sees no activity field; another Project's Owner gets nothing.
+        status, plain = self.call("GET", f"/api/projects/{pid}/members", cookie=m)
+        self.assertEqual(status, 200)
+        self.assertFalse(any("last_active_on" in row for row in plain["members"]))
+        status, answer = self.call("GET", f"/api/projects/{pid}/members", cookie=x)
+        self.assertEqual(status, 404)
+        self.assertNotIn("members", answer)
+        # Nor through a CLI session, even the Owner's.
+        cli = self.token(owner, "cli", "projects:read")
+        status, scoped = self.call("GET", f"/api/projects/{pid}/members", bearer=cli)
+        self.assertEqual(status, 200)
+        self.assertFalse(any("last_active_on" in row for row in scoped["members"]))
 
     def test_every_project_creation_route_requires_an_audit_reason(self):
         """Regression: `POST /api/projects` must not let an admin omit the reason."""

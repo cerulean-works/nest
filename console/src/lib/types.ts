@@ -11,6 +11,11 @@ export interface Member {
 	created_at: string | null;
 	/** When a platform administrator's support access ends; absent or null otherwise. */
 	support_expires_at?: string | null;
+	/**
+	 * The UTC date (`YYYY-MM-DD`) they were last active; null if never. Sent only to the Project's
+	 * Owner and Admins: absent for everyone else.
+	 */
+	last_active_on?: string | null;
 }
 
 /** A Project as `GET /api/projects/<id>` answers it, with the caller's role. */
@@ -132,6 +137,22 @@ export interface DirectoryUser {
 	/** Set once the user is deleted: final, and nothing about them is erased. */
 	deleted_at?: string | null;
 	platform_roles: string[];
+	/** Their latest sign-in through any identity; null if they never signed in. */
+	last_sign_in_at?: string | null;
+}
+
+/** `GET /api/admin/users/<id>`: the user, with their sign-ins and live sessions. */
+export interface DirectoryUserDetail extends DirectoryUser {
+	identities?: { issuer: string; created_at: string | null; last_login_at: string | null }[];
+	/** The latest of their sign-ins and session use: only as precise as the last refresh. */
+	last_active_at?: string | null;
+	/** Sessions neither revoked nor expired. No ID, token or hash. */
+	active_sessions?: {
+		kind: 'browser' | 'cli';
+		created_at: string | null;
+		last_used_at: string | null;
+		expires_at: string | null;
+	}[];
 }
 
 /** `GET /api/admin/email`: whether email delivery is on, and nothing secret about it. */

@@ -47,8 +47,8 @@ credential.
 
 | Method | Route | Body or query | Answer |
 | --- | --- | --- | --- |
-| `GET` | `/api/admin/users` | `limit`, `after`, `email` (exact, any case), `q` (part of a name or address), `deleted=true` (deleted Users only) | `{"users": [...], "next_after"}`; deleted Users are left out unless `deleted=true` |
-| `GET` | `/api/admin/users/<user-id>` | | One User, deleted ones included |
+| `GET` | `/api/admin/users` | `limit`, `after`, `email` (exact, any case), `q` (part of a name or address), `deleted=true` (deleted Users only), `sort` (`joined`, the default, oldest first; `last_sign_in`, latest sign-in first and never-signed-in last) | `{"users": [...], "next_after"}`; deleted Users are left out unless `deleted=true`. Each User has `last_sign_in_at` (`null`: never) |
+| `GET` | `/api/admin/users/<user-id>` | | One User, deleted ones included, with `identities` (`issuer`, `created_at`, `last_login_at`), `last_active_at` and `active_sessions` (`kind`, `created_at`, `last_used_at`, `expires_at`; neither revoked nor expired). No subject, session ID, token or hash (see [See when users signed in](platform-admin#see-when-users-signed-in-and-were-last-active)) |
 | `GET` | `/api/admin/users/<user-id>/projects` | | `{"memberships": [{"project", "role", "created_at"}]}`, live Projects only |
 | `POST` | `/api/admin/users/<user-id>/platform-admin/grant`, `/revoke` | `reason` | `{"changed": bool, "user"}` (see [Manage platform administrators](#manage-platform-administrators)) |
 | `GET` | `/api/admin/users/<user-id>/role-events` | `limit` | `{"events": [...]}`, their platform role history, newest first |

@@ -1915,6 +1915,12 @@ class _Handler(BaseHTTPRequestHandler):
             # Names of the members the caller may already see, so pages need no IDs.
             names = self.app.sign_in.identities.display_names([m.user_id for m in listed])
             members = [_member_json(m, names.get(m.user_id)) for m in listed]
+            # Owners and Admins only: the day each member was last active, nothing finer.
+            activity = service.member_activity(who, pid)
+            if activity is not None:
+                for member, row in zip(listed, members, strict=True):
+                    seen = activity.get(member.user_id)
+                    row["last_active_on"] = seen.isoformat() if seen else None
             self._json(HTTPStatus.OK, {"members": members})
         elif action == "members":
             # Exactly one of `user_id` and `email` (stage 2: the Console adds by email).

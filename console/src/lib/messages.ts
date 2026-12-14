@@ -109,6 +109,20 @@ export function day(iso: string | null | undefined): string {
 		: d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
 }
 
+/** A calendar date the server sends as `YYYY-MM-DD` (UTC), as `day` shows dates. */
+export function calendarDay(date: string | null | undefined): string {
+	if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return '—';
+	const d = new Date(`${date}T00:00:00Z`);
+	return Number.isNaN(d.getTime())
+		? '—'
+		: d.toLocaleDateString(undefined, {
+				day: 'numeric',
+				month: 'short',
+				year: 'numeric',
+				timeZone: 'UTC'
+			});
+}
+
 /** A moment's time of day, as "14:05": shown under its `day` where a column is narrow. */
 export function clock(iso: string | null | undefined): string {
 	if (!iso) return '';

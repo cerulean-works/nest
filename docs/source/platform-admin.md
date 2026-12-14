@@ -136,6 +136,35 @@ The one-time bootstrap and the recovery below are unchanged: removing every
 administrator through any path never reopens the bootstrap, and `nest-db admin`
 remains the way to recover when no usable administrator is left.
 
+## See when users signed in and were last active
+
+**Platform > Users** in the [Console](console) lists each person's **Last sign-in**,
+the latest sign-in through any of their identities, or *Never* for someone who
+was created (for example by an operator) but never signed in. Choosing **Last
+sign-in** beside **Joined** above the list sorts the most recent first and those
+who never signed in last. Opening a person shows:
+
+- **Last sign-in** per identity: the issuer (such as `https://accounts.google.com`)
+  and when it was last used. The identity's subject is never shown.
+- **Last active**: the latest of their sign-ins and session use (a session
+  starting or being refreshed). It is only as precise as the last session refresh,
+  not a per-request time.
+- **Active sessions**: each session that is neither revoked nor expired, as
+  *Console* or *CLI*, with when it was created, last used and when it expires. No
+  session ID, token or hash.
+- **Sign-in audit entries**: their `session.created` events in the security audit
+  log (`GET /api/admin/audit?event=session.created&target_user_id=<id>`).
+
+The same fields are in the [privileged management API](privileged-api):
+`last_sign_in_at` on every user, `sort=last_sign_in` on the directory, and
+`identities`, `last_active_at` and `active_sessions` on `GET
+/api/admin/users/<id>`. The command-line equivalent is `nest-db admin find-user`
+(`last_login=`).
+
+A Project's Owner and Admins see only a date-only *Last active* for their own
+Project's members, on its Members page; members see no one's activity. See [Last
+sign-in and last active](console#last-sign-in-and-last-active).
+
 ## Join a Project as support
 
 Being a platform administrator gives you no role in a Project. When you need to help

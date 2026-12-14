@@ -22,7 +22,7 @@ use, but hiding a control changes nothing on the server.
 | Connect | `/console#/connect` | Any signed-in User | Copyable install, connection, sign-in and `nest projects use` commands for the Project chosen on the page |
 | Your projects | `/console#/projects` | Any signed-in User | Searchable list with a role filter, your role and whether each Project can run here; platform administrators also get *New project* |
 | New project | `/console#/projects/new` | `platform_admin` | A name and an Owner found by searching names and email addresses. The old address `#/admin/new` opens this page |
-| Project: members | `/console#/projects/<id>` | Every role | Members by name; Owner and Admin add members by email, change roles and remove; non-Owners leave |
+| Project: members | `/console#/projects/<id>` | Every role | Members by name; Owner and Admin add members by email, change roles and remove, and see the date each member was last active; non-Owners leave |
 | Project: executions | `/console#/projects/<id>/executions`, `…/executions/<execution ID>` | Every role (every run's metadata); its submitter, Owner and Admins read its output; the submitter cancels | The Project's runs on this Controller's Platform with filters and pages; one run's state, attempt timeline, environment digests, log and result status; cancel your own live run (see [See your Executions in the browser](console-executions)) |
 | Project: invitations | `/console#/projects/<id>/invitations` | Owner, Admin | Email invitations (invite, resend, revoke) and Invite Links (create, revoke) |
 | Project: activity | `/console#/projects/<id>/activity` | Owner, Admin | Recent membership changes (Project audit) |
@@ -31,7 +31,7 @@ use, but hiding a control changes nothing on the server.
 | Invitations | `/console#/invitations` | Any signed-in User | Accept or decline; join with an invitation link or Invite Link |
 | Platform: All projects | `/console#/admin` | `platform_admin` | Every Project, searched on the server by name, with its Owner, member count and whether it is ready to run |
 | Platform: a Project's setup | `/console#/admin/projects/<id>` | `platform_admin` | The *Ready to run* checklist, members, Platform grants, Slurm account links, Provider approvals and recent changes |
-| Platform: Users | `/console#/admin/users`, `#/admin/users/<id>` | `platform_admin` | The user directory, searched by name or email, with each person's service role; a user's details, Projects and recent activity, and making another active user a platform administrator or removing the role, with its history |
+| Platform: Users | `/console#/admin/users`, `#/admin/users/<id>` | `platform_admin` | The user directory, searched by name or email, with each person's service role and last sign-in, sortable by it; a user's details, sign-ins, last activity, active sessions, Projects and recent activity, and making another active user a platform administrator or removing the role, with its history (see [Last sign-in and last active](#last-sign-in-and-last-active)) |
 | Platform: Email | `/console#/admin/email` | `platform_admin` | Whether email delivery is on and its non-secret settings; send a test email to one address and watch its delivery state ([Send a test email from the Console](email#send-a-test-email-from-the-console)) |
 | Platform: Usage limits | `/console#/admin/limits` | `platform_admin` | Each Platform's ceilings, set, changed and cleared with a reason, beside this Nest's own limits; the Projects that set limits of their own |
 | Platform: CI access | `/console#/admin/ci-access` | `platform_admin` | Requests for CI access across Projects; approve, reject or revoke with a reason (see [Approve CI access requests](ci-access-approval)) |
@@ -102,6 +102,30 @@ Platform administrators set ceilings on *Platform → Usage limits*, with a reas
 for the audit log, and see which Projects set limits of their own. Overriding a
 Project's limits is in the [privileged API](privileged-api), not the Console. See
 [Project usage limits and Platform ceilings](admission-limits#project-usage-limits-and-platform-ceilings).
+
+## Last sign-in and last active
+
+The Console shows when people signed in and were last active from what Nest
+already records; nothing new is collected.
+
+- **Last sign-in** is the latest sign-in through any of the person's identities
+  (Google or another issuer). *Never* means the user exists, for example added by
+  an operator, but has never signed in.
+- **Last active** is the latest of their sign-ins and their session use: a session
+  starting, or the Console or CLI refreshing it. It is only as precise as the last
+  session refresh, not a per-request time, so someone working now can show a time
+  up to one refresh interval ago.
+
+Who sees what is decided by the server on every request:
+
+| Who | Where | What |
+| --- | --- | --- |
+| Platform administrators | **Platform > Users** and a user's page | Last sign-in in the list, sortable (latest first, *Never* last); on a user's page, last sign-in per identity (issuer and time), last active, their active sessions (Console or CLI, created, last used, expires; revoked and expired ones left out) and a link to their sign-ins in the security audit log |
+| A Project's Owner and Admins | The Project's **Members** page | *Last active* as a date only (UTC), for that Project's members only |
+| Members and Viewers | Nowhere | No activity of other people |
+
+No token, session ID, hash or identity subject is shown or sent. The Members date
+is sent only to an Owner or Admin signed in to the Console, not to CLI sessions.
 
 ## Add a member by email
 
