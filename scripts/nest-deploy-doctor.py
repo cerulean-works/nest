@@ -459,7 +459,7 @@ def settings(env_file: str | None, environ: dict[str, str]) -> tuple[dict[str, s
             continue
         if value.strip():
             values[key] = "set" if key in SECRET_SETTINGS else value.strip()
-    checks += apply_config_file(values)
+    checks += apply_config_file(values, environ)
     if overridden:
         checks.append(
             Check(
@@ -473,7 +473,7 @@ def settings(env_file: str | None, environ: dict[str, str]) -> tuple[dict[str, s
     return values, checks
 
 
-def apply_config_file(values: dict[str, str]) -> list[Check]:
+def apply_config_file(values: dict[str, str], shell: dict[str, str]) -> list[Check]:
     """Adds the Controller's configuration file to `values`, resolved by the
     Controller's own loader (`nest.config_file`): built-in default < file < non-empty
     variable. Only when `NEST_CONFIG_FILE` or `NEST_CONFIG_TOML` is set, since the
@@ -481,11 +481,23 @@ def apply_config_file(values: dict[str, str]) -> list[Check]:
     checked settings that are unset; a file Platform's login nodes, account and work
     directory join `NEST_PLATFORMS_ENV`. An invalid file fails with the messages of
     `nest-controller config check`."""
+    problems: list[Check] = []
+    if values.get("NEST_CONFIG_FILE") and "NEST_CONFIG_FILE" not in shell:
+        # No Compose file passes it to the Controller, so a path in `.env` is never read there.
+        del values["NEST_CONFIG_FILE"]
+        problems.append(
+            Check(
+                "settings",
+                "FAIL",
+                "NEST_CONFIG_FILE is set in the .env file, which no Compose file passes to the "
+                "Controller; use NEST_CONFIG_TOML there, or give the candidate path in the shell",
+            )
+        )
     if not any(values.get(k, "").strip() for k in CONFIG_SOURCE_SETTINGS):
-        return []
+        return problems
     module = _nest_module("config_file")
     if module is None:
-        return [
+        return problems + [
             Check(
                 "settings",
                 "FAIL",
@@ -496,19 +508,36 @@ def apply_config_file(values: dict[str, str]) -> list[Check]:
     try:
         resolution = module.resolve(dict(values))
     except module.ConfigError as error:
-        return [Check("settings", "FAIL", str(error))]
+        hint = ""
+        if "NEST_CONFIG_TOML" not in shell:
+            hint = (
+                "\nA multi-line NEST_CONFIG_TOML in .env is not read here: write it as one "
+                "single-quoted line with \\n between lines"
+            )
+        return problems + [Check("settings", "FAIL", str(error) + hint)]
+    existing = values.get("NEST_PLATFORMS_ENV", "").replace("\\n", "\n").splitlines()
     platform_lines = []
     for name, value in resolution.from_file.items():
         value = resolution.environ[name].strip()
         if name in SETTINGS and value and not values.get(name, "").strip():
             values[name] = value
         elif PLATFORM_KEY.fullmatch(name) and value:
-            platform_lines.append(f"{name}={value}")
+            if any(line.strip().startswith(f"{name}=") for line in existing):
+                problems.append(
+                    Check(
+                        "settings",
+                        "FAIL",
+                        f"{name} is set both in NEST_PLATFORMS_ENV and in the configuration "
+                        "file's [[platforms]]; the Controller refuses that",
+                    )
+                )
+            else:
+                platform_lines.append(f"{name}={value}")
     if platform_lines:
         values["NEST_PLATFORMS_ENV"] = "\n".join(
             filter(None, [values.get("NEST_PLATFORMS_ENV", ""), *platform_lines])
         )
-    return []
+    return problems
 
 
 def setting_name(name: str) -> str:

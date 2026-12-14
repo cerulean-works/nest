@@ -494,6 +494,31 @@ class ConfigFileSettingsTests(unittest.TestCase):
         values, _ = self.settings({"NEST_CONFIG_TOML": toml})
         self.assertEqual(doctor.hpc_targets(values), [("A", frozenset({"h1"}), "x", "/w/a")])
 
+    def test_config_file_path_in_env_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = Path(directory) / ".env"
+            env.write_text("NEST_CONFIG_FILE=/srv/nest.toml\n")
+            values, checks = doctor.settings(str(env), {})
+        self.assertNotIn("NEST_CONFIG_FILE", values)
+        self.assertEqual(checks[0].status, "FAIL")
+        self.assertIn("NEST_CONFIG_TOML", checks[0].detail)
+
+    def test_multiline_toml_in_env_file_hint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = Path(directory) / ".env"
+            env.write_text("NEST_CONFIG_TOML=\"[grpc]\ntrusted_proxies = ['1.2.3.4']\"\n")
+            _, checks = doctor.settings(str(env), {})
+        self.assertEqual(checks[0].status, "FAIL")
+        self.assertIn("single-quoted line", checks[0].detail)
+
+    def test_platform_in_file_and_platforms_env_fails(self):
+        toml = '[[platforms]]\nid = "a"\nworkdir = "/w/file"\n'
+        _, checks = self.settings(
+            {"NEST_CONFIG_TOML": toml, "NEST_PLATFORMS_ENV": "NEST_PLATFORM_A_WORKDIR=/w/env"}
+        )
+        self.assertEqual(checks["settings"].status, "FAIL")
+        self.assertIn("NEST_PLATFORM_A_WORKDIR", checks["settings"].detail)
+
     def test_invalid_file_fails_like_config_check(self):
         _, checks = self.settings({"NEST_CONFIG_TOML": "[grpc]\nbogus = 1\n"})
         self.assertEqual(checks["settings"].status, "FAIL")

@@ -499,8 +499,9 @@ deprecation warning naming each variable the file could hold. To move:
    `NEST_WORKER_BUNDLE` and `NEST_EXECUTOR`; those stay in the environment and in
    the warning (see [Precedence](controller-config-file#precedence)).
    `scripts/nest-deploy-doctor.py preflight` reads the same file, through the same
-   loader and precedence, when `NEST_CONFIG_FILE` or `NEST_CONFIG_TOML` is set in the
-   deployment's `.env` or the shell (it does not read `/etc/nest/nest.toml`, which
+   loader and precedence, when `NEST_CONFIG_TOML` is set in the deployment's `.env` or
+   the shell, or `NEST_CONFIG_FILE` in the shell (a candidate path; Compose does not
+   pass it from `.env`) (it does not read `/etc/nest/nest.toml`, which
    lives in the container). A check that skips for a missing setting names both
    the file key and the variable, and an invalid file fails with the messages of
    `nest-controller config check`. Run it from a checkout, or with Nest installed.
