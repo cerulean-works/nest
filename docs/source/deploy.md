@@ -317,8 +317,10 @@ from the batch job's `PATH`, so every node a call's worker may land on also need
 `WORKER_EXCLUDE` (`NEST_SLURM_WORKER_EXCLUDE` or `NEST_PLATFORM_<ID>_WORKER_EXCLUDE`)
 keeps worker jobs off such nodes: a Slurm node list passed to every worker `sbatch` as
 `--exclude`, and to nothing else. Set it alongside `ENV_BUILD_EXCLUDE` when the same
-nodes are bad for both. Users cannot add to or override it. When a worker exits 127 on
-a node, the Controller logs the node and suggests adding it to `WORKER_EXCLUDE`.
+nodes are bad for both. Users cannot add to or override it. When a worker job ends with
+exit code 127 on a single node that `WORKER_EXCLUDE` does not already list, the
+Controller logs that node and suggests adding it. Exit 127 means only that a command was
+not found, not necessarily `apptainer`, so check the job log before excluding a node.
 
 | Setting | Environment build | Worker job |
 | --- | --- | --- |

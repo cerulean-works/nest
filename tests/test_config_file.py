@@ -279,6 +279,19 @@ class PrecedenceTests(FileTestCase):
         default = load_controller_config({})
         self.assertNotEqual(default.bind, config.bind)
 
+    def test_the_legacy_slurm_worker_exclude_is_a_key_the_environment_overrides(self):
+        text = "[slurm]\nhost = 'hpc'\naccount = 'a'\nworker_exclude = 'gpu[01-02]'\n"
+        resolution = self.resolve(text)
+        self.assertEqual(resolution.from_file["NEST_SLURM_WORKER_EXCLUDE"], "slurm.worker_exclude")
+        provider = load_controller_config(resolution.environ).provider
+        assert provider is not None
+        self.assertEqual(provider.shape.worker_exclude, "gpu[01-02]")
+        override = self.resolve(text, NEST_SLURM_WORKER_EXCLUDE="cpu7")
+        provider = load_controller_config(override.environ).provider
+        assert provider is not None
+        self.assertEqual(provider.shape.worker_exclude, "cpu7")
+        self.assertEqual(override.overridden, {"NEST_SLURM_WORKER_EXCLUDE": "slurm.worker_exclude"})
+
     def test_warnings_list_names_never_values(self):
         resolution = self.resolve(
             self.TEXT,

@@ -488,7 +488,7 @@ def test_worker_exclude_is_independent_of_the_build_exclude():
     )
 
 
-def _worker_submit_kwargs(shape: JobShapePolicy) -> dict[str, Any]:
+def _worker_submit_kwargs(shape: JobShapePolicy, **call: Any) -> dict[str, Any]:
     """The keyword arguments `submit_payload` hands the worker `sbatch`."""
     backend = SlurmBackend(
         SlurmConfig(
@@ -508,8 +508,39 @@ def _worker_submit_kwargs(shape: JobShapePolicy) -> dict[str, Any]:
             backend.transport, "run", return_value=mock.Mock(returncode=0, stdout=b"", stderr=b"")
         ),
     ):
-        backend.submit_payload(b"x", gpu=0)
+        backend.submit_payload(b"x", gpu=0, worker_protocol=99, **call)
     return dict(pinned.call_args.kwargs)
+
+
+def test_a_distributed_worker_sbatch_gets_exclude_only_when_set():
+    assert "exclude" not in _worker_submit_kwargs(JobShapePolicy(), nodes=2)
+    kwargs = _worker_submit_kwargs(JobShapePolicy(worker_exclude="gpu[01-02]"), nodes=2)
+    assert kwargs["nodes"] == 2 and kwargs["exclude"] == "gpu[01-02]"
+
+
+def test_the_collector_logs_the_hint_for_a_final_127_record_and_keeps_going(caplog):
+    from nest.accounting import AccountingCollector
+    from nest.db.connection import DatabaseError
+
+    backend = SlurmBackend(SlurmConfig(ssh_host="hpc", account="a", partition="p"))
+    collector = AccountingCollector(
+        mock.Mock(), backend, mock.Mock(), interval=1, batch=1, deadline=1
+    )
+    with (
+        mock.patch("nest.accounting.record_slurm_observation") as observe,
+        caplog.at_level("WARNING"),
+    ):
+        collector._observe(5, _record("127:0", "gpu07"))
+        assert observe.called
+        assert "WORKER_EXCLUDE" in caplog.text and "gpu07" in caplog.text
+        # A failed observation write neither hides the hint nor raises.
+        caplog.clear()
+        observe.side_effect = DatabaseError("down")
+        collector._observe(6, _record("127:0", "gpu08"))
+        assert "gpu08" in caplog.text
+        caplog.clear()
+        collector._observe(7, _record("1:0", "gpu09"))
+        assert "WORKER_EXCLUDE" not in caplog.text
 
 
 def test_worker_sbatch_gets_exclude_only_when_set():
