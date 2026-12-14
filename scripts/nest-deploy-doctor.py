@@ -559,15 +559,21 @@ def config_check_problems(module, values: dict[str, str], others: dict[str, str]
         placeholder.flush()
         paths = _path_settings(module)
         checked: dict[str, str] = {}
-        conflicts = []
-        for k, v in resolution.environ.items():
+        # The packed Platform lines become variables first, by the Controller's own
+        # merge, so their paths are sanitized like any other and a duplicate is reported.
+        reader = config._Reader(dict(resolution.environ))
+        config._merge_platforms_env(reader)
+        conflicts = list(reader.problems)
+        for k, v in reader.environ.items():
+            if k == "NEST_PLATFORMS_ENV":
+                continue
             if JSON_CONTENT_FILE.search(k) and v.strip():
                 # Its content is JSON the Controller checks in its own container: not
                 # read here, but a second (inline) source is still a conflict.
-                if resolution.environ.get(k.removesuffix("_FILE"), "").strip():
+                if reader.environ.get(k.removesuffix("_FILE"), "").strip():
                     conflicts.append(f"Set only one of {k.removesuffix('_FILE')} and {k}")
                 continue
-            is_path = (k in paths or PATH_SETTING.search(k)) and v.startswith("/")
+            is_path = (k in paths or PATH_SETTING.search(k)) and v.strip().startswith("/")
             checked[k] = placeholder.name if is_path else v
         try:
             config.load_controller_config(checked)

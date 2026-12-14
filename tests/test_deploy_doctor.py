@@ -627,6 +627,37 @@ class ConfigFileSettingsTests(unittest.TestCase):
                 self.assertEqual(checks["settings"].status, "FAIL")
                 self.assertIn("Set only one of", checks["settings"].detail)
 
+    def test_packed_platform_paths_are_never_read_from_the_host(self):
+        """A partial migration keeps the Platforms in NEST_PLATFORMS_ENV."""
+        packed = (
+            "NEST_PLATFORMS=lab\\nNEST_PLATFORM_LAB_LOGIN_NODES=h\\nNEST_PLATFORM_LAB_WORKDIR=/w\\n"
+            "NEST_PLATFORM_LAB_GPU_TYPES_FILE=/run/secrets/inventory.json\\n"
+            "NEST_PLATFORM_LAB_SSH_IDENTITY_FILE=/run/secrets/id"
+        )
+        config = doctor._nest_config()
+        with mock.patch.object(
+            config._Reader, "_file_text", autospec=True, return_value="x"
+        ) as read:
+            _, checks = self.settings(
+                {"NEST_CONFIG_TOML": "[grpc]\\nmax_workers = 8\\n", "NEST_PLATFORMS_ENV": packed}
+            )
+        self.assertNotIn("settings", checks, checks.get("settings"))
+        paths = [call.args[2] for call in read.call_args_list]
+        self.assertNotIn("/run/secrets/inventory.json", paths)
+
+    def test_whitespace_padded_credential_path_is_not_read(self):
+        config = doctor._nest_config()
+        with mock.patch.object(
+            config._Reader, "_file_text", autospec=True, return_value="x"
+        ) as read:
+            self.settings(
+                {
+                    "NEST_CONFIG_TOML": '[database]\\nurl = "postgresql://nest@db.example/nest"\\n'
+                    'password_file = " /etc/hostname"\\n'
+                }
+            )
+        self.assertNotIn("/etc/hostname", [call.args[2] for call in read.call_args_list])
+
     def test_file_paths_are_never_opened_here(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "pw"
