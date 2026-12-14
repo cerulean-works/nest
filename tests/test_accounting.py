@@ -11,6 +11,7 @@ import math
 import unittest
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from typing import cast
 
 from test_executions import USER_OWNED, _Base
 from test_transport import FakeTransport, _config
@@ -342,6 +343,9 @@ class RecordingBackend:
         # AllocTRES per job; by default no GPU.
         self.tres: dict[int, str] = {}
         self.fail = False
+
+    def suggest_worker_exclude(self, record):
+        return SlurmBackend.suggest_worker_exclude(cast(SlurmBackend, self), record)
 
     def accounting_batch(self, job_ids):
         self.calls.append(list(job_ids))
