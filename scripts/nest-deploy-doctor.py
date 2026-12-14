@@ -567,12 +567,6 @@ def config_check_problems(module, values: dict[str, str], others: dict[str, str]
         for k, v in reader.environ.items():
             if k == "NEST_PLATFORMS_ENV":
                 continue
-            if JSON_CONTENT_FILE.search(k) and v.strip():
-                # Its content is JSON the Controller checks in its own container: not
-                # read here, but a second (inline) source is still a conflict.
-                if reader.environ.get(k.removesuffix("_FILE"), "").strip():
-                    conflicts.append(f"Set only one of {k.removesuffix('_FILE')} and {k}")
-                continue
             is_path = (k in paths or PATH_SETTING.search(k)) and v.strip().startswith("/")
             checked[k] = placeholder.name if is_path else v
         try:
@@ -588,7 +582,7 @@ def config_check_problems(module, values: dict[str, str], others: dict[str, str]
     found = []
     for problem in problems:
         names = [n for n in module._NAME.findall(problem) if n in held]
-        if not names or any(m in problem for m in UNREADABLE):
+        if not names or any(m in problem for m in UNREADABLE) or json_content_error(problem):
             continue
         text = re.sub(r", got .*$", " (value not shown)", problem)
         for name in names:
@@ -602,10 +596,18 @@ def config_check_problems(module, values: dict[str, str], others: dict[str, str]
     return [Check("settings", "FAIL", p) for p in found]
 
 
-JSON_CONTENT_FILE = re.compile(r"(?<![A-Z0-9])(GPU_TYPES|SLURM_PROFILES)_FILE$")
+def json_content_error(problem: str) -> bool:
+    """Whether `problem` is about the JSON a `GPU_TYPES_FILE` or `SLURM_PROFILES_FILE`
+    holds (`<NAME>: ...`, `<NAME> is not valid JSON ...`). The placeholder stands in for the
+    file, so those are the Controller's to check in its container; source and namespace
+    errors (`Set only one of`, `NEST_PLATFORMS replaces ...`) are kept."""
+    return bool(
+        re.search(r"NEST_[A-Z0-9_]*(GPU_TYPES|SLURM_PROFILES)_FILE(:| is not valid JSON)", problem)
+    )
+
+
 PATH_SETTING = re.compile(r"(?<!NEST_CONFIG)(?<!NEST_PLATFORMS_ENV)_FILE$")
-"""Settings that hold a path in the Controller container: a stub would not parse as
-JSON, so those two are left to the Controller; any other `*_FILE` gets a placeholder file."""
+"""Settings that hold a path in the Controller container: any `*_FILE` gets a placeholder file."""
 
 UNREADABLE = ("is not a readable file", "cannot be read as", "is readable by other users")
 """Problems the placeholder file stands in for: this host cannot read the container's file."""

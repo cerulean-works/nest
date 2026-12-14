@@ -627,6 +627,16 @@ class ConfigFileSettingsTests(unittest.TestCase):
                 self.assertEqual(checks["settings"].status, "FAIL")
                 self.assertIn("Set only one of", checks["settings"].detail)
 
+    def test_legacy_json_file_variable_beside_a_named_platform_fails(self):
+        _, checks = self.settings(
+            {
+                "NEST_CONFIG_TOML": self.JSON_FILES[1],
+                "NEST_SLURM_GPU_TYPES_FILE": "/run/secrets/gpu.json",
+            }
+        )
+        self.assertEqual(checks["settings"].status, "FAIL")
+        self.assertIn("NEST_SLURM_GPU_TYPES_FILE", checks["settings"].detail)
+
     def test_packed_platform_paths_are_never_read_from_the_host(self):
         """A partial migration keeps the Platforms in NEST_PLATFORMS_ENV."""
         packed = (
